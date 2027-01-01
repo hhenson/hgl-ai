@@ -389,11 +389,16 @@ impl Worker {
         if let Some(by) = self.superseded(h, r).await? {
             return Ok(Some(superseded::reason(&by)));
         }
+        if r["status"] == "queued"
+            && let Some(by) = self.replaced_landing(h, r).await?
+        {
+            let reason = landing::replaced_reason(&by);
+            r["superseded_by"] = by.into();
+            return Ok(Some(reason));
+        }
         // The cleanup of the task can have looked for its builds here just before this one
         // moved here. A later cleanup finds it.
-        if (!r["moved"].is_null() || r["ready_placement"].is_string())
-            && self.task_over(h, r).await?
-        {
+        if (!r["moved"].is_null() || accepted::is_placed(r)) && self.task_over(h, r).await? {
             r["not_run_cause"] = "ended".into();
             return Ok(Some(absent::TASK_OVER.into()));
         }
@@ -414,6 +419,7 @@ impl Worker {
         let Some((mut d, end_asked)) = self.take_queued(h.as_ref(), id, cancel).await? else {
             return Ok(());
         };
+        fixed::check_record(&d.value)?;
         // Its submission stopped before it could look.
         if !ids::keeps(h.as_ref(), &d.value).await? {
             return ids::withdraw(h.as_ref(), &d.value).await;
@@ -580,6 +586,9 @@ impl Worker {
         if let Some(files) = &job.files {
             r["files"] = json!(files);
         }
+        if let Some(kit) = &job.kit {
+            r["kit"] = kit.clone();
+        }
         r["recipe_rev"] = job.meta.recipe_rev.into();
         deadline::progress(h.as_ref(), r, "admission");
         if let Some(base) = &job.meta.base {
@@ -606,6 +615,9 @@ impl Worker {
         }
         if let Some(plan) = &job.gate_plan {
             r["gate_plan"] = plan.clone();
+        }
+        if let Some(plan) = &job.main_plan {
+            r["main_plan"] = plan.clone();
         }
         r["planned"] = json!(job.recipe.steps.iter().map(|s| &s.name).collect::<Vec<_>>());
         let name = job.identity.key();
@@ -768,6 +780,13 @@ impl Worker {
             }
             job.opts.prior_passes = passed;
             let r = &d.value;
+            if job.opts.rust_seed_gib.is_some() {
+                let (lane, stop) = (self.lane.clone(), cancel.clone());
+                let seeded = self.blocking(self.writing(r)?, move || {
+                    lane.seed_rust(&mut job, &stop).map(|()| job)
+                });
+                job = seeded.await??;
+            }
             if let Some(offer) = self.lane.share_gate(r, &job) {
                 self.slots.share(r, offer);
             }
@@ -801,6 +820,7 @@ impl Worker {
         summary: Summary,
         cancel: &Cancel,
     ) -> Result<()> {
+        let id = field(&d.value, "id")?.to_owned();
         let r = &mut d.value;
         // While it ran this was the count of the steps to run.
         r.as_object_mut().unwrap().remove("total_steps");
@@ -814,7 +834,15 @@ impl Worker {
             .extend(portable.as_object().unwrap().clone());
         r.as_object_mut().unwrap().remove("admission");
         if cancel.is_cancelled() {
-            return self.conclude(h, d, Some("ended")).await;
+            // A landing's package that was whole before a newer one stopped the build is kept.
+            let whole = r["status"] == "pass"
+                && self
+                    .insist(h, &id, || self.stopped_for(h, r))
+                    .await?
+                    .is_some();
+            if !whole {
+                return self.conclude(h, d, Some("ended")).await;
+            }
         }
         if h.host().is_some() && r["status"] == "pass" && r["purpose"] == "artifact" {
             r["package_present"] = self.has_package(work(r)).into();
@@ -1096,7 +1124,7 @@ pub(super) async fn admit_while(
             {
                 // Give the leader priority before releasing the follower's place.
                 let _priority = match worker {
-                    Some(worker) if turn(r) == Turn::Gate && turn(&d.value) != Turn::Gate => {
+                    Some(worker) if is_gate(r) && !is_gate(&d.value) => {
                         Some(worker.attach_gate(field(&d.value, "id")?))
                     }
                     _ => None,

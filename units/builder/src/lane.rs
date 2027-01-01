@@ -1,8 +1,11 @@
 //! The execution half of v2 service::Lane and execute_job. The caller owns
 //! publication. A tree is taken through its command, never a second clone.
 mod checkouts;
+pub(crate) use checkouts::warms_task;
 mod execute;
+mod fixed;
 mod prepare;
+pub use fixed::MainPlatforms;
 mod shell;
 #[allow(unused_imports)]
 use checkouts::*;
@@ -43,8 +46,7 @@ use crate::{
         local::Local,
         ssh::{Conn, Dialect, Ssh},
     },
-    request,
-    turn::Turn,
+    rank, request,
 };
 use anyhow::{Context, Result, bail, ensure};
 pub use checks::Landed;
@@ -100,6 +102,9 @@ pub struct Settings {
     // Optional read-only Git object stores on the executor, by repository.
     #[serde(default)]
     pub placement_sources: BTreeMap<String, String>,
+    /// setting: rights: repositories and platforms allowed for fixed main builds
+    #[serde(default)]
+    pub main_platforms: BTreeMap<String, MainPlatforms>,
     #[serde(default)]
     pub remote: Option<Remote>,
     #[serde(default)]
@@ -276,7 +281,7 @@ pub(crate) const FIRST_POOL_TREE: u64 = 9_300_000_000_000_000_000;
 const NO_SIZE: &str = "--no-size";
 
 pub(crate) fn pooled(r: &Value) -> bool {
-    matches!(r["purpose"].as_str(), Some("artifact" | "release"))
+    matches!(r["purpose"].as_str(), Some("artifact" | "release" | "main"))
 }
 
 pub(crate) fn task_issue(r: &Value) -> Option<u64> {
@@ -302,6 +307,8 @@ pub(crate) struct InvalidSteps(crate::recipe::RecipeError);
 pub(crate) struct Unsupervised(pub Box<Summary>);
 
 pub struct Prepared {
+    pub main_plan: Option<Value>,
+    pub(crate) main_tests: Option<String>,
     pub(crate) landed_resources: bool,
     /// Expected evidence from the full planner before compile-only filtering.
     pub gate_plan: Option<Value>,
@@ -323,6 +330,8 @@ pub struct Prepared {
     pub stamp: Option<String>,
     /// What the record of an artifact has of its commit (`doc.builder.build.v2`).
     pub files: Option<BTreeMap<String, String>>,
+    /// The commit and the time of its kit, for the record of an artifact that has one.
+    pub kit: Option<Value>,
     pub packed: Value,
     /// The plan of both recipe files, for a gate or Ready build of a whole repository.
     pub whole: Option<whole::Whole>,

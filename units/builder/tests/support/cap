@@ -119,6 +119,8 @@ elif [ "$op" = write-tree ] || [ "$op" = merge-tree ]; then
 elif [ "$op" = status ]; then
   [ "$optional" = off ] || exit 1
 fi
+# What cap says while it waits for memory, before its result (hgl-ai#8164).
+if [ -f cap-waits ]; then cat cap-waits >&2; fi
 [ -z "$stop" ] || stopped
 "$@" &
 child=$!

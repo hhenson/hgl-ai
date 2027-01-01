@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "doc.rules: key `rules` of the bucket doc_rules, one document; its revision is the bucket's. Each section is the v2 value it names, which v2 keeps in separate hub keys or in the fleet and host files. Every section is optional. Added (#2445, #2452, decision 15; hgl-ai#2448): tasks_in_hand (N), accounts with their limits, mix, context, timeline_kept, a hold's `covers`, a control seat's `account`, the designer role, and the stall rows handover, unbound_work, bound_after_task and round_end_owed. Added (hgl-ai#3953): deputy; (hgl-ai#3964): powers; (hgl-ai#3983): ways and wakes; (hgl-ai#4061): triage. v2 (hgl-ai#2448; the designer's ruling, PR #2478 comment 88713): a seat row gains a v3 arm and the role designer, so the document takes the next major number. doc.rules.v1 stays unchanged beside it, as kit code and a file.unit.v1 example name it; both describe the one document `rules`. Added (hgl-ai#7215): a seat row's `then`, and standing. Added (hgl-ai#7611) optional operating settings for the owner and operator. Every omitted section, field or map entry keeps the value the service used before live overrides, including the file setting where present and the reader's existing default otherwise, except lander.group_conflict, where omission means wait. An override never supplies a missing mandatory local setting. Removing an override restores that behavior. Waits without a unit are whole seconds. Before publication rules validates host and repository keys with is_host and is_repo, the values, and the combinations that the document alone shows. Each reader checks the effective combination with its local values. If it breaks the unit's limits, the reader keeps the last usable values in force and the unit's health reports why. The lander section names what the lander checks before publication. Reject changes outside installed rights and resources. These settings grant no access and cannot change bootstrap, credentials or independent receiver limits.",
+  "description": "doc.rules: key `rules` of the bucket doc_rules, one document; its revision is the bucket's. Each section is the v2 value it names, which v2 keeps in separate hub keys or in the fleet and host files. Every section is optional. Added (#2445, #2452, decision 15; hgl-ai#2448): tasks_in_hand (N), accounts with their limits, mix, context, timeline_kept, a hold's `covers`, a control seat's `account`, the designer role, and the stall rows handover, unbound_work, bound_after_task and round_end_owed. Added (hgl-ai#3953): deputy; (hgl-ai#3964): powers; (hgl-ai#3983): ways and wakes; (hgl-ai#4061): triage. v2 (hgl-ai#2448; the designer's ruling, PR #2478 comment 88713): a seat row gains a v3 arm and the role designer, so the document takes the next major number. Added (hgl-ai#7215): a seat row's `then`, and standing. Added (hgl-ai#7611) optional operating settings for the owner and operator. Every omitted section, field or map entry keeps the value the service used before live overrides, including the file setting where present and the reader's existing default otherwise, except lander.group_conflict, where omission means wait. An override never supplies a missing mandatory local setting. Removing an override restores that behavior. Waits without a unit are whole seconds. Before publication rules validates host and repository keys with is_host and is_repo, the values, and the combinations that the document alone shows. Each reader checks the effective combination with its local values. If it breaks the unit's limits, the reader keeps the last usable values in force and the unit's health reports why. The lander section names what the lander checks before publication. Reject changes outside installed rights and resources. These settings grant no access and cannot change bootstrap, credentials or independent receiver limits.",
   "properties": {
     "dispatch_hold": {
       "type": "object",
@@ -1201,6 +1201,38 @@
             "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 4294967295}
           }
         },
+        "author_steps": {
+          "type": "object",
+          "description": "Added (hgl-ai#7868): the steps of `recipe.toml` that an implementor may name in `steps` of its `manual` `iterate` build, by host then repository, for every unit of the repository. Set builder.author_steps.HOST.REPO. Missing: each step that main runs, which is one whose `on` has `main` or is absent. A list narrows that and never adds to it: a listed step that main does not run stays refused. An empty list allows none. The steps that a named step or test needs run without being listed, where main runs them. A build without `manual`, the steps of `tests.toml`, other roles and the operator's builds are not limited by it. Read when the build is accepted.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {"type": "array", "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}}
+          }
+        },
+        "author_step_slots": {
+          "type": "object",
+          "description": "Added (hgl-ai#7868): how many of the iterate builds in `test_slots` may at a time be an implementor's with named steps (`manual`), by host then repository. Set builder.author_step_slots.HOST.REPO. Missing: `test_slots` alone limits them. Each such build takes a place of `test_slots` too, so a larger number adds none. Zero holds new starts. Running builds finish.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+          }
+        },
+        "cargo_incremental": {
+          "type": "object",
+          "description": "Added (hgl-ai#8272): whether the builder's Cargo steps compile incrementally (`CARGO_INCREMENTAL`), by host then repository. Set builder.cargo_incremental.HOST.REPO. Missing: false. A build that runs keeps what it started with.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {"type": "boolean"}
+          }
+        },
+        "rust_seed_gib": {
+          "type": "object",
+          "description": "Added (hgl-ai#8272): the most space in GiB for the Rust build seed that the builder keeps, by host then repository. Set builder.rust_seed_gib.HOST.REPO. Missing or zero: no seed is kept or used. A build that runs keeps what it started with.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 4096}
+          }
+        },
         "step_jobs": {
           "type": "object",
           "description": "Default CPU ceiling per step by host. Defaults to 8 and is clamped to the execution host.",
@@ -1362,6 +1394,9 @@
               "cap_grace": {"type": "integer", "minimum": 21, "maximum": 300},
               "alive_for": {"type": "integer", "minimum": 2, "maximum": 3600},
               "ready_ask": {"type": "integer", "minimum": 1, "maximum": 300},
+              "warm_wait": {"type": "integer", "minimum": 0, "maximum": 86400, "description": "Added (hgl-ai#8137). The longest expected wait on the host that compiled an author's change before, for which the next build of that change still goes there. Default 300."},
+              "author_wait": {"type": "integer", "minimum": 0, "maximum": 604800, "description": "Added (hgl-ai#8310). How long a build that an author asked for may wait in the queue before it ends with the answer that there is no place. Default 0: off."},
+              "author_late": {"type": "integer", "minimum": 60, "maximum": 604800, "description": "Added (hgl-ai#8310). The wait of the oldest queued build of an author from which the host reports it as late. Default 1800."},
               "reread": {"type": "integer", "minimum": 1, "maximum": 3600},
               "kept_retry": {"type": "integer", "minimum": 1, "maximum": 3600},
               "owner_retry": {"type": "integer", "minimum": 1, "maximum": 3600},
@@ -2165,6 +2200,66 @@
         "description": "At least one."
       }
     },
+    "turn_programs": {
+      "type": "object",
+      "description": "Added (hgl-ai#7877): by repository, the programs of its own landed main that a turn of its implementors and reviewers may run (contracts/README.md, \"Programs of landed main in a turn\"). A change holds from the next turn. A repository that is not in the map, or no map: none. At most 8 rows for a repository, each `name` once (reader check). Only the owner, after a tap, and the operator set it.",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$",
+              "description": "The command as the author types it. It equals the last part of `file` (reader check)."
+            },
+            "unit": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,31}$",
+              "description": "The unit whose recipe has the step. `repository` names the recipe at the root."
+            },
+            "step": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$",
+              "description": "The build step that makes the file. The program exists for each Linux and macOS platform that this step runs on."
+            },
+            "file": {
+              "type": "string",
+              "pattern": "^([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+)(/([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+))*$",
+              "description": "The program, one of the step's artifacts, by its path below `artifacts/<step>/` of a build."
+            },
+            "with": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+)(/([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+))*$"
+              },
+              "description": "Further artifacts of the step that the program needs beside it, such as its library: a file, or a directory whole, by the same kind of path. None of them becomes a command in the turn, whatever its name. Absent: none."
+            },
+            "for": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$",
+              "description": "What it is for, in one line for the prompt."
+            },
+            "max_age_hours": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 720,
+              "description": "A program whose `current_at` (doc.builder.program.v1) is longer ago is too old to show. Default 72."
+            }
+          },
+          "required": [
+            "name",
+            "unit",
+            "step",
+            "file",
+            "for"
+          ]
+        }
+      }
+    },
     "freezes": {
       "type": "object",
       "additionalProperties": {
@@ -2244,7 +2339,7 @@
     },
     "stall_limits": {
       "type": "object",
-      "description": "The watcher's and the coordinator's limits, each a named row (the designer's read on hgl-ai#2385). A row that v2's configuration has keeps its name and its value type; a constant in v2's code is a row in the same duration form, its description naming the constant. A duration is v2's parse_duration form (crates/config/src/lib.rs): a number of s, m, h or d, bare seconds. evt.watcher.stall's limit.name is a row's name, except `queue_stall_seconds` of `test_queue_idle` (v6), which is the tester's own setting in doc.tester.resources.v1. The two idle limits of v2's fleet section stay there: fleet.idle_intake_minutes and fleet.priority_idle_minutes. v2's OVERDUE_AFTER (crates/gh/src/land/queue.rs:461) has no row: only the overdue flag of land pending reads it, which cmd.lander.pending keeps, and the lander reads no stall_limits row.",
+      "description": "The watcher's and the coordinator's limits, each a named row (the designer's read on hgl-ai#2385). A row that v2's configuration has keeps its name and its value type; a constant in v2's code is a row in the same duration form, its description naming the constant. A duration is v2's parse_duration form (crates/config/src/lib.rs): a number of s, m, h or d, bare seconds. evt.watcher.stall's limit.name is a row's name, except `queue_stall_seconds` of `test_queue_idle` (v6), which is the tester's own setting in doc.tester.resources.v1, and `red_builds` of `train_held` (v7), which is lander.figures.red_builds. The two idle limits of v2's fleet section stay there: fleet.idle_intake_minutes and fleet.priority_idle_minutes. v2's OVERDUE_AFTER (crates/gh/src/land/queue.rs:461) has no row: only the overdue flag of land pending reads it, which cmd.lander.pending keeps, and the lander reads no stall_limits row.",
       "properties": {
         "stale_after": {
           "type": "string",
@@ -2376,6 +2471,53 @@
           "type": "string",
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
           "description": "How long a service's durable reader may go without advancing while events wait."
+        },
+        "bucket_keys": {
+          "type": "object",
+          "description": "Added (hgl-ai#8072): the most keys that a unit's bucket may have, a deleted key counted while the hub keeps its marker. A bucket with more is a stall `bucket_size`. The value for a unit is its entry in `units`, else `all`, else 150000. No v2 value.",
+          "properties": {
+            "all": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295,
+              "description": "For each unit without a value of its own. Absent: 150000."
+            },
+            "units": {
+              "type": "object",
+              "description": "By unit, such as `forge`. A name that is no unit with a bucket has no effect.",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4294967295
+              }
+            }
+          }
+        },
+        "bucket_gb": {
+          "type": "object",
+          "description": "Added (hgl-ai#8072): the most decimal GB that a unit's bucket may have on the hub. A bucket with more is a stall `bucket_size`. The value for a unit is its entry in `units`, else 40 for `state`, also where `all` is set, else `all`, else 10. No v2 value.",
+          "properties": {
+            "all": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295,
+              "description": "For each unit without a value of its own. Absent: 10."
+            },
+            "units": {
+              "type": "object",
+              "description": "By unit, such as `forge`. A name that is no unit with a bucket has no effect.",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4294967295
+              }
+            }
+          }
+        },
+        "bucket_alert_every": {
+          "type": "string",
+          "pattern": "^\\s*0*[1-9][0-9]{0,6}(s|m|h|d)?\\s*$",
+          "description": "Added (hgl-ai#8072): how often a `bucket_size` stall repeats while it holds. Longer than zero, and at most seven digits after leading zeros, so that every reader can hold it. Absent: 1d. No v2 value."
         },
         "turns_at_limit": {
           "type": "integer",
@@ -4639,7 +4781,10 @@
         "index_reads": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "part_bytes": {"type": "integer", "minimum": 4, "maximum": 524288, "description": "Bytes per saved part before JSON string escaping. Default 512000."},
         "thread_part_bytes": {"type": "integer", "minimum": 1024, "maximum": 1048576, "description": "Soft payload budget in bytes for each thread or timeline part. Default 786432. Reserve 65536 bytes for metadata and framing. Split only after a nonempty part. An oversized first row stays alone in part one. Each encoded document including metadata must fit 1114112 bytes."},
-        "usual_bytes": {"type": "integer", "minimum": 1024, "maximum": 1114112, "description": "Byte budget per repository's usual-duration document, including reserved space for other fields. Default 524288."}
+        "usual_bytes": {"type": "integer", "minimum": 1024, "maximum": 1114112, "description": "Byte budget per repository's usual-duration document, including reserved space for other fields. Default 524288."},
+        "index_move": {"type": "boolean", "description": "Added (hgl-ai#8072): whether state moves old events out of its index into the archive's parts. Turned off, it moves no more after the part in hand. Default false."},
+        "index_events": {"type": "integer", "minimum": 1000, "maximum": 4294967295, "description": "Added (hgl-ai#8072): the newest events that stay in the index. Older ones may move. Default 50000."},
+        "index_moves_per_second": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Added (hgl-ai#8072): the most events that state moves out of the index in a second. Default 200."}
       }
     },
     "tree": {

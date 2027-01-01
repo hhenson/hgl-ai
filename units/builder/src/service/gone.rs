@@ -26,6 +26,7 @@ fn end_as_gone(h: &dyn Hub, r: &mut Value, host: &str) {
     r["away"] = host.into();
     let why = format!("ended: the builder of {host} is retired or removed");
     not_run(h, r, &why, Some("ended"));
+    fixed::finish(r);
 }
 
 impl Worker {
@@ -50,7 +51,7 @@ impl Worker {
     pub(super) async fn placed_anew(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
         Ok(place_retry(r)
             || (r["status"] == "not-run"
-                && r["purpose"] == "ready"
+                && (r["purpose"] == "ready" || superseded::by_author(r))
                 && self.lane.cfg.waits.get().ready_placement
                 && !routing::ready::pinned(h, &r["asked"]["request"]).await?)
             || r["status"] == "not-run" && self.is_gone(h, field(r, "host")?).await?)
@@ -138,7 +139,7 @@ impl Worker {
         let beside = self.held_beside(id);
         if beside {
             tokio::select! {
-                asked = self.insist(h, id, || self.ask_end(h, id)) => asked?,
+                asked = self.insist(h, id, || self.ask_end(h, id, None)) => asked?,
                 () = self.ended_running() => bail!(STOPS),
             }
         }
@@ -249,4 +250,35 @@ impl Worker {
             return Ok(ended);
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn gone_main_keeps_skip_and_stop_reasons() {
+    let (_, h) = super::tests::hub();
+    let mut r: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/builder/doc.builder.build.v5.examples/ok/main.json"
+    ))
+    .unwrap();
+    r["status"] = "running".into();
+    r["steps"] = json!([{"name":"nightly","status":"skipped","trigger_skip":"trigger-mismatch"},
+                        {"name":"compile","status":"running"}]);
+    fixed::normalize(&mut r);
+    assert!(r["steps"][0]["reason"].is_string());
+    assert_eq!(r["steps"][1]["status"], "running");
+    let examples = crate::examples::Examples::new();
+    let mut contracts = Contracts::open(&examples.roots()).unwrap();
+    assert_eq!(
+        contracts.check("doc.builder.build.v5", &r),
+        Vec::<String>::new(),
+        "{r}"
+    );
+    end_as_gone(h.as_ref(), &mut r, "build-a");
+    assert_eq!(r["steps"][1]["status"], "stopped");
+    assert!(r["steps"][1]["reason"].is_string());
+    assert_eq!(
+        contracts.check("doc.builder.build.v5", &r),
+        Vec::<String>::new(),
+        "{r}"
+    );
 }

@@ -1,0 +1,51 @@
+{
+  "args": [
+    "--local",
+    "--json"
+  ],
+  "exit": 0,
+  "result": [
+    {
+      "host": "host-a",
+      "key": "host-a=demo=12",
+      "task": {
+        "repo": "demo",
+        "issue": 12
+      },
+      "path": "work/demo-12",
+      "branch": "q12-fix",
+      "created_at": "20261219T083000Z",
+      "size_bytes": 912000000,
+      "age_secs": 3600,
+      "kind": "task",
+      "user": {
+        "kind": "turn",
+        "seat": {
+          "kind": "worker",
+          "role": "impl",
+          "repo": "demo",
+          "issue": 12
+        },
+        "turn": "20261219T102500Z-host-a-impl-demo-12-1-3"
+      },
+      "reads": [
+        {
+          "path": "work/demo-12-read-1",
+          "user": {
+            "kind": "turn",
+            "seat": {
+              "kind": "worker",
+              "role": "review",
+              "repo": "demo",
+              "issue": 12
+            },
+            "turn": "20261219T103000Z-host-a-review-demo-12-1-2"
+          }
+        },
+        {
+          "path": "work/demo-12-read-2"
+        }
+      ]
+    }
+  ]
+}

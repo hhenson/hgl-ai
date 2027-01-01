@@ -1287,4 +1287,60 @@ mod tests {
         bad["turns"][0]["about"] = json!({"pr":0});
         assert!(!readable(&bus, &bad));
     }
+
+    /// The controller's note of a failure of main names a repository and a head, and no task
+    /// (contracts/README.md, "The controller's note of a failure"): it opens no topic, and
+    /// roles gets it whole, in a turn of the seat's own.
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_of_main_is_a_turn_of_the_controllers_own() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let (examples, _) = p.contracts.examples("note.main-failure.v1").unwrap();
+        assert!(!examples.is_empty());
+        let bus = Bus {
+            hub: p.connect("bridge.first"),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let cfg = SeatConfig {
+            name: "controller".into(),
+            role: "controller".into(),
+            binding: json!({"host":"first","runtime":"claude","family":"claude",
+                "account":"login","model":"model-a"}),
+            text: "Read main's failures.".into(),
+        };
+        for example in examples {
+            let note = example.value;
+            let bytes = serde_json::to_vec(&note).unwrap();
+            let msg = Message::decode(&bytes, kit::Place::new("notes", 7)).unwrap();
+            assert_eq!(topics::name("controller", &msg).unwrap(), None);
+            let now = bus.hub.clock().now();
+            let job = Job::new(&cfg, &json!([]), 3, &msg, 1, now);
+            let request = json!({"turn_id":job.id,"seat":{"kind":"control","name":"controller"},
+                "role":"controller","binding":cfg.binding,"target":{"kind":"inbox"},"topics":[],
+                "notes":[{"seq":7,"delivery":1,"note":note}],
+                "rules":{"revision":3,"text":cfg.text}});
+            assert_eq!(job.request, request);
+            let ending = json!({"kind":"refused","why":"played"});
+            let record = json!({"phase":"failed","id":job.id,"host":"first","seat":cfg.seat(),
+                "started_at":job.turn["started_at"],"ended_at":utc_stamp(now),"notes":[],
+                "family":"claude","can_write":false,"outcome":"failed","ending":ending});
+            let result = json!({"outcome":"failed","messages":[],"record":record,
+                "failure":{"turn_id":job.id,"why":"played","ending":ending}});
+            let turn = json!({"args":["--request","turn.json","--json"],"request":job.request,
+                "exit":0,"result":result});
+            bus.check("cmd.roles.turn.v3", &turn).unwrap();
+
+            assert!(startable(&bus, &job.turn));
+            assert!(job.turn.get("task").is_none());
+            job.publish(&bus).await.unwrap();
+            let started = bus.hub.fetch(&job.id).await.unwrap().unwrap();
+            assert_eq!(started.body["notes"][0]["kind"], "main-failure");
+            assert!(started.body.get("task").is_none());
+            let about = json!(started.env.about.unwrap());
+            assert_eq!(about, json!({"repo":note["env"]["about"]["repo"]}));
+        }
+    }
 }

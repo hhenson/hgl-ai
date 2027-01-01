@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "rs-author-cargo-repo-too-long",
+    "kind": "req.rules.set",
+    "v": 3,
+    "time": "20261231T190000Z",
+    "sender": "operator",
+    "until": "20261231T190500Z",
+    "reply": "_INBOX.operator.rs-author-cargo-repo-too-long"
+  },
+  "body": {
+    "key": "roles.author_cargo.build-host-aaaaaaaaaaaaaaaaaaaaa.demo.lib_rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+    "value": false,
+    "reason": "a name past its limit",
+    "by": "operator"
+  }
+}

@@ -1,5 +1,6 @@
 //! A review can precede the PR's task link (hgl-ai#4445), and a copied
-//! Ready result can precede the build that proves what it replaces.
+//! Ready result can precede the build that proves what it replaces. An edit of
+//! a comment can precede the event that says it is on a pull request.
 //! Keep the picture before the first affected event so only events since
 //! then need folding again. The result is that of a full fold.
 use super::*;
@@ -8,10 +9,11 @@ use super::*;
 pub(super) enum Link {
     Pr(String, u64),
     Build(String),
+    Comment(String, u64, u64),
 }
 
 /// The picture before the first event needing `link`, at `place`. It is
-/// without the IDs, `stored` and `listed`, which the later picture has too. The tasks and
+/// without the IDs and `stored`, which the later picture has too. The tasks and
 /// documents are shared until they change.
 #[derive(Clone)]
 pub(super) struct Point {
@@ -27,6 +29,8 @@ fn point_for(old: &Picture, msg: &Message) -> Option<usize> {
     } else if old.table.needs_discovery(&event) {
         let (repo, number) = event.pr()?;
         Link::Pr(repo, number)
+    } else if let Some(((repo, number), id)) = old.finds_comment(&event) {
+        Link::Comment(repo, number, id)
     } else {
         return None;
     };
@@ -60,7 +64,14 @@ impl Picture {
             self.fleet.requests.defer(id);
             return;
         }
-        if self.far || e.task().is_some() {
+        if self.far {
+            return;
+        }
+        if let Some(((repo, number), id)) = self.guess(e) {
+            self.keep_link(e, Link::Comment(repo, number, id), limit);
+            return;
+        }
+        if e.task().is_some() {
             return;
         }
         let Some(pr) = e.pr() else { return };
@@ -74,7 +85,6 @@ impl Picture {
         let ids = std::mem::take(&mut self.ids);
         let dirty = std::mem::take(&mut self.dirty);
         let stored = std::mem::take(&mut self.stored);
-        let listed = self.listed.take();
         let mut points = std::mem::take(&mut self.points);
         let excess = points.len().saturating_sub(limit - 1);
         points.drain(..excess);
@@ -86,7 +96,6 @@ impl Picture {
         self.ids = ids;
         self.dirty = dirty;
         self.stored = stored;
-        self.listed = listed;
         self.points = points;
     }
 
@@ -116,6 +125,8 @@ impl Picture {
                 continue;
             } else if self.fleet.requests.late_source(&event).is_some() {
                 "identifies the source of a build copy before this picture"
+            } else if self.finds_comment(&event).is_some() {
+                "shows a comment folded before this picture to be on a pull request"
             } else if self.table.discover(&event, &mut heads) {
                 "links a pull request whose first events are too far back"
             } else {
@@ -149,7 +160,7 @@ pub(super) fn named(msg: &Message) -> String {
     format!("{} {} at {} {}", env.kind, env.id, place.stream, place.seq)
 }
 
-/// Fold a late PR owner or build source from the first event that needs it.
+/// Fold a late PR owner, build source or pull request of a comment from the first event that needs it.
 /// None: there is no copy from before that event,
 /// or it cannot tell every document.
 pub(super) async fn relink(
@@ -165,7 +176,9 @@ pub(super) async fn relink(
     let mut places: Vec<_> = old.ids.values().copied().filter(|&s| s >= from).collect();
     places.push(msg.place.seq);
     places.sort_unstable();
-    let later = read_entries(hub, &places, "later events read", reading).await?;
+    let later = past::History::of(hub, reading, places)
+        .read(0..u64::MAX, "later events read")
+        .await?;
     let count = old.entries + 1;
     refold(hub, old, at, &later, Some(msg.place.seq), count, reading).await
 }
@@ -191,7 +204,6 @@ pub(super) async fn refold(
     new.points = old.points;
     new.timelines.published(old.timelines);
     new.stored = old.stored;
-    new.listed = old.listed;
     new.writer = old.writer;
     new.epoch = old.epoch;
     new.last_excluded = old.last_excluded;
@@ -210,11 +222,12 @@ pub(super) async fn refold(
     new.saved = old.saved;
     new.saved_through = old.saved_through;
     new.resave = old.resave || old.saved_through >= from;
-    // What is stored is as `old` has it.
+    // A standby has not published its previous rounds. Even unchanged
+    // documents still owed by that picture must reach the hub at takeover.
     let mut dirty: BTreeSet<_> = new
         .docs
         .keys()
-        .filter(|key| !old.docs.contains_key(*key))
+        .filter(|key| old.dirty.contains(*key) || !old.docs.contains_key(*key))
         .cloned()
         .collect();
     let mut gone = Vec::new();

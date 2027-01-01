@@ -59,11 +59,37 @@ join rules allow it. An expired review wait still requires the review.
 Visits to unqueued pull requests can wait. A skipped visit stays unknown until
 a later look can ask about the open pull request.
 
+#### A member that changes (#7897)
+
+- **Before the group is saved** and its first build is asked for, the lander reads each
+  member once more: its head on the forge, whether it is open, and its hold labels. It reads
+  the events since the look from EVT itself, as its own index can be behind, and the risk
+  document of each. One that changed is left out, and line 9 says why. So is one whose labels
+  are not known just now, as while Forge reads them again. Under landing rules such a member
+  takes along all that depend on it, as in the look. So does one that is held and needs no
+  tests, as no gate of its own protects the others.
+- Those behind it are judged again on the shorter prefix, without a new question to the
+  receiver, and the rest forms the group in the same pass. That takes time too, so the group
+  is read again until nothing changed. If nobody is left, each is told why, and the next look
+  follows once the lander has the news.
+- **A new head, or a close, while the group builds** ends the group: it cannot land any
+  more. Its builds and tests that still run are stopped, and the rest gets a new gate.
+- **A hold while the group builds** stops no build, as the label can go again. If it goes
+  before they end, the group goes on. Else the group ends with them, and the rest gets a new
+  gate. Only [a search](trains-red.md#a-red-train) ends at once, with its builds.
+- **Before the push** there is no further read: the [landing](../README.md#service) has Forge
+  read the labels of each member again, and the receiver compares the heads itself.
+- A compile ahead for the next train reads only the head again before it is sent.
+
 Within one workspace the lander keeps Git results by object ID, including
 conflicts, paths and the parents used to check writers. Each formation reads
 the queued refs together and shares the merge history, rules and owner
-threads. It reads each pull's risk document once. Up to `figures.train_reads`
-pulls can be read at once. Decisions still follow admission order.
+threads. It selects the evidence of every waiting change once, and again only
+when a new index replaces the one it read. A page that cannot be read does not
+stop the judgement of the changes before the first one that needs it. That one
+ends the look, also for the changes after it, and admissions not yet published
+wait for a later look. It reads each pull's risk document once. Up to
+`figures.train_reads` pulls can be read at once. Decisions still follow admission order.
 
 The lander asks the receiver again before reading evidence for admission.
 A branch can leave and return to the same head, or the task or closing
@@ -140,7 +166,7 @@ member's risk and records one decision under the lease. It judges each
 member again and checks the revisions behind the shared build and tests.
 For two or more members, one v2 mark binds the earliest bound per hub
 subject and each member's Forge answer. A single push advances the mark
-and moves main from the published base to the tip. One member uses v1.
+and moves main from the published base to the tip. One member uses v1, or v9 where [`write_v9_repositories`](flow-landings.md#scoped-landing-marks) names the repository.
 With units it is a v4 mark, also for one member, and names the build and
 the verdict of each unit and platform of the gate. Each member proves its
 own targets by that shared gate.

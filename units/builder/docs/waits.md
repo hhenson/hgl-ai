@@ -24,6 +24,8 @@ The same rules watch supplies these figures. See `builder resources --json`.
 | `builder.probe_ms.<host>` | `remote.lan.probe_ms` (800 ms by default). Applies to new probe phases. Cached routes keep their existing lifetimes. |
 | `builder.source_cache_bytes.<host>` | Host file or 8 GiB. Applies at the next local source cache trim. Zero keeps only active trees. |
 | `builder.cxx_history_rows.<host>` | Host file or 1024 commits per local C++ cache seed lookup page. |
+| `builder.cargo_incremental.<host>.<repo>` | `false`. Applies to the next build ([Trials for Rust](cache.md#trials-for-rust)). |
+| `builder.rust_seed_gib.<host>.<repo>` | 0, which is off. From 0 to 4096. Applies to the next build. |
 | `builder.source.<host>` | Local source traversal limits. Rules can lower the ceilings of 200,000 entries, 4 GiB expanded and 32 path components. The builder refuses larger values. Cached trees also have to meet the limits. |
 
 Peer identities, LAN addresses, SSH and executable paths remain in local
@@ -39,6 +41,7 @@ checks and the compressed archive size ceiling.
 | `progress_per_minute` | 4 | nonnegative integer | ordinary progress events per rolling minute per build. First, step starts and final progress bypass the limit. |
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
 | `ready_ask` | `30s` | 1 s to 5 min | for the coordinator's choice of a Ready's host ([Placement](placement.md#placement)); the asker's own deadline ends it earlier |
+| `warm_wait` | `5m` | 0 s to 24 h | the longest expected wait on a host that has compiled an author's change before, for which its next build still goes there ([Placement](placement.md#an-authors-own-build)); 0: only where it starts at once. The host file alone sets it until `doc.rules.v2` has it. |
 | `kept_retry` | `30s` | 1 s to 1 h | between checks for missed task ends and retries to free checkouts that remote commands may still write |
 | `owner_retry` | `30s` | 1 s to 1 h | between two tries to take a queued build, or to state what it waits for, after the hub did not answer |
 | `build_limit` | `0s` | 0 s to 7 days | from taking a slot to the result, excluding time spent solely waiting for a place, step admission or a resource lock. Preparation, running steps, packing and cleanup count. Zero uses ten times the usual duration, with a 15 minute minimum. A change keeps the time already spent. |

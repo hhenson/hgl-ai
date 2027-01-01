@@ -1458,14 +1458,14 @@ async fn a_gate_whose_checkout_is_in_use_holds_up_no_other_build() {
     let end = Cancel::default();
     let task = |n: u64| Some(("demo".to_owned(), n));
     let first = places
-        .both(1, Turn::of("ready"), task(1), &end)
+        .both(1, rank::of("ready"), task(1), &end)
         .await
         .unwrap();
-    let mut gate = Box::pin(places.both(2, Turn::Gate, task(1), &end));
+    let mut gate = Box::pin(places.both(2, rank::of("gate"), task(1), &end));
     assert!(gate.as_mut().now_or_never().is_none());
     assert!(places.asked().now_or_never().is_some());
     let other = places
-        .both(3, Turn::of("ready"), task(2), &end)
+        .both(3, rank::of("ready"), task(2), &end)
         .await
         .unwrap();
     drop(other);
@@ -1480,13 +1480,13 @@ async fn a_gate_whose_checkout_is_in_use_moves_no_other_build() {
     let end = Cancel::default();
     let task = |n: u64| Some(("demo".to_owned(), n));
     let running = places
-        .both(1, Turn::of("ready"), task(1), &end)
+        .both(1, rank::of("ready"), task(1), &end)
         .await
         .unwrap();
     let busy = places.acquire().await.unwrap();
-    let mut iterate = Box::pin(places.both(2, Turn::of("iterate"), task(2), &end));
-    let mut artifact = Box::pin(places.both(3, Turn::Asked, None, &end));
-    let mut gate = Box::pin(places.both(4, Turn::Gate, task(1), &end));
+    let mut iterate = Box::pin(places.both(2, rank::of("iterate"), task(2), &end));
+    let mut artifact = Box::pin(places.both(3, rank::of("iterate"), None, &end));
+    let mut gate = Box::pin(places.both(4, rank::of("gate"), task(1), &end));
     assert!(iterate.as_mut().now_or_never().is_none());
     assert!(artifact.as_mut().now_or_never().is_none());
     assert!(gate.as_mut().now_or_never().is_none());
@@ -1516,7 +1516,7 @@ async fn a_gate_that_waits_for_a_checkout_is_shown_before_the_builds_of_its_task
     let mut running = Vec::new();
     let unit = queue::tree(&json!({"purpose":"artifact","repo":"demo","unit":"demo"}));
     for (asked, tree) in [(1, task(1)), (2, unit), (3, task(2))] {
-        let build = worker.slots.both(asked, Turn::Asked, tree, &end);
+        let build = worker.slots.both(asked, rank::of("iterate"), tree, &end);
         running.push(build.await.unwrap());
     }
     // The artifact waits for the earlier build of its unit.
@@ -2306,6 +2306,7 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
     let old_pins = key_of(json!(["ready.v3", input]));
     let before_batch_check = key_of(json!(["ready.v4", input]));
     let before_external_batch_check = key_of(json!(["ready.v5", input]));
+    let before_integration_lint = key_of(json!(["ready.v6", input]));
     let current = w.lane.ready_key(&ready, &main, &Value::Null).unwrap();
     assert!(old != current && old_pins != current);
     let mut gate = record(SECOND, "running");
@@ -2322,6 +2323,7 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
         (old_pins, false),
         (before_batch_check, false),
         (before_external_batch_check, false),
+        (before_integration_lint, false),
         (current.clone(), true),
     ] {
         let mut proof = record(FIRST, "pass");
@@ -2371,7 +2373,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let (worker, task) = start(&h).await;
     let shown = watch.next().await.unwrap();
     let first = json!({"reread":"30s","kept_retry":"3600s","owner_retry":"30s","build_limit":"0s","fetch_main":"600s","remote_grace":"10s",
-        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","ready_placement":false,"ready_ask":"30s","absent_for":"2700s","rules_retry":"30s",
+        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","ready_placement":false,"ready_ask":"30s","warm_wait":"300s","absent_for":"2700s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","claim_look":"120s","claim_late":"3600s","left_look":"600s","left_measure":"21600s","artifact_copy":"60s",
         "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s",
         "keep_limit":"86400s","keep_sweep":"60s","transfer_idle":"300s","kept_bytes":68_719_476_736u64,"artifact_cache":16,"reply_refusals":5,"reply_sweep_floor":1000,"progress_per_minute":4});
@@ -2389,7 +2391,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     clock.advance(chrono::Duration::seconds(30));
     let shown = watch.next().await.unwrap();
     let good = json!({"reread":"30s","kept_retry":"30s","owner_retry":"30s","build_limit":"2400s","fetch_main":"600s","remote_grace":"10s",
-        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","ready_placement":false,"ready_ask":"30s","absent_for":"2700s","rules_retry":"30s",
+        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","ready_placement":false,"ready_ask":"30s","warm_wait":"300s","absent_for":"2700s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","claim_look":"120s","claim_late":"3600s","left_look":"600s","left_measure":"21600s","artifact_copy":"60s",
         "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s",
         "keep_limit":"86400s","keep_sweep":"60s","transfer_idle":"300s","kept_bytes":68_719_476_736u64,"artifact_cache":16,"reply_refusals":5,"reply_sweep_floor":1000,"progress_per_minute":2});
@@ -2505,6 +2507,42 @@ async fn priority_and_age_survive_rejoining_the_queue() {
         drop(claims[0].as_mut().await.unwrap());
         drop(claims[2].as_mut().await.unwrap());
         drop(claims[1].as_mut().await.unwrap());
+    }
+}
+
+/// hgl-ai#8247: its steps wait by this rank, so it has the priority without a wait too.
+#[tokio::test(start_paused = true)]
+async fn a_build_that_starts_at_once_records_the_rank_of_its_ask() {
+    let (memory, clock) = MemoryHub::scripted();
+    let (memory, h) = on(memory);
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    memory
+        .connect("state")
+        .doc_create(
+            "doc.state.task.demo.2",
+            json!({"repo":"demo","issue":2,"priority":true}),
+        )
+        .await
+        .unwrap();
+    let asked = h.clock().now();
+    for (id, issue) in [(FIRST, 1), (SECOND, 2)] {
+        let request = json!({"env":{"about":{"issue":issue}},
+            "body":{"id":id,"repo":"demo","unit":"unit","purpose":"ready"}});
+        let r = worker.initial(h.as_ref(), id, json!({ "request": request }));
+        h.doc_create(&key(id), r).await.unwrap();
+    }
+    clock.advance(chrono::Duration::minutes(5));
+    let end = Cancel::default();
+    for (id, priority) in [(FIRST, false), (SECOND, true)] {
+        let mut d = get(h.as_ref(), id).await.unwrap();
+        let claim = worker.claim(h.as_ref(), &mut d, &end).await;
+        drop(claim.unwrap().unwrap());
+        let row = get(h.as_ref(), id).await.unwrap().value;
+        assert_eq!(row["status"], "running");
+        let rank = rank::of_record(&row);
+        assert_eq!((rank.class.as_str(), rank.priority), ("ready", priority));
+        assert_eq!(rank.asked, Some(asked));
     }
 }
 

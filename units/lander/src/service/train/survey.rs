@@ -41,14 +41,12 @@ impl Survey {
     pub(in crate::service) async fn select(
         &mut self,
         lander: &Lander,
-        s: &Settings,
         repo: &str,
         changes: impl Iterator<Item = (u64, u64, risk::Issues)>,
     ) -> Result<()> {
         let known = std::mem::take(&mut self.selected);
-        let mut history = lander.history.lock().await;
-        history.configure(&s.figures);
-        self.selected = history.select_changes(known, repo, changes).await?;
+        let mut history = lander.evidence.read();
+        self.selected = history.select_changes(known, repo, changes).await;
         Ok(())
     }
 
@@ -89,6 +87,6 @@ impl Survey {
             (pr, issue, issues)
         });
         let subjects: Vec<_> = subjects.collect();
-        Box::pin(self.select(lander, s, &lane.repo, subjects.into_iter())).await
+        Box::pin(self.select(lander, &lane.repo, subjects.into_iter())).await
     }
 }

@@ -24,31 +24,37 @@ use crate::checks::idle::IdleSnapshot;
 use crate::schema;
 use crate::stall::{Stall, contract};
 
-pub const LEDGER_KEY: &str = "doc.watcher.ledger";
+pub(crate) const LEDGER_KEY: &str = "doc.watcher.ledger";
 /// The room for a value in one document. JetStream counts the header of a write too.
 const DOC_ROOM: usize = MAX_DOC_BYTES - 128;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ledger {
     #[serde(default)]
-    pub next: u64,
+    pub(crate) next: u64,
     #[serde(default)]
-    pub active: BTreeMap<String, Fault>,
+    pub(crate) active: BTreeMap<String, Fault>,
     /// The events whose publication is not confirmed, in the order they are owed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub outbox: Vec<Pending>,
+    pub(crate) outbox: Vec<Pending>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub first_seen: FirstSeen,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub schedules: BTreeMap<String, String>,
+    pub(crate) schedules: BTreeMap<String, String>,
     #[serde(default)]
-    pub idle: IdleSnapshot,
+    pub(crate) idle: IdleSnapshot,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub readers: crate::readers::Waits,
+    pub(crate) readers: crate::readers::Waits,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) ends: BTreeMap<String, crate::turns::End>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) last_end: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub(crate) turns_seeded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Fault {
+pub(crate) struct Fault {
     /// Fixed when the fault is first seen (or reopened); reused on retry.
     pub event_id: String,
     pub since: String,
@@ -63,7 +69,7 @@ pub struct Fault {
 
 /// One event as it was first to be published. It never changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Pending {
+pub(crate) struct Pending {
     /// The incident that it reports.
     pub key: String,
     pub event_id: String,
@@ -92,24 +98,23 @@ impl Pending {
 }
 
 impl Ledger {
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.next == 0
             && self.active.is_empty()
             && self.outbox.is_empty()
             && self.first_seen.is_empty()
             && self.readers.is_empty()
+            && self.ends.is_empty()
+            && self.last_end.is_empty()
+            && !self.turns_seeded
             && self.schedules.is_empty()
             && self.idle.seats.is_empty()
             && self.idle.checked_at.is_empty()
     }
 
-    /// Reconcile `self.active` against `stalls` at `now` and put each new event in
-    /// `self.outbox`. Returns `true` if any of them or `self.next` changed.
-    pub fn reconcile(&mut self, stalls: &[Stall], now: DateTime<Utc>) -> bool {
-        self.reconcile_scoped(stalls, now, |_| true)
-    }
-
-    fn reconcile_scoped<'a>(
+    /// Reconcile `self.active` against the `stalls` at `now`, for the keys `in_scope`, and put
+    /// each new event in `self.outbox`. Returns `true` if any of them or `self.next` changed.
+    pub(crate) fn reconcile_scoped<'a>(
         &mut self,
         stalls: impl IntoIterator<Item = &'a Stall>,
         now: DateTime<Utc>,
@@ -317,17 +322,6 @@ async fn drain(
 /// Publish what is owed, then reconcile, write the whole round, and publish what is new. A
 /// stall that does not pass the contract is an error: it is not recorded, and its incident
 /// stays as it was.
-pub async fn publish_stalls(
-    hub: &dyn Hub,
-    ledger: &mut Ledger,
-    revision: Revision,
-    stalls: &[Stall],
-    now: DateTime<Utc>,
-    force_save: bool,
-) -> Result<usize, HubError> {
-    publish_scoped(hub, ledger, revision, stalls, now, force_save, |_| true).await
-}
-
 pub(crate) async fn publish_scoped(
     hub: &dyn Hub,
     ledger: &mut Ledger,
@@ -357,7 +351,7 @@ pub(crate) async fn publish_scoped(
 }
 
 /// Assemble a possibly multi-part `doc.state.unit.<name>` document (`doc.state.unit.v1`).
-pub async fn read_unit_doc(hub: &dyn Hub, unit: &str) -> Result<Option<Value>, HubError> {
+pub(crate) async fn read_unit_doc(hub: &dyn Hub, unit: &str) -> Result<Option<Value>, HubError> {
     let base = format!("doc.state.unit.{unit}");
     let Some(first) = hub.doc_get(&base).await? else {
         return Ok(None);

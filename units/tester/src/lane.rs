@@ -106,6 +106,9 @@ pub struct Lane {
     /// Stands for the preparation and the steps of a run.
     #[cfg(test)]
     pub(crate) play: Mutex<Option<Play>>,
+    /// Stands for the size in GiB of the disk in memory at the scratch directory.
+    #[cfg(test)]
+    pub(crate) disk_gib: Mutex<u32>,
     pub launcher: Launcher,
     /// Held while a run's directory is made, and while a task's empty one is removed.
     task_dirs: Mutex<()>,
@@ -114,7 +117,7 @@ pub struct Lane {
     pub live: Arc<Live>,
     /// What this host runs.
     pub(crate) here: Peer,
-    admission: Option<Arc<driver::admission::Host>>,
+    pub(crate) admission: Option<Arc<driver::admission::Host>>,
     step_times: Arc<Mutex<driver::times::StepTimes>>,
     // Those that this program was built with.
     contracts: Mutex<Contracts>,
@@ -135,6 +138,7 @@ const TESTS: &str = "artifacts/pack/tests.toml";
 const CHUNK: u64 = 64 << 10;
 const LARGE: u64 = 512 << 10;
 const BUILD_CONTRACT: &str = "doc.builder.build.v2";
+const MAIN_CONTRACT: &str = "doc.builder.build.v5";
 
 pub fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().with_context(|| format!("missing {k}"))
@@ -152,13 +156,13 @@ pub(crate) fn landing(r: &Value) -> bool {
     r["kind"] == "release" && r["purpose"] == "gate"
 }
 
-/// Whether a run is shared work: an artifact, release or nightly run and a
+/// Whether a run is shared work: an artifact, release, nightly or main run and a
 /// rehearsal are for no task, whatever their build says about its origin. A
 /// custom request for the same artifact is its asker's own.
 pub fn shared(r: &Value) -> bool {
     match r["kind"].as_str() {
         Some("custom") => false,
-        Some("rehearsal") => true,
+        Some("rehearsal" | crate::plan::fixed::KIND) => true,
         _ => matches!(
             r["purpose"].as_str(),
             Some("artifact" | "release" | "nightly")
@@ -184,14 +188,17 @@ pub fn task(r: &Value) -> Option<Value> {
 fn build_contracts() -> Result<Contracts> {
     let open = || {
         let mut open = Contracts::built()?;
-        let schema = open
-            .schema(BUILD_CONTRACT)
-            .ok_or(format!("no contract {BUILD_CONTRACT}"))?
-            .to_owned();
-        match open.schemas.check_words(&schema) {
-            problems if problems.is_empty() => Ok(open),
-            problems => Err(problems.join(", ")),
+        for id in [BUILD_CONTRACT, MAIN_CONTRACT] {
+            let schema = open
+                .schema(id)
+                .ok_or(format!("no contract {id}"))?
+                .to_owned();
+            let problems = open.schemas.check_words(&schema);
+            if !problems.is_empty() {
+                return Err(problems.join(", "));
+            }
         }
+        Ok(open)
     };
     open().map_err(|e: String| anyhow::anyhow!("cannot check build documents: {e}"))
 }
@@ -272,7 +279,8 @@ pub(crate) struct PackedRecipe {
 
 pub(crate) enum ReleaseRecipe {
     Unchecked,
-    Empty(Vec<crate::build::StepSummary>, u64),
+    /// Without a revision where the pack of a build without tests has no recipe.
+    Empty(Vec<crate::build::StepSummary>, Option<u64>),
     Runnable(Box<PackedRecipe>),
 }
 
@@ -622,8 +630,10 @@ fn trigger(r: &Value) -> Result<driver::Trigger> {
 }
 
 fn run_scope(r: &Value, b: &Value, only: Option<Vec<String>>) -> Result<driver::Options> {
+    let main = crate::plan::fixed::is(r);
     Ok(driver::Options {
-        release: r["kind"] == "release",
+        main: main.then(|| crate::plan::fixed::rows(r)).transpose()?,
+        release: main || r["kind"] == "release",
         ready: r["purpose"] == "ready",
         train: landing(r),
         times: crate::plan::times(&r["times"])?,
@@ -655,6 +665,13 @@ pub(crate) fn timing_steps(recipe: &Recipe, r: &Value, b: &Value) -> Result<u64>
         selected,
     );
     Ok(digest(&serde_json::to_vec(&scope)?))
+}
+
+/// The rows of a plan that runs no step.
+fn skipped_rows(plan: &driver::Plan<'_>, opts: &driver::Options) -> Vec<crate::build::StepSummary> {
+    let rows = plan.rows.iter().enumerate();
+    rows.map(|(index, (step, how))| driver::skipped_step(index, &step.name, *how, opts))
+        .collect()
 }
 
 fn offers_recipe(b: &Value) -> bool {
@@ -835,26 +852,31 @@ impl Lane {
         method: Method,
         processors: usize,
     ) -> Result<Self> {
+        // Also without a pool, so that turning it on later cannot stop the start.
+        let ram = driver::admission::physical_memory()?;
         Self::with_tools(
             cfg,
             method,
-            processors,
+            (processors, ram),
             #[cfg(unix)]
             crate::exec::apple::Host::default(),
         )
+    }
+    /// On a host with `ram` bytes of memory.
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_ram(cfg: Settings, ram: u64) -> Result<Self> {
+        Self::with_tools(cfg, Method::Rlimit, (2, ram), Default::default())
     }
     /// `apple` is asked for its tools here. One that has its answer starts no process.
     fn with_tools(
         cfg: Settings,
         method: Method,
-        processors: usize,
+        (processors, ram): (usize, u64),
         #[cfg(unix)] apple: crate::exec::apple::Host,
     ) -> Result<Self> {
         ensure!(hgl_ai_kit::hub::is_host(&cfg.host), "invalid host");
         #[cfg(windows)]
         ensure!(cfg!(target_arch = "x86_64"), "tester requires Windows x64");
-        // Also without a pool, so that turning it on later cannot stop the start.
-        let ram = driver::admission::physical_memory()?;
         let followed = Arc::new(Followed::new(&cfg, ram, processors).map_err(anyhow::Error::msg)?);
         let rustup = cfg.figures.rustup_check(|name| std::env::var(name).ok());
         tracing::info!(check = %rustup.line(), "toolchain of the steps");
@@ -898,7 +920,7 @@ impl Lane {
         let shared = (cfg.scratch.as_deref())
             .map(|dir| format!("{:016x}", digest(dir.as_os_str().as_encoded_bytes())));
         let beside = format!(
-            "1 pool={} scratch={}",
+            "2 pool={} scratch={}",
             admission.is_some(),
             shared.as_deref().unwrap_or("none")
         );
@@ -918,6 +940,8 @@ impl Lane {
             before_startup_clear: Mutex::default(),
             #[cfg(test)]
             play: Mutex::default(),
+            #[cfg(test)]
+            disk_gib: Mutex::default(),
             cfg,
             admission,
             step_times: Arc::new(Mutex::new(driver::times::StepTimes::default())),
@@ -926,7 +950,7 @@ impl Lane {
         })
     }
     /// What two testers must have in common to work side by side in a roll: how they mark
-    /// their runs, whether a pool counts the steps, and where the scratch is. A change of any of
+    /// their runs and the commands that they lose, whether a pool counts the steps, and where the scratch is. A change of any of
     /// them waits until the earlier tester has ended. Without a pool the number of places
     /// does not matter: no run starts beside one that is held (`Line::held_back`).
     pub(crate) fn beside(&self) -> &str {
@@ -939,6 +963,29 @@ impl Lane {
         if let Some(check) = self.scratch_check() {
             tracing::info!(check = %check.line(), "scratch of the runs");
         }
+    }
+    /// Take the disk in memory that is mounted at the scratch directory off the pool, if it
+    /// is larger than the settings say: an earlier tester can have made it (hgl-ai#8186).
+    pub(crate) fn count_memory_disk(&self) -> Result<()> {
+        if self.admission.is_none() {
+            return Ok(());
+        }
+        let gib = self.memory_disk()?;
+        self.followed.mounted(gib).map_err(|e| {
+            anyhow::anyhow!("the disk in memory at the scratch directory has {gib} GiB: {e}")
+        })
+    }
+    #[cfg(test)]
+    fn memory_disk(&self) -> Result<u32> {
+        Ok(*self.disk_gib.lock().unwrap())
+    }
+    #[cfg(all(target_os = "macos", not(test)))]
+    fn memory_disk(&self) -> Result<u32> {
+        memory_disk::size(&self.cfg).context("cannot tell the size of the scratch disk in memory")
+    }
+    #[cfg(not(any(target_os = "macos", test)))]
+    fn memory_disk(&self) -> Result<u32> {
+        Ok(0)
     }
     /// Where the scratch of the runs is, if that is set.
     pub(crate) fn scratch_check(&self) -> Option<hgl_ai_kit::Check> {
@@ -1087,10 +1134,12 @@ impl Lane {
             ));
     }
     /// Whether `r` always goes on after a failure, whatever the host's `after_failure` says:
-    /// a whole night's or release's run (`kind == "release"`), `test override fresh` (and
+    /// a run of a fixed main, a whole night's or release's run (`kind == "release"`), `test override fresh` (and
     /// its retries), and an explicit `--keep-going` custom request.
     fn always_go_on(r: &Value) -> bool {
-        (r["kind"] == "release" && matches!(r["purpose"].as_str(), Some("nightly" | "release")))
+        crate::plan::fixed::is(r)
+            || (r["kind"] == "release"
+                && matches!(r["purpose"].as_str(), Some("nightly" | "release")))
             || r["replaces"].is_string()
             || r["asked"]["request"]["body"]["keep_going"] == true
     }
@@ -1142,7 +1191,9 @@ impl Lane {
     }
     /// What the builder's contract has against `record`.
     fn build_errors(&self, record: &Value) -> Vec<String> {
-        let schema = if record.get("reservation_ended").is_some()
+        let schema = if record["purpose"] == crate::plan::fixed::KIND {
+            MAIN_CONTRACT
+        } else if record.get("reservation_ended").is_some()
             || record["gate"].is_object()
             || record["compile_only"].get("keep").is_some()
         {
@@ -1176,6 +1227,9 @@ impl Lane {
                 name.strip_prefix(BUILDS) == Some(id),
                 "build document names another build"
             );
+            if record["purpose"] == crate::plan::fixed::KIND {
+                crate::plan::fixed::check_record(record)?;
+            }
             Ok(())
         };
         named().err().map(|e| e.to_string())
@@ -1233,6 +1287,9 @@ impl Lane {
         b: &Value,
         check_ready: bool,
     ) -> Result<ReleaseRecipe> {
+        if crate::plan::fixed::is(r) {
+            return self.main_recipe(h, r, b).await;
+        }
         if r["kind"] != "release" {
             return Ok(ReleaseRecipe::Unchecked);
         }
@@ -1258,16 +1315,38 @@ impl Lane {
         let platform = crate::build::Platform::current().context("unknown tester platform")?;
         let planned = driver::plan(recipe, platform, &opts)?;
         if planned.rows.iter().all(|(_, how)| how.is_skipped()) {
-            let steps = planned
-                .rows
-                .iter()
-                .enumerate()
-                .map(|(index, (step, how))| driver::skipped_step(index, &step.name, *how, &opts))
-                .collect();
-            Ok(ReleaseRecipe::Empty(steps, packed.revision))
+            let steps = skipped_rows(&planned, &opts);
+            Ok(ReleaseRecipe::Empty(steps, Some(packed.revision)))
         } else {
             Ok(ReleaseRecipe::Runnable(Box::new(packed)))
         }
+    }
+
+    /// The rows of a fixed main whose plan runs no step. Its recipe has to say the same,
+    /// and a build without tests can have none. `drive` checks a plan that runs one.
+    async fn main_recipe(&self, h: &dyn Hub, r: &Value, b: &Value) -> Result<ReleaseRecipe> {
+        let opts = run_scope(r, b, None)?;
+        let rows = opts.main.as_deref().unwrap_or_default();
+        if rows.iter().any(driver::fixed::Row::planned) {
+            return Ok(ReleaseRecipe::Unchecked);
+        }
+        if rows.is_empty() {
+            let mut revision = None;
+            if offers_recipe(b) {
+                let (text, ..) = self.read_tests(h, b, false, false).await?;
+                let recipe = Recipe::parse_empty(std::str::from_utf8(&text)?)
+                    .context("the handoff has no test step, and tests.toml does not say so")?;
+                check_run_recipe(&recipe, r)?;
+                revision = Some(digest(&text));
+            }
+            return Ok(ReleaseRecipe::Empty(Vec::new(), revision));
+        }
+        let packed = self.read_recipe(h, b, false, false).await?;
+        check_run_recipe(&packed.recipe, r)?;
+        let platform = crate::build::Platform::current().context("unknown tester platform")?;
+        let planned = driver::plan(&packed.recipe, platform, &opts)?;
+        let steps = skipped_rows(&planned, &opts);
+        Ok(ReleaseRecipe::Empty(steps, Some(packed.revision)))
     }
 
     async fn read_recipe(
@@ -1277,6 +1356,27 @@ impl Lane {
         local_only: bool,
         once: bool,
     ) -> Result<PackedRecipe> {
+        let (bytes, mode, taken) = self.read_tests(h, b, local_only, once).await?;
+        let recipe = Recipe::parse(std::str::from_utf8(&bytes)?)?;
+        check_owner(&recipe, b)?;
+        // Nightly selection reads metadata. Prepare validates the execution host.
+        Ok(PackedRecipe {
+            recipe,
+            revision: digest(&bytes),
+            bytes,
+            mode,
+            taken,
+        })
+    }
+
+    /// The bytes and mode of the packed `tests.toml`, and the last piece taken.
+    async fn read_tests(
+        &self,
+        h: &dyn Hub,
+        b: &Value,
+        local_only: bool,
+        once: bool,
+    ) -> Result<(Vec<u8>, u64, Option<String>)> {
         let mut text = Vec::new();
         let mut expected = None;
         let mut pieces = Pieces {
@@ -1309,16 +1409,7 @@ impl Lane {
             );
             text.extend(data);
             if text.len() as u64 == size {
-                let recipe = Recipe::parse(std::str::from_utf8(&text)?)?;
-                check_owner(&recipe, b)?;
-                // Nightly selection reads metadata. Prepare validates the execution host.
-                return Ok(PackedRecipe {
-                    recipe,
-                    revision: digest(&text),
-                    bytes: text,
-                    mode,
-                    taken: pieces.taken,
-                });
+                return Ok((text, mode, pieces.taken));
             }
         }
     }
@@ -1482,7 +1573,7 @@ impl Lane {
         );
         Ok(Some(dir))
     }
-    fn attempt_dir(&self, r: &Value) -> Result<Option<PathBuf>> {
+    pub(crate) fn attempt_dir(&self, r: &Value) -> Result<Option<PathBuf>> {
         let id = field(r, "id")?;
         let generation = r["claims"].as_array().map_or(0, Vec::len);
         let mut suffix = PathBuf::from(id);
@@ -1811,13 +1902,15 @@ impl Lane {
         let opts = driver::Options {
             resume: crate::plan::resume::load(h, r, digest(text.as_bytes())).await?,
             program_ids: diagnostic.then_some(program_ids),
-            admission: self
-                .admission
-                .as_ref()
-                .map(|h| h.build().for_gate(landing(r))),
+            admission: self.admission.as_ref().map(|h| {
+                h.build()
+                    .for_gate(landing(r))
+                    .last(crate::plan::fixed::is(r))
+            }),
             serial_processors: self.admission.is_none().then_some(self.followed.processors),
             measured_as: peaks::scope(r),
-            keep_going: r["kind"] == "release"
+            keep_going: crate::plan::fixed::is(r)
+                || r["kind"] == "release"
                 || r["asked"]["request"]["body"]["keep_going"] == true,
             after_failure,
             step_usual_ms,
@@ -1834,13 +1927,11 @@ impl Lane {
         #[cfg(unix)]
         let opts = {
             let mut opts = opts;
-            opts.reuse = Some(reuse::Store::new(
-                &self.cfg.root,
-                figures.reuse_seconds,
-                &recipe.repo,
-                r,
-                b,
-            ));
+            // A fixed main is tested in full, and uses nothing that another run left.
+            opts.reuse = (!crate::plan::fixed::is(r)).then(|| {
+                let age = figures.reuse_seconds;
+                reuse::Store::new(&self.cfg.root, age, &recipe.repo, r, b)
+            });
             let tested = under_test.as_ref().unwrap_or(b);
             let mut resources = Pieces {
                 once: true,
@@ -2698,7 +2789,7 @@ mod piece_tests {
             let lane = Lane::with_tools(
                 serde_json::from_value(cfg).unwrap(),
                 Method::Rlimit,
-                2,
+                (2, 64 << 30),
                 #[cfg(unix)]
                 crate::exec::apple::Host::with(Err("not looked for".into())),
             )

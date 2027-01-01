@@ -1,4 +1,4 @@
-//! The two homes of a Mac, as `packaging/v3-macos/bootstrap.sh` prepares them
+//! The two homes of a Mac, as `units/install/mac/bootstrap.sh` prepares them
 //! (#2663). The seat role can also run the scheduler. The build role runs the builder and
 //! the tester, and has no logins and no bridge (#2775). A home is adopted as it
 //! is: nothing here makes an account or a directory of the bootstrap, asks for
@@ -1012,7 +1012,7 @@ const BETWEEN_LOOKS: u32 = 11;
 const TRIED: &str = "stopped; launchd still tries";
 
 /// What installs the start scripts, and so has their text.
-const BOOTSTRAP: &str = include_str!("../../../../packaging/v3-macos/bootstrap.sh");
+const BOOTSTRAP: &str = include_str!("../../mac/bootstrap.sh");
 
 /// The start script after its settings (`launcher` of the bootstrap), up to the start of the
 /// program.
@@ -1239,7 +1239,7 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
             (Local::Stopped, _) if job == Job::Unregistered => Check::fail(
                 name,
                 "inactive, its launchd job is not registered",
-                "finish the Mac bootstrap, see packaging/v3-macos",
+                "finish the Mac bootstrap, see units/install/mac",
             ),
             (Local::Stopped, false) => Check::ok(name, "inactive, no program staged"),
             (Local::Stopped, true) if app == SCHEDULER => Check::warn(
@@ -1285,7 +1285,7 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
 /// (`install mac-pairs`). Before that there is a row only for a job that launchd keeps trying
 /// to start.
 pub(crate) fn seat_rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
-    ["bridge", crate::hub::DEPLOY]
+    let services = ["bridge", crate::hub::DEPLOY]
         .into_iter()
         .filter_map(|app| match handed_over(host, app) {
             Ok(false) => {
@@ -1294,8 +1294,38 @@ pub(crate) fn seat_rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Chec
                     .then(|| tried(format!("{app} service")))
             }
             there => Some(rolled(sys, host, &s.user, app, there).0),
+        });
+    services.chain(command_rows(host, s)).collect()
+}
+
+/// Doctor's rows of the commands that deploy rolls here: whether this login starts them from there.
+pub(crate) fn command_rows(host: &Host, s: &Settings) -> Vec<Check> {
+    let row = |name: &str| -> Result<Option<Check>> {
+        if !handed_over(host, name)? {
+            return Ok(None);
+        }
+        let program = units(&host.home)?.join(name).join("bin").join(name);
+        let title = format!("{name} place");
+        Ok(Some(if crate::pair::in_place(host, s, name, &program)? {
+            Check::ok(
+                title,
+                "deploy rolls it, and this login starts it from there",
+            )
+        } else {
+            Check::warn(
+                title,
+                "deploy rolls it, but this login still starts the staged program",
+                format!("install pair {name}"),
+            )
+        }))
+    };
+    let rows = crate::pair::COMMANDS.into_iter().filter_map(|name| {
+        row(name).unwrap_or_else(|e| {
+            let fix = format!("install pair {name}");
+            Some(Check::fail(format!("{name} place"), format!("{e:#}"), fix))
         })
-        .collect()
+    });
+    rows.collect()
 }
 
 /// The row of a unit that deploy rolls here, and its program if that runs.
@@ -1417,7 +1447,7 @@ pub(super) fn health(sys: &dyn System, host: &Host, app: &str, exe: &Path) -> Ve
 }
 
 #[cfg(test)]
-pub(super) mod home {
+pub(crate) mod home {
     use super::*;
     use hgl_ai_kit::testing::hub_process::OwnedDir;
 

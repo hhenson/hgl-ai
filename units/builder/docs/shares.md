@@ -96,8 +96,15 @@ neither. Among builds that can start, gates go before ordinary builds. Each free
 goes to the gate whose repository has the fewest gates running on this host.
 Ties and ordinary builds follow arrival order.
 A gate whose checkout is in use changes the order of no other build.
-Within a step pool gates also pass ordinary requests, even after their
-backfill window expires.
+The steps of the pool go in the same [order](../README.md#queue-order) as the builds,
+by the `rank` in the build's record: a class, the task's priority and the time asked.
+So where `queue_order` has Ready first, its steps go before those of a gate, and the steps
+of a build past `queue_wait_minutes` go before all others.
+A gate also holds back the steps that go after it while it does not fit itself. Any other
+step is passed by those that fit until its backfill window expires. A small step passes
+what cannot run now.
+During a handover each builder orders its own steps. Ordinary steps of the new one
+wait for the queue of the old one.
 
 Artifact and release builds take turns by repository, unit, platform and
 architecture across hosts. Each host records its intent before checking for
@@ -109,10 +116,14 @@ range. These numbers appear in `tree list`. Tree owns the claim as for Ready,
 and the builder verifies the exact head and its ancestry on main. The real
 landing keeps its own task number for cleanup.
 
-Before starting a queued artifact the builder checks for a later landing of
-that unit for the same platform and architecture. A queued submission in the
-ownership record counts even before its build record exists. The older build ends as
-`not-run` and names the newer build. Explicit retries keep their turn.
+When a landing queues an artifact, older queued ones of that unit, platform and
+architecture end at once, on whichever host. So does a running one, unless another
+build follows it for the same work or a release still to choose its packages may
+need it. A queued artifact is checked again before it starts. A queued submission in
+the ownership record counts even before its build record exists. The older build ends
+as `not-run` and names the newer build. If its host is away for `waits.absent_for`, any
+peer that takes work ends it. One that had passed before its stop keeps the pass.
+Explicit retries stay, as those that deploy asks for.
 Recipe activation uses the dedicated main checkout. Builds arriving during
 the refresh wait without a slot until the recipe has been checked.
 

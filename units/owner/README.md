@@ -15,6 +15,9 @@ recorded on it once, and its seat gets the answer as a note. Conversations too.
   `evt.deploy.rolled_back.v1` (what came of them).
 - Sends `req.forge.write.v2`, `req.rules.set.v1`, `req.builder.again.v2`, `req.tester.again.v1`,
   `req.bridge.run.v1`, `req.lander.land.v1` and `req.deploy.roll.v1`.
+- Looks up by its id the `note.wake.v1` that a message of the deputy answers. It needs the read
+  of the stream `NOTE` for that, by a row of `contracts/owner/hub.toml`. On a hub without that
+  right, a wake opens no conversation.
 - Commands: the group `thread` (below).
 
 ## From an answer to its note
@@ -51,6 +54,14 @@ what is not finished.
   to which a question of it was passed (below). The deputy is known by
   its role, and its notes go to the name that the rules give it now. So a new name keeps the open
   threads; their record still shows the one that they were opened with.
+- **The deputy's answer to a wake opens a conversation** where the thread that the wake names, a
+  `c-` one, is not there (hgl-ai#5138). A closed conversation opens again with it, also another
+  than the wake names, as the deputy may have found one on the subject. The title,
+  the issue and the task of the owner's replies in a new one are those of the notifier's `note.wake`, which the
+  unit reads by the `note` that the bridge writes on the message. The message must be the
+  deputy's, from the bridge of its host, and its `title` and `issue` the wake's:
+  an older bridge let the role write those two. Any other message is an ordinary one, and is
+  refused where its thread is not there. So is that of a wake that the unit cannot read.
 - `note.answer` has the thread in `about.ask`, which ends the asker's wait. `note.said` does
   not, since it answers nothing.
 - The operator's request must say `relayed`, and a face's must not. The record, the event and
@@ -111,9 +122,9 @@ at its end, and `thread show` reads it whole.
   refused, and no seat speaks in it.
 - **One thread is one version and one commit.** The same asked again changes nothing; another
   under the same id is refused, and so is any once the question is withdrawn or closed.
-- **Refused, as the contract leaves it to the reader:** an ask with no `known_bugs` and nothing
-  `missing`, one with `missing` and no `override` or the reverse, and a withdraw with `options`
-  or `release`.
+- **Refused, as the contract leaves it to the reader:** an ask with no `known_bugs` and no line
+  of `missing` that begins "The known open P1 bugs could not be read", one with
+  `missing` and no `override` or the reverse, and a withdraw with `options` or `release`.
 - **The limit:** the hub and this unit run in the hub's login, and a yes is not signed. A program
   in that login could forge one.
 

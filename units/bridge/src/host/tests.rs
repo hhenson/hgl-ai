@@ -323,19 +323,56 @@ async fn the_interval_and_the_work_root_are_taken_without_a_restart() {
     t.asks_after(5).await;
 }
 
-/// The bridge ends by it the claims of turns that do not run (hgl-ai#5032).
+fn turn(role: &str) -> Value {
+    json!({"kind":"turn","turn":format!("20261219T102500Z-host-a-{role}-demo-12-1-3"),
+        "seat":{"kind":"worker","role":role,"repo":"demo","issue":12}})
+}
+
+/// The bridge ends by it the claims of turns that do not run (hgl-ai#5032), those of the
+/// readers too, whose trees have no row (hgl-ai#8167).
 #[tokio::test(start_paused = true)]
 async fn the_first_listing_that_is_good_is_handed_on_with_its_users() {
+    let build = json!({"kind":"build","build":"20261219-090500-ab12cd"});
+    for writer in [None, Some(turn("impl"))] {
+        let mut t = T::new();
+        t.answer(2, Value::Null).await;
+        settle().await;
+        assert!(t.first.try_recv().is_err());
+        t.asks_after(30).await;
+        let mut rows = listing();
+        rows[1]["reads"] = json!([
+            {"path":"/work/reader-one","user":turn("review")},
+            {"path":"/work/reader-two"},
+            {"path":"/work/reader-three","user":turn("review-final")},
+        ]);
+        if let Some(writer) = &writer {
+            rows[1]["user"] = writer.clone();
+        }
+        t.answer(0, rows).await;
+        settle().await;
+        let row = |key: &str, user| json!({"key":format!("{PLAYED_HOST}={key}"),"user":user});
+        let task = writer.iter().cloned();
+        let task = task.chain([turn("review"), turn("review-final")]);
+        let mut expected: Vec<_> = task.map(|user| row("demo=12", user)).collect();
+        expected.push(row("demo=12=gate", build.clone()));
+        assert_eq!(t.first.try_recv().unwrap(), expected);
+        // The event has neither the readers nor their paths.
+        let event = t.events()[0].body.clone();
+        assert_eq!(event["trees"][1].get("user"), writer.as_ref());
+        assert!(event["trees"][1].get("reads").is_none());
+        assert!(!event.to_string().contains("/work/"), "{event}");
+    }
+}
+
+/// As an older tree gives them, or where no reader has a tree of its own.
+#[tokio::test(start_paused = true)]
+async fn a_listing_without_readers_hands_on_the_users_of_its_rows() {
     let mut t = T::new();
-    t.answer(2, Value::Null).await;
-    settle().await;
-    assert!(t.first.try_recv().is_err());
-    t.asks_after(30).await;
     t.answer(0, listing()).await;
     settle().await;
-    let rows = t.first.try_recv().unwrap();
-    assert_eq!(json!(rows), t.events()[0].body["trees"]);
-    assert!(rows.iter().any(|row| row["user"]["kind"] == "build"));
+    let gate = &listing()[2];
+    let expected = vec![json!({"key":gate["key"],"user":gate["user"]})];
+    assert_eq!(t.first.try_recv().unwrap(), expected);
 }
 
 #[tokio::test(start_paused = true)]
@@ -346,7 +383,6 @@ async fn a_volume_that_does_not_answer_keeps_no_listing_back() {
         .store(true, std::sync::atomic::Ordering::Relaxed);
     t.answer(0, listing()).await;
     settle().await;
-    let rows = t.first.try_recv().unwrap();
-    assert_eq!(rows.len(), listing().as_array().unwrap().len());
+    assert_eq!(t.first.try_recv().unwrap().len(), 1, "the gate's user");
     assert!(t.events().is_empty());
 }

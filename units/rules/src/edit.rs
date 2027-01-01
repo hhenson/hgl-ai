@@ -328,6 +328,27 @@ fn replace(map: &mut Value, key: &str, v: &Value) {
     }
 }
 
+/// One figure of the lander's service, within the limits of the schema.
+fn lander_figure(doc: &mut Value, name: &str, value: &Value) -> Result<()> {
+    let figure = schema::sections()["lander"]["properties"]["figures"]["properties"]
+        .get(name)
+        .with_context(|| format!("unknown field in lander.figures: {name}"))?;
+    if value.is_null() {
+        if let Some(figures) = doc.pointer_mut("/lander/figures") {
+            replace(figures, name, value);
+        }
+        return Ok(());
+    }
+    ensure!(
+        schema::section("lander", &json!({"figures":{(name):value}})),
+        "lander.figures.{name} takes an integer from {} to {}",
+        figure["minimum"],
+        figure["maximum"]
+    );
+    replace(&mut doc["lander"]["figures"], name, value);
+    Ok(())
+}
+
 fn write(
     doc: &mut Value,
     key: &str,
@@ -354,10 +375,16 @@ fn write(
         "use waivers.ID"
     );
     if section == "lander" {
-        let repo = sub
-            .and_then(|s| s.strip_prefix("batch."))
-            .context("use lander.batch.REPO")?;
-        ensure!(hub::is_repo(repo), "invalid repository in lander.batch");
+        let (field, name) = sub
+            .and_then(|s| s.split_once('.'))
+            .filter(|(field, _)| matches!(*field, "batch" | "group_conflict" | "figures"))
+            .context(
+                "use lander.batch.REPO or lander.group_conflict.REPO, or lander.figures.FIELD",
+            )?;
+        if field == "figures" {
+            return lander_figure(doc, name, value);
+        }
+        ensure!(hub::is_repo(name), "invalid repository in lander.{field}");
     }
     let operating = operating::SECTIONS.contains(&section);
     let Some(sub) = sub else {

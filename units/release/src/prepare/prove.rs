@@ -191,7 +191,7 @@ impl Preparer {
             }
             let mut proofs = wanted.unwrap_or_default();
             for row in &mut proofs {
-                let same = |p: &&Proof| p.platform == row.platform && p.status == row.status;
+                let same = |p: &&Proof| p.same_source(row);
                 if let Some(known) = held.run.proofs.iter().find(same) {
                     *row = known.clone();
                 }
@@ -1121,13 +1121,23 @@ impl Preparer {
     }
 
     /// Take what the forge said of the issues of each repository since the last look. When to
-    /// try again what could not be taken.
+    /// try again what could not be taken. Who wants a repository meanwhile does not wait for
+    /// that: it is left to the next look there.
     pub(super) async fn take_told(&self) -> Option<Time> {
-        let _busy = self.busy.lock().await;
         let figures = self.figures();
         let mut again = None;
         for r in &self.list.releases {
-            match self.take_issues(r, &figures).await {
+            let Some(turn) = self.turns.get(&r.repo) else {
+                continue;
+            };
+            let _turn = turn.look().await;
+            let took = tokio::select! {
+                biased;
+                // Also where it was all taken: what came of it is not known here.
+                () = turn.is_wanted() => Ok(true),
+                took = self.take_issues(r, &figures) => took,
+            };
+            match took {
                 Ok(true) => self.wake(),
                 Ok(false) => {}
                 // The look says it.
@@ -1391,11 +1401,21 @@ impl Preparer {
     }
 }
 
-/// What a run waits for, as `status` shows it.
+/// What a run waits for, as `status` shows it. Once its tag is there, only the workflows on the tag
+/// count. The step that needs them stops where they cannot be read, so that is not said twice.
 pub async fn waits_of(hub: &dyn Hub, run: &Run) -> Result<Waits> {
     match run.state {
         State::Preparing | State::Asked => Ok(waits::of(hub, run).await?.waits),
         State::Publishing if !run.done("tag") => Ok(waits::of(hub, run).await?.waits),
+        State::Publishing => match waits::of(hub, run).await {
+            Ok(held) => Ok(Waits {
+                run: held.waits.run,
+                awaited: held.waits.awaited,
+                ..Waits::default()
+            }),
+            Err(e) if e.is::<HubError>() => Err(e),
+            Err(_) => Ok(Waits::default()),
+        },
         _ => Ok(Waits::default()),
     }
 }

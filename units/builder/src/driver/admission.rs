@@ -3,14 +3,16 @@
 use super::capacity::{Capacity, Growth, Hold};
 use super::figures::Rules;
 use super::peaks::Peaks;
-use super::weights::{Places, Setter};
+use super::weights::Weights;
 use crate::Step;
 use crate::build::{AdmissionBlock, AdmissionWait};
 use crate::exec::HostError;
-use crate::turn::Turn;
+use crate::rank::{self, Order, Place};
 use hgl_ai_kit::admission::{
     LEDGER_PREFIX, Predecessors, StartToken, ledger_path, publish, sidecar, waiter,
 };
+use hgl_ai_kit::clock::{Clock as WallClock, Time};
+use hgl_ai_kit::rank::Rank;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -44,11 +46,10 @@ struct State {
     reserved: u64,
     next_id: u64,
     running: BTreeMap<u64, Running>,
-    /// The slices of the running steps' builds.
-    places: Places,
     // Each ready step keeps its place across backfills, even within one build.
     queue: VecDeque<Waiting>,
     attached: std::collections::BTreeSet<String>,
+    order: Order,
     // Time already spent eligible, saved across group and width changes.
     paused: BTreeMap<(u64, usize), WaitTime>,
     waiter_dirty: bool,
@@ -56,10 +57,18 @@ struct State {
     wakes: BTreeMap<u64, Wake>,
     /// Every build, also one that is full and so asks for no permit: a changed figure
     /// can raise its width.
-    builds: BTreeMap<u64, Wake>,
+    builds: BTreeMap<u64, Building>,
     /// The most each launch has been seen to hold, local or a peer's.
     reached: BTreeMap<String, u64>,
     reading: Option<PoolReading>,
+}
+
+/// A build that has a place on the host, as long as it can ask for a permit.
+struct Building {
+    wake: Wake,
+    run: String,
+    rank: Rank,
+    repo: String,
 }
 
 /// The pool as one admission check saw it (hgl-ai#2904).
@@ -314,8 +323,22 @@ impl From<u64> for Ask {
 const MAX_POOL_BYTES: u64 = (u32::MAX as u64) << 30;
 
 impl State {
-    fn is_gate(&self, run: &str, turn: Turn) -> bool {
-        turn == Turn::Gate || self.attached.contains(run)
+    fn is_gate(&self, run: &str, rank: &Rank) -> bool {
+        rank::is_gate(rank) || self.attached.contains(run)
+    }
+
+    /// The place of a build's steps in the line, as the line of builds gives it. The gates
+    /// of a repository count while they run, also between two steps.
+    fn places(&self, now: Option<Time>) -> impl Fn(&str, &Rank, &str) -> Place {
+        let gates: std::collections::BTreeSet<(&str, &str)> = (self.builds.values())
+            .filter(|b| self.is_gate(&b.run, &b.rank))
+            .map(|b| (b.repo.as_str(), b.run.as_str()))
+            .collect();
+        move |run, rank, repo| {
+            let running = gates.iter().filter(|(of, _)| *of == repo).count();
+            let joined = self.attached.contains(run);
+            self.order.place(rank, joined, running, now)
+        }
     }
 
     fn refresh_waiters(&mut self, rules: &Rules, processors: usize) {
@@ -349,7 +372,6 @@ impl State {
     fn release(&mut self, id: u64) {
         let running = self.running.remove(&id).expect("live step");
         self.reserved -= running.bytes;
-        self.places.leave(id);
         self.notify();
     }
 
@@ -377,7 +399,8 @@ struct Waiting {
     run: String,
     key: (u64, usize),
     ask: Ask,
-    turn: Turn,
+    rank: Rank,
+    repo: String,
     since: Duration,
     prior: WaitTime,
     /// Continuous MemAvailable shortfall while first in an otherwise idle pool.
@@ -463,6 +486,9 @@ pub struct Host {
     /// Physical memory of this host.
     ram: u64,
     measures: Measures,
+    /// The hub's clock, by which the age of a build counts as in the line of builds. Until
+    /// it is known no age does.
+    wall: std::sync::OnceLock<Arc<dyn WallClock>>,
     #[cfg(test)]
     clock: Option<Clock>,
     #[cfg(test)]
@@ -470,8 +496,8 @@ pub struct Host {
     rss: Residency,
     cache_readings: bool,
     state: Mutex<State>,
-    /// From the first launch in a slice on.
-    weights: std::sync::OnceLock<Setter>,
+    /// The CPU weights of the running steps' builds: no part of the pool.
+    weights: Arc<Weights>,
     /// What this pool holds beside the lane's other builder processes on the host.
     ledger: Option<Ledger>,
     #[cfg(test)]
@@ -832,6 +858,7 @@ impl Host {
             measures: Measures {
                 mem_available: true,
             },
+            wall: Default::default(),
             #[cfg(test)]
             clock: None,
             #[cfg(test)]
@@ -840,7 +867,7 @@ impl Host {
             rss: Box::new(|steps| vec![None; steps.len()]),
             allows_slices,
             state: Mutex::default(),
-            weights: Default::default(),
+            weights: Weights::new(&rules),
             ledger,
             #[cfg(test)]
             queued: Default::default(),
@@ -898,32 +925,23 @@ impl Host {
         }
         state.refresh_waiters(&rules, self.processors);
         let State { wakes, builds, .. } = &mut *state;
-        wakes.extend(builds.iter().map(|(id, wake)| (*id, wake.clone())));
+        wakes.extend(builds.iter().map(|(id, b)| (*id, b.wake.clone())));
         state.notify();
-        self.wake_weights();
+        self.weights.adjust(&rules);
         Ok(())
     }
 
-    /// The CPU weights of the slices with running steps, as the builds are now.
-    pub(super) fn weights(&self) -> BTreeMap<String, u32> {
-        let Some(setter) = self.weights.get() else {
-            return BTreeMap::new();
-        };
-        self.weights_in(&setter.start)
-    }
-
-    fn weights_in(&self, start: &str) -> BTreeMap<String, u32> {
-        let state = self.state.lock().unwrap();
-        let rules = self.rules();
-        let weights = (rules.build_cpu_weight, rules.gate_cpu_weight);
-        let is_gate = |run: &str, turn| state.is_gate(run, turn);
-        state.places.weights(start, weights, is_gate)
-    }
-
-    fn wake_weights(&self) {
-        if let Some(setter) = self.weights.get() {
-            setter.wake();
+    /// The order of the line of builds, which that of the steps follows at once.
+    pub(crate) fn set_order(&self, order: Order) {
+        let mut state = self.lock_state();
+        if state.order != order {
+            state.order = order;
+            state.notify();
         }
+    }
+
+    pub(crate) fn set_wall(&self, clock: impl FnOnce() -> Arc<dyn WallClock>) {
+        self.wall.get_or_init(clock);
     }
 
     /// Nothing but its cap bounds a step where there is no cgroup, so its limit is no more
@@ -1326,7 +1344,7 @@ impl Host {
         } else {
             state.attached.remove(run);
         }
-        self.wake_weights();
+        self.weights.gate_attached(run, attached);
         if state.queue.iter().any(|w| w.run == run) {
             state.notify();
         }
@@ -1336,7 +1354,8 @@ impl Host {
         BuildAdmission {
             run: String::new(),
             host: self.clone(),
-            turn: Turn::default(),
+            rank: rank::of(""),
+            repo: String::new(),
         }
     }
 }
@@ -1347,7 +1366,8 @@ impl Host {
 pub struct BuildAdmission {
     run: String,
     pub(super) host: Arc<Host>,
-    turn: Turn,
+    rank: Rank,
+    repo: String,
 }
 
 impl std::fmt::Debug for BuildAdmission {
@@ -1365,9 +1385,15 @@ impl BuildAdmission {
         self
     }
 
-    /// Its steps wait as a build of `turn` does.
-    pub(crate) fn of(self, turn: Turn) -> Self {
-        Self { turn, ..self }
+    #[cfg(test)]
+    pub(super) fn of(self, purpose: &str) -> Self {
+        self.ranked(rank::of(purpose), "")
+    }
+
+    /// Its steps wait with the rank of the build, one of `repo`.
+    pub(crate) fn ranked(self, rank: Rank, repo: &str) -> Self {
+        let repo = repo.to_owned();
+        Self { rank, repo, ..self }
     }
 
     pub(super) fn width(&self) -> usize {
@@ -1452,12 +1478,19 @@ impl BuildAdmission {
         let id = state.next_id;
         state.next_id += 1;
         let wake: Wake = Arc::new(wake);
-        state.builds.insert(id, wake.clone());
+        let building = Building {
+            wake: wake.clone(),
+            run: self.run.clone(),
+            rank: self.rank.clone(),
+            repo: self.repo.clone(),
+        };
+        state.builds.insert(id, building);
         Client {
             run: self.run.clone(),
             holders: Mutex::default(),
             host: self.host.clone(),
-            turn: self.turn,
+            rank: self.rank.clone(),
+            repo: self.repo.clone(),
             id,
             wake,
             blocked: Mutex::default(),
@@ -1469,7 +1502,8 @@ pub(super) struct Client {
     run: String,
     holders: Mutex<BTreeMap<String, usize>>,
     host: Arc<Host>,
-    turn: Turn,
+    rank: Rank,
+    repo: String,
     id: u64,
     wake: Wake,
     /// Why its last request was refused.
@@ -1773,7 +1807,8 @@ impl Client {
                     run: self.run.clone(),
                     key,
                     ask,
-                    turn: self.turn,
+                    rank: self.rank.clone(),
+                    repo: self.repo.clone(),
                     idle_since: None,
                     since: requested,
                     prior: state.paused.remove(&key).unwrap_or_default(),
@@ -1810,7 +1845,7 @@ impl Client {
             l.publish_state(state)?;
         }
         let cached = state.reading.as_ref().is_some_and(|r| now < r.until);
-        let is_gate = state.is_gate(&self.run, self.turn);
+        let is_gate = state.is_gate(&self.run, &self.rank);
         let (free, view, running) = self.host.free(state, now, is_gate)?;
         *self.holders.lock().unwrap() = running
             .into_iter()
@@ -1833,27 +1868,35 @@ impl Client {
             return refused(view.refuses(bytes), None);
         }
         let behind = |ahead| refused(AdmissionBlock::Backfill, Some(ahead));
-        // A later gate also precedes ordinary work. A measured small step
-        // yields only to a gate that can run now.
-        if !is_gate
-            && let Some(w) = state.queue.iter().find(|w| {
-                w.ask.minimum <= total
-                    && state.is_gate(&w.run, w.turn)
-                    && (!ask.small || w.ask.fits(view, free.bytes, &rules))
-            })
-        {
-            return behind(w.ask.minimum);
-        }
         let may_pass = |n: u64| n <= rules.small && view.passed.saturating_add(n) <= rules.passed;
         let mut passed = false;
-        // Within a class, backfill until the bound. Small requests may
-        // pass for one more interval, subject to the shared byte limit.
+        let places = state.places(self.host.wall.get().map(|clock| clock.now()));
+        let own = places(&self.run, &self.rank, &self.repo);
+        // Those that go before this step, in their order, without those that the pool can
+        // never hold. Of equal places the earlier request goes first.
+        let arrived = state.queue.iter().position(|w| w.key == key);
+        let arrived = arrived.unwrap_or(state.queue.len());
+        let mut line: Vec<_> = (state.queue.iter().enumerate())
+            .filter(|(_, w)| w.key != key && w.ask.minimum <= total)
+            .map(|(n, w)| (places(&w.run, &w.rank, &w.repo), n, w))
+            .filter(|(place, n, _)| (place, *n) < (&own, arrived))
+            .collect();
+        line.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        // A gate holds back what goes after it also while it does not fit, and everything
+        // does so to main. A measured small step yields only to a gate that can run now.
+        if let Some((.., w)) = line.iter().find(|(place, _, w)| {
+            (own.main && !place.main)
+                || (!is_gate
+                    && state.is_gate(&w.run, &w.rank)
+                    && (!ask.small || w.ask.fits(view, free.bytes, &rules)))
+        }) {
+            return behind(w.ask.minimum);
+        }
+        // Otherwise backfill until the bound. Small requests may pass for one more
+        // interval, subject to the shared byte limit.
         if !ask.small {
-            for w in state.queue.iter().take_while(|w| w.key != key) {
+            for (.., w) in &line {
                 let ahead = w.ask.minimum;
-                if state.is_gate(&w.run, w.turn) != is_gate || ahead > total {
-                    continue;
-                }
                 if view.holds(ahead, free.bytes) && (!passed || may_pass(ahead)) {
                     return behind(ahead);
                 }
@@ -1866,6 +1909,8 @@ impl Client {
                 }
             }
         }
+        drop(line);
+        drop(places);
         // A shared reading may defer a start, never authorize one. Recheck
         // under the same ledger gate with fresh RSS on both sides of MemAvailable.
         if cached && state.reading.is_some() {
@@ -1891,16 +1936,16 @@ impl Client {
             },
         );
         state.reserved += bytes;
-        state.places.enter(id, &self.run, self.turn);
         if let Some(l) = ledger
             && let Err(e) = l.publish_state(state)
         {
             state.running.remove(&id);
-            state.places.leave(id);
             state.reserved -= bytes;
             let _ = l.publish_state(state);
             return Err(e);
         }
+        let gate = rank::is_gate(&self.rank);
+        self.host.weights.enter(id, &self.run, gate);
         Ok(Ok(Permit {
             waited: Duration::ZERO,
             host: self.host.clone(),
@@ -1966,11 +2011,7 @@ impl SliceRegistration {
     /// The slice of the step's build, inside `start`, the slice of this start's commands. It
     /// gets its CPU weight while the step runs.
     pub(crate) fn slice_in(&self, start: &str) -> Option<String> {
-        let host = self.host.upgrade()?;
-        let slice = host.state.lock().unwrap().places.slice(self.id, start)?;
-        let new = || Setter::new(start, self.host.clone());
-        host.weights.get_or_init(new).wake();
-        Some(slice)
+        self.host.upgrade()?.weights.slice_in(self.id, start)
     }
 
     pub fn started(&self, slice: Option<String>) {
@@ -2050,7 +2091,7 @@ impl Drop for Permit {
     fn drop(&mut self) {
         let mut state = self.host.lock_state();
         state.release(self.id);
-        self.host.wake_weights();
+        self.host.weights.leave(self.id);
         if let Some(ledger) = &self.host.ledger {
             // A release that is not written leaves the file saying more than this pool
             // holds (or nothing a reader can parse): the other pools admit less, never
@@ -2357,6 +2398,8 @@ impl Drop for Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_kit::ScriptedClock;
+    use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     fn step(fields: &str) -> Step {
@@ -3364,8 +3407,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let free = Arc::new(Mutex::new(10));
         let ([a, b], at) = sharing_pools(dir.path(), &free, (5, 8));
-        let left = a.build().of(Turn::Gate).client(|| {});
-        let right = b.build().of(Turn::Gate).client(|| {});
+        let left = a.build().of("gate").client(|| {});
+        let right = b.build().of("gate").client(|| {});
         assert!(left.take(70, true).is_none());
         assert!(right.take(70, true).is_none());
         at(120);
@@ -3381,9 +3424,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let free = Arc::new(Mutex::new(0));
         let ([old, new], at) = sharing_pools(dir.path(), &free, (0, 0));
-        let ready = old.build().of(Turn::of("ready")).client(|| {});
-        let gate = old.build().of(Turn::Gate).client(|| {});
-        let next = new.build().of(Turn::Gate).client(|| {});
+        let ready = old.build().of("ready").client(|| {});
+        let gate = old.build().of("gate").client(|| {});
+        let next = new.build().of("gate").client(|| {});
         let work = step("jobs=8\nmemory_per_job_mib=1024");
         let ask = |c: &Client| c.admit(0, "demo", &work, 1).unwrap();
         at(1);
@@ -3413,11 +3456,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let available = Arc::new(Mutex::new(0));
             let ([a, b], at) = sharing_pools(dir.path(), &available, (0, 0));
-            let ordinary = a.build().of(Turn::Asked).client(|| {});
-            let gate = if peer { &b } else { &a }
-                .build()
-                .of(Turn::Gate)
-                .client(|| {});
+            let ordinary = a.build().of("ready").client(|| {});
+            let gate = if peer { &b } else { &a }.build().of("gate").client(|| {});
             let work = step("jobs=1\nmemory_per_job_mib=1024");
             let run = |client: &Client| client.admit(0, "demo", &work, 1).unwrap();
             assert!(run(&ordinary).is_none());
@@ -3442,12 +3482,133 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_main_yields_to_a_later_hand_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let free = Arc::new(Mutex::new(0));
+        let ([_, host], at) = sharing_pools(dir.path(), &free, (0, 0));
+        let main = host.build().of("main").for_run("main").client(|| {});
+        let ready = host.build().of("ready").for_run("ready").client(|| {});
+        let work = step("jobs=8\nmemory_per_job_mib=1024");
+        let ask = |c: &Client| c.admit(0, "demo", &work, 1).unwrap();
+        at(1);
+        assert!(ask(&main).is_none());
+        at(122);
+        assert!(ask(&ready).is_none());
+        *free.lock().unwrap() = 8 << 30;
+        assert!(ask(&main).is_none());
+        assert!(ask(&ready).is_some());
+        assert!(ask(&main).is_some());
+    }
+
+    /// hgl-ai#8247: what waits at a full pool starts in the order of the line of builds.
+    #[test]
+    fn steps_wait_in_the_order_of_the_line_of_builds() {
+        let now = crate::parse_stamp("20261218T163500Z").unwrap();
+        let ready_first = json!({"queue_order":{"a":["ready","gate","artifact","iterate"]}});
+        let none = json!({"queue_order":{"a":[]}});
+        let ranked = |class: &str, priority, minutes| Rank {
+            priority,
+            asked: Some(now - chrono::Duration::minutes(minutes)),
+            ..rank::of(class)
+        };
+        let line = || {
+            [
+                ("iterate", ranked("iterate", false, 0)),
+                ("aged", ranked("iterate", false, 60)),
+                ("ready", ranked("ready", false, 59)),
+                ("priority", ranked("ready", true, 0)),
+                ("gate", ranked("gate", false, 0)),
+            ]
+        };
+        for (section, expected) in [
+            (json!({}), ["aged", "gate", "priority", "ready", "iterate"]),
+            (
+                ready_first,
+                ["aged", "priority", "ready", "gate", "iterate"],
+            ),
+            (none, ["gate", "iterate", "aged", "ready", "priority"]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let free = Arc::new(Mutex::new(0));
+            let ([_, host], at) = sharing_pools(dir.path(), &free, (0, 0));
+            host.set_order(Order::read(&section, "a").unwrap());
+            host.set_wall(|| Arc::new(ScriptedClock::new(now)));
+            let work = step("jobs=8\nmemory_per_job_mib=1024");
+            let ask = |c: &Client| c.admit(0, "demo", &work, 1).unwrap();
+            let mut waiting: Vec<_> = line()
+                .map(|(name, rank)| (name, host.build().ranked(rank, name).for_run(name)))
+                .map(|(name, build)| (name, build.client(|| {})))
+                .into();
+            at(1);
+            for (_, client) in &waiting {
+                assert!(ask(client).is_none());
+            }
+            *free.lock().unwrap() = 8 << 30;
+            for next in expected {
+                let mut granted = Vec::new();
+                for (name, client) in &waiting {
+                    granted.extend(ask(client).map(|permit| (*name, permit)));
+                }
+                let names: Vec<_> = granted.iter().map(|(name, _)| *name).collect();
+                assert_eq!(names, [next], "{section}");
+                waiting.retain(|(name, _)| *name != next);
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_goes_to_the_repository_with_fewer_running_gates() {
+        let dir = tempfile::tempdir().unwrap();
+        let free = Arc::new(Mutex::new(0));
+        let ([_, host], at) = sharing_pools(dir.path(), &free, (0, 0));
+        let gate = |run: &str, repo: &str| {
+            let build = host.build().ranked(rank::of("gate"), repo);
+            build.for_run(run).client(|| {})
+        };
+        // The second gate of `a` runs here without a step that waits.
+        let (first, second) = (gate("1", "a"), gate("2", "a"));
+        let other = gate("3", "b");
+        let work = step("jobs=8\nmemory_per_job_mib=1024");
+        let ask = |c: &Client| c.admit(0, "demo", &work, 1).unwrap();
+        at(1);
+        assert!(ask(&first).is_none());
+        assert!(ask(&other).is_none());
+        *free.lock().unwrap() = 8 << 30;
+        assert!(ask(&first).is_none());
+        // With one gate each, the order of arrival counts.
+        drop(second);
+        assert!(ask(&other).is_none());
+        assert!(ask(&first).is_some());
+    }
+
+    /// Only a gate holds back what would fit, until the backfill window expires.
+    #[test]
+    fn a_step_passes_an_earlier_class_that_does_not_fit_but_no_gate() {
+        for (class, passes) in [("ready", true), ("gate", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let free = Arc::new(Mutex::new(8 << 30));
+            let ([_, host], at) = sharing_pools(dir.path(), &free, (0, 0));
+            let large = host.build().of(class).client(|| {});
+            let small = host.build().of("iterate").client(|| {});
+            let ask = |c: &Client, jobs| {
+                let work = step(&format!("jobs={jobs}\nmemory_per_job_mib=1024"));
+                c.admit(0, "demo", &work, 1).unwrap().is_some()
+            };
+            at(1);
+            assert!(!ask(&large, 12));
+            assert_eq!(ask(&small, 1), passes, "{class}");
+            at(600);
+            assert!(!ask(&small, 1), "{class}");
+        }
+    }
+
+    #[test]
     fn a_gate_attachment_promotes_queued_and_future_steps_until_it_leaves() {
         let dir = tempfile::tempdir().unwrap();
         let free = Arc::new(Mutex::new(0));
         let ([_, b], at) = sharing_pools(dir.path(), &free, (0, 0));
-        let first = b.build().client(|| {});
-        let ready = b.build().of(Turn::of("ready")).for_run("ready");
+        let first = b.build().of("ready").client(|| {});
+        let ready = b.build().of("ready").for_run("ready");
         let leader = ready.client(|| {});
         let work = step("jobs=8\nmemory_per_job_mib=1024");
         let ask = |c: &Client| c.admit(0, "demo", &work, 1).unwrap();
@@ -3471,11 +3632,11 @@ mod tests {
         const START: &str = "app-builder_1.slice";
         let host = Host::new(100, 8, true);
         let start = |run: &str, purpose: &str| {
-            let build = host.build().of(Turn::of(purpose)).for_run(run);
+            let build = host.build().of(purpose).for_run(run);
             build.client(|| {}).take(1, false).unwrap()
         };
         // Each weight in the order of the slices, the start's own last.
-        let weights = || host.weights_in(START).into_values().collect::<Vec<_>>();
+        let weights = || host.weights.within(START).into_values().collect::<Vec<_>>();
         assert_eq!(weights(), [100]);
         let build = start("ready", "ready");
         let other = start("other", "artifact");
@@ -3506,8 +3667,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let free = Arc::new(Mutex::new(0));
         let ([old, new], at) = sharing_pools(dir.path(), &free, (0, 0));
-        let first = old.build().client(|| {});
-        let ready = old.build().of(Turn::of("ready")).for_run("ready");
+        let first = old.build().of("ready").client(|| {});
+        let ready = old.build().of("ready").for_run("ready");
         let leader = ready.client(|| {});
         let other = new.build().client(|| {});
         let work = step("jobs=8\nmemory_per_job_mib=1024");
@@ -3568,7 +3729,7 @@ mod tests {
             } else {
                 (pool(owner, 4 << 30), pool(peer, reserve << 30))
             };
-            let gate = a.build().of(Turn::Gate).client(|| {});
+            let gate = a.build().of("gate").client(|| {});
             let work = step("jobs=16\nmemory_per_job_mib=1024");
             let ask = || gate.admit(0, "demo", &work, 1).unwrap();
             assert!(ask().is_none());
@@ -3597,7 +3758,7 @@ mod tests {
             b.record("demo", id, &s);
         };
         record("large", 8 << 30, 1);
-        let gate = a.build().of(Turn::Gate).client(|| {});
+        let gate = a.build().of("gate").client(|| {});
         let ask = || gate.admit(0, "demo", &step(""), 1).unwrap();
         assert!(ask().is_none());
         assert!(!small_retry(&b));
@@ -3635,30 +3796,30 @@ mod tests {
 
     #[test]
     fn only_ordinary_successors_yield_regardless_of_arrival_order() {
-        for (turn, old_queued_first, old_retries_first) in [
-            (Turn::Gate, true, false),
-            (Turn::Gate, true, true),
-            (Turn::Gate, false, false),
-            (Turn::Asked, false, false),
-            (Turn::Asked, true, false),
+        for (class, old_queued_first, old_retries_first) in [
+            ("gate", true, false),
+            ("gate", true, true),
+            ("gate", false, false),
+            ("ready", false, false),
+            ("ready", true, false),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let free = Arc::new(Mutex::new(0));
             let ([a, b], at) = sharing_pools(dir.path(), &free, (0, 0));
-            let old = a.build().of(turn).client(|| {});
-            let new = b.build().of(turn).client(|| {});
+            let old = a.build().of(class).client(|| {});
+            let new = b.build().of(class).client(|| {});
             let work = step("jobs=8\nmemory_per_job_mib=1024");
             let ask = |c: &Client| c.admit(0, "demo", &work, 1).unwrap();
             at(1);
             assert!(ask(if old_queued_first { &old } else { &new }).is_none());
             at(2);
             assert!(ask(if old_queued_first { &new } else { &old }).is_none());
-            at(if turn == Turn::Gate { 3 } else { 250 });
+            at(if class == "gate" { 3 } else { 250 });
             *free.lock().unwrap() = 8 << 30;
-            if turn != Turn::Gate {
+            if class != "gate" {
                 assert!(ask(&new).is_none());
             }
-            let (first, second) = if turn != Turn::Gate || old_retries_first {
+            let (first, second) = if class != "gate" || old_retries_first {
                 (&old, &new)
             } else {
                 (&new, &old)
@@ -3675,7 +3836,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let free = Arc::new(Mutex::new(0));
         let ([a, b], _) = sharing_pools(dir.path(), &free, (1 << 30, 0));
-        let gate = a.build().of(Turn::Gate).client(|| {});
+        let gate = a.build().of("gate").client(|| {});
         let work = step("jobs=16\nmemory_per_job_mib=1024");
         assert!(gate.admit(0, "demo", &work, 1).unwrap().is_none());
         assert!(small_retry(&a));
@@ -4476,7 +4637,7 @@ mod tests {
                 let mut pool = test_pool(Ledger::open_with(dir.path(), start).unwrap());
                 let at = pool.script_clock();
                 let next = pool.build().client(|| {});
-                let gate = pool.build().of(Turn::Gate).client(|| {});
+                let gate = pool.build().of("gate").client(|| {});
                 (next, gate, pool.ledger.as_ref().unwrap().path.clone(), at)
             },
             Client::take,

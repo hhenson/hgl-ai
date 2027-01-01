@@ -48,6 +48,17 @@ impl Page {
         (asset.state == "uploaded").then_some(digest)
     }
 
+    /// The checksum of each archive of a formula, by its target.
+    pub fn sums(&self, formula: &str, version: &str) -> BTreeMap<String, String> {
+        let before = format!("{formula}-{version}-");
+        let names = self.files.iter().map(|file| file.asset.name.as_str());
+        let of = names.filter_map(|name| {
+            let target = name.strip_prefix(&before)?.strip_suffix(".tar.gz")?;
+            Some((target.to_owned(), self.digest(name)?.to_owned()))
+        });
+        of.collect()
+    }
+
     /// The address that each file is below. `None`: they have no one address.
     pub fn base(&self) -> Option<&str> {
         let first = self.files.first()?.base()?;
@@ -376,15 +387,8 @@ pub fn compare(archives: &[Archive], page: &Page, read: &BTreeMap<String, Sum>) 
             continue;
         }
         let text = sum_of(&side)?.text.as_deref().unwrap_or_default();
-        let mut words = text.split_whitespace();
-        let said = words.next().unwrap_or_default();
-        // A `*` before the name marks a file that was read as binary.
-        let of = words.next().map(|of| of.trim_start_matches('*'));
-        ensure!(
-            of.is_none_or(|of| of == archive.name) && words.next().is_none(),
-            "{side} is not of {} alone",
-            archive.name
-        );
+        let said = sum_beside(text, &archive.name);
+        let (said, _) = said.with_context(|| format!("{side} is not of {} alone", archive.name))?;
         let own = &sum_of(&archive.name)?.sha256;
         ensure!(
             said == own,
@@ -395,6 +399,30 @@ pub fn compare(archives: &[Archive], page: &Page, read: &BTreeMap<String, Sum>) 
         );
     }
     Ok(())
+}
+
+/// What the checksum file beside an archive says, and whether it names the archive. `None`: it
+/// names another file, or is not one line as `sha256sum` writes it. A name can hold spaces, so all
+/// that comes after the separator is the name.
+fn sum_beside<'a>(text: &'a str, archive: &str) -> Option<(&'a str, bool)> {
+    // Blanks around a digest alone are no name.
+    let bare = text.trim();
+    if !bare.contains(char::is_whitespace) {
+        return Some((bare, false));
+    }
+    let record = text.strip_suffix('\n').unwrap_or(text);
+    let record = record.strip_suffix('\r').unwrap_or(record);
+    let (sum, of) = record.split_once(' ')?;
+    // The second character is the mode: a space, or `*` for a file that was read as binary. Some
+    // tools write none.
+    let of = of.strip_prefix([' ', '*']).unwrap_or(of);
+    (of == archive).then_some((sum, true))
+}
+
+/// The same of a file that this unit's workflow made, which always names its archive.
+pub(crate) fn sum_named<'a>(text: &'a str, archive: &str) -> Option<&'a str> {
+    let (sum, is_named) = sum_beside(text, archive)?;
+    is_named.then_some(sum)
 }
 
 /// The patterns of the list that no file of the package matches.
@@ -597,7 +625,18 @@ pub(crate) mod tests {
             ];
             compare(&archives, &page(&files), &sums(&files))
         };
-        for good in ["", "  a.zip\n", " *a.zip\n"] {
+        for good in [
+            "",
+            "\n",
+            " ",
+            "\t",
+            " \n",
+            "\t\r\n",
+            "  a.zip\n",
+            " *a.zip\n",
+            "  a.zip\r\n",
+            " a.zip\n",
+        ] {
             side(&format!("{sum}{good}")).unwrap();
         }
         // Another checksum, that of another archive, more than one, and none.
@@ -606,6 +645,9 @@ pub(crate) mod tests {
             other.as_str(),
             &format!("{sum}  b.zip"),
             &format!("{sum}  a.zip {sum}"),
+            &format!("{sum}   a.zip\n"),
+            &format!("{sum}\na.zip\n"),
+            &format!("{sum}  a.zip\n{sum}  a.zip\n"),
             "x",
         ] {
             let why = side(bad).unwrap_err().to_string();

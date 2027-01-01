@@ -42,7 +42,7 @@ use async_nats::StatusCode;
 use async_nats::jetstream::{
     self, AckKind, ErrorCode,
     consumer::{AckPolicy, DeliverPolicy, FromConsumer, IntoConsumerConfig, PullConsumer, pull},
-    context::Publish,
+    context::{Publish, PublishErrorKind},
     kv,
     message::StreamMessage,
     stream::{
@@ -58,13 +58,14 @@ use sha2::Digest;
 use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
-    Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
-    Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
-    check_durable, check_event_filters, check_inbox_filters, check_kv_key, check_limit,
-    check_message_stream, check_name, control_inbox_filters, covers, event_step,
-    expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host, is_sender,
-    is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
+    Acker, Answer, Deliveries, Delivery, Doc, DocRow, DocRows, DocWrite, Draft, EVENTS, EventStep,
+    EventsFence, ExpectedTail, HOST_PREFIX, Held, Hub, HubError, Malformed, Message, NOTES,
+    NoteInbox, NoteTarget, Place, ReplyTarget, Result, Revision, Revisions, Seat, SendReceipt,
+    StreamState, UnreadDoc, binding, bucket_made_again, check_durable, check_event_filters,
+    check_inbox_filters, check_kv_key, check_limit, check_message_stream, check_name,
+    control_inbox_filters, covers, event_step, expiring_control_filters, expiring_note_filters,
+    first_after, gap_before, is_host, is_sender, is_token, matches, needs_host, reply_kind,
+    returns, stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
 use crate::way::is_late;
@@ -118,6 +119,8 @@ const MAX_PULL: Duration = Duration::from_secs(30);
 const PULL_FOR: u64 = 2;
 /// Largest batch one stream read asks for.
 const READ_BATCH: usize = 256;
+/// Budget for retained names in one document key listing.
+pub const DEFAULT_KEY_LISTING_BYTES: usize = 256 << 20;
 /// How long an ephemeral reader outlives its last use: no unit may delete a consumer.
 const READER_IDLE: Duration = Duration::from_secs(5);
 /// Pauses, in milliseconds, between attempts to open a reader at the consumer limit.
@@ -129,6 +132,9 @@ const SIGNAL_WAIT: Duration = Duration::from_secs(10);
 /// ends with the failure: a consumer that the hub lost is made again, one that it will
 /// not keep is not hidden.
 const REOPENS: u32 = 3;
+/// How long a watch may be behind the hub. A sweep leaves each marker for twice that, so a
+/// watch is given each deletion or ends.
+const UNREAD: Duration = Duration::from_secs(6 * 3600);
 /// The pause before a reader pulls again while the hub is away.
 const AWAY_PAUSE: Duration = Duration::from_secs(1);
 
@@ -195,10 +201,13 @@ pub struct NatsHub {
     /// API subjects refused on this connection, each reported once.
     fallback: Mutex<BTreeSet<String>>,
     stores: tokio::sync::Mutex<HashMap<String, kv::Store>>,
+    key_listing_bytes: usize,
     #[cfg(feature = "integration")]
     subject_reads: AtomicU64,
     #[cfg(feature = "integration")]
     header_reads: [AtomicU64; 2],
+    #[cfg(feature = "integration")]
+    key_reads: [AtomicU64; 2],
     #[cfg(feature = "integration")]
     body_reads: AtomicU64,
     #[cfg(feature = "integration")]
@@ -852,16 +861,35 @@ impl NatsHub {
             clock,
             fallback: Mutex::default(),
             stores: tokio::sync::Mutex::default(),
+            key_listing_bytes: DEFAULT_KEY_LISTING_BYTES,
             #[cfg(feature = "integration")]
             subject_reads: Default::default(),
             #[cfg(feature = "integration")]
             header_reads: Default::default(),
+            #[cfg(feature = "integration")]
+            key_reads: Default::default(),
             #[cfg(feature = "integration")]
             body_reads: Default::default(),
             #[cfg(feature = "integration")]
             deletion_reads: Default::default(),
             ids: Default::default(),
         })
+    }
+
+    /// Limit the retained names of each key listing, including the listing on
+    /// a consumer fallback of `doc_list`. Exceeding the budget fails the read.
+    pub fn with_key_listing_limit(mut self, bytes: usize) -> Self {
+        self.key_listing_bytes = bytes;
+        self
+    }
+
+    /// Key listing deliveries and how many carried a body.
+    #[cfg(feature = "integration")]
+    pub fn key_reads(&self) -> (u64, u64) {
+        (
+            self.key_reads[0].load(Ordering::Relaxed),
+            self.key_reads[1].load(Ordering::Relaxed),
+        )
     }
 
     /// Raw subject requests, EVT headers and NOTE headers read on this connection.
@@ -960,6 +988,7 @@ impl NatsHub {
 
     /// A reader of the consumer `config` on `stream`, made again where the hub loses it.
     async fn reader(&self, stream: &str, config: pull::Config) -> Result<Reader> {
+        let began = Moment::now();
         let consumer = self.conn.open(stream, config.clone()).await?;
         let durable = config.durable_name.is_some();
         Ok(Reader {
@@ -971,6 +1000,7 @@ impl NatsHub {
             last: None,
             given: Arc::default(),
             watched: None,
+            caught_up: began,
         })
     }
 
@@ -1048,6 +1078,20 @@ impl NatsHub {
         self.put_once(&subject, &msg.env.id, &msg).await
     }
 
+    /// Store an event that [`Hub::publish`] takes, or the marker of a fence.
+    async fn put_event(&self, mut event: Draft) -> Result<SendReceipt> {
+        let subject = event.kind.clone();
+        let expected = event.expected_events_tail.take();
+        let msg = self.message(event);
+        if expected.is_none() {
+            return self.put_once(&subject, &msg.env.id, &msg).await;
+        }
+        let sent = self
+            .put_where(&subject, &msg.env.id, &msg, None, false, expected)
+            .await?;
+        Ok(sent.expect("an event publish returns a receipt or a conflict"))
+    }
+
     /// Stamp `draft` as this identity.
     fn message(&self, draft: Draft) -> Message {
         let (env, body) = draft.stamp(&self.conn.identity, self.clock.as_ref());
@@ -1085,7 +1129,7 @@ impl NatsHub {
         msg: &Message,
         headers: Option<async_nats::HeaderMap>,
         first: bool,
-        expected_events_tail: Option<u64>,
+        expected_events_tail: Option<ExpectedTail>,
     ) -> Result<Option<SendReceipt>> {
         msg.env
             .check()
@@ -1103,8 +1147,14 @@ impl NatsHub {
             None => Publish::build(),
         };
         let publish = publish.message_id(msg_id).payload(bytes.into());
-        let publish = match expected_events_tail {
-            Some(seq) => publish.expected_last_sequence(seq),
+        let publish = match &expected_events_tail {
+            Some(ExpectedTail { seq, id }) => {
+                let publish = publish.expected_last_sequence(*seq);
+                match id {
+                    Some(id) => publish.expected_last_message_id(id),
+                    None => publish,
+                }
+            }
             None => publish,
         };
         let publish = match first {
@@ -1117,18 +1167,28 @@ impl NatsHub {
             .guarded(subject, async {
                 let ack = conn.js.send_publish(subject.to_owned(), publish).await;
                 let ack = ack.map_err(|e| conn.failed(&what, e))?.await;
-                if let Some(expected) = expected_events_tail
-                    && matches!(&ack, Err(e) if e.kind() == jetstream::context::PublishErrorKind::WrongLastSequence)
-                {
-                    return self.duplicate_event_ack(subject, msg_id, expected).await;
+                if let (Some(expected), Err(e)) = (&expected_events_tail, &ack) {
+                    match e.kind() {
+                        PublishErrorKind::WrongLastSequence => {
+                            return self
+                                .duplicate_event_ack(subject, msg_id, expected.seq)
+                                .await;
+                        }
+                        // The hub looks up the id before it compares the last one.
+                        PublishErrorKind::WrongLastMessageId => {
+                            return Err(HubError::Conflict {
+                                key: subject.to_owned(),
+                                expected: expected.seq,
+                            });
+                        }
+                        _ => {}
+                    }
                 }
                 ack.map_err(|e| match e.kind() {
-                    jetstream::context::PublishErrorKind::WrongLastSequence if first => {
-                        HubError::Conflict {
-                            key: subject.to_owned(),
-                            expected: 0,
-                        }
-                    }
+                    PublishErrorKind::WrongLastSequence if first => HubError::Conflict {
+                        key: subject.to_owned(),
+                        expected: 0,
+                    },
                     _ => conn.failed(&what, e),
                 })
             })
@@ -1261,7 +1321,7 @@ impl NatsHub {
         reader: &PullConsumer,
         stream: &str,
         what: &str,
-        mut visit: impl FnMut(&jetstream::Message) -> bool,
+        mut visit: impl FnMut(&jetstream::Message) -> Result<bool>,
     ) -> Result<bool> {
         let info = reader.cached_info();
         let mut batches = Batches::new(info.num_pending);
@@ -1270,18 +1330,58 @@ impl NatsHub {
         let read = async {
             while let Some(count) = batches.next() {
                 let batch = async {
-                    let batch = reader.fetch().max_messages(count).messages();
-                    let mut batch = batch.await.map_err(|e| conn.failed(what, e))?;
-                    while let Some(m) = batch.next().await {
-                        let m = m.map_err(|e| conn.failed(what, e))?;
+                    // Keep the status and description of a rejected pull. The
+                    // fetch iterator turns them into a single error string.
+                    let inbox = async_nats::Subject::from(conn.client.new_inbox());
+                    let mut replies = conn
+                        .client
+                        .subscribe(inbox.clone())
+                        .await
+                        .map_err(|e| conn.failed(what, e))?;
+                    let request = pull::BatchConfig {
+                        batch: count,
+                        no_wait: true,
+                        ..Default::default()
+                    };
+                    reader
+                        .request_batch(request, inbox)
+                        .await
+                        .map_err(|e| conn.failed(what, e))?;
+                    for index in 0..count {
+                        let Some(message) = replies.next().await else {
+                            break;
+                        };
+                        match message.status.unwrap_or(StatusCode::OK) {
+                            StatusCode::OK => {}
+                            StatusCode::NOT_FOUND | StatusCode::TIMEOUT => break,
+                            status
+                                if index == 0
+                                    && count > 1
+                                    && batch_too_large(status, message.description.as_deref()) =>
+                            {
+                                batches.limit = count / 2;
+                                return Ok(false);
+                            }
+                            status => {
+                                return Err(HubError::Invalid(format!(
+                                    "{what}: {status} {:?}",
+                                    message.description
+                                )));
+                            }
+                        }
+                        let m = jetstream::Message {
+                            message,
+                            context: conn.js.clone(),
+                        };
                         let info = m.info().map_err(|e| HubError::Invalid(e.to_string()))?;
                         if !batches.given(info.consumer_sequence, info.pending) {
                             return Err(conn.away(format!("{what}: a message was lost")));
                         }
-                        if visit(&m) {
+                        if visit(&m)? {
                             return Ok(true);
                         }
                     }
+                    batches.pulled();
                     Ok(false)
                 };
                 let late = |_| conn.away(format!("{what}: no answer in {CONNECT_TIMEOUT:?}"));
@@ -1289,7 +1389,6 @@ impl NatsHub {
                 if batch.map_err(late)?? {
                     return Ok(true);
                 }
-                batches.pulled();
             }
             Ok(batches.whole())
         };
@@ -1522,16 +1621,16 @@ impl NatsHub {
                     read += 1;
                     #[cfg(feature = "integration")]
                     self.header_reads[usize::from(stream == NOTES)].fetch_add(1, Ordering::Relaxed);
-                    return ids.header(
+                    return Ok(ids.header(
                         last,
                         i.stream_sequence,
                         i.published.unix_timestamp_nanos(),
                         m.headers.as_ref().and_then(msg_id),
-                    );
+                    ));
                 }
                 _ => lost = true,
             }
-            lost
+            Ok(lost)
         })
         .await?;
         match lost {
@@ -1580,21 +1679,34 @@ impl NatsHub {
                 // hub that is away or full would read as a refusal.
                 DocWrite::Create(value) => {
                     let (value, new) = (bytes(value), Revision(0));
-                    match store.update(key, value.clone().into(), new.0).await {
-                        Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {}
-                        written => return written.map_err(|e| failed(new, e)),
-                    }
-                    let entry = store
-                        .entry(key)
-                        .await
-                        .map_err(|e| conn.failed(&format!("reading {name}"), e))?;
-                    match entry {
-                        // Deleted: made again over what is left of it.
-                        Some(e) if e.operation != kv::Operation::Put => store
-                            .update(key, value.into(), e.revision)
+                    let mut again = true;
+                    loop {
+                        match store.update(key, value.clone().into(), new.0).await {
+                            Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {}
+                            written => return written.map_err(|e| failed(new, e)),
+                        }
+                        let entry = store
+                            .entry(key)
                             .await
-                            .map_err(|e| failed(new, e)),
-                        _ => Err(conflict(new.0)),
+                            .map_err(|e| conn.failed(&format!("reading {name}"), e))?;
+                        let gone = match entry {
+                            // Deleted: made again over what is left of it.
+                            Some(e) if e.operation != kv::Operation::Put => {
+                                match store.update(key, value.clone().into(), e.revision).await {
+                                    Err(e)
+                                        if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {}
+                                    written => return written.map_err(|e| failed(new, e)),
+                                }
+                                true
+                            }
+                            None => true,
+                            Some(_) => false,
+                        };
+                        // A sweep can take what was left meanwhile, and then no one else
+                        // has made the key: once more tells.
+                        if !gone || !std::mem::take(&mut again) {
+                            return Err(conflict(new.0));
+                        }
                     }
                 }
                 DocWrite::Update(value, r) => store
@@ -1644,8 +1756,33 @@ struct Reader {
     given: Arc<AtomicU64>,
     /// Document, bucket creation and connection generation at watch creation.
     watched: Option<(String, time::OffsetDateTime, u64)>,
+    /// All that the hub had then was given since, or there was nothing.
+    caught_up: Moment,
     /// Of a durable: how long the hub keeps one pull.
     pull_for: Option<PullFor>,
+}
+
+/// A time by the clock of the day, which a host that sleeps does not stop, and by one that
+/// nobody sets back.
+#[derive(Debug, Clone, Copy)]
+struct Moment {
+    wall: Time,
+    steady: std::time::Instant,
+}
+
+impl Moment {
+    fn now() -> Self {
+        Self {
+            wall: chrono::Utc::now(),
+            steady: std::time::Instant::now(),
+        }
+    }
+
+    /// The longer of the two.
+    fn since(self, earlier: Self) -> Duration {
+        let wall = (self.wall - earlier.wall).to_std().unwrap_or_default();
+        wall.max(self.steady.saturating_duration_since(earlier.steady))
+    }
 }
 
 /// `[kit] pull_for` of the host file: a reader of a durable that stops is waited for until
@@ -1693,6 +1830,8 @@ struct Pulling {
     kept: Duration,
     /// Of a durable, whose messages are acknowledged.
     gives_back: bool,
+    /// The hub said that it had nothing to give.
+    none: bool,
 }
 
 impl Pulling {
@@ -1714,7 +1853,10 @@ impl Pulling {
                 message,
                 context: self.conn.js.clone(),
             })),
-            StatusCode::TIMEOUT | StatusCode::NOT_FOUND => Ok(None),
+            StatusCode::TIMEOUT | StatusCode::NOT_FOUND => {
+                self.none = true;
+                Ok(None)
+            }
             status => {
                 let why = message.description.unwrap_or_default();
                 let why = std::io::Error::other(format!("{status} {why}"));
@@ -1749,6 +1891,7 @@ impl Drop for Pulling {
                 kept: self.kept,
                 // Once only: a runtime that ends drops the task at once.
                 gives_back: false,
+                none: false,
             };
             returns::begin(rest.give_back());
         }
@@ -1770,6 +1913,7 @@ impl Reader {
             answers: Some(answers.map_err(|e| conn.failed("pulling", e))?),
             kept,
             gives_back: self.pull_for.is_some(),
+            none: false,
         };
         let one = pull::BatchConfig {
             batch: 1,
@@ -1814,6 +1958,7 @@ impl Pull for Reader {
         let name = &self.consumer.cached_info().name;
         let subject = format!("{API_PREFIX}.CONSUMER.MSG.NEXT.{}.{name}", self.stream);
         let conn = self.conn.clone();
+        let began = Moment::now();
         let mut asked = None;
         let next = async { asked.insert(self.ask().await?).answer().await };
         let got = conn.guarded(&subject, next).await;
@@ -1822,9 +1967,15 @@ impl Pull for Reader {
             refused.answers = None;
         }
         let got = got?;
+        let mut whole = asked.is_some_and(|a| a.none);
         if let Some(seq) = got.as_ref().and_then(|m| m.info().ok()) {
             self.last = Some(seq.stream_sequence);
             self.given.store(seq.consumer_sequence, Ordering::SeqCst);
+            whole = seq.pending == 0;
+        }
+        // Not where this pull itself was left for too long: `continuity` then ends the watch.
+        if whole && Moment::now().since(self.caught_up) <= UNREAD {
+            self.caught_up = began;
         }
         Ok(got)
     }
@@ -1835,6 +1986,13 @@ impl Pull for Reader {
         {
             return Err(HubError::Invalid(format!(
                 "the watch of {name} ended: the hub reconnected and its bucket may have changed"
+            )));
+        }
+        if let Some((name, ..)) = &self.watched
+            && Moment::now().since(self.caught_up) > UNREAD
+        {
+            return Err(HubError::Invalid(format!(
+                "the watch of {name} ended: it was not read to its end for {UNREAD:?}, and a deletion may be gone"
             )));
         }
         Ok(())
@@ -2415,11 +2573,18 @@ fn msg_id(headers: &async_nats::HeaderMap) -> Option<&str> {
     Some(id.as_str())
 }
 
+fn batch_too_large(status: StatusCode, description: Option<&str>) -> bool {
+    status.as_u16() == 413
+        || (status.as_u16() == 409
+            && description.is_some_and(|s| s.starts_with("Exceeded MaxRequestBatch of ")))
+}
+
 /// How far a read of a reader is. The hub ends a pull before it is full where a message
 /// that it was to give is gone, as when a key is written again, or where the connection is
 /// made again. So neither a short pull nor the count is the end: only a message that says
 /// that none is left after it.
 struct Batches {
+    limit: usize,
     due: u64,
     seen: u64,
     /// How many the hub had left after the last message that came.
@@ -2433,6 +2598,7 @@ struct Batches {
 impl Batches {
     fn new(due: u64) -> Self {
         Self {
+            limit: READ_BATCH,
             due,
             seen: 0,
             left: due,
@@ -2444,7 +2610,7 @@ impl Batches {
     /// The size of the next pull, or none where the read is whole or given up.
     fn next(&self) -> Option<usize> {
         let goes_on = self.left > 0 && self.empty <= REOPENS && self.beyond <= REOPENS;
-        goes_on.then(|| self.left.min(READ_BATCH as u64) as usize)
+        goes_on.then(|| self.left.min(self.limit as u64) as usize)
     }
     /// The delivery numbered `sequence` came, with `left` after it. False where one before
     /// it did not come.
@@ -2486,6 +2652,18 @@ fn doc_of(name: &str, bytes: &[u8], revision: u64, created: time::OffsetDateTime
         revision: Revision(revision),
         created: created.unwrap_or_default(),
     })
+}
+
+/// [`doc_of`] for a listing, which goes on past a value that is not JSON.
+fn row_of(name: &str, bytes: &[u8], revision: u64, created: time::OffsetDateTime) -> DocRow {
+    match doc_of(name, bytes, revision, created) {
+        Ok(doc) => DocRow::Doc(doc),
+        Err(e) => DocRow::Unread(UnreadDoc {
+            name: name.to_owned(),
+            revision: Some(Revision(revision)),
+            reason: e.to_string(),
+        }),
+    }
 }
 
 /// `doc.<unit>.<key>`: the unit a token, and the key a bucket key, `a/b=c` too.
@@ -2548,17 +2726,8 @@ impl Hub for NatsHub {
     }
 
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
-        check_name("evt", &event.kind)?;
-        let subject = event.kind.clone();
-        let expected = event.expected_events_tail;
-        let msg = self.message(event);
-        if expected.is_none() {
-            return self.put_once(&subject, &msg.env.id, &msg).await;
-        }
-        let sent = self
-            .put_where(&subject, &msg.env.id, &msg, None, false, expected)
-            .await?;
-        Ok(sent.expect("an event publish returns a receipt or a conflict"))
+        event.check_event()?;
+        self.put_event(event).await
     }
 
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
@@ -2808,6 +2977,15 @@ impl Hub for NatsHub {
         Ok(Place::new(EVENTS, last))
     }
 
+    async fn events_fence(&self, marker: Draft) -> Result<EventsFence> {
+        let marker = marker.into_marker()?;
+        let kind = marker.kind.clone();
+        let before = self.stream_state(&kind).await?.created;
+        let sent = self.put_event(marker).await?;
+        let after = self.stream_state(&kind).await?.created;
+        EventsFence::at(kind, sent, before, after)
+    }
+
     async fn stream_state(&self, of: &str) -> Result<StreamState> {
         let (stream, subject) = stream_and_subject(of)?;
         if self.conn.check_read(&format!("info.{stream}")).is_err() {
@@ -2825,6 +3003,9 @@ impl Hub for NatsHub {
             subject,
             created,
             last: info.state.last_sequence,
+            keys: info.state.subjects_count,
+            messages: info.state.messages,
+            bytes: info.state.bytes,
         })
     }
 
@@ -3009,7 +3190,7 @@ impl Hub for NatsHub {
                     {
                         found = Some(doc_of(name, &m.payload, revision.0, i.published));
                     }
-                    true
+                    Ok(true)
                 });
                 if whole.await? {
                     return found.transpose();
@@ -3064,56 +3245,12 @@ impl Hub for NatsHub {
         ))
     }
 
-    /// On a reader from the current revision: a watch's push consumer cannot deliver to
-    /// another account.
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-        let (unit, key) = check_doc(name)?;
-        let bucket = bucket(unit);
-        // From a sequence, not the last revision: a reader made again before its first pull
-        // starts where this one did, so no revision written meanwhile is passed over.
-        // The bucket is asked first, and not its kept handle, which says what it was once.
-        let stream = format!("KV_{bucket}");
-        let line = connects(&self.conn);
-        let info = self.conn.stream_info(&stream).await?;
-        let current = self.entry(&bucket, key, name).await?;
-        let start_sequence = match current {
-            Some(e) if e.operation == kv::Operation::Put => e.revision,
-            Some(e) => e.revision + 1,
-            None => info.state.last_sequence + 1,
-        };
-        let config = pull::Config {
-            deliver_policy: DeliverPolicy::ByStartSequence { start_sequence },
-            filter_subject: format!("$KV.{bucket}.{key}"),
-            ..Default::default()
-        };
-        let mut reader = self.reader(&stream, config).await?;
-        reader.watched = Some((name.to_owned(), info.created, line));
-        reader.last = Some(start_sequence - 1);
-        reader.check_bucket().await?;
-        Ok(revisions(reader, unit, &bucket))
+        self.watch_since(name, Moment::now()).await
     }
 
     async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
-        let (unit, under) = check_under(prefix)?;
-        let bucket = bucket(unit);
-        let stream = format!("KV_{bucket}");
-        let line = connects(&self.conn);
-        let info = self.conn.stream_info(&stream).await?;
-        let config = pull::Config {
-            deliver_policy: DeliverPolicy::LastPerSubject,
-            filter_subject: format!("$KV.{bucket}.{under}>"),
-            ..Default::default()
-        };
-        // The hub gives the last of each key in the order of the bucket, so a reader made
-        // again goes on after the last that it gave, as with one document. Before the first,
-        // that is where the hub put the new consumer: before the first value that it is to
-        // give, or at the end of the bucket. The last of each key asked for once more would
-        // pass over a revision written since (hgl-ai#4669).
-        let mut reader = self.reader(&stream, config).await?;
-        reader.watched = Some((prefix.to_owned(), info.created, line));
-        reader.last = Some(reader.consumer.cached_info().delivered.stream_sequence);
-        reader.check_bucket().await?;
-        Ok(revisions(reader, unit, &bucket))
+        self.watch_all_since(prefix, Moment::now()).await
     }
 
     async fn doc_hold(&self, prefix: &str) -> Result<Held> {
@@ -3138,10 +3275,7 @@ impl Hub for NatsHub {
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         let query = direct::Prefix::new(prefix)?;
-        match self.direct(&query, |name, _| Ok(name)).await? {
-            Some(keys) => Ok(keys),
-            None => self.consumer_keys(prefix, &query).await,
-        }
+        self.consumer_keys(prefix, &query).await
     }
 
     async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
@@ -3156,9 +3290,84 @@ impl Hub for NatsHub {
             None => super::read_list(self, self.consumer_keys(prefix, &query).await?, reads).await,
         }
     }
+
+    async fn doc_rows<'a>(&'a self, prefix: &str, reads: usize) -> Result<DocRows<'a>> {
+        let query = direct::Prefix::new(prefix)?;
+        if let Some(rows) = self.direct_rows(prefix, &query, reads).await? {
+            return Ok(rows);
+        }
+        let names = self.consumer_keys(prefix, &query).await?;
+        Ok(super::read_rows(names, reads, move |name| async move {
+            let (unit, key) = check_doc(&name)?;
+            match self.entry(&bucket(unit), key, &name).await? {
+                Some(e) if e.operation == kv::Operation::Put => {
+                    Ok(row_of(&name, &e.value, e.revision, e.created))
+                }
+                _ => Err(super::moved(&name)),
+            }
+        }))
+    }
 }
 
 impl NatsHub {
+    /// On a reader from the current revision: a watch's push consumer cannot deliver to
+    /// another account.
+    ///
+    /// `began` is from before the hub is first asked. A deletion since then can be one that the
+    /// watch is to give, however long its making takes.
+    async fn watch_since(&self, name: &str, began: Moment) -> Result<Revisions> {
+        let (unit, key) = check_doc(name)?;
+        let bucket = bucket(unit);
+        // From a sequence, not the last revision: a reader made again before its first pull
+        // starts where this one did, so no revision written meanwhile is passed over.
+        // The bucket is asked first, and not its kept handle, which says what it was once.
+        let stream = format!("KV_{bucket}");
+        let line = connects(&self.conn);
+        let info = self.conn.stream_info(&stream).await?;
+        let current = self.entry(&bucket, key, name).await?;
+        let start_sequence = match current {
+            Some(e) if e.operation == kv::Operation::Put => e.revision,
+            Some(e) => e.revision + 1,
+            None => info.state.last_sequence + 1,
+        };
+        let config = pull::Config {
+            deliver_policy: DeliverPolicy::ByStartSequence { start_sequence },
+            filter_subject: format!("$KV.{bucket}.{key}"),
+            ..Default::default()
+        };
+        let mut reader = self.reader(&stream, config).await?;
+        reader.watched = Some((name.to_owned(), info.created, line));
+        reader.caught_up = began;
+        reader.last = Some(start_sequence - 1);
+        reader.check_bucket().await?;
+        Ok(revisions(reader, unit, &bucket))
+    }
+
+    /// As [`Self::watch_since`].
+    async fn watch_all_since(&self, prefix: &str, began: Moment) -> Result<Revisions> {
+        let (unit, under) = check_under(prefix)?;
+        let bucket = bucket(unit);
+        let stream = format!("KV_{bucket}");
+        let line = connects(&self.conn);
+        let info = self.conn.stream_info(&stream).await?;
+        let config = pull::Config {
+            deliver_policy: DeliverPolicy::LastPerSubject,
+            filter_subject: format!("$KV.{bucket}.{under}>"),
+            ..Default::default()
+        };
+        // The hub gives the last of each key in the order of the bucket, so a reader made
+        // again goes on after the last that it gave, as with one document. Before the first,
+        // that is where the hub put the new consumer: before the first value that it is to
+        // give, or at the end of the bucket. The last of each key asked for once more would
+        // pass over a revision written since (hgl-ai#4669).
+        let mut reader = self.reader(&stream, config).await?;
+        reader.watched = Some((prefix.to_owned(), info.created, line));
+        reader.caught_up = began;
+        reader.last = Some(reader.consumer.cached_info().delivered.stream_sequence);
+        reader.check_bucket().await?;
+        Ok(revisions(reader, unit, &bucket))
+    }
+
     async fn consumer_keys(&self, prefix: &str, query: &direct::Prefix<'_>) -> Result<Vec<String>> {
         let (unit, keys) = (query.unit, query.keys);
         let config = pull::Config {
@@ -3173,23 +3382,64 @@ impl NatsHub {
         for _ in 0..=REOPENS {
             let reader = self.conn.open(stream, config.clone()).await?;
             // A key can come again, as what was done to it since.
-            let mut out = BTreeSet::new();
+            let mut out = KeyListing::new(self.key_listing_bytes);
             let whole = self.read_to_end(&reader, stream, &what, |m| {
+                #[cfg(feature = "integration")]
+                self.key_reads[0].fetch_add(1, Ordering::Relaxed);
+                if !m.payload.is_empty() {
+                    #[cfg(feature = "integration")]
+                    self.key_reads[1].fetch_add(1, Ordering::Relaxed);
+                    return Err(HubError::Invalid(format!("{what}: expected headers only")));
+                }
                 let key = m.subject.as_str().strip_prefix(stem).unwrap_or_default();
                 if key.starts_with(keys) {
                     let name = format!("doc.{unit}.{key}");
-                    match is_put(m.headers.as_ref()) {
-                        true => out.insert(name),
-                        false => out.remove(&name),
-                    };
+                    out.update(name, is_put(m.headers.as_ref()))?;
                 }
-                false
+                Ok(false)
             });
             if whole.await? {
-                return Ok(out.into_iter().collect());
+                return Ok(out.names.into_iter().collect());
             }
         }
         Err(self.conn.away(format!("{what}: no read of it was whole")))
+    }
+}
+
+struct KeyListing {
+    names: BTreeSet<String>,
+    remaining: usize,
+}
+
+impl KeyListing {
+    fn new(bytes: usize) -> Self {
+        Self {
+            names: BTreeSet::new(),
+            remaining: bytes,
+        }
+    }
+
+    // Allow for the tree's nodes and spare slots as well as the output
+    // vector while moving the names out of the tree.
+    fn charge(capacity: usize) -> usize {
+        capacity + 4 * size_of::<String>()
+    }
+
+    fn update(&mut self, name: String, put: bool) -> Result<()> {
+        if !put {
+            if let Some(old) = self.names.take(&name) {
+                self.remaining += Self::charge(old.capacity());
+            }
+        } else if !self.names.contains(&name) {
+            self.remaining = self
+                .remaining
+                .checked_sub(Self::charge(name.capacity()))
+                .ok_or_else(|| {
+                    HubError::Invalid("document key listing exceeds memory limit".into())
+                })?;
+            self.names.insert(name);
+        }
+        Ok(())
     }
 }
 
@@ -3197,6 +3447,55 @@ impl NatsHub {
 mod tests {
     use super::*;
     use futures::FutureExt;
+
+    #[test]
+    fn key_budget_tracks_only_retained_names() {
+        let name = String::from("doc.state.event.1");
+        let mut keys = KeyListing::new(KeyListing::charge(name.capacity()));
+        keys.update(name.clone(), true).unwrap();
+        keys.update(name.clone(), true).unwrap();
+        assert!(keys.update("doc.state.event.2".into(), true).is_err());
+        keys.update(name.clone(), false).unwrap();
+        keys.update(name, true).unwrap();
+        assert_eq!(keys.remaining, 0);
+    }
+
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn a_rejected_page_is_read_in_smaller_pulls_on_the_same_consumer() {
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let server = LaidOut::start(&layout, &["state"]).await;
+        let hub = server
+            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
+            .await
+            .unwrap();
+        let query = direct::Prefix::new("doc.state.rows.").unwrap();
+        for i in 0..7 {
+            hub.doc_create(&format!("doc.state.rows.{i}"), serde_json::json!(i))
+                .await
+                .unwrap();
+        }
+        let config = pull::Config {
+            deliver_policy: DeliverPolicy::LastPerSubject,
+            filter_subject: query.filter,
+            headers_only: true,
+            max_batch: 2,
+            ..Default::default()
+        };
+        let reader = hub.conn.open(&query.stream, config).await.unwrap();
+        let mut count = 0;
+        let whole = hub
+            .read_to_end(&reader, &query.stream, "listing rows", |m| {
+                assert!(m.payload.is_empty());
+                count += 1;
+                Ok(false)
+            })
+            .await
+            .unwrap();
+        assert!(whole);
+        assert_eq!(count, 7);
+    }
 
     /// Read `due` where the hub gives in turn `pulls`, each so many messages and how many
     /// are left then, and nothing after them: what came, whether it is whole, and in how

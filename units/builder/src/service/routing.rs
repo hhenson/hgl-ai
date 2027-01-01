@@ -2,6 +2,7 @@
 //! destination only eligibility matters, even if the load has changed, and
 //! for an artifact whether another builder has more of its packages by now.
 use super::*;
+mod own;
 pub(super) mod ready;
 use crate::{
     lane::{Peer, Settings, reserved_check},
@@ -33,7 +34,7 @@ enum Target<'a> {
 /// The kit keeps its pass marker private and off the wire. Only a passed
 /// copy keeps the shared request's reply binding when it names a host
 /// (kit/src/hub.rs, `saved_reply_target_keeps_the_original_binding_after_a_pass`).
-fn passed_copy(request: &Message) -> Result<bool> {
+pub(super) fn passed_copy(request: &Message) -> Result<bool> {
     let mut copy = request.clone();
     // reply_target requires a subject, but Envelope::fixed omits it from
     // the binding. The placeholder stays on this local copy.
@@ -420,7 +421,7 @@ impl Worker {
         }
         let trigger = request::trigger(b);
         let steps: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
-        let checks = b["repo"] == crate::unit::HOME;
+        let checks = b["repo"] == crate::unit::HOME && b["purpose"] != "main";
         let mut generated_checks = Vec::new();
         let mut alternate = None;
         if let Some(recipe) = &mut recipe {
@@ -1017,6 +1018,13 @@ impl Worker {
                 None,
             )
             .await?;
+        // A forwarded main retry carries a transport host. Admission has
+        // already restored the operator's original destination in the record.
+        let unaddressed = if m.body["purpose"] == "main" {
+            r["asked"]["request"]["env"]["host"].is_null()
+        } else {
+            m.env.host.is_none()
+        };
         match (local, global) {
             (Placement::MissingInputs(_), Placement::MissingInputs(_)) => {
                 not_run(h, r, MISSING_INPUT, None)
@@ -1024,12 +1032,8 @@ impl Worker {
             (Placement::InvalidSteps(_, reason), Placement::InvalidSteps(..)) => {
                 not_run(h, r, &reason, Some("invalid-request"))
             }
-            (_, Placement::Unsupported) if m.env.host.is_none() => {
-                self.end_unsupported(h, r).await?
-            }
-            (_, Placement::Away(builder, reason)) if m.env.host.is_none() => {
-                away(h, r, &builder, &reason)
-            }
+            (_, Placement::Unsupported) if unaddressed => self.end_unsupported(h, r).await?,
+            (_, Placement::Away(builder, reason)) if unaddressed => away(h, r, &builder, &reason),
             _ => bail!(NOT_ELIGIBLE),
         }
         Ok(())

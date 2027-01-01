@@ -284,7 +284,14 @@ impl Started {
             let (let_go, service) = tokio::join!(given, running.stop_in_time_unless(link.forced()));
             // While a third bridge still ends its turns, the next one stays a standby.
             if let_go.is_ok() && locks.finishing.is_some() {
-                locks.serving = None;
+                // The next one may be of a version that knows only a seat's own lock file.
+                match documents.locks.leave() {
+                    Ok(()) => locks.serving = None,
+                    Err(error) => tracing::warn!(
+                        "bridge.lock stays until the last turn has ended: a seat's file is not \
+                         taken: {error}"
+                    ),
+                }
             }
             let _ = stops.send(Stop::Alone).await;
             if !ended.await.unwrap_or(false) {
@@ -1476,7 +1483,7 @@ pub(super) mod tests {
         .await?;
         let task = json!({"repo":"demo","issue":40});
         let tree = seat::task_tree(&task, &successor.opts.host).unwrap();
-        let admission = successor.trees().await.admission(&task, &[]);
+        let admission = successor.trees().await.admission(&seat::author(&task), &[]);
         let reservation = Arc::new(lock::alone(data.path(), &tree)?.unwrap());
         let active = started.documents.sessions.register()?;
         let mut closing = active.clone();
@@ -2280,11 +2287,9 @@ pub(super) mod tests {
             .await
             .unwrap();
         lookup.reached().await;
-        assert!(
-            lock::alone(data.path(), &seat::lock(&seat).unwrap())
-                .unwrap()
-                .is_none()
-        );
+        let other = lock::SeatLocks::default();
+        let name = seat::lock(&seat).unwrap();
+        assert!(other.elsewhere(data.path(), &name).unwrap());
         lookup.open();
         rules.open();
         bridge

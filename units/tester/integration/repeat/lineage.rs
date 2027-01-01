@@ -27,7 +27,7 @@ async fn retries_of_a_stopped_fresh_run_keep_the_replaced_verdict_out_of_force()
     ov["body"]["item"]["id"] = first.clone();
     let asked = ask(&mut p, &mut service, "override.tester.v2", &ov);
     let (gate, reply) = tokio::join!(held, asked);
-    assert_eq!(reply, fresh_done(&reply));
+    assert_eq!(reply, fresh_done());
     let fresh = record(&first).await["replaced"]["by"].clone();
     let _hook = w
         .run_cancel(fresh.as_str().unwrap())

@@ -36,13 +36,13 @@ use crate::clock::{Clock, ScriptedClock, Time, whole_second_up};
 use crate::hub::held::{HeldCopy, Source};
 use crate::hub::nats::{ACK_WAIT, bucket, check_doc, check_under};
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
-    Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
-    Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
-    check_durable, check_event_filters, check_inbox_filters, check_limit, check_message_stream,
-    check_name, control_inbox_filters, covers, event_step, expiring_control_filters,
-    expiring_note_filters, first_after, gap_before, is_host, is_token, matches, needs_host,
-    reply_kind, stream_and_subject, unit_of,
+    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, EventsFence,
+    ExpectedTail, HOST_PREFIX, Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox,
+    NoteTarget, Place, ReplyTarget, Result, Revision, Revisions, Seat, SendReceipt, StreamState,
+    binding, bucket_made_again, check_durable, check_event_filters, check_inbox_filters,
+    check_limit, check_message_stream, check_name, check_reader, control_inbox_filters, covers,
+    event_step, expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host,
+    is_seat, is_token, matches, needs_host, reply_kind, stream_and_subject, unit_of,
 };
 use crate::testing::layout::DUPLICATE_WINDOW;
 use crate::way::is_late;
@@ -62,6 +62,48 @@ fn stream_of(subject: &str) -> Option<&'static str> {
         "note" => Some(NOTES),
         "req" | HOST_PREFIX => Some(REQUESTS),
         _ => None,
+    }
+}
+
+/// Whether a call can take a cut of this name: the forms of each `take_cut`.
+fn is_cut(name: &str) -> bool {
+    // A reply is named by the subject that its request is stored on. Neither
+    // [`MemoryHub::inject`] nor [`MemoryHub::unit`] checks its text, so a unit is any token
+    // and its rest any text, a colon included.
+    if let Some(of) = name.strip_prefix("reply.") {
+        return of.split_once('.').is_some_and(|(unit, _)| !unit.is_empty());
+    }
+    if let Some((point, of)) = name.split_once(':') {
+        return match point {
+            "ack" => of.split_once('/').is_some_and(|(stream, seq)| {
+                [EVENTS, NOTES, REQUESTS].contains(&stream)
+                    && seq
+                        .parse::<u64>()
+                        .is_ok_and(|n| n > 0 && n.to_string() == seq)
+            }),
+            "reader" => of.split_once('/').is_some_and(|(stream, consumer)| {
+                let parts = consumer.split_once('~');
+                parts.is_some_and(|(identity, durable)| {
+                    let identity = identity.replace('+', ".");
+                    check_reader(&identity, durable, stream).is_ok()
+                        && super::nats::consumer_name(&identity, durable) == consumer
+                })
+            }),
+            "stream" => {
+                let unit = of.strip_prefix("KV_doc_");
+                of == EVENTS || unit.is_some_and(is_token)
+            }
+            "newest" => check_under(of).is_ok(),
+            _ => false,
+        };
+    }
+    match name.split('.').next() {
+        Some("doc") => check_doc(name).is_ok(),
+        Some("note") => name
+            .strip_prefix("note.")
+            .is_some_and(|seat| is_seat(seat) || Seat::from_key(seat).is_ok()),
+        Some(kind @ ("evt" | "req")) => check_name(kind, name).is_ok(),
+        _ => false,
     }
 }
 
@@ -273,8 +315,15 @@ struct State {
     /// Positions in writes of each live value and each key's most recent purge.
     docs: BTreeMap<String, usize>,
     purged: HashMap<String, usize>,
+    /// Position in writes of the oldest record of a key that the bucket can still hold. Unlike
+    /// `purged` it keeps a deletion marker.
+    kept: HashMap<String, usize>,
     /// Watch log. A purge consumes a bucket sequence but leaves no live revision.
     writes: Vec<Write>,
+    /// The name and the value of each of them, in bytes.
+    sizes: Vec<u64>,
+    /// Stream → its bytes as a test sets them.
+    weights: HashMap<String, u64>,
     grants: Vec<(String, String)>,
     /// A request's filter, its senders, and the roles that may ask where it names them.
     only: Vec<(String, Vec<String>, Option<Vec<String>>)>,
@@ -304,6 +353,7 @@ struct State {
 /// update before it is written, and
 /// `wrote:<doc>`, after it is written and before it returns;
 /// `answer:<reply subject>`, a reply before it is stored;
+/// `stream:<stream>`, before a read of [`Hub::stream_state`];
 /// `newest:<prefix>`, before a held set ([`Hub::doc_hold`]) looks at the hub;
 /// `ack:<stream>/<seq>`, before the delivery is acknowledged;
 /// `nak:<stream>/<seq>`, before the delivery is returned;
@@ -325,6 +375,34 @@ impl Gate {
 }
 
 impl State {
+    /// The keys, records and bytes that `stream` holds, as [`StreamState`] has them.
+    fn held_by(&self, stream: &str) -> (u64, u64, u64) {
+        let mut keys: HashMap<&str, u64> = HashMap::new();
+        let (mut messages, mut bytes) = (0, 0);
+        let Some(unit) = stream.strip_prefix("KV_doc_") else {
+            for m in self.messages.iter().filter(|m| m.place.stream == stream) {
+                *keys.entry(&m.subject).or_default() += 1;
+                messages += 1;
+                bytes += (m.subject.len() + m.bytes.len()) as u64;
+            }
+            return (keys.len() as u64, messages, bytes);
+        };
+        let prefix = format!("doc.{unit}.");
+        for (i, w) in self.writes.iter().enumerate().rev() {
+            if !w.name.starts_with(&prefix) || self.kept.get(&w.name).is_some_and(|&from| i < from)
+            {
+                continue;
+            }
+            let revisions = keys.entry(&w.name).or_default();
+            if *revisions < super::nats::HISTORY as u64 {
+                *revisions += 1;
+                messages += 1;
+                bytes += self.sizes[i];
+            }
+        }
+        (keys.len() as u64, messages, bytes)
+    }
+
     // A late action on a delivery must not affect a replacement reader.
     fn current_reader(&self, consumer: &str, reader: Option<(&str, Time)>) -> bool {
         reader.is_none_or(|(stream, created)| {
@@ -363,6 +441,21 @@ impl State {
     fn known(&self, key: &(&'static str, String), now: Time) -> Option<(Place, u64)> {
         let (place, order, at) = self.once.get(key)?;
         (now < *at + DUPLICATE_WINDOW).then(|| (place.clone(), *order))
+    }
+
+    /// By the sequence and the id alone, as JetStream has it: it does not compare when the
+    /// stream was made.
+    fn ends_at(&self, expected: &ExpectedTail) -> bool {
+        let seq = self.places.get(EVENTS).copied().unwrap_or_default();
+        let last = || {
+            let mut held = self.messages.iter().rev();
+            held.find(|m| m.place.stream == EVENTS && m.place.seq == seq)
+        };
+        seq == expected.seq
+            && expected
+                .id
+                .as_ref()
+                .is_none_or(|id| last().is_some_and(|m| m.decode().is_ok_and(|m| m.env.id == *id)))
     }
 
     /// Of an event or a note.
@@ -715,8 +808,20 @@ impl MemoryHub {
     /// `reader:EVT/state~state` fails a read of that durable's state.
     /// `stream:<stream>` is a read of [`Hub::stream_state`], as `stream:KV_doc_rules`, and
     /// `newest:<prefix>` one of a held set, as `newest:doc.state.task.`.
+    ///
+    /// # Panics
+    /// Where no call can take `name`: such a cut would interrupt nothing, and its test
+    /// would pass without its case. A case with no interruption makes no cut.
+    #[track_caller]
     pub fn cut(&self, name: &str, after: usize) {
+        assert!(is_cut(name), "no call takes a cut at {name:?}");
         self.lock().cuts.push((name.to_owned(), after));
+    }
+
+    /// From now on [`Hub::stream_state`] gives `stream` these bytes, whatever it holds: a
+    /// bucket of many gigabytes, for a test.
+    pub fn weigh(&self, stream: &str, bytes: u64) {
+        self.lock().weights.insert(stream.to_owned(), bytes);
     }
 
     /// Hold the next call at `point` (see [`Gate`]) until the gate is opened.
@@ -925,6 +1030,7 @@ impl MemoryHub {
                 for w in state.writes.iter().filter(|w| w.name.starts_with(&prefix)) {
                     state.docs.remove(&w.name);
                     state.purged.insert(w.name.clone(), last);
+                    state.kept.insert(w.name.clone(), last + 1);
                 }
                 state.buckets.insert(unit.to_owned(), 0);
             } else {
@@ -1494,7 +1600,7 @@ impl MemoryClient {
         subject: &str,
         stream: &'static str,
         msg: &mut Message,
-        expected_events_tail: Option<u64>,
+        expected_events_tail: Option<ExpectedTail>,
     ) -> Result<SendReceipt> {
         let id = msg.env.id.clone();
         // What it stores is what a reader reads: an envelope that `envelope.v1` refuses is
@@ -1571,11 +1677,11 @@ impl MemoryClient {
                 },
                 None => {
                     if let Some(expected) = expected_events_tail
-                        && state.places.get(EVENTS).copied().unwrap_or_default() != expected
+                        && !state.ends_at(&expected)
                     {
                         return Err(HubError::Conflict {
                             key: subject.to_owned(),
-                            expected,
+                            expected: expected.seq,
                         });
                     }
                     let stored =
@@ -1607,6 +1713,19 @@ impl MemoryClient {
         }
         self.hub.take_cut(&subject)?;
         self.put_once(&subject, NOTES, &mut msg, None)
+    }
+
+    /// Store an event that [`Hub::publish`] takes, or the marker of a fence.
+    async fn put_event(&self, mut event: Draft) -> Result<SendReceipt> {
+        let subject = event.kind.clone();
+        if !self.hub.lock().may_write(&self.identity, &subject) {
+            return Err(State::denied(&self.identity, &subject));
+        }
+        self.hub.take_cut(&subject)?;
+        let expected = event.expected_events_tail.take();
+        let mut msg = self.message(event);
+        self.hub.pass(&format!("publish:{subject}")).await;
+        self.put_once(&subject, EVENTS, &mut msg, expected)
     }
 
     fn message(&self, draft: Draft) -> Message {
@@ -1647,9 +1766,16 @@ impl MemoryClient {
                 DocWrite::Delete(_) => {
                     state.docs.remove(name);
                     state.purged.insert(name.to_owned(), at);
+                    state.kept.insert(name.to_owned(), at);
                     (Value::Null, Revision(0))
                 }
             };
+            // A marker has no value.
+            let size = match revision {
+                Revision(0) => 0,
+                _ => value.to_string().len(),
+            };
+            state.sizes.push((name.len() + size) as u64);
             state.writes.push(Write {
                 name: name.to_owned(),
                 value,
@@ -1725,7 +1851,9 @@ impl MemoryClient {
             )));
         };
         let subject = &target.subject;
-        if unit_of(&routed) != self.hub.unit_of(&self.identity).as_deref() {
+        // A subject that names no unit is a request to none, also for an identity of none.
+        let unit = unit_of(&routed);
+        if unit.is_none() || unit != self.hub.unit_of(&self.identity).as_deref() {
             return Err(State::denied(&self.identity, subject));
         }
         let kind = match routed.strip_prefix(&format!("{HOST_PREFIX}.")) {
@@ -1962,16 +2090,8 @@ impl Hub for MemoryClient {
     }
 
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
-        check_name("evt", &event.kind)?;
-        let subject = event.kind.clone();
-        if !self.hub.lock().may_write(&self.identity, &subject) {
-            return Err(State::denied(&self.identity, &subject));
-        }
-        self.hub.take_cut(&subject)?;
-        let expected = event.expected_events_tail;
-        let mut msg = self.message(event);
-        self.hub.pass(&format!("publish:{subject}")).await;
-        self.put_once(&subject, EVENTS, &mut msg, expected)
+        event.check_event()?;
+        self.put_event(event).await
     }
 
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
@@ -2292,6 +2412,15 @@ impl Hub for MemoryClient {
         Ok(Place::new(EVENTS, seq.unwrap_or_default()))
     }
 
+    async fn events_fence(&self, marker: Draft) -> Result<EventsFence> {
+        let marker = marker.into_marker()?;
+        let kind = marker.kind.clone();
+        let before = self.stream_state(&kind).await?.created;
+        let sent = self.put_event(marker).await?;
+        let after = self.stream_state(&kind).await?.created;
+        EventsFence::at(kind, sent, before, after)
+    }
+
     /// Where units are declared, a bucket that is of none of them and was never written
     /// is a stream that the hub does not have, as the layout makes none. The operator is
     /// an identity, and no unit with a bucket.
@@ -2300,6 +2429,7 @@ impl Hub for MemoryClient {
         if !self.row_allows(&[&format!("$JS.API.STREAM.INFO.{stream}")]) {
             self.check_read(of)?;
         }
+        self.hub.pass(&format!("stream:{stream}")).await;
         self.hub.take_cut(&format!("stream:{stream}"))?;
         let state = self.hub.lock();
         let last = match stream.strip_prefix("KV_doc_") {
@@ -2314,7 +2444,12 @@ impl Hub for MemoryClient {
             }
         };
         let created = state.remade.get(&stream).copied();
+        let (keys, messages, held) = state.held_by(&stream);
+        let bytes = state.weights.get(&stream).copied().unwrap_or(held);
         Ok(StreamState {
+            keys,
+            messages,
+            bytes,
             created: created.unwrap_or(self.hub.since),
             last: last.unwrap_or_default(),
             stream,
@@ -2413,15 +2548,17 @@ impl Hub for MemoryClient {
             return Err(bucket_made_again(name));
         }
         let start = state.purged.get(name).map_or(0, |i| i + 1);
+        let at = state.writes[start..]
+            .iter()
+            .position(|w| w.name == name && w.revision == keep);
         if keep != Revision(0)
-            && let Some(at) = state.writes[start..]
-                .iter()
-                .position(|w| w.name == name && w.revision == keep)
-            && let Some(last) = state.writes[start..start + at]
-                .iter()
-                .rposition(|w| w.name == name)
+            && let Some(at) = at.map(|at| start + at)
         {
-            state.purged.insert(name.to_owned(), start + last);
+            // A marker before it goes too.
+            state.kept.insert(name.to_owned(), at);
+            if let Some(last) = state.writes[start..at].iter().rposition(|w| w.name == name) {
+                state.purged.insert(name.to_owned(), start + last);
+            }
         }
         Ok(())
     }
@@ -2995,6 +3132,149 @@ mod tests {
         assert_eq!(hub.stored().len(), 1);
     }
 
+    /// Each name is taken by the call itself, once: the check lets through what the calls
+    /// form.
+    #[tokio::test]
+    async fn a_cut_has_the_name_of_a_point_that_a_call_takes() {
+        async fn cut_once<T: std::fmt::Debug>(
+            hub: &MemoryHub,
+            name: &str,
+            call: impl AsyncFn() -> Result<T>,
+        ) {
+            hub.cut(name, 0);
+            let cut = call().await;
+            let away = matches!(cut, Err(HubError::Unreachable { .. }));
+            assert!(away, "{name}: {cut:?}");
+            let next = call().await;
+            assert!(next.is_ok(), "{name}: {next:?}");
+        }
+        let (hub, _) = MemoryHub::scripted();
+        hub.grant("a", "note.>");
+        let a = hub.connect("a");
+        let filters = ["evt.a.x".into(), "note.desk".into()];
+        let mut inbox = a.consume("worker", &filters).await.unwrap();
+
+        let event = async || a.publish(Draft::new("evt.a.x", json!({})).id("e")).await;
+        cut_once(&hub, "evt.a.x", event).await;
+        let note = async || {
+            a.send_note("desk", Draft::new("note.note", json!({})))
+                .await
+        };
+        cut_once(&hub, "note.desk", note).await;
+        for _ in 0..2 {
+            let d = inbox.next().await.unwrap().unwrap();
+            let point = format!("ack:{}", d.place());
+            cut_once(&hub, &point, async || d.nak(Duration::ZERO).await).await;
+            let d = inbox.next().await.unwrap().unwrap();
+            assert_eq!(point, format!("ack:{}", d.place()));
+            cut_once(&hub, &point, async || d.ack().await).await;
+        }
+
+        let doc = "doc.a.b.c/d=e";
+        cut_once(&hub, doc, async || a.doc_create(doc, json!(1)).await).await;
+        let held = a.doc_hold("doc.a.b.").await.unwrap();
+        cut_once(&hub, "newest:doc.a.b.", async || held.newest().await).await;
+        for (name, of) in [("stream:EVT", "evt.a.x"), ("stream:KV_doc_a", doc)] {
+            cut_once(&hub, name, async || a.stream_state(of).await).await;
+        }
+        for (name, identity, stream) in [
+            ("reader:EVT/a~worker", "a", EVENTS),
+            ("reader:NOTE/pool+b~worker", "pool.b", NOTES),
+        ] {
+            let state = async || a.reader_state(identity, "worker", stream).await;
+            cut_once(&hub, name, state).await;
+        }
+
+        // A reply has the name of the subject that its request came on.
+        hub.unit("b!", "b", false);
+        hub.unit("c:d", "c", false);
+        for (who, subject, name) in [
+            ("a", "req.a.x.y", "reply.a.x.y"),
+            ("a", "_req.a.host-a.to.x.y", "reply.a.x.y"),
+            ("a", "req.a.x!", "reply.a.x!"),
+            ("a", "req.a.x:y", "reply.a.x:y"),
+            ("a", "_req.a.host-a", "reply.a."),
+            ("b", "req.b!.x", "reply.b!.x"),
+            ("c", "req.c:d.x", "reply.c:d.x"),
+        ] {
+            let (request, body) = asked(&hub, subject);
+            let unit = hub.connect(who);
+            let answer = async || unit.answer(&request, body.clone()).await;
+            cut_once(&hub, name, answer).await;
+            assert_eq!(hub.replies().last().unwrap().1.env.kind, name);
+        }
+    }
+
+    /// A request injected on `subject`, and the body of its reply.
+    fn asked(hub: &MemoryHub, subject: &str) -> (Message, Value) {
+        let id = format!("r{}", hub.stored().len());
+        let wire = json!({
+            "env": {"kind": "req.a.x.y", "id": id, "sender": "op", "v": 1,
+                    "time": "20261217T010203Z", "reply": format!("_reply.a.op.{id}")},
+            "body": {}
+        });
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        let place = hub.inject(subject, bytes.clone());
+        let request = Message::decode(&bytes, place).unwrap();
+        (request, json!({"id": id, "ok": true}))
+    }
+
+    /// Neither the subject nor the identity has a unit: that makes them no pair.
+    #[tokio::test]
+    async fn a_request_on_a_subject_of_no_unit_is_answered_by_nobody() {
+        let (hub, _) = MemoryHub::scripted();
+        for who in ["a", "pool.b"] {
+            for subject in ["req", "req.a", "req..x", "_req.a"] {
+                let (request, body) = asked(&hub, subject);
+                let answer = hub.connect(who).answer(&request, body).await;
+                assert!(denied(&answer), "{who} {subject}: {answer:?}");
+            }
+        }
+        assert!(hub.replies().is_empty());
+    }
+
+    #[test]
+    fn a_cut_that_no_call_can_take_is_refused_by_its_name() {
+        let hub = MemoryHub::scripted().0;
+        for name in [
+            "",
+            "none",
+            "note",
+            "evt.forge",
+            "evt.forge.>",
+            "evnt.forge.pr",
+            "doc.docs",
+            "doc.docs.a..b",
+            "doc.docs.",
+            "note.",
+            "note.Desk",
+            "note.worker.impl.demo",
+            "_INBOX.a.x",
+            "reply",
+            "reply.a",
+            "reply..x",
+            "put:doc.docs.a",
+            "ack:EVT",
+            "ack:EVT/x",
+            "ack:EVT/0",
+            "ack:EVT/01",
+            "ack:EVENTS/1",
+            "reader:REQ/state~state",
+            "reader:EVT/state",
+            "reader:EVT/pool.b~worker",
+            "stream:NOTE",
+            "stream:doc_rules",
+            "newest:doc.docs.a",
+            "newest:evt.forge.",
+        ] {
+            let cut = std::panic::AssertUnwindSafe(|| hub.cut(name, 0));
+            let why = std::panic::catch_unwind(cut).expect_err(name);
+            let why = why.downcast_ref::<String>().unwrap();
+            assert!(why.contains(&format!("{name:?}")), "{why}");
+        }
+        assert!(hub.lock().cuts.is_empty());
+    }
+
     async fn note_for_desk() -> (MemoryHub, MemoryClient, Deliveries, Place) {
         let (hub, _) = MemoryHub::scripted();
         hub.grant("reader", "note.>");
@@ -3409,6 +3689,72 @@ mod tests {
         );
     }
 
+    /// hgl-ai#7651: a publish held while the stream is made again, gets the same events from
+    /// another sender and comes to the same sequence, and released once their ids are
+    /// forgotten. The sequence alone admits it as a second copy, and so would the id of a
+    /// last event that is sent again (`tail-1`). The fence refuses it.
+    #[tokio::test]
+    async fn a_fence_refuses_a_late_append_to_a_stream_made_again() {
+        let said = |id: &str| Draft::new("evt.feed.said", json!({})).id(id);
+        for fenced in [false, true] {
+            let (hub, clock) = MemoryHub::scripted();
+            let feed = hub.connect("feed");
+            let (late, seq) = if fenced {
+                feed.publish(said("tail-1")).await.unwrap();
+                let marker = Draft::new("evt.feed.fence", json!({}));
+                let fence = feed.events_fence(marker).await.unwrap();
+                (said("sent-1").expected_events_fence(&fence), fence.seq)
+            } else {
+                feed.publish(said("first-1")).await.unwrap();
+                let seq = feed.publish(said("tail-1")).await.unwrap().place.seq;
+                (said("sent-1").expected_events_tail(seq), seq)
+            };
+
+            let gate = hub.gate("publish:evt.feed.said");
+            let replace = async {
+                gate.reached().await;
+                hub.remake_stream(EVENTS);
+                feed.publish(said("sent-1")).await.unwrap();
+                let tail = feed.publish(said("tail-1")).await.unwrap().place;
+                assert_eq!(tail.seq, seq);
+                clock.advance(chrono::TimeDelta::from_std(DUPLICATE_WINDOW).unwrap());
+                gate.open();
+            };
+            let (late, ()) = tokio::join!(feed.publish(late), replace);
+            let end = feed.events_tail().await.unwrap().seq;
+            if fenced {
+                let refused = HubError::Conflict {
+                    key: "evt.feed.said".into(),
+                    expected: seq,
+                };
+                assert_eq!((late.unwrap_err(), end), (refused, seq));
+            } else {
+                assert_eq!((late.unwrap().duplicate, end), (false, seq + 1));
+            }
+        }
+    }
+
+    /// The marker is in one of the two streams, and it is not known in which.
+    #[tokio::test]
+    async fn a_stream_made_again_while_a_fence_is_taken_gives_none() {
+        let (hub, _) = MemoryHub::scripted();
+        let feed = hub.connect("feed");
+        let marker = || Draft::new("evt.feed.fence", json!({}));
+        let gate = hub.gate("publish:evt.feed.fence");
+        let replace = async {
+            gate.reached().await;
+            hub.remake_stream(EVENTS);
+            gate.open();
+        };
+        let (fence, ()) = tokio::join!(feed.events_fence(marker()), replace);
+        let refused = HubError::Conflict {
+            key: "evt.feed.fence".into(),
+            expected: 1,
+        };
+        assert_eq!(fence.unwrap_err(), refused);
+        assert_eq!(feed.events_fence(marker()).await.unwrap().seq, 2);
+    }
+
     #[tokio::test]
     async fn only_a_stream_that_has_a_state_is_made_again() {
         let (hub, _) = MemoryHub::scripted();
@@ -3422,6 +3768,33 @@ mod tests {
         }
         assert!(docs.doc_get("doc.docs.a.b").await.unwrap().is_some());
         assert_eq!(docs.stream_state("doc.docs.>").await.unwrap(), before);
+    }
+
+    /// The hub on NATS refuses this purge, so it is not in the suite.
+    #[tokio::test]
+    async fn a_purge_takes_the_revisions_and_the_marker_before_it() {
+        let (hub, _) = MemoryHub::scripted();
+        let docs = hub.connect("docs");
+        let name = "doc.docs.a";
+        let held = async || {
+            let state = docs.stream_state(name).await.unwrap();
+            (state.created, (state.keys, state.messages, state.bytes))
+        };
+        // The name, and a value of one digit; a marker is the name alone.
+        let (name_len, whole) = (name.len() as u64, name.len() as u64 + 1);
+        let first = docs.doc_create(name, 1.into()).await.unwrap();
+        assert_eq!(held().await.1, (1, 1, whole));
+        docs.doc_delete(name, first).await.unwrap();
+        assert_eq!(held().await.1, (1, 1, name_len));
+        let again = docs.doc_create(name, 2.into()).await.unwrap();
+        let (created, figures) = held().await;
+        assert_eq!(figures, (1, 2, name_len + whole));
+        docs.doc_purge_before(name, again, created).await.unwrap();
+        assert_eq!(held().await.1, (1, 1, whole));
+        let last = docs.doc_update(name, 3.into(), again).await.unwrap();
+        assert_eq!(held().await.1, (1, 2, 2 * whole));
+        docs.doc_purge_before(name, last, created).await.unwrap();
+        assert_eq!(held().await.1, (1, 1, whole));
     }
 
     #[tokio::test]

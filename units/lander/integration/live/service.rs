@@ -252,9 +252,14 @@ impl Fleet {
 
     /// Its clock tells when a loop waits to try again after an error.
     pub async fn watched(work: Work) -> Result<(Self, MemoryHub, Arc<Idle>)> {
+        Self::watched_for(work, RETRY).await
+    }
+
+    /// Its clock tells when a loop waits for just this many seconds.
+    pub async fn watched_for(work: Work, wait: u32) -> Result<(Self, MemoryHub, Arc<Idle>)> {
         let clock = ScriptedClock::at_epoch();
         let idle = Arc::new(Idle::default());
-        let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
+        let hub = memory(Watched(clock.clone(), seconds(wait), idle.clone()));
         let of = hub.clone();
         let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
         let fleet = Self::new(connect, clock, work).await?;
@@ -272,9 +277,19 @@ impl Fleet {
 
     /// Have the lander write the marks that name each task.
     pub fn scoped(&self) -> Result<()> {
+        self.lander("write_scoped=true")
+    }
+
+    /// The same, and v9 for a repository train of one.
+    pub fn scoped_one(&self) -> Result<()> {
+        self.lander("write_scoped=true\nwrite_v9_repositories=['demo']")
+    }
+
+    /// Put these lines first in `[lander]`.
+    pub fn lander(&self, lines: &str) -> Result<()> {
         let file = self.dir.path().join("host.toml");
         let text = std::fs::read_to_string(&file)?;
-        let text = text.replacen("[lander]\n", "[lander]\nwrite_scoped=true\n", 1);
+        let text = text.replacen("[lander]\n", &format!("[lander]\n{lines}\n"), 1);
         Ok(std::fs::write(&file, text)?)
     }
 
@@ -465,7 +480,11 @@ pub(super) fn saved(hub: &MemoryHub) -> bool {
 }
 
 /// Run the landing loops until `done`, then drop them as a crash would.
-pub(super) async fn until(lander: &Lander, hub: &MemoryHub, done: impl Fn(&MemoryHub) -> bool) {
+pub(super) async fn until(
+    lander: &Arc<Lander>,
+    hub: &MemoryHub,
+    done: impl Fn(&MemoryHub) -> bool,
+) {
     tokio::select! {
         biased;
         () = hub.until(done) => {}
@@ -479,7 +498,7 @@ const WAITS: usize = 50;
 /// [until], where each wait after an error is over at once.
 async fn retried(
     fleet: &Fleet,
-    lander: &Lander,
+    lander: &Arc<Lander>,
     hub: &MemoryHub,
     idle: &Idle,
     done: impl Fn(&MemoryHub) -> bool,
@@ -1061,6 +1080,24 @@ async fn a_lander_stopped_at_any_other_write_still_lands_once() -> Result<()> {
     Ok(())
 }
 
+/// Hold the first dispatch document write after Git moved main. Arm
+/// the next barrier before resuming a worker on another runtime thread.
+async fn after_push(fleet: &Fleet, hub: &MemoryHub) -> Result<()> {
+    let point = format!("put:{KEY}");
+    let mut refresh = hub.gate(&point);
+    loop {
+        refresh.reached().await;
+        if saved(hub) && fleet.on(MAIN).await? != fleet.rig.staged.main {
+            let latest = fleet.hub("lander").doc_get(KEY).await?.unwrap();
+            assert_eq!(latest.value["attempt"]["state"], "Dispatched");
+            return Ok(());
+        }
+        let next = hub.gate(&point);
+        refresh.open();
+        refresh = next;
+    }
+}
+
 /// The lander is gone after the push, before it saved that it landed, and
 /// again before the outcome is stated.
 #[tokio::test]
@@ -1071,18 +1108,7 @@ async fn a_push_whose_answer_or_outcome_was_lost_is_settled_from_git() -> Result
     fleet.ask("coordinator", fleet.landing()).await?;
     tokio::select! {
         biased;
-        done = async {
-            hub.until(saved).await;
-            // The first lease refresh after the push.
-            loop {
-                let refresh = hub.gate(&format!("put:{KEY}"));
-                refresh.reached().await;
-                if fleet.on(MAIN).await? != fleet.rig.staged.main {
-                    return Ok::<_, anyhow::Error>(());
-                }
-                refresh.open();
-            }
-        } => done?,
+        done = after_push(&fleet, &hub) => done?,
         ended = lander.work() => panic!("{ended:?}"),
     }
     let merge = fleet.on(MAIN).await?;
@@ -3475,7 +3501,7 @@ async fn a_new_lease_length_acts_on_the_running_lander_and_is_shown() -> Result<
     Ok(())
 }
 
-async fn health(fleet: &Fleet) -> Result<String> {
+pub(super) async fn health(fleet: &Fleet) -> Result<String> {
     let health = Draft::new("req.lander.health", json!({}));
     let until = fleet.clock.now() + seconds(300);
     let answer = fleet.hub("operator").request(health, until).await?;
@@ -3743,5 +3769,134 @@ async fn an_atomic_push_to_a_missing_forge_reports_no_url() -> Result<()> {
         "{message}"
     );
     assert!(!message.contains("private-missing"));
+    Ok(())
+}
+
+/// The first repository needs a cold page for its visit. Keep that read
+/// suspended through the other repository's gate, dispatch and atomic push.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_repository_does_not_delay_a_push_and_restart_settles_it_once() -> Result<()> {
+    use hgl_ai_lander::{history::History, settings::Figures};
+
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    Fleet::rows(
+        fleet.dir.path(),
+        "[github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n[github.gate.cold]\ntier3_paths=[]\n",
+    )?;
+    fleet.figures("repository_rounds=2")?;
+    let own = fleet.hub("lander");
+    let figures = Figures {
+        page_bytes: 1,
+        evidence_head_pages: 1,
+        evidence_batch: 1,
+        ..Figures::default()
+    };
+    let mut history = History::open(own.clone(), &figures).await?;
+    let forge = fleet.hub("forge");
+    let open = Draft::new("evt.forge.pr", json!({"kind":"pull-request-opened"})).about(About {
+        repo: Some("cold".into()),
+        pr: Some(34),
+        ..Default::default()
+    });
+    let place = forge.publish(open).await?.place;
+    history
+        .take(&own.read_at(&place).await?.unwrap(), &figures)
+        .await?;
+    let head = own.doc_get(EVIDENCE).await?.unwrap().value;
+    let id = head["pages"][0].as_str().unwrap();
+    let next = forge
+        .publish(Draft::new("evt.forge.comment", json!({})).about(About {
+            repo: Some("cold".into()),
+            issue: Some(12),
+            ..Default::default()
+        }))
+        .await?
+        .place;
+    history
+        .take(&own.read_at(&next).await?.unwrap(), &figures)
+        .await?;
+    drop(history);
+
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let cold = hub.gate(&format!("get:doc.lander.evidence.page.{id}"));
+    let act = async {
+        cold.reached().await;
+        // Arm the first barrier before the request can trigger dispatch.
+        let ((), reply) = tokio::try_join!(biased;
+            after_push(&fleet, &hub),
+            fleet.ask("coordinator", fleet.landing()),
+        )?;
+        assert_eq!(reply.state, Said::Accepted);
+        assert_eq!(attempts(&fleet.rig.primary).len(), 1);
+        assert!(stated(&hub, LANDED).is_empty());
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = act => result?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    running.stop().await?;
+    drop(lander);
+    fleet.clock.advance(seconds(600));
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    until(&lander, &hub, landed).await;
+    running.stop().await?;
+    assert_eq!(attempts(&fleet.rig.primary).len(), 1);
+    let events = stated(&hub, LANDED);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        fleet.on(MAIN).await?,
+        events[0].body["merge"]["merge_commit"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_held_lease_leaves_the_only_round_free_for_another_repository() -> Result<()> {
+    let clock = ScriptedClock::at_epoch();
+    let waiting = Arc::new(Idle::default());
+    // Only the other holder's lease expires at this instant.
+    let ttl = seconds(197);
+    let hub = memory(Watched(clock.clone(), ttl, waiting.clone()));
+    let of = hub.clone();
+    let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
+    let fleet = Fleet::new(connect, clock, Work::Pass).await?;
+    Fleet::rows(
+        fleet.dir.path(),
+        "[github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n[github.gate.busy]\ntier3_paths=[]\n",
+    )?;
+    fleet.figures("repository_rounds=1")?;
+    let held = hgl_ai_kit::lock_acquire(
+        fleet.hub("lander"),
+        "doc.lander.dispatch.busy",
+        "other",
+        ttl,
+    )
+    .await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let act = async {
+        waiting.notified().await;
+        let reply = fleet.ask("coordinator", fleet.landing()).await?;
+        assert_eq!(reply.state, Said::Accepted);
+        hub.until(landed).await;
+        assert!(held.release().await?);
+        hub.until(|h| {
+            h.writes().iter().any(|w| {
+                w.name == "doc.lander.dispatch.busy"
+                    && w.value["_lease"]["holder"]
+                        .as_str()
+                        .is_some_and(|holder| holder != "other")
+            })
+        })
+        .await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = act => result?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    running.stop().await?;
     Ok(())
 }

@@ -1,5 +1,5 @@
 //! The program: the service with `serve`, else one command of `command.rs`.
-use crate::{BesideReads, Projector, Shown, redact::single_line};
+use crate::{BesideReads, HostVersion, Projector, Shown, redact::single_line};
 use anyhow::{Context, Result};
 use hgl_ai_kit::{
     Check, UtcClock,
@@ -22,13 +22,29 @@ struct Settings {
     usual_durations: Option<Value>,
     /// The same.
     beside_reads_per_second: Option<Value>,
+    /// setting: 7200 | no | move: service handoff wait #7284
+    handoff_seconds: Option<Value>,
     rebuild_attempts: Option<Value>,
+    /// As `usual_durations`.
+    ///
+    /// setting: 1 | no | move: version of doc.state.host until its readers take v2 #7995
+    host_version: Option<Value>,
     /// How long the service waits for the hub's answer to one write or read.
     answer_for: Option<Value>,
 }
 impl Settings {
     fn load(ctx: &Ctx) -> Result<Self> {
         Ok(settings::load_from(&ctx.host_file()?, "state")?)
+    }
+    fn handoff(&self) -> Result<chrono::Duration> {
+        let seconds = match &self.handoff_seconds {
+            None => 7200,
+            Some(v) => v
+                .as_i64()
+                .filter(|n| (1..=86400).contains(n))
+                .context("[state]: handoff_seconds must be a whole number from 1 to 86400")?,
+        };
+        Ok(chrono::Duration::seconds(seconds))
     }
     fn shown(&self) -> Result<Shown> {
         number(&self.usual_durations, "usual_durations", Shown::new)
@@ -55,6 +71,9 @@ impl Settings {
     fn beside(&self) -> Result<BesideReads> {
         let name = "beside_reads_per_second";
         number(&self.beside_reads_per_second, name, BesideReads::new)
+    }
+    fn hosts(&self) -> Result<HostVersion> {
+        number(&self.host_version, "host_version", HostVersion::new)
     }
 }
 
@@ -89,7 +108,9 @@ impl Command for Program {
                         .shown()
                         .and_then(|_| settings.beside())
                         .and_then(|_| settings.attempts())
+                        .and_then(|_| settings.handoff())
                         .and_then(|_| settings.answer_for())
+                        .and_then(|_| settings.hosts())
                     {
                         Ok(_) => Check::ok("settings", "[state.hub] loaded"),
                         Err(error) => Check::fail(
@@ -139,13 +160,15 @@ impl Command for Program {
                     let settings = Settings::load(ctx)?;
                     let cfg = &settings.hub;
                     let (shown, beside) = (settings.shown()?, settings.beside()?);
+                    let limit = settings.handoff()?;
                     let attempts = settings.attempts()?;
+                    let hosts = settings.hosts()?;
                     let clock = Arc::new(UtcClock);
                     let (key, wait) = (cfg.credential_path()?, settings.answer_for()?);
                     let hub = NatsHub::connect_waiting(&cfg.url, &key, clock, wait).await?;
-                    let projector = Projector::configured_with_attempts(shown, beside, attempts);
-                    let running = crate::start_with(Arc::new(hub), projector).await?;
-                    running.join().await?;
+                    let projector = Projector::configured_with_attempts(shown, beside, attempts)
+                        .with_hosts(hosts);
+                    crate::serve(Arc::new(hub), projector, limit, stops()?).await?;
                     return Ok(Done::new(Value::Null, ""));
                 }
                 // In a control seat's turn there may be no host file: it is read only
@@ -154,6 +177,20 @@ impl Command for Program {
                 crate::command::run(hub.as_ref(), &ctx.args).await
             })
     }
+}
+
+#[cfg(unix)]
+fn stops() -> Result<impl futures::Stream<Item = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let term = signal(SignalKind::terminate())?;
+    Ok(futures::stream::unfold(term, |mut term| async move {
+        term.recv().await.map(|()| ((), term))
+    }))
+}
+
+#[cfg(not(unix))]
+fn stops() -> Result<impl futures::Stream<Item = ()>> {
+    Ok(futures::stream::pending())
 }
 
 fn run_health(cmd: &dyn Command, ctx: &Ctx) -> Result<Done> {
@@ -367,11 +404,25 @@ mod tests {
             &["0", "-3", "10001", "1.5", "\"many\"", "[]"],
         );
         only_the_service_reads(
+            "handoff_seconds",
+            Settings::handoff,
+            chrono::Duration::hours(2),
+            ("30", chrono::Duration::seconds(30)),
+            &["0", "-3", "86401", "1.5", "\"many\"", "[]"],
+        );
+        only_the_service_reads(
             "answer_for",
             Settings::answer_for,
             Duration::from_secs(60),
             ("\"2m\"", Duration::from_secs(120)),
             &["60", "\"5s\"", "\"601s\"", "\"many\"", "[]"],
+        );
+        only_the_service_reads(
+            "host_version",
+            Settings::hosts,
+            HostVersion::V1,
+            ("2", HostVersion::V2),
+            &["0", "-1", "3", "1.5", "\"v2\"", "[]"],
         );
     }
 

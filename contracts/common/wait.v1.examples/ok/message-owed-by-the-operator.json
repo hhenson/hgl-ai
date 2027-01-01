@@ -1,0 +1,17 @@
+{
+  "item": {
+    "message": {
+      "id": "evt-0022-7c1e"
+    }
+  },
+  "on": "unnamed",
+  "says": "The lander cannot finish message evt-0022-7c1e and holds what comes after it.",
+  "owed_by": {
+    "operator": {}
+  },
+  "since": "20270101T090000Z",
+  "until": "20270101T100000Z",
+  "then": "alarm",
+  "tries": 5,
+  "way": "hgl-ai land override skip evt-0022-7c1e --reason TEXT"
+}

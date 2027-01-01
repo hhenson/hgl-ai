@@ -162,7 +162,7 @@ impl Lander {
                 "train visit changed during isolation"
             );
         }
-        let made = self.history.lock().await.made();
+        let made = self.evidence.read().made();
         let main = &gate.members[0].staged.main;
         ensure!(
             remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() == Some(main),
@@ -395,10 +395,21 @@ mod tests {
         );
         record["tests"] = json!(null);
         record["errors"] = json!([]);
-        record["steps"][1]["reason"] = json!("exit code 101");
+        record["steps"][1]["exit"] = json!(101);
+        record["steps"][1]["reason"] = json!("command failed");
+        assert_eq!(
+            plan::TrainFailure::told(&[(&failed, record.clone())], &ask, ""),
+            format!("{failed}: step test: command failed")
+        );
+        record["steps"][1]["reason"] = json!(null);
+        assert_eq!(
+            plan::TrainFailure::told(&[(&failed, record.clone())], &ask, ""),
+            format!("{failed}: step test: exit code 101")
+        );
+        record["steps"][1]["exit"] = json!(null);
         assert_eq!(
             plan::TrainFailure::told(&[(&failed, record)], &ask, ""),
-            format!("{failed}: step test: exit code 101")
+            format!("{failed}: step test: no reason or exit code recorded")
         );
         assert_eq!(
             plan::TrainFailure::told(&[(&failed, json!({}))], &ask, ""),

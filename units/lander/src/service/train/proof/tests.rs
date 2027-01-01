@@ -289,7 +289,7 @@ async fn an_oversized_late_arrival_leaves_an_independent_green_gate_intact() -> 
     let mut cache = BTreeMap::new();
     let mut scan = Scan::new(&mut cache, &queued);
     let failures = scan
-        .paths(&mut merges, &async || Ok(()), async |merge: &Merges| {
+        .paths(&mut merges, &|| async { Ok(()) }, async |merge: &Merges| {
             if merge.head == oversized.head {
                 return Err(crate::standing::fails(
                     1,
@@ -311,8 +311,8 @@ async fn an_oversized_late_arrival_leaves_an_independent_green_gate_intact() -> 
         &scene.gate.members,
         &[],
         &mut scan,
-        async || Ok(()),
-        async |_, _, _| Ok(false),
+        || async { Ok(()) },
+        async |_: &str, _: &str, _: bool| Ok(false),
     )
     .await?;
     assert!(wait.excluded.contains_key(&later.request));
@@ -933,9 +933,11 @@ async fn an_exhausted_train_reports_the_hold_without_sending() -> Result<()> {
     assert!(
         why.contains("1 extra builds on main")
             && why.contains("next step takes 1 more")
-            && why.contains("figures.red_builds is 1"),
+            && why.contains("figures.red_builds is 1")
+            && why.contains("hgl-ai rules set lander.figures.red_builds 2 --reason TEXT"),
         "{why}"
     );
+    assert_eq!(train.held, Some(Held::new(1, 1, 1)));
     Ok(())
 }
 

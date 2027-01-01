@@ -10,12 +10,13 @@ use std::time::Duration;
 
 /// What to keep of a build that starts anew elsewhere, besides what was asked. The rest is
 /// of the former attempt.
-pub(super) const KEPT: [&str; 14] = [
+pub(super) const KEPT: [&str; 15] = [
     "asked_order",
     "reservation_parent",
     "reservation_ended",
     "ready_main",
     "started_at",
+    "rank",
     "admitted",
     "openings",
     "landing",
@@ -333,34 +334,47 @@ impl Worker {
             }
             return Ok(());
         }
-        // A release that has chosen its packages is of those very builds, which are only there.
-        if !row["packed"].is_null() {
-            return Ok(());
-        }
         // An earlier attempt here, before the build moved away, must be over.
         if self.active.lock().unwrap().contains_key(id) || self.held_beside(id) || self.kept.has(id)
         {
             return Ok(());
         }
         // Neither needs a builder that could run it.
-        let by = self.superseded(hub, &row).await?;
-        let over = by.is_some() || self.task_over(hub, &row).await?;
+        let ended = match self.superseded(hub, &row).await? {
+            Some(by) => Some((superseded::reason(&by), Some(by), Some("ended"))),
+            None => match self.replaced_landing(hub, &row).await? {
+                Some(by) => Some((landing::replaced_reason(&by), Some(by), None)),
+                None if self.task_over(hub, &row).await? => {
+                    Some((TASK_OVER.into(), None, Some("ended")))
+                }
+                None => None,
+            },
+        };
+        let over = ended.is_some();
+        // A release that has chosen its packages is of those very builds, which are only there.
+        if !over && !row["packed"].is_null() {
+            return Ok(());
+        }
         if !over && sdk_mismatch(&row, here) {
             return Ok(());
         }
         let resolved = resolved(&row);
         let mut r = self.initial(hub, id, row["asked"].clone());
-        if !over && row["ready_placement"].is_string() {
+        let budget = match over {
+            true => None,
+            false => self.budget_for(hub, &row).await?,
+        };
+        if !over && (accepted::is_placed(&row) || budget.is_some()) {
             let request = &row["asked"]["request"];
             let choice = self
-                .choose_ready(hub, request, &resolved, For::Recovery)
+                .choose_ready(hub, &row, &resolved, For::Recovery, budget.as_ref())
                 .await?;
             if choice["host"] != here {
                 return Ok(());
             }
-            self.verify_ready(hub, &request["body"], &resolved, For::Recovery)
+            self.verify_ready(hub, request, &resolved, For::Recovery, budget.as_ref())
                 .await?;
-            r["ready_placement"] = choice["reason"].clone();
+            r[accepted::reason_key(&row)] = choice["reason"].clone();
         } else if !over {
             match self.takeover(hub, &row, None).await? {
                 None => return Ok(()),
@@ -375,19 +389,15 @@ impl Worker {
             }
         }
         carry_attempt(hub, &row, &mut r, resolved, false);
-        if over {
-            if row["ready_placement"].is_string() {
-                r["ready_placement"] = row["ready_placement"].clone();
+        if let Some((why, by, cause)) = ended {
+            if accepted::is_placed(&row) {
+                let key = accepted::reason_key(&row);
+                r[key] = row[key].clone();
             }
-            let why = match by {
-                Some(by) => {
-                    let why = superseded::reason(&by);
-                    r["superseded_by"] = by.into();
-                    why
-                }
-                None => TASK_OVER.into(),
-            };
-            not_run(hub, &mut r, &why, Some("ended"));
+            if let Some(by) = by {
+                r["superseded_by"] = by.into();
+            }
+            not_run(hub, &mut r, &why, cause);
         }
         // On a first visit there is no old attempt here. Any files may
         // already belong to a direct transfer that won during placement.

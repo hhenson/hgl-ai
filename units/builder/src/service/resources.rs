@@ -262,20 +262,21 @@ impl Following {
             let applied = figures::live(&lane.cfg.resources, &section, &lane.cfg.host).and_then(
                 |(cfg, unknown)| {
                     let tests = test_slots(&section, &lane.cfg.host)?;
-                    let policy = queue::policy::Policy::read(&section, &lane.cfg.host)?;
+                    let ranks = rank::Order::read(&section, &lane.cfg.host)?;
                     let artifacts = figures::artifacts(&cfg)?;
                     let (mut operating, waits) = crate::operating::Rules::parse(&section, &lane.cfg.host)?;
                     operating.peer_slots.retain(|peer, _| lane.cfg.peers.contains_key(peer));
                     lane.cfg.waits.apply_rules(waits, || {
                         if let Some(pool) = pool {
                             pool.adjust(&cfg)?;
+                            pool.set_order(ranks.clone());
                         } else {
                             let rules = figures::Rules::unpooled(&cfg);
                             *lane.serial_jobs.write().unwrap() = rules;
                         }
                         apply_resource_limit(&lane, figures::resource_store(&cfg));
                         lane.artifact_limit.set(artifacts);
-                        slots.configure(cfg.slots.unwrap_or(cfg.concurrency.max(1)), tests, policy);
+                        slots.configure(cfg.slots.unwrap_or(cfg.concurrency.max(1)), tests, ranks);
                         lane.operating.set(operating);
                         Ok(())
                     })?;
@@ -307,6 +308,12 @@ impl Following {
                 (name, operating.peer_slots.get(name).copied().unwrap_or(peer.slots).max(1))
             }).collect();
             active["peer_slots"] = json!(peer_slots);
+            if !operating.cargo_incremental.is_empty() {
+                active["cargo_incremental"] = json!(operating.cargo_incremental);
+            }
+            if !operating.rust_seed_gib.is_empty() {
+                active["rust_seed_gib"] = json!(operating.rust_seed_gib);
+            }
             if let Some(remote) = &lane.cfg.remote {
                 active["probe_ms"] = json!(operating.probe_ms.unwrap_or(remote.lan.probe_ms));
             } else {

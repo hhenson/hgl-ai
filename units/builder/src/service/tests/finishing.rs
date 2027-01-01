@@ -231,7 +231,7 @@ async fn a_start_forgets_the_wish_to_end_a_build_that_has_ended() {
     assert!(old.take(THIRD).unwrap());
     for id in [FIRST, SECOND, THIRD] {
         save(&h, id, "running").await;
-        worker.ask_end(h.as_ref(), id).await.unwrap();
+        worker.ask_end(h.as_ref(), id, None).await.unwrap();
     }
     state(&h, SECOND, "pass").await;
     let _beside = begin(&worker, &h).await;
@@ -322,7 +322,7 @@ async fn no_build_starts_until_the_commands_of_a_killed_process_are_ended() {
     let beside = begin(&worker, &h).await;
     let end = Cancel::default();
     let task = Some(("demo".to_owned(), 1));
-    let mut waits = Box::pin(worker.slots.both(1, Turn::Asked, task, &end));
+    let mut waits = Box::pin(worker.slots.both(1, rank::of("iterate"), task, &end));
     let check = async {
         let ending = worker.beside.leaving.lock().await;
         drop(old);
@@ -357,7 +357,7 @@ async fn a_recovery_that_nobody_waits_for_keeps_the_places_closed_until_it_has_f
     }
     drop(recovery);
     let end = Cancel::default();
-    let mut waits = Box::pin(worker.slots.both(1, Turn::Asked, None, &end));
+    let mut waits = Box::pin(worker.slots.both(1, rank::of("iterate"), None, &end));
     let mut ended = Box::pin(worker.recovery_ended());
     assert!(waits.as_mut().now_or_never().is_none());
     assert!(ended.as_mut().now_or_never().is_none());
@@ -441,7 +441,7 @@ async fn more_builds_of_others_than_places_let_none_start_until_enough_have_ende
         places.beside(Some(task.clone())),
     );
     let end = Cancel::default();
-    let mut waits = Box::pin(places.both(1, Turn::Asked, task, &end));
+    let mut waits = Box::pin(places.both(1, rank::of("iterate"), task, &end));
     assert!(waits.as_mut().now_or_never().is_none());
     drop(first);
     assert!(waits.as_mut().now_or_never().is_none());
@@ -454,10 +454,13 @@ async fn no_build_starts_while_the_roots_are_replaced() {
     let places = queue::Places::new(2);
     let end = Cancel::default();
     let task = |n: u64| Some(("demo".to_owned(), n));
-    let runs = places.both(1, Turn::Asked, task(1), &end).await.unwrap();
+    let runs = places
+        .both(1, rank::of("iterate"), task(1), &end)
+        .await
+        .unwrap();
     let stopped = places.pause();
     assert!(stopped.idle().now_or_never().is_none());
-    let mut waits = Box::pin(places.both(2, Turn::Asked, task(2), &end));
+    let mut waits = Box::pin(places.both(2, rank::of("iterate"), task(2), &end));
     assert!(waits.as_mut().now_or_never().is_none());
     drop(runs);
     stopped.idle().await;

@@ -1,2 +1,5 @@
 # unit	name	default	source	live	reason	reader
+kit	bucket_gb	10	service	file	hub: bucket size warning	kit/service/bucket:Count
+kit	bucket_keys	150000	service	file	hub: bucket size warning	kit/service/bucket:Count
 kit	create_for	60s	service	file	hub: reader creation deadline	kit/hub/nats:Every
+kit	return_after_s	2	service	file	move: shared timing #7665	kit/service/standby:Count

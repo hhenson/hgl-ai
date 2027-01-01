@@ -38,10 +38,14 @@ mod follow_check;
 mod layers;
 #[path = "lines/mod.rs"]
 mod lines;
+#[path = "main_failure/mod.rs"]
+mod main_failure;
 #[path = "main_moved/mod.rs"]
 mod main_moved;
 #[path = "overridden/mod.rs"]
 mod overridden;
+#[path = "passed/mod.rs"]
+mod passed;
 #[path = "pin/mod.rs"]
 mod pin;
 #[path = "platform/mod.rs"]
@@ -518,6 +522,7 @@ impl Fixture {
         service::sent(&mut note);
         note["body"]["head"] = json!(self.head());
         note["body"]["build"] = build.clone();
+        note["body"]["unit"] = json!("repository");
         let env = note["env"].as_object_mut().unwrap();
         env.remove("to");
         env.insert("to_parts".into(), j["seat"].clone());
@@ -1456,6 +1461,10 @@ fn only_a_release_pass_at_the_clean_pushed_head_makes_ready_without_a_model() {
         assert!(text.contains(SAID), "{text}");
         assert_eq!(text.lines().nth(2), Some("Sooner."), "{text}");
         assert_eq!(sent["body"]["headline"], "Sooner.");
+        assert_eq!(
+            sent["body"]["tested"],
+            json!({"run":"20261218-164000-5d3e7a","build":build})
+        );
         assert!(ready.get("run").is_none());
     }
     assert_eq!(f.run.runs().len(), 1);

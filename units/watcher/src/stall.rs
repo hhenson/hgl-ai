@@ -63,12 +63,12 @@ impl Stall {
     }
 }
 
-/// New reader stalls use v4. Existing stalls and persisted outbox entries keep v2.
+/// Choose the version by kind, including for events recovered from the outbox.
 pub(crate) fn contract(body: &Value) -> (&'static str, u32) {
-    if body["kind"] == "reader_stopped" {
-        ("evt.watcher.stall.v4", 4)
-    } else {
-        ("evt.watcher.stall.v2", 2)
+    match body["kind"].as_str() {
+        Some("turns_at_limit" | "test_queue_idle") => ("evt.watcher.stall.v6", 6),
+        Some("reader_stopped") => ("evt.watcher.stall.v4", 4),
+        _ => ("evt.watcher.stall.v2", 2),
     }
 }
 

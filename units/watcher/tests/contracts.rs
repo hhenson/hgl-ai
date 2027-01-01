@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 mod inputs;
 use inputs::CONTRACTS;
 
-const UNITS: [&str; 8] = [
+const UNITS: [&str; 9] = [
     "common",
     "deploy",
     "watcher",
@@ -28,6 +28,7 @@ const UNITS: [&str; 8] = [
     "state",
     "bridge",
     "usage",
+    "tester",
 ];
 
 fn staged() -> OwnedDir {
@@ -53,8 +54,7 @@ fn example(path: &str) -> Value {
     serde_json::from_str(&CONTRACTS[path]).unwrap()
 }
 
-/// Every consumed tick example (good accepted, bad refused), and every `evt.watcher.stall.v2`
-/// published on a tick is validated against its schema by the kit player.
+/// The kit player checks consumed events and validates every published stall.
 #[tokio::test]
 async fn the_service() {
     let dir = staged();
