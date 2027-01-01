@@ -501,7 +501,7 @@ impl TurnHandler<'_> {
         if let Some(why) = j.silent() {
             anyhow::bail!(why);
         }
-        ensure!(!j.escalated(), crate::escalate::NO_NOTE);
+        ensure!(!j.escalated() && !j.main_failed(), crate::escalate::NO_NOTE);
         let no_note = if crate::said::closed(j) {
             crate::said::NO_NOTE_CLOSED
         } else {

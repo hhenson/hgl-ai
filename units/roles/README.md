@@ -16,7 +16,7 @@ delivery and any Ready provenance. Follow emits no turn or build request.
 `roles turn --request FILE --json` runs one implementor, reviewer or test writer turn, or an
 architect's turn for one sign-off, or a designer's for one read of a contract
 change, or for a worker's lines for a context layer, or the controller's for one
-escalation, or the triage seat's for one pass over a repository's issues, or the
+escalation or one failure of main, or the triage seat's for one pass over a repository's issues, or the
 turn of any of the first three control seats for the owner's words, or its last
 turn on a task, or the deputy's, which answers the owner in a thread or says what matters in
 an event, or a debugger's for one failed build or test run. The bridge supplies the binding,
@@ -231,7 +231,8 @@ the bridge's endpoint or token. Without the flag nothing is asked.
 | last turn of a control seat | false | null | `new` or `resume`, or `none` where no model runs |
 
 A `note.distil` names no task, so its turn has no number and no `--prepared-v1`.
-The same holds for the owner's words that name none, and for each turn of the deputy.
+The same holds for the owner's words that name none, for the controller's turn for a
+failure of main, and for each turn of the deputy.
 
 Only an `accepted` that repeats the request lets the turn go on. Then come
 the merge of `main`, the launch and the round end. A close sends its lines
@@ -682,9 +683,10 @@ Anything else is refused here with its reason. Events go out with
 `hgl-ai note send`, and none from a controller's turn. The prompt names the
 commands of the row. The turns of a control seat so far are an architect's
 sign-off and its turn for a layer's lines, a designer's contract read, a
-controller's escalation, the turn of each of them for the owner's words, the
+controller's escalation and its turn for a failure of main, the turn of each of them for the owner's words, the
 last turn of each on a task, a triage pass, and the deputy's. The turn for a layer's
-lines, the triage pass and the deputy's turn have the relay without the flag. The owner's words that name no
+lines, the triage pass, the deputy's turn and the controller's for a failure of main have
+the relay without the flag. The owner's words that name no
 task come without the flag too, and have no relay.
 
 Where the bridge gives no line within `relay_answer`:
@@ -1089,6 +1091,24 @@ session, and the note. The run acts through the relay. `note send` is refused:
 state would show the word "blocked" in place of the escalation's reason. Its
 last words are the finding, which goes out as `summary` of the turn's record.
 The turn itself returns the run's usage and what it asked the owner.
+
+## A failure of main
+
+A controller's turn without a topic takes one `note.main-failure.v1` from the
+coordinator (#8300, `src/main_failure.rs`; `contracts/README.md`, "The controller's note
+of a failure"). `to` names the seat. `about` has `repo`, `head` and, as `step`, the
+coordinator's decision, and no issue or pull request. The note's ID is `note-` and the
+decision's. Anything else is refused, as is a text over the contract's 8192 characters.
+
+It runs as an escalation does: no tree, no round end, no handoff, an empty private
+directory and cap's `seat` profile. The session is always a new one, kept under the note's
+`seq`, as in the turn for a layer's lines. The turn's record, usage and failure name no task
+and no binding.
+
+The prompt has `skills/main-failure.md`, the commands of the relay, the controller's text
+rules and the note. The turn has the relay's row of the controller but for
+`req.coordinator.again`, which is refused: there is no escalation. `note send` is refused
+too. The run's last words are the finding, the `summary` of the turn's record.
 
 ## The owner's words to a control seat
 

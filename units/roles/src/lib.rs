@@ -28,6 +28,7 @@ mod launch;
 mod limits;
 mod lines;
 mod links;
+mod main_failure;
 mod merge_again;
 mod merge_loss;
 mod note_checks;
@@ -367,7 +368,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             }
             let j = j.expect("a model's turn");
             // Without a number the bridge asks for no `prepared`. It still serves the run.
-            let bridge = if j.has_lines() || j.deputy() {
+            let bridge = if j.has_lines() || j.deputy() || j.main_failed() {
                 prepared::Bridge::new(&env).ok()
             } else {
                 bridge

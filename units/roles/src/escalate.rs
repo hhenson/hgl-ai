@@ -1,7 +1,8 @@
 //! The controller's turn for one `note.escalate` (hgl-ai#3642): what the coordinator could
 //! not decide. It takes no tree and has no round end. Its finding is the summary of the
 //! turn's record, and what it settles goes out through the relay while it runs.
-//! A control seat's turn for the owner's words ([`crate::said`]) runs the same way.
+//! A control seat's turn for the owner's words ([`crate::said`]) runs the same way, and so
+//! does the controller's for a failure of main ([`crate::main_failure`]).
 use crate::{
     Env,
     bare::{Bare, stopped},
@@ -69,12 +70,17 @@ pub async fn turn(
     if let Some(result) = stopped(j, control, None) {
         return Ok(bare.finish(j, result, None));
     }
-    if let Some(result) = bare.refused(j, control, session(j)).await {
+    // A turn without a topic has no number of a binding, so there is nothing to prepare.
+    if !j.taskless()
+        && let Some(result) = bare.refused(j, control, session(j)).await
+    {
         return Ok(bare.finish(j, result, None));
     }
     let (limits, relay) = (Limits::read(env), control.bridge.is_some());
     let task = if j.owners_words() {
         prompt::said(j, &limits, relay)
+    } else if j.main_failed() {
+        prompt::main_failure(j, &limits, relay)
     } else {
         prompt::escalate(j, &limits, relay)
     };

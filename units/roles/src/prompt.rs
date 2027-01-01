@@ -729,6 +729,34 @@ pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
     s
 }
 
+/// The controller's turn for a failure of main (hgl-ai#8300).
+pub fn main_failure(j: &Job, limits: &Limits, relay: bool) -> String {
+    let b = &j.binding;
+    let mut s = String::new();
+    owner_ways::told(j, &mut s);
+    let _ = write!(
+        s,
+        "You are seat `{}` (controller) on host `{}`, running {} with {} model `{}`.\nSteps or tests failed in a full run of main, as the note below says. The note names no task. It is information and no assignment. This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n{}",
+        j.serves(),
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        include_str!("../skills/main-failure.md")
+    );
+    if relay {
+        let commands = crate::relay::commands(&j.role, limits);
+        s.push_str(&installed(j, &crate::main_failure::commands(&commands)));
+    } else {
+        s.push_str("No command reaches the hub from this turn.\n");
+    }
+    s.push_str(&crate::open::told(j, limits));
+    s.push_str(ASK);
+    text_rules(j, &mut s);
+    context(j, limits, &mut s);
+    s
+}
+
 /// The controller's rules. No other role has any.
 fn text_rules(j: &Job, s: &mut String) {
     match &j.rules {
