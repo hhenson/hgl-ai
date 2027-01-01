@@ -1,6 +1,6 @@
 //! The locks between the bridges of one host, in their data directory.
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -79,6 +79,8 @@ pub struct Locks {
 pub struct SeatLock {
     name: String,
     of: Arc<Mutex<Held>>,
+    /// The byte that it took of the seats' file. A tree has none.
+    byte: Option<libc::off_t>,
     /// Its own lock file: of a tree always, of a seat only once the bridge leaves.
     file: Mutex<Option<FileLock>>,
     served: AtomicBool,
@@ -86,12 +88,13 @@ pub struct SeatLock {
 
 impl Drop for SeatLock {
     fn drop(&mut self) {
-        // The name, its range and its file go as one for who shares the name here.
+        // The name, its byte and its file go as one for who shares the name here.
         let mut held = self.of.lock().unwrap_or_else(PoisonError::into_inner);
         drop(self.file.get_mut().map(Option::take));
         held.locks.remove(&self.name);
-        if let Some(seats) = &held.seats
-            && let Err(error) = seats.release(&self.name)
+        if let Some(byte) = self.byte
+            && let Some(seats) = &mut held.seats
+            && let Err(error) = seats.release(byte)
         {
             tracing::warn!("the lock of {} is not let go: {error}", self.name);
         }
@@ -112,9 +115,11 @@ impl Drop for ServingLock {
 /// The one file whose ranges are the locks of all seats, `DATA/bridge.seats`. A range is
 /// of the open file and not of the process, so it conflicts with that of another bridge,
 /// and it is free once the process is gone. Within the process it conflicts with nothing:
-/// there [`Held::locks`] decides.
+/// there [`Held::locks`] decides, and `taken` where two names have one byte.
 struct Seats {
     file: File,
+    /// The bytes that this process has, each for one name.
+    taken: BTreeSet<libc::off_t>,
     data: PathBuf,
 }
 
@@ -122,20 +127,24 @@ impl Seats {
     fn open(data: &Path) -> std::io::Result<Self> {
         Ok(Self {
             file: open(&data.join("bridge.seats"))?,
+            taken: BTreeSet::new(),
             data: data.into(),
         })
     }
 
     /// Two versions of the bridge meet in this file, so where a seat has its byte never
     /// changes. Nothing is written there.
-    fn range(name: &str, kind: libc::c_int) -> libc::flock {
+    fn byte(name: &str) -> libc::off_t {
         let hash = Sha256::digest(name);
-        let at = u64::from_be_bytes(hash[..8].try_into().unwrap()) >> 2;
+        (u64::from_be_bytes(hash[..8].try_into().unwrap()) >> 2) as _
+    }
+
+    fn range(byte: libc::off_t, kind: libc::c_int) -> libc::flock {
         // SAFETY: `flock` is plain integers. Zero is also the `l_pid` that is asked for.
         let mut range: libc::flock = unsafe { std::mem::zeroed() };
         range.l_type = kind as _;
         range.l_whence = libc::SEEK_SET as _;
-        range.l_start = at as _;
+        range.l_start = byte;
         range.l_len = 1;
         range
     }
@@ -149,28 +158,32 @@ impl Seats {
         Ok(())
     }
 
-    /// `false`: another bridge has it.
-    fn take(&self, name: &str) -> std::io::Result<bool> {
-        match self.ask(
-            libc::F_OFD_SETLK,
-            &mut Self::range(name, libc::F_WRLCK as _),
-        ) {
-            Ok(()) => Ok(true),
+    /// `false`: another bridge has it, or another name here.
+    fn take(&mut self, byte: libc::off_t) -> std::io::Result<bool> {
+        if self.taken.contains(&byte) {
+            return Ok(false);
+        }
+        let mut range = Self::range(byte, libc::F_WRLCK as _);
+        match self.ask(libc::F_OFD_SETLK, &mut range) {
+            Ok(()) => Ok(self.taken.insert(byte)),
             Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) => Ok(false),
             Err(e) => Err(e),
         }
     }
 
-    fn release(&self, name: &str) -> std::io::Result<()> {
-        self.ask(
-            libc::F_OFD_SETLK,
-            &mut Self::range(name, libc::F_UNLCK as _),
-        )
+    /// Let go of a byte that [`Seats::take`] gave.
+    fn release(&mut self, byte: libc::off_t) -> std::io::Result<()> {
+        self.taken.remove(&byte);
+        let mut range = Self::range(byte, libc::F_UNLCK as _);
+        self.ask(libc::F_OFD_SETLK, &mut range)
     }
 
-    /// Whether no other bridge has it.
-    fn is_free(&self, name: &str) -> std::io::Result<bool> {
-        let mut range = Self::range(name, libc::F_WRLCK as _);
+    /// Whether [`Seats::take`] would give it.
+    fn is_free(&self, byte: libc::off_t) -> std::io::Result<bool> {
+        if self.taken.contains(&byte) {
+            return Ok(false);
+        }
+        let mut range = Self::range(byte, libc::F_WRLCK as _);
         self.ask(libc::F_OFD_GETLK, &mut range)?;
         Ok(range.l_type == libc::F_UNLCK as libc::c_short)
     }
@@ -193,11 +206,11 @@ struct Held {
 }
 
 impl Held {
-    fn seats(&mut self, data: &Path) -> std::io::Result<&Seats> {
+    fn seats(&mut self, data: &Path) -> std::io::Result<&mut Seats> {
         if self.seats.is_none() {
             self.seats = Some(Seats::open(data)?);
         }
-        Ok(self.seats.as_ref().unwrap())
+        Ok(self.seats.as_mut().unwrap())
     }
 }
 
@@ -218,13 +231,13 @@ pub struct SeatLocks(Arc<Mutex<Held>>);
 
 impl SeatLocks {
     /// The lock of the seat `name`, shared with whoever has it in this process. None:
-    /// another process has it.
+    /// another process has it, or another seat here has its byte.
     pub fn share(&self, data: &Path, name: &str) -> std::io::Result<Option<Arc<SeatLock>>> {
         let mut held = self.0.lock().unwrap();
         if let Some(had) = held.locks.get(name) {
             return Ok(if had.sole { None } else { had.lock.upgrade() });
         }
-        self.take(&mut held, data, name, false)
+        self.take(&mut held, data, (name, Seats::byte(name)), false)
     }
 
     /// The lock of the seat `name` for this one holder. None: another has it, here or not.
@@ -233,7 +246,7 @@ impl SeatLocks {
         if held.locks.contains_key(name) {
             return Ok(None);
         }
-        self.take(&mut held, data, name, true)
+        self.take(&mut held, data, (name, Seats::byte(name)), true)
     }
 
     /// Take a seat that nobody here has.
@@ -241,12 +254,12 @@ impl SeatLocks {
         &self,
         held: &mut Held,
         data: &Path,
-        name: &str,
+        (name, byte): (&str, libc::off_t),
         sole: bool,
     ) -> std::io::Result<Option<Arc<SeatLock>>> {
         let leaving = held.leaving;
         let seats = held.seats(data)?;
-        if !seats.take(name)? {
+        if !seats.take(byte)? {
             return Ok(None);
         }
         let own = if leaving {
@@ -255,9 +268,9 @@ impl SeatLocks {
             FileLock::is_free(&file(data, name)).map(|free| free.then_some(None))
         };
         match own {
-            Ok(Some(own)) => Ok(Some(self.keep(held, name, own, sole))),
+            Ok(Some(own)) => Ok(Some(self.keep(held, name, Some(byte), own, sole))),
             other => {
-                seats.release(name)?;
+                seats.release(byte)?;
                 other.map(|_| None)
             }
         }
@@ -271,19 +284,21 @@ impl SeatLocks {
             return Ok(had.lock.upgrade());
         }
         let own = alone(data, key)?;
-        Ok(own.map(|own| self.keep(&mut held, key, Some(own), false)))
+        Ok(own.map(|own| self.keep(&mut held, key, None, Some(own), false)))
     }
 
     fn keep(
         &self,
         held: &mut Held,
         name: &str,
+        byte: Option<libc::off_t>,
         own: Option<FileLock>,
         sole: bool,
     ) -> Arc<SeatLock> {
         let lock = Arc::new(SeatLock {
             name: name.into(),
             of: self.0.clone(),
+            byte,
             file: Mutex::new(own),
             served: AtomicBool::new(false),
         });
@@ -336,7 +351,10 @@ impl SeatLocks {
         if let Some(had) = held.locks.get(name) {
             return Ok(had.sole);
         }
-        Ok(!held.seats(data)?.is_free(name)? || !FileLock::is_free(&file(data, name))?)
+        Ok(
+            !held.seats(data)?.is_free(Seats::byte(name))?
+                || !FileLock::is_free(&file(data, name))?,
+        )
     }
 }
 
@@ -538,10 +556,43 @@ mod tests {
         drop(desk);
         assert!(two.share(d.path(), "desk").unwrap().is_some());
     }
+    /// The second name waits, and nothing but the seat that has the byte lets it go.
+    #[test]
+    fn two_names_with_one_byte_never_have_it_both() {
+        let d = tempfile::tempdir().unwrap();
+        let (one, two) = (SeatLocks::default(), SeatLocks::default());
+        let byte = Seats::byte("desk");
+        let other = |locks: &SeatLocks| {
+            let mut held = locks.0.lock().unwrap();
+            locks.take(&mut held, d.path(), ("other", byte), false)
+        };
+        let desk = one.share(d.path(), "desk").unwrap().expect("free");
+        assert!(other(&one).unwrap().is_none());
+        assert!(
+            !one.0
+                .lock()
+                .unwrap()
+                .seats(d.path())
+                .unwrap()
+                .is_free(byte)
+                .unwrap()
+        );
+        assert!(other(&two).unwrap().is_none());
+        assert!(two.elsewhere(d.path(), "desk").unwrap());
+        // A tree takes no byte, so it lets none go.
+        let tree = one.tree(d.path(), "host=demo=1").unwrap().expect("free");
+        assert!(tree.byte.is_none());
+        drop(tree);
+        assert!(two.share(d.path(), "desk").unwrap().is_none());
+        drop(desk);
+        let _other = other(&one).unwrap().expect("free");
+        assert!(one.share(d.path(), "desk").unwrap().is_none());
+        assert!(two.share(d.path(), "desk").unwrap().is_none());
+    }
     /// It is part of what two versions agree on.
     #[test]
     fn the_byte_of_a_seat_stays_where_it_is() {
-        let at = |name| Seats::range(name, libc::F_WRLCK as _).l_start;
+        let at = Seats::byte;
         assert_eq!(at("desk"), 1_328_439_151_549_227_048);
         assert_eq!(at("worker.impl.demo.12"), 3_280_414_151_391_795_658);
     }

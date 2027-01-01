@@ -26,7 +26,7 @@ contracts in the program"), so an old and a new bridge on one host each read the
 own. It reads no contracts directory. The key `contracts`, which install still
 writes for an older bridge, is accepted and not read.
 
-At its start the bridge raises its own soft limit on open files to what the host allows (`src/nofile.rs`, hgl-ai#7576), since each turn that runs has pipes, connections and the lock file of its tree.
+At its start the bridge raises its own soft limit on open files to what the host allows (`src/nofile.rs`, hgl-ai#7576), since each turn that runs has pipes and connections, and each task with such a turn a lock file.
 Its first line on standard error names the limit in force, and says so where the raise failed; the service goes on.
 On macOS that is the kernel's own ceiling where the soft limit is higher.
 Every program that the bridge starts keeps the limit that the bridge was given.
@@ -105,10 +105,12 @@ hgl-ai#8045):
 | Open lock files of a bridge | before | now |
 |---|---|---|
 | seats: `W` workers and `C` control seats, no turn | `W + C` | 1 |
-| trees: `T` turns whose command runs | `T` | `T` |
+| trees: `T` tasks with a command that runs | `T` | `T` |
 | trees: workers that wait | 0 | 0 |
 
-A `follow` command or a claim that is being freed also has the file of its tree.
+Turns of one task share its file, also where a test or debug worker has a tree of its own.
+A topic's turn that reads no tree has none. A `follow` command or a claim that is being freed
+also has the file of its task.
 A bridge from before that knows a seat by `DATA/seats/NAME.lock` alone. So a bridge looks
 at that file before it takes a seat, and one that leaves takes it for each seat that it
 keeps, before it lets `bridge.lock` go. Where it cannot, it keeps `bridge.lock` until its
