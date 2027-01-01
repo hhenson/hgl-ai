@@ -16,6 +16,7 @@ pub mod apple;
 pub mod clock;
 pub mod command;
 pub mod command_path;
+pub mod compile_command;
 pub mod contract;
 pub mod contract_check;
 #[cfg(any(windows, test))]

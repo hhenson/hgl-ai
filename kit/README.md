@@ -30,6 +30,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `standby` | The post of a unit on a host: `post(dir, name)` takes `<name>.lock` in `dir`, or waits as a standby for the process that has it. `FileLock`, an exclusive file lock on each platform. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. In a stamped build its JSON health states `running_commit`, as a service's does. |
 | `command_path` | Lexical slash paths for comparing command words with tracked or packed files. |
+| `compile_command` | The compile command list of group gates, its SHA-256 (`classifier`), the classifier and the plan. Give `select` the steps that the gate would run: it returns the producers and what they need, in recipe order. Check a returned `script` against the exact bytes in the checkout before it runs. |
 | `contract_check` | Checks a value, or a part of one by its place, against the contracts that a program was built with. Yes or no: `testing::schema` gives the reasons. |
 | `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
