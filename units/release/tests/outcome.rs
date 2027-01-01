@@ -136,7 +136,7 @@ impl Case {
     async fn of(repo: &'static str, approval: Option<&str>) -> Self {
         let bench = Bench::new();
         let template = template();
-        let template = [("packaging/hgl-ai.rb.tmpl", template.as_str())];
+        let template = [("units/release/hgl-ai.rb.tmpl", template.as_str())];
         let cut = bench.world.land(repo, "New (#3)", &template);
         bench.world.publish(repo, V, &cut, bench.now());
         let files = files(&bench, repo);
@@ -189,7 +189,7 @@ impl Case {
                 .into();
         }
         let sums = TARGETS.map(|on| (on.to_owned(), sum(&format!("hgl-ai-{V}-{on}.tar.gz"))));
-        let text = formula::render(&template(), "some/hgl-ai", V, &sums.into()).unwrap();
+        let text = formula::render(&template(), None, "some/hgl-ai", V, &sums.into()).unwrap();
         vec![(path("hgl-ai"), text)]
     }
 
@@ -546,7 +546,11 @@ async fn a_formula_that_its_template_does_not_give_is_not_merged() {
     let key = (case.head.clone(), path("hgl-ai"));
     case.tap(|out| *out.texts.get_mut(&key).unwrap() += "system \"true\"\n");
     let run = case.look().await;
-    case.stopped(&run, "tap", "is not what packaging/hgl-ai.rb.tmpl gives");
+    case.stopped(
+        &run,
+        "tap",
+        "is not what units/release/hgl-ai.rb.tmpl gives",
+    );
     case.nothing_was_done();
 }
 

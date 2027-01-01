@@ -1,8 +1,8 @@
 //! What the workflow that publishes a release's files decides, from what it read at GitHub and in
 //! its own directory (hgl-ai#4355, from `ci/release-plan.sh`, `ci/verify-release.sh` and
 //! `ci/publish-release.sh`; FORGE-12). Nothing here reads or writes. The workflow keeps the hosted
-//! actions, the signing and the check of a signature itself; it does not call this yet
-//! (hgl-ai#7203).
+//! actions and the signing. [`crate::hosted`] has the signatures checked and does what is decided
+//! here; the workflow does not call it yet (hgl-ai#7203).
 //!
 //! A second build can give other files, so what was built once for a tag is used again, and a
 //! file that is out is never replaced by another one.

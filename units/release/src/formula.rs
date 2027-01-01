@@ -139,14 +139,20 @@ pub fn is_right(of: &Formula, version: &str, text: &str, page: &Page) -> Result<
     Ok(())
 }
 
-/// The formula from its template: `{{repo}}`, `{{version}}`, and `{{sha256:TARGET}}` for the
-/// checksum of the archive on that target. `sums`: those checksums.
+/// The formula from its template: `{{web}}` for the site of the release, where it is known,
+/// `{{repo}}`, `{{version}}`, and `{{sha256:TARGET}}` for the checksum of the archive on that target.
+/// `sums`: those checksums.
 pub fn render(
     template: &str,
+    web: Option<&str>,
     slug: &str,
     version: &str,
     sums: &BTreeMap<String, String>,
 ) -> Result<String> {
+    let template = match web {
+        Some(web) => template.replace("{{web}}", web),
+        None => template.to_owned(),
+    };
     let mut text = template
         .replace("{{repo}}", slug)
         .replace("{{version}}", version);
@@ -234,7 +240,7 @@ mod tests {
 
     fn rendered() -> String {
         let sums = ["mac", "linux"].map(|on| (on.to_owned(), sha256_hex(on.as_bytes())));
-        render(TEMPLATE, "some/demo", V, &sums.into()).unwrap()
+        render(TEMPLATE, None, "some/demo", V, &sums.into()).unwrap()
     }
 
     /// The formula as the bottle's workflow leaves it.
@@ -401,8 +407,8 @@ mod tests {
     #[test]
     fn a_template_is_rendered_whole_or_not_at_all() {
         let sums: BTreeMap<_, _> = [("mac".to_owned(), sha256_hex(b"mac"))].into();
-        let error = render(TEMPLATE, "some/demo", V, &sums).unwrap_err();
+        let error = render(TEMPLATE, None, "some/demo", V, &sums).unwrap_err();
         assert!(error.to_string().contains("linux"), "{error}");
-        assert!(render("{{other}}", "some/demo", V, &sums).is_err());
+        assert!(render("{{other}}", None, "some/demo", V, &sums).is_err());
     }
 }

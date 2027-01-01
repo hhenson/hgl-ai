@@ -48,6 +48,23 @@ impl Page {
         (asset.state == "uploaded").then_some(digest)
     }
 
+    /// The checksum of each archive of a formula, by its target.
+    pub fn sums(&self, formula: &str, version: &str) -> BTreeMap<String, String> {
+        let before = format!("{formula}-{version}-");
+        let names = self.files.iter().map(|file| file.asset.name.as_str());
+        let of = names.filter_map(|name| {
+            let target = name.strip_prefix(&before)?.strip_suffix(".tar.gz")?;
+            Some((target.to_owned(), self.digest(name)?.to_owned()))
+        });
+        of.collect()
+    }
+
+    /// The site that it is on, such as `https://pages.example`.
+    pub fn web(&self) -> Option<&str> {
+        let (web, _) = self.url.split_once(&format!("/{}/", self.slug))?;
+        Some(web)
+    }
+
     /// The address that each file is below. `None`: they have no one address.
     pub fn base(&self) -> Option<&str> {
         let first = self.files.first()?.base()?;

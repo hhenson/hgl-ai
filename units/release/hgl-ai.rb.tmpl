@@ -1,0 +1,49 @@
+# frozen_string_literal: true
+
+# Installs the hgl-ai command line and its units from the release archives.
+# Rendered by ci/tap-formula.sh from packaging/hgl-ai.rb.tmpl in {{repo}}.
+class HglAi < Formula
+  desc "Coordination tooling for a mixed fleet of coding agents"
+  homepage "{{web}}/{{repo}}"
+  url "{{web}}/{{repo}}/releases/download/{{version}}/hgl-ai-{{version}}-aarch64-apple-darwin.tar.gz"
+  sha256 "{{sha256:aarch64-apple-darwin}}"
+  license "MIT"
+
+  depends_on "git"
+
+  on_macos do
+    depends_on arch: :arm64
+  end
+
+  on_linux do
+    on_arm do
+      url "{{web}}/{{repo}}/releases/download/{{version}}/hgl-ai-{{version}}-aarch64-unknown-linux-musl.tar.gz"
+      sha256 "{{sha256:aarch64-unknown-linux-musl}}"
+    end
+    on_intel do
+      url "{{web}}/{{repo}}/releases/download/{{version}}/hgl-ai-{{version}}-x86_64-unknown-linux-musl.tar.gz"
+      sha256 "{{sha256:x86_64-unknown-linux-musl}}"
+    end
+  end
+
+  def install
+    libexec.install Dir["*"]
+    # The front finds its units beside itself, and macOS names a program by the link that
+    # started it. So a script starts it, not a link.
+    bin.write_exec_script libexec/"bin/hgl-ai"
+  end
+
+  def caveats
+    <<~EOS
+      The programs and their unit.toml files, which `hgl-ai install stage` takes, are in
+        #{opt_libexec}/units
+      Setting up a host:
+        hgl-ai help install
+    EOS
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/hgl-ai --version")
+    assert_match "install", shell_output("#{bin}/hgl-ai help install")
+  end
+end
