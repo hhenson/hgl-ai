@@ -1,14 +1,14 @@
 {
   "env": {
-    "id": "note-main-failure-main-test-failed",
+    "id": "note-main-failure-d989b7a5ae6585809465fac0a329da4101c39df11f410a08e93e8b9f6c117e4e",
     "kind": "note.main-failure",
     "v": 1,
-    "time": "20261231T193501Z",
+    "time": "20261231T213001Z",
     "sender": "coordinator",
     "about": {
       "repo": "demo",
       "head": "1111111111111111111111111111111111111111",
-      "step": "main-failure-main-test-failed"
+      "step": "main-failure-d989b7a5ae6585809465fac0a329da4101c39df11f410a08e93e8b9f6c117e4e"
     },
     "to": "controller"
   },

@@ -1,18 +1,18 @@
 {
   "env": {
-    "id": "note-main-failure-main-build-failed",
+    "id": "note-main-failure-ef785a68f1610524a156aa23318d7d50b84a791df6144405752d09f98bf6dac9",
     "kind": "note.main-failure",
     "v": 1,
-    "time": "20261231T193501Z",
+    "time": "20261231T213001Z",
     "sender": "coordinator",
     "about": {
       "repo": "demo",
       "head": "1111111111111111111111111111111111111111",
-      "step": "main-failure-main-build-failed"
+      "step": "main-failure-ef785a68f1610524a156aa23318d7d50b84a791df6144405752d09f98bf6dac9"
     },
     "to": "controller"
   },
   "body": {
-    "text": "[coord] Main failed: demo at 1111111111111111111111111111111111111111, unit cli, macos-arm64, build 20261231-192000-aa0003.\n- Step compile. Last passed on 000000000000000000000000000000000000000b.\n"
+    "text": "[coord] Main failed: demo at 1111111111111111111111111111111111111111, unit cli, macos-arm64, build 20261231-195000-aa0012.\n- Step compile. Last known pass on 000000000000000000000000000000000000000b.\n"
   }
 }

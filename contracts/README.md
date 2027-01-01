@@ -1018,7 +1018,7 @@ is a kind of its own, `note.main-failure.v1`, and `note.escalate.v1` stays as it
 | | Decision | Note |
 | --- | --- | --- |
 | Contract | `evt.coordinator.decision.v2`, action `alert`, rule `main-failure`, state `applied` | `note.main-failure.v1` |
-| `env.id` | `main-failure-` and the `env.id` of the outcome that it answers, or that id's SHA-256 in hex where the note's id would pass 160 characters | `note-` and the decision's id |
+| `env.id` | `main-failure-` and the SHA-256, in lower-case hex, of the `env.id` of the outcome that it answers, whatever that id's length | `note-` and the decision's id |
 | `env.about` | `repo`, `head` | `repo`, `head`, and the decision's id as `step` |
 | Recipient | `to`, the one seat with the role `controller` | `env.to`, the same |
 | Text | `reason` | `text`, the same, at most 8192 characters |
@@ -1028,22 +1028,57 @@ The action is not `escalate`: the note of an applied `escalate` is `note.escalat
 
 **What counts.** The outcomes are `evt.builder.built.v5` and `evt.tester.verdict.v3`.
 
-- A streak belongs to one repository, unit, platform pair, build or test run, step and,
-  where the outcome names the failed tests, test. It starts with the first `fail` and ends
-  with the next pass of the same step or test.
-- Skipped, not-run and stopped work neither starts nor ends one. Nor does an outcome of an
-  older main than the newest one counted for the same unit and pair.
+- A streak is of a step or of a test. Its key is the repository, the unit, the platform pair,
+  `build` or `test` for the kind of outcome, the step's name and, for a test, its name in
+  `tests.failures`. No id of a run, a build or a batch is in it, so it is the same for each
+  main. Each step that fails has its streak, and each test that is named has its own.
+- It starts with the first `fail` and ends with the next known pass of the same key. Each
+  outcome counts once, by its `env.id`.
+- A step passed where its row says `pass`.
+- A test passed where the outcome proves it. The step's row has counts, `tests.failures`
+  names as many tests of the step as its `failed`, this test is not among them, and either
+  `skipped` is 0 or the step's `cases.names` has the test. A test that is gone from a step
+  with nothing skipped counts as passed.
+- Anything else leaves a test unknown: no counts, or a test that may have been skipped. Its
+  streak stays open and its last known pass stays as it was. If it fails again, that is the
+  same streak. The step's own streak does not rest on this: once the step passed, its next
+  failure is told.
+- Skipped, not-run and stopped work neither starts nor ends a streak. Nor does an outcome of
+  an older main than the newest one counted for the same unit and pair.
 - One decision has every streak that starts with one outcome. A later main that fails in
-  the same steps and tests has no decision. One that also fails elsewhere has a decision
-  that names the new failures alone.
-- After a pass, the next failure is a new streak with its own decision and note.
+  the same steps and tests has no decision. One with other failures has a decision for those.
 
-**Order and replay.** The coordinator saves the started streaks with the decision's id,
-text and recipient, publishes the decision, then sends the note. After a restart it looks
-up both by their ids and publishes what is missing, as saved. The saved streak, not the
-hub's copy, says that it was told: an outcome that comes again, or a hub that no longer
-keeps the decision or the note, makes no second one. While the rules name no single
-controller, the streak is saved as untold and has no decision yet.
+For example, test A fails on main 1. On main 2 its step passes with one case passed and one
+skipped, and no names. The step's streak ends and A is unknown. If A fails on main 3, the
+step starts a new streak, and the one decision names the step. A is listed there with its
+last known pass, from before main 1.
+
+**The text.** An entry for each step that failed and has a new streak, its own or a test's,
+and under it its tests: each with a new streak and, where the step's is new, each other that
+failed. Every entry has its own last known pass, since a test can pass while its step still
+fails: see `test-in-failing-step` in the examples.
+
+**Order and replay.** The coordinator keeps a record of each decision: its id, text and
+recipient, its streaks, and for the decision and the note each `pending` or `confirmed`.
+
+1. One write starts the streaks and makes the record, with both `pending`.
+2. It publishes the decision. The hub's acknowledgement makes that `confirmed`, in a write.
+3. Then it does the same with the note.
+
+After a restart, what is `confirmed` is never published again, whatever the hub still keeps.
+What is `pending` is looked up by its id. If it is there, it becomes `confirmed`. If not, it
+is published as saved, under the same id. The record stays after its streaks end, for at
+least as long as EVT can deliver the outcome again.
+
+One case stays uncertain: a message went out, its acknowledgement was lost, and the hub's
+copy expired before the restart. It is published again, and the readers make that harmless.
+The bridge keeps `doc.bridge.note.<id>` after NOTE has dropped the note, and an id with an
+`end` there is acknowledged without a second turn. A reader of the decision keys what it
+does by `env.id`, so the same id is the same fact.
+
+While the rules name no single controller, the streaks are saved with no record, and no
+decision is made. Once there is one, each outcome with such a streak still open has its
+decision.
 
 **The controller's turn.** It is the seat's own turn, with the target `inbox`: no topic, no
 tree, no round end, and a new session. The note gives the controller no new right.
