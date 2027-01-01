@@ -30,8 +30,10 @@ escaped table (`KEY`, `KIND`, `REPO`, `BRANCH`, `USER`, `SIZE`, `PATH`) or
 `no trees` when none match; with `--json`, it prints the full JSON array. Each
 JSON row has `size_bytes` and `build_bytes`, the size of the tree's own `build`
 directory (`null` if absent or a link), and for a task's trees `life`, the
-place's current life (absent where unknown, or for a main or legacy tree). Both
-sizes are measured after the place lock is released. The walk lists every
+place's current life (absent where unknown, or for a main or legacy tree), and
+`opening`, the id of its present opening, which `remove --opening` takes (absent where
+none is on record, or for a main or legacy tree; hgl-ai#7767). Both sizes are
+measured after the place lock is released. The walk lists every
 directory of each tree and reads the metadata of each entry for its length, so on a
 host with many trees it takes minutes. `--no-size` leaves out the walk and both
 fields, for a caller that reads only keys, paths and users (hgl-ai#6569); the table

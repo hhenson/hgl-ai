@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hgl_ai_kit::{
-    Answer, Clock, Deliveries, Doc, Draft, EventStep, Held, Hub, Message, Place, Revision,
+    Answer, Clock, Deliveries, Doc, Draft, Held, HeldKeys, Hub, Message, Place, Revision,
     Revisions, Seat, SendReceipt, Time, hub::Result,
 };
 use serde_json::Value;
@@ -23,6 +23,17 @@ pub trait Layer: Send + Sync {
 
     /// After it; `done`, the hub took it.
     fn after(&self, _write: usize, _name: &str, _done: bool) {}
+
+    /// Before the read `what` (`fetch`, `get` or `keys`) of `name`: an id, a document or a prefix.
+    /// An error is the answer to it.
+    async fn read(&self, _what: &str, _name: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// The names of the documents under `prefix`.
+    async fn keys(&self, prefix: &str) -> Result<Vec<String>> {
+        self.hub().doc_keys(prefix).await
+    }
 
     /// What the unit is given.
     fn given(&self, all: Deliveries) -> Deliveries {
@@ -106,20 +117,8 @@ impl<L: Layer> Hub for Over<L> {
     }
 
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
+        self.0.read("fetch", id).await?;
         self.hub().fetch(id).await
-    }
-
-    async fn events_tail(&self) -> Result<Place> {
-        self.hub().events_tail().await
-    }
-
-    async fn event_next(
-        &self,
-        filters: &[String],
-        after: &Place,
-        through: &Place,
-    ) -> Result<EventStep> {
-        self.hub().event_next(filters, after, through).await
     }
 
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
@@ -127,6 +126,7 @@ impl<L: Layer> Hub for Over<L> {
     }
 
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+        self.0.read("get", name).await?;
         self.hub().doc_get(name).await
     }
 
@@ -162,7 +162,12 @@ impl<L: Layer> Hub for Over<L> {
         self.hub().doc_hold(prefix).await
     }
 
+    async fn doc_hold_keys(&self, prefix: &str) -> Result<HeldKeys> {
+        self.hub().doc_hold_keys(prefix).await
+    }
+
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        self.hub().doc_keys(prefix).await
+        self.0.read("keys", prefix).await?;
+        self.0.keys(prefix).await
     }
 }

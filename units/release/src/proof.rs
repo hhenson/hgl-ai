@@ -11,7 +11,8 @@ use std::{
 
 use anyhow::{Result, ensure};
 use chrono::Duration;
-use hgl_ai_kit::{Draft, Hub, Time};
+use hgl_ai_kit::{Draft, Hub, HubError, Time, hub::Revision, key_token};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
@@ -155,6 +156,68 @@ pub async fn judge(
     }
 }
 
+/// Which runs of tests are of which build, by what the tester said of each that ended. It spares
+/// the unit the records of every other run: those stay, of all repositories.
+const TESTS: &str = "doc.release.tests.";
+/// The builds of a repository that are kept there. Of one that is not, all records are read.
+const MOST: usize = 64;
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+struct Tests {
+    builds: BTreeMap<String, BTreeSet<String>>,
+}
+
+async fn tests(hub: &dyn Hub, repo: &str) -> Result<(String, Tests, Option<Revision>)> {
+    let key = format!("{TESTS}{}", key_token(repo).map_err(anyhow::Error::msg)?);
+    let doc = hub.doc_get(&key).await?;
+    let revision = doc.as_ref().map(|doc| doc.revision);
+    // One that cannot be read names none: then the records are read.
+    let tests = doc.and_then(|doc| serde_json::from_value(doc.value).ok());
+    Ok((key, tests.unwrap_or_default(), revision))
+}
+
+/// Keep that the run is one of the tests of the build.
+pub async fn tested(hub: &dyn Hub, repo: &str, build: &str, run: &str) -> Result<()> {
+    loop {
+        let (key, mut tests, revision) = tests(hub, repo).await?;
+        let runs = tests.builds.entry(build.to_owned()).or_default();
+        if !runs.insert(run.to_owned()) {
+            return Ok(());
+        }
+        // An id begins with its time, so the first is the oldest.
+        while tests.builds.len() > MOST {
+            tests.builds.pop_first();
+        }
+        let written = match revision {
+            None => hub.doc_create(&key, json!(tests)).await,
+            Some(revision) => hub.doc_update(&key, json!(tests), revision).await,
+        };
+        match written {
+            Ok(_) => return Ok(()),
+            Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// The records of the runs that the tester named for the build.
+async fn named(hub: &dyn Hub, repo: &str, build: &str) -> Result<Vec<Value>> {
+    let (_, tests, _) = tests(hub, repo).await?;
+    let mut found = Vec::new();
+    for id in tests.builds.get(build).into_iter().flatten() {
+        let doc = hub.doc_get(&format!("{RUN}.{id}")).await?;
+        if let Some(doc) = doc.filter(|doc| is_whole(&doc.value) && doc.value["build"] == build) {
+            found.push(checked(RUN, id, doc.value)?);
+        }
+    }
+    Ok(found)
+}
+
+/// Whether it is a run of every test of a release.
+fn is_whole(run: &Value) -> bool {
+    run["kind"] == "release" && is_release(run)
+}
+
 /// The state of a row by its build, which is in force, and by the tests of that.
 async fn of_build(
     hub: &dyn Hub,
@@ -167,21 +230,43 @@ async fn of_build(
         proof.state = state;
         return Ok(judged);
     }
-    let whole_tests = |d: &Value| d["kind"] == "release" && is_release(d);
-    let run = in_force(records.all(hub, RUN, id, whole_tests).await?);
+    // A pass that the tester named and that nothing took the place of stands. Else another run
+    // can answer for it that has not ended, and of which only the records say so.
+    let repo = build["repo"].as_str().unwrap_or_default();
+    let named = in_force(named(hub, repo, id).await?);
+    if let Some(run) = named.filter(|run| replaced(run).is_none()) {
+        let mut tried = proof.clone();
+        let judged = of_run(hub, id, build, &run, &mut tried).await?;
+        if tried.state == ProofState::Passed {
+            *proof = tried;
+            return Ok(judged);
+        }
+    }
+    let run = in_force(records.all(hub, RUN, id, is_whole).await?);
     let Some(run) = run.filter(|run| replaced(run).is_none()) else {
         proof.run = None;
         let why = format!("the tests of the build {id} have not ended");
         return Ok(Judged::Is(why));
     };
-    let run_id = id_of(&run);
+    of_run(hub, id, build, &run, proof).await
+}
+
+/// The state of a row by the run of tests that is in force for its build.
+async fn of_run(
+    hub: &dyn Hub,
+    id: &str,
+    build: &Value,
+    run: &Value,
+    proof: &mut Proof,
+) -> Result<Judged> {
+    let run_id = id_of(run);
     proof.run = Some(run_id.to_owned());
-    if !tested(&run, build) {
+    if !tested_build(run, build) {
         proof.state = ProofState::Failed;
         let why = format!("the run {run_id} did not test the build {id}");
         return Ok(Judged::Is(why));
     }
-    let (state, judged) = match ended(hub, build, Some(&run)).await? {
+    let (state, judged) = match ended(hub, build, Some(run)).await? {
         Some(end) => end,
         None => (
             ProofState::Passed,
@@ -196,7 +281,7 @@ fn same_target(a: &Value, b: &Value) -> bool {
     a["repo"] == b["repo"] && a["unit"] == b["unit"] && platform_of(a) == platform_of(b)
 }
 
-fn tested(run: &Value, build: &Value) -> bool {
+fn tested_build(run: &Value, build: &Value) -> bool {
     let event = &run["asked"]["event"];
     run["kind"] == "release"
         && same_target(run, build)
@@ -473,7 +558,7 @@ async fn same_tests(hub: &dyn Hub, run: &Value, made: &Value, build: &Value) -> 
     // Tester admission keys on the execution that supplied the artifacts.
     // Independent builds can have identical inputs and still produce different files.
     if producer(build) != producer(&source)
-        || !tested(made, &source)
+        || !tested_build(made, &source)
         || !same_build(build, &source)
         || source["test_plan"] != build["test_plan"]
         || replaced(&source).is_some()

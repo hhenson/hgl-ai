@@ -1146,7 +1146,7 @@ async fn cleared_blocker(with_event: bool) {
         closed["body"]["number"] = json!(793);
         let msg = fleet::event(&case.bench, 2, closed, "evt.forge.issue.v1");
         case.bench.preparer().issue("hgraph", &msg).await.unwrap();
-        json!(["Step set aside: blockers"])
+        json!(["Blockers were set aside by override."])
     } else {
         let waiting = case.look().await;
         assert_eq!(waiting["state"], "preparing");

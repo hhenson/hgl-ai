@@ -364,7 +364,6 @@ fn bare(value: &Value) -> Value {
     match value {
         Value::Object(fields) => {
             let moves = [
-                "after",
                 "at",
                 "ended_at",
                 "updated_at",

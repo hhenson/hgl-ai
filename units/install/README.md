@@ -255,6 +255,13 @@ the command line.
    `systemctl --user stop hgl-v3-<component>.service`. In a Mac's seat home
    empty `queue-bridge`, and have the launchd job `org.hgl-ai.v3.bridge`
    stopped (`launchctl print system/org.hgl-ai.v3.bridge` says `not running`).
+   launchd can also keep `spawn scheduled` and start the job every 10 seconds with
+   an empty queue. That counts as stopped where two looks 11 seconds apart say so,
+   no process of the service is seen and no request comes or goes from the first to
+   the second, and root's start script is the bootstrap's own, which refuses
+   without a request. `install stopped bridge` says by this rule
+   whether it is, with exit code 0, and doctor shows `stopped; launchd still tries`.
+   The builder and the tester in the build home have the same rule.
    Settings alone may change while it runs, and
    those that it reads only at its start need a restart. The word may stay in
    the table. The contracts tree, the landing policy, the skills and
@@ -612,8 +619,12 @@ Run `install stage` and `doctor` as the build user, with its `HOME`.
   newer build comes with its own tree and `replace = true`. The older tree
   stays, and may be removed once no file in `services/` names it.
 - Stage makes the work roots `build` and `test`. It makes no other directory of
-  the bootstrap and changes no queue. A worker is not staged for the first time
+  the bootstrap and makes no request. A worker is not staged for the first time
   or replaced while its queue holds a request, since launchd would start it.
+- While stage puts a service of either home in its place, its queue has mode 0500, and
+  `launch-<job>` takes no request. Ask again after the stage. If the stage is cut off, the
+  queue stays so until a stage is complete: repeat it. Doctor has a `<job> queue` row then,
+  also after a first stage, and the bootstrap refuses that queue.
 - The launchers take the Git directory from launchd's `PATH`. The toolchain
   (`toolchain/bin`) and `CARGO_HOME` (`cargo`) are always the home's own.
 - If the tester's settings name `scratch` and a non-zero `scratch_memory_gib`,
