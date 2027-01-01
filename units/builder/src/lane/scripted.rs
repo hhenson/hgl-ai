@@ -443,7 +443,9 @@ impl Executor for Script {
                     .map_err(|error| HostError::Failed(error.to_string()))?;
                 &file
             }
-            ["show", path] if *path == "HEAD:tests.toml" || *path == head_pack => {
+            ["show", path]
+                if [head_tests.as_str(), &head_pack, "HEAD:tests.toml"].contains(path) =>
+            {
                 file = fs::read_to_string(Path::new(src).join(path.trim_start_matches("HEAD:")))
                     .map_err(|error| HostError::Failed(error.to_string()))?;
                 &file

@@ -23,6 +23,9 @@ pub struct Plan {
     /// An implicit iteration without a base: the lane skips its strict
     /// base markers, so their needs are no requirement (hgl-ai#2913).
     pub unbased: bool,
+    /// The checkout may add steps that the trigger leaves out (hgl-ai#7846): none of them
+    /// is known, so a plan without a step is no reason to refuse a builder.
+    pub provisional: bool,
 }
 
 impl Plan {
@@ -87,19 +90,22 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
     let Ok(steps) = job.declared_steps(recipe, platform, job.arch.as_deref()) else {
         return SdkNeeds::default();
     };
-    let steps: Vec<_> = steps
-        .into_iter()
-        .filter(|s| s.on_arch(job.arch.as_deref()))
-        .collect();
+    let here = |steps: Vec<_>| -> Vec<&Step> {
+        let steps = steps.into_iter();
+        steps
+            .filter(|s: &&Step| s.on_arch(job.arch.as_deref()))
+            .collect()
+    };
+    let steps = here(steps);
     let trigger = job.trigger.clone();
-    let keys =
-        |trigger: &crate::client::selection::Trigger, paths: StepSelection| -> BTreeSet<String> {
+    let keys_of =
+        |steps: &[&Step], trigger: &crate::client::selection::Trigger, paths: StepSelection| {
             // The upper bound includes steps whose omission still needs
             // confirmation. Prefer their SDKs without requiring them.
             let include_pending = job.pending_omissions && paths == StepSelection::Matched;
             // Match driver::drive. Dependencies have already selected
             // their prerequisites when an omission takes effect.
-            crate::client::selection::plan_for(steps.clone(), trigger, job.purpose, |_| paths)
+            crate::client::selection::plan_for(steps.to_vec(), trigger, job.purpose, |_| paths)
                 .into_iter()
                 .filter(|(s, plan)| {
                     !plan.is_skipped()
@@ -118,8 +124,9 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
                     Need::Sdk(name) => Some(name),
                     _ => None,
                 })
-                .collect()
+                .collect::<BTreeSet<String>>()
         };
+    let keys = |trigger: &crate::client::selection::Trigger, paths| keys_of(&steps, trigger, paths);
     let mut hard = keys(&trigger, StepSelection::Unrelated);
     let mut maybe = keys(&trigger, StepSelection::Matched);
     // Only a PR with a comparison base can switch to the nightly on a
@@ -135,6 +142,12 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
         let both = keys(&nightly, StepSelection::Unrelated);
         maybe.extend(hard.iter().cloned());
         hard.retain(|k| both.contains(k));
+    }
+    if job.provisional {
+        // The steps to add are not among those of the request.
+        let main = crate::client::selection::Trigger::Full;
+        let all = here(recipe.plan(platform, None).unwrap_or_default());
+        maybe.extend(keys_of(&all, &main, StepSelection::Matched));
     }
     let soft = maybe.difference(&hard).cloned().collect();
     SdkNeeds { hard, soft }
@@ -156,8 +169,9 @@ pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
     if job.steps.is_some() && steps.iter().any(|s| !s.on_arch(b.arch.as_deref())) {
         return false;
     }
-    // The lane requires an applicable unit step before adding checks.
-    if !job.generated_checks.is_empty()
+    // The lane requires an applicable unit step before adding checks or other steps.
+    let mut any = !job.generated_checks.is_empty() || job.provisional;
+    if any
         && !recipe
             .steps
             .iter()
@@ -166,8 +180,7 @@ pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
         return false;
     }
     // A fixed main always packs the pinned test inputs, even for a scripts-only pair.
-    let mut any =
-        job.purpose == crate::client::selection::Purpose::Main || !job.generated_checks.is_empty();
+    any |= job.purpose == crate::client::selection::Purpose::Main;
     let steps = steps
         .into_iter()
         .filter(|s| s.on_arch(b.arch.as_deref()))
@@ -197,7 +210,7 @@ pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Coverage {
+pub(crate) enum Coverage {
     All,
     Hard,
     Unknown,
@@ -220,7 +233,7 @@ pub(super) fn classify(
     }
 }
 
-fn coverage(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> Option<Coverage> {
+pub(crate) fn coverage(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> Option<Coverage> {
     if !runnable(recipe, job, b) {
         return None;
     }
@@ -257,6 +270,17 @@ pub(crate) fn ranked<'a>(
     job: &Plan,
     change: Option<&ChangeSlot>,
 ) -> Option<&'a BuilderRecord> {
+    let covers =
+        |b: &BuilderRecord| recipe.map_or(Some(Coverage::Unknown), |r| coverage(r, job, b));
+    ranked_by(builders, covers, change)
+}
+
+/// [`ranked`], where the builders do not all run the same plan.
+pub(crate) fn ranked_by<'a>(
+    builders: &'a [BuilderRecord],
+    covers: impl Fn(&BuilderRecord) -> Option<Coverage>,
+    change: Option<&ChangeSlot>,
+) -> Option<&'a BuilderRecord> {
     builders
         .iter()
         .filter(|b| {
@@ -264,11 +288,7 @@ pub(crate) fn ranked<'a>(
                 && b.reachable
                 && (b.state == "active" || b.state == "draining" && b.image_digest.is_none())
         })
-        .filter_map(|b| {
-            recipe
-                .map_or(Some(Coverage::Unknown), |r| coverage(r, job, b))
-                .map(|sdk| (b, sdk))
-        })
+        .filter_map(|b| covers(b).map(|sdk| (b, sdk)))
         .min_by_key(|(b, sdk)| {
             (
                 b.state == "draining",

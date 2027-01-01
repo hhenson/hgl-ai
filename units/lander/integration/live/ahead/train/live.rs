@@ -369,7 +369,7 @@ async fn pause_during_isolation(stale: bool) -> Result<()> {
 async fn a_pause_preserves_the_gate_when_its_platforms_change() -> Result<()> {
     let (run, _) = repository(&["src/a"], 1).await?;
     enable(&run, 2, 1)?;
-    idle(&run).await;
+    idle_with(&run, |h| gates(h).len() == 2).await;
     let original = saved_gate(&run).await?;
     let jobs = stated(&run.hub, GATE);
     assert_eq!(jobs.len(), 2);
@@ -379,14 +379,16 @@ async fn a_pause_preserves_the_gate_when_its_platforms_change() -> Result<()> {
     for job in &jobs {
         ends(&run, job).await?;
     }
-    idle(&run).await;
+    let paused = |h: &MemoryHub| {
+        let last = told(h, 34).pop();
+        last.is_some_and(|m| row(&m, 5).1.contains("lander.batch is 0"))
+    };
+    idle_with(&run, paused).await;
     assert_eq!(saved_gate(&run).await?, original);
     assert_eq!(gates(&run.hub).len(), 2);
-    let status = told(&run.hub, 34).pop().unwrap();
-    assert!(row(&status, 5).1.contains("lander.batch is 0"));
 
     batch_rules(&run, json!({"demo":1})).await?;
-    idle(&run).await;
+    idle_with(&run, |h| gates(h).len() == 3).await;
     assert_eq!(
         saved_gate(&run).await?["platforms"],
         json!(["linux-x86_64"])
@@ -465,15 +467,8 @@ async fn normal_loop_limits_the_batch_and_waits_for_a_place() -> Result<()> {
     let (run, _) = repository_play(TESTS, &["src/a", "src/b", "src/c"], 3, work).await?;
     batch_rules(&run, json!({"other": 1})).await?;
     enable(&run, 0, 4)?;
-    idle(&run).await;
+    idle_with(&run, |h| says(h, 34, "figures.batch 0 (host)")).await;
     assert!(gates(&run.hub).is_empty());
-    let status = told(&run.hub, 34).pop().unwrap();
-    assert!(
-        status.body["summary"]
-            .as_str()
-            .unwrap()
-            .contains("figures.batch 0 (host)")
-    );
 
     enable(&run, 2, 0)?;
     run.until(|h| {
@@ -800,6 +795,20 @@ pub(super) async fn idle(run: &Run) {
         () = run.idle.notified() => {}
         ended = run.lander.work() => panic!("{ended:?}"),
     }
+}
+
+/// [idle], by when this has to be so.
+async fn idle_with(run: &Run, done: impl Fn(&MemoryHub) -> bool) {
+    idle(run).await;
+    let last = stated(&run.hub, STATUS).pop().map(|m| m.body);
+    let gates = gates(&run.hub);
+    assert!(done(&run.hub), "at rest with {gates:?}, {last:?}");
+}
+
+/// The last status of this pull request says so.
+fn says(hub: &MemoryHub, pr: u64, what: &str) -> bool {
+    let last = told(hub, pr).pop();
+    last.is_some_and(|m| m.body["summary"].as_str().unwrap().contains(what))
 }
 
 pub(super) async fn saved_tip(run: &Run) -> Result<Staged> {
