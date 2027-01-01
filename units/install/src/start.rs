@@ -130,7 +130,7 @@ pub fn parse_args<'a>(args: &[&'a str]) -> Result<(Option<Duration>, Vec<&'a str
 }
 
 /// The health-report wait that `install start` uses: an explicit CLI override, or
-/// `[limits] start_health_seconds` of the host file.
+/// effective `start_health_seconds` for this host.
 pub fn wait_for(limits: &Limits, given: Option<Duration>) -> Duration {
     given.unwrap_or_else(|| Duration::from_secs(limits.start_health_seconds.into()))
 }
@@ -156,9 +156,15 @@ pub async fn run(
             "{name} is not staged"
         );
     }
-    let wait = wait_for(&settings.limits, wait);
     let layout = hub::contracts()?;
     let (js, client) = operator(host, &settings).await?;
+    let mut limits = settings.limits;
+    if wait.is_none() {
+        limits.start_health_seconds = limits
+            .connected_start_health(&client, &settings.host)
+            .await?;
+    }
+    let wait = wait_for(&limits, wait);
     let services = names
         .iter()
         .map(|name| Ok((*name, crate::pair::to_start(&host.home, name)?)))

@@ -309,7 +309,7 @@ held. In both commands `HGL_AI_SEAT` does not stand in for `--from`.
 
 With `gate_speed` set, each tick of the schedule `gate-speed` asks for the UTC hour that is over:
 how long the gates of these repositories took on Linux and macOS, with the median, the p90 and the
-hour before it. `hgl-ai report list --gate-speed` shows the last 24 hours' reports.
+hour before it. `hgl-ai report list --gate-speed` shows the retained reports, up to 24 hours by default.
 
 - **A gate** is a build with the purpose `gate` that passed or failed, and the first release run of
   it that passed or failed. Its time is the `wall_ms` of both, without the waits between, and it
@@ -319,7 +319,7 @@ hour before it. `hgl-ai report list --gate-speed` shows the last 24 hours' repor
   gate was asked. Then the hours that ended in that time are reported as partial, and no later
   hour counts that gate as open. It is tried each minute, and no urgent event waits for it. Hours that were
   missed are reported in their order at the next tick.
-- **The page.** The first hour in which the first repository has a median under 15 minutes on both
+- **The page.** The first hour in which the first repository has a median under the target (15 minutes by default) on both
   platforms, and whose records are complete, sends the owner one urgent item,
   `doc.notifier.item.gate-speed-lift`, delivered as any other. No row of `urgent` covers it, and it
   is sent once for a hub.
@@ -382,6 +382,30 @@ follow one ntfy topic or Slack channel, or name both in `to`.
 | `stall_repeat_max_seconds` | 28800 | 1 to 604800 | Up to which an active stall's repeat wait doubles |
 | `wake_most_minutes` | 1440 | 1 to 10080 | Caps `gather_minutes` and each row's `minutes` in `wakes`. Each write of `doc.notifier.wakes` has it as `most_minutes` |
 | `wake_row_bytes` | 1024 | 512 to 16384 | Bytes of a row of `wakes`, as JSON, that the record keeps whole |
+
+### Live rules
+
+The `notifier` section of `doc.rules.v2` overrides the tuning fields above and
+the ordered `gate_speed` repository list. Omitted fields inherit the host file
+or the defaults above. An empty `gate_speed` list disables the report. Retry
+and stall repeat minima must fit their effective maxima. The running service's
+`operating settings` health check shows effective values and warns when it keeps
+the last usable policy because an override is invalid or the record is unreadable.
+
+| Additional rules field | Default | Use |
+| --- | --- | --- |
+| `wake_gather_minutes` | 5 | Fallback when `wakes.gather_minutes` is absent, including zero as an explicit override. Capped by `wake_most_minutes`. The wakes record publishes both settings. |
+| `gate_speed_hours` | 24 | Maximum hourly reports retained within the hub document size limit |
+| `target_ms` | 900000 | Gate-speed median threshold in milliseconds |
+| `digest.questions` | 8 | Questions shown before counting the rest |
+| `digest.listed` | 10 | Entries shown per other digest section |
+| `release.listed` | 10 | Entries shown per release section apart from headlines |
+
+Channel and hub limits still apply. Changes take effect when the next relevant
+operation reads the rules. The first-start window is used when the hub has no
+start record. Existing retry deadlines and completed reports keep the values
+used to create them. Notification recipients, channel secrets, link destinations
+and hub credentials come from the host file.
 
 ## Health of a host
 

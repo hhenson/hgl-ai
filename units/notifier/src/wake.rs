@@ -101,7 +101,7 @@ pub struct Hold {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Wakes {
     pub rows: Vec<WakeRow>,
-    pub gather: u64,
+    pub gather: Option<u64>,
     pub deputy: Option<String>,
 }
 
@@ -110,11 +110,11 @@ impl Wakes {
         #[derive(Deserialize)]
         struct Section {
             rows: Vec<WakeRow>,
-            #[serde(default = "five")]
-            gather_minutes: u64,
+            #[serde(default, deserialize_with = "gather_minutes")]
+            gather_minutes: Option<u64>,
         }
-        fn five() -> u64 {
-            5
+        fn gather_minutes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+            u64::deserialize(d).map(Some)
         }
         let deputy = deputy(rules);
         let Some(section) = rules.get("wakes") else {
@@ -143,8 +143,9 @@ impl Wakes {
     }
 
     /// For how long the events of a subject are gathered: `most` minutes at most.
-    fn gathers(&self, most: u32) -> Duration {
-        Duration::minutes(self.gather.min(most.into()) as i64)
+    fn gathers(&self, tuning: &Tuning) -> Duration {
+        let minutes = self.gather.unwrap_or(tuning.wake_gather_minutes.into());
+        Duration::minutes(minutes.min(tuning.wake_most_minutes.into()) as i64)
     }
 
     /// The rows that this event matches. What the deputy itself sent wakes nothing, or its
@@ -322,6 +323,9 @@ struct Record {
     /// The setting `wake_most_minutes` at the last write, for those who read the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     most_minutes: Option<u32>,
+    /// The uncapped fallback for rules that omit wakes.gather_minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_gather_minutes: Option<u32>,
 }
 
 fn bytes(v: &impl Serialize) -> usize {
@@ -523,7 +527,7 @@ impl Record {
                     more: 0,
                     events: 1,
                     at: event.at,
-                    until: event.at + wakes.gathers(most),
+                    until: event.at + wakes.gathers(tuning),
                     due: half,
                     note,
                     post: if waits { Post::Waits } else { Post::None },
@@ -757,12 +761,13 @@ async fn change(
 ) -> hub::Result<Record> {
     loop {
         let (mut record, at) = load(hub).await?;
-        let tuning = live.refresh().tuning;
+        let tuning = live.effective(hub).await.tuning;
         record.shorten(tuning.wake_row_bytes as usize);
         if !change(&mut record, &tuning) {
             return Ok(record);
         }
         record.most_minutes = Some(tuning.wake_most_minutes);
+        record.default_gather_minutes = Some(tuning.wake_gather_minutes);
         record.fit(MOST_BYTES);
         let value = to_value(&record).expect("a record is JSON");
         let written = match at {
@@ -833,7 +838,7 @@ impl Waker {
         if rows.is_empty() {
             return Ok(None);
         }
-        let settings = self.live.refresh();
+        let settings = self.live.effective(self.hub.as_ref()).await;
         let now = self.hub.clock().now();
         // As the owner gets it.
         let told = Item::new(msg, &settings, now);
@@ -886,7 +891,15 @@ impl Waker {
                 Err(e) => {
                     tried += 1;
                     tracing::warn!("a wake of the deputy: {e}; tried again");
-                    Some(clock.now() + self.live.refresh().tuning.backoff(tried))
+                    Some(
+                        clock.now()
+                            + self
+                                .live
+                                .effective(self.hub.as_ref())
+                                .await
+                                .tuning
+                                .backoff(tried),
+                    )
                 }
             };
             let due = async {
@@ -1032,11 +1045,12 @@ impl Waker {
     pub(crate) async fn check(&self, reads: impl Fn(&str) -> bool) -> Check {
         let hub = self.hub.as_ref();
         let fix = "see hgl-ai rules show and hgl-ai notifier wakes";
-        let most = self.live.refresh().tuning.wake_row_bytes as usize;
+        let (rules, settings, _) = self.live.read_rules(hub).await;
+        let most = settings.tuning.wake_row_bytes as usize;
         let read = async {
-            let rules = hub.doc_get(RULES).await.map_err(|e| e.to_string())?;
+            let rules = rules.map_err(|e| e.to_string())?;
             let rules = rules.ok_or_else(|| format!("{RULES} is not there"))?;
-            let wakes = Wakes::of(&rules.value)?;
+            let wakes = Wakes::of(&rules)?;
             let (mut record, _) = load(hub).await.map_err(|e| e.to_string())?;
             record.shorten(most);
             Ok::<_, String>((wakes, record))
@@ -1416,7 +1430,10 @@ mod tests {
             rows,
             [(Stage::Count, 0), (Stage::Beside, 2), (Stage::Instead, 1)]
         );
-        assert_eq!((wakes.gather, wakes.deputy.as_deref()), (5, Some("aide")));
+        assert_eq!(
+            (wakes.gather, wakes.deputy.as_deref()),
+            (None, Some("aide"))
+        );
         assert_eq!(Wakes::of(&json!({})), Ok(Wakes::default()));
         let unnamed = Wakes::of(&json!({ "deputy": {} })).unwrap();
         assert_eq!(unnamed.deputy.as_deref(), Some("deputy"));
@@ -1428,6 +1445,24 @@ mod tests {
         ] {
             assert!(Wakes::of(&json!({ "wakes": bad })).is_err());
         }
+    }
+
+    #[test]
+    fn gathering_falls_back_to_the_live_default_and_preserves_explicit_zero() {
+        let tuning = Tuning {
+            wake_gather_minutes: 12,
+            wake_most_minutes: 7,
+            ..Tuning::default()
+        };
+        let fallback = Wakes::of(&json!({ "wakes": { "rows": [] } })).unwrap();
+        let explicit = Wakes::of(&json!({ "wakes": { "rows": [], "gather_minutes": 0 } })).unwrap();
+        assert_eq!(fallback.gathers(&tuning), Duration::minutes(7));
+        assert_eq!(explicit.gathers(&tuning), Duration::zero());
+        let zero = Tuning {
+            wake_gather_minutes: 0,
+            ..tuning
+        };
+        assert_eq!(fallback.gathers(&zero), Duration::zero());
     }
 
     /// The record stays small, whatever comes.
@@ -1460,7 +1495,13 @@ mod tests {
             { "event": "evt.a.c", "stage": "instead", "minutes": 7, "per_day": 1 }] } });
         let wakes = Wakes::of(&rules).unwrap();
         for most in [10, 2880] {
-            assert_eq!(wakes.gathers(most), Duration::minutes(most.into()));
+            assert_eq!(
+                wakes.gathers(&Tuning {
+                    wake_most_minutes: most,
+                    ..Tuning::default()
+                }),
+                Duration::minutes(most.into())
+            );
             let waits: Vec<_> = wakes
                 .rows
                 .iter()

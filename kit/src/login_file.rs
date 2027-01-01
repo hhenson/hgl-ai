@@ -76,18 +76,25 @@ impl Entry {
         }))
     }
 
-    /// The text of the file that says this.
-    pub fn text(&self) -> String {
+    /// The text of the file that says this. One over [`MAX_BYTES`] is an error, as
+    /// [`Entry::decode`] would refuse it.
+    pub fn text(&self) -> Result<String> {
         #[derive(Serialize)]
         struct File<'a> {
             login: &'a Login,
         }
-        match self {
+        let text = match self {
             Self::Login(login) => {
                 toml::to_string(&File { login }).expect("strings and a bool are TOML")
             }
             Self::Removed => format!("[{TABLE}]\nremoved = true\n"),
+        };
+        if text.len() as u64 > MAX_BYTES {
+            return Err(ConfigError::Invalid(format!(
+                "the file of the login would have more than {MAX_BYTES} bytes"
+            )));
         }
+        Ok(text)
     }
 }
 
@@ -118,15 +125,31 @@ mod tests {
     #[test]
     fn the_text_is_as_install_writes_it_and_reads_back() {
         let active = Entry::Login(login());
-        assert_eq!(active.text(), WHOLE);
-        assert_eq!(Entry::Removed.text(), "[login]\nremoved = true\n");
+        assert_eq!(active.text().unwrap(), WHOLE);
+        assert_eq!(Entry::Removed.text().unwrap(), "[login]\nremoved = true\n");
         let odd = Entry::Login(Login {
             user: "a\"b\\c\n\u{e9}".into(),
             login_dir: false,
             ..login()
         });
         for entry in [active, Entry::Removed, odd] {
-            assert_eq!(decode(&entry.text()).unwrap(), entry);
+            assert_eq!(decode(&entry.text().unwrap()).unwrap(), entry);
+        }
+    }
+
+    #[test]
+    fn no_text_is_over_the_limit_of_the_decoder() {
+        let of = |user: String| Entry::Login(Login { user, ..login() });
+        let rest = WHOLE.len() - login().user.len();
+        let most = MAX_BYTES as usize - rest;
+        let full = of("x".repeat(most));
+        let text = full.text().unwrap();
+        assert_eq!(text.len() as u64, MAX_BYTES);
+        assert_eq!(decode(&text).unwrap(), full);
+        // Counted as written: an escape makes the text longer than the name.
+        for user in ["x".repeat(most + 1), "\u{1}".repeat(most / 2)] {
+            let e = of(user).text().unwrap_err().to_string();
+            assert!(e.ends_with("more than 16384 bytes"), "{e}");
         }
     }
 
