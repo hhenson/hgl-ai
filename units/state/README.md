@@ -538,8 +538,9 @@ next pass reads the document first, and writes only what differs.
 
 State reads the `state` section of `doc.rules.rules` at startup, when it handles
 `evt.rules.changed`, and at the start of each rebuild delivery or beside round.
-Each operation uses one snapshot. Missing keys restore the defaults in
-[settings.tsv](settings.tsv), including any host-file fallback for
+Each operation uses one snapshot. Only the pace of a beside round changes within it, a
+minute after the rules at most, since a first round can be long.
+Missing keys restore the defaults in [settings.tsv](settings.tsv), including any host-file fallback for
 `usual_durations`, `beside_reads_per_second` or `rebuild_attempts`.
 A rejected section leaves the last valid values in effect, or the defaults at
 startup. Service health reports the rejection.
@@ -582,11 +583,15 @@ The service lease lasts two minutes and renews every minute. If the writer dies,
 the standby can take over at expiry.
 
 With no registered standby the writer stops as usual. With one it waits up to
-`handoff_seconds` in `[state]` (1 to 86400). Without that setting it waits twice the
-time that `beside_reads_per_second` needs for its whole history, and two hours at least:
-so never less than a full read (hgl-ai#8079). It folds and saves meanwhile, so a way back
-needs no full read. The service manager must allow that wait: systemd kills after 90
-seconds unless the unit file has another `TimeoutStopSec` (hgl-ai#8528).
+`handoff_seconds` in `[state]` (1 to 86400). Without that setting it waits as long as the
+standby gets on, however slow the hub, the fold or the save (hgl-ai#8079). Each minute the
+standby writes how far it is into `doc.state.handoff.progress`, if it got further. After
+two hours without that the writer gives it up. So it does with a standby of a version that
+writes none. The writer folds and saves meanwhile, so a way back needs no full read.
+
+**The service manager must allow that wait.** Systemd kills the writer 90 seconds after the
+stop, also with nobody ready, unless its service has a longer `TimeoutStopSec`. Until
+hgl-ai#8528 a pair that `hgl-ai install pair` wrote has none for state.
 
 If the standby dies or misses the deadline, the writer keeps serving. Start a
 replacement if needed and send SIGTERM again. An earlier reply cannot release the writer. A standby told
@@ -601,11 +606,13 @@ Lease loss ends the drain immediately.
 - It reads at most `beside_reads_per_second` entries of the index a second, from 1 to
   10,000, with a default of 1,000. The limit holds across rounds. At the default 1.54
   million entries take 26 minutes, and the fold comes after that. A full read with no limit
-  did 1,250 a second with its fold and save, on a copy of the hub (hgl-ai#7968).
+  did 1,250 a second with its fold and save, on a copy of the hub and with no writer beside
+  it (hgl-ai#7968). What the live hub bears is not measured.
   Pacing applies to the beside reader's index entries. A part of old events counts as one.
-- It saves after the first round, and then as often as the writer. So a standby that is cut
-  short in its first round has saved nothing, and the next one reads everything again, until
-  hgl-ai#8076 lets a full read save on its way. A start of that fold
+- It saves after the first round, and then as often as the writer. A standby that
+  is cut short in a full read has saved nothing of it. If its fold has no picture from
+  before, the next one reads everything again, until hgl-ai#8076 lets a full read save on
+  its way. A start of that fold
   then reads only the later events. It compares every document with the picture first,
   since another build wrote them. One that differs or is
   missing, and that no later event gives, still makes that start read everything.

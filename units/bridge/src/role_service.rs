@@ -253,6 +253,30 @@ impl Starts {
     }
 }
 
+/// What a turn has in hand once it has started.
+enum Started {
+    Command(Box<Launched>),
+    /// What a test plays for the command.
+    Played(Vec<Value>),
+}
+
+/// Start the command of a turn, or what a test plays for it.
+async fn start(
+    program: &accounts::Program,
+    job: &Job,
+    handler: &Handler,
+) -> Result<Started, NotStarted> {
+    match handler.bus.bound.sessions.played() {
+        Some(played) => played("turn", &job.request)
+            .map(Started::Played)
+            .map_err(|e| NotStarted::new("spawn", e)),
+        None => {
+            let launched = launch(program, job).await?;
+            Ok(Started::Command(Box::new(launched)))
+        }
+    }
+}
+
 /// A turn's command that runs, with what it needs until it ends.
 struct Launched {
     endpoint: Endpoint,
@@ -311,7 +335,7 @@ async fn run_turn(
 ) -> Result<TurnOut> {
     let mut starts = Starts::new(&handler.bus, &job.id, rx);
     let launched = loop {
-        match launch(&program, job).await {
+        match start(&program, job, &handler).await {
             Ok(launched) => break launched,
             Err(why) => {
                 if let Err(error) = starts.again(why).await {
@@ -324,12 +348,19 @@ async fn run_turn(
             }
         }
     };
+    state_start(job, &handler).await?;
     let Launched {
         endpoint,
         child,
         _request,
-    } = launched;
-    state_start(job, &handler).await?;
+    } = match launched {
+        Started::Command(launched) => *launched,
+        Started::Played(said) => {
+            drop(starts);
+            let result = take_played(said, job, &handler).await?;
+            return finish_result(job, &handler, result).await;
+        }
+    };
     let (stop, stopped) = watch::channel(false);
     let run = async {
         let result = run_command(child, job, &handler, starts).await;
@@ -606,12 +637,32 @@ async fn run_command(
     drop(input);
     ensure!(child.wait().await?.success(), "roles turn failed");
     let (result, last_message) = result.context("no result")?;
+    check_result(job, handler, &result)?;
+    Ok((result, last_message))
+}
+
+fn check_result(job: &Job, handler: &Handler, result: &Value) -> Result<()> {
     let args = [&["--request", "turn.json"], job.flags()].concat();
     handler.bus.check(
         "cmd.roles.turn.v3",
         &json!({"args":args,"request":job.request,"exit":0,"result":result}),
-    )?;
-    Ok((result, last_message))
+    )
+}
+
+/// The result of a played command, whose other lines go where the endpoint takes them.
+async fn take_played(said: Vec<Value>, job: &Job, handler: &Handler) -> Result<Value> {
+    let mut result = None;
+    for line in said {
+        if line.get("prepared").is_some() {
+            let reply = handler.prepared(&line).await;
+            ensure!(reply.get("accepted").is_some(), "not prepared: {reply}");
+        } else {
+            result = Some(line);
+        }
+    }
+    let result = result.context("no result")?;
+    check_result(job, handler, &result)?;
+    Ok(result)
 }
 
 #[cfg(test)]

@@ -24,7 +24,7 @@ struct Settings {
     ///
     /// setting: 1000 | no | move: service policy #7628
     beside_reads_per_second: Option<Value>,
-    /// setting: from the history | no | move: service handoff wait #7284
+    /// setting: 7200 without progress | no | move: service handoff wait #7284
     handoff_seconds: Option<Value>,
     rebuild_attempts: Option<Value>,
     /// As `usual_durations`.
@@ -38,7 +38,7 @@ impl Settings {
     fn load(ctx: &Ctx) -> Result<Self> {
         Ok(settings::load_from(&ctx.host_file()?, "state")?)
     }
-    /// None: as long as a full read of the history can take.
+    /// None: as long as the standby gets on.
     fn handoff(&self) -> Result<Option<chrono::Duration>> {
         let Some(given) = &self.handoff_seconds else {
             return Ok(None);

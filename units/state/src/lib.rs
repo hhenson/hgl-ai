@@ -2204,6 +2204,7 @@ impl Projector {
             reading.beside_reads = Some(policy.beside);
         }
         reading.policy = policy;
+        reading.pace(policy.beside);
         reading
     }
 

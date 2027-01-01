@@ -8,10 +8,13 @@ use hgl_ai_kit::{
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
+/// What was read and answered, in order.
+pub type Log = Arc<Mutex<Vec<String>>>;
+
 pub struct RejectOnce {
     hub: Arc<dyn Hub>,
     point: Mutex<Option<String>>,
-    reads: Arc<Mutex<Vec<String>>>,
+    reads: Log,
     removal: Mutex<Option<(String, Arc<Held>)>>,
     write: Mutex<Option<(String, Arc<Held>)>>,
     text: Mutex<Option<(String, Arc<Held>)>>,
@@ -23,8 +26,8 @@ pub struct RejectOnce {
     part: Mutex<Option<(usize, bool)>>,
     /// The next write of this document is made, and its answer lost.
     unanswered: Mutex<Option<String>>,
-    /// What its user waits by, if not the hub's own.
-    clock: Mutex<Option<Arc<dyn Clock>>>,
+    /// Who answers here, and the log that is told of it.
+    answers: Mutex<Option<(&'static str, Log)>>,
 }
 
 /// A call that is held until it is let go.
@@ -50,12 +53,19 @@ impl RejectOnce {
             always: Mutex::default(),
             part: Mutex::default(),
             unanswered: Mutex::default(),
-            clock: Mutex::default(),
+            answers: Mutex::default(),
         })
     }
 
-    pub fn wait_by(&self, clock: Arc<dyn Clock>) {
-        *self.clock.lock().unwrap() = Some(clock);
+    /// The reads of this connection, for others to write in between.
+    pub fn log(&self) -> Log {
+        self.reads.clone()
+    }
+
+    /// Write into `log` each health answer of this connection, as `name: DETAIL`, and each
+    /// task's document that it brings up to date, as `name: task`.
+    pub fn tell_answers(&self, name: &'static str, log: Log) {
+        *self.answers.lock().unwrap() = Some((name, log));
     }
 
     /// Inject an error into the next request stream on signal.
@@ -182,8 +192,7 @@ impl Hub for RejectOnce {
         self.hub.host()
     }
     fn clock(&self) -> Arc<dyn Clock> {
-        let own = self.clock.lock().unwrap().clone();
-        own.unwrap_or_else(|| self.hub.clock())
+        self.hub.clock()
     }
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
         let point = format!("publish:{}", event.kind);
@@ -221,6 +230,13 @@ impl Hub for RejectOnce {
         self.hub.pass(request, host).await
     }
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
+        if let Some((name, log)) = &*self.answers.lock().unwrap() {
+            let checks = body["value"]["checks"].as_array().into_iter().flatten();
+            let picture = checks.filter(|check| check["name"] == "picture");
+            let told =
+                picture.map(|check| format!("{name}: {}", check["detail"].as_str().unwrap()));
+            log.lock().unwrap().extend(told);
+        }
         self.hub.answer(request, body).await
     }
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
@@ -277,6 +293,11 @@ impl Hub for RejectOnce {
             return Err(HubError::Invalid(format!("no answer for {name}")));
         }
         let made = self.hub.doc_update(name, value, revision).await?;
+        if name.starts_with("doc.state.task.")
+            && let Some((who, log)) = &*self.answers.lock().unwrap()
+        {
+            log.lock().unwrap().push(format!("{who}: task"));
+        }
         if fails.is_some() {
             return Err(HubError::Invalid(format!("no answer for {name}")));
         }

@@ -34,6 +34,8 @@ struct Now {
     unsettled: Option<u64>,
     /// The history is read beside the writer.
     beside: bool,
+    /// The pace of the last rules that were read, which a round in work takes too.
+    pace: Option<BesideReads>,
     /// When the next entry's turn is. It outlasts a round, so that short ones do not
     /// each begin with a read at once.
     turn: Option<Time>,
@@ -42,7 +44,7 @@ struct Now {
 /// How many entries of the index a second a reading beside the writer takes at most:
 /// `beside_reads_per_second`. The writer works on the same hub meanwhile.
 /// The default is below the 1,250 a second of an unpaced full read of 1.54 million entries,
-/// fold and save included (hgl-ai#7968).
+/// fold and save included, on a copy of the hub with no writer beside it (hgl-ai#7968).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BesideReads(u32);
 impl Default for BesideReads {
@@ -115,7 +117,7 @@ impl Reading {
     /// Wait until the next entry of the index may be read. The turn is taken only as it
     /// comes, so a wait that is dropped, or that ends late, leaves none behind.
     pub async fn turn(&self, clock: &dyn Clock) {
-        let Some(reads) = self.beside_reads else {
+        let Some(first) = self.beside_reads else {
             return;
         };
         loop {
@@ -129,7 +131,7 @@ impl Reading {
                     next.max(time - Duration::milliseconds(self.policy.lag_ms))
                 });
                 if at <= time {
-                    now.turn = Some(at + reads.gap());
+                    now.turn = Some(at + now.pace.unwrap_or(first).gap());
                     return;
                 }
                 at
@@ -171,6 +173,12 @@ impl Reading {
     }
     pub fn folded(&self) {
         self.now().whole = None;
+    }
+    pub fn pace(&self, pace: BesideReads) {
+        self.now().pace = Some(pace);
+    }
+    pub fn progress(&self) -> String {
+        self.now().step.clone()
     }
     pub fn busy(&self) -> bool {
         self.now().busy
