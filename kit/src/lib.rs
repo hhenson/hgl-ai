@@ -19,7 +19,6 @@ pub mod command_path;
 #[cfg(any(windows, test))]
 mod drain;
 pub mod failure_log;
-pub mod gate_order;
 mod glob;
 pub mod hub;
 pub mod kept_gate;
@@ -29,6 +28,7 @@ pub mod log;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod nofile;
 pub mod powershell;
+pub mod rank;
 pub mod ready;
 pub mod redact;
 #[cfg(any(feature = "schedule", test))]
