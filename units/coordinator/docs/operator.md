@@ -10,7 +10,7 @@ its landing again (#3908), `review` asks its reviewer again (#3722, below), and
 Each sends `override.coordinator.v2` as the operator, the one identity whose
 step is taken. `--id` names the request: the same one twice is one step.
 `--wait` is how long the command waits for the answer
-(`override_request_seconds` of the live rules or the host file, 300 by default).
+(`override_request_seconds` of the live rules, else of the host file, else 300).
 
 `assign`, `land`, `review` and `closed` are served. Every other step, the way
 `unblock`, and an `assign` with `to`, `carried` or `wrote` are refused as not
@@ -53,8 +53,9 @@ is now. It can say so of a head that it still checks. The worker then merges a
 `main` that does not conflict, and nothing else is held up.
 
 A conflict only with another change in the landing group is no conflict with
-`main`. The refusal names that change, and the note of an `assign` is then a plain
-`note.assign` with no base. An operator's `land` is refused while the head waits
+`main`. The refusal names that change. The note of an `assign` is then a plain
+`note.assign` with no base, unless the forge has said since that the head does not
+merge with `main`. An operator's `land` is refused while the head waits
 for that change, and the refusal names it.
 
 A hold is set aside for the bind alone. The bridge starts no turn under it, so

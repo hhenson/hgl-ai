@@ -194,7 +194,8 @@ rules read is in flight, concurrent work can use the last usable overlay.
 Seat repeats use the overlay already in memory. Handling a rules-change
 event refreshes that overlay before subsequent repeat filtering, so an
 identical statement can be skipped between publication and event handling.
-After a start the first seat statement reads the rules, if nothing has yet.
+After a start each seat statement reads the rules until usable ones were read,
+and until then no repeat is skipped.
 
 Review stages and independence requirements come from review policy. Search
 exhaustion leaves the review unproved. Reply and evidence limits bound the

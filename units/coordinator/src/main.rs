@@ -38,15 +38,6 @@ fn figures(ctx: &command::Ctx) -> Tuning {
     tuning
 }
 
-/// The same with the live rules over them, for a command that waits on the hub.
-async fn live_figures(ctx: &command::Ctx, hub: &dyn Hub) -> Tuning {
-    let (tuning, bad) = figures(ctx).for_command(hub).await;
-    if let Some(why) = bad {
-        eprintln!("coordinator: {why}; the host file's figures are in force for this command");
-    }
-    tuning
-}
-
 fn with_hub<Fut>(ctx: &command::Ctx, run: impl FnOnce(Arc<dyn Hub>) -> Fut) -> Result<command::Done>
 where
     Fut: Future<Output = Result<command::Done>>,
@@ -97,8 +88,7 @@ impl command::Command for Coordinator {
         }
         if let Some(asked) = one_more::asked(ctx)? {
             return with_hub(ctx, |hub| async move {
-                let tuning = live_figures(ctx, hub.as_ref()).await;
-                one_more::send(hub.as_ref(), asked, &tuning).await
+                one_more::send(hub.as_ref(), asked, &figures(ctx)).await
             });
         }
         if let Some(seat) = place::asked(ctx)? {
@@ -124,8 +114,7 @@ impl command::Command for Coordinator {
             .block_on(async {
                 if let Some(step) = step {
                     let hub = connect(&reader(&path)?).await?;
-                    let tuning = live_figures(ctx, &hub).await;
-                    return step::send(&hub, step, &tuning).await;
+                    return step::send(&hub, step, &figures(ctx)).await;
                 }
                 let Some(task) = asked else {
                     serve(path).await?;
