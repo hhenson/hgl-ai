@@ -2199,7 +2199,7 @@
                 "type": "string",
                 "pattern": "^([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+)(/([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+))*$"
               },
-              "description": "Further artifacts of the step that the program needs beside it, such as its library: a file, or a directory whole, by the same kind of path. Absent: none."
+              "description": "Further artifacts of the step that the program needs beside it, such as its library: a file, or a directory whole, by the same kind of path. None of them becomes a command in the turn, whatever its name. Absent: none."
             },
             "for": {
               "type": "string",

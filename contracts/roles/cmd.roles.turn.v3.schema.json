@@ -804,7 +804,7 @@
         },
         "programs": {
           "type": "array",
-          "description": "Added (hgl-ai#7877), for an implementor or a reviewer: one row for each row of `turn_programs` (doc.rules.v2) of the target's repository, in its order. Roles puts each that is there on the turn's PATH and says one line for every row in the prompt (contracts/README.md, \"Programs of landed main in a turn\"). None of them stops a turn's start. Absent: the repository names none.",
+          "description": "Added (hgl-ai#7877), for an implementor or a reviewer: one row for each row of `turn_programs` (doc.rules.v2) of the target's repository, in its order. Roles puts each that is there on the turn's PATH by its `name` alone, never a directory of its tar, and says one line for every row in the prompt (contracts/README.md, \"Programs of landed main in a turn\"). None of them stops a turn's start. Absent: the repository names none.",
           "items": {
             "type": "object",
             "properties": {

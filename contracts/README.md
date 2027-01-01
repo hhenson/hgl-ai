@@ -962,7 +962,11 @@ An author has to know the commit, and nothing that a change's build wrote may re
 
 **Roles** gives the turn read access to `dir`.
 
-- The program's directory comes last on PATH, so that it hides no other command. Where the name is on PATH already, roles leaves it out and says so.
+- Roles makes one directory for the turn, which the turn cannot write, with one entry for each row that is there, called `name`. It comes last on PATH, so that it hides no other command.
+  No directory of a tar is on PATH. So a file of `with`, or any other file beside a program, is never a command, also not where another row has its name and is missing.
+  Examples: `turn-programs-companion-has-the-name-of-a-row` in `doc.rules.v2`, and the two `programs-companion-…` in `cmd.roles.turn.v3`.
+- An entry starts `dir`/`file` by that path, with the arguments as given, so the program finds its `with` at the same relative places.
+- Where the name is on PATH already, roles makes no entry and says so.
 - The program runs inside the turn's own cap. Its HOME, caches and temporary files are in the turn's folder.
 - The prompt has one line for each row: the name, what it is for, the first 12 digits of the commit, the age, and that the author's own change is not in it. For one with `missing` it has the name and the reason.
 
