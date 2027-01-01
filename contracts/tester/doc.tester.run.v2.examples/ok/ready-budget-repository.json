@@ -1,0 +1,49 @@
+{
+  "v": 1,
+  "id": "20261228-051300-7812db",
+  "repo": "demo",
+  "head": "f7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d",
+  "host": "host-b",
+  "platform": "macos",
+  "arch": "aarch64",
+  "executor": "local",
+  "recipe_rev": 7,
+  "started_at": "20261228T051300Z",
+  "log_dir": "",
+  "status": "not-run",
+  "steps": [],
+  "build": "20261228-051000-7812da",
+  "builder": "host-b",
+  "full": false,
+  "test_plan": [
+    {"name": "unit"},
+    {"name": "integration"},
+    {"name": "docs-links", "selection": "unrelated"},
+    {"name": "night", "trigger_skip": "trigger-mismatch"}
+  ],
+  "kind": "release",
+  "purpose": "ready",
+  "unit": "repository",
+  "notify_parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 72},
+  "asked": {
+    "event": {
+      "kind": "evt.builder.built",
+      "id": "built-ready-budget-repository",
+      "build": "20261228-051000-7812da",
+      "purpose": "ready",
+      "unit": "repository",
+      "worktree_trigger": "full",
+      "notify_parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 72},
+      "ask": "ask-ready-budget-repository"
+    }
+  },
+  "ended_at": "20261228T051301Z",
+  "reason": "tests.toml:20 integration requests 51539607552 bytes, host step budget is 25769803776 bytes.",
+  "ready_rebuild": true,
+  "ready_budget": {
+    "tester": "host-b",
+    "step": "integration",
+    "required_bytes": 51539607552,
+    "pool_bytes": 25769803776
+  }
+}

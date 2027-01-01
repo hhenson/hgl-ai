@@ -114,6 +114,7 @@ impl std::fmt::Debug for FailureSource {
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    pub(crate) resume: Option<crate::plan::resume::Resume>,
     /// A finding runs each selected step once. Map internal step names
     /// to requested binaries or to identifiers in an opted-in runner.
     pub(crate) program_ids: Option<BTreeMap<String, Vec<String>>>,
@@ -319,7 +320,7 @@ pub(crate) fn plan<'a>(
     let named = opts.only.is_some();
     // Whoever names a step is shown what became of it, so the plan keeps one
     // that its trigger leaves out.
-    let planned: Vec<_> = steps
+    let mut planned: Vec<_> = steps
         .into_iter()
         .filter(|step| {
             named || row(step).is_some() || ready_omission(step) || left_out(step).is_none()
@@ -365,6 +366,20 @@ pub(crate) fn plan<'a>(
     };
     if none {
         return Err("no matching test plan for this platform".to_owned().into());
+    }
+    if let Some(prior) = &opts.resume
+        && (prior.rows.len() != planned.len()
+            || planned.iter().any(|(step, how)| {
+                !prior.rows.contains_key(&step.name)
+                    || (how.is_skipped() && prior.passed(&step.name))
+            }))
+    {
+        return Err("retry steps differ from the original plan"
+            .to_owned()
+            .into());
+    }
+    if let Some(prior) = &opts.resume {
+        prior.plan(&mut planned, &absent);
     }
     Ok(Plan {
         rows: planned,
@@ -463,8 +478,8 @@ fn drive_at_width<const WIDTH: usize>(
             return failed(s, refused.why);
         }
     };
-    s.total_steps = Some(planned.len() as u32);
     if planned.is_empty() {
+        s.total_steps = Some(0);
         s.status = BuildStatus::Pass;
         if cancel.is_cancelled() {
             s = cancelled(s, "ended");
@@ -478,7 +493,7 @@ fn drive_at_width<const WIDTH: usize>(
     let indices: Vec<_> = planned
         .iter()
         .enumerate()
-        .filter(|(_, (_, p))| !p.is_skipped())
+        .filter(|(_, (_, p))| !p.is_skipped() && !p.carried)
         .map(|(i, _)| i)
         .collect();
     let scratch_root = if indices.is_empty() || cancel.is_cancelled() {
@@ -500,6 +515,8 @@ fn drive_at_width<const WIDTH: usize>(
             }
         }
     };
+    // Only scheduled attempts have a plan size. Scratch failure leaves the prior proof intact.
+    s.total_steps = Some(planned.len() as u32);
     let context = StepContext {
         started,
         exec,
@@ -513,7 +530,7 @@ fn drive_at_width<const WIDTH: usize>(
     schedule::run(&context, planned, absent, s, cancel, progress, WIDTH)
 }
 #[cfg(test)]
-mod scripted;
+pub(crate) mod scripted;
 
 #[cfg(test)]
 fn compiler_recipe() -> Recipe {
