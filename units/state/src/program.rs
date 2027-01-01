@@ -1,5 +1,5 @@
 //! The program: the service with `serve`, else one command of `command.rs`.
-use crate::{BesideReads, Projector, Shown, redact::single_line};
+use crate::{BesideReads, HostVersion, Projector, Shown, redact::single_line};
 use anyhow::{Context, Result};
 use hgl_ai_kit::{
     Check, UtcClock,
@@ -23,6 +23,10 @@ struct Settings {
     /// The same.
     beside_reads_per_second: Option<Value>,
     rebuild_attempts: Option<Value>,
+    /// As `usual_durations`.
+    ///
+    /// setting: 1 | no | move: version of doc.state.host until its readers take v2 #7995
+    host_version: Option<Value>,
     /// How long the service waits for the hub's answer to one write or read.
     answer_for: Option<Value>,
 }
@@ -55,6 +59,9 @@ impl Settings {
     fn beside(&self) -> Result<BesideReads> {
         let name = "beside_reads_per_second";
         number(&self.beside_reads_per_second, name, BesideReads::new)
+    }
+    fn hosts(&self) -> Result<HostVersion> {
+        number(&self.host_version, "host_version", HostVersion::new)
     }
 }
 
@@ -90,6 +97,7 @@ impl Command for Program {
                         .and_then(|_| settings.beside())
                         .and_then(|_| settings.attempts())
                         .and_then(|_| settings.answer_for())
+                        .and_then(|_| settings.hosts())
                     {
                         Ok(_) => Check::ok("settings", "[state.hub] loaded"),
                         Err(error) => Check::fail(
@@ -140,10 +148,12 @@ impl Command for Program {
                     let cfg = &settings.hub;
                     let (shown, beside) = (settings.shown()?, settings.beside()?);
                     let attempts = settings.attempts()?;
+                    let hosts = settings.hosts()?;
                     let clock = Arc::new(UtcClock);
                     let (key, wait) = (cfg.credential_path()?, settings.answer_for()?);
                     let hub = NatsHub::connect_waiting(&cfg.url, &key, clock, wait).await?;
-                    let projector = Projector::configured_with_attempts(shown, beside, attempts);
+                    let projector = Projector::configured_with_attempts(shown, beside, attempts)
+                        .with_hosts(hosts);
                     let running = crate::start_with(Arc::new(hub), projector).await?;
                     running.join().await?;
                     return Ok(Done::new(Value::Null, ""));
@@ -372,6 +382,13 @@ mod tests {
             Duration::from_secs(60),
             ("\"2m\"", Duration::from_secs(120)),
             &["60", "\"5s\"", "\"601s\"", "\"many\"", "[]"],
+        );
+        only_the_service_reads(
+            "host_version",
+            Settings::hosts,
+            HostVersion::V1,
+            ("2", HostVersion::V2),
+            &["0", "-1", "3", "1.5", "\"v2\"", "[]"],
         );
     }
 

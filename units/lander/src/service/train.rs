@@ -20,6 +20,7 @@ mod formation;
 mod isolate;
 mod passed;
 mod proof;
+mod recheck;
 mod review;
 mod solo;
 use formation::{Tip, UnitPair};

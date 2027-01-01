@@ -33,7 +33,7 @@ impl Preparer {
     /// Replace a row that cannot be read, or say why not. An error is the hub's, and the request
     /// is to come again: how far it came is not known.
     pub async fn renew(&self, asked: &Renew<'_>) -> Result<Result<Renewed, String>> {
-        let _busy = self.busy.lock().await;
+        let _turn = self.take(asked.repo).await;
         let (hub, repo) = (self.hub.as_ref(), asked.repo);
         let held_up = match self.released(repo) {
             Err(why) => Some(why),
