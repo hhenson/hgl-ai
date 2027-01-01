@@ -986,7 +986,8 @@ impl Lander {
         if slot.journal.is_none() {
             (slot.fenced, slot.fence) = (false, None);
             let ttl = seconds(figures.lease_seconds);
-            let mut taken = Journal::acquire(self.hub.clone(), repo, &self.holder, ttl).await?;
+            let taken = Journal::acquire(self.hub.clone(), repo, &self.holder, ttl);
+            let mut taken = Box::pin(taken).await?;
             taken.mended_to(self.mended.clone());
             self.show_count(repo, &taken);
             slot.journal = Some(taken);
@@ -1010,7 +1011,7 @@ impl Lander {
         (slot.fenced, slot.fence) = (false, None);
         self.leases.lock().expect("leases").remove(repo);
         if let Some(journal) = slot.journal.take()
-            && let Err(e) = journal.release().await
+            && let Err(e) = Box::pin(journal.release()).await
         {
             tracing::warn!(why = %redact(&e.to_string()), "lease not released");
         }
