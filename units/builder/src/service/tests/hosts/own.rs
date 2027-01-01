@@ -705,18 +705,23 @@ async fn a_copy_or_a_build_apart_makes_no_host_warm() {
 async fn a_build_that_has_the_checkout_of_the_task_counts_as_a_wait() {
     // The same head, or an older one. The new ask ends that build only where the order of the
     // two is known, which a record from before builders kept it does not tell.
-    for (same, ordered, seconds, warm) in [
+    let cases = [
         (true, true, 0, false),
         (true, true, 240, true),
         (false, true, 0, true),
         (false, false, 0, false),
         (false, false, 240, true),
-    ] {
+    ];
+    // With one TEST slot that build also has the only place, which a replaced one gives up.
+    for (places, (same, ordered, seconds, warm)) in
+        [1, 2].into_iter().flat_map(|n| cases.map(|case| (n, case)))
+    {
         let (memory, clock) = setup();
         let (sites, _busy) = fleet_of_three(&memory).await;
         queues(&memory, &clock, [8, 3, 0]).await;
         let old = open(FIRST, &"a".repeat(40));
         assert_eq!(build(&memory, &sites, &old).await.0, THIRD_HOST);
+        slots(&memory, &[&sites[2].worker], &[(THIRD_HOST, places)]).await;
         for site in &sites {
             site.worker.lane.cfg.waits.set(Waits {
                 ready_placement: true,
@@ -743,7 +748,7 @@ async fn a_build_that_has_the_checkout_of_the_task_counts_as_a_wait() {
         let mut next = open(NEW, &"b".repeat(40));
         next.env.id = "next".into();
         let (host, _, asked) = build(&memory, &sites, &next).await;
-        let case = format!("{same} {ordered} {seconds}");
+        let case = format!("{places} {same} {ordered} {seconds}");
         assert_eq!(asked.is_none(), warm, "{case}");
         assert_eq!(host, if warm { THIRD_HOST } else { MAC }, "{case}");
     }

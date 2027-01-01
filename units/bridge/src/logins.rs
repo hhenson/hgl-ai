@@ -4,8 +4,10 @@
 //! neither `host.toml` nor any other login. Entries here overlay `[bridge.logins]`
 //! from `host.toml`; `removed = true` removes a login that `host.toml` still names.
 use super::Login;
-use hgl_ai_kit::{self as kit, adaptor::binding::account_ok};
-use serde::Deserialize;
+use hgl_ai_kit::{
+    adaptor::binding::account_ok,
+    login_file::{Entry, MAX_BYTES},
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,7 +25,6 @@ use std::{
 };
 
 const DIR: &str = "logins";
-const MAX_FILE_BYTES: u64 = 16 * 1024;
 
 /// Identifies one version of a per-login file so a renewal (rewrite or atomic
 /// replace) triggers a fresh reading even when `Login` fields stay the same.
@@ -34,16 +35,6 @@ pub(super) struct Stamp {
     mtime: i64,
     mtime_nsec: i64,
     sha256: [u8; 32],
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Entry {
-    #[serde(default)]
-    removed: bool,
-    runtime: Option<String>,
-    user: Option<String>,
-    login_dir: Option<bool>,
 }
 
 enum Outcome {
@@ -82,38 +73,26 @@ fn read_entry(file: File, path: &Path) -> Result<Outcome, String> {
     if !meta.is_file() {
         return Err("not a regular file".into());
     }
-    let mut text = String::new();
-    file.take(MAX_FILE_BYTES + 1)
-        .read_to_string(&mut text)
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| e.kind().to_string())?;
-    if text.len() as u64 > MAX_FILE_BYTES {
-        return Err(format!("exceeds {MAX_FILE_BYTES} bytes"));
-    }
-    let entry: Entry = kit::settings::parse_at(&text, path, "login").map_err(|e| e.to_string())?;
-    if entry.removed {
-        if entry.runtime.is_some() || entry.user.is_some() || entry.login_dir.is_some() {
-            return Err("removed = true cannot set runtime, user or login_dir".into());
-        }
-        return Ok(Outcome::Removed);
-    }
-    let runtime = entry.runtime.ok_or("missing key `runtime`")?;
-    let user = entry.user.ok_or("missing key `user`")?;
-    let login_dir = entry.login_dir.ok_or("missing key `login_dir`")?;
+    let login = match Entry::decode(&bytes, path).map_err(|e| e.to_string())? {
+        Entry::Login(login) => Login {
+            runtime: login.runtime,
+            user: login.user,
+            login_dir: login.login_dir,
+        },
+        Entry::Removed => return Ok(Outcome::Removed),
+    };
     let stamp = Stamp {
         dev: meta.dev(),
         ino: meta.ino(),
         mtime: meta.mtime(),
         mtime_nsec: meta.mtime_nsec(),
-        sha256: Sha256::digest(text.as_bytes()).into(),
+        sha256: Sha256::digest(&bytes).into(),
     };
-    Ok(Outcome::Active(
-        Login {
-            runtime,
-            user,
-            login_dir,
-        },
-        stamp,
-    ))
+    Ok(Outcome::Active(login, stamp))
 }
 
 /// Read `<data_dir>/logins/*.toml`. Missing directory is empty with no errors.
@@ -369,7 +348,7 @@ mod tests {
         .unwrap();
         symlink(&outside, dir(tmp.path()).join("linked.toml")).unwrap();
         std::fs::create_dir(dir(tmp.path()).join("subdir.toml")).unwrap();
-        write_login(tmp.path(), "huge", &"a".repeat(MAX_FILE_BYTES as usize + 1));
+        write_login(tmp.path(), "huge", &"a".repeat(MAX_BYTES as usize + 1));
         std::fs::write(
             dir(tmp.path()).join("Bad Name.toml"),
             "[login]\nruntime = 'codex'\nuser = 'svc'\nlogin_dir = true\n",

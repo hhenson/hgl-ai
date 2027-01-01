@@ -81,6 +81,41 @@ pub(super) fn reason(by: &str) -> String {
     format!("ended: replaced by build {by} of a newer head")
 }
 
+/// As [`Worker::superseded`], by a `history` that the caller has read, so that a look at many
+/// builds reads it once.
+pub(super) async fn superseded_in(
+    h: &dyn Hub,
+    history: &hgl_ai_kit::HeldDocs,
+    r: &Value,
+) -> Result<Option<String>> {
+    if !by_author(r) {
+        return Ok(None);
+    }
+    if let Some(by) = r["superseded_by"].as_str() {
+        return Ok(Some(by.to_owned()));
+    }
+    let Some(own) = order_of(h, history, r).await? else {
+        return Ok(None);
+    };
+    let mut newer = Vec::new();
+    for next in history.values().map(|doc| &doc.value) {
+        if rivals(next, r)
+            && let Some(order) = order_of(h, history, next).await?
+            && order > own
+        {
+            newer.push((order, next));
+        }
+    }
+    newer.sort_by_key(|(order, _)| std::cmp::Reverse(*order));
+    for (_, next) in newer {
+        // As its writer does: a reservation that is only wanted gives way to the record.
+        if ids::keeps(h, next).await? {
+            return Ok(asked_id(next).map(str::to_owned));
+        }
+    }
+    Ok(None)
+}
+
 impl Worker {
     /// Note in `r`, a build that `m` asks for and that is new here, where the ask stands among
     /// the others.
@@ -100,30 +135,11 @@ impl Worker {
         if !by_author(r) {
             return Ok(None);
         }
+        // What the record says needs no other build, so it holds while they cannot be read.
         if let Some(by) = r["superseded_by"].as_str() {
             return Ok(Some(by.to_owned()));
         }
-        let history = self.history(h).await?;
-        let Some(own) = order_of(h, &history, r).await? else {
-            return Ok(None);
-        };
-        let mut newer = Vec::new();
-        for next in history.values().map(|doc| &doc.value) {
-            if rivals(next, r)
-                && let Some(order) = order_of(h, &history, next).await?
-                && order > own
-            {
-                newer.push((order, next));
-            }
-        }
-        newer.sort_by_key(|(order, _)| std::cmp::Reverse(*order));
-        for (_, next) in newer {
-            // As its writer does: a reservation that is only wanted gives way to the record.
-            if ids::keeps(h, next).await? {
-                return Ok(asked_id(next).map(str::to_owned));
-            }
-        }
-        Ok(None)
+        superseded_in(h, &self.history(h).await?, r).await
     }
 
     /// The build that takes the place of `r`, be it an author's or a landing's.

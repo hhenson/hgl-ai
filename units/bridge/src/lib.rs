@@ -149,7 +149,20 @@ pub struct Options {
     /// For tests: answers in place of `hgl-ai tree`. No host file can set it.
     #[serde(skip)]
     pub played_tree: Option<PlayedTree>,
+    /// For tests: answers in place of each other command that the bridge starts. With it
+    /// no turn has a process or a socket. No host file can set it.
+    #[serde(skip)]
+    pub played_command: Option<PlayedCommand>,
+    /// For tests: the user that the bridge runs as, in place of a lookup, which can ask a
+    /// name service through a socket. No host file can set it.
+    #[serde(skip)]
+    pub played_user: Option<String>,
 }
+
+/// What a command says, line by line, given its first word and its request, or why it did
+/// not start. That of `turn` may prepare, as a line to the turn's endpoint does. For the
+/// probe of the formatter they are the program and its words.
+pub type PlayedCommand = Arc<dyn Fn(&str, &Value) -> std::io::Result<Vec<Value>> + Send + Sync>;
 
 /// The exit code and the result of an adaptor's `describe` or `usage`, given
 /// the bridge's host, the login and the command's words.
@@ -168,6 +181,10 @@ pub struct Login {
 }
 
 impl Options {
+    fn own_user(&self) -> Option<String> {
+        self.played_user.clone().or_else(own_user)
+    }
+
     pub fn load() -> kit::settings::Result<Self> {
         Self::load_from(&kit::settings::default_path()?)
     }

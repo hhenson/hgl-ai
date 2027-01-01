@@ -3,8 +3,9 @@
 use super::*;
 use crate::service::{authors::no_place, handover::end_doc};
 use hgl_ai_kit::{Level, clock::Clock as _};
+use std::time::Duration;
 
-const WAIT: std::time::Duration = std::time::Duration::from_secs(1200);
+const WAIT: Duration = Duration::from_secs(1200);
 
 fn minutes(n: i64) -> chrono::Duration {
     chrono::Duration::minutes(n)
@@ -18,13 +19,13 @@ fn of_another_task(m: &mut Value) {
 
 impl Site {
     /// `wait`: `waits.author_wait`. No author has a TEST slot.
-    async fn answering(wait: std::time::Duration) -> Self {
+    async fn answering(wait: Duration) -> Self {
         let site = Self::of_authors(0).await;
         site.author_wait(wait);
         site
     }
 
-    fn author_wait(&self, wait: std::time::Duration) {
+    fn author_wait(&self, wait: Duration) {
         let waits = json!({"author_wait":wait.as_secs()});
         let live = &self.worker.lane.cfg.waits;
         live.apply_rules(waits, || Ok(())).unwrap();
@@ -45,14 +46,19 @@ impl Site {
     }
 
     /// The build `id` is queued and waits, as its record says by now, for `what`.
+    /// Paused time moves on only once nothing else does, so the limit takes no real time.
     async fn waits(&self, id: &str, what: &str) {
         let mut rows = self.h.doc_watch(&key(id)).await.unwrap();
-        loop {
-            let row = rows.next().await.unwrap().unwrap().value;
+        let limit = tokio::time::Instant::now() + Duration::from_secs(3600);
+        let mut reason = Value::Null;
+        while !reason.as_str().is_some_and(|r| r.contains(what)) {
+            let next = tokio::time::timeout_at(limit, rows.next()).await;
+            let Ok(next) = next else {
+                panic!("build {id} waits for {reason}, not for {what:?}");
+            };
+            let row = next.unwrap().unwrap().value;
             assert_eq!(row["status"], "queued", "{row}");
-            if row["reason"].as_str().is_some_and(|r| r.contains(what)) {
-                return;
-            }
+            reason = row["reason"].clone();
         }
     }
 
@@ -188,7 +194,13 @@ async fn the_end_of_a_gone_builders_build_has_the_reason_and_leaves_no_ask() {
 #[tokio::test(start_paused = true)]
 async fn a_build_that_waits_for_its_input_ends_with_an_answer() {
     let site = Site::answering(WAIT).await;
+    let release = |m: &mut Value| m["body"]["unit"] = "release".into();
+    let asked = ask(OLD, HEAD, release);
+    let own = site.row(&asked).await;
     let mut input = record(OTHER, "pass");
+    for part in ["platform", "arch"] {
+        input[part] = own[part].clone();
+    }
     input["repo"] = "hgl-ai".into();
     input["purpose"] = "artifact".into();
     input["replaced"] = json!({"by":NEW});
@@ -200,8 +212,7 @@ async fn a_build_that_waits_for_its_input_ends_with_an_answer() {
         let name = key(row["id"].as_str().unwrap());
         site.h.doc_create(&name, row).await.unwrap();
     }
-    let release = |m: &mut Value| m["body"]["unit"] = "release".into();
-    site.queued(&ask(OLD, HEAD, release)).await;
+    site.queued(&asked).await;
     site.worker.dispatch(site.h.clone(), OLD.into());
     site.waits(OLD, "which replaces one of its inputs").await;
     site.clock.advance(minutes(20));
@@ -232,12 +243,12 @@ async fn a_debuggers_build_waits_on_and_starts_later() {
 /// The end tells how long the build had waited, so none came before the setting did.
 #[tokio::test(start_paused = true)]
 async fn without_the_setting_a_build_waits_on() {
-    let site = Site::answering(std::time::Duration::ZERO).await;
+    let site = Site::answering(Duration::ZERO).await;
     site.control("draining").await;
     site.take(&ask(OLD, HEAD, |_| {})).await;
     site.waits(OLD, "it is drained").await;
     site.clock.advance(minutes(600));
-    let wait = std::time::Duration::from_secs(11 * 3600);
+    let wait = Duration::from_secs(11 * 3600);
     site.author_wait(wait);
     site.clock.advance(minutes(60));
     let row = site.ended(OLD).await;
@@ -312,7 +323,7 @@ async fn the_operators_end_is_an_answer_and_the_last_word() {
 /// Until the readers know the note, the coordinator goes on asking again.
 #[tokio::test(start_paused = true)]
 async fn without_the_setting_an_end_stays_as_it_was() {
-    let site = Site::answering(std::time::Duration::ZERO).await;
+    let site = Site::answering(Duration::ZERO).await;
     site.take(&ask(OLD, HEAD, |_| {})).await;
     site.worker.slots.asked().await;
     let end = json!({"way":"end","item":{"id":OLD},"reason":"hand in"});
@@ -342,7 +353,7 @@ async fn a_replaced_build_owes_no_note() {
 
 #[tokio::test(start_paused = true)]
 async fn health_shows_the_age_of_the_oldest_and_warns_when_it_is_late() {
-    let site = Site::answering(std::time::Duration::ZERO).await;
+    let site = Site::answering(Duration::ZERO).await;
     let check = || site.worker.authors_check(site.clock.now());
     assert_eq!(check().level, Level::Ok);
     site.take(&ask(OLD, HEAD, |_| {})).await;
