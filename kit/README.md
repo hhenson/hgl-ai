@@ -455,8 +455,8 @@ immediately. Initial connection failure still goes to the caller.
 The budget includes the first call. A batch starts a fresh budget only when it
 advances past the previous scan position. Replaying earlier batches successfully
 preserves the remaining budget and retry pause for the missing batch.
-A pull asks for at most a third of the limit so an idle reader can
-receive normal expiry replies. A request deadline covers publishing and
+The first pull reserves time for a pause and another idle expiry. A retry
+shortens the server wait to at most half the time left. A request deadline covers publishing and
 waiting for a reply. An immediate deadline still sends once without retry.
 
 - Events and notes reuse the encoded message and ID. Requests reuse kind
@@ -495,6 +495,15 @@ and outstanding deliveries, then have the hub administrator update the
 wait in place to match the new setting before restarting. Keep the cursor.
 A filter change or rollback can restore 300 s. Request readers
 and seat and control inboxes remain uncapped with their existing 300 s wait.
+
+## A hub that is slow to answer
+
+`NatsHub::connect_waiting` lets a unit set its own timeout for reading or
+writing one document. It replaces the usual 5 s write and 10 s read timeouts.
+A longer wait can save work when the hub stalls, but delays detection of an
+outage. With this connection, the caller controls retries for
+single-document reads and writes. After `HubError::Unreachable` the write
+may have succeeded, so read the document before writing at its revision.
 
 ## Opening a reader
 

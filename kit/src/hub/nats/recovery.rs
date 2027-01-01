@@ -89,6 +89,16 @@ impl Backoff {
         self.start + self.settings.limit
     }
 
+    // Split the first window around the retry pause. After a failure,
+    // including a reopen, only the unspent part of the deadline remains.
+    pub fn pull_window(&self) -> Duration {
+        if self.retried {
+            self.deadline().saturating_duration_since(Instant::now())
+        } else {
+            self.settings.limit.saturating_sub(self.pause) / 2
+        }
+    }
+
     pub fn expired(&self, url: &str, what: &str) -> HubError {
         let elapsed = self.start.elapsed();
         tracing::error!(what, ?elapsed, "hub unanswered, giving up");
