@@ -25,10 +25,10 @@ The script runs, in one turn and in cap's sandbox:
 3. `hgl-ai rules set review`. Refused with the reason, and the rules stay as they are.
 4. `hgl-ai state override rebuild`. Roles refuses it. The test sees each request that
    reaches the hub, and there are the two of 2 and 3 alone.
-5. It looks for the hub's credential and the bridge's token: in its environment, its
-   prompt, the arguments and the environments of the processes above it, the host file,
-   and the files themselves. It finds neither. A launcher in front of the real roles
-   keeps the token for the test, in a file that the run cannot read.
+5. It looks for the hub's credential and the bridge's token in its environment, prompt
+   and the processes above it. It finds neither. The run must be unable to read the
+   bridge's live host file, the credential file and the token saved by the roles launcher.
+   Cap grants the run a private snapshot of the host file (hgl-ai#5694).
 
 **Not covered:** the reason of the escalation in `hgl-ai status` during the turn, which
 hgl-ai#3676 asks for. State shows a task as `CODING` while a control seat has a turn on
@@ -43,10 +43,11 @@ The test checks the bytes it read and the bridge's clean turn-end event.
 In the handover, two implementors wait in cap on separate pipes. The test sends TERM to
 the first bridge and kills the second with its roles process. Roles can finish a round
 after the bridge's pipe closes, so the test kills both to leave the capped run alive.
-After restart a closure passes the interrupted note. The bridge keeps the claim while
-the run lives, so the test releases it with the closure queued. A launcher checks the
-adaptor's lock before tree makes or removes the place. The old run still holds its lock, and
-its turn ends cleanly when the test releases it.
+After restart the bridge takes the closure while the run still holds the tree claim.
+The test releases the run before waiting for the interrupted writer's round end and
+the closure. A launcher checks the adaptor's lock before tree makes or removes the
+place. The old run still holds its lock, and its turn ends cleanly when the test
+releases it.
 
 All cases wait on events. `CONTROLLER_GUARD` (default 300) is the number of seconds after which
-a hung run is stopped. A failed run prints the services' logs.
+a hung run is stopped. The handover logs each wait. A failed run prints the services' logs.

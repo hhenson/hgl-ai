@@ -296,6 +296,7 @@ impl Events {
 
 /// The first state of a document that `wanted` takes.
 async fn document(hub: &NatsHub, name: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+    eprintln!("waiting for {name}");
     let mut states = hub.doc_watch(name).await.unwrap();
     loop {
         let doc = states.next().await.unwrap().unwrap();
@@ -306,6 +307,10 @@ async fn document(hub: &NatsHub, name: &str, wanted: impl Fn(&Value) -> bool) ->
 }
 
 async fn ask(hub: &NatsHub, kind: &str, body: Value) -> Value {
+    eprintln!(
+        "waiting for {kind} {}",
+        body["key"].as_str().or(body["step"].as_str()).unwrap_or("")
+    );
     let until = hub.clock().now() + Duration::from_secs(60);
     match hub.request(Draft::new(kind, body), until).await.unwrap() {
         Answer::Reply(m) => m.body,
@@ -576,19 +581,11 @@ fn no_secret(place: &Place, bridge: u32) {
         assert!(!found.contains(seed), "the hub's credential is in {name}");
         assert!(!found.contains(&token), "the bridge's token is in {name}");
     }
-    // It has a token of its own, and could read the file that names the credential's.
+    // It has a token of its own. On Linux cap grants a private snapshot of the
+    // host file, leaving the bridge's live file outside the sandbox (hgl-ai#5694).
     assert!(place.said("env").contains("HGL_AI_NOTE_TOKEN="));
-    assert!(
-        place
-            .said("host.out")
-            .contains(place.key("bridge").to_str().unwrap())
-    );
-    for name in ["key", "token"] {
-        assert_ne!(
-            place.exit(name),
-            0,
-            "the run could read the file of the {name}"
-        );
+    for name in ["host", "key", "token"] {
+        assert_ne!(place.exit(name), 0, "the run could read {name}");
         assert!(place.said(&format!("{name}.out")).is_empty());
     }
     // The bridge's token is in the environment of roles, a process of the same user.

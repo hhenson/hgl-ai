@@ -89,7 +89,9 @@ async fn capped(place: &Place, coordinator: &NatsHub, events: &mut Events, issue
         .unwrap();
     let gate = Gate(fs::File::options().read(true).write(true).open(go).unwrap());
     let id = format!("capped-{issue}");
+    eprintln!("sending {id}");
     note(coordinator, issue, "note.assign", &id).await;
+    eprintln!("waiting for {id} to reach its gate inside cap");
     tokio::select! {
         byte = reader.read_u8() => assert_eq!(byte.unwrap(), b'x'),
         end = ended(events, &id) => panic!("turn ended before the gate: {end}"),
@@ -110,6 +112,7 @@ fn running(place: &Place, issue: u64) -> bool {
 }
 
 async fn ended(events: &mut Events, id: &str) -> Value {
+    eprintln!("waiting for the end of {id}");
     events
         .until("evt.bridge.turn", |b| {
             b["notes"][0]["id"] == id && b["phase"] != "started"
@@ -126,6 +129,7 @@ pub(super) async fn handover(
     first: &mut Child,
     start: impl Fn() -> Child,
 ) {
+    eprintln!("waiting for the first bridge to start");
     events.until("evt.bridge.up", |_| true).await;
     for (key, value) in [
         ("models", json!({MODEL: {"family": "claude"}})),
@@ -151,12 +155,14 @@ pub(super) async fn handover(
     }
     let old = capped(place, coordinator, events, 12).await;
     let mut second = start();
+    eprintln!("waiting for the second bridge to start on standby");
     events.until("evt.bridge.up", |_| true).await;
     kill_process(
         Pid::from_raw(first.id().unwrap() as i32).unwrap(),
         Signal::TERM,
     )
     .unwrap();
+    eprintln!("waiting for the second bridge to take over after TERM");
     events.until("evt.bridge.up", |_| true).await;
     let new = capped(place, coordinator, events, 13).await;
 
@@ -167,17 +173,22 @@ pub(super) async fn handover(
     let fd = pidfd_open(pid, PidfdFlags::empty()).unwrap();
     // SAFETY: AsyncFd owns the pidfd until deregistration.
     let role = unsafe { AsyncFd::register(fd) }.unwrap();
+    eprintln!("waiting for the second bridge to exit after SIGKILL");
     second.kill().await.unwrap();
     pidfd_send_signal(role.get_ref(), Signal::KILL).unwrap();
+    eprintln!("waiting for the roles process of demo#13 to exit after SIGKILL");
     let _ready = role.readable().await.unwrap();
     assert!(running(place, 13));
     let mut third = start();
-    let cut = ended(events, "capped-13").await;
-    assert_eq!(cut["phase"], "failed", "{cut}");
-    assert_eq!(cut["ending"]["kind"], "restart", "{cut}");
-    // A closure passes the note the killed bridge did not return. The bridge
-    // keeps the claim while the run is alive (claims.rs), so let it finish.
+    eprintln!("waiting for the restarted bridge to come up");
+    events.until("evt.bridge.up", |_| true).await;
+    // The worker can take the closure while its tree is held. The bridge
+    // keeps the claim while the run lives (claims.rs) and publishes the
+    // interrupted writer's end only after its round end (work.rs, recover).
+    // Waiting for that end before releasing the gate would deadlock.
+    eprintln!("sending the closure of demo#13");
     note(coordinator, 13, "note.closed", "over-13").await;
+    eprintln!("waiting for the restarted bridge to take over-13");
     events
         .until("evt.bridge.note", |b| {
             b["note"] == "over-13" && b["state"] == "taken"
@@ -186,6 +197,9 @@ pub(super) async fn handover(
     assert!(running(place, 13));
     assert!(!place.session.join("recovered").exists());
     drop(new);
+    let cut = ended(events, "capped-13").await;
+    assert_eq!(cut["phase"], "failed", "{cut}");
+    assert_eq!(cut["ending"]["kind"], "restart", "{cut}");
     let closed = ended(events, "over-13").await;
     assert_eq!(closed["outcome"], "clean", "{closed}");
     assert!(place.said("recovered").contains("remove"));
@@ -200,6 +214,8 @@ pub(super) async fn handover(
     let done = ended(events, "capped-12").await;
     assert_eq!(done["outcome"], "clean", "{done}");
     assert_eq!(place.said("finished.12"), "go\n");
+    eprintln!("waiting for the first bridge to finish draining");
     assert!(first.wait().await.unwrap().success());
+    eprintln!("waiting for the restarted bridge to exit");
     third.kill().await.unwrap();
 }
