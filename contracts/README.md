@@ -583,9 +583,18 @@ For example, where `test-programs` needs `generate` and `generate` needs `fmt`, 
 `["test-programs"]` lets an author name the first alone, and all three run.
 
 `req.rules.set.v3` and `evt.rules.changed.v3` take a host of 32 characters with a repository
-of 100 for each. The schema cannot bound the keys of a map, so Rules has to check both names,
-also in a write of the whole section. Until Rules splits HOST.REPO for a setting, it refuses the
-edit of one pair. A builder from before a setting ignores it and names it as unknown in
+of 100 for each. Their pattern also takes a short pair with a wrong host, such as one of 33
+characters, as an ordinary map key (`reader-bad`), and the schema cannot bound the keys of a
+map. So Rules has to check both names, also in a write of the whole section.
+
+Until Rules splits HOST.REPO for a setting, no edit of one pair works:
+
+- a value is refused;
+- a clear (`null`) removes nothing. Rules can answer `unchanged` while the setting stays in
+  force, so that answer is no proof of a clear.
+
+Rely on neither before Rules supports the pair. Until then write the whole `builder` section
+and read it back. A builder from before a setting ignores it and names it as unknown in
 `doc.builder.resources.v1`. Deploy the readers of `evt.rules.changed.v3` before Rules sends
 it, and the builder before a setting is made.
 
