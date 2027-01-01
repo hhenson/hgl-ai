@@ -1,8 +1,18 @@
 //! The front's own `health.v1`, which deploy asks for after a roll.
 
-use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs::OpenOptions,
+    io::{self, Read},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
-use hgl_ai_kit::hub::{EVENTS, EventStep, Place, nats::NatsHub};
+use hgl_ai_kit::hub::{
+    EVENTS, EventStep, Place, cred::Credential, nats::NatsHub, relay::RELAY_ENV,
+};
 use hgl_ai_kit::settings::{self, ConfigError, HubSettings};
 use hgl_ai_kit::{Hub, Time, UtcClock};
 use serde::Serialize;
@@ -57,7 +67,7 @@ fn groups(installed: io::Result<Installed>) -> Check {
 }
 
 const MINUTES: i64 = 10;
-const MAX_STEPS: usize = 4096;
+const MAX_PLACES: u64 = 4096;
 
 #[derive(Serialize)]
 struct Minute {
@@ -86,41 +96,11 @@ async fn count_events(hub: &dyn Hub) -> hgl_ai_kit::hub::Result<Traffic> {
     };
     let tail = hub.events_tail().await?;
     let filters = ["evt.>".into()];
-    let mut low = 0;
-    let mut high = tail.seq;
-    if let EventStep::Gap { last, .. } = hub
-        .event_next(&filters, &Place::new(EVENTS, 0), &tail)
-        .await?
-    {
-        low = last.seq;
-    }
-    // Find the cursor after the last old event. A probe in a gap uses the next
-    // retained event's time without stepping through the missing sequences.
-    while low < high {
-        let mid = low + (high - low) / 2;
-        let mut step = hub
-            .event_next(&filters, &Place::new(EVENTS, mid), &tail)
-            .await?;
-        if let EventStep::Gap { last, .. } = step {
-            step = hub.event_next(&filters, &last, &tail).await?;
-        }
-        match step {
-            EventStep::Event(event) => match event.accepted_at() {
-                Some(at) if at.timestamp().div_euclid(60) < first => low = event.place.seq,
-                Some(_) => high = mid,
-                None => break,
-            },
-            EventStep::End => high = mid,
-            // Keep the conservative lower cursor if a probe cannot be dated.
-            _ => break,
-        }
-    }
-
-    let mut after = Place::new(EVENTS, low);
-    for _ in 0..MAX_STEPS {
-        if after == tail {
-            return Ok(traffic);
-        }
+    // Use a bounded suffix so a large backlog still samples the newest writes.
+    // Every retained record in the suffix is dated independently.
+    let mut after = Place::new(EVENTS, tail.seq.saturating_sub(MAX_PLACES));
+    traffic.incomplete = after.seq != 0;
+    while after != tail {
         let step = hub.event_next(&filters, &after, &tail).await?;
         let Some(place) = step.place() else {
             traffic.incomplete = true;
@@ -143,24 +123,46 @@ async fn count_events(hub: &dyn Hub) -> hgl_ai_kit::hub::Result<Traffic> {
             _ => traffic.incomplete = true,
         }
     }
-    traffic.incomplete |= after != tail;
     Ok(traffic)
+}
+
+fn read_regular_file(path: &Path) -> io::Result<String> {
+    if !path.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    // Open without waiting if the path was replaced with a FIFO after stat.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 fn event_traffic() -> Result<Option<Traffic>, &'static str> {
     // Agent commands use the bridge. Health remains local in those turns.
-    if std::env::var_os("HGL_AI_NOTE_ENDPOINT").is_some() {
+    if [RELAY_ENV, "HGL_AI_NOTE_ENDPOINT"]
+        .into_iter()
+        .any(|name| std::env::var_os(name).is_some())
+    {
         return Ok(None);
     }
+    let path = match settings::default_path() {
+        Ok(path) => path,
+        Err(ConfigError::NoHome) => return Ok(None),
+        Err(_) => return Err("cannot locate operator hub settings"),
+    };
+    let text = match read_regular_file(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("cannot read operator hub settings"),
+    };
     let table: toml::Table =
-        match settings::default_path().and_then(|path| settings::load_from(&path, "hub")) {
-            Ok(settings) => settings,
-            Err(ConfigError::Read { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-                return Ok(None);
-            }
-            Err(ConfigError::NoHome) => return Ok(None),
-            Err(_) => return Err("cannot read operator hub settings"),
-        };
+        settings::parse_at(&text, &path, "hub").map_err(|_| "invalid operator hub settings")?;
     if table.is_empty() {
         return Ok(None);
     }
@@ -170,13 +172,16 @@ fn event_traffic() -> Result<Option<Traffic>, &'static str> {
     let credential = cfg
         .credential_path()
         .map_err(|_| "invalid operator credential path")?;
+    let credential =
+        read_regular_file(&credential).map_err(|_| "cannot read operator credential")?;
+    let credential = Credential::parse(&credential).map_err(|_| "invalid operator credential")?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| "cannot start the hub client")?;
     runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let hub = NatsHub::connect(&cfg.url, &credential, Arc::new(UtcClock)).await?;
+            let hub = NatsHub::connect_with(&cfg.url, &credential, Arc::new(UtcClock)).await?;
             count_events(&hub).await
         })
         .await
@@ -186,8 +191,14 @@ fn event_traffic() -> Result<Option<Traffic>, &'static str> {
     })
 }
 
-pub fn report(installed: io::Result<Installed>, commit: Option<&str>, json: bool) -> Reply {
-    render(installed, commit, json, event_traffic())
+pub fn report(
+    installed: io::Result<Installed>,
+    commit: Option<&str>,
+    json: bool,
+    operator: bool,
+) -> Reply {
+    let traffic = if operator { event_traffic() } else { Ok(None) };
+    render(installed, commit, json, traffic)
 }
 
 fn render(
@@ -267,8 +278,9 @@ mod tests {
                 let (memory, clock) = MemoryHub::scripted();
                 let hub = memory.connect("builder");
                 for (at, kind) in [
-                    ("2026-12-18T00:01:59Z", "evt.builder.built"),
+                    ("2026-12-18T00:01:58Z", "evt.builder.built"),
                     ("2026-12-18T00:02:00Z", "evt.builder.built"),
+                    ("2026-12-18T00:01:59Z", "evt.builder.built"),
                     ("2026-12-18T00:10:58Z", "evt.builder.built"),
                     ("2026-12-18T00:10:59Z", "evt.builder.progress"),
                     ("2026-12-18T00:11:00Z", "evt.builder.progress"),
@@ -278,7 +290,10 @@ mod tests {
                     clock.set(at.parse().unwrap());
                     hub.publish(Draft::new(kind, json!({}))).await.unwrap();
                 }
-                memory.remove(&Place::new(EVENTS, 3));
+                assert!(!count_events(&hub).await.unwrap().incomplete);
+                memory.remove(&Place::new(EVENTS, 1));
+                assert!(count_events(&hub).await.unwrap().incomplete);
+                memory.remove(&Place::new(EVENTS, 4));
                 let traffic = count_events(&hub).await.unwrap();
                 let reply = render(Ok(Installed::default()), None, true, Ok(Some(traffic)));
                 assert_eq!(reply.code, EXIT_OK);
@@ -293,6 +308,18 @@ mod tests {
                 assert_eq!(
                     minutes[9]["counts"],
                     json!({"evt.builder.progress": 2, "evt.builder.built": 1}),
+                );
+
+                for seq in 2..=8 {
+                    memory.remove(&Place::new(EVENTS, seq));
+                }
+                let traffic = count_events(&hub).await.unwrap();
+                assert!(traffic.incomplete);
+                assert!(
+                    traffic
+                        .minutes
+                        .iter()
+                        .all(|minute| minute.counts.is_empty())
                 );
             });
     }

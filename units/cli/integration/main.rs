@@ -281,8 +281,9 @@ async fn operator_health_counts_retained_jetstream_events() {
     .unwrap();
 
     let output = cli(root.path())
-        .env("HGL_AI_HOST_FILE", settings)
+        .env("HGL_AI_HOST_FILE", &settings)
         .env_remove("HGL_AI_NOTE_ENDPOINT")
+        .env_remove("HGL_AI_RELAY")
         .args(["health", "--json"])
         .output()
         .unwrap();
@@ -298,4 +299,16 @@ async fn operator_health_counts_retained_jetstream_events() {
             .sum();
         assert_eq!(count, expected);
     }
+
+    let output = cli(root.path())
+        .env("HGL_AI_HOST_FILE", settings)
+        .env_remove("HGL_AI_NOTE_ENDPOINT")
+        .env("HGL_AI_RELAY", "127.0.0.1:9")
+        .args(["health", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["checks"].as_array().unwrap().len(), 1);
+    assert!(report.get("events_per_minute").is_none());
 }

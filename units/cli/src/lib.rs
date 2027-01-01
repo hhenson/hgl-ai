@@ -95,11 +95,29 @@ pub struct Invocation<'a> {
 }
 
 /// The executor receives the program relative to the install root, and every
-/// original argument. On Unix a successful exec never returns.
+/// original argument. On Unix a successful exec never returns. Health is local.
 pub fn dispatch(
     root: &Path,
     args: &[OsString],
     exec: impl FnOnce(Invocation<'_>) -> io::Result<i32>,
+) -> Result<Reply, clap::Error> {
+    dispatch_inner(root, args, exec, false)
+}
+
+/// Dispatch an executable invocation, including configured operator checks for health.
+pub fn dispatch_operator(
+    root: &Path,
+    args: &[OsString],
+    exec: impl FnOnce(Invocation<'_>) -> io::Result<i32>,
+) -> Result<Reply, clap::Error> {
+    dispatch_inner(root, args, exec, true)
+}
+
+fn dispatch_inner(
+    root: &Path,
+    args: &[OsString],
+    exec: impl FnOnce(Invocation<'_>) -> io::Result<i32>,
+    operator: bool,
 ) -> Result<Reply, clap::Error> {
     let cli =
         Cli::try_parse_from(std::iter::once(OsString::from("hgl-ai")).chain(args.iter().cloned()))?;
@@ -107,7 +125,12 @@ pub fn dispatch(
     // errors need to know if --json appeared there, before any child argv.
     let mut json = cli.json;
     if matches!(cli.command, Some(Command::Health)) && !cli.help {
-        return Ok(health::report(Installed::read(root), BUILD_COMMIT, json));
+        return Ok(health::report(
+            Installed::read(root),
+            BUILD_COMMIT,
+            json,
+            operator,
+        ));
     }
     let group = match &cli.command {
         Some(Command::Group(words) | Command::Help { words }) if !cli.help => {
