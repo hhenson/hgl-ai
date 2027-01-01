@@ -77,6 +77,9 @@ The owner asked for this on 2026-12-18:
 9. [The chat with the system](9-chat.md). The role that answers the owner, the one gate for
    what it may do, search, and the order in which it is built.
 
+[Hosts, places and order](hosts.md) says which host takes work and what goes first
+(hgl-ai#8363).
+
 ## Against the owner's standing priorities
 
 From hgl-ai#2356, 2026-12-18.

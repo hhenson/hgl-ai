@@ -412,7 +412,8 @@ on one host each read their own. Only a program that uses `Contracts`, `Schemas`
 The host's entries under `kit` in `doc.rules.v2` override `[kit]` for
 `alive_every`, `silent_after`, `ready_every`, `stop_for`, `job_look_again`
 and `pull_for`. Durations in rules are whole seconds. A service starts with
-its local settings and applies the latest rules once it can read them.
+its local settings and applies the latest rules once it can read them. A unit
+whose identity may not read the rules keeps its local timing.
 Removing a rule restores the host file value or its default. An invalid update
 keeps the last usable overrides and reports a `kit_rules` health warning.
 An interval already in use runs to its original deadline.
@@ -772,7 +773,8 @@ lock, a call gives `Busy`.
 
 The one-call harness holds the unit to what its `unit.toml` consumes: it reads the events
 and documents named there, a note, and its own unit's names, and a read beyond that is
-refused and found, whatever the unit does with the refusal. It writes the `ok` examples
+refused and found, whatever the unit does with the refusal. The kit's own watch of the
+timing rules is refused there too, but is no finding. It writes the `ok` examples
 of each document that a unit reads, under their file names, and answers each request that
 it sends to another unit `accepted`. A request to a unit that its `consumes` names no
 request of has no taker there: it fails as it is sent, and is a finding; so is one that

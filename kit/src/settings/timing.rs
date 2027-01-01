@@ -69,7 +69,7 @@ impl Timing {
             let result = async {
                 // The watch supplies the initial value or absence at its own
                 // opening position, then every retained change in order.
-                let mut changes = crate::hub::WATCH_ABSENCE
+                let mut changes = crate::hub::KIT_WATCH
                     .scope((), hub.doc_watch(RULES))
                     .await?;
                 while let Some(change) = changes.next().await {
@@ -310,6 +310,39 @@ mod tests {
             &clock,
         )
         .await;
+    }
+
+    /// The kit's own read is no read of the unit, and the unit's own is still found.
+    #[tokio::test]
+    async fn a_service_that_may_not_read_the_rules_keeps_its_local_timing() {
+        let (memory, clock) = MemoryHub::scripted();
+        memory.reads("worker", &[]);
+        let rules = memory.connect("rules");
+        let value = json!({"kit": {"stop_for": {"test-host": 30}}});
+        rules.doc_create(RULES, value).await.unwrap();
+        let worker = Arc::new(memory.connect("worker"));
+        let timing = Timing::default();
+        // It ends where the read is refused.
+        timing.follow(worker.as_ref(), "test-host").await;
+        assert_eq!(timing.value("stop_for"), None);
+        assert_eq!(timing.refusal(), None);
+
+        let dir = OwnedDir::new("kit-timing-denied").unwrap();
+        let file = dir.path().join("host.toml");
+        std::fs::write(&file, "[kit]\nstop_for = \"20s\"\n").unwrap();
+        let running = Service::new("worker", "test", worker.clone())
+            .boot(clock.now(), Some("test-host"))
+            .host_file(&file)
+            .start(Worker)
+            .await
+            .unwrap();
+        assert_eq!(running.stop_seconds(), 20);
+        running.stop().await.unwrap();
+        assert!(memory.refused_reads().is_empty());
+
+        let own = worker.doc_watch(RULES).await.map(drop);
+        assert!(matches!(own, Err(HubError::Denied { .. })));
+        assert_eq!(memory.refused_reads(), [("worker".into(), RULES.into())]);
     }
 
     #[cfg(feature = "integration")]

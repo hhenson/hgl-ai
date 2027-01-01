@@ -696,14 +696,15 @@ impl State {
     }
 
     /// A read of `wanted`, a name or a filter: open to an identity that no limit names;
-    /// else to its own unit's names and what its limits cover. A refusal is kept.
+    /// else to its own unit's names and what its limits cover. A refusal is kept,
+    /// but not of the kit's own watch: what the unit reads is what its tests judge.
     /// `reported` is what a refusal names, where it is not what is checked.
     fn may_read(&mut self, identity: &str, wanted: &str, reported: &str) -> bool {
         let open = self.limits(identity).is_none_or(|limits| {
             unit_of(wanted).is_some_and(|u| self.unit(identity).as_deref() == Some(u))
                 || limits.iter().any(|f| covers(f, wanted))
         });
-        if !open {
+        if !open && super::KIT_WATCH.try_with(|()| ()).is_err() {
             let refusal = (identity.to_owned(), reported.to_owned());
             if !self.refused.contains(&refusal) {
                 self.refused.push(refusal);
@@ -789,7 +790,8 @@ impl MemoryHub {
         self.lock().docs.clear();
     }
 
-    /// Each read that a limit refused: the identity and the name or filter, once each.
+    /// Each read that a limit refused: the identity and the name or filter, once each. The
+    /// kit's own watch of the timing rules is none.
     pub fn refused_reads(&self) -> Vec<(String, String)> {
         self.lock().refused.clone()
     }

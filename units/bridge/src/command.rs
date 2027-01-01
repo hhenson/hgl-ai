@@ -251,7 +251,8 @@ impl Order {
         }
         let mut text = format!("{way} {item} done ({id})\n");
         if way == SEAT_RENEW {
-            // The kit's reply says only that it is done. The record says what was lost.
+            // The reply of an older bridge lacks `set_aside`, and none has the renewal's row.
+            // The record has both.
             let record = format!("doc.bridge.override.{id}");
             match hub.doc_get(&record).await {
                 Ok(Some(doc)) => {
