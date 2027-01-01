@@ -6,7 +6,9 @@ use hgl_ai_kit::hub::{Held, HeldDocs};
 use hgl_ai_kit::{Hub, HubError, Seat, Time, key_token};
 use serde_json::Value;
 
-use super::{HOST_CONTRACTS, HOST_PREFIX, PR_PREFIX, Picture, SEAT_PREFIX, TASK_PREFIX};
+use super::{
+    HOST_CONTRACTS, HOST_PREFIX, PR_PREFIX, Picture, SEAT_PREFIX, TASK_PREFIX, TESTER_PREFIX,
+};
 use crate::{checks, ledger, schema};
 
 #[derive(Default)]
@@ -234,6 +236,10 @@ impl Unknown {
                 key_token(host).is_ok_and(|token| !self.row(HOST_PREFIX, &token))
                     && (kind == "disk" || kind == "reboot-pending" || !self.any(SEAT_PREFIX))
             }
+            "test-queue-idle" => tail
+                .split(':')
+                .next()
+                .is_some_and(|host| !self.row(TESTER_PREFIX, host)),
             "ready-stalled" | "ready-review-gate" => {
                 self.pr_known(tail)
                     && tail
@@ -293,6 +299,7 @@ impl Cache {
             (SEAT_PREFIX, &["doc.state.seat.v2"], &mut p.seats),
             (TASK_PREFIX, &["doc.state.task.v1"], &mut p.tasks),
             (PR_PREFIX, &["doc.state.pr.v1"], &mut p.prs),
+            (TESTER_PREFIX, &["doc.tester.resources.v1"], &mut p.testers),
         ] {
             let source = self.prefixes.entry(prefix).or_default();
             let result = if live {
