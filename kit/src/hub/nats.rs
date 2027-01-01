@@ -42,7 +42,7 @@ use async_nats::StatusCode;
 use async_nats::jetstream::{
     self, AckKind, ErrorCode,
     consumer::{AckPolicy, DeliverPolicy, FromConsumer, PullConsumer, pull},
-    context::Publish,
+    context::{Publish, PublishErrorKind},
     kv,
     message::StreamMessage,
     stream::{
@@ -58,13 +58,13 @@ use sha2::Digest;
 use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
-    Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
-    Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
-    check_durable, check_event_filters, check_inbox_filters, check_kv_key, check_limit,
-    check_message_stream, check_name, control_inbox_filters, covers, event_step,
-    expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host, is_sender,
-    is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
+    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, EventsFence,
+    ExpectedTail, HOST_PREFIX, Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox,
+    NoteTarget, Place, ReplyTarget, Result, Revision, Revisions, Seat, SendReceipt, StreamState,
+    binding, bucket_made_again, check_durable, check_event_filters, check_inbox_filters,
+    check_kv_key, check_limit, check_message_stream, check_name, control_inbox_filters, covers,
+    event_step, expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host,
+    is_sender, is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
 use crate::way::is_late;
@@ -1026,7 +1026,7 @@ impl NatsHub {
         msg: &Message,
         headers: Option<async_nats::HeaderMap>,
         first: bool,
-        expected_events_tail: Option<u64>,
+        expected_events_tail: Option<ExpectedTail>,
     ) -> Result<Option<SendReceipt>> {
         msg.env
             .check()
@@ -1044,8 +1044,14 @@ impl NatsHub {
             None => Publish::build(),
         };
         let publish = publish.message_id(msg_id).payload(bytes.into());
-        let publish = match expected_events_tail {
-            Some(seq) => publish.expected_last_sequence(seq),
+        let publish = match &expected_events_tail {
+            Some(ExpectedTail { seq, id }) => {
+                let publish = publish.expected_last_sequence(*seq);
+                match id {
+                    Some(id) => publish.expected_last_message_id(id),
+                    None => publish,
+                }
+            }
             None => publish,
         };
         let publish = match first {
@@ -1058,18 +1064,28 @@ impl NatsHub {
             .guarded(subject, async {
                 let ack = conn.js.send_publish(subject.to_owned(), publish).await;
                 let ack = ack.map_err(|e| conn.failed(&what, e))?.await;
-                if let Some(expected) = expected_events_tail
-                    && matches!(&ack, Err(e) if e.kind() == jetstream::context::PublishErrorKind::WrongLastSequence)
-                {
-                    return self.duplicate_event_ack(subject, msg_id, expected).await;
+                if let (Some(expected), Err(e)) = (&expected_events_tail, &ack) {
+                    match e.kind() {
+                        PublishErrorKind::WrongLastSequence => {
+                            return self
+                                .duplicate_event_ack(subject, msg_id, expected.seq)
+                                .await;
+                        }
+                        // The hub looks up the id before it compares the last one.
+                        PublishErrorKind::WrongLastMessageId => {
+                            return Err(HubError::Conflict {
+                                key: subject.to_owned(),
+                                expected: expected.seq,
+                            });
+                        }
+                        _ => {}
+                    }
                 }
                 ack.map_err(|e| match e.kind() {
-                    jetstream::context::PublishErrorKind::WrongLastSequence if first => {
-                        HubError::Conflict {
-                            key: subject.to_owned(),
-                            expected: 0,
-                        }
-                    }
+                    PublishErrorKind::WrongLastSequence if first => HubError::Conflict {
+                        key: subject.to_owned(),
+                        expected: 0,
+                    },
                     _ => conn.failed(&what, e),
                 })
             })
@@ -1897,6 +1913,12 @@ fn hub_time(t: time::OffsetDateTime) -> Option<Time> {
     Time::from_timestamp(t.unix_timestamp(), t.nanosecond())
 }
 
+/// When the hub made `stream`.
+fn made_at(stream: &str, created: time::OffsetDateTime) -> Result<Time> {
+    hub_time(created)
+        .ok_or_else(|| HubError::Invalid(format!("invalid creation time of {stream}: {created}")))
+}
+
 /// Where and when the hub put `msg`, and how many times it is given: from its JetStream metadata,
 /// without which it has no place, and is not read.
 fn place_of(msg: &jetstream::Message) -> Result<(Place, u64)> {
@@ -2443,10 +2465,10 @@ impl Hub for NatsHub {
         self.clock.clone()
     }
 
-    async fn publish(&self, event: Draft) -> Result<SendReceipt> {
+    async fn publish(&self, mut event: Draft) -> Result<SendReceipt> {
         check_name("evt", &event.kind)?;
         let subject = event.kind.clone();
-        let expected = event.expected_events_tail;
+        let expected = event.expected_events_tail.take();
         let msg = self.message(event);
         if expected.is_none() {
             return self.put_once(&subject, &msg.env.id, &msg).await;
@@ -2704,18 +2726,39 @@ impl Hub for NatsHub {
         Ok(Place::new(EVENTS, last))
     }
 
+    async fn events_fence(&self) -> Result<Option<EventsFence>> {
+        for _ in 0..=REOPENS {
+            let info = self.conn.stream_info(EVENTS).await?;
+            let seq = info.state.last_sequence;
+            let last = match seq {
+                0 => None,
+                seq => self.raw(EVENTS, seq).await?,
+            };
+            // The event is of this stream only if the stream was not made again meanwhile.
+            if self.conn.stream_info(EVENTS).await?.created != info.created {
+                continue;
+            }
+            let id = last.and_then(|raw| msg_id(&raw.headers).map(str::to_owned));
+            return Ok(match id {
+                Some(id) => Some(EventsFence {
+                    created: made_at(EVENTS, info.created)?,
+                    seq,
+                    id,
+                }),
+                None => None,
+            });
+        }
+        let why = format!("reading the tail of {EVENTS}: the stream kept being made again");
+        Err(self.conn.away(why))
+    }
+
     async fn stream_state(&self, of: &str) -> Result<StreamState> {
         let (stream, subject) = stream_and_subject(of)?;
         if self.conn.check_read(&format!("info.{stream}")).is_err() {
             self.conn.check_read(of)?;
         }
         let info = self.conn.stream_info(&stream).await?;
-        let created = hub_time(info.created).ok_or_else(|| {
-            HubError::Invalid(format!(
-                "invalid creation time of {stream}: {}",
-                info.created
-            ))
-        })?;
+        let created = made_at(&stream, info.created)?;
         Ok(StreamState {
             stream,
             subject,

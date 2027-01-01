@@ -1354,6 +1354,46 @@ async fn a_stream_state_is_the_hubs_at_each_call() {
     assert!(matches!(gone, Err(HubError::Invalid(_))), "{gone:?}");
 }
 
+/// hgl-ai#7651: an append from before the stream was made again, at a sequence that the new
+/// stream has come to. Its id is in the new stream and no longer in the hub's index of
+/// repeats: `inject` stores it with no id header, as it is once the duplicate window is
+/// over. The sequence alone admits a second copy. The fence refuses it.
+#[tokio::test]
+async fn a_fence_refuses_a_late_append_to_a_stream_made_again() {
+    let f = Nats::start().await;
+    let hub = f.connect("streams").await;
+    let said = || Draft::new("evt.streams.said", json!({}));
+    let sent = || Draft::new("evt.streams.sent", json!({})).id("sent-1");
+    assert_eq!(hub.events_fence().await.unwrap(), None);
+    hub.publish(said()).await.unwrap();
+    hub.publish(said()).await.unwrap();
+    let fence = hub.events_fence().await.unwrap().unwrap();
+
+    f.remake("EVT").await;
+    let (env, body) = sent().stamp("streams", &f.clock);
+    let place = Place::new("", 0);
+    let copy = Message { env, body, place }.encode();
+    f.inject("evt.streams.sent", copy).await;
+    // A tail with no id gives no fence.
+    assert_eq!(hub.events_fence().await.unwrap(), None);
+    hub.publish(said()).await.unwrap();
+    let now = hub.events_fence().await.unwrap().unwrap();
+    assert_eq!(now.seq, fence.seq);
+    assert_ne!(now.created, fence.created);
+
+    let late = hub.publish(sent().expected_events_fence(&fence)).await;
+    let refused = HubError::Conflict {
+        key: "evt.streams.sent".into(),
+        expected: fence.seq,
+    };
+    assert_eq!(late.unwrap_err(), refused);
+    assert_eq!(hub.events_tail().await.unwrap().seq, fence.seq);
+
+    let unfenced = sent().expected_events_tail(fence.seq);
+    let copy = hub.publish(unfenced).await.unwrap();
+    assert_eq!((copy.duplicate, copy.place.seq), (false, fence.seq + 1));
+}
+
 /// A hub that has stopped gives no state, and no earlier one.
 #[tokio::test]
 async fn a_stream_state_needs_the_hub() {

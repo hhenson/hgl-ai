@@ -128,6 +128,7 @@ pub async fn run(f: &dyn Fixture) {
     stamps_the_envelope(f).await;
     publishes_once_for_an_id(f).await;
     Box::pin(publishes_at_the_expected_events_tail(f)).await;
+    Box::pin(publishes_at_an_events_fence(f)).await;
     gives_each_message_its_place(f).await;
     gives_again_what_is_not_acknowledged(f).await;
     Box::pin(keeps_the_time_of_a_message_set_aside(f)).await;
@@ -374,6 +375,42 @@ async fn publishes_at_the_expected_events_tail(f: &dyn Fixture) {
         .unwrap();
     assert!(!accepted.duplicate);
     assert_eq!(hub.events_tail().await.unwrap(), accepted.place);
+}
+
+async fn publishes_at_an_events_fence(f: &dyn Fixture) {
+    let hub = f.connect("once").await;
+    let subject = "evt.once.fenced";
+    let tail = hub.publish(event(subject, 0)).await.unwrap().place;
+    let fence = hub.events_fence().await.unwrap().unwrap();
+    let state = hub.stream_state(subject).await.unwrap();
+    assert_eq!((fence.created, fence.seq), (state.created, tail.seq));
+    let draft = event(subject, 1)
+        .id("fenced-1")
+        .expected_events_fence(&fence);
+    let first = hub.publish(draft.clone()).await.unwrap();
+    assert_eq!((first.duplicate, first.place.seq), (false, tail.seq + 1));
+
+    // The tail went on: a repeat gets its first receipt, and another id is refused.
+    let again = hub.publish(draft).await.unwrap();
+    assert!(again.duplicate);
+    assert_eq!(again.place, first.place);
+    let late = event(subject, 2).expected_events_fence(&fence);
+    assert_eq!(
+        hub.publish(late).await.unwrap_err(),
+        HubError::Conflict {
+            key: subject.into(),
+            expected: tail.seq,
+        },
+    );
+    assert_eq!(hub.events_tail().await.unwrap(), first.place);
+
+    // No fence at an event that is gone. The next one gives one again.
+    f.remove(&first.place).await;
+    assert_eq!(hub.events_tail().await.unwrap(), first.place);
+    assert_eq!(hub.events_fence().await.unwrap(), None);
+    let next = hub.publish(event(subject, 3)).await.unwrap().place;
+    let fence = hub.events_fence().await.unwrap().unwrap();
+    assert_eq!(fence.seq, next.seq);
 }
 
 pub async fn gives_each_message_its_place(f: &dyn Fixture) {

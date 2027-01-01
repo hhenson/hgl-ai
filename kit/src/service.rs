@@ -2839,6 +2839,10 @@ impl Hub for Fence {
         self.hub.events_tail().await
     }
 
+    async fn events_fence(&self) -> Result<Option<crate::EventsFence>> {
+        self.hub.events_fence().await
+    }
+
     async fn stream_state(&self, of: &str) -> Result<crate::StreamState> {
         self.hub.stream_state(of).await
     }

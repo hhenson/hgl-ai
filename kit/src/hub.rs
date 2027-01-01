@@ -774,6 +774,26 @@ impl Message {
     }
 }
 
+/// The tail that a publish expects of the event stream, compared in the step that stores it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedTail {
+    pub(crate) seq: u64,
+    /// The id of the event there; `None`: any.
+    pub(crate) id: Option<String>,
+}
+
+/// The tail of the event stream in one lifetime of it ([`Hub::events_fence`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventsFence {
+    /// When the hub made the stream, as [`StreamState::created`] has it.
+    pub created: Time,
+    /// The last sequence. Read through it before the append that it guards.
+    pub seq: u64,
+    /// The id of the event there. An identity may take a fence at an event that it may
+    /// not read, so this is not given out.
+    id: String,
+}
+
 /// What a sender gives; the kit stamps the rest of the envelope.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Draft {
@@ -782,8 +802,8 @@ pub struct Draft {
     /// `None`: a new id. The same id publishes once in a day ([`Hub::publish`]), and asks
     /// a request again.
     pub id: Option<String>,
-    /// Require this sequence at the tail of the event stream when appending.
-    pub expected_events_tail: Option<u64>,
+    /// What the tail of the event stream has to be when appending.
+    pub expected_events_tail: Option<ExpectedTail>,
     pub about: Option<About>,
     pub seat: Option<String>,
     pub seat_parts: Option<Seat>,
@@ -817,8 +837,20 @@ impl Draft {
         self
     }
 
+    /// Append only at this sequence. It does not tell the stream from one made again that
+    /// has reached the same sequence: [`Self::expected_events_fence`] does.
     pub fn expected_events_tail(mut self, seq: u64) -> Self {
-        self.expected_events_tail = Some(seq);
+        self.expected_events_tail = Some(ExpectedTail { seq, id: None });
+        self
+    }
+
+    /// Append only where `fence` still is the tail ([`Hub::events_fence`]). Replaces
+    /// [`Self::expected_events_tail`].
+    pub fn expected_events_fence(mut self, fence: &EventsFence) -> Self {
+        self.expected_events_tail = Some(ExpectedTail {
+            seq: fence.seq,
+            id: Some(fence.id.clone()),
+        });
         self
     }
 
@@ -1403,6 +1435,20 @@ pub trait Hub: Send + Sync {
     /// with [`Self::event_next`], which no later event moves.
     async fn events_tail(&self) -> Result<Place> {
         Err(HubError::Invalid("bounded reads are unsupported".into()))
+    }
+
+    /// The tail of the event stream with what tells it from a stream made again, for
+    /// [`Draft::expected_events_fence`]. `None`: there is nothing to tell it by, as the
+    /// stream has had no event, no longer holds its last one, or holds one with no id.
+    ///
+    /// The hub compares the sequence and the id of its last event in the step that
+    /// stores the append. It has no check of the stream's creation time, so a stream made
+    /// again passes where its last event has the same id at the same sequence. Only a
+    /// sender that uses an id again after the stream was made again can bring that about.
+    /// A caller that has to exclude it publishes an event under a new id first, and uses
+    /// the fence only where [`EventsFence::seq`] is that event's place.
+    async fn events_fence(&self) -> Result<Option<EventsFence>> {
+        Err(HubError::Invalid("fenced appends are unsupported".into()))
     }
 
     /// The stream that holds what `of` names, asked of the hub at each call, in one
