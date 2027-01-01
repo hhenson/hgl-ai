@@ -801,6 +801,87 @@
         "flow": {
           "$ref": "./evt.roles.ready.v1.schema.json#/properties/rule",
           "description": "Added (hgl-ai#6694), for an implementor: the matching doc.rules.v2 `flow` row at turn start, with `rev` and `needs` as defined by evt.roles.ready.v1 `rule`, including the default needs when the row omits `ready`. It holds for the whole turn, and the Ready repeats it as `rule`. If no row matches, omit `flow` and use today's needs."
+        },
+        "programs": {
+          "type": "array",
+          "description": "Added (hgl-ai#7877), for an implementor or a reviewer: one row for each row of `turn_programs` (doc.rules.v2) of the target's repository, in its order. Roles puts each that is there on the turn's PATH and says one line for every row in the prompt (contracts/README.md, \"Programs of landed main in a turn\"). None of them stops a turn's start. Absent: the repository names none.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "$ref": "../rules/doc.rules.v2.schema.json#/properties/turn_programs/additionalProperties/items/properties/name"
+              },
+              "for": {
+                "$ref": "../rules/doc.rules.v2.schema.json#/properties/turn_programs/additionalProperties/items/properties/for"
+              },
+              "dir": {
+                "type": "string",
+                "pattern": "^/",
+                "description": "The directory on this host with the unpacked tar, which the bridge checked and nobody writes. Roles gives the turn read access to it and no more."
+              },
+              "file": {
+                "$ref": "../rules/doc.rules.v2.schema.json#/properties/turn_programs/additionalProperties/items/properties/file",
+                "description": "The program below `dir`."
+              },
+              "main_sha": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$",
+                "description": "The commit of landed main that it was built from."
+              },
+              "built_at": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "For its age in the prompt."
+              },
+              "missing": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 300,
+                "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$",
+                "description": "Why it is not there, in one line for the prompt, such as none built yet, too old, or not fetched."
+              }
+            },
+            "required": [
+              "name",
+              "for"
+            ],
+            "oneOf": [
+              {
+                "description": "It is there.",
+                "required": [
+                  "dir",
+                  "file",
+                  "main_sha",
+                  "built_at"
+                ],
+                "properties": {
+                  "missing": {
+                    "enum": []
+                  }
+                }
+              },
+              {
+                "description": "It is not there.",
+                "required": [
+                  "missing"
+                ],
+                "properties": {
+                  "dir": {
+                    "enum": []
+                  },
+                  "file": {
+                    "enum": []
+                  },
+                  "main_sha": {
+                    "enum": []
+                  },
+                  "built_at": {
+                    "enum": []
+                  }
+                }
+              }
+            ]
+          }
         }
       },
       "required": [
@@ -1030,7 +1111,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.roles.turn: `roles turn --request FILE --json`: one turn. The turn request in (`request`, the file's contents); soft-limit warnings out and the controller's answers in while it runs (`control`); the checked messages and the turn result out last. Exit 0 where the turn ran, whatever its outcome; exit 1 where the request is missing or bad, with no turn. From v2 RoleService::turn (crates/bridge/src/role_service.rs), an in-process call today. A turn's end has one order, which the bridge keeps (doc.bridge.seat): the outcome is decided there first, then published (evt.bridge.turn), then marked published; it is published once. Every turn ends with the round end, so between turns every tree of a task is clean at a pushed head; the chain of turns that wrote a change, linked by their heads, is what the lander reads. The failure's note `from` is seat-ref.v1: a seat's parts, or v2's written name, which is legacy only (hgl-ai#2465). v3 (hgl-ai#4960): `result.record` is evt.bridge.turn.v3's, whose closed `ending.kind` gains `refused`, so the command takes the next major number; `matched` is doc.bridge.seat.v3's match, v2's ask with the optional `result`. Fields added in v3: `result.failure.ready_refused` (hgl-ai#6597), `request.flow` (hgl-ai#6694), `result.last_message` (hgl-ai#6827), `request.notes[].matched.result` (hgl-ai#6957; its `tree`, `base_sha` and `wall_ms`, hgl-ai#7223), `request.target.resume_head` (hgl-ai#7013) and `request.owed.writer` (hgl-ai#2976). v4 has them by reference. Nothing else differs from cmd.roles.turn.v2, which stays while a unit.toml or a schema names it.",
+  "description": "cmd.roles.turn: `roles turn --request FILE --json`: one turn. The turn request in (`request`, the file's contents); soft-limit warnings out and the controller's answers in while it runs (`control`); the checked messages and the turn result out last. Exit 0 where the turn ran, whatever its outcome; exit 1 where the request is missing or bad, with no turn. From v2 RoleService::turn (crates/bridge/src/role_service.rs), an in-process call today. A turn's end has one order, which the bridge keeps (doc.bridge.seat): the outcome is decided there first, then published (evt.bridge.turn), then marked published; it is published once. Every turn ends with the round end, so between turns every tree of a task is clean at a pushed head; the chain of turns that wrote a change, linked by their heads, is what the lander reads. The failure's note `from` is seat-ref.v1: a seat's parts, or v2's written name, which is legacy only (hgl-ai#2465). v3 (hgl-ai#4960): `result.record` is evt.bridge.turn.v3's, whose closed `ending.kind` gains `refused`, so the command takes the next major number; `matched` is doc.bridge.seat.v3's match, v2's ask with the optional `result`. Fields added in v3: `result.failure.ready_refused` (hgl-ai#6597), `request.flow` (hgl-ai#6694), `result.last_message` (hgl-ai#6827), `request.notes[].matched.result` (hgl-ai#6957; its `tree`, `base_sha` and `wall_ms`, hgl-ai#7223), `request.target.resume_head` (hgl-ai#7013), `request.owed.writer` (hgl-ai#2976) and `request.programs` (hgl-ai#7877). v4 has them by reference. Nothing else differs from cmd.roles.turn.v2, which stays while a unit.toml or a schema names it.",
   "oneOf": [
     {
       "properties": {

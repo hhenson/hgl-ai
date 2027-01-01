@@ -851,6 +851,46 @@ request for its existing kinds. Existing writers retain their versions for
 their existing purposes. Landing and release readers exclude main runs from
 proof. Scheduling, reporting and monitoring belong to hgl-ai#7595.
 
+## Programs of landed main in a turn
+
+An implementor or a reviewer can run programs of its repository that were built from landed main (hgl-ai#7877).
+`turn_programs` in `doc.rules.v2` names them, and no code names a repository or a tool.
+
+It takes from a kept resource (`resource.v1`) the tar and its digest, and has a record of its own.
+A resource's key names its inputs and no commit, a change's build can fill the store where its inputs are main's, and its producer has no network.
+An author has to know the commit, and nothing that a change's build wrote may reach another's turn.
+
+**The builder** writes `doc.builder.program.v1`, one document for a repository, platform and name.
+
+- It looks at the tip of the configured primary's `refs/heads/main` at each `evt.lander.landed` of the repository, at its own start, when the setting changes, and at least once in each quarter of `max_age_hours`.
+  The event only says when to look. The commit comes from that branch, never from a message.
+- Where the tip is `kept.main_sha` and the row's `unit`, `step`, `file` and `with` are those of `kept`, it writes `current_at` alone.
+- Else it claims the build in `trying` by revision and builds the tip: `step` and what that needs, by the recipe of that commit.
+  A tip that comes meanwhile is built next, and those between are left out. Gates and Ready builds go first.
+- The build has a checkout and a build directory of its own. It reads no cache, artifact or resource that a change's build can write.
+- It takes no output of another build, also not of a gate or a Ready with the same tree.
+- Before it writes `kept` it checks that the commit is still in that branch and not older there than the `kept` before. Else it writes nothing.
+- The bytes of `kept` are outside the pruning of artifacts. A builder removes bytes of its own that the document no longer names.
+  Where `kept.main_sha` is no longer in main, or the row is gone, it removes `kept` and its bytes.
+- It publishes no built event and no proof. A failure is in `failed`, and `kept` stays. The same tip is tried again only at the periodic look or after a changed setting.
+
+**The bridge** reads the rules and the document when a turn starts, for its host's platform.
+
+- It takes `kept` only where the four fields are still the row's and `current_at` is not older than `max_age_hours`.
+- It fetches by `req.builder.program.v1`, checks size and digest, and unpacks into a directory named by the digest. It refuses a link, a special file and a path that climbs.
+  A later turn uses the same directory. It goes when no turn uses it and no document names it.
+- It has no right to `req.builder.artifact`, so it can fetch no change's build.
+- Whatever is missing, too old, refused or late, the turn starts, and its row in `request.programs` has `missing`.
+
+**Roles** gives the turn read access to `dir`.
+
+- The program's directory comes last on PATH, so that it hides no other command. Where the name is on PATH already, roles leaves it out and says so.
+- The program runs inside the turn's own cap. Its HOME, caches and temporary files are in the turn's folder.
+- The prompt has one line for each row: the name, what it is for, the first 12 digits of the commit, the age, and that the author's own change is not in it. For one with `missing` it has the name and the reason.
+
+Order of the parts: these contracts, the builder, roles, the bridge, and then the setting.
+Before the bridge's part no request has `programs`. A roles from before its part ignores the field.
+
 ## Rights follow the names
 
 A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, and nothing else.
