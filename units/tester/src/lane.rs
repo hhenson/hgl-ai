@@ -838,26 +838,31 @@ impl Lane {
         method: Method,
         processors: usize,
     ) -> Result<Self> {
+        // Also without a pool, so that turning it on later cannot stop the start.
+        let ram = driver::admission::physical_memory()?;
         Self::with_tools(
             cfg,
             method,
-            processors,
+            (processors, ram),
             #[cfg(unix)]
             crate::exec::apple::Host::default(),
         )
+    }
+    /// On a host with `ram` bytes of memory.
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_ram(cfg: Settings, ram: u64) -> Result<Self> {
+        Self::with_tools(cfg, Method::Rlimit, (2, ram), Default::default())
     }
     /// `apple` is asked for its tools here. One that has its answer starts no process.
     fn with_tools(
         cfg: Settings,
         method: Method,
-        processors: usize,
+        (processors, ram): (usize, u64),
         #[cfg(unix)] apple: crate::exec::apple::Host,
     ) -> Result<Self> {
         ensure!(hgl_ai_kit::hub::is_host(&cfg.host), "invalid host");
         #[cfg(windows)]
         ensure!(cfg!(target_arch = "x86_64"), "tester requires Windows x64");
-        // Also without a pool, so that turning it on later cannot stop the start.
-        let ram = driver::admission::physical_memory()?;
         let followed = Arc::new(Followed::new(&cfg, ram, processors).map_err(anyhow::Error::msg)?);
         let rustup = cfg.figures.rustup_check(|name| std::env::var(name).ok());
         tracing::info!(check = %rustup.line(), "toolchain of the steps");
@@ -2726,7 +2731,7 @@ mod piece_tests {
             let lane = Lane::with_tools(
                 serde_json::from_value(cfg).unwrap(),
                 Method::Rlimit,
-                2,
+                (2, 64 << 30),
                 #[cfg(unix)]
                 crate::exec::apple::Host::with(Err("not looked for".into())),
             )

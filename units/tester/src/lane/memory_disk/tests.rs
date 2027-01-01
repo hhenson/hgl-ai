@@ -45,29 +45,44 @@ fn already_mounted_even_outside_volumes_is_left_alone() {
 #[test]
 fn a_mounted_disk_image_has_its_size_and_a_real_disk_none() {
     let root = tempfile::tempdir().unwrap();
-    let size = |mount: Mount, protocol: &str, size: &str| {
-        size_at(root.path(), mount, &|tool, args| match (tool, args) {
-            (DISK, ["info", "/dev/disk10s1"]) => Ok("APFS Container: disk10".into()),
-            (DISK, ["info", "/dev/disk10"]) => Ok("APFS Physical Store: disk9".into()),
-            (DISK, ["info", "/dev/disk9"]) => {
-                Ok(format!("  Protocol:  {protocol}\n  Disk Size:  {size}"))
+    let size = |path: &Path, device: Device, info: &str| {
+        size_at(path, device, &|tool, args| match (tool, args) {
+            (DISK, ["info", "/dev/disk10s1" | "/dev/disk10s1s1"]) => {
+                Ok("APFS Container: disk10".into())
             }
+            (DISK, ["info", "/dev/disk10"]) => Ok("APFS Physical Store: disk9".into()),
+            (DISK, ["info", "/dev/disk9"]) => Ok(info.into()),
             _ => panic!("{tool} {args:?}"),
         })
     };
-    let volume: Mount = |_, _| Ok(Some("/dev/disk10s1".into()));
-    let eight = "8.6 GB (8589934592 Bytes) (exactly 16777216 512-Byte-Units)";
-    assert_eq!(size(volume, "Disk Image", eight).unwrap(), 8);
-    assert_eq!(size(volume, "PCI-Express", eight).unwrap(), 0);
-    assert!(size(volume, "Disk Image", "unknown").is_err());
-    assert_eq!(size(|_, _| Ok(None), "Disk Image", eight).unwrap(), 0);
-    assert_eq!(
-        size_at(&root.path().join("missing"), no_mount, &|_, _| panic!(
-            "a command"
-        ))
-        .unwrap(),
-        0
-    );
+    let volume: Device = |_| Ok("/dev/disk10s1".into());
+    let eight = "Disk Size: 8.6 GB (8589934592 Bytes) (exactly 16777216 512-Byte-Units)";
+    let image = format!("  Protocol:  Disk Image\n  {eight}");
+    assert_eq!(size(root.path(), volume, &image).unwrap(), 8);
+    let real = format!("Protocol: PCI-Express\n{eight}");
+    for device in [volume, |_| Ok("/dev/disk10s1s1".into())] {
+        assert_eq!(size(root.path(), device, &real).unwrap(), 0);
+    }
+    assert_eq!(size(root.path(), |_| Ok("host:/x".into()), "").unwrap(), 0);
+    // What is not known is no answer.
+    assert!(size(root.path(), volume, eight).is_err());
+    assert!(size(root.path(), volume, "Protocol: Disk Image").is_err());
+    assert!(size(root.path(), |_| bail!("no answer"), &image).is_err());
+
+    // Another name of the directory is the same disk.
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(root.path(), &link).unwrap();
+    assert_eq!(size(&link, volume, &image).unwrap(), 8);
+    assert_eq!(size(&link.join(""), volume, &image).unwrap(), 8);
+    // No run gets one that is missing or no directory. Any other failure tells nothing.
+    let file = root.path().join("file");
+    fs::write(&file, "").unwrap();
+    for none in [root.path().join("missing"), file] {
+        assert_eq!(size(&none, volume, &image).unwrap(), 0);
+    }
+    let around = root.path().join("around");
+    std::os::unix::fs::symlink(&around, &around).unwrap();
+    assert!(size(&around, volume, &image).is_err());
 }
 
 #[test]

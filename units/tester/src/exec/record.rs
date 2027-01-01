@@ -395,6 +395,11 @@ impl Held {
         profile_tree(&self.dir, &self.record.nonce)
     }
 
+    /// All the records among which this one is.
+    pub(crate) fn records(&self) -> Records {
+        Records::new(self.dir.clone())
+    }
+
     pub fn record(&self) -> &Record {
         &self.record
     }

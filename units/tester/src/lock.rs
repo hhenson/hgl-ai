@@ -144,9 +144,31 @@ impl FileLock {
         rx.await.map_err(std::io::Error::other)?
     }
 
+    /// Take the directory `path` itself, which has to exist, or `None` while another has it.
+    pub fn try_dir(path: &Path) -> std::io::Result<Option<FileLock>> {
+        let f = std::fs::File::open(path)?;
+        // SAFETY: a valid descriptor.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(FileLock(f)));
+        }
+        let e = std::io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::EWOULDBLOCK) => Ok(None),
+            _ => Err(e),
+        }
+    }
+
+    /// [`FileLock::try_dir`], waited for.
+    pub fn dir(path: &Path) -> std::io::Result<FileLock> {
+        Self::wait_on(std::fs::File::open(path)?)
+    }
+
     /// Wait for it.
     pub fn lock(path: &Path) -> std::io::Result<FileLock> {
-        let f = open(path)?;
+        Self::wait_on(open(path)?)
+    }
+
+    fn wait_on(f: std::fs::File) -> std::io::Result<FileLock> {
         loop {
             // SAFETY: a valid descriptor.
             if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0 {

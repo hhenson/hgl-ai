@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use crate::cap::{CapSpec, Method};
 use crate::container::{self, NONCE_ENV};
 
+use crate::lock::FileLock;
+
 use super::record::{Container, Held, Record, Records};
 use super::share::{SLICE_ENV, Share};
 use super::{Cancel, StepRun};
@@ -446,85 +448,151 @@ impl Launcher {
         let Some(r) = &self.recorder else {
             return Ok(Survey::default());
         };
-        let mut s = Survey::default();
-        for dead in r.records.dead()? {
-            s.dead += 1;
-            if dead.past() {
-                dead.remove()?;
-                s.proven += 1;
-                continue;
+        // One look at a time on this host: a record that another look holds seems live.
+        let _gate = match FileLock::dir(r.records.dir()) {
+            Ok(gate) => gate,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Survey::default()),
+            Err(e) => return Err(e),
+        };
+        survey(&r.records, None)
+    }
+    /// Whether a command may start now, by a look at what other testers let go
+    /// (hgl-ai#8186). `false`: cancelled meanwhile.
+    pub(crate) fn none_lost(&self, cancel: &Cancel) -> io::Result<bool> {
+        match &self.recorder {
+            Some(r) if r.records.dir().try_exists()? => {
+                Ok(none_lost(&r.records, &self.fenced, cancel)?.is_some())
             }
-            let nonce = dead.nonce().to_owned();
-            let Some(record) = dead.record.clone() else {
-                s.unproven.push(None);
-                s.kept.push(nonce);
-                continue;
-            };
-            match &record.container {
-                Container::Gate | Container::CapSetup | Container::Cap { .. } => {
-                    let path = r.records.dir().join(format!("{}.cap", record.nonce));
-                    let proven = (|| -> io::Result<bool> {
-                        let file = std::fs::File::open(path)?;
-                        if let Container::Cap { pid, leader } = &record.container
-                            && let Ok(process) = crate::procs::Process::open(*pid)
-                            && process.start_token().ok() == Some(*leader)
-                            && process.signal(libc::SIGTERM).is_ok()
-                        {
-                            s.killed += 1;
-                        }
-                        // stderr holds this flock from before exec until cap exits.
-                        if file.try_lock().is_err() {
-                            tracing::warn!(record = %nonce, "the start waits for the cap of a \
-                                former tester to end; `hgl-ai restart HOST` of this host ends it");
-                            file.lock()?;
-                        }
-                        if record.container == Container::CapSetup {
-                            // The supervisor exited without authorization to run
-                            // the test. A setup refusal has no cap result line.
-                            return Ok(true);
-                        }
-                        if record.container == Container::Gate
-                            && file.metadata()?.len() == NO_START.len() as u64
-                        {
-                            use std::io::Read;
-                            let mut bytes = [0; NO_START.len()];
-                            (&file).read_exact(&mut bytes)?;
-                            return Ok(bytes == *NO_START);
-                        }
-                        Ok(matches!(
-                            cap_output(file, Box::new(io::sink()))?,
-                            CapReply::Result(_)
-                        ))
-                    })();
-                    if matches!(proven, Ok(true)) {
-                        dead.remove()?;
-                        s.proven += 1;
-                    } else {
-                        s.unproven.push(Some(record.roots));
-                        s.kept.push(nonce);
+            _ => Ok(true),
+        }
+    }
+}
+
+/// How often a wait here looks for a cancel.
+const LOOK: Duration = Duration::from_millis(20);
+
+/// End what other testers let go, and keep every other look out until the answer is
+/// dropped. An error: a command of theirs may still run, or that cannot be seen. Only the
+/// first raises the fence, as nobody has to look again for the second. `None`: cancelled.
+fn none_lost(
+    records: &Records,
+    fenced: &super::Fence,
+    cancel: &Cancel,
+) -> io::Result<Option<FileLock>> {
+    fenced.permit(|| Ok(()))?;
+    let gate = loop {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        match FileLock::try_dir(records.dir())? {
+            Some(gate) => break gate,
+            None => std::thread::sleep(LOOK),
+        }
+    };
+    match survey(records, Some(cancel)) {
+        Ok(s) if s.unproven.is_empty() => Ok(Some(gate)),
+        Ok(_) => {
+            fenced.raise();
+            Err(io::Error::other(RECOVERY))
+        }
+        Err(_) if cancel.is_cancelled() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The caller holds the directory of `records`. A `cancel` ends the wait for a cap.
+fn survey(records: &Records, cancel: Option<&Cancel>) -> io::Result<Survey> {
+    let mut s = Survey::default();
+    for dead in records.dead()? {
+        s.dead += 1;
+        if dead.past() {
+            dead.remove()?;
+            s.proven += 1;
+            continue;
+        }
+        let nonce = dead.nonce().to_owned();
+        let Some(record) = dead.record.clone() else {
+            s.unproven.push(None);
+            s.kept.push(nonce);
+            continue;
+        };
+        match &record.container {
+            Container::Gate | Container::CapSetup | Container::Cap { .. } => {
+                let path = records.dir().join(format!("{}.cap", record.nonce));
+                let proven = (|| -> io::Result<bool> {
+                    let file = std::fs::File::open(path)?;
+                    if let Container::Cap { pid, leader } = &record.container
+                        && let Ok(process) = crate::procs::Process::open(*pid)
+                        && process.start_token().ok() == Some(*leader)
+                        && process.signal(libc::SIGTERM).is_ok()
+                    {
+                        s.killed += 1;
                     }
+                    // stderr holds this flock from before exec until cap exits.
+                    if file.try_lock().is_err() {
+                        tracing::warn!(record = %nonce, "the start waits for the cap of a \
+                                former tester to end; `hgl-ai restart HOST` of this host ends it");
+                        match cancel {
+                            None => file.lock()?,
+                            Some(cancel) => {
+                                while file.try_lock().is_err() {
+                                    if cancel.is_cancelled() {
+                                        return Err(io::ErrorKind::Interrupted.into());
+                                    }
+                                    std::thread::sleep(LOOK);
+                                }
+                            }
+                        }
+                    }
+                    if record.container == Container::CapSetup {
+                        // The supervisor exited without authorization to run
+                        // the test. A setup refusal has no cap result line.
+                        return Ok(true);
+                    }
+                    if record.container == Container::Gate
+                        && file.metadata()?.len() == NO_START.len() as u64
+                    {
+                        use std::io::Read;
+                        let mut bytes = [0; NO_START.len()];
+                        (&file).read_exact(&mut bytes)?;
+                        return Ok(bytes == *NO_START);
+                    }
+                    Ok(matches!(
+                        cap_output(file, Box::new(io::sink()))?,
+                        CapReply::Result(_)
+                    ))
+                })();
+                if proven.is_err() && cancel.is_some_and(Cancel::is_cancelled) {
+                    return Err(io::ErrorKind::Interrupted.into());
                 }
-                Container::Session { sid: None, .. } => {
-                    // The gate cannot have received its permit.
+                if matches!(proven, Ok(true)) {
                     dead.remove()?;
                     s.proven += 1;
-                }
-                #[cfg(target_os = "macos")]
-                Container::Profile { sid, leader, .. } => {
-                    let tree = dead.profile_tree()?;
-                    s.killed += tree.recover(Some((*sid, *leader)))?;
-                    s.proven += 1;
-                    dead.remove()?;
-                }
-                _ => {
+                } else {
                     s.unproven.push(Some(record.roots));
                     s.kept.push(nonce);
                 }
             }
+            Container::Session { sid: None, .. } => {
+                // The gate cannot have received its permit.
+                dead.remove()?;
+                s.proven += 1;
+            }
+            #[cfg(target_os = "macos")]
+            Container::Profile { sid, leader, .. } => {
+                let tree = dead.profile_tree()?;
+                s.killed += tree.recover(Some((*sid, *leader)))?;
+                s.proven += 1;
+                dead.remove()?;
+            }
+            _ => {
+                s.unproven.push(Some(record.roots));
+                s.kept.push(nonce);
+            }
         }
-        s.live = r.records.live()?;
-        Ok(s)
     }
+    s.live = records.live()?;
+    Ok(s)
 }
 pub(crate) fn new_nonce() -> io::Result<String> {
     use std::io::Read as _;
@@ -921,10 +989,18 @@ impl Launch {
         &mut self,
         child: u32,
         leader: u64,
-        input: &mut std::process::ChildStdin,
+        input: &mut impl io::Write,
         cancel: &Cancel,
     ) -> io::Result<Option<(SignalTarget, super::Hook)>> {
-        use std::io::Write;
+        // A command that another tester lost by now counts. Up to the permit no other look
+        // can hide one, and the wait for it is outside the lock of `cancel`.
+        let _gate = match &self.recorded {
+            Some((held, _)) => match none_lost(&held.records(), &self.fenced, cancel)? {
+                None => return Ok(None),
+                gate => gate,
+            },
+            None => None,
+        };
         cancel.launch(|| {
             let pid = Arc::new(std::sync::Mutex::new(Some(child)));
             let active = pid.clone();
@@ -1318,6 +1394,39 @@ mod tests {
             assert!(!path.exists());
             assert!(launcher.start("step", &[]).is_ok());
         }
+    }
+
+    /// Nothing but the permit itself looks here (hgl-ai#8186).
+    #[test]
+    fn a_command_that_another_tester_lost_gets_the_next_one_no_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        let lane = || Launcher::recorded(dir.path().join("records"), Method::Rlimit);
+        let (earlier, next) = (lane(), lane());
+        let mut lost = earlier.start("step", &[]).unwrap();
+        let (mut held, _) = lost.recorded.take().unwrap();
+        held.set_container(Container::CapSetup).unwrap();
+        let mut launch = next.start("step", &[]).unwrap();
+        // It has no file of its cap, so nothing proves that it has ended.
+        drop(held);
+        assert!(!next.fenced());
+        let mut input = Vec::new();
+        let permit = launch.start_command(std::process::id(), 0, &mut input, &Cancel::default());
+        assert_eq!(permit.err().unwrap().to_string(), RECOVERY);
+        assert!(input.is_empty() && next.fenced());
+    }
+
+    /// A look by another tester keeps the permit waiting, and a cancel ends that.
+    #[test]
+    fn a_cancel_ends_the_wait_for_another_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = Launcher::recorded(dir.path().to_owned(), Method::Rlimit);
+        let _look = FileLock::dir(dir.path()).unwrap();
+        let cancel = Cancel::default();
+        std::thread::scope(|s| {
+            let waits = s.spawn(|| launcher.none_lost(&cancel).unwrap());
+            cancel.cancel();
+            assert!(!waits.join().unwrap());
+        });
     }
 
     // Installed boundary probe. The ordinary gate plays cap from the unit fixture.

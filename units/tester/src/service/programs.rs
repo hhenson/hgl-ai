@@ -283,7 +283,7 @@ impl Worker {
             let slot = self.program_slots.acquire().await?;
             let mut place = self.enter_run(&id, field(&build, "repo")?, false);
             place.ordinary_only();
-            place.acquire(&cancel).await?;
+            self.take_place(h.clock().as_ref(), &place, &cancel).await?;
             let Some(current) = self.kept(h, m).await? else {
                 return Ok(None);
             };

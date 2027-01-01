@@ -457,6 +457,49 @@ async fn a_command_that_a_live_tester_lost_stops_the_next_ones_starts() {
     w.shutdown().await;
 }
 
+/// Nobody has looked since, and the clock stands: the start of the run itself finds it.
+#[tokio::test(start_paused = true)]
+async fn no_run_keeps_a_place_that_it_took_after_a_command_was_lost() {
+    let site = Site::new(json!({"slots":3,"concurrency":1}));
+    let earlier = site.lane();
+    let _held = site.former(&earlier).await;
+    let (command, _) = command(&earlier);
+    let w = counting(&site).await;
+    let (clock, cancel) = (site.h.clock(), Cancel::default());
+    let first = w.enter_run("first", "demo", false);
+    w.take_place(clock.as_ref(), &first, &cancel).await.unwrap();
+    drop(command);
+    let next = w.enter_run("next", "demo", false);
+    let mut line = w.line.subscribe();
+    tokio::select! {
+        biased;
+        taken = w.take_place(clock.as_ref(), &next, &cancel) => panic!("{taken:?}"),
+        fenced = line.wait_for(|l| l.fenced && l.running().len() == 2) => drop(fenced.unwrap()),
+    }
+    assert_eq!(w.line.borrow().running(), [RUN, "first"]);
+}
+
+/// The steps of the run have ended and its result cannot be sent, so its file stays.
+#[tokio::test(start_paused = true)]
+async fn a_look_that_failed_is_made_again_after_the_steps_of_the_run() {
+    let site = Site::new(json!({}));
+    let held = site.former(&site.lane()).await;
+    let w = counting(&site).await;
+    let records = site.dir.path().join("records");
+    std::fs::write(&records, b"").unwrap();
+    assert!(w.lane.launcher.take_over_beside().is_err());
+    w.line.send_modify(|line| line.fenced = true);
+    held.note_ended().unwrap();
+    std::fs::remove_file(&records).unwrap();
+    let clock = site.h.clock();
+    let mut line = w.line.subscribe();
+    tokio::select! {
+        () = w.free_place(clock.as_ref(), RUN) => {}
+        lifted = line.wait_for(|l| !l.fenced) => drop(lifted.unwrap()),
+    }
+    assert!(!w.lane.launcher.fenced() && w.line.borrow().running().is_empty());
+}
+
 /// The disk of the earlier tester stays mounted, whatever size this one is set to.
 #[tokio::test(start_paused = true)]
 async fn the_scratch_disk_of_an_earlier_tester_counts_with_its_own_size() {
@@ -465,7 +508,7 @@ async fn the_scratch_disk_of_an_earlier_tester_counts_with_its_own_size() {
     let lane = || {
         let cfg = json!({"host":HOST,"root":site.dir.path(),"resources":site.resources,
             "scratch":scratch.path(),"scratch_memory_gib":1});
-        Lane::new(serde_json::from_value(cfg).unwrap()).unwrap()
+        Lane::with_ram(serde_json::from_value(cfg).unwrap(), 64 << 30).unwrap()
     };
     let held = site.former(&lane()).await;
     let w = Worker::new(lane());

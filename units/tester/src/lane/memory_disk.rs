@@ -11,6 +11,7 @@ use std::{
 const DISK: &str = "/usr/sbin/diskutil";
 const IMAGE: &str = "/usr/bin/hdiutil";
 type Mount = fn(&fs::File, &str) -> Result<Option<String>>;
+type Device = fn(&fs::File) -> Result<String>;
 type Run<'a> = dyn Fn(&str, &[&str]) -> Result<String> + 'a;
 
 #[cfg(target_os = "macos")]
@@ -28,7 +29,7 @@ pub(super) fn prepare(cfg: &super::Settings) {
 #[cfg_attr(test, allow(dead_code))]
 pub(super) fn size(cfg: &super::Settings) -> Result<u32> {
     match cfg.scratch.as_deref() {
-        Some(path) => size_at(path, mounted, &helper),
+        Some(path) => size_at(path, device, &helper),
         None => Ok(0),
     }
 }
@@ -45,18 +46,28 @@ fn helper(tool: &str, args: &[&str]) -> Result<String> {
 }
 
 /// An image in a file looks the same and counts too. A volume of a real disk takes no memory.
-fn size_at(path: &Path, mount_at: Mount, run: &Run<'_>) -> Result<u32> {
-    let path = path.to_str().context("scratch path is not UTF-8")?;
-    // What is no plain directory is no mount that `setup` made.
-    let Ok(dir) = directory(path) else {
-        return Ok(0);
+/// It is the disk of the directory that the runs get, by whatever path that is set.
+fn size_at(path: &Path, device: Device, run: &Run<'_>) -> Result<u32> {
+    let open = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(path);
+    let dir = match open {
+        Ok(dir) => dir,
+        // No run gets it.
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(0);
+        }
+        Err(e) => return Err(e).context("cannot open the scratch directory"),
     };
-    let Some(volume) = mount_at(&dir, path)? else {
+    let volume = device(&dir)?;
+    // Such as a share of another host.
+    if !volume.starts_with("/dev/") {
         return Ok(0);
-    };
+    }
     let disk = store(&volume, run)?;
     let info = run(DISK, &["info", &format!("/dev/{disk}")])?;
-    if field(&info, "Protocol") != Some("Disk Image") {
+    if field(&info, "Protocol").context("diskutil gives no protocol")? != "Disk Image" {
         return Ok(0);
     }
     let bytes: u64 = field(&info, "Disk Size")
@@ -108,6 +119,19 @@ fn directory(path: &str) -> std::io::Result<fs::File> {
 /// could report a new mount while the descriptor still points at the old one.
 #[cfg(target_os = "macos")]
 fn mounted(dir: &fs::File, path: &str) -> Result<Option<String>> {
+    let (on, from) = mount_of(dir)?;
+    Ok((on == path).then_some(from))
+}
+
+#[cfg(target_os = "macos")]
+#[cfg_attr(test, allow(dead_code))]
+fn device(dir: &fs::File) -> Result<String> {
+    Ok(mount_of(dir)?.1)
+}
+
+/// Where the file system of `dir` is mounted, and from what.
+#[cfg(target_os = "macos")]
+fn mount_of(dir: &fs::File) -> Result<(String, String)> {
     use std::os::fd::AsRawFd;
     let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: dir stays open and the result buffer holds one statfs.
@@ -125,10 +149,7 @@ fn mounted(dir: &fs::File, path: &str) -> Result<Option<String>> {
             field[..end].iter().map(|&c| c as u8).collect(),
         )?)
     };
-    if text(&info.f_mntonname)? != path {
-        return Ok(None);
-    }
-    Ok(Some(text(&info.f_mntfromname)?))
+    Ok((text(&info.f_mntonname)?, text(&info.f_mntfromname)?))
 }
 
 fn create(path: &str, label: &str, gib: u32, mount_at: Mount, run: &Run<'_>) -> Result<()> {
@@ -217,7 +238,10 @@ fn owns(dev: &str, volume: &str, run: &Run<'_>) -> bool {
 /// The whole disk that `volume` is on. APFS can put the physical store on the container
 /// instead of the volume. Another file system has none.
 fn store(volume: &str, run: &Run<'_>) -> Result<String> {
-    let id = volume.strip_prefix("/dev/").and_then(base);
+    // A snapshot, as of the system's own volume, has one more part.
+    let id = volume
+        .strip_prefix("/dev/")
+        .and_then(|v| base(v).or_else(|| base(v.rsplit_once('s')?.0)));
     let id = id.context("the scratch is on no disk")?;
     let mut info = run(DISK, &["info", volume])?;
     if field(&info, "APFS Physical Store").is_none() {

@@ -783,9 +783,6 @@ pub struct Worker {
     executing: tokio::sync::watch::Sender<BTreeSet<String>>,
     // The runs that earlier testers of this host still have.
     beside: Arc<Mutex<BTreeSet<String>>>,
-    /// Held for one look at the commands that earlier testers let go.
-    #[cfg(unix)]
-    looking: Arc<Mutex<()>>,
     // Whether this tester writes the resource row. Held during each write.
     reports: Arc<tokio::sync::Mutex<bool>>,
     // Set by a stop: no run begins, and those that have begun go on.
@@ -859,8 +856,6 @@ impl Worker {
             finishing: Default::default(),
             executing: tokio::sync::watch::channel(BTreeSet::new()).0,
             beside: Default::default(),
-            #[cfg(unix)]
-            looking: Default::default(),
             reports: Arc::new(tokio::sync::Mutex::new(true)),
             figures: Default::default(),
             serving: Default::default(),
