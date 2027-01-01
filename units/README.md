@@ -71,6 +71,9 @@ and `contracts/`. The root `recipe.toml` checks test separation, scripts, the co
 `AGENTS.md` and deployment literals. The root `tests.toml` runs the regression
 tests of the separation check. The landing rehearsal belongs to the root
 `integration.toml`.
+The guards run the `checks` program that the builder holds, and `paths` leaves out the
+compile and its tests where nothing changed that they are made from.
+So a change of documents compiles nothing.
 The owner's landing settings, `units.repository.paths`, list what it covers, and v3
 refuses every other path (hgl-ai#3546, hgl-ai#3591). This tree needs this list, which the
 owner sets:

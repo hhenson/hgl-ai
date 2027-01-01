@@ -31,7 +31,8 @@ impl Gate {
     }
 }
 
-pub(super) fn cold(r: &Value) -> bool {
+/// Whether the build `r` compiles into a directory of its own.
+pub(crate) fn cold(r: &Value) -> bool {
     let body = request::asked_body(&r["asked"]);
     body["cold"] == true || body["measurement"] == true || r["replaces"].is_string()
 }

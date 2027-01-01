@@ -4,39 +4,58 @@
 repo = "hgl-ai"
 unit = "repository"
 
-# The rule `script`: among others no Python, Ruby or Perl file outside scratch-prototypes/.
-# The step has no `paths`, since such a file can be anywhere.
+# The three guards run the program of `checks` that the builder holds, that of main
+# (units/builder/docs/recipes.md, "The rules of main"), and compile nothing. `compile =
+# "check"` lets a compile-only gate run them. `paths` is what a guard reads.
+
+# The builder's own `checks-units` has these rules too and runs for every change. So it
+# covers what no pattern here can name, such as a link into scratch-prototypes/.
 [[step]]
 name = "test-plans"
 platforms = ["linux", "macos"]
-run = "cargo run --locked --manifest-path units/checks/Cargo.toml -- units --rule tests --rule script"
-needs = ["tool:cargo", "tool:git"]
-time = "30m"
+run = '"$HGL_AI_CHECKS" units --rule tests --rule script'
+compile = "check"
+paths = [
+    ".cargo/**", ".forgejo/**", ".github/**", "ci/**", "golive/**", "kit/**", "packaging/**",
+    "scratch-prototypes/**", "tooling/**", "units/**",
+    "**/*.pl", "**/*.py", "**/*.rb", "**/*.sh",
+]
+needs = ["tool:git"]
+time = "5m"
 
 # AGENTS.md is this project's context layer (units/checks/README.md, "Context layers"). The
-# step has no `paths`: a path that a line names as its record can go with any change.
+# step has no `paths`: a path that a line names as its record can go with any change, and no
+# built-in check covers it.
 [[step]]
 name = "layers"
 platforms = ["linux", "macos"]
-run = "cargo run --locked --manifest-path units/checks/Cargo.toml -- layers --root . AGENTS.md"
-needs = ["tool:cargo"]
-time = "30m"
+run = '"$HGL_AI_CHECKS" layers --root . AGENTS.md'
+compile = "check"
+time = "5m"
 
-# The whole repository, with the rows of ci/v3-literals.tsv.
+# The whole repository, with the rows of ci/v3-literals.tsv. `paths` has the directories that
+# units/checks/src/literals.rs reads, and `*` the files at the root.
 [[step]]
 name = "literals"
 platforms = ["linux", "macos"]
-run = "cargo run --locked --manifest-path units/checks/Cargo.toml -- literals"
-needs = ["tool:cargo", "tool:git"]
-time = "30m"
+run = '"$HGL_AI_CHECKS" literals'
+compile = "check"
+paths = [
+    "*", ".github/**", "ci/**", "contracts/**", "design/**", "docs/**", "golive/**",
+    "integration/**", "kit/**", "packaging/**", "tooling/**", "units/**",
+]
+needs = ["tool:git"]
+time = "5m"
 
-# The regression tests of units/checks/src/tiers.rs, compiled in the checks library.
+# The regression tests of units/checks/src/tiers.rs, compiled in the checks library. `paths`
+# has what they are compiled from. The step `tiers` of tests.toml runs them and has the same.
 [[step]]
 name = "compile"
 platforms = ["linux", "macos"]
 run = "cargo test --locked --manifest-path units/checks/Cargo.toml --lib --no-run --message-format=json"
 env = { CARGO_PROFILE_TEST_DEBUG = "false" }
 parser = "cargo"
+paths = ["rust-toolchain.toml", "contracts/**", "kit/**", "units/checks/**"]
 needs = ["tool:cargo"]
 memcap_gb = 8
 time = "30m"

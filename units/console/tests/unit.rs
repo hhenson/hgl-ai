@@ -719,6 +719,62 @@ async fn the_page_is_told_which_first_tests_failed() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_page_is_told_up_to_which_commit_main_is_tested() {
+    let page = Page::new();
+    let (builder, tester) = (page.hub.connect("builder"), page.hub.connect("tester"));
+    let lander = page.hub.connect("lander");
+    let build = example("builder/doc.builder.build.v5.examples/ok/passed.json");
+    let run = example("tester/doc.tester.run.v3.examples/ok/passed.json");
+    let waiting = example("tester/doc.tester.run.v3.examples/ok/main.json");
+    let id = |doc: &Value| doc["id"].as_str().unwrap().to_owned();
+    let name = format!("doc.builder.build.{}", id(&build));
+    builder.doc_create(&name, build.clone()).await.unwrap();
+    let tests = format!("doc.tester.run.{}", id(&run));
+    let at = tester.doc_create(&tests, waiting).await.unwrap();
+    let land = async |from: char, to: char| {
+        let sha = |c: char| c.to_string().repeat(40);
+        let example = example("lander/evt.lander.landed.v1.examples/ok/by-rules.json");
+        let mut body = example["body"].clone();
+        body["merge"] = json!({
+            "merge_commit": sha(to), "resulting_main": sha(to), "previous_main": sha(from),
+        });
+        let about = json!({ "repo": "demo", "issue": 7, "pr": 8, "head": sha('9') });
+        let event =
+            Draft::new("evt.lander.landed", body).about(serde_json::from_value(about).unwrap());
+        lander.publish(event).await.unwrap();
+    };
+    land('a', '1').await;
+    land('1', '2').await;
+
+    let head = &build["head"];
+    let tested = |later: u64| {
+        json!([{ "repo": "demo", "tested": [{
+            "head": head, "later": later, "more": false, "unordered": false,
+            "ran": [{ "unit": "cli", "platform": "linux-x86_64" }],
+        }], "others": [] }])
+    };
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let all = reader.reader().until(followed).await;
+        // A test run of main that waits is shown as any other, and none is refused.
+        assert_eq!(all["status"]["refused"], json!([]));
+        assert_eq!(all["docs"][&tests]["purpose"], "main");
+        let running = json!({ "head": head, "state": "running", "of": [] });
+        let going = json!([{ "repo": "demo", "tested": [], "others": [], "newest": running }]);
+        assert_eq!(all["main_tests"], going);
+
+        tester.doc_update(&tests, run, at).await.unwrap();
+        let told = |u: &Value| u.get("main_tests").is_some();
+        assert_eq!(reader.until(told).await["main_tests"], tested(1));
+        // The next landing is counted without a change of a document.
+        land('2', '3').await;
+        assert_eq!(reader.until(told).await["main_tests"], tested(2));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_page_has_a_title_and_no_more_of_the_text() {
     let page = Page::new();
     let state = page.hub.connect("state");

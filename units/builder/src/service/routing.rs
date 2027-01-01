@@ -2,6 +2,7 @@
 //! destination only eligibility matters, even if the load has changed, and
 //! for an artifact whether another builder has more of its packages by now.
 use super::*;
+mod own;
 pub(super) mod ready;
 use crate::{
     lane::{Peer, Settings, reserved_check},

@@ -1,6 +1,6 @@
 //! Preparation, execution and parsing of an individual recipe step.
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::{Options, known::Compared, read_log};
@@ -97,6 +97,56 @@ impl Completion {
         }
         self.no_retry("the retry was stopped");
     }
+}
+
+/// Charge what an earlier run of the same row used to its `result`.
+fn add_use(result: &mut StepSummary, earlier: &StepSummary) {
+    result.wall_ms = result.wall_ms.saturating_add(earlier.wall_ms);
+    result.cpu_ms = result
+        .cpu_ms
+        .zip(earlier.cpu_ms)
+        .map(|(a, b)| a.saturating_add(b));
+    // An attempt that was not sampled held no more than its peak.
+    if result.held_bytes.is_some() || earlier.held_bytes.is_some() {
+        let first = earlier.held_bytes.or(earlier.peak_bytes);
+        result.held_bytes = result.held_bytes.or(result.peak_bytes).max(first);
+    }
+    result.peak_bytes = result.peak_bytes.max(earlier.peak_bytes);
+    result.peak_at_us = result.peak_at_us.max(earlier.peak_at_us);
+    // The step's place on the build timeline is its first launch.
+    result.start_offset_ms = earlier.start_offset_ms.or(result.start_offset_ms);
+    // The first run warms the target for the next: report the cache the
+    // step started from, so a cold build stays a miss.
+    result.cache = earlier.cache.clone().or(result.cache.take());
+}
+
+/// Put the log at `log` after the one at `kept`, and leave both at `log`. Returns where
+/// its text starts now, and the length of the whole.
+fn join_logs(kept: &Path, log: &Path) -> std::io::Result<(u64, u64)> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut all = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(kept)?;
+    let mut before = all.metadata()?.len();
+    if before > 0 {
+        let mut last = [0];
+        all.seek(SeekFrom::End(-1))?;
+        all.read_exact(&mut last)?;
+        if last != *b"\n" {
+            all.write_all(b"\n")?;
+            before += 1;
+        }
+    }
+    // A command that did not start can leave no log.
+    let added = match std::fs::File::open(log) {
+        Ok(mut f) => std::io::copy(&mut f, &mut all)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e),
+    };
+    drop(all);
+    std::fs::rename(kept, log)?;
+    Ok((before, before + added))
 }
 
 impl StepContext<'_> {
@@ -368,10 +418,84 @@ impl StepContext<'_> {
         retrying: impl FnOnce(),
     ) -> Completion {
         let cancel = &cancel.for_worker(self.build_stop);
+        // The lint and the recipe's command are one row, so they share its one retry.
+        let mut retrying = Some(retrying);
+        let Some(lint) = self
+            .opts
+            .integration_lint
+            .as_ref()
+            .filter(|s| s.name == step.name)
+        else {
+            return self.attempt(step, &spec, st, cancel, &mut retrying);
+        };
+        let mut check = spec.clone();
+        check.cwd.clone_from(&lint.cwd);
+        check.script = lint
+            .run_for(self.exec.platform())
+            .expect("planned lint")
+            .to_owned();
+        check.time = lint.time_limit();
+        let mut row = st.clone();
+        row.time_limit_secs = Some(check.time.as_secs());
+        let mut linted = self.attempt(lint, &check, row, cancel, &mut retrying);
+        let of_lint = |reason: &mut Option<String>| {
+            let why = reason.take().unwrap_or_else(|| "failed".into());
+            *reason = Some(format!("integration lint: {why}"));
+        };
+        if let Some(first) = &mut linted.summary.first_attempt {
+            of_lint(&mut first.reason);
+        }
+        if linted.summary.status != StepStatus::Pass {
+            of_lint(&mut linted.summary.reason);
+            return linted;
+        }
+        // Each command starts STEP.log anew.
+        let log = self.log(step);
+        let kept = self.opts.log_dir.join(format!("{}@lint.log", step.name));
+        let saved = match std::fs::rename(&log, &kept) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                linted.summary.status = StepStatus::NotRun;
+                linted.summary.reason = Some(format!("could not save the lint's log: {e}"));
+                return linted;
+            }
+        };
+        let mut done = self.attempt(step, &spec, st, cancel, &mut retrying);
+        if saved {
+            match join_logs(&kept, &log) {
+                Ok((before, bytes)) => {
+                    done.parsed.follow(linted.parsed, before);
+                    done.summary.log_bytes = bytes;
+                }
+                Err(e) => {
+                    done.summary.status = StepStatus::NotRun;
+                    done.no_retry(&format!("could not keep the lint's log: {e}"));
+                }
+            }
+        }
+        add_use(&mut done.summary, &linted.summary);
+        if let Some(first) = linted.summary.first_attempt {
+            done.summary.first_attempt = Some(first);
+            done.summary.flaky = done.summary.status == StepStatus::Pass;
+        }
+        done
+    }
+
+    /// Run one command of the step. A failure takes the step's retry, where `retrying`
+    /// still holds it.
+    fn attempt(
+        &self,
+        step: &Step,
+        spec: &StepSpec,
+        st: StepSummary,
+        cancel: &Cancel,
+        retrying: &mut Option<impl FnOnce()>,
+    ) -> Completion {
         let build_stopped = || self.build_stop.is_cancelled();
         let mut versions = BTreeSet::new();
-        let run = self.exec.run_step(self.ws, &spec, &self.log(step), cancel);
-        let mut first = self.finish(step, &spec, st.clone(), cancel, &mut versions, run);
+        let run = self.exec.run_step(self.ws, spec, &self.log(step), cancel);
+        let mut first = self.finish(step, spec, st.clone(), cancel, &mut versions, run);
         if first.summary.status != StepStatus::Fail
             || first.summary.limit.is_some()
             || first.left_out
@@ -382,17 +506,20 @@ impl StepContext<'_> {
         // The comparison with main, the verification and the second execution share a fresh
         // attempt budget.
         let started = Instant::now();
-        let compared = self.of_main(step, &spec, first.summary.exit, cancel);
+        let compared = self.of_main(step, spec, first.summary.exit, cancel);
         let known = matches!(compared, Compared::Fails);
         if first.settled(compared) {
             return first;
         }
+        let Some(retrying) = retrying.take() else {
+            return first;
+        };
         retrying();
         if cancel.is_cancelled() {
             first.no_retry("the retry was stopped");
             return first;
         }
-        if let Err(check) = self.verify_retry(&spec, cancel, started) {
+        if let Err(check) = self.verify_retry(spec, cancel, started) {
             if check.stopped && !check.unreachable {
                 first.retry_stopped(build_stopped());
             } else if check.unreachable && check.launched.is_none() {
@@ -485,12 +612,12 @@ impl StepContext<'_> {
         let mut retry = st;
         retry.first_attempt = Some(Box::new(FailedAttempt {
             exit: failed.exit,
-            reason: failed.reason,
+            reason: failed.reason.take(),
             wall_ms: failed.wall_ms,
             log_bytes: failed.log_bytes,
             errors: first.parsed.errors.len() as u64,
             warnings: first.parsed.warnings.len() as u64,
-            artifacts: failed.artifacts,
+            artifacts: std::mem::take(&mut failed.artifacts),
         }));
         let mut done = self.finish(step, &retry_spec, retry, cancel, &mut versions, run);
         done.summary.flaky = done.summary.status == StepStatus::Pass;
@@ -502,24 +629,7 @@ impl StepContext<'_> {
             let compared = self.of_main(step, &rest, done.summary.exit, cancel);
             done.settled(compared);
         }
-        let result = &mut done.summary;
-        result.wall_ms = result.wall_ms.saturating_add(failed.wall_ms);
-        result.cpu_ms = result
-            .cpu_ms
-            .zip(failed.cpu_ms)
-            .map(|(a, b)| a.saturating_add(b));
-        // An attempt that was not sampled held no more than its peak.
-        if result.held_bytes.is_some() || failed.held_bytes.is_some() {
-            let first = failed.held_bytes.or(failed.peak_bytes);
-            result.held_bytes = result.held_bytes.or(result.peak_bytes).max(first);
-        }
-        result.peak_bytes = result.peak_bytes.max(failed.peak_bytes);
-        result.peak_at_us = result.peak_at_us.max(failed.peak_at_us);
-        // The step's place on the build timeline is its first launch.
-        result.start_offset_ms = failed.start_offset_ms.or(result.start_offset_ms);
-        // The first attempt warms the target for the retry: report the cache the
-        // step started from, so a cold build stays a miss.
-        result.cache = failed.cache.or(result.cache.take());
+        add_use(&mut done.summary, &failed);
         done
     }
 

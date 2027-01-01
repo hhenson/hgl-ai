@@ -1361,6 +1361,92 @@ fn gate_retries_before_fail_fast_and_keeps_both_logs() {
     }
 }
 
+/// The lint of a kept gate and the command of its row share one retry and one log.
+#[test]
+fn an_integration_lint_shares_the_retry_and_the_log_of_its_step() {
+    // The exits in order, whether the step passes, and the log of its first attempt.
+    type Case<'a> = (&'a [(&'a str, i32)], bool, Option<&'a str>);
+    let cases: [Case; 5] = [
+        (&[("lint", 0), ("unit", 0)], true, None),
+        (
+            &[("lint", 1), ("lint", 0), ("unit", 0)],
+            true,
+            Some("error: lint 1"),
+        ),
+        (&[("lint", 1), ("lint", 2)], false, Some("error: lint 1")),
+        (
+            &[("lint", 0), ("unit", 1), ("unit", 0)],
+            true,
+            Some("error: unit 1"),
+        ),
+        (
+            &[("lint", 1), ("lint", 0), ("unit", 2)],
+            false,
+            Some("error: lint 1"),
+        ),
+    ];
+    for (runs, pass, first_log) in cases {
+        let mut build = Build::new(&[("unit", &[])]);
+        build.opts.gate = true;
+        build.opts.integration_lint = Some(
+            Recipe::parse(
+                "repo = 'fixture'\n[[step]]\nname = 'unit'\nrun = 'lint'\nparser = 'cargo'\n",
+            )
+            .unwrap()
+            .steps
+            .remove(0),
+        );
+        let left = std::sync::Mutex::new(runs.iter());
+        let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+            let (script, exit) = left.lock().unwrap().next().unwrap();
+            assert_eq!(step.script, *script);
+            let word = if *exit == 0 { "warning" } else { "error" };
+            std::fs::write(log, format!("{word}: {script} {exit}")).unwrap();
+            StepRun {
+                exit: Some(*exit),
+                wall: std::time::Duration::from_millis(10),
+                ..Default::default()
+            }
+        });
+        let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+        assert!(left.lock().unwrap().next().is_none(), "{runs:?}");
+        let unit = &s.steps[0];
+        let status = if pass {
+            StepStatus::Pass
+        } else {
+            StepStatus::Fail
+        };
+        assert_eq!(unit.status, status, "{runs:?}");
+        assert_eq!(unit.flaky, pass && first_log.is_some(), "{runs:?}");
+        assert_eq!(unit.wall_ms, 10 * runs.len() as u64);
+        let read = |name| crate::log::read(&build.opts.log_dir, &s, Some(name), None).unwrap();
+        let (last, exit) = runs[runs.len() - 1];
+        let log = match (last, exit) {
+            ("lint", _) => format!("error: lint {exit}"),
+            (_, 0) => "warning: lint 0\nwarning: unit 0".into(),
+            _ => format!("warning: lint 0\nerror: unit {exit}"),
+        };
+        assert_eq!(read("unit"), log.as_bytes(), "{runs:?}");
+        assert_eq!(unit.log_bytes, log.len() as u64);
+        assert!(!build.opts.log_dir.join("unit@lint.log").exists());
+        assert_eq!(unit.first_attempt.is_some(), first_log.is_some());
+        if let (Some(first), Some(text)) = (&unit.first_attempt, first_log) {
+            assert_eq!(read("unit@first"), text.as_bytes());
+            let reason = text.contains("lint").then_some("integration lint: failed");
+            assert_eq!(first.reason.as_deref(), reason);
+        }
+        if last == "lint" {
+            assert_eq!(unit.reason.as_deref(), Some("integration lint: failed"));
+        }
+        // Each finding still names its own line of the joined log.
+        for found in &s.errors {
+            let range = found.start as usize..found.end as usize;
+            assert!(log[range].contains(&found.message), "{found:?} in {log:?}");
+        }
+        assert_eq!(s.errors_total, u64::from(!pass), "{runs:?}");
+    }
+}
+
 /// hgl-ai#3009
 #[test]
 fn a_retry_that_cannot_start_leaves_the_failure() {

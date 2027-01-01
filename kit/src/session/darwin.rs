@@ -87,7 +87,7 @@ pub(super) fn unchanged(entry: Entry, after: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{Seen, census, outside};
+    use crate::session::{PASSES, Seen, census, outside};
     use std::collections::HashSet;
 
     fn record(pid: u32, seconds: u64, status: u8) -> [u8; RECORD] {
@@ -118,6 +118,7 @@ mod tests {
             let held = reserve(read).unwrap();
             for live in [true, false] {
                 let result = census(
+                    2,
                     7,
                     &mut HashSet::new(),
                     || {
@@ -159,6 +160,7 @@ mod tests {
             let before = [record(6, 1, 2), record(7, 2, 2), record(9, 3, 2)].concat();
             let births = table_births(&before, (6, birth(1, 123).unwrap())).unwrap();
             let result = census(
+                2,
                 7,
                 &mut HashSet::new(),
                 || {
@@ -189,11 +191,47 @@ mod tests {
     }
 
     #[test]
+    fn an_exit_during_verification_needs_another_list_with_its_own_births() {
+        // 9 exits after the second list. 10 started since, and only a birth
+        // from before the third list shows that it was the process listed.
+        for (fresh, empty) in [(true, true), (false, false)] {
+            let mut lists = [8, 9, 10].into_iter();
+            let old = [record(6, 1, 2), record(7, 2, 2), record(9, 3, 2)].concat();
+            let new = [record(6, 1, 2), record(7, 2, 2), record(10, 4, 2)].concat();
+            let own = (6, birth(1, 123).unwrap());
+            let result = census(
+                if empty { PASSES } else { 3 },
+                7,
+                &mut HashSet::new(),
+                || {
+                    let pid = lists.next().unwrap();
+                    let mut entries = vec![unknown(7), unknown(pid)];
+                    entries[0].identity = Some(42);
+                    let table = if pid == 10 && fresh { &new } else { &old };
+                    mark_before(&mut entries, &table_births(table, own).unwrap());
+                    Ok(entries)
+                },
+                |entry, verifying| {
+                    Ok(match entry.pid {
+                        7 => Seen::<()>::NewlyDead,
+                        10 => outside(10, 2, || verifying && unchanged(entry, &record(10, 4, 2))),
+                        _ => Seen::Missing,
+                    })
+                },
+                || Ok(()),
+                |_| panic!("signal to outsider"),
+            );
+            assert_eq!(matches!(result, Ok(true)), empty);
+        }
+    }
+
+    #[test]
     fn hidden_outsider_needs_the_same_birth_across_the_list() {
         for second in [100, 101] {
             let mut times = [100, second].into_iter();
             let held = reserve(|| Ok(birth(2, 123).unwrap())).unwrap();
             let result = census(
+                2,
                 7,
                 &mut HashSet::new(),
                 || {

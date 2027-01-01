@@ -9,8 +9,14 @@ pub struct Thread {
     pub(super) comments: BTreeMap<u64, Value>,
     reviews: BTreeMap<u64, Value>,
     parts: usize,
+    // The issue's comments that were here and are deleted. An edit can come late.
+    deleted: BTreeSet<u64>,
 }
 impl Thread {
+    /// Whether an event of this comment was folded here, with no pull request.
+    pub fn has_known(&self, id: u64) -> bool {
+        self.comments.contains_key(&id) || self.deleted.contains(&id)
+    }
     pub fn title(&self) -> Option<&str> {
         self.issue["title"].as_str()
     }
@@ -80,7 +86,9 @@ impl Thread {
                 let Some(id) = b["comment"].as_u64() else {
                     return;
                 };
-                self.comments.remove(&id);
+                if self.comments.remove(&id).is_some() && e.about["pr"].is_null() {
+                    self.deleted.insert(id);
+                }
             }
             _ => return,
         }
