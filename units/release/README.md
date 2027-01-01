@@ -396,6 +396,16 @@ release list, is read again at each `health`. `landing`, the file of the landing
 (`/etc/hgl-v3/landing.toml` by `install landing`), is read again at each look. The owner names it
 in `[settings]` of the file for `install release`.
 
+The scheduler reads the `release-prepare` and `github-sync` schedules from the rules
+document. Release receives their ticks. The release credential has no read grant for
+`doc.rules.rules`, so the `release.prepare`, `release.sync`, `release.intake` and
+`release.public` sections of `doc.rules.v2` do not affect this service. The tables
+below and the installed release list supply the configurable values. For release
+asset downloads, the HTTP reader follows at most five redirects. The outcome
+reader retains outcome text from asset bodies up to 4,096 bytes of valid UTF-8. Publication
+targets and release code come from the installed list and build, and app keys
+stay in local configuration.
+
 `[release.prepare]` is read again at each use, so a change needs no restart. A table that
 cannot be taken changes nothing: the last good one stays, and the check `prepare` of `health`
 says why, with every value in force.

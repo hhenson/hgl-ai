@@ -173,7 +173,7 @@ fn role_check(host: &Host, s: &Settings, profile: &str, account: Option<&str>) -
     let commands = host.commands();
     let credential = host.credentials().join(format!("bridge.{}.cred", s.host));
     host.credential(&format!("bridge.{}", s.host), &format!("bridge.{}", s.host))?;
-    let out = host.system().run(
+    let out = host.system_with(s.limits).run(
         &cmd.args([
             program.to_str().context("program")?,
             "--cwd",
@@ -264,7 +264,7 @@ fn worker_check(host: &Host, s: &Settings, unit: &str) -> Result<()> {
         let credential = host.credentials().join(format!("{role}.cred"));
         let cmd = host.command(s, "cap")?;
         let time = s.limits.cap_time();
-        let output = host.system().run(&cmd.args([
+        let output = host.system_with(s.limits).run(&cmd.args([
             "cap",
             "2G",
             "--time",

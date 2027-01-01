@@ -8,6 +8,10 @@ use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{Expr, Lit, visit::Visit};
 mod calls;
+#[cfg(test)]
+mod generation_tests;
+mod metadata;
+use metadata::{Discovered, Key};
 mod records;
 use calls::Calls;
 
@@ -33,7 +37,7 @@ fn test_only(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
-fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Readers> {
+fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Discovered> {
     let mut roots = Vec::new();
     let mut manual = Readers::new();
     let mut explicit = Vec::new();
@@ -70,7 +74,7 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
         }
     }
     let mut records = records::Records::default();
-    let mut actual = Readers::new();
+    let mut actual = Discovered::default();
     let mut files = BTreeMap::new();
     for path in paths {
         let Some(source) = path.strip_suffix(".rs") else {
@@ -117,6 +121,7 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
         block: None,
         records: &mut records,
         actual: &mut actual,
+        out,
         roots: &mut roots,
     };
     for (path, text) in files {
@@ -139,7 +144,7 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
         let file = match syn::parse_file(&text) {
             Ok(file) => file,
             Err(error) => {
-                out.push(Finding::new(
+                calls.out.push(Finding::new(
                     RULE,
                     path,
                     format!("cannot read settings: {error}"),
@@ -151,6 +156,7 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
             continue;
         }
         calls.targets = targets[&path].with(&file.attrs);
+        calls.actual.module(&module, &file.attrs, calls.out);
         calls.scope = module;
         calls.visit_file(&file);
     }
@@ -187,52 +193,58 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
     Ok(actual)
 }
 
-fn inventory(
-    path: &str,
-    text: &str,
-    readers: &mut Readers,
-    seen: &mut BTreeSet<(String, String)>,
-    out: &mut Report,
-) {
+fn valid_reason(reason: &str) -> bool {
+    reason.split_once(':').is_some_and(|(kind, why)| {
+        matches!(
+            kind,
+            "move" | "rights" | "keys" | "hub" | "receiver" | "retired" | "rules"
+        ) && !why.trim().is_empty()
+    })
+}
+
+fn row_columns(line: &str) -> Vec<&str> {
+    line.split('\t').map(str::trim).collect()
+}
+
+fn parse_row(line: &str) -> Result<(Key, bool), &'static str> {
+    let columns = row_columns(line);
+    let [unit, name, _, source, live, reason, reader] = columns.as_slice() else {
+        return Err("expected seven tab-separated columns");
+    };
+    let service = *source == "service";
+    if line.contains(['\r', '\n'])
+        || columns.contains(&"")
+        || !matches!(*source, "service" | "rules" | "repository" | "constant")
+        || !(matches!(*live, "yes" | "no") || (*live == "file" && service))
+        || !valid_reason(reason)
+    {
+        return Err("give the unit, setting, default, source, live status, reason and reader");
+    }
+    if service
+        && !reader
+            .split_once('/')
+            .is_some_and(|(owner, rest)| (owner == *unit || owner == "kit") && rest.contains(':'))
+    {
+        return Err("expected unit/module:Type of the service reader");
+    }
+    Ok(((reader.to_string(), name.to_string()), service))
+}
+
+fn inventory(path: &str, text: &str, rows: &mut Inventory, out: &mut Report) {
     for (i, line) in text.lines().enumerate() {
         if line.starts_with('#') || line.is_empty() {
             continue;
         }
-        let columns: Vec<_> = line.split('\t').map(str::trim).collect();
         let bad = |why| Finding::new(RULE, path, why).at(i + 1);
-        let [unit, name, _, source, live, reason, reader] = columns.as_slice() else {
-            out.push(bad("expected seven tab-separated columns"));
-            continue;
-        };
-        if columns.contains(&"")
-            || !matches!(*source, "service" | "rules" | "repository" | "constant")
-            || !(matches!(*live, "yes" | "no") || (*live == "file" && *source == "service"))
-            || !reason.split_once(':').is_some_and(|(kind, why)| {
-                matches!(
-                    kind,
-                    "move" | "rights" | "keys" | "hub" | "receiver" | "retired" | "rules"
-                ) && !why.trim().is_empty()
-            })
-        {
-            out.push(bad(
-                "give the unit, setting, default, source, live status, reason and reader",
-            ));
-            continue;
-        }
-        if !seen.insert((reader.to_string(), name.to_string())) {
-            out.push(bad("duplicate setting for this reader"));
-        }
-        if *source == "service" {
-            if !reader.split_once('/').is_some_and(|(owner, rest)| {
-                (owner == *unit || owner == "kit") && rest.contains(':')
-            }) {
-                out.push(bad("expected unit/module:Type of the service reader"));
-                continue;
+        match parse_row(line) {
+            Err(why) => out.push(bad(why)),
+            Ok((key, _)) if !rows.seen.insert(key.clone()) => {
+                out.push(bad("duplicate setting for this reader"))
             }
-            readers
-                .entry(reader.to_string())
-                .or_default()
-                .insert(name.to_string());
+            Ok((key, true)) => {
+                rows.service.insert(key, line.to_owned());
+            }
+            Ok((_, false)) => rows.output.push(line.to_owned()),
         }
     }
 }
@@ -247,43 +259,115 @@ fn literal(expr: &Expr) -> Option<String> {
     }
 }
 
-pub(crate) fn check(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<()> {
-    // A unit can add a reader and its inventory row in the same one-area change.
-    let mut readers = Readers::new();
-    let mut seen = BTreeSet::new();
-    for path in paths {
-        if sidecar(path, "settings.tsv") {
-            inventory(
-                path,
-                &head.read(path)?.unwrap_or_default(),
-                &mut readers,
-                &mut seen,
-                out,
-            );
+#[derive(Default)]
+struct Inventory {
+    seen: BTreeSet<Key>,
+    service: BTreeMap<Key, String>,
+    output: Vec<String>,
+}
+
+// Resolve each declaration independently before reducing a shared path to one row.
+fn service_row(
+    key: &Key,
+    declarations: &[metadata::Setting],
+    common: Option<&str>,
+    legacy: Option<&str>,
+) -> Result<String, &'static str> {
+    let (reader, name) = key;
+    let mut lines = BTreeSet::new();
+    for setting in declarations {
+        let line = if let Some(note) = common.or(setting.note.as_deref()) {
+            let line = setting.row(reader, name, note);
+            if !matches!(parse_row(&line), Ok((parsed, true)) if &parsed == key) {
+                return Err("needs a valid setting reason and metadata");
+            }
+            line
+        } else {
+            legacy.ok_or("needs a setting reason")?.to_owned()
+        };
+        lines.insert(line);
+    }
+    // Keep the original TSV spelling when a fallback and a note agree.
+    let first = legacy
+        .and_then(|line| lines.take(line))
+        .or_else(|| lines.pop_first())
+        .expect("at least one declaration per path");
+    if lines.is_empty() {
+        return Ok(first);
+    }
+    // Only the default column admits "varies". Other differences need an
+    // explicit path note so the inventory never picks one platform's policy.
+    let mut columns = row_columns(&first);
+    let mut varies = false;
+    for line in lines {
+        let other = row_columns(&line);
+        if columns[..2] != other[..2] || columns[3..] != other[3..] {
+            return Err("has conflicting metadata, give a common module setting note");
         }
+        varies |= columns[2] != other[2];
+    }
+    if !varies {
+        return Ok(first);
+    }
+    columns[2] = "varies";
+    Ok(columns.join("\t"))
+}
+
+fn generate(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Vec<String>> {
+    let mut rows = Inventory::default();
+    for path in paths.iter().filter(|p| sidecar(p, "settings.tsv")) {
+        inventory(path, &head.read(path)?.unwrap_or_default(), &mut rows, out);
     }
     let actual = discover(head, paths, out)?;
-    for (reader, names) in &actual {
-        for name in names {
-            if !readers.get(reader).is_some_and(|set| set.contains(name)) {
-                out.push(Finding::new(
-                    RULE,
-                    LIST,
-                    format!("list {reader} field {name} with its default and reason"),
-                ));
-            }
+    for (key, declarations) in actual.fields {
+        let (reader, name) = &key;
+        let legacy = rows.service.remove(&key);
+        let result = service_row(
+            &key,
+            &declarations,
+            actual.notes.get(&key).map(String::as_str),
+            legacy.as_deref(),
+        );
+        match result {
+            Err(why) => out.push(Finding::new(
+                RULE,
+                LIST,
+                format!("{reader} field {name} {why}"),
+            )),
+            Ok(_) if legacy.is_none() && rows.seen.contains(&key) => out.push(Finding::new(
+                RULE,
+                LIST,
+                format!("duplicate setting for {reader} field {name}"),
+            )),
+            Ok(line) => rows.output.push(line),
         }
     }
-    for (reader, names) in &readers {
-        for name in names {
-            if !actual.get(reader).is_some_and(|set| set.contains(name)) {
-                out.push(
-                    Finding::new(RULE, LIST, format!("no field {name} in {reader}")).advisory(),
-                );
-            }
-        }
+    for (reader, name) in rows.service.into_keys() {
+        out.push(Finding::new(RULE, LIST, format!("no field {name} in {reader}")).advisory());
     }
-    Ok(())
+    rows.output.sort();
+    Ok(rows.output)
+}
+
+pub(crate) fn check(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<()> {
+    generate(head, paths, out).map(drop)
+}
+
+pub(crate) fn run(ctx: &hgl_ai_kit::command::Ctx) -> Result<hgl_ai_kit::command::Done> {
+    let options = crate::options::Options::parse(ctx, false)?;
+    anyhow::ensure!(options.rules.is_empty(), "settings does not take --rule");
+    let input = crate::source::Input::read(ctx, &options, false)?;
+    let mut out = Report::new("settings");
+    let rows = generate(input.head.as_ref(), &input.head.paths()?, &mut out)?;
+    out.finish()?;
+    let text = std::iter::once("# unit\tname\tdefault\tsource\tlive\treason\treader")
+        .chain(rows.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(hgl_ai_kit::command::Done::new(
+        serde_json::json!({"rows": rows}),
+        text,
+    ))
 }
 
 #[cfg(test)]

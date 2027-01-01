@@ -674,6 +674,58 @@ async fn a_release_shows_headlines_up_to_the_limit_and_counts_the_rest() {
     );
 }
 
+#[tokio::test]
+async fn running_notifier_applies_and_removes_delivery_overrides() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let rules = fleet.bus.connect("rules");
+    let mut release = release("published");
+    let entry = release["body"]["manifest"]["entries"][0].clone();
+    let mut second = entry.clone();
+    second["title"] = json!("Second headline");
+    release["body"]["manifest"]["entries"] = json!([entry, second]);
+
+    for (id, section, expected, level) in [
+        (
+            "live-1",
+            json!({ "release_headlines": 1 }),
+            "and 1 more",
+            Level::Ok,
+        ),
+        (
+            "live-2",
+            json!({ "release_headlines": 2 }),
+            "- Second headline",
+            Level::Ok,
+        ),
+        (
+            "live-3",
+            json!({ "release_headlines": 0 }),
+            "- Second headline",
+            Level::Warn,
+        ),
+        (
+            "live-4",
+            json!({ "release_headlines": 1 }),
+            "and 1 more",
+            Level::Ok,
+        ),
+        ("live-5", json!({}), "- Second headline", Level::Ok),
+    ] {
+        let doc = rules.doc_get(RULES).await.unwrap().unwrap();
+        let mut value = doc.value;
+        value["notifier"] = section;
+        rules.doc_update(RULES, value, doc.revision).await.unwrap();
+        release["env"]["id"] = json!(id);
+        fleet.published(&release);
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        let sent = fleet.attempts.recv().await.unwrap();
+        assert!(sent.title.ends_with(expected), "{}", sent.title);
+        assert_eq!(fleet.check("operating settings").await.0, level);
+    }
+    up.stop().await;
+}
+
 /// An ntfy server refuses more than 4096 bytes, and the item would be tried for ever.
 #[tokio::test]
 async fn a_release_with_very_much_to_tell_fits_a_channel() {

@@ -1,0 +1,37 @@
+# unit	name	default	source	live	reason	reader
+deploy	deploy	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy
+deploy	deploy.limits	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits
+deploy	deploy.limits.ask_seconds	local value or 30	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.ask_seconds
+deploy	deploy.limits.asks	local value or 64	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.asks
+deploy	deploy.limits.attempts	local value or 8	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.attempts
+deploy	deploy.limits.authorisation_seconds	local value or 30	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.authorisation_seconds
+deploy	deploy.limits.behind_seconds	local value or 3600	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.behind_seconds
+deploy	deploy.limits.binary_every_seconds	local value or 30	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.binary_every_seconds
+deploy	deploy.limits.command_health_seconds	local value or 30	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.command_health_seconds
+deploy	deploy.limits.dropped	local value or 16	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.dropped
+deploy	deploy.limits.exit_poll_milliseconds	local value or 20	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.exit_poll_milliseconds
+deploy	deploy.limits.fetch_save_seconds	local value or 60	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.fetch_save_seconds
+deploy	deploy.limits.fetch_tries	local value or 3	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.fetch_tries
+deploy	deploy.limits.health_every_seconds	local value or 2	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.health_every_seconds
+deploy	deploy.limits.health_restored_seconds	local value or 30	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.health_restored_seconds
+deploy	deploy.limits.health_seconds	local value or 300	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.health_seconds
+deploy	deploy.limits.helper_seconds	local value or 600	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.helper_seconds
+deploy	deploy.limits.inspect_every_seconds	local value or 5	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.inspect_every_seconds
+deploy	deploy.limits.inspect_once_seconds	local value or 15	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.inspect_once_seconds
+deploy	deploy.limits.inspect_seconds	local value or 150	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.inspect_seconds
+deploy	deploy.limits.interruptions	local value or 10	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.interruptions
+deploy	deploy.limits.landings	local value or 2	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.landings
+deploy	deploy.limits.missing_round_seconds	local value or 900	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.missing_round_seconds
+deploy	deploy.limits.overrides	local value or 64	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.overrides
+deploy	deploy.limits.own_end_seconds	local value or 120	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.own_end_seconds
+deploy	deploy.limits.pressure	local value or 0.75	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.pressure
+deploy	deploy.limits.ready_seconds	local value or 120	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.ready_seconds
+deploy	deploy.limits.reboot_seconds	local value or 30	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.reboot_seconds
+deploy	deploy.limits.requests	local value or 512	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.requests
+deploy	deploy.limits.rest	local value or 0.25	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.rest
+deploy	deploy.limits.restarts	local value or 16	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.restarts
+deploy	deploy.limits.retire	local value or 0.375	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.retire
+deploy	deploy.limits.rights_seconds	local value or 120	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.rights_seconds
+deploy	deploy.limits.signed	local value or 1024	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.signed
+deploy	deploy.limits.warn	local value or 0.5	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.warn
+# Windows pair waits remain local. See docs/windows.md.
