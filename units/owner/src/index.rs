@@ -221,30 +221,24 @@ impl Index {
     }
 
     /// Read again each thread that was written since, by whichever instance of the unit. Where this
-    /// fails or is given up, the next goes on with those that are left.
+    /// fails or is given up, the next goes on with those that are left. The first after a start reads
+    /// every thread, whoever asks for it, and gives each that lacks them its projects.
     pub async fn refresh(&self, hub: &dyn Hub) -> store::Result<()> {
         let _one = self.one.lock().await;
-        self.renew(hub).await
-    }
-
-    async fn renew(&self, hub: &dyn Hub) -> store::Result<()> {
-        let seen = self.look(hub).await?;
+        let mut seen = self.look(hub).await?;
+        if !self.is_whole() {
+            store::find_projects(hub, &seen).await?;
+            // With what that wrote.
+            seen = self.look(hub).await?;
+        }
         self.read_touched(hub, Some(&seen)).await?;
         self.held().whole = true;
         Ok(())
     }
 
-    /// The first read of every thread. Each that lacks its projects gets them.
-    async fn begin(&self, hub: &dyn Hub) -> store::Result<()> {
-        let _one = self.one.lock().await;
-        let seen = self.look(hub).await?;
-        store::find_projects(hub, &seen).await?;
-        self.renew(hub).await
-    }
-
     /// Read every thread after the start, again and again until it is done.
     pub(crate) async fn read_threads(&self, hub: &dyn Hub, live: &Live) {
-        while let Err(e) = self.begin(hub).await {
+        while let Err(e) = self.refresh(hub).await {
             tracing::warn!("not every thread is read yet: {e}");
             self.held().late = Some(e.to_string());
             let clock = hub.clock();

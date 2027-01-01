@@ -24,6 +24,12 @@ pub trait Layer: Send + Sync {
     /// After it; `done`, the hub took it.
     fn after(&self, _write: usize, _name: &str, _done: bool) {}
 
+    /// Before the read `what` (`fetch`, `get` or `keys`) of `name`: an id, a document or a prefix.
+    /// An error is the answer to it.
+    async fn read(&self, _what: &str, _name: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// The names of the documents under `prefix`.
     async fn keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub().doc_keys(prefix).await
@@ -111,6 +117,7 @@ impl<L: Layer> Hub for Over<L> {
     }
 
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
+        self.0.read("fetch", id).await?;
         self.hub().fetch(id).await
     }
 
@@ -119,6 +126,7 @@ impl<L: Layer> Hub for Over<L> {
     }
 
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+        self.0.read("get", name).await?;
         self.hub().doc_get(name).await
     }
 
@@ -159,6 +167,7 @@ impl<L: Layer> Hub for Over<L> {
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        self.0.read("keys", prefix).await?;
         self.0.keys(prefix).await
     }
 }

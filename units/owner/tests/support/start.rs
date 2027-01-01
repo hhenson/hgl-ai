@@ -1,17 +1,18 @@
 //! A start of the unit: what it reads from the hub, and what it does where an answer is late.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use futures::future::join;
-use hgl_ai_kit::{
-    Clock, Deliveries, Doc, EventStep, Held, HeldKeys, Revision, Revisions, SendReceipt, Time,
-    hub::{Result, memory::MemoryClient},
+use hgl_ai_kit::hub::{Result, memory::MemoryClient};
+use hgl_ai_owner::{
+    index::Index,
+    over::{Layer, Over},
 };
-use hgl_ai_owner::index::Index;
 use tokio::sync::watch;
 
 use super::{
+    import::answered,
     search::{day, ids, lines},
     *,
 };
@@ -29,31 +30,12 @@ fn began(seen: &[String], start: &str) -> usize {
 }
 
 impl Reads {
-    fn of(fleet: &Fleet) -> Arc<Self> {
-        Arc::new(Self {
+    fn of(fleet: &Fleet) -> Arc<Over<Self>> {
+        Arc::new(Over(Self {
             hub: fleet.bus.connect("owner"),
             seen: watch::Sender::default(),
             late: Mutex::default(),
-        })
-    }
-
-    async fn start(self: &Arc<Self>) -> Running {
-        let started = service::start(self.clone(), Arc::new(Live::default())).await;
-        started.unwrap()
-    }
-
-    fn read(&self, what: &str, name: &str) -> Result<()> {
-        let read = format!("{what} {name}");
-        let mut late = self.late.lock().unwrap_or_else(PoisonError::into_inner);
-        let fails = late.take_if(|late| *late == read).is_some();
-        self.seen.send_modify(|seen| seen.push(read));
-        match fails {
-            false => Ok(()),
-            true => Err(HubError::Unreachable {
-                url: "memory".into(),
-                reason: "no answer in time".into(),
-            }),
-        }
+        }))
     }
 
     fn late(&self, read: &str) {
@@ -73,119 +55,28 @@ impl Reads {
 }
 
 #[async_trait]
-impl Hub for Reads {
-    fn identity(&self) -> &str {
-        self.hub.identity()
+impl Layer for Reads {
+    fn hub(&self) -> &dyn Hub {
+        &self.hub
     }
 
-    fn host(&self) -> Option<&str> {
-        self.hub.host()
+    async fn read(&self, what: &str, name: &str) -> Result<()> {
+        let read = format!("{what} {name}");
+        let late = self.late.lock().unwrap().take_if(|late| *late == read);
+        self.seen.send_modify(|seen| seen.push(read));
+        match late {
+            None => Ok(()),
+            Some(read) => Err(HubError::Unreachable {
+                url: "memory".into(),
+                reason: format!("no answer in time to {read}"),
+            }),
+        }
     }
+}
 
-    fn clock(&self) -> Arc<dyn Clock> {
-        self.hub.clock()
-    }
-
-    async fn publish(&self, event: Draft) -> Result<SendReceipt> {
-        self.hub.publish(event).await
-    }
-
-    async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
-        self.hub.send_note(seat, note).await
-    }
-
-    async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
-        self.hub.send_note_to(seat, note).await
-    }
-
-    async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
-        self.hub.request(request, until).await
-    }
-
-    async fn requests(&self, unit: &str) -> Result<Deliveries> {
-        self.hub.requests(unit).await
-    }
-
-    async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
-        self.hub.pass(request, host).await
-    }
-
-    async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        self.hub.answer(request, body).await
-    }
-
-    async fn answer_if_empty(&self, request: &Message, body: Value) -> Result<()> {
-        self.hub.answer_if_empty(request, body).await
-    }
-
-    async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
-        self.hub.consume(durable, filters).await
-    }
-
-    async fn fetch(&self, id: &str) -> Result<Option<Message>> {
-        self.read("fetch", id)?;
-        self.hub.fetch(id).await
-    }
-
-    async fn events_tail(&self) -> Result<Place> {
-        self.hub.events_tail().await
-    }
-
-    async fn event_next(
-        &self,
-        filters: &[String],
-        after: &Place,
-        through: &Place,
-    ) -> Result<EventStep> {
-        self.read("event", &filters.concat())?;
-        self.hub.event_next(filters, after, through).await
-    }
-
-    async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
-        self.hub.settled(identity, durable, place).await
-    }
-
-    async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
-        self.read("get", name)?;
-        self.hub.doc_get(name).await
-    }
-
-    async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
-        self.hub.doc_get_at(name, revision).await
-    }
-
-    async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
-        self.hub.doc_create(name, value).await
-    }
-
-    async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
-        self.hub.doc_update(name, value, revision).await
-    }
-
-    async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
-        self.hub.doc_delete(name, revision).await
-    }
-
-    async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-        self.hub.doc_watch(name).await
-    }
-
-    async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
-        self.hub.doc_watch_all(prefix).await
-    }
-
-    async fn doc_hold(&self, prefix: &str) -> Result<Held> {
-        self.hub.doc_hold(prefix).await
-    }
-
-    async fn doc_hold_keys(&self, prefix: &str) -> Result<HeldKeys> {
-        self.hub.doc_hold_keys(prefix).await
-    }
-
-    async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        self.read("keys", prefix)?;
-        self.hub.doc_keys(prefix).await
-    }
+async fn starts(hub: &Arc<Over<Reads>>) -> Running {
+    let started = service::start(hub.clone(), Arc::new(Live::default())).await;
+    started.unwrap()
 }
 
 const DAY: &str = "2026-12-18";
@@ -233,10 +124,11 @@ async fn its_own_event_is_asked_for_by_its_id() {
             fleet.seat_says(worker(), &thread, &id, ask()).await;
         }
         let hub = Reads::of(&fleet);
-        let _up = hub.start().await;
+        let _up = starts(&hub).await;
         assert!(fleet.pending().await.is_empty(), "{kind}");
         assert_eq!(fleet.sent(kind).len(), 1, "{kind}");
-        assert_eq!((hub.count("event "), hub.count("fetch ")), (0, 1), "{kind}");
+        // The hub of this test has no read of the events by their places.
+        assert_eq!(hub.0.count("fetch "), 1, "{kind}");
     }
 }
 
@@ -258,16 +150,18 @@ async fn one_late_answer_does_not_end_a_start() {
         let hub = Reads::of(&fleet);
         match late.starts_with("newest:") {
             true => fleet.bus.cut(&late, 0),
-            false => hub.late(&late),
+            false => hub.0.late(&late),
         }
-        let _up = hub.start().await;
+        let _up = starts(&hub).await;
         fleet.said("r-1", accept(Q)).await;
         fleet.notes(1).await;
         // It has the threads, and the days once they are read again.
         fleet.finds(json!({})).await;
         fleet.clock.advance(Duration::seconds(30));
         let day = "get doc.state.day.";
-        hub.until(day, 1 + usize::from(late.starts_with(day))).await;
+        hub.0
+            .until(day, 1 + usize::from(late.starts_with(day)))
+            .await;
         let v = fleet.finds(json!({})).await;
         assert_eq!((ids(&v).len(), lines(&v).len()), (2, 1), "{late}");
         let first = fleet.finds(json!({ "words": "\"message 1\"" })).await;
@@ -285,6 +179,10 @@ async fn all_but_a_search_goes_on_while_the_threads_are_read() {
     let gate = fleet.bus.gate("newest:doc.owner.thread.");
     let _up = fleet.start().await;
     gate.reached().await;
+    let brings = async |id: &str| {
+        let old = json!({ "thread": answered("q-4567cdef") });
+        fleet.request("operator", "req.owner.import", id, old).await
+    };
     let others = async {
         fleet.said("r-1", accept(Q)).await;
         fleet.said("r-2", say(&long, "And now?")).await;
@@ -294,9 +192,8 @@ async fn all_but_a_search_goes_on_while_the_threads_are_read() {
         let (level, detail) = fleet.check("h-1", "texts").await;
         assert_eq!(level, Level::Ok, "{detail}");
         assert!(detail.contains("still being read"), "{detail}");
-        let old = json!({ "thread": {} });
-        let old = fleet.request("operator", "req.owner.import", "i-1", old);
-        assert_eq!(old.await.state, State::Refused);
+        let early = brings("i-1").await;
+        assert!(refusal(&early).contains("still being read"), "{early:?}");
         gate.open();
     };
     let words = json!({ "words": "\"and now\"" });
@@ -305,6 +202,29 @@ async fn all_but_a_search_goes_on_while_the_threads_are_read() {
     let (level, detail) = fleet.check("h-2", "texts").await;
     assert_eq!(level, Level::Ok, "{detail}");
     assert!(detail.contains("2 threads and 1 lines"), "{detail}");
+    let later = brings("i-2").await;
+    assert_eq!(later.state, State::Done, "{later:?}");
+}
+
+/// A thread from before the projects were recorded is found by its project, also where the hub did not
+/// take that write at first and the search comes before the next try.
+#[tokio::test]
+async fn a_search_gives_the_projects_that_the_start_could_not() {
+    let (fleet, _) = stopped().await;
+    let name = format!("doc.owner.thread.{Q}");
+    let owner = fleet.owner();
+    let doc = owner.doc_get(&name).await.unwrap().unwrap();
+    let mut old = doc.value;
+    old.as_object_mut().unwrap().remove("projects");
+    owner.doc_update(&name, old, doc.revision).await.unwrap();
+    fleet.bus.cut(&name, 0);
+    let _up = fleet.start().await;
+    let (level, detail) = fleet.check("h-1", "texts").await;
+    assert_eq!(level, Level::Warn, "{detail}");
+    assert!(detail.contains("not every thread is read yet"), "{detail}");
+    let found = fleet.finds(json!({ "projects": ["demo"] })).await;
+    assert_eq!(ids(&found), [Q]);
+    assert_eq!(fleet.thread(Q).await["projects"], json!(["demo"]));
 }
 
 /// A start has each record from one read of them all, and lists the days once.
@@ -312,13 +232,13 @@ async fn all_but_a_search_goes_on_while_the_threads_are_read() {
 async fn a_start_reads_each_record_once() {
     let (fleet, _) = stopped().await;
     let hub = Reads::of(&fleet);
-    let _up = hub.start().await;
+    let _up = starts(&hub).await;
     let v = fleet.finds(json!({})).await;
     assert_eq!((ids(&v).len(), lines(&v).len()), (2, 1));
     let records = ["get doc.owner.thread.", "keys doc.owner.thread."];
-    assert_eq!(records.map(|read| hub.count(read)), [0, 0]);
+    assert_eq!(records.map(|read| hub.0.count(read)), [0, 0]);
     let days = ["get doc.state.day.", "keys doc.state.day."];
-    assert_eq!(days.map(|read| hub.count(read)), [1, 1]);
+    assert_eq!(days.map(|read| hub.0.count(read)), [1, 1]);
 }
 
 /// The inputs and the acts on their way are followed: no look at them lists them from the hub, which
@@ -327,7 +247,7 @@ async fn a_start_reads_each_record_once() {
 async fn what_is_on_its_way_is_not_listed_again() {
     let (fleet, _) = stopped().await;
     let hub = Reads::of(&fleet);
-    let mut up = hub.start().await;
+    let mut up = starts(&hub).await;
     fleet.said("r-1", accept(Q)).await;
     fleet.notes(1).await;
     // Another look for what is left, and a landing.
@@ -342,7 +262,7 @@ async fn what_is_on_its_way_is_not_listed_again() {
         assert_eq!(level, Level::Ok, "{detail}");
     }
     let lists = ["keys doc.owner.pending.", "keys doc.owner.doing."];
-    assert_eq!(lists.map(|list| hub.count(list)), [0, 0]);
+    assert_eq!(lists.map(|list| hub.0.count(list)), [0, 0]);
 }
 
 /// A read of the threads that is given up in the middle loses none: the next goes on with it.
