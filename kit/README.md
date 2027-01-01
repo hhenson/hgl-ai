@@ -744,6 +744,9 @@ tiers. The test target `contracts` checks every example under `contracts/`, and 
 where that tree is absent. A test lists `contract::common()`, the common contracts of
 the checkout, with its own.
 
+See [Contract fixtures in unit tests](contract-fixtures.md) for tests that run from
+an executable-only pack.
+
 ## Command examples
 
 One example describes one run. Its input is `args` after the command's name, plus
