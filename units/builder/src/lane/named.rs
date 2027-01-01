@@ -127,7 +127,7 @@ fn reads(
     test: &Step,
     env: &[(String, String)],
     platform: Platform,
-    unpacked: &mut Vec<String>,
+    unpacked: &mut BTreeSet<String>,
 ) -> Vec<Read> {
     let mut found = Vec::new();
     let mut cwd = resolve("", &test.cwd);
@@ -168,7 +168,7 @@ fn reads(
                 let path = resolve(&cwd, path);
                 if artifact(&path) {
                     found.push(Read::Artifact(path, By::Command));
-                    unpacked.push(cwd.clone());
+                    unpacked.insert(cwd.clone());
                 }
             }
             [program, rest @ ..] => {
@@ -243,14 +243,61 @@ fn outputs(test: &Step, env: &[(String, String)]) -> Vec<(String, String)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Makes {
     No,
+    /// Only if it makes several programs of one name, which the recipe does not tell.
+    Unproven,
     Maybe,
     /// The step names it.
     Surely,
 }
 
+/// A program that Cargo made, where the pack has it (`pack.rs`): `tests/NAME` with the test
+/// harness, else `bin/NAME`.
+struct Packed<'a> {
+    dir: &'a str,
+    name: &'a str,
+    /// Of `tests/NAME.KIND`, which is there beside another `tests/NAME`.
+    kind: &'a str,
+    /// It is not the first of its name.
+    more: bool,
+}
+
+impl<'a> Packed<'a> {
+    fn of(program: &'a str) -> Option<Self> {
+        let (variant, path) = match program.strip_prefix("variants/") {
+            Some(rest) => {
+                let (index, path) = rest.split_once('/')?;
+                index.parse::<usize>().ok().filter(|index| *index > 0)?;
+                (true, path)
+            }
+            None => (false, program),
+        };
+        let (dir, file) = path.split_once('/')?;
+        let (name, kind) = file.split_once('.').unwrap_or((file, ""));
+        let there = match dir {
+            // The program of an integration test comes first, and a variant tells its kind.
+            "tests" => {
+                kind != "exe"
+                    && if variant {
+                        !kind.is_empty()
+                    } else {
+                        kind != "test"
+                    }
+            }
+            "bin" => !file.contains('.'),
+            _ => false,
+        };
+        there.then_some(Self {
+            dir,
+            name,
+            kind,
+            more: variant || !kind.is_empty(),
+        })
+    }
+}
+
 /// What a Cargo command, given as its words, puts of `program` in the pack. That takes the
-/// programs that Cargo reports as JSON: `tests/NAME` with the test harness, else `bin/NAME`.
-fn cargo_makes(words: &[String], program: &str) -> Makes {
+/// programs that Cargo reports as JSON.
+fn cargo_makes(words: &[String], program: &Packed) -> Makes {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let words = match words.as_slice() {
         ["cd", _] => return Makes::No,
@@ -280,16 +327,9 @@ fn cargo_makes(words: &[String], program: &str) -> Makes {
         return Makes::No;
     }
     let has = |flags: &[&str]| words.iter().any(|word| flags.contains(word));
-    // `variants/1/tests/unit.test`, and a kind where two targets have the name.
-    let program = match program.strip_prefix("variants/") {
-        Some(rest) => rest.split_once('/').map_or("", |(_, program)| program),
-        None => program,
-    };
-    let Some((dir, file)) = program.split_once('/') else {
-        return Makes::No;
-    };
-    let file = file.strip_suffix(".exe").unwrap_or(file);
-    let (name, kind) = file.split_once('.').unwrap_or((file, ""));
+    let Packed {
+        dir, name, kind, ..
+    } = *program;
     let [tests, bins, benches, examples] = ["--test", "--bin", "--bench", "--example"].map(values);
     let is = |names: &[&str]| names.iter().any(|pattern| wildcard(pattern, name));
     let chosen = !(tests.is_empty() && bins.is_empty() && benches.is_empty())
@@ -328,6 +368,13 @@ fn cargo_makes(words: &[String], program: &str) -> Makes {
     if maybe { Makes::Maybe } else { Makes::No }
 }
 
+/// The files that the tester runs for `path`: on Windows also the one with `.exe`.
+fn spelled(path: &str, platform: Platform) -> Vec<String> {
+    let exe = platform == Platform::Windows && !path.ends_with(".exe");
+    let exe = exe.then(|| format!("{path}.exe"));
+    [path.to_owned()].into_iter().chain(exe).collect()
+}
+
 /// Whether `program` is in the pack where `step` passes.
 fn makes(step: &Step, program: &str, platform: Platform) -> Makes {
     if step.name == "pack" {
@@ -353,20 +400,25 @@ fn makes(step: &Step, program: &str, platform: Platform) -> Makes {
             return Makes::Surely;
         }
     }
-    let compiled = ["tests/", "bin/", "variants/"];
     if step.parser != ParserKind::Cargo
         || super::compile::compile_kind(step, platform) == Some(CompileKind::Check)
-        || !compiled.iter().any(|dir| program.starts_with(dir))
     {
         return Makes::No;
     }
-    let run = step.run_for(platform).unwrap_or_default().trim();
-    let Some(words) = shlex::split(run).filter(|_| !run.contains(['\n', ';', '|'])) else {
-        return Makes::Maybe;
+    let Some(program) = Packed::of(program) else {
+        return Makes::No;
     };
-    let commands = words.split(|word| word == "&&");
-    let makes = commands.map(|words| cargo_makes(words, program));
-    makes.max().unwrap_or(Makes::No)
+    let run = step.run_for(platform).unwrap_or_default().trim();
+    let words = shlex::split(run).filter(|_| !run.contains(['\n', ';', '|']));
+    let makes = words.map_or(Makes::Maybe, |words| {
+        let commands = words.split(|word| word == "&&");
+        let makes = commands.map(|words| cargo_makes(words, &program));
+        makes.max().unwrap_or(Makes::No)
+    });
+    match program.more {
+        true => makes.min(Makes::Unproven),
+        false => makes,
+    }
 }
 
 impl Named {
@@ -422,7 +474,11 @@ impl Named {
         let writes = |(dir, pattern): &(String, String)| {
             (path.rsplit_once('/')).is_some_and(|(at, file)| at == dir && wildcard(pattern, file))
         };
-        if by != By::Command && outputs.iter().any(writes) {
+        // Its directory, or one above.
+        let holds = |(dir, _): &(String, String)| {
+            (dir.strip_prefix(path)).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        if by != By::Command && outputs.iter().any(|own| writes(own) || holds(own)) {
             return Ok(None);
         }
         let inside = path.strip_prefix("artifacts/").unwrap_or(path);
@@ -441,12 +497,8 @@ impl Named {
         {
             return Ok(Some(maker));
         }
-        // The directory of an output.
-        let holds = |(dir, _): &(String, String)| {
-            (dir.strip_prefix(path)).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        };
         let known = recipe.steps.iter().any(|step| step.name == name);
-        if by == By::Variable && !known || by != By::Command && outputs.iter().any(holds) {
+        if by == By::Variable && !known {
             return Ok(None);
         }
         let why = if name == "pack" {
@@ -472,11 +524,21 @@ impl Named {
         site: &Site,
     ) -> Result<Vec<&'a Step>, RecipeError> {
         let platform = site.platform;
+        let paths = spelled(path, platform);
+        let best = |step: &Step| paths.iter().map(|path| makes(step, path, platform)).max();
         let of = |level: Makes| -> Vec<&'a Step> {
             let steps = steps.iter().copied();
-            steps
-                .filter(|step| makes(step, path, platform) == level)
-                .collect()
+            steps.filter(|step| best(step) == Some(level)).collect()
+        };
+        // A list of steps without `manual` can be all of them, and so no choice.
+        let chosen = |step: &&Step| self.steps.contains(&step.name);
+        let unclear = |makers: &[&Step]| {
+            let names: Vec<_> = makers.iter().map(|step| step.name.as_str()).collect();
+            invalid(format!(
+                "the test {test} runs {path}, and the recipe does not say which step makes it: \
+                 one of {}. Name that step too",
+                names.join(", ")
+            ))
         };
         let mut makers = of(Makes::Surely);
         if unpacked {
@@ -484,6 +546,12 @@ impl Named {
             makers.retain(|step| !(site.omitted)(step) && (on_main(step) || self.runs(step, only)));
         } else if makers.is_empty() {
             makers = of(Makes::Maybe);
+            if makers.is_empty() {
+                makers = of(Makes::Unproven);
+                if !makers.is_empty() && !makers.iter().any(chosen) {
+                    return unclear(&makers);
+                }
+            }
         }
         if makers.is_empty() && !unpacked {
             return invalid(format!(
@@ -492,20 +560,10 @@ impl Named {
             ));
         }
         if makers.len() > 1 {
-            // A list of steps without `manual` can be all of them, and so no choice.
-            let chosen = |step: &&Step| self.steps.contains(&step.name);
             if makers.iter().any(chosen) {
                 makers.retain(chosen);
             } else if makers.iter().any(|step| !self.runs(step, only)) {
-                if unpacked {
-                    return Ok(Vec::new());
-                }
-                let names: Vec<_> = makers.iter().map(|step| step.name.as_str()).collect();
-                return invalid(format!(
-                    "the test {test} runs {path}, and the recipe does not say which step makes \
-                     it: one of {}. Name that step too",
-                    names.join(", ")
-                ));
+                return unclear(&makers);
             }
         }
         Ok(makers)
@@ -548,7 +606,11 @@ impl Named {
             // The pack has these files of the commit.
             let packed = ["tests/", "scripts/", "rehearsal/"];
             let packed = packed.iter().any(|dir| of.1.starts_with(dir));
-            match packed && (site.tracked)(of.1) {
+            match packed
+                && spelled(of.1, platform)
+                    .iter()
+                    .any(|path| (site.tracked)(path))
+            {
                 true => Ok(Vec::new()),
                 false => self.packers(&steps, only.as_deref(), of, site),
             }
@@ -568,9 +630,9 @@ impl Named {
             }
             // The directories that each test finds filled. Only what it needs has surely run
             // before it, and `tests.toml` has that first.
-            let mut filled: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+            let mut filled: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
             for test in file.steps.iter().filter(here).filter(named) {
-                let mut unpacked = Vec::new();
+                let mut unpacked = BTreeSet::new();
                 let mut missing = Vec::new();
                 for need in test.needs() {
                     if let Need::Step(need) = need {
@@ -727,15 +789,24 @@ artifacts = ["mac.txt"]
     type Chosen = (Vec<String>, Option<Vec<String>>, Recipe);
 
     fn choose_in(build: &str, b: &Value, tests: Option<&Recipe>) -> Result<Chosen, String> {
+        choose_on(Platform::Linux, build, b, tests)
+    }
+
+    fn choose_on(
+        platform: Platform,
+        build: &str,
+        b: &Value,
+        tests: Option<&Recipe>,
+    ) -> Result<Chosen, String> {
         let mut recipe = Recipe::parse(build).unwrap();
         let mut only = serde_json::from_value(b["steps"].clone()).unwrap();
         let named = Named::of(b, Some("bridge.host-a")).unwrap();
-        let (platform, arch) = (Platform::Linux, Some("x86_64"));
+        let arch = Some("x86_64");
         let decisions = recipe.left_out.clone();
         let site = Site {
             platform,
             arch,
-            tracked: &|path| path == "tests/script",
+            tracked: &|path| ["tests/script", "tests/tool.exe"].contains(&path),
             omitted: &|step| crate::lane::omitted(&decisions, step, platform, arch),
         };
         let added = named.select(&mut recipe, &mut only, tests, &site);
@@ -903,14 +974,19 @@ artifacts = ["mac.txt"]
         for (run, program, want) in [
             ("test --no-run", "tests/unit", Makes::Maybe),
             ("test --test unit", "tests/unit", Makes::Surely),
-            ("+nightly test --test=unit", "tests/unit.exe", Makes::Surely),
+            ("+nightly test --test=unit", "tests/unit", Makes::Surely),
             (
                 "test --test unit",
                 "variants/1/tests/unit.test",
-                Makes::Surely,
+                Makes::Unproven,
             ),
+            ("test --test unit", "variants/0/tests/unit.test", Makes::No),
+            ("test --test unit", "variants/1/tests/unit", Makes::No),
+            ("test --test unit", "tests/unit.test", Makes::No),
+            ("test --test unit", "tests/unit.exe", Makes::No),
+            ("build --bins", "variants/1/bin/unit", Makes::Unproven),
             ("test --test unit", "tests/unit.lib", Makes::No),
-            ("test --lib", "tests/unit.lib", Makes::Maybe),
+            ("test --lib", "tests/unit.lib", Makes::Unproven),
             ("build --test other", "tests/unit", Makes::No),
             ("build --test other", "bin/unit", Makes::Maybe),
             ("build --tests", "tests/unit", Makes::Maybe),
@@ -929,7 +1005,23 @@ artifacts = ["mac.txt"]
         let chain = "cd a && cargo fmt --check && cargo build --message-format json --test unit";
         assert_eq!(on(chain, "tests/unit"), Makes::Surely);
         assert_eq!(on("sh pack.sh", "tests/unit"), Makes::Maybe);
+        assert_eq!(
+            on("sh pack.sh", "variants/1/tests/unit.test"),
+            Makes::Unproven
+        );
         assert_eq!(on("sh pack.sh", "helpers/unit"), Makes::No);
+
+        // The author can vouch for a variant.
+        let b = tested(&["t0"]);
+        let variant = tests(&["variants/1/tests/unit.test"]);
+        let why = choose(&b, Some(&variant)).unwrap_err();
+        assert!(
+            why.contains("one of cargo-tests. Name that step too"),
+            "{why}"
+        );
+        let mut named = manual(&["cargo-tests"]);
+        named["test"] = b["test"].clone();
+        assert!(choose(&named, Some(&variant)).unwrap().0.is_empty());
 
         let second = format!(
             "{BUILD}[[step]]\nname = 'other'\nparser = 'cargo'\n\
@@ -961,6 +1053,18 @@ artifacts = ["mac.txt"]
         let (added, ..) =
             choose_in(&build, &tested(&["t0"]), Some(&tests(&["tests/unit"]))).unwrap();
         assert_eq!(added, ["cargo-tests"]);
+
+        // The tester finds `NAME.exe` on Windows, and nowhere else.
+        let build = build.replace("parser = \"cargo\"\n", "") + "on = ['main']\n";
+        let plan = tests(&["tests/a", "tests/tool"]);
+        let windows = |name| choose_on(Platform::Windows, &build, &tested(&[name]), Some(&plan));
+        for name in ["a", "t0"] {
+            assert_eq!(windows(name).unwrap().0, ["pack"]);
+            assert!(choose_in(&build, &tested(&[name]), Some(&plan)).is_err());
+        }
+        for name in ["tool", "t1"] {
+            assert!(windows(name).unwrap().0.is_empty());
+        }
     }
 
     #[test]
@@ -1036,7 +1140,7 @@ artifacts = ["mac.txt"]
                 "repo = 'demo'\n[[step]]\nname = 't0'\nrun = '''{run}'''\n"
             ));
             let step = &plan.unwrap().steps[0];
-            reads(step, &[], Platform::Linux, &mut Vec::new())
+            reads(step, &[], Platform::Linux, &mut BTreeSet::new())
         };
         let file = |path: &str, by| Read::Artifact(path.into(), by);
         let program = |path: &str, unpacked| Read::Program {
@@ -1052,11 +1156,11 @@ artifacts = ["mac.txt"]
             ]
         );
         assert_eq!(
-            read("cd out && tar -xf '../artifacts/a/b c.tar' && ./unit && cd .. && tests/unit"),
+            read("tests/first && tar -xf 'artifacts/a/b c.tar' && cd out && ./unit"),
             [
+                program("tests/first", false),
                 file("artifacts/a/b c.tar", By::Command),
-                program("out/unit", true),
-                program("tests/unit", false)
+                program("out/unit", true)
             ]
         );
         assert_eq!(
@@ -1082,7 +1186,7 @@ artifacts = ["mac.txt"]
         let mut plan = tests(&["true"]);
         let run = "& .\\tests\\unit.exe --in artifacts\\a\\b";
         plan.steps[0].run = crate::recipe::Run::One(run.into());
-        let found = reads(&plan.steps[0], &[], Platform::Windows, &mut Vec::new());
+        let found = reads(&plan.steps[0], &[], Platform::Windows, &mut BTreeSet::new());
         let program = Read::Program {
             path: "tests/unit.exe".into(),
             unpacked: false,
@@ -1145,28 +1249,42 @@ artifacts = ["mac.txt"]
         plan.steps[0].cwd = "artifacts/gone".into();
         let why = choose_in(&build, &b, Some(&plan)).unwrap_err();
         assert!(why.contains("reads artifacts/gone"), "{why}");
-        // An argument can be what the test itself writes.
-        let mut plan = tests(&["tests/script artifacts/gone/new.txt"]);
-        plan.steps[0].artifacts = vec!["artifacts/gone/*.txt".into()];
-        assert!(choose_in(&build, &b, Some(&plan)).unwrap().0.is_empty());
-        // So can its variable, also below the directory it starts in or a build step's name.
-        for (out, own) in [
-            ("artifacts/results", "$OUT/*.json"),
-            ("artifacts/results", "../artifacts/results/a.json"),
-            ("artifacts/fmt", "$OUT/a.json"),
-        ] {
-            let mut plan = tests(&["../tests/script"]);
-            let step = &mut plan.steps[0];
-            step.run =
-                crate::recipe::Run::One(format!("cd .. && tests/script --out {out} {out}/a.json"));
-            step.cwd = "tests".into();
-            step.env.insert("OUT".into(), out.into());
-            step.artifacts = vec![match own.strip_prefix("$") {
-                Some(own) => format!("../${own}"),
-                None => own.into(),
-            }];
-            assert!(choose_in(&build, &b, Some(&plan)).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn what_a_test_writes_itself_needs_no_step() {
+        // Each is also a build step that no author can ask for, and makes files.
+        let build = format!(
+            "{BUILD}[[step]]\nname = 'results'\nrun = 'true'\non = ['nightly']\n\
+             artifacts = ['*.json']\n\
+             [[step]]\nname = 'tools'\nrun = 'true'\non = ['main']\nartifacts = ['runner']\n"
+        );
+        let b = tested(&["t0"]);
+        let choose = |step: &str| {
+            let plan = format!("repo = 'demo'\n[[step]]\nname = 't0'\n{step}");
+            let plan = Recipe::test_plan(&plan).unwrap();
+            choose_in(&build, &b, Some(&plan)).map(|(added, ..)| added)
+        };
+        let run = "run = 'tests/script --out artifacts/results artifacts/results/a.json'\n";
+        let env = "env = { OUT = 'artifacts/results' }\n";
+        for own in ["$OUT/*.json", "artifacts/results/a.json"] {
+            let step = format!("{run}{env}artifacts = ['{own}']\n");
+            assert!(choose(&step).unwrap().is_empty());
         }
+        // Without that they are read.
+        let why = choose(&format!("{run}{env}")).unwrap_err();
+        assert!(why.contains("step results"), "{why}");
+        // So is another file in the directory.
+        let step = format!("{run}{env}artifacts = ['$OUT/b.json']\n");
+        let why = choose(&step).unwrap_err();
+        assert!(why.contains("artifacts/results/a.json"), "{why}");
+
+        // The paths start where the step does.
+        let run = "cwd = 'artifacts/tools'\nrun = './runner --out out/a.json'\n";
+        let step = format!("{run}artifacts = ['out/*.json']\n");
+        assert_eq!(choose(&step).unwrap(), ["tools"]);
+        let why = choose(run).unwrap_err();
+        assert!(why.contains("artifacts/tools/out/a.json"), "{why}");
     }
 
     #[test]
@@ -1252,12 +1370,32 @@ artifacts = ["mac.txt"]
         let says = BUILD.replace("--no-run", "--test unit --no-run");
         let (added, ..) = choose_in(&says, &tested(&["t0"]), Some(&tests(&[UNPACK]))).unwrap();
         assert_eq!(added, ["generate", "test-programs", "cargo-tests"]);
+        // Two that name it leave open which of them does.
+        let two = format!(
+            "{says}[[step]]\nname = 'again'\nparser = 'cargo'\non = ['main']\n\
+             run = 'cargo build --test unit --message-format=json'\n"
+        );
+        let why = choose_in(&two, &tested(&["t0"]), Some(&tests(&[UNPACK]))).unwrap_err();
+        assert!(why.contains("one of cargo-tests, again"), "{why}");
         // One that an author cannot ask for leaves the archive as the source.
         let night = says.replace(
             "parser = \"cargo\"\non = [\"main\"]",
             "parser = \"cargo\"\non = [\"nightly\"]",
         );
         let (added, ..) = choose_in(&night, &tested(&["t0"]), Some(&tests(&[UNPACK]))).unwrap();
+        assert_eq!(added, ["generate", "test-programs"]);
+    }
+
+    #[test]
+    fn tests_that_share_an_archive_through_many_others_cost_no_more() {
+        let runs = (0..90).map(|n| if n == 0 { UNPACK } else { "tests/unit" });
+        let mut plan = tests(&runs.collect::<Vec<_>>());
+        for (n, step) in plan.steps.iter_mut().enumerate().skip(1) {
+            let needs = (n.max(2) - 2..n).map(|need| format!("step:t{need}"));
+            step.needs = needs.collect();
+        }
+        let names: Vec<_> = plan.steps.iter().map(|step| step.name.as_str()).collect();
+        let (added, ..) = choose(&tested(&names), Some(&plan)).unwrap();
         assert_eq!(added, ["generate", "test-programs"]);
     }
 
