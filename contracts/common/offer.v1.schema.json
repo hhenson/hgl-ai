@@ -80,10 +80,9 @@
       "type": "object",
       "additionalProperties": {
         "type": "string",
-        "minLength": 1,
         "maxLength": 256
       },
-      "description": "The version of each tool installed, by the name that a recipe's `tool:` has. Absent: none."
+      "description": "The version of each tool installed, by the name that a recipe's `tool:` has. An empty version: the tool is installed and its version is not known, and it still meets a `tool:`. A tool that is not named is not installed. Absent: none."
     },
     "sdks": {
       "type": "array",
@@ -145,7 +144,7 @@
     },
     "waiting": {
       "type": "array",
-      "description": "The work that waits here, the first to start first. Empty: none.",
+      "description": "The work that waits here, the first to start first. A writer that cuts the list leaves out the last. Empty: none.",
       "items": {
         "type": "object",
         "description": "One ask that waits.",
@@ -186,7 +185,7 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 4294967295,
-      "description": "How many more wait after those in `waiting`, where the writer cut the list. Absent: 0."
+      "description": "How many more wait after those in `waiting`, where the writer cut the list. To count the work ahead of an ask, a reader adds all of them where the ask ranks after every one in `waiting`, and none of them otherwise. Absent: 0."
     }
   },
   "required": [
