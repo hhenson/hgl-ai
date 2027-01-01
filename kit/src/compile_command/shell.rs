@@ -10,6 +10,8 @@ pub(super) struct Call {
     /// Without quotes. A backslash before a letter or digit stays, for a Windows path.
     pub words: Vec<String>,
     pub redirected: bool,
+    /// The files that it reads.
+    pub inputs: Vec<String>,
 }
 
 /// The text has an open quote or block, or a form that this reader does not follow, such
@@ -23,6 +25,7 @@ pub(super) fn read(text: &str) -> Result<Vec<Call>, Unreadable> {
         text: text.chars().peekable(),
         calls: Vec::new(),
         ticks: 0,
+        depth: 0,
     };
     reader.list(None)?;
     Ok(reader.calls)
@@ -33,7 +36,12 @@ struct Reader<'a> {
     calls: Vec<Call>,
     /// How many backtick substitutions are open.
     ticks: usize,
+    /// How many blocks and substitutions are open.
+    depth: usize,
 }
+
+/// More open blocks and substitutions than this are unreadable.
+const DEPTH: usize = 64;
 
 /// The command that is being read.
 #[derive(Default)]
@@ -43,7 +51,13 @@ struct Open {
     /// Open braces inside the word, as in `a{b,c}`.
     braces: usize,
     /// The next word is the target of a redirection.
-    target: bool,
+    target: Option<Target>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Input,
+    Output,
 }
 
 impl Open {
@@ -57,17 +71,29 @@ impl Open {
 
     fn end_word(&mut self) {
         self.braces = 0;
-        if let Some(word) = self.word.take()
-            && !std::mem::take(&mut self.target)
-        {
-            self.call.words.push(word);
+        if let Some(word) = self.word.take() {
+            match self.target.take() {
+                None => self.call.words.push(word),
+                Some(Target::Input) => self.call.inputs.push(word),
+                Some(Target::Output) => {}
+            }
         }
     }
 }
 
 impl Reader<'_> {
-    /// Read commands up to `end`, or to the end of the text.
     fn list(&mut self, end: Option<char>) -> Result<(), Unreadable> {
+        if self.depth > DEPTH {
+            return Err(Unreadable);
+        }
+        self.depth += 1;
+        self.commands(end)?;
+        self.depth -= 1;
+        Ok(())
+    }
+
+    /// Read commands up to `end`, or to the end of the text.
+    fn commands(&mut self, end: Option<char>) -> Result<(), Unreadable> {
         let mut open = Open::default();
         while let Some(c) = self.text.next() {
             if Some(c) == end && !(c == '}' && open.braces > 0) {
@@ -247,7 +273,11 @@ impl Reader<'_> {
             self.list(Some(')'))?;
             open.add("$()");
         } else {
-            open.target = true;
+            open.target = Some(if c == '<' {
+                Target::Input
+            } else {
+                Target::Output
+            });
             open.call.redirected = true;
         }
         Ok(())
@@ -296,6 +326,17 @@ mod tests {
         assert_eq!(words("a 'b c'"), [["a", "b c"]]);
         assert!(read("a >b").unwrap()[0].redirected);
         assert!(!read("a '>b'").unwrap()[0].redirected);
+        assert_eq!(read("a <b >c").unwrap()[0].inputs, ["b"]);
+    }
+
+    #[test]
+    fn nesting_has_a_limit() {
+        for (open, close) in [("(", ")"), ("{ ", "}"), ("$(", ")"), ("\"$(", ")\"")] {
+            let nested = |depth: usize| open.repeat(depth) + "a" + &close.repeat(depth);
+            assert!(read(&nested(DEPTH)).is_ok(), "{open}");
+            assert_eq!(read(&nested(DEPTH + 1)), Err(Unreadable), "{open}");
+            assert_eq!(read(&nested(1_000_000)), Err(Unreadable), "{open}");
+        }
     }
 
     #[test]

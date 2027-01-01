@@ -56,9 +56,13 @@ fn each_row_can_be_read() {
             }
             "tests" => words.len() >= 3 && words[1].starts_with('-'),
             "target" => words.len() == 3,
-            "values" => words[1..].iter().all(|flag| flag.starts_with('-')),
-            "shell" => words.len() == 2,
-            "keywords" | "wrapper" | "data" => words.len() >= 2,
+            "option-values" => words[1..].iter().all(|flag| flag.starts_with('-')),
+            "shell" => words.len() == 3,
+            "wrapper" => words.len() >= 3 && (words[2] == "--" || words[2].parse::<u8>().is_ok()),
+            "values" | "flags" | "stop" => {
+                words.len() >= 3 && words[2..].iter().all(|flag| flag.starts_with(['-', '+']))
+            }
+            "keywords" | "data" => words.len() >= 2,
             _ => false,
         };
         assert!(good, "{row}");
@@ -169,6 +173,23 @@ const TEST_RUNS: &[&str] = &[
     "python3 -m unittest",
     "python -m pytest",
     "timeout 5 pytest",
+    "env -u test cargo test",
+    "env -utest -- A=b a.b=c cargo test",
+    "env -vS '-u test cargo' test",
+    "env --split-string='cargo test'",
+    "timeout -s KILL --kill-after=5 60 cargo test",
+    "nice -n 5 stdbuf -oL cargo test",
+    "sudo -u echo cargo test",
+    "/usr/bin/time -o log cargo test",
+    "time -p cargo test",
+    "cmake -E env --unset=A sh -c 'cargo test'",
+    "sh -oc pipefail 'cargo test'",
+    "sh -c '\"$@\"' _ cargo test",
+    "sh -c 'exec cargo $1' _ test",
+    "powershell -File x.ps1; pwsh -c 'cargo test'",
+    "make -- test",
+    "make -C dir -- test",
+    "cargo --locked -- test",
     "make -j 8 all test",
     "go test ./...",
     "ctest --output-on-failure",
@@ -180,6 +201,7 @@ const MIXED_RUNS: &[&str] = &[
     "cargo test --no-run && cargo test",
     "cargo test\r\ncargo build --no-run",
     "cargo build && make test",
+    "env -u test cargo build && cargo test",
     "sh -c 'cargo build; cargo test'",
     "sh pack.sh && cargo test",
 ];
@@ -227,6 +249,14 @@ fn a_mark_classifies_what_the_list_does_not() {
         "$p = @(cargo test --lib --no-run |\n  ForEach-Object { $_ | ConvertFrom-Json })",
         "go test -c ./...",
         "make all",
+        "make -C test all",
+        "env echo 'cargo test'",
+        "env MSG='cargo test' cargo build",
+        "timeout 5 printf '%s' 'sh pack.sh'",
+        "sh -c 'echo \"$1\"' _ 'cargo test'",
+        "sh build.sh cargo test",
+        "find . -name '*.o' | xargs rm -f",
+        "chmod +x pack.sh",
         // The mark goes before the list.
         "cargo build",
     ] {
@@ -248,6 +278,17 @@ fn a_text_that_cannot_be_read_is_refused() {
         "echo cargo test | sh",
         "cargo build 'x",
         "sh < pack.sh",
+        "sh -s arg < pack.sh",
+        "echo 'cargo test' | sh -s arg",
+        "echo 'cargo test' | sh -es -- arg",
+        "echo 'cargo test' | bash /dev/stdin",
+        "bash <(echo cargo test)",
+        "echo cargo test | pwsh -Command -",
+        "echo test | xargs cargo",
+        "echo pack.sh | xargs sh",
+        "env --unknown test cargo test",
+        "pwsh -EncodedCommand cargo",
+        "hgl-ai cap 4G cargo test",
     ] {
         assert_eq!(kind(step(run)), Err(refused()), "{run}");
         for mark in MARKS {
@@ -257,6 +298,20 @@ fn a_text_that_cannot_be_read_is_refused() {
     let report = "cat <<EOF\nit's done\nEOF";
     assert_eq!(kind(step(report)), Ok(None));
     assert_eq!(step(report).prerequisite(), Err(refused()));
+}
+
+#[test]
+fn nested_commands_have_a_limit() {
+    let refused = Err(Refused::Unreadable("step".into()));
+    let wrapped = |depth: usize| "env ".repeat(depth) + "cargo build";
+    assert_eq!(
+        kind(marked(&wrapped(16), Kind::Build)),
+        Ok(Some(Kind::Build))
+    );
+    assert_eq!(kind(marked(&wrapped(17), Kind::Build)), refused);
+    // Each shell runs the rest many times.
+    let repeated = "sh -c '\"$@\"; \"$@\"; \"$@\"; \"$@\"' _ ".repeat(15) + "true";
+    assert_eq!(kind(marked(&repeated, Kind::Build)), refused);
 }
 
 #[test]
@@ -303,6 +358,12 @@ fn a_listed_script_in_another_form_is_refused() {
         "cd sub && sh pack.sh",
         "FOO=1 sh pack.sh",
         "env FOO=1 ./pack.sh",
+        "env -u test sh pack.sh",
+        "cmake -E env sh pack.sh",
+        "other-wrapper sh pack.sh",
+        "other-wrapper sh < pack.sh",
+        "sh -c '. \"$0\"' ./pack.sh",
+        "pwsh -File pack.sh",
         "x=$(sh pack.sh)",
         "sh pack.sh; sh pack.sh",
     ] {

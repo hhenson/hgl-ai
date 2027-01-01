@@ -2,9 +2,11 @@
 //! the selection of a plan (contracts/README.md, "Compile group gates"). [`digest`] is
 //! the `classifier` of `req.builder.compile.v1`.
 
+mod look;
 mod shell;
 
 use crate::adaptor::stamp::sha256_hex;
+use look::look;
 use shell::{Call, Unreadable};
 
 /// The reviewed list. Its exact bytes are what [`digest`] hashes, so each rule that
@@ -20,10 +22,13 @@ use shell::{Call, Unreadable};
 /// | `pin PATH UNIT SHA256` | Reviewed content of a script, for one unit or for `*`. |
 /// | `tests FLAG PROGRAM WORDS` | Runs tests, unless it has FLAG. `-` is no flag. |
 /// | `target PROGRAM WORD` | Runs tests where any argument is WORD. |
-/// | `values OPTIONS` | Options before a subcommand that take the next word. |
+/// | `option-values OPTIONS` | Options before a subcommand that take the next word. |
 /// | `keywords WORDS` | Shell words before a command. |
-/// | `shell PROGRAM` | Runs a script, or the text after `-c`. |
-/// | `wrapper PROGRAM WORDS` | Runs the command in its arguments. |
+/// | `shell SORT PROGRAM` | Runs a file, or a text in its arguments. |
+/// | `wrapper PROGRAM OPERANDS WORDS` | Runs the command after its options and this many operands, or after `--`. |
+/// | `values PROGRAM OPTIONS` | Options that take the next word. Shells go by their sort. |
+/// | `flags PROGRAM OPTIONS` | Options that take none. |
+/// | `stop PROGRAM OPTIONS` | Options after which the rest is a text or a file. |
 /// | `data PROGRAM WORDS` | Its arguments are never a command. |
 ///
 /// A `pin` is the SHA-256 of the file's exact bytes. Add the new one before the script
@@ -73,32 +78,64 @@ tests - pytest
 target make test
 target make check
 target ninja test
-values --config -C -Z --color --prefix -W -X
-keywords if then else elif do while until ! time
-shell sh
-shell bash
-shell dash
-shell zsh
-shell pwsh
-shell powershell
-shell eval
-shell source
-shell .
-wrapper env
-wrapper timeout
-wrapper nice
-wrapper nohup
-wrapper exec
-wrapper command
-wrapper builtin
-wrapper sudo
-wrapper setsid
-wrapper stdbuf
-wrapper xargs
-wrapper caffeinate
-wrapper rustup run
-wrapper hgl-ai cap
+option-values --config -C -Z --color --prefix -W -X
+keywords if then else elif do while until !
+shell sh sh
+shell sh bash
+shell sh dash
+shell sh zsh
+shell pwsh pwsh
+shell pwsh powershell
+shell eval eval
+shell source source
+shell source .
+wrapper env 0
+wrapper timeout 1
+wrapper time 0
+wrapper nice 0
+wrapper nohup 0
+wrapper exec 0
+wrapper command 0
+wrapper builtin 0
+wrapper sudo 0
+wrapper setsid 0
+wrapper stdbuf 0
+wrapper xargs 0
+wrapper caffeinate 0
+wrapper rustup 1 run
+wrapper cmake 0 -E env
+wrapper hgl-ai -- cap
+values sh -o +o -O +O --rcfile --init-file
+flags sh - --login --norc --noprofile --posix --noediting --verbose --restricted
+values pwsh -executionpolicy -ep -ex -workingdirectory -wd -outputformat -inputformat -windowstyle -version
+flags pwsh -noprofile -nop -noninteractive -nologo -noexit -login -sta -mta
+stop pwsh -command -c -file -f
+values env -u --unset -C --chdir
+flags env - -i --ignore-environment -0 --null -v --debug
+stop env -S --split-string
+values timeout -k --kill-after -s --signal
+flags timeout -f --foreground -p --preserve-status -v --verbose
+values time -o -f --output --format
+flags time -p -v -l -a --portability --verbose --append
+values nice -n --adjustment
+values exec -a
+flags exec -c -l
+flags command -p
+values sudo -u --user -g --group -h --host -p --prompt -C -D --chdir -R --chroot -T -U -r -t
+flags sudo -n --non-interactive -E --preserve-env -H --set-home -k -S --stdin -b --background
+flags setsid -c --ctty -f --fork -w --wait
+values stdbuf -i --input -o --output -e --error
+values xargs -n --max-args -P --max-procs -I -L --max-lines -s --max-chars -d --delimiter -E -a --arg-file
+flags xargs -0 --null -r --no-run-if-empty -t --verbose -x --exit -p
+values caffeinate -t -w
+flags caffeinate -d -i -m -s -u
+flags rustup --install
+values cmake --unset --modify
+values make -C --directory -f --file --makefile -I --include-dir -o --old-file -W
+values ninja -C -f -j -k -l -d -t -w
 data command -v
+data command -V
+data cmake -E echo
 data echo
 data printf
 data test
@@ -113,6 +150,20 @@ data mkdir
 data cat
 data grep
 data git
+data chmod
+data ls
+data touch
+data ln
+data tar
+data sed
+data head
+data tail
+data wc
+data diff
+data cmp
+data sha256sum
+data shasum
+data shellcheck
 ";
 
 /// What a command does in a compile-only build: `compile` of a recipe's step.
@@ -448,216 +499,6 @@ fn listed(run: &str) -> Option<Kind> {
     } else {
         kind
     })
-}
-
-/// What the text of a command shows that it runs.
-#[derive(Debug, Default, Clone, Copy)]
-struct Seen {
-    tests: bool,
-    /// Cargo, for something else than a test run.
-    cargo: bool,
-    /// A listed script.
-    script: bool,
-}
-
-/// How deep a text can hold another one, as in `sh -c 'sh -c …'`.
-const DEPTH: usize = 8;
-
-fn look(run: &str) -> Result<(Vec<Call>, Seen), Unreadable> {
-    let calls = shell::read(run)?;
-    let mut seen = Seen::default();
-    for call in &calls {
-        look_at(&call.words, &mut seen, DEPTH)?;
-    }
-    Ok((calls, seen))
-}
-
-fn look_in(text: &str, seen: &mut Seen, depth: usize) -> Result<(), Unreadable> {
-    let depth = depth.checked_sub(1).ok_or(Unreadable)?;
-    for call in shell::read(text)? {
-        look_at(&call.words, seen, depth)?;
-    }
-    Ok(())
-}
-
-fn look_at(mut words: &[String], seen: &mut Seen, depth: usize) -> Result<(), Unreadable> {
-    loop {
-        words = match words {
-            [word, rest @ ..] if is_assignment(word) || in_set("keywords", word) => rest,
-            // PowerShell.
-            [name, is, rest @ ..] if name.starts_with('$') && is == "=" => rest,
-            _ => break,
-        };
-    }
-    let [program, arguments @ ..] = words else {
-        return Ok(());
-    };
-    seen.script |= is_script(program);
-    if has_row("data", program, arguments) {
-        return Ok(());
-    }
-    if has_row("shell", program, arguments) {
-        return look_at_shell(program, arguments, seen, depth);
-    }
-    if has_row("wrapper", program, arguments) {
-        // `env -S` takes a whole command as one word.
-        for text in arguments.iter().filter(|word| word.contains(' ')) {
-            look_in(text, seen, depth)?;
-        }
-        if let Some(at) = arguments.iter().position(|word| is_known(word)) {
-            look_at(&arguments[at..], seen, depth)?;
-        }
-        return Ok(());
-    }
-    if runs_tests(program, arguments) {
-        seen.tests = true;
-    } else if is_program(program, "cargo") {
-        seen.cargo = true;
-    } else if !is_known(program) {
-        // The program can be a wrapper that the list does not have. Only a whole Cargo
-        // or test command in its arguments counts, and no single word.
-        for (at, word) in arguments.iter().enumerate() {
-            let rest = &arguments[at + 1..];
-            seen.tests |= !rest.is_empty() && runs_tests(word, rest) && !is_lone(word);
-            seen.cargo |= is_program(word, "cargo")
-                && !runs_tests(word, rest)
-                && rest.first().is_some_and(|action| {
-                    rows("cargo").any(|row| row.split(' ').next() == Some(action))
-                });
-        }
-    }
-    Ok(())
-}
-
-fn look_at_shell(
-    program: &str,
-    arguments: &[String],
-    seen: &mut Seen,
-    depth: usize,
-) -> Result<(), Unreadable> {
-    if program == "eval" {
-        return look_in(&arguments.join(" "), seen, depth);
-    }
-    if arguments.iter().all(|word| word.starts_with('-')) {
-        // It reads its commands from standard input.
-        return Err(Unreadable);
-    }
-    seen.script |= arguments.iter().any(|word| is_script(word));
-    for (at, pair) in arguments.windows(2).enumerate() {
-        if pair[0].starts_with('-') && pair[0].contains(['c', 'C']) {
-            let last = at + 2 == arguments.len();
-            if last || pair[1].contains(char::is_whitespace) {
-                look_in(&pair[1], seen, depth)?;
-            }
-            // PowerShell takes all words that follow. They have lost their quotes here,
-            // so a text that cannot be read shows nothing.
-            let _ = look_in(&arguments[at + 1..].join(" "), seen, depth);
-        }
-    }
-    Ok(())
-}
-
-fn is_assignment(word: &str) -> bool {
-    word.split_once('=').is_some_and(|(name, _)| {
-        let name = name.strip_suffix('+').unwrap_or(name);
-        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    })
-}
-
-fn is_script(word: &str) -> bool {
-    let base = |path: &str| path.rsplit(['/', '\\']).next().map(str::to_owned);
-    scripts().any(|(_, path)| base(word) == base(path) || base(&unescaped(word)) == base(path))
-}
-
-/// The word as `sh` reads it. The reader keeps a backslash before a letter.
-fn unescaped(word: &str) -> String {
-    word.replace('\\', "")
-}
-
-fn is_program(word: &str, program: &str) -> bool {
-    let is = |word: &str| {
-        let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
-        name.strip_suffix(".exe").unwrap_or(name) == program
-    };
-    // `$CARGO` and `${CARGO:-cargo}` are Cargo.
-    is(word)
-        || is(&unescaped(word))
-        || program == "cargo"
-            && word.starts_with('$')
-            && word.to_ascii_lowercase().contains(program)
-}
-
-/// Whether the list says what the program does with its arguments.
-fn is_known(word: &str) -> bool {
-    let program = |sort: &str, at: usize| {
-        rows(sort).any(|row| {
-            let mut row = row.split(' ').skip(at);
-            row.next().is_some_and(|program| is_program(word, program))
-        })
-    };
-    is_program(word, "cargo")
-        || is_script(word)
-        || program("tests", 1)
-        || ["target", "shell", "data"].iter().any(|s| program(s, 0))
-}
-
-/// Whether the program alone runs tests, so that its name can be plain data elsewhere.
-fn is_lone(word: &str) -> bool {
-    rows("tests").any(|row| {
-        let mut row = row.split(' ').skip(1);
-        row.next().is_some_and(|program| is_program(word, program)) && row.next().is_none()
-    })
-}
-
-/// Whether a row `PROGRAM WORDS` of this sort has the command.
-fn has_row(sort: &str, program: &str, arguments: &[String]) -> bool {
-    let arguments: Vec<_> = arguments.iter().map(|word| unescaped(word)).collect();
-    rows(sort).any(|row| {
-        let mut row = row.split(' ');
-        let named = row.next().is_some_and(|name| is_program(program, name));
-        named && has_action(&arguments, &row.collect::<Vec<_>>())
-    })
-}
-
-fn runs_tests(program: &str, arguments: &[String]) -> bool {
-    let arguments: Vec<_> = arguments
-        .iter()
-        .take_while(|word| *word != "--")
-        .map(|word| unescaped(word))
-        .collect();
-    let target = rows("target").any(|row| {
-        row.split_once(' ').is_some_and(|(name, target)| {
-            is_program(program, name) && arguments.iter().any(|word| word == target)
-        })
-    });
-    target
-        || rows("tests").any(|row| {
-            let mut row = row.split(' ');
-            let (Some(flag), Some(name)) = (row.next(), row.next()) else {
-                return false;
-            };
-            is_program(program, name)
-                && has_action(&arguments, &row.collect::<Vec<_>>())
-                && !arguments.iter().any(|word| word == flag)
-        })
-}
-
-/// Whether `action` is the program's subcommand. Options can precede it, and a word that
-/// the shell expands.
-fn has_action(arguments: &[String], action: &[&str]) -> bool {
-    let mut value = false;
-    for (at, word) in arguments.iter().enumerate() {
-        let rest = &arguments[at..];
-        if rest.len() >= action.len() && rest.iter().zip(action).all(|(word, want)| word == want) {
-            return true;
-        }
-        if !(value || word.starts_with(['-', '+', '$'])) {
-            return false;
-        }
-        value = !value && in_set("values", word);
-    }
-    action.is_empty()
 }
 
 #[cfg(test)]
