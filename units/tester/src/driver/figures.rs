@@ -94,6 +94,8 @@ pub(crate) struct Rules {
     /// The pool's size, and the setting that caps it (0: only the reserve does).
     pub total: u64,
     pub pool_gib: u32,
+    /// Whether that setting makes the pool smaller than the reserve alone would.
+    pub capped: bool,
     /// Memory the host keeps outside the pool.
     pub reserve: u64,
     /// How long smaller requests may pass a waiting one. `MAX`: always.
@@ -128,6 +130,7 @@ impl Rules {
         Self {
             total,
             pool_gib: 0,
+            capped: false,
             reserve: 0,
             backfill: Duration::from_secs(120),
             jobs: 8,
@@ -156,7 +159,8 @@ impl Rules {
             0 => u64::MAX,
             gib => u64::from(gib) << 30,
         };
-        let total = pool.min(ram.saturating_sub(reserve));
+        let most = ram.saturating_sub(reserve);
+        let total = pool.min(most);
         if total == 0 {
             return Err("step_reserve_gib leaves no memory for steps".into());
         }
@@ -165,6 +169,7 @@ impl Rules {
         Ok(Self {
             total,
             pool_gib,
+            capped: pool < most,
             reserve,
             backfill: match cfg.step_backfill_seconds {
                 Some(0) => Duration::MAX,
@@ -196,11 +201,11 @@ impl Rules {
         }
     }
 
-    /// A measured `peak` with its margin.
-    pub fn above(&self, peak: u64) -> u64 {
+    /// A measured `peak` with its margin, counted at `percent`.
+    pub fn above(&self, peak: u64, percent: u32) -> u64 {
         let share = peak.saturating_mul(self.margin.into()).div_ceil(100);
         let padded = peak.saturating_add(share.max(self.least_margin));
-        (u128::from(padded) * u128::from(self.count_percent)).div_ceil(100) as u64
+        (u128::from(padded) * u128::from(percent)).div_ceil(100) as u64
     }
 
     /// What `step` reserves before its first measured run.
@@ -630,11 +635,12 @@ mod tests {
         );
         let rules = Rules::new(&off, RAM).unwrap();
         assert_eq!((rules.total, rules.backfill), (RAM, Duration::MAX));
-        assert_eq!(rules.above(5), 5);
+        assert_eq!(rules.above(5, 100), 5);
         // The share of a large peak, and at least the set amount of a small one.
         let usual = Rules::of(RAM);
-        assert_eq!(usual.above(20 << 30), 22 << 30);
-        assert_eq!(usual.above(100 << 20), 356 << 20);
+        assert_eq!(usual.above(20 << 30, 100), 22 << 30);
+        assert_eq!(usual.above(100 << 20, 100), 356 << 20);
+        assert_eq!(usual.above(20 << 30, 50), 11 << 30);
     }
 
     #[test]

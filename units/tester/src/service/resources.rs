@@ -1331,6 +1331,23 @@ mod tests {
         assert!(row["memory"]["alarm"].is_null());
         let check = w.lane.memory_check().unwrap();
         assert!(check.detail.starts_with("reserved 0,"), "{}", check.detail);
+
+        // Where the ledger cannot be read no look succeeds.
+        let ledger = site.dir.path().join("ledger");
+        let away = site.dir.path().join("away");
+        std::fs::rename(&ledger, &away).unwrap();
+        std::fs::write(&ledger, "").unwrap();
+        w.lane.look_at_memory();
+        figures.show(site.h.as_ref()).await;
+        let row = site.row().await;
+        assert_eq!(row["memory"]["unavailable"], true);
+        assert_eq!(row["memory"]["reserved_bytes"], 0);
+        let check = w.lane.memory_check().unwrap();
+        assert!(check.detail.contains("failed"), "{}", check.detail);
+        std::fs::remove_file(&ledger).unwrap();
+        std::fs::rename(&away, &ledger).unwrap();
+        w.lane.look_at_memory();
+        assert!(w.lane.memory().borrow().get("unavailable").is_none());
     }
 
     async fn check_idle_interval(site: &Site, figures: &mut Following) {

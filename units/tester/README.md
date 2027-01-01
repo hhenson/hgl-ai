@@ -971,16 +971,26 @@ Each minute the tester looks at the pool (hgl-ai#8091). `hgl-ai test resources [
 `holders` has the ten largest reservations. macOS gives no use for each step, so `IN USE` and
 `GROWTH` are `-` there while steps run.
 
-An alarm is raised when a step has waited longer than `step_memory_wait_minutes` while
-steps hold memory and the host is not under memory pressure. Under pressure means, on Linux, that
-`some avg10` in `/proc/pressure/memory` is 1 or more, and on macOS a pressure level above normal.
-The alarm names the steps that hold the reservations and the setting to change, mostly
-`step_count_percent`. It stands in `STATUS`, as `memory.alarm` and `memory.fix` in the JSON, as the
-warning `step memory` of `health`, and once in the log. No notification is sent for it yet.
+An alarm is raised when memory alone has held a step up for longer than
+`step_memory_wait_minutes` while steps hold memory and the host is not under memory pressure. Time
+behind another step, such as a gate, does not count: `oldest_wait` has it, `oldest_memory_wait` does
+not. Under pressure means, on Linux, that `some avg10` in `/proc/pressure/memory` is 1 or more, and
+on macOS a pressure level above normal.
 
-While steps run, the log line `step memory` has these sums each minute, with the
-`step_count_percent` in force. A run's record has only each step's own peak, which does not
-say what the steps use at the same time. These lines do.
+The alarm names the steps that hold the reservations and the settings that can help:
+
+- `step_count_percent`, where a measured step is among them and it is above 1.
+- `step_pool_gib`, where that caps the pool and the pool is too small. Otherwise `step_reserve_gib`.
+- The recipe's estimates, where no step is measured. The percentage does not change those.
+
+It stands in `STATUS`, as `memory.alarm` and `memory.fix` in the JSON, as the warning `step memory`
+of `health`, and once in the log. No notification is sent for it yet. If a look fails, the last
+figures and their alarm stay, with `memory.unavailable`.
+
+While steps run, the log line `step memory` has these sums each minute. A run's record has only
+each step's own peak, which does not say what the steps use at the same time. `unscaled` is
+what the same steps had reserved with `step_count_percent` at 100, by their grants, and `fixed` the
+part of it from steps that the percentage does not change.
 
 ### A step alone in the pool
 

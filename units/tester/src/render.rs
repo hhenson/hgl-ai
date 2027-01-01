@@ -636,7 +636,11 @@ pub fn resources(rows: &[Value]) -> String {
             .map_or("-".into(), |s| ms(s.saturating_mul(1000)));
         let mut notes = Vec::new();
         if let Some(alarm) = memory["alarm"].as_str() {
-            notes.push(format!("ALARM: {alarm}; {}", cell(&memory["fix"])));
+            let fix = memory["fix"].as_str().unwrap_or("-");
+            notes.push(format!("ALARM: {alarm}; {fix}"));
+        }
+        if memory["unavailable"] == true {
+            notes.push("step memory not read, shown as it was".into());
         }
         if let Some(reason) = row["reason"].as_str() {
             notes.push(reason.to_owned());

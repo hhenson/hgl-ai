@@ -1015,30 +1015,41 @@ impl Lane {
         let Some(pool) = &self.admission else {
             return;
         };
-        let (now, count_percent) = match pool.memory() {
-            Ok(memory) => (memory.report(&self.cfg.host), memory.rules.count_percent),
+        let now = match pool.memory() {
+            Ok(memory) => {
+                let now = memory.report(&self.cfg.host);
+                if !memory.holders.is_empty() {
+                    // Over time these say what share of the reservations is in use at once,
+                    // also where `count_percent` changes while steps run.
+                    tracing::info!(
+                        reserved = %now["reserved_bytes"],
+                        unscaled = %now["unscaled_bytes"],
+                        fixed = %now["fixed_bytes"],
+                        in_use = %now["in_use_bytes"],
+                        growth = %now["growth_bytes"],
+                        waiting = %now["waiting_steps"],
+                        count_percent = memory.rules.count_percent,
+                        "step memory"
+                    );
+                }
+                Some(now)
+            }
             Err(error) => {
-                tracing::warn!(%error, "the memory of the step pool cannot be shown");
-                (Value::Null, 0)
+                tracing::warn!(%error, "the memory of the step pool cannot be read");
+                None
             }
         };
-        if now["reserved_bytes"].as_u64() > Some(0) {
-            // Over time these say what share of the reservations is in use at once.
-            tracing::info!(
-                reserved = %now["reserved_bytes"],
-                in_use = %now["in_use_bytes"],
-                growth = %now["growth_bytes"],
-                waiting = %now["waiting_steps"],
-                count_percent,
-                "step memory"
-            );
+        let (now, turn) = driver::memory::follow(&self.memory.borrow(), now);
+        match turn {
+            Some(driver::memory::Turn::Begins) => {
+                tracing::warn!(fix = %now["fix"], "{}", now["alarm"])
+            }
+            Some(driver::memory::Turn::Ends) => {
+                tracing::info!("the alarm of the step memory is over")
+            }
+            None => {}
         }
-        let before = self.memory.send_replace(now.clone());
-        match (before["alarm"].is_string(), now["alarm"].as_str()) {
-            (false, Some(alarm)) => tracing::warn!(fix = %now["fix"], "{alarm}"),
-            (true, None) => tracing::info!("the alarm of the step memory is over"),
-            _ => {}
-        }
+        self.memory.send_replace(now);
     }
     pub(crate) fn memory(&self) -> tokio::sync::watch::Receiver<Value> {
         self.memory.subscribe()
@@ -1052,6 +1063,11 @@ impl Lane {
             Some(alarm) => {
                 hgl_ai_kit::Check::warn(NAME, alarm, now["fix"].as_str().unwrap_or_default())
             }
+            None if now["unavailable"] == true => hgl_ai_kit::Check::warn(
+                NAME,
+                "the last look at the step pool failed",
+                "the tester's log says why",
+            ),
             None => hgl_ai_kit::Check::ok(
                 NAME,
                 format!(

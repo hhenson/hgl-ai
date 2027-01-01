@@ -16,7 +16,7 @@ pub use admission::{BuildAdmission, SliceRegistration};
 mod capacity;
 mod failed;
 pub(crate) mod figures;
-mod memory;
+pub(crate) mod memory;
 pub(crate) mod peaks;
 mod refused;
 mod resident;

@@ -1,8 +1,8 @@
 //! During handover every tester counts the running reservations in all live
 //! ledgers. Only ordinary steps wait for earlier pools' queues (#6308).
-use super::capacity::Capacity;
+use super::capacity::{Capacity, growth};
 use super::figures::Rules;
-use super::memory::{Holder, Memory, Waiter};
+use super::memory::{Blocked, Bound, Holder, Memory, Waiter};
 use super::peaks::Peaks;
 use crate::Step;
 use crate::exec::HostError;
@@ -104,6 +104,10 @@ struct Need {
     peak: u64,
     /// An exclusive launch must still have memory for its requested jobs.
     per_job: u64,
+    /// `minimum` as it is where `step_count_percent` is 100.
+    full: u64,
+    /// Whether a lower `step_count_percent` makes it less.
+    scales: bool,
 }
 
 impl Need {
@@ -188,6 +192,8 @@ struct WaitTime {
     queued: Duration,
     // Only the summary includes contention before joining the FIFO.
     before_queue: Duration,
+    /// The part of `queued` in which it was next, and too little memory was free.
+    memory: Duration,
 }
 
 impl WaitTime {
@@ -208,6 +214,8 @@ struct Waiting {
     watch: Option<(Duration, u64)>,
     /// The most that was free in a whole watch, where that is too little to run in.
     starved: Option<u64>,
+    /// Since when only memory holds it up, and which. None: another step goes first.
+    short: Option<(Duration, Bound)>,
 }
 
 impl Waiting {
@@ -217,7 +225,30 @@ impl Waiting {
                 .prior
                 .queued
                 .saturating_add(now.saturating_sub(self.since)),
+            memory: self.prior.memory.saturating_add(
+                self.short
+                    .map_or(Duration::ZERO, |(since, _)| now.saturating_sub(since)),
+            ),
             ..self.prior
+        }
+    }
+
+    /// What the last look found to hold it up.
+    fn held_up(&mut self, bound: Option<Bound>, now: Duration) {
+        match (bound, &mut self.short) {
+            (Some(bound), Some((_, was))) => *was = bound,
+            (Some(bound), None) => self.short = Some((now, bound)),
+            (None, _) => {
+                self.prior.memory = self.elapsed(now).memory;
+                self.short = None;
+            }
+        }
+    }
+
+    fn name(&self) -> String {
+        match &self.source {
+            Some((_, step)) => format!("{}/{}", self.run, step.name),
+            None => self.run.clone(),
         }
     }
 }
@@ -233,6 +264,13 @@ struct Running {
     profile: Option<String>,
     #[serde(default)]
     launched: Option<Duration>,
+    /// The reservation as it had been with `step_count_percent` at 100. None: a tester
+    /// from before this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    full: Option<u64>,
+    /// Whether that figure changes it.
+    #[serde(default)]
+    scales: bool,
     /// It got less than it asked for, and no other step starts beside it in any pool.
     #[serde(skip)]
     exclusive: bool,
@@ -242,6 +280,29 @@ impl Running {
     fn rss(&self, read: fn(&str) -> Option<u64>) -> u64 {
         self.slice.as_deref().and_then(read).unwrap_or(0)
     }
+}
+
+/// A running step with what it had in memory at the first and at the second pass.
+struct Charge {
+    step: Running,
+    before: u64,
+    after: u64,
+}
+
+/// What every tester on the host runs, beside what the host has free.
+struct Snapshot {
+    charges: Vec<Charge>,
+    free: Capacity,
+    peers: Peers,
+}
+
+/// What a request for a start comes to.
+enum Answer {
+    Start(Permit),
+    /// Too little memory is free.
+    Short(Bound),
+    /// Another step goes first, or no step may start now.
+    Later,
 }
 
 /// A step's start, for the usage worker: its slice and when it launched.
@@ -399,11 +460,11 @@ impl Host {
         // An estimated session step may use a smaller pool exclusively.
         // Lower its enforced limit to that same grant at dispatch.
         let exclusive = self.reserves_limit() && step.memcap_bytes() > rules.total && job.is_some();
-        let reserves = match job {
+        let reserves = |percent| match job {
             _ if !measured.is_empty() => Reserves {
                 runs: measured
                     .iter()
-                    .map(|&(peak, jobs)| (rules.above(peak), jobs))
+                    .map(|&(peak, jobs)| (rules.above(peak, percent), jobs))
                     .collect(),
                 job: job.unwrap_or(0),
                 // The margin may ask for more than the step can get. It then has the pool alone.
@@ -419,7 +480,8 @@ impl Host {
             },
             _ => Reserves::fixed(rules.unmeasured(step)),
         };
-        let minimum = reserves.with(jobs);
+        let minimum = reserves(rules.count_percent).with(jobs);
+        let full = reserves(100).with(jobs);
         let peak = match measured.iter().map(|&(peak, _)| peak).max() {
             Some(peak) => peak,
             None => job.map_or(0, |_| minimum),
@@ -430,6 +492,8 @@ impl Host {
             minimum,
             peak,
             per_job: job.unwrap_or(0).saturating_mul(jobs as u64).min(minimum),
+            full,
+            scales: reserves(1).with(jobs) < full,
         })
     }
 
@@ -623,45 +687,73 @@ impl Host {
         (self.sample)(&self.rules())
     }
 
-    /// The gate covers both ledger generations and the live memory sample.
-    fn free(&self, state: &State, gate: bool) -> std::io::Result<(Capacity, u64, Peers)> {
-        let mut pool = self.rules().total;
+    /// The ledger's gate covers both the peers' records and the memory sample.
+    fn snapshot(&self, state: &State, gate: bool) -> std::io::Result<Snapshot> {
         let mut running: Vec<_> = state.running.values().cloned().collect();
-        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-        let mut peers = match &self.ledger {
+        let peers = match &self.ledger {
             Some(ledger) => ledger.peers(&mut running, gate)?,
             None => Peers::default(),
         };
-        // The pool may be larger now than the one that a reduced grant holds whole.
-        if state.running.values().any(|r| r.exclusive) {
-            pool = 0;
-        }
-        let mut free;
+        let charge = |step, before, after| Charge {
+            step,
+            before,
+            after,
+        };
+        let (free, charges);
         if running.iter().all(|r| r.bytes == 0) {
             // The idle watch commits its maximum and can end a step. Read current
             // capacity even inside FRESH. No reservation needs RSS credit here.
             free = self.capacity()?;
+            charges = running.into_iter().map(|r| charge(r, 0, 0)).collect();
         } else if let Some(readings) = &self.readings {
             // Credit only residency observed on both sides of MemAvailable.
             let mut readings = readings.lock().unwrap();
             let reading = readings.get(|| self.now(monotonic), || self.capacity())?;
             free = reading.free;
-            for r in &running {
+            let read = |r: Running| {
                 let (before, after) = reading.of(r.slice.as_deref());
-                free.deduct(&mut pool, r.bytes, before, after);
-            }
+                charge(r, before, after)
+            };
+            charges = running.into_iter().map(read).collect();
         } else {
             let before: Vec<_> = running.iter().map(|r| r.rss(self.rss)).collect();
             free = self.capacity()?;
-            for (r, first) in running.iter().zip(before) {
-                free.deduct(&mut pool, r.bytes, first, r.rss(self.rss));
-            }
+            let read = |(r, before): (Running, u64)| {
+                let after = r.rss(self.rss);
+                charge(r, before, after)
+            };
+            charges = running.into_iter().zip(before).map(read).collect();
+        }
+        Ok(Snapshot {
+            charges,
+            free,
+            peers,
+        })
+    }
+
+    /// What is free for a start, in the host's memory and in the pool.
+    fn free(&self, state: &State, gate: bool) -> std::io::Result<(Capacity, u64, Peers)> {
+        let Snapshot {
+            charges,
+            mut free,
+            #[cfg(target_os = "macos")]
+            mut peers,
+            #[cfg(not(target_os = "macos"))]
+            peers,
+        } = self.snapshot(state, gate)?;
+        // The pool may be larger now than the one that a reduced grant holds whole.
+        let mut pool = match state.running.values().any(|r| r.exclusive) {
+            true => 0,
+            false => self.rules().total,
+        };
+        for c in &charges {
+            free.deduct(&mut pool, c.step.bytes, c.before, c.after);
         }
         #[cfg(target_os = "macos")]
         if let Some(records) = &self.records {
-            let profiles = running
+            let profiles = charges
                 .iter()
-                .filter_map(|r| r.profile.clone().map(|nonce| (nonce, r.bytes)))
+                .filter_map(|c| c.step.profile.clone().map(|nonce| (nonce, c.step.bytes)))
                 .collect();
             use crate::exec::record::ProfileCheck;
             let check = records
@@ -690,49 +782,50 @@ impl Host {
     pub(crate) fn memory(&self) -> std::io::Result<Memory> {
         let state = self.state.lock().unwrap();
         let rules = self.rules();
-        let mut running: Vec<_> = state.running.values().cloned().collect();
-        if let Some(ledger) = &self.ledger {
-            let _gate = ledger.gate()?;
-            ledger.peers(&mut running, true)?;
-        }
+        let snapshot = {
+            let _gate = self.ledger.as_ref().map(Ledger::gate).transpose()?;
+            self.snapshot(&state, true)?
+        };
+        let known = self.readings.is_some();
         // What a peer charges beyond its steps, for an exclusive one, is no step.
-        running.retain(|r| r.bytes > 0 && r.jobs > 0);
-        let (mut free, mut used) = (None, vec![None; running.len()]);
-        if let Some(readings) = self.readings.as_ref().filter(|_| !running.is_empty()) {
-            let mut readings = readings.lock().unwrap();
-            let reading = readings.get(|| self.now(monotonic), || self.capacity())?;
-            free = Some(reading.free);
-            for (used, r) in used.iter_mut().zip(&running) {
-                // As admission credits it.
-                let (before, after) = reading.of(r.slice.as_deref());
-                *used = Some(before.min(after));
-            }
-        } else if !self.session {
-            free = Some(self.capacity()?);
-        }
-        let mut holders: Vec<_> = (running.into_iter().zip(used))
-            .map(|(r, in_use)| Holder {
-                name: r.holder,
-                reserved: r.bytes.min(rules.total),
-                in_use,
+        let steps = (snapshot.charges.into_iter()).filter(|c| c.step.bytes > 0 && c.step.jobs > 0);
+        let mut holders: Vec<_> = steps
+            .map(|c| {
+                // An older peer may say only that it holds the whole pool, whatever its size.
+                let reserved = match c.step.bytes {
+                    MAX_POOL_BYTES.. => rules.total,
+                    bytes => bytes,
+                };
+                Holder {
+                    name: c.step.holder,
+                    reserved,
+                    full: c.step.full,
+                    scales: c.step.scales,
+                    in_use: known.then_some(c.before.min(c.after)),
+                    growth: known.then(|| growth(reserved, c.before, c.after)),
+                }
             })
             .collect();
         holders.sort_by_key(|h| std::cmp::Reverse(h.reserved));
         let now = self.now(monotonic);
-        let waits = state.queue.iter().map(|w| (w.elapsed(now).total(), w));
-        let oldest = waits.max_by_key(|(waited, _)| *waited);
+        let waiter = |w: &Waiting, waited: Duration| Waiter {
+            name: w.name(),
+            seconds: waited.as_secs(),
+        };
+        let oldest = (state.queue.iter()).max_by_key(|w| w.elapsed(now).total());
+        let short = state.queue.iter().filter_map(|w| Some((w, w.short?.1)));
+        let blocked = short.max_by_key(|(w, _)| w.elapsed(now).memory);
         Ok(Memory {
             rules,
             holders,
             waiting: state.queue.len(),
-            oldest: oldest.map(|(waited, w)| Waiter {
-                name: match &w.source {
-                    Some((_, step)) => format!("{}/{}", w.run, step.name),
-                    None => w.run.clone(),
-                },
-                seconds: waited.as_secs(),
+            oldest: oldest.map(|w| waiter(w, w.elapsed(now).total())),
+            blocked: blocked.map(|(w, bound)| Blocked {
+                waiter: waiter(w, w.elapsed(now).memory),
+                bound,
+                scales: w.need.scales,
             }),
-            available: free.map(|f| f.bytes),
+            available: (!self.session).then_some(snapshot.free.bytes),
             pressure: (self.pressure)(),
         })
     }
@@ -1087,6 +1180,8 @@ impl Client {
             minimum,
             peak: 0,
             per_job: 0,
+            full: minimum,
+            scales: false,
         };
         self.seek(state, index, need, clock, queue, None)
     }
@@ -1108,7 +1203,7 @@ impl Client {
         let was_empty = state.queue.is_empty();
         let ledger = self.host.ledger.as_ref();
         let gate = ledger.map(Ledger::gate).transpose();
-        let mut permit = match &gate {
+        let answer = match &gate {
             Ok(_) => self
                 .reserve(
                     state,
@@ -1120,12 +1215,17 @@ impl Client {
                 )
                 .unwrap_or_else(|e| {
                     tracing::warn!("step admission unavailable: {e}");
-                    None
+                    Answer::Later
                 }),
             Err(e) => {
                 tracing::warn!("step admission gate unavailable: {e}");
-                None
+                Answer::Later
             }
+        };
+        let (mut permit, bound) = match answer {
+            Answer::Start(permit) => (Some(permit), None),
+            Answer::Short(bound) => (None, Some(bound)),
+            Answer::Later => (None, None),
         };
         if let Some(grant) = &mut permit {
             let now = clock();
@@ -1149,6 +1249,7 @@ impl Client {
             self.host.blocked.notify_one();
             if let Some(waiter) = state.queue.iter_mut().find(|w| w.key == key) {
                 waiter.need = need;
+                waiter.held_up(bound, clock());
             } else if queue {
                 let gate = self.gate || state.promoted.contains(&self.run);
                 let at = state.queue.partition_point(|w| w.gate || !gate);
@@ -1164,6 +1265,7 @@ impl Client {
                         prior: state.paused.remove(&key).unwrap_or_default(),
                         watch: None,
                         starved: None,
+                        short: bound.map(|bound| (requested, bound)),
                     },
                 );
                 #[cfg(test)]
@@ -1192,7 +1294,7 @@ impl Client {
         now: Duration,
         step: &str,
         own: bool,
-    ) -> std::io::Result<Option<Permit>> {
+    ) -> std::io::Result<Answer> {
         let ledger = self.host.ledger.as_ref();
         if let Some(l) = ledger
             && l.stale.load(std::sync::atomic::Ordering::SeqCst)
@@ -1218,7 +1320,7 @@ impl Client {
             None
         };
         if peers.paused {
-            return Ok(None);
+            return Ok(Answer::Later);
         }
         let request = |n: &Need| reach.map_or(n.minimum, |reach| n.alone(reach, total / 2));
         // A gate need never wait for an ordinary request, even a protected one.
@@ -1243,13 +1345,15 @@ impl Client {
         });
         let blocked = peers.queued || ahead.is_some();
         if blocked || (!need.small && request(&need) > free.bytes) {
+            let bound = match request(&need) > left {
+                true => Bound::Pool,
+                false => Bound::Host,
+            };
             if let Some(wait) = self.wait.lock().unwrap().as_mut() {
-                wait.reason = if blocked {
-                    "backfill"
-                } else if request(&need) > left {
-                    "memory-pool"
-                } else {
-                    "mem-available"
+                wait.reason = match bound {
+                    _ if blocked => "backfill",
+                    Bound::Pool => "memory-pool",
+                    Bound::Host => "mem-available",
                 }
                 .into();
                 wait.ahead_bytes = ahead.map(|w| w.need.minimum);
@@ -1257,7 +1361,10 @@ impl Client {
                 wait.pool_free_bytes = Some(left);
                 wait.request_bytes = request(&need);
             }
-            return Ok(None);
+            return Ok(match blocked {
+                true => Answer::Later,
+                false => Answer::Short(bound),
+            });
         }
         // An exclusive step keeps its job count even when its peak asked for
         // more. It may still use more than that, so it holds the whole pool: what comes
@@ -1284,6 +1391,8 @@ impl Client {
                 slice: None,
                 profile: None,
                 launched: None,
+                full: Some(need.full.max(bytes)),
+                scales: need.scales,
                 exclusive,
             },
         );
@@ -1296,7 +1405,7 @@ impl Client {
             let _ = l.publish_state(state);
             return Err(e);
         }
-        Ok(Some(Permit {
+        Ok(Answer::Start(Permit {
             waited: Duration::ZERO,
             host: self.host.clone(),
             id,
@@ -1586,6 +1695,8 @@ impl Ledger {
                 slice: None,
                 profile: None,
                 launched: None,
+                full: None,
+                scales: false,
                 exclusive: false,
             };
             entries.push(&remainder);
@@ -1684,6 +1795,8 @@ impl Ledger {
                     slice: None,
                     profile: None,
                     launched: None,
+                    full: None,
+                    scales: false,
                     exclusive: false,
                 });
             }
@@ -1899,6 +2012,8 @@ mod tests {
             slice: None,
             profile: None,
             launched: None,
+            full: None,
+            scales: false,
             exclusive: false,
         };
         host.state.lock().unwrap().running.insert(99, peer);
@@ -2752,6 +2867,8 @@ mod tests {
             minimum: 1,
             peak: 1,
             per_job: 1,
+            full: 1,
+            scales: false,
         };
         let try_small = || {
             peer.seek(
@@ -2963,25 +3080,43 @@ mod tests {
         assert!(!asks(11) && asks(10));
     }
 
+    /// A pool of 32 GiB where the step "held" has 4 GiB in memory.
+    fn shown_pool() -> (Arc<Host>, impl Fn(u64), impl Fn(u64)) {
+        use super::super::resident::{Bytes, Readings};
+        let (mut host, at, free) = sampled(32);
+        let h = Arc::get_mut(&mut host).unwrap();
+        h.readings = Some(Mutex::new(Readings::by(|| {
+            Bytes::from([("held".into(), 4 << 30)])
+        })));
+        h.pressure = || Some(false);
+        (host, at, free)
+    }
+
+    fn start(client: &Client, work: &Step) -> Permit {
+        let held = client.admit_ready(0, "demo", work).unwrap().unwrap();
+        held.registration()
+            .record_start(Some("held".into()), Duration::ZERO);
+        held
+    }
+
+    fn shown(host: &Host) -> serde_json::Value {
+        host.memory().unwrap().report("test-a")
+    }
+
+    fn gibs<const N: usize>(row: &serde_json::Value, names: [&str; N]) -> [u64; N] {
+        names.map(|name| row[format!("{name}_bytes")].as_u64().unwrap() >> 30)
+    }
+
     /// hgl-ai#8091: 48 steps waited beside free memory, and nothing said for what.
     #[test]
     fn the_memory_shown_is_reserved_in_use_and_growth_with_the_longest_wait() {
-        use super::super::resident::{Bytes, Readings};
-        const GIB: u64 = 1 << 30;
-        let (mut host, at, free) = sampled(32);
+        let (host, at, free) = shown_pool();
         free(30);
-        let h = Arc::get_mut(&mut host).unwrap();
-        h.readings = Some(Mutex::new(Readings::by(|| {
-            Bytes::from([("held".into(), 4 * GIB)])
-        })));
-        h.pressure = || Some(false);
         let work = step("jobs=20\nmemory_per_job_mib=1024");
         let client = |run| host.build().client(|| {}).for_run(run);
         let ask = |c: &Client| c.admit_ready(0, "demo", &work).unwrap();
         let (holder, first, second) = (client("run-a"), client("run-b"), client("run-c"));
-        let held = ask(&holder).unwrap();
-        held.registration()
-            .record_start(Some("held".into()), Duration::ZERO);
+        let held = start(&holder, &work);
         at(10);
         assert!(ask(&first).is_none());
         at(100);
@@ -2989,21 +3124,93 @@ mod tests {
         at(311);
         // Asking again does not begin the wait anew.
         assert!(ask(&first).is_none());
-        let row = host.memory().unwrap().report("test-a");
-        let bytes = ["reserved", "in_use", "growth", "available"]
-            .map(|name| row[format!("{name}_bytes")].as_u64().unwrap() / GIB);
-        assert_eq!(bytes, [20, 4, 16, 30]);
+        let row = shown(&host);
+        let names = ["reserved", "in_use", "growth", "available"];
+        assert_eq!(gibs(&row, names), [20, 4, 16, 30]);
         assert_eq!(row["waiting_steps"], 2);
         assert_eq!(row["oldest_wait"]["step"], "run-b/compile");
         assert_eq!(row["oldest_wait"]["seconds"], 301);
         let alarm = row["alarm"].as_str().unwrap();
         assert!(alarm.contains("held by run-a/compile (20G)"), "{alarm}");
+        // All of it is the recipe's estimate.
+        assert!(!row["fix"].as_str().unwrap().contains("step_count_percent"));
+        assert_eq!(gibs(&row, ["unscaled", "fixed"]), [20, 20]);
 
         drop((first, second, held));
-        let row = host.memory().unwrap().report("test-a");
+        let row = shown(&host);
         assert_eq!(row["reserved_bytes"], 0);
         assert_eq!(row["in_use_bytes"], 0);
         assert!(row["oldest_wait"].is_null() && row["alarm"].is_null());
+    }
+
+    #[test]
+    fn a_wait_behind_another_step_is_no_wait_for_memory() {
+        let (host, at, _) = shown_pool();
+        let client = |run| host.build().client(|| {}).for_run(run);
+        let (holder, gate, next) = (client("run-a"), client("run-b"), client("run-c"));
+        let work = step("jobs=20\nmemory_per_job_mib=1024");
+        let small = step("jobs=2\nmemory_per_job_mib=1024");
+        let held = start(&holder, &work);
+        let ask = |c: &Client, step| c.admit_ready(0, "demo", step).unwrap();
+        // It would fit, but the first in the line is not passed after two minutes.
+        assert!(ask(&gate, &work).is_none());
+        at(200);
+        assert!(ask(&next, &small).is_none());
+        at(900);
+        assert!(ask(&gate, &work).is_none());
+        assert!(ask(&next, &small).is_none());
+        let row = shown(&host);
+        assert_eq!(row["oldest_memory_wait"]["step"], "run-b/compile");
+        drop(gate);
+        let waits = host.state.lock().unwrap();
+        let waiter = &waits.queue[0];
+        assert_eq!(
+            waiter.elapsed(Duration::from_secs(900)).total().as_secs(),
+            700
+        );
+        assert!(waiter.short.is_none());
+        drop(waits);
+        let row = shown(&host);
+        assert_eq!(row["oldest_wait"]["seconds"], 700);
+        assert!(row["oldest_memory_wait"].is_null() && row["alarm"].is_null());
+
+        // The time for memory counts from when memory is all that it waits for, and a
+        // turn of another step in between does not lose what was counted.
+        assert!(ask(&next, &work).is_none());
+        at(1000);
+        let mut state = host.state.lock().unwrap();
+        let waiter = &mut state.queue[0];
+        waiter.held_up(None, Duration::from_secs(1000));
+        waiter.held_up(Some(Bound::Pool), Duration::from_secs(1100));
+        let waited = waiter.elapsed(Duration::from_secs(1150));
+        assert_eq!(
+            (waited.memory.as_secs(), waited.total().as_secs()),
+            (150, 950)
+        );
+        drop((state, held));
+    }
+
+    #[test]
+    fn a_grant_is_shown_whole_after_the_pool_was_made_smaller() {
+        let (host, _, _) = shown_pool();
+        let client = host.build().client(|| {});
+        let _held = start(&client, &step("jobs=20\nmemory_per_job_mib=1024"));
+        host.rules.write().unwrap().total = 8 << 30;
+        assert_eq!(gibs(&shown(&host), ["reserved", "growth"]), [20, 16]);
+        let (free, left, _) = host.free(&host.state.lock().unwrap(), false).unwrap();
+        assert_eq!((free.bytes >> 30, left), (16, 0));
+    }
+
+    #[test]
+    fn a_grant_keeps_what_it_had_reserved_at_the_whole_percentage() {
+        let (host, _, _) = shown_pool();
+        measured(&host, 20, 8);
+        host.rules.write().unwrap().count_percent = 50;
+        let client = host.build().client(|| {});
+        let _held = start(&client, &step("jobs=8"));
+        host.rules.write().unwrap().count_percent = 25;
+        let row = shown(&host);
+        assert_eq!(gibs(&row, ["reserved", "unscaled", "fixed"]), [11, 22, 0]);
     }
 
     #[test]

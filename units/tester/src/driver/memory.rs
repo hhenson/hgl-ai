@@ -10,20 +10,19 @@ const LISTED: usize = 10;
 #[cfg(any(target_os = "linux", test))]
 const PRESSED: f64 = 1.0;
 
-/// A running step's reservation. Without a reading of its processes only `reserved` is known.
+/// A running step's reservation. Without a reading of its processes its use is not known.
 #[derive(Clone, Debug)]
 pub(crate) struct Holder {
     /// RUN/STEP. None: a step of another tester that did not name it.
     pub name: Option<String>,
     pub reserved: u64,
+    /// The same with `step_count_percent` at 100. None: another tester did not say.
+    pub full: Option<u64>,
+    /// Whether that figure changes what such a step reserves.
+    pub scales: bool,
     pub in_use: Option<u64>,
-}
-
-impl Holder {
     /// What it may still grow to, and is kept free for it.
-    fn growth(&self) -> Option<u64> {
-        self.in_use.map(|used| self.reserved.saturating_sub(used))
-    }
+    pub growth: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -33,14 +32,33 @@ pub(crate) struct Waiter {
     pub seconds: u64,
 }
 
+/// What is too small for a step that waits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Bound {
+    Pool,
+    /// What the host has free.
+    Host,
+}
+
+/// A step that only memory holds up, and for how long that was so.
+#[derive(Clone, Debug)]
+pub(crate) struct Blocked {
+    pub waiter: Waiter,
+    pub bound: Bound,
+    /// Whether `step_count_percent` changes what it asks for.
+    pub scales: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Memory {
     pub rules: Rules,
     /// The largest reservation first.
     pub holders: Vec<Holder>,
     pub waiting: usize,
-    /// The step that has waited longest.
+    /// The step that has waited longest, for whatever reason.
     pub oldest: Option<Waiter>,
+    /// The one that memory has held up longest.
+    pub blocked: Option<Blocked>,
     /// What the host has free for steps, before growth is taken off.
     pub available: Option<u64>,
     /// None: the host does not say.
@@ -57,30 +75,31 @@ impl Memory {
         self.holders.iter().map(of).sum()
     }
 
-    /// Why a person should look: a step waits for longer than the limit for what running
-    /// steps hold, and the host is not short of memory.
-    fn alarm(&self) -> Option<String> {
-        let minutes = u64::from(self.rules.memory_wait_minutes);
-        let oldest = self.oldest.as_ref()?;
-        if minutes == 0
-            || oldest.seconds <= minutes * 60
-            || self.pressure == Some(true)
-            || self.holders.is_empty()
-        {
-            return None;
-        }
+    /// The step that waits for longer than the limit for memory beside steps that hold
+    /// some, while the host is not short of it.
+    fn stuck(&self) -> Option<&Blocked> {
+        let limit = u64::from(self.rules.memory_wait_minutes) * 60;
+        self.blocked.as_ref().filter(|b| {
+            limit > 0
+                && b.waiter.seconds > limit
+                && self.pressure != Some(true)
+                && !self.holders.is_empty()
+        })
+    }
+
+    fn alarm(&self, stuck: &Blocked) -> String {
         let size = crate::cap::format_size;
         let mut said = format!(
             "step {} has waited {} minutes for memory that running steps reserve, and {}: {} reserved",
-            oldest.name,
-            oldest.seconds / 60,
+            stuck.waiter.name,
+            stuck.waiter.seconds / 60,
             match self.pressure {
                 Some(_) => "the host is not short of memory",
                 None => "the host does not say whether it is short of memory",
             },
             size(self.reserved()),
         );
-        if let (Some(used), Some(growth)) = (self.sum(|h| h.in_use), self.sum(Holder::growth)) {
+        if let (Some(used), Some(growth)) = (self.sum(|h| h.in_use), self.sum(|h| h.growth)) {
             said += &format!(
                 ", {} in use, {} counted as growth",
                 size(used),
@@ -97,19 +116,39 @@ impl Memory {
         if self.holders.len() > LISTED {
             said += &format!(" and {} more", self.holders.len() - LISTED);
         }
-        Some(said)
+        said
     }
 
-    /// The setting to change, as a command for `host`.
-    fn fix(&self, host: &str) -> String {
-        let mut fix = format!(
-            "lower step_count_percent (now {}): `hgl-ai rules set tester.step_count_percent.{host} PERCENT --reason TEXT`",
-            self.rules.count_percent
-        );
-        if self.rules.pool_gib > 0 {
-            fix += &format!(", or raise step_pool_gib (now {})", self.rules.pool_gib);
+    /// The settings that can let the step start, as commands for `host`.
+    fn fix(&self, stuck: &Blocked, host: &str) -> String {
+        let set = |verb: &str, figure: &str, now: u64, unit: &str| {
+            format!(
+                "{verb} {figure} (now {now}): `hgl-ai rules set tester.{figure}.{host} {unit} --reason TEXT`"
+            )
+        };
+        let rules = &self.rules;
+        let mut ways = Vec::new();
+        let scales = stuck.scales || self.holders.iter().any(|h| h.scales);
+        if scales && rules.count_percent > 1 {
+            let now = rules.count_percent.into();
+            ways.push(set("lower", "step_count_percent", now, "PERCENT"));
         }
-        fix
+        if stuck.bound == Bound::Pool && rules.capped {
+            ways.push(set("raise", "step_pool_gib", rules.pool_gib.into(), "GIB"));
+        } else if rules.reserve >> 30 > 0 {
+            ways.push(set("lower", "step_reserve_gib", rules.reserve >> 30, "GIB"));
+        }
+        if !scales {
+            ways.push(
+                "lower the recipe's memcap_gb or memory_per_job_mib of these steps, which reserve \
+                 an estimate until a run is measured"
+                    .into(),
+            );
+        }
+        if ways.is_empty() {
+            ways.push("run fewer of these steps at a time: lower tester.slots".into());
+        }
+        ways.join(", or ")
     }
 
     /// The `memory` of the row of `host`.
@@ -117,26 +156,52 @@ impl Memory {
         let holders: Vec<_> = (self.holders.iter().take(LISTED))
             .map(|h| {
                 json!({"step":h.name,"reserved_bytes":h.reserved,
-                    "in_use_bytes":h.in_use,"growth_bytes":h.growth()})
+                    "in_use_bytes":h.in_use,"growth_bytes":h.growth})
             })
             .collect();
-        let oldest = (self.oldest.as_ref()).map(|w| json!({"step":w.name,"seconds":w.seconds}));
-        let alarm = self.alarm();
+        let waiter = |w: &Waiter| json!({"step":w.name,"seconds":w.seconds});
+        let stuck = self.stuck();
         // These change all the time, and each change writes the row.
         let busy = self.waiting > 0 || !self.holders.is_empty();
         json!({
             "reserved_bytes": self.reserved(),
+            "unscaled_bytes": self.sum(|h| h.full),
+            "fixed_bytes": self.sum(|h| h.full.map(|full| if h.scales { 0 } else { full })),
             "in_use_bytes": self.sum(|h| h.in_use),
-            "growth_bytes": self.sum(Holder::growth),
+            "growth_bytes": self.sum(|h| h.growth),
             "available_bytes": self.available.filter(|_| busy),
             "pressure": self.pressure.filter(|_| busy),
             "waiting_steps": self.waiting,
-            "oldest_wait": oldest,
+            "oldest_wait": self.oldest.as_ref().map(waiter),
+            "oldest_memory_wait": self.blocked.as_ref().map(|b| waiter(&b.waiter)),
             "holders": holders,
-            "fix": alarm.as_ref().map(|_| self.fix(host)),
-            "alarm": alarm,
+            "alarm": stuck.map(|b| self.alarm(b)),
+            "fix": stuck.map(|b| self.fix(b, host)),
         })
     }
+}
+
+/// Whether the alarm began or ended.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Turn {
+    Begins,
+    Ends,
+}
+
+/// The report to show after another look. One that failed (None) says nothing of the steps:
+/// the last report stays, marked, and so does its alarm.
+pub(crate) fn follow(before: &Value, now: Option<Value>) -> (Value, Option<Turn>) {
+    let Some(now) = now else {
+        let mut kept = before.clone();
+        kept["unavailable"] = true.into();
+        return (kept, None);
+    };
+    let turn = match (before["alarm"].is_string(), now["alarm"].is_string()) {
+        (false, true) => Some(Turn::Begins),
+        (true, false) => Some(Turn::Ends),
+        _ => None,
+    };
+    (now, turn)
 }
 
 /// Whether the host is short of memory now.
@@ -183,26 +248,51 @@ mod tests {
     const GIB: u64 = 1 << 30;
 
     fn busy() -> Memory {
-        let holder = |name: &str, reserved, used| Holder {
+        let holder = |name: &str, reserved: u64, used: u64| Holder {
             name: Some(name.into()),
             reserved: reserved * GIB,
+            full: Some(2 * reserved * GIB),
+            scales: true,
             in_use: Some(used * GIB),
+            growth: Some(reserved.saturating_sub(used) * GIB),
+        };
+        let waiter = |name: &str, seconds| Waiter {
+            name: name.into(),
+            seconds,
         };
         Memory {
-            rules: Rules::of(128 * GIB),
+            rules: Rules {
+                count_percent: 50,
+                ..Rules::of(128 * GIB)
+            },
             holders: vec![holder("run-a/core", 19, 4), holder("run-b/unit", 8, 9)],
             waiting: 2,
-            oldest: Some(Waiter {
-                name: "run-c/suite".into(),
-                seconds: 301,
+            oldest: Some(waiter("run-d/lint", 900)),
+            blocked: Some(Blocked {
+                waiter: waiter("run-c/suite", 301),
+                bound: Bound::Host,
+                scales: true,
             }),
             available: Some(67 * GIB),
             pressure: Some(false),
         }
     }
 
+    fn fixed() -> Memory {
+        let mut memory = busy();
+        memory.blocked.as_mut().unwrap().scales = false;
+        for h in &mut memory.holders {
+            (h.scales, h.full) = (false, Some(h.reserved));
+        }
+        memory
+    }
+
+    fn fix(memory: &Memory) -> String {
+        memory.report("test-a")["fix"].as_str().unwrap().to_owned()
+    }
+
     #[test]
-    fn the_alarm_names_the_holders_and_the_setting() {
+    fn the_alarm_names_the_step_that_memory_holds_up_and_the_holders() {
         let row = busy().report("test-a");
         assert_eq!(
             row["alarm"],
@@ -210,24 +300,56 @@ mod tests {
              the host is not short of memory: 27G reserved, 13G in use, 15G counted as growth; \
              held by run-a/core (19G), run-b/unit (8G)"
         );
-        let fix = row["fix"].as_str().unwrap();
-        assert!(
-            fix.contains("(now 100)")
-                && fix.contains("tester.step_count_percent.test-a")
-                && !fix.contains("step_pool_gib"),
-            "{fix}"
+        assert_eq!(row["oldest_wait"]["step"], "run-d/lint");
+    }
+
+    #[test]
+    fn the_fix_is_a_setting_that_changes_what_holds_the_step_up() {
+        let mut memory = busy();
+        assert_eq!(
+            fix(&memory),
+            "lower step_count_percent (now 50): `hgl-ai rules set \
+             tester.step_count_percent.test-a PERCENT --reason TEXT`"
         );
-        let mut capped = busy();
-        capped.rules.pool_gib = 96;
-        let fix = capped.report("test-a")["fix"].to_string();
-        assert!(fix.contains("raise step_pool_gib (now 96)"), "{fix}");
+        // The pool's size says nothing where the host has too little free.
+        (memory.rules.pool_gib, memory.rules.capped) = (96, true);
+        memory.rules.reserve = 24 * GIB;
+        let said = fix(&memory);
+        assert!(said.contains("lower step_reserve_gib (now 24)") && !said.contains("pool_gib"));
+        memory.blocked.as_mut().unwrap().bound = Bound::Pool;
+        let said = fix(&memory);
+        assert!(said.contains("raise step_pool_gib (now 96)") && !said.contains("reserve_gib"));
+        // It is at its lowest.
+        memory.rules.count_percent = 1;
+        assert!(!fix(&memory).contains("step_count_percent"));
+        memory.rules.capped = false;
+        memory.rules.reserve = 0;
+        assert!(fix(&memory).contains("tester.slots"));
+        // No percentage changes an estimate.
+        let said = fix(&fixed());
+        assert!(said.contains("memcap_gb") && !said.contains("step_count_percent"));
+    }
+
+    #[test]
+    fn the_sums_tell_what_the_percentage_changes() {
+        let sums = |memory: Memory| {
+            let row = memory.report("test-a");
+            ["reserved", "unscaled", "fixed"]
+                .map(|name| row[format!("{name}_bytes")].as_u64().map(|n| n / GIB))
+        };
+        assert_eq!(sums(busy()), [Some(27), Some(54), Some(0)]);
+        assert_eq!(sums(fixed()), [Some(27), Some(27), Some(27)]);
+        let mut older = busy();
+        older.holders[0].full = None;
+        assert_eq!(sums(older), [Some(27), None, None]);
     }
 
     #[test]
     fn no_alarm_at_the_limit_under_pressure_without_a_holder_or_switched_off() {
         let quiet: [fn(&mut Memory); 5] = [
-            |m| m.oldest.as_mut().unwrap().seconds = 300,
-            |m| m.oldest = None,
+            |m| m.blocked.as_mut().unwrap().waiter.seconds = 300,
+            // The oldest step waits behind another one.
+            |m| m.blocked = None,
             |m| m.pressure = Some(true),
             |m| m.holders.clear(),
             |m| m.rules.memory_wait_minutes = 0,
@@ -241,10 +363,32 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_look_neither_ends_the_alarm_nor_begins_it_again() {
+        let alarm = busy().report("test-a");
+        let quiet = Memory {
+            blocked: None,
+            ..busy()
+        }
+        .report("test-a");
+        let (shown, turn) = follow(&Value::Null, Some(alarm.clone()));
+        assert_eq!((&shown, turn), (&alarm, Some(Turn::Begins)));
+        let (kept, turn) = follow(&shown, None);
+        assert_eq!((&kept["alarm"], turn), (&alarm["alarm"], None));
+        assert_eq!(kept["unavailable"], true);
+        let (shown, turn) = follow(&kept, Some(alarm.clone()));
+        assert_eq!((&shown, turn), (&alarm, None));
+        let (shown, turn) = follow(&kept, Some(quiet.clone()));
+        assert_eq!((&shown, turn), (&quiet, Some(Turn::Ends)));
+        // Before the first good look nothing is known.
+        let (first, turn) = follow(&Value::Null, None);
+        assert_eq!((first, turn), (json!({"unavailable":true}), None));
+    }
+
+    #[test]
     fn an_idle_pool_shows_nothing_that_changes_by_itself() {
         let mut memory = busy();
         memory.holders.clear();
-        (memory.waiting, memory.oldest) = (0, None);
+        (memory.waiting, memory.oldest, memory.blocked) = (0, None, None);
         let row = memory.report("test-a");
         memory.available = Some(3 * GIB);
         memory.pressure = Some(true);
@@ -255,7 +399,7 @@ mod tests {
     fn what_the_host_does_not_say_is_not_shown_as_zero() {
         let mut memory = busy();
         memory.pressure = None;
-        memory.holders[1].in_use = None;
+        (memory.holders[1].in_use, memory.holders[1].growth) = (None, None);
         let row = memory.report("test-a");
         assert_eq!(row["reserved_bytes"], 27 * GIB);
         assert!(row["in_use_bytes"].is_null() && row["growth_bytes"].is_null());
