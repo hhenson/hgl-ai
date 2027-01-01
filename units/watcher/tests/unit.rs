@@ -2635,7 +2635,7 @@ async fn disk_output_uses_the_current_rules_count() {
         .doc_create(
             "doc.state.host.host-a",
             json!({
-                "contract": "doc.state.host.v2", "host": "host-a", "updated_at": utc_stamp(clock.now()),
+                "host": "host-a", "updated_at": utc_stamp(clock.now()),
                 "folded": {"place": 1, "id": "h1"},
                 "trees": [
                     {"kind": "main", "key": "host-a=large", "repo": "large", "size_bytes": 4_000_000_000_u64, "build_bytes": 3_000_000_000_u64},
@@ -2660,8 +2660,8 @@ async fn disk_output_uses_the_current_rules_count() {
     assert!(with_default.contains("host-a=small"));
 }
 
-/// `watcher check` of one host with `trees` and `free` GB, which names its `contract` or none.
-async fn disk_check(trees: Value, free: u64, contract: Option<&str>) -> command::WithValue {
+/// `watcher check` of one host with `trees` and `free` GB, with State's `inventory` beside it.
+async fn disk_check(trees: Value, free: u64, inventory: Option<Value>) -> command::WithValue {
     let (mem, clock) = MemoryHub::scripted();
     mem.connect("rules")
         .doc_create(
@@ -2675,8 +2675,8 @@ async fn disk_check(trees: Value, free: u64, contract: Option<&str>) -> command:
         "work_root_free_gb": free, "min_free_gb": 10,
         "folded": {"place": 1, "id": "h1"}, "trees": trees
     });
-    if let Some(id) = contract {
-        host["contract"] = json!(id);
+    if let Some(rows) = inventory {
+        host["tree_inventory"] = rows;
     }
     mem.connect("state")
         .doc_create("doc.state.host.host-a", host)
@@ -2690,14 +2690,14 @@ async fn disk_check(trees: Value, free: u64, contract: Option<&str>) -> command:
 }
 
 /// The text of that check on a full disk.
-async fn disk_lists(trees: Value, contract: Option<&str>) -> String {
-    let text = disk_check(trees, 1, contract).await.text;
+async fn disk_lists(trees: Value, inventory: Option<Value>) -> String {
+    let text = disk_check(trees, 1, inventory).await.text;
     assert!(text.contains("disk critical on host-a"), "{text}");
     text
 }
 
 #[tokio::test]
-async fn disk_lists_are_of_a_host_known_to_be_v2() {
+async fn disk_lists_are_of_a_host_whose_document_leaves_no_tree_out() {
     let main = json!({"kind": "main", "key": "host-a=demo", "repo": "demo",
         "size_bytes": 4_000_000_000_u64, "build_bytes": 3_000_000_000_u64});
     let idle = json!({"kind": "task", "key": "host-a=demo=1",
@@ -2707,22 +2707,33 @@ async fn disk_lists_are_of_a_host_known_to_be_v2() {
         let lists = ["build output over 1 GB: ", "largest trees: "];
         lists.map(|list| text.contains(&format!("{list}host-a=demo")))
     };
-    // The same idle main row passes both. Only State's word says which it is.
+    // An idle main row passes both versions.
     for id in ["doc.state.host.v1", "doc.state.host.v2"] {
         let doc = json!({"host": "host-a", "folded": {"place": 1, "id": "h1"}, "trees": [main]});
         assert!(schema::accepts(id, &doc), "{id}");
     }
-    for (contract, lists) in [
-        (None, false),
-        (Some("doc.state.host.v1"), false),
-        (Some("doc.state.host.v2"), true),
+    let mut built = main.clone();
+    built["user"] = json!("builder");
+    for (what, trees, inventory, lists) in [
+        (
+            "passes both, whole",
+            json!([main]),
+            Some(json!([main])),
+            true,
+        ),
+        (
+            "passes both, one dropped",
+            json!([main]),
+            Some(json!([idle, main])),
+            false,
+        ),
+        ("passes both, no inventory", json!([main]), None, true),
+        ("v2 alone", json!([idle, main]), None, true),
+        ("v1 alone", json!([built]), Some(json!([main])), false),
     ] {
-        let text = disk_lists(json!([main]), contract).await;
-        assert_eq!(listed(&text), [lists; 2], "{contract:?}: {text}");
+        let text = disk_lists(trees, inventory).await;
+        assert_eq!(listed(&text), [lists; 2], "{what}: {text}");
     }
-    // v1 refuses an idle task tree, so this is v2 without a name too.
-    let text = disk_lists(json!([idle, main]), None).await;
-    assert_eq!(listed(&text), [true; 2], "{text}");
 }
 
 #[tokio::test]
@@ -2798,23 +2809,18 @@ fn a_tree_row_is_read_by_the_value_of_its_numbers() {
         (trees[0].size_bytes, trees[0].build_bytes),
         (4_000_000_000, Some(3_000_000_000))
     );
-    // 2^53 and the next integer, which no float holds.
-    let (even, odd) = (
-        "host-a=demo=9007199254740992",
-        "host-a=demo=9007199254740993",
-    );
+    // From 2^53 on a float can stand for another integer of the wire, so it names no row.
+    let wire = |text: &str| serde_json::from_str::<Value>(text).unwrap();
     for (key, issue, same) in [
-        (even, json!(9_007_199_254_740_992.0), true),
-        (odd, json!(9_007_199_254_740_992.0), false),
-        (odd, json!(9_007_199_254_740_993_u64), true),
-        (even, json!(9_007_199_254_740_993_u64), false),
+        ("9007199254740991", "9007199254740991.0", true),
+        ("9007199254740992", "9007199254740992.0", false),
+        ("9007199254740992", "9007199254740993.0", false),
+        ("9007199254740993", "9007199254740993", true),
+        ("9007199254740992", "9007199254740993", false),
     ] {
-        let (trees, misnamed) = read(key, issue.clone());
-        assert_eq!(
-            (trees.len(), misnamed.len()),
-            (usize::from(same), usize::from(!same)),
-            "{key} {issue}"
-        );
+        let (trees, misnamed) = read(&format!("host-a=demo={key}"), wire(issue));
+        let counts = (usize::from(same), usize::from(!same));
+        assert_eq!((trees.len(), misnamed.len()), counts, "{key} {issue}");
     }
 }
 

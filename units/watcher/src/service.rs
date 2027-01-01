@@ -17,7 +17,7 @@ use crate::checks::{
 };
 use crate::disk::{self, HostTree};
 use crate::fleet_health::{self, HealthLimits};
-use crate::heartbeat::{self, Deadline};
+use crate::heartbeat::{self, Deadline, HEARTBEAT_KEY};
 use crate::ledger::{self, Ledger};
 use crate::readers::{self, Observations, Placements};
 use crate::rules::{RULES_KEY, Rules};
@@ -27,10 +27,8 @@ use crate::stall::Stall;
 pub const TICK_KIND: &str = "evt.scheduler.tick";
 const HOST_PREFIX: &str = "doc.state.host.";
 const HOST_V2: &str = "doc.state.host.v2";
-/// State writes either under one key, and a value can pass both.
+/// State writes either under one key. Neither names its version, and a value can pass both.
 const HOST_CONTRACTS: [&str; 2] = ["doc.state.host.v1", HOST_V2];
-/// The field in which State names the contract that it wrote a host document as.
-const HOST_CONTRACT: &str = "contract";
 const SEAT_PREFIX: &str = "doc.state.seat.";
 const TASK_PREFIX: &str = "doc.state.task.";
 const PR_PREFIX: &str = "doc.state.pr.";
@@ -60,12 +58,13 @@ impl Picture {
             .map(|(key, why)| format!("{key}: {why}"))
     }
 
-    /// The trees of each host known to be `doc.state.host.v2`, for the largest and the
-    /// over-budget ones, and a fault for each row that those lists leave out.
+    /// The trees of each host whose document passes `doc.state.host.v2` and leaves no tree
+    /// out, for the largest and the over-budget ones, and a fault for each row that those
+    /// lists leave out.
     pub fn tree_sizes(&self) -> (Vec<HostTree>, Vec<String>) {
         let (mut trees, mut faults) = (Vec::new(), Vec::new());
         for host in &self.hosts {
-            if host_contract(host) == Some(HOST_V2) {
+            if disk::lists_every_tree(host) && schema::accepts(HOST_V2, host) {
                 let (rows, bad) = disk::trees_from_host(host);
                 trees.extend(rows);
                 let doc = format!("{HOST_PREFIX}{}", host["host"].as_str().unwrap_or(""));
@@ -242,36 +241,39 @@ pub async fn check_once_with_placements(
     Ok((stalls, picture))
 }
 
-/// Read `value` as the contract `id`, and as no other version of it.
-fn read_as(id: &str, value: &Value) -> Result<(), String> {
-    if !schema::accepts(id, value) {
-        return Err(format!("it is not {id}"));
-    }
-    if id == "doc.rules.v2" {
-        Rules::from_value(value)?;
-    }
-    Ok(())
-}
-
-/// The contract that a host document is read as. One that names its contract is read as
-/// that alone. Without a name v1 comes first, as v1's writer names none: only what v1
-/// refuses is then known to be v2.
-fn host_contract(value: &Value) -> Option<&'static str> {
-    let named = value.get(HOST_CONTRACT);
-    HOST_CONTRACTS
-        .into_iter()
-        .filter(|id| named.is_none_or(|named| named == id))
-        .find(|id| read_as(id, value).is_ok())
-}
-
-/// Read one consumed document as the contract `id`, for the contract document tests.
-pub async fn read_doc(hub: &dyn Hub, id: &str, name: &str) -> Result<(), String> {
+/// Validate one consumed document by its hub key, for the contract document tests.
+pub async fn read_doc(hub: Arc<dyn Hub>, name: String) -> Result<(), String> {
     let doc = hub
-        .doc_get(name)
+        .doc_get(&name)
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("{name} is not there"))?;
-    read_as(id, &doc.value).map_err(|e| format!("{name}: {e}"))
+    let ids: &[&str] = if name == RULES_KEY || name.starts_with("doc.rules.") {
+        &["doc.rules.v2"]
+    } else if name == HEARTBEAT_KEY || name.starts_with("doc.scheduler.heartbeat.") {
+        &["doc.scheduler.heartbeat.v1"]
+    } else if name.starts_with(TASK_PREFIX) {
+        &["doc.state.task.v1"]
+    } else if name.starts_with(PR_PREFIX) {
+        &["doc.state.pr.v1"]
+    } else if name.starts_with(SEAT_PREFIX) {
+        &["doc.state.seat.v2"]
+    } else if name.starts_with(HOST_PREFIX) {
+        &HOST_CONTRACTS
+    } else if name.starts_with(readers::DEPLOY_PREFIX) {
+        &["doc.deploy.host.v1"]
+    } else if name.starts_with("doc.state.unit.") {
+        &["doc.state.unit.v1"]
+    } else {
+        return Err(format!("{name} is not consumed by watcher"));
+    };
+    let Some(id) = schema::first(ids, &doc.value) else {
+        return Err(format!("{name} is not {}", ids.join(" or ")));
+    };
+    if id == "doc.rules.v2" {
+        Rules::from_value(&doc.value)?;
+    }
+    Ok(())
 }
 
 /// The watcher [`Unit`] implementation.
