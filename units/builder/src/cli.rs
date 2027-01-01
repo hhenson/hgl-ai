@@ -169,7 +169,10 @@ list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM]
      [--host HOST] [--purpose PURPOSE] [--limit N]
                                        the builds; with --limit the N newest, newest first
 speed [UNIT] [--repo REPO] [--unit UNIT] [--platform PLATFORM] [--limit N]
-                                       times of passed builds; with --limit the N newest
+                                       times of passed builds, and how much of it each
+                                       waited, compiled and ran; with --limit the N newest
+change REPO#N                          each build and test run of a change: what it waited,
+                                       compiled and ran, its steps, and a cold or warm tree
 log BUILD [--step STEP] [--bytes FROM-TO]  the log of a step, first of one that failed
 artifact BUILD --step PATH [--bytes FROM-TO]  a part of an artifact
 resources [HOST]                       the step figures in force
@@ -1426,7 +1429,7 @@ pub(crate) async fn client(
         "speed" => {
             let filter = SpeedFilter::parse(args)?;
             let rows = filter.rows(h).await?;
-            let mut groups: BTreeMap<String, Vec<Summary>> = BTreeMap::new();
+            let mut groups: BTreeMap<String, Vec<(Summary, Split)>> = BTreeMap::new();
             for r in &rows {
                 let key = format!(
                     "{}/{}/{}-{}",
@@ -1435,11 +1438,11 @@ pub(crate) async fn client(
                 groups
                     .entry(key.replace('"', ""))
                     .or_default()
-                    .push(serde_json::from_value(r.clone())?);
+                    .push((serde_json::from_value(r.clone())?, times::split(r)));
             }
             let report: BTreeMap<&str, Stats> = groups
                 .iter()
-                .map(|(k, rows)| (k.as_str(), summarize(&rows.iter().collect::<Vec<_>>())))
+                .map(|(k, rows)| (k.as_str(), summarize(rows)))
                 .collect();
             let table_rows: Vec<_> = report
                 .iter()
@@ -1449,11 +1452,19 @@ pub(crate) async fn client(
                     median_ms: stats.median_ms,
                     p90_ms: stats.p90_ms,
                     max_ms: stats.max_ms,
+                    parts: [&stats.waited, &stats.compiled, &stats.ran, &stats.unknown]
+                        .map(|part| part.as_ref().map(|p| (p.median_ms, p.p90_ms, p.count))),
                     hosts: stats.hosts.clone(),
                 })
                 .collect();
             let value = serde_json::to_value(&report)?;
             Ok(Done::new(value, render::speed(&table_rows)))
+        }
+        "change" => {
+            let (repo, number) = times::parse(args)?;
+            let report = times::change(h, &repo, number).await?;
+            let text = render::change(&report);
+            Ok(Done::new(report, text))
         }
         // The step figures in force, by host: each builder writes its own.
         "resources" => {
@@ -1757,27 +1768,49 @@ struct Stats {
     p90_ms: Option<u64>,
     #[serde(skip)]
     max_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waited: Option<Part>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compiled: Option<Part>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ran: Option<Part>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unknown: Option<Part>,
     hosts: BTreeSet<String>,
 }
-fn summarize(runs: &[&Summary]) -> Stats {
-    let mut times: Vec<_> = runs.iter().map(|r| r.wall_ms).collect();
+/// The median, the 90th percentile and the longest of `times`, which it sorts.
+fn quantiles(times: &mut [u64]) -> Option<(f64, u64, u64)> {
     times.sort_unstable();
     let count = times.len();
+    let longest = *times.last()?;
+    let median = (times[(count - 1) / 2] as f64 + times[count / 2] as f64) / 2.0;
+    // Nearest rank: ceil(0.9 * count), one-based.
+    Some((median, times[count - count / 10 - 1], longest))
+}
+fn summarize(runs: &[(Summary, Split)]) -> Stats {
+    let mut walls: Vec<_> = runs.iter().map(|(r, _)| r.wall_ms).collect();
+    let all = quantiles(&mut walls);
+    let part = |of: fn(&Split) -> Option<u64>| Part::of(runs.iter().map(|(_, split)| of(split)));
     Stats {
-        count,
-        median_ms: (count > 0)
-            .then(|| (times[(count - 1) / 2] as f64 + times[count / 2] as f64) / 2.0),
-        // Nearest rank: ceil(0.9 * count), one-based.
-        p90_ms: (count > 0).then(|| times[count - count / 10 - 1]),
-        max_ms: times.last().copied(),
+        count: runs.len(),
+        median_ms: all.map(|(median, ..)| median),
+        p90_ms: all.map(|(_, p90, _)| p90),
+        max_ms: all.map(|(.., longest)| longest),
+        waited: part(|s| s.waited_ms),
+        compiled: part(|s| s.compiled_ms),
+        ran: part(|s| s.ran_ms),
+        unknown: part(|s| s.unknown_ms),
         hosts: runs
             .iter()
-            .map(|r| &r.host)
+            .map(|(r, _)| &r.host)
             .filter(|h| hgl_ai_kit::hub::is_seat(h))
             .cloned()
             .collect(),
     }
 }
+
+mod times;
+use times::{Part, Split};
 
 #[cfg(test)]
 mod tests;

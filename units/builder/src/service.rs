@@ -36,6 +36,7 @@ pub(crate) use packages::release_units;
 #[allow(unused_imports)]
 use packages::*;
 #[allow(unused_imports)]
+pub(crate) use record::documents;
 pub use record::records;
 #[allow(unused_imports)]
 use record::*;
