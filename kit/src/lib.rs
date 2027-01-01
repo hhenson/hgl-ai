@@ -35,6 +35,7 @@ pub mod session;
 pub mod settings;
 #[cfg(target_os = "linux")]
 pub mod slice_record;
+pub mod standby;
 pub mod testing;
 pub mod tuning;
 pub mod way;

@@ -22,6 +22,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
 | `tuning` | `[bridge.tuning]` of the host file, for the bridge and install: the defaults, the rules and their constants. `Tuning::from_table` reads and checks it; an error names the key and no value. |
 | `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM. |
+| `standby` | The post of a unit on a host: `post(dir, name)` takes `<name>.lock` in `dir`, or waits as a standby for the process that has it. `FileLock`, an exclusive file lock on each platform. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. In a stamped build its JSON health states `running_commit`, as a service's does. |
 | `command_path` | Lexical slash paths for comparing command words with tracked or packed files. |
 | `way` | The override, its record, a message set aside, the reply, health, up, alive. |
@@ -468,6 +469,24 @@ pull_for = "2s"   # how long the hub keeps one pull: the default; from 1s to 30s
   around the kit's too. A reader in another task, as a bridge's inboxes, gives back in the
   background: keep the runtime for it.
 - A process that is killed gives nothing back.
+
+## A service that starts beside the one it replaces
+
+`Service::standby(open)` starts a standby. Until `open` is true it publishes `up`, answers
+health with the check `standby` and the unit's own, gives every other request back to the
+hub, and opens no consumer of events. Then it takes work as any service. Open it once
+`standby::post` says that this process has the post.
+
+```toml
+[kit]
+return_after_s = 2   # when the hub gives a returned request again: the default; from 1 to 300
+```
+
+- The table is read again at each return, so a change needs no restart. A bad value keeps the
+  last good one, and health has the warning `return_after_s`.
+- The events' consumer is opened after `start` has returned: where that fails, the service
+  ends with the error.
+- The unit is asked for its checks meanwhile, and for nothing else.
 
 ## Stopped by SIGTERM
 

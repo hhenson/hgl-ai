@@ -1,0 +1,321 @@
+//! A service that starts beside the one it replaces. Both read one consumer of requests,
+//! so either can be given any of them: until it is opened, this one answers health alone
+//! and gives the others back. It opens no consumer of events, which would take them from
+//! the other. From the standbys of the bridge, the builder and the tester.
+
+use std::future::Future;
+use std::ops::RangeInclusive;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use futures::{StreamExt, stream};
+use tokio::sync::watch;
+
+use crate::hub::nats::ACK_WAIT;
+use crate::hub::{Deliveries, Result};
+use crate::settings::Count;
+use crate::way::Check;
+
+/// Seconds until the hub gives a returned request again, where the host file does not say.
+const DEFAULT: u64 = 2;
+
+/// At most the hub's own wait, after which an unreturned one comes again.
+const SECONDS: RangeInclusive<u64> = 1..=ACK_WAIT.as_secs();
+
+#[derive(Clone)]
+pub(super) struct Standby {
+    open: watch::Receiver<bool>,
+    /// `[kit] return_after_s` of the host file.
+    after: Arc<Mutex<Count>>,
+}
+
+impl Standby {
+    pub(super) fn new(open: watch::Receiver<bool>, file: Option<PathBuf>) -> Self {
+        let after = Count::new(file, "return_after_s", DEFAULT, SECONDS);
+        let this = Self {
+            open,
+            after: Arc::new(Mutex::new(after)),
+        };
+        // Read at once, so that a value that turns bad later leaves this one in force.
+        this.after();
+        this
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        *self.open.borrow()
+    }
+
+    /// The wait in force, read again, and why it is not the file's.
+    fn after(&self) -> (Duration, Option<String>) {
+        let mut after = self.after.lock().unwrap_or_else(PoisonError::into_inner);
+        let refused = after.reread();
+        (Duration::from_secs(after.n), refused)
+    }
+
+    /// What health says of it. Nothing once it is open.
+    pub(super) fn checks(&self) -> Vec<Check> {
+        if self.is_open() {
+            return Vec::new();
+        }
+        let mut checks = vec![Check::ok("standby", "takes no work yet")];
+        let fix = "mend [kit] return_after_s of the host file";
+        let refused = self.after().1;
+        checks.extend(refused.map(|why| Check::warn("return_after_s", why, fix)));
+        checks
+    }
+
+    /// `given` with health alone until it is open, and then all of it.
+    pub(super) fn requests(&self, unit: &str, given: Deliveries) -> Deliveries {
+        let (this, health) = (self.clone(), format!("req.{unit}.health"));
+        let mine = given.filter_map(move |d| {
+            let health = |d: &crate::Delivery| {
+                let m = d.message.as_ref();
+                m.is_ok_and(|m| m.env.kind == health)
+            };
+            let back = match d {
+                Ok(d) if !this.is_open() && !health(&d) => Err((d, this.after().0)),
+                d => Ok(d),
+            };
+            async move {
+                let (d, after) = match back {
+                    Ok(mine) => return Some(mine),
+                    Err(back) => back,
+                };
+                // One that is not returned comes again after the hub's own wait.
+                if let Err(error) = d.nak(after).await {
+                    tracing::warn!(place = %d.place(), %error, "cannot give a request back");
+                }
+                None
+            }
+        });
+        mine.boxed()
+    }
+
+    /// The events of `consume`, which runs once it is open. Where that fails, its error
+    /// ends the service.
+    pub(super) fn messages(
+        &self,
+        consume: impl Future<Output = Result<Deliveries>> + Send + 'static,
+    ) -> Deliveries {
+        let mut open = self.open.clone();
+        let opened = async move {
+            if open.wait_for(|open| *open).await.is_err() {
+                // Whoever could open it is gone.
+                std::future::pending::<()>().await;
+            }
+            match consume.await {
+                Ok(events) => events,
+                Err(e) => stream::iter([Err(e)]).boxed(),
+            }
+        };
+        stream::once(opened).flatten().boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::hub::memory::{Ev, MemoryHub};
+    use crate::testing::hub_process::OwnedDir;
+    use crate::{
+        Clock, Ctx, Draft, Handled, Hub, Message, Place, Reply, Running, ScriptedClock, Service,
+        Unit,
+    };
+
+    const EVENT: &str = "evt.worker.x";
+
+    struct Worker;
+
+    #[async_trait]
+    impl Unit for Worker {
+        async fn checks(&self, _: &Ctx) -> Vec<Check> {
+            vec![Check::ok("own", "fine")]
+        }
+        async fn handle(&self, _: &Ctx, _: &Message) -> Handled {
+            Handled::Done
+        }
+        async fn request(&self, _: &Ctx, _: &Message) -> Reply {
+            Reply::value("worked".into())
+        }
+    }
+
+    /// The hub in memory, and a host file that gives a request back for 7 s.
+    struct Bench {
+        hub: MemoryHub,
+        clock: ScriptedClock,
+        dir: OwnedDir,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let (hub, clock) = MemoryHub::scripted();
+            let dir = OwnedDir::new("kit-standby").unwrap();
+            let bench = Self { hub, clock, dir };
+            bench.write("[kit]\nreturn_after_s = 7\n");
+            bench
+        }
+
+        fn write(&self, text: &str) {
+            std::fs::write(self.dir.path().join("host.toml"), text).unwrap();
+        }
+
+        async fn start(&self, open: &watch::Sender<bool>) -> Running {
+            self.start_on(open, EVENT).await.unwrap()
+        }
+
+        async fn start_on(&self, open: &watch::Sender<bool>, event: &str) -> Result<Running> {
+            Service::new("worker", "v1", Arc::new(self.hub.connect("worker")))
+                .boot(self.clock.now(), None)
+                .host_file(&self.dir.path().join("host.toml"))
+                .consume(&[event])
+                .standby(open.subscribe())
+                .start(Worker)
+                .await
+        }
+
+        /// Ask `kind` under `id`: the request's place.
+        fn ask(&self, kind: &str, id: &str) -> Place {
+            let draft = Draft::new(kind, json!({})).id(id);
+            let (mut env, body) = draft.stamp("operator", &self.clock);
+            env.until = Some(self.clock.now() + chrono::Duration::minutes(1));
+            env.reply = Some(format!("_INBOX.operator.{id}"));
+            let place = Place::new("REQ", 0);
+            self.hub.inject(kind, Message { env, body, place }.encode())
+        }
+
+        fn reply(&self, id: &str) -> Value {
+            let reply = self.hub.take_reply(&format!("_INBOX.operator.{id}"));
+            reply.expect("answered").body["value"].clone()
+        }
+
+        /// The checks of health, each by its name and level.
+        async fn health(&self, running: &mut Running, id: &str) -> Vec<(String, String)> {
+            let place = self.ask("req.worker.health", id);
+            running.wait(|s| s.settled.contains(&place)).await;
+            let text = |c: &Value, key: &str| c[key].as_str().unwrap().to_owned();
+            let health = self.reply(id);
+            let checks = health["checks"].as_array().unwrap().iter();
+            checks
+                .map(|c| (text(c, "name"), text(c, "level")))
+                .collect()
+        }
+
+        async fn publish(&self) -> Place {
+            let event = Draft::new(EVENT, json!({}));
+            self.hub
+                .connect("worker")
+                .publish(event)
+                .await
+                .unwrap()
+                .place
+        }
+    }
+
+    fn names(checks: &[(String, String)]) -> Vec<&str> {
+        checks.iter().map(|c| c.0.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn until_it_is_opened_it_answers_health_alone_and_takes_no_event() {
+        let bench = Bench::new();
+        let open = watch::Sender::new(false);
+        let first = bench.publish().await;
+        let mut running = bench.start(&open).await;
+        let up = |s: &crate::hub::memory::Stored| s.subject == "evt.worker.up";
+        assert!(bench.hub.stored().iter().any(up));
+
+        let work = bench.ask("req.worker.work", "work");
+        let skip = bench.ask("req.worker.override", "skip");
+        let back = [Ev::Nak(Duration::from_secs(7))];
+        let given_back = |h: &MemoryHub| [&work, &skip].iter().all(|p| h.events(p) == back);
+        bench.hub.until(given_back).await;
+        let checks = bench.health(&mut running, "before").await;
+        assert_eq!(names(&checks)[..3], ["messages", "standby", "own"]);
+        assert_eq!(checks[1].1, "ok");
+        let status = running.status();
+        assert_eq!(status.answered, ["before"]);
+        assert!(status.handled.is_empty());
+
+        // The process that it replaces has the events meanwhile, each given once.
+        let other = bench.hub.connect("worker");
+        let mut events = other.consume("worker", &[EVENT.into()]).await.unwrap();
+        let event = events.next().await.unwrap().unwrap();
+        assert_eq!((event.place(), event.delivered), (&first, 1));
+        event.ack().await.unwrap();
+        drop(events);
+
+        open.send_replace(true);
+        let second = bench.publish().await;
+        running.wait(|s| !s.handled.is_empty()).await;
+        assert_eq!(running.status().handled[0].0, second);
+        assert!(running.status().settled.iter().all(|p| *p != work));
+        bench.clock.advance(chrono::Duration::seconds(7));
+        running.wait(|s| s.settled.contains(&work)).await;
+        assert_eq!(bench.reply("work"), "worked");
+        let checks = bench.health(&mut running, "after").await;
+        assert!(!names(&checks).contains(&"standby"), "{checks:?}");
+        running.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_that_is_open_as_it_starts_is_no_standby() {
+        let bench = Bench::new();
+        let place = bench.publish().await;
+        let mut running = bench.start(&watch::Sender::new(true)).await;
+        running.wait(|s| !s.handled.is_empty()).await;
+        assert_eq!(running.status().handled[0].0, place);
+        let checks = bench.health(&mut running, "health").await;
+        assert!(!names(&checks).contains(&"standby"), "{checks:?}");
+        running.stop().await.unwrap();
+    }
+
+    /// An ordinary start fails at once where the events cannot be read.
+    #[tokio::test]
+    async fn a_consumer_that_cannot_be_opened_then_ends_the_service() {
+        let bench = Bench::new();
+        bench.hub.reads("worker", &["evt.other.>".into()]);
+        let open = watch::Sender::new(false);
+        let running = bench.start_on(&open, "evt.lander.x").await.unwrap();
+        open.send_replace(true);
+        assert!(running.join().await.is_err());
+        assert!(bench.start_on(&open, "evt.lander.x").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn one_that_nobody_can_open_any_more_stays_a_standby_and_stops() {
+        let bench = Bench::new();
+        let open = watch::Sender::new(false);
+        let mut running = bench.start(&open).await;
+        drop(open);
+        let work = bench.ask("req.worker.work", "work");
+        bench.hub.until(|h| !h.events(&work).is_empty()).await;
+        assert_eq!(bench.hub.events(&work), [Ev::Nak(Duration::from_secs(7))]);
+        let checks = bench.health(&mut running, "health").await;
+        assert!(names(&checks).contains(&"standby"), "{checks:?}");
+        running.stop().await.unwrap();
+    }
+
+    #[test]
+    fn a_bad_wait_keeps_the_last_good_one_and_says_so() {
+        let bench = Bench::new();
+        let open = watch::Sender::new(false);
+        let file = bench.dir.path().join("host.toml");
+        let standby = Standby::new(open.subscribe(), Some(file));
+        for bad in ["0", "301", "\"7s\""] {
+            bench.write(&format!("[kit]\nreturn_after_s = {bad}\n"));
+            assert_eq!(standby.after().0, Duration::from_secs(7), "{bad}");
+            let checks = standby.checks();
+            assert_eq!(checks[1].name, "return_after_s");
+            assert!(checks[1].detail.ends_with("; in force: 7"), "{checks:?}");
+        }
+        bench.write("[kit]\n");
+        assert_eq!(standby.after(), (Duration::from_secs(DEFAULT), None));
+        assert_eq!(standby.checks().len(), 1);
+        open.send_replace(true);
+        assert!(standby.checks().is_empty());
+    }
+}

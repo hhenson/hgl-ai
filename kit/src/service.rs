@@ -39,6 +39,7 @@ pub(crate) mod alive;
 mod ready;
 #[cfg(any(windows, test))]
 pub mod scm;
+mod standby;
 mod stopping;
 
 pub(crate) use ready::omit_socket;
@@ -264,6 +265,7 @@ pub struct Service {
     history: usize,
     host_file: Option<PathBuf>,
     notify: Option<ready::Target>,
+    standby: Option<watch::Receiver<bool>>,
 }
 
 impl Service {
@@ -286,6 +288,7 @@ impl Service {
             history: 1024,
             host_file: settings::process_path().ok(),
             notify: ready::target(),
+            standby: None,
         }
     }
 
@@ -385,8 +388,18 @@ impl Service {
         self
     }
 
+    /// Start beside the service that this one replaces. Until `open` is true it takes no
+    /// work: it publishes `up`, answers `health` with the check `standby` and the unit's
+    /// own, gives every other request back to the hub after `[kit] return_after_s`, and
+    /// opens no consumer of events. Once true it stays open. A sender that is dropped
+    /// before that leaves it a standby.
+    pub fn standby(mut self, open: watch::Receiver<bool>) -> Self {
+        self.standby = Some(open);
+        self
+    }
+
     /// Take the requests, publish `up` and run until stopped or the hub's streams end.
-    pub async fn start<U: Unit>(self, unit: U) -> Result<Running> {
+    pub async fn start<U: Unit>(mut self, unit: U) -> Result<Running> {
         let ctx = Ctx {
             unit: self.unit.clone(),
             hub: self.hub.clone(),
@@ -395,10 +408,26 @@ impl Service {
             true => self.hub.addressed_requests(&self.unit).await?,
             false => self.hub.requests(&self.unit).await?,
         };
+        let standby = self.standby.take();
+        let standby = standby.map(|open| standby::Standby::new(open, self.host_file.clone()));
+        let standby = standby.filter(|s| !s.is_open());
+        let requests = match &standby {
+            Some(standby) => standby.requests(&self.unit, requests),
+            None => requests,
+        };
         let former = Former::default();
-        let messages = match self.filters.is_empty() {
-            true => futures::stream::pending().boxed(),
-            false => {
+        let messages = match (&standby, self.filters.is_empty()) {
+            (_, true) => futures::stream::pending().boxed(),
+            // Opened on the runner's pull, which `former` covers too.
+            (Some(standby), false) => {
+                let (hub, unit) = (self.hub.clone(), self.unit.clone());
+                let (filters, start) = (self.filters.clone(), self.start_back.clone());
+                standby.messages(async move {
+                    hub.consume_with_start(&unit, &filters, start.as_ref())
+                        .await
+                })
+            }
+            (None, false) => {
                 let opened = self.hub.consume_with_start(
                     &self.unit,
                     &self.filters,
@@ -469,6 +498,7 @@ impl Service {
             not_ready,
             former: former.clone(),
             stop_for: stop_for.clone(),
+            standby,
         };
         let task = tokio::spawn(async move {
             // A dropped sender is no stop.
@@ -819,6 +849,8 @@ struct Runner<U> {
     /// What a former process of the unit still holds.
     former: Former,
     stop_for: stopping::StopFor,
+    /// It started as a standby.
+    standby: Option<standby::Standby>,
 }
 
 /// The service manager is still to be told that the unit is ready.
@@ -1080,6 +1112,7 @@ impl<U: Unit> Runner<U> {
                 not_ready: self.not_ready.clone(),
                 former: self.former.clone(),
                 stop_for: self.stop_for.clone(),
+                standby: self.standby.clone(),
             };
             if let Some(hub) = d.instance.take() {
                 reader.ctx.hub = hub;
@@ -1860,6 +1893,7 @@ impl<U: Unit> Runner<U> {
             _ => messages_check(&self.ctx.unit, stuck),
         };
         let mut checks = vec![messages];
+        checks.extend(self.standby.iter().flat_map(standby::Standby::checks));
         checks.extend(self.unit.checks(&self.ctx).await);
         checks.extend(self.alive.check());
         checks.extend(self.not_ready.as_ref().and_then(ready::Trouble::check));
