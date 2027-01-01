@@ -2038,7 +2038,18 @@ async fn a_late_report_with_its_note_admitted_ends_only_an_older_stop() {
         old["body"]["started_at"] = json!("20261220T100000Z");
         new["body"]["started_at"] = json!("20261220T100100Z");
         let seat = &seat(&old);
-        for (shown, late, ends) in [(&new, &old, false), (&old, &new, true)] {
+        // The clock of another host proves nothing. A link does.
+        let mut elsewhere = new.clone();
+        elsewhere["body"]["host"] = json!("host-ahead");
+        let mut linked = elsewhere.clone();
+        linked["body"]["retry_of"] = old["body"]["id"].clone();
+        linked["body"]["started_at"] = json!("20261220T095900Z");
+        for (shown, late, ends) in [
+            (&new, &old, false),
+            (&old, &new, true),
+            (&old, &elsewhere, false),
+            (&old, &linked, true),
+        ] {
             let work = late["body"]["id"].as_str().unwrap();
             let [start, end] = &stop_turn(on, work, Some("one"));
             // No report of `late` and no start of it is known at the admission.
@@ -2057,22 +2068,46 @@ async fn a_late_report_with_its_note_admitted_ends_only_an_older_stop() {
     }
 }
 
-// A custom test that passed has no verdict: its note alone ends the wait.
+// A custom test has no verdict: the note of a retry that passed ends the wait.
 #[tokio::test]
 async fn the_note_of_a_retry_ends_the_wait_of_a_stopped_custom_test() {
     let stop = &author_stop("test", STOPPED[0], "one");
     let seat = &seat(stop);
-    let mut run = example("evt.tester.run.v1", "custom-started");
-    run["env"]["about"] = stop["env"]["about"].clone();
-    run["body"]["run"] = json!(STOPPED[1]);
-    run["body"]["task"] = json!({"repo":"demo","issue":12});
-    run["body"]["asker"] = stop["body"]["notify_parts"].clone();
-    run["body"]["build"] = stop["body"]["build"].clone();
-    let run = &run;
+    let [run, ended] = &["custom-started", "custom-ended"].map(|name| {
+        let mut v = example("evt.tester.run.v1", name);
+        v["env"]["about"] = stop["env"]["about"].clone();
+        v["body"]["run"] = json!(STOPPED[1]);
+        v["body"]["task"] = json!({"repo":"demo","issue":12});
+        if name == "custom-started" {
+            v["body"]["asker"] = stop["body"]["notify_parts"].clone();
+            v["body"]["build"] = stop["body"]["build"].clone();
+        }
+        v
+    });
     let [start, end] = &stop_turn("test", STOPPED[1], Some("one"));
-    let c = play(&[seat, stop, run, start, end]).await;
-    assert_no_wait(&c, "later").await;
-    // One that started before the stop is not its retry.
-    let c = play(&[seat, run, stop, start, end]).await;
-    assert_eq!(get(&c, AUTHOR[0]).await["waits"]["run_id"], STOPPED[0]);
+    // Recovery can publish the stop late.
+    for events in [
+        [seat, stop, run, ended, start, end],
+        [seat, run, stop, ended, start, end],
+        [seat, run, ended, stop, start, end],
+    ] {
+        assert_no_wait(&play(&events).await, "retry").await;
+    }
+    let mut fresh = stop.clone();
+    fresh["body"]["replaces"] = json!(STOPPED[1]);
+    let mut other = stop.clone();
+    other["body"]["replaces"] = json!(REPLACED);
+    for events in [
+        // An older run can publish its start late too. It did not run.
+        vec![seat, stop, run, start, end],
+        vec![seat, run, stop, start, end],
+        // An older run with a result, which the stopped one replaces, itself
+        // or by a run between them that state has no report of.
+        vec![seat, run, ended, &fresh, start, end],
+        vec![seat, &fresh, run, ended, start, end],
+        vec![seat, &other, run, ended, start, end],
+    ] {
+        let c = play(&events).await;
+        assert_eq!(get(&c, AUTHOR[0]).await["waits"]["run_id"], STOPPED[0]);
+    }
 }

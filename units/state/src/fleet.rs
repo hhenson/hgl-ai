@@ -392,6 +392,7 @@ impl Fleet {
             }
             "evt.bridge.account" => self.login(e, out),
             "evt.tester.run" if b["event"] == "started" => self.requests.started(e),
+            "evt.tester.run" if b["event"] == "ended" => self.requests.finished(e),
             "evt.builder.not_run"
             | "evt.tester.not_run"
             | "evt.builder.built"

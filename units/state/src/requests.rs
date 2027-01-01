@@ -80,8 +80,10 @@ struct Pending {
     wait: Value,
     custom: bool,
     place: u64,
-    // When the work of its last report started, as its producer has it.
+    // Of its last report: when its work started, as the host has it, and
+    // whether it is a `fresh` one or a retry of that.
     started: String,
+    fresh: bool,
 }
 
 impl Pending {
@@ -89,15 +91,19 @@ impl Pending {
         self.wait["result"] == "not-run"
     }
 
-    /// Whether the work that `e` reports is known to be from after this stop.
+    /// Whether the work that `e` reports is known to be from after this stop:
+    /// it names it, or one host started both. Clocks of two hosts can differ.
     fn precedes(&self, e: &Event) -> bool {
         let shown = &self.wait[if e.unit == "tester" {
             "run_id"
         } else {
             "build_id"
         }];
+        let host = &e.b["host"];
         (e.b["retry_of"].is_string() && e.b["retry_of"] == *shown)
-            || text(&e.b["started_at"]) > self.started.as_str()
+            || (host.is_string()
+                && *host == self.wait[e.unit]
+                && text(&e.b["started_at"]) > self.started.as_str())
     }
 }
 
@@ -436,8 +442,6 @@ struct TestRun {
     task: Option<Task>,
     ask: Option<String>,
     build: Option<String>,
-    // Of its start.
-    place: u64,
 }
 
 /// A build or test note that a turn of `seat` admitted.
@@ -483,6 +487,8 @@ pub(super) struct Requests {
     #[serde(with = "saved::nested")]
     early: BTreeMap<Request, BTreeMap<String, Vec<Early>>>,
     test_notes: BTreeMap<String, TestRun>,
+    // The notes of the custom runs that passed or failed.
+    judged: BTreeSet<String>,
     admissions: BTreeMap<String, TestAdmission>,
     // By the ID of the note, which names the attempt. Its report can come later.
     answered: BTreeMap<String, Answered>,
@@ -702,22 +708,22 @@ impl Requests {
         } else if matches!(text(&b["kind"]), "named" | "custom") {
             // Tester publishes note.test with this stable envelope ID.
             // The ended event has counts but no build or asker.
-            let id = format!("test-{}", text(&b["run"]));
-            // A second delivery is no later start.
-            let place = self
-                .test_notes
-                .get(&id)
-                .map_or(e.msg.place.seq, |run| run.place);
             self.test_notes.insert(
-                id,
+                format!("test-{}", text(&b["run"])),
                 TestRun {
                     seat,
                     task: e.task(),
                     ask: e.about["ask"].as_str().map(str::to_owned),
                     build: b["build"].as_str().map(str::to_owned),
-                    place,
                 },
             );
+        }
+    }
+
+    /// A run that could not run has no such end, only its `not_run`.
+    pub fn finished(&mut self, e: &Event) {
+        if is_tester(&e.msg.env.sender) && matches!(text(&e.b["kind"]), "named" | "custom") {
+            self.judged.insert(format!("test-{}", text(&e.b["run"])));
         }
     }
 
@@ -827,9 +833,19 @@ impl Requests {
                 continue;
             }
             // The note of a stop names its run, and `end_stop` took it. A
-            // custom test that passed has no verdict, so the note of a retry
-            // has to end the wait too. Its start proves that it is the later.
-            if waits[i].stopped() && run.is_none_or(|run| run.place < waits[i].place) {
+            // custom test has no verdict, so the note of a retry with a result
+            // has to end the wait too. The tester makes no retry of a run whose
+            // result stands, only a `fresh` one, which says what it replaces.
+            // So a run with a result is from after a stop that replaces none.
+            // The order of the events proves nothing: a start can come late.
+            if waits[i].stopped()
+                && (run.is_none()
+                    || !self.judged.contains(id)
+                    || waits[i].fresh
+                    || id
+                        .strip_prefix("test-")
+                        .is_some_and(|run| attempts.retried.contains_key(run)))
+            {
                 continue;
             }
             if run.map_or_else(
@@ -918,6 +934,7 @@ impl Requests {
             wait,
             place: e.msg.place.seq,
             started: text(&b["started_at"]).into(),
+            fresh: b["replaces"].is_string(),
             custom: if test {
                 b["kind"] == "custom"
             } else {
