@@ -3974,7 +3974,7 @@ async fn only_the_record_of_an_artifact_names_the_kit_of_its_landed_commit() {
             site.script.tree.lock().unwrap().checkout["key"] =
                 format!("host-a={HOME}={}", crate::lane::FIRST_POOL_TREE).into();
             let body = json!({"id":FIRST,"repo":HOME,"unit":"demo","head":HEAD,
-                "purpose":purpose,"platform":"linux","arch":"x86_64"});
+                "purpose":purpose,"platform":"linux","arch":site.worker.lane.arch});
             let asked = json!({"event":{"body":body}});
             ask = site.worker.initial(site.h.as_ref(), FIRST, asked);
         }
