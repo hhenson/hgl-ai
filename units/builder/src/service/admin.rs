@@ -11,13 +11,12 @@ pub(super) struct Pending {
 }
 
 pub trait Admin: Send + Sync + 'static {
-    fn main_tip(
+    fn main_targets(
         &self,
         _repo: &str,
-        _unit: &str,
         _head: &str,
-        _pair: (&str, &str),
-    ) -> Result<String> {
+        _only: Option<&str>,
+    ) -> Result<(String, request::MainTargets)> {
         anyhow::bail!("main admission unavailable")
     }
     /// The `life` and `opening` of the task's place `key` by tree's list, from whichever of its
@@ -34,10 +33,13 @@ pub trait Admin: Send + Sync + 'static {
 }
 
 impl Admin for Lane {
-    fn main_tip(&self, repo: &str, unit: &str, head: &str, pair: (&str, &str)) -> Result<String> {
-        let (tip, pairs) = self.fixed_main(repo, unit, head)?;
-        anyhow::ensure!(pairs.contains(&pair), "pair outside main matrix");
-        Ok(tip)
+    fn main_targets(
+        &self,
+        repo: &str,
+        head: &str,
+        only: Option<&str>,
+    ) -> Result<(String, request::MainTargets)> {
+        self.fixed_main(repo, head, only)
     }
     fn listed_place(&self, key: &str) -> Result<Value> {
         let list = self.listed()?;

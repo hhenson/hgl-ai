@@ -28,12 +28,15 @@ impl Worker {
         let admin = self.admin.clone();
         let input = m.body.clone();
         let handle = tokio::task::spawn_blocking(move || {
-            admin.main_tip(
-                field(&input, "repo")?,
-                field(&input, "unit")?,
-                field(&input, "head")?,
-                (field(&input, "platform")?, field(&input, "arch")?),
-            )
+            let only = if input.get("matrix").is_some() {
+                None
+            } else {
+                Some(field(&input, "unit")?)
+            };
+            let (tip, targets) =
+                admin.main_targets(field(&input, "repo")?, field(&input, "head")?, only)?;
+            request::check_main_matrix(&input, Some(&targets))?;
+            Ok::<_, anyhow::Error>(tip)
         });
         let task = async move {
             handle
@@ -249,9 +252,21 @@ mod tests {
     async fn main_verification_defers_the_claim_until_redelivery() {
         struct Slow(Mutex<std::sync::mpsc::Receiver<()>>);
         impl Admin for Slow {
-            fn main_tip(&self, _: &str, _: &str, head: &str, _: (&str, &str)) -> Result<String> {
-                self.0.lock().unwrap().recv()?;
-                Ok(head.into())
+            fn main_targets(
+                &self,
+                _: &str,
+                head: &str,
+                only: Option<&str>,
+            ) -> Result<(String, request::MainTargets)> {
+                if only.is_some() {
+                    self.0.lock().unwrap().recv()?;
+                }
+                Ok((
+                    head.into(),
+                    ["x86_64", "aarch64"]
+                        .map(|arch| ("cli".into(), "linux".into(), arch.into()))
+                        .into(),
+                ))
             }
             fn refresh(&self, _: &str, _: &str) -> Result<()> {
                 unreachable!()
@@ -275,14 +290,32 @@ mod tests {
         )
         .unwrap();
         assert!(deferred_request(&m));
-        for _ in 0..2 {
-            let error = worker.admit_main(h.as_ref(), &m, &mut r).await.unwrap_err();
-            assert!(error.is::<Verifying>());
-        }
         let claim = format!(
             "doc.builder.main-ask.{}",
             hgl_ai_kit::hub::key_token(&m.env.id).unwrap()
         );
+        let mut incomplete = m.clone();
+        incomplete.body["matrix"] =
+            json!([{"unit":"cli","platform":"linux","arch":"x86_64","id":m.body["id"]}]);
+        request::check(&incomplete).unwrap();
+        let pending = worker.request(h.clone(), &incomplete).await.unwrap_err();
+        assert!(pending.is::<Verifying>());
+        let done = worker.verifying.lock().unwrap()[&m.env.id].task.clone();
+        assert!(done.await.unwrap_err().contains("matrix"));
+        let refused = worker.request(h.clone(), &incomplete).await.unwrap_err();
+        assert!(refused.to_string().contains("matrix"));
+        assert!(h.doc_get(&claim).await.unwrap().is_none());
+        assert!(
+            h.doc_get(&key(field(&m.body, "id").unwrap()))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        for _ in 0..2 {
+            let error = worker.admit_main(h.as_ref(), &m, &mut r).await.unwrap_err();
+            assert!(error.is::<Verifying>());
+        }
         assert!(h.doc_get(&claim).await.unwrap().is_none());
         let done = worker.verifying.lock().unwrap()[&m.env.id].task.clone();
         release.send(()).unwrap();
@@ -371,8 +404,42 @@ mod tests {
     }
 
     #[test]
+    fn declared_main_coverage_must_match_all_targets() {
+        let wire: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/builder/req.builder.run.v4.examples/ok/matrix.json"
+        ))
+        .unwrap();
+        let mut body = wire["body"].clone();
+        let targets: request::MainTargets = ["x86_64", "aarch64"]
+            .map(|arch| ("cli".into(), "linux".into(), arch.into()))
+            .into();
+        request::check_main_matrix(&body, Some(&targets)).unwrap();
+        let mut duplicate = body.clone();
+        duplicate["matrix"][1]["id"] = body["id"].clone();
+        assert!(request::check_main_matrix(&duplicate, None).is_err());
+        let mut extra = body.clone();
+        extra["matrix"].as_array_mut().unwrap().push(
+            json!({"unit":"kit","platform":"linux","arch":"x86_64","id":"20270101-060000-aa0103"}),
+        );
+        assert!(request::check_main_matrix(&extra, Some(&targets)).is_err());
+        body["matrix"].as_array_mut().unwrap().pop();
+        assert!(request::check_main_matrix(&body, Some(&targets)).is_err());
+        body.as_object_mut().unwrap().remove("matrix");
+        request::check_main_matrix(&body, Some(&targets)).unwrap();
+    }
+
+    #[test]
     fn reject_wrong_main_scope_and_identity() {
         for wire in [
+            include_str!(
+                "../../../../contracts/builder/req.builder.run.v4.examples/reader-bad/matrix-without-own-pair.json"
+            ),
+            include_str!(
+                "../../../../contracts/builder/req.builder.run.v4.examples/reader-bad/matrix-pair-twice.json"
+            ),
+            include_str!(
+                "../../../../contracts/builder/req.builder.run.v4.examples/reader-bad/matrix-own-pair-other-id.json"
+            ),
             include_str!(
                 "../../../../contracts/builder/req.builder.run.v4.examples/reader-bad/issue-in-envelope.json"
             ),

@@ -1812,29 +1812,58 @@ async fn fixed_main(h: &dyn Hub, cfg: Settings, args: &[String]) -> Result<Done>
         "expected --purpose main"
     );
     let repo = *options.get("--repo").context("missing --repo")?;
-    let unit = options
-        .get("--unit")
-        .copied()
-        .unwrap_or(crate::unit::REPOSITORY);
+    let only = options.get("--unit").copied();
     let head = *options.get("--head").context("missing --head")?;
     check_repo(repo)?;
     crate::check_head(head)?;
-    let matrix = if unit == crate::unit::REPOSITORY || crate::unit::is_area(unit) {
+    let targets = if let Some(unit) =
+        only.filter(|u| *u == crate::unit::REPOSITORY || crate::unit::is_area(u))
+    {
         cfg.main_pairs(repo, unit)?
+            .into_iter()
+            .map(|(os, arch)| (unit.into(), os.into(), arch.into()))
+            .collect()
     } else {
         let lane = Lane::for_shell(cfg).await?;
-        let input = (repo.to_owned(), unit.to_owned(), head.to_owned());
-        tokio::task::spawn_blocking(move || lane.fixed_main(&input.0, &input.1, &input.2))
+        let input = (repo.to_owned(), head.to_owned(), only.map(str::to_owned));
+        tokio::task::spawn_blocking(move || lane.fixed_main(&input.0, &input.1, input.2.as_deref()))
             .await??
             .1
     };
+    send_main(h, repo, head, targets, only.is_none()).await
+}
+
+async fn send_main(
+    h: &dyn Hub,
+    repo: &str,
+    head: &str,
+    targets: crate::request::MainTargets,
+    full: bool,
+) -> Result<Done> {
     let batch = new_build_id();
+    let mut ids = BTreeSet::new();
+    let matrix: Vec<_> = targets
+        .into_iter()
+        .map(|(unit, platform, arch)| {
+            let id = new_build_id();
+            ensure!(ids.insert(id.clone()), "duplicate main build ID");
+            Ok(json!({"unit":unit,"platform":platform,"arch":arch,"id":id}))
+        })
+        .collect::<Result<_>>()?;
     let mut builds = Vec::new();
     let mut errors = Vec::new();
-    for (platform, arch) in matrix {
-        let id = new_build_id();
-        let body = json!({"purpose":"main","batch":batch,"id":id,"repo":repo,"unit":unit,"head":head,"platform":platform,"arch":arch});
-        match ask(h, Draft::new("req.builder.run", body.clone()).v(4)).await {
+    for entry in &matrix {
+        let id = entry["id"].as_str().unwrap();
+        let mut body = entry.clone();
+        body["purpose"] = "main".into();
+        body["batch"] = batch.clone().into();
+        body["repo"] = repo.into();
+        body["head"] = head.into();
+        builds.push(body.clone());
+        if full {
+            body["matrix"] = json!(matrix);
+        }
+        match ask(h, Draft::new("req.builder.run", body).v(4)).await {
             Ok(Ok(reply))
                 if reply.state == State::Accepted
                     && reply.value.as_ref().is_some_and(|v| v["id"] == id) => {}
@@ -1845,7 +1874,6 @@ async fn fixed_main(h: &dyn Hub, cfg: Settings, args: &[String]) -> Result<Done>
             Ok(Err(ask)) => errors.push(format!("{id}: no answer to {ask}")),
             Err(e) => errors.push(format!("{id}: {e}")),
         }
-        builds.push(body);
     }
     ensure!(
         errors.is_empty(),

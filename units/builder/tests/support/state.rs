@@ -170,12 +170,22 @@ impl Played {
     }
 }
 impl Admin for Played {
-    fn main_tip(&self, repo: &str, unit: &str, head: &str, pair: (&str, &str)) -> Result<String> {
+    fn main_targets(
+        &self,
+        repo: &str,
+        head: &str,
+        only: Option<&str>,
+    ) -> Result<(String, hgl_ai_builder::request::MainTargets)> {
         ensure!(
-            repo == "demo" && unit == "cli" && matches!(pair, ("linux", "aarch64" | "x86_64")),
+            repo == "demo" && only.is_none_or(|name| name == "cli"),
             "unknown main"
         );
-        Ok(head.to_owned())
+        Ok((
+            head.into(),
+            ["aarch64", "x86_64"]
+                .map(|arch| ("cli".into(), "linux".into(), arch.into()))
+                .into(),
+        ))
     }
     fn remove_place(&self, place: &str, _: &str, _: Option<u64>) -> Result<Value> {
         let mut idle = self.0.lock().unwrap();

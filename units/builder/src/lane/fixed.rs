@@ -44,33 +44,104 @@ impl Settings {
     }
 }
 
+fn manifest(path: &str) -> Option<&str> {
+    let name = path.strip_prefix("units/")?.strip_suffix("/unit.toml")?;
+    (!name.contains('/')).then_some(name)
+}
+
+fn unit_pairs(name: &str, text: &str) -> Result<Vec<Pair>> {
+    #[derive(Deserialize)]
+    struct Unit {
+        name: String,
+        platforms: Vec<String>,
+    }
+    ensure!(
+        crate::recipe::unit_ok(name) && !unit::is_area(name) && name != unit::REPOSITORY,
+        "invalid unit directory {name}"
+    );
+    let spec: Unit = toml::from_str(text)?;
+    ensure!(spec.name == name, "wrong unit manifest for {name}");
+    pairs(&spec.platforms)
+}
+
+impl Settings {
+    fn repository_targets(
+        &self,
+        repo: &str,
+        root: &str,
+        manifests: &BTreeMap<String, String>,
+    ) -> Result<request::MainTargets> {
+        let mut targets = request::MainTargets::new();
+        let mut add = |name: &str, pairs: Vec<Pair>| {
+            targets.extend(
+                pairs
+                    .into_iter()
+                    .map(|(os, arch)| (name.to_owned(), os.to_owned(), arch.to_owned())),
+            );
+        };
+        for entry in root.split_terminator('\0') {
+            let (info, name) = entry.split_once('\t').context("invalid root tree entry")?;
+            match name {
+                "recipe.toml" => {
+                    ensure!(info.starts_with("100"), "root recipe is not a file");
+                    add(unit::REPOSITORY, self.main_pairs(repo, unit::REPOSITORY)?)
+                }
+                unit::KIT | unit::CONTRACTS if info.starts_with("040000 tree ") => {
+                    add(name, self.main_pairs(repo, name)?)
+                }
+                _ => (),
+            }
+        }
+        for (path, text) in manifests {
+            let name = manifest(path).context("invalid unit path")?;
+            add(name, unit_pairs(name, text)?);
+        }
+        ensure!(!targets.is_empty(), "no main targets at head");
+        Ok(targets)
+    }
+}
+
 impl Lane {
     pub(crate) fn fixed_main(
         &self,
         repo: &str,
-        unit: &str,
         head: &str,
-    ) -> Result<(String, Vec<Pair>)> {
+        only: Option<&str>,
+    ) -> Result<(String, request::MainTargets)> {
         crate::check_head(head)?;
-        ensure!(crate::recipe::unit_ok(unit), "invalid unit");
         self.with_main(repo, |src, tip| {
             self.git(src, &["merge-base", "--is-ancestor", head, tip])
                 .context("head is not on main")?;
-            let matrix = if unit == unit::REPOSITORY || unit::is_area(unit) {
-                self.cfg.main_pairs(repo, unit)?
+            let targets = if let Some(name) = only {
+                ensure!(crate::recipe::unit_ok(name), "invalid unit");
+                let pairs = if name == unit::REPOSITORY || unit::is_area(name) {
+                    self.cfg.main_pairs(repo, name)?
+                } else {
+                    let path = unit::path(name, "unit.toml");
+                    unit_pairs(name, &self.git(src, &["show", &format!("{head}:{path}")])?)?
+                };
+                pairs
+                    .into_iter()
+                    .map(|(os, arch)| (name.into(), os.into(), arch.into()))
+                    .collect()
             } else {
-                #[derive(Deserialize)]
-                struct Unit {
-                    name: String,
-                    platforms: Vec<String>,
-                }
-                let file = unit::path(unit, "unit.toml");
-                let text = self.git(src, &["show", &format!("{head}:{file}")])?;
-                let spec: Unit = toml::from_str(&text)?;
-                ensure!(spec.name == unit, "wrong unit manifest");
-                pairs(&spec.platforms)?
+                let root = self.git(
+                    src,
+                    &[
+                        "ls-tree",
+                        "-z",
+                        head,
+                        "--",
+                        "recipe.toml",
+                        unit::KIT,
+                        unit::CONTRACTS,
+                    ],
+                )?;
+                let manifests =
+                    self.read_tree_files(src, head, ["units"], |path| manifest(path).is_some())?;
+                self.cfg.repository_targets(repo, &root, &manifests)?
             };
-            Ok((tip.into(), matrix))
+            Ok((tip.into(), targets))
         })
     }
 
@@ -161,6 +232,39 @@ fn plan(recipe: &Recipe, os: Platform, arch: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn full_main_combines_root_areas_and_direct_unit_manifests() {
+        let cfg: Settings = serde_json::from_value(json!({
+            "host":"host-a","root":"unused","tree":"unused","checks":"unused","toolchain":"fixture",
+            "main_platforms":{"demo":{"platforms":["linux"], "units":{"kit":["mac"]}}}
+        }))
+        .unwrap();
+        let root = "040000 tree a\tkit\x00040000 tree b\tcontracts\x00100644 blob c\trecipe.toml\0";
+        let files = BTreeMap::from([(
+            "units/cli/unit.toml".into(),
+            "name='cli'\nplatforms=['linux','linux-arm64']".into(),
+        )]);
+        assert!(manifest("units/cli/nested/unit.toml").is_none());
+        let targets = cfg.repository_targets("demo", root, &files).unwrap();
+        assert_eq!(
+            targets,
+            [
+                ("repository", "linux", "x86_64"),
+                ("kit", "macos", "aarch64"),
+                ("contracts", "linux", "x86_64"),
+                ("cli", "linux", "x86_64"),
+                ("cli", "linux", "aarch64")
+            ]
+            .map(|(unit, os, arch)| (unit.into(), os.into(), arch.into()))
+            .into()
+        );
+        assert_eq!(cfg.repository_targets("demo", "", &files).unwrap().len(), 2);
+        assert!(
+            cfg.repository_targets("demo", "", &BTreeMap::new())
+                .is_err()
+        );
+    }
+
     #[test]
     fn aliases_are_one_wire_pair() {
         assert_eq!(

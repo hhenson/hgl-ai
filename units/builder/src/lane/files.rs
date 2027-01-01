@@ -26,14 +26,34 @@ impl Lane {
         if unit == "release" {
             own.push("units/release/release.toml".into());
         }
-        let mut args = vec!["--literal-pathspecs", "ls-tree", "-r", "-l", "-z", head];
-        args.extend(["--", "contracts"]);
-        args.extend(own.iter().map(String::as_str));
+        let paths = std::iter::once("contracts").chain(own.iter().map(String::as_str));
+        self.read_tree_files(src, head, paths, |path| {
+            hub_toml(path) || own.iter().any(|p| p == path)
+        })
+    }
+
+    pub(super) fn read_tree_files<'a>(
+        &self,
+        src: &str,
+        head: &'a str,
+        paths: impl IntoIterator<Item = &'a str>,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "ls-tree",
+            "-r",
+            "-l",
+            "-z",
+            head,
+            "--",
+        ];
+        args.extend(paths);
         let list = self.git(src, &args)?;
         let mut found = Vec::new();
         for entry in list.split_terminator('\0') {
             let (info, path) = entry.split_once('\t').context("invalid Git entry")?;
-            if !hub_toml(path) && !own.iter().any(|p| p == path) {
+            if !wanted(path) {
                 continue;
             }
             let info: Vec<_> = info.split_whitespace().collect();

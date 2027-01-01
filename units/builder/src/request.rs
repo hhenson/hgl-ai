@@ -58,6 +58,49 @@ use hgl_ai_kit::{
 };
 use serde_json::{Value, json};
 
+pub type MainTargets = std::collections::BTreeSet<(String, String, String)>;
+
+/// Check the declaration on every read. Admission also has the targets at head.
+pub(crate) fn check_main_matrix(body: &Value, expected: Option<&MainTargets>) -> Result<()> {
+    fn target(row: &Value) -> Result<(String, String, String)> {
+        let part = |k: &str| {
+            row[k]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("missing main target {k}"))
+        };
+        Ok((part("unit")?, part("platform")?, part("arch")?))
+    }
+    let own = target(body)?;
+    if let Some(expected) = expected {
+        ensure!(expected.contains(&own), "pair outside main matrix");
+    }
+    let Some(matrix) = body.get("matrix") else {
+        return Ok(());
+    };
+    let mut targets = MainTargets::new();
+    let mut ids = std::collections::BTreeSet::new();
+    for row in matrix
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("invalid main matrix"))?
+    {
+        let pair = target(row)?;
+        let id = row["id"].as_str().unwrap_or_default();
+        crate::build::check_build_id(id)?;
+        ensure!(ids.insert(id), "duplicate main build ID");
+        ensure!(pair != own || body["id"] == id, "wrong main build ID");
+        ensure!(targets.insert(pair), "duplicate main target");
+    }
+    ensure!(targets.contains(&own), "missing own main target");
+    if let Some(expected) = expected {
+        ensure!(
+            &targets == expected,
+            "main matrix does not match the repository at head"
+        );
+    }
+    Ok(())
+}
+
 /// req.builder.run keeps the body as received, including fields a newer
 /// bridge may have added. This is the immutable input for again and fresh.
 pub fn check(m: &Message) -> Result<()> {
@@ -115,7 +158,7 @@ pub fn check(m: &Message) -> Result<()> {
             .all(|k| b.get(k).is_none()),
             "main takes no task or build options"
         );
-        return Ok(());
+        return check_main_matrix(b, None);
     }
     if let Some(options) = b.get("compile_only") {
         ensure!(
