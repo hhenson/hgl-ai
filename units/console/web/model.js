@@ -1263,7 +1263,14 @@ export function firstTests(rows, now, days = FIRST_TEST_DAYS) {
 const MAINS = { failed: "failed", "not-run": "gave no whole result", running: "is being tested", "no-tests": "had no test to run" };
 
 /** The values of each key, of `rows` of a key and a value. */
-const byKey = (rows) => rows.reduce((all, [key, value]) => all.set(key, [...(all.get(key) ?? []), value]), new Map());
+const byKey = (rows) => {
+  const all = new Map();
+  for (const [key, value] of rows) {
+    if (all.has(key)) all.get(key).push(value);
+    else all.set(key, [value]);
+  }
+  return all;
+};
 
 /** The units by name, or of more than `most` how many. */
 const unitsOf = (units, most) => units.length > most ? some(units.length, "unit") : units.join(", ");
@@ -1277,9 +1284,9 @@ const ranOn = (ran, most = Infinity) => {
 
 /** How many commits each unit has beyond those with a row of it: "2 for cli, kit". "" for none. */
 const furtherFor = (others) => {
-  const units = byKey(others.flatMap(({ head, units }) => units.map((unit) => [unit, head])));
-  const by = byKey([...units].sort(([a], [b]) => text(a, b)).map(([unit, heads]) => [heads.length, unit]));
-  return list([...by].map(([count, of]) => `${count} for ${unitsOf(of, 3)}`));
+  const units = count(others.flatMap((o) => o.units)).sort(([a], [b]) => text(a, b));
+  const by = byKey(units.map(([unit, commits]) => [commits, unit]));
+  return list([...by].map(([commits, of]) => `${commits} for ${unitsOf(of, 3)}`));
 };
 
 /**
