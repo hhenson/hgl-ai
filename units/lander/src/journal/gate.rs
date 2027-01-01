@@ -2,7 +2,7 @@
 //! evidence. The test peers supply scope, recipes and the current EVT position.
 use super::{GateUnit, LandAsk, Proved, Remotes, Staged};
 use crate::{
-    attempt::{Bound, Evidence, digest},
+    attempt::{Bound, Evidence, Mode, digest},
     builds::{Change, DispatchPass, Want},
     contract_read,
     evidence::{
@@ -104,6 +104,8 @@ pub struct Gate<'a> {
     pub write_v5: bool,
     /// Whether a landing without flow rules may use a scoped mark.
     pub write_scoped: bool,
+    /// Where a repository train of one may use `landing-attempt.v9` as well.
+    pub write_v9: &'a BTreeSet<String>,
     /// `Err`: why the forge cannot check a landing.
     pub asked: Result<&'a Asked, &'a str>,
     pub events: &'a [Message],
@@ -448,6 +450,13 @@ fn revocations(file: &Value) -> Result<impl Fn(&str, u64) -> bool> {
 }
 
 impl Gate<'_> {
+    /// Whether a train of so many members writes the scoped mark of this gate. A
+    /// repository train of one has a switch of its own, as v9 came after the others.
+    pub(super) fn takes_train(&self, repo: &str, mode: Mode, members: usize) -> bool {
+        let one = mode == Mode::Repository && members == 1;
+        self.write_scoped && (!one || self.write_v9.contains(repo))
+    }
+
     /// Have the forge read the risk again for this one dispatch, no longer
     /// than the lease lasts. Every retry asks again. See [super::Proving].
     pub(super) async fn prove(

@@ -146,8 +146,11 @@ impl Lander {
                 s.write_v5 == self.settings.for_repo(repo).write_v5,
                 "v5 writer setting changed"
             );
+            let now = self.settings.for_repo(repo);
             ensure!(
-                s.write_scoped == self.settings.for_repo(repo).write_scoped,
+                s.write_scoped == now.write_scoped
+                    && s.write_v9_repositories.contains(repo)
+                        == now.write_v9_repositories.contains(repo),
                 "scoped writer setting changed"
             );
             if stack {

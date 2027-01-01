@@ -78,7 +78,7 @@ impl SavedTrain {
             }
         }
         ensure!(
-            train.v != 7 || self.remaining && !self.stack,
+            !train.is_scoped() || self.remaining && !self.stack,
             "invalid saved scoped train"
         );
         self.validate_units(record)?;
@@ -998,10 +998,13 @@ impl Journal {
         // requires jobs requested for the batch commit itself.
         let gate = (work.gate.unit_train() && work.stack.is_none() && !proofs.is_empty())
             .then(|| units::mark_rows(&proofs));
-        let mode = work.scope().filter(|_| !v5 && last.gate.write_scoped);
-        let (train, single) = if !v5 && reviewed.len() == 1 && gate.is_none() {
-            // One member of a repository-only train uses the single-landing contract.
-            // Its gate ran on the merge. v6 proves work on the head of the PR only.
+        let mode = work
+            .scope()
+            .filter(|mode| !v5 && last.gate.takes_train(&self.repo, *mode, members.len()));
+        let (train, single) = if !v5 && mode.is_none() && reviewed.len() == 1 && gate.is_none() {
+            // One member of a repository-only train uses the single-landing contract
+            // where v9 is not written. Its gate ran on the merge, and v6 proves work
+            // on the head of the PR only.
             let entry = entries.pop().context("missing member")?;
             let land = Land {
                 repo: None,
@@ -1023,8 +1026,8 @@ impl Journal {
             let mut attempt = attempt::Train {
                 v: if v5 {
                     5
-                } else if mode.is_some() {
-                    7
+                } else if let Some(mode) = mode {
+                    mode.version(members.len())
                 } else if gate.is_some() {
                     4
                 } else {
