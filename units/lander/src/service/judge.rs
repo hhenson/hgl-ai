@@ -395,7 +395,7 @@ impl Lander {
             judged.stands = false;
         }
         if wide && judged.standing.end().is_none() && !begun && judged.gating {
-            let wide_cfg = self.settings.current().wide;
+            let wide_cfg = self.settings.for_repo(&lane.repo).wide;
             let now = self.now();
             let only_gate_pre = !judged.standing.holds() && judged.standing.join_gate();
             let defer = if wide_cfg.at_once == 0 {

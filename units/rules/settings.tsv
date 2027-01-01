@@ -1,0 +1,9 @@
+# unit	name	default	source	live	reason	reader
+rules	rules	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#rules
+rules	rules.attempts	8	rules	yes	rules: doc.rules.v2	doc.rules.v2#rules.attempts
+rules	rules.max_log_keys	8	rules	yes	rules: doc.rules.v2	doc.rules.v2#rules.max_log_keys
+rules	rules.max_preview_bytes	200	rules	yes	rules: doc.rules.v2	doc.rules.v2#rules.max_preview_bytes
+rules	rules.max_warnings	20	rules	yes	rules: doc.rules.v2	doc.rules.v2#rules.max_warnings
+rules	rules.max_ways	60	rules	yes	rules: doc.rules.v2	doc.rules.v2#rules.max_ways
+rules	rules.shadow_days	7	rules	yes	rules: doc.rules.v2	doc.rules.v2#rules.shadow_days
+rules	scheduler.min_period	10	rules	yes	rules: doc.rules.v2	doc.rules.v2#scheduler.min_period
