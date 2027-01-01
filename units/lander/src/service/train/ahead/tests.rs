@@ -1044,7 +1044,10 @@ async fn a_moved_head_is_compiled_while_the_old_host_is_silent() -> Result<()> {
         assert_eq!(peer.sent("req.builder.run"), 3, "{status} {handed}");
         assert_ne!(j.ahead().rows[1].jobs[0].build(), old.build());
         if tested {
-            asked_again_once_back(&peer, run).await?;
+            let tester = peer.memory.connect("tester.test-a");
+            let (hub, work) = (&peer.lander.hub, &peer.lander.cancellations);
+            cancel::tests::asked_again_once_back(hub, work, &tester, "tester", run, &peer.clock)
+                .await?;
         }
         let all = peer.memory.stored().into_iter();
         let all = all.filter_map(|m| m.decode().ok());
@@ -1052,33 +1055,6 @@ async fn a_moved_head_is_compiled_while_the_old_host_is_silent() -> Result<()> {
         assert_eq!(cancels, 2 * usize::from(tested));
     }
     Ok(())
-}
-
-/// The tester loses the request to interrupt `run`, and gets another at its sign of life.
-async fn asked_again_once_back(peer: &Peer, run: &str) -> Result<()> {
-    let tester = peer.memory.connect("tester.test-a");
-    let mut requests = tester.requests("tester").await?;
-    let lost = requests.next().await.unwrap()?;
-    peer.clock.advance(seconds(31));
-    lost.ack().await?;
-    let back = async {
-        let sign = json!({"unit":"tester","host":"test-a"});
-        tester.doc_create("doc.tester.alive.test-a", sign).await?;
-        let again = requests.next().await.unwrap()?;
-        let m = again.message.clone().unwrap();
-        assert_eq!(m.env.kind, "req.tester.cancel");
-        assert_eq!(m.env.host.as_deref(), Some("test-a"));
-        assert_eq!(m.body["id"], run);
-        assert!(m.env.until.unwrap() > peer.clock.now());
-        again.ack().await?;
-        tester.answer(&m, Reply::accepted().body(&m.env.id)).await?;
-        Ok::<_, anyhow::Error>(())
-    };
-    let lander = &peer.lander;
-    tokio::select! {
-        ended = lander.cancellations.redeliver(&lander.hub, Figures::default) => panic!("{ended:?}"),
-        done = back => done,
-    }
 }
 
 /// hgl-ai#8493: a compile that took too long gets a replacement at once. Its builder loses the

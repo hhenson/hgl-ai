@@ -876,4 +876,4 @@ fn foreign(build: &Value, id: &str, jobs: &TrainJobs) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

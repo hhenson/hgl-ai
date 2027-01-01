@@ -360,6 +360,45 @@ async fn a_landed_stack_stops_the_queued_prefix_test_and_late_build() -> Result<
     Ok(())
 }
 
+/// This host loses the request to interrupt the work `id`, sent with a wait of at most 30 s.
+/// At its sign of life `work` sends it another, which it answers.
+pub(in crate::service) async fn asked_again_once_back(
+    lander: &Arc<dyn Hub>,
+    work: &Work,
+    host: &dyn Hub,
+    unit: &str,
+    id: &str,
+    clock: &ScriptedClock,
+) -> Result<()> {
+    let name = host.host().context("missing host")?;
+    let mut requests = host.requests(unit).await?;
+    let lost = requests.next().await.unwrap()?;
+    clock.advance(seconds(31));
+    lost.ack().await?;
+    let lost = lost.message.clone().unwrap();
+    assert!(lost.env.until.unwrap() < clock.now());
+    let back = async {
+        let sign = json!({"unit":unit,"host":name});
+        let alive = format!("doc.{unit}.alive.{name}");
+        host.doc_create(&alive, sign).await?;
+        let again = requests.next().await.unwrap()?;
+        let m = again.message.clone().unwrap();
+        assert_ne!(m.env.id, lost.env.id);
+        assert_eq!(m.env.kind, format!("req.{unit}.cancel"));
+        assert_eq!(m.env.host.as_deref(), Some(name));
+        assert_eq!(m.body, lost.body);
+        assert_eq!(m.body["id"], id);
+        assert!(m.env.until.unwrap() > clock.now());
+        again.ack().await?;
+        host.answer(&m, Reply::accepted().body(&m.env.id)).await?;
+        Ok(())
+    };
+    tokio::select! {
+        ended = work.redeliver(lander, Figures::default) => panic!("{ended:?}"),
+        done = back => done,
+    }
+}
+
 /// hgl-ai#8493: its work holds no gate, also where its request expired before the host was
 /// back, and where another lander runs by then.
 #[tokio::test(start_paused = true)]
@@ -409,38 +448,15 @@ async fn a_host_that_does_not_answer_holds_nothing_and_is_asked_again_once_it_is
         assert_eq!(work.gate_wait(lander.as_ref(), &ask.repo).await?, None);
 
         let host: &dyn Hub = if unit == "tester" { &tester } else { &builder };
-        let mut requests = host.requests(unit).await?;
-        let lost = requests.next().await.unwrap()?;
-        clock.advance(seconds(31));
-        lost.ack().await?;
-        let lost = lost.message.clone().unwrap();
-        assert!(lost.env.until.unwrap() < clock.now());
         if restarted {
             work = Work::default();
         }
-        let back = async {
-            let sign = |unit: &str, host: &str| json!({"unit":unit,"host":host});
-            let other = bus.connect(&format!("{unit}.build-b"));
-            let name = format!("doc.{unit}.alive.build-b");
-            other.doc_create(&name, sign(unit, "build-b")).await?;
-            let name = format!("doc.{unit}.alive.build-a");
-            host.doc_create(&name, sign(unit, "build-a")).await?;
-            let again = requests.next().await.unwrap()?;
-            let m = again.message.clone().unwrap();
-            assert_ne!(m.env.id, lost.env.id);
-            assert_eq!(m.env.kind, format!("req.{unit}.cancel"));
-            assert_eq!(m.env.host.as_deref(), Some("build-a"));
-            assert_eq!(m.body, lost.body);
-            assert_eq!(m.body["id"], id);
-            assert!(m.env.until.unwrap() > clock.now());
-            again.ack().await?;
-            host.answer(&m, Reply::accepted().body(&m.env.id)).await?;
-            Ok::<_, anyhow::Error>(())
-        };
-        tokio::select! {
-            ended = work.redeliver(&lander, Figures::default) => panic!("{ended:?}"),
-            done = back => done?,
-        }
+        // The sign of another host brings no request.
+        let other = bus.connect(&format!("{unit}.build-b"));
+        let sign = json!({"unit":unit,"host":"build-b"});
+        let name = format!("doc.{unit}.alive.build-b");
+        other.doc_create(&name, sign).await?;
+        asked_again_once_back(&lander, &work, host, unit, &id, &clock).await?;
         let all = bus.stored().into_iter().filter_map(|m| m.decode().ok());
         let cancels = all.filter(|m| m.env.kind.ends_with(".cancel"));
         assert_eq!(cancels.count(), 2, "{unit} {restarted}");
