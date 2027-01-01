@@ -12,6 +12,17 @@ pub(super) async fn check() -> Check {
         .unwrap_or_else(|_| unavailable())
 }
 
+/// The check where a test plays the commands: only rustup is asked.
+pub(super) fn check_played(played: &super::PlayedCommand) -> Check {
+    match played(
+        "rustup",
+        &serde_json::json!(["run", SERIES, "rustfmt", "--version"]),
+    ) {
+        Ok(_) => Check::ok("rustfmt", format!("Rust {SERIES} through rustup")),
+        Err(_) => unavailable(),
+    }
+}
+
 pub(super) fn unavailable() -> Check {
     Check::warn(
         "rustfmt",
