@@ -405,11 +405,14 @@ pub fn compare(archives: &[Archive], page: &Page, read: &BTreeMap<String, Sum>) 
 /// names another file, or is not one line as `sha256sum` writes it. A name can hold spaces, so all
 /// that comes after the separator is the name.
 fn sum_beside<'a>(text: &'a str, archive: &str) -> Option<(&'a str, bool)> {
+    // Blanks around a digest alone are no name.
+    let bare = text.trim();
+    if !bare.contains(char::is_whitespace) {
+        return Some((bare, false));
+    }
     let record = text.strip_suffix('\n').unwrap_or(text);
     let record = record.strip_suffix('\r').unwrap_or(record);
-    let Some((sum, of)) = record.split_once(' ') else {
-        return (!record.contains(char::is_whitespace)).then_some((record, false));
-    };
+    let (sum, of) = record.split_once(' ')?;
     // The second character is the mode: a space, or `*` for a file that was read as binary. Some
     // tools write none.
     let of = of.strip_prefix([' ', '*']).unwrap_or(of);
@@ -625,6 +628,10 @@ pub(crate) mod tests {
         for good in [
             "",
             "\n",
+            " ",
+            "\t",
+            " \n",
+            "\t\r\n",
             "  a.zip\n",
             " *a.zip\n",
             "  a.zip\r\n",

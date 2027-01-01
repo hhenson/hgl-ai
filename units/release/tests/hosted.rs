@@ -756,6 +756,7 @@ async fn verify_wants_a_checksum_file_to_name_its_own_archive() {
         &held.replace(ARM, INTEL),
         &more,
         unnamed,
+        &format!("{unnamed} \t\n"),
         &spaced,
         &apart,
         &twice,
