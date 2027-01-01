@@ -153,6 +153,10 @@ pub struct WorkRecord {
     /// (hgl-ai#7200). The turn that the pass starts runs no model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passed: Option<(String, String)>,
+    /// The run and the build of that pass, by which a later Ready at its head goes out
+    /// (hgl-ai#8155). A journal from before it has `passed` alone, and that text proves none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass: Option<crate::note_send::Pass>,
     /// The build that the author last asked for before its work was done (hgl-ai#7356).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<crate::run_build::Asked>,
@@ -205,6 +209,14 @@ impl WorkRecord {
     pub(crate) fn passed(&self, head: &str) -> Option<&str> {
         let kept = self.passed.as_ref().filter(|(at, _)| at == head);
         kept.map(|(_, text)| text.as_str())
+    }
+
+    /// The release pass at `head`, for a Ready of a later turn. Its pull request is the one
+    /// that the task has by now.
+    pub(crate) fn pass(&self, head: &str) -> Option<crate::note_send::Pass> {
+        let mut pass = self.pass.clone().filter(|pass| pass.head == head)?;
+        pass.pr = self.pr.or(pass.pr);
+        Some(pass)
     }
 
     pub fn activate(&mut self, next: Successor) {

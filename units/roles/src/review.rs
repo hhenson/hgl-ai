@@ -761,19 +761,40 @@ impl ReviewLimits {
     }
 }
 
+/// The limits of the review could not be checked now. It says nothing of the change's size.
+#[derive(Debug)]
+pub(crate) struct Unchecked(String);
+
+impl Unchecked {
+    fn of(why: impl Into<anyhow::Error>) -> Self {
+        Self(format!("{:#}", why.into()))
+    }
+}
+
+impl std::fmt::Display for Unchecked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unchecked {}
+
+/// Whether a reviewer can take the whole diff. Where the rules, the task's state or main
+/// could not be read the error is [`Unchecked`].
 pub(crate) async fn check_review_size(
     trees: &Trees,
     head: &str,
     limits: Result<ReviewLimits>,
     control: &mut crate::soft_limit::Control<'_>,
 ) -> Result<()> {
-    let limits = limits?;
+    let limits = limits.map_err(Unchecked::of)?;
     if limits.paths.is_empty() {
         return Ok(());
     }
     ensure!(control.ended().is_none(), "ended before Ready");
-    let main = control.step(trees.main_tip()).await?;
+    let main = control.step(trees.main_tip()).await;
     ensure!(control.ended().is_none(), "ended before Ready");
+    let main = main.map_err(Unchecked::of)?;
     let merged = Scope::merged_tree(trees, &main, head)?;
     let to = merged.as_ref().map_or(head, |(tree, _)| tree);
     let patch = diff(trees, &main, to, merged.is_none())?;

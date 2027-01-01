@@ -60,7 +60,7 @@ fn a_commit_put_off_for_another_git_is_made_in_the_same_turn_once_it_ends() {
 
 /// `order` as the coordinator sends it again after a failed turn: the same kind and body in
 /// a note of its own.
-fn again(order: &Value, turn: u64) -> Value {
+pub fn again(order: &Value, turn: u64) -> Value {
     let mut j = order.clone();
     j["turn_id"] = format!("20261219T110000Z-host-a-impl-demo-12-1-{turn}").into();
     j["notes"][0]["seq"] = json!(116300 + turn);
@@ -111,7 +111,7 @@ impl Fixture {
         assert_eq!(r["round_end"]["pushed"], false);
         (r, git)
     }
-    fn journal_has(&self, key: &str) -> bool {
+    pub fn journal_has(&self, key: &str) -> bool {
         let journal = read(self.src.parent().unwrap().join("work.json"));
         journal.get(key).is_some()
     }
