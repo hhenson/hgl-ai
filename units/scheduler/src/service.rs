@@ -90,7 +90,7 @@ struct Generator {
     stopped: Option<StoppedLease>,
     last_error: Option<String>,
     settings: LiveSettings,
-    lease_expiry: Option<Time>,
+    standby_deadline: Option<Time>,
 }
 
 impl Generator {
@@ -114,11 +114,16 @@ impl Generator {
             .as_ref()
             .is_some_and(|active| active.engine.settings.lease_ttl != settings.lease_ttl)
             && let Some(active) = self.active.take()
-            && let Err(e) = active.backend.into_store().release().await
         {
-            tracing::warn!(error = %e, "could not release scheduler lease for TTL change");
+            let store = active.backend.into_store();
+            let stopped = StoppedLease::new(store.lease_record());
+            if let Err(e) = store.release().await {
+                self.stopped = Some(stopped);
+                tracing::warn!(error = %e, "could not release scheduler lease for TTL change");
+            }
         }
     }
+
     fn step_failed(&mut self, error: &StoreError) {
         self.last_error = Some(redact::escape(&redact::redact(&error.to_string())));
         if let Some(active) = &self.active {
@@ -377,19 +382,25 @@ pub async fn start(hub: Arc<dyn Hub>) -> hub::Result<Running> {
 pub async fn start_with(hub: Arc<dyn Hub>, instance: String) -> hub::Result<(Running, Driver)> {
     let instance = normalize_instance(&instance);
     let mut generator = Generator::default();
-    let doc = generator.settings.reload(hub.as_ref()).await?;
-    let schedules = schedules_from_doc(doc.as_ref())?;
-    match generator.acquire(&hub, &instance).await {
-        Ok(()) => {
-            if let Err(e) = generator
-                .step(hub.clock().now().timestamp(), Ok(schedules))
-                .await
-            {
-                tracing::warn!(error = %e, "initial scheduler step failed");
+    let schedules = generator
+        .settings
+        .reload(hub.as_ref())
+        .await
+        .and_then(|doc| schedules_from_doc(doc.as_ref()));
+    match schedules {
+        Ok(schedules) => match generator.acquire(&hub, &instance).await {
+            Ok(()) => {
+                if let Err(e) = generator
+                    .step(hub.clock().now().timestamp(), Ok(schedules))
+                    .await
+                {
+                    tracing::warn!(error = %e, "initial scheduler step failed");
+                }
             }
-        }
-        Err(e) if e.is_held() => {}
-        Err(e) => return Err(HubError::Invalid(e.to_string())),
+            Err(e) if e.is_held() => {}
+            Err(e) => return Err(HubError::Invalid(e.to_string())),
+        },
+        Err(error) => generator.step_failed(&error.into()),
     }
 
     let shared = Shared::new(instance, generator);
@@ -478,7 +489,7 @@ async fn drive(hub: Arc<dyn Hub>, shared: Arc<Shared>) {
                         (
                             true,
                             guard
-                                .lease_expiry
+                                .standby_deadline
                                 .map_or(retry_at, |expiry: Time| expiry.min(retry_at)),
                         )
                     }
@@ -563,11 +574,24 @@ async fn drive_once(hub: &Arc<dyn Hub>, shared: &Shared) -> bool {
         return guard.active.is_none();
     }
 
-    let doc = guard.settings.reload(hub.as_ref()).await;
+    let schedules = guard
+        .settings
+        .reload(hub.as_ref())
+        .await
+        .and_then(|doc| schedules_from_doc(doc.as_ref()))
+        .map_err(StoreError::from);
     let settings = guard.settings.effective;
-    guard.release_for_ttl_change(settings).await;
+    if schedules.is_ok() {
+        guard.release_for_ttl_change(settings).await;
+    } else if guard.active.is_none()
+        && let Err(error) = &schedules
+    {
+        guard.step_failed(error);
+        guard.standby_deadline = Some(hub.clock().now() + Duration::seconds(1));
+        return false;
+    }
     if guard.active.is_none() {
-        guard.lease_expiry = None;
+        guard.standby_deadline = None;
         match guard.acquire(hub, &shared.instance).await {
             Ok(()) => {
                 tracing::info!(instance = %shared.instance, "scheduler acquired generator lease")
@@ -575,28 +599,30 @@ async fn drive_once(hub: &Arc<dyn Hub>, shared: &Shared) -> bool {
             Err(e) if e.is_held() => {
                 tracing::debug!(instance = %shared.instance, "scheduler lease held: {e}");
                 match hgl_ai_kit::lock_get(hub.as_ref(), LEASE_DOC).await {
-                    Ok(Some(lease)) => guard.lease_expiry = Some(lease.until),
+                    Ok(Some(lease)) => guard.standby_deadline = Some(lease.until),
                     Ok(None) => return true,
                     Err(error) => {
                         tracing::warn!(%error, "could not read scheduler lease expiry");
-                        guard.lease_expiry = Some(hub.clock().now() + Duration::seconds(1));
+                        guard.standby_deadline = Some(hub.clock().now() + Duration::seconds(1));
                     }
                 }
                 return false;
             }
             Err(e) => {
                 tracing::warn!(instance = %shared.instance, "lease acquire failed: {e}");
+                if guard.stopped.is_some() {
+                    guard.standby_deadline = Some(hub.clock().now() + Duration::seconds(1));
+                }
                 return false;
             }
         }
     }
 
-    if let Some(active) = guard.active.as_mut() {
+    if schedules.is_ok()
+        && let Some(active) = guard.active.as_mut()
+    {
         active.engine.settings = settings;
     }
-    let schedules = doc
-        .and_then(|doc| schedules_from_doc(doc.as_ref()))
-        .map_err(StoreError::from);
     if let Err(e) = guard.step(hub.clock().now().timestamp(), schedules).await {
         tracing::warn!(instance = %shared.instance, "scheduler step failed: {e}");
         return guard.active.is_none();
@@ -664,24 +690,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_schedule_document_at_startup_leaves_lease_free() {
+    async fn invalid_schedule_document_at_startup_leaves_lease_free_until_repaired() {
         let (memory, _) = MemoryHub::scripted();
-        memory
-            .connect("rules")
+        let rules = memory.connect("rules");
+        let rev = rules
             .doc_create(RULES_DOC, json!({"schedules": []}))
             .await
             .unwrap();
         let hub: Arc<dyn Hub> = Arc::new(memory.connect("scheduler"));
-        assert!(matches!(
-            start_with(hub.clone(), "primary".into()).await,
-            Err(HubError::Invalid(_))
-        ));
+        let mut heartbeats = hub.doc_watch(HB_DOC).await.unwrap();
+        let (running, driver) = start_with(hub.clone(), "primary".into()).await.unwrap();
+        let guard = driver.shared.state.lock().await;
+        assert!(
+            guard
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("doc.rules.schedules")
+        );
         assert!(
             hgl_ai_kit::lock_get(hub.as_ref(), LEASE_DOC)
                 .await
                 .unwrap()
                 .is_none()
         );
+        drop(guard);
+
+        rules
+            .doc_update(RULES_DOC, fleet_rules_example(), rev)
+            .await
+            .unwrap();
+        let heartbeat = heartbeats.next().await.unwrap().unwrap();
+        assert_eq!(heartbeat.value["schedules"], 2);
+        running.stop().await.unwrap();
+        driver.stop().await.unwrap();
     }
 
     async fn stopped_generator() -> (MemoryHub, ScriptedClock, Ctx, SchedulerUnit) {
@@ -701,9 +743,16 @@ mod tests {
 
     #[tokio::test]
     async fn generator_recovers_after_unanswered_write_before_expiry() {
-        let (memory, _, ctx, unit) = stopped_generator().await;
+        let (memory, clock, ctx, unit) = stopped_generator().await;
         let reader = memory.connect("watcher");
         let failed = reader.doc_get(LEASE_DOC).await.unwrap().unwrap();
+        let rules = memory.connect("rules");
+        let mut doc = rules.doc_get(RULES_DOC).await.unwrap().unwrap();
+        doc.value["scheduler"] = json!({"generator_poll": 3600});
+        rules
+            .doc_update(RULES_DOC, doc.value, doc.revision)
+            .await
+            .unwrap();
         let warning = unit.checks(&ctx).await;
         assert!(
             warning
@@ -712,7 +761,14 @@ mod tests {
         );
         memory.cut(LEASE_DOC, 0);
         drive_once(&ctx.hub, &unit.shared).await;
-        assert_eq!(unit.checks(&ctx).await, warning);
+        let guard = unit.shared.state.lock().await;
+        assert_eq!(guard.settings.effective.generator_poll, 3600);
+        assert_eq!(
+            guard.standby_deadline,
+            Some(clock.now() + Duration::seconds(1))
+        );
+        assert!(guard.last_error.is_some());
+        drop(guard);
         drive_once(&ctx.hub, &unit.shared).await;
         let hb = scheduler_hb(&reader).await.unwrap().unwrap();
         assert!(hb.lease > failed.revision.0);
@@ -1230,6 +1286,7 @@ mod tests {
             let mut doc = rules.doc_get(RULES_DOC).await.unwrap().unwrap();
             let rules_obj = doc.value.as_object_mut().unwrap();
             if let Some(overrides) = overrides {
+                memory.cut(LEASE_DOC, 0);
                 rules_obj.insert("scheduler".into(), overrides);
             } else {
                 rules_obj.remove("scheduler");
