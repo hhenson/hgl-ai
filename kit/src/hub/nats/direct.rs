@@ -5,6 +5,7 @@
 //! Like all historical KV reads this requires the revisions to be retained.
 
 use super::*;
+use crate::settings::Count;
 use async_nats::{Message as Reply, header};
 use serde::Deserialize;
 use serde_json::json;
@@ -14,6 +15,29 @@ const LIMIT: usize = 1024;
 // Without max_bytes the server uses max_pending (default 64 MiB). Bound
 // bursts well below that. Even the message crossing the limit is delivered.
 const BYTES: usize = 4 * 1024 * 1024;
+/// Of `[kit] names_bytes`. To make a reader took 9 to 17 s on a copy of the hub, so a place
+/// that fits in one batch uses none (hgl-ai#8090).
+const NAMES_BYTES: u64 = 4 * 1024 * 1024;
+
+/// What to do where a place is more than one batch.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Beyond {
+    /// Read all of it, in batches at one sequence.
+    Split,
+    /// Give it up once a batch of so many bytes is full.
+    Leave(usize),
+}
+
+pub(super) fn names_setting(file: Option<PathBuf>) -> Count {
+    Count::new(file, "names_bytes", NAMES_BYTES, 1..=BYTES as u64)
+}
+
+pub(super) fn names_bytes(setting: &mut Count) -> usize {
+    if let Some(why) = setting.reread() {
+        tracing::warn!(%why, "listing documents");
+    }
+    setting.n as usize
+}
 
 pub(super) struct Prefix<'a> {
     pub unit: &'a str,
@@ -49,9 +73,11 @@ impl NatsHub {
         }
     }
 
+    /// `None`: ask a consumer. The hub refuses the batch, or the place is beyond it.
     pub(super) async fn direct<T: Send>(
         &self,
         q: &Prefix<'_>,
+        beyond: Beyond,
         decode: impl Fn(String, Reply) -> Result<T> + Sync,
     ) -> Result<Option<Vec<T>>> {
         let subject = format!("{API_PREFIX}.DIRECT.GET.{}", q.stream);
@@ -68,6 +94,10 @@ impl NatsHub {
             return Ok(None);
         }
 
+        let bytes = match beyond {
+            Beyond::Split => BYTES,
+            Beyond::Leave(bytes) => bytes,
+        };
         let mut split = false;
         let mut retries = REOPENS;
         loop {
@@ -96,7 +126,13 @@ impl NatsHub {
                 };
                 read.await
             } else {
-                let batch = conn.batch(&subject, std::slice::from_ref(&q.filter), 0, &mut take);
+                let batch = conn.batch(
+                    &subject,
+                    std::slice::from_ref(&q.filter),
+                    0,
+                    bytes,
+                    &mut take,
+                );
                 conn.guarded(&subject, batch).await
             };
             match result {
@@ -107,6 +143,7 @@ impl NatsHub {
                         .collect::<Result<_>>()
                         .map(Some);
                 }
+                Ok(false) if beyond != Beyond::Split => return Ok(None),
                 // The first reply had no creation or connection guard. Discard
                 // it even for a byte split, then start at the directory's cut.
                 Ok(false) => split = true,
@@ -243,7 +280,7 @@ impl Conn {
                 }
                 take(m)
             };
-            let batch = self.batch(subject, chunk, at, &mut found);
+            let batch = self.batch(subject, chunk, at, BYTES, &mut found);
             if !self.guarded(subject, batch).await? || !missing.is_empty() {
                 return Err(incomplete());
             }
@@ -261,12 +298,13 @@ impl Conn {
         subject: &str,
         names: &[String],
         at: u64,
+        bytes: usize,
         take: &mut (impl FnMut(Reply) -> Result<()> + Send),
     ) -> Result<bool> {
         let mut seq = 0;
         let mut left = None;
         loop {
-            let body = json!({"multi_last": names, "batch": LIMIT, "max_bytes": BYTES,
+            let body = json!({"multi_last": names, "batch": LIMIT, "max_bytes": bytes,
                 "seq": seq, "up_to_seq": at});
             let inbox = self.client.new_inbox();
             let mut replies = self
@@ -407,6 +445,57 @@ mod tests {
         assert_eq!(result, Err(incomplete()));
     }
 
+    /// Both ways name the same documents in the same order, whichever bound sends a listing
+    /// on to the reader (hgl-ai#8090).
+    #[tokio::test]
+    async fn a_listing_past_its_bound_names_the_same_without_values() {
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let server = LaidOut::start(&layout, &["state"]).await;
+        let hub = server
+            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
+            .await
+            .unwrap();
+        let store = server.admin().get_key_value(bucket("state")).await.unwrap();
+        for i in (0..=LIMIT).rev() {
+            store.put(format!("many.{i:04}"), "1".into()).await.unwrap();
+        }
+        let large = json!("x".repeat(NAMES_BYTES as usize / 8)).to_string();
+        for i in (0..10).rev() {
+            let put = store.put(format!("big.{i}"), large.clone().into());
+            put.await.unwrap();
+        }
+        for key in ["few.b", "few.a", "few.c"] {
+            store.put(key, "1".into()).await.unwrap();
+        }
+        for place in ["many.0003", "big.3", "few.a"] {
+            store.delete(place).await.unwrap();
+        }
+        store.purge("many.0004").await.unwrap();
+
+        let bound = Beyond::Leave(NAMES_BYTES as usize);
+        for (prefix, count, one_batch) in [
+            ("doc.state.few.", 2, true),
+            ("doc.state.none.", 0, true),
+            ("doc.state.big.", 9, false),
+            ("doc.state.many.", LIMIT - 1, false),
+            ("doc.state.many.102", 5, false),
+        ] {
+            let q = Prefix::new(prefix).unwrap();
+            let name = |name, _| Ok(name);
+            let batch = hub.direct(&q, bound, name).await.unwrap();
+            assert_eq!(batch.is_some(), one_batch, "{prefix}");
+            let keys = hub.doc_keys(prefix).await.unwrap();
+            assert_eq!(keys.len(), count, "{prefix}");
+            assert!(keys.is_sorted(), "{prefix}");
+            let split = hub.direct(&q, Beyond::Split, name).await.unwrap();
+            assert_eq!(split.as_ref(), Some(&keys), "{prefix}");
+            let reader = hub.consumer_keys(prefix, &q).await.unwrap();
+            assert_eq!(reader, keys, "{prefix}");
+        }
+        // Leaving a place for its size refuses no batch of the next.
+        assert!(hub.fallback.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn an_info_denial_only_disables_split_reads() {
         let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
@@ -428,21 +517,23 @@ mod tests {
         };
         deny();
         assert_eq!(
-            hub.doc_keys("doc.state.row.").await.unwrap().len(),
+            hub.doc_list("doc.state.row.", 64).await.unwrap().len(),
             LIMIT + 1
         );
         assert!(!hub.conn.denials.take(&info));
         assert!(hub.fallback.lock().unwrap().contains(&info));
         deny();
         assert_eq!(
-            hub.doc_keys("doc.state.row.").await.unwrap().len(),
+            hub.doc_list("doc.state.row.", 64).await.unwrap().len(),
             LIMIT + 1
         );
         // A second listing must never have attempted INFO.
         assert!(hub.conn.denials.take(&info));
         let q = Prefix::new("doc.state.none.").unwrap();
         assert_eq!(
-            hub.direct(&q, |name, _| Ok(name)).await.unwrap(),
+            hub.direct(&q, Beyond::Split, |name, _| Ok(name))
+                .await
+                .unwrap(),
             Some(vec![])
         );
     }
@@ -475,7 +566,8 @@ mod tests {
         assert_eq!(rows[0].value, Value::Null);
         assert_eq!(rows[1].value, json!(3));
         assert_eq!(rows.last().unwrap().value, json!(LIMIT));
-        assert_eq!(hub.doc_keys("doc.state.rows.102").await.unwrap().len(), 5);
+        let some = hub.doc_list("doc.state.rows.102", 4).await.unwrap();
+        assert_eq!(some.len(), 5);
 
         let large = json!("x".repeat(BYTES / 8));
         for i in 0..9 {
@@ -501,7 +593,7 @@ mod tests {
         };
         let whole = hub
             .conn
-            .batch(&subject, &[query.filter], at, &mut take)
+            .batch(&subject, &[query.filter], at, BYTES, &mut take)
             .await
             .unwrap();
         assert!(whole);

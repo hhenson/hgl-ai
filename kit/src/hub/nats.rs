@@ -194,6 +194,8 @@ pub struct NatsHub {
     clock: Arc<dyn Clock>,
     /// API subjects refused on this connection, each reported once.
     fallback: Mutex<BTreeSet<String>>,
+    /// How much a listing of names reads before it asks a reader.
+    names_bytes: Mutex<crate::settings::Count>,
     stores: tokio::sync::Mutex<HashMap<String, kv::Store>>,
     #[cfg(feature = "integration")]
     subject_reads: AtomicU64,
@@ -851,6 +853,7 @@ impl NatsHub {
             nkey: cred.public_key(),
             clock,
             fallback: Mutex::default(),
+            names_bytes: Mutex::new(direct::names_setting(settings::process_path().ok())),
             stores: tokio::sync::Mutex::default(),
             #[cfg(feature = "integration")]
             subject_reads: Default::default(),
@@ -1254,8 +1257,9 @@ impl NatsHub {
 
     /// Read the reader `reader` of `stream` until the last message says that none is left,
     /// or `visit` says it has what it wants. False where the read is not known to be whole
-    /// ([`Batches`]): the caller asks a new reader, or fails. Each batch is bounded in
-    /// time, so a hub that stops answering does not hold it (`kv_read::read`).
+    /// ([`Batches`]): the caller asks a new reader, or fails. The wait for each message is
+    /// bounded, so a hub that stops answering does not hold it (`kv_read::read`). A batch is
+    /// not: the hub reads the values of large documents to give their headers.
     async fn read_to_end(
         &self,
         reader: &PullConsumer,
@@ -1263,16 +1267,21 @@ impl NatsHub {
         what: &str,
         mut visit: impl FnMut(&jetstream::Message) -> bool,
     ) -> Result<bool> {
+        use tokio::time::timeout;
         let info = reader.cached_info();
         let mut batches = Batches::new(info.num_pending);
         let subject = format!("{API_PREFIX}.CONSUMER.MSG.NEXT.{stream}.{}", info.name);
         let conn = &self.conn;
+        let late = |_| conn.away(format!("{what}: no answer in {CONNECT_TIMEOUT:?}"));
         let read = async {
             while let Some(count) = batches.next() {
                 let batch = async {
                     let batch = reader.fetch().max_messages(count).messages();
-                    let mut batch = batch.await.map_err(|e| conn.failed(what, e))?;
-                    while let Some(m) = batch.next().await {
+                    let batch = timeout(CONNECT_TIMEOUT, batch).await.map_err(late)?;
+                    let mut batch = batch.map_err(|e| conn.failed(what, e))?;
+                    while let Some(m) =
+                        timeout(CONNECT_TIMEOUT, batch.next()).await.map_err(late)?
+                    {
                         let m = m.map_err(|e| conn.failed(what, e))?;
                         let info = m.info().map_err(|e| HubError::Invalid(e.to_string()))?;
                         if !batches.given(info.consumer_sequence, info.pending) {
@@ -1284,9 +1293,7 @@ impl NatsHub {
                     }
                     Ok(false)
                 };
-                let late = |_| conn.away(format!("{what}: no answer in {CONNECT_TIMEOUT:?}"));
-                let batch = tokio::time::timeout(CONNECT_TIMEOUT, batch).await;
-                if batch.map_err(late)?? {
+                if batch.await? {
                     return Ok(true);
                 }
                 batches.pulled();
@@ -3138,7 +3145,11 @@ impl Hub for NatsHub {
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         let query = direct::Prefix::new(prefix)?;
-        match self.direct(&query, |name, _| Ok(name)).await? {
+        // A batch brings each value too. A reader brings none, but the hub looks through
+        // the bucket to make it, so a small place is asked for in one batch (hgl-ai#8090).
+        let bytes = direct::names_bytes(&mut self.names_bytes.lock().unwrap());
+        let beyond = direct::Beyond::Leave(bytes);
+        match self.direct(&query, beyond, |name, _| Ok(name)).await? {
             Some(keys) => Ok(keys),
             None => self.consumer_keys(prefix, &query).await,
         }
@@ -3151,7 +3162,7 @@ impl Hub for NatsHub {
                 .map_err(|e| self.conn.failed("reading a document", e))?;
             doc_of(&name, &m.payload, m.sequence, m.time)
         };
-        match self.direct(&query, decode).await? {
+        match self.direct(&query, direct::Beyond::Split, decode).await? {
             Some(docs) => Ok(docs),
             None => super::read_list(self, self.consumer_keys(prefix, &query).await?, reads).await,
         }
@@ -3545,6 +3556,18 @@ mod tests {
             assert!((12000 + base..12000 + 2 * base).contains(&elapsed));
         }
         assert_eq!(starts[3].elapsed(), Duration::from_secs(12));
+    }
+
+    #[test]
+    fn a_bad_bound_of_a_listing_keeps_the_last_good_one() {
+        let dir = crate::testing::hub_process::OwnedDir::new("kit-names").unwrap();
+        let file = dir.path().join("host.toml");
+        let mut setting = direct::names_setting(Some(file.clone()));
+        assert_eq!(direct::names_bytes(&mut setting), 4 * 1024 * 1024);
+        for (text, bytes) in [("2000", 2000), ("0", 2000), ("4194305", 2000), ("1", 1)] {
+            std::fs::write(&file, format!("[kit]\nnames_bytes = {text}\n")).unwrap();
+            assert_eq!(direct::names_bytes(&mut setting), bytes, "{text}");
+        }
     }
 
     #[test]

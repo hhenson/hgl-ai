@@ -88,10 +88,22 @@ read rights. A narrower grant keeps its filtered reader.
 
 A wildcard matching over 1,024 subjects gets a 413. The kit asks for 4 MiB
 per batch. The server otherwise uses `max_pending` (64 MiB by default).
-At either limit the kit starts over with a `STREAM.INFO` subject list and
+At either limit `doc_list` starts over with a `STREAM.INFO` subject list and
 reads each piece at its `up_to_seq`. The bucket must retain those revisions.
 The stream creation time and connection generation must hold throughout.
 An incomplete batch is retried from scratch or fails.
+
+`doc_keys` needs no values. It takes the names from one batch where the place is small:
+at most 1,024 subjects and `[kit] names_bytes` of documents. Past either it starts over
+with a reader that gives headers only. The reader costs the hub a look through the bucket,
+which is why a small place does not use one.
+
+```toml
+[kit]
+names_bytes = 4194304   # the default; a whole number from 1 to 4194304
+```
+
+Each listing reads the setting again. A bad value keeps the last good one.
 
 When the server or the identity refuses batching, the kit warns once per
 refused subject and uses a consumer. A refusal of `STREAM.INFO` affects

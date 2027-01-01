@@ -876,6 +876,27 @@ async fn a_listing_whose_pull_ends_early_is_whole() {
     assert!(lost.load(Ordering::SeqCst));
 }
 
+/// So does one that left its first batch for a reader, as the place is large (hgl-ai#8090).
+#[tokio::test]
+async fn a_large_listing_whose_pull_ends_early_is_whole() {
+    let f = Nats::start().await;
+    let direct = f.connect("shelf").await;
+    let keys: Vec<_> = (0..7).map(|i| format!("doc.shelf.big.{i}")).collect();
+    for (i, key) in keys.iter().enumerate() {
+        let size = if i == 6 { 1000 } else { 900_000 };
+        let value = json!("x".repeat(size));
+        direct.doc_create(key, value).await.unwrap();
+    }
+    // Only a reader gives the size in place of the value.
+    let (url, lost) = line(f.hub.url(), "Nats-Msg-Size: 1002", None, Fault::End).await;
+    let key = f.hub.credential("shelf");
+    let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    assert_eq!(hub.doc_keys("doc.shelf.big.").await.unwrap(), keys);
+    assert!(lost.load(Ordering::SeqCst));
+}
+
 /// The end of a direct batch still names its last sequence when that reply was lost.
 #[tokio::test]
 async fn a_listing_whose_direct_batch_loses_its_last_key_is_whole() {
