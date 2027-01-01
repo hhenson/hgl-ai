@@ -186,10 +186,16 @@ fn a_send_back_of_an_earlier_head_takes_main_only_with_a_new_ready() {
     f.pushed(&r);
     assert_eq!((f.head(), f.merges()), (before, 0));
 
-    f.model(READY);
+    // The worker still has the old file: main comes in after it, for the build alone.
+    f.model(&format!("cp theirs ../../../seen; {READY}"));
     late["turn_id"] = LATER.into();
-    f.pushed(&f.turn(&late));
+    let r = f.turn(&late);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    assert_eq!(fs::read_to_string(f.root.join("seen")).unwrap(), "0\n");
     assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
+    let build = find(&r, "req.builder.run").unwrap();
+    assert_eq!(build["body"]["head"], json!(f.head()));
 }
 
 /// Review findings: a send-back that names no conflict.
