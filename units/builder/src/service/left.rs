@@ -52,6 +52,8 @@ struct Standing {
     dirs: Vec<PathBuf>,
     created_at: String,
     life: Value,
+    /// The present one, where tree has it on record. It is the same on each row of a place.
+    opening: Option<String>,
     in_use: bool,
     /// Each tree with the time at which it was made.
     trees: BTreeSet<String>,
@@ -84,6 +86,9 @@ fn standing(rows: &Value, host: &str) -> Result<BTreeMap<(String, u64), Standing
         }
         if !row["life"].is_null() {
             found.life = row["life"].clone();
+        }
+        if let Some(opening) = row["opening"].as_str() {
+            found.opening = Some(opening.to_owned());
         }
         found.in_use |= !row["user"].is_null();
     }
@@ -405,11 +410,14 @@ impl Worker {
             let ended = row["ended_at"].as_str().and_then(|at| at.parse().ok());
             let since = ended.or(closed).or_else(|| parse_stamp(&place.created_at));
             // The end tried each opening on record, and the place stands in none of them.
-            let opening = match reason == landing::UNOPENED {
+            let recorded = match reason == landing::UNOPENED {
                 true => None,
                 false => openings.get(&of).and_then(|o| o["id"].as_str()),
             };
-            // What the operator is shown and asks for: another life, tree or end is another.
+            // That of a build can be an earlier one than the place has now.
+            let opening = place.opening.as_deref().or(recorded);
+            // What the operator is shown and asks for: another life, opening,
+            // tree or end is another.
             // Under whatever ID and reason it was asked: another request could remove it twice.
             let mut plans = salvages.iter();
             let begun = plans.find(|(_, d)| begun(&d.value, &key, &place.life, opening));

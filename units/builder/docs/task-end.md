@@ -104,7 +104,7 @@ Where a directory cannot be read, or with a remote executor, the place is told a
 
 `hgl-ai build override tree-remove --left HOST --reason TEXT` asks for each place on the list by an `override tree-remove` of its own, one after the other, and tells what came of each.
 Tree saves what is not on the forge and refuses a place in use.
-The builder gives each listed place a name (`ask`), made of the place, its life, its last opening on record here, its trees and the end on record.
+The builder gives each listed place a name (`ask`), made of the place, its life, its opening, its trees and the end on record.
 The ID of a request has that name, a hash of what is asked with its reason, and a number.
 With such a request, once it holds the cleanup lock and the fence of the place, the builder judges the place again.
 It refuses if the list would not give that place that name any more: the task was opened again, a build is to use the place, or the place is another one.
@@ -113,9 +113,11 @@ State follows the forge: an opening that State has not read yet is not seen. Its
 
 Another process, as a bridge, can change the place after that look.
 Tree therefore gets what was judged, and checks it under its own lock.
-That is the opening, where a build has one on record here: a place that was opened since stays, in the same life too.
+That is the opening in tree's list: a place that was opened since stays, in the same life too.
+Where the list gives none, it is the last opening that a build has on record here.
 Without one, or where the end found the place in none of those on record, it is the life: a place of a later life stays.
-Tree lets a removed place be made again in the same life only after a `tree reopen` by hand (hgl-ai#7391).
+Tree lets a removed place be made again in the same life only after a `tree reopen` by hand.
+The life does not tell such a place apart, the opening does (hgl-ai#7391, hgl-ai#7756).
 
 After a request without an answer the command asks for no more, and names the request.
 The same command goes on with that request, as long as the place is listed as before and the reason is the same.
@@ -133,9 +135,11 @@ the path tree returns for saved work and finishes pending cleanup, keeping
 any artifacts still used by a successful build of main.
 
 For a task, the builder keeps new local checkouts of that place waiting while
-it reads the life, records the affected builds and asks tree to remove it.
-It passes the listed life, including zero, and leaves it out when tree cannot
-tell the life. This lets tree keep a damaged place whole.
+it reads the opening and the life, records the affected builds and asks tree to
+remove it. It passes the listed opening. Without one it passes the life,
+including zero, and leaves it out when tree cannot tell the life. This lets
+tree keep a damaged place whole. The salvage journal keeps that choice, and a
+request that comes again makes no other.
 
 If someone manually reopens the task in the same life between the builder's
 last look and removal, tree can remove the reopened place, unless it was

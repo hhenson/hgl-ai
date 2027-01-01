@@ -11,8 +11,9 @@ pub(super) struct Pending {
 }
 
 pub trait Admin: Send + Sync + 'static {
-    fn life(&self, _key: &str) -> Result<Option<u64>> {
-        Ok(None)
+    /// Tree's row of the place `key`, with its `life` and `opening`. Null where there is none.
+    fn row(&self, _key: &str) -> Result<Value> {
+        Ok(Value::Null)
     }
     fn remove_place(&self, key: &str, id: &str, life: Option<u64>) -> Result<Value>;
     /// [`Self::remove_place`], if the place is still in `opening` when tree has its lock.
@@ -23,13 +24,11 @@ pub trait Admin: Send + Sync + 'static {
 }
 
 impl Admin for Lane {
-    fn life(&self, key: &str) -> Result<Option<u64>> {
+    fn row(&self, key: &str) -> Result<Value> {
         let list = self.listed()?;
-        let rows = list.as_array().context("invalid tree list")?;
-        Ok(rows
-            .iter()
-            .find(|row| row["key"] == key)
-            .and_then(|row| row["life"].as_u64()))
+        let mut rows = list.as_array().context("invalid tree list")?.iter();
+        let row = rows.find(|row| row["key"] == key);
+        Ok(row.cloned().unwrap_or_default())
     }
 
     fn remove_place(&self, key: &str, id: &str, life: Option<u64>) -> Result<Value> {
@@ -41,7 +40,8 @@ impl Admin for Lane {
         } else if key.split('=').count() == 3 {
             // No life to give tree for a retired or damaged place. A
             // checkout may have appeared while the plan was being saved.
-            ensure!(self.life(key)?.is_none(), "{key} now has a life, ask again");
+            let life = self.row(key)?["life"].as_u64();
+            ensure!(life.is_none(), "{key} now has a life, ask again");
         }
         self.tree("remove", &args, None)
     }
@@ -240,13 +240,16 @@ impl Worker {
                     plan["target"] = self.salvage_target(h, repo, issue).await?;
                     // The last look before the removal. Tree judges under its own lock
                     // whether the place is still the one that was seen here.
-                    if let Some(row) = self.check_left(h, key, id).await? {
-                        plan["life"] = row["life"].clone();
-                        plan["opening"] = row["opening"].clone();
-                    } else {
-                        let admin = self.admin.clone();
-                        let place = key.to_owned();
-                        plan["life"] = self.on_checkout(move || admin.life(&place)).await?.into();
+                    let row = match self.check_left(h, key, id).await? {
+                        Some(row) => row,
+                        None => {
+                            let admin = self.admin.clone();
+                            let place = key.to_owned();
+                            self.on_checkout(move || admin.row(&place)).await?
+                        }
+                    };
+                    for k in ["life", "opening"] {
+                        plan[k] = row[k].clone();
                     }
                 }
                 let revision = h
