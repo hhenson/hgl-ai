@@ -3163,7 +3163,9 @@ impl Hub for NatsHub {
         // A batch brings each value too. A reader brings none, but the hub looks through
         // the bucket to make it, so a small place is asked for in one batch (hgl-ai#8090).
         let bytes = direct::names_bytes(&mut self.names_bytes.lock().unwrap());
-        let readers = format!("{API_PREFIX}.CONSUMER.CREATE.{}", query.stream);
+        // Of this filter alone: the hub may refuse one reader of a bucket and not another.
+        let (stream, filter) = (&query.stream, &query.filter);
+        let readers = format!("{API_PREFIX}.CONSUMER.CREATE.{stream}.*.{filter}");
         let refused = self.fallback.lock().unwrap().contains(&readers);
         let beyond = match refused {
             true => direct::Beyond::Split,

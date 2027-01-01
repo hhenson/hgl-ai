@@ -98,6 +98,7 @@ reply. Where the reply is partial it drops what came and starts over with a read
 gives headers only. A 413 past 1,024 subjects brings no value. The reader costs the hub a
 look through the bucket, which is why a small place does not use one. An identity that is
 refused the reader goes on with the split reads of `doc_list`, which bring each value.
+The kit keeps that refusal for the connection and for the filter of that reader alone.
 
 `[kit] names_bytes` limits that first batch. The server also sends the value that crosses
 the limit, and a reply that ends with it is complete. So a large place can bring up to the

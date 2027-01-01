@@ -510,6 +510,30 @@ mod tests {
         assert!(hub.fallback.lock().unwrap().is_empty());
     }
 
+    /// What a listing under `place` notes where its reader is refused.
+    fn reader_of(place: &str) -> String {
+        format!("{API_PREFIX}.CONSUMER.CREATE.KV_doc_state.*.$KV.doc_state.{place}.>")
+    }
+
+    /// A reader refused for one filter leaves the others of the bucket theirs.
+    #[tokio::test]
+    async fn a_refused_reader_is_kept_to_its_filter() {
+        let (server, hub, store) = state(&[&reader_of("rows")]).await;
+        fill(&store).await;
+        let mut stream = server.admin().get_stream("KV_doc_state").await.unwrap();
+        let before = stream.info().await.unwrap().state.consumer_count;
+        let rows = hub.doc_keys("doc.state.rows.").await.unwrap();
+        assert_eq!(rows.len(), LIMIT - 1);
+        assert_eq!(stream.info().await.unwrap().state.consumer_count, before);
+        let refused = BTreeSet::from([reader_of("rows")]);
+        assert_eq!(*hub.fallback.lock().unwrap(), refused);
+
+        assert_eq!(hub.doc_keys("doc.state.big.").await.unwrap().len(), 9);
+        let after = stream.info().await.unwrap().state.consumer_count;
+        assert_eq!(after, before + 1, "the other prefix has a reader");
+        assert_eq!(*hub.fallback.lock().unwrap(), refused);
+    }
+
     /// An identity with the direct reads alone lists a large place as before, and one
     /// without `STREAM.INFO` too is told what it lacks (hgl-ai#8090).
     #[tokio::test]
@@ -519,7 +543,7 @@ mod tests {
         for denied in [create, pull] {
             let (_server, hub, store) = state(&[denied]).await;
             fill(&store).await;
-            let refused = format!("{API_PREFIX}.CONSUMER.CREATE.KV_doc_state");
+            let refused = BTreeSet::from(["rows", "big"].map(reader_of));
             // The second time no reader is asked for.
             for _ in 0..2 {
                 for (prefix, count) in LARGE {
@@ -528,7 +552,7 @@ mod tests {
                     assert!(keys.is_sorted(), "{prefix} without {denied}");
                 }
                 let fallback = hub.fallback.lock().unwrap().clone();
-                assert_eq!(fallback, BTreeSet::from([refused.clone()]));
+                assert_eq!(fallback, refused);
             }
         }
 
