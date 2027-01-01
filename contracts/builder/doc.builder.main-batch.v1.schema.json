@@ -64,7 +64,7 @@
       ]
     },
     "builds": {
-      "description": "Each recipe platform of each opted-in unit at head, once, each with a build id of its own. Never empty, no pair twice and no id twice (reader checks).",
+      "description": "Each recipe platform of each opted-in unit at head, once, each with a build id of its own. Never empty, no unit, platform and arch twice together, and no id twice (reader checks). Two units can share a platform and arch.",
       "type": "array",
       "items": {
         "type": "object",
@@ -91,7 +91,7 @@
       }
     },
     "place": {
-      "description": "Where the landing stands in EVT, and the boundary of the claiming builder's doc.builder.main-opt-in.v1 in the same EVT. Seq is greater than opted_in_after (reader check).",
+      "description": "Where the landing stands in EVT, and the stretch in the claiming builder's doc.builder.main-opt-in.v1 at the claim, in the same EVT. Seq is greater than opted_in_after and not greater than opted_in_through (reader check).",
       "type": "object",
       "properties": {
         "evt_created": {
@@ -105,12 +105,16 @@
         },
         "opted_in_after": {
           "$ref": "doc.builder.main-opt-in.v1.schema.json#/properties/after"
+        },
+        "opted_in_through": {
+          "$ref": "doc.builder.main-opt-in.v1.schema.json#/properties/through"
         }
       },
       "required": [
         "evt_created",
         "seq",
-        "opted_in_after"
+        "opted_in_after",
+        "opted_in_through"
       ]
     }
   },

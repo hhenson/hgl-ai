@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Level: the task's. doc.builder.main-opt-in.<host>.<repo>, the value: since which place in EVT the setting of this builder opts the repository in, each key part in key-token.v1. Only that builder writes it, when it sees the setting go on or off. Absent is off. See Automatic main runs after a landing.",
+  "description": "Level: the task's. doc.builder.main-opt-in.<host>.<repo>, the value: the stretch of EVT for which this builder saw its setting opt the repository in, each key part in key-token.v1. Only that builder writes it. A landing counts only where it stands after `after` and not after `through`. Absent is off. See Automatic main runs after a landing.",
   "type": "object",
   "properties": {
     "host": {
@@ -20,7 +20,11 @@
       "$ref": "../lander/evt.lander.landed.v1.schema.json#/properties/train_remaining/properties/created"
     },
     "after": {
-      "description": "The last place in EVT when the builder saw the setting on. Only a landing after it can start a batch.",
+      "description": "The last place in EVT when this stretch began.",
+      "$ref": "../lander/evt.lander.landed.v1.schema.json#/properties/train_remaining/properties/after"
+    },
+    "through": {
+      "description": "The last place in EVT that the builder took in while it saw the setting on. Never less than after (reader check).",
       "$ref": "../lander/evt.lander.landed.v1.schema.json#/properties/train_remaining/properties/after"
     }
   },
@@ -38,7 +42,8 @@
       },
       "required": [
         "evt_created",
-        "after"
+        "after",
+        "through"
       ]
     },
     {
@@ -50,6 +55,9 @@
           "enum": []
         },
         "after": {
+          "enum": []
+        },
+        "through": {
           "enum": []
         }
       }

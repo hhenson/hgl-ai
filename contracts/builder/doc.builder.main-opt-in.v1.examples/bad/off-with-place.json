@@ -3,5 +3,6 @@
   "repo": "demo",
   "state": "off",
   "evt_created": "2026-12-20T04:15:30.123456789Z",
-  "after": 5200
+  "after": 5200,
+  "through": 5240
 }

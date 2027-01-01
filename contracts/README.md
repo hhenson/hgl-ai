@@ -939,30 +939,36 @@ reserved names. Absent or empty is off, and that is the default. It is no sectio
 `doc.rules`, so a sender of `req.rules.set` cannot grant it. The builder that claims a
 batch goes by its own setting. The claim then authorizes exactly its builds on any host.
 
-**From when** the setting counts is a place in EVT, in the hub's order. Each builder keeps
-it in `doc.builder.main-opt-in.v1`, one for its host and the repository. It compares
-setting and document when it starts and when it reads its settings again, before it
-decides or settles any landing by them:
+**For which landings** the setting counts is a stretch of EVT, in the hub's order. Each
+builder keeps it in `doc.builder.main-opt-in.v1`, one for its host and the repository, and
+writes that at the revision it read. A landing counts only where it stands after `after`
+and not after `through`. The builder brings the document up to date before it decides or
+settles a landing of the repository:
 
-- On, and the document is absent, `off` or of another EVT: write `on` with the last place
-  in EVT now. Every landing up to there is decided: it starts nothing.
-- On, and the document is `on`: keep it, also when the list of units changes.
-- Off, and the document is `on`: write `off`. Turning it on again takes a new place.
+- **A new stretch:** `after` and `through` are both the last place in EVT now. The builder
+  writes one when the setting is on and the document is absent, `off` or of another EVT,
+  and when the setting is on again after this process saw it off.
+- **At its start,** with the setting and the document on: a landing of the repository after
+  `through` came while no builder here saw the setting on, so write a new stretch. With
+  none there, keep `after` and go on.
+- **While it sees the setting on,** it moves `through` up to the last place it has taken in.
+  A change of the units' list alone keeps the stretch.
+- **When it sees the setting off,** it moves `through` no more and writes `off`.
 
-A setting that goes off and on again while the builder is down was never off to it. Each
-builder decides for itself: one that is off settles no landing for another.
-
-If the document cannot be written, no new batch is claimed and no landing of the
-repository is settled.
-A landing that the hub stored again counts at the first place of its envelope ID, here
-and in the order below.
+If a write fails, the builder claims no new batch, settles no landing of the repository
+and tries again. So a failed `off` revives nothing, also after a restart: what landed
+since stands after `through`. The cost is that a landing while the builder is down counts
+for no batch of that host. The next landing, another opted-in host or the operator's
+request covers it. Each builder decides for itself: one that is off settles no landing for
+another. A landing that the hub stored again counts at the first place of its envelope ID,
+here and in the order below.
 
 **Evidence** is an `evt.lander.landed.v1` from the hub-authenticated `lander`, with any
 `mark`. `head` is its `merge.resulting_main`. `about.head` is the pull request's and
 never the one to build. Where `head` has its claim already, the builder resumes that and
 checks no more. Else, before it claims, it checks that:
 
-1. its setting lists units for `about.repo`, and the landing stands after the place in its
+1. its setting lists units for `about.repo`, and the landing stands in the stretch of its
    `doc.builder.main-opt-in.v1`, in the same EVT;
 2. no later landing of that repository is on the hub, by the hub's order;
 3. `head` is the tip or an ancestor of the configured primary's `refs/heads/main`. The
@@ -972,13 +978,13 @@ checks no more. Else, before it claims, it checks that:
 It then creates `doc.builder.main-batch.v1` under the repository and `head`, only if it
 is absent, with the landing whole, its place, and for each build an ID that no other row
 has. That one write is the claim, before any build record, event or work. It is never
-changed. The builder refuses a claim with a pair or an ID twice, before the write and on
-each read.
+changed. Before the write and on each read the builder refuses a claim that has the same
+unit, platform and arch twice, or an ID twice. Two units can share a platform pair.
 
 | Landing | Result |
 | --- | --- |
 | Repository not opted in | No claim, build record or event. |
-| Stands at or before the opt-in, also delivered again after it | No claim. Opting in revives no landing: the next one is the first that counts. |
+| Outside the stretch: before the opt-in, while off or while the builder was down, also delivered again later | No claim. Opting in revives no landing: the next one is the first that counts. |
 | Another repository | Nothing for this one. Each repository has its own setting and claims. |
 | Touches none of the listed units | A batch: `units` of the landing selects nothing, as a change outside a unit can break it. |
 | A later landing is on the hub | No claim. The later one decides. |
