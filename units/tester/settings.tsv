@@ -1,0 +1,2 @@
+# unit	name	default	source	live	reason	reader
+tester	resources.short_wait_seconds	180	service	file	queue warning threshold in seconds when ordinary and short places are full; 0 disables it	tester/config:Builder
