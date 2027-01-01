@@ -1,5 +1,6 @@
 //! Reading `doc.rules.v2` for the watcher: every limit comes from here, and none is kept
-//! in code (design/v3/3-contracts.md, watcher card).
+//! in code but the contract's defaults for the size of a bucket (design/v3/3-contracts.md,
+//! watcher card).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -119,6 +120,7 @@ impl Rules {
             "idle_intake_controller",
             "idle_intake_owner",
             "disk_alert_every",
+            "bucket_alert_every",
             "scheduler_stale",
             "schedule_missed",
             "restart_hold",
@@ -241,6 +243,53 @@ pub struct StallLimitsRaw {
     pub unbound_work: Option<String>,
     pub bound_after_task: Option<String>,
     pub round_end_owed: Option<String>,
+    #[serde(default)]
+    bucket_keys: PerUnit,
+    #[serde(default)]
+    bucket_gb: PerUnit,
+    bucket_alert_every: Option<String>,
+}
+
+/// A limit for all units, and the values of named ones.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct PerUnit {
+    #[serde(default, deserialize_with = "optional_positive_u32")]
+    all: Option<u32>,
+    #[serde(default)]
+    units: BTreeMap<String, PositiveU32>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+struct PositiveU32(#[serde(deserialize_with = "positive_u32")] u32);
+
+impl PerUnit {
+    fn of(&self, unit: &str) -> Option<u32> {
+        self.units.get(unit).map(|n| n.0)
+    }
+}
+
+/// The defaults are those of the contract, `contracts/README.md`, "The size of a bucket".
+impl StallLimitsRaw {
+    /// The most keys that the bucket of `unit` may have.
+    pub fn bucket_keys(&self, unit: &str) -> u64 {
+        let rows = &self.bucket_keys;
+        rows.of(unit).or(rows.all).unwrap_or(150_000).into()
+    }
+
+    /// The most decimal GB that the bucket of `unit` may have. `all` is not for `state`.
+    pub fn bucket_gb(&self, unit: &str) -> u64 {
+        let rows = &self.bucket_gb;
+        let other = match unit {
+            "state" => 40,
+            _ => rows.all.unwrap_or(10),
+        };
+        rows.of(unit).unwrap_or(other).into()
+    }
+
+    pub fn bucket_alert_every(&self) -> TimeDelta {
+        let set = self.bucket_alert_every.as_deref().and_then(parse_duration);
+        set.unwrap_or(TimeDelta::days(1))
+    }
 }
 
 /// Resolved stall limits from `doc.rules.v2`. Absent rows mean no limit is set.

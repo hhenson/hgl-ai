@@ -1,3 +1,6 @@
+watcher	stall_limits.bucket_alert_every	1d	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.bucket_alert_every
+watcher	stall_limits.bucket_gb	10; state 40	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.bucket_gb
+watcher	stall_limits.bucket_keys	150000	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.bucket_keys
 watcher	watcher.largest	5	rules	yes	rules: doc.rules.v2	doc.rules.v2#watcher.largest
 watcher	watcher.placements	host file, else empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#watcher.placements
 watcher	watcher.reopen_after	30s	rules	yes	rules: doc.rules.v2	doc.rules.v2#watcher.reopen_after

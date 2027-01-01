@@ -339,3 +339,89 @@ async fn live_tick_stalls_dedup_restart_raised_limits_and_cli() {
     let parts = watcher_hub.doc_keys("doc.watcher.ledger.").await.unwrap();
     assert!(parts.is_empty(), "{parts:?}");
 }
+
+/// The watcher with the rights of its `unit.toml` and no others: `alive.v1` gives it the
+/// size of another unit's bucket. A unit without a bucket, in the layout or not, is no fault.
+#[tokio::test]
+async fn the_size_of_a_units_bucket_is_read_and_reported_by_the_rights_of_alive() {
+    let own = (
+        "unit.toml".to_owned(),
+        include_str!("../unit.toml").to_owned(),
+    );
+    let layout = Layout::built().unwrap().with_units(&[own]).unwrap();
+    let identities = ["watcher", "scheduler", "rules", "forge", "deploy"];
+    let live = LaidOut::start(&layout, &identities).await;
+    let dir = OwnedDir::new("watcher").unwrap();
+    let cred = dir.path().join("watcher.creds");
+    fs::write(&cred, live.credential("watcher").render()).unwrap();
+    let settings = dir.path().join("settings.toml");
+    let hub = format!(
+        "[watcher.hub]\nurl = {:?}\ncredential = {cred:?}\n",
+        live.url()
+    );
+    fs::write(&settings, hub).unwrap();
+    let command = || {
+        let mut c = Command::new(program());
+        c.env("HGL_AI_HOST_FILE", &settings);
+        c
+    };
+    let connect = async |who: &str| live.connect(who, Arc::new(UtcClock)).await.unwrap();
+
+    let rules = json!({"stall_limits": {"bucket_keys": {"units": {"forge": 2}}}});
+    let rules_hub = connect("rules").await;
+    rules_hub
+        .doc_create("doc.rules.rules", rules)
+        .await
+        .unwrap();
+    let now = utc_stamp(chrono::Utc::now());
+    let row = json!({
+        "installed": "a".repeat(40), "last_round": now, "state": "idle",
+        "failed": {}, "seconds": {}, "since_us": 0
+    });
+    let units = json!({"forge": row, "rules": row, "cli": row, "install": row});
+    let report = json!({"running_version": "1", "updated_at": now, "units": units});
+    let deploy = connect("deploy").await;
+    deploy
+        .doc_create("doc.deploy.host.host-a", report)
+        .await
+        .unwrap();
+    let forge = connect("forge").await;
+    for n in 0..3 {
+        let name = format!("doc.forge.thing.{n}");
+        let made = forge.doc_create(&name, json!({})).await.unwrap();
+        if n == 0 {
+            forge.doc_delete(&name, made).await.unwrap();
+        }
+    }
+
+    // An array alone says that each bucket was read.
+    let check = command().args(["--json", "check"]).output().unwrap();
+    assert_eq!(check.status.code(), Some(1), "{check:?}");
+    let found: Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(found.as_array().map(Vec::len), Some(1), "{found}");
+
+    let watcher = connect("watcher").await;
+    let kinds = ["evt.watcher.stall".to_owned()];
+    let mut stalls = watcher.consume("watch-test", &kinds).await.unwrap();
+    let _daemon = Daemon(command().arg("serve").spawn().unwrap());
+    let tick = json!({
+        "schedule": "watch", "seq": 1, "due": now,
+        "not_after": utc_stamp(chrono::Utc::now() + chrono::TimeDelta::minutes(5)),
+    });
+    let tick = Draft::new("evt.scheduler.tick", tick).id("tick-buckets-1");
+    connect("scheduler").await.publish(tick).await.unwrap();
+    // test-sleeps: exception: generous hang guard around live stall event wait
+    let delivery = tokio::time::timeout(Duration::from_secs(30), stalls.next())
+        .await
+        .expect("timed out waiting for evt.watcher.stall")
+        .unwrap()
+        .unwrap();
+    delivery.ack().await.unwrap();
+    let msg = delivery.message.unwrap();
+    assert_eq!(msg.env.v, 8);
+    assert!(schema::accepts("evt.watcher.stall.v8", &msg.body));
+    assert_eq!(msg.body["unit"], "forge");
+    // The deleted one counts while the hub keeps its marker.
+    assert_eq!(msg.body["keys"], 3);
+    assert_eq!(msg.body["limit"], json!({"name": "bucket_keys", "keys": 2}));
+}

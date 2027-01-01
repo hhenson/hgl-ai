@@ -1,6 +1,7 @@
 //! The v3 watcher unit (`units/watcher/`): looks for what is stuck and publishes
 //! `evt.watcher.stall`.
 
+pub mod buckets;
 pub mod checks;
 pub mod command;
 pub mod disk;

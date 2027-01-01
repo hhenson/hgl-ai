@@ -2,12 +2,14 @@
 
 The v3 watcher unit (`hgl-ai#2399`, card **watcher** in `design/v3/3-contracts.md`): looks
 for what is stuck and publishes `evt.watcher.stall`. It never acts on a stall and keeps
-no limit in its code.
+no limit in its code, but for the contract's defaults for the size of a bucket.
 
-- **Provides:** `evt.watcher.stall.v2`, `evt.watcher.stall.v4` and `evt.watcher.stall.v6`.
+- **Provides:** `evt.watcher.stall.v2`, `evt.watcher.stall.v4`, `evt.watcher.stall.v6` and
+  `evt.watcher.stall.v8`.
 - **Consumes:** `evt.bridge.turn.v2` and `.v3`, `evt.scheduler.tick.v1`, `doc.scheduler.heartbeat.v1`, `doc.rules.v2`,
   `doc.state.task.v1`, `doc.state.pr.v1`, `doc.state.seat.v2`, `doc.state.host.v1`,
-  `doc.state.host.v2`, `doc.state.unit.v1`, `doc.deploy.host.v1`.
+  `doc.state.host.v2`, `doc.state.unit.v1`, `doc.deploy.host.v1`, and `alive.v1`
+  for the right to the state of each unit's bucket.
 - **Commands:** `hgl-ai watcher serve`, `hgl-ai watcher check [--json]`,
   `hgl-ai watcher health`, `hgl-ai watcher override <skip|unskip> ...`.
 
@@ -94,6 +96,28 @@ Advancing the acknowledgement floor, draining the backlog, or recreating the dur
 ends that wait. A stall reports the service, the current count of unsettled events,
 and when the wait was first observed.
 
+## The size of a bucket
+
+A tick of the watcher reads how many keys, messages and bytes each unit's bucket has, where
+an hour has passed since the last read (`src/buckets.rs`, hgl-ai#8073). The units are those
+that a deployment report has as installed, and those with an open incident. A new unit needs
+no change here. The limits, their defaults and the contract are in `contracts/README.md`,
+"The size of a bucket".
+
+It comes after the other checks of the tick. The buckets are read one after another, each
+request with a limit of 2 seconds. A bucket that cannot be read is named by the service's
+health and the log, and gives no stall and ends none. `watcher check` reads the sizes at once, also
+within the hour. Where it cannot read each, as through a relay, it returns an error with
+`bucket_check_error` beside `stalls`.
+
+A command unit has no bucket and is left out. One that the hub's layout does not name, as
+`install`, is asked for, and the hub refuses it: that is no fault, and the log says so. A
+new unit whose rights are not applied yet looks the same.
+
+**Before this version runs:** State (hgl-ai#8101) and the notifier (hgl-ai#8100) read
+`evt.watcher.stall.v8`, the rules have an `urgent` row for `bucket_size` (hgl-ai#8131), and
+the hub's layout is applied with `alive.v1` in this unit's `consumes`.
+
 ## Two instances
 
 Two instances may run at once, as when one takes over from another. A tick goes to one of
@@ -104,9 +128,10 @@ ledger as it is then, and is not stuck. What one leaves owed the other sends, un
 id.
 
 Both instances must support the same ledger and outbox. For the transition to or
-from stall v6, stop every running watcher and confirm each has exited before
+from stall v6 or v8, stop every running watcher and confirm each has exited before
 starting the other version. A pre-v6 instance can discard turn history, clear
-an active crossing or send an owed v6 report as v2. Before going back, drain the
+an active crossing or send an owed v6 report as v2. A pre-v8 instance does the same with
+an incident and a report of a bucket's size. Before going back, drain the
 outbox as below. Keep the existing durable and ledger on upgrade.
 
 ## Turns at the time limit

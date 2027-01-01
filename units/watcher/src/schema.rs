@@ -11,10 +11,13 @@ use serde_json::Value;
 static SCHEMAS: LazyLock<Mutex<Schemas>> = LazyLock::new(|| Mutex::new(Schemas::built()));
 
 /// Whether `value` passes the contract `id`, such as `evt.watcher.stall.v2`, whose second
-/// token names the unit that owns it. An unknown contract accepts nothing.
+/// token names the unit that owns it, or `alive.v1`, which is of none. An unknown contract
+/// accepts nothing.
 pub fn accepts(id: &str, value: &Value) -> bool {
-    let Some(unit) = id.split('.').nth(1) else {
-        return false;
+    let unit = match id.split('.').collect::<Vec<_>>()[..] {
+        [_, _] => "common",
+        [_, unit, ..] => unit,
+        _ => return false,
     };
     let file = format!("contracts/{unit}/{id}.schema.json");
     SCHEMAS

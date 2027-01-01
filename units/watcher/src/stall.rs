@@ -37,7 +37,7 @@ pub struct Stall {
     pub key: String,
     /// For `not_run_wait` target `gate`: work ids named in this stall.
     pub gate_ids: Vec<String>,
-    /// Optional repeat cadence while active (`disk`, `unread_inbox`).
+    /// Optional repeat cadence while active (`disk`, `unread_inbox`, `bucket_size`).
     pub repeat_every: Option<TimeDelta>,
     /// Optional severity tag (`disk`: `"low"` / `"critical"`): a change re-reports.
     pub level_tag: Option<String>,
@@ -66,6 +66,7 @@ impl Stall {
 /// Choose the version by kind, including for events recovered from the outbox.
 pub(crate) fn contract(body: &Value) -> (&'static str, u32) {
     match body["kind"].as_str() {
+        Some("bucket_size") => ("evt.watcher.stall.v8", 8),
         Some("turns_at_limit") => ("evt.watcher.stall.v6", 6),
         Some("reader_stopped") => ("evt.watcher.stall.v4", 4),
         _ => ("evt.watcher.stall.v2", 2),
