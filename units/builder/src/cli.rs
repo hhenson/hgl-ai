@@ -169,8 +169,9 @@ list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM]
      [--host HOST] [--purpose PURPOSE] [--limit N]
                                        the builds; with --limit the N newest, newest first
 speed [UNIT] [--repo REPO] [--unit UNIT] [--platform PLATFORM] [--limit N]
-                                       times of passed builds, and how much of it each
-                                       waited, compiled and ran; with --limit the N newest
+                                       times of passed builds alone, and in total from the
+                                       ask: what of that total each waited, compiled and
+                                       ran; with --limit the N newest
 change REPO#N                          each build and test run of a change: what it waited,
                                        compiled and ran, its steps, and a cold or warm tree
 log BUILD [--step STEP] [--bytes FROM-TO]  the log of a step, first of one that failed
@@ -1452,8 +1453,14 @@ pub(crate) async fn client(
                     median_ms: stats.median_ms,
                     p90_ms: stats.p90_ms,
                     max_ms: stats.max_ms,
-                    parts: [&stats.waited, &stats.compiled, &stats.ran, &stats.unknown]
-                        .map(|part| part.as_ref().map(|p| (p.median_ms, p.p90_ms, p.count))),
+                    parts: [
+                        &stats.total,
+                        &stats.waited,
+                        &stats.compiled,
+                        &stats.ran,
+                        &stats.unknown,
+                    ]
+                    .map(|part| part.as_ref().map(|p| (p.median_ms, p.p90_ms, p.count))),
                     hosts: stats.hosts.clone(),
                 })
                 .collect();
@@ -1768,6 +1775,10 @@ struct Stats {
     p90_ms: Option<u64>,
     #[serde(skip)]
     max_ms: Option<u64>,
+    /// From the ask to the end, which the parts below split. The times above are of the
+    /// build alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total: Option<Part>,
     #[serde(skip_serializing_if = "Option::is_none")]
     waited: Option<Part>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1796,6 +1807,7 @@ fn summarize(runs: &[(Summary, Split)]) -> Stats {
         median_ms: all.map(|(median, ..)| median),
         p90_ms: all.map(|(_, p90, _)| p90),
         max_ms: all.map(|(.., longest)| longest),
+        total: part(|s| s.total_ms),
         waited: part(|s| s.waited_ms),
         compiled: part(|s| s.compiled_ms),
         ran: part(|s| s.ran_ms),

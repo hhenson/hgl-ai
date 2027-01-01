@@ -90,6 +90,8 @@ the full figures and refusal details.
 those builds but the nightly ones: the split of its time, a `cold` or `warm` tree, and of
 each step the wall and processor time and the wait at the step pool (#8243). N is either
 number: `doc.state.pr` ties the two.
+`speed` names two times: *build* is the wall time of the build alone, without its queue
+(`median_ms`, `p90_ms`), and *total* is from the ask to the end. The split is of the total.
 `speed` and `change` read the records alone. Each moment from the ask to the end counts
 once, under the first that holds:
 - *compiled*: a step runs that passed, built a Cargo artifact or missed in the C++ cache,
@@ -103,7 +105,8 @@ once, under the first that holds:
   and the clean-up, which the record does not tell apart.
 
 A record gives no split, but its total, where it lacks the place of a step: an old one, one
-with a step of several attempts or that met a limit, and a run with `times`. Such figures
+with a step of several attempts or that met a limit, a run with `times`, and one that the
+tester shortened to fit a message. Such figures
 are left out (`-`), and a sum or a percentile says how many records it is of. A reused
 result only waited. A gate of several pull requests is found under the one that it names.
 A run has no tree state.
