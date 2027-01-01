@@ -135,6 +135,8 @@ struct Answer {
     by: String,
     task: Value,
     means: Means,
+    /// Why it is [`Means::Unproven`].
+    unproven: Option<String>,
     /// The ask that has to end before an `assign` that gives up is taken: it needs every
     /// other wait to be over with no result ([`replies::given_up`]).
     after: Option<String>,
@@ -391,13 +393,14 @@ impl View {
                         continue;
                     }
                     let selector = if work::closes(msg) { of } else { ask };
-                    if let Some(means) = answers(bus, value, selector, msg).await? {
+                    if let Some((means, unproven)) = answers(bus, value, selector, msg).await? {
                         found.push(Answer {
                             note: note.note.id.clone(),
                             at: note.at(),
                             by: note.by(&self.rules)?,
                             task: dispatch::task(msg),
                             means,
+                            unproven,
                             after: None,
                         });
                     }
@@ -519,9 +522,10 @@ impl View {
                 )
             }
             Some(answer) => format!(
-                "{wait}. Note {} answers it, but the records of the builder and the tester do \
-                 not prove that it is of that work, so it ends nothing. If that stays: {end}",
-                answer.note
+                "{wait}. Note {} answers it, but the records do not prove that it is of that \
+                 work, so it ends nothing: {}. If that stays: {end}",
+                answer.note,
+                answer.unproven.as_deref().unwrap_or("no reason is known")
             ),
         }
     }
@@ -1092,25 +1096,31 @@ fn merge(row: &mut Value, more: Value) {
 }
 
 /// Whether `msg`, which waits at the seat of `value`, ends `ask` there, as the seat's bridge
-/// judges it ([`bound::Bound`]). None: it does not speak of it.
-async fn answers(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<Option<Means>> {
+/// judges it ([`bound::Bound`]), and where its reply is not proven, why. None: it does not
+/// speak of it.
+async fn answers(
+    bus: &Bus,
+    value: &Value,
+    ask: &Value,
+    msg: &Message,
+) -> Result<Option<(Means, Option<String>)>> {
     if dispatch::closes(value, ask, msg) {
-        return Ok(Some(Means::Ends));
+        return Ok(Some((Means::Ends, None)));
     }
     if dispatch::assigns(value, msg) {
         let given_up = replies::fruitless(bus, value, ask).await;
-        return Ok(given_up.then_some(Means::GivesUp));
+        return Ok(given_up.then_some((Means::GivesUp, None)));
     }
-    if !replies::candidate(&bus.senders, value, ask, msg) {
-        return Ok(None);
-    }
-    match replies::prove(bus, value, ask, msg).await {
-        Ok(Some(_)) => Ok(Some(Means::Ends)),
-        Ok(None) => Ok(Some(Means::Unproven)),
-        Err(error) if outage::away(&error) => Err(error),
+    let why = match replies::weigh(bus, value, ask, msg).await {
+        Ok(replies::Weighed::Proven(_)) => return Ok(Some((Means::Ends, None))),
+        Ok(replies::Weighed::Unrelated) => return Ok(None),
+        Ok(replies::Weighed::Refused(why)) => why.to_string(),
+        Err(error) if outage::away(&error) => return Err(error),
+        Err(error) if error.is::<replies::Pending>() => error.to_string(),
         // A record that cannot be read proves nothing.
-        Err(_) => Ok(Some(Means::Unproven)),
-    }
+        Err(_) => refusals::UNREAD.into(),
+    };
+    Ok(Some((Means::Unproven, Some(why))))
 }
 
 /// A note that waits, with what the hub holds of it.
@@ -1331,6 +1341,7 @@ pub(super) async fn look(
         senders: Senders::built().map_err(anyhow::Error::msg)?,
         link: None,
     };
+    replies::snapshot(&bus);
     let mut history = History::default();
     let wanted = filter.seat.as_ref();
     let tail = hub.events_tail().await?.seq;
@@ -1552,11 +1563,19 @@ mod tests {
             self.look_args(&[]).await
         }
 
+        async fn look_at(&self, hub: Arc<dyn Hub>) -> Done {
+            self.look_by(hub, &Filter::parse(&[]).unwrap()).await
+        }
+
+        async fn look_by(&self, hub: Arc<dyn Hub>, filter: &Filter) -> Done {
+            let contracts = Contracts::open(&["../../contracts".into()]).unwrap();
+            look(&hub, contracts, filter, None).await.unwrap()
+        }
+
         async fn look_args(&mut self, args: &[&str]) -> Done {
             let filter = Filter::parse(args).unwrap();
             let hub = self.p.connect("operator");
-            let contracts = Contracts::open(&["../../contracts".into()]).unwrap();
-            let done = look(&hub, contracts, &filter, None).await.unwrap();
+            let done = self.look_by(hub, &filter).await;
             let mut argv: Vec<&str> = args.to_vec();
             argv.push("--json");
             let record = json!({"args":argv,"exit":0,"result":done.value});
@@ -2850,5 +2869,228 @@ mod tests {
             "{}",
             fleet_waiting.text
         );
+    }
+
+    /// The hub of `inner`, which counts what is asked of it and cannot read `unread`.
+    struct Counted {
+        inner: Arc<dyn Hub>,
+        unread: Option<String>,
+        /// The lists by prefix, and the reads by document.
+        lists: Mutex<Vec<String>>,
+        gets: Mutex<BTreeMap<String, usize>>,
+        /// The reads of documents under way, and the most there were.
+        now: Mutex<(usize, usize)>,
+    }
+
+    impl Counted {
+        fn new(inner: Arc<dyn Hub>, unread: Option<String>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                unread,
+                lists: Default::default(),
+                gets: Default::default(),
+                now: Default::default(),
+            })
+        }
+
+        fn lists_of(&self, prefix: &str) -> usize {
+            let lists = self.lists.lock().unwrap();
+            lists.iter().filter(|of| *of == prefix).count()
+        }
+
+        fn gets_of(&self, name: &str) -> usize {
+            self.gets.lock().unwrap().get(name).copied().unwrap_or(0)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Hub for Counted {
+        fn identity(&self) -> &str {
+            self.inner.identity()
+        }
+        fn host(&self) -> Option<&str> {
+            self.inner.host()
+        }
+        fn clock(&self) -> Arc<dyn Clock> {
+            self.inner.clock()
+        }
+        async fn publish(&self, _: Draft) -> kit::hub::Result<kit::SendReceipt> {
+            unimplemented!()
+        }
+        async fn send_note(&self, _: &str, _: Draft) -> kit::hub::Result<kit::SendReceipt> {
+            unimplemented!()
+        }
+        async fn send_note_to(&self, _: &Seat, _: Draft) -> kit::hub::Result<kit::SendReceipt> {
+            unimplemented!()
+        }
+        async fn request(&self, _: Draft, _: Time) -> kit::hub::Result<kit::Answer> {
+            unimplemented!()
+        }
+        async fn requests(&self, _: &str) -> kit::hub::Result<kit::Deliveries> {
+            unimplemented!()
+        }
+        async fn pass(&self, _: &Message, _: &str) -> kit::hub::Result<kit::SendReceipt> {
+            unimplemented!()
+        }
+        async fn answer(&self, _: &Message, _: Value) -> kit::hub::Result<()> {
+            unimplemented!()
+        }
+        async fn consume(&self, _: &str, _: &[String]) -> kit::hub::Result<kit::Deliveries> {
+            unimplemented!()
+        }
+        async fn settled(&self, _: &str, _: &str, _: &kit::Place) -> kit::hub::Result<bool> {
+            unimplemented!()
+        }
+        async fn doc_get_at(&self, _: &str, _: Revision) -> kit::hub::Result<Option<Doc>> {
+            unimplemented!()
+        }
+        async fn doc_create(&self, _: &str, _: Value) -> kit::hub::Result<Revision> {
+            unimplemented!()
+        }
+        async fn doc_update(&self, _: &str, _: Value, _: Revision) -> kit::hub::Result<Revision> {
+            unimplemented!()
+        }
+        async fn doc_watch(&self, _: &str) -> kit::hub::Result<kit::Revisions> {
+            unimplemented!()
+        }
+        async fn fetch(&self, id: &str) -> kit::hub::Result<Option<Message>> {
+            self.inner.fetch(id).await
+        }
+        async fn events_tail(&self) -> kit::hub::Result<kit::Place> {
+            self.inner.events_tail().await
+        }
+        async fn event_next(
+            &self,
+            filters: &[String],
+            after: &kit::Place,
+            through: &kit::Place,
+        ) -> kit::hub::Result<kit::EventStep> {
+            self.inner.event_next(filters, after, through).await
+        }
+        async fn doc_keys(&self, prefix: &str) -> kit::hub::Result<Vec<String>> {
+            self.lists.lock().unwrap().push(prefix.into());
+            self.inner.doc_keys(prefix).await
+        }
+        async fn doc_get(&self, name: &str) -> kit::hub::Result<Option<Doc>> {
+            *self.gets.lock().unwrap().entry(name.into()).or_default() += 1;
+            {
+                let mut now = self.now.lock().unwrap();
+                now.0 += 1;
+                now.1 = now.1.max(now.0);
+            }
+            tokio::task::yield_now().await;
+            let doc = self.inner.doc_get(name).await;
+            self.now.lock().unwrap().0 -= 1;
+            if self.unread.as_deref() == Some(name) {
+                return Err(kit::HubError::Invalid("private text".into()));
+            }
+            doc
+        }
+    }
+
+    const BUILDS: &str = "doc.builder.build.";
+
+    /// As many authors as waited in hgl-ai#8325, each with an `assign` behind a build that
+    /// was stopped, beside a long history: the history is listed and read once for all.
+    #[tokio::test(start_paused = true)]
+    async fn many_waits_share_one_bounded_read_of_the_records() {
+        const AUTHORS: u64 = 25;
+        const HISTORY: u64 = 200;
+        let rig = Rig::new().await;
+        rig.alive("one").await;
+        for issue in 1..=AUTHORS {
+            let seat = worker("impl", issue);
+            let (ask, id) = (format!("a-{issue}"), format!("20261217-000000-{issue:06}"));
+            let (row, _, mut record) = Rig::build(&seat, &ask, &id);
+            record["status"] = json!("stopped");
+            rig.recorded(record).await;
+            rig.bound("impl", issue, "one", json!({ "asks": [row] }))
+                .await;
+            let assign = Draft::new("note.assign", json!({"text":"work"}));
+            let note = format!("assign-{issue}");
+            rig.sent("coordinator", seat, &note, task(issue), assign)
+                .await;
+        }
+        let old = |n: u64| format!("20261216-000000-{n:06}");
+        for n in 0..HISTORY {
+            let (_, _, record) = Rig::build(&worker("impl", 99), &format!("old-{n}"), &old(n));
+            rig.recorded(record).await;
+        }
+        let hub = Counted::new(rig.p.connect("operator"), None);
+        let done = rig.look_at(hub.clone()).await;
+        for issue in 1..=AUTHORS {
+            // No wait keeps the `assign`: its own ends the last one.
+            assert_ne!(note(&done, &format!("assign-{issue}"))["waits"], "wait");
+        }
+        assert_eq!(hub.lists_of(BUILDS), 1);
+        for n in 0..HISTORY {
+            assert_eq!(hub.gets_of(&format!("{BUILDS}{}", old(n))), 1, "{n}");
+        }
+        let most = hub.now.lock().unwrap().1;
+        assert!((2..=DOC_READS).contains(&most), "{most}");
+
+        // One of them that cannot be read proves nothing of any wait, and is not asked for
+        // again at each.
+        let bad = format!("{BUILDS}{}", old(7));
+        let hub = Counted::new(rig.p.connect("operator"), Some(bad.clone()));
+        let done = rig.look_at(hub.clone()).await;
+        for issue in 1..=AUTHORS {
+            assert_eq!(note(&done, &format!("assign-{issue}"))["waits"], "wait");
+        }
+        assert_eq!((hub.lists_of(BUILDS), hub.gets_of(&bad)), (2, 2));
+        assert!(!done.text.contains("private text"), "{}", done.text);
+    }
+
+    /// Each wait says why its own reply is refused, also where the record cannot be read,
+    /// and no longer once the reply is proven.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_says_why_its_reply_is_not_proven() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let (gone, other, unread) = (BUILD, "20261217-000000-000002", "20261217-000000-000003");
+        let mut late = Value::Null;
+        for (issue, ask, id) in [(41, "a-1", gone), (42, "a-2", other), (43, "a-3", unread)] {
+            let seat = worker("impl", issue);
+            let (row, summary, mut record) = Rig::build(&seat, ask, id);
+            rig.bound("impl", issue, "one", json!({ "asks": [row] }))
+                .await;
+            rig.replied(&seat, ask, &format!("reply-{issue}"), summary)
+                .await;
+            if issue == 41 {
+                late = record;
+                continue;
+            }
+            if issue == 42 {
+                record["host"] = json!("build-b");
+            }
+            rig.recorded(record).await;
+        }
+        let bad = format!("{BUILDS}{unread}");
+        let hub = Counted::new(rig.p.connect("operator"), Some(bad.clone()));
+        let done = rig.look_at(hub).await;
+        for (id, why) in [
+            (
+                "reply-41",
+                format!("so it ends nothing: the build has no valid record (build {gone})."),
+            ),
+            (
+                "reply-42",
+                format!("the note differs from the build's record (build {other})."),
+            ),
+            (
+                "reply-43",
+                format!("so it ends nothing: {}.", refusals::UNREAD),
+            ),
+        ] {
+            let text = text_of(&done, id);
+            assert!(text.contains(&why), "{text}");
+            assert!(text.contains("bridge end wait"), "{text}");
+        }
+        assert!(!done.text.contains("private text"), "{}", done.text);
+
+        rig.recorded(late).await;
+        let done = rig.look().await;
+        assert_ne!(note(&done, "reply-41")["waits"], "wait");
+        assert!(!done.text.contains("has no valid record"), "{}", done.text);
     }
 }
