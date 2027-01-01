@@ -1423,6 +1423,10 @@ fn context_with(j: &Job, limits: &Limits, elsewhere: &BTreeMap<u64, String>, s: 
         if matches!(e["kind"].as_str(), Some("note.build" | "note.test")) && item.matched.is_some()
         {
             let _ = writeln!(s, "{}", crate::note_send::work_result(item));
+            if item.note["body"]["status"] == "not-run" {
+                let why = item.note["body"]["reason"].as_str().unwrap_or("not stated");
+                let _ = writeln!(s, "{}", crate::run_build::not_run(why));
+            }
             if let Some(line) = elsewhere.get(&item.seq) {
                 let _ = writeln!(s, "{line}");
             }

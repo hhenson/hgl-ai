@@ -717,6 +717,7 @@ pub(crate) fn work_result(item: &Item) -> String {
     let status = match body["status"].as_str() {
         Some("pass") => "passed",
         Some("fail") => "failed",
+        Some("not-run") => "did not run",
         _ => "have unknown status",
     };
     let work = &result[if test { "test" } else { "build" }];
