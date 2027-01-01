@@ -107,7 +107,9 @@ if hgl-ai note send --kind ready --headline Sooner. --body done >no-ready 2>&1; 
     assert!(again.contains(id) && again.contains("fail"), "{again}");
     let prompt = said("prompt");
     assert!(prompt.contains(&format!("run-build` is {id}")), "{prompt}");
-    // Without tests it is another ask, of the build steps alone.
+    // Without tests it is another ask, of the build steps alone. The builder would take it
+    // without `steps` too, but could then leave out one whose `paths` the change does not
+    // touch. `test` is absent, as an empty list is refused.
     f.author_text("hgl-ai roles run-build >ack");
     let mut req = req;
     req["turn_id"] = json!("20261219T120000Z-host-a-impl-demo-12-1-3");
