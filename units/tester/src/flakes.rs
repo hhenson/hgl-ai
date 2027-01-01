@@ -36,7 +36,9 @@ impl Sample {
             .steps
             .iter()
             .filter(|st| {
-                matches!(st.status, StepStatus::Pass | StepStatus::Fail) && name_ok(&st.name)
+                st.carried_from.is_none()
+                    && matches!(st.status, StepStatus::Pass | StepStatus::Fail)
+                    && name_ok(&st.name)
             })
             .map(|st| (st.name.clone(), st.status == StepStatus::Pass && st.flaky))
             .collect();
@@ -219,6 +221,13 @@ mod tests {
             StepSummary::new("blocked", StepStatus::NotRun),
         ];
         let sample = Sample::of(&run, Sample::ended(&run).unwrap()).unwrap();
+        run.steps[0].carried_from = Some("first".into());
+        assert!(
+            !Sample::of(&run, sample.ended)
+                .unwrap()
+                .steps
+                .contains_key("unit")
+        );
         run.reused = Some(Reused {
             from: run.id.clone(),
             host: run.host.clone(),
