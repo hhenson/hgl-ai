@@ -29,7 +29,7 @@ Every other page follows from these. Each is short enough to check by looking.
 | **V1. One job, one unit.** | A unit is one directory with its own manifest, lock file, recipe, version and artifact. It does one job. |
 | **V2. One writer for each fact.** | Every event, document and file has exactly one unit that writes it. A request or a note is addressed to one unit or seat, whose contract lists who may send it. The hub's permissions enforce both. A role's events are formed by **roles** and published by its bridge: the hub knows the bridge, and the bridge checks the role. |
 | **V3. Units meet only at contracts.** | A contract is a message, a document, a command or a file, with a schema and examples. No unit links another unit's code. |
-| **V4. Two layers under a unit, no more.** | A unit builds against the contracts and the kit, at published versions. Nothing else of ours is under it. |
+| **V4. Code has one home.** | What one unit needs lives in that unit. What two or more need lives once, in a library that lists its users. A unit or a library builds against the contracts and the libraries that list it, by path in its own tree, and against nothing else of ours. A library owns no fact: no contract, no hub identity, no process, no settings file. |
 | **V5. A contract grows, it does not change.** | Inside a major version a contract only gains optional parts, and a reader ignores what it does not know. A break is a new major version, served beside the old one until the last reader has moved. |
 | **V6. One change, one unit.** | A feature is a list of changes, one for each unit it affects, in dependency order. No change crosses units. |
 | **V7. A unit's gate builds and tests that unit only.** | On the platforms that unit runs on, against the contracts and not against other units' code. |
@@ -154,10 +154,14 @@ flowchart BT
     Kit[kit<br/>hub client, settings, health] --> Contracts[contracts<br/>schemas and examples]
     Unit[any unit] --> Kit
     Unit --> Contracts
+    Unit --> Lib[a library<br/>that lists the unit]
+    Lib --> Contracts
     Checks[checks<br/>the repository's own rules] --> Contracts
 ```
 
-That is the whole build-time graph. Its depth is two, for every unit.
+That is the whole build-time graph (V4).
+The kit is the library whose list is every unit.
+A library may list another library as a user, and never in a circle.
 
 ## The units
 
@@ -654,7 +658,8 @@ who reviews what.
 
 ## Dependencies
 
-**Build time.** A unit depends on the contracts and the kit and nothing else of ours (V4).
+**Build time.** A unit depends on the contracts and the libraries that list it, the kit
+among them, and nothing else of ours (V4).
 The kit depends on the contracts for two things: the envelope every message carries, and
 the shapes that the way out has for every unit.
 

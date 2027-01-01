@@ -75,5 +75,5 @@ The first units cut out record the time, the processor time and the peak memory 
 gates, against the targets of [page 5](5-build-and-change.md#targets). A unit whose gate
 is still slow because of compiling or memory is reported to the owner with its figures.
 
-Units share no code, only contracts (V3). So the language of one unit can be looked at
+Units meet only at contracts (V3). So the language of one unit can be looked at
 again later without a change to any other unit.

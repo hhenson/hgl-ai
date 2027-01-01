@@ -88,7 +88,7 @@ The twelve rules of v3 trace as follows.
 
 | Rule of v3 | Serves |
 | --- | --- |
-| V1 one job, one unit. V4 two layers under a unit. | O8: code that reads one way. |
+| V1 one job, one unit. V4 code has one home. | O8: code that reads one way. |
 | V2 one writer for each fact. | O8: no two settings or commands disagree. O3 and O4: the hub refuses the wrong writer. |
 | V3 units meet only at contracts. V5 a contract grows. | O6: an interface names a result. O2: an upgrade loses nothing. |
 | V6 one change, one unit. V7 a unit's gate is that unit. | O8: "A change to hgl-ai lands as easily as a change to any other repository". Today its gate is 21 to 49 minutes (page 1). |

@@ -54,7 +54,8 @@ The owner asked for this on 2026-12-18:
    with one job, its own build, its own version and its own artifact. Each fact has one
    writer.
 4. **Units meet only at contracts:** messages, documents and commands with a schema and
-   examples. Under every unit there are two layers, the contracts and a small kit.
+   examples. Code that two or more units need lives once, in a library that lists its
+   users. The kit is the library of every unit.
 5. **One change, one unit.** A feature is a contract change, then one change for each unit
    it affects, each gated alone on the platforms that unit runs on.
 6. **The language is Rust.** Every unit is written in it. The smaller units are expected
