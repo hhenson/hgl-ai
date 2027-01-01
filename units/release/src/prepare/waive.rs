@@ -2,7 +2,7 @@
 //! writing the run. A redelivery can finish that write or recognize it by the step's id.
 
 use anyhow::Result;
-use hgl_ai_kit::{Hub, clock::utc_stamp, hub::Revision, way::Changed};
+use hgl_ai_kit::{Hub, HubError, clock::utc_stamp, hub::Revision, way::Changed};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -11,6 +11,7 @@ use crate::{
     list::{Entry, Rehearsal},
     plan,
     run::{self, Run, State, StepState},
+    waits::{self, REHEARSAL, Waits},
 };
 
 #[derive(Clone, Copy)]
@@ -20,7 +21,13 @@ pub enum Waiver<'a> {
 }
 
 impl Waiver<'_> {
-    pub(crate) fn steps(self, r: &Entry, run: &Run) -> Result<Vec<String>, String> {
+    /// `waits`: what the run waits for. `None`: it cannot be read, so no dry run on the tag counts.
+    pub(crate) fn steps(
+        self,
+        r: &Entry,
+        run: &Run,
+        waits: Option<&Waits>,
+    ) -> Result<Vec<String>, String> {
         match self {
             Self::Publish(head) => {
                 if run.state != State::Preparing
@@ -38,7 +45,7 @@ impl Waiver<'_> {
                 let mut steps = Vec::new();
                 for step in &run.steps {
                     let eligible = matches!(step.name.as_str(), "proof" | "reviews" | "blockers")
-                        || (step.name == "rehearsal" && r.rehearsal == Rehearsal::Branch);
+                        || (step.name == REHEARSAL && r.rehearsal == Rehearsal::Branch);
                     if eligible && matches!(step.state, StepState::Open | StepState::Stopped) {
                         steps.push(step.name.clone());
                     }
@@ -70,10 +77,11 @@ impl Waiver<'_> {
                 {
                     return Err("the release must be abandoned".into());
                 }
+                let on_tag = waits.is_some_and(|w| w.is_rehearsed_on_tag(r));
                 let next = plan::after(r).into_iter().find(|s| match s.name.as_str() {
                     RECHECK => false,
-                    // A branch waiver cannot fulfill a newly required tag rehearsal.
-                    "rehearsal" => run.step(&s.name).is_none_or(|s| s.state != StepState::Done),
+                    // Nothing of the branch fulfills a newly required tag rehearsal.
+                    REHEARSAL => !run.done(REHEARSAL) || !on_tag,
                     _ => !run.done(&s.name),
                 });
                 if !step.starts_with("check-")
@@ -152,20 +160,25 @@ impl Preparer {
         let Ok(run) = doc.run else {
             return Ok(Err("the release run cannot be read".into()));
         };
+        let waits = match waits::of(hub, &run).await {
+            Ok(held) => Some(held.waits),
+            Err(e) if e.is::<HubError>() => return Err(e),
+            Err(_) => None,
+        };
+        let steps = || {
+            let r = self.released(repo)?;
+            waiver.steps(r, &run, waits.as_ref())
+        };
         let (mut saved, revision) = match pending {
             Some((saved, revision)) => {
                 // The release list may have changed between deliveries.
-                if saved.at == doc.revision {
-                    let current = self.released(repo).and_then(|r| waiver.steps(r, &run));
-                    if current.as_ref() != Ok(&saved.steps) {
-                        return Ok(Err("the release no longer permits this override".into()));
-                    }
+                if saved.at == doc.revision && steps().as_ref() != Ok(&saved.steps) {
+                    return Ok(Err("the release no longer permits this override".into()));
                 }
                 (saved, revision)
             }
             None => {
-                let steps = self.released(repo).and_then(|r| waiver.steps(r, &run));
-                let steps = match steps {
+                let steps = match steps() {
                     Ok(steps) => steps,
                     Err(why) => return Ok(Err(why)),
                 };
