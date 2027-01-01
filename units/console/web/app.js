@@ -152,10 +152,10 @@ const way = (row) =>
   h("span", { class: "way", role: "img", "aria-label": row.part === null ? "Its place on the way is not stated" : `Part ${row.part + 1} of ${model.WAY.length}: ${model.WAY[row.part]}` },
     model.WAY.map((_, i) => h("i", { class: row.part === null || i > row.part ? null : i < row.part ? "done" : "on" })));
 
-/** What a person does about a task. Why one is blocked is in no document: its issue may say it. */
+/** What a person does about a task, or where to look for a missing reason. */
 const asksFor = (row) => [
   row.act ? h("small", null, row.act) : null,
-  row.blocked ? h("small", null, "Why is not stated here", row.issue ? [", see ", a(row.issue, "its issue")] : "") : null,
+  row.blocked && !row.detail ? h("small", null, "Why is not stated here", row.issue ? [", see ", a(row.issue, "its issue")] : "") : null,
 ];
 
 const taskRow = (row) =>

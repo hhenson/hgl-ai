@@ -242,9 +242,11 @@ async fn a_stopped_answer_survives_a_clear_and_a_bridge_restart_for_that_boot() 
     h.state("stopped", None).await;
     h.change(rules(json!([]))).await;
     let place = h.send("later").await;
-    let running_before = h.events("evt.bridge.seat").len();
     h.p.hub
-        .until(|hub| messages(hub, "evt.bridge.seat").len() > running_before)
+        .until(|hub| {
+            let notes = messages(hub, "evt.bridge.note");
+            notes.iter().any(|m| m.body["note"] == "later")
+        })
         .await;
     running.stop().await.unwrap();
     let n = h.events("evt.bridge.seat").len();

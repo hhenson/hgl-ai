@@ -302,9 +302,13 @@ struct Pieces<'a> {
     once: bool,
     /// A placed Ready may only copy a verified local file.
     local_only: bool,
+    /// Holds the recipe, which then comes first, to the request before any other file.
+    check: Option<RecipeCheck<'a>>,
     #[cfg(unix)]
     reported: BTreeSet<String>,
 }
+
+type RecipeCheck<'a> = Box<dyn Fn(&Path) -> Result<()> + Send + Sync + 'a>;
 
 impl<'a> Pieces<'a> {
     fn of(hub: &'a dyn Hub, lane: &'a Lane, build: &'a Value) -> Self {
@@ -317,6 +321,7 @@ impl<'a> Pieces<'a> {
             taken: None,
             once: false,
             local_only: false,
+            check: None,
             #[cfg(unix)]
             reported: BTreeSet::new(),
         }
@@ -540,6 +545,74 @@ fn inventory(build: &Value) -> Result<Vec<&str>> {
         .collect()
 }
 
+/// Give `recipe` a step for each of `names` that it lacks and whose program is in the
+/// pack's `tests/`, which `packed` knows. The driver refuses a name that has neither.
+fn add_packed(
+    recipe: &mut Recipe,
+    names: &[String],
+    packed: impl Fn(&str) -> bool,
+) -> Result<BTreeSet<String>> {
+    let mut added = BTreeSet::new();
+    let known: BTreeSet<_> = recipe.steps.iter().map(|s| s.name.clone()).collect();
+    for name in names {
+        if known.contains(name)
+            || !crate::recipe::name_ok(name)
+            || !(packed(name) || (cfg!(windows) && packed(&format!("{name}.exe"))))
+        {
+            continue;
+        }
+        let run = if cfg!(windows) {
+            format!("./tests/{name}")
+        } else {
+            format!("tests/{name}")
+        };
+        recipe
+            .steps
+            .push(serde_json::from_value(json!({"name":name,"run":run}))?);
+        added.insert(name.clone());
+    }
+    Ok(added)
+}
+
+/// Whether the recipe at `path`, with the programs that `b` lists, has the tests that `r`
+/// names. What is wrong with them needs no other file (hgl-ai#7431).
+fn check_named(r: &Value, b: &Value, names: &[String], path: &Path) -> Result<()> {
+    // The pack goes to the same volume. One that ignores case finds a program under
+    // another spelling, as the look at the unpacked files will.
+    let any_case = path.with_file_name("TESTS.TOML").try_exists()?;
+    check_listed(r, b, names, path, any_case)
+}
+
+fn check_listed(r: &Value, b: &Value, names: &[String], path: &Path, any_case: bool) -> Result<()> {
+    let text = crate::recipe::read(path).context("unusable packed tests.toml")?;
+    let mut recipe = Recipe::parse(&text)?;
+    check_owner(&recipe, r)?;
+    let spelled = |path: &str| match any_case {
+        true => path.to_lowercase(),
+        false => path.to_owned(),
+    };
+    let listed: BTreeSet<_> = inventory(b)?.into_iter().map(spelled).collect();
+    add_packed(&mut recipe, names, |file| {
+        listed.contains(&format!("artifacts/pack/tests/{file}"))
+    })?;
+    let platform = crate::build::Platform::current().context("unknown tester platform")?;
+    let opts = driver::Options {
+        release: r["kind"] == "release",
+        only: Some(names.to_vec()),
+        trigger: trigger(r)?,
+        ..Default::default()
+    };
+    Ok(driver::check_names(&recipe, platform, &opts)?)
+}
+
+fn trigger(r: &Value) -> Result<driver::Trigger> {
+    let asked = r.get("worktree_trigger").cloned();
+    Ok(asked
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default())
+}
+
 async fn fetch(
     mut pieces: Pieces<'_>,
     dest: &Path,
@@ -548,7 +621,10 @@ async fn fetch(
     send: &tokio::sync::watch::Sender<Value>,
 ) -> Result<u64> {
     let build = pieces.build;
-    let items = inventory(build)?;
+    let mut items = inventory(build)?;
+    if pieces.check.is_some() {
+        items.sort_by_key(|path| *path != TESTS);
+    }
     let most = u64::from(pieces.lane.figures().build_artifacts_gib) << 30;
     fetch_paths(&mut pieces, dest, inputs, cancel, send, &items, most).await
 }
@@ -659,6 +735,11 @@ async fn fetch_paths(
                 break hash.finalize().into();
             }
         };
+        if path == TESTS
+            && let Some(check) = &pieces.check
+        {
+            check(&target)?;
+        }
         inputs.insert(target, digest);
     }
     ensure!(inputs.len() > initial_files, "empty artifact");
@@ -828,6 +909,9 @@ impl Lane {
     pub fn figures(&self) -> Figures {
         self.in_force_now().figures.clone()
     }
+    pub(crate) fn progress_rate(&self) -> tokio::sync::watch::Receiver<u32> {
+        self.followed.progress_rate()
+    }
     /// The figures in force, for those who ask the running service.
     pub fn figures_check(&self) -> hgl_ai_kit::Check {
         let now = self.in_force_now();
@@ -896,9 +980,9 @@ impl Lane {
     }
     /// The steps of later runs reserve what these records show that theirs used, and judge
     /// short steps after a failure by their usual duration here.
-    pub(crate) fn learn(&self, runs: &[Value]) {
+    pub(crate) fn learn<'a>(&self, runs: impl IntoIterator<Item = &'a Value> + Clone) {
         if let Some(pool) = &self.admission {
-            pool.learn(peaks::Peaks::of(runs, &self.here));
+            pool.learn(peaks::Peaks::of(runs.clone(), &self.here));
         }
         self.step_times
             .lock()
@@ -1287,6 +1371,28 @@ impl Lane {
         let (host, step) = (&self.cfg.host, body["step"].as_str());
         crate::log::saved_redacted(&dir, id, host, step, body["bytes"].as_str())
     }
+    /// Keep `why`, which refuses the named tests of `r`, as the one log of the run, with a
+    /// name on each line. Its length is returned.
+    pub(crate) fn keep_refusal(&self, r: &Value, why: &str) -> Result<usize> {
+        const STEP: &str = "refusal";
+        let dir = self.attempt_dir(r)?.context("missing run directory")?;
+        let text = why
+            .replace("; ", "\n")
+            .replace(": ", ":\n")
+            .replace(", ", "\n")
+            + "\n";
+        let path = dir.join(format!("{STEP}.log"));
+        fs::write(&path, &text)?;
+        let mut row = crate::build::StepSummary::new(STEP, crate::build::StepStatus::NotRun);
+        row.log = Some(path.display().to_string());
+        row.log_bytes = text.len() as u64;
+        let status = json!({"v":r["v"],"id":r["id"],"repo":r["repo"],"host":self.cfg.host,
+            "platform":r["platform"],"executor":"local","status":"not-run",
+            "started_at":r["started_at"],"log_dir":dir.display().to_string(),"steps":[row]});
+        // The result itself has no such step, so only what finds a log names it.
+        crate::store::write_status(&dir, &serde_json::from_value(status)?)?;
+        Ok(text.len())
+    }
     pub(crate) fn attach_failure_logs(&self, r: &Value, body: &mut Value) {
         if let Ok(Some(dir)) = self.attempt_dir(r)
             && let Ok(id) = field(r, "id")
@@ -1383,8 +1489,15 @@ impl Lane {
         let tmp = base.join("scratch");
         let out = base.join("output");
         let mut inputs = BTreeMap::new();
+        let named = match diagnostic {
+            true => None,
+            false => crate::plan::selectors(r)?,
+        };
         let pieces = Pieces {
             local_only: crate::plan::placed_ready(r, b),
+            check: named.map(|names| -> RecipeCheck<'_> {
+                Box::new(move |path| check_named(r, b, &names, path))
+            }),
             ..Pieces::of(h, self, b)
         };
         let pack_left = if diagnostic {
@@ -1492,29 +1605,12 @@ impl Lane {
             recipe.steps.retain(|s| selected.contains(&s.name));
         }
         self.check_jobs(&recipe)?;
-        let mut build_only = BTreeSet::new();
-        if let Some(names) = &only {
-            for name in names {
-                if !recipe.steps.iter().any(|s| &s.name == name) {
-                    ensure!(
-                        crate::recipe::name_ok(name)
-                            && (pack.join("tests").join(name).is_file()
-                                || (cfg!(windows)
-                                    && pack.join("tests").join(format!("{name}.exe")).is_file())),
-                        "missing packed test"
-                    );
-                    let run = if cfg!(windows) {
-                        format!("./tests/{name}")
-                    } else {
-                        format!("tests/{name}")
-                    };
-                    recipe
-                        .steps
-                        .push(serde_json::from_value(json!({"name":name,"run":run}))?);
-                    build_only.insert(name.clone());
-                }
-            }
-        }
+        let build_only = match &only {
+            None => BTreeSet::new(),
+            Some(names) => add_packed(&mut recipe, names, |file| {
+                pack.join("tests").join(file).is_file()
+            })?,
+        };
         if self.admission.is_none() {
             self.in_force_now()
                 .rules
@@ -1563,12 +1659,7 @@ impl Lane {
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()?,
-            trigger: r
-                .get("worktree_trigger")
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()?
-                .unwrap_or_default(),
+            trigger: trigger(r)?,
             keep_going: r["kind"] == "release"
                 || r["asked"]["request"]["body"]["keep_going"] == true,
             after_failure,
@@ -1636,16 +1727,84 @@ impl Lane {
 const KEPT: usize = 100;
 /// In a run's directory: its result is sent, so its output can age out.
 const PUBLISHED: &str = "published";
+const DIAGNOSTIC: &str = "not-run-published";
 
 /// Whether a run outside a task has output here that cannot age out yet.
-pub(crate) fn unmarked(root: &Path, id: &str) -> bool {
+pub(crate) fn unmarked(root: &Path, id: &str) -> std::io::Result<bool> {
+    if check_build_id(id).is_err() {
+        return Ok(false);
+    }
     let dir = root.join("logs").join(id);
-    check_build_id(id).is_ok() && dir.is_dir() && !dir.join(PUBLISHED).is_file()
+    let metadata = match dir.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !metadata.is_dir() {
+        return Ok(false);
+    }
+    for marker in [PUBLISHED, DIAGNOSTIC] {
+        match dir.join(marker).symlink_metadata() {
+            Ok(meta) if meta.is_file() => return Ok(false),
+            Ok(_) => return Err(std::io::Error::other("invalid publication marker")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+/// A failed probe goes to the same per-run retry as an absent marker.
+/// Only errors listing the directory require another scan.
+pub(crate) fn unmarked_runs(root: &Path) -> std::io::Result<BTreeSet<String>> {
+    let entries = match fs::read_dir(root.join("logs")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(e),
+    };
+    let mut runs = BTreeSet::new();
+    for entry in entries {
+        if let Ok(id) = entry?.file_name().into_string()
+            && unmarked(root, &id).unwrap_or(true)
+        {
+            runs.insert(id);
+        }
+    }
+    Ok(runs)
 }
 
 /// Let the output of a published pass outside a task age out.
 pub(crate) fn age_out(root: &Path, id: &str) -> std::io::Result<()> {
-    fs::write(root.join("logs").join(id).join(PUBLISHED), b"")?;
+    fs::File::create_new(root.join("logs").join(id).join(PUBLISHED))?;
+    prune_logs(root, KEPT);
+    Ok(())
+}
+
+/// Only for a drained shared run with no verdict. Keep its summaries,
+/// step logs and output, including those of previous attempts.
+pub(crate) fn retire_copy(root: &Path, id: &str) -> Result<()> {
+    check_build_id(id)?;
+    let dir = root.join("logs").join(id);
+    let clear = |base: &Path| -> Result<()> {
+        for name in ["work", "scratch"] {
+            cleanup::task(&base.join(name))?;
+        }
+        Ok(())
+    };
+    clear(&dir)?;
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
+            && entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.strip_prefix("claim-"))
+                .is_some_and(|s| s.parse::<usize>().is_ok())
+        {
+            clear(&entry.path())?;
+        }
+    }
+    fs::File::create_new(dir.join(DIAGNOSTIC))?;
     prune_logs(root, KEPT);
     Ok(())
 }
@@ -1653,7 +1812,7 @@ pub(crate) fn age_out(root: &Path, id: &str) -> std::io::Result<()> {
 /// Ends the name of a run's directory that is being removed.
 const PRUNED: &str = ".pruned";
 
-/// Only published, successful runs outside a task can age out. The marker
+/// Published passes and diagnostics age out separately. The marker
 /// follows the last send so interrupted runs keep their evidence on restart.
 /// A stop can come between any two steps: the next prune goes on from there.
 pub fn prune_logs(root: &Path, keep: usize) {
@@ -1663,6 +1822,7 @@ pub fn prune_logs(root: &Path, keep: usize) {
     };
     let is_run = |id: &str| check_build_id(id).is_ok();
     let mut dirs = Vec::new();
+    let mut diagnostics = Vec::new();
     for e in rd.flatten() {
         let (name, path) = (e.file_name(), e.path());
         let Some(name) = name.to_str() else { continue };
@@ -1671,33 +1831,37 @@ pub fn prune_logs(root: &Path, keep: usize) {
         }
         if is_run(name) && path.join(PUBLISHED).is_file() {
             dirs.push(path);
+        } else if is_run(name) && path.join(DIAGNOSTIC).is_file() {
+            diagnostics.push(path);
         } else if name.strip_suffix(PRUNED).is_some_and(is_run) {
             remove_pruned(&path);
         }
     }
-    dirs.sort();
-    let n = dirs.len().saturating_sub(keep);
     let live = Live::new(&logs);
-    for dir in &dirs[..n] {
-        let Some(id) = dir.file_name().and_then(|id| id.to_str()) else {
-            continue;
-        };
-        let Ok(Some(_idle)) = live.try_idle(id) else {
-            continue;
-        };
-        let gone = |r: std::io::Result<()>| match r {
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-            Ok(()) => true,
-        };
-        // The next prune finds a run by its directory with the marker, so the directory
-        // goes last, and under another name first: a removal cut short can take the marker
-        // before the rest. Taking the lock made its file anew.
-        let pruned = logs.join(format!("{id}{PRUNED}"));
-        if gone(fs::remove_file(live.dir().join(id)))
-            && gone(fs::remove_file(root.join("index").join(id)))
-            && fs::rename(dir, &pruned).is_ok()
-        {
-            remove_pruned(&pruned);
+    for mut group in [dirs, diagnostics] {
+        group.sort();
+        let n = group.len().saturating_sub(keep);
+        for dir in &group[..n] {
+            let Some(id) = dir.file_name().and_then(|id| id.to_str()) else {
+                continue;
+            };
+            let Ok(Some(_idle)) = live.try_idle(id) else {
+                continue;
+            };
+            let gone = |r: std::io::Result<()>| match r {
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                Ok(()) => true,
+            };
+            // The next prune finds a run by its directory with the marker, so the directory
+            // goes last, and under another name first: a removal cut short can take the marker
+            // before the rest. Taking the lock made its file anew.
+            let pruned = logs.join(format!("{id}{PRUNED}"));
+            if gone(fs::remove_file(live.dir().join(id)))
+                && gone(fs::remove_file(root.join("index").join(id)))
+                && fs::rename(dir, &pruned).is_ok()
+            {
+                remove_pruned(&pruned);
+            }
         }
     }
 }
@@ -2060,6 +2224,47 @@ fn a_prune_that_was_cut_short_is_finished_by_the_next() {
     fs::create_dir_all(pruned.join("artifacts")).unwrap();
     prune_logs(root.path(), 100);
     assert!(!pruned.exists());
+}
+
+/// hgl-ai#7431
+#[test]
+fn the_check_before_the_fetch_finds_a_program_as_the_volume_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let recipe = dir.path().join("tests.toml");
+    fs::write(
+        &recipe,
+        "repo='demo'\nunit='kit'\n[[step]]\nname='unit'\nrun='unit'\n",
+    )
+    .unwrap();
+    let r = json!({"repo":"demo","unit":"kit","kind":"custom"});
+    let program = if cfg!(windows) { "Suite.EXE" } else { "Suite" };
+    let listed = [
+        format!("artifacts/pack/tests/{program}"),
+        "artifacts/pack/other".into(),
+    ];
+    let b = json!({"steps":[{"name":"pack","status":"pass","artifacts":listed}]});
+    let check = |names: &[&str], any_case| {
+        let names: Vec<_> = names.iter().map(|n| (*n).to_owned()).collect();
+        check_listed(&r, &b, &names, &recipe, any_case)
+    };
+    check(&["unit", "suite"], true).unwrap();
+    // What is told is certain: a name in another spelling is a step or is refused too.
+    for (any_case, wrong, here) in [
+        (true, "typo, other", "unit, suite"),
+        (false, "suite, typo, other", "unit"),
+    ] {
+        let e = check(&["suite", "typo", "other"], any_case).unwrap_err();
+        assert!(e.downcast_ref::<driver::NoPlan>().unwrap().invalid);
+        let e = e.to_string();
+        assert!(e.contains(&format!(": no step {wrong}; steps on ")), "{e}");
+        assert!(e.ends_with(&format!(": {here}")), "{e}");
+    }
+    // The volume itself is asked.
+    fs::write(dir.path().join("Probe"), "").unwrap();
+    let ignores_case = dir.path().join("probe").exists();
+    let names = ["suite".to_owned()];
+    let found = check_named(&r, &b, &names, &recipe).is_ok();
+    assert_eq!(found, ignores_case);
 }
 
 #[test]
@@ -2671,4 +2876,44 @@ mod piece_tests {
             check_asks(&asked, 2);
         }
     }
+}
+
+#[test]
+fn diagnostics_age_out_independently_of_passes_and_failures() {
+    let root = tempfile::tempdir().unwrap();
+    let logs = root.path().join("logs");
+    let dir = |n| logs.join(format!("20261218-17223{n}-9c04ee"));
+    for n in 0..4 {
+        std::fs::create_dir_all(dir(n)).unwrap();
+    }
+    age_out(root.path(), "20261218-172230-9c04ee").unwrap();
+    for n in 1..3 {
+        let claim = dir(n).join("claim-1");
+        std::fs::create_dir_all(claim.join("work")).unwrap();
+        std::fs::create_dir_all(claim.join("scratch")).unwrap();
+        std::fs::write(claim.join("summary"), b"diagnostic").unwrap();
+        retire_copy(root.path(), &format!("20261218-17223{n}-9c04ee")).unwrap();
+        assert!(!claim.join("work").exists() && !claim.join("scratch").exists());
+        assert!(claim.join("summary").exists());
+    }
+    prune_logs(root.path(), 1);
+    assert!(dir(0).exists() && !dir(1).exists() && dir(2).exists() && dir(3).exists());
+}
+
+#[test]
+fn a_failed_output_scan_or_probe_is_distinct_from_missing_output() {
+    let root = tempfile::tempdir().unwrap();
+    let logs = root.path().join("logs");
+    let id = "20261218-172230-9c04ee";
+    assert!(unmarked_runs(root.path()).unwrap().is_empty());
+    assert!(!unmarked(root.path(), id).unwrap());
+    fs::write(&logs, b"not a directory").unwrap();
+    assert!(unmarked_runs(root.path()).is_err());
+    fs::remove_file(&logs).unwrap();
+    let marker = logs.join(id).join(PUBLISHED);
+    fs::create_dir_all(&marker).unwrap();
+    assert!(unmarked(root.path(), id).is_err());
+    assert!(unmarked_runs(root.path()).unwrap().contains(id));
+    fs::remove_dir(marker).unwrap();
+    assert!(unmarked_runs(root.path()).unwrap().contains(id));
 }

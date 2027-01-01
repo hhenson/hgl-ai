@@ -96,7 +96,8 @@ check() {
 
 replace() {
     for dest in $files; do
-        tmp=$(/usr/bin/mktemp "$dest.XXXXXXXX")
+        tmp=$dest.deploy-next
+        /usr/bin/rm -f -- "$tmp"
         /usr/bin/install -m 0755 "$1/${dest##*/}" "$tmp"
         fsync "$tmp"
         /usr/bin/mv -fT "$tmp" "$dest"
@@ -138,8 +139,7 @@ deploy() {
     /usr/bin/cp -a "$active" "$next/old"
     match_set "$next/old" "$active"
     candidate=$(/usr/bin/cat "$next/commit")
-    /usr/bin/cp "$live/journal" "$next/journal"
-    printf 'install %s over %s\n' "$candidate" "$installed" >> "$next/journal"
+    printf 'install %s over %s\n' "$candidate" "$installed" > "$next/journal"
     sync_set "$next/old"
     sync_set "$next/new"
     fsync "$next/journal"
@@ -173,8 +173,7 @@ rollback() {
     match_set "$live/old" "$live/old"
     publish_phase "$live" rollback
     replace "$live/old"
-    /usr/bin/cp "$live/journal" "$live/restored"
-    printf 'rollback %s over %s\n' "$previous" "$installed" >> "$live/restored"
+    printf 'rollback %s over %s\n' "$previous" "$installed" > "$live/restored"
     fsync "$live/restored"
     /usr/bin/mv -Tf "$live/restored" "$live/journal"
     fsync "$live"

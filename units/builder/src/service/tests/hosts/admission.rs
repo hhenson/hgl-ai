@@ -191,6 +191,34 @@ async fn a_test_named_twice_is_refused_before_the_build_is_accepted() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn pinned_kept_compile_with_no_test_producer_is_routed_and_recorded() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    let h = site.h.as_ref();
+    let ask = placement::split_ask(h);
+    let dir = snapshot(&site, ask.body["base"].as_str().unwrap());
+    fs::write(
+        dir.join("repository"),
+        RECIPE.replace("unit='demo'", "unit='repository'"),
+    )
+    .unwrap();
+    assert_eq!(
+        site.worker.route(h, &ask).await.unwrap().as_deref(),
+        Some(LINUX)
+    );
+    site.worker.request(site.h.clone(), &ask).await.unwrap();
+    let row = get(h, FIRST).await.unwrap().value;
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+    assert_eq!(
+        row["reason"], "recipe: no test executable producer",
+        "{row}"
+    );
+    assert_eq!(row["published"], true);
+    assert!(site.worker.active.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn unknown_and_wrong_platform_steps_are_request_errors() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;

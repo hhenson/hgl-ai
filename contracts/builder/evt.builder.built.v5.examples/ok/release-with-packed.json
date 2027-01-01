@@ -1,0 +1,60 @@
+{
+  "env": {
+    "kind": "evt.builder.built",
+    "v": 5,
+    "sender": "builder.build-a",
+    "id": "built-main-release",
+    "time": "20261231T192000Z"
+  },
+  "body": {
+    "purpose": "main",
+    "batch": "main-20261231-06",
+    "repo": "demo",
+    "head": "1111111111111111111111111111111111111111",
+    "unit": "release",
+    "platform": "linux",
+    "arch": "x86_64",
+    "id": "20261231-192000-aa0007",
+    "host": "build-a",
+    "ask": "ask-main-release",
+    "main_head": "1111111111111111111111111111111111111111",
+    "steps": [
+      {
+        "name": "compile",
+        "status": "pass"
+      },
+      {
+        "name": "pr-check",
+        "status": "skipped",
+        "reason": "requires pull-request trigger"
+      }
+    ],
+    "status": "pass",
+    "checkout_sha": "1111111111111111111111111111111111111111",
+    "tree": "2222222222222222222222222222222222222222",
+    "recipe_rev": 4,
+    "handoff": {
+      "run": "20261231-193000-bb0005",
+      "test_plan": [
+        {
+          "name": "unit",
+          "status": "planned"
+        },
+        {
+          "name": "nightly",
+          "status": "skipped",
+          "reason": "requires nightly trigger"
+        }
+      ]
+    },
+    "packed": [
+      {
+        "unit": "cli",
+        "version": "1111111111111111111111111111111111111111",
+        "platform": "linux",
+        "arch": "x86_64",
+        "build": "20261231-191900-aa0008"
+      }
+    ]
+  }
+}

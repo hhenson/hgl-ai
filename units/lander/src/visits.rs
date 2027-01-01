@@ -413,8 +413,15 @@ pub struct Pull {
     task: Option<(u64, u64)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PULL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Pull {
     pub fn of(m: &Message) -> Option<(Name, Self)> {
+        #[cfg(test)]
+        PULL_CALLS.set(PULL_CALLS.get() + 1);
         let a = m.env.about.as_ref()?;
         if m.env.sender != "forge" || m.env.kind != PULLS {
             return None;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::exec::ArtifactLimit;
 use std::os::unix::fs::symlink;
 
 const RECIPE: &str = r#"
@@ -108,10 +109,17 @@ fn concurrent_miss_produces_once_and_damage_never_reaches_a_build() {
     let run = |name: &str| {
         let dest = root.path().join(name);
         both.wait();
-        store::obtain(&store, &key, &dest, 100, &Cancel::default(), |out| {
-            fs::write(out, b"good")?;
-            Ok(())
-        })
+        store::obtain(
+            &store,
+            &key,
+            &dest,
+            &ArtifactLimit::of(100),
+            &Cancel::default(),
+            |out| {
+                fs::write(out, b"good")?;
+                Ok(())
+            },
+        )
         .unwrap()
     };
     let (one, two) = std::thread::scope(|scope| {
@@ -127,10 +135,17 @@ fn concurrent_miss_produces_once_and_damage_never_reaches_a_build() {
     fs::remove_file(&kept).unwrap();
     fs::write(&kept, b"evil").unwrap();
     let next = root.path().join("next");
-    let (made, sum) = store::obtain(&store, &key, &next, 100, &Cancel::default(), |out| {
-        fs::write(out, b"good")?;
-        Ok(())
-    })
+    let (made, sum) = store::obtain(
+        &store,
+        &key,
+        &next,
+        &ArtifactLimit::of(100),
+        &Cancel::default(),
+        |out| {
+            fs::write(out, b"good")?;
+            Ok(())
+        },
+    )
     .unwrap();
     assert!(made);
     assert_eq!(one.1, sum);
@@ -145,17 +160,29 @@ fn failed_producer_leaves_no_entry_and_budget_discards_the_oldest_idle_copy() {
     let cancel = Cancel::default();
     let keys = ["a", "b", "c"].map(|c| c.repeat(64));
     assert!(
-        store::obtain(&store, &keys[0], &dest, 8, &cancel, |_| anyhow::bail!(
-            "failed"
-        ))
+        store::obtain(
+            &store,
+            &keys[0],
+            &dest,
+            &ArtifactLimit::of(8),
+            &cancel,
+            |_| anyhow::bail!("failed")
+        )
         .is_err()
     );
     assert!(!store.join(&keys[0]).exists());
     let make = |i: usize| {
-        store::obtain(&store, &keys[i], &dest, 8, &cancel, |out| {
-            fs::write(out, b"data")?;
-            Ok(())
-        })
+        store::obtain(
+            &store,
+            &keys[i],
+            &dest,
+            &ArtifactLimit::of(8),
+            &cancel,
+            |out| {
+                fs::write(out, b"data")?;
+                Ok(())
+            },
+        )
         .unwrap()
     };
     make(0);
@@ -177,10 +204,17 @@ fn busy_cache_entries_do_not_cost_this_build_its_copy() {
     let dest = root.path().join("out");
     let cancel = Cancel::default();
     let obtain = |key: &str, budget| {
-        store::obtain(&store, key, &dest, budget, &cancel, |out| {
-            fs::write(out, &key[..4])?;
-            Ok(())
-        })
+        store::obtain(
+            &store,
+            key,
+            &dest,
+            &ArtifactLimit::of(budget),
+            &cancel,
+            |out| {
+                fs::write(out, &key[..4])?;
+                Ok(())
+            },
+        )
         .unwrap()
     };
     let [a, b, c] = ["a", "b", "c"].map(|s| s.repeat(64));
@@ -219,6 +253,9 @@ fn tar_starts_at_output_and_refuses_links_and_excess_bytes() {
     fs::write(dir.join("lib.a"), b"abc").unwrap();
     archive::pack(base, "out", &tar, 2048).unwrap();
     let bytes = fs::read(&tar).unwrap();
+    let unpacked = base.join("unpacked");
+    archive::unpack(&tar, &unpacked).unwrap();
+    assert_eq!(fs::read(unpacked.join("lib.a")).unwrap(), b"abc");
     assert_eq!(bytes.len(), 2048);
     assert_eq!(&bytes[..6], b"lib.a\0");
     assert_eq!(&bytes[512..515], b"abc");
@@ -230,4 +267,57 @@ fn tar_starts_at_output_and_refuses_links_and_excess_bytes() {
     fs::remove_file(dir.join("link")).unwrap();
     fs::hard_link(dir.join("lib.a"), base.join("linked")).unwrap();
     assert!(archive::pack(base, "out", &tar, 8192).is_err());
+}
+
+#[test]
+fn pinned_inputs_and_build_needs_are_validated_together() {
+    let recipe = RECIPE
+        .replace(
+            "paths = [\"lib/**\"]",
+            "paths=[]\ngit='tool'\nlock='crate/Cargo.lock'",
+        )
+        .replace(
+            "name = \"compile\"",
+            "name='compile'\nneeds=['resource:support_lib/plain']",
+        );
+    assert!(crate::Recipe::parse(&recipe).is_err());
+    let text = format!(
+        "{recipe}\n[[git]]\nname='tool'\nrepo='example'\nrev='{}'\n",
+        "a".repeat(40)
+    );
+    let parsed = crate::Recipe::parse(&text).unwrap();
+    assert_eq!(
+        parsed.steps[0].needs()[0].to_string(),
+        "resource:support_lib/plain"
+    );
+    for invalid in [
+        text.replace("crate/", "../"),
+        text.replace("Cargo.lock", "Cargo.toml"),
+        text.replace("support_lib/plain", "support_lib/other"),
+        text.replace(
+            "support_lib/plain",
+            "support_lib/plain','resource:support_lib/plain",
+        ),
+        text.replace(&"a".repeat(40), "main"),
+    ] {
+        assert!(crate::Recipe::parse(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn smaller_live_budget_skips_retention_without_losing_the_build_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = ArtifactLimit::of(100);
+    let key = "a".repeat(64);
+    let dest = dir.path().join("artifact");
+    let store = dir.path().join("store");
+    let (made, _) = store::obtain(&store, &key, &dest, &budget, &Cancel::default(), |out| {
+        fs::write(out, b"tool")?;
+        budget.set(3);
+        Ok(())
+    })
+    .unwrap();
+    assert!(made);
+    assert_eq!(fs::read(dest).unwrap(), b"tool");
+    assert!(!store.join(key).exists());
 }

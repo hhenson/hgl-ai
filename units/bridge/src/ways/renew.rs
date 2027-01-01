@@ -597,6 +597,7 @@ impl<'a> Draw<'a> {
             for ask in list(&self.next, "asks") {
                 match replies::prove(self.bus, &self.next, ask, msg).await {
                     Ok(Some(_)) => push_id(&mut answers, &ask["id"]),
+                    Err(error) if error.is::<replies::Pending>() => {}
                     Ok(None) => {}
                     Err(error) if outage::away(&error) => return Err(error),
                     Err(error) => {
@@ -788,6 +789,16 @@ impl<'a> Draw<'a> {
         with["turn"] = turn.clone();
         let reads = self.reads(&with);
         if reads && !forced {
+            self.next = with;
+            return Ok(true);
+        }
+        // It is given back, and ended nothing. What a topic's control seat waits for again is
+        // that seat's to write, so there the turn stays for it.
+        if let Some(undo) = give_back::marked(&with)?.filter(|_| reads) {
+            if undo.parent.is_empty() {
+                give_back::reopen(self.bus, &with).await?;
+                give_back::take(&mut with)?;
+            }
             self.next = with;
             return Ok(true);
         }

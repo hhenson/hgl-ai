@@ -32,7 +32,8 @@ async fn a_running_turn_survives_an_outage() {
     h.check_loop(&mut running).await;
     hub.at(|point, value| point == SEAT && value.is_object());
     h.beat();
-    hub.stays(&h, 40).await;
+    // The injected hub clock passes the entire control seat lease.
+    hub.stays(&h, 122).await;
     h.again(&hub);
     h.check_loop(&mut running).await;
     // The hub went and came back while the turn had yet to reach roles.

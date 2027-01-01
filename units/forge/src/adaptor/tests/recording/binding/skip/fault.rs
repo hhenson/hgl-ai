@@ -22,6 +22,9 @@ pub(in super::super::super) struct Late {
 pub(in super::super::super) struct FailReads {
     pub hub: Arc<dyn Hub>,
     pub invalid: Option<&'static str>,
+    pub lose_create: Option<String>,
+    pub stream_failures: Mutex<VecDeque<bool>>,
+    pub listings: Mutex<Vec<String>>,
     pub reads: Mutex<VecDeque<String>>,
     /// For each next update of a document named here, whether its answer is lost.
     pub answers: Mutex<VecDeque<(String, bool)>>,
@@ -35,6 +38,9 @@ impl FailReads {
         Self {
             hub,
             invalid: None,
+            lose_create: None,
+            stream_failures: Default::default(),
+            listings: Default::default(),
             reads: Default::default(),
             answers: Default::default(),
             late: Default::default(),
@@ -147,7 +153,15 @@ impl Hub for FailReads {
     }
 
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
-        self.hub.doc_create(name, value).await
+        let revision = self.hub.doc_create(name, value).await?;
+        if self.lose_create.as_deref() == Some(name) {
+            self.failed.notify_one();
+            return Err(HubError::Unreachable {
+                url: "memory".into(),
+                reason: "lost create reply".into(),
+            });
+        }
+        Ok(revision)
     }
 
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
@@ -176,6 +190,9 @@ impl Hub for FailReads {
     }
 
     async fn stream_state(&self, of: &str) -> Result<StreamState> {
+        if self.stream_failures.lock().unwrap().pop_front() == Some(true) {
+            return Err(HubError::NoRoute(of.into()));
+        }
         self.hub.stream_state(of).await
     }
 
@@ -193,6 +210,17 @@ impl Hub for FailReads {
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        self.listings.lock().unwrap().push(prefix.to_owned());
+        {
+            let mut reads = self.reads.lock().unwrap();
+            if reads.front().is_some_and(|key| key == prefix) {
+                reads.pop_front();
+                return Err(HubError::Unreachable {
+                    url: "memory".into(),
+                    reason: "one failed listing".into(),
+                });
+            }
+        }
         self.hub.doc_keys(prefix).await
     }
 }

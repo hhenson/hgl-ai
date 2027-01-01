@@ -1,6 +1,15 @@
 use super::*;
 
 impl Lander {
+    /// Run exactly one service round with live admission and scripted peers.
+    #[cfg(feature = "integration")]
+    pub async fn exercise_round(&self, repo: &str) -> Result<()> {
+        let mut lane = Lane::new(repo.to_owned());
+        let (_, trouble) = self.round(&mut lane).await?;
+        ensure!(trouble.is_none(), "train round failed: {trouble:?}");
+        Ok(())
+    }
+
     /// Run one look in an isolated workspace without dispatch.
     #[cfg(feature = "integration")]
     pub async fn preview_train(&self, repo: &str) -> Result<Vec<Staged>> {

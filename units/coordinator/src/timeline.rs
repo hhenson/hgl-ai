@@ -142,12 +142,10 @@ pub(crate) async fn open_notes(
     let Some(ahead) = ahead else {
         return Ok(Some(open));
     };
-    let mut after = 0;
-    if let Some((place, saved)) = last {
-        // A place in an EVT that has gone says nothing of today's.
-        let gone = Origin::left(hub, place, saved).await?.is_some();
-        after = if gone { 0 } else { place };
-    }
+    let after = match last {
+        Some(fold) => suffix_start(hub, fold).await?,
+        None => 0,
+    };
     let task = json!(task);
     let of_task = |body: &Value| {
         let seat = json!({"repo":body["seat"]["repo"],"issue":body["seat"]["issue"]});
@@ -165,18 +163,29 @@ pub(crate) async fn open_notes(
     Ok(Some(open))
 }
 
-/// The task's retained events of one kind in EVT order, and the place
+pub(crate) type DatedFold = (u64, Option<Time>);
+
+/// A place in an EVT that has gone says nothing of today's suffix.
+pub(crate) async fn suffix_start(hub: &dyn Hub, (place, saved): DatedFold) -> Result<u64> {
+    Ok(if Origin::left(hub, place, saved).await?.is_some() {
+        0
+    } else {
+        place
+    })
+}
+
+/// The task's retained events of one kind in EVT order, and the dated place
 /// through which the state unit has folded the timeline (none when it is
 /// absent).
 pub(crate) async fn events(
     hub: &dyn Hub,
     task: &Task,
     kind: &str,
-) -> Result<(Vec<(String, u64)>, Option<u64>)> {
+) -> Result<(Vec<(String, u64)>, Option<DatedFold>)> {
     let Some(parts) = read_parts(hub, task).await? else {
         return Ok((Vec::new(), None));
     };
-    let folded = parts.iter().map(|p| p.folded.place).max();
+    let folded = parts.first().map(|p| (p.folded.place, p.created));
     let mut turns: Vec<_> = parts
         .into_iter()
         .flat_map(|p| p.rows)

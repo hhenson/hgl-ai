@@ -1,0 +1,19 @@
+{
+  "lander": {
+    "compile_ahead": {
+      "demo": {
+        "at_once": 3,
+        "length": 8,
+        "keep_seconds": 21600,
+        "timeout_seconds": 3600,
+        "checks": true
+      },
+      "other": "off"
+    },
+    "group_proof": {
+      "demo": "full",
+      "other": "compile"
+    },
+    "write_scoped": true
+  }
+}

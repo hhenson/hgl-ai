@@ -232,7 +232,7 @@ pub fn is_record_forgotten(record: &UsageRecord, forgotten: &Forgotten) -> bool 
 }
 
 /// The `rewrite` requests whose figures `record` holds.
-fn held_requests(record: &UsageRecord) -> impl Iterator<Item = &String> {
+pub(crate) fn held_requests(record: &UsageRecord) -> impl Iterator<Item = &String> {
     record
         .operator
         .iter()
