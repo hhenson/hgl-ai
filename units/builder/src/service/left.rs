@@ -50,6 +50,8 @@ pub(crate) async fn task(h: &dyn Hub, repo: &str, issue: u64) -> Result<Task> {
 #[derive(Default)]
 struct Standing {
     dirs: Vec<PathBuf>,
+    /// The paths of the readers' own checkouts, which are in `dirs` too.
+    readers: BTreeSet<String>,
     created_at: String,
     life: Value,
     /// The present one, where tree has it on record. It is the same on each row of a place.
@@ -91,6 +93,12 @@ fn standing(rows: &Value, host: &str) -> Result<BTreeMap<(String, u64), Standing
             found.opening = Some(opening.to_owned());
         }
         found.in_use |= !row["user"].is_null();
+        for read in row["reads"].as_array().into_iter().flatten() {
+            let path = read["path"].as_str().context("a reader without a path")?;
+            found.dirs.push(path.into());
+            found.readers.insert(path.to_owned());
+            found.in_use |= !read["user"].is_null();
+        }
     }
     Ok(places)
 }
@@ -245,7 +253,8 @@ impl Worker {
     }
 
     /// Tell the left places of this host. The list comes before the sizes that are due, as
-    /// their walk can take minutes. An idle place keeps its size for `waits.left_measure`.
+    /// their walk can take minutes. An idle place keeps its size for `waits.left_measure`, as
+    /// long as it has the same checkouts.
     pub(super) async fn look_at_left(&self, h: &dyn Hub) -> Result<()> {
         let name = format!("{LEFT}{}", self.lane.cfg.host);
         let last = h.doc_get(&name).await?.map(|d| d.value);
@@ -256,7 +265,7 @@ impl Worker {
         for (mut row, dirs) in self.left_places(h, None).await? {
             let mut known = last.iter().flat_map(|d| d["places"].as_array()).flatten();
             let same = |old: &&Value| {
-                ["place", "life", "trees"]
+                ["place", "life", "trees", "readers"]
                     .iter()
                     .all(|k| old[*k] == row[*k])
             };
@@ -446,10 +455,12 @@ impl Worker {
                 ]);
                 format!("{ASK}{}", digest(&of, 32))
             });
+            // Only the builder reads this, to tell whether a size is of the same checkouts.
+            let readers = (!place.readers.is_empty()).then(|| digest(&json!(place.readers), 16));
             left.push((
                 json!({"place":key,"repo":repo,"issue":issue,"reason":reason,
                     "since":since.map(utc_stamp),"created_at":place.created_at,"life":place.life,
-                    "opening":opening,"trees":place.trees,
+                    "opening":opening,"trees":place.trees,"readers":readers,
                     "in_use":place.in_use,"ask":ask,"hold":hold}),
                 place.dirs,
             ));

@@ -866,8 +866,8 @@ async fn a_restart_at_any_write_gives_one_note_and_one_decision() {
         for (point, after) in [
             ("doc.coordinator.steps", 0),
             ("doc.coordinator.steps", 1),
-            ("doc.coordinator.pool", 0),
-            ("doc.coordinator.pool", 1),
+            (POOL, 0),
+            (POOL, 1),
             ("note", 0),
             ("note", 1),
             ("evt.coordinator.decision", 0),

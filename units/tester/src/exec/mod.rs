@@ -31,9 +31,20 @@ use crate::build::Platform;
 #[derive(Clone, Default)]
 pub struct Cancel(Arc<Mutex<CancelState>>, Option<Arc<Mutex<CancelState>>>);
 
+/// Whether a run may start one more step.
+pub(crate) trait Launches: Send + Sync {
+    /// Wait until it is known whether the run goes on, or `step` is stopped. It can take long.
+    fn goes_on(&self, step: &Cancel) -> bool;
+    /// Just before a step starts, when its time already counts, so this waits for nothing.
+    /// It is held until the step can be stopped. `None`: somebody is trying to end the run,
+    /// and [`Self::goes_on`] waits for what comes of it.
+    fn hold(&self) -> std::io::Result<Option<Box<dyn Send>>>;
+}
+
 #[derive(Default)]
 struct CancelState {
     cancelled: bool,
+    launches: Option<Arc<dyn Launches>>,
     next: u64,
     hooks: Vec<(u64, Box<dyn Fn() + Send>)>,
 }
@@ -94,12 +105,51 @@ impl Cancel {
         }
     }
 
+    pub(crate) fn set_launches(&self, launches: impl Launches + 'static) {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.launches = Some(Arc::new(launches));
+    }
+
+    fn launches(&self) -> Option<Arc<dyn Launches>> {
+        let run = self.1.as_ref().unwrap_or(&self.0);
+        let run = run.lock().unwrap_or_else(|e| e.into_inner());
+        run.launches.clone()
+    }
+
+    /// The run is over: its other steps stop too. A step that was stopped alone ends no run.
+    fn end_run(&self) {
+        if !self.is_cancelled() {
+            let run = self.1.as_ref().unwrap_or(&self.0);
+            Cancel(run.clone(), None).cancel();
+        }
+    }
+
+    /// Wait for whether the run goes on. Ask before the time of a step counts, and with no
+    /// lock held: this can take long. The launch itself looks once more.
+    pub(crate) fn goes_on(&self) -> bool {
+        if self.launches().is_some_and(|l| !l.goes_on(self)) {
+            self.end_run();
+        }
+        !self.is_cancelled()
+    }
+
     /// Serialize the final spawn and stop-hook registration with cancellation.
-    /// Do setup before this call and wait for the child only after it returns.
+    /// Do setup before this call and wait for the child only after it returns. `None` without
+    /// a cancel: ask [`Self::goes_on`] again, and then make the step ready anew, with all of
+    /// its time.
     pub(crate) fn launch<T, E, F: Fn() + Send + 'static>(
         &self,
         start: impl FnOnce() -> Result<(T, F), E>,
     ) -> Result<Option<(T, Hook)>, E> {
+        let _held = match self.launches().map(|l| l.hold()) {
+            None => None,
+            Some(Ok(Some(held))) => Some(held),
+            Some(Ok(None)) => return Ok(None),
+            Some(Err(e)) => {
+                tracing::warn!(%e, "a step is held back: cannot see whether its run goes on");
+                return Ok(None);
+            }
+        };
         // Always take the build lock first. Both decisions stay fenced until
         // the child is registered, even before the forwarding hook fires.
         let build = self
@@ -396,6 +446,8 @@ pub struct StepRun {
     /// `memory` or `time`.
     pub limit: Option<&'static str>,
     pub stopped: bool,
+    /// Nothing of it ran, as somebody was trying to end its run: see [`until_let`].
+    pub held_back: bool,
     /// The supervisor could not retain the complete parser input.
     pub output_incomplete: bool,
     /// Bytes of child output written to the step log before any supervisor
@@ -417,6 +469,19 @@ pub struct StepRun {
     /// It did not start because this host lacks a program that it needs, which `error`
     /// names. As with a blocked tool, that stops no other step.
     pub blocked: bool,
+}
+
+/// Make a step ready with `run` until it is not held back. Each time waits for what it was
+/// held back for before the time of the step counts.
+pub(crate) fn until_let(cancel: &Cancel, mut run: impl FnMut() -> StepRun) -> StepRun {
+    loop {
+        let mut ran = run();
+        if ran.held_back && !cancel.is_cancelled() {
+            continue;
+        }
+        ran.stopped |= std::mem::take(&mut ran.held_back);
+        return ran;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

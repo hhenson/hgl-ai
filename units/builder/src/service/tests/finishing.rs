@@ -231,7 +231,7 @@ async fn a_start_forgets_the_wish_to_end_a_build_that_has_ended() {
     assert!(old.take(THIRD).unwrap());
     for id in [FIRST, SECOND, THIRD] {
         save(&h, id, "running").await;
-        worker.ask_end(h.as_ref(), id).await.unwrap();
+        worker.ask_end(h.as_ref(), id, None).await.unwrap();
     }
     state(&h, SECOND, "pass").await;
     let _beside = begin(&worker, &h).await;

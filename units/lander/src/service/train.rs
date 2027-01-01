@@ -1,6 +1,6 @@
 //! Form a train, send its gate and land it. A repository with units has one gate for the
 //! units of all members, and a decision of its own (`landing-attempt.v4`,
-//! or v7 where scoped marks are written).
+//! or v7 and v9 where scoped marks are written).
 use super::*;
 use crate::journal::{Admission, Cost, Held, MemberCheck, TrainGate, TrainJobs, TrainWork};
 

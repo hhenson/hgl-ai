@@ -237,8 +237,8 @@ async fn by_default_the_forges_word_alone_sends_nothing_back() {
 #[tokio::test]
 async fn a_restart_after_each_write_sends_the_unconfirmed_ready_back_once() {
     for (point, after) in [
-        ("doc.coordinator.pool", 0),
-        ("doc.coordinator.pool", 1),
+        (POOL, 0),
+        (POOL, 1),
         ("inbox", 0),
         ("inbox-ack", 0),
         ("evt.coordinator.decision", 0),
