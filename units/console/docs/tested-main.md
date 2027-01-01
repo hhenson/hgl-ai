@@ -9,7 +9,7 @@ It stands on `#health`, and in a line under "Builds and tests" on the first scre
   A batch counts once each of these has its record and passed, and so did the test run of each.
   A platform without an applicable test (`skipped`) holds nothing up, but a batch of such alone proves nothing.
   The page names only the platforms on which a test of the unit passed.
-- A record that is not as its contract has it, a build whose request is not the one that it answers, a run that took another handoff than its build's, or a second commit in a batch keeps the batch from counting.
+- A record that is not as its contract has it, a build whose request is not the one that it answers, a run whose event is not from the builder that it names or that took another handoff than its build's, or a second commit in a batch keeps the batch from counting.
 - A build of the `matrix` without a record, as after a refused request, is named as missing, and the batch is not complete.
   A build that the `matrix` does not name stands in for none.
   Where a record has no `matrix`, or two differ, nobody knows what the batch should hold, and it never counts.

@@ -173,12 +173,19 @@ fn job(name: &str, value: &Value, accepted: bool) -> Option<Job> {
             && about_fits(&request["env"], value);
         (fits, asked, value)
     } else {
+        let env = &value["asked"]["event"]["env"];
         let event = &value["asked"]["event"]["body"];
+        // The event is from the builder that it names.
+        let sender = env["sender"]
+            .as_str()
+            .and_then(|from| from.strip_prefix("builder."));
         let fits = event["id"] == value["build"]
             && event["host"] == value["builder"]
             && event["handoff"]["run"] == value["id"]
             && same(event, value, &["ask", "tree"])
-            && about_fits(&value["asked"]["event"]["env"], event);
+            && sender.is_some()
+            && sender == event["host"].as_str()
+            && about_fits(env, event);
         (fits, event, event)
     };
     // A record that lost a part of its scope still belongs to the batch that it was asked for.
@@ -591,7 +598,8 @@ mod tests {
                 value["ask"] = event["ask"].clone();
                 value["status"] = json!(status);
                 value["steps"] = json!([row(status)]);
-                value["asked"] = json!({ "event": { "body": event } });
+                let env = json!({ "sender": "builder.build-a" });
+                value["asked"] = json!({ "event": { "env": env, "body": event } });
                 self.mains.put(&format!("{RUN}{test}"), &value, |_| true);
             }
         }
@@ -727,7 +735,7 @@ mod tests {
         let mut run = json!({
             "id": id, "build": build["id"], "builder": build["host"], "ask": build["ask"],
             "status": "pass", "steps": [{ "name": "unit", "status": "pass" }, night],
-            "asked": { "event": { "body": build } },
+            "asked": { "event": { "env": { "sender": "builder.build-a" }, "body": build } },
         });
         for field in SCOPE {
             run[field] = build[field].clone();
@@ -774,7 +782,7 @@ mod tests {
 
     #[test]
     fn a_run_counts_only_with_what_the_tester_compares_with_its_build() {
-        let wrong: [(&str, Change); 4] = [
+        let wrong: [(&str, Change); 5] = [
             ("main_head", |r| {
                 r["asked"]["event"]["body"]["main_head"] = json!(sha('b'));
             }),
@@ -785,7 +793,10 @@ mod tests {
                 r["asked"]["event"]["body"]["resources"] = json!([{ "step": "unit" }]);
             }),
             ("another head", |r| {
-                r["asked"]["event"]["env"] = json!({ "about": { "head": sha('b') } });
+                r["asked"]["event"]["env"]["about"] = json!({ "head": sha('b') });
+            }),
+            ("another sender", |r| {
+                r["asked"]["event"]["env"]["sender"] = json!("builder.other");
             }),
         ];
         for (what, change) in wrong {
