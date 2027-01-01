@@ -480,10 +480,13 @@ mod tests {
     }
 
     /// The gate's run is let go while an attempt of its retry still ends on this host, at
-    /// the next tester or at another earlier one. The retry itself is a peer's by then.
+    /// the next tester or at another earlier one. The retry itself is a peer's by then, and
+    /// that one never marks it. Its files here go once the attempt has ended, also by a
+    /// start after that, though the task is open again.
     #[tokio::test(start_paused = true)]
     async fn the_files_of_a_gate_retry_outlast_its_attempt_here() -> Result<()> {
-        for at_next in [true, false] {
+        for case in ["at next", "released", "restarted"] {
+            let at_next = case == "at next";
             let e = Examples::new();
             let p = Player::new(&e.roots()).map_err(anyhow::Error::msg)?;
             let h = p.connect("tester");
@@ -503,7 +506,7 @@ mod tests {
                 }
             };
             let drain = Arc::new(tokio::sync::Notify::new());
-            let (next, mut begun) = next_tester(&h, dir.path(), Some(drain.clone())).await?;
+            let (mut next, mut begun) = next_tester(&h, dir.path(), Some(drain.clone())).await?;
             if at_next {
                 assert_eq!(begun.recv().await.unwrap(), *retry);
             }
@@ -542,8 +545,24 @@ mod tests {
             }
             gone.await?;
             assert_eq!(other.has_output(&retry)?, !at_next);
+            if case == "restarted" {
+                next.shutdown().await;
+                drop(held);
+                next = worker(dir.path());
+                next.start(h.clone()).await?;
+                next.finish_discovery().await;
+                assert!(!next.is_beside(&retry));
+            } else {
+                drop(held);
+                // The release has been looked at, and its removal is under way.
+                join_retries(&next.retries).await;
+            }
+            let cleanup = next.cleanups.lock().unwrap().remove(&retry);
+            if let Some(cleanup) = cleanup {
+                cleanup.job.await?;
+            }
+            assert!(!other.has_output(&retry)?, "{case}");
             assert_eq!(get(h.as_ref(), &retry).await?.revision, before.revision);
-            drop(held);
             earlier.shutdown().await;
             next.shutdown().await;
         }

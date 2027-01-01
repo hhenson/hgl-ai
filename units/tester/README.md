@@ -626,7 +626,8 @@ On ordinary takeover the run keeps its ID, original ask, retry links and start n
 The new owner runs interrupted tests from the beginning. A former owner's late
 result cannot replace the current attempt. Each attempt has its own progress IDs
 and logs. A former owner that missed task closure drains its old job and removes
-that run's output on reconnect or restart, even if the task has reopened.
+that run's output on reconnect or restart, even if the task has reopened. The same goes
+for its output of a gate retry whose gate run is closed, marked itself or not.
 Cleanup retries separately for each run so other claims can still transfer.
 
 A nightly plan keeps its saved selection. Older claims and selections too large

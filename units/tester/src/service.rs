@@ -2336,7 +2336,11 @@ impl Worker {
         self.check_not_beside(field(r, "id")?)?;
         if self.former(r)
             && let Some(t) = task(r)
-            && (r["gone"] == true || r["closed"] == true || closing::is_closed(h, &t).await?)
+            && (r["gone"] == true
+                || r["closed"] == true
+                || closing::is_closed(h, &t).await?
+                // The peer may never mark the retry of a closed gate: its row is its own.
+                || in_force::closed_before(h, r).await?)
         {
             let id = field(r, "id")?;
             self.stop_local(id).await;

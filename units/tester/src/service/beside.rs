@@ -284,8 +284,12 @@ impl Worker {
         }
         let Some(t) = task(&r) else { return Ok(()) };
         // Read anew: a closure can have marked it since.
-        let closed = get(h.as_ref(), id).await?.value["closed"] == true;
-        if closed || closing::is_closed(h.as_ref(), &t).await? {
+        let now = get(h.as_ref(), id).await?.value;
+        if now["closed"] == true || closing::is_closed(h.as_ref(), &t).await? {
+            // First, as the release of a retry that is left out below looks for this mark.
+            if self.owns(&now) {
+                publish::mark(h.as_ref(), id, "closed").await?;
+            }
             let (mut over, mut owned) = (Vec::new(), Vec::new());
             for id in ids {
                 let beside = self.is_beside(&id);

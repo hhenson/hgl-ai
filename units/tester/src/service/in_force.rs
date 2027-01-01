@@ -80,7 +80,7 @@ pub(super) async fn take_retry(worker: &Worker, h: &dyn Hub, r: &Value) -> Resul
 /// Whether `r` is the retry of a gate run that is closed. A closure ends the runs that its
 /// tester knows, and an earlier tester can have written this one unseen. So it ends too,
 /// also where the task is open again.
-async fn closed_before(h: &dyn Hub, r: &Value) -> Result<bool> {
+pub(super) async fn closed_before(h: &dyn Hub, r: &Value) -> Result<bool> {
     let gate = read(h, PREFIX, &r["withheld_gate"]).await?;
     Ok(gate["closed"] == true)
 }
