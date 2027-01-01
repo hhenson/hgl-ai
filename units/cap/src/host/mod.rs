@@ -27,8 +27,8 @@
 //! The operator's text is `ADMISSION.md`. From v2's `crates/cap/src/admission.rs`. The
 //! names are the same, so v2's caps and these share one host.
 //!
-//! The parts: [`names`] takes and lists the names, [`entry`] reads and writes a cap's,
-//! [`memory`] has the host's figures, [`room`] is the rule, and [`ask`] waits and joins.
+//! The parts: `names` takes and lists the names, `entry` reads and writes a cap's,
+//! `memory` has the host's figures, `room` is the rule, and `ask` waits and joins.
 
 mod ask;
 mod entry;

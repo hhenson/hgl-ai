@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use super::entry::{Entry, INSIDE, entries, next};
 use super::memory::meminfo;
 use super::names::{Bind, Name, Names, PREFIX, parse_sockets, sockets};
-use super::room::{Settings, Wait, room, sum, tenths};
+use super::room::{Settings, Wait, room, sum, tenths, within_total};
 use super::settings::host_settings;
 use crate::{Admitted, SLICED, cap_level, format_duration, format_size};
 
@@ -396,7 +396,11 @@ impl Host {
         let settings = self.settings.get();
         let now = (self.now)();
         let all = self.entries()?;
-        if let Err(why) = room(&me, &all, (self.available)(), now, &settings)? {
+        if let Err(why) = within_total(&me, &all, &settings) {
+            return Ok(Err(why));
+        }
+        let available = (self.available)()?;
+        if let Err(why) = room(&me, &all, available, now, &settings) {
             return Ok(Err(why));
         }
         self.hold(Entry {

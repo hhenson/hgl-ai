@@ -1,6 +1,5 @@
 //! The rule: whether the host has room for a cap. It reads nothing of the host itself.
 
-use std::io;
 use std::time::Duration;
 
 use super::entry::Entry;
@@ -106,29 +105,38 @@ pub(super) fn sum(running: &[Entry]) -> u64 {
     sizes.fold(0, u64::saturating_add)
 }
 
-/// Whether `me` may run at `now` beside `all` the caps of the host. An error in `available`
-/// (`MemAvailable`, in bytes) counts only where the running caps leave enough of the total.
+/// The first part of the rule: whether `me` and the running of `all` the host's caps stay
+/// within [`Settings::total`]. It needs no figure of the host's memory, so none is read for
+/// a cap that fails here.
+pub(super) fn within_total(me: &Entry, all: &[Entry], settings: &Settings) -> Result<(), Wait> {
+    let running: Vec<_> = all.iter().copied().filter(|e| e.running).collect();
+    if settings.counted(sum(&running).saturating_add(me.bytes)) > settings.total {
+        return Err(Wait::Sum(running));
+    }
+    Ok(())
+}
+
+/// The rest of the rule, for a cap that is [`within_total`]: whether `available` bytes are
+/// enough for `me`, and no older one of `all` the host's caps goes first at `now`.
 pub(super) fn room(
     me: &Entry,
     all: &[Entry],
-    available: io::Result<u64>,
+    available: u64,
     now: u64,
     settings: &Settings,
-) -> io::Result<Result<(), Wait>> {
-    let (running, waiting): (Vec<_>, Vec<_>) = all.iter().copied().partition(|e| e.running);
-    if settings.counted(sum(&running).saturating_add(me.bytes)) > settings.total {
-        return Ok(Err(Wait::Sum(running)));
-    }
-    let available = available?;
+) -> Result<(), Wait> {
     if available < settings.needs(me.bytes) {
-        return Ok(Err(Wait::Memory(available)));
+        return Err(Wait::Memory(available));
     }
-    let blockers = waiting
-        .into_iter()
-        .filter(|w| w.before(me) && w.age(now) < settings.block_for);
+    let blockers = all
+        .iter()
+        .filter(|w| !w.running && w.before(me) && w.age(now) < settings.block_for);
     if let Some(first) = blockers.clone().min_by_key(|w| (w.since, w.pid, w.n)) {
         let ahead = u32::try_from(blockers.count()).unwrap_or(u32::MAX);
-        return Ok(Err(Wait::Behind { first, ahead }));
+        return Err(Wait::Behind {
+            first: *first,
+            ahead,
+        });
     }
-    Ok(Ok(()))
+    Ok(())
 }
