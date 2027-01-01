@@ -4,6 +4,7 @@ use crate::{
     evidence::{Passed, Target, carry},
     git::{full_head, parse_ls_remote_head},
     landing::{MAIN, MARK, Remotes, Stage, landing_ref, pull_ref},
+    redact::redact,
     risk, schema, standing,
 };
 use anyhow::{Context, Result, ensure};
@@ -100,14 +101,15 @@ fn below(said: String, minimum: u8, causes: &[String]) -> String {
     said += ", or clear each cause: ";
     for (i, cause) in causes.iter().enumerate() {
         let sep = if i == 0 { "" } else { "; " };
-        let more = format!("{sep}{} more", causes.len() - i);
-        // Room for the count of those after this one, which is no longer.
-        let length = [said.as_str(), sep, cause, "; ", &more]
-            .iter()
-            .map(|s| s.chars().count())
-            .sum::<usize>();
-        if length > standing::LINE {
-            return said + &more;
+        let left = causes.len() - i;
+        // Room for the count of those after this one. The last one needs none.
+        let count = if left == 1 {
+            0
+        } else {
+            format!("; {left} more").len()
+        };
+        if said.len() + sep.len() + cause.len() + count > standing::LINE {
+            return format!("{said}{sep}{left} more");
         }
         said += sep;
         said += cause;
@@ -115,13 +117,27 @@ fn below(said: String, minimum: u8, causes: &[String]) -> String {
     said
 }
 
-/// The start of a path, so that one long name leaves room for the rest.
-fn short(path: &str) -> String {
-    const MOST: usize = 120;
-    match path.chars().count() > MOST {
-        true => path.chars().take(MOST - 3).chain("...".chars()).collect(),
-        false => path.into(),
+/// A path in printable ASCII, and of a long one both ends. It is masked while it is
+/// whole, as half a secret has no shape. No escape is cut.
+fn shown(path: &str) -> String {
+    fn within(mut room: usize) -> impl FnMut(&&String) -> bool {
+        move |part| {
+            let left = room.checked_sub(part.len());
+            room = left.unwrap_or(0);
+            left.is_some()
+        }
     }
+    let parts: Vec<String> = redact(path)
+        .chars()
+        .map(|c| c.escape_default().to_string())
+        .collect();
+    if parts.iter().map(String::len).sum::<usize>() <= 120 {
+        return parts.concat();
+    }
+    let start: Vec<_> = parts.iter().take_while(within(60)).cloned().collect();
+    let mut end: Vec<_> = parts.iter().rev().take_while(within(57)).cloned().collect();
+    end.reverse();
+    format!("{}...{}", start.concat(), end.concat())
 }
 
 pub(crate) fn owner_questions(settings: &Value, repo: &str, labels: &Labels) -> Result<()> {
@@ -229,19 +245,17 @@ fn tier3_causes(
 ) -> Vec<String> {
     let mut causes = Vec::new();
     let task = &labels.task;
-    let mut listed = files.iter().filter_map(|path| {
-        let prefix = tier3_paths.iter().find(|p| path.starts_with(*p))?;
-        Some((path, prefix))
-    });
-    if let Some((path, prefix)) = listed.next() {
-        let more = match listed.count() {
-            0 => String::new(),
-            n => format!(" and {n} more"),
+    for prefix in tier3_paths {
+        let mut under = files.iter().filter(|path| path.starts_with(prefix));
+        let Some(path) = under.next() else { continue };
+        let (more, them) = match under.count() {
+            0 => (String::new(), "it"),
+            n => (format!(" and {n} more"), "them"),
         };
         causes.push(format!(
-            "{}{more} in tier3_paths ({}), until the change leaves them out",
-            short(path),
-            short(prefix)
+            "{}{more} in tier3_paths ({}), until the change leaves {them} out",
+            shown(path),
+            shown(prefix)
         ));
     }
     if risk == "sensitive" {

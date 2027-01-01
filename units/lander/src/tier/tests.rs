@@ -239,14 +239,16 @@ fn a_tier_below_the_minimum_names_what_raised_it_and_what_clears_it() {
     let mut unread = task("bug");
     unread.pr.high = Some(unknown.into());
     let sensitive = labels(&["risk:sensitive".into()], &["tier-2".into()]);
-    let one = "contracts/a in tier3_paths (contracts/), until the change leaves them out";
-    let more = "ci/x and 2 more in tier3_paths (ci/), until the change leaves them out";
+    let one = "contracts/a in tier3_paths (contracts/), until the change leaves it out";
+    let two =
+        "contracts/a and 1 more in tier3_paths (contracts/), until the change leaves them out";
+    let more = format!("{two}; ci/x in tier3_paths (ci/), until the change leaves it out");
     let risk = "risk:sensitive on task #7, until its risk is another";
     let label = "tier-3 on task #7, until it is removed";
     let several = paths(["src/a", "contracts/a", "contracts/b", "ci/x"]);
     for (files, labels, cause) in [
         (&paths(["src/a", "contracts/a"]), &task("bug"), one),
-        (&several, &task("bug"), more),
+        (&several, &task("bug"), more.as_str()),
         (&none, &sensitive, risk),
         (&none, &task("Tier-3"), label),
         (&none, &closing, on),
@@ -284,18 +286,53 @@ fn causes_that_do_not_fit_a_status_line_are_counted() {
             ..Default::default()
         })
         .collect();
-    let long = format!("contracts/{}", "\u{e9}".repeat(600));
+    let long = format!("contracts/{}", "a".repeat(600));
     let files = paths([long.as_str()]);
     let why = gate.assess(&files, &many).unwrap_err().to_string();
     assert_eq!(standing::line(&why).len(), why.chars().count(), "{why}");
     assert!(why.contains(": add tier-3 to the PR, "), "{why}");
-    assert!(why.contains("... in tier3_paths (contracts/), "), "{why}");
+    assert!(why.contains("aaa...aaa"), "{why}");
     // Each of the 22 is there whole or counted.
     let (shown, left) = why.rsplit_once("; ").unwrap();
     let left: usize = left.strip_suffix(" more").unwrap().parse().unwrap();
     let named = (100..120).filter(|n| shown.contains(&high(*n))).count();
     assert!(named > 0 && shown.contains("risk:sensitive on task #7, "));
     assert_eq!(2 + named + left, 22, "{why}");
+    // The last cause needs no room for a count: it fills the line, or is one too long.
+    let low = |last: usize| {
+        let mut two = labels(&["risk:sensitive".into()], &["tier-2".into()]);
+        two.pr.high = Some("x".repeat(last));
+        let why = gate.assess(&paths(["src/a"]), &two).unwrap_err();
+        why.to_string()
+    };
+    let room = standing::LINE - (low(1).len() - 1);
+    assert_eq!(low(room).len(), standing::LINE);
+    assert!(low(room).ends_with('x'));
+    assert!(low(room + 1).ends_with("; 1 more"));
+}
+
+#[test]
+fn a_path_is_masked_then_told_apart_then_shortened() {
+    assert_ne!(shown("contracts/caf\u{e9}"), shown("contracts/caf\u{e8}"));
+    assert_eq!(shown("contracts/caf\u{e9}"), "contracts/caf\\u{e9}");
+    assert_eq!(shown("contracts/a b"), "contracts/a b");
+    let long = shown(&format!("contracts/{}/end.json", "\u{e9}".repeat(600)));
+    assert!(long.len() <= 120 && long.is_ascii(), "{long}");
+    let (start, end) = long.split_once("...").unwrap();
+    assert!(
+        start.ends_with("\\u{e9}") && end.starts_with("\\u{e9}"),
+        "{long}"
+    );
+    assert!(end.ends_with("/end.json"), "{long}");
+    // The secret lies across either cut.
+    let secret = format!("ghp_{}", "S3cret".repeat(6));
+    for lead in 30..130 {
+        for tail in [20, 40, 200] {
+            let path = format!("{}/{secret}/{}", "x".repeat(lead), "y".repeat(tail));
+            let said = shown(&path);
+            assert!(!said.contains("ghp_") && !said.contains("S3c"), "{said}");
+        }
+    }
 }
 
 /// The coordinator's `for_routing` has to give the same tier, receipt and bar. No test of

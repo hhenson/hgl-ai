@@ -136,6 +136,7 @@ document shows its removal by the owner of the pull request's repository.
   minimum and what ends it (#7264): a path of `tier3_paths`, `risk:sensitive` or `tier-3` on
   the task, and `risk-high` or an unknown or uncleared label history on the task, the pull
   request or a closing issue. Facts that do not fit the line are counted.
+  A path is masked first, then escaped into ASCII, and a long one keeps both ends.
 - An unknown history keeps the floor at tier 3. For a train member with
   incomplete history the lander asks again. Each request has its own
   `risk_seconds` window within the lease. Two reads with the same gap

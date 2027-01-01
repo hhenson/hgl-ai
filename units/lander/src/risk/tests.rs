@@ -346,10 +346,103 @@ fn a_risk_that_counts_names_its_subject_and_its_end() {
         is(true, &|_, _| {}, why);
         is(false, &lost, format!("{earlier}, which no removal clears"));
         let unknown = format!("unknown label history of {name}");
-        let why = format!("{unknown}, until the forge reads it whole");
+        let read = "the forge reads the history whole";
+        let why =
+            format!("{unknown}, until {read} with no risk-high that the owner did not remove");
         is(false, &unread, why);
-        let why = format!("{unknown}, until a whole read shows that the owner removed risk-high");
-        is(true, &unread, why);
+        let recorded = "a removal of risk-high by the owner is on record";
+        is(
+            true,
+            &unread,
+            format!("{unknown}, until {recorded} and {read}"),
+        );
+        // The conditions add up.
+        let remembers = |doc: &mut Value, _: usize| {
+            let row = json!({"full_repo":"acme/demo","number":number,"label":"risk-high"});
+            doc["seen"] = json!({"labels":[row],"whole":true});
+        };
+        let cut = |doc: &mut Value, _: usize| {
+            doc["seen"] = json!({"labels":[],"whole":false,"from":345});
+        };
+        let both = |doc: &mut Value, at: usize| {
+            remembers(doc, at);
+            doc["seen"]["whole"] = json!(false);
+            doc["seen"]["from"] = json!(345);
+        };
+        let owner = "the owner removes it";
+        let again = "the owner adds it and removes it again";
+        let later = "(record 345 or later)";
+        let accounts = "a read accounts for the risk-high that it remembers";
+        let present = format!("risk-high on {name}");
+        type Edit<'a> = &'a dyn Fn(&mut Value, usize);
+        let cases: [(bool, bool, Edit, String); 9] = [
+            (
+                true,
+                false,
+                &cut,
+                format!("{present}, until {owner} {later}"),
+            ),
+            (
+                true,
+                true,
+                &|_, _| {},
+                format!("{present}, until {owner} and {read}"),
+            ),
+            (
+                true,
+                true,
+                &cut,
+                format!("{present}, until {owner} {later} and {read}"),
+            ),
+            (
+                true,
+                true,
+                &remembers,
+                format!("{present}, until {owner} and {read} and {accounts}"),
+            ),
+            (
+                true,
+                true,
+                &both,
+                format!("{present}, until {owner} {later} and {read} and {accounts}"),
+            ),
+            (
+                true,
+                true,
+                &lost,
+                format!("{present}, which no removal clears"),
+            ),
+            (
+                false,
+                false,
+                &cut,
+                format!("{earlier}, until {again} {later}"),
+            ),
+            (
+                false,
+                false,
+                &remembers,
+                format!("{earlier}, until {again} and {accounts}"),
+            ),
+            (
+                false,
+                true,
+                &both,
+                format!("{unknown}, until {recorded} {later} and {read} and {accounts}"),
+            ),
+        ];
+        for (there, unknown, memory, why) in cases {
+            let edit = |doc: &mut Value, at: usize| {
+                if there {
+                    on(doc, at);
+                }
+                if unknown {
+                    unread(doc, at);
+                }
+                memory(doc, at);
+            };
+            is(false, &edit, why);
+        }
     }
 }
 

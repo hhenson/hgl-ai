@@ -35,7 +35,9 @@ async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
         format!("PR tier 2 below minimum 3: add tier-3 to the PR, or clear each cause: {cause}")
     };
     let on_the_pr = below("risk-high on PR #34, until the owner removes it");
-    let unread = below("unknown label history of task #12, until the forge reads it whole");
+    let unread = below(
+        "unknown label history of task #12, until the forge reads the history whole with no risk-high that the owner did not remove",
+    );
     let cases: [(&str, Reshape, Rewrite); 14] = [
         (
             "the forge refused to refresh the risk: too large",

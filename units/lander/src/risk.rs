@@ -591,14 +591,34 @@ fn subject(
             (false, true) => format!("{HIGH} seen or possible earlier on {name}"),
             (false, false) => format!("unknown label history of {name}"),
         };
-        let end = match left_out {
-            Some(None) => "which no removal clears",
-            _ if on => "until the owner removes it",
-            _ if whole => "until the owner adds it and removes it again",
-            None if !remembered && !seen => "until the forge reads it whole",
-            _ => "until a whole read shows that the owner removed risk-high",
-        };
-        format!("{fact}, {end}")
+        if left_out == Some(None) {
+            return format!("{fact}, which no removal clears");
+        }
+        // Each condition of `cleared` that is still to be met.
+        let mut ends = Vec::new();
+        let removal = on || whole || remembered || seen || left_out.is_some();
+        if removal {
+            let by = match (on, whole) {
+                (true, _) => "the owner removes it",
+                (false, true) => "the owner adds it and removes it again",
+                (false, false) => "a removal of risk-high by the owner is on record",
+            };
+            let from = left_out
+                .flatten()
+                .map(|id| format!(" (record {id} or later)"));
+            ends.push(format!("{by}{}", from.unwrap_or_default()));
+        }
+        if !whole {
+            let only = match removal {
+                true => "",
+                false => " with no risk-high that the owner did not remove",
+            };
+            ends.push(format!("the forge reads the history whole{only}"));
+        }
+        if remembered {
+            ends.push("a read accounts for the risk-high that it remembers".into());
+        }
+        format!("{fact}, until {}", ends.join(" and "))
     });
     Ok(LabelHistory { current, high })
 }
