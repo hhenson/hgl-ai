@@ -998,9 +998,12 @@ impl Journal {
         // requires jobs requested for the batch commit itself.
         let gate = (work.gate.unit_train() && work.stack.is_none() && !proofs.is_empty())
             .then(|| units::mark_rows(&proofs));
-        let mode = work
-            .scope()
-            .filter(|mode| !v5 && last.gate.takes_train(&self.repo, *mode, members.len()));
+        let full = decisions.iter().all(|d| d.full_train);
+        let takes = |mode| {
+            let gate = &last.gate;
+            gate.takes_train(&self.repo, mode, members.len(), full)
+        };
+        let mode = work.scope().filter(|mode| !v5 && takes(*mode));
         let (train, single) = if !v5 && mode.is_none() && reviewed.len() == 1 && gate.is_none() {
             // One member of a repository-only train uses the single-landing contract
             // where v9 is not written. Its gate ran on the merge, and v6 proves work

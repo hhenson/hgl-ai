@@ -156,10 +156,16 @@ Order of the rollout, as the lander cannot check the first two steps:
    against the real receiver under turn traffic has passed and its result is
    recorded on #7138.
 3. Set `write_scoped = true` on every holder. It counts from the next look.
-4. For v9 repeat steps 1 and 2 with the readers of #7776 and #7811 and this lander.
-   Add the repository to the receiver's `repository_train_repositories`, and only then
-   to `write_v9_repositories` on every holder. Leave out one whose rules set
-   `lander.group_proof` to `compile`: the receiver refuses its v9 marks.
+4. For v9 deploy the receiver (#7776), the access window (#7811) and this lander in
+   both slots. `write_scoped` can stay on. Keep the repository out of
+   `write_v9_repositories` until a run of v9 against the real receiver has passed
+   and its result is recorded on #8347. The run on #7138 does not cover v9.
+5. Add the repository to the receiver's `repository_train_repositories`, and only then
+   to `write_v9_repositories` on every holder.
+
+Where the rules set `lander.group_proof` of a listed repository to `compile`, or its
+`lander.train_repositories` to false, a group of one keeps v1, as the receiver would
+refuse its v9 mark.
 
 To roll back set `write_scoped` to false first, or empty `write_v9_repositories` for
 v9 alone. Keep the readers while a saved attempt or a reachable mark can name v6, v7

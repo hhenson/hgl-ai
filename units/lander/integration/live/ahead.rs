@@ -1855,6 +1855,27 @@ mod train {
         Ok((run, members))
     }
 
+    /// The receiver refuses v9 by such rules, so every further try would fail.
+    #[tokio::test]
+    async fn a_listed_repository_keeps_v1_once_its_rules_withdraw_the_full_gate() -> Result<()> {
+        for (proof, version) in [("compile", 1), ("full", 9)] {
+            let (run, members) = passed_one().await?;
+            let rules = run.fleet.hub("rules");
+            let mut doc = rules.doc_get("doc.rules.rules").await?.unwrap();
+            doc.value["lander"]["group_proof"] = json!({"Demo":proof});
+            rules
+                .doc_update("doc.rules.rules", doc.value, doc.revision)
+                .await?;
+            assert!(run.lander.exercise_train("demo").await?);
+            let sent = attempts(&run.fleet.rig.primary);
+            assert_eq!(sent[0]["v"], version);
+            assert_eq!(run.fleet.on(MAIN).await?, members[0].merge);
+            landed_one(&run, &members[0]);
+            run.running.stop().await?;
+        }
+        Ok(())
+    }
+
     /// The one event of a repository train of one, and its one push.
     fn landed_one(run: &Run, member: &Staged) {
         assert_eq!(attempts(&run.fleet.rig.primary).len(), 1);

@@ -960,6 +960,27 @@ impl PolicyDoc {
         }
     }
 
+    /// Whether these rules leave a repository group its full gate, as `full_train` of
+    /// the receiver has it (units/forge/src/receiver/flow.rs). It refuses a v9 mark
+    /// where they do not. Without an entry the service settings stand.
+    pub(crate) fn full_train(&self, repo: &str) -> bool {
+        let lander = &self.flow["lander"];
+        let allows = |key: &str, required: Value| match &lander[key] {
+            Value::Null => true,
+            Value::Object(rows) => {
+                let mut named = rows
+                    .iter()
+                    .filter(|(name, _)| name.eq_ignore_ascii_case(repo));
+                let first = named.next();
+                named.next().is_none() && first.is_none_or(|(_, value)| *value == required)
+            }
+            _ => false,
+        };
+        self.rows.is_ok()
+            && allows("train_repositories", true.into())
+            && allows("group_proof", "full".into())
+    }
+
     /// Who reads a contract change, by these rules.
     pub(crate) fn designer(&self) -> Option<&str> {
         self.designer.as_deref()
@@ -1004,12 +1025,42 @@ impl PolicyDoc {
 #[cfg(test)]
 mod retained_tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_group_keeps_its_full_gate_unless_the_rules_say_otherwise() {
+        let mut doc = PolicyDoc::fixture(DEC14, 1);
+        for (lander, full) in [
+            (Value::Null, true),
+            (json!({}), true),
+            (json!({"write_scoped":true}), true),
+            (
+                json!({"group_proof":{"Demo":"full"},"train_repositories":{"demo":true}}),
+                true,
+            ),
+            (
+                json!({"group_proof":{"other":"compile"},"train_repositories":{"other":false}}),
+                true,
+            ),
+            (json!({"group_proof":{"Demo":"compile"}}), false),
+            (json!({"group_proof":{"demo":"unknown"}}), false),
+            (json!({"group_proof":{"demo":"full","Demo":"full"}}), false),
+            (json!({"group_proof":"full"}), false),
+            (json!({"train_repositories":{"demo":false}}), false),
+        ] {
+            doc.flow = json!({"lander":lander});
+            assert_eq!(doc.full_train("demo"), full, "{}", doc.flow);
+        }
+        doc.flow = Value::Null;
+        assert!(doc.full_train("demo"));
+        doc.rows = Err("no rules".into());
+        assert!(!doc.full_train("demo"));
+    }
     use crate::{
         review_facts::{Change, Fact},
         review_judge::{Outcome, judge},
     };
     use hgl_ai_kit::{Revision, hub::memory::MemoryHub};
-    use serde_json::json;
 
     fn document() -> Doc {
         Doc {
