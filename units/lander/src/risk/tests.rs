@@ -803,7 +803,22 @@ async fn a_document_of_another_refresh_or_revision_is_no_proof() -> Result<()> {
 
 #[tokio::test(start_paused = true)]
 async fn only_matching_requested_gaps_hold_a_train_member() -> Result<()> {
-    for outcome in ["same", "changed", "label", "recovered", "refused"] {
+    const UNKNOWN: &str = "a label was seen here, and the history does not account for it";
+    const UNACCOUNTED: &str = "the history does not account for a label that was seen here, \
+        the first of this subject in seen.labels of doc.forge.risk. \
+        The owner has to add and remove that label again on the forge";
+    // `named` and `first` have the reason that means the first label. By any
+    // other reason the order of the labels says nothing.
+    for outcome in [
+        "same",
+        "order",
+        "named",
+        "first",
+        "changed",
+        "label",
+        "recovered",
+        "refused",
+    ] {
         let clock = ScriptedClock::at_epoch();
         let hub = MemoryHub::new(Arc::new(Patient(clock.clone())));
         hub.rights(&toml::from_str(include_str!(
@@ -831,18 +846,23 @@ async fn only_matching_requested_gaps_hold_a_train_member() -> Result<()> {
                     doc["read"]["complete"] = json!(false);
                     let reason = if n == 2 && outcome == "changed" {
                         "cut"
+                    } else if matches!(outcome, "named" | "first") {
+                        UNACCOUNTED
                     } else {
-                        "a label was seen here, and the history does not account for it"
+                        UNKNOWN
                     };
                     doc["read"]["subjects"][0]["transitions"] =
                         json!({"state":"unknown","reason":reason});
-                    let label = if n == 2 && outcome == "label" {
-                        "tier-3"
-                    } else {
-                        "tier-2"
+                    let [a, b] = match (n, outcome) {
+                        (2, "label") => ["tier-3", "other"],
+                        (2, "order" | "first") => ["other", "tier-2"],
+                        _ => ["tier-2", "other"],
                     };
+                    // The first row of all is of another subject.
                     doc["seen"] = json!({"whole":true,"labels":[
-                        {"full_repo":"acme/demo","number":40,"label":label}
+                        {"full_repo":"acme/demo","number":41,"label":"bug"},
+                        {"full_repo":"acme/demo","number":40,"label":a},
+                        {"full_repo":"acme/demo","number":40,"label":b}
                     ]});
                 }
                 let id = format!("rf-002{n}");
@@ -873,11 +893,19 @@ async fn only_matching_requested_gaps_hold_a_train_member() -> Result<()> {
             assert_eq!(result?.refresh, "rf-0022");
         } else {
             let error = result.err().context("incomplete proof accepted")?;
-            assert_eq!(error.is::<Persistent>(), outcome == "same", "{error:#}");
-            if outcome == "same" {
-                assert!(error.to_string().contains("PR #40"));
-                assert!(error.to_string().contains("tier-2"));
-            } else if matches!(outcome, "changed" | "label") {
+            let held = match outcome {
+                "same" | "order" => Some(("other, tier-2", UNKNOWN)),
+                "named" => Some(("tier-2", UNACCOUNTED)),
+                _ => None,
+            };
+            assert_eq!(error.is::<Persistent>(), held.is_some(), "{error:#}");
+            if let Some((names, reason)) = held {
+                let whole = format!(
+                    "PR #40 needs a complete risk read. acme/demo#40 ({names}) \
+                     after two refreshes: {reason}"
+                );
+                assert_eq!(error.to_string(), whole, "{outcome}");
+            } else if matches!(outcome, "changed" | "label" | "first") {
                 assert!(error.to_string().contains("still changing"));
             } else {
                 assert!(error.to_string().contains("unavailable"));

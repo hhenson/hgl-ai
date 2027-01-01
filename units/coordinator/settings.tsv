@@ -1,5 +1,6 @@
 coordinator	coordinator.account_wait_seconds	1800	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.account_wait_seconds
 coordinator	coordinator.accounts_look_seconds	5	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.accounts_look_seconds
+coordinator	coordinator.again_request_seconds	70	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.again_request_seconds
 coordinator	coordinator.bind_seconds	host value	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.bind_seconds
 coordinator	coordinator.document_reads	64	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.document_reads
 coordinator	coordinator.escalation_bytes	1024	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.escalation_bytes
@@ -13,6 +14,7 @@ coordinator	coordinator.land_ask_seconds	30	rules	yes	rules: doc.rules.v2	doc.ru
 coordinator	coordinator.land_retry_seconds	300	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.land_retry_seconds
 coordinator	coordinator.land_valid_seconds	1209600	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.land_valid_seconds
 coordinator	coordinator.lander_text_bytes	1024	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.lander_text_bytes
+coordinator	coordinator.override_request_seconds	300	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.override_request_seconds
 coordinator	coordinator.policy_error_bytes	512	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.policy_error_bytes
 coordinator	coordinator.policy_id_bytes	80	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.policy_id_bytes
 coordinator	coordinator.ready_linux_weight	1	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.ready_linux_weight
