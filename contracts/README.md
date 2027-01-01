@@ -469,6 +469,82 @@ If it stopped before the notes are sent, the author would get neither a new try 
 Until it stops, it asks nothing once the bridge no longer lists the ask.
 If it asks again before the note is admitted, the bridge refuses that note, since a later attempt is in force, and the new attempt sends its own.
 
+## Checking landing rules
+
+For edits requiring comparison under `doc.rules.v2` (`lander`, #7605),
+Rules sends `req.lander.check-rules.v1` before publication with the
+complete `lander` and `flow` sections before and after the edit, including a revert.
+Omit absent sections and entries. Apply deletions first. Never fill in
+defaults at the writer. Use a fresh request id for each comparison. If the
+rules revision changes before publication, start again from that revision.
+
+Only the active Lander answers. Compare both snapshots with the same active
+service defaults, service train list, landing settings and landed plans
+(one main revision per repository). Read only. Never queue, start or cancel
+work, write landing state or issue evidence.
+
+* Include every repository whose `train_repositories` entry is added,
+  changed or removed. Rules requires an answer for each, even if no other
+  setting changes. Apply each snapshot's membership overrides separately
+  to the same service list. An absent entry inherits membership from that
+  list. In `train-membership.json`, changing `demo` from true to false
+  introduces a fault because it inherits `compile` on both sides.
+* Include each repository whose compile ahead entry or group proof changes
+  on the wire, including removal. Resolve each setting independently as in
+  `doc.rules.v2` (#7605). Absence inherits. Explicit `off` and `full` override.
+  On each side use that side's effective group proof to decide whether
+  compile ahead requires a test executable producer.
+* For a flow change also include every repository with effective `compile`
+  on either side, including service defaults outside the train list.
+  Use the union of `when.repo` globs of all rows with `steps.land`.
+  A missing repository condition covers every repository. Coverage
+  conflicts with `compile` in either order of activation, even with no
+  queued change (Flow landing marks).
+* Compile ahead and `compile` each require train membership. For `compile`,
+  require a valid nonempty plan per required target and platform under
+  [Compile group gates](#compile-group-gates), whether ahead or on demand.
+  Only compile ahead for `full` needs a test executable producer in each
+  kept compile selection, even at zero concurrency. Thus `held-ahead.json`
+  checks membership for both modes and `inherit.json` checks a full gate
+  with inherited compile ahead.
+
+Before checking plans, record the affected names in `value.scope` of
+`check-rules-answer.v1`. Determine scope from the snapshots and active
+defaults independently of the results. Keep a repository in scope even
+if its plan cannot be read. With no affected repositories send both
+`scope: []` and `repositories: []`.
+
+Compare faults by repository, setting and failed requirement for each
+mode independently. Report every reason, even when another check fails.
+A fault on both sides is existing, one added is
+introduced and one removed is resolved. Put an indeterminate comparison
+in unavailable. Refuse with a reason if the scope or common inputs cannot
+be established. A complete proposed pass has empty existing, introduced
+and unavailable lists.
+
+Rules checks the reply kind, sender, version and request id. Require scope
+to include every repository known to be affected from the edit. Lander
+supplies the names only it can determine from inherited defaults.
+Require exactly the same names in scope and results, once each in any
+order. Treat no answer, refusal, invalid replies and any mismatch as
+unavailable. For edits requiring an answer under `doc.rules.v2`, refuse
+introduced faults and unavailable comparisons. Report existing faults
+as warnings. If Rules cannot establish the flow coverage or the explicit
+`full` exemption from the two documents, require an answer.
+
+When a changed `group_proof.REPO` becomes explicit `full`, ask unless the
+proposed document explicitly sets `compile_ahead.REPO` to `off`. Refuse
+this switch only for a fault listed in `introduced`, as in `full-ahead.json`.
+Give the repository and reason and say to set `lander.compile_ahead.REPO`
+to `off` first. Otherwise, with no answer, a refusal or an unavailable check, write
+`full` with a warning that compile ahead was not checked for that repository.
+Existing faults only warn. Explicit `off`, `batch`, `review_wait` and
+`write_scoped` alone need no check. In a mixed edit, other changes that
+require an answer still require one.
+
+Deploy the contracts, hub rights and responder before enabling the
+validating writer (#7597). Disable that writer first on rollback.
+
 ## Flow at join and landing
 
 The examples for issue 691 in `demo` follow one head. The task waits for
@@ -864,12 +940,14 @@ An author has to know the commit, and nothing that a change's build wrote may re
 
 - It looks at the tip of the configured primary's `refs/heads/main` at each `evt.lander.landed` of the repository, at its own start, when the setting changes, and at least once in each quarter of `max_age_hours`.
   The event only says when to look. The commit comes from that branch, never from a message.
-- Where the tip is `kept.main_sha` and the row's `unit`, `step`, `file` and `with` are those of `kept`, it writes `current_at` alone.
-- Else it claims the build in `trying` by revision and builds the tip: `step` and what that needs, by the recipe of that commit.
+- Where the tip is `kept.main_sha` and the row's `unit`, `step`, `file` and `with` are those of `kept`, no build is needed while `kept.host` has the bytes:
+  - Only the builder of `kept.host` writes `current_at` alone, and only while it has the bytes of `kept.digest`. Where it has lost them, it builds the tip again.
+  - Another builder of the platform builds the tip again once `current_at` is older than half of `max_age_hours`.
+- In those two cases, and wherever the tip or one of the four fields differs, it claims `trying` by revision and builds the tip: `step` and what that needs, by the recipe of that commit.
   A tip that comes meanwhile is built next, and those between are left out. Gates and Ready builds go first.
 - The build has a checkout and a build directory of its own. It reads no cache, artifact or resource that a change's build can write.
 - It takes no output of another build, also not of a gate or a Ready with the same tree.
-- Before it writes `kept` it checks that the commit is still in that branch and not older there than the `kept` before. Else it writes nothing.
+- Before it writes `kept` it checks that the commit is still in that branch and not older there than the `kept` before. Else it only removes its `trying`.
 - The bytes of `kept` are outside the pruning of artifacts. A builder removes bytes of its own that the document no longer names.
   Where `kept.main_sha` is no longer in main, or the row is gone, it removes `kept` and its bytes.
 - It publishes no built event and no proof. A failure is in `failed`, and `kept` stays. The same tip is tried again only at the periodic look or after a changed setting.
@@ -888,7 +966,8 @@ An author has to know the commit, and nothing that a change's build wrote may re
 - The program runs inside the turn's own cap. Its HOME, caches and temporary files are in the turn's folder.
 - The prompt has one line for each row: the name, what it is for, the first 12 digits of the commit, the age, and that the author's own change is not in it. For one with `missing` it has the name and the reason.
 
-Order of the parts: these contracts, the builder, roles, the bridge, and then the setting.
+Order of the parts: these contracts, rules (hgl-ai#7884), the builder (hgl-ai#7881), the cards of `design/v3/3-contracts.md` (hgl-ai#7892), roles (hgl-ai#7882), the bridge (hgl-ai#7883), and then the setting.
+A rules from before its part refuses the key. Its part also keeps the key to the owner and the operator, and refuses two rows with one `name`, which would share one document.
 Before the bridge's part no request has `programs`. A roles from before its part ignores the field.
 
 ## Rights follow the names

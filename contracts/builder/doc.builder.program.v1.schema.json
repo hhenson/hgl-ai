@@ -8,8 +8,8 @@
     },
     "platform": {
       "type": "string",
-      "pattern": "^(linux|macos|windows)-(x86_64|arm64)$",
-      "description": "An operating system and a processor, as file.unit.v1 writes them."
+      "pattern": "^(linux|macos)-(x86_64|arm64)$",
+      "description": "An operating system and a processor, as file.unit.v1 writes them. No turn runs on Windows."
     },
     "name": {
       "$ref": "../rules/doc.rules.v2.schema.json#/properties/turn_programs/additionalProperties/items/properties/name"
@@ -54,7 +54,7 @@
         "current_at": {
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-          "description": "When a builder last found `main_sha` to be the tip of main, UTC. Too old is counted from here, so a program stays usable while main rests, and ages while main moves on without it or no builder looks."
+          "description": "When `main_sha` was last found to be the tip of main, UTC: at the build, and then by the builder of `host` alone, only while it has the bytes of `digest`. Another builder of the platform builds the tip again once this is older than half of `max_age_hours`. Too old is counted from here, so a program stays usable while main rests, and ages while main moves on without it or `host` is away."
         },
         "size": {
           "type": "integer",
