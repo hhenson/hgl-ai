@@ -66,42 +66,25 @@ impl Default for Figures {
 
 impl Figures {
     pub(crate) fn valid(self) -> crate::Result<Self> {
-        let Self {
-            dir: _,
-            pace_ms,
-            every_s,
-            visibility_s,
-            visibility_looks,
-            retry_s,
-            skew_s,
-            comment_tries,
-            rows,
-            hits,
-            hit_chars,
-            side_chars,
-            answer_bytes,
-            slow_ms,
-            answer_wait_s,
-        } = self;
-        let all = [
-            pace_ms,
-            every_s,
-            visibility_s,
-            visibility_looks,
-            retry_s,
-            skew_s,
-            comment_tries,
-            rows,
-            hits,
-            hit_chars,
-            side_chars,
-            slow_ms,
-            answer_wait_s,
+        let counts_and_intervals = [
+            self.pace_ms,
+            self.every_s,
+            self.visibility_s,
+            self.visibility_looks,
+            self.retry_s,
+            self.skew_s,
+            self.comment_tries,
+            self.rows,
+            self.hits,
+            self.hit_chars,
+            self.side_chars,
+            self.slow_ms,
+            self.answer_wait_s,
         ];
-        if all.contains(&0) || answer_bytes == 0 {
+        if counts_and_intervals.contains(&0) || self.answer_bytes == 0 {
             return Err(invalid("a figure of [forge.find] is 0"));
         }
-        if answer_bytes > MAX_ANSWER_BYTES {
+        if self.answer_bytes > MAX_ANSWER_BYTES {
             return Err(invalid(
                 "answer_bytes of [forge.find] leaves less than 16 KiB of a hub message",
             ));
