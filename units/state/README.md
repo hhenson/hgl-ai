@@ -290,6 +290,10 @@ When a topic admits a test delivered to its control inbox, the run's
 asker selects the requester. Settling a control wait this way requires
 the same task, ask and build, and a delivery sent by `tester` or
 `tester.<host>`. Typed topic waits remain independent.
+The admitted note of an author's own build or planned test that did not run
+ends the wait of that attempt (hgl-ai#8306). Its ID, `build-<id>` or
+`test-<run>`, has to name the attempt that the wait shows. So a replay, or the
+note of an earlier attempt or ask, leaves a newer wait.
 A helper's done does not deliver the report to its requester. A topic
 can answer a legacy control ask when the report's bridge delivery proves
 the original inbox and the admission identifies that exact ask.

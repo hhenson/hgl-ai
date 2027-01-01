@@ -1894,3 +1894,99 @@ async fn a_build_with_a_malformed_seat_is_still_refused() {
     }
     assert_eq!(picture(&c).await, before);
 }
+
+/// The author's own build, or its planned test, that did not run.
+fn author_stop(on: &str, work: &str, ask: &str) -> Value {
+    let mut v = report_seven(on, work, ask);
+    v["env"]["about"]["issue"] = json!(12);
+    v["body"]["notify_parts"]["issue"] = json!(12);
+    v["body"]["purpose"] = json!("iterate");
+    v
+}
+
+/// The start and the end of the turn that the note on `work` began.
+fn stop_turn(on: &str, work: &str, ask: Option<&str>) -> [Value; 2] {
+    let from = if on == "test" { "tester" } else { "builder" };
+    let [_, start, end] = worker_turn(on, from);
+    [start, end].map(|mut v| {
+        v["body"]["notes"][0]["id"] = json!(format!("{on}-{work}"));
+        if let Some(ask) = ask {
+            v["env"]["about"]["ask"] = json!(ask);
+        }
+        v
+    })
+}
+
+const AUTHOR: [&str; 2] = ["seat.worker.impl.demo.12", "task.demo.12"];
+const STOPPED: [&str; 2] = ["20261220-100000-ab0001", "20261220-100100-ab0002"];
+
+#[tokio::test]
+async fn the_admitted_note_of_an_authors_stopped_work_ends_its_wait() {
+    for on in ["build", "test"] {
+        // The turn may name no ask, and its end may be the first that is read.
+        for (ask, end_only) in [(Some("one"), false), (None, false), (Some("one"), true)] {
+            let (_, c) = context();
+            let p = Projector::default();
+            let stop = author_stop(on, STOPPED[0], "one");
+            let [start, end] = stop_turn(on, STOPPED[0], ask);
+            apply(&p, &c, seat(&stop), 1).await;
+            apply(&p, &c, stop.clone(), 2).await;
+            assert_eq!(get(&c, AUTHOR[0]).await["waits"]["result"], "not-run");
+            assert_eq!(get(&c, AUTHOR[1]).await["state"]["for"], on);
+            if !end_only {
+                apply(&p, &c, start, 3).await;
+                assert!(get(&c, AUTHOR[0]).await.get("waits").is_none(), "{on}");
+            }
+            apply(&p, &c, end.clone(), 4).await;
+            for doc in AUTHOR {
+                assert!(get(&c, doc).await.get("waits").is_none(), "{on} {doc}");
+            }
+            assert_replays(&c, &end, 4).await;
+            // Its report again starts no wait.
+            apply(&p, &c, stop, 5).await;
+            for doc in AUTHOR {
+                assert!(get(&c, doc).await.get("waits").is_none(), "{on} {doc}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_note_of_earlier_stopped_work_leaves_the_newer_wait() {
+    for on in ["build", "test"] {
+        let key = if on == "test" { "run_id" } else { "build_id" };
+        // Another attempt at the same ask, and a new ask.
+        for newer in ["one", "two"] {
+            let (_, c) = context();
+            let p = Projector::default();
+            let first = author_stop(on, STOPPED[0], "one");
+            let second = author_stop(on, STOPPED[1], newer);
+            let [start, end] = stop_turn(on, STOPPED[0], Some("one"));
+            apply(&p, &c, seat(&first), 1).await;
+            apply(&p, &c, first, 2).await;
+            apply(&p, &c, second, 3).await;
+            apply(&p, &c, start, 4).await;
+            apply(&p, &c, end.clone(), 5).await;
+            // Once more as a later event, and then the same delivery again.
+            apply(&p, &c, end.clone(), 6).await;
+            assert_replays(&c, &end, 6).await;
+            let waits = &get(&c, AUTHOR[0]).await["waits"];
+            assert_eq!(waits[key], STOPPED[1], "{on} {newer}");
+            assert_eq!(get(&c, AUTHOR[1]).await["state"]["for"], on);
+
+            let [mut start, mut end] = stop_turn(on, STOPPED[1], Some(newer));
+            for v in [&mut start, &mut end] {
+                v["env"]["id"] = json!(format!("second-{}", v["env"]["id"].as_str().unwrap()));
+                v["body"]["id"] = json!("20261219T090000Z-host-a-impl-demo-12-1-2");
+                v["body"]["notes"][0]["seq"] = json!(124);
+            }
+            start["body"]["note"]["seq"] = json!(124);
+            end["body"]["trigger"][0]["seq"] = json!(124);
+            apply(&p, &c, start, 7).await;
+            apply(&p, &c, end, 8).await;
+            for doc in AUTHOR {
+                assert!(get(&c, doc).await.get("waits").is_none(), "{on} {doc}");
+            }
+        }
+    }
+}

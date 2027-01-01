@@ -391,6 +391,11 @@ impl Attempts {
 }
 
 impl Attempts {
+    /// The custom test `run` of this build did not run, or has a retry.
+    fn stopped(&self, run: &str) -> bool {
+        self.retried.contains_key(run) || self.stops.iter().any(|wait| wait["run_id"] == run)
+    }
+
     // A custom test has no verdict in force to weigh: the newest stop stands,
     // unless a retry took its place.
     fn custom(&mut self, e: &Event) -> Change {
@@ -683,15 +688,45 @@ impl Requests {
         }
     }
 
+    /// End the wait of the stopped build or run that `note` is about: its
+    /// author knows why it did not run (note.build.v2, note.test.v2). The ID
+    /// of the note names the attempt, so the ask may be missing, as in a turn
+    /// with several notes, and the note of another attempt ends nothing.
+    fn end_stop(&mut self, seat: &str, task: Option<&Task>, note: &Value) -> bool {
+        let kind = text(&note["kind"]);
+        let key = match kind {
+            "build" => "build_id",
+            "test" => "run_id",
+            _ => return false,
+        };
+        let id = text(&note["id"]).strip_prefix(kind);
+        let Some(work) = id.and_then(|id| id.strip_prefix('-')) else {
+            return false;
+        };
+        let Some(waits) = self.by_seat.get_mut(seat) else {
+            return false;
+        };
+        let found = waits.iter().position(|p| {
+            p.wait["result"] == "not-run"
+                && p.wait["on"] == kind
+                && p.wait[key] == work
+                && (kind == "build" || p.custom)
+                && p.request.task.as_ref() == task
+                && (note["ask"].is_null() || note["ask"] == p.request.ask)
+        });
+        found.map(|i| waits.remove(i)).is_some()
+    }
+
     pub fn admit(&mut self, seat: &str, e: &Event) {
         let task = e.task();
         for note in &e.admitted {
+            let id = text(&note["id"]);
+            let stopped = self.end_stop(seat, task.as_ref(), note);
             if note["kind"] != "test" {
                 continue;
             }
             // The end may supply the first ask. It can only answer a
             // wait that already existed at the first admission.
-            let id = text(&note["id"]);
             let first = self
                 .admissions
                 .entry(id.into())
@@ -700,6 +735,7 @@ impl Requests {
                     place: e.msg.place.seq,
                     applied: false,
                 });
+            first.applied |= stopped;
             if first.applied || first.seat != seat {
                 continue;
             }
@@ -732,6 +768,13 @@ impl Requests {
             let request = &waits[i].request;
             let attempts = &self.attempts[request];
             if requester != seat && attempts.build.is_none() {
+                continue;
+            }
+            // The note of an earlier stop leaves the attempt that stands.
+            if id
+                .strip_prefix("test-")
+                .is_some_and(|run| attempts.stopped(run))
+            {
                 continue;
             }
             if run.map_or_else(
