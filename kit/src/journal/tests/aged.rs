@@ -172,6 +172,36 @@ async fn an_ask_waits_for_what_was_committed_before_it() {
     assert_eq!(asks(&hub), 1);
 }
 
+/// What was committed after it does not hold it up, however long that takes.
+#[tokio::test]
+async fn an_ask_between_two_sends_goes_out_between_them() {
+    let (hub, clock) = MemoryHub::scripted();
+    hub.only("req.other.work", &["worker"]);
+    let a = lane(&hub, "a").await;
+    let mut waiting = Box::pin(a.wait());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    let point = format!("publish:{MADE}");
+    let (before, after) = (hub.gate(&point), hub.gate(&point));
+    let mut out = then_ask(&clock);
+    out.push(event(2));
+    let mut commit = Box::pin(a.commit(&(), out));
+    assert!(futures::poll!(&mut commit).is_pending());
+    before.reached().await;
+    // It has seen that the ask is not due.
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert_eq!(asks(&hub), 0);
+    before.open();
+    assert!(futures::poll!(&mut commit).is_pending());
+    after.reached().await;
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert_eq!((count(&hub, MADE), asks(&hub)), (1, 1));
+    after.open();
+    commit.await.unwrap();
+    // The last send gives no ask its turn, so none is asked again.
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert_eq!((count(&hub, MADE), asks(&hub)), (2, 1));
+}
+
 /// Its time is over by then, and the step hears that only once the doubt is resolved.
 #[tokio::test]
 async fn an_ask_behind_a_doubt_waits_for_its_end() {

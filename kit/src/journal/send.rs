@@ -51,7 +51,6 @@ impl Lane {
             (kept.record.epoch.clone(), unsent)
         };
         let mut places = HashMap::new();
-        let any = !unsent.is_empty();
         for one in unsent {
             let from = (self.unit.as_str(), self.key.as_str(), epoch.as_str());
             match one.send(&*self.hub, from).await? {
@@ -62,11 +61,16 @@ impl Lane {
                     return Ok(places);
                 }
             }
-            self.kept().sent.insert(one.number);
-        }
-        if any {
-            // An ask that waited for its turn has it.
-            self.more.notify_one();
+            let due = {
+                let Kept { record, sent, .. } = &mut *self.kept();
+                let before = record.out.due(sent).len();
+                sent.insert(one.number);
+                record.out.due(sent).len() > before
+            };
+            if due {
+                // An ask has its turn, and does not wait for the sends after it.
+                self.more.notify_one();
+            }
         }
         Ok(places)
     }
