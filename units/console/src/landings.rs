@@ -4,7 +4,10 @@
 //! older merge. So an order is taken only from what the records say of the commits, and what
 //! they leave open stays open.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 
 use async_trait::async_trait;
 use hgl_ai_kit::{
@@ -17,7 +20,7 @@ use crate::schema;
 pub const LANDED: &str = "evt.lander.landed";
 
 /// Places of the events that one read covers.
-const STEPS: std::num::NonZeroUsize = std::num::NonZeroUsize::new(10_000).unwrap();
+const STEPS: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
 /// A landing that the lander told of.
 #[derive(Clone, Debug, PartialEq)]
@@ -57,7 +60,12 @@ impl Landing {
 trait Events: Sync {
     /// When their stream was made, and its last place.
     async fn stream(&self) -> Result<(Time, u64), HubError>;
-    async fn steps(&self, after: u64, through: u64) -> Result<Vec<EventStep>, HubError>;
+    async fn steps(
+        &self,
+        after: u64,
+        through: u64,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<EventStep>, HubError>;
 }
 
 #[async_trait]
@@ -67,15 +75,20 @@ impl Events for &dyn Hub {
         Ok((state.created, state.last))
     }
 
-    async fn steps(&self, after: u64, through: u64) -> Result<Vec<EventStep>, HubError> {
+    async fn steps(
+        &self,
+        after: u64,
+        through: u64,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<EventStep>, HubError> {
         let [after, through] = [after, through].map(|seq| Place::new(EVENTS, seq));
         let filters = [LANDED.to_owned()];
-        self.event_batch(&filters, &after, &through, STEPS).await
+        self.event_batch(&filters, &after, &through, limit).await
     }
 }
 
-/// Every landing read. One stays when the hub drops its event, until the console starts again or
-/// the stream is made again.
+/// The landings whose events the hub still holds. One goes when the hub drops its event from the
+/// start of the stream, so that a console counts the same however long it has run (hgl-ai#8064).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Landings {
     created: Option<Time>,
@@ -84,10 +97,9 @@ pub struct Landings {
     /// An event is gone or cannot be read, so a landing can be missing. Nothing in the other
     /// events says that it was not a later one: the lander can have told of them late.
     missing: bool,
-    all: Vec<Landing>,
-    /// The repository, pull request and merge of each, which is what one landing is: several
-    /// can share a merge, and the event of one can come twice.
-    told: BTreeSet<(String, u64, String)>,
+    /// Each by the place of its event. The event of one landing can come twice, and the second
+    /// stays when the hub drops the first.
+    all: BTreeMap<u64, Landing>,
 }
 
 impl Landings {
@@ -107,7 +119,7 @@ impl Landings {
                 };
             }
             while self.at < last {
-                let steps = events.steps(self.at, last).await?;
+                let steps = events.steps(self.at, last, STEPS).await?;
                 let Some(at) = steps.last().and_then(EventStep::place).map(|p| p.seq) else {
                     let why = format!("no event after place {}", self.at);
                     return Err(HubError::Invalid(why));
@@ -115,6 +127,7 @@ impl Landings {
                 steps.iter().for_each(|step| self.take(step));
                 self.at = at;
             }
+            self.drop_gone(events).await?;
             // Made again between two parts of this read: then they are of two streams.
             (created, last) = events.stream().await?;
             if self.created == Some(created) {
@@ -123,22 +136,25 @@ impl Landings {
         }
     }
 
+    /// Let go of what the hub has dropped from the start of the stream since it was read.
+    async fn drop_gone(&mut self, events: &impl Events) -> Result<(), HubError> {
+        let first = events.steps(0, self.at, NonZeroUsize::MIN).await?;
+        if let Some(EventStep::Gap { last, .. }) = first.first() {
+            self.missing = true;
+            self.all.retain(|at, _| *at > last.seq);
+        }
+        Ok(())
+    }
+
     fn take(&mut self, step: &EventStep) {
         let landing = match step {
             EventStep::Passed(_) | EventStep::End => return,
             EventStep::Gap { .. } | EventStep::Unread(_) => None,
-            EventStep::Event(m) => Landing::of(m),
+            EventStep::Event(m) => Landing::of(m).map(|landing| (m.place.seq, landing)),
         };
         match landing {
             None => self.missing = true,
-            Some(new) => self.add(new),
-        }
-    }
-
-    fn add(&mut self, new: Landing) {
-        let one = (new.repo.clone(), new.pr, new.merge.clone());
-        if self.told.insert(one) {
-            self.all.push(new);
+            Some((at, new)) => _ = self.all.insert(at, new),
         }
     }
 }
@@ -163,7 +179,13 @@ impl<'a> Order<'a> {
         landings: Option<&'a Landings>,
         seen: impl Iterator<Item = (&'a str, &'a str)>,
     ) -> Self {
-        let of = |l: &'a Landings| -> Vec<_> { l.all.iter().filter(|l| l.repo == repo).collect() };
+        // One landing is a pull request and a merge: several can share a merge.
+        let of = |l: &'a Landings| -> Vec<_> {
+            let mut told = BTreeSet::new();
+            (l.all.values())
+                .filter(|l| l.repo == repo && told.insert((l.pr, l.merge.as_str())))
+                .collect()
+        };
         let all = landings.map(of);
         let mut order = Self {
             missing: landings.is_some_and(|l| l.missing),
@@ -289,6 +311,11 @@ pub(crate) mod tests {
     }
 
     impl Landings {
+        fn add(&mut self, new: Landing) {
+            let last = self.all.keys().next_back();
+            self.all.insert(last.map_or(1, |at| at + 1), new);
+        }
+
         /// The next event: pull request `pr` landed by `merge`, with what it says of main.
         pub fn land(&mut self, pr: u64, merge: char, main: char, previous: Option<char>) {
             self.add(Landing {
@@ -332,7 +359,7 @@ pub(crate) mod tests {
     fn landings_are_counted_from_any_commit_that_they_name() {
         let mut landings = Landings::chain("abcd");
         // `b` and `c` landed as one train, which ended at `c`.
-        landings.all[1].main = sha('c');
+        landings.all.get_mut(&2).unwrap().main = sha('c');
         for (commit, later) in [('a', 3), ('b', 2), ('c', 1), ('d', 0), ('0', 4)] {
             assert_eq!(landings.count(commit), Some((later, false)), "{commit}");
         }
@@ -405,8 +432,17 @@ pub(crate) mod tests {
     }
 
     fn landed(head: char, merge: char) -> Draft {
+        landing(head, merge, '9')
+    }
+
+    fn landed_on(merge: char, previous: char) -> Draft {
+        landing('1', merge, previous)
+    }
+
+    fn landing(head: char, merge: char, previous: char) -> Draft {
         let body = json!({ "mark": "rules", "units": [], "merge": {
-            "merge_commit": sha(merge), "resulting_main": sha(merge), "previous_main": sha('9'),
+            "merge_commit": sha(merge), "resulting_main": sha(merge),
+            "previous_main": sha(previous),
         } });
         Draft::new(LANDED, body).about(About {
             repo: Some("demo".into()),
@@ -441,6 +477,49 @@ pub(crate) mod tests {
         assert_eq!(landings.count('a'), Some((0, true)));
     }
 
+    #[tokio::test]
+    async fn a_console_that_read_an_event_before_the_hub_dropped_it_counts_as_a_new_one() {
+        let hub = MemoryHub::scripted().0;
+        let lander = hub.connect("lander");
+        let console = hub.connect("console");
+        let mut places = Vec::new();
+        // `a` is told of twice, the second time with another main before it.
+        let second = landed_on('a', '8');
+        let sent = [
+            landed('1', 'a'),
+            landed_on('b', 'a'),
+            second,
+            landed_on('c', 'b'),
+        ];
+        for event in sent {
+            places.push(lander.publish(event).await.unwrap().place);
+        }
+        let mut running = Landings::default();
+        running.read(&console).await.unwrap();
+        assert_eq!(running.count('a'), Some((2, false)));
+
+        // No new event comes: what is read already is let go of all the same.
+        for (gone, a, held) in [
+            (0, Some((2, true)), 3),
+            (1, Some((0, true)), 2),
+            (2, None, 1),
+            (3, None, 0),
+        ] {
+            hub.remove(&places[gone]);
+            running.read(&console).await.unwrap();
+            let mut new = Landings::default();
+            new.read(&console).await.unwrap();
+            assert_eq!(running, new, "{gone}");
+            assert_eq!(running.count('a'), a, "{gone}");
+            assert_eq!(running.all.len(), held, "{gone}");
+        }
+
+        // It goes on with the next one.
+        lander.publish(landed_on('d', 'c')).await.unwrap();
+        running.read(&console).await.unwrap();
+        assert_eq!(running.count('c'), Some((1, true)));
+    }
+
     /// A stream that is made again after its first part is read.
     struct Remade(Mutex<usize>, [Vec<EventStep>; 2]);
 
@@ -452,7 +531,12 @@ pub(crate) mod tests {
             Ok((created, self.1[made].len() as u64))
         }
 
-        async fn steps(&self, after: u64, _: u64) -> Result<Vec<EventStep>, HubError> {
+        async fn steps(
+            &self,
+            after: u64,
+            _: u64,
+            _: NonZeroUsize,
+        ) -> Result<Vec<EventStep>, HubError> {
             let mut reads = self.0.lock().unwrap();
             let of = &self.1[usize::from(*reads > 0)];
             *reads += 1;
@@ -474,7 +558,7 @@ pub(crate) mod tests {
         let mut landings = Landings::default();
         let events = Remade(Mutex::default(), streams);
         landings.read_from(&events).await.unwrap();
-        let merges: Vec<_> = landings.all.iter().map(|l| l.merge.clone()).collect();
+        let merges: Vec<_> = landings.all.values().map(|l| l.merge.clone()).collect();
         assert_eq!(merges, [sha('c'), sha('d')]);
     }
 }
