@@ -1402,8 +1402,12 @@ waits for that note, so that the author gets the reason.
 `note.build.v2` and `note.test.v2` say that an implementor's own `iterate` build, or the
 tests planned with it, did not run. Such a note ends that wait and starts the turn, with a
 match that has no `result`. The record has to have ended as `not-run` with the same reason,
-and to be the last try. Any other try that is under way, or that ended later, refuses it. The
-last is the one written last on the hub, and no run that a `retry_of` names.
+and to be the last try: none is under way, and every other one is known to be earlier. A
+run's `retry_of` names the run before it. Of two builds the later one has the higher
+`admitted`, the place in the hub's events at which the builder accepted it. No revision is
+asked, as a record is written again after its end, and no host's clock. Where the order is
+not known, as between two retries of one run, no note is taken and an `assign` waits if any
+that can be the last has `note_owed`. `bridge end wait` is the way out.
 
 A result that a `fresh` replaced, or whose reused source it replaced, counts as no
 result (hgl-ai#4635). The note then waits until the attempt that takes over for this

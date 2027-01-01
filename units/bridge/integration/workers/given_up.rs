@@ -139,6 +139,7 @@ async fn an_assign_goes_after_the_note_that_the_builder_owes() {
     }
     let about = kit::About {
         ask: Some(ASK.into()),
+        head: body["head"].as_str().map(str::to_owned),
         ..demo()
     };
     let note = Draft::new("note.build", body).v(2).id("unrun").about(about);
