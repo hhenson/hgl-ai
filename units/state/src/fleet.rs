@@ -200,6 +200,8 @@ impl Fleet {
     pub fn fold(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) -> BTreeSet<Task> {
         let b = e.b;
         let mut tasks = BTreeSet::new();
+        self.ended_asks
+            .extend(tasks::ended_ask(e).map(str::to_owned));
         match e.kind {
             "evt.bridge.host" | "evt.bridge.drain" | "evt.bridge.seat" | "evt.bridge.turn" => {
                 let host = text(&b["host"]);
@@ -392,9 +394,6 @@ impl Fleet {
                 }
             }
             "evt.bridge.account" => self.login(e, out),
-            "evt.owner.answer" => self
-                .ended_asks
-                .extend(tasks::ended_ask(e).map(str::to_owned)),
             "evt.tester.run" if b["event"] == "started" => self.requests.started(e),
             "evt.builder.not_run"
             | "evt.tester.not_run"
@@ -424,11 +423,7 @@ impl Fleet {
                 }
                 self.unit(e, out);
             }
-            _ if e.kind.ends_with(".override") => {
-                self.ended_asks
-                    .extend(tasks::ended_ask(e).map(str::to_owned));
-                self.unit(e, out);
-            }
+            _ if e.kind.ends_with(".override") => self.unit(e, out),
             _ => {}
         }
         tasks

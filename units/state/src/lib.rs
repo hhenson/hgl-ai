@@ -1117,7 +1117,8 @@ impl Picture {
         if let Some(t) = e.task() {
             tasks.insert(t);
         }
-        // A close names the question alone, and an answer the task that asked it.
+        // A close names the question alone, an answer the task that asked it, and
+        // the coordinator's decision one task that waits.
         // Each task that waits on the question is changed by its end.
         if let Some(ask) = tasks::ended_ask(e) {
             tasks.extend(

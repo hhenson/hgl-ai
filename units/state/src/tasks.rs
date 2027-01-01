@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 // The coordinator's rule for work that was not run (hgl-ai#3908).
 const NOT_RUN: &str = "not-run";
+// Its rule for a thread with the owner that is over and that a task waits for.
+const THREAD_OVER: &str = "wait-thread-over";
 
 /// The detail of `waits` while an `assign` waits behind its seat's unanswered
 /// ask (hgl-ai#4213). `state.detail` keeps the reason. No reason can read the
@@ -1423,6 +1425,11 @@ impl Work {
                 }
                 _ => {}
             },
+            "evt.coordinator.decision" if b["rule"] == THREAD_OVER => {
+                if let Some(ask) = ended_ask(e) {
+                    self.resolve_ask(ask, e.msg.place.seq, e);
+                }
+            }
             "evt.coordinator.decision" => {
                 self.decision(e, current && self.matches_head(t, table, e.head()), fleet)
             }
@@ -2130,7 +2137,7 @@ impl Work {
             || completion
             // A question outlives the PR that was current when it was asked, and
             // a task can wait on the question of another.
-            || e.kind == "evt.owner.answer"
+            || ended_ask(e).is_some()
             || (fleet.current(e) && (current || assignment || e.kind == "evt.bridge.turn"))
         {
             self.read(t, e, fleet, current, table);
@@ -2331,10 +2338,15 @@ impl Work {
     }
 }
 
-// The question that the event ends: the owner answered it, or the operator closed
-// it with no answer (hgl-ai#3853).
+// The question that the event ends: the owner answered it, the operator closed it
+// with no answer (hgl-ai#3853), or the coordinator read in the owner unit's record
+// that it is over.
 pub fn ended_ask<'a>(e: &Event<'a>) -> Option<&'a str> {
     let b = e.b;
+    if e.kind == "evt.coordinator.decision" {
+        let over = b["rule"] == THREAD_OVER;
+        return over.then(|| over_question(&e.msg.env.id)).flatten();
+    }
     if e.kind == "evt.owner.answer" {
         return b["id"].as_str();
     }
@@ -2342,6 +2354,18 @@ pub fn ended_ask<'a>(e: &Event<'a>) -> Option<&'a str> {
         return None;
     }
     b["item"]["id"].as_str()
+}
+
+// The question of a `wait-thread-over` decision, which names it in its ID alone:
+// `wait-thread-over-<thread>-<event>-<task>`. No event of the owner unit says that
+// it accepted a withdrawal, and it can refuse the one that the asker sent. A
+// conversation can be opened again, so the end of one is not kept.
+fn over_question(id: &str) -> Option<&str> {
+    let rest = id.strip_prefix(THREAD_OVER)?.strip_prefix('-')?;
+    let (ask, more) = rest.split_at_checked("q-01234567".len())?;
+    let hex = ask.strip_prefix("q-")?;
+    let is_hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    (more.starts_with('-') && hex.bytes().all(is_hex)).then_some(ask)
 }
 
 // What was refused, by rule, file and line (evt.roles.blocked.v1). The count
