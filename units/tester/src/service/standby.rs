@@ -1,5 +1,5 @@
 //! A tester that starts beside the one it replaces (hgl-ai#4091). The kit has
-//! it up and healthy, and until it has `tester.lock` it is given no work.
+//! it up and healthy, and until it has the lock on the work it is given none.
 use super::{Bus, Worker};
 use crate::lane::Lane;
 use async_trait::async_trait;
