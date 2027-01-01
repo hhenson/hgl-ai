@@ -576,6 +576,22 @@ async fn a_result_from_elsewhere_does_not_free_the_place_of_a_held_run() {
     frees(&site, &w, free).await;
 }
 
+/// While a command may still run, only a run that came to its steps can have left it.
+#[tokio::test(start_paused = true)]
+async fn the_fence_keeps_the_place_of_a_run_that_came_to_its_steps() {
+    let site = Site::new(json!({}));
+    let w = Worker::new(site.lane());
+    let held = Some(site.former(&w.lane).await);
+    std::fs::write(site.dir.path().join("records"), b"").unwrap();
+    assert!(w.lane.launcher.take_over_beside().is_err());
+    w.executes(RUN);
+    w.note_ended(&held);
+    assert!(!w.lane.live.has_ended(RUN));
+    w.executing.send_replace(BTreeSet::new());
+    w.note_ended(&held);
+    assert!(w.lane.live.has_ended(RUN));
+}
+
 /// A tester marks the output of a run outside a task after the result is sent. One that
 /// died between the two left that to the next, whose start could not do it yet.
 #[tokio::test(start_paused = true)]

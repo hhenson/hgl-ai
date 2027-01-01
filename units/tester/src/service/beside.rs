@@ -113,10 +113,11 @@ impl Worker {
     }
 
     /// Where the steps of the run in `held` have ended for certain, its file says so, before
-    /// its record can: the next tester frees the place by that.
+    /// its record can: the next tester frees the place by that. A run that never got as far
+    /// as its steps has started no command, so for it the fence says nothing.
     pub(super) fn note_ended(&self, held: &Held) {
         if let Some(run) = held
-            && !self.lane.launcher.fenced()
+            && (!self.lane.launcher.fenced() || !self.executing.borrow().contains(run.id()))
             && let Err(e) = run.note_ended()
         {
             tracing::warn!(id = run.id(), %e, "the place of this run stays taken until it is sent");

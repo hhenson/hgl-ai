@@ -1,0 +1,27 @@
+{
+  "env": {
+    "id": "check-train-membership",
+    "kind": "req.lander.check-rules",
+    "v": 1,
+    "time": "20261231T202000Z",
+    "sender": "rules",
+    "until": "20261231T202100Z",
+    "reply": "_INBOX.rules.check-train-membership"
+  },
+  "body": {
+    "current": {
+      "lander": {
+        "train_repositories": {
+          "demo": true
+        }
+      }
+    },
+    "proposed": {
+      "lander": {
+        "train_repositories": {
+          "demo": false
+        }
+      }
+    }
+  }
+}

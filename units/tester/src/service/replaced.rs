@@ -356,13 +356,19 @@ mod tests {
             };
             let begun = AtomicBool::new(false);
             let mut file = None;
+            let unsent = cfg!(unix) && run != OLD;
+            if unsent {
+                for _ in 0..2 {
+                    p.hub.cut("evt.tester.verdict", 0);
+                }
+            }
             tokio::try_join!(
                 w.run_job(h.clone(), run, &cancel, &begun, &mut file),
                 answer_recipe
             )?;
             let result = get(h.as_ref(), run).await?.value;
             assert_eq!(result["status"], "pass");
-            assert_eq!(result["published"], true);
+            assert_eq!(result["published"] == true, !unsent);
             assert_eq!(result["total_steps"], plan.as_array().unwrap().len());
             if run == OLD {
                 assert_eq!(result["steps"][0]["status"], "skipped");
@@ -375,6 +381,21 @@ mod tests {
             std::fs::remove_file(&records)?;
             w.lane.launcher.take_over_beside()?;
             assert!(!w.lane.launcher.fenced());
+
+            // The result of the second one is not sent yet. The next tester sees its file,
+            // and keeps a place for the long run alone.
+            let (unsent, long) = ("20261219-101502-bbbbbb", "20261219-101502-eeeeee");
+            let long_file = w.lane.live.register(long, 1)?;
+            let next = worker(dir.path());
+            next.start(h.clone()).await?;
+            next.finish_discovery().await;
+            assert!(next.is_beside(unsent) && next.is_beside(long));
+            assert_eq!(next.line.borrow().running(), [long]);
+            next.shutdown().await;
+            drop(long_file);
+            p.clock.advance(chrono::Duration::seconds(1));
+            join_retries(&w.finishing).await;
+            assert_eq!(get(h.as_ref(), unsent).await?.value["published"], true);
         }
 
         let mut build = p
