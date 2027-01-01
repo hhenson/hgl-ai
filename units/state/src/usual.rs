@@ -6,8 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 // The fold keeps this many whatever the setting is. So the setting is no part of
-// a saved picture, and a change of it needs no full read. It is also the most that
-// can be shown: the console refuses a document with more in a row (hgl-ai#7157).
+// a saved picture, and a change of it needs no full read.
 const KEPT: usize = 50;
 // The bound of a document's rows, well below the hub's limit. HEAD is room for
 // the fields beside the rows.

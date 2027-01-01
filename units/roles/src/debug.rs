@@ -1055,6 +1055,10 @@ impl Wanted {
             "a debugger's build is of the unit and the platform of the build that failed: leave \
              out --unit and --platform"
         );
+        ensure!(
+            self.steps.is_empty(),
+            "--steps is an implementor's: name steps of tests.toml with --tests"
+        );
         self.check_tests()?;
         ensure!(
             !self.custom || asked.field == "run",
@@ -1415,6 +1419,7 @@ mod tests {
             "--custom",
             "--custom=yes --tests a",
             "--unit demo",
+            "--steps a",
         ] {
             let checked = wanted(bad).and_then(|w| w.check(&run));
             assert!(checked.is_err(), "{bad}");

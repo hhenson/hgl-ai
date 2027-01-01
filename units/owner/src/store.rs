@@ -20,12 +20,9 @@
 
 use futures::future::join_all;
 use hgl_ai_kit::{
-    About, Doc, Draft, EventStep, Hub, HubError, Message, Place, Revision, Seat,
+    About, Doc, Draft, HeldDocs, Hub, HubError, Message, Place, Revision, Seat,
     clock::{parse_stamp, utc_stamp},
-    hub::{
-        EVENTS,
-        nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES},
-    },
+    hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES},
     redact::redact,
 };
 use serde::{Deserialize, Serialize};
@@ -38,6 +35,7 @@ use crate::{
     },
     gate,
     import::{answer_decision, mark_id},
+    kept,
     links::Links,
     mend,
     model::{
@@ -67,7 +65,7 @@ pub(crate) const ANSWERED: &str = "doc.owner.answered.";
 pub(crate) const DECISION: &str = "doc.owner.decision.";
 /// `<thread>.<change>`: a change that the record has dropped.
 pub(crate) const CHANGE: &str = "doc.owner.change.";
-const PENDING: &str = "doc.owner.pending.";
+pub(crate) const PENDING: &str = "doc.owner.pending.";
 /// `<note>`: whose words a note of the unit carries ([`Carried`]).
 pub(crate) const NOTE: &str = "doc.owner.note.";
 /// Room in the hub's largest message for the envelope and the body's other fields.
@@ -142,10 +140,6 @@ pub(crate) struct Carried {
     /// owner's message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal: Option<String>,
-    /// The last place among the events before the words' own event was first published: it is
-    /// looked for after it ([`published`]). `None`: written before this was kept.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub after: Option<u64>,
 }
 
 pub(crate) fn encode<T: Serialize>(v: &T) -> Value {
@@ -1140,11 +1134,9 @@ pub(crate) async fn replaceable(hub: &dyn Hub, older: &DecisionRef) -> Result<()
     }
 }
 
-/// Fix what the event of `request` says, and the last event's place before it, before the
-/// record's revision `of` is written over.
+/// Fix what the event of `request` says before the record's revision `of` is written over.
 async fn plan(hub: &dyn Hub, request: &str, event: &Value, of: Revision) -> Result<()> {
     let name = pending_name(request);
-    let mut after = None;
     // Without the document the input is finished, and the record's write finds that.
     while let Some(doc) = hub.doc_get(&name).await? {
         let mut value = doc.value;
@@ -1153,13 +1145,6 @@ async fn plan(hub: &dyn Hub, request: &str, event: &Value, of: Revision) -> Resu
         }
         value["event"] = event.clone();
         value["of"] = json!(of.0);
-        if value["after"].as_u64().is_none() {
-            let tail = match after {
-                Some(seq) => seq,
-                None => *after.insert(hub.events_tail().await?.seq),
-            };
-            value["after"] = json!(tail);
-        }
         if written(hub.doc_update(&name, value, doc.revision).await)? {
             break;
         }
@@ -1221,8 +1206,7 @@ async fn announce(
         replace(hub, older, &newer, limits).await?;
     }
     let event_id = derived("event", &ev.id);
-    let after = doc.value["after"].as_u64().unwrap_or_default();
-    if repeated && let Some(seq) = published(hub, DECIDED, &event_id, after).await? {
+    if repeated && let Some(seq) = published(hub, DECIDED, &event_id).await? {
         return placed(hub, &ev.thread, seq).await;
     }
     let about = event["issue"].as_str().and_then(parse_issue);
@@ -1309,23 +1293,32 @@ pub async fn rules_changed(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Res
     Ok(())
 }
 
-/// Give each thread from before the projects were recorded its own. One that has them is
-/// not written, so each gets them once.
-pub async fn find_projects(hub: &dyn Hub) -> Result<()> {
-    let (threads, unreadable) = list(hub).await?;
-    for why in unreadable {
-        tracing::warn!(%why, "a thread gets no projects");
-    }
-    for t in threads {
+/// Give each thread of the records `docs` from before the projects were recorded its own. One that
+/// has them is not written, so each gets them once.
+pub(crate) async fn find_projects(hub: &dyn Hub, docs: &HeldDocs) -> Result<()> {
+    for (name, doc) in docs.iter() {
+        let id = name.strip_prefix(THREAD).unwrap_or_default();
+        let t = match kept::now(hub, doc).await {
+            Ok(Some(doc)) => record_of(doc, id),
+            Ok(None) => continue,
+            Err(e) => Err(e.into()),
+        };
+        let t = match t {
+            Ok(t) => t,
+            Err(Error::Hub(HubError::Invalid(why))) => {
+                tracing::warn!(%why, "a thread gets no projects");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let mut next = t.clone();
         next.find_projects();
         if next.projects == t.projects {
             continue;
         }
-        while let Some((mut t, revision)) = thread_doc(hub, &t.id).await? {
+        while let Some((mut t, revision)) = thread_doc(hub, id).await? {
             t.find_projects();
-            let name = format!("{THREAD}{}", t.id);
-            if written(hub.doc_update(&name, encode(&t), revision).await)? {
+            if written(hub.doc_update(name, encode(&t), revision).await)? {
                 break;
             }
         }
@@ -1408,16 +1401,20 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
         (*opens, woken) = of_wake(hub, msg).await?.unzip();
     }
     let mut release = None;
-    if let Body::Ask(ask) = &mut body
-        && env.kind == RELEASE_QUESTION
-    {
-        let asked = Release::of(&msg.body, ask)?;
-        // Its parts come first: the record cuts a long text at its end.
-        ask.context = match ask.context.trim() {
-            "" => asked.text(),
-            given => format!("{}\n\n{given}", asked.text()),
-        };
-        release = Some(asked.cut);
+    if env.kind == RELEASE_QUESTION {
+        match &mut body {
+            Body::Ask(ask) => {
+                let asked = Release::of(&msg.body, ask)?;
+                // Its parts come first: the record cuts a long text at its end.
+                ask.context = match ask.context.trim() {
+                    "" => asked.text(),
+                    given => format!("{}\n\n{given}", asked.text()),
+                };
+                release = Some(asked.cut);
+            }
+            Body::Withdraw { .. } => Release::check_withdraw(&msg.body)?,
+            _ => {}
+        }
     }
     let ev = Event {
         thread,
@@ -2083,17 +2080,15 @@ async fn steps(
         answer: kind == ANSWER,
         model,
         proposal: None,
-        after: Some(hub.events_tail().await?.seq),
     };
     let name = format!("{NOTE}{}", derived("note", &event));
     // It was there: an earlier run may have published the event, longer ago than the hub
     // knows an id again.
-    if !create(hub, &name, &carried).await? {
-        let after = read::<Carried>(hub, &name).await?.and_then(|c| c.after);
-        if let Some(seq) = published(hub, kind, &event, after.unwrap_or_default()).await? {
-            placed(hub, &taken.thread, seq).await?;
-            return Ok(taken);
-        }
+    if !create(hub, &name, &carried).await?
+        && let Some(seq) = published(hub, kind, &event).await?
+    {
+        placed(hub, &taken.thread, seq).await?;
+        return Ok(taken);
     }
     let mut draft = Draft::new(kind, body).id(event);
     if let Some(about) = how.and_then(|o| o.about) {
@@ -2104,28 +2099,14 @@ async fn steps(
     Ok(taken)
 }
 
-/// The place of the event `id` of `kind` among those after the place `after`. `None`: the hub
-/// holds none, so it was not published, or is past the age of the events.
-pub(crate) async fn published(
-    hub: &dyn Hub,
-    kind: &str,
-    id: &str,
-    after: u64,
-) -> Result<Option<u64>> {
-    let through = hub.events_tail().await?;
-    let filters = [kind.to_owned()];
-    let mut at = Place::new(EVENTS, after);
-    loop {
-        let step = hub.event_next(&filters, &at, &through).await?;
-        if let EventStep::Event(m) = &step
-            && m.env.id == id
-        {
-            return Ok(Some(m.place.seq));
-        }
-        match step.place() {
-            Some(place) => at = place.clone(),
-            None => return Ok(None),
-        }
+/// The place of the unit's own event `id` of `kind`, asked for by its id. `None`: the hub holds
+/// none, so it was not published, or is past the age of the events.
+pub(crate) async fn published(hub: &dyn Hub, kind: &str, id: &str) -> Result<Option<u64>> {
+    match hub.fetch(id).await {
+        Ok(found) => Ok(found.filter(|m| m.env.kind == kind).map(|m| m.place.seq)),
+        // No event has the id. The hub then looks among the notes, which this unit only writes.
+        Err(HubError::Denied { subject, .. }) if subject.starts_with("note.") => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -2433,17 +2414,23 @@ pub(crate) async fn show_checked(
     id: &str,
 ) -> Result<Option<(Thread, Option<String>)>> {
     check_id(id).map_err(refuse)?;
-    let Some(doc) = hub.doc_get(&format!("{THREAD}{id}")).await? else {
-        return Ok(None);
-    };
+    match hub.doc_get(&format!("{THREAD}{id}")).await? {
+        Some(doc) => checked(hub, doc, id).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// [`show_checked`] of the record `doc`, which the thread `id` has.
+pub(crate) async fn checked(hub: &dyn Hub, doc: Doc, id: &str) -> Result<(Thread, Option<String>)> {
+    check_id(id).map_err(refuse)?;
     let flaw = flaw(&doc);
     let t = record_of(doc, id)?;
     match all_of(hub, t.clone()).await {
-        Ok(whole) => Ok(Some((whole, flaw))),
+        Ok(whole) => Ok((whole, flaw)),
         Err(Error::Hub(e @ HubError::Unreachable { .. })) => Err(e.into()),
         Err(why) => {
             tracing::warn!(thread = id, %why, "only the record can be read here");
-            Ok(Some((in_order(t), flaw)))
+            Ok((in_order(t), flaw))
         }
     }
 }

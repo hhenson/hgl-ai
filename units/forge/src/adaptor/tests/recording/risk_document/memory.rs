@@ -188,7 +188,7 @@ async fn a_label_of_the_pull_request_itself_is_remembered_from_its_first_event()
     let rig = Rig::unbound(world).await;
     let row = vec![(40, "risk-high".to_owned(), None)];
     let doc = rig.doc().await.unwrap().value;
-    valid("doc.forge.risk.v1", &doc);
+    valid("doc.forge.risk.v2", &doc);
     assert_eq!(
         (&doc["state"], seen(&doc)),
         (&json!("refreshing"), row.clone())

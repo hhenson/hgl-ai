@@ -477,6 +477,9 @@ impl Table {
             _ => history,
         }
     }
+    pub fn has_comment(&self, key: &(String, u64), id: u64) -> bool {
+        self.comment_tasks.contains_key(&(key.clone(), id))
+    }
     fn link_comment(&mut self, key: &(String, u64), id: u64, task: &Task, e: &mut Event) {
         if let Some(old) = self.comment_tasks.insert((key.clone(), id), task.clone())
             && old != *task
