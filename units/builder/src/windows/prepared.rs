@@ -376,11 +376,14 @@ fn execute(
             if job::stopping(stop)? {
                 return Ok(End::Stopped);
             }
-            let deadline = Instant::now()
-                .checked_add(limits.time)
-                .context("time limit out of range")?;
+            let deadline = Instant::now().checked_add(limits.time);
             worker.stdin.take().unwrap().write_all(&[1])?;
-            job::wait_for_end_until(&worker, stop, deadline)
+            match deadline {
+                Some(deadline) => job::wait_for_end_until(&worker, stop, deadline),
+                // A recipe may name a time that no clock reaches, which is no limit.
+                None if job::wait_for_end(&worker, stop)? => Ok(End::Stopped),
+                None => Ok(End::Worker),
+            }
         })();
         // Even loss of the reply pipe must not strand the checkout.
         job.finish()?;

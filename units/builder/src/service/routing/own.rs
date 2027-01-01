@@ -86,7 +86,7 @@ impl Worker {
                 continue;
             };
             // Its host may not have stopped it yet.
-            if self.superseded(h, r).await?.is_some() {
+            if superseded::superseded_in(h, &history, r).await?.is_some() {
                 continue;
             }
             let (used, waiting) = hosts.entry(host.to_owned()).or_default();

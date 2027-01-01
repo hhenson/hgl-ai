@@ -315,7 +315,8 @@ artifacts = ["alias/secret.txt"]
     next.exit(true);
 }
 
-/// The step waits for an event that nobody sets, so only its time limit can end it.
+/// The step waits for an event that nobody sets, so only its time limit can end it. The limit
+/// leaves room for the start of PowerShell, which the file of the script proves.
 #[test]
 fn a_step_that_never_ends_reaches_its_time_limit_and_frees_the_checkout() {
     let dir = tempfile::tempdir().unwrap();
@@ -328,23 +329,30 @@ fn a_step_that_never_ends_reaches_its_time_limit_and_frees_the_checkout() {
 repo = "tiny"
 [[step]]
 name = "hang"
-time = "1s"
-run.windows = "$null = [Threading.ManualResetEvent]::new($false).WaitOne()"
+time = "20s"
+run.windows = '''
+Set-Content started yes
+$null = [Threading.ManualResetEvent]::new($false).WaitOne()
+'''
 [[step]]
 name = "after"
+time = "18446744073709551615s"
 run.windows = "exit 0"
 "#,
     );
     let fetched = root.join("jobs").join(SECOND);
-    for (mode, tree, request) in [
+    let fetched_src = fetched.join("src");
+    for (mode, tree, cwd, request) in [
         (
             "--prepared",
+            &source,
             &source,
             json!({"cmd":"run","id":FIRST,"step":"hang"}),
         ),
         (
             "--fetch",
             &fetched,
+            &fetched_src,
             json!({"cmd":"run","id":SECOND,"head":head}),
         ),
     ] {
@@ -354,19 +362,26 @@ run.windows = "exit 0"
         service.ask(request, "running");
         let result = service.ask(json!({"cmd":"wait","id":id}), "fail");
         assert!(result["code"].is_null(), "{result}");
+        assert!(
+            cwd.join("started").is_file(),
+            "{mode}: the script never ran"
+        );
         assert!(Checkout::try_open(tree).unwrap().is_some(), "{mode}");
         if mode == "--prepared" {
-            // The same tree takes the next step.
+            // The same tree takes the next step, whose limit is past any clock.
             service.ask(json!({"cmd":"run","id":THIRD,"step":"after"}), "running");
             service.ask(json!({"cmd":"wait","id":THIRD}), "pass");
         } else {
             let steps = result["steps"].as_array().unwrap();
             assert_eq!(steps.len(), 1, "{result}");
             assert_eq!(steps[0]["status"], "fail", "{result}");
-            assert_eq!(steps[0]["reason"], "reached its 1s time limit", "{result}");
+            assert_eq!(steps[0]["reason"], "reached its 20s time limit", "{result}");
             let log = root.join("results").join(SECOND).join("step-0.log");
             let log = fs::read_to_string(log).unwrap();
-            assert!(log.contains("step hang reached its 1s time limit"), "{log}");
+            assert!(
+                log.contains("step hang reached its 20s time limit"),
+                "{log}"
+            );
         }
         service.ask(json!({"cmd":"handover"}), "handover");
         service.exit(true);
