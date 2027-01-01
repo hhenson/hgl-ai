@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 
 use crate::clock::{Clock, UtcClock, utc_stamp, whole_second_up};
@@ -37,6 +37,7 @@ use crate::way::{
 
 pub(crate) mod alive;
 mod bucket;
+mod open_files;
 mod ready;
 #[cfg(any(windows, test))]
 pub mod scm;
@@ -389,7 +390,9 @@ impl Service {
     }
 
     /// Take the requests, publish `up` and run until stopped or the hub's streams end.
+    /// First it raises this process's soft limit on open files (kit/README.md, "Open files").
     pub async fn start<U: Unit>(self, unit: U) -> Result<Running> {
+        let open_files = open_files::OpenFiles::raise();
         let ctx = Ctx {
             unit: self.unit.clone(),
             hub: self.hub.clone(),
@@ -490,6 +493,7 @@ impl Service {
             former: former.clone(),
             stop_for: stop_for.clone(),
             timing: timing.clone(),
+            open_files,
             bucket: Arc::new(std::sync::Mutex::new(bucket)),
         };
         let task = tokio::spawn(settings::SERVICE_TIMING.scope(timing.clone(), async move {
@@ -853,6 +857,7 @@ struct Runner<U> {
     former: Former,
     stop_for: stopping::StopFor,
     timing: settings::Timing,
+    open_files: open_files::OpenFiles,
     /// A reader has it too and asks for none.
     bucket: Arc<std::sync::Mutex<bucket::Bucket>>,
 }
@@ -1117,6 +1122,7 @@ impl<U: Unit> Runner<U> {
                 former: self.former.clone(),
                 stop_for: self.stop_for.clone(),
                 timing: self.timing.clone(),
+                open_files: self.open_files.clone(),
                 bucket: self.bucket.clone(),
             };
             if let Some(hub) = d.instance.take() {
@@ -1905,6 +1911,7 @@ impl<U: Unit> Runner<U> {
         if let Some(why) = self.timing.refusal() {
             checks.push(Check::warn("kit_rules", why, "mend the kit timing rules"));
         }
+        checks.extend(self.open_files.check());
         let mut bucket = (self.bucket.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
         checks.push(bucket.check());
         drop(bucket);
@@ -2997,12 +3004,15 @@ fn unread(e: HubError) -> Result<Option<Reply>> {
     }
 }
 
+/// The answer that `record` gives, also when it is asked again. Done, it names what the
+/// way set aside, as the record does.
 fn answer_of(record: &Record) -> Reply {
     match record.outcome {
         Outcome::Refused => {
             Reply::refused(record.refusal.clone().unwrap_or_default()).with_reason()
         }
-        Outcome::Done => Reply::done(),
+        Outcome::Done if record.changed.set_aside.is_empty() => Reply::done(),
+        Outcome::Done => Reply::value(json!({ "set_aside": record.changed.set_aside })),
     }
 }
 

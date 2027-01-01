@@ -1,5 +1,5 @@
-//! `hgl-ai coordinator override step TASK assign|land|review|closed`: the request
-//! of an operator's step (override.coordinator.v2), as v2's and the other units'
+//! `hgl-ai coordinator override step TASK assign|land|review|read|closed`: the request
+//! of an operator's step (v4 for read, v2 for the others), as v2's and the other units'
 //! override commands send theirs. The service decides it (dispatch/step.rs).
 //! `override skip|unskip MESSAGE` is every service's, and the kit decides it.
 //! `override pin-seat|release-seat SEAT` (v3) are of a standing role (place/asks.rs).
@@ -20,13 +20,15 @@ pub const USAGE: &str = "usage: hgl-ai coordinator override step REPO#N assign -
     [--wait SECONDS] \
     | hgl-ai coordinator override step REPO#N review --pr N --head HEAD --reason TEXT [--set-aside COMMIT] \
     [--thread ID] [--id ID] [--wait SECONDS] \
+    | hgl-ai coordinator override step REPO#N read --pr N --head HEAD --reason TEXT \
+    [--thread ID] [--id ID] [--wait SECONDS] \
     | hgl-ai coordinator override skip|unskip MESSAGE --reason TEXT [--thread ID] [--id ID] \
     [--wait SECONDS] \
     | hgl-ai coordinator override pin-seat SEAT --account ACCOUNT --model MODEL --reason TEXT \
     [--thread ID] [--id ID] [--wait SECONDS] \
     | hgl-ai coordinator override release-seat SEAT --at REVISION --reason TEXT \
-    [--thread ID] [--id ID] [--wait SECONDS]; without --wait it is override_request_seconds of [coordinator.tuning], \
-    300 by default";
+    [--thread ID] [--id ID] [--wait SECONDS]; without --wait it is override_request_seconds of the \
+    live coordinator rules, else of [coordinator.tuning] in the host file, else 300";
 
 /// A step to ask for, and the seconds to wait for its answer, if `--wait` gave
 /// them.
@@ -58,12 +60,13 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
         let ways = "the ways served are step, skip, unskip, pin-seat and release-seat";
         return Err(usage(ways.into()));
     };
-    if !matches!(*step, "assign" | "land" | "review" | "closed") {
+    if !matches!(*step, "assign" | "land" | "review" | "read" | "closed") {
         return Err(usage(format!("the step {step:?} is not served yet")));
     }
     let assigns = *step == "assign";
     let lands = *step == "land";
     let review = *step == "review";
+    let names_change = review || *step == "read";
     let task = named(task).map_err(|e| usage(e.to_string()))?;
     let change = lands.then(|| format!("doc.state.task.{}", task.key()));
     let mut value = json!({"step":step});
@@ -95,7 +98,7 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
                 .as_object_mut()
                 .unwrap()
                 .insert("thread".into(), json!(text)),
-            "--pr" if review => {
+            "--pr" if names_change => {
                 let number = text.parse::<u64>().ok().filter(|n| *n > 0);
                 let number = number.ok_or_else(|| usage(format!("--pr {text:?}")))?;
                 body["item"]
@@ -107,7 +110,7 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
                 .as_object_mut()
                 .unwrap()
                 .insert("set_aside".into(), json!(text)),
-            "--head" if review => {
+            "--head" if names_change => {
                 if !hgl_ai_kit::hub::is_head(text) {
                     return Err(usage(format!("--head {text:?} is no full commit")));
                 }
@@ -142,8 +145,8 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
     if body["reason"].as_str().is_none_or(|s| s.trim().is_empty()) {
         return Err(usage("a step needs --reason TEXT".into()));
     }
-    if review && (body["item"].get("pr").is_none() || body["item"].get("head").is_none()) {
-        return Err(usage("a review needs --pr N and --head HEAD".into()));
+    if names_change && (body["item"].get("pr").is_none() || body["item"].get("head").is_none()) {
+        return Err(usage(format!("{step} needs --pr N and --head HEAD")));
     }
     if value.get("over").is_some() && value.get("account").is_none() {
         return Err(usage(
@@ -152,12 +155,34 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
     }
     body["value"] = value;
     // A landing names its change once that is read.
-    if !lands && !crate::schema::accepts("override.coordinator.v2", &body) {
+    let (version, contract) = if *step == "read" {
+        (4, "override.coordinator.v4")
+    } else {
+        (2, "override.coordinator.v2")
+    };
+    if !lands && !crate::schema::accepts(contract, &body) {
+        if *step == "read" {
+            if body["reason"]
+                .as_str()
+                .is_some_and(|s| s.chars().count() > 4096)
+            {
+                return Err(usage("read --reason takes at most 4096 characters".into()));
+            }
+            if body["thread"]
+                .as_str()
+                .is_some_and(|s| !(1..=128).contains(&s.chars().count()))
+            {
+                return Err(usage("read --thread takes 1 to 128 characters".into()));
+            }
+            return Err(usage(
+                "read needs a valid task, pull request and full head".into(),
+            ));
+        }
         return Err(usage(
             "--model needs --account, and each must be a name".into(),
         ));
     }
-    let request = Draft::new("req.coordinator.override", body).v(2);
+    let request = Draft::new("req.coordinator.override", body).v(version);
     Ok(Some(Asked {
         request: match id {
             Some(id) => request.id(id),
@@ -264,7 +289,8 @@ fn with_options(
     })
 }
 
-/// Send the step and wait for its answer. The hub takes it from the
+/// Send the step and wait for its answer: as `--wait` says, else the live rules,
+/// else the host's figures. The hub takes it from the
 /// operator's identity alone.
 pub async fn send(hub: &dyn Hub, mut asked: Asked, tuning: &Tuning) -> Result<Done> {
     if let Some(task) = &asked.change {
@@ -284,9 +310,10 @@ pub async fn send(hub: &dyn Hub, mut asked: Asked, tuning: &Tuning) -> Result<Do
             "the task's pull request in state is not valid"
         );
     }
-    let wait = asked
-        .wait
-        .map_or(tuning.override_request_seconds as i64, i64::from);
+    let wait = match asked.wait {
+        Some(wait) => i64::from(wait),
+        None => tuning.for_command(hub).await.override_request_seconds as i64,
+    };
     let until = hub.clock().now() + chrono::Duration::seconds(wait);
     let mut reply = match hub.request(asked.request, until).await? {
         Answer::Reply(m) => m.body,
