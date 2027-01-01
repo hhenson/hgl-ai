@@ -369,13 +369,12 @@ sequenceDiagram
   disputes it and prompts one new sign-off request. An empty objection or a send-back
   with only a heading or truncation notice waits for a new head or the architect's
   sign-off. A second objection goes back once more. Only a new head then enters review.
-- A reviewer reads the head that its note names. On the host where the task is worked
-  **tree** gives it a tree of its own at that head, wherever the implementor's tree stands
-  (hgl-ai#8146). On any other host **tree** puts the task's tree there. So the reviewer
-  sees no edit that is not committed. Its run writes nothing in the tree. **roles** still
-  runs one turn of a task at a time on a host, and the other waits. If its turn cannot
-  be prepared and that head is no longer the one to review, the request is superseded: no
-  failure and no escalation.
+- A reviewer takes its turn in the task's one tree and has no checkout of its own (the
+  owner, 2026-12-19). The implementor's round end left the tree clean at the pushed
+  head, and a review starts only from the head that its note names. So the reviewer
+  sees no edit that is not committed. Its run writes nothing in the tree. While its turn
+  runs, the bridge starts no turn of the implementor there. On a host where the task is
+  not worked, **tree** puts the task's tree at that head.
 - The mechanical pre-check has already run when the reviewer is asked. It is the first
   steps of the build recipe, so its findings came back to the author with the build's
   summary, at no reviewer cost. A finding that recurs is added there.

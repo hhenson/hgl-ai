@@ -305,36 +305,6 @@ impl Row {
         })
     }
 
-    /// Whether this reviewer's turn was not prepared, and each head that it was asked to
-    /// review is no longer the one to review (hgl-ai#8146). A note that cannot be read
-    /// proves nothing.
-    async fn superseded_checkout(&self, hub: &dyn Hub, worker: &Worker, b: &Value) -> Result<bool> {
-        if !failed::prep_failed(b)
-            || !crate::worker::review(&worker.role)
-            || self.routing.landed.is_some()
-        {
-            return Ok(false);
-        }
-        let Some(now) = self.review.visit() else {
-            return Ok(false);
-        };
-        let ready = self.review.newest_ready().map(|(_, head)| head);
-        let notes = b["notes"].as_array().map(Vec::as_slice).unwrap_or_default();
-        for note in notes {
-            let Some(id) = note["id"].as_str() else {
-                return Ok(false);
-            };
-            let asked = hub.fetch(id).await?.and_then(|n| n.env.about?.head);
-            let Some(asked) = asked else {
-                return Ok(false);
-            };
-            if asked == now.head && ready.is_none_or(|ready| ready == asked) {
-                return Ok(false);
-            }
-        }
-        Ok(!notes.is_empty())
-    }
-
     /// The review request that this reviewer was given, if it stands, its turn
     /// took it in and no receipt answers it. The turn can name a note that the
     /// row does not have as sent yet, after a cut.
@@ -880,10 +850,6 @@ impl Handling<'_> {
                 Next::Park => halt = Halt::Refused,
                 Next::Tell => (),
             }
-        }
-        if row.superseded_checkout(hub, &worker, &m.body).await? {
-            // Nothing ran, and the change is reviewed at its new head.
-            return Ok(());
         }
         if let Halt::Failed { tries } = &mut halt {
             let again = Box::pin(self.turn_again(hub, row, m, &worker, at)).await?;

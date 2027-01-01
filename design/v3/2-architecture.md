@@ -290,9 +290,8 @@ and a hold on all seats leaves it out unless the hold names it, as with the cont
    place, named by the task (`hgl-ai#2734`). The task's implementor, its reviewers and
    its gate's builds share it. It is cleared when the task is, and nothing of the task
    stays on a host under another name.
-8. **One tree, taken in turn.** A task has one tree on a host, and no worker that writes
-   has another. On the host where the task is worked a reviewer reads in a tree of its own,
-   at the head that its note names (hgl-ai#8146). Elsewhere it takes the one tree. What makes
+8. **One tree, taken in turn.** A task has one tree on a host, and no worker has a
+   checkout of its own. The implementor and the reviewer take turns in it. What makes
    that safe is a step and not a habit: every turn ends with the role's round end, which
    commits what the turn left and pushes it. The model does not choose that step and
    cannot leave it out. So between turns the tree is clean at a pushed head, and a

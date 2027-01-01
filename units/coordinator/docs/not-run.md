@@ -200,11 +200,6 @@ in a row gives the escalation, with the turn's `error`, and no further try. With
 this count back, and so does a turn that failed in another way. Until then each
 further `prep-failed` turn is told at once.
 
-A review that ended `prep-failed` at a head that is no longer the one to review is
-superseded (hgl-ai#8146): the pull request stands at another head, or the newest Ready
-does. It is no failure, counts to nothing and gives no escalation. The change is reviewed
-at its new head.
-
 The way out: repair the cause, then start the worker again. The escalation names
 the command: `hgl-ai coordinator override step REPO#N assign --reason TEXT` for
 an implementor, the step `review` for a review that is still owed. A note to the

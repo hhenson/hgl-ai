@@ -204,7 +204,7 @@
         "at": {
           "type": "string",
           "pattern": "^[0-9a-f]{40}$",
-          "description": "Added (card), for a reviewer's turn: the head that the turn names. The tree is given only clean and at this head. On a host where the task is not worked tree puts the task's tree there. Where the task's tree is a writer's, or another user has it, the reader (a reviewer, or a topic) gets a tree of its own in the task's place, at this head (hgl-ai#8146): the writer's tree is neither moved nor claimed, wherever it stands. For a user that writes, or a build, a writer's tree that stands elsewhere is refused (`not-at-head`)."
+          "description": "Added (card), for a reviewer's turn: the head that the turn names. The tree is given only clean and at this head: on a host where the task is not worked tree puts it there; on the host where it is worked a tree that stands elsewhere is refused (`not-at-head`), and the turn fails with that reason."
         },
         "merge": {
           "type": "object",
@@ -340,7 +340,7 @@
             "key": {
               "type": "string",
               "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}$",
-              "description": "The task's tree's key, `<host>=<repo>=<issue>`: one per task and host, whoever uses it. A reader's own tree (`at`) goes by this key too: only `dir` tells it apart, and `tree free` with this key and the same user frees it. Reader check: its repo and issue are the request's task's."
+              "description": "The task's tree's key, `<host>=<repo>=<issue>`: one per task and host, whoever uses it. Reader check: its repo and issue are the request's task's."
             },
             "dir": {
               "type": "string",
@@ -660,7 +660,7 @@
             "code": {
               "type": "string",
               "minLength": 1,
-              "description": "A short stable reason: `in-use` (another user has it, named in `error`; with `recover`, one that is not the turn it names), `not-at-head` (for a user that writes, or a build: the writer's tree stands elsewhere than at `at`; until hgl-ai#8146 for a reviewer too), `not-clean` (also where `create.branch` is not a kept writer's tree's own branch), `removed` (the place was removed at its task's end: tree makes no place for the life that ended, nor for one before it)."
+              "description": "A short stable reason: `in-use` (another user has it, named in `error`; with `recover`, one that is not the turn it names), `not-at-head` (a reviewer's tree stands elsewhere on the host where the task is worked), `not-clean` (also where `create.branch` is not a kept writer's tree's own branch), `removed` (the place was removed at its task's end: tree makes no place for the life that ended, nor for one before it)."
             },
             "id": {
               "type": "string",
