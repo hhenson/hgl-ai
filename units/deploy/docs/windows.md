@@ -32,7 +32,8 @@ The journal says which slot is in charge, by the rules of `src/slots.rs`, which 
 | `mend` | Ends what was cut off. |
 
 Each is a function of the two slots, the journal and health, and gives a list of steps. None of them waits for health.
-Where health decides how it goes on, the list ends and names the slot. The command finds out the health of that slot and hands it in, as `good` or `bad`, and gets the steps that follow.
+Where health decides how it goes on, the list ends and names the slot. The command finds out the health of that slot and looks at the pair once more. If the healthy process is still there, it gets the steps that follow.
+If the slot is not healthy, the command has failed. Where the other slot can stand in, the list has the word `fail` ready for that, and the command writes it with no other look before.
 It does the steps in order and stops at the first that fails.
 If a step of a `roll` or a `back` fails, the command mends the pair at once and ends with exit 1.
 So a version that does not get healthy goes by itself. In a `roll` the old process serves all that time.

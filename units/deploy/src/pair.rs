@@ -6,9 +6,10 @@
 //! a program of its own. Which slot is in charge is the journal's word (`slots.rs`).
 //!
 //! A command is a plan: steps, and at most one slot whose health decides how it goes on.
-//! Nothing here waits for health. The caller does the steps one after the other, finds out
-//! the health and hands it in: `good` and `bad` give the steps that follow. It stops at the
-//! first step that fails. Wherever it stopped, `mend` of what is found then gives the rest.
+//! Nothing here waits for health. The caller does the steps one after the other, finds out the
+//! health and goes on with the steps that `good` gives, or else with those that the plan has
+//! for a slot that is not healthy. It stops at the first step that fails. Wherever it stopped,
+//! `mend` of what is found then gives the rest.
 use crate::slots::{Selection, Slot};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,14 +79,31 @@ impl Seen {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     pub steps: Vec<Step>,
-    /// After the steps this slot runs, and the command goes on once its health is known:
-    /// with `good` or with `bad`. None: the steps are all.
-    pub asks: Option<Slot>,
+    /// What the command needs to know after the steps. None: the steps are all.
+    pub asks: Option<Ask>,
+}
+
+/// Whether the slot, which runs by then, is healthy. If it is, `good` gives the rest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ask {
+    pub slot: Slot,
+    /// If it is not, the command has failed. These steps come at once, without another look at
+    /// the pair, and `mend` does the rest. Where the other slot can stand in, the journal says
+    /// that this one failed, so that the failure outlasts a restart.
+    pub failed: Vec<Step>,
 }
 
 impl Plan {
     pub fn is_empty(&self) -> bool {
         self.steps.is_empty() && self.asks.is_none()
+    }
+
+    /// The other slot can stand in for the one that this asks for.
+    fn stands_in(mut self) -> Self {
+        if let Some(ask) = &mut self.asks {
+            ask.failed = vec![Step::Journal(Selection::Failed(ask.slot))];
+        }
+        self
     }
 
     /// Go on with `next`. Only a plan that asks for nothing yet can.
@@ -213,10 +231,10 @@ pub fn roll(seen: &Seen, release: &str) -> Result<Plan, Refused> {
         steps.push(Step::Put(new, release.into()));
     }
     steps.push(Step::Start(new));
-    Ok(Plan {
-        steps,
-        asks: Some(new),
-    })
+    // `mend` takes back a new slot that was not healthy yet in any case.
+    let failed = vec![];
+    let asks = Some(Ask { slot: new, failed });
+    Ok(Plan { steps, asks })
 }
 
 /// Bring the version before back in charge. If its old process still works, that one is left
@@ -233,32 +251,23 @@ pub fn back(seen: &Seen) -> Result<Plan, Refused> {
 }
 
 /// The slot that a plan asked for is healthy: the rest of that command. `seen` is the pair
-/// after the steps of the plan.
+/// after the steps of the plan, with the healthy process still there.
+///
+/// Only for the answer to a plan that asked for this slot. The caller sees to that, as the pair
+/// alone does not tell it. Refused here is a slot that the journal does not name, or that does
+/// not run any more.
 pub fn good(seen: &Seen, slot: Slot) -> Result<Vec<Step>, Refused> {
-    match seen.journal {
-        None | Some(Selection::Legacy) => Err(Refused::Journal),
+    let steps = match seen.journal {
+        None | Some(Selection::Legacy) => return Err(Refused::Journal),
         Some(Selection::Starting(new) | Selection::Switching(new)) if new == slot => {
-            Ok(take_over(seen, slot))
+            take_over(seen, slot)
         }
-        Some(Selection::Active(now)) if now == slot => Ok(serve(seen, slot)),
-        Some(_) => Err(Refused::Mend),
-    }
-}
-
-/// The slot that a plan asked for is not healthy, and the command has failed. These steps come
-/// at once, and `mend` does the rest. Where the other slot can still stand in, the journal says
-/// that this one failed, so that the failure outlasts a restart. `seen` is as for `good`.
-pub fn bad(seen: &Seen, slot: Slot) -> Vec<Step> {
-    let stands_in = match seen.journal {
-        Some(Selection::Switching(new)) => new == slot,
-        // Each plan that leaves the other slot as the way out has it start at boot.
-        Some(Selection::Active(now)) => now == slot && seen.at(slot.other()).boots,
-        // `mend` takes back a new slot that was not healthy yet in any case.
-        _ => false,
+        Some(Selection::Active(now)) if now == slot => serve(seen, slot),
+        Some(_) => return Err(Refused::Mend),
     };
-    match stands_in {
-        true => vec![Step::Journal(Selection::Failed(slot))],
-        false => vec![],
+    match seen.at(slot).service {
+        Service::Runs => Ok(steps),
+        Service::Stopped | Service::Stopping => Err(Refused::Mend),
     }
 }
 
@@ -275,7 +284,7 @@ pub fn mend(seen: &Seen) -> Result<Plan, Refused> {
     if !switching || found.release.is_none() || found.health == Health::Bad {
         return Ok(take_back(seen, new));
     }
-    let (old, mut plan) = (new.other(), up(found, new));
+    let (old, mut plan) = (new.other(), up(found, new).stands_in());
     // Only after a change by hand. If the new slot is not healthy, a boot has to start the old one.
     if !seen.at(old).boots && seen.at(old).release.is_some() {
         plan.steps.insert(0, Step::Boots(old, true));
@@ -431,7 +440,7 @@ fn settle(seen: &Seen, slot: Slot) -> Result<Plan, Refused> {
 /// The other slot serves, or would after a boot, as in a `replace` that was cut off. It does so
 /// until the slot in charge is proved, and is in charge itself if that one fails.
 fn relieve(seen: &Seen, slot: Slot) -> Plan {
-    let (mut plan, other) = (up(seen.at(slot), slot), slot.other());
+    let (mut plan, other) = (up(seen.at(slot), slot).stands_in(), slot.other());
     if plan.asks.is_none() {
         return serve(seen, slot).into();
     }
@@ -472,10 +481,9 @@ fn replace(seen: &Seen, slot: Slot) -> Plan {
         Step::Copy(slot),
         Step::Start(slot),
     ]);
-    Plan {
-        steps,
-        asks: Some(slot),
-    }
+    let failed = vec![];
+    let asks = Some(Ask { slot, failed });
+    Plan { steps, asks }.stands_in()
 }
 
 fn retire(seen: &Seen, slot: Slot) -> Vec<Step> {
@@ -500,7 +508,8 @@ fn up(found: &Found, slot: Slot) -> Plan {
         steps.push(Step::Start(slot));
     }
     let known = steps.is_empty() && found.health == Health::Good;
-    let asks = (!known).then_some(slot);
+    let failed = vec![];
+    let asks = (!known).then_some(Ask { slot, failed });
     Plan { steps, asks }
 }
 

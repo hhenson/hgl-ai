@@ -30,6 +30,8 @@ enum Way {
     /// The same, and its last answer is a good one.
     AnswersAndRestarts,
     AnswersAndEnds,
+    /// It ends by itself after one more look at it.
+    AnswersAndEndsLater,
     /// Its good answer comes after the time for it.
     AnswersLate,
 }
@@ -67,6 +69,10 @@ struct Inner {
     held_up: bool,
     /// After this many looks at it an old process has done its work.
     drains: Option<usize>,
+    /// So many looks later the slot has ended.
+    ends: Option<(Slot, usize)>,
+    /// The service manager does not say how a service is.
+    mute: bool,
     /// Who takes the next request.
     turn: usize,
     log: Vec<String>,
@@ -103,6 +109,8 @@ impl World {
                 stalls: false,
                 held_up: false,
                 drains: None,
+                ends: None,
+                mute: false,
                 turn: 0,
                 log: vec![],
             }),
@@ -255,7 +263,18 @@ impl Manager for World {
     fn status(&self, service: &str, program: &Path) -> Result<Status> {
         let mut inner = self.inner.lock().unwrap();
         let inner = &mut *inner;
+        ensure!(!inner.mute, "the service manager does not answer");
         let svc = &mut inner.slots[index(service)];
+        if let Some((slot, looks)) = &mut inner.ends
+            && at(*slot) == index(service)
+        {
+            if *looks == 0 {
+                (svc.state, svc.process, svc.failed) = (State::Stopped, None, true);
+                inner.ends = None;
+            } else {
+                *looks -= 1;
+            }
+        }
         if let Some(looks) = &mut inner.drains
             && svc.state == State::Stopping
         {
@@ -415,6 +434,9 @@ impl Evidence for World {
         if way == Some(Way::AnswersLate) {
             tokio::time::advance(Duration::from_secs(31)).await;
         }
+        if way == Some(Way::AnswersAndEndsLater) {
+            self.inner.lock().unwrap().ends = Some((slot, 1));
+        }
         let restarts = [Some(Way::Restarts), Some(Way::AnswersAndRestarts)].contains(&way);
         if restarts || way == Some(Way::AnswersAndEnds) {
             let svc = &mut self.inner.lock().unwrap().slots[at(slot)];
@@ -427,6 +449,12 @@ impl Evidence for World {
     }
 }
 
+/// As `mend` asks in a switch to slot b.
+fn in_the_switch() -> Ask {
+    let failed = vec![Step::Journal(Selection::Failed(B))];
+    Ask { slot: B, failed }
+}
+
 /// Do a command up to its cut: that many steps, and the word on health counts as one. What it
 /// did last, or None if the command is over by then.
 async fn cut_off(pair: &mut Pair<'_>, plan: &Plan, cut: usize) -> Option<String> {
@@ -435,7 +463,7 @@ async fn cut_off(pair: &mut Pair<'_>, plan: &Plan, cut: usize) -> Option<String>
     if cut <= first {
         return Some(format!("{:?}", plan.steps[cut - 1]));
     }
-    let rest = pair.ask(plan.asks?).await.unwrap();
+    let rest = pair.ask(plan.asks.as_ref()?).await.unwrap();
     let cut = cut - first - 1;
     if cut >= rest.len() {
         return None;
@@ -546,6 +574,8 @@ async fn a_version_that_does_not_get_healthy_goes_by_itself() {
         (Way::Restarts, "Windows started it again"),
         (Way::AnswersAndRestarts, "Windows started it again"),
         (Way::AnswersAndEnds, "it ended"),
+        // The look at the pair still finds it, and the switch does not come.
+        (Way::AnswersAndEndsLater, "it ended"),
         (Way::AnswersLate, "too late"),
     ] {
         let world = World::with(way, V3);
@@ -692,8 +722,7 @@ async fn no_restart_by_windows_gets_between_the_end_of_a_slot_and_its_new_progra
                 assert_eq!(world.pid(B), None, "{step:?}, crashed {crashed}");
             }
         }
-        assert_eq!(asks, Some(B));
-        for step in pair.ask(B).await.unwrap() {
+        for step in pair.ask(&asks.unwrap()).await.unwrap() {
             pair.step(&step).await.unwrap();
             world.recover(B);
         }
@@ -789,7 +818,7 @@ async fn a_silent_hub_is_no_failure_of_a_version() {
             let inner = &mut world.inner.lock().unwrap();
             (inner.stalls, inner.away) = (stalls, !stalls);
         }
-        let e = pair.ask(B).await.unwrap_err();
+        let e = pair.ask(&in_the_switch()).await.unwrap_err();
         assert!(hub_away(&e), "{e:#}");
         assert_eq!(cli::exit_code_for(&e), cli::EXIT_UNREACHABLE);
         assert_eq!(pair.files.journal().unwrap(), Some(Selection::Switching(B)));
@@ -875,7 +904,7 @@ async fn a_switch_to_a_version_that_windows_does_not_start_goes_back() {
     pair.digest = Some(sum(V3));
     let plan = pair::roll(&pair.seen().await.unwrap(), V3).unwrap();
     pair.steps(&plan.steps).await.unwrap();
-    let rest = pair.ask(B).await.unwrap();
+    let rest = pair.ask(&plan.asks.unwrap()).await.unwrap();
     let switch = Step::Journal(Selection::Switching(B));
     let cut = rest.iter().position(|s| *s == switch).unwrap();
     pair.steps(&rest[..=cut]).await.unwrap();
@@ -884,6 +913,25 @@ async fn a_switch_to_a_version_that_windows_does_not_start_goes_back() {
     world.reboot();
     let done = world.call(Verb::Mend).await.unwrap();
     assert_eq!(done.value["in_charge"], "a");
+    assert_eq!(world.startup(B), Startup::Never);
+}
+
+/// Nothing that can fail comes between the word on health and the journal.
+#[tokio::test(start_paused = true)]
+async fn a_failure_is_written_down_also_while_the_service_manager_does_not_answer() {
+    let world = World::new();
+    world.roll(V3).await.unwrap();
+    {
+        let inner = &mut world.inner.lock().unwrap();
+        (inner.only, inner.ways) = (Some(B), vec![(V2, Way::Refused)]);
+    }
+    let mut pair = world.pair();
+    let plan = pair::back(&pair.seen().await.unwrap()).unwrap();
+    pair.steps(&plan.steps).await.unwrap();
+    world.inner.lock().unwrap().mute = true;
+    let e = pair.ask(&plan.asks.unwrap()).await.unwrap_err();
+    assert!(e.is::<Unhealthy>(), "{e:#}");
+    assert_eq!(pair.files.journal().unwrap(), Some(Selection::Failed(B)));
     assert_eq!(world.startup(B), Startup::Never);
 }
 
@@ -935,7 +983,7 @@ async fn a_start_by_windows_after_the_look_is_found_too() {
     pair.before = Some(world.tail().await.unwrap());
     let plan = pair::mend(&pair.seen().await.unwrap()).unwrap();
     assert_eq!(
-        (&plan.steps[..], plan.asks),
+        (&plan.steps[..], plan.asks.as_ref().map(|ask| ask.slot)),
         (&[Step::Start(A)][..], Some(A))
     );
     world.recover(A);
@@ -959,7 +1007,7 @@ async fn no_version_goes_because_the_hub_is_away() {
     assert_eq!(pair.files.journal().unwrap(), Some(Selection::Starting(B)));
     // Also where `mend` asks.
     pair.files.write_journal(Selection::Switching(B)).unwrap();
-    let e = pair.ask(B).await.unwrap_err();
+    let e = pair.ask(&in_the_switch()).await.unwrap_err();
     assert!(hub_away(&e), "{e:#}");
     assert_eq!(pair.files.journal().unwrap(), Some(Selection::Switching(B)));
     world.inner.lock().unwrap().away = false;

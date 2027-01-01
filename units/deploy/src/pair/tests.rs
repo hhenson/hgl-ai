@@ -119,18 +119,19 @@ impl World {
     }
 
     /// Do a command as its caller does, and tell `after` of each state on the way. False if
-    /// the slot that it asks for is not healthy. What `bad` gives then is done at once.
+    /// the slot that it asks for is not healthy. What the plan has for that is done at once.
     fn play(&mut self, plan: &Plan, mut after: impl FnMut(String, &Self)) -> bool {
         for step in &plan.steps {
             self.step(step);
             after(format!("{step:?}"), self);
         }
-        let Some(slot) = plan.asks else {
+        let Some(Ask { slot, failed }) = &plan.asks else {
             return true;
         };
+        let slot = *slot;
         if !self.health(slot) {
-            for step in bad(&self.seen, slot) {
-                self.step(&step);
+            for step in failed {
+                self.step(step);
             }
             after(format!("bad health of {slot:?}"), self);
             return false;
@@ -201,6 +202,13 @@ fn states(world: &World, plan: &Plan) -> Vec<(String, World)> {
     all
 }
 
+/// `stands_in`: the failure of the slot is written down, as the other one can stand in.
+fn asks(slot: Slot, stands_in: bool) -> Option<Ask> {
+    let failed = stands_in.then_some(Journal(Failed(slot)));
+    let failed = failed.into_iter().collect();
+    Some(Ask { slot, failed })
+}
+
 /// Each command that is possible at the start.
 fn commands(start: &Seen) -> Vec<Plan> {
     let plans = [roll(start, "v3"), back(start)];
@@ -213,7 +221,7 @@ fn commands(start: &Seen) -> Vec<Plan> {
 fn a_roll_retires_the_old_slot_once_the_new_one_is_healthy() {
     let plan = roll(&rest(), "v3").unwrap();
     let want = [Journal(Starting(B)), Put(B, "v3".into()), Start(B)];
-    assert_eq!((&plan.steps[..], plan.asks), (&want[..], Some(B)));
+    assert_eq!((&plan.steps[..], &plan.asks), (&want[..], &asks(B, false)));
     let mut world = World::new(rest(), &[]);
     plan.steps.iter().for_each(|step| world.step(step));
     let want = [
@@ -258,13 +266,11 @@ fn back_leaves_an_old_process_that_still_works_alone() {
         Copy(A),
         Start(A),
     ];
-    assert_eq!((&plan.steps[..], plan.asks), (&want[..], Some(A)));
+    assert_eq!((&plan.steps[..], &plan.asks), (&want[..], &asks(A, true)));
     let mut world = World::new(ending(), &[]);
     plan.steps.iter().for_each(|step| world.step(step));
     let want = [Boots(A, true), Boots(B, false), Mark(A, Proved)];
     assert_eq!(good(&world.seen, A).unwrap(), want);
-    // Slot b can stand in, and a restart has to know that.
-    assert_eq!(bad(&world.seen, A), [Journal(Failed(A))]);
     let mut world = World::new(ending(), &[]);
     assert!(world.run(&plan));
     assert_eq!(world.seen.a, slot("v1", Runs, true, Good));
@@ -306,9 +312,9 @@ fn each_cut_of_a_back_beside_an_old_process_leads_to_mend_which_ends_it() {
     }
 }
 
-/// Health is an answer to a plan, and of no other slot than the one that it asked for.
+/// That a plan asked for the slot is the caller's part.
 #[test]
-fn health_of_a_slot_that_no_plan_asks_for_changes_nothing() {
+fn good_is_refused_for_a_slot_that_the_journal_does_not_name_or_that_does_not_run() {
     for (journal, why) in [
         (Some(Active(A)), Refused::Mend),
         (Some(Starting(A)), Refused::Mend),
@@ -316,14 +322,24 @@ fn health_of_a_slot_that_no_plan_asks_for_changes_nothing() {
         (Some(Failed(B)), Refused::Mend),
         (None, Refused::Journal),
     ] {
-        let seen = rest_but(|s| s.journal = journal);
+        let seen = rest_but(|s| (s.journal, s.b.service) = (journal, Runs));
         assert_eq!(good(&seen, B), Err(why), "{journal:?}");
-        assert_eq!(bad(&seen, B), [], "{journal:?}");
     }
-    // The old slot has served all the time, and `mend` takes the new one back.
-    assert_eq!(bad(&rest_but(|s| s.journal = Some(Starting(B))), B), []);
-    // No other slot can stand in.
-    assert_eq!(bad(&rest(), A), []);
+    for journal in [Active(B), Starting(B), Switching(B)] {
+        for service in [Stopped, Runs, Stopping] {
+            let seen = rest_but(|s| (s.journal, s.b.service) = (Some(journal), service));
+            assert_eq!(good(&seen, B).is_ok(), service == Runs, "{seen:?}");
+        }
+    }
+}
+
+/// A start of the slot in charge alone has nothing to fall back on.
+#[test]
+fn a_failure_is_written_down_only_where_the_other_slot_can_stand_in() {
+    let down = rest_but(|s| s.a.service = Stopped);
+    assert_eq!(mend(&down).unwrap().asks, asks(A, false));
+    let relieved = rest_but(|s| (s.a.service, s.b.boots) = (Stopped, true));
+    assert_eq!(mend(&relieved).unwrap().asks, asks(A, true));
 }
 
 /// The version before is good, and does not get up in the slot that `back` gives it to.
@@ -495,7 +511,11 @@ fn fails_in_the_switch(start: &Seen, plan: &Plan, bad: &'static str, want: &Seen
             if health == Bad {
                 assert_eq!(plan.steps[0], Journal(Failed(B)), "{cut}");
             } else {
-                assert_eq!((&plan.steps[..], plan.asks), (&[][..], Some(B)), "{cut}");
+                assert_eq!(
+                    (&plan.steps[..], &plan.asks),
+                    (&[][..], &asks(B, true)),
+                    "{cut}"
+                );
             }
             for (again, found) in states(&world, &plan) {
                 println!("{cut}, {health:?}:");
@@ -534,8 +554,8 @@ fn mend_turns_on_the_start_of_the_old_slot_before_it_asks_for_the_new_one() {
     (seen.b.mark, seen.journal) = (Fresh, Some(Switching(B)));
     let plan = mend(&seen).unwrap();
     assert_eq!(
-        (&plan.steps[..], plan.asks),
-        (&[Boots(A, true)][..], Some(B))
+        (&plan.steps[..], &plan.asks),
+        (&[Boots(A, true)][..], &asks(B, true))
     );
     let mut world = World::new(seen.clone(), &["v3"]);
     assert!(!world.run(&plan));

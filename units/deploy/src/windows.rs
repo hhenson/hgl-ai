@@ -15,7 +15,9 @@ mod native;
 mod tests;
 
 use crate::image::Image;
-use crate::pair::{self, Found, Health, Look, Mark, Needs, Plan, Refused, Seen, Service, Step};
+use crate::pair::{
+    self, Ask, Found, Health, Look, Mark, Needs, Plan, Refused, Seen, Service, Step,
+};
 use crate::slots::{Selection, Slot};
 use anyhow::{Context as _, Result, bail, ensure};
 use evidence::{Evidence, HubEvidence, Said};
@@ -438,16 +440,17 @@ impl<'a> Pair<'a> {
 
     async fn run(&mut self, plan: &Plan) -> Result<()> {
         self.steps(&plan.steps).await?;
-        if let Some(slot) = plan.asks {
-            let rest = self.ask(slot).await?;
+        if let Some(ask) = &plan.asks {
+            let rest = self.ask(ask).await?;
             self.steps(&rest).await?;
         }
         Ok(())
     }
 
-    /// Find out the health of the slot and hand it to the core: the steps that are left. If it
-    /// is not healthy, what the core has to say of that is done before this fails.
-    async fn ask(&mut self, slot: Slot) -> Result<Vec<Step>> {
+    /// Find out the health of the slot, and the steps that are left. If it is not healthy, those
+    /// for that are done before this fails, with nothing in between that could fail itself.
+    async fn ask(&mut self, ask: &Ask) -> Result<Vec<Step>> {
+        let slot = ask.slot;
         let most = self.config.healthy_seconds;
         tell(&format!(
             "{}: healthy within {most} s?",
@@ -455,11 +458,9 @@ impl<'a> Pair<'a> {
         ));
         let healthy = self.healthy(slot).await;
         if healthy.as_ref().is_err_and(|e| e.is::<Unhealthy>()) {
-            let steps = pair::bad(&self.found()?.0, slot);
-            self.steps(&steps).await?;
+            self.steps(&ask.failed).await?;
         }
-        healthy?;
-        Ok(pair::good(&self.found()?.0, slot)?)
+        Ok(pair::good(&healthy?, slot)?)
     }
 
     async fn steps(&mut self, steps: &[Step]) -> Result<()> {
@@ -644,7 +645,8 @@ impl<'a> Pair<'a> {
     }
 
     /// The process that runs now is healthy within the time, and stays the same until then.
-    async fn healthy(&mut self, slot: Slot) -> Result<()> {
+    /// The pair as it is then.
+    async fn healthy(&mut self, slot: Slot) -> Result<Seen> {
         let until = Instant::now() + self.healthy_time();
         let unhealthy = |why: String| anyhow::Error::from(Unhealthy { slot, why });
         let (mut first, mut id, mut fails) = (None, None, false);
@@ -677,9 +679,12 @@ impl<'a> Pair<'a> {
                             return Err(unhealthy("its answer came too late".into()));
                         }
                         Ok(Proof::Healthy(id)) => {
-                            // The answer can be the last word of a process that is gone.
+                            // The answer can be the last word of a process that is gone. The
+                            // look at the pair takes its time, so the process comes after it.
+                            let (seen, _) = self.found()?;
                             if self.still_runs(slot, process)? {
-                                return self.found_healthy(slot, process, id);
+                                self.found_healthy(slot, process, id)?;
+                                return Ok(seen);
                             }
                             last = unhealthy("it ended after its answer".into());
                         }
