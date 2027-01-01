@@ -113,6 +113,48 @@ async fn an_assign_ends_the_wait_for_work_that_was_not_run() {
     }
 }
 
+/// The builder owes the author the reason (hgl-ai#7373): the assign that came before its
+/// note goes after it.
+#[tokio::test(start_paused = true)]
+async fn an_assign_goes_after_the_note_that_the_builder_owes() {
+    let mut w = W::new().await;
+    let (running, id) = waits(&w, Of::Build, "running").await;
+    let assign = w.assign("override").await;
+    replies::amend(&w.h, "builder", &Of::Build.doc(&id), |r| {
+        r["status"] = json!("not-run");
+        r["steps"] = json!([]);
+        r["reason"] = json!("no place");
+        r["note_owed"] = json!(true);
+    })
+    .await;
+    w.beats(2).await;
+    assert!(w.roles.runs().is_empty());
+    assert_eq!(w.h.doc(DOC).await["asks"][0]["id"], ASK);
+
+    let builder = w.h.p.connect(&w.h.p.identity("builder"));
+    let record = builder.doc_get(&Of::Build.doc(&id)).await.unwrap().unwrap();
+    let mut body = record.value;
+    for key in ["asked", "note_owed"] {
+        body.as_object_mut().unwrap().remove(key);
+    }
+    let about = kit::About {
+        ask: Some(ASK.into()),
+        ..demo()
+    };
+    let note = Draft::new("note.build", body).v(2).id("unrun").about(about);
+    let place = builder.send_note_to(&worker("impl"), note).await.unwrap();
+    w.h.ack(&place.place).await;
+    w.h.ack(&assign).await;
+    let mut runs = w.roles.runs();
+    runs.retain(|r| r.get("notes").is_some());
+    assert_eq!(notes_of(&runs), [json!("unrun"), json!("override")]);
+    assert_eq!(runs[0]["notes"][0]["matched"]["id"], ASK);
+    assert!(runs[1]["notes"][0].get("matched").is_none());
+    assert_eq!(w.h.doc(DOC).await["asks"], json!([]));
+    running.stop().await.unwrap();
+    w.check();
+}
+
 /// As [`waits`] for a build, with a bridge whose lists and reads the test sees.
 async fn waits_on(w: &W, status: &str) -> (Running, Away) {
     let (running, _) = waits(w, Of::Build, status).await;
