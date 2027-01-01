@@ -120,18 +120,9 @@ impl command::Command for Program {
             ["status", rest @ ..] => {
                 let filter = status::Filter::parse(rest)?;
                 let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
-                let local = ctx
-                    .host_file()
-                    .ok()
-                    .and_then(|file| Options::load_host(&file).ok());
+                let local = tuning::local_host(ctx.host_file());
                 return on_hub(ctx, async |hub: &Arc<dyn Hub>| {
-                    status::look(
-                        hub,
-                        contracts,
-                        &filter,
-                        local.as_ref().map(|opts| opts.host.as_str()),
-                    )
-                    .await
+                    status::look(hub, contracts, &filter, local.as_deref()).await
                 });
             }
             _ => return Err(command::Usage(USAGE.into()).into()),
@@ -224,19 +215,24 @@ fn local_checks(ctx: &command::Ctx) -> (Vec<Check>, Option<Programs>) {
 fn end(ctx: &command::Ctx, words: &[&str]) -> Result<command::Done> {
     let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
     let end = ending::parse(words, &mut contracts)?;
-    let tuning = tuning::for_command(ctx.host_file());
     on_hub(ctx, async |hub: &Arc<dyn Hub>| {
-        end.send(&**hub, &tuning).await
+        end.send(&**hub, &in_force(ctx, &**hub).await).await
     })
 }
 
 fn way_out(ctx: &command::Ctx, words: &[&str]) -> Result<command::Done> {
     let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
     let order = super::command::parse(words, &mut contracts)?;
-    let tuning = tuning::for_command(ctx.host_file());
     on_hub(ctx, async |hub: &Arc<dyn Hub>| {
-        order.send(&**hub, &tuning).await
+        order.send(&**hub, &in_force(ctx, &**hub).await).await
     })
+}
+
+/// The figures of this command: the host file's, and the live wait of the bridge's host
+/// where the file names one.
+async fn in_force(ctx: &command::Ctx, hub: &dyn Hub) -> tuning::InForce {
+    let host = tuning::local_host(ctx.host_file());
+    tuning::with_live_wait(hub, host.as_deref(), tuning::for_command(ctx.host_file())).await
 }
 
 /// The hub takes an override and an end from the operator, so a command goes with the
@@ -382,6 +378,35 @@ mod tests {
             ..Default::default()
         };
         local_checks(&ctx).0.iter().map(Check::line).collect()
+    }
+
+    /// The host is known by its name alone: without the keys that only the service needs,
+    /// and beside figures that are refused.
+    #[tokio::test(start_paused = true)]
+    async fn a_command_finds_its_live_wait_whatever_else_the_host_file_has() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let rules = json!({"bridge": {"override_wait_s": {"one": 20}}});
+        p.connect("rules").doc_create(RULES, rules).await.unwrap();
+        let hub = p.connect("operator");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let ctx = command::Ctx {
+            host_file: Some(file.clone()),
+            ..Default::default()
+        };
+        for (text, wait) in [
+            ("[bridge]\nhost = 'one'\n", 20),
+            ("[bridge]\nhost = 'one'\n[bridge.tuning]\nno_such = 1\n", 20),
+            (
+                "[bridge]\nhost = 'two'\n[bridge.tuning]\noverride_wait_s = 40\n",
+                40,
+            ),
+            ("[bridge.tuning]\noverride_wait_s = 40\n", 40),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            let (tuning, wrong) = in_force(&ctx, &*hub).await;
+            assert_eq!((tuning.override_wait_s, wrong), (wait, None), "{text}");
+        }
     }
 
     /// The tables that install writes: its own beside the bridge's, and a

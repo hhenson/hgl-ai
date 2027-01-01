@@ -324,10 +324,8 @@ pub(super) async fn check_grant(bus: &Bus, row: &Value) -> Result<()> {
 async fn open_pulls(bus: &Bus, repo: &str, issue: u64) -> Result<Vec<(u64, String)>> {
     let token = kit::hub::key_token(repo).map_err(anyhow::Error::msg)?;
     let mut open = Vec::new();
-    for name in bus.hub.doc_keys(&format!("doc.state.pr.{token}.")).await? {
-        let Some(doc) = bus.hub.doc_get(&name).await? else {
-            continue;
-        };
+    let prefix = format!("doc.state.pr.{token}.");
+    for doc in documents(&*bus.hub, &prefix, DOC_READS).await? {
         let pr = doc.value;
         let of = pr["task"]["repo"] == repo && pr["task"]["issue"] == issue;
         if of && pr["closed"] != true && pr.get("landed").is_none() {

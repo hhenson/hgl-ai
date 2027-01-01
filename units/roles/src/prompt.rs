@@ -29,6 +29,8 @@ pub struct Context<'a> {
     pub unsent: Option<&'a str>,
     /// The record of the passing Ready run at this head.
     pub passed: Option<&'a str>,
+    /// The run of that record, where the journal has it for a further Ready.
+    pub pass: Option<&'a crate::note_send::Pass>,
     /// The steps that the platform of a Ready's test run left out, as a line for its note, by
     /// the note's place.
     pub elsewhere: &'a BTreeMap<u64, String>,
@@ -154,6 +156,9 @@ pub fn build(c: Context<'_>) -> String {
             s,
             "The record of the last Ready run that passed at this head. The role kept it from the results of the tester and the builder as they were then. If a note asks for evidence of the run, name the run, the build and what you need from here.\n{passed}"
         );
+    }
+    if let Some(pass) = c.pass {
+        let _ = writeln!(s, "{}", pass.told());
     }
     if let Some(build) = c.build {
         let _ = writeln!(s, "{}", build.told());
@@ -1556,6 +1561,7 @@ mod tests {
                 format_errors: None,
                 unsent: None,
                 passed: None,
+                pass: None,
                 elsewhere: &BTreeMap::new(),
                 build: None,
                 merge: None,
@@ -1630,6 +1636,7 @@ mod tests {
             format_errors: None,
             unsent: None,
             passed: None,
+            pass: None,
             elsewhere: &BTreeMap::new(),
             build: None,
             merge: None,
@@ -1875,6 +1882,7 @@ mod tests {
                 format_errors: None,
                 unsent: None,
                 passed,
+                pass: None,
                 elsewhere: &BTreeMap::new(),
                 build: None,
                 merge: None,
@@ -1917,6 +1925,7 @@ mod tests {
             format_errors: None,
             unsent: None,
             passed: None,
+            pass: None,
             elsewhere: &lines,
             build: None,
             merge: None,
@@ -2038,6 +2047,7 @@ mod tests {
                 format_errors: None,
                 unsent: None,
                 passed: None,
+                pass: None,
                 elsewhere: &BTreeMap::new(),
                 build: None,
                 merge: None,
@@ -2096,6 +2106,7 @@ mod tests {
                 format_errors: None,
                 unsent: None,
                 passed: None,
+                pass: None,
                 elsewhere: &BTreeMap::new(),
                 build: None,
                 merge: None,
@@ -2150,6 +2161,7 @@ mod tests {
                 format_errors: None,
                 unsent: None,
                 passed: None,
+                pass: None,
                 elsewhere: &BTreeMap::new(),
                 build: None,
                 merge: None,
