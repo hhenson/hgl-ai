@@ -392,7 +392,7 @@ fn str_of<'a>(req: &'a Value, k: &str) -> &'a str {
 fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
     let login = login_of(cfg, account, Some("no-login"))?;
     // The bridge calls this at its own interval, for a signed-out login too.
-    expire(cfg, &login);
+    expire(cfg, &login, chrono::Utc::now());
     let read_credentials =
         || auth::credentials(&login).map_err(|e| refuse(None, format!("reading auth.json: {e}")));
     let signed_out = || {
@@ -426,14 +426,14 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
 }
 
 /// Delete the transcripts of ended tasks whose time is up; nothing waits for it.
-fn expire(cfg: &Config, login: &Path) {
+fn expire(cfg: &Config, login: &Path, now: chrono::DateTime<chrono::Utc>) {
     let keep = &cfg.keep_transcripts;
     if let Some(why) = &keep.unsure {
         tracing::warn!("no old transcript is deleted: {why}");
         return;
     }
     if let Some(time) = keep.time
-        && let Err(e) = session::expire(login, time, chrono::Utc::now())
+        && let Err(e) = session::expire(login, time, now)
     {
         tracing::warn!("deleting the old transcripts: {e}");
     }
@@ -545,20 +545,21 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     if let Err(e) = auth::retry_pending(&login) {
         tracing::warn!("retrying pending binding credentials: {e}");
     }
-    expire(cfg, &login);
+    expire(cfg, &login, chrono::Utc::now());
     Ok(json!({ "dir": dir.to_string_lossy() }))
 }
 
 fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let b = binding_of(req)?;
     let login = login_of(cfg, str_of(req, "account"), Some("no-login"))?;
-    let kept = cfg.keep_transcripts.time != Some(std::time::Duration::ZERO);
+    let keep = &cfg.keep_transcripts;
+    let kept = keep.unsure.is_some() || keep.time != Some(std::time::Duration::ZERO);
     let forgotten = session::forget(&login, &b, kept, chrono::Utc::now())
         .map_err(|e| refuse(None, format!("forgetting: {e}")))?;
     if let Err(e) = auth::retry_pending(&login) {
         tracing::warn!("retrying pending binding credentials: {e}");
     }
-    expire(cfg, &login);
+    expire(cfg, &login, chrono::Utc::now());
     Ok(json!({ "forgotten": forgotten }))
 }
 
@@ -1136,17 +1137,37 @@ mod tests {
     #[test]
     fn a_time_for_transcripts_that_is_not_kept_deletes_none() {
         let d = tempfile::tempdir().unwrap();
-        let mut cfg = cfg(d.path());
-        let login = cfg.logins.create("codex-a").unwrap();
-        let ended = login.join("sessions/.ended/worker.impl.demo.12.1.20261201T000000000Z");
-        std::fs::create_dir_all(&ended).unwrap();
-        cfg.keep_transcripts.time = Some(std::time::Duration::ZERO);
-        cfg.keep_transcripts.unsure = Some("no room".into());
-        expire(&cfg, &login);
-        assert!(ended.exists());
-        cfg.keep_transcripts.unsure = None;
-        expire(&cfg, &login);
-        assert!(!ended.exists());
+        let root = d.path().join("logins");
+        let host = d.path().join("host.toml");
+        let text = format!(
+            "[seat-codex]\nlogins = \"{}\"\nkeep_transcripts = \"0d\"\n",
+            root.display()
+        );
+        std::fs::write(&host, text).unwrap();
+        let load = || Config::load(&host, &Ctx::default()).unwrap();
+        let login = cfg(d.path()).logins.create("codex-a").unwrap();
+        // No file can take this name.
+        let last = root.join(".keep_transcripts");
+        std::fs::create_dir(&last).unwrap();
+        let unkept = load();
+        let b = Binding::from_value(&worker()).unwrap();
+        let rollout = include_bytes!("../fixtures/codex-rollout.jsonl");
+        session::import(&login, &b, rollout, Level::Full, "m", "1", "m").unwrap();
+        let req = json!({"account": "codex-a", "binding": worker()});
+        assert_eq!(forget(&unkept, &req).unwrap(), json!({"forgotten": true}));
+        let ended = login.join("sessions/.ended");
+        let kept = ended.read_dir().unwrap().next().unwrap().unwrap().path();
+        let file = kept.read_dir().unwrap().next().unwrap().unwrap().path();
+        assert_eq!(std::fs::read(file).unwrap(), rollout);
+
+        let old = ended.join("worker.impl.demo.12.1.20261201T000000000Z");
+        std::fs::create_dir(&old).unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-02T00:00:00Z").unwrap();
+        expire(&unkept, &login, now.into());
+        assert!(old.exists());
+        std::fs::remove_dir(&last).unwrap();
+        expire(&load(), &login, now.into());
+        assert!(!old.exists());
     }
 
     #[test]

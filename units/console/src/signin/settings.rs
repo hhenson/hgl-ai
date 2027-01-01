@@ -87,6 +87,14 @@ const FIGURES: [(&str, RangeInclusive<u32>, Slot); 9] = [
 ];
 
 impl Figures {
+    pub(crate) fn override_with(&mut self, table: &serde_json::Value) {
+        for (name, _, slot) in &FIGURES {
+            if let Some(value) = table[*name].as_u64().and_then(|n| u32::try_from(n).ok()) {
+                *slot(self) = value;
+            }
+        }
+    }
+
     pub fn session(&self) -> Duration {
         Duration::days(self.session_days.into())
     }

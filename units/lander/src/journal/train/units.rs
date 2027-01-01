@@ -175,7 +175,7 @@ impl TrainWork {
     /// individual gates. Of a repository gate it takes two members or more, and
     /// for work that was compiled ahead it needs the events, which only v5 cites.
     pub(super) fn scope(&self) -> Option<attempt::Mode> {
-        if self.stack {
+        if self.stack.is_some() {
             None
         } else if self.gate.unit_train() {
             Some(attempt::Mode::Units)

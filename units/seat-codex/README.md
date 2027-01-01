@@ -94,7 +94,8 @@ still reads the limits in the kept ones.
 - A new time holds for what is there already; `0d` keeps nothing.
 - With a bad value the last good one stays in force (`<logins>/.keep_transcripts`), and
   `health` shows both. Where that file is there and cannot be read, nothing is deleted until
-  the setting is corrected. Nor is anything deleted by a good value that cannot be kept there.
+  the setting is corrected. Nor is anything deleted by a good value that cannot be kept there: `forget` then keeps
+  the transcript also with `0d`.
 - What is kept is a checked copy, made in `sessions/.ending/` where no turn can write, and
   moved to `.ended/` when it is whole. So `forget` needs the room for it, and fails and can
   be repeated without: its error names the step, and a repeat notes the session in

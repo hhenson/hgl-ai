@@ -134,31 +134,42 @@ pub struct Kept {
     pub bad: Option<String>,
     /// Why a good value could not be kept for the next bad one: nothing is deleted by it.
     pub unsure: Option<String>,
-    last_good: PathBuf,
+    /// What the next bad value falls back on, where that is known.
+    last: Option<Duration>,
 }
 
 const KEEP_TRANSCRIPTS: Duration = Duration::from_secs(14 * 86_400);
+/// No account's name begins with a dot.
+const LAST_KEPT: &str = ".keep_transcripts";
 
 impl Kept {
-    fn of(written: &Option<serde_json::Value>, logins: &std::path::Path) -> Self {
-        // No account's name begins with a dot.
-        let last_good = logins.join(".keep_transcripts");
-        let read = |s: &str| hgl_ai_kit::settings::parse_duration(s);
+    /// The value that the file in `logins` holds. The default needs no file.
+    fn last(logins: &Logins) -> Result<Duration, String> {
+        let root = kept::safe_root(logins).ok_or("the logins' directory is not safe")?;
+        match kept::read_checked(&root.join(LAST_KEPT)) {
+            Ok(bytes) => std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(hgl_ai_kit::settings::parse_duration)
+                .ok_or_else(|| "it holds no duration".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(KEEP_TRANSCRIPTS),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn of(written: &Option<serde_json::Value>, logins: &Logins) -> Self {
+        let last = Self::last(logins);
+        let known = last.as_ref().ok().copied();
         let (time, bad) = match written {
             None => (Some(KEEP_TRANSCRIPTS), None),
-            Some(v) => match v.as_str().and_then(read) {
+            Some(v) => match v.as_str().and_then(hgl_ai_kit::settings::parse_duration) {
                 Some(time) => (Some(time), None),
                 None => {
                     let bad = format!("keep_transcripts is not a duration (`14d`): {v}");
-                    let last = match std::fs::read_to_string(&last_good) {
-                        Ok(s) => read(&s).ok_or_else(|| "it holds no duration".to_string()),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(KEEP_TRANSCRIPTS),
-                        Err(e) => Err(e.to_string()),
-                    };
                     match last {
                         Ok(time) => (Some(time), Some(bad)),
                         Err(e) => {
-                            let file = last_good.display();
+                            let file = logins.root.join(LAST_KEPT);
+                            let file = file.display();
                             (None, Some(format!("{bad}; the last good one, {file}: {e}")))
                         }
                     }
@@ -169,19 +180,14 @@ impl Kept {
             time,
             bad,
             unsure: None,
-            last_good,
+            last: known,
         }
     }
 
-    /// The good value in force, where the file does not have it. The default needs no file.
+    /// The good value in force, where the file does not have it.
     fn unsaved(&self) -> Option<Duration> {
-        let time = self.time.filter(|_| self.bad.is_none())?;
-        let last = match std::fs::read_to_string(&self.last_good) {
-            Ok(text) => hgl_ai_kit::settings::parse_duration(&text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(KEEP_TRANSCRIPTS),
-            Err(_) => None,
-        };
-        (last != Some(time)).then_some(time)
+        self.time
+            .filter(|time| self.bad.is_none() && self.last != Some(*time))
     }
 
     /// Keep a good value, read under the lock of the settings in `root`.
@@ -190,7 +196,7 @@ impl Kept {
         let Some(time) = self.unsaved() else { return };
         let saved = tempfile::NamedTempFile::new_in(root).and_then(|mut part| {
             write!(part, "{}s", time.as_secs())?;
-            Ok(part.persist(&self.last_good)?)
+            Ok(part.persist(root.join(LAST_KEPT))?)
         });
         if let Err(e) = saved {
             self.unsure = Some(format!("keep_transcripts cannot be kept: {e}"));
@@ -263,6 +269,10 @@ impl Config {
             Some(p) => expand(p)?,
             None => expand("~")?.join(".config/hgl-ai/seat-codex/logins"),
         };
+        let logins = Logins {
+            root: logins,
+            native: home.as_ref().map(|h| h.join(".codex")),
+        };
         let keep_transcripts = Kept::of(&s.keep_transcripts, &logins);
         let mut limits = Limits::default();
         if let Some(n) = s.max_line {
@@ -283,10 +293,7 @@ impl Config {
         Ok(Config {
             env: LOGIN_ENV.inherited(ctx),
             login_dir: LOGIN_DIR,
-            logins: Logins {
-                root: logins,
-                native: home.as_ref().map(|h| h.join(".codex")),
-            },
+            logins,
             program: match &s.program {
                 Some(p) => expand(p)?,
                 None => PathBuf::from("codex"),
@@ -528,6 +535,13 @@ mod tests {
         });
         assert!(unkept.unwrap().keep_transcripts.unsure.is_some());
         std::fs::remove_dir(&last).unwrap();
+        // A FIFO holds no command up, and a good value takes its place.
+        let fifo = std::ffi::CString::new(last.to_str().unwrap()).unwrap();
+        // SAFETY: the name is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(read("keep_transcripts = \"soon\""), (None, true));
+        assert_eq!(read(""), (Some(14), false));
+        assert!(last.is_file());
         assert_eq!(read("keep_transcripts = \"30d\""), (Some(30), false));
         assert_eq!(read("keep_transcripts = \"soon\""), (Some(30), true));
     }
