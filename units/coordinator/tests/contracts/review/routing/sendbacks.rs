@@ -1,5 +1,5 @@
 //! Failed work goes back to the seat that wrote it, once for each visit.
-use super::report::full::fill_pin_account;
+use super::report::full::{exhaust, fill_pin_account};
 use super::*;
 
 const OPUS: &str = "claude-opus-5-5";
@@ -853,7 +853,7 @@ async fn saved_before(p: &Player) {
     fn strip(v: &mut Value) -> usize {
         match v {
             Value::Object(all) => {
-                let own = usize::from(all.remove("place_frees").is_some());
+                let own = usize::from(all.remove("rule_frees").is_some());
                 own + all.values_mut().map(strip).sum::<usize>()
             }
             Value::Array(all) => all.iter_mut().map(strip).sum(),
@@ -972,6 +972,56 @@ async fn a_parked_pin_goes_by_what_holds_it_now() {
     assert_eq!(decisions(&p, "park").len(), 1);
 }
 
+/// How many tasks the end of another task routes, without that one.
+async fn end_routes(p: &Player, ctx: &Ctx) -> usize {
+    let mut end = closing::issue_of(0, 78, "issue-closed");
+    end.env.id = "other-end".into();
+    inject(p, &mut end);
+    let d = service();
+    assert_eq!(d.handle(ctx, &end).await, Handled::Done);
+    d.kept.take_judged().routed - 1
+}
+
+/// The end of a task gives a place. It ends no pause and gives no allowance, so it
+/// looks at a pin only where that waits for a place.
+#[tokio::test]
+async fn an_end_looks_at_a_parked_pin_only_where_it_waits_for_a_place() {
+    let (p, _, ctx) = setup_unopened(19, true, None, None).await;
+    park_blocked_pin(&p, &ctx).await;
+    assert_eq!(end_routes(&p, &ctx).await, 1);
+
+    let (p, _, ctx) = waiting_pin(true, paused, "paused").await;
+    assert_eq!(end_routes(&p, &ctx).await, 0);
+
+    let (p, _, ctx) = waiting_pin(true, paused, "paused").await;
+    exhaust(&p, &ctx, "claude-a", "all", 1).await;
+    assert_eq!(routed(&p, &ctx, 0, "review").await, 1);
+    assert_eq!(end_routes(&p, &ctx).await, 0);
+}
+
+/// A pause can hide that the account is spent. Once it ends the pin waits for the
+/// allowance, by a decision that says so, and no rule about places alone looks at it.
+#[tokio::test]
+async fn a_paused_pin_with_a_spent_account_waits_for_the_allowance_after_the_pause() {
+    let (mut p, unit, ctx) = waiting_pin(true, paused, "paused").await;
+    exhaust(&p, &ctx, "claude-a", "all", 1).await;
+    assert_eq!(routed(&p, &ctx, 0, "review").await, 1);
+    assert_eq!(decisions(&p, "park").len(), 1);
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(1);
+    })
+    .await;
+    assert_eq!(routed(&p, &ctx, 1, "tasks_in_hand").await, 1);
+    let parks = decisions(&p, "park");
+    assert_eq!(parks.len(), 2);
+    assert_eq!(parks[1].body["for"], "allowance");
+    assert_eq!(routed(&p, &ctx, 2, "tasks_in_hand").await, 0);
+    // A hold can keep it from another account, as with each that waits for an allowance.
+    assert_eq!(routed(&p, &ctx, 3, "dispatch_hold.1").await, 1);
+    assert!(all(&p, "req.bridge.bind").is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
 /// A repository whose limit gives no place at all is no wait for room, and a higher
 /// limit ends it all the same.
 #[tokio::test]
@@ -989,7 +1039,7 @@ async fn a_pin_of_a_closed_repository_starts_when_its_limit_rises() {
     starts_pin_once(&mut p, &unit, &ctx, &raised).await;
 }
 
-/// An earlier version did not save whether a place can free it. It is looked at once.
+/// An earlier version did not save whether a rule can free it. It is looked at once.
 #[tokio::test]
 async fn a_pin_parked_by_an_earlier_version_starts_or_is_looked_at_once() {
     let (mut p, unit, ctx) = resumed_pin().await;

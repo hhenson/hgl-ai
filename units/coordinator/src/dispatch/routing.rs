@@ -375,17 +375,24 @@ impl Routing {
     }
 
     /// Whether a place that comes free, or a hold that ends, can let something of it
-    /// go out. A refusal that names no such wait counts too, also once its park is out,
-    /// as where dispatch is paused, unless more than that holds it. One of an earlier
-    /// version does not say, and is looked at once.
+    /// go out. A refusal that names no such wait counts too: nothing else ends it.
     pub(super) fn waits_for_place(&self) -> bool {
-        let refused = |i: &Intent| i.action == "park" && i.place_frees != Some(false);
         let orders = [&self.review, &self.sendback].into_iter().flatten();
         self.waits_for_room()
             || self.unbound.is_some()
             || orders
                 .filter(|o| o.intent.waits.is_none())
-                .any(|o| !o.sent || o.intent.missing.is_some() || refused(&o.intent))
+                .any(|o| !o.sent || o.intent.missing.is_some())
+    }
+
+    /// Whether a rule about places, holds or the pause can change what a sent park
+    /// without a wait says. No end can. One of an earlier version does not say, and is
+    /// looked at once.
+    pub(super) fn waits_for_a_rule(&self) -> bool {
+        self.sendback.as_ref().is_some_and(|o| {
+            let i = &o.intent;
+            i.action == "park" && i.waits.is_none() && i.rule_frees != Some(false)
+        })
     }
 
     fn slot(&mut self, slot: Slot) -> Option<&mut Order> {
@@ -468,7 +475,7 @@ impl Intent {
             whole: String::new(),
             missing: None,
             waits: None,
-            place_frees: None,
+            rule_frees: None,
             reviewer: None,
             needs_effort: None,
             rule: None,
@@ -1943,11 +1950,11 @@ impl Handling<'_> {
                 }
                 // What holds a park can change with no other decision.
                 if slot == Slot::Sendback
-                    && let Some(frees) = want.as_ref().and_then(|i| i.place_frees)
+                    && let Some(frees) = want.as_ref().and_then(|i| i.rule_frees)
                     && let Some(order) = j.row.routing.sendback.as_mut()
-                    && order.intent.place_frees != Some(frees)
+                    && order.intent.rule_frees != Some(frees)
                 {
-                    order.intent.place_frees = Some(frees);
+                    order.intent.rule_frees = Some(frees);
                     rev = j.save(hub, Some(rev)).await?;
                 }
                 continue;

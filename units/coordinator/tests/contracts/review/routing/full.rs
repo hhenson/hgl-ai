@@ -589,7 +589,7 @@ async fn asking_two_codex(
     (p, unit, ctx, m)
 }
 
-async fn exhaust(p: &Player, ctx: &Ctx, login: &str, scope: &str, hours: i64) {
+pub(in super::super) async fn exhaust(p: &Player, ctx: &Ctx, login: &str, scope: &str, hours: i64) {
     let now = ctx.hub.clock().now();
     let (key, _) = reading(ctx, login).await;
     revise(p, "usage", &key, |r| {

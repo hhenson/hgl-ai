@@ -205,7 +205,7 @@ async fn take_over(
             let mut intent = Intent::at_head(head, pr, "park", None, reason);
             intent.waits = e.wait();
             if intent.waits.is_none() {
-                intent.place_frees = Some(pool.place_frees(&worker, class, &e));
+                intent.rule_frees = Some(pool.rule_frees(&worker, class, &e));
             }
             intent
         }
@@ -998,7 +998,7 @@ impl Handling<'_> {
             } else {
                 let why = "pin correction waits for task labels".into();
                 Intent {
-                    place_frees: Some(false),
+                    rule_frees: Some(false),
                     ..Intent::at_head(&pin.head, pr, "park", None, why)
                 }
             };
