@@ -512,14 +512,11 @@ async fn stop_during_retirement(name: &str, reader: &'static str) {
         stop.send(()).unwrap();
     }
     cutting.await.unwrap();
-    let lock = std::fs::File::open(h.opts.data_dir.join(format!("seats/{name}.lock"))).unwrap();
-    assert!(matches!(
-        lock.try_lock(),
-        Err(std::fs::TryLockError::WouldBlock)
-    ));
+    let free = || workers::handover::seat_free(&h.opts.data_dir, name);
+    assert!(!free());
     gate.apply.notify_one();
     served.await.unwrap().unwrap();
-    lock.try_lock().unwrap();
+    assert!(free());
     assert!(gate.applied.load(std::sync::atomic::Ordering::Relaxed));
     let idle = std::time::Duration::from_secs(600);
     let _rebound = hub

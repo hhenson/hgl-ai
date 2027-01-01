@@ -1,0 +1,35 @@
+{
+  "env": {
+    "kind": "req.builder.run",
+    "v": 4,
+    "sender": "operator",
+    "id": "ask-matrix-linux",
+    "time": "20270101T060000Z",
+    "reply": "_INBOX.operator.ask-matrix-linux",
+    "until": "20270101T060500Z"
+  },
+  "body": {
+    "purpose": "main",
+    "batch": "main-20270101-01",
+    "repo": "demo",
+    "head": "1111111111111111111111111111111111111111",
+    "unit": "cli",
+    "platform": "linux",
+    "arch": "x86_64",
+    "id": "20270101-060000-aa0101",
+    "matrix": [
+      {
+        "unit": "cli",
+        "platform": "linux",
+        "arch": "x86_64",
+        "id": "20270101-060000-aa0109"
+      },
+      {
+        "unit": "cli",
+        "platform": "linux",
+        "arch": "aarch64",
+        "id": "20270101-060000-aa0102"
+      }
+    ]
+  }
+}

@@ -542,6 +542,9 @@ impl Handling<'_> {
         let now = j.row.review.visit();
         if j.row.routing.unwanted(request, now.as_ref()) {
             j.save(hub, rev).await?;
+            if let Some(wait) = j.row.routing.group_wait(now.as_ref()) {
+                return refused(wait.why(task));
+            }
             return refused(
                 "a required join proof no longer holds at this head, or an answer to its \
                  review stands in the way: see hgl-ai coordinator why"

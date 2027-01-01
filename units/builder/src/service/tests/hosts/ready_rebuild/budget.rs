@@ -493,7 +493,8 @@ async fn a_pair_is_judged_by_one_record_of_its_tester() {
     let ask = either();
     let budget = Budget::of(&f.run).unwrap();
     let (h, none) = (mac.h.as_ref(), Value::Null);
-    let found = (mac.worker).candidates(h, &ask.body, &none, For::Recovery, budget.as_ref());
+    let request = ask.to_json();
+    let found = (mac.worker).candidates(h, &request, &none, For::Recovery, budget.as_ref());
     let (found, ()) = tokio::join!(found, changes);
     assert!(found.unwrap().is_empty());
 }

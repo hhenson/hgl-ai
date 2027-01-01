@@ -1157,10 +1157,12 @@ impl Unit for Dispatch {
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         let hub = ctx.hub.as_ref();
         let seat = m.env.kind == "evt.bridge.seat";
+        let mut seconds = 0;
         if seat {
             // Use the overlay from rules changes for the repeat filter. A
-            // duplicate or irrelevant statement needs no extra document read.
-            self.tuning.refresh();
+            // duplicate or irrelevant statement needs no extra document read,
+            // but for the first one after a start.
+            seconds = self.tuning.seat_repeat(hub).await;
         } else if m.env.kind == "evt.rules.changed" {
             self.tuning.rules_changed(hub).await;
         } else {
@@ -1175,7 +1177,6 @@ impl Unit for Dispatch {
         } else {
             None
         };
-        let seconds = self.tuning.get().seat_repeat_s;
         let now = match seats::says_now(hub, m, seconds, evt).await {
             Ok(now) => now,
             Err(e) => return Handled::Stuck(e.to_string()),
