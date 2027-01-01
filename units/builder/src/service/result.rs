@@ -97,6 +97,16 @@ impl Worker {
             stop = Some(superseded::reason(&by));
             d.value["superseded_by"] = by.into();
         }
+        // Unlike an author's build, one of a landing that passed before its stop keeps the pass.
+        let mut replaced = None;
+        if stop.is_none()
+            && why == Some("ended")
+            && let Some(by) = self.replaced_landing(h, &d.value).await?
+        {
+            replaced = Some(landing::replaced_reason(&by));
+            d.value["superseded_by"] = by.into();
+        }
+        let why = replaced.as_deref().or(why);
         if let Some(reason) = stop.as_deref().or(why) {
             let r = &mut d.value;
             r["status"] = "not-run".into();

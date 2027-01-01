@@ -389,6 +389,13 @@ impl Worker {
         if let Some(by) = self.superseded(h, r).await? {
             return Ok(Some(superseded::reason(&by)));
         }
+        if r["status"] == "queued"
+            && let Some(by) = self.replaced_landing(h, r).await?
+        {
+            let reason = landing::replaced_reason(&by);
+            r["superseded_by"] = by.into();
+            return Ok(Some(reason));
+        }
         // The cleanup of the task can have looked for its builds here just before this one
         // moved here. A later cleanup finds it.
         if (!r["moved"].is_null() || r["ready_placement"].is_string())

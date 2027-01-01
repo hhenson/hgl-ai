@@ -109,10 +109,13 @@ range. These numbers appear in `tree list`. Tree owns the claim as for Ready,
 and the builder verifies the exact head and its ancestry on main. The real
 landing keeps its own task number for cleanup.
 
-Before starting a queued artifact the builder checks for a later landing of
-that unit for the same platform and architecture. A queued submission in the
-ownership record counts even before its build record exists. The older build ends as
-`not-run` and names the newer build. Explicit retries keep their turn.
+When a landing queues an artifact, older queued ones of that unit, platform and
+architecture end at once, on whichever host. So does a running one, unless another
+build follows it for the same work or a release still to choose its packages may
+need it. A queued artifact is checked again before it starts. A queued submission in
+the ownership record counts even before its build record exists. The older build ends
+as `not-run` and names the newer build. Explicit retries stay, as those that deploy
+asks for.
 Recipe activation uses the dedicated main checkout. Builds arriving during
 the refresh wait without a slot until the recipe has been checked.
 

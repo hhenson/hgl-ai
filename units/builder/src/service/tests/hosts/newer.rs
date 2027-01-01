@@ -105,3 +105,127 @@ async fn a_peer_ends_the_older_build_of_an_absent_host_that_it_cannot_run() {
         stop(&peer).await;
     }
 }
+
+/// A landing of `demo` for Linux at the place `seq`, and the ID of its build.
+fn landing_at(seq: u64) -> (Message, String) {
+    let mut event = landed(&seq.to_string().repeat(40));
+    event.env.id = format!("landing-{seq}");
+    event.place.seq = seq;
+    event.body["units"][0]["platforms"] = json!(["linux-x86_64"]);
+    let id = next_id(&event, "demo-linux-x86_64");
+    (event, id)
+}
+
+/// The record of a packaging build that the landing at `seq` asked for.
+fn packaging(id: &str, unit: &str, status: &str, seq: u64) -> Value {
+    let mut r = record(id, status);
+    r["purpose"] = "artifact".into();
+    r["unit"] = unit.into();
+    r["landing"] = 12.into();
+    r["landing_seq"] = seq.into();
+    r["fingerprint"] = Value::Null;
+    r
+}
+
+/// hgl-ai#8362. The host is drained, so neither build can have a place.
+#[tokio::test(start_paused = true)]
+async fn a_newer_landing_ends_the_older_queued_build_before_it_has_a_place() {
+    for newer_first in [false, true] {
+        let (memory, _) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        site.control("draining").await;
+        let h = site.h.as_ref();
+        let ((first, old), (second, new)) = (landing_at(1), landing_at(2));
+        assert_ne!(old, new);
+        let mut events = [first, second];
+        if newer_first {
+            events.reverse();
+        }
+        site.worker
+            .handle(site.h.clone(), &events[0])
+            .await
+            .unwrap();
+        // It stands in the line.
+        let waits = if newer_first { &new } else { &old };
+        let mut updates = h.doc_watch(&key(waits)).await.unwrap();
+        while updates.next().await.unwrap().unwrap().value["queue_position"].is_null() {}
+        site.worker
+            .handle(site.h.clone(), &events[1])
+            .await
+            .unwrap();
+        let mut updates = h.doc_watch(&key(&old)).await.unwrap();
+        let row = loop {
+            let row = updates.next().await.unwrap().unwrap().value;
+            if row["published"] == true {
+                break row;
+            }
+        };
+        assert_eq!(row["status"], "not-run", "{row}");
+        assert_eq!(row["reason"], landing::replaced_reason(&new), "{row}");
+        assert_eq!(row["superseded_by"], new, "{row}");
+        assert!(row["taking_tree"].is_null(), "{row}");
+        let row = get(h, &new).await.unwrap().value;
+        assert_eq!(row["status"], "queued", "{row}");
+        stop(&site.worker).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_newer_landing_stops_a_running_build_that_nothing_else_waits_for() {
+    type Set = fn(&mut Value, &mut Vec<Value>);
+    let cases: [(&str, bool, Set); 6] = [
+        ("only the landing", true, |_, _| {}),
+        ("a retry", false, |old, _| old["retry_of"] = SECOND.into()),
+        ("a build for the same work", false, |old, others| {
+            old["fingerprint"] = "same".into();
+            let mut follower = record(SECOND, "running");
+            follower["fingerprint"] = "same".into();
+            others.push(follower);
+        }),
+        ("a release", false, |_, others| {
+            others.push(packaging(SECOND, "release", "queued", 1));
+        }),
+        ("a release with its packages", true, |_, others| {
+            let mut release = packaging(SECOND, "release", "running", 1);
+            release["packed"] = json!([]);
+            others.push(release);
+        }),
+        ("a release that is replaced too", true, |_, others| {
+            others.push(packaging(SECOND, "release", "queued", 1));
+            others.push(packaging(THIRD, "release", "pass", 2));
+        }),
+    ];
+    for (what, stops, set) in cases {
+        let (memory, _) = fleet();
+        let a = Site::new(&memory, LINUX).await;
+        let b = Site::new(&memory, MAC).await;
+        let h = a.h.as_ref();
+        let mut old = packaging(FIRST, "demo", "running", 1);
+        let mut others = vec![packaging(NEW, "demo", "queued", 2)];
+        set(&mut old, &mut others);
+        h.doc_create(&key(FIRST), old).await.unwrap();
+        let new = others[0].clone();
+        for row in others {
+            let name = key(row["id"].as_str().unwrap());
+            h.doc_create(&name, row).await.unwrap();
+        }
+        let cancel = Cancel::default();
+        let running = (FIRST.to_owned(), cancel.clone());
+        a.worker.active.lock().unwrap().extend([running]);
+
+        // Another builder took the landing. It wakes this one and stops nothing itself.
+        b.worker.end_older(b.h.as_ref(), &new).await;
+        assert!(!cancel.is_cancelled(), "{what}");
+        let wake = h.doc_get(&owner::late_doc(LINUX)).await.unwrap();
+        assert_eq!(wake.is_some(), stops, "{what}");
+        a.worker.stop_superseded(h).await.unwrap();
+        assert_eq!(cancel.is_cancelled(), stops, "{what}");
+
+        let d = get(h, FIRST).await.unwrap();
+        a.worker.finish(h, d, Some("ended")).await.unwrap();
+        let row = get(h, FIRST).await.unwrap().value;
+        assert_eq!(row["status"], "not-run", "{what}: {row}");
+        assert_eq!(row["superseded_by"] == NEW, stops, "{what}: {row}");
+        a.worker.active.lock().unwrap().clear();
+    }
+}
