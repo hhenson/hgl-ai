@@ -164,7 +164,7 @@ pub fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
         true => dir.join(auth::NATIVE),
         false => cfg.home.join(auth::NATIVE),
     };
-    if confined && session::is_void(&dir) {
+    if confined && !session::is_ready(&dir) {
         return Err(format!(
             "the login of {account} changed since `where` made the binding ready"
         ));
@@ -286,6 +286,14 @@ async fn turn(
         && let Err(e) = shared.place(&dir)
     {
         return (false, cannot_start(&format!("binding login: {e}")));
+    }
+    // Under the lock that the run keeps: while this command waited for the binding, another
+    // can have signed the login out or in.
+    if !session::is_ready(&dir) {
+        return (
+            false,
+            cannot_start("the login changed since `where` made the binding ready"),
+        );
     }
     if !auth::signed_in(&dir.join(auth::NATIVE), cfg.managed()) {
         return (false, cannot_start("the login is not signed in"));
@@ -482,6 +490,34 @@ mod tests {
         let mut bad_effort = base;
         bad_effort.effort = Some("extreme".into());
         assert!(check(&cfg, &bad_effort).unwrap_err().contains("--effort"));
+    }
+
+    /// Between the first look and the launch the login can change. The run looks again once
+    /// it holds the binding.
+    #[tokio::test]
+    async fn a_binding_that_lost_its_login_starts_no_run() {
+        let d = tempfile::tempdir().unwrap();
+        let (cfg, binding, cwd) = setup(d.path());
+        let args = Args {
+            account: Some("kimi-a".into()),
+            serves: Some("impl-demo#12".into()),
+            binding: Some(binding),
+            cwd: Some(cwd),
+            model: Some("kimi-code/k3".into()),
+            ..Default::default()
+        };
+        let ready = check(&cfg, &args).unwrap();
+        // As in a sandbox: the login's lock cannot be had.
+        std::fs::create_dir(ready.login.join(".renewal.lock")).unwrap();
+        let held = session::prepare(&ready.login, &ready.binding).unwrap();
+        session::make_ready(&held).unwrap();
+        session::end_ready(&held).unwrap();
+        drop(held);
+        let (ok, result) = run(&cfg, &ready, b"prompt", |_| {}).await;
+        assert!(!ok);
+        assert_eq!(result["ended"]["kind"], "cannot-start");
+        let why = result["ended"]["why"].as_str().unwrap();
+        assert!(why.contains("the login changed"), "{why}");
     }
 
     #[test]

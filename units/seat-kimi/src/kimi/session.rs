@@ -40,9 +40,10 @@ const SAVED: &str = ".hgl-saved";
 /// The forgotten record as `where` found it, for a confined turn, which cannot
 /// read the record itself.
 const CARRIED: &str = ".hgl-forgotten";
-/// In a binding that a run held while its login was signed out or changed: its copy of the
-/// login is void, and no confined run begins there before a command has put that right.
-const VOID: &str = ".hgl-void";
+/// In a binding whose copy of the login a command has put right. A run needs it to begin. It
+/// goes when the login is signed out or changed while a run holds the binding. That it is
+/// there proves nothing to the adaptor, since a turn can write it: see `renewal`.
+const READY: &str = ".hgl-ready";
 /// The most of a session tag read or written (#2735).
 pub(super) const MAX_TAG: u64 = 4096;
 /// Maximum size of a session bundle.
@@ -461,20 +462,12 @@ pub(super) fn read_config(dir: &Path) -> Option<Vec<u8>> {
 
 fn find_native(dir: &Path, relative: &Path, file: &str) -> io::Result<Option<Vec<u8>>> {
     use rustix::{
-        fs::{AtFlags, Mode, OFlags, chmodat, openat},
+        fs::{Mode, OFlags, openat},
         io::Errno,
     };
     const MOST: u64 = 256 * 1024;
     let relative = Path::new(auth::NATIVE).join(relative);
     let at = match open_dir_chain(dir, &relative) {
-        // A turn can have taken its directories' permissions.
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            ensure_dirs(dir)?;
-            open_dir_chain(dir, &relative)
-        }
-        at => at,
-    };
-    let at = match at {
         Ok(Some(at)) => at,
         Ok(None) => return Ok(None),
         // Redirected: nothing there is the CLI's.
@@ -482,15 +475,7 @@ fn find_native(dir: &Path, relative: &Path, file: &str) -> io::Result<Option<Vec
         Err(e) => return Err(e),
     };
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let open = || openat(&at, file, flags, Mode::empty());
-    let opened = match open() {
-        Err(Errno::ACCESS) => {
-            chmodat(&at, file, Mode::RUSR | Mode::WUSR, AtFlags::empty())?;
-            open()
-        }
-        opened => opened,
-    };
-    let opened = match opened {
+    let opened = match openat(&at, file, flags, Mode::empty()) {
         Ok(opened) => fs::File::from(opened),
         Err(Errno::NOENT | Errno::LOOP | Errno::NXIO) => return Ok(None),
         Err(e) => return Err(e.into()),
@@ -510,21 +495,56 @@ pub(super) fn hold_path(dir: &Path) -> io::Result<Option<Held>> {
     hold_dir(dir, &mut None, || {})
 }
 
-pub(super) fn is_void(dir: &Path) -> bool {
-    dir.join(VOID).symlink_metadata().is_ok()
+/// Whether a run may begin with the copy of the login in the binding. Any doubt is a no.
+pub(super) fn is_ready(dir: &Path) -> bool {
+    open_session_file(&dir.join(READY)).is_ok()
 }
 
-/// Mark the binding, which a run is using, as one whose copy of the login is void.
-pub(super) fn make_void(dir: &Path) -> io::Result<()> {
-    match open_dir_chain(dir, Path::new(""))? {
-        Some(at) => put_at(&at, VOID, b""),
-        None => Ok(()),
+pub(super) fn make_ready(dir: &Held) -> io::Result<()> {
+    dir.write_over(READY, b"")
+}
+
+/// No run begins there until [`make_ready`]. One can be using it now.
+pub(super) fn end_ready(dir: &Path) -> io::Result<()> {
+    transaction::remove(&dir.join(READY))
+}
+
+/// Give the held binding back what a turn took of the permissions on its credential `file`
+/// and the directories above. No link is followed, and only a file of this name alone is
+/// touched: no run is there to change it in between.
+pub(super) fn restore_access(dir: &Held, file: &str) -> io::Result<()> {
+    use rustix::{
+        fs::{AtFlags, FileType, Mode, fchmod, openat, statat},
+        io::Errno,
+    };
+    let mut at = dir.lock.0.as_fd().try_clone_to_owned()?;
+    for name in [auth::NATIVE, auth::CREDENTIALS_DIR] {
+        let open = || openat(&at, name, DIR, Mode::empty());
+        let next = match open() {
+            Err(Errno::ACCESS) => {
+                open_up_at(&at, name.as_ref(), 0o700)?;
+                open()
+            }
+            opened => opened,
+        };
+        at = match next {
+            Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => return Ok(()),
+            next => next?,
+        };
+        fchmod(&at, Mode::RWXU)?;
     }
-}
-
-/// Its copy of the login has been put right.
-pub(super) fn end_void(dir: &Held) -> io::Result<()> {
-    transaction::remove(&dir.join(VOID))
+    match statat(&at, file, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(stat)
+            if FileType::from_raw_mode(stat.st_mode as _) == FileType::RegularFile
+                && stat.st_nlink == 1
+                && !Mode::from_raw_mode(stat.st_mode as _).contains(Mode::RUSR | Mode::WUSR) =>
+        {
+            open_up_at(&at, file.as_ref(), 0o600)
+        }
+        Ok(_) => Ok(()),
+    }
 }
 
 /// Write `name` in the directory `at` in one step, over whatever a turn put there.
@@ -1111,7 +1131,8 @@ fn publish_ending(login: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn open_up_at(at: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<()> {
+/// Give `name` in `at` the permissions `mode`. A link there is not followed.
+fn open_up_at(at: &OwnedFd, name: &std::ffi::OsStr, mode: libc::mode_t) -> io::Result<()> {
     use std::os::{fd::AsRawFd as _, unix::ffi::OsStrExt as _};
     let name = std::ffi::CString::new(name.as_bytes())?;
     // SAFETY: the descriptor is open and the name is a valid C string.
@@ -1119,7 +1140,7 @@ fn open_up_at(at: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<()> {
         libc::fchmodat(
             at.as_raw_fd(),
             name.as_ptr(),
-            0o700,
+            mode,
             libc::AT_SYMLINK_NOFOLLOW,
         )
     };
@@ -1140,7 +1161,11 @@ fn open_native(dir: &Held) -> io::Result<Option<OwnedFd>> {
     let open = || openat(at, auth::NATIVE, DIR, Mode::empty());
     let opened = match open() {
         Err(Errno::ACCESS) => {
-            open_up_at(&at.as_fd().try_clone_to_owned()?, auth::NATIVE.as_ref())?;
+            open_up_at(
+                &at.as_fd().try_clone_to_owned()?,
+                auth::NATIVE.as_ref(),
+                0o700,
+            )?;
             open()
         }
         opened => opened,
@@ -1178,7 +1203,7 @@ fn keep(login: &Path, dir: &Held, now: DateTime<Utc>) -> io::Result<()> {
         fs::DirBuilder::new().mode(0o700).create(to)
     })?;
     // A directory without its owner's permissions cannot be moved.
-    let _ = open_up_at(&from, KEPT.as_ref());
+    let _ = open_up_at(&from, KEPT.as_ref(), 0o700);
     match renameat(&from, KEPT, CWD, to.join(KEPT)) {
         Ok(()) | Err(Errno::NOENT) => publish_ending(login),
         Err(e) => {
@@ -1601,11 +1626,33 @@ mod tests {
         // A turn can take the permissions of its own files: they are given back.
         let file = dir.join(".kimi-code/credentials/kimi-code.json");
         fs::write(&file, "copy").unwrap();
-        for path in [&file, file.parent().unwrap()] {
+        let outside = root.path().join("outside");
+        fs::write(&outside, "another's").unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
+        let close = |path: &Path| {
             fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
-        }
+        };
+        close(&file);
+        close(file.parent().unwrap());
+        // While a run can be there it is an error, and nothing is changed.
+        assert!(find_credential(&dir, "kimi-code.json").is_err());
+        assert_eq!(mode(file.parent().unwrap()), 0);
+        restore_access(&dir, "kimi-code.json").unwrap();
         let found = find_credential(&dir, "kimi-code.json").unwrap();
         assert_eq!(found.as_deref(), Some(&b"copy"[..]));
+        // A directory that can be listed and not entered is opened up too.
+        fs::set_permissions(file.parent().unwrap(), fs::Permissions::from_mode(0o400)).unwrap();
+        restore_access(&dir, "kimi-code.json").unwrap();
+        assert!(find_credential(&dir, "kimi-code.json").unwrap().is_some());
+        // Nothing outside is touched by a link, of either kind.
+        close(&outside);
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&outside, &file).unwrap();
+        restore_access(&dir, "kimi-code.json").unwrap();
+        fs::remove_file(&file).unwrap();
+        fs::hard_link(&outside, &file).unwrap();
+        restore_access(&dir, "kimi-code.json").unwrap();
+        assert_eq!(mode(&outside), 0);
     }
 
     #[test]

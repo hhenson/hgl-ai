@@ -625,12 +625,12 @@ fn read_bundle(p: &Path) -> Result<Vec<u8>, String> {
 fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let b = binding_of(req)?;
     let account = str_of(req, "account");
-    expire(cfg, account);
-    let login = login_of(cfg, account, Some("no-login"))?;
-    // The run would not find it: better refused here than after the launch.
+    // The run would not find it: better refused here, with nothing done, than after the launch.
     if let Some(why) = &cfg.apart {
         return Err(refuse(None, why.as_str()));
     }
+    expire(cfg, account);
+    let login = login_of(cfg, account, Some("no-login"))?;
     let unusable = |e| refuse(None, format!("the binding's directory: {e}"));
     let held = match settle(cfg, &login)? {
         Some(held) => held,
@@ -1050,7 +1050,7 @@ mod tests {
         let request = json!({"account": "kimi-a", "binding": worker()});
         let e = where_(&cfg, &request).unwrap_err();
         assert_eq!(e.to_string(), "set home");
-        assert!(!cfg.logins.dir("kimi-a").join("sessions").exists());
+        assert!(!cfg.logins.root.exists());
         assert!(
             checks(Ok(cfg))
                 .iter()

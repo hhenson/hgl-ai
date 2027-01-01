@@ -169,7 +169,8 @@ mod tests {
         std::fs::write(
             &host,
             format!(
-                "[seat-kimi]\nlogins = \"{}\"\nprogram = \"{}\"\n",
+                "[seat-kimi]\nhome = \"{}\"\nlogins = \"{}\"\nprogram = \"{}\"\n",
+                d.path().canonicalize().unwrap().display(),
                 d.path().join("logins").display(),
                 d.path().join("no-kimi").display()
             ),

@@ -16,8 +16,9 @@
 //!   is therefore exchanged, never written over: what it took the place of is looked at too.
 //! - A binding whose file system cannot exchange, or that lacks a part of its copy, is put
 //!   right only while no run holds it. One that a run holds while its login is signed out or
-//!   changed is marked void: what its CLI still writes counts for nothing, and no confined
-//!   run begins there before the next command has put it right.
+//!   changed is void: what its CLI still writes counts for nothing, and no run begins there
+//!   before the next command has put it right. That is noted in the login's directory, where
+//!   no worker can write.
 //! - A newer sign-in in a binding is only an offer: a worker can write anything there. The
 //!   vendor renews it here, outside the sandbox, and names its account. Only that of the
 //!   login's own account becomes the login's.
@@ -60,6 +61,8 @@ const LEFT: &str = "renewal.left";
 const ACCOUNT: &str = ".renewal.account";
 /// The hashes of the refresh tokens that the vendor refused or that are used up.
 const REFUSED: &str = ".renewal.refused";
+/// A file for each binding that is void, by its directory's name.
+const VOID: &str = "renewal.void";
 /// The start of the name of a directory where a person signs in.
 const STAGED: &str = "sign-in.";
 /// Held while such a directory is made.
@@ -332,15 +335,50 @@ impl<'a> Held<'a> {
 
     /// Every copy that a worker could write, and those of forgotten bindings.
     fn copies(&self, own: &Own) -> io::Result<Vec<SignIn>> {
-        let mut copies: Vec<_> = self
-            .bindings()?
-            .iter()
-            .flat_map(|dir| copies_of(dir, &own.file))
-            .collect();
+        let mut copies = Vec::new();
+        for dir in self.bindings()? {
+            // One that cannot be read now is looked at again when no run holds it.
+            copies.extend(self.copies_in(own, &dir).unwrap_or_default());
+        }
         for entry in entries(&self.login.join(LEFT))? {
             copies.extend(SignIn::read(&entry.path()));
         }
         Ok(copies)
+    }
+
+    fn void_note(&self, binding: &Path) -> PathBuf {
+        let name = binding.file_name().unwrap_or_default();
+        self.login.join(VOID).join(name)
+    }
+
+    /// Whether what the binding holds is of a login before. A doubt is an error.
+    fn is_void(&self, binding: &Path) -> io::Result<bool> {
+        match self.void_note(binding).symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// From now on nothing that the binding holds counts, and no run begins there.
+    fn make_void(&self, binding: &Path) -> io::Result<()> {
+        private_dir(&self.login.join(VOID))?;
+        replace(&self.void_note(binding), b"")?;
+        session::end_ready(binding)
+    }
+
+    /// The held binding has its copy of the login as it is now.
+    fn make_ready(&self, binding: &session::Held) -> io::Result<()> {
+        remove(&self.void_note(binding))?;
+        session::make_ready(binding)
+    }
+
+    /// The copies in a binding that count: its own, and the one that an exchange took out.
+    fn copies_in(&self, own: &Own, binding: &Path) -> io::Result<Vec<SignIn>> {
+        match self.is_void(binding)? {
+            true => Ok(Vec::new()),
+            false => read_copies(binding, &own.file),
+        }
     }
 
     fn is_offer(&self, own: &Own, copy: &SignIn) -> bool {
@@ -484,15 +522,14 @@ impl<'a> Held<'a> {
     /// The login's sign-in as a binding gets it: a CLI takes half the life that it reads for
     /// the time to renew, and 5 minutes where there is none.
     fn given(&self, own: &Own) -> Vec<u8> {
-        let mut copy = own.sign_in.with("expires_in", 0);
-        if !self.is_bound(own) {
-            copy.0.insert("refresh_token".into(), "".into());
+        match self.is_bound(own) {
+            true => own.sign_in.with("expires_in", 0).bytes(),
+            false => lent(own),
         }
-        copy.bytes()
     }
 
     fn offers(&self, own: &Own, binding: &Path) -> Vec<SignIn> {
-        let mut copies = copies_of(binding, &own.file);
+        let mut copies = self.copies_in(own, binding).unwrap_or_default();
         copies.retain(|copy| self.is_offer(own, copy));
         copies
     }
@@ -508,12 +545,19 @@ impl<'a> Held<'a> {
             }
             vendor.giving(&dir);
             let given = match self.exchange(vendor, own, &dir) {
-                Err(e) if e.kind() == io::ErrorKind::Unsupported => self.put_right(own, &dir),
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                    self.put_right(vendor, own, &dir)
+                }
                 given => given,
             };
             match given {
                 Ok(more) => again |= more,
                 Err(e) => tracing::warn!("a binding's copy of the sign-in: {e}"),
+            }
+        }
+        for entry in entries(&self.login.join(VOID))? {
+            if is_gone(&self.login.join("sessions").join(entry.file_name())) {
+                remove(&entry.path())?;
             }
         }
         for entry in entries(&self.login.join(LEFT))? {
@@ -524,14 +568,18 @@ impl<'a> Held<'a> {
         Ok(again)
     }
 
+    /// Whether the CLI of a run finds a new credential of this login where it has its own.
+    fn can_exchange(&self, vendor: &impl Vendor, own: &Own, dir: &Path) -> bool {
+        let provider = |config: &[u8]| auth::provider(config, self.cfg.managed());
+        vendor.exchanges()
+            && session::read_credential(dir, &own.file).is_some()
+            && session::read_config(dir).and_then(|c| provider(&c)) == provider(&own.config)
+    }
+
     /// Exchange the credential of a binding that a CLI may be using. `Unsupported`: it has no
     /// whole copy of this login, or its file system cannot. `true`: what came out is an offer.
     fn exchange(&self, vendor: &impl Vendor, own: &Own, dir: &Path) -> io::Result<bool> {
-        let provider = |config: &[u8]| auth::provider(config, self.cfg.managed());
-        let whole = !session::is_void(dir)
-            && session::read_credential(dir, &own.file).is_some()
-            && session::read_config(dir).and_then(|c| provider(&c)) == provider(&own.config);
-        if !whole || !vendor.exchanges() {
+        if self.is_void(dir)? || !self.can_exchange(vendor, own, dir) {
             return Err(io::ErrorKind::Unsupported.into());
         }
         session::exchange_credential(dir, &own.file, &self.given(own))?;
@@ -544,21 +592,34 @@ impl<'a> Held<'a> {
 
     /// Give a binding its configuration and credential together, while no run holds it. One
     /// that is held has its turn when that has ended. `true`: it has an offer by now.
-    fn put_right(&self, own: &Own, dir: &Path) -> io::Result<bool> {
+    fn put_right(&self, vendor: &impl Vendor, own: &Own, dir: &Path) -> io::Result<bool> {
         match session::hold_path(dir) {
-            Ok(Some(held)) => self.place_in(own, &held),
-            Ok(None) => Ok(false),
-            Err(e) => {
-                tracing::debug!("a binding's login waits: {e}");
-                Ok(false)
-            }
+            Ok(Some(held)) => return self.place_in(own, &held),
+            Ok(None) => {}
+            Err(_) if self.is_void(dir)? => self.lend(vendor, own, dir)?,
+            Err(e) => tracing::debug!("a binding's login waits: {e}"),
+        }
+        Ok(false)
+    }
+
+    /// The run that holds a void binding can go on with the login as it is now, where its CLI
+    /// finds it. It gets no refresh token: what it made of that would not count either, and
+    /// the login would be without one.
+    fn lend(&self, vendor: &impl Vendor, own: &Own, dir: &Path) -> io::Result<()> {
+        if !self.can_exchange(vendor, own, dir) {
+            return Ok(());
+        }
+        match session::exchange_credential(dir, &own.file, &lent(own)) {
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(()),
+            lent => lent.and_then(|()| session::drop_exchanged(dir, &own.file)),
         }
     }
 
     /// The same for a binding that is held. What it offers is looked at again: a CLI can have
     /// written that just before its run ended.
     fn place_in(&self, own: &Own, dir: &session::Held) -> io::Result<bool> {
-        let mut copies = copies_in(dir, &own.file)?;
+        self.restore_access(own, dir)?;
+        let mut copies = self.copies_in(own, dir)?;
         copies.retain(|copy| self.is_offer(own, copy));
         if !copies.is_empty() {
             return Ok(true);
@@ -569,25 +630,22 @@ impl<'a> Held<'a> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             placed => placed?,
         }
-        session::end_void(dir)?;
+        self.make_ready(dir)?;
         Ok(false)
     }
 
-    /// Give a binding the new sign-in of a person, whatever it has: that is of the old one. A
-    /// run that holds it goes on with the new one, where its CLI finds it under the name that
-    /// it knows. Else the binding is void and is put right when the run has ended.
-    fn sign_in(&self, vendor: &impl Vendor, own: &Own, dir: &Path) -> io::Result<()> {
-        match session::hold_path(dir) {
-            Ok(Some(held)) => {
-                session::make_void(&held)?;
-                self.place_in(own, &held).map(drop)
-            }
-            Ok(None) => Ok(()),
-            Err(_) => match self.exchange(vendor, own, dir) {
-                Ok(_) => session::drop_exchanged(dir, &own.file),
-                Err(_) => session::make_void(dir),
-            },
+    fn restore_access(&self, own: &Own, dir: &session::Held) -> io::Result<()> {
+        for name in [own.file.clone(), session::exchanged(&own.file)] {
+            session::restore_access(dir, &name)?;
         }
+        Ok(())
+    }
+
+    /// Give a binding the new sign-in of a person, whatever it has: that is of the old one,
+    /// also where it is of the same account. One that a run holds is void until that ends.
+    fn sign_in(&self, vendor: &impl Vendor, own: &Own, dir: &Path) -> io::Result<()> {
+        self.make_void(dir)?;
+        self.put_right(vendor, own, dir).map(drop)
     }
 
     /// The login is signed out: no binding keeps a copy, and nothing of it comes back. One
@@ -595,13 +653,14 @@ impl<'a> Held<'a> {
     fn withdraw(&self) -> io::Result<()> {
         let mut failed = Ok(());
         for dir in self.bindings()? {
-            let gone = match session::hold_path(&dir) {
-                Ok(Some(held)) => {
-                    session::place_login(&held, None).and_then(|()| session::end_void(&held))
+            let gone = self.make_void(&dir).and_then(|()| {
+                let held = session::hold_path(&dir);
+                session::place_login(&dir, None)?;
+                match held {
+                    Ok(Some(_)) => remove(&self.void_note(&dir)),
+                    _ => Ok(()),
                 }
-                Ok(None) => Ok(()),
-                Err(_) => session::make_void(&dir).and_then(|()| session::place_login(&dir, None)),
-            };
+            });
             if let Err(e) = gone {
                 failed = Err(e);
             }
@@ -621,11 +680,14 @@ impl<'a> Held<'a> {
     /// where the login is signed out (#2806). `false`: it is.
     pub fn place(&self, dir: &session::Held) -> io::Result<bool> {
         let Some(own) = self.own()? else {
+            session::end_ready(dir)?;
             session::place_login(dir, None)?;
-            session::end_void(dir)?;
             return Ok(false);
         };
-        self.place_in(&own, dir)?;
+        // With an offer it has a copy of this login too, and a newer one.
+        if self.place_in(&own, dir)? {
+            self.make_ready(dir)?;
+        }
         Ok(true)
     }
 
@@ -636,7 +698,8 @@ impl<'a> Held<'a> {
             return Ok(());
         };
         // One that cannot be read can be the only one that is left.
-        let copies = copies_in(dir, &own.file)?;
+        self.restore_access(&own, dir)?;
+        let copies = self.copies_in(&own, dir)?;
         for copy in copies.iter().filter(|copy| self.is_offer(&own, copy)) {
             let left = self.login.join(LEFT);
             private_dir(&left)?;
@@ -659,23 +722,20 @@ impl<'a> Held<'a> {
     }
 }
 
-/// The copies in a binding: its own, and the one that an exchange took out. None that is of
-/// a login before.
-fn copies_in(binding: &Path, file: &str) -> io::Result<Vec<SignIn>> {
+/// The login's sign-in without what renews it.
+fn lent(own: &Own) -> Vec<u8> {
+    let mut copy = own.sign_in.with("expires_in", 0);
+    copy.0.insert("refresh_token".into(), "".into());
+    copy.bytes()
+}
+
+fn read_copies(binding: &Path, file: &str) -> io::Result<Vec<SignIn>> {
     let mut copies = Vec::new();
-    if session::is_void(binding) {
-        return Ok(copies);
-    }
     for name in [file.to_owned(), session::exchanged(file)] {
         let bytes = session::find_credential(binding, &name)?;
         copies.extend(bytes.and_then(|b| serde_json::from_slice(&b).ok().map(SignIn)));
     }
     Ok(copies)
-}
-
-/// The same, where one that cannot be read is none.
-fn copies_of(binding: &Path, file: &str) -> Vec<SignIn> {
-    copies_in(binding, file).unwrap_or_default()
 }
 
 /// What the vendor renewed in `home` while the login was still what it is now. A person can
@@ -1031,6 +1091,15 @@ mod tests {
             self.own().token("refresh_token").unwrap().to_owned()
         }
 
+        fn is_void(&self, binding: &Path) -> bool {
+            let void = Held::lock(&self.cfg, &self.login)
+                .unwrap()
+                .is_void(binding)
+                .unwrap();
+            assert!(!(void && session::is_ready(binding)));
+            void
+        }
+
         async fn settle(&self, vendor: &Fake, now: i64) {
             drop(
                 settle_by(&self.cfg, vendor, &self.login, now)
@@ -1041,7 +1110,7 @@ mod tests {
     }
 
     fn refresh_of(binding: &Path) -> String {
-        let copy = copies_of(binding, FILE).remove(0);
+        let copy = read_copies(binding, FILE).unwrap().remove(0);
         copy.token("refresh_token").unwrap().to_owned()
     }
 
@@ -1054,7 +1123,7 @@ mod tests {
         host.settle(&vendor, NOW).await;
         let (one, two) = (host.binding(1), host.binding(2));
         // The CLI renews at half of the life that it reads: it reads none.
-        let copy = copies_of(&one, FILE).remove(0);
+        let copy = read_copies(&one, FILE).unwrap().remove(0);
         assert_eq!((copy.ends(), copy.seconds("expires_in")), (NOW + LIFE, 0));
 
         vendor.used.borrow_mut().push("a-1".into());
@@ -1241,7 +1310,7 @@ mod tests {
         assert!(own.starts_with("a-10"), "{own}");
         for binding in [&one, &two] {
             assert_eq!(refresh_of(binding), own);
-            assert_eq!(copies_of(binding, FILE).len(), 1);
+            assert_eq!(read_copies(binding, FILE).unwrap().len(), 1);
         }
     }
 
@@ -1263,7 +1332,7 @@ mod tests {
             }
             host.settle(&vendor, NOW).await;
             for binding in [&one, &two] {
-                assert!(copies_of(binding, FILE).is_empty(), "{by}");
+                assert!(read_copies(binding, FILE).unwrap().is_empty(), "{by}");
                 assert!(!binding.join(".kimi-code/config.toml").exists(), "{by}");
             }
         }
@@ -1315,7 +1384,7 @@ mod tests {
         let vendor = Fake::default();
         host.settle(&vendor, NOW).await;
         let one = host.binding(1);
-        let copy = copies_of(&one, FILE).remove(0);
+        let copy = read_copies(&one, FILE).unwrap().remove(0);
         assert_eq!(copy.access(), Some("a-ended-access"));
         assert_eq!(copy.token("refresh_token"), None);
         // So the login can still be renewed, which then names its account.
@@ -1343,8 +1412,8 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert!(copies_of(&one, FILE).is_empty());
-        let copy = copies_of(&one, new).remove(0);
+        assert!(read_copies(&one, FILE).unwrap().is_empty());
+        let copy = read_copies(&one, new).unwrap().remove(0);
         assert_eq!(copy.token("refresh_token"), Some("b-1"));
         let given = std::fs::read_to_string(one.join(".kimi-code/config.toml")).unwrap();
         assert_eq!(given, config);
@@ -1387,26 +1456,25 @@ mod tests {
         std::fs::remove_file(native.join(auth::CREDENTIALS_DIR).join(FILE)).unwrap();
         host.settle(&vendor, NOW).await;
         assert!(session::read_credential(&one, FILE).is_none());
-        assert!(session::is_void(&one));
+        assert!(host.is_void(&one));
         host.write(&one, &sign_in("a-2", NOW + 2 * LIFE));
-        assert!(copies_of(&one, FILE).is_empty());
 
         // Also where the same account signs in again meanwhile.
         host.sign_in(&native, &sign_in("a-5", NOW + LIFE));
         host.settle(&vendor, NOW).await;
         assert_eq!(host.refresh(), "a-5");
-        assert!(session::is_void(&one));
+        assert!(host.is_void(&one));
         drop(run);
         host.settle(&vendor, NOW).await;
-        assert!(!session::is_void(&one));
+        assert!(!host.is_void(&one) && session::is_ready(&one));
         assert_eq!(refresh_of(&one), "a-5");
     }
 
-    /// Signed in anew during a run: under the same name its CLI goes on with the new one.
-    /// Under another name the binding waits for the end of the run, and then no credential
-    /// of the old name is left, also one that the old CLI wrote last.
+    /// Signed in anew during a run, also by the same account: what the old CLI writes last is
+    /// of the sign-in before and does not come back. Under the same name the run goes on with
+    /// the new one, which it cannot renew. Under another it keeps the old to its end.
     #[tokio::test]
-    async fn a_new_sign_in_reaches_a_held_binding_when_it_can() {
+    async fn a_new_sign_in_is_not_undone_by_the_run_that_holds_the_binding() {
         for name in ["kimi-code", "kimi-code-env-1"] {
             let host = Host::new(&sign_in("a-1", NOW + LIFE));
             let vendor = Fake::default();
@@ -1418,20 +1486,33 @@ mod tests {
                 super::super::testing::CONFIG.replace("oauth/kimi-code", &format!("oauth/{name}"));
             replace(&staged.dir().join(auth::CONFIG_FILE), config.as_bytes()).unwrap();
             let file = format!("{name}.json");
-            let new = sign_in("b-1", NOW + LIFE).to_string();
+            let new = sign_in("a-5", NOW + LIFE).to_string();
             let to = staged.dir().join(auth::CREDENTIALS_DIR).join(&file);
             replace(&to, new.as_bytes()).unwrap();
             let done = signed_in_by(&host.cfg, &vendor, &host.login, &staged).await;
             assert!(done.unwrap());
-            assert_eq!(session::is_void(&one), file != FILE);
+            assert!(host.is_void(&one));
+            let now = read_copies(&one, FILE).unwrap().remove(0);
             if file == FILE {
-                assert_eq!(refresh_of(&one), "b-1");
+                assert_eq!(now.access(), Some("a-5-access"));
+                assert_eq!(now.token("refresh_token"), None);
+            } else {
+                assert_eq!(now.token("refresh_token"), Some("a-1"));
             }
+            // A turn can write the mark for a run, but not the adaptor's own.
+            std::fs::write(one.join(".hgl-ready"), "").unwrap();
             host.write(&one, &sign_in("a-2", NOW + 2 * LIFE));
-            drop(run);
             host.settle(&vendor, NOW).await;
-            let copy = copies_of(&one, &file).remove(0);
-            assert_eq!(copy.token("refresh_token"), Some("b-1"), "{name}");
+            assert_eq!(*vendor.renewed.borrow(), 0);
+            drop(run);
+            host.write(&one, &sign_in("a-3", NOW + 2 * LIFE));
+            host.settle(&vendor, NOW).await;
+            assert_eq!(*vendor.renewed.borrow(), 0);
+            let own = SignIn::read(&host.cfg.home.join(".kimi-code/credentials").join(&file));
+            assert_eq!(own.unwrap().token("refresh_token"), Some("a-5"));
+            assert!(!host.is_void(&one) && session::is_ready(&one));
+            let copy = read_copies(&one, &file).unwrap().remove(0);
+            assert_eq!(copy.token("refresh_token"), Some("a-5"), "{name}");
             assert_eq!(session::read_config(&one).unwrap(), config.as_bytes());
             assert_eq!(session::read_credential(&one, FILE).is_some(), file == FILE);
         }

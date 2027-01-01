@@ -103,9 +103,10 @@ binding that would replace a link, and the login's own refresh token can be used
   right as a whole, and only while no run holds it.
 - Signed out in the native place, each binding loses its copy at the next `where`, `usage`
   or `forget`. A new sign-in goes to each, with its configuration. A binding that a run
-  holds then is marked void (`.hgl-void`), unless its CLI can go on with the new sign-in:
-  what is written there counts for nothing, no confined run begins on it, and the next of
-  these commands after the run puts it right.
+  holds then is void, as noted in `<login>/renewal.void/`: what is written there counts for
+  nothing, and the next of these commands after the run puts it right. Until that run ends
+  it has the new access token where its CLI can find it, without what renews it.
+- A run begins only with `.hgl-ready` in its binding, which goes when the binding is void.
 - `where`, `usage` and `forget`, and `run` where it has no sandbox, renew a login once half of
   its life is over, at the latest 20 minutes before its end, and give it to every binding. A
   running CLI reads its file again before each request.
