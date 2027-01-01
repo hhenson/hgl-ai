@@ -2,7 +2,7 @@
 //! preparation and the steps of a run.
 use super::*;
 use crate::examples::{Examples, example, message};
-use crate::{live, lock::FileLock};
+use crate::{driver::admission::Host as Pool, live, lock::FileLock};
 use futures::channel::mpsc::UnboundedSender;
 use hgl_ai_kit::{Revisions, testing::player::Player};
 use tokio::sync::{Notify, mpsc};
@@ -25,6 +25,7 @@ struct Slot {
     stop: UnboundedSender<()>,
     begun: mpsc::UnboundedReceiver<String>,
     go: Arc<Notify>,
+    pool: Option<Arc<Pool>>,
     served: tokio::task::JoinHandle<Result<()>>,
 }
 
@@ -75,8 +76,13 @@ impl Site {
                 Ok(serde_json::from_value(summary)?)
             })
         });
-        let lane = self.lane();
+        let mut lane = self.lane();
         *lane.play.lock().unwrap() = Some(play);
+        // The free memory of this machine decides nothing here.
+        if let Some(pool) = &mut lane.admission {
+            *pool = Pool::scripted(&self.dir.path().join("ledger"));
+        }
+        let pool = lane.admission.clone();
         let cfg = json!({"host":HOST,"root":self.dir.path()});
         let cfg = serde_json::from_value(cfg).unwrap();
         let served = crate::cli::serve_lane(self.h.clone(), cfg, stops, |_| Ok(lane));
@@ -85,6 +91,7 @@ impl Site {
             stop,
             begun,
             go,
+            pool,
             served,
         }
     }
@@ -242,6 +249,34 @@ async fn a_new_tester_starts_a_run_while_the_old_one_finishes_its_own() {
     assert_eq!(site.sent("evt.tester.not_run"), 0);
 }
 
+/// hgl-ai#8360: the last release of a tester that gave the work up is written part way, and
+/// it reserves nothing more.
+#[tokio::test(start_paused = true)]
+async fn a_tester_that_handed_over_repairs_its_torn_pool_record() {
+    let Roll {
+        site: _site,
+        old,
+        new,
+        ..
+    } = Roll::begun().await;
+    let (torn, peer) = (old.pool.clone().unwrap(), new.pool.clone().unwrap());
+    let last = torn.hold(70).unwrap();
+    torn.fail_writes(true);
+    drop(last);
+    assert!(peer.hold(1).is_none(), "the record is no byte count");
+
+    torn.fail_writes(false);
+    torn.repaired.notified().await;
+    assert!(!old.served.is_finished(), "its run goes on");
+    assert!(peer.hold(100).is_some());
+
+    for slot in [old, new] {
+        slot.stop();
+        slot.go.notify_one();
+        slot.end().await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn with_one_place_the_next_run_waits_for_the_old_testers() {
     let mut site = Site::new(json!({"slots":1,"short_slots":0}));
@@ -274,8 +309,10 @@ async fn the_work_stays_where_the_next_tester_cannot_do_it_beside_this_one() {
     let pool = json!({"slots":2,"concurrency":1});
     for (resources, beside) in [
         (pool.clone(), Value::Null),
-        (pool, "1 pool=false scratch=none".into()),
-        (json!({"slots":2}), "1 pool=false scratch=none".into()),
+        (pool.clone(), "2 pool=false scratch=none".into()),
+        // It does not say in turn that it lost a command (hgl-ai#8186).
+        (pool, "1 pool=true scratch=none".into()),
+        (json!({"slots":2}), "2 pool=false scratch=none".into()),
     ] {
         let mut site = Site::new(resources);
         let mut old = site.slot();
@@ -432,6 +469,129 @@ async fn a_command_that_may_still_run_keeps_the_place_and_the_claim() {
     assert_eq!(w.line.borrow().running(), [RUN]);
     let run = get(site.h.as_ref(), RUN).await.unwrap().value;
     assert_eq!(run["status"], "running");
+    w.shutdown().await;
+}
+
+/// The earlier tester lost a command of a run and goes on, as with another run or while the
+/// hub does not take the result (hgl-ai#8186).
+#[tokio::test(start_paused = true)]
+async fn a_command_that_a_live_tester_lost_stops_the_next_ones_starts() {
+    let site = Site::new(json!({"slots":3,"concurrency":1}));
+    let earlier = site.lane();
+    let held = site.former(&earlier).await;
+    let (command, _) = command(&earlier);
+    let w = Worker::new(site.lane());
+    w.start(site.h.clone()).await.unwrap();
+    assert!(!w.lane.launcher.fenced());
+    let mut line = w.line.subscribe();
+    // All that `Launch::finish` leaves of a cap without a result.
+    drop(command);
+    site.p.clock.advance(chrono::Duration::seconds(1));
+    line.wait_for(|l| l.fenced).await.unwrap();
+    assert!(w.lane.launcher.fenced() && w.is_beside(RUN));
+    assert_eq!(w.line.borrow().running(), [RUN]);
+    drop(held);
+    w.shutdown().await;
+}
+
+/// Nobody has looked since, and the clock stands: the start of the run itself finds it.
+#[tokio::test(start_paused = true)]
+async fn no_run_keeps_a_place_that_it_took_after_a_command_was_lost() {
+    let site = Site::new(json!({"slots":3,"concurrency":1}));
+    let earlier = site.lane();
+    let _held = site.former(&earlier).await;
+    let (command, _) = command(&earlier);
+    let w = counting(&site).await;
+    let (clock, cancel) = (site.h.clock(), Cancel::default());
+    let first = w.enter_run("first", "demo", false);
+    w.take_place(clock.as_ref(), &first, &cancel).await.unwrap();
+    drop(command);
+    let next = w.enter_run("next", "demo", false);
+    let mut line = w.line.subscribe();
+    tokio::select! {
+        biased;
+        taken = w.take_place(clock.as_ref(), &next, &cancel) => panic!("{taken:?}"),
+        fenced = line.wait_for(|l| l.fenced && l.running().len() == 2) => drop(fenced.unwrap()),
+    }
+    assert_eq!(w.line.borrow().running(), [RUN, "first"]);
+}
+
+/// The watch found a lost command after the look of the start and before its answer.
+#[tokio::test(start_paused = true)]
+async fn a_clean_look_admits_no_run_once_the_fence_is_up() {
+    let site = Site::new(json!({}));
+    let w = Worker::new(site.lane());
+    assert!(w.admits(Ok(true)));
+    w.lane.launcher.fenced.raise();
+    assert!(!w.admits(Ok(true)));
+    assert!(w.line.borrow().fenced);
+}
+
+/// A stop drops the run that waits. Its look, on a thread of its own, must not go on.
+#[tokio::test(start_paused = true)]
+async fn the_look_of_a_dropped_start_ends_before_the_root_is_free() {
+    let site = Site::new(json!({}));
+    let _held = site.former(&site.lane()).await;
+    let mut w = counting(&site).await;
+    let records = site.dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let _other = FileLock::try_dir(&records).unwrap().unwrap();
+    let (tell, mut waits) = mpsc::unbounded_channel();
+    let (go, gone) = std::sync::mpsc::channel::<()>();
+    let gone = Mutex::new(gone);
+    Arc::get_mut(&mut w.lane).unwrap().launcher.pause = Some(Arc::new(move || {
+        let _ = tell.send(());
+        let _ = gone.lock().unwrap().recv();
+    }));
+    let cancel = Cancel::default();
+    tokio::select! {
+        clear = w.none_lost(&cancel) => panic!("{clear}"),
+        waiting = waits.recv() => assert!(waiting.is_some()),
+    }
+    assert!(w.root_cleanup.try_lock().is_err());
+    drop(go);
+    w.root_free().await;
+    assert!(!cancel.is_cancelled());
+}
+
+/// The steps of the run have ended and its result cannot be sent, so its file stays.
+#[tokio::test(start_paused = true)]
+async fn a_look_that_failed_is_made_again_after_the_steps_of_the_run() {
+    let site = Site::new(json!({}));
+    let held = site.former(&site.lane()).await;
+    let w = counting(&site).await;
+    let records = site.dir.path().join("records");
+    std::fs::write(&records, b"").unwrap();
+    assert!(w.lane.launcher.take_over_beside().is_err());
+    w.line.send_modify(|line| line.fenced = true);
+    held.note_ended().unwrap();
+    std::fs::remove_file(&records).unwrap();
+    let clock = site.h.clock();
+    let mut line = w.line.subscribe();
+    tokio::select! {
+        () = w.free_place(clock.as_ref(), RUN) => {}
+        lifted = line.wait_for(|l| !l.fenced) => drop(lifted.unwrap()),
+    }
+    assert!(!w.lane.launcher.fenced() && w.line.borrow().running().is_empty());
+}
+
+/// The disk of the earlier tester stays mounted, whatever size this one is set to.
+#[tokio::test(start_paused = true)]
+async fn the_scratch_disk_of_an_earlier_tester_counts_with_its_own_size() {
+    let site = Site::new(json!({"slots":2,"concurrency":1}));
+    let scratch = tempfile::tempdir().unwrap();
+    let lane = || {
+        let cfg = json!({"host":HOST,"root":site.dir.path(),"resources":site.resources,
+            "scratch":scratch.path(),"scratch_memory_gib":1});
+        Lane::with_ram(serde_json::from_value(cfg).unwrap(), 64 << 30).unwrap()
+    };
+    let held = site.former(&lane()).await;
+    let w = Worker::new(lane());
+    *w.lane.disk_gib.lock().unwrap() = 2;
+    assert_eq!(w.lane.figures().scratch_memory_gib, 1);
+    w.start(site.h.clone()).await.unwrap();
+    assert_eq!(w.lane.figures().scratch_memory_gib, 2);
+    drop(held);
     w.shutdown().await;
 }
 
@@ -744,4 +904,886 @@ async fn a_closed_run_that_never_ended_is_recovered_and_removed_by_one_retry() {
     assert!(!earlier.has_output(RUN).unwrap());
     assert_eq!(site.sent("evt.tester.not_run"), 1);
     w.shutdown().await;
+}
+
+/// The old tester of a roll with one run past its preparation, and the new one, which has
+/// the work. `cancel` is that of the run.
+struct Ends {
+    site: Site,
+    old: Worker,
+    new: Worker,
+    held: Option<live::Run>,
+    cancel: Cancel,
+    done: tokio::sync::watch::Sender<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum By {
+    Cancel,
+    End,
+    Closure,
+}
+const ALL: [By; 3] = [By::Cancel, By::End, By::Closure];
+
+impl Ends {
+    /// The new tester has the work, and the old one does not watch for an end yet.
+    async fn new() -> Self {
+        let site = Site::new(json!({}));
+        let old = Worker::new(site.lane());
+        let held = Some(site.former(&old.lane).await);
+        let (cancel, (done, ended)) = (Cancel::default(), tokio::sync::watch::channel(false));
+        let job = (cancel.clone(), ended);
+        old.active.lock().unwrap().insert(RUN.into(), job);
+        old.executes(RUN);
+        *old.serving.lock().unwrap() = Some(site.h.clone());
+        let new = Worker::new(site.lane());
+        new.start(site.h.clone()).await.unwrap();
+        new.finish_discovery().await;
+        Self {
+            site,
+            old,
+            new,
+            held,
+            cancel,
+            done,
+        }
+    }
+    async fn handed_over() -> Self {
+        let ends = Self::new().await;
+        ends.old.quiesce();
+        ends.old.hand_over().await;
+        ends
+    }
+    fn h(&self) -> &dyn Hub {
+        self.site.h.as_ref()
+    }
+    async fn run(&self) -> Value {
+        get(self.h(), RUN).await.unwrap().value
+    }
+    fn task(&self) -> Value {
+        json!({"repo":"demo","issue":7})
+    }
+    fn end(&self) -> Message {
+        let mut ov = example(&self.site.p, "override.tester.v2", "end.json");
+        ov["body"]["item"]["id"] = RUN.into();
+        message(&ov)
+    }
+    fn tester(&self, hub: Bus) -> (Tester, Ctx) {
+        let unit = "tester".into();
+        let tester = Tester::new(Contracts::built().unwrap(), self.new.clone());
+        (tester, Ctx { unit, hub })
+    }
+    /// One delivery of the lander's request `m`. Whether it is accepted; else the kit gives
+    /// it again.
+    async fn accepts(&self, hub: Bus, m: &Message) -> bool {
+        let (tester, ctx) = self.tester(hub);
+        let reply = tester.request(&ctx, m).await;
+        if reply.state == hgl_ai_kit::State::Accepted {
+            // The example came by no request stream, so it cannot be answered here.
+            assert!(self.new.later.lock().unwrap().is_empty());
+            return true;
+        }
+        assert!(!tester.answer_or_later(&ctx, m, reply).await.unwrap());
+        false
+    }
+    /// What the kit gets for `override end`.
+    async fn way(&self) -> Option<WayOutcome> {
+        self.way_by(self.site.h.clone()).await
+    }
+    async fn way_by(&self, hub: Bus) -> Option<WayOutcome> {
+        let m = self.end();
+        let ov: Override = serde_json::from_value(m.body.clone()).unwrap();
+        let (tester, ctx) = self.tester(hub);
+        tester.way_or_later(&ctx, &m, &ov).await
+    }
+    /// The new tester is told to end the run.
+    async fn tell(&self, by: By) {
+        match by {
+            By::Cancel => {
+                let m = self.cancel().await;
+                self.new.cancel_work(self.h(), &m).await.unwrap();
+            }
+            By::End => assert_eq!(self.way().await, None),
+            By::Closure => self.close().await,
+        }
+    }
+    /// The lander saves its reason, and then asks.
+    async fn cancel(&self) -> Message {
+        let build = self.run().await["build"].clone();
+        let name = format!("doc.lander.cancel.{}", build.as_str().unwrap());
+        let reason = format!("ended: replaced by {}", "a".repeat(40));
+        let lander = self.site.p.connect("lander");
+        let saved = json!({"id":build,"reason":reason});
+        lander.doc_create(&name, saved).await.unwrap();
+        let mut m = example(&self.site.p, "req.tester.cancel.v1", "replaced.json");
+        m["body"] = json!({"id":RUN,"reason":reason});
+        message(&m)
+    }
+    fn closure(&self) -> Message {
+        let mut close = example(&self.site.p, "evt.coordinator.decision.v2", "assign.json");
+        close["env"]["about"] = self.task();
+        close["body"]["action"] = "closed".into();
+        message(&close)
+    }
+    async fn close(&self) {
+        let m = self.closure();
+        self.new.handle(self.h(), &m).await.unwrap();
+    }
+    async fn asked(&self) -> bool {
+        let name = format!("doc.tester.end.{RUN}");
+        self.h().doc_get(&name).await.unwrap().is_some()
+    }
+    /// The steps end with a pass, whatever they were told.
+    async fn pass(&mut self) {
+        let result = self.summary();
+        let (h, held) = (self.site.h.clone(), self.held.take());
+        self.old.finish_job(h, RUN, Ok(result), held).await;
+        self.old.active.lock().unwrap().remove(RUN);
+        self.done.send_replace(true);
+    }
+    fn summary(&self) -> Summary {
+        let mut pass = example(&self.site.p, "doc.tester.run.v2", "ready-worker.json");
+        pass["id"] = RUN.into();
+        serde_json::from_value(pass).unwrap()
+    }
+    /// A step of the old tester is about to start. Whether it does.
+    async fn launches(&self) -> bool {
+        let run = self.run().await;
+        self.old.may_start(self.h(), &run, &self.cancel).await
+    }
+    /// The start of a step that has looked at the hub before. Whether it does start.
+    fn launch(&self, run: &Value) -> tokio::task::JoinHandle<bool> {
+        let cancel = Cancel::default();
+        let h = &self.site.h;
+        self.old.guard_launches(h, run, &cancel).unwrap();
+        tokio::task::spawn_blocking(move || {
+            // Held back, it asks before it is made ready again.
+            while cancel
+                .launch(|| Ok::<_, ()>(((), || {})))
+                .unwrap()
+                .is_none()
+            {
+                if !cancel.goes_on() {
+                    return false;
+                }
+            }
+            true
+        })
+    }
+    async fn starts(&self) -> bool {
+        self.launch(&self.run().await).await.unwrap()
+    }
+    fn mark(&self) -> std::path::PathBuf {
+        self.old.lane.live.dir().join(format!(".end-{RUN}"))
+    }
+    /// A hub for the new tester that refuses it every write but those before an end.
+    fn denied(&self) -> Bus {
+        let before = "doc.tester.override-before.>";
+        self.site.p.hub.grant("lander", before);
+        self.site.p.connect("lander")
+    }
+    /// The lock of the steps of the run, if nobody has it.
+    fn launch_lock(&self) -> Option<FileLock> {
+        FileLock::try_lock(&self.old.launch_file(RUN)).unwrap()
+    }
+    async fn is_over(&self, by: By) {
+        let run = self.run().await;
+        assert_eq!(run["status"], "not-run", "{by:?}: {run}");
+        assert_eq!(run["not_run_cause"], "ended");
+        assert_eq!(run["published"], true);
+        let why = run["reason"].as_str().unwrap();
+        assert_eq!(why.contains("replaced by"), by == By::Cancel, "{why}");
+        assert!(by == By::Cancel || why == "ended", "{why}");
+        assert!(!self.asked().await, "{by:?}");
+        assert_eq!(self.site.sent("evt.tester.verdict"), 0);
+        assert_eq!(self.site.sent("evt.tester.not_run"), 1);
+    }
+    async fn stop(self) {
+        drop(self.held);
+        self.old.active.lock().unwrap().remove(RUN);
+        self.done.send_replace(true);
+        self.old.shutdown().await;
+        self.new.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_end_stops_a_run_of_the_old_tester() {
+    for by in ALL {
+        let mut ends = Ends::handed_over().await;
+        ends.tell(by).await;
+        cancelled(&ends.cancel).await;
+        assert_eq!(ends.run().await["status"], "running");
+        ends.pass().await;
+        ends.is_over(by).await;
+        if by == By::End {
+            let Some(WayOutcome::Done(change)) = ends.way().await else {
+                panic!("the end is done");
+            };
+            assert_eq!(change.before.unwrap()["status"], "running");
+            assert_eq!(change.after.unwrap()["status"], "not-run");
+        }
+        ends.stop().await;
+    }
+}
+
+/// The new tester can be told before the old one watches.
+#[tokio::test(start_paused = true)]
+async fn an_end_from_before_the_watch_is_seen() {
+    for by in ALL {
+        let mut ends = Ends::new().await;
+        ends.tell(by).await;
+        assert!(!ends.cancel.is_cancelled());
+        ends.old.quiesce();
+        ends.old.hand_over().await;
+        cancelled(&ends.cancel).await;
+        ends.pass().await;
+        ends.is_over(by).await;
+        ends.stop().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pass_from_before_the_end_stands() {
+    for by in ALL {
+        let mut ends = Ends::handed_over().await;
+        ends.pass().await;
+        match by {
+            By::End => {
+                let Some(WayOutcome::Refused(why)) = ends.way().await else {
+                    panic!("the run has a result");
+                };
+                assert!(why.starts_with("run already has a result"), "{why}");
+            }
+            by => ends.tell(by).await,
+        }
+        assert_eq!(ends.run().await["status"], "pass", "{by:?}");
+        assert!(!ends.asked().await);
+        assert_eq!(ends.site.sent("evt.tester.verdict"), 1);
+        ends.stop().await;
+    }
+}
+
+/// The old tester holds the fence while it saves, so the end waits, and then finds a result.
+#[tokio::test(start_paused = true)]
+async fn an_end_waits_for_a_result_that_is_being_saved() {
+    let mut ends = Ends::handed_over().await;
+    let run = ends.run().await;
+    let (new, h) = (ends.new.clone(), ends.site.h.clone());
+    let save = ends.site.p.hub.gate(&format!("put:{}", key(RUN)));
+    let end = async {
+        save.reached().await;
+        let mut ask = std::pin::pin!(new.cancel_beside(h.as_ref(), &run));
+        assert!(futures::poll!(&mut ask).is_pending());
+        save.open();
+        ask.await.unwrap();
+    };
+    tokio::join!(ends.pass(), end);
+    assert_eq!(ends.run().await["status"], "pass");
+    assert!(!ends.asked().await);
+    ends.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_step_starts_after_an_end() {
+    for by in ALL {
+        let ends = Ends::handed_over().await;
+        assert!(ends.launches().await);
+        ends.tell(by).await;
+        // Whatever the watch has done by now: the look at the hub alone says so.
+        let run = ends.run().await;
+        let step = Cancel::default();
+        assert!(!ends.old.may_start(ends.h(), &run, &step).await, "{by:?}");
+        ends.stop().await;
+    }
+}
+
+/// A step that has its permit counts as started. The closure comes after it.
+#[tokio::test(start_paused = true)]
+async fn a_closure_waits_for_a_step_that_is_starting() {
+    let ends = Ends::handed_over().await;
+    let starting = ends.launch_lock();
+    assert!(starting.is_some());
+    {
+        let mut close = std::pin::pin!(ends.close());
+        assert!(futures::poll!(&mut close).is_pending());
+        let t = ends.task();
+        assert!(!closing::is_closed(ends.h(), &t).await.unwrap());
+        drop(starting);
+        close.await;
+        assert!(closing::is_closed(ends.h(), &t).await.unwrap());
+    }
+    assert!(!ends.starts().await);
+    cancelled(&ends.cancel).await;
+    ends.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closed_run_stays_over_when_its_task_is_open_again() {
+    let mut ends = Ends::handed_over().await;
+    ends.close().await;
+    // As if the end itself were lost: the mark of the closure is enough.
+    ends::clear(ends.h(), RUN).await.unwrap();
+    let t = ends.task();
+    closing::open_again(ends.h(), &t, 1 << 40).await.unwrap();
+    assert!(!closing::is_closed(ends.h(), &t).await.unwrap());
+    let run = ends.run().await;
+    let step = Cancel::default();
+    assert!(!ends.old.may_start(ends.h(), &run, &step).await);
+    ends.pass().await;
+    ends.is_over(By::Closure).await;
+    ends.stop().await;
+}
+
+/// The mark comes first, so a closure that fails after it is given again, and ends the run.
+#[tokio::test(start_paused = true)]
+async fn a_closure_that_was_cut_short_still_ends_the_run() {
+    let ends = Ends::handed_over().await;
+    let t = ends.task();
+    ends.site.p.hub.cut(&closing::closed(&t), 0);
+    let close = ends.closure();
+    ends.new.handle(ends.h(), &close).await.unwrap_err();
+    assert_eq!(ends.run().await["closed"], true);
+    assert!(!closing::is_closed(ends.h(), &t).await.unwrap());
+    ends.new.handle(ends.h(), &close).await.unwrap();
+    assert!(closing::is_closed(ends.h(), &t).await.unwrap());
+    cancelled(&ends.cancel).await;
+    ends.stop().await;
+}
+
+/// The old tester had saved a pass on its disk and died before it was on the hub.
+#[tokio::test(start_paused = true)]
+async fn an_end_holds_after_the_death_of_the_old_tester() {
+    for by in ALL {
+        let mut ends = Ends::new().await;
+        let dir = ends.old.lane.attempt_dir(&ends.run().await);
+        let dir = dir.unwrap().unwrap();
+        let mut saved = ends.summary();
+        saved.recipe_rev = ends.run().await["recipe_rev"].as_u64();
+        crate::store::write_final(&dir, &saved).unwrap();
+        ends.tell(by).await;
+        let mut rows = ends.site.watch(&key(RUN)).await;
+        drop(ends.held.take());
+        until(&mut rows, |r| r["published"] == true).await;
+        ends.is_over(by).await;
+        ends.stop().await;
+    }
+}
+
+/// The old tester gave the run back to the queue and was asked to end it meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_queued_run_with_an_end_does_not_start() {
+    let mut ends = Ends::new().await;
+    ends.tell(By::End).await;
+    let back = |r: &mut Value| {
+        r["status"] = "queued".into();
+        Ok(true)
+    };
+    amend(ends.h(), RUN, back).await.unwrap();
+    let mut rows = ends.site.watch(&key(RUN)).await;
+    drop(ends.held.take());
+    until(&mut rows, |r| r["published"] == true).await;
+    ends.is_over(By::End).await;
+    ends.stop().await;
+}
+
+/// A run outside a task has a fence of its own.
+#[tokio::test(start_paused = true)]
+async fn the_fence_is_one_for_each_task_and_leaves_no_file() {
+    let site = Site::new(json!({}));
+    let (old, new) = (Worker::new(site.lane()), Worker::new(site.lane()));
+    let of = |issue: u64| json!({"id":RUN,"repo":"demo","about":{"issue":issue}});
+    let held = old.fence_run(&of(7)).await.unwrap();
+    let alone = json!({"id":RUN,"repo":"demo","about":{}});
+    drop(new.fence_run(&of(8)).await.unwrap());
+    drop(new.fence_run(&alone).await.unwrap());
+    let second = of(7);
+    let mut second = std::pin::pin!(new.fence_run(&second));
+    assert!(futures::poll!(&mut second).is_pending());
+    drop(held);
+    drop(second.await.unwrap());
+    let dir = old.lane.live.dir();
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+
+    // What a kill leaves goes at the next start, but not a file that is in use.
+    let held = old.fence_run(&of(7)).await.unwrap();
+    std::fs::write(dir.join(".task-00"), b"").unwrap();
+    std::fs::write(dir.join(format!(".end-{RUN}")), b"").unwrap();
+    std::fs::write(old.launch_file(RUN), b"").unwrap();
+    ends::sweep(dir, &BTreeSet::from([RUN.to_owned()])).unwrap();
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 3);
+    ends::sweep(dir, &BTreeSet::new()).unwrap();
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    drop(held);
+}
+
+/// Cap can wait for the memory of the host between the two looks of a step. An end does not
+/// wait for that, and no step starts after it.
+#[tokio::test(start_paused = true)]
+async fn an_end_while_cap_waits_for_memory_is_answered_and_keeps_the_step_from_starting() {
+    for by in ALL {
+        let mut ends = Ends::handed_over().await;
+        let run = Cancel::default();
+        let row = ends.run().await;
+        ends.old.guard_launches(&ends.site.h, &row, &run).unwrap();
+        let step = Cancel::default().for_worker(&run);
+        let look = step.clone();
+        let goes_on = tokio::task::spawn_blocking(move || look.goes_on());
+        assert!(goes_on.await.unwrap());
+        // Cap waits here. Nothing of the step is in the way of the end.
+        ends.tell(by).await;
+        // The watch has the cancel of the run itself, and here none reached the step.
+        assert!(!run.is_cancelled());
+        let started = step.launch(|| Ok::<_, ()>(((), || {}))).unwrap();
+        assert!(started.is_none(), "{by:?}");
+        let goes_on = tokio::task::spawn_blocking(move || step.goes_on());
+        assert!(!goes_on.await.unwrap());
+        assert!(run.is_cancelled());
+        ends.pass().await;
+        ends.is_over(by).await;
+        for file in [".end-", ".launch-"] {
+            let file = ends.old.lane.live.dir().join(format!("{file}{RUN}"));
+            assert!(!file.exists());
+        }
+        ends.stop().await;
+    }
+}
+
+/// The launch itself asks nothing of the hub where nobody wants to end the run.
+#[tokio::test(start_paused = true)]
+async fn a_step_that_was_let_through_starts_without_the_hub() {
+    let ends = Ends::handed_over().await;
+    let run = Cancel::default();
+    let row = ends.run().await;
+    ends.old.guard_launches(&ends.site.h, &row, &run).unwrap();
+    let _task = ends.new.fence_run(&row).await.unwrap();
+    let _away = ends.site.p.hub.gate(&format!("get:{}", key(RUN)));
+    let started = run.launch(|| Ok::<_, ()>(((), || {}))).unwrap();
+    assert!(started.is_some());
+    drop(started);
+    drop(_task);
+    _away.open();
+    ends.stop().await;
+}
+
+/// The hub can still have a write whose sender got no answer and has let the fence go.
+#[tokio::test(start_paused = true)]
+async fn a_pass_that_lands_after_an_end_is_refused() {
+    for by in ALL {
+        let mut ends = Ends::handed_over().await;
+        let mut late = get(ends.h(), RUN).await.unwrap();
+        late.value["status"] = "pass".into();
+        ends.tell(by).await;
+        let written = ends.h().doc_update(&late.name, late.value, late.revision);
+        let refused = written.await.unwrap_err();
+        assert!(matches!(refused, HubError::Conflict { .. }), "{refused}");
+        ends.pass().await;
+        ends.is_over(by).await;
+        ends.stop().await;
+    }
+}
+
+/// Each is told once, and the document that wakes the old tester is not written at first.
+#[tokio::test(start_paused = true)]
+async fn an_end_whose_wake_fails_is_accepted_and_still_stops_the_run() {
+    for by in ALL {
+        for restart in [false, true] {
+            let mut ends = Ends::handed_over().await;
+            ends.site.p.hub.cut(&format!("doc.tester.end.{RUN}"), 0);
+            ends.tell(by).await;
+            assert!(!ends.asked().await && !ends.cancel.is_cancelled());
+            if restart {
+                ends.new.shutdown().await;
+                ends.new = Worker::new(ends.site.lane());
+                ends.new.start(ends.site.h.clone()).await.unwrap();
+            }
+            ends.site.p.clock.advance(chrono::Duration::seconds(1));
+            cancelled(&ends.cancel).await;
+            ends.pass().await;
+            ends.is_over(by).await;
+            ends.stop().await;
+        }
+    }
+}
+
+/// The step has looked at the hub before, and nobody has woken its tester.
+#[tokio::test(start_paused = true)]
+async fn no_step_starts_from_before_the_end_is_on_the_hub() {
+    for by in ALL {
+        let mut ends = Ends::handed_over().await;
+        ends.site.p.hub.cut(&format!("doc.tester.end.{RUN}"), 0);
+        let mark = ends.site.p.hub.gate(&format!("put:{}", key(RUN)));
+        tokio::join!(ends.tell(by), async {
+            mark.reached().await;
+            let run = ends.run().await;
+            assert!(run["ending"].is_null() && run["closed"].is_null());
+            // A step would be held back here.
+            assert!(ends.launch_lock().is_none(), "{by:?}");
+            mark.open();
+        });
+        assert!(!ends.starts().await, "{by:?}");
+        assert!(!ends.cancel.is_cancelled());
+        ends.pass().await;
+        ends.is_over(by).await;
+        ends.stop().await;
+    }
+}
+
+/// As on a full disk: the end is refused, and nothing of it is on the hub.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_cannot_stop_the_steps_changes_nothing() {
+    for by in ALL {
+        let mut ends = Ends::handed_over().await;
+        let before = ends.run().await;
+        let file = ends.mark();
+        // A file cannot be made through this link, and it does not count as one.
+        std::os::unix::fs::symlink("missing/file", &file).unwrap();
+        match by {
+            By::Cancel => {
+                let refused = ends.new.cancel_beside(ends.h(), &before).await;
+                refused.unwrap_err();
+            }
+            By::End => assert!(matches!(ends.way().await, Some(WayOutcome::Refused(_)))),
+            By::Closure => {
+                let m = ends.closure();
+                ends.new.handle(ends.h(), &m).await.unwrap_err();
+                let t = ends.task();
+                assert!(!closing::is_closed(ends.h(), &t).await.unwrap());
+            }
+        }
+        assert_eq!(ends.run().await, before, "{by:?}");
+        assert!(!ends.asked().await);
+        assert!(ends.starts().await);
+
+        std::fs::remove_file(&file).unwrap();
+        ends.tell(by).await;
+        assert!(!ends.starts().await);
+        cancelled(&ends.cancel).await;
+        ends.pass().await;
+        ends.is_over(by).await;
+        ends.stop().await;
+    }
+}
+
+/// The hub refuses the end once the steps were told to ask, or the new tester dies there. A
+/// step that starts meanwhile, or later, is not stopped by it.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_is_not_on_the_hub_stops_no_step() {
+    for by in ALL {
+        for refused in [true, false] {
+            let mut ends = Ends::handed_over().await;
+            let hub = ends.denied();
+            let run = ends.run().await;
+            let mark = ends.site.p.hub.gate(&format!("put:{}", key(RUN)));
+            let closure = ends.closure();
+            let launch = {
+                let mut end = std::pin::pin!(async {
+                    match by {
+                        By::Cancel => ends.new.cancel_beside(hub.as_ref(), &run).await.is_err(),
+                        By::Closure => ends.new.handle(hub.as_ref(), &closure).await.is_err(),
+                        By::End => {
+                            let way = ends.way_by(hub.clone()).await;
+                            matches!(way, Some(WayOutcome::Refused(_)))
+                        }
+                    }
+                });
+                tokio::select! {
+                    _ = &mut end => panic!("the hub has not answered"),
+                    () = mark.reached() => {}
+                }
+                let launch = ends.launch(&run);
+                if refused {
+                    mark.open();
+                    assert!(end.await, "{by:?}");
+                    assert!(!ends.mark().exists());
+                }
+                launch
+            };
+            assert!(launch.await.unwrap(), "{by:?}");
+            assert!(ends.starts().await);
+            assert_eq!(ends.run().await, run);
+            assert!(!ends.cancel.is_cancelled() && !ends.mark().exists());
+
+            ends.tell(by).await;
+            assert!(!ends.starts().await);
+            ends.pass().await;
+            ends.is_over(by).await;
+            ends.stop().await;
+        }
+    }
+}
+
+/// An end that got no answer is tried again, which needs the lock of the steps.
+#[tokio::test(start_paused = true)]
+async fn a_step_that_cannot_ask_the_hub_waits_without_the_lock() {
+    let ends = Ends::handed_over().await;
+    std::fs::write(ends.mark(), b"").unwrap();
+    ends.site.p.hub.cut(&key(RUN), 0);
+    let asks = ends.site.p.hub.gate(&format!("put:{}", key(RUN)));
+    let launch = ends.launch(&ends.run().await);
+    asks.reached().await;
+    assert!(ends.launch_lock().is_none());
+    asks.open();
+    // It asks again only once the clock goes on.
+    drop(FileLock::wait(ends.old.launch_file(RUN)).await.unwrap());
+    assert!(ends.mark().exists());
+    ends.site.p.clock.advance(chrono::Duration::seconds(1));
+    assert!(launch.await.unwrap());
+    assert!(!ends.mark().exists());
+    ends.stop().await;
+}
+
+/// The write of a closure got no answer, and lands after a step has read the run, or once
+/// the step was let through.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_lands_late_is_seen_or_refused() {
+    for seen in [true, false] {
+        let mut ends = Ends::handed_over().await;
+        let mut late = get(ends.h(), RUN).await.unwrap();
+        late.value["closed"] = true.into();
+        late.value["ending"] = "closed".into();
+        ends.site.p.hub.cut(&key(RUN), 0);
+        let closure = ends.closure();
+        ends.new.handle(ends.h(), &closure).await.unwrap_err();
+        assert!(ends.mark().exists());
+
+        let run = ends.run().await;
+        let asks = ends.site.p.hub.gate(&format!("put:{}", key(RUN)));
+        let launch = ends.launch(&run);
+        asks.reached().await;
+        let lands = || {
+            ends.h()
+                .doc_update(&late.name, late.value.clone(), late.revision)
+        };
+        if seen {
+            lands().await.unwrap();
+        }
+        asks.open();
+        assert_eq!(launch.await.unwrap(), !seen);
+        if !seen {
+            let refused = lands().await.unwrap_err();
+            assert!(matches!(refused, HubError::Conflict { .. }), "{refused}");
+            assert_eq!(ends.run().await, run);
+        }
+        ends.new.handle(ends.h(), &closure).await.unwrap();
+        assert!(!ends.starts().await);
+        ends.pass().await;
+        ends.is_over(By::Closure).await;
+        ends.stop().await;
+    }
+}
+
+/// The kit gives the request again while the old tester stops the run.
+#[tokio::test(start_paused = true)]
+async fn a_second_delivery_of_an_end_that_stands_is_not_refused() {
+    let mut ends = Ends::handed_over().await;
+    ends.tell(By::End).await;
+    // Neither the disk nor the hub takes anything more.
+    std::fs::remove_file(ends.mark()).unwrap();
+    std::os::unix::fs::symlink("missing/file", ends.mark()).unwrap();
+    let hub = ends.site.p.connect("lander");
+    assert_eq!(ends.way_by(hub.clone()).await, None);
+    ends.pass().await;
+    ends.is_over(By::End).await;
+    let Some(WayOutcome::Done(change)) = ends.way_by(hub).await else {
+        panic!("the end is done");
+    };
+    assert_eq!(change.before.unwrap()["status"], "running");
+    assert_eq!(change.after.unwrap(), ends.run().await);
+    ends.stop().await;
+}
+
+/// The first write got no answer, and the hub refuses the next one.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_may_stand_is_refused_only_once_it_cannot_land() {
+    for landed in [true, false] {
+        let mut ends = Ends::handed_over().await;
+        let hub = ends.denied();
+        ends.site.p.hub.cut(&key(RUN), 0);
+        {
+            let mut way = Box::pin(ends.way_by(hub.clone()));
+            assert!(futures::poll!(&mut way).is_pending());
+            if landed {
+                let by = ends.end().env.id;
+                let land = |r: &mut Value| {
+                    r["ending"] = by.clone().into();
+                    Ok(true)
+                };
+                amend(ends.h(), RUN, land).await.unwrap();
+            }
+            ends.site.p.clock.advance(chrono::Duration::seconds(1));
+            assert_eq!(way.await, None);
+        }
+        assert_eq!(ends.way_by(hub.clone()).await, None);
+        // A step settles it.
+        assert_eq!(ends.starts().await, !landed);
+        let again = ends.way_by(hub).await;
+        match landed {
+            true => assert_eq!(again, None),
+            false => assert!(matches!(again, Some(WayOutcome::Refused(_)))),
+        }
+        ends.pass().await;
+        let status = if landed { "not-run" } else { "pass" };
+        assert_eq!(ends.run().await["status"], status);
+        ends.stop().await;
+    }
+}
+
+/// The hub can still have the first write of the document, which got no answer. It refuses
+/// that once the name was written again and removed, so the retry does both in any case.
+#[tokio::test(start_paused = true)]
+async fn a_wake_without_an_answer_is_settled_after_the_run_is_over() {
+    for lands in [true, false] {
+        let mut ends = Ends::handed_over().await;
+        let name = format!("doc.tester.end.{RUN}");
+        ends.site.p.hub.cut(&name, 0);
+        ends.tell(By::Cancel).await;
+        ends.pass().await;
+        ends.is_over(By::Cancel).await;
+        let again = ends.site.p.hub.gate(&format!("create:{name}"));
+        let mut docs = ends.site.watch(&name).await;
+        ends.site.p.clock.advance(chrono::Duration::seconds(1));
+        again.reached().await;
+        if lands {
+            let first = json!({"id":RUN,"by":"cancel"});
+            ends.h().doc_create(&name, first).await.unwrap();
+        }
+        again.open();
+        while !docs.next().await.unwrap().unwrap().is_deleted() {}
+        assert!(!ends.asked().await);
+        let writes = ends.site.p.hub.writes();
+        assert_eq!(writes.iter().filter(|w| w.name == name).count(), 1);
+        ends.stop().await;
+    }
+}
+
+/// The old tester finishes the run while the wake is being written again.
+#[tokio::test(start_paused = true)]
+async fn a_late_wake_leaves_no_document_of_a_run_that_is_over() {
+    let mut ends = Ends::handed_over().await;
+    let name = format!("doc.tester.end.{RUN}");
+    ends.site.p.hub.cut(&name, 0);
+    ends.tell(By::Cancel).await;
+    let wake = ends.site.p.hub.gate(&format!("create:{name}"));
+    let mut docs = ends.site.watch(&name).await;
+    ends.site.p.clock.advance(chrono::Duration::seconds(1));
+    wake.reached().await;
+    ends.pass().await;
+    ends.is_over(By::Cancel).await;
+    wake.open();
+    // It was written, and removed again. The watch can show the last change alone.
+    while !docs.next().await.unwrap().unwrap().is_deleted() {}
+    assert!(!ends.asked().await);
+    ends.stop().await;
+}
+
+/// What else can happen to the run before its cancel is on the hub.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    Restart,
+    /// The old tester sent a pass before the lander saved its reason, and got no answer.
+    Pass,
+    Step,
+}
+
+/// The first write of a cancel gets no answer, and the hub refuses the next one. The lander
+/// hears nothing until the run cannot pass any more, and other requests go on.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_is_accepted_only_once_it_stands_and_holds_up_no_other_request() {
+    use Meanwhile::*;
+    for meanwhile in [Nothing, Restart, Pass, Step] {
+        let mut ends = Ends::handed_over().await;
+        let hub = ends.site.p.connect("lander");
+        let mut pass = get(ends.h(), RUN).await.unwrap();
+        pass.value["status"] = "pass".into();
+        let cancel = ends.cancel().await;
+        ends.site.p.hub.cut(&key(RUN), 0);
+        for _ in 0..2 {
+            assert!(!ends.accepts(hub.clone(), &cancel).await);
+            assert!(ends.run().await["ending"].is_null() && ends.mark().exists());
+        }
+        let other = json!({"repo":"demo","issue":8});
+        let mut close = ends.closure();
+        close.env.about = serde_json::from_value(other.clone()).unwrap();
+        ends.new.handle(ends.h(), &close).await.unwrap();
+        assert!(closing::is_closed(ends.h(), &other).await.unwrap());
+        assert!(!ends.cancel.is_cancelled());
+
+        let lands = || {
+            let h = ends.site.h.clone();
+            let (name, value, revision) = (pass.name.clone(), pass.value.clone(), pass.revision);
+            async move { h.doc_update(&name, value, revision).await }
+        };
+        match meanwhile {
+            Nothing => {}
+            Restart => {
+                ends.new.shutdown().await;
+                ends.new = Worker::new(ends.site.lane());
+                ends.new.start(ends.site.h.clone()).await.unwrap();
+            }
+            // It came first, as nobody was told otherwise.
+            Pass => drop(lands().await.unwrap()),
+            // The reason alone keeps it from starting, and the mark stays.
+            Step => assert!(!ends.starts().await && ends.mark().exists()),
+        }
+        assert!(ends.accepts(ends.site.h.clone(), &cancel).await);
+        if meanwhile == Pass {
+            assert_eq!(ends.run().await["status"], "pass");
+        } else {
+            let refused = lands().await.unwrap_err();
+            assert!(matches!(refused, HubError::Conflict { .. }), "{refused}");
+            assert!(!ends.starts().await);
+            cancelled(&ends.cancel).await;
+            ends.pass().await;
+            ends.is_over(By::Cancel).await;
+        }
+        ends.stop().await;
+    }
+}
+
+/// The kit gives `override end` again and again while the document cannot be written.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_comes_again_adds_no_second_wake() {
+    let mut ends = Ends::handed_over().await;
+    let hub = ends.denied();
+    ends.site.p.hub.grant("lander", "doc.tester.run.>");
+    *ends.new.serving.lock().unwrap() = Some(hub.clone());
+    let waking = || ends.new.retries.lock().unwrap().len();
+    let before = waking();
+    for _ in 0..3 {
+        assert_eq!(ends.way_by(hub.clone()).await, None);
+        assert_eq!(waking(), before + 1);
+    }
+    ends.site.p.hub.grant("lander", "doc.tester.end.>");
+    ends.site.p.clock.advance(chrono::Duration::seconds(1));
+    cancelled(&ends.cancel).await;
+    ends.pass().await;
+    ends.is_over(By::End).await;
+    ends.stop().await;
+}
+
+/// An old tester from before hgl-ai#7289 leaves the document, and the one that wrote it can
+/// be gone by then.
+#[tokio::test(start_paused = true)]
+async fn a_start_removes_the_ends_of_runs_that_are_over() {
+    for over in [true, false] {
+        let mut ends = Ends::handed_over().await;
+        ends.tell(By::End).await;
+        ends.new.shutdown().await;
+        if over {
+            let pass = |r: &mut Value| {
+                r["status"] = "pass".into();
+                r["published"] = true.into();
+                Ok(true)
+            };
+            amend(ends.h(), RUN, pass).await.unwrap();
+            drop(ends.held.take());
+        }
+        ends.new = Worker::new(ends.site.lane());
+        ends.new.start(ends.site.h.clone()).await.unwrap();
+        ends.new.finish_discovery().await;
+        assert_eq!(ends.asked().await, !over);
+        ends.stop().await;
+    }
 }

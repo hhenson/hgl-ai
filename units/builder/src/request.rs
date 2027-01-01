@@ -58,11 +58,108 @@ use hgl_ai_kit::{
 };
 use serde_json::{Value, json};
 
+pub type MainTargets = std::collections::BTreeSet<(String, String, String)>;
+
+/// Check the declaration on every read. Admission also has the targets at head.
+pub(crate) fn check_main_matrix(body: &Value, expected: Option<&MainTargets>) -> Result<()> {
+    fn target(row: &Value) -> Result<(String, String, String)> {
+        let part = |k: &str| {
+            row[k]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("missing main target {k}"))
+        };
+        Ok((part("unit")?, part("platform")?, part("arch")?))
+    }
+    let own = target(body)?;
+    if let Some(expected) = expected {
+        ensure!(expected.contains(&own), "pair outside main matrix");
+    }
+    let Some(matrix) = body.get("matrix") else {
+        return Ok(());
+    };
+    let mut targets = MainTargets::new();
+    let mut ids = std::collections::BTreeSet::new();
+    for row in matrix
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("invalid main matrix"))?
+    {
+        let pair = target(row)?;
+        let id = row["id"].as_str().unwrap_or_default();
+        crate::build::check_build_id(id)?;
+        ensure!(ids.insert(id), "duplicate main build ID");
+        ensure!(pair != own || body["id"] == id, "wrong main build ID");
+        ensure!(targets.insert(pair), "duplicate main target");
+    }
+    ensure!(targets.contains(&own), "missing own main target");
+    if let Some(expected) = expected {
+        ensure!(
+            &targets == expected,
+            "main matrix does not match the repository at head"
+        );
+    }
+    Ok(())
+}
+
 /// req.builder.run keeps the body as received, including fields a newer
 /// bridge may have added. This is the immutable input for again and fresh.
 pub fn check(m: &Message) -> Result<()> {
     let b = &m.body;
     let env = &m.env;
+    if env.v == 4 || b["purpose"] == "main" {
+        ensure!(
+            env.v == 4
+                && b["purpose"] == "main"
+                && env.sender == "operator"
+                && env.reply.is_some()
+                && env.until.is_some(),
+            "main requires an operator v4 request"
+        );
+        let wire = m.to_json();
+        ensure!(
+            ["seat", "seat_parts", "role"]
+                .iter()
+                .all(|k| wire["env"].get(k).is_none()),
+            "main has no seat"
+        );
+        if let Some(a) = &env.about {
+            ensure!(
+                a.issue.is_none()
+                    && a.pr.is_none()
+                    && a.repo.as_ref().is_none_or(|s| b["repo"] == *s)
+                    && a.head.as_ref().is_none_or(|s| b["head"] == *s),
+                "wrong main scope"
+            );
+        }
+        ensure!(
+            [
+                "cold",
+                "keep_going",
+                "recipe_rev",
+                "requester",
+                "notify",
+                "test",
+                "steps",
+                "host",
+                "tree",
+                "full",
+                "measurement",
+                "worktree_trigger",
+                "compile_only",
+                "issue",
+                "pr",
+                "base",
+                "for",
+                "without",
+                "life",
+                "ready_alternatives"
+            ]
+            .iter()
+            .all(|k| b.get(k).is_none()),
+            "main takes no task or build options"
+        );
+        return check_main_matrix(b, None);
+    }
     if let Some(options) = b.get("compile_only") {
         ensure!(
             env.v == 3
@@ -252,7 +349,7 @@ pub fn trigger(body: &Value) -> crate::build::Trigger {
         trigger
     } else if body["purpose"] == "release" {
         Trigger::ReleaseTag
-    } else if body["purpose"] == "artifact" {
+    } else if body["purpose"] == "artifact" || body["purpose"] == "main" {
         Trigger::Full
     } else {
         Trigger::PullRequest {
@@ -269,6 +366,7 @@ pub fn handoff(body: &Value) -> Option<Value> {
         return None;
     }
     match body["purpose"].as_str()? {
+        "main" => None,
         "iterate" | "custom" => body.get("test").cloned(),
         _ => Some(json!({"release":true})),
     }
@@ -281,6 +379,9 @@ pub(crate) fn same_ask(a: &Value, b: &Value) -> bool {
         return true;
     }
     let (a, b) = (&a["request"], &b["request"]);
+    if a["body"]["purpose"] == "main" || b["body"]["purpose"] == "main" {
+        return false;
+    }
     a.is_object()
         && b.is_object()
         && ["kind", "v", "sender", "role", "seat", "seat_parts", "about"]

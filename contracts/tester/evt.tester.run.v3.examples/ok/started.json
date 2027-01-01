@@ -1,0 +1,24 @@
+{
+  "env": {
+    "kind": "evt.tester.run",
+    "v": 3,
+    "sender": "tester.test-a",
+    "id": "landed-tests-started",
+    "time": "20261231T211100Z"
+  },
+  "body": {
+    "purpose": "main",
+    "batch": "merged-4f1d2c3b4a5968778695a4b3",
+    "repo": "demo",
+    "head": "4444444444444444444444444444444444444444",
+    "unit": "cli",
+    "platform": "linux",
+    "arch": "x86_64",
+    "kind": "main",
+    "run": "20261231-211000-dd0001",
+    "build": "20261231-210000-cc0001",
+    "ask": "merged-4f1d2c3b4a5968778695a4b3",
+    "event": "started",
+    "by": "builder"
+  }
+}

@@ -12,7 +12,8 @@
   way. An earlier push that cannot be settled refuses it, with the command that sets that
   one aside. Overrides are served one at a time.
 - **Judged** for at most `figures.override_judge_seconds` in each try, so that evidence which
-  does not come holds up no override. Line 1 then says `not judged in time`. With
+  does not come holds up no override. Line 1 then says `not judged in time`. A `minimum_tier`
+  that is not confirmed in the same time is left out. With
   `figures.override_merge_tries` tries (default 3) a refusal can take over that many times as
   long.
 - **The settings** are read again for each try, before the mark moves and last before the

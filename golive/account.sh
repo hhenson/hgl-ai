@@ -371,7 +371,8 @@ if [ "$platform" != Darwin ]; then
                     index("week") != null and ($short == null or index("5h") != null))' >/dev/null ||
                 no "expected print $print and guard windows for $scope. Verify the sign-in before retrying"
             printf %s "$current" >"$at/now.json"
-            # A guard matches one model. Use a separate key for each additional model.
+            # Guard each distinct matching model once, even across several offers.
+            # With no peer, use the family's models before the first offer.
             jq -e --arg l "$login" --arg k "$kind" --arg h "$target_host" --arg p "$peer" \
                 --arg f "$family" --arg m "$model" --argjson r "$now" --arg s "$scope" \
                 --arg role "$only_role" --argjson n "${workers:-null}" --argjson age "${MAX_AGE_SECONDS:-1800}" \
@@ -485,8 +486,8 @@ export COPYFILE_DISABLE=1
 shared='cap tree checks install'
 required=$(catalog | awk '$10=="yes" {print "seat-" $1}')
 extras=$(catalog | awk '$10=="no" {print "seat-" $1}')
-# A seat gets their log commands alone: no service, no credential.
-clients='builder tester'
+# The seat gets the log and issues clients alone: no service, no credential.
+clients='builder tester forge'
 own="bridge roles cli $clients $required"
 sums() { (cd "$1" && shasum -a 256 -c SHA256SUMS >/dev/null 2>&1) || no "bad checksums in $1"; }
 seat_set() {
@@ -559,17 +560,23 @@ esac
 [ -d "$HOME/queue-bridge" ] && [ -d "$HOME/logins" ] || no "use the seat home"
 launcher=$PARENT/launch-bridge
 job=system/org.hgl-ai.v3.bridge
+bridge=$HOME/services/bin/bridge
+protected=$PARENT/units/bridge
 bin=$HOME/.local/bin
 cred=$HOME/credentials/bridge.$HOST.cred
 forge=$HOME/.config/hgl-v3/forge-read.gitconfig
 ready=$HOME/queue-bridge/ready
 base=$HOME host=$HOME/host.toml
-git_path=$(sed -n 's/^service_path=//p' "$launcher")
-[ -n "$git_path" ] || no "missing bootstrap service_path"
+git_path=
+if [ -f "$launcher" ]; then git_path=$(sed -n 's/^service_path=//p' "$launcher"); fi
+if [ -z "$git_path" ]; then
+    [ -d "$protected" ] || no "missing bootstrap service_path"
+    git_path=$SYSTEM
+fi
 export PATH="$bin/v3/bin:$git_path:$bin:$HOME/.cargo/bin"
 pids() {
     all=$(ps -axo pid=,uid=,command=) || return 1
-    printf '%s\n' "$all" | awk -v u="$(id -u)" -v p="$HOME/services/bin/bridge" '$2 == u && $3 == p { print $1 }'
+    printf '%s\n' "$all" | awk -v u="$(id -u)" -v p="$bridge" '$2 == u && $3 == p { print $1 }'
 }
 turns() {
     all=$(ps -axo pid=,uid=,command=) || return 1
@@ -578,6 +585,34 @@ turns() {
 idle() { run=$(turns) || no "cannot check turns"; [ -z "$run" ] || no "turn running ($run). Hold the host first"; }
 job_state() {
     launchctl print "$job" 2>/dev/null | awk '$1=="state" && !s {s=$3 ($4=="" ? "" : " " $4)} END {print s ? s : "not registered"}'
+}
+# The pair runs the protected binary directly. Its jobs have no queue, and
+# both can have a PID while the outgoing slot finishes its work.
+bridge_state() {
+    slots= running=
+    for slot in a b; do
+        if info=$(launchctl print "$job-$slot" 2>/dev/null); then
+            pid=$(printf '%s\n' "$info" | awk -v exe="$protected/bin/bridge" -v user="$(id -un)" '
+                $NF == "{" { depth++; next }
+                $1 == "}" { depth--; next }
+                depth != 1 || $2 != "=" { next }
+                $1 == "program" { program=$3 }
+                $1 == "username" { owner=$3 }
+                $1 == "pid" && $3 ~ /^[1-9][0-9]*$/ { pid=$3 }
+                END { if (program != exe || owner != user) exit 1; print pid }
+            ') || no "unexpected job $job-$slot"
+            if [ -n "$pid" ]; then
+                slots="${slots:+$slots }bridge-$slot"
+                running="${running:+$running }$pid"
+            fi
+        else
+            case $? in 3|113|125) ;; *) no "cannot check $job-$slot" ;; esac
+        fi
+    done
+    if [ -d "$protected" ] || [ -n "$slots" ]; then
+        bridge=$protected/bin/bridge
+        [ -n "$slots" ] || no "no running bridge slot. Check deploy"
+    fi
 }
 reads() {
     bad=0
@@ -604,6 +639,7 @@ table() {
     if [ "$kind" = agy ]; then printf "[program.seat-agy.settings]\naccount = '%s'\n" "$login"; fi
 }
 start() {
+    if [ -n "$slots" ]; then echo "bridge unchanged ($slots, $running)"; return; fi
     running=$(pids)
     if [ -n "$running" ] && [ -f "$ready" ]; then echo "bridge unchanged ($running)"; return; fi
     "$launcher" start </dev/null
@@ -619,6 +655,7 @@ start() {
     echo "bridge running ($one)"
 }
 stop() {
+    [ -z "$slots" ] || no "$slots running. Deploy rolls the paired bridge"
     idle
     rm -f "$ready"
     # A second TERM cuts turns off. Keep the PID and start time across retries.
@@ -692,20 +729,30 @@ check)
         else echo "MISSING: put $kind"; fi
         signed && echo "$login registered" || echo "$login unregistered"
     done
-    echo "launch job $(job_state), requested $([ -e "$ready" ] && echo yes || echo no), process $(pids), turns $(turns)"
+    bridge_state
+    if [ -n "$slots" ]; then
+        echo "launch job $slots running, process $running, turns $(turns)"
+    else
+        echo "launch job $(job_state), requested $([ -e "$ready" ] && echo yes || echo no), process $(pids), turns $(turns)"
+    fi
     [ ! -f "$here/set" ] || echo "staged $(cat "$here/set"), main $(cat "$(cat "$here/set")/COMMIT")"
-    [ ! -f "$host" ] || HGL_AI_HOST_FILE="$host" "$HOME/services/bin/bridge" health || true ;;
+    [ ! -f "$host" ] || HGL_AI_HOST_FILE="$host" "$bridge" health || true ;;
 add)
     need_set "${1:-}"
     select_login "${ACCOUNT_KIND:-${2:-agy}}"
     [ -x "$set_/bin/seat-$kind" ] || no "set lacks seat-$kind"
     [ -s "$cred" ] || no "first put cred"
     reads || no "first put forge for REPOS"
-    [ "$(job_state)" != "not registered" ] || no "missing bootstrap job $job"
+    bridge_state
+    if [ -n "$slots" ]; then
+        cmp -s "$set_/bin/bridge" "$bridge" || no "$slots running. Deploy rolls the bridge program"
+    else
+        [ "$(job_state)" != "not registered" ] || no "missing bootstrap job $job"
+        running=$(pids)
+        cmp -s "$set_/bin/bridge" "$bridge" || { [ -z "$running" ] && [ ! -e "$ready" ]; } ||
+            no "bridge differs. Hold, stop, then add"
+    fi
     idle
-    running=$(pids)
-    cmp -s "$set_/bin/bridge" "$HOME/services/bin/bridge" || { [ -z "$running" ] && [ ! -e "$ready" ]; } ||
-        no "bridge differs. Hold, stop, then add"
     if [ ! -f "$marker" ]; then
         [ ! -e "$cli" ] && [ ! -L "$cli" ] || no "unmanaged $cli"
         [ -f "$here/$kind-cli" ] || no "first put $kind"
@@ -731,8 +778,8 @@ add)
     start
     owner_line
     echo "Then release the host and run rules for $login" ;;
-start) [ -f "$here/set" ] || no "nothing staged"; start ;;
-stop) stop ;;
+start) [ -f "$here/set" ] || no "nothing staged"; bridge_state; start ;;
+stop) bridge_state; stop ;;
 doctor) [ -f "$here/set" ] || no "nothing staged"; "$(cat "$here/set")/bin/install" doctor ;;
 away) select_login "${ACCOUNT_KIND:-${1:-}}"; unregister ;;
 *) usage ;;

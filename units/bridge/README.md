@@ -105,10 +105,11 @@ hgl-ai#8045):
 | Open lock files of a bridge | before | now |
 |---|---|---|
 | seats: `W` workers and `C` control seats, no turn | `W + C` | 1 |
-| trees: `T` tasks with a turn in the tree | `T` | `T` |
+| trees: `T` tasks with a turn in the tree, of `U` users | `T` | `2T + U` |
 | trees: workers that wait | 0 | 0 |
 
-Turns of one task share its file, also where a test or debug worker has a tree of its own.
+Turns of one task share its files, also where a test or debug worker has a tree of its own.
+A user is one reader of the task, or all who write in it.
 [Open files of a worker](#open-files-of-a-worker) says who else has one, and how long.
 A bridge from before that knows a seat by `DATA/seats/NAME.lock` alone. So a bridge looks
 at that file before it takes a seat, and one that leaves takes it for each seat that it
@@ -130,7 +131,16 @@ end.
   takes the lock that a role needs, so the tree of a task has a lock between the bridges,
   `DATA/seats/HOST=REPO=ISSUE.lock`. A turn has it from its admission until
   its command has ended and its result is handled, and a claim is freed only under it
-  (`claims.rs`). A turn that finds it taken is not begun, and its note waits. A topic's close does not take it: one that ends busy runs
+  (`claims.rs`).
+  The turns and the free share it, also between the bridges, so a turn of one user does not keep the ended claim of another.
+  A follow command, a cleanup and a bridge from before this take it alone: every claim waits for them, and they for the last that shares it.
+  Beside it are, with the same stem:
+  - `.turns.lock`: the bridge that has turns in the tree. The other admits none there.
+  - `=read-ROLE.user.lock`, `=read-topic-NAME.user.lock` or `=write.user.lock`: the user's turns, with their IDs in the file. A free has that of its claim's user.
+  - `.admits.lock`: shared by an admission while it takes these, and had alone by a free that takes the lock which roles keeps for the task. Then no turn is admitted.
+
+  A free takes that lock of roles only once the claim lock of each turn in the tree names that turn: any other turn can still need the task's.
+  A turn that finds it taken is not begun, and its note waits. A topic's close does not take it: one that ends busy runs
   again.
 - A request about a turn or a wait of such a seat goes to the host's own mailbox,
   `doc.bridge.run.HOST`. Both read it, and the one that has the lock answers.
@@ -154,10 +164,10 @@ end.
   document at any moment. Without it a bridge that ends its last turns beside this one could
   take the seat for a `ready` or a `seat renew`, and both would act for it. So a wait does
   not let it go.
-- A turn admitted for a task's tree adds the lock of that tree, from its admission until its
+- A turn admitted for a task's tree adds the lock of that tree, `.turns` and its user's, from its admission until its
   result is handled and the result's messages are sent, also between the tries of a start. The
-  other turns there share it. A turn with no such tree has none. To free a claim takes the lock
-  too, alone and until that is done.
+  other turns there share it. A turn with no such tree has none. To free a claim shares the
+  tree's lock too, until that is done, and has its user's alone, and `.admits` where it needs that.
 - A turn whose command has started adds the socket of its endpoint and its request file, both
   until its result is handled, and two pipes, which close with the command. It also adds the
   connections to the endpoint: one whose request is being answered as the command ends stays
@@ -606,7 +616,7 @@ without its group is one of these.
 | The seat's bridge is away, or no bridge serves the seat | the host's last `evt.bridge.host`; `bridge status`, for the notes that it had taken | `drop` or `move`, by any bridge. A closure whose close has begun: serve the seat again |
 | A worker with no binding that can run | `notes` | The coordinator binds it again, or `move` |
 | The task's text or the handoff is missing or wrong | `notes` | `hgl-ai state override rebuild` |
-| A wait for a build or a test run | `evt.bridge.seat` `waiting` | Its reply; an `assign` once no try can give a result; else `bridge end wait` |
+| A wait for a build or a test run | `evt.bridge.seat` `waiting` | Its reply; an `assign` once no try can give a result and no note is owed; else `bridge end wait` |
 | A wait for a helper's report | `waiting` | It ends by itself after `helper_report_s` |
 | A turn that does not end | `busy` | Its limits in roles, or `bridge end turn` |
 | The tree is busy, or a round end is owed | `waiting`, the turn's `forge_has` | None is needed: it is tried again, the debt each `debt_retry_s` |
@@ -866,6 +876,10 @@ reports a send failure after eight unsuccessful attempts.
   `hgl-ai tree free` for each turn that a document names as its recovery reads it: the
   turn itself, and those whose round end is owed or that a restart ended. The first good
   listing of the trees names the claims that no document does.
+  It names a reader with a tree of its own too, under the task's key (#8167).
+  `evt.bridge.host` has neither these readers nor their paths.
+  Each claim is freed by itself: one that is kept holds back no other of the task.
+  Each turn of a reader that a document names is such a claim.
   A run can outlive its role, so a claim is freed only once nobody holds the locks that
   roles keeps for the task, no process group that roles recorded of a run is there (macOS),
   and on Linux the run’s slice is empty or its launch never started a command. For runs
@@ -873,6 +887,16 @@ reports a send failure after eight unsuccessful attempts.
   unreadable environment keeps the claim unless the process ended, predates the run
   (by its matching boot and start snapshot), or access was denied for another account.
   The claim lock of roles is held while tree is asked.
+  A reader's turn has locks of its own, in the directory of roles' locks and with the same endings
+  (`.lock`, `.run.lock`, `.run.groups`, `.run.RUNID.slice`), as agreed for roles (#8157) and the bridge (#8167):
+  `HOST=REPO=ISSUE=read-ROLE` for a reviewer, and `HOST=REPO=ISSUE=read-topic-NAME` for a topic that reads the tree.
+  Every other turn has the task's locks.
+  These are the ends that tree gives the readers' trees.
+  A reader has them also where it gets the task's tree.
+  Before it asks for the tree, roles writes the turn's ID alone into the reader's claim lock (`.lock`), in place of what is there.
+  Where that lock names the turn, the task's locks say nothing of it, so a writer that goes on does not keep the reader's claim.
+  Where it does not, the turn can be of a roles from before these locks, and the claim waits for the task's locks too.
+  A writer's claim goes by the task's locks alone.
   Nothing starts in the tree until then. Each beat tries again, also after a failure of
   tree, and health (`claims`) names the tree and why. Where tree names another user the
   turn owes no free, and nothing is held for it.
@@ -899,6 +923,8 @@ reports a send failure after eight unsuccessful attempts.
 A control seat's note that names no issue opens no topic, as `note.triage`, which names
 a repository alone (#4554). Its turn is the seat's own: the request has no `topic` and
 no `binding.number`, it claims no tree, and `evt.bridge.turn` names the note and no task.
+So is the turn of a `note.main-failure`, which names a repository and a head (#8024). One
+that comes again is acknowledged by its document's `end`, also once NOTE has dropped the first.
 
 ### The workers' lines
 
@@ -1355,6 +1381,7 @@ shell or a scripted adaptor (hgl-ai#3362). The live hub test is there too.
 ## Replies to asks
 
 `src/replies.rs` decides which reply ends a build, test or helper wait (#2665).
+A simpler way is proposed in [One fact for each ask](docs/ask-facts.md).
 A reply is from the builder's or the tester's identity in the contracts' hub
 files (singleton or per host; a host must own the work that it states), is
 addressed to the exact seat, and agrees with the request and with the builder's
@@ -1415,6 +1442,19 @@ and none is under way, an `assign` to the worker ends the wait and starts its tu
 (hgl-ai#4213), whether it came before that end or after. Until then the note waits
 as any other. That none is under way is concluded only from records that are known to be
 all, as above. The records are read again just before the note is claimed.
+Not so where the record of the last try has `note_owed` (hgl-ai#7373): the `assign` then
+waits for that note, so that the author gets the reason.
+
+`note.build.v2` and `note.test.v2` say that an implementor's own `iterate` build, or the
+tests planned with it, did not run. Such a note ends that wait and starts the turn, with a
+match that has no `result`. The record has to have ended as `not-run` with the same reason,
+and to be the last try: none is under way, and every other one is known to be earlier. A
+run's `retry_of` names the run before it. Of two builds the later one has the higher
+`admitted`, the place in the hub's events at which the builder accepted it. No revision is
+asked, as a record is written again after its end, and no host's clock. Where the order is
+not known, as between two retries of one run, no note is taken and an `assign` waits if any
+that can be the last has `note_owed`. `bridge end wait` is the way out.
+
 A result that a `fresh` replaced, or whose reused source it replaced, counts as no
 result (hgl-ai#4635). The note then waits until the attempt that takes over for this
 ask is written: the `fresh` itself, or after another asker's `fresh` the attempt that

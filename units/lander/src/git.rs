@@ -657,12 +657,16 @@ impl GitWorkspace {
         self.remote_refs_of(endpoint, &[pattern]).await
     }
 
-    /// The same for several patterns in one question.
+    /// The same for several patterns in one question. Without a pattern there is none, as Git
+    /// would answer with every ref.
     pub async fn remote_refs_of(
         &self,
         endpoint: &GitEndpoint,
         patterns: &[&str],
     ) -> Result<Vec<(String, String)>> {
+        if patterns.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut args = vec!["ls-remote", "--", &endpoint.url];
         args.extend(patterns);
         let ls = self.run_checked(&args, Some(endpoint), None).await?;
@@ -1446,4 +1450,33 @@ pub fn parse_ls_remote_head(output: &str, expected_ref: &str) -> Result<Option<S
 #[cfg(all(test, unix))]
 tokio::task_local! {
     pub(crate) static COUNTING: fn(&tokio::process::Command,Option<&[u8]>,&str)->Result<Output>;
+}
+
+/// `ls-remote` without a pattern lists every ref, which can be more than is read.
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn no_pattern_asks_the_remote_for_no_ref() {
+    fn git(cmd: &tokio::process::Command, _: Option<&[u8]>, name: &str) -> Result<Output> {
+        let last = cmd.as_std().get_args().last();
+        let stdout = match (name, last.and_then(|arg| arg.to_str())) {
+            ("ls-remote", Some("refs/pull/1/head")) => {
+                format!("{}\trefs/pull/1/head\n", "a".repeat(40))
+            }
+            ("ls-remote", _) => return Err(TooLarge(MOST_STDOUT).into()),
+            _ => String::new(),
+        };
+        Ok(Output {
+            status: Default::default(),
+            stdout: stdout.into(),
+            stderr: Vec::new(),
+        })
+    }
+    let asked = COUNTING.scope(git, async {
+        let ws = GitWorkspace::new().await?;
+        let forge = GitEndpoint::unauthenticated("forge");
+        let one = ws.remote_refs_of(&forge, &["refs/pull/1/head"]).await?;
+        assert_eq!(one, [("refs/pull/1/head".to_owned(), "a".repeat(40))]);
+        ws.remote_refs_of(&forge, &[]).await
+    });
+    assert!(asked.await.unwrap().is_empty());
 }

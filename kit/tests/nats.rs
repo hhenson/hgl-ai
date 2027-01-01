@@ -1492,6 +1492,41 @@ async fn a_stream_state_is_the_hubs_at_each_call() {
     assert!(matches!(gone, Err(HubError::Invalid(_))), "{gone:?}");
 }
 
+/// hgl-ai#7651: an append from before the stream was made again, at a sequence that the new
+/// stream has come to with the same last event as the old one had before the fence. The id
+/// of the append is in the new stream and no longer in the hub's index of repeats: `inject`
+/// stores it with no id header, as it is once the duplicate window is over. The sequence
+/// alone, or with the id of that last event, admits a second copy. The fence refuses it.
+#[tokio::test]
+async fn a_fence_refuses_a_late_append_to_a_stream_made_again() {
+    let f = Nats::start().await;
+    let hub = f.connect("streams").await;
+    let said = |id: &str| Draft::new("evt.streams.said", json!({})).id(id);
+    hub.publish(said("tail-1")).await.unwrap();
+    let marker = Draft::new("evt.streams.fence", json!({}));
+    let fence = hub.events_fence(marker).await.unwrap();
+
+    f.remake("EVT").await;
+    let (env, body) = said("sent-1").stamp("streams", &f.clock);
+    let place = Place::new("", 0);
+    let copy = Message { env, body, place }.encode();
+    f.inject("evt.streams.said", copy).await;
+    let tail = hub.publish(said("tail-1")).await.unwrap().place;
+    assert_eq!(tail.seq, fence.seq);
+
+    let late = hub.publish(said("sent-1").expected_events_fence(&fence));
+    let refused = HubError::Conflict {
+        key: "evt.streams.said".into(),
+        expected: fence.seq,
+    };
+    assert_eq!(late.await.unwrap_err(), refused);
+    assert_eq!(hub.events_tail().await.unwrap(), tail);
+
+    let unfenced = said("sent-1").expected_events_tail(fence.seq);
+    let copy = hub.publish(unfenced).await.unwrap();
+    assert_eq!((copy.duplicate, copy.place.seq), (false, fence.seq + 1));
+}
+
 /// A hub that has stopped gives no state, and no earlier one.
 #[tokio::test]
 async fn a_stream_state_needs_the_hub() {
@@ -1984,6 +2019,24 @@ async fn waiting_with_lost_reply(
     .await
     .unwrap();
     (client, lost)
+}
+
+#[tokio::test]
+async fn a_fenced_append_recovers_its_receipt_after_a_lost_ack() {
+    let f = Nats::start().await;
+    let hub = f.connect("streams").await;
+    let marker = Draft::new("evt.streams.fence", json!({}));
+    let fence = hub.events_fence(marker).await.unwrap();
+    let (sender, lost) = waiting_with_lost_reply(&f.hub, "streams", r#""stream":"EVT""#, 60).await;
+    let event = Draft::new("evt.streams.said", json!({}))
+        .id("fenced-1")
+        .expected_events_fence(&fence);
+    let receipt = sender.publish(event).await.unwrap();
+    assert!(lost.load(Ordering::SeqCst));
+    assert!(receipt.duplicate);
+    assert_eq!(receipt.id, "fenced-1");
+    assert_eq!(receipt.place.seq, fence.seq + 1);
+    assert_eq!(hub.events_tail().await.unwrap(), receipt.place);
 }
 
 #[tokio::test]

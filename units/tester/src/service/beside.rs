@@ -6,7 +6,7 @@
 use super::*;
 use crate::{live, lock::FileLock};
 
-/// Why the next tester cannot end such a run yet (hgl-ai#7289).
+/// Why the next tester does nothing to such a run itself. It asks for its end (`ends`).
 const HELD: &str = "the tester that this one replaced still runs it and will send its result";
 
 impl Worker {
@@ -67,7 +67,11 @@ impl Worker {
     /// which stays, keeps out one that does not know of these runs, and any other one looks
     /// at their files first ([`Worker::fit`]).
     pub(crate) async fn hand_over(&self) {
+        let bus = self.serving.lock().unwrap().clone();
         self.leave().await;
+        if let Some(bus) = bus {
+            self.watch_ends(&bus);
+        }
         // A write of the row that is under way ends first. The next tester has it then.
         *self.reports.lock().await = false;
         self.root_free().await;
@@ -186,12 +190,19 @@ impl Worker {
 
     /// A run that has its result keeps no place while that is still to be sent. Its file is
     /// read each second. Its record proves nothing: it says nothing while the hub is away,
-    /// and another host can have ended the run while the steps go on here.
+    /// and another host can have ended the run while the steps go on here. Until then a
+    /// command of the run can also be lost, which is looked for as often. Never ends.
     pub(super) async fn free_place(&self, clock: &dyn hgl_ai_kit::Clock, id: &str) {
-        while !self.lane.live.has_ended(id) {
-            pause(clock).await;
-        }
-        self.line.send_modify(|line| line.leave(id));
+        let place = async {
+            while !self.lane.live.has_ended(id) {
+                pause(clock).await;
+            }
+            self.line.send_modify(|line| line.leave(id));
+        };
+        #[cfg(unix)]
+        tokio::join!(place, self.watch_commands(clock, id));
+        #[cfg(windows)]
+        place.await;
         std::future::pending().await
     }
 
@@ -233,26 +244,134 @@ impl Worker {
         }
     }
 
+    /// Look each second whether an earlier tester that still runs has lost a command of the
+    /// run `id` (hgl-ai#8186). Its own fence is not seen here, but the launch record that it
+    /// let go is. Each start looks for itself: this tells the line and `health`.
+    #[cfg(unix)]
+    async fn watch_commands(&self, clock: &dyn hgl_ai_kit::Clock, id: &str) {
+        loop {
+            // First, as the look takes time too.
+            let next = clock.now() + chrono::Duration::seconds(1);
+            let why = self.lane.launcher.why();
+            // Nothing lifts an unproven command before the next start. A look that failed is
+            // made again also after the steps of the run.
+            let due = match why {
+                Some(Why::Unproven) => !self.line.borrow().fenced,
+                Some(Why::Unseen) => true,
+                None => !self.lane.live.has_ended(id),
+            };
+            if due {
+                // Kept by the look itself, which goes on when nobody waits for it any more.
+                let held = self.root_cleanup.clone().lock_owned().await;
+                let worker = self.clone();
+                let look = tokio::task::spawn_blocking(move || {
+                    let _held = held;
+                    worker.look_at_commands()
+                });
+                match look.await {
+                    Ok(Ok(true)) => {}
+                    Ok(Ok(false)) => tracing::error!("{RECOVERY}"),
+                    Ok(Err(e)) => tracing::warn!(%e, "no test starts: launch records are unclear"),
+                    Err(e) => tracing::warn!(%e, "the look at the launch records failed"),
+                }
+            }
+            clock.until(next).await;
+        }
+    }
+
+    /// End the commands whose tester let them go. While one may still run, or the records
+    /// cannot be read, neither a step nor a run starts. `false`: a command may still run.
+    /// The caller holds `root_cleanup`, so that the last look counts for the line too.
+    #[cfg(unix)]
+    fn look_at_commands(&self) -> Result<bool> {
+        let survey = self.lane.launcher.take_over_beside();
+        self.show_fence();
+        Ok(survey?.unproven.is_empty())
+    }
+
+    #[cfg(unix)]
+    fn show_fence(&self) {
+        self.line.send_if_modified(|line| {
+            let up = self.lane.launcher.fenced();
+            std::mem::replace(&mut line.fenced, up) != up
+        });
+    }
+
+    /// Whether a run may start beside those of an earlier tester: none of its commands is
+    /// lost at this moment.
+    #[cfg(unix)]
+    pub(super) async fn none_lost(&self, cancel: &Cancel) -> bool {
+        if self.beside.lock().unwrap().is_empty() {
+            return true;
+        }
+        // The next tester waits for this look as for any other that has the root.
+        let held = tokio::select! {
+            biased;
+            () = cancelled(cancel) => return false,
+            held = self.root_cleanup.clone().lock_owned() => held,
+        };
+        // Nobody waits for the look any more where this is dropped, so it ends too.
+        let stop = Ended(Cancel::default());
+        let ends = stop.0.clone();
+        let _hook = cancel.hook(move || ends.cancel());
+        let (lane, ends) = (self.lane.clone(), stop.0.clone());
+        let look = tokio::task::spawn_blocking(move || {
+            let _held = held;
+            lane.launcher.none_lost(&ends)
+        });
+        let look = look.await;
+        self.admits(look.map_err(anyhow::Error::from).and_then(|l| Ok(l?)))
+    }
+
+    /// Whether `look` lets a run start now: another look can have found more since.
+    #[cfg(unix)]
+    pub(super) fn admits(&self, look: Result<bool>) -> bool {
+        self.show_fence();
+        match look {
+            Ok(clear) => clear && !self.line.borrow().fenced,
+            Err(e) => {
+                tracing::warn!(%e, "no run starts beside those of an earlier tester");
+                false
+            }
+        }
+    }
+
+    /// Take a place for a run, and give it back while a command may be lost.
+    pub(super) async fn take_place(
+        &self,
+        clock: &dyn hgl_ai_kit::Clock,
+        turn: &line::Turn,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        loop {
+            turn.acquire(cancel).await?;
+            #[cfg(unix)]
+            if !self.none_lost(cancel).await {
+                turn.give_back();
+                tokio::select! {
+                    biased;
+                    () = cancelled(cancel) => bail!("ended"),
+                    () = pause(clock) => continue,
+                }
+            }
+            #[cfg(windows)]
+            let _ = clock;
+            return Ok(());
+        }
+    }
+
     /// End the commands that a killed tester left, before the place of the run is free.
     /// `false`: a command may still run.
     async fn clear_former(&self, id: &str) -> Result<bool> {
         let held = self.root_cleanup.clone().lock_owned().await;
-        let (lane, id) = (self.lane.clone(), id.to_owned());
-        #[cfg(unix)]
-        let line = self.line.clone();
+        let (worker, id) = (self.clone(), id.to_owned());
         tokio::task::spawn_blocking(move || {
-            // Until the line knows too, so that the last look counts for both.
             let _held = held;
             #[cfg(unix)]
-            {
-                let survey = lane.launcher.take_over_beside();
-                let fenced = lane.launcher.fenced();
-                line.send_if_modified(|line| std::mem::replace(&mut line.fenced, fenced) != fenced);
-                if !survey?.unproven.is_empty() {
-                    return Ok(false);
-                }
+            if !worker.look_at_commands()? {
+                return Ok(false);
             }
-            lane.clear_scratch(Some(&id));
+            worker.lane.clear_scratch(Some(&id));
             Ok(true)
         })
         .await?
@@ -303,7 +422,8 @@ impl Worker {
                 if beside {
                     // An earlier tester still runs the retry. The rest follows its release.
                     if owns {
-                        publish::mark(h.as_ref(), &id, "closed").await?;
+                        let _fence = self.fence(&t).await?;
+                        self.close_beside(h.as_ref(), &id).await?;
                     }
                     continue;
                 }
@@ -317,6 +437,17 @@ impl Worker {
             self.retire(h.as_ref(), t, over, owned).await?;
         }
         Ok(())
+    }
+}
+
+/// Cancelled when dropped.
+#[cfg(unix)]
+struct Ended(Cancel);
+
+#[cfg(unix)]
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
@@ -341,7 +472,7 @@ fn unlink(path: &std::path::Path, lock: FileLock) {
     drop(lock);
 }
 
-async fn pause(clock: &dyn hgl_ai_kit::Clock) {
+pub(super) async fn pause(clock: &dyn hgl_ai_kit::Clock) {
     let next = clock.now() + chrono::Duration::seconds(1);
     clock.until(next).await;
 }

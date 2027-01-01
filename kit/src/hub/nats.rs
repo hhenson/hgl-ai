@@ -42,7 +42,7 @@ use async_nats::StatusCode;
 use async_nats::jetstream::{
     self, AckKind, ErrorCode,
     consumer::{AckPolicy, DeliverPolicy, FromConsumer, IntoConsumerConfig, PullConsumer, pull},
-    context::Publish,
+    context::{Publish, PublishErrorKind},
     kv,
     message::StreamMessage,
     stream::{
@@ -59,12 +59,13 @@ use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocRow, DocRows, DocWrite, Draft, EVENTS, EventStep,
-    HOST_PREFIX, Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place,
-    ReplyTarget, Result, Revision, Revisions, Seat, SendReceipt, StreamState, UnreadDoc, binding,
-    bucket_made_again, check_durable, check_event_filters, check_inbox_filters, check_kv_key,
-    check_limit, check_message_stream, check_name, control_inbox_filters, covers, event_step,
-    expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host, is_sender,
-    is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
+    EventsFence, ExpectedTail, HOST_PREFIX, Held, Hub, HubError, Malformed, Message, NOTES,
+    NoteInbox, NoteTarget, Place, ReplyTarget, Result, Revision, Revisions, Seat, SendReceipt,
+    StreamState, UnreadDoc, binding, bucket_made_again, check_durable, check_event_filters,
+    check_inbox_filters, check_kv_key, check_limit, check_message_stream, check_name,
+    control_inbox_filters, covers, event_step, expiring_control_filters, expiring_note_filters,
+    first_after, gap_before, is_host, is_sender, is_token, matches, needs_host, reply_kind,
+    returns, stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
 use crate::way::is_late;
@@ -1258,6 +1259,20 @@ impl NatsHub {
         self.put_once(&subject, &msg.env.id, &msg).await
     }
 
+    /// Store an event that [`Hub::publish`] takes, or the marker of a fence.
+    async fn put_event(&self, mut event: Draft) -> Result<SendReceipt> {
+        let subject = event.kind.clone();
+        let expected = event.expected_events_tail.take();
+        let msg = self.message(event);
+        if expected.is_none() {
+            return self.put_once(&subject, &msg.env.id, &msg).await;
+        }
+        let sent = self
+            .put_where(&subject, &msg.env.id, &msg, None, false, expected)
+            .await?;
+        Ok(sent.expect("an event publish returns a receipt or a conflict"))
+    }
+
     /// Stamp `draft` as this identity.
     fn message(&self, draft: Draft) -> Message {
         let (env, body) = draft.stamp(&self.conn.identity, self.clock.as_ref());
@@ -1295,7 +1310,7 @@ impl NatsHub {
         msg: &Message,
         headers: Option<async_nats::HeaderMap>,
         first: bool,
-        expected_events_tail: Option<u64>,
+        expected_events_tail: Option<ExpectedTail>,
     ) -> Result<Option<SendReceipt>> {
         msg.env
             .check()
@@ -1313,8 +1328,14 @@ impl NatsHub {
             None => Publish::build(),
         };
         let publish = publish.message_id(msg_id).payload(bytes.into());
-        let publish = match expected_events_tail {
-            Some(seq) => publish.expected_last_sequence(seq),
+        let publish = match &expected_events_tail {
+            Some(ExpectedTail { seq, id }) => {
+                let publish = publish.expected_last_sequence(*seq);
+                match id {
+                    Some(id) => publish.expected_last_message_id(id),
+                    None => publish,
+                }
+            }
             None => publish,
         };
         let publish = match first {
@@ -1329,18 +1350,28 @@ impl NatsHub {
                 .send_publish(subject.to_owned(), publish.clone())
                 .await;
             let ack = ack.map_err(|e| conn.failed(&what, e))?.await;
-            if let Some(expected) = expected_events_tail
-                && matches!(&ack, Err(e) if e.kind() == jetstream::context::PublishErrorKind::WrongLastSequence)
-            {
-                return self.duplicate_event_ack(subject, msg_id, expected).await;
+            if let (Some(expected), Err(e)) = (&expected_events_tail, &ack) {
+                match e.kind() {
+                    PublishErrorKind::WrongLastSequence => {
+                        return self
+                            .duplicate_event_ack(subject, msg_id, expected.seq)
+                            .await;
+                    }
+                    // The hub looks up the id before it compares the last one.
+                    PublishErrorKind::WrongLastMessageId => {
+                        return Err(HubError::Conflict {
+                            key: subject.to_owned(),
+                            expected: expected.seq,
+                        });
+                    }
+                    _ => {}
+                }
             }
             ack.map_err(|e| match e.kind() {
-                jetstream::context::PublishErrorKind::WrongLastSequence if first => {
-                    HubError::Conflict {
-                        key: subject.to_owned(),
-                        expected: 0,
-                    }
-                }
+                PublishErrorKind::WrongLastSequence if first => HubError::Conflict {
+                    key: subject.to_owned(),
+                    expected: 0,
+                },
                 _ => conn.failed(&what, e),
             })
         };
@@ -3255,17 +3286,8 @@ impl Hub for NatsHub {
     }
 
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
-        check_name("evt", &event.kind)?;
-        let subject = event.kind.clone();
-        let expected = event.expected_events_tail;
-        let msg = self.message(event);
-        if expected.is_none() {
-            return self.put_once(&subject, &msg.env.id, &msg).await;
-        }
-        let sent = self
-            .put_where(&subject, &msg.env.id, &msg, None, false, expected)
-            .await?;
-        Ok(sent.expect("an event publish returns a receipt or a conflict"))
+        event.check_event()?;
+        self.put_event(event).await
     }
 
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
@@ -3556,6 +3578,15 @@ impl Hub for NatsHub {
     async fn events_tail(&self) -> Result<Place> {
         let last = self.conn.stream_info(EVENTS).await?.state.last_sequence;
         Ok(Place::new(EVENTS, last))
+    }
+
+    async fn events_fence(&self, marker: Draft) -> Result<EventsFence> {
+        let marker = marker.into_marker()?;
+        let kind = marker.kind.clone();
+        let before = self.stream_state(&kind).await?.created;
+        let sent = self.put_event(marker).await?;
+        let after = self.stream_state(&kind).await?.created;
+        EventsFence::at(kind, sent, before, after)
     }
 
     async fn stream_state(&self, of: &str) -> Result<StreamState> {
