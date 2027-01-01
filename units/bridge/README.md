@@ -1001,7 +1001,8 @@ and writes no handoff.
   names another thread than that note's. It is staged and sent again as a message is.
 - **It may read,** beside what every role reads, `doc.usage.account.*`, `doc.usage.seat.*`,
   `doc.lander.queue.*`, `doc.deploy.host.*`, `doc.notifier.wakes`,
-  `doc.coordinator.accounts`, `doc.coordinator.blocked.*` and `doc.coordinator.triage.*`.
+  `doc.coordinator.accounts`, `doc.coordinator.blocked.*`, `doc.coordinator.triage.*` and
+  `doc.coordinator.waiting.*`.
   Every other document of these units is private: among them `doc.deploy.set`, which holds the
   pending requests, and `doc.notifier.item.*`, whose failures can quote the servers and
   addresses of the owner's channels. `doc.usage.cost.*`, `model.*` and `host.*` and
