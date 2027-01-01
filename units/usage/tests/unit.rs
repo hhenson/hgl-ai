@@ -1368,8 +1368,7 @@ fn rewrite_req(
 }
 
 /// Wrapper hub that injects a single `Unreachable` error on `doc_get` or drops one
-/// `doc_update` ack after committing the write to the underlying hub. It has no bounded reads
-/// of the stream, and no `fetch` where `fail_get` names that.
+/// `doc_update` ack after committing the write to the underlying hub. It allows bounded reads only for spent events, and no `fetch` where `fail_get` names that.
 struct FaultHub {
     inner: Arc<dyn Hub>,
     fail_get: std::sync::Mutex<Option<String>>,
@@ -1437,6 +1436,26 @@ impl Hub for FaultHub {
             return Err(hgl_ai_kit::HubError::Invalid("a read of the stream".into()));
         }
         self.inner.fetch(id).await
+    }
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::EventStep> {
+        if filters != ["evt.usage.spent"] {
+            return Err(hgl_ai_kit::HubError::Invalid(
+                "unexpected bounded read".into(),
+            ));
+        }
+        let step = self.inner.event_next(filters, after, through).await?;
+        if self.fail_get.lock().unwrap().as_deref() == Some("gate-spent-read") {
+            self.inner.doc_get("doc.usage.test-spent-read").await?;
+        }
+        Ok(step)
+    }
+    async fn doc_watch_all(&self, prefix: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
+        self.inner.doc_watch_all(prefix).await
     }
     async fn stream_state(&self, of: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::StreamState> {
         self.inner.stream_state(of).await
@@ -1521,6 +1540,13 @@ impl Hub for FaultHub {
         }
         Ok(res)
     }
+    async fn doc_delete(
+        &self,
+        name: &str,
+        revision: hgl_ai_kit::Revision,
+    ) -> hgl_ai_kit::hub::Result<()> {
+        self.inner.doc_delete(name, revision).await
+    }
     async fn doc_watch(&self, name: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
         self.inner.doc_watch(name).await
     }
@@ -1604,6 +1630,7 @@ async fn f2_rewrite_retries_hub_errors_after_pending_journal() {
     // Cut on the target write.
     bus.cut(&target, 0);
     let (req1, ov1) = rewrite_req("ov-f2-target", "codex", &r.account, 0.0, "20261218T200000Z");
+    assert!(svc.way_or_later(&ctx, &req1, &ov1).await.is_none());
     assert!(matches!(
         svc.way(&ctx, &req1, &ov1).await,
         hgl_ai_kit::WayOutcome::Done(_)
@@ -1624,6 +1651,7 @@ async fn f2_rewrite_retries_hub_errors_after_pending_journal() {
         5.0,
         "20261218T210000Z",
     );
+    assert!(svc.way_or_later(&ctx, &req2, &ov2).await.is_none());
     assert!(matches!(
         svc.way(&ctx, &req2, &ov2).await,
         hgl_ai_kit::WayOutcome::Done(_)
@@ -1653,6 +1681,7 @@ async fn f2_rewrite_retries_hub_errors_after_pending_journal() {
         12.0,
         "20261218T220000Z",
     );
+    assert!(svc.way_or_later(&fctx, &req3, &ov3).await.is_none());
     assert!(matches!(
         svc.way(&fctx, &req3, &ov3).await,
         hgl_ai_kit::WayOutcome::Done(_)
@@ -1682,6 +1711,7 @@ async fn f2_rewrite_retries_hub_errors_after_pending_journal() {
         18.0,
         "20261218T230000Z",
     );
+    assert!(svc.way_or_later(&fctx2, &req4, &ov4).await.is_none());
     assert!(matches!(
         svc.way(&fctx2, &req4, &ov4).await,
         hgl_ai_kit::WayOutcome::Done(_)
@@ -1704,6 +1734,10 @@ async fn f3_pending_rewrite_after_target_write_never_replays_over_newer_state() 
         unit: "usage".into(),
         hub: Arc::new(hub.clone()),
     };
+
+    // A previous version can still write an unindexed journal after startup.
+    let running = hgl_ai_usage::start(ctx.hub.clone()).await.unwrap();
+    running.stop().await.unwrap();
 
     // Case 1: rewrite A stops after target write; rewrite B runs; redelivered A cannot revert B.
     let r = reading("host-f3a", "f3-acct-a", "20261218T160000Z");
@@ -2037,7 +2071,7 @@ async fn f2_round2_create_lost_ack_and_redelivery_retry_to_done() {
     let base_val = serde_json::to_value(&base).unwrap();
     let base_rev = hub.doc_create(&target, base_val.clone()).await.unwrap();
 
-    // Case 1: create ack lost AND the immediately following re-read fails -> still finishes Done.
+    // Case 1: initial read fails AND the next delivery loses the create ack -> still finishes Done.
     let j1_key = rewrite_doc_name("ov-f2r2-create-lost");
     let fault_create = Arc::new(FaultHub {
         inner: Arc::new(hub.clone()),
@@ -2056,6 +2090,8 @@ async fn f2_round2_create_lost_ack_and_redelivery_retry_to_done() {
         22.0,
         "20261218T200000Z",
     );
+    assert!(svc.way_or_later(&ctx1, &req1, &ov1).await.is_none());
+    assert!(svc.way_or_later(&ctx1, &req1, &ov1).await.is_none());
     assert!(matches!(
         svc.way(&ctx1, &req1, &ov1).await,
         hgl_ai_kit::WayOutcome::Done(_)
@@ -2080,6 +2116,7 @@ async fn f2_round2_create_lost_ack_and_redelivery_retry_to_done() {
         25.0,
         "20261218T203000Z",
     );
+    assert!(svc.way_or_later(&ctx_plain, &req1b, &ov1b).await.is_none());
     assert!(matches!(
         svc.way(&ctx_plain, &req1b, &ov1b).await,
         hgl_ai_kit::WayOutcome::Done(_)
@@ -2126,6 +2163,7 @@ async fn f2_round2_create_lost_ack_and_redelivery_retry_to_done() {
         33.0,
         "20261218T210000Z",
     );
+    assert!(svc.way_or_later(&ctx_plain, &req2, &ov2).await.is_none());
     assert!(matches!(
         svc.way(&ctx_plain, &req2, &ov2).await,
         hgl_ai_kit::WayOutcome::Done(_)
@@ -2146,6 +2184,7 @@ async fn f2_round2_create_lost_ack_and_redelivery_retry_to_done() {
         unit: "usage".into(),
         hub: fault_done,
     };
+    assert!(svc.way_or_later(&ctx3, &req2, &ov2).await.is_none());
     assert!(matches!(
         svc.way(&ctx3, &req2, &ov2).await,
         hgl_ai_kit::WayOutcome::Done(_)
@@ -3395,4 +3434,111 @@ fn show_names_what_is_spent_and_the_way_past_it() {
         "{shown}"
     );
     assert!(shown.contains(&command), "{shown}");
+}
+
+fn fail_read(ctx: &hgl_ai_kit::Ctx, key: &str) -> Arc<FaultHub> {
+    Arc::new(FaultHub {
+        inner: ctx.hub.clone(),
+        fail_get: std::sync::Mutex::new(Some(key.into())),
+        lose_create_ack: std::sync::Mutex::new(None),
+        lose_update_ack: std::sync::Mutex::new(None),
+    })
+}
+
+#[tokio::test]
+async fn failed_journal_read_defers_the_same_request_and_releases_the_writer() {
+    let (bus, hub, svc, mut ctx) = fixture();
+    let r = reading("host-a", "rewrite", "20261218T160000Z");
+    give(&bus, &svc, &ctx, &r, "initial").await;
+    let (req, ov) = rewrite_req("defer", "codex", &r.account, 5.0, "20261218T200000Z");
+    let key = rewrite_doc_name(&req.env.id);
+    let fault = fail_read(&ctx, &key);
+    ctx.hub = fault.clone();
+    // A single failed read suffices to detect a retry inside the handler.
+    assert!(svc.way_or_later(&ctx, &req, &ov).await.is_none());
+    assert!(hub.doc_get(&key).await.unwrap().is_none());
+    let mut other = reading("host-b", "other", "20261218T161000Z");
+    other.login = "codex-b".into();
+    give(&bus, &svc, &ctx, &other, "other-reading").await;
+
+    let target = usage_doc_name(r.runtime, &r.account);
+    *fault.lose_update_ack.lock().unwrap() = Some(target.clone());
+    assert!(svc.way_or_later(&ctx, &req, &ov).await.is_none());
+    let written = hub.doc_get(&target).await.unwrap().unwrap();
+    assert_eq!(
+        hub.doc_get(&key).await.unwrap().unwrap().value["state"],
+        "pending"
+    );
+    *fault.fail_get.lock().unwrap() = Some(key.clone());
+    assert!(svc.way_or_later(&ctx, &req, &ov).await.is_none());
+    assert!(matches!(
+        svc.way_or_later(&ctx, &req, &ov).await,
+        Some(hgl_ai_kit::WayOutcome::Done(_))
+    ));
+    assert_eq!(
+        hub.doc_get(&target).await.unwrap().unwrap().revision,
+        written.revision
+    );
+    assert_eq!(
+        hub.doc_get(&key).await.unwrap().unwrap().value["state"],
+        "done"
+    );
+}
+
+#[tokio::test]
+async fn a_reading_skips_another_accounts_finished_rewrite() {
+    let (bus, _, svc, mut ctx) = fixture();
+    let r = reading("host-a", "rewritten", "20261218T160000Z");
+    give(&bus, &svc, &ctx, &r, "initial").await;
+    let (req, ov) = rewrite_req("finished", "codex", &r.account, 5.0, "20261218T200000Z");
+    assert!(matches!(
+        svc.way_or_later(&ctx, &req, &ov).await,
+        Some(hgl_ai_kit::WayOutcome::Done(_))
+    ));
+    let fault = fail_read(&ctx, &rewrite_doc_name(&req.env.id));
+    ctx.hub = fault.clone();
+    let mut other = reading("host-b", "other", "20261218T161000Z");
+    other.login = "codex-b".into();
+    give(&bus, &svc, &ctx, &other, "other-reading").await;
+    assert!(fault.fail_get.lock().unwrap().is_some());
+}
+
+#[tokio::test]
+async fn losing_the_account_cas_settles_the_winners_lost_ack_before_rebase() {
+    let (bus, hub, svc, ctx) = fixture();
+    let r = reading("host-a", "competing", "20261218T160000Z");
+    give(&bus, &svc, &ctx, &r, "initial").await;
+    let target = usage_doc_name(r.runtime, &r.account);
+    let (a, first) = rewrite_req("first", "codex", &r.account, 5.0, "20261218T200000Z");
+    let (b, second) = rewrite_req("second", "codex", &r.account, 90.0, "20261218T210000Z");
+    let fault = fail_read(&ctx, "unused");
+    *fault.lose_update_ack.lock().unwrap() = Some(target.clone());
+    let mut other = ctx.clone();
+    other.hub = fault;
+    let writer = UsageService::default();
+    let gate = bus.gate(&format!("create:{}", rewrite_doc_name("first")));
+    let one = writer.way_or_later(&other, &a, &first);
+    tokio::pin!(one);
+    tokio::select! {
+        () = gate.reached() => {}
+        _ = &mut one => panic!("first request passed its journal create"),
+    }
+    let update = bus.gate(&format!("put:{target}"));
+    let two = svc.way_or_later(&ctx, &b, &second);
+    tokio::pin!(two);
+    tokio::select! {
+        () = update.reached() => {}
+        _ = &mut two => panic!("second request passed its account update"),
+    }
+    gate.open();
+    assert!(one.await.is_none());
+    update.open();
+    assert!(matches!(two.await, Some(hgl_ai_kit::WayOutcome::Done(_))));
+    let rev = hub.doc_get(&target).await.unwrap().unwrap().revision;
+    assert!(matches!(
+        writer.way_or_later(&ctx, &a, &first).await,
+        Some(hgl_ai_kit::WayOutcome::Done(_))
+    ));
+    assert_eq!(stored(&hub, &r).await.buckets[0].used_pct, 90.0);
+    assert_eq!(hub.doc_get(&target).await.unwrap().unwrap().revision, rev);
 }

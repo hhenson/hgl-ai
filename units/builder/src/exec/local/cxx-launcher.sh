@@ -110,6 +110,9 @@ for arg in "$@"; do
             bypass oth "$@" ;;
         *$'\n# '*) ambiguous=true ;;
         bypass) saw_bypass=true ;;
+        # This call's program needs its absolute __FILE__. Its paths, and so its
+        # key, stay as the build system gave them.
+        -DHGL_AI_ABSOLUTE_PATHS|-DHGL_AI_ABSOLUTE_PATHS=*) unset CCACHE_BASEDIR ;;
     esac
 done
 

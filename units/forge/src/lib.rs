@@ -10,6 +10,8 @@ pub mod http;
 mod merge_event;
 mod private_text;
 pub mod program;
+/// Git's hook on the forge's host. It holds processes and files by calls that Linux alone has.
+#[cfg(target_os = "linux")]
 pub mod receiver;
 mod schema;
 mod text;

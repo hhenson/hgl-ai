@@ -24,7 +24,9 @@ pub(super) fn unavailable() -> Check {
 }
 
 async fn probe(program: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let output = Command::new(program)
+    let mut command = Command::new(program);
+    super::nofile::keep(&mut command);
+    let output = command
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())

@@ -310,6 +310,23 @@ fn keep<T>(failed: &mut Option<anyhow::Error>, result: Result<T>) -> Option<T> {
     }
 }
 
+/// Older journals append transactions. Two tickets and the longest verb
+/// leave room for the preceding newline, so a partial line is never used.
+fn last_transaction(path: &Path) -> Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = File::open(path)?;
+    let tail = 2 * TICKET_BYTES + b"bootstrap  over ".len() as u64;
+    let start = file.metadata()?.len().saturating_sub(tail);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(tail).read_to_end(&mut bytes)?;
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let mut lines = bytes.rsplit(|&b| b == b'\n');
+    let line = lines.next().context("bad journal")?;
+    ensure!(start == 0 || lines.next().is_some(), "bad journal");
+    Ok(std::str::from_utf8(line)?.to_owned())
+}
+
 /// The unit under the helper's lock, with its journal as it was found.
 struct Unit<'a> {
     place: &'a Place,
@@ -343,8 +360,7 @@ impl<'a> Unit<'a> {
             Some("b") => (state.join("b"), state.join("a")),
             _ => bail!("invalid slot"),
         };
-        let journal = text(&live.join("journal"))?;
-        let line = journal.lines().last().context("bad journal")?.to_owned();
+        let line = last_transaction(&live.join("journal"))?;
         let words: Vec<_> = line.split(' ').map(String::from).collect();
         let [action, installed, over, previous] =
             <[String; 4]>::try_from(words).ok().context("bad journal")?;
@@ -555,12 +571,7 @@ impl<'a> Unit<'a> {
         }
         self.matches(Some(&old), &self.active)?;
         let candidate = text(&self.next.join("commit"))?;
-        let journal = format!(
-            "{}install {} over {}\n",
-            text(&self.live.join("journal"))?,
-            candidate.trim_end(),
-            self.installed
-        );
+        let journal = format!("install {} over {}\n", candidate.trim_end(), self.installed);
         self.sync_set(&old)?;
         self.sync_set(&new)?;
         self.publish(&self.next.join("journal"), journal.as_bytes(), 0o600)?;
@@ -609,12 +620,7 @@ impl<'a> Unit<'a> {
         self.publish_phase(&self.live, "rollback")?;
         self.replace(&old)?;
         let path = self.live.join("journal");
-        let journal = format!(
-            "{}rollback {} over {}\n",
-            text(&path)?,
-            self.previous,
-            self.installed
-        );
+        let journal = format!("rollback {} over {}\n", self.previous, self.installed);
         self.publish(&path, journal.as_bytes(), 0o600)?;
         self.finish(&self.live, &old)
     }

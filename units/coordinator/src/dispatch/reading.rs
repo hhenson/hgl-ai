@@ -25,6 +25,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What is kept from message to message.
 #[derive(Clone, Default)]
 pub struct Kept {
+    pub(super) statuses: Arc<tokio::sync::Mutex<super::status::Statuses>>,
     rows: Arc<Mutex<Rows>>,
     /// The documents of the other units.
     pub(super) sets: Arc<Sets>,
@@ -329,6 +330,18 @@ impl Reading {
         Ok(state.step)
     }
 
+    /// Reservations for a read-only decision from the rows in hand.
+    pub(super) async fn reservations(&self, hub: &dyn Hub) -> Result<Option<Journal>> {
+        let doc = hub.doc_get(KEY).await?.context("missing task pool")?;
+        if lock(&self.state).pool != Some(doc.revision) {
+            // Let Journal::load refresh the reading and the rows together.
+            return Ok(None);
+        }
+        let mut journal: Journal = crate::evidence::decode(hub, doc.value).await?;
+        journal.reading = self.clone();
+        Ok(Some(journal))
+    }
+
     /// This message saved the pool.
     pub(super) fn saved(&self, before: Option<Revision>, at: Revision, row: Box<Row>) {
         lock(&self.state).pool = Some(at);
@@ -515,6 +528,19 @@ impl Reading {
         rules: &Rules,
         review: Option<(&crate::LandingSettings, crate::Tuning)>,
     ) -> Result<()> {
+        self.restore_with_policy(hub, current, s, rules, review, None)
+            .await
+    }
+
+    pub(super) async fn restore_with_policy(
+        &self,
+        hub: &dyn Hub,
+        current: &Task,
+        s: &mut Snapshot,
+        rules: &Rules,
+        review: Option<(&crate::LandingSettings, crate::Tuning)>,
+        policy: Option<&routing::inputs::PolicyAt<'_>>,
+    ) -> Result<()> {
         // A bridge can clear a worker long after its task landed. Restore the
         // task's end marker and its own writers before counting its bindings.
         let mut ends = BTreeMap::new();
@@ -574,11 +600,18 @@ impl Reading {
                 else {
                     continue;
                 };
-                let doc = once
-                    .review_policy
-                    .get_or_init(|| crate::review_policy::PolicyDoc::read(hub))
-                    .await;
-                let Ok(doc) = doc else {
+                // Claims and the pick must use the same policy, even across
+                // a rules edit in a pass that shares this reading.
+                let doc = match policy {
+                    Some(at) => Some(at.get(hub).await?),
+                    None => once
+                        .review_policy
+                        .get_or_init(|| crate::review_policy::PolicyDoc::read(hub))
+                        .await
+                        .as_ref()
+                        .ok(),
+                };
+                let Some(doc) = doc else {
                     s.review_offers.insert(task, BTreeMap::new());
                     continue;
                 };

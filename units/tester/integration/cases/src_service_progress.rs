@@ -29,7 +29,7 @@ mod tests {
             let (good, _) = p.contracts.examples("doc.tester.run.v2").unwrap();
             let run = good.into_iter().next().unwrap().value;
             let hub = Cut::new(p.connect("tester"));
-            let (send, queued) = tokio::sync::mpsc::unbounded_channel();
+            let (send, queued) = watch::channel(Changes::default());
             for left in (0..3).rev() {
                 let suite = Some("unit".into());
                 let (passed, failed) = (0, 0);
@@ -39,8 +39,9 @@ mod tests {
                     left,
                     suite,
                 };
-                assert!(send.send(change).is_ok());
+                enqueue(&send, change, true);
             }
+            drop(send);
             let (over, stop) = tokio::sync::watch::channel(over);
             let dir = tempfile::tempdir().unwrap();
             let path = host_file(dir.path(), wait);

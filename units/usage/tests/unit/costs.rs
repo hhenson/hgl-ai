@@ -1523,6 +1523,8 @@ async fn failed_corrective_delete_recovers_on_redelivery_and_restart() {
 
     for recover_by_restart in [false, true] {
         let b = bench();
+        // Recovery must work even when the one-time scan has already run.
+        cost::settle_pending(b.ctx.hub.as_ref()).await.unwrap();
         let a40 = about("demo", Some(12), Some(40), Some(HEAD_1));
         let d_open40 = event("evt.forge.pr", 1, "open-40", a40, opened.clone());
         let m_open40 = b.give("forge", at, d_open40).await;
@@ -1567,6 +1569,8 @@ async fn failed_corrective_delete_recovers_on_redelivery_and_restart() {
         ));
         assert!(b.cost("demo", 41).await.is_none());
 
+        // Startup clears the marker. Public names must cover the delayed create.
+        cost::settle_pending(b.ctx.hub.as_ref()).await.unwrap();
         // Permit the stale create (after=1) and fail the corrective delete.
         b.bus.cut("doc.usage.cost.demo.41", 1);
         g_replay.open();
@@ -1578,7 +1582,19 @@ async fn failed_corrective_delete_recovers_on_redelivery_and_restart() {
             let hub = &b.ctx.hub;
             let h = json!({"through": 10});
             hub.doc_create("doc.usage.cost-history", h).await.unwrap();
+            assert!(
+                hub.doc_keys("doc.usage.cost-pending.")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
             cost::settle_pending(hub.as_ref()).await.unwrap();
+            assert!(
+                hub.doc_keys("doc.usage.cost-pending.")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
         } else {
             let fresh = UsageService::default();
             assert_eq!(fresh.handle(&b.ctx, &m_open40_retry).await, Handled::Done);
@@ -1712,4 +1728,60 @@ async fn real_bridge_review_turn_without_about_scopes_to_reviewed_pr() {
         assert_eq!(turns41[0]["input_tokens"], 900, "{mode}");
         assert_eq!(turns41[0]["output_tokens"], 150, "{mode}");
     }
+}
+
+#[tokio::test]
+async fn settled_restart_skips_unchanged_private_pr_state() {
+    let b = bench();
+    let opened = example("forge/evt.forge.pr.v1.examples/ok/opened.json");
+    let a = about("demo", Some(12), Some(40), Some(HEAD_1));
+    b.give(
+        "forge",
+        "20261219T120000Z",
+        event("evt.forge.pr", 1, "open-40", a, opened),
+    )
+    .await;
+    let key = "doc.usage.cost-pr.demo.40";
+    assert!(b.ctx.hub.doc_get(key).await.unwrap().is_some());
+    cost::settle_pending(b.ctx.hub.as_ref()).await.unwrap();
+    let hub = super::fail_read(&b.ctx, key);
+    cost::settle_pending(hub.as_ref()).await.unwrap();
+    assert!(hub.fail_get.lock().unwrap().is_some());
+}
+
+#[tokio::test]
+async fn legacy_publisher_can_resurrect_an_empty_pr_after_migration() {
+    let b = bench();
+    let hub = b.ctx.hub.as_ref();
+    cost::settle_pending(hub).await.unwrap();
+    hub.doc_create("doc.usage.cost-pr.demo.41", json!({"repo":"demo","pr":41}))
+        .await
+        .unwrap();
+    hub.doc_create("doc.usage.cost.demo.41", json!({"repo":"demo","pr":41}))
+        .await
+        .unwrap();
+    cost::settle_pending(hub).await.unwrap();
+    assert!(
+        hub.doc_get("doc.usage.cost.demo.41")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn restart_retires_a_marker_left_after_the_delete() {
+    let b = bench();
+    let hub = b.ctx.hub.as_ref();
+    let key = "doc.usage.cost-pr.demo.41";
+    let marker = "doc.usage.cost-pending.demo.41";
+    hub.doc_create(key, json!({"repo":"demo","pr":41}))
+        .await
+        .unwrap();
+    hub.doc_create(marker, json!(["demo", 41])).await.unwrap();
+    cost::settle_pending(hub).await.unwrap();
+    assert!(hub.doc_get(marker).await.unwrap().is_none());
+    let fault = super::fail_read(&b.ctx, key);
+    cost::settle_pending(fault.as_ref()).await.unwrap();
+    assert!(fault.fail_get.lock().unwrap().is_some());
 }

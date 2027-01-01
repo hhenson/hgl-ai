@@ -659,6 +659,20 @@ async fn speed_filters_by_repo_unit_platform_and_limit_and_renders_table() {
     assert!(limited.text.contains("10s"));
 
     let newest = speed("--limit 1").await;
+    {
+        use crate::service::{Fault, Faulty};
+        let bus: Arc<dyn Hub> = Arc::new(hub.connect("operator"));
+        let short = Faulty::unheld(&bus, move |call, name, _| {
+            if call == "get" && name.ends_with(&id(0)) {
+                Fault::Invalid
+            } else {
+                Fault::No
+            }
+        });
+        let args = ["--limit".to_owned(), "1".to_owned()];
+        let one = client(short.as_ref(), "speed", &args, None).await.unwrap();
+        assert_eq!(one.value, newest.value);
+    }
     assert_eq!(
         newest.value,
         json!({

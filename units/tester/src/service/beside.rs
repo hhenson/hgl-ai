@@ -124,12 +124,12 @@ impl Worker {
     }
 
     /// Count the runs that earlier testers still have, by their records in `rows`.
-    pub(super) fn count_beside(&self, rows: &[Value]) {
+    pub(super) fn count_beside<'a>(&self, rows: impl Iterator<Item = &'a Value> + Clone) {
         let beside = self.beside.lock().unwrap();
         self.line.send_modify(|line| {
             line.apart = self.lane.pool().is_none();
             for id in beside.iter() {
-                let row = rows.iter().find(|r| r["id"] == **id);
+                let row = rows.clone().find(|r| r["id"] == **id);
                 // One that only has its result left to send needs no place.
                 if !self.lane.live.has_ended(id) {
                     let row = row.unwrap_or(&Value::Null);
@@ -257,7 +257,7 @@ impl Worker {
         .await?
     }
 
-    /// What a start does for the run `id`. One that ended in order needs nothing more.
+    /// What a start does for the run `id`.
     async fn settle_former(&self, h: &Bus, id: &str) -> Result<()> {
         let Some(d) = h.doc_get(&key(id)).await? else {
             return Ok(());
@@ -276,7 +276,8 @@ impl Worker {
         } else if r["status"] == "running" && self.return_marker(id).try_exists()? {
             drop(own.follow_return(h.clone(), id.into(), ReturnCheck::Restore));
             return Ok(());
-        } else if r["published"] != true {
+        } else {
+            // Also a published one: its output may still have to be let age out.
             own.recover(h.as_ref(), id).await?;
         }
         let Some(t) = task(&r) else { return Ok(()) };

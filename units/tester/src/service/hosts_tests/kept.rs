@@ -42,7 +42,7 @@ async fn watch_claims_only_the_named_run_even_after_expiry() {
         let id = field(&b["gate"], "run").unwrap();
         let mut rows = h.doc_watch(&key(id)).await.unwrap();
         let claimed = tokio::select! {
-            _ = t.jobs.watch_kept(&h) => panic!("watch ended"),
+            _ = t.jobs.watch_builds(&h) => panic!("watch ended"),
             row = rows.next() => row.unwrap().unwrap(),
         };
         let r = &claimed.value;

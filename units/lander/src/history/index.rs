@@ -83,6 +83,8 @@ pub(super) struct Index {
     hub: Arc<dyn Hub>,
     wide: usize,
     read: Lately<(Arc<Node>, Revision)>,
+    #[cfg(test)]
+    pub(super) reads: usize,
 }
 
 fn sum(value: &Value) -> String {
@@ -109,6 +111,8 @@ impl Index {
             hub,
             wide: wide.max(2),
             read: Lately::new(cache),
+            #[cfg(test)]
+            reads: 0,
         }
     }
 
@@ -122,6 +126,10 @@ impl Index {
             return Ok(known);
         }
         let id = &at.id;
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
         let doc = self.hub.doc_get(&format!("{NODES}{id}")).await?;
         let doc = doc.with_context(|| format!("lost evidence index {id}"))?;
         ensure!(
@@ -266,19 +274,20 @@ impl Index {
 
     /// Every row whose key begins so, in order.
     pub async fn under(&mut self, root: Option<&Ref>, start: &str) -> Result<Vec<(String, Value)>> {
-        self.walk(root, start, true).await
+        self.walk(root, start, true, |_| true).await
     }
 
     /// [Self::under], of the documents that are left: a lost or changed one is passed over.
     pub async fn left(&mut self, root: Option<&Ref>, start: &str) -> Result<Vec<(String, Value)>> {
-        self.walk(root, start, false).await
+        self.walk(root, start, false, |_| true).await
     }
 
-    async fn walk(
+    pub(super) async fn walk(
         &mut self,
         root: Option<&Ref>,
         start: &str,
         whole: bool,
+        keep: fn(&str) -> bool,
     ) -> Result<Vec<(String, Value)>> {
         let mut found = Vec::new();
         // The next one to read is the last.
@@ -293,7 +302,10 @@ impl Index {
                 Node::Rows(rows) => {
                     let from = rows.range(start.to_owned()..);
                     let of = from.take_while(|(key, _)| key.starts_with(start));
-                    found.extend(of.map(|(key, value)| (key.clone(), value.clone())));
+                    found.extend(
+                        of.filter(|(key, _)| keep(key))
+                            .map(|(key, value)| (key.clone(), value.clone())),
+                    );
                 }
                 Node::Parts(parts) => {
                     let ends = parts.iter().skip(1).map(|p| Some(p.first.as_str()));

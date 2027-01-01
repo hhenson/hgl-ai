@@ -66,12 +66,25 @@ impl Worker {
         let weight = follow_weight(self.lane.clone(), h.clone());
         #[cfg(not(unix))]
         let weight = async {};
+        let refresh = refresh_progress_rate(self.lane.clone());
         let task = tokio::spawn(async move {
-            tokio::join!(wake, weight, following.run(h, watch));
+            tokio::join!(wake, weight, refresh, following.run(h, watch));
         });
         if let Some(former) = self.figures.lock().unwrap().replace(task) {
             former.abort();
         }
+    }
+}
+
+/// Detect host-file edits even while the driver and publisher have no work.
+async fn refresh_progress_rate(lane: Arc<Lane>) {
+    if lane.cfg.host_file.is_none() {
+        return;
+    }
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let lane = lane.clone();
+        let _ = tokio::task::spawn_blocking(move || lane.figures()).await;
     }
 }
 
@@ -670,9 +683,13 @@ mod tests {
         }
 
         fn whole_file(&self, resources: &str) {
+            self.write_file("", resources);
+        }
+
+        fn write_file(&self, figures: &str, resources: &str) {
             let dir = self.dir.path();
             let text = format!(
-                "[tester]\nhost='test-a'\nroot={dir:?}\nrules_retry_seconds=60\n\
+                "[tester]\nhost='test-a'\nroot={dir:?}\nrules_retry_seconds=60\n{figures}\n\
                  [tester.resources]\nconcurrency=1\n{resources}\n"
             );
             std::fs::write(dir.join("host.toml"), text).unwrap();
@@ -2056,6 +2073,58 @@ mod tests {
         w.lane.figures_check();
         woken.notified().await;
         assert_eq!(pool.poll(), std::time::Duration::from_millis(100));
+        w.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_host_edit_releases_pending_progress_while_the_driver_is_quiet() {
+        use crate::service::progress::{Change, Changes, enqueue, next_change};
+        use std::time::Duration;
+        use tokio::time::{Instant, advance};
+
+        let site = Site::new();
+        let w = site.start();
+        w.follow_figures(site.h.clone()).await;
+        let mut rate = w.lane.progress_rate();
+        let mut observed_rate = rate.clone();
+        assert_eq!(*rate.borrow(), 4);
+        let (send, mut queued) = tokio::sync::watch::channel(Changes::default());
+        let last = Instant::now();
+        enqueue(
+            &send,
+            Change {
+                passed: 3,
+                failed: 1,
+                left: 2,
+                suite: None,
+            },
+            false,
+        );
+        let pending = next_change(&mut queued, Some(last), &mut rate);
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        advance(Duration::from_secs(5)).await;
+        assert!(futures::poll!(&mut pending).is_pending());
+
+        site.write_file("progress_per_minute=12", "step_reserve_gib=0");
+        let delivered = tokio::select! {
+            biased;
+            changed = observed_rate.changed() => {
+                changed.unwrap();
+                std::task::Poll::Pending
+            }
+            change = &mut pending => std::task::Poll::Ready(change),
+        };
+        // The blocking reader can notify either observer first.
+        assert_eq!(*observed_rate.borrow(), 12);
+        let delivered = match delivered {
+            std::task::Poll::Pending => futures::poll!(&mut pending),
+            ready => ready,
+        };
+        let std::task::Poll::Ready(Some(change)) = delivered else {
+            panic!("the updated rate should release pending progress");
+        };
+        assert_eq!((change.passed, change.failed, change.left), (3, 1, 2));
         w.shutdown().await;
     }
 

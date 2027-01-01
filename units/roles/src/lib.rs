@@ -92,8 +92,11 @@ impl TaskFile {
     }
 }
 
+type UnitCache = std::sync::Arc<std::sync::Mutex<Option<(String, Vec<String>)>>>;
+
 #[derive(Debug, Clone)]
 pub struct Trees {
+    units: UnitCache,
     git: git::TreeGit,
     checkout: PathBuf,
 }
@@ -102,6 +105,7 @@ impl Trees {
     pub fn new(checkout: PathBuf, git: Git) -> Self {
         Self {
             checkout,
+            units: Default::default(),
             git: git::TreeGit {
                 git,
                 stop: child::Stop::new(&Env::new()),

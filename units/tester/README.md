@@ -97,6 +97,21 @@ sends `note.test` once, as `test-RUN` with the original ask in
 `about.ask`, also after reuse,
 `again`, `fresh` or a restart. A run that did not run sends no note.
 
+A run whose named tests cannot run ends as not run with the cause
+`invalid-request`, and asking again with the same names cannot succeed
+(hgl-ai#7431). That is so if a name is no step and no packed program, if its
+step is for another platform or processor, or if the run's trigger leaves out
+every named step. The reason names each step that gets no run and why, and
+lists the steps of this platform and processor. Where the run's record has no
+room for all of it, the reason is cut and the run's log has the whole, one name
+on each line. The reason then ends with the length of the whole and the first
+command to read it. One command shows at most 65,536 bytes, so ask for each
+further part by its range, up to that length:
+`hgl-ai test log RUN --bytes 0-65536`, then `--bytes 65536-131072` and so on.
+If the log could not be saved, the reason ends by saying so, and the rest is
+lost. The tester reads the recipe first, so a run with a wrong name fetches no
+other file.
+
 Failed test notes carry redacted excerpts from available failed step logs.
 Set `HGL_AI_FAILURE_LOG_BYTES` in the tester service environment to change
 the total excerpt budget. The default is 24 KiB, and 0 omits excerpts. The
@@ -113,7 +128,9 @@ verdict that `fresh` put out of force. `note.test` has no `retry_of`, and has
 The `fresh` override commits when the leader records both the replacement
 ID and its frozen submission. If the write acknowledgement is lost, the
 tester reserves the ID and retries reading the leader on the hub clock
-before answering. Failed successor creation keeps the reservation and
+before answering. If the revision is unchanged, it writes the original
+value conditionally at that revision. A refusal then rules out a late
+commit of the replacement. Failed successor creation keeps the reservation and
 retries the saved submission during service and on restart.
 
 Before `end` or `fresh` acts, the tester saves the original run under
@@ -141,14 +158,15 @@ a renewed request can replace the marker by revision.
 
 Before a binding write the tester indexes the key, host and expected
 revision in a private document. The index alone cannot start work.
-Startup discovery and retries share a limit of 16 concurrent binding
-reads. An intent can outlive its writer even if no binding was sent.
-The worker rechecks unresolved keys on the hub clock, backing off from
-one second to one minute until a write arrives or the worker stops.
-These reads need no JetStream pull consumers. Listing either fixed
-binding prefix does need a consumer, so the worker retries the listing
-on the hub clock if capacity runs out. Invalid binding contents are
-reported once per scan.
+Startup discovery and retries share a limit of 16 concurrent reads
+across bindings and their indexes. An intent can outlive its writer even if no binding was sent.
+Unresolved keys share one watch per binding prefix as discovery proceeds.
+A held queue write leaves other submissions free to start. The worker logs
+their count and oldest age. Reopening the watch recovers missed writes.
+While disconnected it also retries direct reads on the hub clock, backing
+off from one second to one minute and rotating past stalled reads.
+A newer binding revision retires the
+intent. The binding itself remains for replay.
 
 While a run create awaits acknowledgement, the tester reads the row to
 answer renewals and reject collisions. For an absent row, point reads
@@ -224,6 +242,8 @@ is worked out beside the program, so a run that ends at once can lack it.
 
 Progress is sent beside the run, in order and under fixed IDs. While the
 program runs, an event the hub did not take is retried on the hub clock.
+The first update, suite changes and final counts bypass the rate limit.
+Between those events, the newest ordinary update replaces earlier pending updates.
 A suite that ends without a start is counted out of `suites_left` too.
 At the program's end each one left gets one attempt, all of them within
 `progress_wait_seconds`, and is then dropped. None of this can change the
@@ -247,6 +267,10 @@ joined by `&&`, and the last one is a program:
 - `cd DIR`
 - `tar -xf artifacts/PATH`, which unpacks the whole archive. Names of members after the
   path are not accepted: put what a step needs alone into an archive of its own.
+  A link in the workspace that leads out of it, or would if its target were there, is
+  refused before and after. The reason names the path and the cause, and the prerequisite
+  where one left it: a link of the pack or of the archive has none. Any other link stops no
+  step, also one that leads nowhere (hgl-ai#7509).
 - a program with a slash in its name, such as `tests/check` or `./check`, with its
   arguments. Quotes work as in a shell, but the word `&&` always joins two parts, also in
   quotes: no argument can be `&&`. Variables, patterns and pipes do not work.
@@ -390,8 +414,16 @@ So `tests.failed` is never 0 in a run that failed by a step; for such a step it 
 least that failed. A result names up to 20 tests of each step. `start` and `end` say where
 the whole output is, for `hgl-ai test log`. A result too large for a hub message gives up
 these lines first: the reasons after the others, then the closing line, and the names last.
-The closing line then says `shown at most`, as it is known how many lines are left and not
-which of them begin a block.
+
+For readers of saved messages (hgl-ai#7237), the final line begins, for example,
+`[reasons 5, shown 2; parser 1; block lines 3,1; left out:`. Skip the first line if
+`parser 1` (a separate parser message), none if `parser 0`. The next three lines form
+the first block and the next one the second. The counts describe the masked lines
+still present after each reduction, including a partial last block. `shown 0` gives
+`block lines -`. Any remaining lines before the footer are the last output with its
+marker. A `[no reason found; lines before these N; parser P; left out:` footer has
+the same parser flag and only last output, without a marker. A message reduced to
+its first line alone carries no block information.
 
 The first permit starts cap. Its inner launcher reports readiness and
 waits for a second permit before starting a test. Cancellation before
@@ -535,9 +567,15 @@ does not name is unknown there: that host would end its artifacts as not run.
   A saved claim ends the wait.
   The saved owner keeps it through replays and short stops. If no known tester can
   run the artifact, one of them ends the run as not run.
+  Testers also watch published passing gate builds with tests. After an
+  event expires, a missing run uses the original request and the same
+  claim and cancellation records as live delivery. The build finish time
+  (or start time) supplies only the run ID prefix if publication time is lost.
 - A tick has one plan for each platform, `doc.tester.nightly.<tick>.<os>-<arch>`.
   The owner saves its claim before scanning the build history. Only that
   tester selects the builds, resuming an interrupted selection on restart.
+  It refreshes a held copy of the builds for each new selection, checking
+  again for omissions and replacements.
   A tick that was planned under the one identity is not planned again.
 - A new `run` request without a host uses the same placement order. The kit
   routes `log` to the host with the log and `again` to the run's owner. If the
@@ -997,6 +1035,9 @@ result. No answer in that time and a refusal of any kind count alike, and the
 run tells the last reason. While the hub
 is full or away a read waits for it. `progress_wait_seconds` (0 to 600, default 5) is
 how long an ended run waits for its last progress events.
+`progress_per_minute` (positive, default 4) is the live per-run rate for ordinary
+progress events, set in `[tester]` on each host. The service checks for edits
+once a second and recalculates when a pending update can be sent.
 `step_artifacts_mib` (0 to 1048576, default 256, 0 for no limit) is what the
 files that one test step leaves may take together. `build_artifacts_gib` (1 to
 1024, default 16) is what a run takes of one build. `standby_return_seconds` (1
@@ -1082,7 +1123,12 @@ A run that began after the task was given out again keeps its output
 (hgl-ai#4642). The hub keeps the results.
 Of the runs outside a task the last 100 that passed keep their logs. A former
 owner counts its output of such a run too, once the new owner's pass is published
-and its own job has drained (hgl-ai#6353). One that ages out
+and its own job has drained (hgl-ai#6353). Shared runs that end without
+a verdict release their work and scratch after publication and drain.
+The last 100 of these retain diagnostics separately. Takeover repairs
+missing publication markers before those directories can age out.
+In a roll it does that for a run of the earlier tester once that one lets the run go.
+A directory that ages out
 is renamed to `RUN.pruned` first, so that the next prune can finish a removal that a
 stop cut short. A start removes the lock files that no process holds.
 

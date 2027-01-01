@@ -522,7 +522,7 @@ async fn counting(site: &Site) -> Worker {
     let row = get(site.h.as_ref(), RUN).await.unwrap().value;
     let w = Worker::new(site.lane());
     w.beside.lock().unwrap().insert(RUN.into());
-    w.count_beside(&[row]);
+    w.count_beside([&row].into_iter());
     assert_eq!(w.line.borrow().running(), [RUN]);
     w
 }
@@ -574,6 +574,33 @@ async fn a_result_from_elsewhere_does_not_free_the_place_of_a_held_run() {
     assert!(futures::poll!(&mut free).is_pending());
     held.note_ended().unwrap();
     frees(&site, &w, free).await;
+}
+
+/// A tester marks the output of a run outside a task after the result is sent. One that
+/// died between the two left that to the next, whose start could not do it yet.
+#[tokio::test(start_paused = true)]
+async fn the_output_of_a_sent_run_ages_out_once_its_tester_lets_go() {
+    for (status, marker) in [("pass", "published"), ("not-run", "not-run-published")] {
+        let site = Site::new(json!({}));
+        let held = site.former(&site.lane()).await;
+        let sent = |r: &mut Value| {
+            r["about"] = json!({});
+            r["purpose"] = "nightly".into();
+            r["status"] = status.into();
+            r["published"] = true.into();
+            Ok(true)
+        };
+        amend(site.h.as_ref(), RUN, sent).await.unwrap();
+        let output = site.dir.path().join("logs").join(RUN);
+        std::fs::create_dir_all(&output).unwrap();
+        let w = Worker::new(site.lane());
+        w.start(site.h.clone()).await.unwrap();
+        assert!(!output.join(marker).exists());
+        drop(held);
+        join_retries(&w.retries).await;
+        assert!(output.join(marker).is_file());
+        w.shutdown().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

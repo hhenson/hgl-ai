@@ -82,6 +82,8 @@ pub struct Settings {
     pub toolchain: String,
     #[serde(default)]
     pub rust_default: Option<String>,
+    pub source_cache_bytes: Option<u64>,
+    pub cxx_history_rows: Option<std::num::NonZeroU16>,
     #[serde(default)]
     pub sdk: BTreeMap<String, String>,
     #[serde(default)]
@@ -234,6 +236,7 @@ pub struct Lane {
     /// Set until the first look of a start is over: whether tree has given no list yet for a
     /// look at this. See [`Lane::await_first_look`].
     unproven: std::sync::Mutex<Option<bool>>,
+    pub(crate) resource_limit: crate::exec::ArtifactLimit,
     pub(crate) artifact_limit: crate::exec::ArtifactLimit,
 }
 
@@ -292,6 +295,7 @@ pub(crate) struct InvalidSteps(crate::recipe::RecipeError);
 pub(crate) struct Unsupervised(pub Box<Summary>);
 
 pub struct Prepared {
+    pub(crate) landed_resources: bool,
     /// Expected evidence from the full planner before compile-only filtering.
     pub gate_plan: Option<Value>,
     /// Compile-only plan, with the suites verified inside its archive, if any.
@@ -348,6 +352,7 @@ impl Lane {
         }
         let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
             .cxx_cache_gib(8)
+            .cache_limits(cfg.source_cache_bytes, cfg.cxx_history_rows)
             .with_waits(cfg.waits.clone())
             .on_host(&cfg.host)
             .rust_default(cfg.rust_default.clone())
@@ -475,6 +480,9 @@ impl Lane {
             connection: std::sync::Mutex::new(connection),
             site_processors: None,
             serial_jobs: std::sync::RwLock::new(driver::figures::Rules::unpooled(&cfg.resources)),
+            resource_limit: crate::exec::ArtifactLimit::of(driver::figures::resource_store(
+                &cfg.resources,
+            )),
             cfg,
             exec,
             arch,
