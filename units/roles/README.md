@@ -738,6 +738,26 @@ Where the bridge gives no line within `relay_answer`:
 A `send` without a line may have been sent. `unknown` names a request's ID,
 which only the bridge knows.
 
+## An exchange of the program
+
+A staged exchange of roles leaves the turns that run alone (hgl-ai#8575). The process that
+serves a turn goes on with the program it was started from, and the commands in the turn come
+from that program too. At its start roles opens its own file. For the run it copies that file
+into a directory of the turn in `TMPDIR`, beside an `hgl-ai` that starts the copy for the
+groups of this unit and the installed `hgl-ai` for all others. The directory is first on the
+run's `PATH`, and the run can read it and not write it. It goes when the run ends. A role
+that is killed leaves it, as it does its other temporary files. The next turn has the new
+program.
+
+The turn has the staged client where the copy cannot be made or started, as with a `TMPDIR`
+mounted `noexec`, and where a shell of the run sets a `PATH` of its own. A command of a later
+program then reaches the earlier one. The endpoint takes a request with members that it does
+not know if those that it needs are there, and leaves the others out of account. `act` alone
+is refused then: an act is done as it was said, or not at all.
+
+A turn that began with a program from before this is not helped: exchange that one while no
+turn runs.
+
 ## Proposing an issue
 
 Inside a worker's turn (#4456, `cmd.roles.issue.v1`):

@@ -46,7 +46,7 @@ impl Place {
             &self.env,
             job,
             &self.task,
-            (&self.task.join("src"), None),
+            (&self.task.join("src"), &[]),
             &root.join("session"),
             &root.join("binding"),
             None,

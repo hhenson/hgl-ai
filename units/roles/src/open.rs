@@ -33,7 +33,6 @@ struct Lines {
 }
 
 #[derive(Debug, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Wanted {
     repo: String,
     /// From the root of the repository.

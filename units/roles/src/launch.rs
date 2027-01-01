@@ -3,6 +3,7 @@
 use crate::{
     Env,
     child::Stop,
+    client::Client,
     endpoint::{ENDPOINT_ENV, Endpoint, TOKEN_ENV},
     issue::{LAYERS_ENV, REPO_ENV, TURN_ENV},
     job::Job,
@@ -218,13 +219,13 @@ pub fn task_dir(value: &Value) -> Result<PathBuf> {
     path(value)
 }
 
-/// `reads` is a directory beside the checkout that the run may read, and `record` the file
+/// `reads` are directories beside the checkout that the run may read, and `record` the file
 /// for the slice of the run.
 fn cap(
     env: &Env,
     j: &Job,
     dir: &Path,
-    (cwd, reads): (&Path, Option<&Path>),
+    (cwd, reads): (&Path, &[&Path]),
     session: &Path,
     binding: &Path,
     record: Option<&Path>,
@@ -256,7 +257,7 @@ fn cap(
     if j.role == "implementor" && j.author_cargo(&limits) {
         author::grant(&mut cmd, env, j, &limits, dir, cwd)?;
     }
-    if let Some(dir) = reads {
+    for dir in reads {
         cmd.arg("--readable").arg(dir);
     }
     // Agy opens a pseudo-terminal for each command of its agent. Without this the
@@ -681,11 +682,14 @@ pub async fn launch(
     let record = Some(idle.slice_record()?);
     #[cfg(not(target_os = "linux"))]
     let record: Option<PathBuf> = None;
+    let client = Client::of(env);
+    let reads = [output.as_deref(), client.as_ref().map(Client::dir)];
+    let reads: Vec<_> = reads.into_iter().flatten().collect();
     let mut cmd = cap(
         env,
         j,
         dir,
-        (cwd.as_path(), output.as_deref()),
+        (cwd.as_path(), &reads),
         &session,
         binding.path(),
         record.as_deref(),
@@ -705,6 +709,9 @@ pub async fn launch(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    if let Some(client) = &client {
+        cmd.env("PATH", client.path());
+    }
     if j.writes() {
         cmd.env("HGL_AI_NOTE_ROUTES_READY", "1");
     }

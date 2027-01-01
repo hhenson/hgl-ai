@@ -8,6 +8,7 @@ mod ask;
 mod bare;
 mod base;
 mod child;
+pub mod client;
 mod close;
 mod debug;
 mod deputy;

@@ -24,7 +24,6 @@ use std::fmt::Write as _;
 use std::{cell::RefCell, collections::BTreeMap, ffi::OsStr, io::BufRead, sync::Arc};
 
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Draft {
     pub kind: String,
     body: String,

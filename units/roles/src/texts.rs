@@ -89,7 +89,6 @@ pub fn told(kind: Kind, text: &Value, bytes: usize) -> String {
 }
 
 #[derive(Debug, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Wanted {
     /// None for the list of them all.
     name: Option<String>,

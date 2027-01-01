@@ -26,7 +26,6 @@ pub const ONE_END: &str = "this turn has asked for its build already: a turn end
 
 /// The command as the run gives it to the role.
 #[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Wanted {
     /// The steps of `recipe.toml` to build, in place of those that the change selects.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

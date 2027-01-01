@@ -32,6 +32,8 @@ mod distil;
 mod ended;
 #[path = "escalate/mod.rs"]
 mod escalate;
+#[path = "exchange/mod.rs"]
+mod exchange;
 #[path = "follow_check/mod.rs"]
 mod follow_check;
 #[path = "layers/mod.rs"]
