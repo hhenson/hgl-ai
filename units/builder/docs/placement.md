@@ -85,6 +85,22 @@ its asker, its pair and the fence, however it came into the queue. A retry of it
 needs the same proof, and `again_of` has to lead back to it, from each record to
 the one under that very ID. A link that also has
 an `override` proves nothing.
+
+A fence with `ready_budget` says that the tester refused the run before any
+step, as one step has a larger `memcap_gb` than that host has for steps. A
+report that the run or the pass contradicts is no fence. Before the link one
+builder reads `artifacts/pack/tests.toml` from the host of the pass. Its digest
+has to be the run's `recipe_rev`, and the named step the first with the largest
+limit of its own among those that the plan runs. While the file cannot be read
+the fence waits. The link proves this check from then on. The rebuild goes only
+to a pair whose tester is live, is not the one that refused, and has an
+`in_force.pool_bytes` of at least `required_bytes`. This holds for the choice,
+for the look before the start, for a takeover and for an `again` of the rebuild.
+On the host that refused, the rebuild never starts. Without such a pair it
+waits. Builders ask each other for that file, so grant the builder
+`req.builder.artifact` before deploying this, and deploy all builders before a
+tester writes `ready_budget`.
+
 Builders follow tester records from startup and retry missing successors
 at `look_retry` until a live pair can rebuild under the original request. A
 stop or the end of the task ends it. An ask that names a life of its task ends

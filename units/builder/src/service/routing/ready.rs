@@ -1,6 +1,7 @@
 //! The original Ready stays in asked.request. Only the eligibility check
 //! sees a request narrowed to one candidate's actual platform and CPU.
 use super::*;
+use crate::service::budget::Budget;
 use hgl_ai_kit::{Answer, State, Time};
 
 pub(in crate::service) fn allows(b: &Value, os: &str, cpu: &str, placed: bool) -> bool {
@@ -112,13 +113,15 @@ impl Worker {
             && !pinned(h, request).await?)
     }
 
-    /// The builder and tester pairs that can serve the Ready `b` now.
+    /// The builder and tester pairs that can serve the Ready `b` now. With a `budget` only
+    /// those whose tester has room for the step that another one refused.
     pub(in crate::service) async fn candidates(
         &self,
         h: &dyn Hub,
         b: &Value,
         resolved: &Value,
         wanted: For,
+        budget: Option<&Budget>,
     ) -> Result<Vec<Value>> {
         let (rows, _, refusing) = self.inventory(h, &Target::Request(None)).await?;
         let now = alive::hub_now(h, &self.lane.cfg.host).await?;
@@ -179,6 +182,11 @@ impl Worker {
             {
                 continue;
             }
+            if let Some(budget) = budget
+                && !budget.fits(h, host).await?
+            {
+                continue;
+            }
             if let (Some(build), Some(test)) = (
                 counts(h, "builder", host, Some(epoch)).await?,
                 counts(h, "tester", host, None).await?,
@@ -204,8 +212,9 @@ impl Worker {
         h: &dyn Hub,
         b: &Value,
         wanted: For,
+        budget: Option<&Budget>,
     ) -> Result<bool> {
-        let pairs = self.candidates(h, b, &Value::Null, wanted).await?;
+        let pairs = self.candidates(h, b, &Value::Null, wanted, budget).await?;
         Ok(!pairs.is_empty())
     }
 
@@ -216,9 +225,10 @@ impl Worker {
         request: &Value,
         resolved: &Value,
         wanted: For,
+        budget: Option<&Budget>,
     ) -> Result<Value> {
         let b = &request["body"];
-        let candidates = self.candidates(h, b, resolved, wanted).await?;
+        let candidates = self.candidates(h, b, resolved, wanted, budget).await?;
         ensure!(!candidates.is_empty(), NO_PAIR);
         let mut body = json!({"candidates":candidates});
         if let Some(author) = request["env"]["sender"]
@@ -264,9 +274,10 @@ impl Worker {
         b: &Value,
         resolved: &Value,
         wanted: For,
+        budget: Option<&Budget>,
     ) -> Result<()> {
         self.refresh_inputs(h, b).await?;
-        let pairs = self.candidates(h, b, resolved, wanted).await?;
+        let pairs = self.candidates(h, b, resolved, wanted, budget).await?;
         ensure!(
             pairs.iter().any(|r| r["host"] == *self.lane.cfg.host),
             NOT_ELIGIBLE
