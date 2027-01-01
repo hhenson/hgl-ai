@@ -17,11 +17,10 @@ pub(super) struct Verification {
 impl Worker {
     // Only verification runs off the serial handler. The kit redelivers the
     // request, and that delivery alone can claim and acknowledge the build.
-    fn verified_tip(&self, m: &Message) -> Result<String> {
+    fn verified_tip(&self, m: &Message, request: &Value) -> Result<String> {
         let mut checks = self.verifying.lock().unwrap();
-        let request = m.to_json();
         if let Some(check) = checks.get(&m.env.id) {
-            ensure!(check.request == request, IdTaken);
+            ensure!(&check.request == request, IdTaken);
             let result = check.task.clone().now_or_never().context(Verifying)?;
             checks.remove(&m.env.id);
             return result.map_err(anyhow::Error::msg);
@@ -44,19 +43,33 @@ impl Worker {
         }
         .boxed()
         .shared();
-        checks.insert(m.env.id.clone(), Verification { request, task });
+        checks.insert(
+            m.env.id.clone(),
+            Verification {
+                request: request.clone(),
+                task,
+            },
+        );
         Err(Verifying.into())
     }
 
     pub(super) async fn admit_main(&self, h: &dyn Hub, m: &Message, r: &mut Value) -> Result<()> {
         let b = &m.body;
         let id = field(b, "id")?;
+        // Keep the operator's envelope for verification, both claims and replay.
+        // A peer may have forwarded a retry of an initially local delivery.
+        if m.env.host.is_some() && routing::passed_copy(m)? {
+            r["asked"]["request"]["env"]
+                .as_object_mut()
+                .unwrap()
+                .remove("host");
+        }
         if let Some(old) = h.doc_get(&key(id)).await? {
             ensure!(old.value["asked"] == r["asked"], IdTaken);
             check_record(&old.value)?;
             return Ok(());
         }
-        let tip = self.verified_tip(m)?;
+        let tip = self.verified_tip(m, &r["asked"]["request"])?;
         for k in ["platform", "arch", "batch"] {
             r[k] = b[k].clone();
         }
@@ -251,7 +264,9 @@ mod tests {
         let worker = super::super::tests::worker(root.path())
             .await
             .with_admin(Arc::new(Slow(Mutex::new(wait))));
-        let (_, h) = super::super::tests::hub();
+        let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        memory.rights(&crate::rights(true));
+        let h: Bus = Arc::new(memory.connect("builder.host-a"));
         let mut r = queued();
         let m = Message::decode(
             &serde_json::to_vec(&r["asked"]["request"]).unwrap(),
@@ -271,9 +286,44 @@ mod tests {
         let done = worker.verifying.lock().unwrap()[&m.env.id].task.clone();
         release.send(()).unwrap();
         done.await.unwrap();
-        worker.admit_main(h.as_ref(), &m, &mut r).await.unwrap();
+        let mut deliveries = h.addressed_requests("builder").await.unwrap();
+        memory
+            .connect("builder.host-b")
+            .pass(&m, "host-a")
+            .await
+            .unwrap();
+        let passed = deliveries
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .message
+            .clone()
+            .unwrap();
+        assert_eq!(passed.env.host.as_deref(), Some("host-a"));
+        let mut forwarded = queued();
+        forwarded["asked"]["request"] = passed.to_json();
+        worker
+            .admit_main(h.as_ref(), &passed, &mut forwarded)
+            .await
+            .unwrap();
+        assert_eq!(forwarded["asked"], r["asked"]);
         assert_eq!(h.doc_get(&claim).await.unwrap().unwrap().value, r["asked"]);
         assert!(worker.verifying.lock().unwrap().is_empty());
+
+        h.doc_create(&key(field(&m.body, "id").unwrap()), forwarded)
+            .await
+            .unwrap();
+        worker.admit_main(h.as_ref(), &m, &mut r).await.unwrap();
+        // The same host on the public subject is part of the caller's request.
+        let mut addressed = m.clone();
+        addressed.env.host = passed.env.host.clone();
+        r["asked"]["request"] = addressed.to_json();
+        let error = worker
+            .admit_main(h.as_ref(), &addressed, &mut r)
+            .await
+            .unwrap_err();
+        assert!(error.is::<IdTaken>());
     }
 
     #[test]

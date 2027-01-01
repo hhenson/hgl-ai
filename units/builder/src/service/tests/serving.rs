@@ -3912,6 +3912,19 @@ async fn main_fixture(recipe: &str) -> Value {
     );
     let archive = result["steps"].as_array().unwrap().last().unwrap();
     assert_eq!(archive["status"], "pass");
+    let starts: Vec<_> = site
+        .memory
+        .stored()
+        .into_iter()
+        .filter(|event| event.subject == "evt.builder.progress")
+        .map(|event| event.decode().unwrap().body)
+        .filter(|body| body["fields"][1]["name"] == "step")
+        .map(|body| body["fields"][1]["value"].clone())
+        .collect();
+    assert_eq!(starts.last(), Some(&archive["name"]), "{starts:?}");
+    if archive["name"] != "pack" {
+        assert!(!starts.contains(&json!("pack")));
+    }
     assert!(
         archive["artifacts"]
             .as_array()

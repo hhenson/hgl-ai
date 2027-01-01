@@ -33,7 +33,7 @@ enum Target<'a> {
 /// The kit keeps its pass marker private and off the wire. Only a passed
 /// copy keeps the shared request's reply binding when it names a host
 /// (kit/src/hub.rs, `saved_reply_target_keeps_the_original_binding_after_a_pass`).
-fn passed_copy(request: &Message) -> Result<bool> {
+pub(super) fn passed_copy(request: &Message) -> Result<bool> {
     let mut copy = request.clone();
     // reply_target requires a subject, but Envelope::fixed omits it from
     // the binding. The placeholder stays on this local copy.
