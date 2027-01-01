@@ -48,8 +48,11 @@ pub(crate) fn keep(hub: Arc<dyn Hub>, round: Arc<Mutex<()>>) -> Deadline {
 async fn wait_to_reopen(hub: &dyn Hub, reopen_after: &mut u32) {
     let clock = hub.clock();
     let failed_at = clock.now();
-    let mut updates = hub.doc_watch(RULES_KEY).await.ok();
+    let mut updates = None;
     loop {
+        if updates.is_none() {
+            updates = hub.doc_watch(RULES_KEY).await.ok();
+        }
         // Read after subscribing so changes during the read also wake the wait.
         match hub.doc_get(RULES_KEY).await {
             Ok(Some(doc)) => {
@@ -57,22 +60,32 @@ async fn wait_to_reopen(hub: &dyn Hub, reopen_after: &mut u32) {
                     *reopen_after = rules.watcher.reopen_after;
                 }
             }
-            Ok(None) => *reopen_after = WatcherRules::default().reopen_after,
-            Err(_) => {}
+            Ok(None) if updates.is_some() => *reopen_after = WatcherRules::default().reopen_after,
+            Ok(None) | Err(_) => {}
         }
         let until = failed_at + TimeDelta::seconds((*reopen_after).into());
-        let Some(watch) = updates.as_mut() else {
-            clock.until(until).await;
+        let now = clock.now();
+        if now >= until {
             return;
-        };
-        tokio::select! {
-            biased;
-            revision = watch.next() => {
-                if written(revision).is_err() {
+        }
+        if let Some(watch) = updates.as_mut() {
+            tokio::select! {
+                biased;
+                revision = watch.next() => {
+                    if written(revision).is_ok() {
+                        continue;
+                    }
                     updates = None;
                 }
+                () = clock.until(until) => return,
             }
-            () = clock.until(until) => return,
+        }
+        // Throttle failed subscriptions without extending the heartbeat backoff.
+        clock
+            .until(until.min(clock.now() + TimeDelta::seconds(1)))
+            .await;
+        if clock.now() >= until {
+            return;
         }
     }
 }
@@ -203,7 +216,7 @@ mod tests {
     /// The hub deletes a bucket and makes it again: the watch ends with an error, so it is
     /// opened anew after the wait, and the new one reports what the old one could not see.
     #[tokio::test]
-    async fn removing_the_reopen_override_shortens_a_pending_retry() {
+    async fn removing_the_reopen_override_after_a_rules_watch_failure_shortens_the_retry() {
         let clock = ScriptedClock::at_epoch();
         let start = clock.now();
         let (until, mut waited) = watch::channel(None);
@@ -217,13 +230,10 @@ mod tests {
         });
         let scheduler = mem.connect("scheduler");
         let rules = mem.connect("rules");
-        let revision = rules
-            .doc_create(
-                RULES_KEY,
-                json!({ "stall_limits": { "scheduler_stale": "2m" }, "watcher": { "reopen_after": 86400 } }),
-            )
-            .await
-            .unwrap();
+        let original = json!({
+            "stall_limits": { "scheduler_stale": "2m" }, "watcher": { "reopen_after": 86400 }
+        });
+        rules.doc_create(RULES_KEY, original.clone()).await.unwrap();
         scheduler
             .doc_create(HEARTBEAT_KEY, beat.clone())
             .await
@@ -235,6 +245,12 @@ mod tests {
         mem.remake_stream("KV_doc_scheduler");
         checked.open();
         let overridden = start + TimeDelta::days(1);
+        waited.wait_for(|t| *t == Some(overridden)).await.unwrap();
+        mem.remake_stream("KV_doc_rules");
+        let retry_watch = start + TimeDelta::seconds(1);
+        waited.wait_for(|t| *t == Some(retry_watch)).await.unwrap();
+        let revision = rules.doc_create(RULES_KEY, original).await.unwrap();
+        clock.set(retry_watch);
         waited.wait_for(|t| *t == Some(overridden)).await.unwrap();
         rules
             .doc_update(
