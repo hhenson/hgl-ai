@@ -351,13 +351,16 @@ The role also brings the branch up to date with the tip of origin's `main`
 (#3793):
 
 - At the start of a turn with an assignment, a send-back without
-  `conflict.base`, or the matched failure of a Ready build or its test. The
-  prompt names the commit and the files that both sides changed.
+  `conflict.base` unless it is of a head that the branch has left, or the
+  matched failure of a Ready build or its test. The prompt names the commit
+  and the files that both sides changed.
 - At the round end of a turn that asks for a Ready build, between the
   commit of the work and the push. The build, the Ready and the review are
   then at one head.
 
-No other turn does it: a build or a review can be running at the head.
+No other turn does it: a build or a review can be running at the head. That
+also holds for a send-back of an earlier head, such as a Ready refused as
+`moved` (#7324). If that turn asks for a Ready build, `main` comes in at its end.
 A merge that conflicts at a start stays in the checkout, with its markers, and
 the worker settles it as one that was sent back (#4921). While a marker is left
 the round end is refused, and the next turn has both the merge and the other

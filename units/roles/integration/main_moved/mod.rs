@@ -168,6 +168,30 @@ fn a_send_back_and_a_failed_ready_build_take_main_and_no_other_turn_does() {
     assert_eq!(f.merges(), 2);
 }
 
+/// hgl-ai#7324: a Ready refused as `moved` is of a head that the branch has left.
+#[test]
+fn a_send_back_of_an_earlier_head_takes_main_only_with_a_new_ready() {
+    let f = Fixture::new();
+    f.shared(&[("theirs", "0\n")]);
+    let mut late = findings();
+    late["notes"][0]["note"]["env"]["about"]["head"] = json!(f.head());
+    f.commit_files(&[("ours", "ours\n")]);
+    f.at(&["push", "-q", "origin", "q12-fix"]);
+    let main = f.land(&[("theirs", "1\n")]);
+    let before = f.head();
+
+    f.model("");
+    let r = f.turn(&late);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    assert_eq!((f.head(), f.merges()), (before, 0));
+
+    f.model(READY);
+    late["turn_id"] = LATER.into();
+    f.pushed(&f.turn(&late));
+    assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
+}
+
 /// Review findings: a send-back that names no conflict.
 pub fn findings() -> Value {
     let mut j = assign();
