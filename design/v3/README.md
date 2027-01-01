@@ -83,7 +83,7 @@ From hgl-ai#2356, 2026-12-18.
 
 | Priority | How v3 answers | What it costs |
 | --- | --- | --- |
-| The operator only interacts; everything else is automated. | The operator's whole surface is the `hgl-ai` command: ask, answer, adjust a rule, look. Dispatch, review, gate, landing, deploy, recovery and unblocking are workflows with no person in them. | One owner step is left in the flow: the root-owned landing settings, by the owner's ruling. With it goes the owner's approval of a record that leaves out a platform no builder can build. A host's set-up is the owner's as well: [where a way out stops](3-contracts.md#where-a-way-out-stops) lists what is. |
+| The operator only interacts; everything else is automated. | The operator's whole surface is the `hgl-ai` command: ask, answer, adjust a rule, look. Dispatch, review, gate, landing, deploy, recovery and unblocking are workflows with no person in them, but for [what a landing cannot roll out](4-workflows.md#what-a-landing-cannot-roll-out). | One owner step is left in the flow: the root-owned landing settings, by the owner's ruling. With it goes the owner's approval of a record that leaves out a platform no builder can build. A host's set-up is the owner's as well: [where a way out stops](3-contracts.md#where-a-way-out-stops) lists what is. |
 | Pragmatic, never so complicated that the system is hard to use. | One command. One status table. One rules document. Every unit is started, stopped and checked the same way. Each unit is small enough to read. | More services: 15 on the hub host, against seven running today and three more built and switched off. A tester beside the builders. More, smaller changes for one feature. |
 | Flexible, so an adjustment is one easy step. | Every fleet rule is data in one document. One command changes it, with the reason. No code change, host file, restart or deploy. An exception is one step as well: a way out gets one named item past a stall that no rule foresaw, on the record. The landing override is the first of them. | A new kind of typed rule needs a contract change first. A text rule needs nothing. A way out sets a rule aside for one item, so each one is marked, reaches the owner and can be looked at again. |
 
@@ -460,7 +460,7 @@ The operator put five proposals for the designer to settle. They are settled so:
 | Ten states, one at a time, each change an event. | The ten states are kept. One at a time, by a fixed order where two things run. A change is read from the event that caused it, and no event is published for the change itself (reading 2 below). |
 | More columns: the pull request and its head, the round of review, the time in the state, the host, and the tokens and the cost of each binding. | All are in the row. The cost is **usage**'s to state. |
 | History: every change of state and every binding is kept, and gives figures for each model. | The timeline. The figures are **usage**'s, by model, account, host, role and class. |
-| Seen in the console's task view, in a command and in the owner's report. | All three, from the same documents. |
+| Seen in the console's task view, in a command and in the owner's report. | All three. They read the same documents, and each has its own renderer. |
 | One writer: the state unit derives the table. | So. |
 
 The readings are the designer's. The architect signs them off, and the questions that

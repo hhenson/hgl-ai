@@ -295,7 +295,8 @@ the branch. A test writer is a role beside it, which the owner put as "probably"
 
 **The operator's work (owner channel 11; 12 in part).** `design/`: the operator "lands
 what the rules have cleared through the lander's commands, deploys at the owner's word".
-v3: the coordinator asks the lander and **deploy** rolls, with no person in either. The
+v3: the coordinator asks the lander and **deploy** rolls, with no person in either, but for
+[what a landing cannot roll out](4-workflows.md#what-a-landing-cannot-roll-out). The
 operator reads, relays the owner's words, and asks for a landing at the owner's word,
 through the same gate.
 Why: the owner's priority of 2026-12-18, that the operator only interacts. Owner channel
