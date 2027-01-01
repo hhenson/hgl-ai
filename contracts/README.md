@@ -750,6 +750,13 @@ own checks. For rollback, remove those
 land steps through the rules first, then disable v5 writes. Retain v5
 readers while saved attempts or reachable marks can still name v5.
 
+## Requesting a designer's read
+
+For the [designer's read workflow](../units/coordinator/docs/contract-read.md#the-designers-read-of-a-contract),
+[`override.coordinator.v4`](coordinator/override.coordinator.v4.schema.json)
+defines the operator's `step read` request for a specific pull request and full
+head (#7722). Coordinator support is tracked in #7703.
+
 ## The places of a standing role
 
 A standing role has an ordered list of places, each an account with a model and an
