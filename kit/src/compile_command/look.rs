@@ -48,6 +48,9 @@ impl Seen {
         if call.positional && !only_data {
             return Err(Unreadable);
         }
+        if !only_data {
+            self.startup(&call.words)?;
+        }
         self.command(after_prefix(&call.words), depth)?;
         let data = |words: &[String]| matches!(words, [name, rest @ ..] if takes_data(name, rest));
         // The program can run what it reads.
@@ -112,7 +115,7 @@ impl Seen {
             let depth = depth.checked_sub(1).ok_or(Unreadable)?;
             return self.find(starts, arguments, depth);
         }
-        if launches(program, arguments) {
+        if has_command("launch", program, arguments, Sight::Possible) {
             return Err(Unreadable);
         }
         if runs_tests(program, arguments, false) {
@@ -122,7 +125,7 @@ impl Seen {
         } else if is_program(program, "cargo") {
             self.cargo = true;
         } else {
-            let packages = takes_packages(program, arguments);
+            let packages = has_command("packages", program, arguments, Sight::Certain);
             self.unknown(&without_versions(arguments, packages), packages, depth)?;
         }
         Ok(())
@@ -131,13 +134,14 @@ impl Seen {
     /// The program can be a wrapper that the list does not have. A listed script in its
     /// arguments counts, a whole Cargo or test command, and a shell with options. The name
     /// of a program that runs tests without arguments can be a command, as in `watch pytest`,
-    /// or data, so it is unreadable unless it is one of the `packages`. Nothing shows where its command starts or ends: a shell's name
+    /// or data, so it is unreadable unless the program itself installs
+    /// `packages`. Nothing shows where its command starts or ends: a shell's name
     /// can be a value, as in `--entrypoint bash -e A=b`. So each word is looked at, also
     /// after the text of a shell.
     fn unknown(
         &mut self,
         arguments: &[String],
-        mut packages: bool,
+        packages: bool,
         depth: usize,
     ) -> Result<(), Unreadable> {
         self.quoted(arguments)?;
@@ -149,7 +153,6 @@ impl Seen {
             // Also as in `--entrypoint=pytest`.
             let value = word.split_once('=').filter(|_| word.starts_with('-'));
             lone |= !packages && is_lone(value.map_or(word, |(_, value)| value));
-            packages |= takes_packages(word, rest);
             let shell = rows("shell")
                 .filter_map(|row| row.split_once(' '))
                 .find(|(sort, name)| {
@@ -166,7 +169,7 @@ impl Seen {
             if rest.is_empty() {
                 continue;
             }
-            if launches(word, rest) {
+            if has_command("launch", word, rest, Sight::Possible) {
                 return Err(Unreadable);
             }
             if !is_runner(word) {
@@ -387,6 +390,7 @@ impl Seen {
             }
             words.extend(text.split_ascii_whitespace().map(str::to_owned));
             words.extend_from_slice(rest);
+            self.startup(&words)?;
             return self.command(&words, depth);
         }
         // After `--` such a word is the program.
@@ -498,6 +502,18 @@ impl Seen {
                 }
             }
         }
+    }
+
+    /// The files of variables such as `BASH_ENV`, also as arguments of `env` or `export`.
+    fn startup(&mut self, words: &[String]) -> Result<(), Unreadable> {
+        for word in words {
+            if let Some((name, file)) = unescaped(word).split_once('=')
+                && in_set("startup", name.trim_end_matches('+'))
+            {
+                self.file(file)?;
+            }
+        }
+        Ok(())
     }
 
     /// A file that a shell runs.
@@ -782,20 +798,6 @@ fn is_data(program: &str, arguments: &[String]) -> bool {
     })
 }
 
-/// Whether a `packages` row has the command.
-fn takes_packages(program: &str, arguments: &[String]) -> bool {
-    let mut rows = rows("packages")
-        .map(|row| row.split(' '))
-        .filter_map(|mut row| {
-            let named = row.next().is_some_and(|name| is_program(program, name));
-            named.then(|| row.collect::<Vec<_>>())
-        });
-    rows.any(|action| {
-        let plain: Vec<_> = arguments.iter().map(|word| unescaped(word)).collect();
-        after_action(program, &plain, &action, Sight::Certain).is_some()
-    })
-}
-
 /// The arguments with a plain word for each version, where they are `packages`. Each word
 /// keeps its place, so no two others become neighbours. Another program can give `pytest>7`
 /// to a shell.
@@ -814,17 +816,15 @@ fn without_versions(arguments: &[String], packages: bool) -> Vec<String> {
     arguments.iter().map(plain).collect()
 }
 
-/// Whether a `launch` row has the command, or can have it.
-fn launches(program: &str, arguments: &[String]) -> bool {
-    let mut rows = rows("launch")
-        .map(|row| row.split(' '))
-        .filter_map(|mut row| {
-            let named = row.next().is_some_and(|name| is_program(program, name));
-            named.then(|| row.collect::<Vec<_>>())
-        });
+/// Whether a row `PROGRAM WORDS` of this sort has the command.
+fn has_command(sort: &str, program: &str, arguments: &[String], sight: Sight) -> bool {
+    let mut rows = rows(sort).map(|row| row.split(' ')).filter_map(|mut row| {
+        let named = row.next().is_some_and(|name| is_program(program, name));
+        named.then(|| row.collect::<Vec<_>>())
+    });
     rows.any(|action| {
         let arguments: Vec<_> = arguments.iter().map(|word| unescaped(word)).collect();
-        after_action(program, &arguments, &action, Sight::Possible).is_some()
+        after_action(program, &arguments, &action, sight).is_some()
     })
 }
 
@@ -890,14 +890,60 @@ fn runs_tests(program: &str, arguments: &[String], expanded: bool) -> bool {
             let (Some(flag), Some(name)) = (row.next(), row.next()) else {
                 return false;
             };
+            if !is_program(program, name) {
+                return false;
+            }
+            let arguments = match name {
+                "go" => &arguments.iter().map(|word| go_option(word)).collect(),
+                _ => &arguments,
+            };
+            let action: Vec<_> = row.collect();
+            let Some(rest) = after_action(program, arguments, &action, sight) else {
+                return false;
+            };
             // An expansion can be the `--` too. The value of an option is no flag, as in
             // `go test -run -c`.
-            let mut options = targets(name, &arguments)
-                .take_while(|word| *word != "--" && !(expanded && is_expanded(word)));
-            is_program(program, name)
-                && after_action(program, &arguments, &row.collect::<Vec<_>>(), sight).is_some()
-                && (flag == "-" || !options.any(|word| word == flag))
+            let ends = options_of("ends", name);
+            let mut options = targets(name, arguments).take_while(|word| {
+                *word != "--" && !ends.contains(&&word[..]) && !(expanded && is_expanded(word))
+            });
+            // Where the action itself is not certain, the other pass has looked at `rest`.
+            flag == "-"
+                || !options.any(|word| word == flag)
+                || !ends.is_empty() && !expanded && !is_own(name, rest, flag)
         })
+}
+
+/// The option as the `go` rows have it: `--run` and `-test.run` are `-run`.
+fn go_option(word: &str) -> String {
+    let word = match word.strip_prefix("--") {
+        Some(name) if !name.is_empty() => format!("-{name}"),
+        _ => word.to_owned(),
+    };
+    match word.strip_prefix("-test.") {
+        // `-c` has no such form, so the test program gets it.
+        Some(name) if name != "c" => format!("-{name}"),
+        _ => word,
+    }
+}
+
+/// Whether the program takes the flag itself. `go test a -v b -c` gives `b -c` to the test
+/// program, since options end the packages.
+fn is_own(program: &str, arguments: &[String], flag: &str) -> bool {
+    let (mut operands, mut ended) = (false, false);
+    for word in targets(program, arguments) {
+        if word == flag {
+            return true;
+        }
+        if word.starts_with('-') {
+            ended = operands;
+        } else if ended {
+            return false;
+        } else {
+            operands = true;
+        }
+    }
+    false
 }
 
 /// The arguments that are no value of an option. After `--` each one is an operand.
@@ -1009,7 +1055,9 @@ fn starts_action<'a>(
     if sight == Sight::Possible && is_expanded(word) {
         return Some(words);
     }
-    if word == want {
+    // Python runs the package `NAME` by its module `NAME.__main__`.
+    let same = |word: &str| word.strip_suffix(".__main__").unwrap_or(word) == *want;
+    if same(word) {
         // Options can also stand between two words, as in `npm run --silent test`.
         return if want.starts_with('-') {
             starts_action(program, words, action, sight)
@@ -1024,7 +1072,7 @@ fn starts_action<'a>(
         .filter(|word| !word.starts_with('-'))?;
     match (options.split_once(short)?.1, action) {
         ("", _) => starts_action(program, words, action, sight),
-        (name, [want, action @ ..]) if name == *want => {
+        (name, [want, action @ ..]) if name.strip_suffix(".__main__").unwrap_or(name) == *want => {
             starts_action(program, words, action, sight)
         }
         _ => None,

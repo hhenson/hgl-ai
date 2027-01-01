@@ -1086,7 +1086,7 @@ impl TurnHandler<'_> {
                 let max_words = Limits::read(self.env).count(&ASK_WORDS);
                 let max_words = usize::try_from(max_words).unwrap_or(usize::MAX);
                 check_ask(&body, max_words)?;
-                if body["issue"].is_null() && !j.inbox() {
+                if body["issue"].is_null() && !j.taskless() {
                     body["issue"] = json!(format!("{}#{}", j.repo(), j.issue()));
                 }
                 format!("q-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])

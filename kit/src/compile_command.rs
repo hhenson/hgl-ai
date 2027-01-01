@@ -31,6 +31,8 @@ use std::{collections::HashMap, sync::LazyLock};
 /// | `assigns-among PROGRAMS` | Wrappers that take `NAME=VALUE` among their options, up to `--`. |
 /// | `assigns-not PROGRAM STARTS` | Among these, a word with such a start is the command, also with a `=`. |
 /// | `values PROGRAM OPTIONS` | Options that take the next word. Shells go by their sort. `xargs -I` is left out, since it rewrites the command. |
+/// | `ends PROGRAM OPTIONS` | After one of these, or after an operand that follows an option after the first operands, the arguments go to the test program. |
+/// | `startup NAMES` | Variables with a file that a shell runs when it starts. |
 /// | `pairs PROGRAM OPTIONS` | Options that take the next two words. |
 /// | `flags PROGRAM OPTIONS` | Options that take none. |
 /// | `stop PROGRAM OPTIONS` | Options after which the rest is a text or a file. |
@@ -44,7 +46,7 @@ use std::{collections::HashMap, sync::LazyLock};
 /// A `pin` is the SHA-256 of the file's exact bytes. Add the new one before the script
 /// changes, and remove the old one once no published base has it.
 pub const LIST: &str = "\
-rules 17
+rules 18
 command check cargo fmt --check
 command check cargo fmt --all -- --check
 command check cargo fmt --check && rustfmt --edition 2024 --check src/lib.rs
@@ -115,6 +117,7 @@ tests - dotnet test
 tests - swift test
 tests - ctest
 tests - pytest
+tests - py.test
 tests - jest
 tests - vitest
 tests - mocha
@@ -166,7 +169,8 @@ wrapper hgl-ai -- cap
 assigns env
 assigns-among sudo cmake
 assigns-not sudo / =
-values sh -o +o -O +O --rcfile --init-file
+values sh -o +o -O +O
+startup BASH_ENV ENV
 flags sh - --login --norc --noprofile --posix --noediting --verbose --restricted
 values pwsh -executionpolicy -ep -ex -workingdirectory -wd -outputformat -inputformat -windowstyle -version
 flags pwsh -noprofile -nop -noninteractive -nologo -noexit -login -sta -mta
@@ -198,7 +202,8 @@ values cargo --config -C -Z --color --explain
 flags cargo --locked --offline --frozen -v -vv --verbose -q --quiet -V --version -h --help --list
 values cross --config -C -Z --color --explain
 flags cross --locked --offline --frozen -v -vv --verbose -q --quiet -V --version -h --help --list
-values go -C -run --run -bench --bench -benchtime -count -covermode -coverpkg -coverprofile -cpu -exec --exec -fuzz -fuzztime -gcflags -ldflags -list --list -o -outputdir -p -parallel -shuffle -skip --skip -tags --tags -timeout --timeout -vet
+values go -C -run -bench -benchtime -blockprofile -blockprofilerate -count -covermode -coverpkg -coverprofile -cpu -cpuprofile -exec -fuzz -fuzzminimizetime -fuzztime -list -memprofile -memprofilerate -mutexprofile -mutexprofilefraction -o -outputdir -p -parallel -shuffle -skip -timeout -trace -vet -asmflags -buildmode -compiler -gccgoflags -gcflags -installsuffix -ldflags -mod -modfile -overlay -pgo -pkgdir -tags -toolexec
+ends go -args
 values python -W -X
 flags python -m -c -b -d -i -q -s -u -v -x -B -E -I -O -P -S
 values python3 -W -X

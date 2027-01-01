@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 mod inputs;
 use inputs::CONTRACTS;
 
-const UNITS: [&str; 8] = [
+const UNITS: [&str; 9] = [
     "common",
     "deploy",
     "watcher",
@@ -28,6 +28,7 @@ const UNITS: [&str; 8] = [
     "state",
     "bridge",
     "usage",
+    "tester",
 ];
 
 fn staged() -> OwnedDir {
