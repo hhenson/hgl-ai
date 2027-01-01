@@ -1106,7 +1106,7 @@ fn no_process(sys: &dyn System, host: &Host, app: &str) -> bool {
 /// What changes in the queue of `app` with each request that comes or goes, also with one that
 /// does both between two looks.
 fn queue_stamp(host: &Host, app: &str) -> Result<[i64; 5]> {
-    let m = private(&host.managed.dir(&host.base)?, &format!("queue-{app}"))?.metadata()?;
+    let m = queue(&host.managed.dir(&host.base)?, app)?.0.metadata()?;
     let inode = i64::try_from(m.ino())?;
     Ok([inode, m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()])
 }
@@ -1930,6 +1930,10 @@ mod tests {
             let last = seen(let_go, &others, ROOTS);
             assert_eq!(last, (Job::Dormant, Local::Stopped, 11));
             assert_eq!(seen(vec![tries()], &others, ROOTS).0, Job::Active);
+            // A stage holds the queue before it looks.
+            let held = Hold::take(&host, |job| job == app)?;
+            assert_eq!(look(vec![tries()], &others), (Local::Stopped, 11), "{app}");
+            drop(held);
 
             // The launcher that a stage wrote is the service too. Who only names a file is not.
             let launcher = home.path.join("bin").join(app).display().to_string();
