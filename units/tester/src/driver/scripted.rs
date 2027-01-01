@@ -1308,6 +1308,31 @@ fn oversized_explicit_cap_is_refused_before_prerequisites() {
     );
 }
 
+#[test]
+fn oversized_explicit_cap_does_not_stop_steps_after_a_skipped_dependent() {
+    let host = super::admission::Host::new(24 << 30, 8, true);
+    let mut build = Build::new(&[
+        ("image", &["tool:sandboxed"]),
+        ("dependent", &["image"]),
+        ("other", &[]),
+    ]);
+    build.recipe.steps[1].memcap_gb = Some(28);
+    build.opts.admission = Some(host.build());
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        assert_eq!(step.name, "other");
+        pass()
+    });
+    let result = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(
+        statuses(&result),
+        [StepStatus::NotRun, StepStatus::Skipped, StepStatus::Pass]
+    );
+    assert_eq!(
+        result.steps[1].reason.as_deref(),
+        Some("needs step image, which did not pass")
+    );
+}
+
 /// hgl-ai#6124: a step names its compiler in `CC` or `CXX` and in no need. A value for all
 /// steps says nothing of one.
 #[test]

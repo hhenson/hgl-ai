@@ -223,6 +223,7 @@ impl<'a> Schedule<'a> {
                 .opts
                 .admission
                 .as_ref()
+                .filter(|_| failed_dep.is_none())
                 .map_or(Ok(()), |policy| policy.host.check_explicit_cap(step))
                 .and_then(|()| ctx.prepare(index, step, self.after(index)));
             if child.is_cancelled() && !external.is_cancelled() {
