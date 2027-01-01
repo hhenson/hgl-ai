@@ -273,11 +273,12 @@ impl<'a> Held<'a> {
         if is_gone(&file) {
             return Ok(None);
         }
-        let text = auth::read(&file).and_then(|bytes| String::from_utf8(bytes).ok());
-        let record = text.as_deref().and_then(|t| t.trim_end().split_once('\n'));
-        let (account, id) = record
-            .ok_or_else(|| io::Error::other("the record of the login's account cannot be read"))?;
-        Ok(Some((account.into(), Some(id.into()))))
+        let text = read_sealed(&file)?;
+        let mut lines = text.lines();
+        let account = lines.next().unwrap_or_default();
+        // A sign-in that cannot be renewed has none.
+        let id = lines.next().filter(|id| !id.is_empty());
+        Ok(Some((account.into(), id.map(String::from))))
     }
 
     fn is_bound(&self, own: &Own) -> io::Result<bool> {
@@ -287,7 +288,7 @@ impl<'a> Held<'a> {
 
     fn bind(&self, account: &str, sign_in: &SignIn) -> io::Result<()> {
         let text = format!("{account}\n{}\n", sign_in.id().unwrap_or_default());
-        replace(&self.login.join(ACCOUNT), text.as_bytes())
+        replace(&self.login.join(ACCOUNT), &sealed(&text))
     }
 
     /// The account of the login. No worker can write the native login, so one that a
@@ -375,7 +376,7 @@ impl<'a> Held<'a> {
         if is_gone(&note) {
             return Ok(false);
         }
-        let text = read_note(&note)?;
+        let text = read_sealed(&note)?;
         Ok(text.is_empty() || now.is_some_and(|now| names(&text, now)))
     }
 
@@ -385,15 +386,24 @@ impl<'a> Held<'a> {
         private_dir(&self.login.join(VOID))?;
         let note = self.void_note(binding);
         let text = match new {
-            None => String::new(),
-            Some(new) if is_gone(&note) => format!("{}\n", new.mark()),
-            // One that is void already stays so.
-            Some(new) => match read_note(&note)? {
-                text if text.is_empty() => text,
-                text => format!("{text}{}\n", new.mark()),
+            None => Some(String::new()),
+            Some(new) if is_gone(&note) => Some(format!("{}\n", new.mark())),
+            Some(new) => match read_sealed(&note) {
+                // One that is void already stays so.
+                Ok(text) if text.is_empty() => None,
+                Ok(text) => Some(format!("{text}{}\n", new.mark())),
+                // Nothing there counts or is lost while that is so, and a new sign-in is what
+                // ends it.
+                Err(e) if note.is_file() => {
+                    tracing::warn!("{e}");
+                    None
+                }
+                Err(e) => return Err(e),
             },
         };
-        replace(&note, text.as_bytes())?;
+        if let Some(text) = text {
+            replace(&note, &sealed(&text))?;
+        }
         // The note decides. What a turn does to its own directory holds up no sign-in.
         if let Err(e) = session::end_ready(binding) {
             tracing::warn!("a binding's mark for a run: {e}");
@@ -414,9 +424,9 @@ impl<'a> Held<'a> {
     fn decide_void(&self, own: &Own) -> io::Result<()> {
         for entry in entries(&self.login.join(VOID))? {
             let note = entry.path();
-            match read_note(&note)? {
+            match read_sealed(&note)? {
                 text if text.is_empty() => {}
-                text if names(&text, own) => replace(&note, b"")?,
+                text if names(&text, own) => replace(&note, &sealed(""))?,
                 _ => remove(&note)?,
             }
         }
@@ -495,7 +505,7 @@ impl<'a> Held<'a> {
         account: &str,
     ) -> io::Result<bool> {
         let dir = self.login.join(OFFER);
-        if let Some(new) = staged_in(&dir, own) {
+        if let Some(new) = staged_in(&dir, own)? {
             match vendor
                 .account(&own.config, new.access().unwrap_or_default())
                 .await
@@ -527,7 +537,7 @@ impl<'a> Held<'a> {
         remove(&dir)?;
         private_dir(&dir.join(auth::CREDENTIALS_DIR))?;
         let source = own.sign_in.id().unwrap_or_default();
-        replace(&dir.join(SOURCE), source.as_bytes())?;
+        replace(&dir.join(SOURCE), &sealed(&source))?;
         replace(&dir.join(auth::CONFIG_FILE), &own.config)?;
         let file = dir.join(auth::CREDENTIALS_DIR).join(&own.file);
         replace(&file, &sign_in.with("expires_at", ENDED).bytes())?;
@@ -550,7 +560,7 @@ impl<'a> Held<'a> {
     /// What a stopped command had the vendor renew of the login's own sign-in.
     fn recover(&self, own: &mut Own) -> io::Result<()> {
         let dir = self.login.join(RENEWAL);
-        if let Some(new) = staged_in(&dir, own) {
+        if let Some(new) = staged_in(&dir, own)? {
             self.put(own, new)?;
         }
         remove(&dir)
@@ -810,17 +820,37 @@ fn read_copies(binding: &Path, file: &str) -> io::Result<Vec<SignIn>> {
 
 /// What the vendor renewed in `home` while the login was still what it is now. A person can
 /// have signed in since a command was stopped there.
-fn staged_in(home: &Path, own: &Own) -> Option<SignIn> {
-    let source = String::from_utf8(auth::read(&home.join(SOURCE))?).ok();
-    SignIn::read(&home.join(auth::CREDENTIALS_DIR).join(&own.file))
-        .filter(|new| new.renewable() && new.ends() > ENDED && new.follows(&own.sign_in))
-        .filter(|_| source == own.sign_in.id())
+fn staged_in(home: &Path, own: &Own) -> io::Result<Option<SignIn>> {
+    let source = home.join(SOURCE);
+    if is_gone(&source) {
+        return Ok(None);
+    }
+    let source = Some(read_sealed(&source)?);
+    Ok(
+        SignIn::read(&home.join(auth::CREDENTIALS_DIR).join(&own.file))
+            .filter(|new| new.renewable() && new.ends() > ENDED && new.follows(&own.sign_in))
+            .filter(|_| source == own.sign_in.id()),
+    )
 }
 
-fn read_note(note: &Path) -> io::Result<String> {
-    auth::read(note)
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .ok_or_else(|| io::Error::other("the note of a void binding cannot be read"))
+/// What the adaptor notes for itself, with a hash at its end. A part of it that is lost could
+/// else read as another login, and end copies that still count.
+fn sealed(text: &str) -> Vec<u8> {
+    format!("{text}{}\n", sha256_hex(text.as_bytes())).into_bytes()
+}
+
+/// Such a note. One that is not whole is an error.
+fn read_sealed(file: &Path) -> io::Result<String> {
+    let whole = || {
+        let text = String::from_utf8(auth::read(file)?).ok()?;
+        let end = text.len().checked_sub(65)?;
+        let (note, hash) = (text.get(..end)?, text.get(end..)?);
+        (hash.strip_suffix('\n')? == sha256_hex(note.as_bytes())).then(|| note.to_owned())
+    };
+    whole().ok_or_else(|| {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        io::Error::other(format!("the adaptor's note {name} cannot be read whole"))
+    })
 }
 
 /// Whether a note names the sign-in that the login has now.
@@ -991,7 +1021,7 @@ async fn signed_in_by(
         file,
         sign_in,
     };
-    held.decide_void(&own)?;
+    held.make_all_void(None)?;
     held.clear()?;
     held.account(vendor, &own).await?;
     for dir in held.bindings()? {
@@ -1461,7 +1491,7 @@ mod tests {
         let renewed = |source: &str| {
             let dir = host.login.join(RENEWAL);
             host.sign_in(&dir, &sign_in("a-9", NOW + 2 * LIFE));
-            replace(&dir.join(SOURCE), sha256_hex(source.as_bytes()).as_bytes()).unwrap();
+            replace(&dir.join(SOURCE), &sealed(&sha256_hex(source.as_bytes()))).unwrap();
         };
         renewed("a-1");
         let native = host.cfg.home.join(auth::NATIVE);
@@ -1621,7 +1651,14 @@ mod tests {
     #[tokio::test]
     async fn a_sign_in_stopped_before_its_end_loses_no_offer() {
         use std::os::unix::fs::PermissionsExt as _;
-        for stopped in ["note 1", "note 2", "native", "unreadable", "both"] {
+        for stopped in [
+            "note 1",
+            "note 2",
+            "native",
+            "unreadable",
+            "both",
+            "both in part",
+        ] {
             let host = Host::new(&sign_in("a-1", NOW + LIFE));
             let vendor = Fake::default();
             host.settle(&vendor, NOW).await;
@@ -1638,14 +1675,20 @@ mod tests {
             // For a time the native login cannot be read, and is there again later.
             let file = native.join(FILE);
             let old = std::fs::read(&file).unwrap();
-            if matches!(stopped, "unreadable" | "both") {
+            if matches!(stopped, "unreadable" | "both" | "both in part") {
                 std::fs::write(&file, "{\"cut").unwrap();
             }
             // The record of its account as well.
             let record = host.login.join(ACCOUNT);
             let bound = std::fs::read(&record).unwrap();
-            if stopped == "both" {
-                std::fs::write(&record, "cut").unwrap();
+            // Its account is whole, and the line after that is not.
+            let cut = match stopped {
+                "both" => Some(&b"cut"[..]),
+                "both in part" => Some(&bound[..bound.len() / 4]),
+                _ => None,
+            };
+            if let Some(cut) = cut {
+                std::fs::write(&record, cut).unwrap();
             }
             let blocked = match stopped {
                 "note 1" => Some(note(&one)),
@@ -1665,7 +1708,7 @@ mod tests {
                 continue; // The superuser can write there.
             }
             std::fs::write(&file, old).unwrap();
-            if stopped == "both" {
+            if cut.is_some() {
                 // While only the login is back, nothing is decided and nothing lost.
                 assert!(
                     settle_by(&host.cfg, &vendor, &host.login, NOW)
@@ -1766,6 +1809,57 @@ mod tests {
         let config = session::read_config(&one).unwrap();
         assert_eq!(config, super::super::testing::CONFIG.as_bytes());
         assert_eq!(entries(&host.login.join(LEFT)).unwrap().len(), 1);
+    }
+
+    /// A login that cannot be renewed is bound too, and its bindings stay what they are.
+    #[tokio::test]
+    async fn a_login_without_a_refresh_token_is_bound_once() {
+        let mut own = sign_in("a-1", NOW + LIFE);
+        own["refresh_token"] = "".into();
+        let host = Host::new(&own);
+        let vendor = Fake::default();
+        host.settle(&vendor, NOW).await;
+        let one = host.binding(1);
+        host.settle(&vendor, NOW).await;
+        assert!(session::is_ready(&one) && !host.is_void(&one));
+        let held = Held::lock(&host.cfg, &host.login).unwrap();
+        assert!(held.is_bound(&held.own().unwrap().unwrap()).unwrap());
+    }
+
+    /// The adaptor's damaged notes stop its own commands, and a person's sign-in mends them.
+    #[tokio::test]
+    async fn a_new_sign_in_mends_damaged_notes() {
+        let host = Host::new(&sign_in("a-1", NOW + LIFE));
+        let vendor = Fake::default();
+        host.settle(&vendor, NOW).await;
+        let one = host.binding(1);
+        private_dir(&host.login.join(VOID)).unwrap();
+        let note = host.login.join(VOID).join(one.file_name().unwrap());
+        for file in [&note, &host.login.join(ACCOUNT)] {
+            std::fs::write(file, "cut").unwrap();
+        }
+        let settled = settle_by(&host.cfg, &vendor, &host.login, NOW).await;
+        assert!(settled.is_err());
+        let new = staged(&host, &sign_in("a-5", NOW + LIFE));
+        let done = signed_in_by(&host.cfg, &vendor, &host.login, &new).await;
+        assert!(done.unwrap() && !host.is_void(&one));
+        host.settle(&vendor, NOW).await;
+        assert_eq!(refresh_of(&one), "a-5");
+    }
+
+    #[test]
+    fn a_note_counts_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note");
+        for text in ["", "a\n\n", "0123456789ab\nfingerprint\n"] {
+            let whole = sealed(text);
+            std::fs::write(&file, &whole).unwrap();
+            assert_eq!(read_sealed(&file).unwrap(), text);
+            for end in 0..whole.len() {
+                std::fs::write(&file, &whole[..end]).unwrap();
+                assert!(read_sealed(&file).is_err(), "{text:?} {end}");
+            }
+        }
     }
 
     fn staged(host: &Host, new: &Value) -> Staged {

@@ -144,10 +144,11 @@ base = "https://api.kimi.example.test/coding/v1"
     fn bind_account(&self, refresh: &str) {
         let id = hgl_ai_kit::adaptor::stamp::sha256_hex(refresh.as_bytes());
         private_dir(&self.root.join("logins/kimi-a")).unwrap();
-        fs::write(
-            self.root.join("logins/kimi-a/.renewal.account"),
-            format!("0123456789ab\n{id}\n"),
-        )
+        fs::write(self.root.join("logins/kimi-a/.renewal.account"), {
+            let text = format!("0123456789ab\n{id}\n");
+            let hash = hgl_ai_kit::adaptor::stamp::sha256_hex(text.as_bytes());
+            format!("{text}{hash}\n")
+        })
         .unwrap();
     }
 
