@@ -45,7 +45,10 @@ impl Worker {
             // An earlier tester that still runs it ends it, and reads the saved reason then.
             if self.is_beside(id) {
                 self.cancel_beside(h, &d.value).await?;
-                return Ok(Reply::accepted());
+                // One that was let go meanwhile can have begun here without the mark.
+                if self.is_beside(id) {
+                    return Ok(Reply::accepted());
+                }
             }
             // The job may already have committed its own result. Either outcome stands.
             self.end(h, id).await?;

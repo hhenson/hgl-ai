@@ -216,6 +216,8 @@ impl Worker {
         let rebuildable = rebuildable_history(h, r).await?;
         let intake = self.intake.lock().await;
         let ended = r["closed"] == true
+            // One that is asked for from here on changes the revision of the write below.
+            || ends::asked(r)
             || r["replaced"].is_object()
             || cancel::reason(h, r).await?.is_some()
             || in_force::why(h, r, &Value::Null).await?.is_some()

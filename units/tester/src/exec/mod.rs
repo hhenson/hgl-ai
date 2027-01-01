@@ -33,7 +33,8 @@ pub struct Cancel(Arc<Mutex<CancelState>>, Option<Arc<Mutex<CancelState>>>);
 
 /// Asked before each launch. What it gives is held until the child can be stopped. `None`: the
 /// run is over, or this step was stopped.
-type Permit = dyn Fn(&Cancel) -> Option<Box<dyn Send>> + Send + Sync;
+type Permit = dyn Fn(&Cancel) -> Option<Permitted> + Send + Sync;
+pub(crate) type Permitted = Box<dyn Send>;
 
 #[derive(Default)]
 struct CancelState {
@@ -101,7 +102,7 @@ impl Cancel {
 
     pub(crate) fn set_permit(
         &self,
-        permit: impl Fn(&Cancel) -> Option<Box<dyn Send>> + Send + Sync + 'static,
+        permit: impl Fn(&Cancel) -> Option<Permitted> + Send + Sync + 'static,
     ) {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         s.permit = Some(Arc::new(permit));
@@ -109,10 +110,10 @@ impl Cancel {
 
     /// Wait for the permit of the run. `None`: nothing may start. Where the run is over, this
     /// stops its other steps too. Call it with no lock of a `Cancel` held, as it can take long.
-    pub(crate) fn permitted(&self) -> Option<Box<dyn Send>> {
+    pub(crate) fn permitted(&self) -> Option<Permitted> {
         let run = self.1.as_ref().unwrap_or(&self.0);
         let permit = run.lock().unwrap_or_else(|e| e.into_inner()).permit.clone();
-        let held: Option<Box<dyn Send>> = match permit {
+        let held: Option<Permitted> = match permit {
             None => Some(Box::new(())),
             Some(permit) => permit(self),
         };
@@ -122,15 +123,26 @@ impl Cancel {
         held.filter(|_| !self.is_cancelled())
     }
 
-    /// Serialize the final spawn and stop-hook registration with cancellation.
-    /// Do setup before this call and wait for the child only after it returns.
+    /// [`Self::launch_permitted`], for a launch with no setup that takes long.
+    #[cfg(any(windows, test))]
     pub(crate) fn launch<T, E, F: Fn() + Send + 'static>(
         &self,
         start: impl FnOnce() -> Result<(T, F), E>,
     ) -> Result<Option<(T, Hook)>, E> {
-        let Some(_permit) = self.permitted() else {
-            return Ok(None);
-        };
+        match self.permitted() {
+            Some(permit) => self.launch_permitted(permit, start),
+            None => Ok(None),
+        }
+    }
+
+    /// Serialize the final spawn and stop-hook registration with cancellation.
+    /// Do setup before this call and wait for the child only after it returns.
+    /// `_permit` is held up to there.
+    pub(crate) fn launch_permitted<T, E, F: Fn() + Send + 'static>(
+        &self,
+        _permit: Permitted,
+        start: impl FnOnce() -> Result<(T, F), E>,
+    ) -> Result<Option<(T, Hook)>, E> {
         // Always take the build lock first. Both decisions stay fenced until
         // the child is registered, even before the forwarding hook fires.
         let build = self

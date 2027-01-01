@@ -1072,7 +1072,12 @@ impl Worker {
                     worker.retry(h.clone(), "nightly plans".into(), Recovery::Nights);
                 }
             };
-            tokio::join!(worker.restore_requests(&h, Arc::new(known)), nights);
+            let ends = async {
+                if let Err(e) = ends::clear_left(h.as_ref()).await {
+                    tracing::warn!(%e, "ends of earlier runs are left for the next start");
+                }
+            };
+            tokio::join!(worker.restore_requests(&h, Arc::new(known)), nights, ends);
         }));
     }
     async fn recover(&self, h: &dyn Hub, id: &str) -> Result<()> {
@@ -1594,7 +1599,7 @@ impl Worker {
             bail!(reason);
         }
         // The tester that had it was asked to end it, and let it go before it did.
-        ensure!(!ends::asked(h.as_ref(), id).await?, "ended");
+        ensure!(!ends::asked(&d.value), "ended");
         // A peer closed it. The task can be open again, and this run stays over.
         ensure!(d.value["closed"] != true, "ended");
         in_force::check_gate(h.as_ref(), &d.value).await?;
@@ -2033,7 +2038,7 @@ impl Worker {
         let mut started = false;
         let mut result = amend(h, id, |r| {
             let waits = self.current(r) && r["status"] == "queued";
-            ensure!(!waits || r["closed"] != true, "ended");
+            ensure!(!waits || (r["closed"] != true && !ends::asked(r)), "ended");
             started = waits && !*self.quiet.borrow();
             if started {
                 line::clear(r);
@@ -2156,7 +2161,6 @@ impl Worker {
         let replaced = replaced.map(anyhow::Error::msg);
         // Up to the write: what another tester of this host decides comes before or after it.
         let _fence = self.fence_run(&r).await?;
-        let asked = ends::asked(h, id).await?;
         // Order a pending outcome against the coordinator's tombstone.
         // A restarted or retrying run may no longer have a cancellation hook.
         let (_guard, was_closed) = if let Some(t) = task(&r) {
@@ -2168,7 +2172,7 @@ impl Worker {
         let stop = cancel::reason(h, &r).await?;
         let cancelled = r["closed"] == true
             || stop.is_some()
-            || asked
+            || ends::asked(&r)
             || was_closed
             || self
                 .active

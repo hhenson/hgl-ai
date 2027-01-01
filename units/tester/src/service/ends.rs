@@ -1,7 +1,9 @@
 //! An end that reaches a run of the other tester of this host in a roll (hgl-ai#7289).
-//! `doc.tester.end.RUN` asks the tester that has the run to end it. That one watches for
-//! it once it has given the work up, and any tester looks for it before it starts the run
-//! or saves a result. It goes once the run has its final record.
+//! `ending` in the record of the run says that it is to end. Any tester looks for that before
+//! it starts the run or saves a result, and the write itself makes an earlier write of a
+//! result that is still under way fail. `doc.tester.end.RUN` then wakes the tester that has
+//! the run, which watches for it once it has given the work up. It goes once the run has its
+//! final record.
 //!
 //! The fence of a task orders all testers of the host: a closure, a new opening and an
 //! end on one side, the start of a step and the save of a result on the other.
@@ -10,6 +12,8 @@ use crate::lock::FileLock;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+/// In the record of a run: who ends it.
+const ENDING: &str = "ending";
 const ENDS: &str = "doc.tester.end.";
 /// Before the digest of the task in the name of its lock file, beside those of the runs.
 const FENCE: &str = ".task-";
@@ -52,9 +56,9 @@ pub(super) fn sweep(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether the run `id` is to end.
-pub(super) async fn asked(h: &dyn Hub, id: &str) -> Result<bool> {
-    Ok(h.doc_get(&format!("{ENDS}{id}")).await?.is_some())
+/// Whether the run `r` is to end.
+pub(super) fn asked(r: &Value) -> bool {
+    !r[ENDING].is_null()
 }
 
 /// The run `id` has its final record, so nobody has to end it any more.
@@ -69,19 +73,17 @@ pub(super) async fn clear(h: &dyn Hub, id: &str) -> Result<()> {
     }
 }
 
-/// Wait until the run `id` is to end.
-async fn until_asked(h: &dyn Hub, id: &str) -> Result<()> {
-    // Also where the hub has no place for one more watch.
-    if asked(h, id).await? {
-        return Ok(());
-    }
-    let mut docs = h.doc_watch(&format!("{ENDS}{id}")).await?;
-    while let Some(doc) = docs.next().await {
-        if !doc?.is_deleted() {
-            return Ok(());
+/// Remove what is left of ends whose runs have their final record: a tester from before
+/// hgl-ai#7289 does not do it for its own.
+pub(super) async fn clear_left(h: &dyn Hub) -> Result<()> {
+    for name in h.doc_keys(ENDS).await? {
+        let id = name.strip_prefix(ENDS).unwrap_or(&name);
+        let run = h.doc_get(&key(id)).await?;
+        if run.is_some_and(|d| !pending(&d.value)) {
+            clear(h, id).await?;
         }
     }
-    bail!("end watch ended")
+    Ok(())
 }
 
 impl Worker {
@@ -108,8 +110,15 @@ impl Worker {
     /// Ask the tester that has the run `id` to end it. The caller holds its fence. A run
     /// that has its result keeps it.
     async fn ask_end(&self, h: &dyn Hub, id: &str, by: &str) -> Result<()> {
-        let r = get(h, id).await?.value;
-        if !pending(&r) || !self.owns(&r) {
+        let d = amend(h, id, |r| {
+            let owed = pending(r) && self.owns(r) && !asked(r);
+            if owed {
+                r[ENDING] = by.into();
+            }
+            Ok(owed)
+        })
+        .await?;
+        if !pending(&d.value) || !self.owns(&d.value) {
             return Ok(());
         }
         let ask = json!({"id":id,"by":by});
@@ -163,8 +172,8 @@ impl Worker {
             let h = h.clone();
             self.finishing.lock().unwrap().spawn(async move {
                 let ended = async {
-                    while let Err(e) = until_asked(h.as_ref(), &id).await {
-                        tracing::warn!(%id, %e, "reopening watch for an end");
+                    while let Err(e) = visible_run(h.as_ref(), &format!("{ENDS}{id}")).await {
+                        tracing::warn!(%id, %e, "looking again for an end");
                         beside::pause(h.clock().as_ref()).await;
                     }
                 };
@@ -185,7 +194,7 @@ impl Worker {
         let runtime = tokio::runtime::Handle::current();
         cancel.set_permit(move |step| {
             let permit = runtime.block_on(worker.launch_permit(h.as_ref(), &r, step))?;
-            Some(Box::new(permit) as Box<dyn Send>)
+            Some(Box::new(permit) as crate::exec::Permitted)
         });
     }
 
@@ -225,7 +234,7 @@ impl Worker {
     async fn goes_on(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
         let id = field(r, "id")?;
         let now = get(h, id).await?.value;
-        if !pending(&now) || !self.current(&now) || now["closed"] == true || asked(h, id).await? {
+        if !pending(&now) || !self.current(&now) || now["closed"] == true || asked(&now) {
             return Ok(false);
         }
         match task(r) {

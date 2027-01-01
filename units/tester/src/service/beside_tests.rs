@@ -844,7 +844,8 @@ impl Ends {
         self.new.handle(self.h(), &message(&close)).await.unwrap();
     }
     async fn asked(&self) -> bool {
-        ends::asked(self.h(), RUN).await.unwrap()
+        let name = format!("doc.tester.end.{RUN}");
+        self.h().doc_get(&name).await.unwrap().is_some()
     }
     /// The steps end with a pass, whatever they were told.
     async fn pass(&mut self) {
@@ -949,7 +950,7 @@ async fn an_end_waits_for_a_result_that_is_being_saved() {
     let mut ends = Ends::handed_over().await;
     let run = ends.run().await;
     let (new, h) = (ends.new.clone(), ends.site.h.clone());
-    let save = ends.site.p.hub.gate(&format!("get:doc.tester.end.{RUN}"));
+    let save = ends.site.p.hub.gate(&format!("put:{}", key(RUN)));
     let end = async {
         save.reached().await;
         let mut ask = std::pin::pin!(new.cancel_beside(h.as_ref(), &run));
@@ -1116,4 +1117,95 @@ async fn a_launch_asks_whether_the_run_goes_on() {
     assert!(!launch().await.unwrap());
     assert!(run.is_cancelled());
     ends.stop().await;
+}
+
+/// The setup of a step has a time limit, so the permit from before it is all that it needs.
+#[test]
+fn a_permit_is_asked_for_once_and_held_until_the_step_can_be_stopped() {
+    let run = Cancel::default();
+    let fence = Arc::new(());
+    let (asks, held) = (Arc::new(Mutex::new(0)), fence.clone());
+    let count = asks.clone();
+    run.set_permit(move |_| {
+        *count.lock().unwrap() += 1;
+        Some(Box::new(held.clone()))
+    });
+    let free = Arc::strong_count(&fence);
+    let step = Cancel::default().for_worker(&run);
+    let permit = step.permitted().unwrap();
+    let started = step.launch_permitted(permit, || {
+        assert_eq!(Arc::strong_count(&fence), free + 1);
+        Ok::<_, ()>(((), || {}))
+    });
+    assert!(started.unwrap().is_some());
+    assert_eq!(
+        (*asks.lock().unwrap(), Arc::strong_count(&fence)),
+        (1, free)
+    );
+
+    let permit = step.permitted().unwrap();
+    run.cancel();
+    let started = step.launch_permitted(permit, || Ok::<_, ()>(((), || {})));
+    assert!(started.unwrap().is_none());
+    assert_eq!(Arc::strong_count(&fence), free);
+}
+
+/// The hub can still have a write whose sender got no answer and has let the fence go.
+#[tokio::test(start_paused = true)]
+async fn a_pass_that_lands_after_an_end_is_refused() {
+    for by in ALL {
+        let mut ends = Ends::handed_over().await;
+        let mut late = get(ends.h(), RUN).await.unwrap();
+        late.value["status"] = "pass".into();
+        ends.tell(by).await;
+        let written = ends.h().doc_update(&late.name, late.value, late.revision);
+        let refused = written.await.unwrap_err();
+        assert!(matches!(refused, HubError::Conflict { .. }), "{refused}");
+        ends.pass().await;
+        ends.is_over(by).await;
+        ends.stop().await;
+    }
+}
+
+/// The mark alone ends the run where the tester died before it could wake the other one.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_was_cut_short_holds_and_is_completed_by_the_next_try() {
+    let mut ends = Ends::handed_over().await;
+    let run = ends.run().await;
+    ends.site.p.hub.cut(&format!("doc.tester.end.{RUN}"), 0);
+    let ask = ends.new.cancel_beside(ends.h(), &run).await;
+    ask.unwrap_err();
+    assert!(!ends.asked().await);
+    assert!(!ends.launches().await);
+    ends.new.cancel_beside(ends.h(), &run).await.unwrap();
+    assert!(ends.asked().await);
+    cancelled(&ends.cancel).await;
+    ends.pass().await;
+    ends.is_over(By::End).await;
+    ends.stop().await;
+}
+
+/// An old tester from before hgl-ai#7289 leaves the document, and the one that wrote it can
+/// be gone by then.
+#[tokio::test(start_paused = true)]
+async fn a_start_removes_the_ends_of_runs_that_are_over() {
+    for over in [true, false] {
+        let mut ends = Ends::handed_over().await;
+        ends.tell(By::End).await;
+        ends.new.shutdown().await;
+        if over {
+            let pass = |r: &mut Value| {
+                r["status"] = "pass".into();
+                r["published"] = true.into();
+                Ok(true)
+            };
+            amend(ends.h(), RUN, pass).await.unwrap();
+            drop(ends.held.take());
+        }
+        ends.new = Worker::new(ends.site.lane());
+        ends.new.start(ends.site.h.clone()).await.unwrap();
+        ends.new.finish_discovery().await;
+        assert_eq!(ends.asked().await, !over);
+        ends.stop().await;
+    }
 }

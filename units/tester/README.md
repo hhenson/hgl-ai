@@ -376,6 +376,9 @@ past their preparation. It keeps the file of each such run, `logs.live/<run>` be
 A `cancel` of the lander, `override end` and the end of a task reach such a run through
 `doc.tester.end.RUN`. The new tester writes it, and the old one watches for it from when it
 gives the work up. It then stops the steps, saves the run as not run and removes the document.
+`ending` in the run's own record is written first. It makes a result that is still being written
+fail. It also holds where the document is not written or the host goes away, and keeps a placed
+Ready from being built again. A start removes the documents of runs that are over.
 
 - `cancel` is answered at once. `override end` is answered once the run has ended: until then
   the kit gives the request again, and other requests go on. A version from before hgl-ai#7289
@@ -389,7 +392,8 @@ gives the work up. It then stops the steps, saves the run as not run and removes
   before the task. So after any of these no step of the run starts and no pass is saved, also
   once the task is open again.
 - After it gave the work up, the old tester asks the hub before each step whether the run goes
-  on. While the hub is away, such a step waits. Steps that run go on.
+  on, and before the time of the step counts. While the hub is away, such
+  a step waits. Steps that run go on.
 
 The old tester keeps the lock to its end, as before, where one of these is so:
 

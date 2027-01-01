@@ -124,6 +124,7 @@ pub(super) async fn settle(worker: &Worker, h: &dyn Hub, r: &Value) -> Result<()
         "closed",
         "opening",
         "ended_by",
+        "ending",
         "kept",
         "retry_request",
         "automatic_retry",
