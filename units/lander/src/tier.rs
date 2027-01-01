@@ -4,6 +4,7 @@ use crate::{
     evidence::{Passed, Target, carry},
     git::{full_head, parse_ls_remote_head},
     landing::{MAIN, MARK, Remotes, Stage, landing_ref, pull_ref},
+    redact::redact,
     risk, schema, standing,
 };
 use anyhow::{Context, Result, ensure};
@@ -37,6 +38,32 @@ pub struct Assessment {
     pub review_receipt: bool,
     pub bar: Option<Bar>,
 }
+
+/// A PR label can close this gap. Other errors may prevent the comparison itself.
+#[derive(Debug, Clone)]
+pub(crate) struct Shortfall {
+    pub minimum: u8,
+    pub actual: Option<u8>,
+    /// What raised the minimum, from [tier3_causes].
+    pub causes: Vec<String>,
+}
+
+impl std::fmt::Display for Shortfall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let minimum = self.minimum;
+        let said = match self.actual {
+            Some(tier) => format!("PR tier {tier} below minimum {minimum}"),
+            None => format!("missing PR tier (minimum {minimum})"),
+        };
+        // The coordinator's own tier is enough then, and is still to come.
+        if self.actual.is_none() && self.causes.is_empty() {
+            return f.write_str(&said);
+        }
+        f.write_str(&below(said, minimum, &self.causes))
+    }
+}
+
+impl std::error::Error for Shortfall {}
 
 #[derive(Deserialize)]
 struct Tier {
@@ -88,6 +115,55 @@ fn highest_tier(labels: &[String]) -> Option<u8> {
     TIER_LABELS
         .into_iter()
         .find_map(|(tier, name)| has_label(labels, name).then_some(tier))
+}
+
+/// `said`, the label that is enough and what raised the minimum. The label comes
+/// first and a cause is named whole or counted, so the limit of a line hides neither.
+fn below(said: String, minimum: u8, causes: &[String]) -> String {
+    let mut said = format!("{said}: add tier-{minimum} to the PR");
+    if causes.is_empty() {
+        return said + ". No change needs less";
+    }
+    said += ", or clear each cause: ";
+    for (i, cause) in causes.iter().enumerate() {
+        let sep = if i == 0 { "" } else { "; " };
+        let left = causes.len() - i;
+        // Room for the count of those after this one. The last one needs none.
+        let count = if left == 1 {
+            0
+        } else {
+            format!("; {left} more").len()
+        };
+        if said.len() + sep.len() + cause.len() + count > standing::LINE {
+            return format!("{said}{sep}{left} more");
+        }
+        said += sep;
+        said += cause;
+    }
+    said
+}
+
+/// A path in printable ASCII, and of a long one both ends. It is masked while it is
+/// whole, as half a secret has no shape. No escape is cut.
+fn shown(path: &str) -> String {
+    fn within(mut room: usize) -> impl FnMut(&&String) -> bool {
+        move |part| {
+            let left = room.checked_sub(part.len());
+            room = left.unwrap_or(0);
+            left.is_some()
+        }
+    }
+    let parts: Vec<String> = redact(path)
+        .chars()
+        .map(|c| c.escape_default().to_string())
+        .collect();
+    if parts.iter().map(String::len).sum::<usize>() <= 120 {
+        return parts.concat();
+    }
+    let start: Vec<_> = parts.iter().take_while(within(60)).cloned().collect();
+    let mut end: Vec<_> = parts.iter().rev().take_while(within(57)).cloned().collect();
+    end.reverse();
+    format!("{}...{}", start.concat(), end.concat())
 }
 
 pub(crate) fn owner_questions(settings: &Value, repo: &str, labels: &Labels) -> Result<()> {
@@ -148,17 +224,14 @@ impl Gate {
             "invalid or conflicting task risk"
         );
         // Git can count lines but coordinator cannot. Even a small bug stays at 2.
-        let high = risk == "sensitive"
-            || [&labels.issue, &labels.pr]
-                .into_iter()
-                .chain(&labels.closing)
-                .any(|s| s.high)
-            || touches(files, tier3_paths);
-        let floor = if high { 3 } else { 2 };
-        let minimum = floor.max(highest_tier(issue).unwrap_or(0));
-        let tier =
-            highest_tier(pr).with_context(|| format!("missing PR tier (minimum {minimum})"))?;
-        ensure!(tier >= minimum, "PR tier {tier} below minimum {minimum}");
+        let causes = tier3_causes(&risk, files, tier3_paths, labels);
+        let minimum = if causes.is_empty() { 2 } else { 3 };
+        let actual = highest_tier(pr);
+        let tier = actual.filter(|tier| *tier >= minimum).ok_or(Shortfall {
+            minimum,
+            actual,
+            causes,
+        })?;
         let bar = (self.owner_bar
             && (self.bar == Bar::Owner
                 || self.signoff_paths.is_empty()
@@ -177,6 +250,43 @@ impl Gate {
             bar,
         })
     }
+}
+
+/// Each fact that raises the minimum to 3, and what ends it. With none it is 2.
+fn tier3_causes(
+    risk: &str,
+    files: &BTreeSet<String>,
+    tier3_paths: &[String],
+    labels: &Labels,
+) -> Vec<String> {
+    let mut causes = Vec::new();
+    let task = &labels.task;
+    for prefix in tier3_paths {
+        let mut under = files.iter().filter(|path| path.starts_with(prefix));
+        let Some(path) = under.next() else { continue };
+        let (more, them) = match under.count() {
+            0 => (String::new(), "it"),
+            n => (format!(" and {n} more"), "them"),
+        };
+        causes.push(format!(
+            "{}{more} in tier3_paths ({}), until the change leaves {them} out",
+            shown(path),
+            shown(prefix)
+        ));
+    }
+    if risk == "sensitive" {
+        causes.push(format!(
+            "risk:sensitive on task {task}, until its risk is another"
+        ));
+    }
+    if highest_tier(&labels.issue.current) == Some(3) {
+        causes.push(format!("tier-3 on task {task}, until it is removed"));
+    }
+    let all = [&labels.issue, &labels.pr]
+        .into_iter()
+        .chain(&labels.closing);
+    causes.extend(all.filter_map(|s| s.high.clone()));
+    causes
 }
 
 // Matched as in units/forge/src/adaptor/ready.rs, Assignment::owns. The scope is the

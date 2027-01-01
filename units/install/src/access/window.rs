@@ -174,10 +174,21 @@ impl Request {
                     "landing-attempt.v1",
                     "landing-attempt.v2",
                     "landing-attempt.v4",
+                    "landing-attempt.v5",
                     "landing-attempt.v6",
                     "landing-attempt.v7",
+                    "landing-attempt.v8",
+                    "landing-attempt.v9",
                 ];
-                known.iter().any(|id| crate::reader::accepts(id, s))
+                known.iter().any(|id| {
+                    // The schema of v9 leaves it to its reader to count the one member.
+                    let one = || {
+                        s["land"]["members"]
+                            .as_array()
+                            .is_some_and(|m| m.len() == 1)
+                    };
+                    crate::reader::accepts(id, s) && (*id != "landing-attempt.v9" || one())
+                })
             })
             .context("v3's mark states no attempt that this version knows")?;
         Ok(Some(Mark {
@@ -544,6 +555,15 @@ mod tests {
     fn scoped_marks_are_landings() {
         let (_dir, forge, r) = setup();
         for text in [
+            include_str!(
+                "../../../../contracts/lander/landing-attempt.v5.examples/ok/flow-with-waiver.json"
+            ),
+            include_str!(
+                "../../../../contracts/lander/landing-attempt.v5.examples/ok/train-tested-waiver.json"
+            ),
+            include_str!(
+                "../../../../contracts/lander/landing-attempt.v5.examples/ok/units-gate.json"
+            ),
             include_str!("../../../../contracts/lander/landing-attempt.v6.examples/ok/rules.json"),
             include_str!("../../../../contracts/lander/landing-attempt.v7.examples/ok/train.json"),
             include_str!("../../../../contracts/lander/landing-attempt.v7.examples/ok/units.json"),
@@ -553,6 +573,15 @@ mod tests {
             include_str!(
                 "../../../../contracts/lander/landing-attempt.v7.examples/ok/waive-gate.json"
             ),
+            include_str!(
+                "../../../../contracts/lander/landing-attempt.v8.examples/ok/build-only.json"
+            ),
+            include_str!(
+                "../../../../contracts/lander/landing-attempt.v8.examples/ok/later-rules.json"
+            ),
+            include_str!(
+                "../../../../contracts/lander/landing-attempt.v9.examples/ok/one-member.json"
+            ),
         ] {
             let attempt: Value = serde_json::from_str(text).unwrap();
             forge.mark.replace(attempt.clone());
@@ -561,13 +590,57 @@ mod tests {
             assert_eq!(mark.receiver, attempt["receiver"].as_str().unwrap());
             assert!(mark.lands);
 
-            forge.mark.borrow_mut()["v"] = json!(8);
+            forge.mark.borrow_mut()["v"] = json!(10);
             assert!(step(&forge, &r).unwrap_err().contains("states no attempt"));
             forge.mark.replace(attempt);
             forge.mark.borrow_mut()["land"]
                 .as_object_mut()
                 .unwrap()
                 .remove("repo");
+            assert!(step(&forge, &r).unwrap_err().contains("states no attempt"));
+        }
+    }
+
+    #[test]
+    fn a_scoped_group_of_one_has_one_member_and_no_other_proof() {
+        let (_dir, forge, r) = setup();
+        let good = include_str!(
+            "../../../../contracts/lander/landing-attempt.v9.examples/ok/one-member.json"
+        );
+        let good: Value = serde_json::from_str(good).unwrap();
+        // JSON constants compare numbers by value, as in the kit.
+        let mut float = good.clone();
+        float["v"] = json!(9.0);
+        forge.mark.replace(float);
+        assert!(step(&forge, &r).unwrap().mark.unwrap().lands);
+
+        let mut unknown = good;
+        unknown["v"] = json!(10);
+        let mut refused = vec![unknown];
+        for text in [
+            include_str!(
+                "../../../../contracts/lander/landing-attempt.v9.examples/bad/compile-proof.json"
+            ),
+            include_str!(
+                "../../../../contracts/lander/landing-attempt.v9.examples/bad/empty-members.json"
+            ),
+            include_str!(
+                "../../../../contracts/lander/landing-attempt.v9.examples/bad/explicit-gate.json"
+            ),
+            include_str!(
+                "../../../../contracts/lander/landing-attempt.v9.examples/bad/no-task.json"
+            ),
+            include_str!(
+                "../../../../contracts/lander/landing-attempt.v9.examples/bad/unit-mode.json"
+            ),
+            include_str!(
+                "../../../../contracts/lander/landing-attempt.v9.examples/reader-bad/two-members.json"
+            ),
+        ] {
+            refused.push(serde_json::from_str(text).unwrap());
+        }
+        for mark in refused {
+            forge.mark.replace(mark);
             assert!(step(&forge, &r).unwrap_err().contains("states no attempt"));
         }
     }

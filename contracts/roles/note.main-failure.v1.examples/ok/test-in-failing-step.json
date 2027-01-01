@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "note-main-failure-50da28cb8f484d79da21773279b10d54c2a3fb9423e38d12c3f29aa4c627d2a4",
+    "kind": "note.main-failure",
+    "v": 1,
+    "time": "20261231T213001Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "head": "2222222222222222222222222222222222222222",
+      "step": "main-failure-50da28cb8f484d79da21773279b10d54c2a3fb9423e38d12c3f29aa4c627d2a4"
+    },
+    "to": "controller"
+  },
+  "body": {
+    "text": "[coord] Main failed: demo at 2222222222222222222222222222222222222222, unit cli, linux-x86_64, test run 20261231-210000-bb0013.\n- Step unit. Failing since 1111111111111111111111111111111111111111. Last known pass on 000000000000000000000000000000000000000a.\n  - Test parse::tabs. Last known pass on 1111111111111111111111111111111111111111.\n"
+  }
+}

@@ -4,6 +4,7 @@ use super::*;
 use crate::{config::Peer, examples::Examples};
 use hgl_ai_kit::{State, testing::player::Player};
 
+mod fixed;
 mod gates;
 mod intents;
 mod kept;
@@ -324,9 +325,15 @@ async fn only_the_owner_ends_replaces_or_finishes_a_run() {
     w.finish(h.as_ref(), OLD, &Err(anyhow::anyhow!("ended")))
         .await
         .unwrap();
-    w.run_job(h.clone(), OLD, &Cancel::default(), &Default::default())
-        .await
-        .unwrap();
+    w.run_job(
+        h.clone(),
+        OLD,
+        &Cancel::default(),
+        &Default::default(),
+        &mut None,
+    )
+    .await
+    .unwrap();
     assert_eq!(two.p.hub.writes().len(), writes);
     assert!(two.p.hub.stored().is_empty());
 }
@@ -2169,7 +2176,10 @@ async fn a_lost_queue_read_rechecks_the_owner_before_launch() {
     cut.fail_next_read(&key(OLD));
     let cancel = Cancel::default();
     let begun = AtomicBool::new(false);
-    let job = tester.jobs.run_job(cut.clone(), OLD, &cancel, &begun);
+    let mut held = None;
+    let job = tester
+        .jobs
+        .run_job(cut.clone(), OLD, &cancel, &begun, &mut held);
     tokio::pin!(job);
     assert!(futures::poll!(&mut job).is_pending());
     amend(h.as_ref(), OLD, |r| {

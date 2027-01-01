@@ -33,6 +33,8 @@ pub(crate) struct Answer {
     /// The request whose ask this is about.
     pub request: Option<String>,
     pub what: What,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_tier: Option<u8>,
 }
 
 impl Answer {
@@ -225,6 +227,10 @@ pub(crate) fn read(m: &Message) -> Result<Option<Answer>> {
         seq: m.place.seq,
         origin: None,
         request,
+        minimum_tier: matches!(what, What::Status(..))
+            .then(|| b["minimum_tier"].as_u64())
+            .flatten()
+            .and_then(|tier| u8::try_from(tier).ok()),
         what,
     }))
 }

@@ -506,7 +506,7 @@ async fn a_follower_shows_the_second_preparation_after_a_failed_leader() {
         .hold_phase(&site.script.make, SECOND, async { drop(busy) })
         .await;
     let preparing = site.saved(SECOND).await;
-    assert_eq!(preparing["phase"], "prepare");
+    assert_eq!(preparing["phase"], "prepare: checkout");
     assert!(preparing["reason"].is_null() && preparing["queue_position"].is_null());
     drop(go);
     assert_eq!(site.ended(SECOND).await["status"], "pass");
@@ -1290,7 +1290,7 @@ async fn an_end_frees_the_checkout_only_after_the_step_of_a_job_that_has_just_st
 async fn overall_limit_ends_prepare_and_pack_even_with_live_host_beats() {
     use hgl_ai_kit::Clock as _;
     for (phase, step) in [
-        ("prepare", "lint"),
+        ("prepare: checkout", "lint"),
         ("pack", "lint"),
         ("pack", "pack"),
         ("cleanup", "lint"),
@@ -1299,7 +1299,7 @@ async fn overall_limit_ends_prepare_and_pack_even_with_live_host_beats() {
         let (entered, up) = oneshot::channel();
         let (go, resume) = mpsc::channel::<()>();
         let wait = match phase {
-            "prepare" => &site.script.make,
+            "prepare: checkout" => &site.script.make,
             "pack" => &site.script.pack,
             _ => &site.script.free,
         };
@@ -2027,7 +2027,7 @@ async fn a_lost_job_is_ended_once_and_releases_its_active_entry() {
     let ended = site.ended(FIRST).await;
     assert_eq!(
         ended["reason"],
-        "builder host fault: build job panicked during prepare"
+        "builder host fault: build job panicked during prepare: checkout"
     );
     site.worker.drained().await;
     assert_eq!(site.worker.slots.available_permits(), 1);
@@ -3959,5 +3959,42 @@ async fn the_lane_passes_the_checks_proof_base_only_to_proof_compile() {
             [vec![expected.to_owned()]],
             "{purpose}"
         );
+    }
+}
+
+/// hgl-ai#7851: a person reads it in the record. No other build has it, and no event.
+#[tokio::test(start_paused = true)]
+async fn only_the_record_of_an_artifact_names_the_kit_of_its_landed_commit() {
+    use crate::unit::HOME;
+
+    for purpose in ["ready", "artifact"] {
+        let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+        let mut ask = site.ask(FIRST);
+        if purpose == "artifact" {
+            site.script.tree.lock().unwrap().checkout["key"] =
+                format!("host-a={HOME}={}", crate::lane::FIRST_POOL_TREE).into();
+            let body = json!({"id":FIRST,"repo":HOME,"unit":"demo","head":HEAD,
+                "purpose":purpose,"platform":"linux","arch":site.worker.lane.arch});
+            let asked = json!({"event":{"body":body}});
+            ask = site.worker.initial(site.h.as_ref(), FIRST, asked);
+        }
+        site.worker.submit(site.h.clone(), ask).await.unwrap();
+        let row = site.ended(FIRST).await;
+        site.worker.drained().await;
+        assert_eq!(row["status"], "pass", "{row}");
+        let kit = json!({"commit":crate::lane::scripted::MAIN,"time":"20261216T093012Z"});
+        let expected = if purpose == "artifact" {
+            kit
+        } else {
+            Value::Null
+        };
+        assert_eq!(row["kit"], expected, "{row}");
+        let errors = Contracts::built()
+            .unwrap()
+            .check_value("doc.builder.build.v2", &row);
+        assert!(errors.iter().all(|e| !e.contains("kit")), "{errors:?}");
+        let sent = site.memory.stored();
+        let built = sent.iter().find(|s| s.subject == BUILT).unwrap();
+        assert!(built.decode().unwrap().body["kit"].is_null());
     }
 }

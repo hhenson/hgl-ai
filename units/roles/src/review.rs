@@ -360,9 +360,16 @@ fn matches_any(patterns: &Value, text: &str) -> bool {
         .any(|pattern| hgl_ai_kit::glob(pattern, text))
 }
 
+/// The paths of the rules that can apply to a task.
+struct Paths<'a> {
+    stages: Vec<&'a [Value]>,
+    /// Whether one of these rules goes by labels that are not known.
+    by_labels: bool,
+}
+
 /// Keep the first matching rule and earlier rules that might match. The
 /// coordinator has the complete author history when it assigns reviewers.
-fn review_paths<'a>(rules: &'a Value, task: &ReviewTask<'_>) -> Result<Option<Vec<&'a [Value]>>> {
+fn review_paths<'a>(rules: &'a Value, task: &ReviewTask<'_>) -> Result<Option<Paths<'a>>> {
     let ReviewTask {
         repo,
         class,
@@ -388,10 +395,13 @@ fn review_paths<'a>(rules: &'a Value, task: &ReviewTask<'_>) -> Result<Option<Ve
         .then(|| grade.to_ascii_lowercase())
     });
     let mut paths = Vec::new();
+    let mut by_labels = false;
     'rows: for row in rows {
         let when = &row["when"];
         let mut uncertain =
             when.get("authors_within").is_some() || when.get("authors_include").is_some();
+        let unlabelled =
+            labels.is_none() && (when.get("labels").is_some() || when.get("risk").is_some());
         for (key, fact) in [
             ("repo", Some(repo)),
             ("class", class),
@@ -401,7 +411,7 @@ fn review_paths<'a>(rules: &'a Value, task: &ReviewTask<'_>) -> Result<Option<Ve
                 match fact {
                     Some(text) if !matches_any(patterns, text) => continue 'rows,
                     Some(_) => {}
-                    None if key == "risk" && labels.is_none() => uncertain = true,
+                    None if key == "risk" && unlabelled => uncertain = true,
                     None => {
                         uncertain |= !patterns
                             .as_array()
@@ -424,6 +434,7 @@ fn review_paths<'a>(rules: &'a Value, task: &ReviewTask<'_>) -> Result<Option<Ve
                 None => uncertain = true,
             }
         }
+        by_labels |= unlabelled;
         for path in row["path"].as_array().context("review rule has no paths")? {
             let stages = path["stage"]
                 .as_array()
@@ -439,18 +450,16 @@ fn review_paths<'a>(rules: &'a Value, task: &ReviewTask<'_>) -> Result<Option<Ve
         !paths.is_empty(),
         "no review policy path applies to the task"
     );
-    Ok(Some(paths))
+    Ok(Some(Paths {
+        stages: paths,
+        by_labels,
+    }))
 }
 
-pub(crate) fn needs_review_labels(rules: &Value) -> bool {
-    rules["review"]["rule"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|rule| {
-            let when = &rule["when"];
-            when.get("labels").is_some() || when.get("risk").is_some()
-        })
+/// Whether labels that `task` does not have could choose another path for it. A rule that
+/// cannot apply to it, or comes after the first one that surely does, needs none.
+pub(crate) fn needs_review_labels(rules: &Value, task: &ReviewTask<'_>) -> Result<bool> {
+    Ok(review_paths(rules, task)?.is_some_and(|paths| paths.by_labels))
 }
 
 /// Ready precedes the coordinator's choice of binding. A path fits if every
@@ -469,7 +478,7 @@ pub(crate) fn ready_limits(
     let mix = rules["mix"].as_array().map_or(&[][..], Vec::as_slice);
     let mut stages = Vec::new();
     if let Some(paths) = paths {
-        for path in paths {
+        for path in paths.stages {
             let mut offers = Vec::new();
             for (index, stage) in path.iter().enumerate() {
                 let id = stage["id"].as_str().context("review stage has no id")?;
@@ -761,19 +770,40 @@ impl ReviewLimits {
     }
 }
 
+/// The limits of the review could not be checked now. It says nothing of the change's size.
+#[derive(Debug)]
+pub(crate) struct Unchecked(String);
+
+impl Unchecked {
+    fn of(why: impl Into<anyhow::Error>) -> Self {
+        Self(format!("{:#}", why.into()))
+    }
+}
+
+impl std::fmt::Display for Unchecked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unchecked {}
+
+/// Whether a reviewer can take the whole diff. Where the rules, the task's state or main
+/// could not be read the error is [`Unchecked`].
 pub(crate) async fn check_review_size(
     trees: &Trees,
     head: &str,
     limits: Result<ReviewLimits>,
     control: &mut crate::soft_limit::Control<'_>,
 ) -> Result<()> {
-    let limits = limits?;
+    let limits = limits.map_err(Unchecked::of)?;
     if limits.paths.is_empty() {
         return Ok(());
     }
     ensure!(control.ended().is_none(), "ended before Ready");
-    let main = control.step(trees.main_tip()).await?;
+    let main = control.step(trees.main_tip()).await;
     ensure!(control.ended().is_none(), "ended before Ready");
+    let main = main.map_err(Unchecked::of)?;
     let merged = Scope::merged_tree(trees, &main, head)?;
     let to = merged.as_ref().map_or(head, |(tree, _)| tree);
     let patch = diff(trees, &main, to, merged.is_none())?;
@@ -1656,12 +1686,27 @@ mod tests {
         let paths = review_paths(&rules, &test_review_task(None))
             .unwrap()
             .unwrap();
-        assert_eq!(paths.len(), 2);
+        assert_eq!(paths.stages.len(), 2);
         let paths = review_paths(&rules, &test_review_task(Some(&[])))
             .unwrap()
             .unwrap();
-        assert_eq!(paths.len(), 1);
-        assert_eq!(paths[0][0]["id"], "unknown");
+        assert_eq!(paths.stages.len(), 1);
+        assert_eq!(paths.stages[0][0]["id"], "unknown");
+
+        // Only a rule that can apply before the first sure one makes the labels matter.
+        let path = json!([{"stage":[{"id":"review"}]}]);
+        let needs = |when: [Value; 2]| {
+            let rule = when.map(|when| json!({"when":when,"path":path}));
+            let rules = json!({"review":{"rule":rule}});
+            needs_review_labels(&rules, &test_review_task(None)).unwrap()
+        };
+        let risk = || json!({"risk":["sensitive"]});
+        let label = || json!({"labels":["unit:*"]});
+        let sure = || json!({"repo":["demo"]});
+        let foreign = json!({"repo":["other"],"risk":["sensitive"],"labels":["unit:*"]});
+        let unsure = json!({"authors_within":["claude"]});
+        assert!(!needs([sure(), risk()]) && !needs([foreign, sure()]));
+        assert!(needs([risk(), sure()]) && needs([label(), sure()]) && needs([unsure, risk()]));
     }
 
     #[test]

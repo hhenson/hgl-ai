@@ -183,7 +183,7 @@ impl Lane {
         programs: &[Landed],
         cancel: &Cancel,
     ) -> Result<Prepared> {
-        self.prepare_as(record, programs, cancel, false)
+        self.prepare_as(record, programs, cancel, false, &|_| ())
     }
 
     pub(crate) fn prepare_as(
@@ -192,6 +192,7 @@ impl Lane {
         programs: &[Landed],
         cancel: &Cancel,
         reader: bool,
+        told: Told<'_>,
     ) -> Result<Prepared> {
         let packed = Value::Null;
         let b = request::asked_body(&record["asked"]);
@@ -215,6 +216,7 @@ impl Lane {
                 taken => taken?,
             }
         };
+        told("prepare: input");
         let mut meta = Meta {
             slot: Some(slot),
             slot_reason,
@@ -267,14 +269,28 @@ impl Lane {
             .transpose()?;
         let train = if let Some(judge) = judge.as_ref().filter(|_| proof) {
             let tip = (purpose == "gate" && sha == head).then_some((head, meta.issue));
-            self.check_target(&ws, (unit, purpose), main, &tree, judge, tip)?
+            self.check_target(
+                &ws,
+                (unit, purpose),
+                (main, &tree),
+                judge,
+                tip,
+                (cancel, told),
+            )?
         } else {
             false
         };
+        told("prepare: recipe");
         let version = self.version(&ws.src, &crate::unit::dir(unit))?;
         let files = (purpose == "artifact")
             .then(|| self.landed_files(&ws.src, unit, head))
             .transpose()?;
+        // Of the artifacts that are compiled with this repository's kit. It is no input of the
+        // work: a person reads it.
+        let kit = stamped(repo, purpose)
+            .then(|| crate::history::kit_at(head, |args| self.git(&ws.src, args)))
+            .transpose()?
+            .flatten();
         let package = crate::unit::package(unit);
         let reviewed = if self.planned_by_main(&ws.src, repo, unit, main)? {
             let plan = self.reviewed(&ws.src, repo, unit, main, true)?;
@@ -356,9 +372,11 @@ impl Lane {
                 "the recipe is not the one that the former builder of this build used"
             );
         }
-        if proof {
+        if proof && !pins.is_empty() {
+            told("prepare: pinned repositories");
             self.pins_landed(&ws, &pins, cancel)?;
         }
+        told("prepare: plan");
         let eligible = matches!(purpose, "artifact" | "release" | "gate" | "ready");
         let current_recipe = eligible
             && pins.is_empty()
@@ -668,6 +686,7 @@ impl Lane {
             version,
             stamp,
             files,
+            kit,
             packed,
             whole,
             reviewed,
