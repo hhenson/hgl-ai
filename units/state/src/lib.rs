@@ -2092,28 +2092,40 @@ pub struct Projector(Arc<Inner>);
 struct Inner {
     slot: Mutex<Option<Picture>>,
     reading: Reading,
-    every: saved::Every,
+    /// When the last save ended, also one that failed.
+    saved_at: std::sync::Mutex<Option<hgl_ai_kit::Time>>,
     policy: std::sync::Mutex<(Option<Policy>, bool)>,
     // What came of the event that was handled before the service took it.
     ahead: std::sync::Mutex<Option<(Place, String, Handled)>>,
 }
 
 impl Projector {
-    /// Save the picture after each `events` more, in place of the usual number.
+    /// Save the picture after each `events` more, however soon that is, in place of the
+    /// usual number and time. The rules go before both.
     pub fn saving_every(events: u64) -> Self {
+        Self::saving(Reading::default(), events)
+    }
+
+    fn saving(mut reading: Reading, events: u64) -> Self {
+        reading.policy.save_events = events;
+        reading.policy.save_minutes = 0;
         Self(Arc::new(Inner {
-            every: saved::Every(events),
+            reading,
             ..Default::default()
         }))
     }
 
+    /// Save a picture of at most `bytes` with its points, in place of the usual number. The
+    /// rules go before it.
+    pub fn within(mut self, bytes: u64) -> Self {
+        let inner = Arc::get_mut(&mut self.0).expect("a new projector is not shared");
+        inner.reading.policy.picture_bytes = bytes;
+        self
+    }
+
     /// As [`Projector::saving_every`], for a build whose fold is named `fold`.
     pub fn saving_as(fold: &str, events: u64) -> Self {
-        Self(Arc::new(Inner {
-            every: saved::Every(events),
-            reading: Reading::of(saved::Fold(fold.into())),
-            ..Default::default()
-        }))
+        Self::saving(Reading::of(saved::Fold(fold.into())), events)
     }
 
     /// With the settings of the service: the durations that `doc.state.usual` shows,
@@ -2235,14 +2247,32 @@ impl Projector {
         Ok(())
     }
 
+    /// Whether a save may begin, for `picture` that has a reason for one or `first`. Each
+    /// writes what changed, so they keep a time apart. The first of a process waits for
+    /// nothing: a start that read much must not do that again.
+    fn is_due(&self, hub: &dyn Hub, picture: &Picture, first: bool, reading: &Reading) -> bool {
+        let policy = reading.policy;
+        let enough = picture.entries >= picture.saved + policy.save_events;
+        let apart = chrono::Duration::minutes(policy.save_minutes as i64);
+        (first || picture.resave || enough)
+            && self
+                .saved_at()
+                .is_none_or(|at| hub.clock().now() >= at + apart)
+    }
+    fn saved_at(&self) -> std::sync::MutexGuard<'_, Option<hgl_ai_kit::Time>> {
+        let at = self.0.saved_at.lock();
+        at.unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     // A picture that is not saved costs time at the next start, and no more.
     async fn save(&self, hub: &dyn Hub, picture: &mut Picture, reading: &Reading) {
-        let due = picture.resave || picture.entries >= picture.saved + self.0.every.0;
+        let due = self.is_due(hub, picture, false, reading);
         self.0.reading.unsettled(picture.unsettled.filter(|_| due));
         if !due || picture.unsettled.is_some() {
             return;
         }
         let failed = saved::save(hub, picture, reading).await.err();
+        *self.saved_at() = Some(hub.clock().now());
         // Also after a failure: the next try is as many events later.
         picture.saved = picture.entries;
         if failed.is_none() {

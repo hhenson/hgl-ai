@@ -14,6 +14,7 @@ pub struct RejectOnce {
     reads: Arc<Mutex<Vec<String>>>,
     removal: Mutex<Option<(String, Arc<Held>)>>,
     write: Mutex<Option<(String, Arc<Held>)>>,
+    text: Mutex<Option<(String, Arc<Held>)>>,
     read: Mutex<Option<(String, Arc<Held>)>>,
     answer: Mutex<Option<(String, Arc<Held>)>>,
     consumer: Mutex<Option<(String, Arc<Held>)>>,
@@ -41,6 +42,7 @@ impl RejectOnce {
             consumer: Mutex::default(),
             requests: Mutex::default(),
             write: Mutex::default(),
+            text: Mutex::default(),
             read: Mutex::default(),
             answer: Mutex::default(),
             always: Mutex::default(),
@@ -73,6 +75,13 @@ impl RejectOnce {
     pub fn hold_write(&self, name: &str) -> Arc<Held> {
         let held = Arc::<Held>::default();
         *self.write.lock().unwrap() = Some((name.into(), held.clone()));
+        held
+    }
+
+    /// As [`Self::hold_write`], for a slot `name` of a saved picture: the next text in it.
+    pub fn hold_text(&self, name: &str) -> Arc<Held> {
+        let held = Arc::<Held>::default();
+        *self.text.lock().unwrap() = Some((name.into(), held.clone()));
         held
     }
 
@@ -233,7 +242,11 @@ impl Hub for RejectOnce {
     }
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
         self.wait(&self.write, name).await;
-        let fails = self.fails(name);
+        let empties = value == serde_json::json!({});
+        if !empties {
+            self.wait(&self.text, name).await;
+        }
+        let fails = if empties { None } else { self.fails(name) };
         if fails != Some(false) {
             let made = self.hub.doc_create(name, value).await;
             self.wait(&self.answer, name).await;
@@ -247,7 +260,11 @@ impl Hub for RejectOnce {
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
         self.check(name)?;
         self.wait(&self.write, name).await;
-        let fails = self.fails(name);
+        let empties = value == serde_json::json!({});
+        if !empties {
+            self.wait(&self.text, name).await;
+        }
+        let fails = if empties { None } else { self.fails(name) };
         if fails == Some(false) {
             return Err(HubError::Invalid(format!("no answer for {name}")));
         }

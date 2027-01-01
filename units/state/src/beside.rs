@@ -121,7 +121,7 @@ impl Projector {
 
     async fn save_beside(&self, hub: &dyn Hub, picture: &mut Picture, reading: &Reading) {
         let first = picture.saved == 0 && picture.entries > 0;
-        let due = first || picture.resave || picture.entries >= picture.saved + self.0.every.0;
+        let due = self.is_due(hub, picture, first, reading);
         reading.unsettled(picture.unsettled);
         if !due || picture.unsettled.is_some() {
             return;
@@ -147,6 +147,7 @@ impl Projector {
             Ok(false) => None,
             Err(e) => Some(e.to_string()),
         };
+        *self.saved_at() = Some(hub.clock().now());
         reading.saved(failed);
     }
 }

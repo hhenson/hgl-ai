@@ -352,10 +352,12 @@ head, and no task. State takes it and changes no document of a task or a pull re
 
 ## Start
 
-State saves its picture after each 1,000 events, and after a full read
-(hgl-ai#4400). A start takes the saved picture and folds the index entries after
-it. It lists the names of all entries, without their values, to see that none
-before was added. Old events that are in parts count by what the mark says of them.
+State saves its picture after each `save_events` events (1,000), and after a full read
+(hgl-ai#4400), but at most once in `save_minutes` (10; hgl-ai#8410). The first save of a
+process does not wait. So a start reads little more than the events of that time. It takes
+the saved picture and folds the index entries after it. It lists the names of all entries,
+without their values, to see that none before was added. Old events that are in parts count
+by what the mark says of them.
 `doc.state.picture.head.<fold>` names the parts of the picture and the digest of each.
 They are in numbered slots, `doc.state.picture.<fold>.<n>`. They are private, and a
 copy: without them only time is lost. The saved picture is far smaller than the index, but
@@ -375,11 +377,41 @@ which it was saved. A build that knows no epoch drops it, which ends them too.
 A save writes only the parts that changed, each into a slot that the last head does not
 name (hgl-ai#8060). So the last whole picture can be read until the next head is written,
 and the slots are used again: their number is at most that of two pictures of each kept
-fold, whatever the number of saves. Only a fold that is dropped has its slots removed.
+fold, whatever the number of saves. A fold that is dropped has its slots removed.
 From an hour later on a save looks at them again, until it finds none, for what a save of
 that fold still wrote: such a save looks each minute whether its head still stands.
 `doc.state.picture.folds` says which folds have slots, and how many, so no save lists the
 parts: for a list the hub looks through its whole store.
+
+The bucket keeps five revisions of a key, but a removal takes all of them and leaves only
+a marker. So a save never writes over a text (hgl-ai#8410). After its head it empties the
+slots that this head does not name: the text is removed, and a document `{}` takes its
+place. What a save or such a cleanup that was cut short left is removed by the next save,
+before it writes a part. So a kept fold has one picture in the store between saves, at
+most two during a save or after one that was cut short, and no old text. This needs no
+right and no bucket that state did not have: it removes its own documents, each at a known
+revision.
+
+A head says `saving` from the begin of the next save to its end. A save that finds this, or
+no head that it can read, comes after one that may still write. It first gives every free
+slot a new revision. A text is only ever written over `{}`, at a revision that was known
+before a look at the head. The other save knows only the old ones, so it can write no text any
+more, and at most leaves an empty slot.
+
+A part is compressed with zstd. Copies for late links (below) are saved as what
+differs from the next later copy, and the last one from the picture: the tasks, threads and
+documents that changed, and a patch of the rest. On a made-up history of 5,000 tasks and 6 copies
+with 150 events after each, the parts took 65.0 MB before and 1.6 MB now, and without
+copies 9.7 MB and 1.2 MB. So the copies stay in the saved picture: for a third more, a
+late link after a start needs no full read.
+
+A saved picture takes at most `picture_bytes` as stored, 1 GiB, its copies included. Above
+that, or where its head would be too large for a document, the oldest copies are left out
+of it, with a warning in the log. They stay in memory until the next start. A picture that
+does not fit without copies is not saved: the last one stays, and health says why. Starts
+then read more and more. Where the bytes are too many, raise `picture_bytes`. Where the
+parts are too many for the head, no setting helps, and the build has to change. Each save
+logs its size, the bytes that it wrote and the number of copies.
 
 Builds before hgl-ai#8060 named a part by its digest. After one of them was the writer, one
 save lists what is there, a day after the claim that followed. Such a build looks at
@@ -511,6 +543,10 @@ Each operation uses one snapshot. Missing keys restore the defaults in
 `usual_durations`, `beside_reads_per_second` or `rebuild_attempts`.
 A rejected section leaves the last valid values in effect, or the defaults at
 startup. Service health reports the rejection.
+
+`save_events` is from 1 to 4294967295, `save_minutes` from 0, for no such limit, to 1440,
+and `picture_bytes` from 1 MiB to 1 TiB. Each counts from the next event on. `doc.rules.v2` does not
+name them yet, so state checks these limits itself.
 
 Changing day limits refreshes the days inside the event history window. `event_keep_days` can only
 shorten the 14-day history window and does not change hub retention.
