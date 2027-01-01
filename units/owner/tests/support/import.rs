@@ -10,7 +10,7 @@ fn made(thread: &str, n: u64) -> String {
 }
 
 /// A thread as v2's `thread list --json` prints it: no message has an id.
-fn answered(id: &str) -> Value {
+pub(super) fn answered(id: &str) -> Value {
     json!({ "id": id, "kind": "question", "title": "Which rule?", "issue": "demo#12",
         "priority": "p1", "state": "answered", "seat": "w7", "context": "Two apply.",
         "created_at": "20261201T080000Z", "updated_at": "20261201T100000Z",

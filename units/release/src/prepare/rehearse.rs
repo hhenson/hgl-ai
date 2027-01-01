@@ -333,6 +333,7 @@ impl Preparer {
         let main = forge.line(repo, &seen.main).await?;
         let at = main.iter().position(|l| l.commit == *cut);
         let at = at.ok_or_else(|| wrong("the cut is not on the forge's main"))?;
+        let rows = self.rows(repo).await?;
         let mut closer = None;
         for cause in std::mem::take(&mut w.waits.causes) {
             let ended = cause.ended.clone().filter(|_| is_ended(&cause));
@@ -341,7 +342,7 @@ impl Preparer {
                 continue;
             };
             let after = &main[at + 1..];
-            let found = self.closer(repo, after, issue, &ended, &cause, figures);
+            let found = self.closer(&rows, after, issue, &ended, &cause, figures);
             match found.await? {
                 Closer::At(n) => closer = closer.max(Some(at + 1 + n)),
                 Closer::Until(until) => {
