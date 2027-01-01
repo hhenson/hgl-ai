@@ -1,0 +1,9 @@
+{
+  "hosts": {
+    "places": {
+      "default": {
+        "build": -1
+      }
+    }
+  }
+}

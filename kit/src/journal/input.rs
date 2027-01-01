@@ -74,7 +74,8 @@ impl Lane {
             stored.settled();
             return Ok(None);
         }
-        // A conflict: another owner has the lane, and dropped this input.
+        // A conflict: another owner has the lane, and dropped this input, or the answer to
+        // a create that was made was lost. This owner then opens the lane again.
         self.hub.doc_create_new(&name, value).await?;
         Ok(Some(stored))
     }

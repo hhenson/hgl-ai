@@ -1,7 +1,7 @@
 //! `[kit] ack_wait` and `retry` of the host file, and how a delivery is kept while the
-//! unit's code runs on it (hgl-ai#8200). So the hub gives a message of a process that was
-//! killed again after `ack_wait`, and one that is worked on stays with its process,
-//! however long that takes.
+//! unit's code runs on it (hgl-ai#8200). So the hub gives a request of a process that was
+//! killed again after `ack_wait`, and what is worked on stays with its process, however
+//! long that takes. An event or a note has the wait of its reader, `serial_ack_wait`.
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -20,7 +20,7 @@ const LEAST_ACK_WAIT: u64 = 90;
 const RETRY: u64 = 30;
 
 /// A third of the least wait, whatever this host's file says: the instances of a unit share
-/// a durable, whose wait is that of the last one to open it.
+/// the durable of its requests, whose wait is that of the last one to open it.
 pub(super) const BEAT: Duration = Duration::from_secs(LEAST_ACK_WAIT / 3);
 
 /// Both as the service starts.

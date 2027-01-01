@@ -443,7 +443,7 @@ impl Service {
                     &self.filters,
                     self.start_back.as_ref(),
                 );
-                ack_wait::of(waits.ack_wait, former.of(opened)).await?
+                former.of(opened).await?
             }
         };
         let boot_id = self.boot_id.clone();
@@ -553,8 +553,7 @@ impl Service {
                 }
             };
             // A standby opens its consumer on a pull of the runner.
-            let work = ack_wait::of(waits.ack_wait, former.of(work));
-            let ended = returns.of(work).await;
+            let ended = returns.of(former.of(work)).await;
             // The readers are dropped, and the process may end once this task has. Each
             // return bounds its own waits.
             returns.done().await;

@@ -712,25 +712,49 @@ pub fn debug(
 
 /// The controller's turn for what the coordinator could not decide (hgl-ai#3642).
 pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
+    let why = format!(
+        "The coordinator could not decide the next step of task {}#{} and passes it to you with the note below. The note",
+        j.repo(),
+        j.issue()
+    );
+    let commands = relay.then(|| crate::relay::commands(&j.role, limits));
+    let skill = include_str!("../skills/escalate.md");
+    controller(j, limits, &why, skill, commands)
+}
+
+/// The controller's turn for a failure of main (hgl-ai#8300).
+pub fn main_failure(j: &Job, limits: &Limits, relay: bool) -> String {
+    let why = "Steps or tests failed in a full run of main, as the note below says. The note names no task. It";
+    let commands = relay.then(|| crate::relay::commands(&j.role, limits));
+    let commands = commands.map(|all| crate::main_failure::commands(&all));
+    let skill = include_str!("../skills/main-failure.md");
+    controller(j, limits, why, skill, commands)
+}
+
+/// A controller's turn for a note of the coordinator. `why` ends with the subject of "is
+/// information". `commands`: those that reach the hub, where the run has the relay.
+fn controller(
+    j: &Job,
+    limits: &Limits,
+    why: &str,
+    skill: &str,
+    commands: Option<String>,
+) -> String {
     let b = &j.binding;
     let mut s = String::new();
     owner_ways::told(j, &mut s);
     let _ = write!(
         s,
-        "You are seat `{}` (controller) on host `{}`, running {} with {} model `{}`.\nThe coordinator could not decide the next step of task {}#{} and passes it to you with the note below. The note is information and no assignment. This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n{}",
+        "You are seat `{}` (controller) on host `{}`, running {} with {} model `{}`.\n{why} is information and no assignment. This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n{skill}",
         j.serves(),
         b.host,
         b.runtime,
         b.family,
-        b.model,
-        j.repo(),
-        j.issue(),
-        include_str!("../skills/escalate.md")
+        b.model
     );
-    if relay {
-        s.push_str(&installed(j, &crate::relay::commands(&j.role, limits)));
-    } else {
-        s.push_str("No command reaches the hub from this turn.\n");
+    match commands {
+        Some(commands) => s.push_str(&installed(j, &commands)),
+        None => s.push_str("No command reaches the hub from this turn.\n"),
     }
     s.push_str(&crate::open::told(j, limits));
     s.push_str(ASK);

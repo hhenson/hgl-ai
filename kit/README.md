@@ -528,26 +528,97 @@ ready_every = "5s"   # the default; from 1s to 60s
   `service::tell_ready` beside its work, once it does that work. It asks no health. A notice
   that cannot be sent is logged and tried again every `ready_every`.
 
+## Missing NATS answers
+
+Each NATS connection reads these host settings when it opens. Defaults follow.
+
+```toml
+[kit]
+hub_retry = "1s"
+hub_retry_max = "8s"
+hub_away = "60s"
+serial_ack_wait = "300s"
+serial_progress = "5s"
+```
+
+An unanswered operation logs its subject or action, elapsed time and next pause.
+The pause doubles up to the maximum. Each pause setting accepts 1–60 s and
+the maximum is capped at half the outage limit (1–3600 s). Once the limit
+is spent the call returns `Unreachable` (exit 10 if propagated). Other traffic
+cannot reset its budget. Permission, validation and revision errors return
+immediately. Initial connection failure still goes to the caller.
+The budget includes the first call. A batch starts a fresh budget only when it
+advances past the previous scan position. Replaying earlier batches successfully
+preserves the remaining budget and retry pause for the missing batch.
+The first pull reserves time for a pause and another idle expiry. A retry
+shortens the server wait to at most half the time left. A request deadline covers publishing and
+waiting for a reply. An immediate deadline still sends once without retry.
+
+- Events and notes reuse the encoded message and ID. Requests reuse kind
+  and ID, passes also keep the move number. Each reply or replacement
+  retains its own ID across attempts. The layout remembers IDs for a day.
+  Tail conditions and first-reply conditions stay on the publish.
+- Document creates compare against zero or the original deletion marker.
+  Updates and purges compare against the supplied live revision. Losing
+  confirmation of a committed write can therefore yield a conflict.
+  A reconnect during lookup stops the write before publication. After
+  publication the outcome may be unknown. A restored bucket can reuse a
+  revision, so read the document again before deciding what to do.
+- Consumer creation repeats the same name and settings. A broken batch
+  resumes on a fresh reader from verified state.
+- ACK and TERM settle the same delivery. Progress renews its wait. A NAK
+  may already have returned it. On missing confirmation the kit probes
+  the hub within the remaining budget. If reachable, the caller continues
+  with a logged uncertain return. A retry probes only. Cancellation and
+  drop cannot repeat the NAK. If it never arrived, the hub's expiry
+  governs redelivery and the requested delay may be lost.
+
+Serial event and note readers send progress while holding a delivery, even
+during retry. An issued pull runs through receipt and starts renewal even
+if the caller is busy with another handler. The interval (1–100 s) is capped at a third of the wait (1–300 s).
+A crash stops progress. JetStream can then redeliver after one wait from the
+last extension. This requires a running executor and a connection able to
+carry extensions while work continues.
+
+**Rollout** Default to 300 s even on replacement. An old handle can pull
+by name without reopening. Only after all legacy readers and their pulls
+have drained and cannot restart, set `serial_ack_wait` to e.g. `"15s"` on
+all readers. A short wait requires strict creation or an identical bind. If a legacy reader created or updated the durable, the
+fallback uses 300 s. No opener shortens an existing wait. For an existing
+serial durable, stop all holders and prevent legacy restarts, drain pulls
+and outstanding deliveries, then have the hub administrator update the
+wait in place to match the new setting before restarting. Keep the cursor.
+A filter change or rollback can restore 300 s. Request readers
+remain uncapped, with `ack_wait` (below) in a service and 300 s without one. Seat and
+control inboxes remain uncapped with their existing 300 s wait.
+
 ## A hub that is slow to answer
 
-`NatsHub::connect_waiting` gives the hub a longer time for the write or the read of one
-document than `connect`: 5 s for a write and 10 s for a read. It is for a unit that loses much
-work if it stops there, and the unit keeps the figure as its own setting. A hub that went away
-is then noticed later too. The kit sends no write again: after `HubError::Unreachable` it may be
-there, so read the document before you write at its revision.
+`NatsHub::connect_waiting` lets a unit set its own timeout for reading or
+writing one document. It replaces the usual 5 s write and 10 s read timeouts.
+A longer wait can save work when the hub stalls, but delays detection of an
+outage. The caller controls retries for single-document reads and writes,
+including reads by revision. Each request for a document gets the configured
+wait even if it exceeds `hub_away`. Event publishes keep their usual
+acknowledgement timeout and retry with the same message ID.
+After `HubError::Unreachable` a write may have succeeded, so read the
+document before writing at its revision.
 
 ## Opening a reader
 
 Each creation attempt reads `[kit] create_for` from the host file. The default is
 `"60s"`. Accept 6 to 600 seconds and keep the last good value on error.
-After a timeout the kit retries up to three times with the same name and configuration.
-The pauses grow from 0.5–1 second to 1–2 and 2–4 seconds.
+The opening deadline is still `hub_away`. To leave room for a retry, each
+attempt reserves six seconds or half that budget, whichever is smaller.
+Within the deadline a timed-out creation request gets up to three retries
+with the same name and configuration. The pauses grow from 0.5–1 second
+to 1–2 and 2–4 seconds, capped at a quarter of `hub_away`.
 
 ## What a reader gives back as it stops
 
 A reader of requests, events or notes that stops does not end its last pull. It hears it
 to its end and gives back what came, so that the next process of the unit has it at once
-and not after `ack_wait` (below). A service says that it has stopped once that is done, so
+without waiting for redelivery. A service says that it has stopped once that is done, so
 a stop takes up to `pull_for` longer.
 
 ```toml
@@ -562,19 +633,22 @@ pull_for = "2s"   # how long the hub keeps one pull: the default; from 1s to 30s
 - A service waits for the readers that its own task holds, through a hub that a unit puts
   around the kit's too. A reader in another task, as a bridge's inboxes, gives back in the
   background: keep the runtime for it.
-- A process that is killed gives nothing back: its message comes again after `ack_wait`.
+- A process that is killed gives nothing back: a request comes again after `ack_wait`
+  (below), an event or a note after its reader's wait, 300 s or `serial_ack_wait`.
 
 ## A message that is worked on, or put off
 
 ```toml
 [kit]
-ack_wait = "300s"   # the default and the most; from 90s
+ack_wait = "300s"   # of requests: the default and the most; from 90s
 retry = "30s"       # the default and the most; from 1s
 ```
 
 - From the first read for a message or a request to its settlement the service tries to
   extend its delivery every 30 s, and that of a stuck message while it waits. So work may
-  take longer than `ack_wait`, which is how long the hub waits for a process that was killed.
+  take longer than the wait, which is how long the hub waits for a process that was killed:
+  `ack_wait` for a request. The reader of events or notes has a wait of its own, and extends
+  what it holds too (`serial_ack_wait`, `serial_progress`, above).
 - That is no promise of one delivery. Where the runtime stalls, the hub does not get the
   extensions or a settlement is slow, the message can come again while its work runs. A
   unit still has to bear that.
@@ -585,8 +659,8 @@ retry = "30s"       # the default and the most; from 1s
 - Both are read as the service starts. A bad value gives a line in the log and the default.
 - The hosts of a unit share the consumer of its requests: the last one to open it sets its
   wait.
-- A reader that a unit opens without a service, and each note inbox, keep `ACK_WAIT`
-  (300 s): nothing extends their deliveries for them.
+- A reader of requests that a unit opens without a service, and each note inbox, keep
+  `ACK_WAIT` (300 s): nothing extends their deliveries for them.
 
 ## The journal
 
@@ -659,7 +733,7 @@ return_after_s = 2   # when the hub gives a returned request again: the default;
 `Running::join` takes SIGTERM as `stop` (hgl-ai#4869): the running message or request is
 finished, no other starts, and `join` returns `Ok`. One that is not done within `stop_for`
 is ended where it is, and the hub has it back at once, so the next process gets it without
-`ack_wait`.
+waiting for redelivery.
 
 ```toml
 [kit]

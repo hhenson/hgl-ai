@@ -1,5 +1,5 @@
 //! Closing directives in the author's Ready text and the corresponding PR edit.
-use super::{Cause, Intent, Ready, Refusal, Result, Stop, To, retry, shown, unread};
+use super::{Cause, Intent, Ready, Refusal, Result, Stop, To, retry, said::Numbers, shown, unread};
 use crate::{MAX_JSON, http::Method};
 use hgl_ai_kit::Hub;
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,15 @@ use serde_json::{Value, json};
 pub(super) struct Edit {
     before: String,
     after: String,
+}
+
+/// What a Ready changes in the description.
+pub(super) struct Change {
+    /// Of its closing block.
+    pub(super) edit: Option<Edit>,
+    /// With the author's words.
+    pub(super) numbers: Option<Numbers>,
+    pub(super) body: String,
 }
 
 /// Which lines of a text are its own words, outside a code block and a comment.
@@ -59,6 +68,11 @@ impl<'a> Scan<'a> {
             return false;
         }
         true
+    }
+
+    /// Whether the next line stands in a code block.
+    pub(super) fn fenced(&self) -> bool {
+        self.fence.is_some()
     }
 
     /// The line that ends the code block that is open.
@@ -110,6 +124,27 @@ fn directive(line: &str, issue: u64) -> Option<String> {
 }
 
 const ALSO_SETTLES: &str = "Also settles ";
+
+/// What stands below the closing lines that the adaptor wrote, or all of it.
+pub(super) fn below(body: &str, issue: u64) -> &str {
+    let Some((block, rest)) = body.split_once("\n\n") else {
+        return body;
+    };
+    let (first, second) = block.split_once('\n').unzip();
+    let first = first.unwrap_or(block);
+    let own = ["Closes", "Part of", "Refs"]
+        .iter()
+        .any(|verb| first == format!("{verb} #{issue}"));
+    // Any other words there are a person's.
+    let settles = second.is_none_or(|line| {
+        line.strip_prefix(ALSO_SETTLES)
+            .is_some_and(|all| all.split(", ").all(|one| issue_number(one).is_some()))
+    });
+    match own && settles {
+        true => rest,
+        false => body,
+    }
+}
 
 fn issue_number(reference: &str) -> Option<u64> {
     reference
@@ -271,14 +306,19 @@ impl Intent {
         pull: &Value,
         closing: Option<&str>,
         said: Option<&str>,
-    ) -> Result<Option<(Option<Edit>, String)>> {
+    ) -> Result<Option<Change>> {
         let (edit, body) = match closing {
             Some(block) => self.edit_closing(pull, block)?.unzip(),
             None => (None, None),
         };
         let now = body.as_deref().or(pull["body"].as_str());
         let placed = now.zip(said).and_then(|(now, said)| self.place(now, said));
-        Ok(placed.or(body).map(|body| (edit, body)))
+        let (numbers, placed) = placed.map(|p| (p.numbers, p.body)).unzip();
+        Ok(placed.or(body).map(|body| Change {
+            edit,
+            numbers,
+            body,
+        }))
     }
 
     fn edit_closing(&self, pull: &Value, desired: &str) -> Result<Option<(Edit, String)>> {
@@ -290,7 +330,7 @@ impl Intent {
         let missing = || {
             worker(
                 Cause::Branch,
-                "the pull request description no longer has its generated closing block and marker"
+                "the pull request description no longer has its generated closing block and its marker outside a code block"
                     .into(),
             )
         };

@@ -980,6 +980,12 @@ serial execution still govern when a step can start.
   refusal names the step, both sizes and the setting in `tests.toml`.
   An omitted `memcap_gb` gives the step the smaller of 32 GiB and the pool size.
   A step can use memory up to its limit, and its new peak counts from the next run.
+- Before the first step starts, the tester checks each step that is due against the pool
+  (hgl-ai#8447). If one can never fit, no step runs and the run ends as `not-run`. Its
+  reason names the step with the largest `memcap_gb` above the pool, or else the one with
+  the largest estimate. Each step of the plan keeps its row: what was due is `not-run`,
+  and what the plan leaves out is `skipped` as ever. A fixed main and a request for named
+  programs still run the steps that fit.
 - The peaks come from the hub's records of the runs, read at the start, and then from
   each step that ends. So a restart or a closed task loses none.
 
@@ -1003,6 +1009,7 @@ status` shows them as `reserved` and `peak`, the latter with the limit.
 | `step_unmeasured_gib` | 32 | 1 to 32 | See above. |
 | `after_failure` | `finish-running` | `finish-running`, `go-on`, `stop` | What a run does after a step fails for good (hgl-ai#5711). Host file: `[tester]`. `finish-running`: running steps finish, and waiting steps start only if their usual passing time on this host is at most `after_failure_minutes`. `go-on`: every step runs. `stop`: running steps stop too. Left-out steps are `not-run` (`not run: STEP failed before it`) and the run fails. A night's run, a release's run, and `test override fresh` always go on. |
 | `after_failure_minutes` | 5 | 0 to 1440 | Longest usual step duration, in minutes, that may start under `after_failure = "finish-running"`. 0: no waiting step starts. Host file: `[tester]`. |
+| `step_memory_wait_minutes` | 5 | 0 to 1440 | The alarm below. Host file only. 0: none. |
 | `step_poll_ms` | 1000 | 100 to 60000 | How often a waiting run looks again for what another process released. |
 
 The ranges are those of the rules document. A host file may give `step_pool_gib` and
@@ -1052,6 +1059,53 @@ since when and from which revision of the rules, what those `set`, the pool's by
 was refused of the rules and why, and the names there that this version does not know. A row
 that the hub does not take is written again after `rules_retry_seconds`, and the figures
 change all the same. `health` shows the figures too, and whether the host file is refused.
+
+### Steps that wait for memory that is only reserved
+
+Each minute the tester looks at the pool (hgl-ai#8091). `hgl-ai test resources [HOST]` shows:
+
+| Column | `memory` in the JSON | |
+| --- | --- | --- |
+| `RESERVED` | `reserved_bytes` | What the running steps of all testers on the host reserve. |
+| `IN USE` | `in_use_bytes` | What their processes have in memory. |
+| `GROWTH` | `growth_bytes` | What is still kept free for them: for each step what it reserves above its use. |
+| `OLDEST WAIT` | `oldest_wait` | How long the step that waits longest has waited. The JSON names it. |
+
+The waits are those of all testers on the host, so a run that goes on in the outgoing tester after a
+handover still counts. Each writes its longest waits beside its ledger as they change.
+Where another tester's waits cannot be read, the look fails.
+
+`holders` has the ten largest reservations. macOS gives no use for each step, so `IN USE` and
+`GROWTH` are `-` there while steps run.
+
+An alarm is raised when memory alone has held a step up for longer than
+`step_memory_wait_minutes` while steps hold memory and the host is not under memory pressure. Time
+behind another step, such as a gate, does not count: `oldest_wait` has it, `oldest_memory_wait` does
+not. Under pressure means, on Linux, that `some avg10` in `/proc/pressure/memory` is 1 or more, and
+on macOS a pressure level above normal.
+
+The alarm names the steps that hold the reservations and the settings that can help:
+
+- First what makes the request of the waiting step less: `step_count_percent` for a measured step,
+  its jobs where it reserves `memory_per_job_mib` for each, or `step_unmeasured_gib` where its recipe
+  says nothing. With `memcap_gb` alone an unmeasured step reserves its hard limit. That is not for
+  tuning, and the alarm never names it.
+- Then what bounds its start: `step_pool_gib` where that holds the pool at its size, and
+  `step_reserve_gib` where the reserve does or the host has too little free. Where both hold the
+  pool, both have to change.
+- `step_count_percent` for measured steps that hold the memory. Running steps keep their grants, so
+  the alarm says that it is for steps that start later.
+
+It stands in `STATUS`, as `memory.alarm` and `memory.fix` in the JSON, as the warning `step memory`
+of `health`, and once in the log. No notification is sent for it yet. If a look fails, the last
+figures and their alarm stay, with `memory.unavailable`.
+
+While steps run, the log line `step memory` has these sums each minute. A run's record has only
+each step's own peak, which does not say what the steps use at the same time. `unscaled` is
+what the same steps had reserved with `step_count_percent` at 100, by their grants, and `fixed` the
+part of it from steps that the percentage does not change.
+
+### A step alone in the pool
 
 On Linux less than the pool may be free also when no step runs. A step that is alone in
 the pool therefore waits for no more than comes free (hgl-ai#4604):
