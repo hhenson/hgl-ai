@@ -98,6 +98,74 @@ async fn rejects_malformed_rows_and_proofs_that_the_step_cannot_read() {
 }
 
 #[tokio::test]
+async fn group_conflict_is_set_and_cleared_per_repository_beside_batch() {
+    let (_, ctx) = fixture();
+    let key = "lander.group_conflict.demo";
+    // Clearing what was never set adds no section.
+    ok(&ctx, &set("base", "tasks_in_hand", json!(2))).await;
+    let absent = ok(&ctx, &set("absent", key, Value::Null)).await;
+    assert_eq!(absent["state"], "unchanged");
+    assert!(current(&ctx).await.get("lander").is_none());
+
+    ok(&ctx, &set("batch", "lander.batch.demo", json!(5))).await;
+    let turn = ok(&ctx, &set("turn", key, json!("turn"))).await;
+    let other = set("other", "lander.group_conflict.a.b", json!("wait"));
+    ok(&ctx, &tapped(other)).await;
+    let both = json!({"batch":{"demo":5},"group_conflict":{"demo":"turn","a.b":"wait"}});
+    assert_eq!(current(&ctx).await["lander"], both);
+
+    for (i, (key, value, why)) in [
+        (key, json!("later"), "group_conflict wait or turn"),
+        (key, json!(true), "group_conflict wait or turn"),
+        (key, json!({"mode":"turn"}), "group_conflict wait or turn"),
+        (
+            "lander.group_conflict.bad/repo",
+            json!("turn"),
+            "invalid req.rules.set.v1",
+        ),
+        (
+            "lander.group_conflict.a=b",
+            json!("turn"),
+            "invalid repository in lander.group_conflict",
+        ),
+        (
+            "lander.group_conflict",
+            json!({"demo":"wait"}),
+            "use lander.batch.REPO or lander.group_conflict.REPO",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let m = set(&format!("bad-{i}"), key, value);
+        let reply = Rules.request(&ctx, &m).await;
+        assert_eq!(reply.state, State::Refused, "{key}");
+        let reason = reply.reason.unwrap();
+        assert!(reason.contains(why), "{key}: {reason}");
+        assert_eq!(current(&ctx).await["lander"], both);
+    }
+    refuse(&ctx, &controller(set("controller", key, json!("wait")))).await;
+    let untapped = message(
+        "owner",
+        "untapped",
+        json!({"key":key,"value":"wait","by":"op","reason":"adjust"}),
+    );
+    refuse(&ctx, &untapped).await;
+
+    ok(&ctx, &set("more", "lander.batch.demo", json!(6))).await;
+    ok(&ctx, &set("clear", key, Value::Null)).await;
+    assert_eq!(
+        current(&ctx).await["lander"],
+        json!({"batch":{"demo":6},"group_conflict":{"a.b":"wait"}})
+    );
+    ok(&ctx, &revert("undo", &turn["revision"])).await;
+    assert_eq!(
+        current(&ctx).await["lander"],
+        json!({"batch":{"demo":5},"group_conflict":{"demo":"turn"}})
+    );
+}
+
+#[tokio::test]
 async fn default_document_has_no_flow_and_show_reports_active_omissions() {
     let (_, ctx) = fixture();
     store::apply(ctx.hub.as_ref(), store::Input::Initialize)
