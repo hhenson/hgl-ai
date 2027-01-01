@@ -1587,9 +1587,7 @@ async fn publish(
         if edit.is_some() {
             intent.closing_edit = edit;
         }
-        if let Some(numbers) = numbers {
-            intent.numbers = numbers;
-        }
+        let earlier = numbers.map(|numbers| std::mem::replace(&mut intent.numbers, numbers));
         if !intent.known_edit() || changed {
             revision = hub
                 .doc_update(&key, json!(intent), revision)
@@ -1606,6 +1604,11 @@ async fn publish(
             || current["base"]["sha"] != base
             || current["head"]["sha"] != head
         {
+            // Nothing was sent. If this is lost, the next attempt adds the words.
+            if let Some(earlier) = earlier {
+                intent.numbers = earlier;
+                let _ = hub.doc_update(&key, json!(intent), revision).await;
+            }
             return Err(retry(
                 "the pull request changed before updating its description",
             ));
@@ -1620,16 +1623,6 @@ async fn publish(
                 "the forge has not confirmed the pull request description at the Ready's head",
             ));
         }
-    }
-    // Also of an edit whose answer was lost.
-    if pull["body"]
-        .as_str()
-        .is_some_and(|body| intent.settled(body))
-    {
-        revision = hub
-            .doc_update(&key, json!(intent), revision)
-            .await
-            .map_err(|_| hub_away())?;
     }
     let observation = record::Observation::Snapshot {
         pull: &pull,

@@ -291,7 +291,10 @@ impl Intent {
             None => (None, None),
         };
         let now = body.as_deref().or(pull["body"].as_str());
-        let placed = now.zip(said).and_then(|(now, said)| self.place(now, said));
+        let at = pull["updated_at"].as_str().unwrap_or_default();
+        let placed = now
+            .zip(said)
+            .and_then(|(now, said)| self.place(now, said, at));
         let (numbers, placed) = placed.map(|p| (p.numbers, p.body)).unzip();
         Ok(placed.or(body).map(|body| Change {
             edit,
@@ -309,11 +312,11 @@ impl Intent {
         let missing = || {
             worker(
                 Cause::Branch,
-                "the pull request description no longer has its generated closing block and marker"
+                "the pull request description no longer has its generated closing block and its marker outside a code block"
                     .into(),
             )
         };
-        if !self.named(body) {
+        if self.marked(body).is_none() {
             return Err(missing());
         }
 

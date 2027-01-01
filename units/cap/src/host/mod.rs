@@ -1,0 +1,48 @@
+//! Host-wide admission of `hgl-ai cap` (hgl-ai#3051, docs/roles.md ROLE-17).
+//!
+//! A cap limits one command; nothing limited their sum. Before its command starts, a cap
+//! takes a [`Share`] of the host: the sizes of all running caps and its own must stay
+//! within [`Settings::total`], and `MemAvailable` must be at least [`Settings::reserve`]
+//! and [`Settings::start_percent`] of its size. Else it waits, the oldest first. What other
+//! caps hold is never read: it can change between any two readings.
+//!
+//! A share is an abstract Unix socket whose name says who holds how much. Every user of
+//! the host sees it in `/proc/net/unix`, it needs no directory or permission, and the
+//! kernel drops it with its process. Checks are made one at a time, under a socket too.
+//!
+//! A cap inside an admitted one takes no share and never waits, which could be for the
+//! outer one: the outer cap's slice holds them all to its size ([`crate::run_admitted`]).
+//! It holds a name for the outer cap's share, which so lasts until the last of them ends.
+//! Where the outer cap has no slice, nothing holds them together once it ends: a cap
+//! inside takes a share of its own at once, or is refused.
+//!
+//! A cap in another cap's sandbox can take no name ([`confined`]) and no way out of the
+//! outer one, which stops all that is in it before it ends. So it takes no share and holds
+//! none ([`in_sandbox`]). Where it is in no slice of a cap with a share it is refused, as
+//! it would need one.
+//!
+//! It fails closed: a figure that cannot be read is an error, never a free host. A signal
+//! to this process ends a wait ([`crate::catch_signals`]).
+//!
+//! The operator's text is `ADMISSION.md`. From v2's `crates/cap/src/admission.rs`. The
+//! names are the same, so v2's caps and these share one host.
+//!
+//! The parts: `names` takes and lists the names, `entry` reads and writes a cap's,
+//! `memory` has the host's figures, `room` is the rule, and `ask` waits and joins.
+
+mod ask;
+mod entry;
+mod memory;
+mod names;
+mod room;
+mod settings;
+#[cfg(test)]
+mod tests;
+
+pub use ask::{Host, Inside, Nested, Share, in_sandbox};
+pub(crate) use ask::{PreviewNested, preview_nested, unshared};
+pub(crate) use memory::host_ram;
+pub use names::confined;
+pub use room::Settings;
+pub use settings::host_settings;
+pub(crate) use settings::inspect_settings;

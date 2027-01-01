@@ -209,9 +209,10 @@ What roles adds is left out: the first line, the paragraph on the model and the 
 Formatter diagnostics and merge remarks of roles that stand in the author's text or right below it are shown with it: the event does not tell them from a section of the author's.
 A later Ready replaces that part alone, also at the same head. The adaptor then reports no push.
 All else in the description stays. A Ready without such words changes nothing there, and neither does a pin updater's.
-The adaptor keeps the last number. A part is known as the last Ready's only while it has that number and its words have that digest, it stands outside fenced code and no copy of it stands anywhere above the marker. So an example that a person wrote is never replaced.
+The adaptor keeps the last number. A part is known as the last Ready's only while it has that number and its words have that digest, it stands outside fenced code and no copy of it, changed or not, stands anywhere in the description. So an example that a person wrote is never replaced.
 If somebody changed the words or took out one of the two lines or both, what stands there is theirs. A part from before there was a digest is not known either. The new words are then added above the marker, and the log says so.
-Without the marker the description is left alone. With the marker in fenced code, also in a code block that was left open above it, the words are left out until it stands outside again, and the log says so. The closing lines are still edited.
+If an edit has no answer, the part that it was to replace stays known only while the forge gives the pull request the same `updated_at` as before that edit.
+Without the marker the description is left alone. A marker in fenced code, also in a code block that was left open above it, counts as none: the words are left out, and the log says so. A Ready that changes the closing lines is then refused.
 Credentials and home paths are masked.
 A space of no width parts each word from the reference after it, whatever closing words the forge is set to, and the `@` from a login. So the words close no issue and notify nobody, and the references stay links.
 They are put in only as far as the whole description, what others wrote included, then has at most 60000 characters. They are cut at a paragraph for that, and a line says so.

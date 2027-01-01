@@ -349,25 +349,101 @@ async fn what_somebody_wrote_beside_a_broken_part_stays() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_claim_remembers_the_last_part_though_somebody_took_it_out() {
-    let (bus, _) = MemoryHub::scripted();
-    let state = Arc::new(StdMutex::new(Forge::default()));
-    let ingress = start(&bus, &state);
-    let first = says(&ingress, "first", "One.");
-    assert_eq!(apply(&ingress, &first).await, Handled::Done);
-    let old = description(&state);
-    // The answer to the edit is lost, and the next attempt finds it.
-    state.lock().unwrap().write_answers = vec![None];
-    let second = says(&ingress, "second", "Two.");
-    assert!(matches!(apply(&ingress, &second).await, Handled::Stuck(_)));
-    assert_eq!(apply(&ingress, &second).await, Handled::Done);
-    // Somebody puts the older description back: its part is theirs now.
-    state.lock().unwrap().pulls.last_mut().unwrap()["body"] = json!(old);
-    let third = says(&ingress, "third", "Three.");
-    assert_eq!(apply(&ingress, &third).await, Handled::Done);
-    let (above, marker) = old.split_once("<!-- forge-task-").unwrap();
-    let expected = format!("{above}{}{marker}", part(&old, 3, "Three."));
-    assert_eq!(description(&state), expected);
+async fn an_older_part_that_somebody_put_back_stays_though_the_edits_answer_was_lost() {
+    for tried_again in [true, false] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge::default()));
+        let ingress = start(&bus, &state);
+        let first = says(&ingress, "first", "One.");
+        assert_eq!(apply(&ingress, &first).await, Handled::Done);
+        let old = description(&state);
+        state.lock().unwrap().write_answers = vec![None];
+        let second = says(&ingress, "second", "Two.");
+        assert!(matches!(apply(&ingress, &second).await, Handled::Stuck(_)));
+        assert!(description(&state).contains("Two."));
+        if tried_again {
+            assert_eq!(apply(&ingress, &second).await, Handled::Done);
+        }
+        {
+            let mut state = state.lock().unwrap();
+            let pull = state.pulls.last_mut().unwrap();
+            pull["body"] = json!(old);
+            pull["updated_at"] = json!("2099-01-01T00:00:00Z");
+        }
+        assert_eq!(apply(&ingress, &second).await, Handled::Done);
+        let third = says(&ingress, "third", "Three.");
+        assert_eq!(apply(&ingress, &third).await, Handled::Done);
+        let now = description(&state);
+        let (above, marker) = old.split_once("<!-- forge-task-").unwrap();
+        // A Ready that is done is not tried again.
+        let number = if tried_again { 3 } else { 4 };
+        let expected = format!("{above}{}{marker}", part(&old, number, "Three."));
+        assert_eq!(now, expected, "{tried_again}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_edit_that_never_was_is_made_in_place_by_the_next_attempt() {
+    for raced in [false, true] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge::default()));
+        let ingress = start(&bus, &state);
+        let first = says(&ingress, "first", "One.");
+        assert_eq!(apply(&ingress, &first).await, Handled::Done);
+        let old = description(&state);
+        let second = says(&ingress, "second", "Two.");
+        if raced {
+            // Somebody writes between the two reads before the edit.
+            let mut nth = 1;
+            loop {
+                state.lock().unwrap().change = Some(("pulls/40", nth, |f| {
+                    let pull = f.pulls.last_mut().unwrap();
+                    let body = pull["body"].as_str().unwrap();
+                    pull["body"] = json!(format!("{body}\n\nBy hand."));
+                    pull["updated_at"] = json!("2099-01-01T00:00:00Z");
+                }));
+                let third = says(&ingress, &format!("try-{nth}"), &format!("Try {nth}."));
+                if apply(&ingress, &third).await != Handled::Done {
+                    assert_eq!(apply(&ingress, &third).await, Handled::Done);
+                }
+                let now = description(&state);
+                assert_eq!(now.matches("<!-- /forge-ready -->").count(), 1, "{now}");
+                if state.lock().unwrap().change.is_some() {
+                    break;
+                }
+                nth += 1;
+            }
+            assert!(nth > 2, "{nth}");
+            continue;
+        }
+        state.lock().unwrap().write_answers = vec![Some(500)];
+        assert!(matches!(apply(&ingress, &second).await, Handled::Stuck(_)));
+        assert_eq!(description(&state), old);
+        assert_eq!(apply(&ingress, &second).await, Handled::Done);
+        let now = description(&state);
+        let shown = format!("Closes #12\n\n{}", part(&old, 3, "Two."));
+        assert!(now.starts_with(&shown), "{now}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_lines_are_left_alone_if_the_marker_is_only_in_a_code_block() {
+    for end in ["\n```", ""] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge::default()));
+        let ingress = start(&bus, &state);
+        assert_eq!(apply(&ingress, &ready_note(&ingress)).await, Handled::Done);
+        let made = description(&state);
+        let marker = made.strip_prefix("Closes #12\n\n").unwrap();
+        let body = format!("Closes #12\n\n```md\n{marker}{end}");
+        state.lock().unwrap().pulls.last_mut().unwrap()["body"] = json!(body);
+        let ready = says(&ingress, "closes", "One.\n\nAlso settles #41");
+        let answer = ready::handle(&ingress, ingress.hub.as_ref(), &ready).await;
+        let refused = matches!(&answer, Handled::Refused(why) if why.contains("code block"));
+        assert!(refused, "{answer:?}");
+        assert_eq!(description(&state), body);
+        assert!(state.lock().unwrap().written.is_empty());
+    }
 }
 
 #[tokio::test(start_paused = true)]

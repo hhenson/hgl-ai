@@ -12,6 +12,7 @@ use crate::Time;
 use crate::hub::{Message, Place, key_token};
 use crate::service::BUILD_COMMIT;
 
+pub mod command;
 mod parts;
 
 pub(crate) use parts::decode as decode_base64;
