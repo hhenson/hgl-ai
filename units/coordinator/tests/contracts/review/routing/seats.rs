@@ -361,7 +361,7 @@ async fn a_repeated_statement_wakes_a_task_that_waits_for_the_seat() {
     assert!(answering.findings().is_empty());
 }
 
-/// Migrating a legacy pool reads its archives concurrently.
+/// Migrating a legacy pool reads its archives concurrently, where the hub has no batch reads.
 #[tokio::test]
 async fn the_rows_are_read_side_by_side() {
     // As many as the host file allows, or the default of 64.

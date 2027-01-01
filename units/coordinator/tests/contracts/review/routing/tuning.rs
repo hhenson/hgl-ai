@@ -595,4 +595,16 @@ async fn why_limits_build_reads_independently_of_event_history() {
         assert_eq!(done.value["ready_placements"].as_array().unwrap().len(), 8);
         assert_eq!(*hub.gets.lock().unwrap(), (0, document_reads));
     }
+
+    // A build that cannot be read is named, and hides none of the others.
+    let bad = "doc.builder.build.20261228-051000-000003";
+    let mut hub = Altered::new(&ctx);
+    hub.fail_document = Some(bad.into());
+    let (done, beside) = hgl_ai_coordinator::why::why(&hub, &task, &Tuning::default())
+        .await
+        .unwrap();
+    assert_eq!(done.value["ready_placements"].as_array().unwrap().len(), 7);
+    let named = format!("cannot read Ready placement {bad}: ");
+    let lines = beside.iter().filter(|l| l.starts_with(&named));
+    assert_eq!(lines.count(), 1, "{beside:?}");
 }

@@ -725,6 +725,8 @@ enum Fault {
     Drop,
     End,
     CorruptGet,
+    /// Answer the request after a batch that ends with the mark with 503.
+    NoResponder,
 }
 
 /// Drop a delivery, end its pull early, or corrupt a matching raw GET response.
@@ -736,7 +738,7 @@ async fn line(
 ) -> (String, Arc<AtomicBool>) {
     let to = url.strip_prefix("nats://").unwrap().to_owned();
     let mark = match fault {
-        Fault::CorruptGet => mark.as_bytes().to_vec(),
+        Fault::CorruptGet | Fault::NoResponder => mark.as_bytes().to_vec(),
         _ => format!("{mark}\r\n").into_bytes(),
     };
     let lost = Arc::new(AtomicBool::new(false));
@@ -753,6 +755,7 @@ async fn line(
                 let hub = TcpStream::connect(to).await.unwrap();
                 let (from_hub, mut to_hub) = hub.into_split();
                 let mut from_hub = BufReader::new(from_hub);
+                let mut refuse = false;
                 let down = async {
                     loop {
                         let mut frame = Vec::new();
@@ -774,6 +777,21 @@ async fn line(
                             .take_if(|(_, _, text)| has(text.as_bytes()))
                         {
                             assert!(stream.delete_message(seq).await.unwrap());
+                        }
+                        if matches!(fault, Fault::NoResponder) {
+                            if refuse && frame.starts_with(b"HMSG ") {
+                                refuse = false;
+                                seen.store(true, Ordering::SeqCst);
+                                let head = String::from_utf8_lossy(&frame);
+                                let to: Vec<_> = head.split_whitespace().take(3).collect();
+                                let end = "NATS/1.0 503\r\n\r\n";
+                                let (to, size) = (to.join(" "), end.len());
+                                frame = format!("{to} {size} {size}\r\n{end}\r\n").into_bytes();
+                            } else if has(&mark) {
+                                refuse = !seen.load(Ordering::SeqCst);
+                            }
+                            to_client.write_all(&frame).await?;
+                            continue;
                         }
                         if has(&mark) && !seen.swap(true, Ordering::SeqCst) {
                             if matches!(fault, Fault::CorruptGet) {
@@ -1934,6 +1952,31 @@ async fn a_lost_revision_is_not_read_as_gone() {
     assert_eq!((read.revision, read.value), (second, value));
 }
 
+/// A batch that goes on after its byte limit and finds no responder is a broken snapshot,
+/// and no refusal of batches: it is read again, and not by a get of each.
+#[tokio::test]
+async fn bounded_rows_survive_no_responder_after_a_byte_split() {
+    let f = Read::start().await;
+    let store = f.hub.admin().get_key_value("doc_whole").await.unwrap();
+    let large = json!("x".repeat(512 * 1024));
+    for i in 0..9 {
+        let value = large.to_string().into();
+        store.put(format!("big.{i}"), value).await.unwrap();
+    }
+    let (url, refused) = line(f.hub.url(), "NATS/1.0 204", None, Fault::NoResponder).await;
+    let clock = Arc::new(f.clock.clone());
+    let whole = NatsHub::connect_with(&url, f.hub.credential("whole"), clock)
+        .await
+        .unwrap();
+    let rows = whole.doc_rows("doc.whole.big.", 16).await.unwrap();
+    assert!(refused.load(Ordering::SeqCst));
+    let names: Vec<_> = rows.map(|r| r.unwrap().name().to_owned()).collect().await;
+    let all: Vec<_> = (0..9).map(|i| format!("doc.whole.big.{i}")).collect();
+    assert_eq!(names, all);
+    let mut stream = f.hub.admin().get_stream("KV_doc_whole").await.unwrap();
+    assert_eq!(stream.info().await.unwrap().state.consumer_count, 0);
+}
+
 /// What a unit's `consumes` lists it reads, in each way that the hub reads (hgl-ai#2479).
 #[tokio::test]
 async fn a_unit_reads_what_its_unit_toml_consumes() {
@@ -1979,6 +2022,10 @@ async fn a_unit_reads_what_its_unit_toml_consumes() {
             reader.doc_list(prefix, 64).await.unwrap(),
             [reader.doc_get(name).await.unwrap().unwrap()]
         );
+        let rows = reader.doc_rows(prefix, 64).await.unwrap();
+        let rows: Vec<_> = rows.map(|row| row.unwrap()).collect().await;
+        let now = reader.doc_get(name).await.unwrap().unwrap();
+        assert_eq!(rows, [hgl_ai_kit::DocRow::Doc(now)]);
         let held = reader.doc_hold(prefix).await.unwrap();
         for value in [2, 3] {
             let docs = held.newest().await.unwrap();
@@ -2051,6 +2098,7 @@ async fn a_unit_is_denied_what_its_unit_toml_does_not_consume() {
     ] {
         refused(reader.doc_keys(prefix).await);
         refused(reader.doc_list(prefix, 64).await);
+        refused(reader.doc_rows(prefix, 64).await.map(drop));
         if prefix.ends_with('.') {
             let held = reader.doc_hold(prefix).await.unwrap();
             refused(held.newest().await);

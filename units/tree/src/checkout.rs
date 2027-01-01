@@ -276,6 +276,12 @@ impl Trees {
             // Clears a stale journal of the main tree.
             p.removed()?;
         }
+        if !copy
+            && ask.at.is_some()
+            && let Some(own) = self.own_reading(p, user)?
+        {
+            return self.take_reading(p, &own, &ask, user);
+        }
         p.check_user(Some(holder))?;
         let dir = &p.dir;
         let exists = real_dir(dir)?;
@@ -352,7 +358,7 @@ impl Trees {
                     }
                 }
             } else {
-                self.checkout(p, task, &ask, reused)?
+                self.checkout(p, task, &ask, reused)?.0
             };
             result["file"] = json!(file);
             result["opening"] = p.keep_opening()?.into();
@@ -366,6 +372,69 @@ impl Trees {
         }
         clean::write_fresh(dir, "user.json", user)?;
         Ok(result)
+    }
+
+    /// The tree of its own that the reader `user` gets (hgl-ai#8146): where the task's tree is
+    /// a writer's, wherever that stands, or is in use. None: it takes the task's tree, as on a
+    /// host where the task is not worked, or it is no reader.
+    fn own_reading(&self, p: &Place, user: &User) -> Result<Option<Place>> {
+        let (Some(own), Some(task)) = (p.reader(user), &p.task) else {
+            return Ok(None);
+        };
+        // A request that comes again gets the tree that the first one took.
+        if own.owner()?.as_ref() == Some(user) {
+            return Ok(Some(own));
+        }
+        let apart = match p.owner() {
+            Ok(Some(owner)) => owner != *user,
+            // Somebody may work there.
+            Err(_) => true,
+            Ok(None) => real_dir(&p.dir)? && p.recorded()? && p.file(task)?.branch.is_some(),
+        };
+        Ok(apart.then_some(own))
+    }
+
+    /// Put the reader's `own` tree of the place `p` at the commit that it names. The task's
+    /// tree is neither moved nor claimed.
+    fn take_reading(&self, p: &Place, own: &Place, ask: &Ask, user: &User) -> Result<Value> {
+        let claimed = own.check_user(Some(user))?;
+        let task = own.task.as_ref().ok_or_else(|| invalid("missing task"))?;
+        let mut reused = false;
+        if real_dir(&own.dir)? {
+            reused = own.recorded()? && own.file(task).is_ok() && {
+                let _guard = self.lock_clone(&own.repo)?;
+                self.verify_checkout(&own.dir, &own.repo).is_ok()
+            };
+            if reused && let Err(why) = self.ready_submodules(own, false) {
+                // Its user can be at work in it.
+                if claimed {
+                    return Err(why);
+                }
+                tracing::warn!(dir = %own.dir.display(), "a reader's tree is made anew: {why}");
+                reused = false;
+            }
+            // What a stop or a fault left there is made anew: it is nobody's work.
+            if !reused {
+                let _guard = self.lock_clone(&own.repo)?;
+                self.remove_dir(&own.dir)?;
+            }
+        }
+        let (file, reused) = self.checkout(own, task, ask, reused)?;
+        let mut result = json!({"key":own.key,"dir":own.dir,"reused":reused,"file":file,
+            "opening":p.keep_opening()?});
+        let saved = p.earlier_saved()?;
+        if !saved.is_empty() {
+            result["saved"] = json!(saved);
+        }
+        clean::write_fresh(&own.dir, "user.json", user)?;
+        Ok(result)
+    }
+
+    /// Drop what was left in a tree that holds no work. Requires the clone lock.
+    fn reset_scratch(&self, src: &Path) -> Result<()> {
+        self.git.run(src, ["reset", "--hard", "HEAD"])?;
+        self.git.run(src, ["clean", "-ffdx"])?;
+        Ok(())
     }
 
     /// After every checkout, before the user has the tree: a failure is tried again by the
@@ -879,7 +948,14 @@ impl Trees {
         Ok(None)
     }
 
-    fn checkout(&self, p: &Place, task: &TaskKey, ask: &Ask, reused: bool) -> Result<TaskFile> {
+    /// The task's record, and whether the tree that stood there was used again.
+    fn checkout(
+        &self,
+        p: &Place,
+        task: &TaskKey,
+        ask: &Ask,
+        mut reused: bool,
+    ) -> Result<(TaskFile, bool)> {
         let _guard = self.lock_clone(&task.repo)?;
         let clone = self.ensure_clone(&task.repo)?;
         let (head, base) = if let Some(m) = &ask.merge {
@@ -930,22 +1006,33 @@ impl Trees {
                 }
                 p.keep_head(&current)?;
                 self.fill_locked(p, Fill::Copy)?;
-                return Ok(f);
+                return Ok((f, true));
             }
-            if p.suffix == Some("gate") {
+            if p.scratch() {
                 self.verify_checkout(dir, &task.repo)?;
-                self.git
-                    .run(&dir.join("src"), ["reset", "--hard", "HEAD"])?;
-                self.git.run(&dir.join("src"), ["clean", "-ffdx"])?;
-                self.vacating(&dir.join("src"), &[base, head], Fill::Gate, || Ok(()))?;
+                // The commit is proved by now: a refused `make` leaves what its user has there.
+                let src = dir.join("src");
+                let ready = self
+                    .reset_scratch(&src)
+                    .and_then(|()| self.vacating(&src, &[base, head], Fill::Gate, || Ok(())));
+                if let Err(why) = ready {
+                    if p.suffix != Some(crate::place::READ) || p.owner()?.is_some() {
+                        return Err(why);
+                    }
+                    tracing::warn!(dir = %dir.display(), "a reader's tree is made anew: {why}");
+                    self.remove_dir(dir)?;
+                    reused = false;
+                }
             } else {
                 self.safe_to_move(dir, &f, &tips)?;
             }
-            Some(f)
+            reused.then_some(f)
         } else {
             None
         };
-        let seed = if p.suffix.is_some() && !reused {
+        // A reader builds nothing.
+        let copied = p.suffix.is_some() && p.suffix != Some(crate::place::READ);
+        let seed = if copied && !reused {
             let primary = p.primary(self)?;
             if let Some(owner) = primary.owner()?
                 && owner.build()
@@ -997,7 +1084,7 @@ impl Trees {
             // request closes (hgl-ai#2634). A hook may have changed the merge:
             // keep only a pushed commit or the exact merge of the named commits.
             if !staged
-                && p.suffix != Some("gate")
+                && !p.scratch()
                 && self.start_pushed(&dir.join("src"), &f, &f.start, &tips)?
             {
                 p.keep_head(&f.start)?;
@@ -1030,14 +1117,13 @@ impl Trees {
                 "checkout moved from the staged head".into(),
             ));
         }
-        let gate_copy = p.suffix == Some("gate");
-        self.fill_locked(p, if gate_copy { Fill::Gate } else { Fill::Copy })?;
+        self.fill_locked(p, if p.scratch() { Fill::Gate } else { Fill::Copy })?;
         if staged {
             // A hook can also edit just the working files. Judge them with
             // submodules in place, outside the cleanup of a failed prepare.
             self.checkout_is_clean(&dir.join("src"), head)?;
         }
-        Ok(file)
+        Ok((file, reused))
     }
 
     fn main_tree(&self, p: &Place, at: Option<&str>, reused: bool) -> Result<()> {

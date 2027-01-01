@@ -1,0 +1,25 @@
+{
+  "env": {
+    "id": "ov-20270101-7722",
+    "kind": "req.coordinator.override",
+    "v": 4,
+    "time": "20261218T170000Z",
+    "sender": "operator",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.operator.ov-20270101-7722"
+  },
+  "body": {
+    "way": "step",
+    "item": {
+      "repo": "hgl-ai",
+      "issue": 2385,
+      "pr": 2431,
+      "head": "0123456789abcdef0123456789abcdef01234567"
+    },
+    "value": {
+      "step": "read"
+    },
+    "reason": "A new push of this head requires a fresh designer read",
+    "thread": "q-7a1b2c3d"
+  }
+}
