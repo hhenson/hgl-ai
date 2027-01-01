@@ -1,0 +1,45 @@
+{
+  "release": [
+    {
+      "repo": "demo",
+      "pypi": [
+        "demo"
+      ],
+      "pypi_files": [
+        "*-{version}.tar.gz",
+        "*-{version}-*.whl"
+      ],
+      "version": {
+        "scheme": "semver",
+        "tag": "{version}",
+        "next": "tag",
+        "sources": []
+      },
+      "trigger": {
+        "kind": "none",
+        "timeout": "10m"
+      }
+    },
+    {
+      "repo": "demo-editor",
+      "version": {
+        "source": "gradle-properties",
+        "scheme": "semver",
+        "tag": "{version}",
+        "path": "gradle.properties",
+        "key": "pluginVersion"
+      },
+      "trigger": {
+        "kind": "none",
+        "timeout": "45m"
+      },
+      "target": [
+        {
+          "name": "marketplace",
+          "kind": "jetbrains-marketplace",
+          "plugin": 12345
+        }
+      ]
+    }
+  ]
+}

@@ -461,6 +461,16 @@ impl Callers<'_> {
             own,
         })
     }
+
+    /// What the old tree alone says of the instance of a schema.
+    pub(crate) fn before(&self, old: &Value) -> Option<Said<'_>> {
+        Some(Said {
+            trees: self,
+            old: self.old.said(self.old.id(old)?),
+            new: Set::new(),
+            own: Set::new(),
+        })
+    }
 }
 
 /// All that is said of one instance, before and after a change.
