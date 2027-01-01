@@ -88,7 +88,8 @@ if it is bad as each version.
 JSON Schema 2020-12, in these words only: `type`, `properties`, `required`, `items`,
 `enum`, `const`, `pattern`, `minimum`, `maximum`, `minLength`, `maxLength`, `oneOf`,
 `$ref` (to a file under `contracts/`, by a path relative to the schema),
-`description`, and `additionalProperties` with a schema, for a map: v2's types have
+`description`, `default` (a note: no check reads it and no reader fills it in), and
+`additionalProperties` with a schema, for a map: v2's types have
 maps, and a map stays a map. `$schema` is at the top. Never `additionalProperties:
 false`: a reader ignores what it does not know. Require only what a reader cannot act
 without, so that a later fix is an addition.
