@@ -399,6 +399,7 @@ pub struct Live {
 
 #[derive(Debug)]
 struct Sources {
+    read_valid_file: bool,
     file_refused: Option<String>,
     rules: Value,
 }
@@ -406,6 +407,7 @@ struct Sources {
 impl Default for Sources {
     fn default() -> Self {
         Self {
+            read_valid_file: false,
             file_refused: None,
             rules: serde_json::json!({}),
         }
@@ -444,11 +446,11 @@ impl Live {
     /// Recover the last valid host table if startup could not read one.
     pub fn restore(&self, last: Waits) {
         let sources = self.sources.lock().unwrap();
-        if sources.file_refused.is_none() || last.check().is_err() {
+        if sources.read_valid_file || sources.file_refused.is_none() || last.check().is_err() {
             return;
         }
         self.shown.send_if_modified(|shown| {
-            if shown.host_file.is_some() {
+            if shown.host_file.as_ref() == Some(&last) {
                 return false;
             }
             if let Ok(effective) = last.with_rules(&sources.rules) {
@@ -504,6 +506,7 @@ impl Live {
             })
             .and_then(|table| Waits::of(&table.waits));
         let mut sources = self.sources.lock().unwrap();
+        sources.read_valid_file |= read.is_ok();
         sources.file_refused = read.as_ref().err().cloned();
         self.shown.send_if_modified(|shown| {
             let mut new = shown.clone();

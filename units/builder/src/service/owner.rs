@@ -716,6 +716,17 @@ impl Worker {
     }
     pub async fn start(&self, h: Bus) -> Result<tokio::task::JoinHandle<Result<()>>> {
         self.check_identity(h.as_ref())?;
+        let cfg = &self.lane.cfg;
+        restore_waits(h.as_ref(), &cfg.host, &cfg.waits).await?;
+        self.start_with_restored_waits(h).await
+    }
+
+    /// Start after the caller has restored the host baseline, before following any rules.
+    pub(crate) async fn start_with_restored_waits(
+        &self,
+        h: Bus,
+    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
+        self.check_identity(h.as_ref())?;
         *self.own.lock().unwrap() = Some(h.clone());
         // Before the first command, and before anything here is ended or freed.
         let beside = self.look_beside(h.as_ref()).await?;
@@ -727,9 +738,6 @@ impl Worker {
         let (epoch, generation) = claim(h.as_ref(), &owner, known).await?;
         self.generation
             .store(generation, std::sync::atomic::Ordering::SeqCst);
-        // Before the first command.
-        let cfg = &self.lane.cfg;
-        restore_waits(h.as_ref(), &cfg.host, &cfg.waits).await?;
         let lane = self.lane.clone();
         let gone = beside.gone();
         tokio::task::spawn_blocking(move || {
