@@ -506,7 +506,7 @@ async fn a_follower_shows_the_second_preparation_after_a_failed_leader() {
         .hold_phase(&site.script.make, SECOND, async { drop(busy) })
         .await;
     let preparing = site.saved(SECOND).await;
-    assert_eq!(preparing["phase"], "prepare");
+    assert_eq!(preparing["phase"], "prepare: checkout");
     assert!(preparing["reason"].is_null() && preparing["queue_position"].is_null());
     drop(go);
     assert_eq!(site.ended(SECOND).await["status"], "pass");
@@ -1290,7 +1290,7 @@ async fn an_end_frees_the_checkout_only_after_the_step_of_a_job_that_has_just_st
 async fn overall_limit_ends_prepare_and_pack_even_with_live_host_beats() {
     use hgl_ai_kit::Clock as _;
     for (phase, step) in [
-        ("prepare", "lint"),
+        ("prepare: checkout", "lint"),
         ("pack", "lint"),
         ("pack", "pack"),
         ("cleanup", "lint"),
@@ -1299,7 +1299,7 @@ async fn overall_limit_ends_prepare_and_pack_even_with_live_host_beats() {
         let (entered, up) = oneshot::channel();
         let (go, resume) = mpsc::channel::<()>();
         let wait = match phase {
-            "prepare" => &site.script.make,
+            "prepare: checkout" => &site.script.make,
             "pack" => &site.script.pack,
             _ => &site.script.free,
         };
@@ -2027,7 +2027,7 @@ async fn a_lost_job_is_ended_once_and_releases_its_active_entry() {
     let ended = site.ended(FIRST).await;
     assert_eq!(
         ended["reason"],
-        "builder host fault: build job panicked during prepare"
+        "builder host fault: build job panicked during prepare: checkout"
     );
     site.worker.drained().await;
     assert_eq!(site.worker.slots.available_permits(), 1);
@@ -2478,6 +2478,93 @@ async fn a_cargo_log_with_other_bytes_still_packs_its_programs() {
         let program = packed.join("pack/bin").join(name);
         assert_eq!(fs::read_to_string(program).unwrap(), name);
     }
+}
+
+/// hgl-ai#7846
+#[tokio::test(start_paused = true)]
+async fn a_named_test_or_step_runs_what_main_alone_runs_and_a_ready_does_not() {
+    let site = Site::new(
+        "[[step]]\nname='lint'\nrun='true'\n\
+         [[step]]\nname='programs'\nrun='true'\non=['main']\nartifacts=['$HGL_AI_BUILD_DIR/t.tar']\n\
+         [[step]]\nname='slow'\nrun='true'\non=['main']\nneeds=['step:programs']\n\
+         [[step]]\nname='night'\nrun='true'\non=['nightly']\n\
+         [[step]]\nname='mac'\nrun='true'\nplatforms=['macos']\n",
+    )
+    .await;
+    let lane = &site.worker.lane;
+    let src = lane.cfg.root.parent().unwrap().join("task/src");
+    let tests = "repo='hgl-ai'\nunit='demo'\n\
+                 [[step]]\nname='unit'\nrun='tar -xf artifacts/programs/t.tar && tests/unit'\n\
+                 [[step]]\nname='lost'\nrun='tar -xf artifacts/programs/u.tar && tests/unit'\n";
+    fs::write(src.join("units/demo/tests.toml"), tests).unwrap();
+    site.run(|ws, step, _, _| {
+        if step.name == "programs" {
+            fs::write(Path::new(&ws.build).join("t.tar"), "programs").unwrap();
+        }
+        Script::pass()
+    });
+    let ready = site.ask(FIRST);
+    let prepare = |id: &str, more: Value| {
+        let mut ask = site.ask(id);
+        ask["purpose"] = "iterate".into();
+        let request = &mut ask["asked"]["request"];
+        request["env"]["sender"] = "bridge.host-a".into();
+        request["body"]["purpose"] = "iterate".into();
+        for (key, value) in more.as_object().unwrap() {
+            request["body"][key] = value.clone();
+        }
+        lane.prepare(&ask, &[], &Default::default())
+    };
+    let passed = |job: &crate::lane::Prepared| -> Vec<String> {
+        let s = lane
+            .execute_job(job, &Cancel::default(), &mut |_| {})
+            .unwrap();
+        assert_eq!(s.status, crate::build::BuildStatus::Pass, "{s:?}");
+        let steps = s.steps.into_iter();
+        steps
+            .filter(|s| s.status == crate::build::StepStatus::Pass)
+            .map(|s| s.name)
+            .filter(|name| !name.starts_with("checks-") && name != "pack")
+            .collect()
+    };
+
+    let named = prepare(SECOND, json!({"test":{"steps":["unit"]}})).unwrap();
+    assert!(named.ready_key.is_none());
+    assert_eq!(passed(&named), ["lint", "programs"]);
+    let file = (lane.cfg.root.join("artifacts").join(SECOND)).join("programs/t.tar");
+    assert_eq!(fs::read_to_string(file).unwrap(), "programs");
+
+    let steps = json!({"steps":["slow"],"worktree_trigger":"manual"});
+    let steps = prepare(THIRD, steps).unwrap();
+    assert!(steps.ready_key.is_none());
+    assert_eq!(passed(&steps), ["programs", "slow"]);
+
+    for (more, part) in [
+        (
+            json!({"test":{"steps":["lost"]}}),
+            "artifacts/programs/u.tar",
+        ),
+        (
+            json!({"steps":["night"],"worktree_trigger":"manual"}),
+            "step night does not run on main",
+        ),
+        (
+            json!({"steps":["mac"],"worktree_trigger":"manual"}),
+            "step mac does not run on linux",
+        ),
+    ] {
+        let error = prepare(SECOND, more).err().unwrap();
+        assert!(error.is::<crate::lane::InvalidSteps>(), "{error}");
+        assert!(error.to_string().contains(part), "{error}");
+    }
+
+    // The plain build and Ready keep to `on`, and share no work with the others.
+    let plain = prepare("20261218-163500-4c2a2f", json!({})).unwrap();
+    assert_eq!(passed(&plain), ["lint"]);
+    let ready = lane.prepare(&ready, &[], &Default::default()).unwrap();
+    assert_eq!(passed(&ready), ["lint"]);
+    let keys = [&named, &steps, &plain, &ready].map(|job| job.work_key.clone());
+    assert_eq!(keys.iter().collect::<BTreeSet<_>>().len(), 4);
 }
 
 /// hgl-ai#4038: the builder's own disk is no fault of the change.
@@ -3872,5 +3959,42 @@ async fn the_lane_passes_the_checks_proof_base_only_to_proof_compile() {
             [vec![expected.to_owned()]],
             "{purpose}"
         );
+    }
+}
+
+/// hgl-ai#7851: a person reads it in the record. No other build has it, and no event.
+#[tokio::test(start_paused = true)]
+async fn only_the_record_of_an_artifact_names_the_kit_of_its_landed_commit() {
+    use crate::unit::HOME;
+
+    for purpose in ["ready", "artifact"] {
+        let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+        let mut ask = site.ask(FIRST);
+        if purpose == "artifact" {
+            site.script.tree.lock().unwrap().checkout["key"] =
+                format!("host-a={HOME}={}", crate::lane::FIRST_POOL_TREE).into();
+            let body = json!({"id":FIRST,"repo":HOME,"unit":"demo","head":HEAD,
+                "purpose":purpose,"platform":"linux","arch":site.worker.lane.arch});
+            let asked = json!({"event":{"body":body}});
+            ask = site.worker.initial(site.h.as_ref(), FIRST, asked);
+        }
+        site.worker.submit(site.h.clone(), ask).await.unwrap();
+        let row = site.ended(FIRST).await;
+        site.worker.drained().await;
+        assert_eq!(row["status"], "pass", "{row}");
+        let kit = json!({"commit":crate::lane::scripted::MAIN,"time":"20261216T093012Z"});
+        let expected = if purpose == "artifact" {
+            kit
+        } else {
+            Value::Null
+        };
+        assert_eq!(row["kit"], expected, "{row}");
+        let errors = Contracts::built()
+            .unwrap()
+            .check_value("doc.builder.build.v2", &row);
+        assert!(errors.iter().all(|e| !e.contains("kit")), "{errors:?}");
+        let sent = site.memory.stored();
+        let built = sent.iter().find(|s| s.subject == BUILT).unwrap();
+        assert!(built.decode().unwrap().body["kit"].is_null());
     }
 }

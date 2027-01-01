@@ -46,6 +46,9 @@ pub(in crate::dispatch) struct Report {
     pin: Option<Box<pin::Block>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remind_at: Option<Time>,
+    /// The escalation that told this first, if only the reminder of that is left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reminder_seconds: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -67,6 +70,25 @@ pub(in crate::dispatch) struct Report {
 struct Held {
     turn: String,
     binding: u64,
+    /// What tells its words from others, for when the head is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    words: Option<String>,
+}
+
+/// An escalation that said the same at the same head, and what is left of it.
+enum Before {
+    /// It is still to go out, or its reminder is still to come.
+    Kept(String),
+    /// A turn since took it back. Its reminder was due then.
+    Gone(String, (Time, usize)),
+}
+
+impl Before {
+    fn id(&self) -> &str {
+        match self {
+            Self::Kept(id) | Self::Gone(id, _) => id,
+        }
+    }
 }
 
 /// Who is to act on what is told.
@@ -236,10 +258,12 @@ impl Row {
 
     /// Judge what waits for the end of this turn, which gives the head. A later
     /// turn does as well: the end was lost.
-    fn judge_held(&mut self, m: &Message, at: At, served: bool, tuning: &Tuning) {
+    fn judge_held(&mut self, m: &Message, at: At, served: bool, (tuning, now): (&Tuning, Time)) {
         let b = &m.body;
-        for i in 0..self.reports.len() {
-            let r = &self.reports[i];
+        let mut next = 0;
+        while let Some(r) = self.reports.get(next) {
+            let i = next;
+            next += 1;
             let Some(held) = &r.held else {
                 continue;
             };
@@ -253,15 +277,38 @@ impl Row {
             if !over {
                 continue;
             }
-            let (told, worker, to) = ((r.id(), r.place()), r.worker.clone(), r.to.clone());
+            let (own, place) = (r.id(), r.place());
+            let (worker, to) = (r.worker.clone(), r.to.clone());
             let of = (held.binding, Some(held.turn.clone()));
-            let decides = self.stalled(told, &worker, of, to, served);
-            let r = &mut self.reports[i];
-            r.held = None;
-            if let Decides::Owner = decides {
-                r.pass_to_owner(tuning);
+            let words = held.words.as_ref();
+            let key = words.map(|w| crate::waits_for::reason(w, self.head_of(&worker)));
+            let before = key.as_ref().and_then(|k| self.said_before(k, now));
+            let first = before.as_ref().map_or(own.clone(), |b| b.id().to_owned());
+            let decides = self.stalled((first, place), &worker, of, to, served);
+            self.reports[i].held = None;
+            match (decides, before, key) {
+                (Decides::Owner, ..) => self.reports[i].pass_to_owner(tuning),
+                (_, Some(Before::Kept(_)), _) => {
+                    self.reports.remove(i);
+                    next = i;
+                }
+                (_, Some(Before::Gone(first, until)), _) => {
+                    self.reports[i].only_remind(first, until);
+                }
+                (_, None, Some(key)) => self.waits.tell(&worker.role, key, own),
+                (_, None, None) => (),
             }
         }
+    }
+
+    /// The escalation that told this reason, until its reminder is due.
+    fn said_before(&self, key: &str, now: Time) -> Option<Before> {
+        let said = self.waits.told(key, now)?;
+        let stands = |r: &Report| r.id() == said.id || r.first.as_ref() == Some(&said.id);
+        if self.reports.iter().any(stands) {
+            return Some(Before::Kept(said.id.clone()));
+        }
+        Some(Before::Gone(said.id.clone(), said.until?))
     }
 
     /// What starts the work again that this worker's last turn left. None if
@@ -295,7 +342,7 @@ impl Row {
     }
 
     /// The review requests to this reviewer that stand, the newest first.
-    pub(super) fn requests_of(&self, worker: &Worker) -> impl Iterator<Item = &Order> {
+    pub(in crate::dispatch) fn requests_of(&self, worker: &Worker) -> impl Iterator<Item = &Order> {
         // A repeat of the request can be out before it takes its place.
         let repeat = self.stepped.as_ref().and_then(|s| s.open_review());
         let orders = repeat.into_iter().chain(&self.routing.review);
@@ -546,6 +593,7 @@ impl Report {
             held: None,
             pin: None,
             remind_at: None,
+            first: None,
             reminder_seconds: None,
             binding: None,
             prior_note: None,
@@ -583,6 +631,14 @@ impl Report {
 
     fn due(&self, now: Time) -> bool {
         self.remind_at.is_some_and(|at| now >= at)
+    }
+
+    /// It was told before, so only the reminder of that is left.
+    fn only_remind(&mut self, first: String, (at, seconds): (Time, usize)) {
+        self.first = Some(first);
+        self.decided = true;
+        self.reminder_seconds = Some(seconds);
+        self.remind_at = Some(at);
     }
 
     fn follows_up(&self) -> bool {
@@ -814,10 +870,17 @@ impl Handling<'_> {
         let tuning = self.tuning.get();
         let served = !self.landing.followed(&row.task.repo);
         let started = m.body["phase"] == "started";
+        let now = hub.clock().now();
         if started {
-            row.judge_held(m, at, served, &tuning);
+            row.judge_held(m, at, served, (&tuning, now));
             // A round end alone does not resume the stopped work.
             let resumes = !quota::round_end_alone(&m.body);
+            if resumes && row.waits.at.is_some_and(|said| at.newer(&said)) {
+                let task = &row.task;
+                let own = |role: &str| m.body["seat"] == json!(task.worker(role).seat());
+                row.waits.now.take_if(|w| own(&w.role));
+                row.waits.owed.take_if(|o| own(&o.role));
+            }
             row.reports.retain(|r| {
                 !r.decided
                     || r.place().newer(&at)
@@ -829,7 +892,7 @@ impl Handling<'_> {
         }
         row.one_more.observe(&row.task, m, at);
         if !started {
-            row.judge_held(m, at, served, &tuning);
+            row.judge_held(m, at, served, (&tuning, now));
         }
         row.ended_clean(m, at)?;
         let Some((worker, mut halt)) = halt(m).filter(|(w, _)| w.task == row.task) else {
@@ -842,6 +905,12 @@ impl Handling<'_> {
             return Ok(());
         };
         if matches!(halt, Halt::Blocked)
+            && served
+            && Box::pin(self.wait_said(hub, row, (&worker, m), at)).await?
+        {
+            return Ok(());
+        }
+        if matches!(halt, Halt::Blocked)
             && worker.role == "impl"
             && m.body["commit_refused"].is_object()
         {
@@ -850,6 +919,10 @@ impl Handling<'_> {
                 Next::Park => halt = Halt::Refused,
                 Next::Tell => (),
             }
+        }
+        if row.superseded_checkout(hub, &m.body, &worker).await? {
+            row.pass_over(&worker, at);
+            return Ok(());
         }
         if let Halt::Failed { tries } = &mut halt {
             let again = Box::pin(self.turn_again(hub, row, m, &worker, at)).await?;
@@ -896,6 +969,15 @@ impl Handling<'_> {
                 halt = Halt::Repeated { times, next };
             }
         }
+        // It said what it waits for, and what ends that starts it.
+        let waits = row
+            .waits
+            .now
+            .as_ref()
+            .is_some_and(|w| w.role == worker.role);
+        if waits && matches!(halt, Halt::Idle { .. }) {
+            return Ok(());
+        }
         if let Halt::Idle { owed, .. } = &mut halt
             && crate::worker::review(&worker.role)
         {
@@ -926,6 +1008,15 @@ impl Handling<'_> {
             return Ok(());
         }
         let mut held = None;
+        // The same words at the same head are no news, until the reminder is due. A pin
+        // updater's block has its own check.
+        let words = (matches!(halt, Halt::Blocked) && worker.role != "pin").then(|| {
+            let text = m.body["text"].as_str().unwrap_or_default();
+            crate::waits_for::reason(&format!("{} {text}", worker.role), None)
+        });
+        let head = row.head_of(&worker);
+        let key = words.as_ref().map(|w| crate::waits_for::reason(w, head));
+        let before = key.as_ref().and_then(|k| row.said_before(k, now));
         let decides = if let Halt::Refused = halt {
             Decides::Control(None)
         } else {
@@ -937,7 +1028,11 @@ impl Handling<'_> {
             // The turn can still move the head.
             let waits = matches!(halt, Halt::Blocked);
             if waits && row.one_more.waits_for_head(&worker, at) {
-                held = turn.clone().map(|turn| Held { turn, binding });
+                held = turn.clone().map(|turn| Held {
+                    turn,
+                    binding,
+                    words,
+                });
             }
             // A failed checkout belongs to the note it took. A queued replacement
             // on the same binding does not give this report a review to repeat.
@@ -954,11 +1049,22 @@ impl Handling<'_> {
                 Some(to) if held.is_some() && served => Decides::Again(to),
                 to if held.is_some() => Decides::Control(to),
                 to => {
-                    let told = (id(&row.task, at), at);
+                    // The controller answers the escalation that it has.
+                    let first = before.as_ref().map(|b| b.id().to_owned());
+                    let told = (first.unwrap_or_else(|| id(&row.task, at)), at);
                     row.stalled(told, &worker, (binding, turn), to, served)
                 }
             }
         };
+        // That the owner decides now is news.
+        let before = before.filter(|_| held.is_none() && !matches!(decides, Decides::Owner));
+        match (&before, key) {
+            (Some(Before::Kept(_)), _) => return Ok(()),
+            (None, Some(key)) if held.is_none() => {
+                row.waits.tell(&worker.role, key, id(&row.task, at));
+            }
+            _ => (),
+        }
         let review_note = if crate::worker::review(&worker.role) {
             let order = if matches!(halt, Halt::Blocked) {
                 row.requests_of(&worker).next()
@@ -986,8 +1092,47 @@ impl Handling<'_> {
             ..Report::new(halted, decides, &tuning)
         };
         report.at_stop(row, binding);
+        if let Some(Before::Gone(first, until)) = before {
+            report.only_remind(first, until);
+        }
         row.reports.push(report);
         Ok(())
+    }
+
+    /// Keep for the controller what this event says of the wait of this worker.
+    /// False: this event has told something of the task already, and what is told
+    /// has its ID. The caller saves the row.
+    pub(in crate::dispatch) async fn tell_of_wait(
+        &self,
+        hub: &dyn Hub,
+        row: &mut Row,
+        at: At,
+        (worker, binding): (Worker, u64),
+        what: String,
+    ) -> Result<bool> {
+        if row.reports.iter().any(|r| r.place().is(&at)) || told(hub, &row.task, at).await? {
+            return Ok(false);
+        }
+        let to = control(&rules(hub).await?, "controller");
+        let served = !self.landing.followed(&row.task.repo);
+        let told = (id(&row.task, at), at);
+        let decides = row.stalled(told, &worker, (binding, None), to, served);
+        let halted = Halted {
+            at,
+            rule: "worker-blocked",
+            head: row.head_of(&worker).map(str::to_owned),
+            worker: worker.clone(),
+            what,
+            said: Vec::new(),
+            message: None,
+        };
+        let mut report = Report::new(halted, decides, &self.tuning.get());
+        if crate::worker::review(&worker.role) {
+            report.review_note = row.requests_of(&worker).next().map(Order::note_id);
+        }
+        report.at_stop(row, binding);
+        row.reports.push(report);
+        Ok(true)
     }
 
     pub(in crate::dispatch) async fn remind_controller(&self, hub: &dyn Hub) -> Result<()> {
@@ -1100,15 +1245,19 @@ impl Handling<'_> {
                 report.decided = true;
                 let seconds = self.tuning.get().worker_stop_reminder_seconds;
                 report.reminder_seconds = Some(seconds);
-                report.remind_at =
-                    Some(hub.clock().now() + chrono::Duration::seconds(seconds as i64));
+                let due = hub.clock().now() + chrono::Duration::seconds(seconds as i64);
+                report.remind_at = Some(due);
+                let id = report.id();
+                j.row.waits.reminds(&id, due, seconds);
                 at += 1;
             } else {
                 j.row.reports.remove(at);
             }
             *rev = j.save(hub, Some(*rev)).await?;
         }
-        Ok(())
+        // Each step that saves a wait or its end comes by here. Last, since a later
+        // event finds the task by the document while something is left to tell.
+        self.state_wait(hub, j, rev).await
     }
 }
 

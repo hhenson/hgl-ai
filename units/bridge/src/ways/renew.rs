@@ -3,10 +3,7 @@
 //! again as it was, and the rest is dropped and named in the document's `renewed`.
 use super::*;
 use crate::timeline::Line;
-use kit::hub::{
-    is_host, is_id, key_token,
-    nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES},
-};
+use kit::hub::{is_host, is_id, key_token, nats::MAX_DOC_BYTES};
 use std::collections::BTreeSet;
 
 /// The fields that are read row by row.
@@ -851,7 +848,12 @@ impl<'a> Draw<'a> {
             let binding = &msg.body["binding"];
             let (used, ended) = if msg.env.kind == DECISION {
                 let to = serde_json::from_value::<Seat>(binding["worker"].clone());
-                let ours = msg.env.sender == "coordinator" && to.is_ok_and(|to| to == *self.seat);
+                // A park that says what the task waits for binds nothing: every reader
+                // refuses one with a binding, so its number was not used.
+                let refused = msg.body["action"] == "park" && msg.body.get("for").is_some();
+                let ours = msg.env.sender == "coordinator"
+                    && !refused
+                    && to.is_ok_and(|to| to == *self.seat);
                 (ours.then(|| number(&binding["number"])), false)
             } else {
                 let used = self.of_turn(msg).then(|| number(binding));
@@ -1047,9 +1049,7 @@ impl Ways {
                 if lock.is_none() {
                     return Ok(None);
                 }
-                return self
-                    .renewed(req, &doc, &seat, (row, kept.value), wrote)
-                    .await;
+                return self.renewed(&doc, &seat, (row, kept.value), wrote).await;
             }
             if seat::check(&self.bus, &name, Some(at), &doc.value).is_ok() {
                 return refused(format!(
@@ -1109,7 +1109,6 @@ impl Ways {
     /// ends that it has are out: with a void binding, or no lease, no bridge may state them.
     async fn renewed(
         &self,
-        req: &Message,
         doc: &Doc,
         seat: &Seat,
         (row, before): (&Value, Value),
@@ -1133,7 +1132,6 @@ impl Ways {
                 }
             }
         }
-        let copy = format!("{BEFORE}{}", req.env.id);
         let lost = list(row, "lost").iter().filter_map(Value::as_str);
         let mut lost: Vec<_> = lost.map(str::to_owned).collect();
         if lost.last().is_some_and(|last| last == REST) {
@@ -1141,31 +1139,14 @@ impl Ways {
             lost = ordered(fields(&before));
         }
         let lost: Vec<_> = lost.iter().map(String::as_str).collect();
-        let mut changed = Changed {
+        // Both whole: the kit keeps in parts what the record has no room for.
+        let changed = Changed {
             set_aside: lines(seat, &lost, &before),
             before: Some(before),
             after: Some(json!({ "renewed": row })),
             revision: wrote.map(|revision| revision.0),
             ..Default::default()
         };
-        // The record repeats the request, and has an envelope of its own.
-        let fits = |changed: &Changed| {
-            json!([changed, req.body]).to_string().len() + 2048 <= MAX_MESSAGE_BYTES
-        };
-        if !fits(&changed) {
-            changed.before = None;
-            changed.set_aside.push(format!(
-                "the old document is too large for this record: {copy} has it whole"
-            ));
-        }
-        if !fits(&changed) {
-            changed.after = None;
-            changed.set_aside.push(
-                "the names of what was dropped are too many for this record: `renewed` in the \
-                 seat's document has those that fit there, and the old document all"
-                    .into(),
-            );
-        }
         done(changed)
     }
 }
@@ -1214,7 +1195,13 @@ mod tests {
         }
 
         async fn decide(&self, number: u64) -> kit::Place {
-            let body = json!({"binding":{"worker":worker(),"number":number,"host":"one"}});
+            let body = decision(number);
+            let bus = &self.ways.bus;
+            bus.check("evt.coordinator.decision.v2", &body).unwrap();
+            self.decided(body).await
+        }
+
+        async fn decided(&self, body: Value) -> kit::Place {
             let hub = self.p.hub.connect("coordinator");
             let draft = Draft::new(DECISION, body).v(2);
             hub.publish(draft).await.unwrap().place
@@ -1280,10 +1267,33 @@ mod tests {
         Seat::from_key("worker.impl.demo.12").unwrap()
     }
 
+    /// An assign that binds the worker.
+    fn decision(number: u64) -> Value {
+        json!({"trigger":0,"candidates":[],"state":"applied","to":null,"rule":"queue-assign",
+            "action":"assign","reason":"first in the queue","binding":{"worker":worker(),
+            "number":number,"host":"one","account":"login","model":"model-a"}})
+    }
+
     /// A worker's document with an ask that its contract refuses.
     fn bad() -> Value {
         json!({"seat":worker(),"repo":"demo","issue":12,"asks":[{"id":"q"}],
             "bindings":[{"number":1,"host":"one"}]})
+    }
+
+    /// A bad document as large as one can be, with names that are nearly all of it.
+    fn many() -> Value {
+        let mut raw = bad();
+        raw["bindings"] = json!([{"number":10_000}]);
+        raw["turns"] = json!([{"id":"end-1","body":ended(T1),"model_ran":true,
+            "published":true}]);
+        let fields = raw.as_object_mut().unwrap();
+        for n in 0..18_500 {
+            fields.insert(format!("f{n:054}"), json!(0));
+        }
+        raw["pad"] = json!("");
+        let room = MAX_DOC_BYTES - 60 - raw.to_string().len();
+        raw["pad"] = json!("x".repeat(room));
+        raw
     }
 
     fn began(id: &str) -> Value {
@@ -1421,6 +1431,22 @@ mod tests {
             let doc = r.renews(bad()).await;
             assert_eq!(doc["voided"], voided);
             assert_eq!(doc["bindings"], bad()["bindings"]);
+        }
+    }
+
+    /// State refuses a park with `for` that binds. Without `for` its number counts.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_park_uses_no_number() {
+        for (waits, voided) in [(true, Value::Null), (false, json!([2, 3, 4]))] {
+            let r = R::new();
+            r.decide(1).await;
+            let mut park = decision(4);
+            park["action"] = json!("park");
+            if waits {
+                park["for"] = json!("room");
+            }
+            r.decided(park).await;
+            assert_eq!(r.renews(bad()).await["voided"], voided, "{waits}");
         }
     }
 
@@ -1923,9 +1949,7 @@ mod tests {
         let Some(WayOutcome::Done(changed)) = outcome else {
             panic!("{outcome:?}")
         };
-        assert!(changed.before.is_none());
-        let said = changed.set_aside.last().unwrap();
-        assert!(said.contains("too large"), "{said}");
+        assert!(changed.before.as_ref() == Some(&raw));
         assert_eq!(
             r.doc().await,
             json!({"seat":worker(),"repo":"demo","issue":12,"bindings":[],"voided":[1,2],
@@ -1948,17 +1972,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_least_document_has_each_number_and_the_names_that_fit() {
         let r = R::new();
-        let mut raw = bad();
-        raw["bindings"] = json!([{"number":10_000}]);
-        raw["turns"] = json!([{"id":"end-1","body":ended(T1),"model_ran":true,
-            "published":true}]);
-        let fields = raw.as_object_mut().unwrap();
-        for n in 0..18_500 {
-            fields.insert(format!("f{n:054}"), json!(0));
-        }
-        raw["pad"] = json!("");
-        let room = MAX_DOC_BYTES - 60 - raw.to_string().len();
-        raw["pad"] = json!("x".repeat(room));
+        let raw = many();
         let at = r.write(&raw).await;
         let outcome = r.go(at).await;
         let Some(WayOutcome::Done(changed)) = outcome else {
@@ -1966,7 +1980,10 @@ mod tests {
         };
         let tree = "the tree of demo#12 may hold work that was not pushed, on: one";
         assert!(changed.set_aside.iter().any(|line| line == tree));
+        assert!(changed.before.as_ref() == Some(&raw));
         let doc = r.doc().await;
+        let row = &doc["renewed"][0];
+        assert!(changed.after.as_ref() == Some(&json!({ "renewed": row })));
         assert!(recovery::seat_write_fits(&doc, Revision(u64::MAX)).unwrap());
         assert_eq!(doc["voided"].as_array().unwrap().len(), 10_000);
         assert_eq!(doc["bindings"], json!([]));
@@ -1977,6 +1994,73 @@ mod tests {
             [json!("asks"), json!("bindings"), json!("turns")]
         );
         assert_eq!(lost.last().unwrap(), "other");
+    }
+
+    /// The kit's service with this way alone.
+    struct Renews(Ways);
+
+    #[async_trait::async_trait]
+    impl kit::Unit for Renews {
+        async fn way_or_later(
+            &self,
+            _: &kit::Ctx,
+            req: &Message,
+            ov: &Override,
+        ) -> Option<WayOutcome> {
+            self.0.go(req, ov).await
+        }
+    }
+
+    /// The record has room for neither value. Both are whole in its parts, and the command
+    /// reads the row there, also once the seat's document has it no more.
+    #[tokio::test(start_paused = true)]
+    async fn a_renewals_record_in_parts_has_both_values_and_the_command_reports_them() {
+        let R {
+            p,
+            data: _data,
+            ways,
+        } = R::new();
+        let hub = ways.bus.hub.clone();
+        let raw = many();
+        let at = hub.doc_create(KEY, raw.clone()).await.unwrap();
+        let boot = crate::service::Boot::new(hub.clock().now(), None);
+        let running = crate::service::of_kit(hub.clone(), &boot, "one")
+            .ways(&[SEAT_RENEW])
+            .override_versions(&[1, 2])
+            .start(Renews(ways))
+            .await
+            .unwrap();
+        let words = format!(
+            "seat renew worker.impl.demo.12 --at {} --host one --reason r --id r1",
+            at.0
+        );
+        let words: Vec<_> = words.split(' ').collect();
+        let mut contracts = Contracts::open(&["../../contracts".into()]).unwrap();
+        let order = crate::command::parse(&words, &mut contracts).unwrap();
+        let operator = p.connect("operator");
+        let tuning = (Tuning::default(), None);
+        let first = order.send(&*operator, &tuning).await.unwrap();
+
+        let record = hub.doc_get("doc.bridge.override.r1").await.unwrap();
+        let record: kit::way::Record = serde_json::from_value(record.unwrap().value).unwrap();
+        assert!(record.changed.before.is_none() && record.changed.before_parts.is_some());
+        assert!(record.changed.after.is_none() && record.changed.after_parts.is_some());
+        let value = async |side| record.value(&*operator, "bridge", side).await.unwrap();
+        assert!(value(kit::way::Side::Before).await == Some(raw.clone()));
+        let doc = hub.doc_get(KEY).await.unwrap().unwrap();
+        let row = doc.value["renewed"][0].clone();
+        assert!(value(kit::way::Side::After).await == Some(json!({ "renewed": row })));
+
+        let mut later = doc.value;
+        later.as_object_mut().unwrap().remove("renewed");
+        hub.doc_update(KEY, later, doc.revision).await.unwrap();
+        let again = order.send(&*operator, &tuning).await.unwrap();
+        for done in [first, again] {
+            assert!(done.value["renewed"] == row);
+            assert!(done.value["dropped"] == json!(every_part(&raw)));
+            assert!(done.text.contains("  dropped parts: "));
+        }
+        running.stop().await.unwrap();
     }
 
     /// v3 turn events (including `refused` endings) are read, kept in `doc.bridge.seat.v3`,

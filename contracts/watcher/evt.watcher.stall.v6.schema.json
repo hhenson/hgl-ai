@@ -341,7 +341,7 @@
           "properties": {
             "name": {
               "const": "queue_stall_seconds",
-              "description": "The limit's name: queue_stall_seconds of the row, from the host's own `[tester]` settings. It is no row of doc.rules, so `seconds` is required."
+              "description": "The limit's name: queue_stall_seconds of the row, the tester's effective value: `tester.queue_stall_seconds` of doc.rules for the host where set, else the host file's `[tester]` `queue_stall_seconds`, else 180. Zero turns the alert off, so none is reported. It is no row of stall_limits, so `seconds` is required."
             }
           },
           "required": [

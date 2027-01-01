@@ -173,13 +173,34 @@ longer wait gains nothing. The setting ends only the command's own wait. With
 less than 60 the command can end with the outcome unknown and no request ID,
 while the coordinator can still take the request. Keep it above 60 there.
 
-The coordinator reads the file again for each message and health check, so
-a change needs no restart. A waiting review uses a new search limit at its
-next event. Any rules change routes every waiting review. A bad value keeps
-the last good one of its key. A file that cannot be read whole keeps them
-all. After a restart a bad value has no last good one, so its default
-applies. The health check `tuning` shows the values in force and warns of
-each bad one.
+The running coordinator reads the `coordinator` section of
+`doc.rules.rules` before dispatch and on background refreshes. Rules override
+individual tuning fields, `bind_seconds`, and each repository's
+`follow.enabled` and `follow.interval_seconds`. Removing a field restores
+the host value or the existing default. The host must supply a positive
+`bind_seconds` at startup. Follow defaults to disabled with a 600-second
+interval for repositories without local settings. The commands `override` and
+`again` take their waits from the same section, over the host file of the place
+where they run. Where they cannot read the rules, they say so and use that
+file's values. Not-run retries still use `stall_limits`
+and their local fallback.
+
+The service health checks `tuning` and `operating-rules` show effective
+values. An invalid rules section or failed read keeps the last usable
+override and warns in `operating-rules`. An invalid host tuning value keeps
+the last good host value for that key. A waiting review uses the new search
+limit at its next event. A rules change routes waiting reviews. While a
+rules read is in flight, concurrent work can use the last usable overlay.
+Seat repeats use the overlay already in memory. Handling a rules-change
+event refreshes that overlay before subsequent repeat filtering, so an
+identical statement can be skipped between publication and event handling.
+After a start each seat statement reads the rules until usable ones were read,
+and until then no repeat is skipped.
+
+Review stages and independence requirements come from review policy. Search
+exhaustion leaves the review unproved. Reply and evidence limits bound the
+text. Live settings grant no hub or repository access. The bridge still
+checks follow offers against installed permissions and the current revision.
 
 Text already kept or published stays as it was cut. A new bound neither
 turns an exact copy into a conflict nor repeats an order. The lander has

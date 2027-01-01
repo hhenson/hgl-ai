@@ -56,7 +56,7 @@ pub use accounts::own_user;
 use activity::Activity;
 use anyhow::{Context, Result, ensure};
 use dispatch_hold::{Hold, SeatConfig};
-use futures::{Stream, StreamExt, stream::FuturesUnordered};
+use futures::{Stream, StreamExt, TryStreamExt, stream::FuturesUnordered};
 use hgl_ai_kit::{
     self as kit, Delivery, Doc, Draft, Hub, Message, Reply, Revision, Time, clock::utc_stamp,
     hub::new_id, redact, testing::player::Contracts,
@@ -80,6 +80,35 @@ use tokio::sync::{mpsc, oneshot};
 pub use ways::PlayedTree;
 
 const RULES: &str = "doc.rules.rules";
+/// Concurrent reads when the hub cannot batch a document listing.
+const DOC_READS: usize = 32;
+
+/// A failed batch can mean a key disappeared between listing and reading.
+/// Read in order on that path, skipping vanished keys and leaving later
+/// reads to the caller so a match can end the scan.
+async fn scan_documents<'a>(
+    hub: &'a dyn Hub,
+    prefix: &str,
+    reads: usize,
+) -> kit::hub::Result<impl Stream<Item = kit::hub::Result<Doc>> + 'a> {
+    match hub.doc_list(prefix, reads).await {
+        Ok(docs) => Ok(futures::stream::iter(docs.into_iter().map(Ok)).left_stream()),
+        Err(_) => {
+            let keys = hub.doc_keys(prefix).await?;
+            Ok(futures::stream::iter(keys)
+                .then(move |key| async move { hub.doc_get(&key).await })
+                .filter_map(|row| futures::future::ready(row.transpose()))
+                .right_stream())
+        }
+    }
+}
+
+async fn documents(hub: &dyn Hub, prefix: &str, reads: usize) -> kit::hub::Result<Vec<Doc>> {
+    scan_documents(hub, prefix, reads)
+        .await?
+        .try_collect()
+        .await
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -606,6 +635,12 @@ struct RunState {
     revision: u64,
     rules: Value,
     invalid: bool,
+    rules_error: Option<String>,
+    model_pins: BTreeMap<String, BTreeMap<String, String>>,
+    local_tuning: Option<Tuning>,
+    configured_volumes: u32,
+    limits: tuning::Limits,
+    sweep: tuning::Sweep,
     holds: Vec<Hold>,
     /// Where the coordinator says that the standing roles serve.
     places: place::Places,

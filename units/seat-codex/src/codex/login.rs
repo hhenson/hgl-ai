@@ -1,15 +1,21 @@
 //! Codex device sign-in. v2 printed the remote command. Here the kit
 //! forwards its device challenge while the CLI waits for the browser.
+use std::ffi::CStr;
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use regex::Regex;
+use rustix::fs::{CWD, FlockOperation, flock};
+use rustix::io::{Errno, retry_on_intr};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
 
 use super::child::Cli;
-use super::{Config, VARIABLE, auth};
+use super::{Config, VARIABLE, auth, session};
 use hgl_ai_kit::adaptor::binding::account_ok;
 use hgl_ai_kit::adaptor::{proc, unattended};
 
@@ -99,6 +105,79 @@ impl Challenge {
     }
 }
 
+/// The directories that the CLI signs in to, each in the login's own.
+const STAGED: &str = ".device-";
+
+/// One such directory. It goes when this is dropped.
+struct Staged {
+    dir: tempfile::TempDir,
+    /// Held as long as the sign-in goes on: without it the directory is a leftover.
+    _lock: OwnedFd,
+}
+
+impl Staged {
+    /// Make one, and remove those that a stopped command left (hgl-ai#7496).
+    fn new(login: &Path) -> io::Result<Self> {
+        // So that nobody takes a directory for a leftover before its own lock is held.
+        let _making = auth::lock(login)?;
+        let at = session::open_dir(CWD, login)?;
+        for name in session::names(&at)? {
+            if staged_name(&name)
+                && let Err(e) = remove_left(&at, &name)
+            {
+                tracing::warn!("what a stopped sign-in left: {e}");
+            }
+        }
+        let dir = tempfile::Builder::new().prefix(STAGED).tempdir_in(login)?;
+        let lock = session::open_dir(CWD, dir.path())?;
+        retry_on_intr(|| flock(&lock, FlockOperation::LockExclusive))?;
+        Ok(Staged { dir, _lock: lock })
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+/// Whether `tempfile` gives such a name. Anything else beside it is not ours.
+fn staged_name(name: &CStr) -> bool {
+    name.to_bytes()
+        .strip_prefix(STAGED.as_bytes())
+        .is_some_and(|id| id.len() == 6 && id.iter().all(u8::is_ascii_alphanumeric))
+}
+
+/// The directory `name` with the lock `how`; `None` where somebody signs in there, or where
+/// it is no directory.
+fn unheld(at: impl AsFd, name: &CStr, how: FlockOperation) -> io::Result<Option<OwnedFd>> {
+    let dir = match session::open_dir(at, name) {
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(None),
+        dir => dir?,
+    };
+    match retry_on_intr(|| flock(&dir, how)) {
+        Ok(()) => Ok(Some(dir)),
+        Err(Errno::WOULDBLOCK) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn remove_left(at: &OwnedFd, name: &CStr) -> io::Result<()> {
+    match unheld(at, name, FlockOperation::NonBlockingLockExclusive)? {
+        Some(_held) => session::remove(at, name),
+        None => Ok(()),
+    }
+}
+
+/// How many directories of stopped sign-ins are in `login`, for `health`: it removes none.
+pub fn abandoned_at(login: BorrowedFd<'_>) -> io::Result<usize> {
+    let at = session::open_dir(login, ".")?;
+    let mut left = 0;
+    for name in session::names(&at)?.iter().filter(|n| staged_name(n)) {
+        let dir = unheld(&at, name, FlockOperation::NonBlockingLockShared)?;
+        left += usize::from(dir.is_some());
+    }
+    Ok(left)
+}
+
 pub async fn login(
     cfg: &Config,
     account: &str,
@@ -124,10 +203,7 @@ pub async fn login(
         return Err(local("unexpected login link"));
     }
     // A previous file must neither satisfy this challenge nor be lost on refusal.
-    let fresh = tempfile::Builder::new()
-        .prefix(".device-")
-        .tempdir_in(&dir)
-        .map_err(|e| local(format!("preparing sign-in: {e}")))?;
+    let fresh = Staged::new(&dir).map_err(|e| local(format!("preparing sign-in: {e}")))?;
     let cleanup = cfg.cleanup();
     let mut cmd = unattended::command(&cfg.program, &cfg.env, super::UNATTENDED)
         .map_err(|e| local(format!("cannot prepare the CLI: {e}")))?;
@@ -272,6 +348,38 @@ mod tests {
         assert!(request(&json!({"account": "../x", "by": "pasted"})).is_err());
         assert!(request(&json!({"account": "codex-a", "by": "email"})).is_err());
         assert!(request(&json!({"by": "pasted"})).is_err());
+    }
+
+    /// hgl-ai#7496: what a killed sign-in left goes at the next one, and nothing else does.
+    #[test]
+    fn a_new_sign_in_removes_only_what_a_stopped_one_left() {
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        let abandoned = || abandoned_at(session::open_dir(CWD, login).unwrap().as_fd()).unwrap();
+        let live = Staged::new(login).unwrap();
+        std::fs::write(live.path().join(auth::FILE), "live").unwrap();
+        let make = |name: &str| {
+            let dir = login.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join(auth::FILE), "x").unwrap();
+            dir
+        };
+        let left = [".device-aB3xY9", ".device-000000"].map(make);
+        let others = [".device-backup1", ".device-", "device-aB3xY8"].map(make);
+        let outside = make("outside");
+        let link = login.join(".device-linked");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert_eq!(abandoned(), 2);
+
+        let next = Staged::new(login).unwrap();
+        assert!(left.iter().all(|dir| !dir.exists()));
+        assert!(others.iter().all(|dir| dir.join(auth::FILE).exists()));
+        assert!(link.is_symlink() && outside.join(auth::FILE).exists());
+        assert!(live.path().join(auth::FILE).exists() && next.path().exists());
+        assert_eq!(abandoned(), 0);
+        let gone = [live.path().to_owned(), next.path().to_owned()];
+        drop((live, next));
+        assert!(gone.iter().all(|dir| !dir.exists()));
     }
 
     #[tokio::test]

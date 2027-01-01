@@ -184,6 +184,7 @@ impl Train {
         gate: &TrainGate,
         (cost, more): (usize, usize),
         most: u32,
+        command: &str,
     ) -> String {
         let searched = gate.search.as_ref().map(|s| s.failure.to_string());
         // Neither is there where a member went back and the rest is to be built.
@@ -192,19 +193,23 @@ impl Train {
         let main = &gate.members[0].staged.main[..12];
         format!(
             "{cost} extra builds on main {main}, the next step takes {more} more, and \
-             figures.red_builds is {most}. {why}"
+             figures.red_builds is {most}. {command}{why}"
         )
     }
 
     /// The work under way can still end this without a person.
     pub(super) fn wait_past(&mut self, gate: &TrainGate, builds: (usize, usize), most: u32) {
-        let why = self.past(gate, builds, most);
+        let why = self.past(gate, builds, most, "");
         self.isolating = Some(format!("waiting for the work under way: {why}"));
     }
 
     /// Wait for a person, with the reason on line 5 and in the health check.
     pub(super) fn hold(&mut self, gate: &TrainGate, builds: (usize, usize), most: u32) {
-        let why = self.past(gate, builds, most);
+        let held = Held::new(builds.0, builds.1, most);
+        // Before the reason, because a long line loses its end.
+        let command = format!("To go on: {}. ", held.command);
+        let why = self.past(gate, builds, most, &command);
+        self.held = Some(held);
         let then = "Drop the member at fault or raise the figure. If more than one change went \
                     back, look at main and at the builder first";
         self.stop(&why, then);
