@@ -11,13 +11,16 @@ use hgl_ai_kit::Message;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LabelHistory {
     pub current: Vec<String>,
-    pub high: bool,
+    /// Why risk-high still counts, and what ends it, as the status says it.
+    pub high: Option<String>,
 }
 
 /// By the risk document alone (`risk.rs`). An event cannot show who removed
 /// a label, nor what was labelled before the hub existed.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Labels {
+    /// The task where it is now, as a reason names it.
+    pub task: String,
     pub issue: LabelHistory,
     pub pr: LabelHistory,
     pub closing: Vec<LabelHistory>,

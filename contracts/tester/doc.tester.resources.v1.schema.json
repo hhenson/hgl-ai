@@ -37,7 +37,7 @@
     "queue_stall_seconds": {
       "type": "integer",
       "minimum": 0,
-      "description": "Added (hgl-ai#6292): how long that may last before the watcher reports it, from the host's own `[tester]` settings. 0: never. Absent in older rows."
+      "description": "Added (hgl-ai#6292): how long that may last before the watcher reports it. The effective value: `tester.queue_stall_seconds` of doc.rules for this host where set, else the host file's `[tester]` `queue_stall_seconds`, else 180. 0: never. Absent in older rows: the row states no limit."
     },
     "in_force": {
       "description": "The set in force. Null before the first.",

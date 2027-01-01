@@ -95,6 +95,9 @@ impl Drop for ServingLock {
 /// (hgl-ai#4953). A topic goes by the lock of its control seat. A task's tree has a lock
 /// too, by its key `HOST=REPO=ISSUE`, which is no seat's name: the turns there share it,
 /// and what frees a claim has it alone ([`alone`], hgl-ai#5032).
+///
+/// Each lock is one open file for as long as anything here has it. The README, "Open files of
+/// a worker", says what does.
 #[derive(Default)]
 pub struct SeatLocks(Mutex<BTreeMap<String, Weak<SeatLock>>>);
 

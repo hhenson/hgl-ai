@@ -10,8 +10,12 @@ use serde_json::Value;
 
 use super::{Found, Line, Outcome, Parsed, Severity, TestCase, clip, lines};
 
+/// `test a::b ... ok`, and with libtest's `--report-time` `test a::b ... ok <1.234s>`.
 static TEST: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^test (?P<name>.+?) \.\.\. (?P<res>ok|FAILED|ignored(?:, .*)?)$").unwrap()
+    Regex::new(
+        r"^test (?P<name>.+?) \.\.\. (?:(?P<res>ok|FAILED)(?: <\d+\.\d+s>)?|ignored(?:, .*)?)$",
+    )
+    .unwrap()
 });
 /// `Running unittests src/lib.rs (target/debug/deps/demo-1f2e)`, `Doc-tests demo`.
 static RUNNING: LazyLock<Regex> = LazyLock::new(|| {
@@ -103,10 +107,10 @@ pub fn parse(log: &[u8]) -> Parsed {
             continue;
         }
         if let Some(c) = TEST.captures(t) {
-            let outcome = match &c["res"] {
-                "ok" => Outcome::Pass,
-                "FAILED" => Outcome::Fail,
-                _ => Outcome::Skip,
+            let outcome = match c.name("res").map(|m| m.as_str()) {
+                Some("ok") => Outcome::Pass,
+                Some(_) => Outcome::Fail,
+                None => Outcome::Skip,
             };
             results.push(TestCase {
                 xml_id: None,

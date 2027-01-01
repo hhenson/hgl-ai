@@ -101,11 +101,11 @@ impl Filter {
 /// What ends the wait for a turn's end that its topic's document keeps out.
 const UNENDED: &str = "the check `seat-documents` of `hgl-ai doctor` names the way past its topic";
 
-async fn documents(hub: &dyn Hub, prefix: &str) -> Result<Vec<Doc>> {
+async fn documents(hub: &dyn Hub, prefix: &str, ahead: usize) -> Result<Vec<Doc>> {
     let names = hub.doc_keys(prefix).await?;
     let mut read = futures::stream::iter(names)
         .map(|name| async move { hub.doc_get(&name).await })
-        .buffered(AHEAD);
+        .buffered(ahead);
     let mut found = Vec::new();
     while let Some(doc) = read.next().await {
         found.extend(doc?);
@@ -114,8 +114,8 @@ async fn documents(hub: &dyn Hub, prefix: &str) -> Result<Vec<Doc>> {
 }
 
 /// The documents under `prefix` by the host that each names.
-async fn by_host(hub: &dyn Hub, prefix: &str) -> Result<BTreeMap<String, Value>> {
-    let docs = documents(hub, prefix).await?.into_iter();
+async fn by_host(hub: &dyn Hub, prefix: &str, ahead: usize) -> Result<BTreeMap<String, Value>> {
+    let docs = documents(hub, prefix, ahead).await?.into_iter();
     let named = |doc: Doc| Some((doc.value["host"].as_str()?.to_owned(), doc.value));
     Ok(docs.filter_map(named).collect())
 }
@@ -268,7 +268,12 @@ fn asks(value: &Value) -> impl Iterator<Item = &Value> {
 /// A worker with a waiting note also needs the seats that can hold
 /// its tree. A control seat can wait on any task. Only keep a desk
 /// with a matching ask or one serving a topic on this task.
-async fn blockers(bus: &Bus, worker: &Seat, docs: &mut Vec<Doc>) -> Result<BTreeSet<String>> {
+async fn blockers(
+    bus: &Bus,
+    worker: &Seat,
+    docs: &mut Vec<Doc>,
+    ahead: usize,
+) -> Result<BTreeSet<String>> {
     let hub = &*bus.hub;
     let task = seat::task(worker);
     let keys = hub.doc_keys(seat::SEATS).await?;
@@ -292,7 +297,7 @@ async fn blockers(bus: &Bus, worker: &Seat, docs: &mut Vec<Doc>) -> Result<BTree
     }
     let mut read = futures::stream::iter(related)
         .map(|key| async move { hub.doc_get(&key).await })
-        .buffered(AHEAD);
+        .buffered(ahead);
     while let Some(result) = read.next().await {
         let doc = match result {
             Ok(None) | Err(kit::HubError::Invalid(_)) => continue,
@@ -320,6 +325,8 @@ impl View {
         wanted: Option<&Seat>,
         history: &mut History,
         open: &[Open],
+        rules: Value,
+        ahead: usize,
     ) -> Result<Self> {
         let hub = &*bus.hub;
         let mut seats = BTreeMap::new();
@@ -329,7 +336,7 @@ impl View {
             let mut docs = Vec::new();
             docs.extend(hub.doc_get(&seat::document(&key)).await?);
             if matches!(seat, Seat::Worker { .. }) && open.iter().any(|o| &o.seat == seat) {
-                for name in blockers(bus, seat, &mut docs).await? {
+                for name in blockers(bus, seat, &mut docs, ahead).await? {
                     if let Some(key) = place::document(&name) {
                         places.extend(hub.doc_get(&key).await?);
                     }
@@ -348,8 +355,8 @@ impl View {
             }
             docs
         } else {
-            places = documents(hub, place::PLACES).await?;
-            documents(hub, seat::SEATS).await?
+            places = documents(hub, place::PLACES, ahead).await?;
+            documents(hub, seat::SEATS, ahead).await?
         };
         for doc in docs {
             let name = seat::name_of(&doc.name).to_owned();
@@ -365,9 +372,9 @@ impl View {
         let places = places.filter_map(named).collect();
         Ok(Self {
             now: hub.clock().now(),
-            rules: hub.doc_get(RULES).await?.map_or(Value::Null, |d| d.value),
-            alive: by_host(hub, "doc.bridge.alive.").await?,
-            load: by_host(hub, "doc.bridge.load.").await?,
+            rules,
+            alive: by_host(hub, "doc.bridge.alive.", ahead).await?,
+            load: by_host(hub, "doc.bridge.load.", ahead).await?,
             up: std::mem::take(&mut history.up),
             seats,
             places,
@@ -1329,6 +1336,7 @@ pub(super) async fn look(
     hub: &Arc<dyn Hub>,
     contracts: Contracts,
     filter: &Filter,
+    host: Option<&str>,
 ) -> Result<Done> {
     let bus = Bus {
         hub: hub.clone(),
@@ -1354,14 +1362,30 @@ pub(super) async fn look(
     // then fetch messages only for the selection and its dependencies.
     let mut open = Vec::new();
     let notes = std::mem::take(&mut history.notes);
+    let rules = hub
+        .doc_get(RULES)
+        .await?
+        .map_or(Value::Null, |doc| doc.value);
+    let ahead = host
+        .filter(|_| bus.check("doc.rules.v2", &rules).is_ok())
+        .and_then(|host| {
+            tuning::number(
+                &rules["bridge"]["document_reads"][host],
+                "document_reads",
+                1024,
+            )
+            .ok()
+            .flatten()
+        })
+        .map_or(AHEAD, |count| count as usize);
     let mut reads = futures::stream::iter(notes.into_values())
         .map(|note| Open::read(&bus, note))
-        .buffered(AHEAD);
+        .buffered(ahead);
     while let Some(result) = reads.next().await {
         open.extend(result?);
     }
     let uncertain = open.iter().filter(|o| o.unread).count();
-    let mut view = View::read(&bus, wanted, &mut history, &open).await?;
+    let mut view = View::read(&bus, wanted, &mut history, &open, rules, ahead).await?;
     let hosts = view.hosts()?;
     open.retain(|o| {
         wanted.is_none_or(|seat| seat == &o.seat)
@@ -1547,7 +1571,7 @@ mod tests {
             let filter = Filter::parse(args).unwrap();
             let hub = self.p.connect("operator");
             let contracts = Contracts::open(&["../../contracts".into()]).unwrap();
-            let done = look(&hub, contracts, &filter).await.unwrap();
+            let done = look(&hub, contracts, &filter, None).await.unwrap();
             let mut argv: Vec<&str> = args.to_vec();
             argv.push("--json");
             let record = json!({"args":argv,"exit":0,"result":done.value});
@@ -2584,9 +2608,16 @@ mod tests {
             ..bus
         };
         let mut history = History::default();
-        let view = View::read(&bus, None, &mut history, std::slice::from_ref(&open))
-            .await
-            .unwrap();
+        let view = View::read(
+            &bus,
+            None,
+            &mut history,
+            std::slice::from_ref(&open),
+            Value::Null,
+            AHEAD,
+        )
+        .await
+        .unwrap();
         let row = note_row(&view, open).unwrap();
         let rendered = text(
             &view,

@@ -299,16 +299,34 @@ the command line.
    where the reason has a code, an address, a credential or control characters.
    A retry verifies the registered sign-in with usage. Use `--reauth`
    for an explicit new sign-in. Native logins are limited to one per
-   user and runtime. AGY needs `--pasted`, and its one account selected before
-   the sign-in, by a stage of `seat-agy` with this:
+   user and runtime. AGY needs `--pasted`. AGY and Kimi need their one account selected
+   before the sign-in, AGY's by a stage of `seat-agy` with this:
 
    ```toml
    [program.seat-agy.settings]
    account = "agy-a"
    ```
 
-   No seat program takes another setting. The selection registers nothing, and
-   later stages keep it with or without the table. Another account is refused.
+   The selection registers nothing, and later stages keep it with or without the table.
+   Another account is refused.
+   A seat takes the settings that its manifest declares by the keys of its own table, as in
+   `settings = ["account", "usage"]` of its `unit.toml`, and stage refuses every other key.
+   One that declares none takes none. `seat-agy` takes `account` also without a declaration.
+   A given setting replaces the one of the same key, and one left out stays.
+   `logins` and `host` are stage's own. Stage takes any `seat-<runtime>`, without a list of them.
+   Kimi needs both of its settings before the sign-in.
+   The manifest that is staged with it has to declare them, `settings = ["account", "usage"]`.
+   One from before hgl-ai#8095 does not, and stage says "unexpected program settings":
+
+   ```toml
+   [program.seat-kimi.settings]
+   account = "kimi-1"
+   [program.seat-kimi.settings.usage]
+   managed = "managed:kimi-code"
+   default_region = "mainland"
+   regions = [{ name = "mainland", base = "https://usage.example/v1" }]
+   ```
+
    The host file is
    `bridge/host.toml` on Linux and `host.toml` on Mac. It contains paths,
    never seeds. The bridge supplies account reports and binding checks
@@ -316,7 +334,7 @@ the command line.
 6. The first hosts need no further user: every login there runs under the
    bridge's own. A login of another user is reported and takes no turn yet
    (#2684), so give no worker or control seat to one. It would be needed for a
-   second account of a runtime whose CLI keeps one login per user: AGY.
+   second account of a runtime whose CLI keeps one login per user: AGY and Kimi.
 
    For an existing further user, `install root BRIDGE USER` **prints** the
    owner script. Both dedicated logins must already belong to
@@ -619,8 +637,12 @@ Run `install stage` and `doctor` as the build user, with its `HOME`.
   newer build comes with its own tree and `replace = true`. The older tree
   stays, and may be removed once no file in `services/` names it.
 - Stage makes the work roots `build` and `test`. It makes no other directory of
-  the bootstrap and changes no queue. A worker is not staged for the first time
+  the bootstrap and makes no request. A worker is not staged for the first time
   or replaced while its queue holds a request, since launchd would start it.
+- While stage puts a service of either home in its place, its queue has mode 0500, and
+  `launch-<job>` takes no request. Ask again after the stage. If the stage is cut off, the
+  queue stays so until a stage is complete: repeat it. Doctor has a `<job> queue` row then,
+  also after a first stage, and the bootstrap refuses that queue.
 - The launchers take the Git directory from launchd's `PATH`. The toolchain
   (`toolchain/bin`) and `CARGO_HOME` (`cargo`) are always the home's own.
 - If the tester's settings name `scratch` and a non-zero `scratch_memory_gib`,
@@ -740,6 +762,9 @@ key (#2777). Nothing here starts it.
      one and run both commands again. After it the units stay as they are, so go back first, see
      below.
    - An `agent.reboot` staged by hand becomes the helper of root's step, and a comment says so.
+   - `--units roles,tree` names the commands of the seat home that deploy rolls too, see "A command
+     of a Mac" below. Without it they stay as they are staged, and the first time there is none. A
+     comment names the staged ones that are left out.
    - Later runs take the repository, the keys and the units from what is staged. They still need
      the release for its manifest: the installer's own, or `--root DIR`.
    - The seat home needs an earlier stage, which gives the host's label and the endpoint. Where
@@ -749,13 +774,14 @@ key (#2777). Nothing here starts it.
    `deploy agent`. Stage refuses the agent while `queue-deploy` holds a request, and the
    bridge while `queue-bridge` does, since launchd would start it. In the table's
    `[….settings.agent]` `lock` is under this home,
-   `reboot` is `UNITS/deploy/hgl-ai-reboot`, and `units` has `deploy` and any of the services
+   `reboot` is `UNITS/deploy/hgl-ai-reboot`, and `units` has `deploy` and any of the units
    below, with `UNITS` the directory `units` beside the home. One agent rolls them all: the
    build home has none.
 
    | Unit | `helper` | `stage` | `binary` | `service` |
    | --- | --- | --- | --- | --- |
    | `bridge`, `builder`, `tester` | `UNITS/UNIT/hgl-ai-deploy` | `UNITS/UNIT/stage` | `UNITS/UNIT/bin/UNIT` | `true` |
+   | a command, such as `roles` or `tree` | `UNITS/UNIT/hgl-ai-deploy` | `UNITS/UNIT/stage` | `UNITS/UNIT/bin/UNIT` | `false` |
    | `deploy` | `UNITS/deploy/hgl-ai-deploy` | `UNITS/deploy/stage` | `UNITS/deploy/bin/deploy` | `false` |
 
 3. Print root's step as the seat login, with `install mac-pairs < PLAN`. It changes nothing and
@@ -775,6 +801,10 @@ key (#2777). Nothing here starts it.
    manager_seconds = 540               # the default, for one step of a service's helper
    verify_seconds = 60                 # the default: how often root looks whether a job runs and is `ready to roll`
 
+   [commands]                          # those of the agent's units, else left out
+   roles = "COMMIT.BUILD"
+   tree = "COMMIT.BUILD"
+
    [helper]                            # the reviewed hgl-ai-deploy-mac, readable to this login
    path = "/reviewed/hgl-ai-deploy-mac"
    sha256 = "..."
@@ -793,7 +823,8 @@ key (#2777). Nothing here starts it.
    a directory in `UNITS` for each unit, the sudo rules of the seat login's UID for exactly the
    helper's command lines (`hgl-v3-mac-units`), the pairs and the agent's guard. The build
    login gets no right. The pairs of builder and tester run as that login, with what their
-   launchers set. The tester's launcher also makes its disk in memory, and a pair has no
+   launchers set. A command gets its directory and the helper's words for it, and no pair. The
+   tester's launcher also makes its disk in memory, and a pair has no
    launcher: until #6174 such a tester uses its own directory.
 
    For a planned restart (units/deploy, "The reboot helper of a Mac") it also puts
@@ -820,8 +851,29 @@ again before the guard was there, print the script again.
 
 Afterwards deploy alone replaces these programs, and stage refuses to. The agent's settings may
 change by a stage with `replace = true`, but not its `lock`, which units it has or their places. For
-another service go back first, and then print the script for all of them. The bootstrap's `verify`
+another service or command go back first, and then print the script for all of them. The bootstrap's `verify`
 no longer fits these jobs.
+
+**A command of a Mac** (#7292) is one of those in "A unit without a service", in the seat home.
+Nothing of it runs all the time, so root's step stops and starts nothing for it. The build login
+keeps its own staged commands.
+
+- After root's step run `install pair UNIT` as the seat login, once for each. Its files that held
+  the program become launchers of `UNITS/UNIT/bin/UNIT`, and from then on each call has what deploy
+  rolled last. Until then the login starts the staged program. Doctor warns of that, and a stage may
+  still replace it.
+- It makes the checks that are described there, of the health and of the staged cap. For cap it
+  asks the profile `seat` alone. **Cap on macOS does not use `cap.unit_places` yet, so it is
+  expected to refuse each command today.** Name none in `--units` until a cap that does is staged (#7986).
+- The agent has the unit from root's step on, so the place can already have a newer program. Then
+  the command names its release, and `--release` with that one accepts it. It never changes the
+  program in the place.
+- `install pair UNIT --back` gives the login the program that the place has now. The agent keeps
+  the unit.
+- Both hold the program in the place to their end, so deploy cannot install another one meanwhile.
+  It cancels a roll that it begins just then. Both refuse while deploy installs, and where it took
+  the version back meanwhile, also during their last write. Run them again then. `--back` leaves the
+  launchers in that case. So does the other way, and they start what deploy put there.
 
 **The way back** is `sh SCRIPT back`, as root, and again if it was cut off. It ends the agent, takes
 the sudo rules away, and for each service unloads the pair, waits for the end of its work, and
@@ -832,6 +884,8 @@ runs meanwhile.
 - Take the script that was run, or one printed from the same PLAN. It refuses before any change if
   `UNITS` has a unit that it does not name, or the rules, the guard or a definition are of
   another plan.
+- It refuses while a file of the seat login starts a command from its place, as the place goes. Run
+  `install pair UNIT --back` first.
 - It refuses, as `check` and the run do, if a pair or its definition for a restart is there
   while the unit's directory in `UNITS` is not. Put that back first.
 - It refuses while a roll or an `abandon` is under way. If one began as the agent ended, the agent
@@ -2290,6 +2344,7 @@ and nothing to stop. The steps are those above, with these differences:
 
 - Root's FILE names the unit in the same way, without `hands_over`. Its directory has no manager,
   and the login gets the words that it has for deploy's helper.
+- On a Mac the places are made and given to the agent by root's step, see "A command of a Mac".
 - `install pair UNIT` starts and stops nothing. Each file of the login that held the program
   becomes a launcher of `/opt/hgl-v3/units/UNIT/bin/UNIT`: in `.local/bin/v3`, and in `bin` or
   `services/bin` of the base. A roll changes only the program there. What runs goes on with the
