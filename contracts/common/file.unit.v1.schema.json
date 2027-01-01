@@ -49,6 +49,15 @@
         "type": "string",
         "pattern": "^[a-z][a-z0-9-]*$"
       }
+    },
+    "settings": {
+      "description": "Added (hgl-ai#8096): the keys of its settings that the unit names, such as `account`. Names only, never a value. Absent: the manifest names none, which does not say that the unit has none.",
+      "type": "array",
+      "items": {
+        "description": "One key, as its settings table spells it.",
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_]*$"
+      }
     }
   }
 }

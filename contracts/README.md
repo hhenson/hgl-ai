@@ -31,7 +31,7 @@ A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply
 ```
 contracts/<unit>/<id>.schema.json
 contracts/<unit>/<id>.examples/ok/*.json     every reader accepts each
-contracts/<unit>/<id>.examples/bad/*.json    every reader refuses each
+contracts/<unit>/<id>.examples/bad/*.json    every reader of this version alone refuses each
 contracts/<unit>/<id>.examples/reader-bad/*.json   the schema accepts each, and a reader that uses the field refuses it
 contracts/<unit>/hub.toml                    the unit's rights on the hub
 ```
@@ -40,6 +40,10 @@ Every contract has at least one `ok` and one `bad` example. A `bad` example brea
 thing, which its file name says. Each example stands alone, but the kit sends a
 unit's `ok` request examples on one hub, so an id names one thing across them
 and the same build id always means the same build.
+A reader that takes two versions under one key, such as `doc.state.host.v1` and `.v2`,
+refuses a value only when it is invalid under both. A `bad` example of one version may be
+valid under the other, and such a reader accepts it: `main-with-string-user` and
+`task-with-forged-seat` of `doc.state.host.v2` can pass v1.
 No contract tool runs the optional `reader-bad` examples. The tests of the
 unit that reads the field exercise them.
 
