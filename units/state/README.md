@@ -449,7 +449,7 @@ A full read of the index takes minutes. State does one when
 Each writes one line to the log, `folds the whole history again`, with its reason
 and the event that caused it.
 
-The service answers `health` while it starts. It publishes `up` only once the
+The service answers `health` while it starts. Alone it publishes `up` only once the
 start is done, so `deploy` waits for that and takes no version that cannot
 restore its picture or open its consumer of the events. The check `picture` fails until then. Its detail counts,
 as `picture: reads its history: 12800 of 72007 events read`, and gives the reason
@@ -510,14 +510,40 @@ can make the saved head exceed the hub document limit.
 
 ### Beside a running state
 
-A build whose fold has no picture can read the history while another state goes on
-writing (hgl-ai#7283). `Projector::read_beside` does one round: it folds what the index
-has, and the next round adds what came since. It does not claim the writer, and the
-only documents that it writes are those of its own fold's saved picture, and its row in
-`doc.state.picture.folds`. So the writer's picture stays for a way back, and its saves
-list nothing. Where the writer drops the picture as it is being saved, that save fails,
-and the slots left over go with a save of the writer from an hour later on. No command calls it yet: that is
-the pair of hgl-ai#7284.
+When two versions that support handoff overlap, the second publishes `up` at once.
+Its `picture` check is OK with `standby: reading`. It answers health, returns
+other requests and leaves the event consumer to the writer. It folds the history
+beside the writer. Each round adds what came since the previous one.
+
+The standby saves its own fold’s picture and updates its row in
+`doc.state.picture.folds`. The writer keeps its picture for rollback.
+If the writer drops the standby’s picture during a save, that save fails.
+An hour later the writer can start removing leftover slots on its next save.
+
+On SIGTERM the writer keeps serving and asks that standby to catch up. A fresh
+round must finish with no blocked entry. The standby checks the index and
+archived parts again, counting each event once. It repeats if more than
+a second's allowance of events arrived. The writer accepts
+the reply before it drains and releases its service lease. If the acknowledgement
+is lost, the writer checks the stored acceptance. A standby whose request
+stream fails withdraws before acceptance and reopens its listener after
+acceptance, including while acquiring the lease and loading the picture.
+The standby claims the writer, folds the remaining entries onto its copy,
+repairs documents and opens the event consumer. An invalidated copy goes through normal recovery.
+The service lease lasts two minutes and renews every minute. If the writer dies,
+the standby can take over at expiry.
+
+With no registered standby the writer stops as usual. With one it waits up to
+`handoff_seconds` in `[state]` (1 to 86400, default 7200). If the standby dies or
+misses the deadline, the writer keeps serving. Start a replacement if needed and
+send SIGTERM again. An earlier reply cannot release the writer. A standby told
+to stop withdraws until the writer accepts its reply. Once accepted it stays
+through the transfer, even if asked to stop. To stop the new writer, send
+a fresh SIGTERM after takeover. `state health` checks the host settings.
+
+Once accepted, the running delivery has `[kit] stop_for` to finish. The kit
+then cuts unfinished work and waits for messages to return to the hub.
+Lease loss ends the drain immediately.
 
 - It reads at most `beside_reads_per_second` entries of the index a second, from 1 to
   10,000, with a default of 250. The limit holds across rounds.
@@ -528,7 +554,7 @@ the pair of hgl-ai#7284.
   missing, and that no later event gives, still makes that start read everything.
 - The picture that a round keeps in memory has every document only if this process read
   the whole history. After a restart from a saved picture it has those that changed
-  since, and the copies kept for late links. No start uses it yet.
+  since, and the copies kept for late links.
 - A `skip`, an `unskip`, a `rebuild`, an event at an earlier place, or a late link that is
   too far back makes the next round read everything again.
 - An event that the writer did not finish holds the rounds back, and no picture is saved,
