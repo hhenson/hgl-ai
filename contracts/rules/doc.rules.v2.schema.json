@@ -2377,6 +2377,53 @@
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
           "description": "How long a service's durable reader may go without advancing while events wait."
         },
+        "bucket_keys": {
+          "type": "object",
+          "description": "Added (hgl-ai#8072): the most keys that a unit's bucket may have, a deleted key counted while the hub keeps its marker. A bucket with more is a stall `bucket_size`. The value for a unit is its entry in `units`, else `all`, else 150000. No v2 value.",
+          "properties": {
+            "all": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295,
+              "description": "For each unit without a value of its own. Absent: 150000."
+            },
+            "units": {
+              "type": "object",
+              "description": "By unit, such as `forge`. A name that is no unit with a bucket has no effect.",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4294967295
+              }
+            }
+          }
+        },
+        "bucket_gb": {
+          "type": "object",
+          "description": "Added (hgl-ai#8072): the most decimal GB that a unit's bucket may have on the hub. A bucket with more is a stall `bucket_size`. The value for a unit is its entry in `units`, else 40 for `state`, also where `all` is set, else `all`, else 10. No v2 value.",
+          "properties": {
+            "all": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295,
+              "description": "For each unit without a value of its own. Absent: 10."
+            },
+            "units": {
+              "type": "object",
+              "description": "By unit, such as `forge`. A name that is no unit with a bucket has no effect.",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4294967295
+              }
+            }
+          }
+        },
+        "bucket_alert_every": {
+          "type": "string",
+          "pattern": "^\\s*0*[1-9][0-9]*(s|m|h|d)?\\s*$",
+          "description": "Added (hgl-ai#8072): how often a `bucket_size` stall repeats while it holds. Longer than zero. Absent: 1d. No v2 value."
+        },
         "turns_at_limit": {
           "type": "integer",
           "minimum": 1,
@@ -4634,7 +4681,10 @@
         "index_reads": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "part_bytes": {"type": "integer", "minimum": 4, "maximum": 524288, "description": "Bytes per saved part before JSON string escaping. Default 512000."},
         "thread_part_bytes": {"type": "integer", "minimum": 1024, "maximum": 1048576, "description": "Soft payload budget in bytes for each thread or timeline part. Default 786432. Reserve 65536 bytes for metadata and framing. Split only after a nonempty part. An oversized first row stays alone in part one. Each encoded document including metadata must fit 1114112 bytes."},
-        "usual_bytes": {"type": "integer", "minimum": 1024, "maximum": 1114112, "description": "Byte budget per repository's usual-duration document, including reserved space for other fields. Default 524288."}
+        "usual_bytes": {"type": "integer", "minimum": 1024, "maximum": 1114112, "description": "Byte budget per repository's usual-duration document, including reserved space for other fields. Default 524288."},
+        "index_move": {"type": "boolean", "description": "Added (hgl-ai#8072): whether state moves old events out of its index into the archive's parts. Turned off, it moves no more after the part in hand. Default false."},
+        "index_events": {"type": "integer", "minimum": 1000, "maximum": 4294967295, "description": "Added (hgl-ai#8072): the newest events that stay in the index. Older ones may move. Default 50000."},
+        "index_moves_per_second": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Added (hgl-ai#8072): the most events that state moves out of the index in a second. Default 200."}
       }
     },
     "tree": {

@@ -922,6 +922,28 @@ boot, or one without that evidence, is no running version.
 Until then the watcher keeps v2 and v4, and both stay for the readers and the stored
 events that have them.
 
+## The size of a bucket
+
+`evt.watcher.stall.v8` adds `bucket_size` (hgl-ai#8072) and takes v6 whole by reference,
+so v6's schema stays as long as v8 does. v7 is the number of hgl-ai#8013. The limits are
+rows of `stall_limits` in `doc.rules.v2`:
+
+| Row | Absent |
+| --- | --- |
+| `bucket_keys`: `all`, and `units` by name | 150,000 keys |
+| `bucket_gb`: `all`, and `units` by name | 10 GB, and 40 GB for `state` |
+| `bucket_alert_every` | one day |
+
+A unit's own entry goes first. `all` does not change the 40 GB of `state`: only its entry
+does. A bucket past both limits is two stalls, each with its own `limit` and end.
+
+The schema cannot say these, so the reader checks them: the size that `limit` names is
+above its value, and there are at least as many messages as keys. The `reader-bad`
+examples show each.
+
+**Rollout.** State and the notifier read v8 first. Only then does the watcher report
+`bucket_size` (hgl-ai#8073). Until then it keeps the versions that it has.
+
 ## Full runs of a fixed main
 
 The operator sends `req.builder.run.v4` once per recipe platform, with a common
