@@ -60,11 +60,12 @@ use crate::hub::cred::Credential;
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
     Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
-    ReplyWrite, Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding,
-    bucket_made_again, check_durable, check_event_filters, check_inbox_filters, check_kv_key,
-    check_limit, check_message_stream, check_name, control_inbox_filters, covers, event_step,
-    expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host, is_reply_to,
-    is_sender, is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
+    ReplyWrite, Result, Revision, Revisions, Seat, SendReceipt, StreamState, another_request,
+    binding, bucket_made_again, check_durable, check_event_filters, check_inbox_filters,
+    check_kv_key, check_limit, check_message_stream, check_name, control_inbox_filters, covers,
+    event_step, expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host,
+    is_reply_to, is_sender, is_token, matches, needs_host, reply_kind, returns, stream_and_subject,
+    unit_of,
 };
 use crate::settings::{self, Every};
 
@@ -113,8 +114,15 @@ pub const REQUEST_HEADER: &str = "Hgl-Request";
 /// older program writes none.
 const REQUEST_SEQ: &str = "Hgl-Request-Sequence";
 
-fn request_seq(headers: &async_nats::HeaderMap) -> Option<u64> {
-    headers.get(REQUEST_SEQ)?.as_str().parse().ok()
+/// The request sequence that `headers` give, `None` without the header. One that cannot be
+/// read is an error: only a missing one is an older program's.
+fn request_seq(headers: Option<&async_nats::HeaderMap>) -> Result<Option<u64>, String> {
+    let Some(seq) = headers.and_then(|h| h.get(REQUEST_SEQ)) else {
+        return Ok(None);
+    };
+    let seq = seq.as_str();
+    let read = seq.parse().map(Some);
+    read.map_err(|e| format!("{REQUEST_SEQ} {seq:?}: {e}"))
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1252,10 +1260,11 @@ impl NatsHub {
                     None => Some(0),
                     Some(last) => {
                         let at = stored_place(REPLIES, last.sequence, last.time)?.accepted_at;
-                        if target.answered_by(request_seq(&last.headers), at) {
-                            return Ok(());
+                        match request_seq(Some(&last.headers)) {
+                            Ok(seq) if target.answered_by(seq, at) => return Ok(()),
+                            // No asker takes one whose sequence cannot be read.
+                            _ => Some(last.sequence),
                         }
-                        Some(last.sequence)
                     }
                 },
             };
@@ -2041,7 +2050,7 @@ fn check_reply(
         .and_then(|h| h.get(REQUEST_HEADER))
         .map(|v| v.as_str());
     if of != Some(bound) {
-        return invalid(format!("{id} names another request to {kind}"));
+        return Err(another_request(id, kind));
     }
     Ok(Answer::Reply(Box::new(r)))
 }
@@ -2050,11 +2059,11 @@ fn delivery(msg: jetstream::Message, conn: Arc<Conn>) -> Result<Delivery> {
     let subject = msg.subject.to_string();
     let (place, delivered) = place_of(&msg)?;
     let message = Message::decode_on(&subject, &msg.payload, place.clone())
-        .map(|mut m| {
+        .and_then(|mut m| {
             if m.env.passed {
-                m.env.origin = msg.headers.as_ref().and_then(request_seq);
+                m.env.origin = request_seq(msg.headers.as_ref())?;
             }
-            m
+            Ok(m)
         })
         .map_err(|reason| Malformed {
             subject: subject.clone(),
@@ -2657,9 +2666,13 @@ impl Hub for NatsHub {
             while let Some(m) = replies.next().await {
                 let m = m?;
                 // LastPerSubject can start with an older record's reply.
-                let tag = m.headers.as_ref().and_then(request_seq);
-                if !is_reply_to(tag, sent.place.seq) {
-                    continue;
+                match request_seq(m.headers.as_ref()) {
+                    Ok(seq) if is_reply_to(seq, sent.place.seq) => {}
+                    Ok(_) => continue,
+                    Err(why) => {
+                        tracing::warn!("a reply on {reply} that is not read: {why}");
+                        continue;
+                    }
                 }
                 match Message::decode(&m.payload, place_of(&m)?.0) {
                     Ok(r) => return check_reply(r, m.headers.as_ref(), &subject, &id, &bound),
@@ -4435,6 +4448,19 @@ mod tests {
         ];
         for r in refused {
             assert!(matches!(r, Err(HubError::Invalid(_))), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_missing_request_sequence_is_an_older_programs() {
+        assert_eq!(request_seq(None), Ok(None));
+        let mut h = async_nats::HeaderMap::new();
+        assert_eq!(request_seq(Some(&h)), Ok(None));
+        h.insert(REQUEST_SEQ, "7");
+        assert_eq!(request_seq(Some(&h)), Ok(Some(7)));
+        for bad in ["", "x", "-1", "18446744073709551616"] {
+            h.insert(REQUEST_SEQ, bad);
+            assert!(request_seq(Some(&h)).is_err(), "{bad:?}");
         }
     }
 

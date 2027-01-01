@@ -281,6 +281,74 @@ async fn the_hub_suite() {
     hub_suite::run(&Nats::start().await).await;
 }
 
+/// Only a reply or a pass without the request sequence is an older program's. One whose
+/// sequence cannot be read is not taken for it, though its content is bound.
+#[tokio::test]
+async fn a_request_sequence_that_cannot_be_read_is_not_a_missing_one() {
+    let f = Nats::start().await;
+    let js = f.hub.admin();
+    let asker = f.connect("asker").await;
+    let until = || f.clock.now() + chrono::Duration::minutes(1);
+    let unit = f.connect("answerer").await;
+    let mut requests = unit.requests("answerer").await.unwrap();
+    for (id, bad) in [("word", "x"), ("overflow", "18446744073709551616")] {
+        let ask = || Draft::new("req.answerer.add", json!({})).id(id);
+        let none = asker.request(ask(), f.clock.now()).await.unwrap();
+        assert_eq!(none, Answer::NoAnswer { id: id.into() });
+        let given = requests.next().await.unwrap().unwrap();
+        let request = given.message.as_ref().unwrap();
+        // A reply of this unit, with its sequence spoilt on the way.
+        let stale = Reply::value(json!("stale")).body(id);
+        unit.answer(request, stale).await.unwrap();
+        let replies = js.get_stream("REPLY").await.unwrap();
+        let subject = request.env.reply.clone().unwrap();
+        let raw = replies.get_last_raw_message_by_subject(&subject).await;
+        let raw = raw.unwrap();
+        let mut headers = async_nats::HeaderMap::new();
+        let binding = raw.headers.get("Hgl-Request").unwrap().as_str();
+        headers.insert("Hgl-Request", binding);
+        headers.insert("Hgl-Request-Sequence", bad);
+        let sent = js.publish_with_headers(subject, headers, raw.payload);
+        let sent = sent.await.unwrap().await.unwrap();
+        assert!(sent.sequence > raw.sequence && !sent.duplicate);
+
+        // The ask again skips it, and the unit's answer takes its place.
+        let good = Reply::value(json!("good")).body(id);
+        let serve = unit.answer_once(request, good.clone());
+        let (answer, served) = tokio::join!(asker.request(ask(), until()), serve);
+        served.unwrap();
+        assert!(
+            matches!(&answer, Ok(Answer::Reply(r)) if r.body == good),
+            "{answer:?}"
+        );
+        given.ack().await.unwrap();
+    }
+
+    let router = f.connect("per-host.host-a").await;
+    let host = f.connect("per-host.host-b").await;
+    let mut shared = router.requests("per-host").await.unwrap();
+    let mut copies = host.addressed_requests("per-host").await.unwrap();
+    let ask = Draft::new("req.per-host.work.item", json!({})).id("spoilt-pass");
+    asker.request(ask, f.clock.now()).await.unwrap();
+    let given = shared.next().await.unwrap().unwrap();
+    let sent = router.pass(given.message.as_ref().unwrap(), "host-b").await;
+    let passed = js.get_stream("REQ").await.unwrap();
+    let raw = passed.get_raw_message(sent.unwrap().place.seq).await;
+    let raw = raw.unwrap();
+    let good = copies.next().await.unwrap().unwrap();
+    assert!(good.message.is_ok());
+    good.ack().await.unwrap();
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert("Hgl-Request-Sequence", "x");
+    let sent = js.publish_with_headers(raw.subject.to_string(), headers, raw.payload);
+    assert!(!sent.await.unwrap().await.unwrap().duplicate);
+    let spoilt = copies.next().await.unwrap().unwrap();
+    let why = &spoilt.message.as_ref().unwrap_err().reason;
+    assert!(why.contains("Hgl-Request-Sequence"), "{why}");
+    spoilt.ack().await.unwrap();
+    given.ack().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_malformed_binding_leaves_the_jetstream_reply_readable() {
     hub_suite::rejects_malformed_binding_without_replacing_reply(&Nats::start().await).await;

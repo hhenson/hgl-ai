@@ -613,11 +613,12 @@ impl ReplyWrite {
 
 impl ReplyTarget {
     /// Whether [`Hub::answer_once`] leaves the reply that is there, to the request `seq`
-    /// and stored `at`. A target of no known sequence has only the times to go by.
+    /// and stored `at`. Where an older program wrote no sequence on either side, only the
+    /// times are there to go by: a reply since this record was stored is to it or a later.
     fn answered_by(&self, seq: Option<u64>, at: Option<Time>) -> bool {
-        match self.origin {
-            Some(own) => seq.is_some_and(|n| n >= own),
-            None => self.place.accepted_at.is_some_and(|own| at >= Some(own)),
+        match (self.origin, seq) {
+            (Some(own), Some(seq)) => seq >= own,
+            _ => self.place.accepted_at.is_some_and(|own| at >= Some(own)),
         }
     }
 
@@ -662,6 +663,11 @@ impl ReplyTarget {
         }
         Ok(())
     }
+}
+
+/// The refusal of an ask under an id whose reply is bound to other content.
+fn another_request(id: &str, kind: &str) -> HubError {
+    HubError::Invalid(format!("{id} names another request to {kind}"))
 }
 
 /// The form on the hub: the place is the hub's and is not in the bytes. A message is

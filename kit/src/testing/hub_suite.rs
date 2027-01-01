@@ -64,6 +64,7 @@ pub struct Memory {
 impl Default for Memory {
     fn default() -> Self {
         let (hub, clock) = MemoryHub::scripted();
+        hub.keep_receipts();
         hub.grant("noter", "note.>");
         hub.reads("seat-host", &["note.>".into()]);
         hub.only("req.answerer.add", &["asker"]);
@@ -84,7 +85,7 @@ impl Default for Memory {
 #[async_trait]
 impl Fixture for Memory {
     async fn connect(&self, identity: &str) -> Arc<dyn Hub> {
-        Arc::new(self.hub.connect(identity).keeping_receipts())
+        Arc::new(self.hub.connect(identity))
     }
 
     async fn inject_note(&self, subject: &str, note: &Message) {
@@ -95,8 +96,8 @@ impl Fixture for Memory {
         self.hub.inject(subject, bytes)
     }
 
-    async fn inject_reply(&self, subject: &str, _: &str, reply: &Message) {
-        self.hub.inject_reply(subject, reply.clone());
+    async fn inject_reply(&self, subject: &str, binding: &str, reply: &Message) {
+        self.hub.inject_reply(subject, binding, reply.clone());
     }
 
     async fn remove(&self, place: &Place) {
@@ -1598,6 +1599,13 @@ async fn hears_older_programs(f: &dyn Fixture) {
     let unit = f.connect("answerer").await;
     let until = || f.clock().now() + chrono::Duration::minutes(1);
     let value = |id: &str, v: &str| Reply::value(json!(v)).body(id);
+    let answer = async |target: &ReplyTarget, body: Value| {
+        let (env, body) = Draft::new("reply.answerer.add", body).stamp("answerer", f.clock());
+        let place = Place::new("", 0);
+        let reply = Message { env, body, place };
+        f.inject_reply(target.subject(), &target.binding, &reply)
+            .await;
+    };
 
     // Its reply, and one to a target that it saved.
     for id in ["older-reply", "older-target"] {
@@ -1608,12 +1616,9 @@ async fn hears_older_programs(f: &dyn Fixture) {
             let request = delivery.message.as_ref().unwrap();
             let target = request.reply_target().unwrap();
             if id == "older-reply" {
-                let draft = Draft::new("reply.answerer.add", value(id, "older"));
-                let (env, body) = draft.stamp("answerer", f.clock());
-                let place = Place::new("", 0);
-                let reply = Message { env, body, place };
-                f.inject_reply(target.subject(), &target.binding, &reply)
-                    .await;
+                answer(&target, value(id, "older")).await;
+                // Given again to this program, the record has its answer.
+                unit.answer_once(request, value(id, "newer")).await.unwrap();
             } else {
                 let mut saved = serde_json::to_value(&target).unwrap();
                 assert!(saved.as_object_mut().unwrap().remove("origin").is_some());
@@ -1629,6 +1634,27 @@ async fn hears_older_programs(f: &dyn Fixture) {
         let again = asker.request(ask(), until()).await;
         assert_eq!(reply(again).body, value(id, "older"));
     }
+
+    // Its late reply to a record is not one to other content under the id.
+    let id = "older-content";
+    let stored = f.clock().now();
+    let mut requests = unit.requests("answerer").await.unwrap();
+    let ask = |n: u32| Draft::new("req.answerer.add", json!({"a": n})).id(id);
+    let expired = asker.request(ask(7), stored).await.unwrap();
+    assert_eq!(expired, Answer::NoAnswer { id: id.into() });
+    let delivery = next(&mut requests).await;
+    let target = delivery.message.as_ref().unwrap().reply_target().unwrap();
+    delivery.ack().await.unwrap();
+    drop(requests);
+    f.clock().advance(chrono::Duration::seconds(1));
+    answer(&target, value(id, "older")).await;
+    f.expire_requests(stored).await;
+    let other = asker.request(ask(8), until()).await;
+    assert!(matches!(other, Err(HubError::Invalid(_))), "{other:?}");
+    // The second record is done with: no later test is given it.
+    let mut requests = unit.requests("answerer").await.unwrap();
+    next(&mut requests).await.ack().await.unwrap();
+    drop(requests);
 
     // Its pass, under an id whose earlier record has a reply with its sequence.
     let id = "older-pass";
@@ -1668,6 +1694,11 @@ async fn hears_older_programs(f: &dyn Fixture) {
     };
     let (answer, ()) = tokio::join!(asker.request(ask(), until()), serve);
     assert_eq!(reply(answer).body, value(id, "second"));
+    // The first record given again does not undo the later reply, which has no sequence.
+    router
+        .answer_once(request, value(id, "delayed"))
+        .await
+        .unwrap();
     let again = asker.request(ask(), until()).await;
     assert_eq!(reply(again).body, value(id, "second"));
 }

@@ -56,6 +56,8 @@ Programs of both kinds run side by side while hosts are upgraded, in any order.
 A reply with a request sequence is held to it. One without, from an older
 program, is taken by its content binding, so it can still be an earlier
 record's. A pass or saved target without the sequence is answered without it.
+There `answer_once` keeps a reply stored since the record was. A sequence that
+cannot be read is not a missing one: the reply is skipped, the pass malformed.
 Refusing those without is a change of its own, for when no host runs an older
 version.
 

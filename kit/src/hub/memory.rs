@@ -38,9 +38,9 @@ use crate::hub::nats::{ACK_WAIT, bucket, check_doc, check_under};
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
     Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
-    ReplyWrite, Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding,
-    bucket_made_again, check_durable, check_event_filters, check_inbox_filters, check_limit,
-    check_message_stream, check_name, control_inbox_filters, covers, event_step,
+    ReplyWrite, Result, Revision, Revisions, Seat, SendReceipt, StreamState, another_request,
+    binding, bucket_made_again, check_durable, check_event_filters, check_inbox_filters,
+    check_limit, check_message_stream, check_name, control_inbox_filters, covers, event_step,
     expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host, is_reply_to,
     is_token, matches, needs_host, reply_kind, stream_and_subject, unit_of,
 };
@@ -246,6 +246,15 @@ impl Consumer {
     }
 }
 
+/// The reply that a subject holds, and what it says of its request.
+#[derive(Clone)]
+struct KeptReply {
+    /// The sequence of the request. An older program does not write it.
+    seq: Option<u64>,
+    binding: String,
+    reply: Message,
+}
+
 #[derive(Default)]
 struct State {
     order: u64,
@@ -268,8 +277,9 @@ struct State {
     /// By which consumer, too: each settles a message for itself alone. By the message's
     /// order: another stream of the name gives its place again.
     events: Vec<RecordedEvent>,
-    /// Each with the sequence of its request, which an older program does not write.
-    replies: HashMap<String, (Option<u64>, Message)>,
+    replies: HashMap<String, KeptReply>,
+    /// [`MemoryHub::keep_receipts`].
+    receipts: bool,
     /// Every reply sent, with its subject, taken or not.
     answered: Vec<(String, Message)>,
     reply_seq: u64,
@@ -374,13 +384,15 @@ impl State {
         (now < *at + DUPLICATE_WINDOW).then(|| (place.clone(), *order))
     }
 
-    /// REPLY ages from the write of the reply, independently of REQ.
-    fn live_reply(&mut self, subject: &str, now: Time) -> Option<&(Option<u64>, Message)> {
-        if self
-            .replies
-            .get(subject)
-            .and_then(|(_, reply)| reply.accepted_at())
-            .is_some_and(|at| now >= at + DUPLICATE_WINDOW)
+    /// With receipts, REPLY ages from the write of the reply, independently of REQ.
+    /// Without, neither a request's id nor its reply ends.
+    fn live_reply(&mut self, subject: &str, now: Time) -> Option<&KeptReply> {
+        if self.receipts
+            && self
+                .replies
+                .get(subject)
+                .and_then(|kept| kept.reply.accepted_at())
+                .is_some_and(|at| now >= at + DUPLICATE_WINDOW)
         {
             self.replies.remove(subject);
         }
@@ -674,6 +686,13 @@ impl MemoryHub {
         (Self::new(Arc::new(clock.clone())), clock)
     }
 
+    /// Hold requests and replies as JetStream does: an id for its window, also once the
+    /// request is settled, and a reply for its age. The tests of the units ask again past
+    /// both, and a unit is given a settled request as a new one.
+    pub(crate) fn keep_receipts(&self) {
+        self.lock().receipts = true;
+    }
+
     /// Connect as `identity`.
     pub fn connect(&self, identity: &str) -> MemoryClient {
         let host = self.lock().units.iter().find_map(|(_, id, per_host)| {
@@ -685,7 +704,6 @@ impl MemoryHub {
             identity: identity.to_owned(),
             host,
             playing: false,
-            receipts: false,
         }
     }
 
@@ -874,14 +892,20 @@ impl MemoryHub {
         place
     }
 
-    /// Store `reply` on `subject` as an older program did, with no request sequence.
-    pub fn inject_reply(&self, subject: &str, mut reply: Message) {
+    /// Store `reply` on `subject` as an older program did: with the binding of its request
+    /// and no request sequence.
+    pub fn inject_reply(&self, subject: &str, binding: &str, mut reply: Message) {
         {
             let mut state = self.lock();
             state.reply_seq += 1;
             let place = Place::new("REPLY", state.reply_seq);
             reply.place = place.with_accepted_at(self.clock.now());
-            state.replies.insert(subject.to_owned(), (None, reply));
+            let kept = KeptReply {
+                seq: None,
+                binding: binding.to_owned(),
+                reply,
+            };
+            state.replies.insert(subject.to_owned(), kept);
         }
         self.bump();
     }
@@ -1115,15 +1139,16 @@ impl MemoryHub {
     pub fn take_reply(&self, subject: &str) -> Option<Message> {
         let mut state = self.lock();
         state.live_reply(subject, self.clock.now())?;
-        state.replies.remove(subject).map(|(_, reply)| reply)
+        state.replies.remove(subject).map(|kept| kept.reply)
     }
 
-    /// The reply on `subject`, left for other askers.
-    fn reply_on(&self, subject: &str, request_seq: u64) -> Option<Message> {
+    /// The reply on `subject` to the request record `seq`, left for other askers, and what
+    /// it is bound to.
+    fn reply_on(&self, subject: &str, seq: u64) -> Option<KeptReply> {
         self.lock()
             .live_reply(subject, self.clock.now())
-            .filter(|(tag, _)| is_reply_to(*tag, request_seq))
-            .map(|(_, reply)| reply.clone())
+            .filter(|kept| is_reply_to(kept.seq, seq))
+            .cloned()
     }
 
     /// The state as it is at this time of the clock.
@@ -1483,8 +1508,6 @@ pub struct MemoryClient {
     identity: String,
     host: Option<String>,
     playing: bool,
-    /// [`Self::keeping_receipts`].
-    receipts: bool,
 }
 
 impl MemoryClient {
@@ -1500,14 +1523,6 @@ impl MemoryClient {
                 .iter()
                 .all(|service| rows.iter().any(|f| covers(f, service)))
         })
-    }
-
-    /// Hold the id of a request as JetStream does: for its window, also once the request is
-    /// settled, and for no longer. The tests of the units ask again past both, and the unit
-    /// is given the request as a new one.
-    pub(crate) fn keeping_receipts(mut self) -> Self {
-        self.receipts = true;
-        self
     }
 
     pub(crate) fn playing(mut self) -> Self {
@@ -1564,7 +1579,7 @@ impl MemoryClient {
             };
             let now = self.hub.clock.now();
             // Without receipts, the id of a request does not end with its window.
-            let known = if !self.receipts && stream == REQUESTS {
+            let known = if !state.receipts && stream == REQUESTS {
                 let last = state.once.get(&key);
                 last.map(|(place, order, _)| (place.clone(), *order))
             } else {
@@ -1590,7 +1605,7 @@ impl MemoryClient {
             // subject of its own, so that what the first was told hides no answer. Per-host
             // requests keep their place while a pass can still be taken.
             let live = known.clone().filter(|(_, order)| {
-                self.receipts
+                state.receipts
                     || stream != REQUESTS
                     || state
                         .units
@@ -1812,11 +1827,11 @@ impl MemoryClient {
             let mut state = self.hub.lock();
             // Decided where it is stored, as the stream decides it.
             let now = self.hub.clock.now();
-            if let Some((seq, last)) = state.live_reply(subject, now)
+            if let Some(last) = state.live_reply(subject, now)
                 && match write {
                     ReplyWrite::Replace => false,
                     ReplyWrite::IfEmpty => true,
-                    ReplyWrite::Once => target.answered_by(*seq, last.accepted_at()),
+                    ReplyWrite::Once => target.answered_by(last.seq, last.reply.accepted_at()),
                 }
             {
                 return Ok(());
@@ -1824,9 +1839,12 @@ impl MemoryClient {
             state.reply_seq += 1;
             reply.place = Place::new("REPLY", state.reply_seq).with_accepted_at(now);
             state.answered.push((subject.clone(), reply.clone()));
-            state
-                .replies
-                .insert(subject.clone(), (target.origin, reply));
+            let kept = KeptReply {
+                seq: target.origin,
+                binding: target.binding.clone(),
+                reply,
+            };
+            state.replies.insert(subject.clone(), kept);
         }
         self.hub.bump();
         Ok(())
@@ -2084,6 +2102,7 @@ impl Hub for MemoryClient {
         let until = whole_second_up(until);
         msg.env.until = Some(until);
         let id = msg.env.id.clone();
+        let bound = binding(&msg);
         // Subscribed before it asks: a reply already sent to the request that it joins
         // is seen, as is one sent later. Each asker leaves the reply for the others.
         let mut rx = self.hub.changed.subscribe();
@@ -2093,8 +2112,11 @@ impl Hub for MemoryClient {
         tokio::pin!(late);
         loop {
             rx.borrow_and_update();
-            if let Some(reply) = self.hub.reply_on(&reply, sent.place.seq) {
-                return Ok(Answer::Reply(Box::new(reply)));
+            if let Some(kept) = self.hub.reply_on(&reply, sent.place.seq) {
+                if kept.binding != bound {
+                    return Err(another_request(&id, &subject));
+                }
+                return Ok(Answer::Reply(Box::new(kept.reply)));
             }
             tokio::select! {
                 changed = rx.changed() => if changed.is_err() {
@@ -2581,7 +2603,8 @@ mod tests {
     async fn a_reply_expires_a_window_after_its_own_write() {
         let (hub, clock) = MemoryHub::scripted();
         hub.only("req.a.x", &["op"]);
-        let asker = hub.connect("op").keeping_receipts();
+        hub.keep_receipts();
+        let asker = hub.connect("op");
         let unit = hub.connect("a");
         let mut requests = unit.requests("a").await.unwrap();
         for id in ["conditional", "late"] {
@@ -2596,7 +2619,7 @@ mod tests {
             unit.answer(m, old.clone()).await.unwrap();
             first.ack().await.unwrap();
             clock.set(start + DUPLICATE_WINDOW);
-            assert_eq!(hub.reply_on(subject, m.place.seq).unwrap().body, old);
+            assert_eq!(hub.reply_on(subject, m.place.seq).unwrap().reply.body, old);
 
             let _ = asker.request(ask(), clock.now()).await.unwrap();
             let second = requests.next().await.unwrap().unwrap();
@@ -2613,7 +2636,8 @@ mod tests {
                 unit.answer_if_empty(request, new.clone()).await.unwrap();
                 new
             };
-            assert_eq!(hub.reply_on(subject, request.place.seq).unwrap().body, body);
+            let kept = hub.reply_on(subject, request.place.seq).unwrap();
+            assert_eq!(kept.reply.body, body);
             second.ack().await.unwrap();
             clock.set(clock.now() + DUPLICATE_WINDOW);
             assert!(hub.take_reply(subject).is_none());
@@ -2648,10 +2672,38 @@ mod tests {
             assert!(matches!(answer, Ok(Answer::Reply(r)) if r.body == late));
         }
         // With receipts the same ask joins the last, and no unit is there to take it.
-        let asker = hub.connect("op").keeping_receipts();
+        hub.keep_receipts();
         let ask = asker.request(Draft::new("req.a.x", json!({})).id("r"), until);
         let joined = futures::FutureExt::now_or_never(ask).expect("the reply is there");
         assert!(matches!(joined, Ok(Answer::Reply(r)) if r.body == late));
+    }
+
+    /// The request of a unit on each host keeps its place once it is settled, and the reply
+    /// stays as long, so an ask again days later has it.
+    #[tokio::test]
+    async fn a_settled_request_to_a_host_keeps_its_reply_as_long_as_its_id() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.unit("a", "a", true);
+        hub.only("req.a.x", &["op"]);
+        let asker = hub.connect("op");
+        let unit = hub.connect("a.host-a");
+        let mut requests = unit.addressed_requests("a").await.unwrap();
+        let ask = || {
+            let draft = Draft::new("req.a.x", json!({})).id("r").host("host-a");
+            asker.request(draft, clock.now() + chrono::Duration::seconds(30))
+        };
+        let done = crate::Reply::done().body("r");
+        let serve = async {
+            let given = requests.next().await.unwrap().unwrap();
+            let request = given.message.as_ref().unwrap();
+            unit.answer(request, done.clone()).await.unwrap();
+            given.ack().await.unwrap();
+        };
+        let (answer, ()) = tokio::join!(ask(), serve);
+        assert!(matches!(answer, Ok(Answer::Reply(r)) if r.body == done));
+        clock.advance(chrono::Duration::from_std(DUPLICATE_WINDOW).unwrap() * 2);
+        let again = futures::FutureExt::now_or_never(ask()).expect("the reply is there");
+        assert!(matches!(again, Ok(Answer::Reply(r)) if r.body == done));
     }
 
     #[tokio::test]
