@@ -630,12 +630,13 @@ impl RecentLookup {
 
 type Page = BTreeMap<u64, Arc<Message>>;
 
-/// The storage time of each fact saved without one, by its place, with the fact that was asked
-/// about: a page can have another one there later. `None`: EVT has that fact no more, so it
-/// never will. Every [View] shares this, as each can have the same facts.
+/// The storage time of each fact saved without one, by its place, with the [digest] of the
+/// fact that was asked about: a page can have another one there later. `None`: EVT has that
+/// fact no more, so it never will. Every [View] shares this, as each can have the same facts.
+/// It keeps no fact, as these answers stay for all of them, also past [SHARED_BYTES].
 #[derive(Default)]
 struct Stored {
-    known: std::sync::Mutex<BTreeMap<u64, (Message, Option<Time>)>>,
+    known: std::sync::Mutex<BTreeMap<u64, (Digest256, Option<Time>)>>,
     /// Held from a question to its published answer, so that no two views ask the same.
     asking: Mutex<()>,
 }
@@ -643,13 +644,22 @@ struct Stored {
 /// How many storage times are asked for before the answers count and another view can ask.
 const TIMES_AT_ONCE: usize = 64;
 
+type Digest256 = [u8; 32];
+
+/// Of the envelope and the body, and not of the place.
+fn digest(m: &Message) -> Digest256 {
+    let mut sum = Sha256::new();
+    serde_json::to_writer(&mut sum, &(&m.env, &m.body)).expect("a message is JSON");
+    sum.finalize().into()
+}
+
 impl Stored {
     /// Give these facts the times that are known. The others are returned.
     fn fill<'a>(&self, facts: impl Iterator<Item = &'a mut Message>) -> Vec<&'a mut Message> {
         let known = self.known.lock().expect("storage times");
         let mut unknown = Vec::new();
         for m in facts {
-            match known.get(&m.place.seq).filter(|(of, _)| *of == *m) {
+            match known.get(&m.place.seq).filter(|(of, _)| *of == digest(m)) {
                 Some((_, Some(at))) => m.place = m.place.clone().with_accepted_at(*at),
                 Some((_, None)) => {}
                 None => unknown.push(m),
@@ -1101,8 +1111,8 @@ impl History {
 
     /// `known` with what these changes need beside it. Under a new index root what was known
     /// is selected again with them, so the rest of a look still reads each page once.
-    /// What cannot be read is left out: only the changes that need it fail, each when its
-    /// own view reads it again.
+    /// What cannot be read is left out, so the changes before the first one that needs it can
+    /// be judged. The view of that one reads it again and fails, and that ends the look.
     pub(crate) async fn select_changes(
         &mut self,
         mut known: Selection,
@@ -1763,7 +1773,7 @@ impl View {
                     Ok(live) => {
                         let live = live.filter(|live| *live == *m);
                         let at = live.as_ref().and_then(Message::accepted_at);
-                        answers.push((m.place.seq, (m.clone(), at)));
+                        answers.push((m.place.seq, (digest(m), at)));
                         if let Some(live) = live {
                             m.place = live.place;
                         }

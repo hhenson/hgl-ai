@@ -296,6 +296,8 @@ pub struct Launch {
     profile: Profile,
     // Where Git's configuration is read from, if not the command's directory.
     config_dir: Option<PathBuf>,
+    /// The shell command that feeds the captured one, and its lines.
+    input: Option<(String, String)>,
     diagnostics: Option<PathBuf>,
     // Keep cap's scratch alive through the final sweep.
     temp: Option<PathBuf>,
@@ -448,6 +450,7 @@ impl Launcher {
             roots: roots.iter().map(|p| p.to_path_buf()).collect(),
             readable: readable.iter().map(|p| p.to_path_buf()).collect(),
             config_dir: None,
+            input: None,
             diagnostics: None,
             temp: None,
             unrecorded_temp: None,
@@ -815,6 +818,11 @@ pub(crate) fn new_nonce() -> io::Result<String> {
 fn copy(cmd: &Command) -> Command {
     let mut c = Command::new(cmd.get_program());
     c.args(cmd.get_args());
+    placed_as(c, cmd)
+}
+
+/// `c` with the environment and the directory of `cmd`.
+fn placed_as(mut c: Command, cmd: &Command) -> Command {
     for (k, v) in cmd.get_envs() {
         match v {
             Some(v) => c.env(k, v),
@@ -825,6 +833,16 @@ fn copy(cmd: &Command) -> Command {
         c.current_dir(d);
     }
     c
+}
+
+/// `cmd` with these lines ([`super::Lines`]), where a captured command has the gate's word
+/// on its standard input. The shell ends with its exit.
+fn feed(cmd: &Command, (script, lines): &(String, String)) -> Command {
+    let mut c = Command::new("/bin/sh");
+    c.args(["-c", script, "sh", lines])
+        .arg(cmd.get_program())
+        .args(cmd.get_args());
+    placed_as(c, cmd)
 }
 
 /// Read one byte past the limit to distinguish an exact fit from a truncated answer.
@@ -1393,8 +1411,19 @@ impl Launch {
         self
     }
 
+    /// The lines that the captured command takes.
+    pub(super) fn with_input(mut self, lines: super::Lines<'_>) -> Self {
+        let takes = lines.shell("\"$@\"");
+        let script = format!("lines=$1; shift; printf '%s\\n' \"$lines\" | {takes}");
+        let text = lines.text().trim_end_matches('\n');
+        self.input = Some((script, text.to_owned()));
+        self
+    }
+
     pub fn capture(self, cmd: &Command) -> io::Result<Output> {
         if self.recorded.is_none() {
+            let fed = self.input.as_ref().map(|input| feed(cmd, input));
+            let cmd = fed.as_ref().unwrap_or(cmd);
             return busy_retry(|| self.tag(cmd).stdin(Stdio::null()).output());
         }
         self.git_output(cmd, 64 << 20, CAPTURE_TIME, &Cancel::default())
@@ -1453,7 +1482,10 @@ impl Launch {
         {
             self.readable.push(dir.to_owned());
         }
-        let (tmp, cmd) = self.configure_git(cmd, fetch || names(&["submodule"]))?;
+        let (tmp, mut cmd) = self.configure_git(cmd, fetch || names(&["submodule"]))?;
+        if let Some(input) = self.input.take() {
+            cmd = feed(&cmd, &input);
+        }
         let err = tmp.path().join("stderr");
         self.diagnostics = Some(err.clone());
         let mut file = tempfile::tempfile()?;

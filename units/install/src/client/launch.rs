@@ -1067,7 +1067,7 @@ fn relocated(host: &Host, path: &Path, input: &Input) -> Result<bool> {
 
 #[cfg(test)]
 thread_local! {
-    /// The file before which a stage is cut off.
+    /// The file before which a stage is cut off, or the job whose queue it cannot hold.
     pub static INTERRUPT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 

@@ -1,7 +1,7 @@
 //! The figures of the step admission rules, changed while the tester runs (hgl-ai#3191).
 //! The owner's channels and the operator set one with
 //! `hgl-ai rules set tester.<figure>.<host> VALUE --reason TEXT`. Only the tester that has
-//! `tester.lock` follows the document. A standby may also mark its presence.
+//! the work follows the document. A standby may also mark its presence.
 use super::*;
 use crate::driver::figures;
 use hgl_ai_kit::{Revisions, hub::nats::HISTORY};
@@ -31,6 +31,8 @@ struct Following {
     held: Option<Doc>,
     /// The hub did not say so far what is there now.
     unsure: bool,
+    /// Whether this tester still writes the row (`Worker::hand_over`).
+    reports: Arc<tokio::sync::Mutex<bool>>,
 }
 
 impl Worker {
@@ -202,6 +204,7 @@ impl Following {
             bucket: None,
             held: None,
             unsure: false,
+            reports: worker.reports.clone(),
         }
     }
 
@@ -447,7 +450,7 @@ impl Following {
             "draining":line.draining, "step_starts":line.starts,
             "queue_stall_seconds":self.good["figures"]["queue_stall_seconds"],
         });
-        if line.waiting_can_use_free_place() {
+        if line.waiting_can_use_free_place() && !line.held_back() {
             row["idle_since"] = self
                 .written
                 .as_ref()
@@ -472,6 +475,12 @@ impl Following {
         if row.get("idle_since").is_some_and(Value::is_null) {
             row["idle_since"] = utc_stamp(h.clock().now()).into();
         }
+        let reports = self.reports.clone().lock_owned().await;
+        if !*reports {
+            // The next tester's row is there now, with the runs of this one.
+            self.written = Some(row);
+            return;
+        }
         match replace(h, &self.name(), &row).await {
             Ok(()) => self.written = Some(row),
             Err(error) => tracing::warn!(%error, "showing the step figures needs retry"),
@@ -480,7 +489,7 @@ impl Following {
 }
 
 // A crashed standby cannot clear its marker. Refresh it while waiting for
-// tester.lock, independently of changes to the holder's resource counts.
+// the work, independently of changes to the holder's resource counts.
 const REFRESH: i64 = 10;
 
 pub(crate) async fn waiting(h: &dyn Hub, lane: &Lane) {
@@ -515,7 +524,8 @@ pub(crate) async fn standby(h: &dyn Hub, lane: &Lane, waiting: bool) -> Result<(
     let Some(d) = h.doc_get(&holder).await? else {
         return Ok(());
     };
-    let mut lease = json!({"standby_pid":pid,"slot_pid":d.value["slot_pid"]});
+    let mut lease = json!({"standby_pid":pid,"slot_pid":d.value["slot_pid"],
+        "beside":lane.beside()});
     if !lease["slot_pid"].is_number() {
         let live = lane.live.others()?;
         let mut running = Vec::new();
@@ -532,6 +542,30 @@ pub(crate) async fn standby(h: &dyn Hub, lane: &Lane, waiting: bool) -> Result<(
     let until = h.clock().now() + chrono::Duration::seconds(3 * REFRESH);
     lease["standby_until"] = utc_stamp(until).into();
     replace(h, &name, &lease).await
+}
+
+/// Wait until a standby of this host states that it can work beside the runs of `lane`. This
+/// only tells when it is of use to let the work go. Whoever gets it looks for itself.
+pub(crate) async fn successor(h: &dyn Hub, lane: &Lane) {
+    let name = format!("doc.tester.standby.{}", lane.cfg.host);
+    let follow = async || -> Result<()> {
+        let mut leases = h.doc_watch(&name).await?;
+        while let Some(lease) = leases.next().await {
+            let lease = lease?.value;
+            if present(h, &lease) && lease["beside"] == *lane.beside() {
+                return Ok(());
+            }
+        }
+        bail!("the watch ended")
+    };
+    while let Err(error) = follow().await {
+        tracing::warn!(%error, "cannot see whether another tester waits, retrying");
+        let clock = h.clock();
+        let wait = lane.figures().rules_retry_seconds;
+        clock
+            .until(clock.now() + chrono::Duration::seconds(wait.into()))
+            .await;
+    }
 }
 
 fn present(h: &dyn Hub, row: &Value) -> bool {

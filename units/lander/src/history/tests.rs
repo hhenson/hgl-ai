@@ -2449,6 +2449,24 @@ async fn a_group_shares_archived_pages_but_sees_the_live_tail_and_new_index() ->
     Ok(())
 }
 
+/// An event of the builder that names no number, without its storage time as in an old page.
+async fn unnumbered(hub: &MemoryHub) -> Message {
+    unnumbered_with(hub, json!({})).await
+}
+
+async fn unnumbered_with(hub: &MemoryHub, body: Value) -> Message {
+    let builder = hub.connect("builder");
+    let about = About {
+        repo: Some("demo".into()),
+        ..Default::default()
+    };
+    let draft = Draft::new("evt.builder.built", body).about(about);
+    let place = builder.publish(draft).await.unwrap().place;
+    let mut m = builder.read_at(&place).await.unwrap().unwrap();
+    m.place = Place::new(hub::EVENTS, place.seq);
+    m
+}
+
 #[tokio::test(start_paused = true)]
 async fn what_every_change_needs_is_read_once_also_after_a_new_index_and_a_reload() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
@@ -2458,27 +2476,14 @@ async fn what_every_change_needs_is_read_once_also_after_a_new_index_and_a_reloa
         evidence_page_cache: 1,
         ..page(1)
     };
-    let builder = hub.connect("builder");
-    let build = async || {
-        let about = About {
-            repo: Some("demo".into()),
-            ..Default::default()
-        };
-        let draft = Draft::new("evt.builder.built", json!({"repo":"demo"})).about(about);
-        let place = builder.publish(draft).await.unwrap().place;
-        let mut m = builder.read_at(&place).await.unwrap().unwrap();
-        // As a page of an earlier lander has it.
-        m.place = Place::new(hub::EVENTS, place.seq);
-        m
-    };
     for _ in 0..3 {
-        history.take(&build().await, &figures).await?;
+        history.take(&unnumbered(&hub).await, &figures).await?;
     }
     for pr in 1..=5 {
         assert_eq!(seen(&mut history, pr).await.0, [1, 2, 3]);
         assert_eq!(history.page_reads, 2);
     }
-    history.take(&build().await, &figures).await?;
+    history.take(&unnumbered(&hub).await, &figures).await?;
     assert_eq!(seen(&mut history, 1).await.0, [1, 2, 3, 4]);
     assert_eq!(history.page_reads, 3);
 
@@ -2527,20 +2532,6 @@ async fn archived_rows_require_an_object_with_a_valid_envelope_and_body() -> Res
         assert!(decode_row(bad).is_err());
     }
     Ok(())
-}
-
-/// An event of the builder that names no number, as of an older hub without its time.
-async fn unnumbered(hub: &MemoryHub) -> Message {
-    let builder = hub.connect("builder");
-    let about = About {
-        repo: Some("demo".into()),
-        ..Default::default()
-    };
-    let draft = Draft::new("evt.builder.built", json!({})).about(about);
-    let place = builder.publish(draft).await.unwrap().place;
-    let mut m = builder.read_at(&place).await.unwrap().unwrap();
-    m.place = Place::new(hub::EVENTS, place.seq);
-    m
 }
 
 #[tokio::test(start_paused = true)]
@@ -2600,8 +2591,8 @@ async fn a_storage_time_is_of_the_fact_that_was_verified_and_not_of_a_changed_on
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_lost_page_fails_only_its_own_changes_and_a_new_index_selects_the_line_once() -> Result<()>
-{
+async fn a_lost_page_fails_the_views_that_need_it_and_a_new_index_selects_the_line_once()
+-> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let figures = Figures {
         evidence_head_pages: 1,
@@ -2663,5 +2654,42 @@ fn the_oldest_shared_facts_past_the_limit_are_not_kept() -> Result<()> {
     assert_eq!(kept(4 * size), (vec![1, 2, 3, 4], true));
     assert_eq!(kept(4 * size - 1), (vec![2, 3, 4], false));
     assert_eq!(kept(size - 1), (vec![], false));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_facts_past_the_limit_stay_known_to_evt_without_staying_in_memory() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let figures = Figures {
+        evidence_head_pages: 1,
+        evidence_page_cache: 0,
+        ..page(1)
+    };
+    let mut history = load(&hub).await;
+    let text = "x".repeat(SHARED_BYTES / 8);
+    for n in 1..=12 {
+        let m = unnumbered_with(&hub, json!({"text": text})).await;
+        history.take(&m, &figures).await?;
+        // EVT has lost every other one.
+        if n % 2 == 0 {
+            hub.remove(&m.place);
+        }
+    }
+    let (own, made) = (hub.connect("lander"), history.made());
+    for pr in 1..=2 {
+        let mut view = history.view(target(pr), Issues::new()).await?;
+        view.restore_visit_times(&own, made).await?;
+        let timed = view.events.iter().map(|m| m.accepted_at().is_some());
+        assert!(timed.eq((1..=12).map(|n| n % 2 == 1)));
+        // The second view asks nothing.
+        hub.cut("stream:EVT", 0);
+    }
+    let shared = &history.shared[&subject(Some("demo"), None)];
+    assert!(!shared.whole && shared.facts.len() == 7);
+    // What stays for the others is of a fixed size, also where EVT has no event.
+    fn fixed<T: Copy>(of: &BTreeMap<u64, T>) -> usize {
+        of.len()
+    }
+    assert_eq!(fixed(&history.stored.known.lock().unwrap()), 12);
     Ok(())
 }

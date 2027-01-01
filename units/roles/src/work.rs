@@ -160,9 +160,13 @@ pub struct WorkRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<String>,
     /// A Ready whose build was not asked for, as another git held up the commit
-    /// (hgl-ai#4258). The next writer drops it.
+    /// (hgl-ai#4258) or the rules were not read (hgl-ai#7933). The next writer drops it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsent: Option<Unsent>,
+    /// The headline of a Ready that a writer dropped from `unsent`, until a prompt that says
+    /// so is delivered (hgl-ai#7933).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untold: Option<String>,
     /// The task's pull request, as the last note that names one has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<u64>,
@@ -185,7 +189,7 @@ pub type Given = BTreeMap<String, String>;
 /// The commit at which each submodule's directory was left, by its path.
 pub type Behind = BTreeMap<String, String>;
 
-/// The Ready of a turn that could not commit. Only the same `order` again sends it.
+/// The Ready of a turn that could not commit or had no rules. Only the same `order` again sends it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unsent {
     pub order: String,
