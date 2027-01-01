@@ -17,6 +17,7 @@ pub mod forge;
 pub mod formula;
 pub mod git;
 pub mod github;
+mod heard;
 pub mod installed;
 pub mod intake;
 pub mod issue;

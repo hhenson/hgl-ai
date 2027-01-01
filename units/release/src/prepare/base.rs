@@ -262,6 +262,35 @@ impl Preparer {
         }
     }
 
+    /// Take away the rows of what is out in a repository that `serves` does not name, once for each
+    /// tick: no run of it does. Nothing waits for this.
+    pub(super) async fn prune_unserved(&self, r: &Entry) {
+        let repo = r.repo.as_str();
+        {
+            let mut unserved = self.unserved.lock().unwrap_or_else(PoisonError::into_inner);
+            if !unserved.remove(repo) {
+                return;
+            }
+        }
+        let prune = async {
+            let hub = self.hub.as_ref();
+            // A run that is open, or cannot be read, may still need them.
+            let over = self.run(repo).await?.is_none_or(|run| run.state.over());
+            if !over || !reviews::any(hub, repo).await? {
+                return Ok(());
+            }
+            let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
+            let held = Held::read(hub, repo).await?;
+            let from = From::Tag(held.record.said.as_ref().map(|said| &said.stands));
+            let view = cut::view(forge, github, r, None, &[], from).await?;
+            self.prune_reviews(repo, &view).await;
+            anyhow::Ok(())
+        };
+        if let Err(e) = prune.await {
+            tracing::warn!(%repo, why = %line(&format!("{e:#}")), "old rows are left");
+        }
+    }
+
     /// Take the operator's word, or say why not. Either is written down before it is said, so
     /// each delivery of the request says the same. An error is the hub's, and the request is to
     /// come again: what became of it is not known.

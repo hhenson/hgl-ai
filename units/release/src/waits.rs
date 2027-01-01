@@ -10,7 +10,7 @@ use hgl_ai_kit::{Hub, hub::Revision, key_token};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::{published::Compared, run::Run, sources::wrong};
+use crate::{heard::Said, published::Compared, run::Run, sources::wrong};
 
 const PREFIX: &str = "doc.release.waits.";
 const ISSUES_PREFIX: &str = "doc.release.issues.";
@@ -25,6 +25,28 @@ pub struct IssueHistory {
     pub bugs: BTreeSet<u64>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub p1: BTreeSet<u64>,
+}
+
+impl IssueHistory {
+    /// Take the labels and the title that an event of the forge names.
+    pub fn take(&mut self, said: &Said) {
+        let set = |of: &mut BTreeSet<u64>, is: bool| match is {
+            true => of.insert(said.number),
+            false => of.remove(&said.number),
+        };
+        match said.kind.as_str() {
+            "issue-labelled" => {
+                set(&mut self.blockers, said.blocker);
+                set(&mut self.bugs, said.bug);
+            }
+            "issue-edited" | "issue-opened" => {
+                if let Some(p1) = said.p1 {
+                    set(&mut self.p1, p1);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The per-repository issue history as read, for its next write.

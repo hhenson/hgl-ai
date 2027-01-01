@@ -16,7 +16,8 @@ starts or has run their failed jobs again, and the merge of the tap's pull reque
 - Provides `file.release.release.v1` (the list, `release.toml`), `doc.release.run.v1`, the
   kit's `health` with the checks `list`, `landing` (the revoked bridges), `prepare`, `public`,
   `sync` and `intake` (the settings in force), `start-REPO` (why no run could be started),
-  `run-REPO` (an open run that `serves` does not name, or one there that cannot be read),
+  `run-REPO` (an open run that `serves` does not name, or one there that cannot be read; or that
+  the hub holds up the looks at the repository, with since when and why, until one went well),
   `sync-REPO` (how its sync stands) and `intake-REPO` (how its intake stands),
   `evt.release.stopped.v1` (hgl-ai#4564), `evt.release.question.v1` (hgl-ai#4354),
   `evt.release.published.v1` (hgl-ai#4356), and
@@ -178,7 +179,8 @@ Two limits:
   asks for one more review.
 
 A row that is no JSON at all is not reached: the hub's client gives no such document. The run then
-waits and tries again, the log says why, and `review-renew` is refused with that reason.
+waits and tries again, `run-REPO` of `health` and the log say why, and `review-renew` is refused with
+that reason. While there is one, each row of that repository is read by itself, which is slower.
 
 ### Proofs, reviews and blockers
 
@@ -385,7 +387,17 @@ The hub keeps events for 14 days, so the unit keeps what it needs of them in doc
 own, which no other unit reads: `doc.release.landing.REPO.PR`, what a pull request landed as,
 its receipts, the issue that asks for its review, from before it is filed, the closing of that
 issue and the last request; `doc.release.asked.REPO.ISSUE`, the row of such an issue; and `doc.release.waits.REPO`, the causes of the run with their issues, and its rehearsal. The
-start of a run takes away the rows of what is out. One that cannot be read stays, and is logged.
+start of a run takes away the rows of what is out, and the tick `release-prepare` those of a
+repository that `serves` does not name. One that cannot be read stays, and is logged.
+
+- **`doc.release.heard.REPO`** has what the forge said of an issue, until a look takes it. So the
+  event waits for no look, and neither does what comes after it. One that cannot be read has
+  nothing that counts: the forge's list still says which blockers are open.
+- **`doc.release.tests.REPO`** has the runs of tests that the tester said have ended, by their
+  build, of the newest 64 builds. A pass among them is judged without the other records. Where there
+  is none, all records of runs are looked through, since a retry that has not ended has no event.
+- **The rows of the landings** are held in memory beside the hub's: the first look after a start
+  reads them all at once, and each later one what was written since.
 
 ### Settings
 
@@ -465,6 +477,9 @@ that GitHub's lacks, nothing is pushed, and an issue says so.
 - **The copies.** One copy of a repository has the commits of both sides: the forge's under
   `refs/forge/`, GitHub's `main` under `refs/github/`. GitHub's tags are asked of its API and
   are never in the copy. A command that writes to a copy has it alone.
+  A fetch that fails says Git's own error, without the address and the credential. Only a copy that
+  Git says is locked or damaged is made anew, once the remote answers; after a full disk, a refusal
+  or a time-out it stays.
 
 ### Settings
 
@@ -550,8 +565,8 @@ No look, tick or restart repeats it. The notifier's part is not here.
   cannot be read. The run's own `stop` is told of then too.
 - **None is sent** for what has an issue, since that asks for the work; for a need that another
   run or the sync brings, since that tells of its own stop; for what else a run waits for once
-  it has stopped; and for why no run could be started, or a run waits for `serves`, which `health`
-  and `status` say.
+  it has stopped; and for why no run could be started, a run waits for `serves`, or the hub holds up a look,
+  which `health` and `status` say.
 - **The id** of a run's stop is `stop.id` of `doc.release.run.REPO`, written with the stop. The
   stops that have not ended are in `doc.release.stops.run.REPO` and `doc.release.stops.sync.REPO`,
   each with its id and its event, written before the event goes out and after it. So one that was
@@ -681,6 +696,7 @@ has a run.
 | It is not known which landing GitHub's last tag stands for | `hgl-ai release override base REPO COMMIT TAG` |
 | `serves` does not name a repository with an open run | The setting, or `hgl-ai release withdraw REPO`; `abandon REPO VERSION` where its tag may be there. One that cannot be read either is one stop, with both reasons |
 | A setting, a label or the file of the landing rules is missing | None: the reason names it |
+| The hub holds up each look: it is away, refuses a right, or has a document that is no JSON | None: the reason names it |
 | The sync | `hgl-ai release sync REPO`, of the repository that has to go first |
 | The intake | `hgl-ai release sync REPO` |
 

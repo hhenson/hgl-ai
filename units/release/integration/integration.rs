@@ -336,6 +336,8 @@ async fn the_forge_is_read_by_git_and_by_its_api() {
         !error.contains("127.0.0.1") && !error.contains("not-it"),
         "{error}"
     );
+    assert!(error.contains("git fetch failed: "), "{error}");
+    assert!(error.contains("Authentication failed") || error.contains("could not read Username"));
     assert_eq!(forge.line("hgraph", &third).await.unwrap().len(), 3);
 
     // A merge names the head that landed, which is its second parent. Another landing has none.

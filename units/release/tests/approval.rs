@@ -2334,18 +2334,19 @@ async fn unreadable_issue_history_is_not_overwritten_and_stops_run() {
         .await
         .unwrap();
 
-    // An incoming issue event must fail rather than overwrite the corrupt document.
+    // An incoming issue event must not overwrite the corrupt document, when it comes or once a
+    // look takes it.
     let mut ev = example("forge/evt.forge.issue.v1.examples/ok/labelled.json");
     ev["env"]["about"] = json!({ "repo": "hgraph" });
     ev["body"]["number"] = json!(760);
     ev["body"]["names"] = json!(["bug"]);
     let msg = case.event(ev, "evt.forge.issue.v1");
-    assert!(case.bench.preparer().issue("hgraph", &msg).await.is_err());
-    let still = case.bench.unit().doc_get(key).await.unwrap().unwrap();
-    assert_eq!(still.value, corrupt);
+    case.bench.preparer().issue("hgraph", &msg).await.unwrap();
 
     // Recheck stops the run cleanly instead of advancing without its issue history.
     let run = case.look().await;
+    let still = case.bench.unit().doc_get(key).await.unwrap().unwrap();
+    assert_eq!(still.value, corrupt);
     assert_eq!(run["stop"]["step"], "recheck");
     assert!(
         run["stop"]["reason"]

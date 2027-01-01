@@ -1037,7 +1037,8 @@ async fn a_word_and_a_start_beside_each_other_do_not_both_count() {
             let line = bench.world.line("hgraph", &third).await.unwrap();
             let landing = line.iter().find(|l| l.commit == second).unwrap();
             let revoked = Revoked::Unknown;
-            let review = reviews::review(&hub, "hgraph", Some(3), landing, &revoked);
+            let rows = reviews::Rows::direct(&hub, "hgraph");
+            let review = reviews::review(&rows, Some(3), landing, &revoked);
             assert_eq!(review.await.unwrap().issue, Some(800));
         }
     }

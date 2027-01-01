@@ -4,6 +4,7 @@
 use std::cell::Cell;
 
 use chrono::{Duration, SecondsFormat};
+use futures::FutureExt as _;
 use hgl_ai_kit::{
     Draft, Handled, Hub, Running,
     clock::utc_stamp,
@@ -3165,9 +3166,13 @@ async fn a_second_attempt_that_is_cut_off_anywhere_is_one_attempt() {
         (run, KEYS.map(count))
     };
     let (expected, writes) = whole(None).await;
-    assert_eq!(writes, [1, 1]);
-    for key in KEYS {
-        assert_eq!(whole(Some((key, 0))).await.0, expected, "{key}");
+    // What the forge said of the issue is taken first, and then what the look finds.
+    assert_eq!(writes, [1, 2]);
+    for (key, writes) in KEYS.into_iter().zip(writes) {
+        for after in 0..writes {
+            let (run, _) = whole(Some((key, after))).await;
+            assert_eq!(run, expected, "{key} {after}");
+        }
     }
 }
 
@@ -3818,6 +3823,201 @@ async fn an_event_for_a_run_that_cannot_be_read_is_passed_by() {
             "{key}: {done:?}"
         );
     }
+}
+
+/// The prefix of the rows of the landings, and what the forge said of issues.
+const ROWS: &str = "doc.release.landing.hgraph.";
+const HEARD: &str = "doc.release.heard.hgraph";
+
+/// The hub keeps a look from its end, so the run cannot say it. `health` and `status` do, since
+/// the first such look, until one went well.
+#[tokio::test]
+async fn a_look_that_the_hub_holds_up_is_told_until_one_goes_well() {
+    let case = Case::new().await;
+    case.prepare().await;
+    let unit = case.bench.preparer();
+    let check = || {
+        let mut checks = unit.checks().into_iter();
+        checks.find(|c| c.name == "run-hgraph")
+    };
+    unit.advance_all().await;
+    assert!(check().is_none());
+    let since = utc_stamp(case.bench.now());
+    for _ in 0..2 {
+        case.bench.bus.cut(&format!("newest:{ROWS}"), 0);
+        let next = unit.advance_all().await;
+        assert_eq!(next, case.bench.now() + Duration::minutes(1));
+        let check = check().unwrap();
+        assert!(check.detail.contains(&since), "{}", check.detail);
+        assert!(check.detail.contains("hub unreachable"), "{}", check.detail);
+        // No command mends it.
+        assert_eq!(check.fix, None);
+        case.bench.clock.advance(Duration::minutes(1));
+    }
+    let operator = case.bench.bus.connect("operator");
+    let checks = Ok(unit.checks());
+    let shown = status::status(&operator, &case.bench.list, &checks).await;
+    let text = shown.unwrap().text;
+    assert!(text.contains("  stop at run: since "), "{text}");
+    unit.advance_all().await;
+    assert!(check().is_none());
+}
+
+/// One look reads the rows of all landings at once, and no row by itself, however many landings
+/// and findings there are. What came since the look before is in the next.
+#[tokio::test]
+async fn a_look_reads_no_row_of_a_landing_by_itself() {
+    let case = Case::new().await;
+    let unit = case.bench.preparer();
+    case.prepare().await;
+    assert_eq!(states(&case.all_pass().await), DONE);
+    let fix = case.by_hand(4).await;
+    let gates = [3, 4].map(|pr| case.bench.bus.gate(&format!("get:{ROWS}{pr}")));
+    let read = async { tokio::join!(gates[0].reached(), gates[1].reached()) };
+    for _ in 0..2 {
+        tokio::select! {
+            biased;
+            _ = unit.advance_all() => {}
+            _ = gates[0].reached() => panic!("the row of #3 was read by itself"),
+            _ = gates[1].reached() => panic!("the row of #4 was read by itself"),
+        }
+    }
+    assert!(read.now_or_never().is_none());
+    assert_eq!(case.bench.run("hgraph").await["commit"], json!(case.first));
+    assert_ne!(fix, case.first);
+}
+
+/// A look can take minutes. What the forge says of an issue meanwhile is kept at once, so no
+/// later message waits, and the same look takes it before its next step.
+#[tokio::test]
+async fn an_issue_waits_for_no_look() {
+    let case = Case::new().await;
+    let id = build(&case.prepare().await, "linux-x86_64");
+    let unit = case.bench.preparer();
+    let gate = case.bench.bus.gate(&format!("get:doc.builder.build.{id}"));
+    let body = json!({ "kind": "issue-labelled", "number": 700, "names": ["release-blocker"] });
+    let msg = case.told(body);
+    let heard = async || {
+        let doc = case.bench.unit().doc_get(HEARD).await.unwrap();
+        doc.map_or(0, |doc| doc.value["said"].as_array().unwrap().len())
+    };
+    let meanwhile = async {
+        gate.reached().await;
+        // One that is delivered again is kept once.
+        for _ in 0..2 {
+            let kept = unit.issue("hgraph", &msg).now_or_never();
+            kept.expect("it waits for no look").unwrap();
+            assert_eq!(heard().await, 1);
+        }
+        gate.open();
+    };
+    tokio::join!(unit.advance_all(), meanwhile);
+    unit.advance_all().await;
+    assert_eq!(heard().await, 0);
+    let key = "doc.release.issues.hgraph";
+    let history = case.bench.unit().doc_get(key).await.unwrap().unwrap();
+    assert_eq!(history.value["blockers"], json!([700]));
+}
+
+/// What was kept and could not be taken is there for the next look, and the hub's going away
+/// between any two writes loses none of it.
+#[tokio::test]
+async fn what_the_forge_said_is_taken_once_the_hub_is_back() {
+    for key in [
+        HEARD,
+        "doc.release.issues.hgraph",
+        "doc.release.waits.hgraph",
+    ] {
+        let case = blocked().await;
+        let newest = case.fix(4, Some(5)).await;
+        case.bench.board.lock().unwrap().open.clear();
+        case.issue("issue-closed", 700, &[]).await;
+        case.issue("issue-labelled", 701, &["bug"]).await;
+        case.bench.bus.cut(key, 0);
+        case.look().await;
+        let run = case.look().await;
+        assert_eq!(run["commit"], json!(newest), "{key}");
+        let heard = case.bench.unit().doc_get(HEARD).await.unwrap();
+        assert!(heard.is_none(), "{key}");
+    }
+}
+
+/// The tester's word names the run of a build, so a pass is judged without the records of every
+/// other run, also after a restart. Where the named one is no pass, they are all looked at: a
+/// retry that has not ended has no event.
+#[tokio::test]
+async fn a_pass_that_the_tester_named_needs_no_list_of_all_runs() {
+    let case = Case::new().await;
+    let run = case.prepare().await;
+    let named = async |build: &str, id: &str| {
+        let mut whole = example("tester/evt.tester.verdict.v1.examples/ok/gate-pass.json");
+        let body = &mut whole["body"];
+        (body["repo"], body["build"], body["id"]) = (json!("hgraph"), json!(build), json!(id));
+        let msg = case.event(whole, "evt.tester.verdict.v1");
+        case.bench.preparer().tested(&msg).await.unwrap();
+    };
+    let (linux, macos) = (build(&run, "linux-x86_64"), build(&run, "macos-arm64"));
+    for id in [&linux, &macos] {
+        case.fleet.built(id, |_| {}).await;
+        let tests = case.fleet.tested(&case.bench, id, |_| {}).await;
+        named(id, &tests).await;
+    }
+    let list = case.bench.bus.gate("keys:doc.tester.run.");
+    let unit = case.bench.preparer();
+    tokio::select! {
+        biased;
+        _ = unit.advance_all() => {}
+        () = list.reached() => panic!("every run was listed"),
+    }
+    let run = case.bench.run("hgraph").await;
+    for platform in ["linux-x86_64", "macos-arm64"] {
+        assert_eq!(row(&run, platform)["state"], "passed", "{platform}");
+    }
+}
+
+#[tokio::test]
+async fn a_failure_that_the_tester_named_gives_way_to_a_retry_that_runs() {
+    let case = Case::new().await;
+    let id = build(&case.prepare().await, "linux-x86_64");
+    case.fleet.built(&id, |_| {}).await;
+    let not_run = |r: &mut Value| r["status"] = json!("not-run");
+    let first = case.fleet.tested(&case.bench, &id, not_run).await;
+    let mut whole = example("tester/evt.tester.verdict.v1.examples/ok/gate-pass.json");
+    let body = &mut whole["body"];
+    (body["repo"], body["build"], body["id"]) = (json!("hgraph"), json!(id), json!(first));
+    let msg = case.event(whole, "evt.tester.verdict.v1");
+    case.bench.preparer().tested(&msg).await.unwrap();
+    assert_eq!(row(&case.look().await, "linux-x86_64")["state"], "not_run");
+    let runs = |r: &mut Value| {
+        (r["status"], r["steps"]) = (json!("running"), json!([]));
+        r["retry_of"] = json!(first);
+    };
+    let second = case.fleet.tested(&case.bench, &id, runs).await;
+    let run = case.look().await;
+    let linux = row(&run, "linux-x86_64");
+    assert_eq!(
+        (&linux["state"], &linux["run"]),
+        (&json!("open"), &json!(second))
+    );
+}
+
+/// No run takes away the rows of a repository that `serves` does not name. The tick does, of
+/// what is out, and leaves what a first run there would need.
+#[tokio::test]
+async fn the_rows_of_a_repository_that_is_not_served_are_taken_away_too() {
+    let case = Case::new().await;
+    let rows = async || case.bench.unit().doc_keys(ROWS).await.unwrap();
+    let at = case.bench.now();
+    let world = &case.bench.world;
+    world.publish("hgraph", "0.9.42", &case.first, at);
+    case.fix(5, None).await;
+    std::fs::write(case.bench.file(), "[release.prepare]\nserves = []\n").unwrap();
+    let unit = case.bench.preparer();
+    unit.advance_all().await;
+    assert_eq!(rows().await.len(), 2);
+    assert!(unit.start_due("tick-1").await.is_empty());
+    unit.advance_all().await;
+    assert_eq!(rows().await, [format!("{ROWS}5")]);
 }
 
 /// Send an event as the unit that has the right to.

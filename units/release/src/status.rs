@@ -496,7 +496,9 @@ fn started(repo: &str, open: bool, synced: &Synced) -> Vec<Stall> {
 /// Whether the service says that the settings do not name a repository with a run.
 fn is_idle(repo: &str, synced: &Synced) -> bool {
     let mut checks = synced.iter().flatten();
-    checks.any(|c| c.level != Level::Ok && c.name.strip_prefix(IDLE) == Some(repo))
+    // The same check also says that the hub holds the look up.
+    let says = |c: &Check| c.detail.contains(&unnamed(repo));
+    checks.any(|c| c.level != Level::Ok && c.name.strip_prefix(IDLE) == Some(repo) && says(c))
 }
 
 /// A message that the service cannot get past, which holds every later one.

@@ -12,13 +12,14 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::{Output, Stdio},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
     time::Duration,
 };
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use hgl_ai_kit::{Time, hub::is_head};
+use regex::Regex;
 use tokio::{io::AsyncWriteExt as _, sync::RwLock};
 
 use crate::{
@@ -49,6 +50,131 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// A command of Git that ended with an error.
+#[derive(Debug)]
+struct Failed {
+    name: String,
+    /// What Git said, without an address or a credential.
+    why: Option<String>,
+    /// The copy itself is locked or damaged, by Git's words.
+    broken: bool,
+}
+
+impl Failed {
+    fn new(name: &str, stderr: &[u8], dir: &Path, remote: Option<&Remote>) -> Self {
+        let text = String::from_utf8_lossy(stderr);
+        Self {
+            name: name.to_owned(),
+            why: cause(&text, dir, remote),
+            broken: is_broken(&text),
+        }
+    }
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "git {} failed", self.name)?;
+        self.why.iter().try_for_each(|why| write!(f, ": {why}"))
+    }
+}
+
+impl std::error::Error for Failed {}
+
+/// The most characters of Git's words that are shown.
+const MOST: usize = 400;
+
+/// The last two errors that Git named, or else its last line. Two, since the last one is often
+/// only what came of the one before, such as `invalid index-pack output` after a full disk.
+fn cause(text: &str, dir: &Path, remote: Option<&Remote>) -> Option<String> {
+    let lines = text.split(['\n', '\r']).map(str::trim);
+    let lines: Vec<_> = lines.filter(|line| !line.is_empty()).collect();
+    let errors = lines.iter().filter_map(|line| {
+        let of = |kind| line.strip_prefix(kind);
+        of("fatal: ").or_else(|| of("error: "))
+    });
+    let errors: Vec<_> = errors.collect();
+    let said = match errors.len() {
+        0 => (*lines.last()?).to_owned(),
+        n => errors[n.saturating_sub(2)..].join("; "),
+    };
+    // Cut after the masking: a part of an address would not be known for one.
+    let shown = line(&masked(&said, dir, remote));
+    Some(shown.chars().take(MOST).collect())
+}
+
+/// Without the address of the remote, its host and its credential, nor where the copy is.
+fn masked(said: &str, dir: &Path, remote: Option<&Remote>) -> String {
+    static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"[A-Za-z][A-Za-z0-9+.-]*://[^\s'"]+"#).expect("address pattern")
+    });
+    let mut said = said.to_owned();
+    if let Some(remote) = remote {
+        let secret = remote.authorization.as_deref();
+        let secret = secret.and_then(|value| value.split_whitespace().last());
+        if let Some(secret) = secret {
+            said = said.replace(secret, "[redacted]");
+        }
+    }
+    said = ADDRESS.replace_all(&said, "[address]").into_owned();
+    let host = remote.and_then(|remote| url::Url::parse(&remote.url).ok());
+    let host = host.as_ref().and_then(url::Url::host_str);
+    if let Some(host) = host.map(|host| host.trim_matches(['[', ']'])) {
+        // A name of one word, such as `git`, can also be a part of another.
+        let whole = Regex::new(&format!(r"(?i)\b{}\b", regex::escape(host)));
+        said = match whole {
+            Ok(whole) if !host.contains(':') => whole.replace_all(&said, "[address]").into_owned(),
+            _ => said.replace(host, "[address]"),
+        };
+    }
+    match dir.to_str().filter(|dir| !dir.is_empty()) {
+        Some(dir) => said.replace(dir, "[copy]"),
+        None => said,
+    }
+}
+
+/// Whether Git says that the copy is locked or damaged, so that only a new one can take what the
+/// remote has. Anything else, as a full disk, a refusal or a server that is away, is no fault of
+/// the copy, and a new one would meet it too.
+fn is_broken(text: &str) -> bool {
+    const ELSEWHERE: [&str; 5] = [
+        "No space left on device",
+        "Disk quota exceeded",
+        "Permission denied",
+        "Read-only file system",
+        "Too many open files",
+    ];
+    const BROKEN: [&str; 23] = [
+        ".lock': File exists",
+        "cannot lock ref",
+        // Git 2.53 says this of a ref whose lock is there, and the next of `a` beside `a/b`.
+        "failed: reference already exists",
+        "failed: refname conflict",
+        "not a git repository",
+        "unexpected line in",
+        "bad config",
+        "bad object",
+        "bad ref",
+        "bad shallow line",
+        "bad tree",
+        "broken ref",
+        "invalid sha1 pointer",
+        "does not point to a valid object",
+        "is corrupt",
+        "object corrupt or missing",
+        "loose object",
+        "unable to unpack",
+        "missing blob",
+        "missing tree",
+        "missing commit",
+        "unable to parse object",
+        "did not send all necessary objects",
+    ];
+    // What the server says of itself is not about the copy.
+    let own = || text.lines().filter(|line| !line.starts_with("remote:"));
+    let says = |words: &[&str]| own().any(|line| words.iter().any(|word| line.contains(word)));
+    !says(&ELSEWHERE) && says(&BROKEN)
+}
 
 /// Where a repository is fetched from, with the value of its `Authorization` header.
 pub struct Remote {
@@ -226,11 +352,16 @@ impl Copy {
     }
 
     /// Bring the remote's `main` to the ref `main`, with `more`, and give its commit. A copy
-    /// that cannot take what the remote has, such as one that a stopped fetch left locked,
-    /// is made anew once; one whose remote does not answer stays. A new copy has nothing of
-    /// the other side: what needs both fails then, and is right after the next look.
+    /// that Git says is locked, as a stopped fetch leaves it, or damaged is made anew once, if
+    /// the remote answers. After any other failure, and one that took too long, it stays: to
+    /// fetch everything again would take longer still. A new copy has nothing of the other side:
+    /// what needs both fails then, and is right after the next look.
     async fn bring(&self, remote: &Remote, main: &str, more: &[&str]) -> Result<String> {
-        if self.try_fetch(remote, main, more).await.is_err() {
+        if let Err(e) = self.try_fetch(remote, main, more).await {
+            if !e.downcast_ref::<Failed>().is_some_and(|e| e.broken) {
+                return Err(e);
+            }
+            tracing::warn!(why = %e, "the copy is made anew");
             self.make().await?;
             let ask = ["ls-remote", "--heads", "--", &remote.url];
             self.checked(&ask, Some(remote), None).await?;
@@ -547,8 +678,9 @@ impl Copy {
         stdin: Option<&[u8]>,
     ) -> Result<String> {
         let out = self.raw(args, remote, stdin).await?;
-        // Its error output can name the address, so it is left out.
-        ensure!(out.status.success(), "git {} failed", args[0]);
+        if !out.status.success() {
+            return Err(Failed::new(args[0], &out.stderr, &self.dir, remote).into());
+        }
         String::from_utf8(out.stdout).map_err(|_| anyhow!("git produced non-UTF-8 output"))
     }
 
@@ -642,12 +774,15 @@ fn command(dir: &Path, remote: Option<&Remote>) -> Result<tokio::process::Comman
         cmd.env_remove(name);
     }
     cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
+        // Its errors are read, so they are in the words that are looked for.
+        .env("LC_ALL", "C")
+        .env_remove("LANGUAGE")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_ATTR_NOSYSTEM", "1")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     if let Some(remote) = remote
         && let Some(authorization) = &remote.authorization
@@ -718,6 +853,78 @@ mod tests {
         ] {
             assert!(!is_person(bad), "{bad:?}");
         }
+    }
+
+    /// As Git writes them, 2.53 and some before it.
+    #[test]
+    fn an_error_says_its_cause_and_no_address_or_credential() {
+        let remote = Remote {
+            url: "https://forge.example:3000/some/hgraph.git".into(),
+            authorization: Some("token not-a-real-one".into()),
+            main: "main".into(),
+        };
+        let dir = Path::new("/srv/copies/hgraph.git");
+        let said = |text: &str| {
+            let e = Failed::new("fetch", text.as_bytes(), dir, Some(&remote));
+            (e.to_string(), e.broken)
+        };
+        for (text, shown, broken) in [
+            (
+                "fatal: unable to access 'https://forge.example:3000/some/hgraph.git/': Could not \
+                 resolve host: forge.example\n",
+                "unable to access '[address]': Could not resolve host: [address]",
+                false,
+            ),
+            (
+                "remote: Unauthorized, a bad object\nfatal: Authentication failed for \
+                 'https://forge.example:3000/some/hgraph.git/'\n",
+                "Authentication failed for '[address]'",
+                false,
+            ),
+            (
+                "fatal: write error: No space left on device\nfatal: fetch-pack: invalid \
+                 index-pack output\n",
+                "write error: No space left on device; fetch-pack: invalid index-pack output",
+                false,
+            ),
+            (
+                "error: cannot lock ref 'refs/forge/main': Unable to create \
+                 '/srv/copies/hgraph.git/refs/forge/main.lock': File exists.\n\nAnother git \
+                 process seems to be running in this repository.\n",
+                "cannot lock ref 'refs/forge/main': Unable to create \
+                 '[copy]/refs/forge/main.lock': File exists.",
+                true,
+            ),
+            (
+                "error: fetching ref refs/forge/main failed: reference already exists\n",
+                "fetching ref refs/forge/main failed: reference already exists",
+                true,
+            ),
+            (
+                "fatal: bad object refs/forge/main\nerror: \
+                 https://forge.example:3000/some/hgraph.git did not send all necessary objects\n",
+                "bad object refs/forge/main; [address] did not send all necessary objects",
+                true,
+            ),
+            (
+                "error: unable to create file x.lock: No space left on device\nerror: cannot \
+                 lock ref 'refs/forge/main'\n",
+                "unable to create file x.lock: No space left on device; cannot lock ref \
+                 'refs/forge/main'",
+                false,
+            ),
+            (
+                "error: refs/forge/main does not point to a valid object!\n",
+                "refs/forge/main does not point to a valid object!",
+                true,
+            ),
+            ("it said not-a-real-one\n", "it said [redacted]", false),
+        ] {
+            assert_eq!(said(text), (format!("git fetch failed: {shown}"), broken));
+        }
+        assert_eq!(said(""), ("git fetch failed".into(), false));
+        let long = said(&format!("fatal: {}", "a b ".repeat(500))).0;
+        assert_eq!(long.len(), "git fetch failed: ".len() + MOST);
     }
 
     #[test]
