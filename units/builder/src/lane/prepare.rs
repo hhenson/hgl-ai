@@ -689,7 +689,21 @@ impl Lane {
             without,
             only.as_deref(),
         );
+        // The trials of hgl-ai#8244, in the place that a task keeps. What ships comes from
+        // neither, and a reader of a shared gate has a folder that goes with it.
+        let kept =
+            !reader && !pooled(record) && (slot == SlotUse::Warm || meta.slot_reason.is_some());
+        let (incremental, rust_seed_gib) = {
+            let rules = self.operating.read();
+            let gib = rules.rust_seed_gib.get(repo).copied().unwrap_or(0);
+            (
+                kept && rules.cargo_incremental.get(repo) == Some(&true),
+                kept.then_some(gib),
+            )
+        };
         let opts = Options {
+            incremental,
+            rust_seed_gib,
             integration_lint,
             serial_sdk_jobs,
             left_out,

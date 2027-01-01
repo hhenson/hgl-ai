@@ -780,6 +780,13 @@ impl Worker {
             }
             job.opts.prior_passes = passed;
             let r = &d.value;
+            if job.opts.rust_seed_gib.is_some() {
+                let (lane, stop) = (self.lane.clone(), cancel.clone());
+                let seeded = self.blocking(self.writing(r)?, move || {
+                    lane.seed_rust(&mut job, &stop).map(|()| job)
+                });
+                job = seeded.await??;
+            }
             if let Some(offer) = self.lane.share_gate(r, &job) {
                 self.slots.share(r, offer);
             }

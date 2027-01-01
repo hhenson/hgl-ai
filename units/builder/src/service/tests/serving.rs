@@ -2567,6 +2567,35 @@ async fn a_named_test_or_step_runs_what_main_alone_runs_and_a_ready_does_not() {
     assert_eq!(keys.iter().collect::<BTreeSet<_>>().len(), 4);
 }
 
+/// hgl-ai#8244: only the place that a task keeps takes part in the two trials.
+#[tokio::test(start_paused = true)]
+async fn the_trials_are_for_their_repository_and_not_for_a_cold_build() {
+    let site = Site::new("[[step]]\nname='check'\nrun='true'\n").await;
+    let lane = &site.worker.lane;
+    let prepare = |cold: bool| {
+        let mut ask = site.ask(FIRST);
+        ask["asked"]["request"]["body"]["cold"] = cold.into();
+        let job = lane.prepare(&ask, &[], &Default::default()).unwrap();
+        (job.opts.incremental, job.opts.rust_seed_gib)
+    };
+    // Zero has the builder clear what a trial left.
+    assert_eq!(prepare(false), (false, Some(0)));
+    let repo = site.ask(FIRST)["repo"].as_str().unwrap().to_owned();
+    for (named, kept) in [
+        (repo.as_str(), (true, Some(40))),
+        ("other", (false, Some(0))),
+    ] {
+        let section = json!({
+            "cargo_incremental":{&lane.cfg.host:{named:true}},
+            "rust_seed_gib":{&lane.cfg.host:{named:40}},
+        });
+        let (rules, _) = crate::operating::Rules::parse(&section, &lane.cfg.host).unwrap();
+        lane.operating.set(rules);
+        assert_eq!(prepare(false), kept, "{named}");
+        assert_eq!(prepare(true), (false, None), "{named}");
+    }
+}
+
 /// hgl-ai#4038: the builder's own disk is no fault of the change.
 #[tokio::test(start_paused = true)]
 async fn a_pack_that_the_host_fails_is_not_run() {
@@ -3342,6 +3371,8 @@ async fn operating_rules_change_and_reset_on_the_existing_watch() {
         "waits":{"host-a":{"kept_retry":45}},
         "source_cache_bytes":{"host-a":0},
         "cxx_history_rows":{"host-a":20},
+        "cargo_incremental":{"host-a":{"demo":true}},
+        "rust_seed_gib":{"host-a":{"demo":40}},
         "source":{"host-a":{"depth":8}},
         "probe_ms":{"host-a":50},
         "peer_slots":{"host-a":{"unconfigured":2}}
@@ -3352,6 +3383,9 @@ async fn operating_rules_change_and_reset_on_the_existing_watch() {
     assert_eq!(applied["in_force"]["figures"]["source_cache_bytes"], 0);
     assert_eq!(applied["in_force"]["figures"]["cxx_history_rows"], 20);
     assert_eq!(applied["in_force"]["figures"]["source"]["depth"], 8);
+    let figures = &applied["in_force"]["figures"];
+    assert_eq!(figures["cargo_incremental"], json!({"demo":true}));
+    assert_eq!(figures["rust_seed_gib"], json!({"demo":40}));
     assert_eq!(
         lane.cfg.waits.get().kept_retry,
         std::time::Duration::from_secs(45)

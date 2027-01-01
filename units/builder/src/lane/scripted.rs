@@ -93,6 +93,8 @@ pub(crate) struct Script {
     pub train: Mutex<Train>,
     /// Before the changes of a train's members are read.
     pub members: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Before a Rust seed would change the times of the sources.
+    pub seeding: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Each process that the lane asked for: a Git command, or `checks`.
     pub asked: Mutex<Vec<String>>,
 }
@@ -603,6 +605,19 @@ impl Script {
 }
 
 impl Executor for Script {
+    fn rust_seed(
+        &self,
+        _: &Workspace,
+        _: &str,
+        _: Option<&str>,
+        _: u32,
+        _: &Cancel,
+    ) -> Result<Option<crate::exec::RustSeed>, HostError> {
+        if let Some(seen) = self.seeding.lock().unwrap().take() {
+            seen();
+        }
+        Ok(None)
+    }
     fn kind(&self) -> &'static str {
         "local"
     }
