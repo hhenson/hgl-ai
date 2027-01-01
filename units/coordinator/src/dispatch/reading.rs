@@ -15,6 +15,7 @@
 use super::claims::{Claimed, Claims, Offers};
 use super::held::{Pulls, Questions, Seats, Sets, Tasks};
 use super::*;
+use crate::review_policy::PolicyDoc;
 use hgl_ai_kit::HeldDocs;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::OnceCell;
@@ -318,7 +319,8 @@ struct Once {
     texts: Mutex<BTreeMap<Task, Arc<Text>>>,
     usage: OnceCell<Vec<crate::UsageRecord>>,
     served: OnceCell<BTreeMap<String, allowance::Offered>>,
-    review_policy: OnceCell<Result<crate::review_policy::PolicyDoc, String>>,
+    /// The policy of the newest rules that a pick went by.
+    review_policy: Mutex<Option<Arc<PolicyDoc>>>,
 }
 
 /// The text of an issue and the edit that it stands at, from one read.
@@ -592,6 +594,35 @@ impl Reading {
         })
     }
 
+    /// The review policy of this revision of the rules, and whether it is read only now.
+    async fn policy(&self, hub: &dyn Hub, rules: &Doc) -> Result<(Arc<PolicyDoc>, bool)> {
+        let once = self.once();
+        let known = lock(&once.review_policy).clone();
+        if let Some(known) = known.filter(|p| p.revision() == rules.revision.0) {
+            return Ok((known, false));
+        }
+        let read = PolicyDoc::verified(hub, rules).await;
+        let read = Arc::new(read.map_err(anyhow::Error::msg)?);
+        *lock(&once.review_policy) = Some(read.clone());
+        Ok((read, true))
+    }
+
+    /// The newest rules for a pick, with the review policy of the same revision at hand
+    /// for the claims. A write while that is read can have changed a claim, so both are
+    /// read again.
+    pub(super) async fn rules(&self, hub: &dyn Hub) -> Result<Rules> {
+        loop {
+            let read = rules(hub).await?;
+            let Some(doc) = read.doc.as_ref().filter(|_| read.review.is_some()) else {
+                return Ok(read);
+            };
+            let (_, new) = self.policy(hub, doc).await?;
+            if !new || rules(hub).await?.at() == read.at() {
+                return Ok(read);
+            }
+        }
+    }
+
     pub(super) async fn restore(
         &self,
         hub: &dyn Hub,
@@ -660,7 +691,7 @@ impl Reading {
             s.stands.insert(task, stand);
         }
         if let Some((landing, tuning)) = review.filter(|_| rules.review.is_some()) {
-            let once = self.once();
+            let mut own = None;
             let mut mains = BTreeMap::new();
             // Nobody waits for them meanwhile: another pick works out its own.
             let mut claims = std::mem::take(&mut *lock(&self.kept.claims));
@@ -680,14 +711,15 @@ impl Reading {
                 };
                 // Claims and the pick must use the same policy, even across
                 // a rules edit in a pass that shares this reading.
-                let doc = match policy {
-                    Some(at) => Some(at.get(hub).await?),
-                    None => once
-                        .review_policy
-                        .get_or_init(|| crate::review_policy::PolicyDoc::read(hub))
-                        .await
-                        .as_ref()
-                        .ok(),
+                let doc = match (policy, &rules.doc) {
+                    (Some(at), _) => Some(at.get(hub).await?),
+                    (None, Some(rules)) => {
+                        if own.is_none() {
+                            own = Some(self.policy(hub, rules).await?.0);
+                        }
+                        own.as_deref()
+                    }
+                    (None, None) => None,
                 };
                 let Some(doc) = doc else {
                     s.review_offers.insert(task, BTreeMap::new());
@@ -723,7 +755,7 @@ impl Reading {
                 .of
                 .retain(|task, _| task == current || ends.contains_key(task));
             // By rules with no revision nothing is kept.
-            if rules.at.is_some() {
+            if rules.doc.is_some() {
                 *lock(&self.kept.claims) = claims;
             }
         }

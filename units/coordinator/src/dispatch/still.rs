@@ -5,13 +5,16 @@
 //! same.
 //!
 //! A reviewer whose account is spent, signed out or held can be replaced, so such a
-//! review is always routed. A change of another task moves no request that is out.
+//! review is always routed. An offer that was away can come before the one that was
+//! taken, so a review is routed again once any that its route went without is back. A
+//! change of another task moves no request that is out.
 //!
 //! All of it is read before the route, so what changes meanwhile shows at the next look.
+//! What is away is read after it too: it can have gone in between.
 //! It is kept in memory alone: a fresh process routes each review once.
 use super::reading::lock;
 use super::*;
-use crate::{LandingSettings, allowance::Offered, tuning::Tuning};
+use crate::{LandingSettings, UsageRecord, allowance::Offered, tuning::Tuning};
 use std::sync::Arc;
 
 /// What the route of a review that is out goes by (`Row::review_rests`).
@@ -23,12 +26,14 @@ pub(super) struct Inputs {
     /// The repository's main, and what the lander's queue has of the pull request.
     main: Value,
     queue: Vec<Value>,
+    /// The reviewers of the mix that no work could go to.
+    away: Arc<BTreeSet<Offered>>,
     shared: Arc<Shared>,
 }
 
 /// The same for each review of one look.
 struct Shared {
-    rules: (Revision, Time),
+    rules: Rules,
     landing: LandingSettings,
     tuning: Tuning,
     questions: Arc<Questions>,
@@ -46,23 +51,43 @@ impl Inputs {
             && held(&self.state, &now.state)
             && self.main == now.main
             && self.queue == now.queue
-            && a.rules == b.rules
+            && self.away.is_subset(&now.away)
+            && a.rules.at() == b.rules.at()
             && a.tuning == b.tuning
             && a.landing == b.landing
             && Arc::ptr_eq(&a.questions, &b.questions)
     }
 }
 
-/// Main as a review goes by it, and the lander's asks.
-async fn lands(hub: &dyn Hub, repo: &str) -> Result<(Value, Vec<Value>)> {
+/// Main as a review goes by it, and the lander's asks by pull request. None: the queue
+/// cannot be read, which the route of each review has to say.
+async fn lands(hub: &dyn Hub, repo: &str) -> Result<Option<(Value, BTreeMap<u64, Vec<Value>>)>> {
     let main = hub.doc_get(&routing::main_key(repo)?).await?;
+    let main = main.map_or(Value::Null, |d| routing::tips(&d.value));
     let queue = format!("doc.lander.queue.{}", token(repo)?);
-    let queue = hub.doc_get(&queue).await?;
-    let asks = queue.and_then(|d| d.value["asks"].as_array().cloned());
-    Ok((
-        main.map_or(Value::Null, |d| routing::tips(&d.value)),
-        asks.unwrap_or_default(),
-    ))
+    let mut asks = BTreeMap::<_, Vec<_>>::new();
+    if let Some(queue) = hub.doc_get(&queue).await? {
+        if landing::readable(&queue, repo).is_err() {
+            return Ok(None);
+        }
+        for ask in queue.value["asks"].as_array().into_iter().flatten() {
+            if let Some(pr) = ask["pr"].as_u64() {
+                asks.entry(pr).or_default().push(ask.clone());
+            }
+        }
+    }
+    Ok(Some((main, asks)))
+}
+
+/// The offers of a review that usage or a sign-out holds back.
+fn away(
+    rules: &Rules,
+    usage: &[UsageRecord],
+    signed_out: &BTreeSet<allowance::Login>,
+    now: Time,
+) -> BTreeSet<Offered> {
+    let reviews = |role: &str| role == "review" || role.starts_with("review-");
+    rules.spent_for(reviews, usage, signed_out, now)
 }
 
 impl Handling<'_> {
@@ -84,25 +109,27 @@ impl Handling<'_> {
         if out.is_empty() {
             return Ok((still, others));
         }
-        let doc = hub.doc_get(RULES).await?.context("no rules document")?;
-        let rules = rules_of(&doc)?;
+        let rules = rules(hub).await?;
         let usage = self.reading.usage(hub).await?;
         let signed_out = allowance::signed_out(hub).await?;
         let now = hub.clock().now();
-        let serves = |worker: &Worker, b: &Binding| {
-            let (Some(account), Some(model)) = (b.account.clone(), b.model.clone()) else {
-                return false;
-            };
-            let held = &rules.dispatch_hold;
-            !held.covers(worker, &b.host, Some(&account))
-                && rules.usable(&Offered { account, model }, &usage, &signed_out, now)
-        };
+        let away = Arc::new(away(&rules, &usage, &signed_out, now));
         let shared = Arc::new(Shared {
-            rules: (doc.revision, doc.created),
+            rules,
             landing: self.landing.clone(),
             tuning: self.tuning.get(),
             questions: self.reading.questions(hub).await?,
         });
+        let serves = |worker: &Worker, b: &Binding| {
+            let (Some(account), Some(model)) = (b.account.clone(), b.model.clone()) else {
+                return false;
+            };
+            let held = &shared.rules.dispatch_hold;
+            !held.covers(worker, &b.host, Some(&account))
+                && shared
+                    .rules
+                    .usable(&Offered { account, model }, &usage, &signed_out, now)
+        };
         let seats = self.reading.seat_documents(hub).await?;
         let tasks = self.reading.task_docs(hub).await?;
         let mut repos = BTreeMap::new();
@@ -116,12 +143,15 @@ impl Handling<'_> {
             if !repos.contains_key(&task.repo) {
                 repos.insert(task.repo.clone(), lands(hub, &task.repo).await?);
             }
-            let (main, asks) = &repos[&task.repo];
+            let Some((main, asks)) = &repos[&task.repo] else {
+                continue;
+            };
             let inputs = Inputs {
                 seats: seats.held(&task),
                 state: tasks.of(&task),
                 main: main.clone(),
-                queue: asks.iter().filter(|a| a["pr"] == pr).cloned().collect(),
+                queue: asks.get(&pr).cloned().unwrap_or_default(),
+                away: away.clone(),
                 shared: shared.clone(),
                 row,
             };
@@ -139,8 +169,15 @@ impl Handling<'_> {
 
     /// The task was routed to its end by these inputs. If that saved nothing, the next
     /// look need not do it again.
-    pub(super) async fn rests(&self, hub: &dyn Hub, task: &Task, inputs: Inputs) -> Result<()> {
+    pub(super) async fn rests(&self, hub: &dyn Hub, task: &Task, mut inputs: Inputs) -> Result<()> {
         if Arc::ptr_eq(&self.reading.row(hub, task).await?, &inputs.row) {
+            let usage = self.reading.usage(hub).await?;
+            let signed_out = allowance::signed_out(hub).await?;
+            let now = hub.clock().now();
+            let gone = away(&inputs.shared.rules, &usage, &signed_out, now);
+            if !gone.is_subset(&inputs.away) {
+                inputs.away = Arc::new(&*inputs.away | &gone);
+            }
             lock(&self.kept.still).insert(task.clone(), inputs);
         }
         Ok(())

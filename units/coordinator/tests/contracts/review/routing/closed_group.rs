@@ -400,8 +400,8 @@ async fn the_regular_round_looks_at_each_open_review_once() {
     assert_eq!(reviews, (FIRST..FIRST + 10).collect::<Vec<_>>());
 }
 
-/// The regular round comes. Gives its reads, and the reviews whose rows it loaded.
-async fn round(open: &Open, seq: u64) -> (usize, Vec<u64>) {
+/// The regular round.
+pub(super) fn recheck(seq: u64) -> Message {
     let mut wake = event(
         "coordinator/evt.coordinator.decision.v2.examples/ok/assign",
         seq,
@@ -409,7 +409,12 @@ async fn round(open: &Open, seq: u64) -> (usize, Vec<u64>) {
     wake.env.about = None;
     wake.body = json!({"trigger":0,"rule":"recheck-queue","action":"again",
         "state":"not-acted","to":null,"candidates":[],"reason":"recheck"});
-    let (reads, rows) = open.handled(&wake).await;
+    wake
+}
+
+/// It comes. Gives its reads, and the reviews whose rows it loaded.
+async fn round(open: &Open, seq: u64) -> (usize, Vec<u64>) {
+    let (reads, rows) = open.handled(&recheck(seq)).await;
     (reads, rows.range(FIRST..QUEUED).copied().collect())
 }
 
@@ -523,6 +528,37 @@ async fn a_round_routes_a_review_again_once_what_it_goes_by_has_changed() {
     open.handled(&m).await;
     round(&open, 2001).await;
     assert_eq!(open.judged()[1], 1, "its row");
+}
+
+/// No review is passed over while the lander's queue cannot be read, so each round says so.
+#[tokio::test]
+async fn a_round_passes_over_no_review_whose_queue_cannot_be_read() {
+    let open = Open::new(5, 1).await;
+    for seq in 3000..3003 {
+        round(&open, seq).await;
+    }
+    assert_eq!(open.judged()[1], 0);
+    let queue = "doc.lander.queue.demo";
+    let lander = open.p.connect("lander");
+    let whole = json!({"repo":"demo","asks":[]});
+    lander.doc_create(queue, whole.clone()).await.unwrap();
+    round(&open, 3003).await;
+    assert_eq!(open.judged()[1], 0, "an empty queue says what none does");
+
+    let mut seq = 3004;
+    for unreadable in [json!({"repo":"demo"}), json!({"repo":"other","asks":[]})] {
+        revise(&open.p, "lander", queue, |q| *q = unreadable.clone()).await;
+        for _ in 0..2 {
+            let done = open.d.handle(&open.ctx, &recheck(seq)).await;
+            assert_ne!(done, Handled::Done, "{unreadable}");
+            seq += 1;
+        }
+        revise(&open.p, "lander", queue, |q| *q = whole.clone()).await;
+        round(&open, seq).await;
+        round(&open, seq + 1).await;
+        assert_eq!(open.judged()[1], 0);
+        seq += 2;
+    }
 }
 
 /// An account that can no longer serve has each round look for another reviewer. Nothing

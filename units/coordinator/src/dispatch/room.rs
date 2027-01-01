@@ -647,8 +647,8 @@ impl Handling<'_> {
         Option<crate::events::OfferRevision>,
     )> {
         self.kept.judges(|j| j.picked += 1);
-        let doc = hub.doc_get(RULES).await?.context("no rules document")?;
-        let rules = rules_of(&doc)?;
+        let rules = self.reading.rules(hub).await?;
+        let (at, _) = rules.at().context("no rules document")?;
         self.reading
             .restore(
                 hub,
@@ -664,7 +664,7 @@ impl Handling<'_> {
         let revision = |binding: &Binding| {
             let login = allowance::Login::from(binding);
             let change = changes.get(&login).copied().unwrap_or_default();
-            crate::events::OfferRevision(doc.revision, change.seq, change.origin)
+            crate::events::OfferRevision(at, change.seq, change.origin)
         };
         refused.retain(|offer| offer.revision.matches(revision(&offer.binding)));
         let now = hub.clock().now();

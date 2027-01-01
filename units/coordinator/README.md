@@ -142,14 +142,17 @@ A look at each open review passes over one whose request is out while nothing th
 route went by has changed (#8287, `src/dispatch/still.rs`): its row, its seats, state's
 document, the rules, main, what the lander's queue has of its pull request, the open
 questions and the settings. It is routed in any case while its reviewer's account is
-spent, signed out or held, and while anything else of it is due or waits for a time. A
-change of another task alone moves no request that is out. This is kept in memory, so a
+spent, signed out or held, while the lander's queue cannot be read, and while anything else
+of it is due or waits for a time. Once an account is back that a reviewer of the mix could
+not have at the last route, it is routed again: an earlier path of the policy can take it.
+A change of another task alone moves no request that is out. This is kept in memory, so a
 fresh process routes each review once.
 
 The places that the reviews of the other tasks in hand claim are kept from pick to pick
 (#8334, `src/dispatch/claims.rs`). Each pick compares what they go by with its own
 reading, and works out those alone whose row, labels, seats, rules, review policy, main
-or settings have changed.
+or settings have changed. The policy is that of the pick's own revision of the rules. If
+they are written while an admission reads it, both are read again.
 
 What ends one after the other is one look (`src/dispatch/ends.rs`). Each end is folded as
 it comes, and the last of those that wait in EVT offers what all of them freed, at most

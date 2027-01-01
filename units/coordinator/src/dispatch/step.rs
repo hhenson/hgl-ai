@@ -842,7 +842,7 @@ impl Handling<'_> {
             let Some(class) = class else {
                 return refused("the issue has no class: one complexity and one risk label".into());
             };
-            let rules = rules(hub).await?;
+            let rules = self.reading.rules(hub).await?;
             if !bound {
                 if !state["queue"].is_object() {
                     set_aside.push(unqueued(j.row.review.labels()));

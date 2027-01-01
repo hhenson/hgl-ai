@@ -23,11 +23,11 @@ impl Claims {
     /// Drop what is by others than these.
     pub fn by(&mut self, rules: &Rules, landing: &LandingSettings, tuning: Tuning) {
         let same = self.by.as_ref().is_some_and(|(at, l, t)| {
-            rules.at.as_ref() == Some(at) && l == landing && *t == tuning
+            rules.at().as_ref() == Some(at) && l == landing && *t == tuning
         });
         if !same {
             self.of.clear();
-            self.by = rules.at.map(|at| (at, landing.clone(), tuning));
+            self.by = rules.at().map(|at| (at, landing.clone(), tuning));
         }
     }
 }

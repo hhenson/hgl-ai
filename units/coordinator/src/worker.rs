@@ -64,10 +64,9 @@ pub struct Binding {
 #[derive(Default, Debug, Deserialize)]
 #[serde(default)]
 pub struct Rules {
-    /// The revision that they were read at, and when it was written. What is kept by
-    /// them is good for it alone. None: nothing may be kept.
+    /// The document that they are of. None: nothing may be kept by them.
     #[serde(skip)]
-    pub(crate) at: Option<(hgl_ai_kit::Revision, hgl_ai_kit::Time)>,
+    pub(crate) doc: Option<std::sync::Arc<hgl_ai_kit::Doc>>,
     pub(crate) flow: Value,
     pub(crate) waivers: Value,
     pub models: BTreeMap<String, Model>,
@@ -150,6 +149,12 @@ fn refill_section<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Section, D::
 }
 
 impl Rules {
+    /// The revision that they were read at, and when it was written. What is kept by
+    /// them is good for it alone.
+    pub(crate) fn at(&self) -> Option<(hgl_ai_kit::Revision, hgl_ai_kit::Time)> {
+        self.doc.as_ref().map(|doc| (doc.revision, doc.created))
+    }
+
     /// What the rules ask for, or why it cannot be done. None: it is off.
     pub(crate) fn refilling(&self) -> Result<Option<&Refill>, String> {
         let set = match &self.refill {
@@ -501,7 +506,19 @@ impl Rules {
         out: &BTreeSet<Login>,
         now: Time,
     ) -> BTreeSet<Offered> {
-        let offers = self.mix.iter().flat_map(|row| &row.models);
+        self.spent_for(|_| true, usage, out, now)
+    }
+
+    /// The same for these roles.
+    pub(crate) fn spent_for(
+        &self,
+        role: impl Fn(&str) -> bool,
+        usage: &[UsageRecord],
+        out: &BTreeSet<Login>,
+        now: Time,
+    ) -> BTreeSet<Offered> {
+        let rows = self.mix.iter().filter(|row| role(&row.role));
+        let offers = rows.flat_map(|row| &row.models);
         offers
             .flat_map(|offer| {
                 offer.accounts.iter().map(move |account| Offered {

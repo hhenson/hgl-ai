@@ -72,10 +72,10 @@ pub(crate) async fn rules(hub: &dyn Hub) -> Result<Rules> {
     rules_of(&hub.doc_get(RULES).await?.context("no rules document")?)
 }
 
-/// The rules of this document, which know its revision.
+/// The rules of this document, which they keep.
 pub(super) fn rules_of(doc: &Doc) -> Result<Rules> {
     let mut rules: Rules = serde_json::from_value(doc.value.clone())?;
-    rules.at = Some((doc.revision, doc.created));
+    rules.doc = Some(std::sync::Arc::new(doc.clone()));
     Ok(rules)
 }
 
