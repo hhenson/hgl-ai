@@ -91,7 +91,7 @@
       }
     },
     "place": {
-      "description": "Where the landing stands in EVT, and the stretch in the claiming builder's doc.builder.main-opt-in.v1 at the claim, in the same EVT. Seq is greater than opted_in_after and not greater than opted_in_through (reader check).",
+      "description": "Where the landing stands in EVT, and the name and place of the opt-in in the claiming builder's doc.builder.main-opt-in.v1, in the same EVT. Seq is greater than opted_in_after (reader check).",
       "type": "object",
       "properties": {
         "evt_created": {
@@ -106,15 +106,15 @@
         "opted_in_after": {
           "$ref": "doc.builder.main-opt-in.v1.schema.json#/properties/after"
         },
-        "opted_in_through": {
-          "$ref": "doc.builder.main-opt-in.v1.schema.json#/properties/through"
+        "opt_in": {
+          "$ref": "doc.builder.main-opt-in.v1.schema.json#/properties/opt_in"
         }
       },
       "required": [
         "evt_created",
         "seq",
-        "opted_in_after",
-        "opted_in_through"
+        "opt_in",
+        "opted_in_after"
       ]
     }
   },

@@ -1,5 +1,8 @@
 {
   "host": "build-a",
   "repo": "demo",
-  "state": "off"
+  "opt_in": "2026-12-24-a",
+  "state": "off",
+  "evt_created": "2026-12-20T04:15:30.123456789Z",
+  "after": 4710
 }
