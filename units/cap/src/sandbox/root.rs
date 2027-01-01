@@ -22,12 +22,7 @@ impl Root {
         let dir = super::agy::directory(&path)?;
         // Seatbelt matches the name the volume holds, not the caller's spelling.
         #[cfg(target_os = "macos")]
-        let path = {
-            use std::os::unix::ffi::OsStringExt;
-            PathBuf::from(std::ffi::OsString::from_vec(
-                rustix::fs::getpath(&dir)?.into_bytes(),
-            ))
-        };
+        let path = named(&dir)?;
         let ids = chain(&dir)?;
         Ok(Self { path, dir, ids })
     }
@@ -70,12 +65,7 @@ impl Root {
         )?;
         let dir: File = fd.into();
         #[cfg(target_os = "macos")]
-        let path = {
-            use std::os::unix::ffi::OsStringExt;
-            PathBuf::from(std::ffi::OsString::from_vec(
-                rustix::fs::getpath(&dir)?.into_bytes(),
-            ))
-        };
+        let path = named(&dir)?;
         #[cfg(not(target_os = "macos"))]
         let path = normalize(&self.path.join(target));
         let ids = chain(&dir)?;
@@ -91,6 +81,14 @@ impl Root {
     pub fn within(&self, other: &Self) -> bool {
         self.ids.contains(&other.ids[0])
     }
+}
+
+/// The path of an open directory, as the volume holds its name.
+#[cfg(target_os = "macos")]
+pub(super) fn named(dir: &File) -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let path = rustix::fs::getpath(dir)?.into_bytes();
+    Ok(std::ffi::OsString::from_vec(path).into())
 }
 
 #[cfg(not(target_os = "macos"))]

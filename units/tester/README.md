@@ -874,8 +874,9 @@ also go first within each pool. During handover ordinary steps in a new
 pool wait while an earlier live pool has a queued step. Gates can start
 as soon as memory is free. Both pools count running reservations under
 the pool lock. A custom selection from a gate build remains ordinary.
-If a write of a pool's record fails, its tester writes it again each second
-to the end of its last run. Until that works, no other pool on the host starts a step.
+If a write of a pool's record fails, its tester tries again each second to the end
+of its last run. While the count of reserved bytes cannot be read, no other pool on
+the host starts a step, gates included.
 `test status` shows the first waiting step, the memory requested and
 available, or the earlier request holding it up.
 

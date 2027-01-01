@@ -722,7 +722,8 @@ impl Host {
     /// tore the write of its last release and then went idle would otherwise leave its
     /// peers stopped on that record until it reserved again. The service calls this each
     /// second to the end of its last run (hgl-ai#8360). A write that fails again leaves the
-    /// record as it was, read as no capacity, and is tried again next time. It checks no
+    /// record as it was, read as no capacity, and is tried again next time. So is one that
+    /// finds the gate taken: the exit would wait for whoever holds that. It checks no
     /// profiles: a failed check fences the pool for good, and each reservation makes it.
     pub(crate) fn repair(&self) -> std::io::Result<()> {
         let Some(ledger) = &self.ledger else {
@@ -733,7 +734,9 @@ impl Host {
         if !stale && !state.waiter_dirty {
             return Ok(());
         }
-        let _gate = ledger.gate()?;
+        let Some(_gate) = crate::lock::FileLock::try_lock(&ledger.dir.join(LEDGER_GATE))? else {
+            return Ok(());
+        };
         if stale {
             ledger.publish_state(&state)?;
         }
@@ -3724,6 +3727,11 @@ mod tests {
                 "only the peer retries: still torn"
             );
         }
+        // A peer that stalls with the gate does not hold the repair up.
+        let gate = incoming.ledger.as_ref().unwrap().gate().unwrap();
+        outgoing.repair().unwrap();
+        assert_eq!(on_disk(), "0", "left for the next repair");
+        drop(gate);
         outgoing.repair().unwrap();
         assert_eq!(on_disk(), "0\n");
         let all = new
