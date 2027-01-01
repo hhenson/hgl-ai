@@ -1143,6 +1143,66 @@ async fn a_landed_member_gets_one_fresh_judgement_before_any_turn() {
     }
 }
 
+/// The change waits for the second member of a train. Gives the landings of the two.
+async fn waits_for_second(p: &Player, ctx: &Ctx) -> [Message; 2] {
+    let head = "d".repeat(40);
+    let mut member = member_ask();
+    let about = member.env.about.as_mut().unwrap();
+    (about.issue, about.pr, about.head) = (Some(14), Some(42), Some(head.clone()));
+    queue(p, Some(&member)).await;
+    let mut refused = conflict(43, &asked(p)[0]);
+    refused.body["blocking_member"] = json!({"pr":42,"head":head,"request":"member"});
+    give(ctx, &refused).await;
+    let mut a = prefix(p, ctx, 45).await;
+    a.body["train_remaining"]["members"][0] =
+        json!({"pr":42,"issue":14,"head":head,"merge_commit":LATER});
+    let mut b = second(46);
+    b.env.about = member.env.about;
+    [a, b]
+}
+
+/// The change waits for the second member. The first one's landing finds it still waiting.
+#[tokio::test]
+async fn a_later_member_releases_what_waits_for_it_alone() {
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    let [a, b] = waits_for_second(&p, &ctx).await;
+    give(&ctx, &a).await;
+    assert_eq!(published(&ctx).await, LATER);
+    assert_eq!(asked(&p).len(), 1);
+    for _ in 0..2 {
+        give(&ctx, &b).await;
+        assert_eq!(asked(&p).len(), 2);
+    }
+    assert!(all(&p, "note.sendback").is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+/// The first member moves main, so the change that waits for the second needs its review
+/// again, and the reviewer's bridge is silent. The second member leaves that bind its wait.
+#[tokio::test]
+async fn a_later_member_leaves_a_bind_with_no_answer_its_wait() {
+    let (p, _, ctx, answering) = queued(|_| ()).await;
+    let [a, b] = waits_for_second(&p, &ctx).await;
+    // The reviewer's model is gone from the mix, so another is bound.
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        let offers = r["mix"][0]["models"].as_array_mut().unwrap();
+        offers.retain(|offer| offer["model"] != NEON);
+    })
+    .await;
+    drop(answering);
+    let (binds, reviews) = (bind_requests(&p).len(), asks(&p).len());
+    for m in [&a, &b, &b] {
+        let done = with_silence(lands(), &p, &ctx, m, "host-b").await;
+        assert_eq!(done, Handled::Done);
+        assert_eq!(bind_requests(&p).len(), binds + 1, "{}", m.place.seq);
+    }
+    assert_eq!(asks(&p).len(), reviews);
+
+    // Its own next try is still to come.
+    p.clock.advance(RETRY);
+    assert_eq!(binds_due(&p, &ctx, 1).await.len(), 1);
+}
+
 #[tokio::test]
 async fn a_closed_unmerged_member_or_a_sendback_releases_the_wait() {
     for close in [true, false] {
@@ -1324,4 +1384,51 @@ async fn operator_assign_never_treats_a_member_as_main() {
         assert!(all(&p, "note.sendback").is_empty());
         keeps_contracts(&mut p, &unit);
     }
+}
+
+/// The forge's word sent the head back while its land ask was out. The lander's
+/// later answer shows that it merges with `main`.
+#[tokio::test]
+async fn a_member_conflict_withdraws_the_send_back_of_the_forges_word() {
+    for again in [false, true] {
+        let (mut p, unit, ctx, _a) = queued(|r| {
+            carries(r);
+            r["coordinator"] = json!({"forge_conflicts": 1});
+        })
+        .await;
+        queue(&p, Some(&member_ask())).await;
+        let stated = |seq| {
+            let mut m = pr(seq, "opened", HEAD, None);
+            m.body = json!({"kind":"pull-request-opened","mergeable":false});
+            m
+        };
+        give(&ctx, &stated(42)).await;
+        let notes = all(&p, "note.sendback");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].body["conflict"], json!({"base": MAIN}));
+        give(&ctx, &conflict(43, &asked(&p)[0])).await;
+        assert_eq!(asked(&p).len(), 1);
+        if again {
+            // The forge's newer word counts again, and sends it back anew.
+            give(&ctx, &stated(44)).await;
+        }
+        give(&ctx, &first(45, PREFIX)).await;
+        let sent = (asked(&p).len(), all(&p, "note.sendback").len());
+        assert_eq!(sent, if again { (1, 2) } else { (2, 1) });
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn an_operators_land_names_the_member_that_the_head_waits_for() {
+    use super::unrun::{take, wants};
+    let (mut p, unit, ctx, _a) = waits_for_member().await;
+    let why = take(&ctx, &wants("ov-wait", 40, HEAD)).await.unwrap_err();
+    assert_eq!(why, "waits for demo#41, which is in the landing group");
+    assert_eq!(asked(&p).len(), 1);
+    // Once the member has left, the same step goes out.
+    queue(&p, None).await;
+    take(&ctx, &wants("ov-gone", 40, HEAD)).await.unwrap();
+    assert_eq!(asked(&p).len(), 2);
+    keeps_contracts(&mut p, &unit);
 }

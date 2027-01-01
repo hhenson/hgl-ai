@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use hgl_ai_kit::command::{Ctx, Usage};
 
+use crate::finding;
+
 /// The arguments beginning at the operation name, with at most one leading `checks` group.
 pub(crate) fn command_args(ctx: &Ctx) -> &[String] {
     match ctx.args.as_slice() {
@@ -35,6 +37,20 @@ pub(crate) fn rule(value: Option<String>) -> Result<String, Usage> {
         .ok_or_else(|| Usage("--rule needs the name of a rule".into()))
 }
 
+/// A rule that `command` does not have would find nothing and pass: a usage error.
+pub(crate) fn known(command: &str, named: &[String]) -> Result<(), Usage> {
+    let Some(rules) = finding::rules(command) else {
+        return Ok(());
+    };
+    match named.iter().find(|name| !rules.contains(&name.as_str())) {
+        Some(name) => Err(Usage(format!(
+            "{command} has no rule {name:?}; its rules are {}",
+            rules.join(", ")
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// An option-looking value must be attached with `=`.
 pub(crate) fn option_value<'a>(
     inline: Option<String>,
@@ -53,7 +69,8 @@ impl Options {
     /// The options after the command's name; `base_ok` is whether the command has `--base`.
     pub fn parse(ctx: &Ctx, base_ok: bool) -> Result<Self> {
         let mut options = Self::default();
-        let mut it = command_args(ctx).iter().skip(1).peekable();
+        let args = command_args(ctx);
+        let mut it = args.iter().skip(1).peekable();
         while let Some(arg) = it.next() {
             let (flag, inline) = match arg.split_once('=') {
                 Some((f, v)) if f.starts_with("--") => (f, Some(v.to_owned())),
@@ -76,6 +93,9 @@ impl Options {
             && (options.root.is_some() || options.base.is_some() || !options.rules.is_empty())
         {
             bail!("a request gives the tree: --root, --base and --rule are not taken with it");
+        }
+        if let Some(command) = args.first() {
+            known(command, &options.rules)?;
         }
         Ok(options)
     }
@@ -193,6 +213,37 @@ mod tests {
         assert_eq!(options.base.as_deref(), Some("main"));
         let options = Options::parse(&ctx(&["units", "--root", "dir with spaces"]), false).unwrap();
         assert_eq!(options.root, Some(PathBuf::from("dir with spaces")));
+    }
+
+    #[test]
+    fn a_rule_that_the_command_does_not_have_is_refused_with_the_list() {
+        for (args, command, name) in [
+            (&["units", "--rule", "recpie"][..], "units", "recpie"),
+            (
+                &["checks", "units", "--rule=recipe", "--rule=Tests"][..],
+                "units",
+                "Tests",
+            ),
+            (&["units", "--rule= recipe"][..], "units", " recipe"),
+            // The rule of another command is none of this one.
+            (&["change", "--rule", "recipe"][..], "change", "recipe"),
+            (&["contracts", "--rule", "x"][..], "contracts", "x"),
+            (&["literals", "--rule", "x"][..], "literals", "x"),
+            (&["skills", "--rule", "x"][..], "skills", "x"),
+        ] {
+            let err = Options::parse(&ctx(args), false).unwrap_err();
+            assert_eq!(exit_code_for(&err), EXIT_USAGE, "{args:?}: {err:#}");
+            let rules = finding::rules(command).unwrap().join(", ");
+            assert_eq!(
+                err.to_string(),
+                format!("{command} has no rule {name:?}; its rules are {rules}")
+            );
+        }
+        for command in ["change", "contracts", "units", "literals", "skills"] {
+            for rule in finding::rules(command).unwrap() {
+                Options::parse(&ctx(&[command, "--rule", rule]), false).unwrap();
+            }
+        }
     }
 
     #[test]

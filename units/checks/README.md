@@ -13,9 +13,9 @@ one at a time and a layer near its cap only calls for a back-test.
 Give it more than once for more rules: `hgl-ai checks units --rule recipe --rule tests`.
 The inventory and health commands omit it. It is for work on one rule: the last line
 names the rules (`units (only recipe): pass`), and the exit says nothing of the others, so
-no gate and no caller that selects by the exit passes it. The name is not compared with
-the table: one that the command does not have finds nothing and passes. An empty name is
-exit 2, and with `--request` the option is refused, as `--root` and `--base` are.
+no gate and no caller that selects by the exit passes it. A name that the command does not
+have is exit 2, with the list of its rules; an empty one is exit 2 too. With `--request` the
+option is refused, as `--root` and `--base` are.
 
 | Command | Rules |
 | --- | --- |
@@ -358,6 +358,12 @@ are not active under the package's default features in `Cargo.toml`, and `[[test
 whose `required-features` are not enabled by default — is excluded. Paused Tokio time
 (`tokio::time::Instant::now()`) is allowed. An approved exception is marked
 `// test-time: exception: <why>` on its line or above it, and is not counted.
+
+Clippy's `disallowed_methods` does not replace these rules (hgl-ai#8284). It has no setting for
+test code alone: in `fn run() { sleep(d) }` beside `#[test] fn t() { sleep(d) }` it reports both
+or, with an `allow` on the crate, neither. With a level on each test module, a new module without
+one passes unnamed, as does a test under an `allow`. Nor does it see code of another platform, a
+`sleep` in a shell script, a loop that polls a path or a flag, or whether Tokio's time is paused.
 
 ## New copies
 

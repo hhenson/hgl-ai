@@ -26,7 +26,7 @@ use crate::stall::Stall;
 use crate::test_queue;
 use crate::turns;
 
-pub const TICK_KIND: &str = "evt.scheduler.tick";
+pub(crate) const TICK_KIND: &str = "evt.scheduler.tick";
 const HOST_PREFIX: &str = "doc.state.host.";
 const HOST_V2: &str = "doc.state.host.v2";
 /// State writes either under one key. Neither names its version, and a value can pass both.
@@ -43,15 +43,15 @@ const WATCH_SCHEDULES: [&str; 3] = ["watch", "watcher", "fleet-health"];
 #[derive(Debug, Default)]
 pub struct Picture {
     unknown: state::Unknown,
-    pub rules: Rules,
-    pub heartbeat: Option<Value>,
+    pub(crate) rules: Rules,
+    pub(crate) heartbeat: Option<Value>,
     pub hosts: Vec<Value>,
-    pub seats: Vec<Value>,
-    pub tasks: Vec<Value>,
-    pub prs: Vec<Value>,
-    pub testers: Vec<Value>,
-    pub readers: Observations,
-    pub forge_unit: Option<Value>,
+    pub(crate) seats: Vec<Value>,
+    pub(crate) tasks: Vec<Value>,
+    pub(crate) prs: Vec<Value>,
+    pub(crate) testers: Vec<Value>,
+    pub(crate) readers: Observations,
+    pub(crate) forge_unit: Option<Value>,
 }
 
 impl Picture {
@@ -65,7 +65,7 @@ impl Picture {
     /// The trees of each host whose document passes `doc.state.host.v2` and leaves no tree
     /// out, for the largest and the over-budget ones, and a fault for each row that those
     /// lists leave out.
-    pub fn tree_sizes(&self) -> (Vec<HostTree>, Vec<String>) {
+    pub(crate) fn tree_sizes(&self) -> (Vec<HostTree>, Vec<String>) {
         let (mut trees, mut faults) = (Vec::new(), Vec::new());
         for host in &self.hosts {
             if disk::lists_every_tree(host) && schema::accepts(HOST_V2, host) {
@@ -116,7 +116,11 @@ async fn read_picture(
 }
 
 /// Evaluate all watcher checks on `picture` at `now`, updating the ledger observations.
-pub fn evaluate_picture(picture: &Picture, ledger: &mut Ledger, now: DateTime<Utc>) -> Vec<Stall> {
+pub(crate) fn evaluate_picture(
+    picture: &Picture,
+    ledger: &mut Ledger,
+    now: DateTime<Utc>,
+) -> Vec<Stall> {
     let limits = picture.rules.limits();
     let health_limits = HealthLimits::from(&limits);
     let unknown = &picture.unknown;
@@ -233,7 +237,7 @@ pub async fn check_once(hub: &dyn Hub) -> Result<(Vec<Stall>, Picture), HubError
     check_once_with_placements(hub, &Placements::new()).await
 }
 
-pub async fn check_once_with_placements(
+pub(crate) async fn check_once_with_placements(
     hub: &dyn Hub,
     fallback: &Placements,
 ) -> Result<(Vec<Stall>, Picture), HubError> {
@@ -354,10 +358,6 @@ impl Watcher {
 }
 
 /// The watcher's own health checks, of the service and of `hgl-ai watcher health`.
-pub async fn health_checks(hub: &dyn Hub) -> Vec<Check> {
-    health_checks_with_placements(hub, Some(&Placements::new())).await
-}
-
 pub async fn health_checks_with_placements(
     hub: &dyn Hub,
     fallback: Option<&Placements>,
@@ -491,9 +491,4 @@ pub async fn start_with_placements(
         .consume(&[TICK_KIND, turns::KIND])
         .start(watcher)
         .await
-}
-
-/// Re-export for unit tests that validate helper functions directly.
-pub fn parse_stamp_str(s: &str) -> Option<DateTime<Utc>> {
-    checks::parse_time(s)
 }

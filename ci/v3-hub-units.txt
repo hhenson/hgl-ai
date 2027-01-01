@@ -7,7 +7,6 @@ rules
 state
 coordinator
 lander
-forge
 scheduler
 watcher
 usage

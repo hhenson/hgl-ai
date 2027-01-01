@@ -6,7 +6,6 @@
 //! `target_budget_gb`) come from `doc.rules.v2`.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use hgl_ai_kit::clock::{parse_stamp, utc_stamp};
@@ -142,7 +141,7 @@ pub fn lists_every_tree(doc: &Value) -> bool {
 
 /// A size by its value: the schema's `integer` takes `12.0` too. One past `u64` is its
 /// largest, so no size that the schema takes is lost.
-pub(crate) fn size(value: &Value) -> Option<u64> {
+pub fn size(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| {
         let n = value.as_f64()?;
         (n.fract() == 0.0 && n >= 0.0).then_some(n as u64)
@@ -247,28 +246,6 @@ pub fn over_budget(trees: &[HostTree], budget_gb: u64, n: usize) -> Vec<(String,
     sizes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     sizes.truncate(n);
     sizes
-}
-
-/// The "due again" alert state from v2 `crates/watchers/src/host_disk.rs`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AlertState {
-    pub delivered: Option<DiskLevel>,
-    pub delivered_at: i64,
-}
-
-impl AlertState {
-    /// True on any level change (worse, better, or clear) or repeat after `every`.
-    pub fn due(&self, next: Option<DiskLevel>, now: i64, every: Duration) -> bool {
-        if next != self.delivered {
-            return true;
-        }
-        next.is_some() && now - self.delivered_at >= every.as_secs() as i64
-    }
-
-    pub fn delivered(&mut self, level: Option<DiskLevel>, now: i64) {
-        self.delivered = level;
-        self.delivered_at = now;
-    }
 }
 
 /// Produce `disk` stalls for every `doc.state.host.*` document under `min_free_gb`.
