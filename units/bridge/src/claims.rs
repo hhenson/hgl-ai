@@ -9,8 +9,8 @@
 //!
 //! A run can outlive its role, and goes on writing. A claim is freed only once the locks
 //! of roles show that nothing of the turn is left ([`ended`]). That takes the lock that a
-//! role needs, so it is done only while no bridge of this host has a turn of that user in the
-//! tree, nor admits one ([`lock::ended`]).
+//! role needs, so it is done only while no turn that can need it is in the tree, nor is
+//! admitted ([`lock::FreeLock`]).
 //!
 //! A reader can have a tree of its own under the task's key (hgl-ai#8146). Each claim is
 //! settled by itself, by the locks that its user has ([`ended`], [`reader`]).
@@ -278,9 +278,9 @@ fn reader(task: &str, seat: &Value) -> Option<String> {
     end.map(|end| format!("{task}=read-{end}"))
 }
 
-/// The bridge's own lock for the turns of `seat` in the tree `task` ([`lock::ended`]): one
-/// for each reader, and one for all who write.
-pub(super) fn fence(task: &str, seat: &Value) -> String {
+/// Whose turns in the tree `task` those of `seat` are ([`lock::SeatLocks::turn`]): each
+/// reader's by the name of its locks, and one name for all who write.
+pub(super) fn of(task: &str, seat: &Value) -> String {
     reader(task, seat).unwrap_or_else(|| format!("{task}=write"))
 }
 
@@ -290,7 +290,13 @@ pub(super) fn fence(task: &str, seat: &Value) -> String {
 /// A roles from before the readers' locks runs a reader under the task's. So these count for
 /// a reader too, unless its own claim lock names the turn: roles writes the turn's ID there
 /// before it asks for the tree. Then a writer that goes on keeps no reader's claim.
-fn ended(dir: &Path, claim: &Claim) -> Result<std::result::Result<Vec<File>, &'static str>> {
+///
+/// `shared` says whether the task's may be taken: a turn in the tree can still need them.
+fn ended(
+    dir: &Path,
+    claim: &Claim,
+    shared: impl FnOnce() -> bool,
+) -> Result<std::result::Result<Vec<File>, &'static str>> {
     let task = task(&claim.key);
     let mut held = Vec::new();
     // A reader's claim has one user ([`Claims::end`]).
@@ -302,21 +308,38 @@ fn ended(dir: &Path, claim: &Claim) -> Result<std::result::Result<Vec<File>, &'s
             Err(left) => return Ok(Err(left)),
             Ok(None) => {}
             Ok(Some(lock)) => {
-                let mut turn = Vec::new();
-                // What is longer than any ID names no turn.
-                (&lock).take(256).read_to_end(&mut turn)?;
+                let turn = turn_in(&lock)?;
                 held.push(lock);
-                if user["turn"] == String::from_utf8_lossy(&turn).trim_end() {
+                if user["turn"] == turn.trim_end() {
                     return Ok(Ok(held));
                 }
             }
         }
+    }
+    if !shared() {
+        return Ok(Err("a turn in the tree can need the locks of the task"));
     }
     match unlocked(dir, &task)? {
         Err(left) => return Ok(Err(left)),
         Ok(lock) => held.extend(lock),
     }
     Ok(Ok(held))
+}
+
+/// The text of a reader's claim lock. What is longer than any ID names no turn.
+fn turn_in(lock: &File) -> std::io::Result<String> {
+    let mut turn = Vec::new();
+    lock.take(256).read_to_end(&mut turn)?;
+    Ok(String::from_utf8_lossy(&turn).into_owned())
+}
+
+/// Whether the claim lock `name` in `dir` names `turn`, which then needs none of the task's.
+/// The lock is only read: to try it could keep out the role that is about to take it. Who
+/// writes has no such lock, and one that cannot be read names nobody.
+fn on_its_own(dir: &Path, name: &str, turn: &str) -> bool {
+    File::open(dir.join(format!("{name}.lock")))
+        .and_then(|lock| turn_in(&lock))
+        .is_ok_and(|text| text.trim_end() == turn)
 }
 
 /// Whether nobody has the locks `name` that roles keeps in `dir`: the role's claim lock, and
@@ -415,21 +438,22 @@ async fn free(
     claim: &Claim,
 ) -> Result<Freed> {
     let locks = locks.context("no state directory of roles")?;
-    let turns = claim.clone();
+    let (turns, bound) = (claim.clone(), bus.bound.clone());
     let look = move || -> Result<_> {
         let tree = task(&turns.key);
         let seat = turns
             .users
             .first()
             .map_or(&Value::Null, |user| &user["seat"]);
-        let lock = lock::ended(&data, &tree, &fence(&tree, seat));
+        let lock = bound.locks.free(&data, &tree, &of(&tree, seat));
         let Some(tree) = lock.context("the lock of the tree")? else {
             return Ok(Err(
-                "a turn that can have the tree runs, or another claim is being freed",
+                "a turn of its user or another process has the tree, or another claim is being freed",
             ));
         };
+        let shared = || tree.task(|user, turn| on_its_own(&locks, user, turn));
         // The lock of roles goes first, before a turn can be admitted.
-        Ok(ended(&locks, &turns)?.map(|held| (held, tree)))
+        Ok(ended(&locks, &turns, shared)?.map(|held| (held, tree)))
     };
     let _locks = match tokio::task::spawn_blocking(look).await?? {
         Ok(locks) => locks,
@@ -1096,7 +1120,7 @@ mod tests {
             lock.lock().unwrap();
             lock
         };
-        let free = |user: Value| ended(dir.path(), &one(user)).unwrap().is_ok();
+        let free = |user: Value| ended(dir.path(), &one(user), || true).unwrap().is_ok();
         let review = || reads("review", REVIEW);
         let (claim, run) = (format!("{KEY}.lock"), format!("{KEY}.run.lock"));
         let own = format!("{KEY}=read-review.lock");
@@ -1131,7 +1155,7 @@ mod tests {
         }
         drop(lock);
         // While it is freed, its role does not begin, and another's can.
-        let locks = ended(dir.path(), &one(review())).unwrap().unwrap();
+        let locks = ended(dir.path(), &one(review()), || true).unwrap().unwrap();
         let try_lock = |name: &str| File::open(file(name)).unwrap().try_lock();
         assert!(try_lock(&own).is_err());
         try_lock(&claim).unwrap();
@@ -1235,31 +1259,36 @@ mod tests {
         assert_eq!(t.claims.held().count(), 0);
     }
 
-    /// The turn of a bridge beside this one keeps its own claim alone, and its user out of
-    /// what is freed.
+    /// The turn that `user` has in the tree here, from its admission.
+    fn admit(t: &T, user: &Value) -> Option<lock::TurnLock> {
+        let locks = &t.bus.bound.locks;
+        locks
+            .turn(t.dir.path(), KEY, &of(KEY, &user["seat"]))
+            .unwrap()
+    }
+
+    /// A turn here keeps its own claim alone, and its user out of what is freed.
     #[tokio::test]
     async fn a_live_turn_keeps_no_claim_of_another_user() {
         let (writer, review) = (user(CUT), reads("review", REVIEW));
         for (live, ended) in [(&writer, &review), (&review, &writer)] {
             let mut t = T::new(vec![]);
             let here = place(&mut t, &[live.clone(), ended.clone()]);
-            let data = t.dir.path().to_owned();
             let lock = format!("{}.lock", reader(KEY, &review["seat"]).unwrap());
-            std::fs::write(data.join(lock), REVIEW).unwrap();
-            let theirs = Arc::new(lock::SeatLocks::default());
-            let admit = {
-                let (theirs, data) = (theirs.clone(), data.clone());
-                move |user: &Value| {
-                    let fence = fence(KEY, &user["seat"]);
-                    theirs.turn(&data, KEY, &fence).unwrap()
-                }
-            };
-            let running = admit(live).expect("free");
+            std::fs::write(t.dir.path().join(lock), REVIEW).unwrap();
+            let running = admit(&t, live).expect("free");
+            running.starts(live["turn"].as_str().unwrap());
             let free = t.claims.tree.take().unwrap();
-            let (admits, other, same) = (admit.clone(), live.clone(), ended.clone());
+            let (bound, data) = (t.bus.bound.clone(), t.dir.path().to_owned());
+            let (other, same) = (live.clone(), ended.clone());
             t.claims.tree = Some(ways::played(Arc::new(move |args| {
-                assert!(admits(&same).is_none(), "its user is admitted meanwhile");
-                assert!(admits(&other).is_some(), "the live one's is kept out");
+                let admits = |user: &Value| {
+                    let turn = bound.locks.turn(&data, KEY, &of(KEY, &user["seat"]));
+                    turn.unwrap().is_some()
+                };
+                assert!(!admits(&same), "its user is admitted meanwhile");
+                // The next reader could be of a roles that takes the task's lock.
+                assert_eq!(admits(&other), other["turn"] == CUT);
                 let request = std::fs::read(args[2]).unwrap();
                 let request: Value = serde_json::from_slice(&request).unwrap();
                 assert_eq!(request["user"], same);
@@ -1281,27 +1310,80 @@ mod tests {
                 std::slice::from_ref(ended),
                 "the live one's is freed"
             );
-            assert!(admit(ended).is_some());
+            assert!(admit(&t, ended).is_some());
         }
     }
 
-    /// A bridge from before the users' locks, a follow command and a cleanup.
+    /// From its admission until roles has the lock: nothing there says yet which one it takes,
+    /// and a roles from before the readers' locks takes the task's.
     #[tokio::test]
-    async fn who_has_the_trees_lock_alone_keeps_every_claim() {
+    async fn a_turn_that_can_still_need_the_tasks_lock_finds_it_free() {
+        let (writer, review) = (user(CUT), reads("review", REVIEW));
+        for (live, ended) in [(&review, &writer), (&writer, &review)] {
+            let mut t = T::new(vec![]);
+            let here = place(&mut t, std::slice::from_ref(ended));
+            let role = File::create(t.dir.path().join(format!("{KEY}.lock"))).unwrap();
+            // An earlier turn of the reader had locks of its own.
+            let own = format!("{}.lock", reader(KEY, &review["seat"]).unwrap());
+            std::fs::write(t.dir.path().join(own), FINAL).unwrap();
+            let running = admit(&t, live).expect("free");
+            t.claims.end(&t.bus, one(ended.clone()));
+            t.step().await;
+            running.starts(live["turn"].as_str().unwrap());
+            t.claims.again(&t.bus);
+            t.step().await;
+            assert_eq!(*here.lock().unwrap(), std::slice::from_ref(ended));
+            assert_eq!(t.claims.held().count(), 1);
+            role.try_lock().expect("the role of the live turn gets it");
+            assert!(admit(&t, live).is_some(), "the try leaves nothing behind");
+            role.unlock().unwrap();
+            drop(running);
+            t.claims.again(&t.bus);
+            t.step().await;
+            assert!(here.lock().unwrap().is_empty());
+        }
+    }
+
+    /// A follow command and another bridge have the tree's lock alone. The turn that was there
+    /// ends while tree is asked.
+    #[tokio::test]
+    async fn the_tree_stays_taken_until_the_claim_is_freed() {
+        let (writer, review) = (user(CUT), reads("review", REVIEW));
+        let mut t = T::new(vec![]);
+        let lock = format!("{}.lock", reader(KEY, &review["seat"]).unwrap());
+        std::fs::write(t.dir.path().join(lock), REVIEW).unwrap();
+        let running = admit(&t, &review).expect("free");
+        running.starts(REVIEW);
+        let running = Mutex::new(Some(running));
+        let data = t.dir.path().to_owned();
+        let taken = |data: &Path| {
+            let follow = lock::alone(data, KEY).unwrap().is_none();
+            let bridge = lock::SeatLocks::default();
+            let turn = bridge.turn(data, KEY, &of(KEY, &reads("review", FINAL)["seat"]));
+            (follow, turn.unwrap().is_none())
+        };
+        t.claims.tree = Some(ways::played(Arc::new(move |_| {
+            assert_eq!(taken(&data), (true, true));
+            drop(running.lock().unwrap().take().expect("asked once"));
+            assert_eq!(taken(&data), (true, true), "its turn has ended");
+            freed(true)
+        })));
+        t.claims.end(&t.bus, one(writer));
+        t.step().await;
+        assert_eq!(t.claims.held().count(), 0);
+        assert_eq!(taken(t.dir.path()), (false, false));
+    }
+
+    /// Another bridge, a follow command or a cleanup.
+    #[tokio::test]
+    async fn another_process_that_has_the_tree_keeps_every_claim() {
         let users = [user(CUT), reads("review", REVIEW)];
         let mut t = T::new(vec![]);
         let here = place(&mut t, &users);
         let data = t.dir.path().to_owned();
         let lock = format!("{}.lock", reader(KEY, &users[1]["seat"]).unwrap());
         std::fs::write(data.join(lock), REVIEW).unwrap();
-        // The fenced turns that were there before say nothing of it.
-        let theirs = lock::SeatLocks::default();
-        drop(
-            theirs
-                .turn(&data, KEY, &fence(KEY, &users[0]["seat"]))
-                .unwrap(),
-        );
-        let old = theirs.share(&data, KEY).unwrap().expect("free");
+        let old = lock::alone(&data, KEY).unwrap().expect("free");
         t.claims
             .listed(&t.bus, users.iter().cloned().map(one).collect());
         t.step().await;

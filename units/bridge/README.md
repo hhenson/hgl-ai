@@ -115,11 +115,12 @@ seat's.
   takes the lock that a role needs, so the tree of a task has a lock between the bridges,
   `DATA/seats/HOST=REPO=ISSUE.lock`. A turn has it from its admission until
   its command has ended and its result is handled, and a claim is freed only under it
-  (`claims.rs`), or under the next one.
-  A turn also has the lock of its user there: `HOST=REPO=ISSUE=read-ROLE.lock` or `HOST=REPO=ISSUE=read-topic-NAME.lock` for a reader, and `HOST=REPO=ISSUE=write.lock` for who writes.
-  With it goes `HOST=REPO=ISSUE=fenced.lock`, which says that each turn there has its user's lock.
-  While that is held, the ended claim of another user is freed under that user's lock alone, which keeps only this user's turns out.
-  A bridge from before these locks, a follow command and a cleanup have the tree's lock without them, and every claim waits.
+  (`claims.rs`).
+  Within one bridge the turns and the free share it, so a turn of one user does not keep the ended claim of another.
+  The free keeps it to its end, also where the turns beside it end first.
+  Meanwhile no turn of the claim's user is admitted, and none at all where the free has the lock that roles keeps for the task.
+  It takes that one only once the claim lock of each turn in the tree names that turn: any other turn can still need the task's.
+  While the other bridge, a follow command or a cleanup has the tree, every claim waits.
   A turn that finds it taken is not begun, and its note waits. A topic's close does not take it: one that ends busy runs
   again.
 - A request about a turn or a wait of such a seat goes to the host's own mailbox,
@@ -142,7 +143,7 @@ seat's.
   document at any moment. Without it a bridge that ends its last turns beside this one could
   take the seat for a `ready` or a `seat renew`, and both would act for it. So a wait does
   not close it.
-- A turn admitted for a task's tree adds the lock of that tree, `fenced` and its user's, from its admission until its
+- A turn admitted for a task's tree adds the lock of that tree, from its admission until its
   result is handled and the result's messages are sent, also between the tries of a start. The
   other turns there share it. A turn with no such tree has none.
 - A turn whose command has started adds the socket of its endpoint and its request file, both

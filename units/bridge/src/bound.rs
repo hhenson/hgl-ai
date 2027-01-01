@@ -518,7 +518,7 @@ pub(super) struct Admission {
     elsewhere: Vec<String>,
     host: String,
     task: Value,
-    /// The seat whose turn it is, for its own lock in the tree.
+    /// The seat whose turn it is, for its user in the tree.
     seat: Value,
     /// Has the lock of the tree. None where no loop serves (tests).
     data: Option<std::path::PathBuf>,
@@ -528,7 +528,7 @@ pub(super) struct Admission {
 pub(super) struct Held {
     _records: Vec<Arc<Locked>>,
     /// For the turn to keep while its command runs: no bridge of this host frees a claim
-    /// of its user there then, which takes the lock that roles needs.
+    /// there then with a lock of roles that the turn can need.
     pub tree: Option<Arc<TurnLock>>,
 }
 
@@ -591,8 +591,8 @@ impl Admission {
         if let Some(data) = &self.data
             && let Some(key) = seat::task_tree(&self.task, &self.host)
         {
-            let fence = claims::fence(&key, &self.seat);
-            match bus.bound.locks.turn(data, &key, &fence) {
+            let user = claims::of(&key, &self.seat);
+            match bus.bound.locks.turn(data, &key, &user) {
                 Ok(Some(lock)) => tree = Some(Arc::new(lock)),
                 Ok(None) => return None,
                 Err(error) => {
@@ -4350,7 +4350,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_admission_holds_the_lock_of_its_own_user_in_the_tree() {
+    async fn an_admission_keeps_out_what_frees_a_claim_of_its_own_user() {
         let contracts = std::path::PathBuf::from("../../contracts");
         let bus = bus_of(kit::testing::player::Player::new(&[contracts]).unwrap());
         let dir = tempfile::tempdir().unwrap();
@@ -4372,7 +4372,8 @@ mod tests {
             let of: Seat = serde_json::from_value(seat.clone()).unwrap();
             let held = trees.admission(&of, &[]).hold(&bus).await.unwrap();
             for other in &seats {
-                let free = lock::ended(dir.path(), tree, &claims::fence(tree, other));
+                let locks = &bus.bound.locks;
+                let free = locks.free(dir.path(), tree, &claims::of(tree, other));
                 assert_eq!(free.unwrap().is_some(), other != seat, "{seat} {other}");
             }
             drop(held);

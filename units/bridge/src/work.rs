@@ -884,6 +884,9 @@ pub(super) fn run(
         link.runs(true);
     }
     let tree = job.tree.take();
+    if let Some(tree) = &tree {
+        tree.starts(&job.id);
+    }
     turns.spawn(async move {
         let _tree = tree;
         (name, role_service::turn(program, job, handler, rx).await)
