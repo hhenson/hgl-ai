@@ -47,8 +47,8 @@ impl Operating {
     }
 }
 
-async fn fetch(hub: &dyn Hub) -> anyhow::Result<Option<Operating>> {
-    let candidate = match timeout(REFRESH_TIMEOUT, hub.doc_get(RULES_DOC)).await?? {
+async fn fetch(hub: &dyn Hub, budget: Duration) -> anyhow::Result<Option<Operating>> {
+    let candidate = match timeout(budget, hub.doc_get(RULES_DOC)).await?? {
         Some(doc) if !doc.is_deleted() => Operating::from_document(doc.value),
         _ => Some(Operating::default()),
     };
@@ -56,7 +56,11 @@ async fn fetch(hub: &dyn Hub) -> anyhow::Result<Option<Operating>> {
 }
 
 pub(crate) async fn read_once(hub: &dyn Hub) -> Operating {
-    fetch(hub).await.ok().flatten().unwrap_or_default()
+    fetch(hub, CALLER_WAIT)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 /// Share the last usable section between Slack's delivery and socket loops.
@@ -82,10 +86,10 @@ impl Reader {
             let reader = self.clone();
             let task = tokio::spawn(async move {
                 let _refresh = refresh;
-                match fetch(reader.hub.as_ref()).await {
+                match fetch(reader.hub.as_ref(), REFRESH_TIMEOUT).await {
                     Ok(candidate) => {
-                        reader.health.set_rules_unavailable(false);
                         reader.health.set_refused(RULES_DOC, candidate.is_none());
+                        reader.health.set_rules_unavailable(false);
                         if let Some(candidate) = candidate {
                             *reader.current.lock().unwrap() = candidate;
                         }
@@ -111,6 +115,27 @@ mod tests {
     use super::*;
     use hgl_ai_kit::hub::memory::MemoryHub;
     use serde_json::json;
+
+    #[tokio::test(start_paused = true)]
+    async fn one_shot_read_uses_fallback_if_rules_are_stalled() {
+        let (memory, _) = MemoryHub::scripted();
+        let hub = memory.connect("rules");
+        hub.doc_create(RULES_DOC, json!({"slack": {"wait": 90}}))
+            .await
+            .unwrap();
+        assert_eq!(read_once(&hub).await.wait.unwrap().get(), 90);
+
+        let gate = memory.gate(&format!("get:{RULES_DOC}"));
+        let lookup = read_once(&hub);
+        tokio::pin!(lookup);
+        assert!(futures::poll!(&mut lookup).is_pending());
+        gate.reached().await;
+        tokio::time::advance(CALLER_WAIT).await;
+        let std::task::Poll::Ready(settings) = futures::poll!(&mut lookup) else {
+            panic!("the CLI lookup must finish within the caller budget");
+        };
+        assert!(settings.wait.is_none());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn slow_refresh_outlives_the_caller_and_other_reads_use_the_snapshot() {

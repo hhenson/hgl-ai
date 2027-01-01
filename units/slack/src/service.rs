@@ -70,19 +70,19 @@ impl HealthState {
 
     fn check_documents(&self) -> Check {
         let status = self.lock();
+        if status.rules_unavailable {
+            return Check::warn(
+                "documents",
+                "could not refresh Slack operating rules",
+                "check access to doc.rules.rules and hub connectivity",
+            );
+        }
         if let Some(first) = status.refused.first() {
             let n = status.refused.len();
             return Check::warn(
                 "documents",
                 format!("{n} documents not as their contract, first {first}"),
                 "the unit that writes the document corrects it",
-            );
-        }
-        if status.rules_unavailable {
-            return Check::warn(
-                "documents",
-                "could not refresh Slack operating rules",
-                "check access to doc.rules.rules and hub connectivity",
             );
         }
         Check::ok("documents", "all read documents match their contracts")
@@ -185,4 +185,29 @@ pub async fn start(
         health,
     };
     Ok((running, runner))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_refresh_failure_takes_precedence_over_a_previous_refusal() {
+        let health = HealthState::default();
+        health.set_refused(crate::RULES_DOC, true);
+        health.set_rules_unavailable(true);
+        assert_eq!(
+            health.check_documents().detail,
+            "could not refresh Slack operating rules"
+        );
+
+        health.set_rules_unavailable(false);
+        assert_eq!(
+            health.check_documents().detail,
+            format!(
+                "1 documents not as their contract, first {}",
+                crate::RULES_DOC
+            )
+        );
+    }
 }
