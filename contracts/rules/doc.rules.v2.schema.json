@@ -1061,6 +1061,66 @@
         }
       }
     },
+    "hosts": {
+      "type": "object",
+      "description": "Added (hgl-ai#8361): how many places each host gives, and what goes first. What a host is and has is its own offer (offer.v1). Every key is live and optional. Where the whole section is absent, `order` is gate, ready, artifact, iterate and `aged_minutes` is 60; every other default is as its key says.",
+      "properties": {
+        "places": {
+          "type": "object",
+          "description": "How many builds, test runs and turns a host works on at once. `by_host` goes before `default`, kind by kind. 0 closes the host to that kind. A kind that neither names has 2 for `build`, 2 for `test` and 6 for `turn`.",
+          "properties": {
+            "default": {
+              "type": "object",
+              "description": "For each host that `by_host` does not name for the kind.",
+              "properties": {
+                "build": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+                "test": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+                "turn": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+              }
+            },
+            "by_host": {
+              "type": "object",
+              "description": "By host. A kind left out has the default.",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "build": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+                  "test": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+                  "turn": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+                }
+              }
+            }
+          }
+        },
+        "closed": {
+          "type": "object",
+          "description": "By host: the repositories that it does no work for.",
+          "additionalProperties": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"}}
+        },
+        "order": {
+          "type": "array",
+          "description": "The classes of waiting work, the first to start first, each once. A class that is not named comes after those that are. Absent from the section: gate, ready, iterate, artifact.",
+          "items": {"enum": ["gate", "ready", "iterate", "artifact"]}
+        },
+        "aged_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "Work that has waited so many minutes goes before every class, the oldest first. Absent from the section: 20."
+        },
+        "author": {
+          "type": "object",
+          "description": "By repository: where an author's work is compiled and tested before Ready: in the author's `turn`, by the `builder`, or `none` of the two. No default: for a repository without a row the section says nothing.",
+          "additionalProperties": {"enum": ["turn", "builder", "none"]}
+        },
+        "claim_wait_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "How many milliseconds a host leaves an automatic test run to each host that is preferred to it, before it claims the run itself. Absent: 1000."
+        }
+      }
+    },
     "builder": {
       "type": "object",
       "description": "Added (owner, 2026-12-22, hgl-ai#3128): the figures of the builder's step admission rules that replace those of a host's own file, by figure and by the host of the builder. One is set by `builder.<figure>.<host>`. Only the owner's channels and the operator set one; the controller reads them (operator, 2026-12-22). 0 switches its rule off, where the range has it. The builder applies a change to waiting steps without a restart, keeps the last good set where one is bad, and shows what is in force.",
