@@ -57,36 +57,52 @@ run = "..."    # as today: compiles the pin
 
 ## Which artifact
 
-The builder takes a build only if all of these hold:
+**First the pin.** It must be in the history of the other repository's `main`.
+For a resource with `landed` this is checked in each build, also where the pin is that of main, and for `iterate` and `custom`, which [the pin rules](recipes.md#the-pins-of-a-build) exempt today.
+If it is not there, the build ends as not run and names the pin. Nothing is compiled.
+If the history cannot be read, that is a fault of the host, and nothing is compiled either.
+A resource without `landed` keeps today's rules.
 
-1. The pin is in the history of the other repository's `main`. This is checked for each purpose, also `iterate` and `custom`.
-2. Its purpose is `artifact` and it passed, with no step left out by `without`. It is not replaced, and its files are not removed.
-3. Its repository, unit, platform and architecture are the ones asked for.
-4. Its version is the version of that unit at the pin, by the rule in the [README](../README.md).
+**Then the build.** The builder takes one only if all of these hold:
+
+1. Its purpose is `artifact` and it passed, with no step left out by `without`. It is not replaced, and its files are not removed.
+2. Its repository, unit, platform and architecture are the ones asked for.
+3. Its version is the version of that unit at the pin, by the rule in the [README](../README.md).
 
 Of several the newest counts.
 It never takes the output of a gate, Ready or role's build by that build's own record.
 
-**No such build:** the builder runs `run` at once and the log says why.
+**The pin has landed and there is no such build:** the builder chooses to compile with `run`, and the log says why.
 It waits for no artifact that is queued or running.
 This is the normal case for a pin inside a group that landed together, as only the landed tip has an artifact.
 
-**A file of `files` is not in the artifact:** the same, with a warning, since the declaration is wrong.
+**A file of `files` is not in the artifact,** by the list in the build's record: the same, with a warning, since the declaration is wrong.
 
 ## Where it comes from
 
 1. The resource store of this host.
 2. The artifact on this host.
-3. The builder that has it, by `req.builder.artifact`. `hub.toml` already lets a builder send that. Check each file's size and that the whole arrived. If the other builder is away or a limit passes, compile.
+3. The builder that has it, by `req.builder.artifact`. `hub.toml` already lets a builder send that. Check each file's size and that the whole arrived. If the other builder is away or a limit passes, the choice is to compile.
 
 A copy goes into the resource store, so each host fetches an artifact once while the store keeps it.
 
+## The choice is an input of the work
+
+The choice is the build and its version for each resource with `landed`, or that it is compiled.
+Without it in the keys, a pass with artifact A would answer a later build of the same pin after `override fresh` had replaced A with B.
+The store's key does not help there, as the pass is reused before any resource is looked at.
+So it is treated as the packages of a release are:
+
+- **Made before any reuse.** The files are in the store or in a private copy of the build by then, so a fetch that fails later cannot change the choice.
+- **Part of each key that finds earlier work:** the admission identity, the work key by which a landing takes a gate's work, and the Ready key by which a gate takes a Ready pass.
+- **Kept in the build's record,** and looked at again before another build's answer is taken and after each wait. If the chosen build was replaced since, the build is queued again and chooses anew.
+- **The price:** where the choice differs, work is done again. A Ready that compiled does not answer a gate that finds the artifact, nor one on a host that cannot get it.
+
 ## Key, trust and record
 
-- **Key:** repository, unit, version, build, platform, architecture and `files`. It has neither the consumer's repository nor its `env` or SDKs, so all consumers on a host share one entry.
+- **Key in the store:** repository, unit, version, build, platform, architecture and `files`. It has neither the consumer's repository nor its `env` or SDKs, so all consumers on a host share one entry.
 - **Who may fill the store:** also a change that raises the pin. No script or file of the change takes part, and the pin has landed. An entry that `run` made keeps today's rule.
-- **Work key:** unchanged. It has the recipe with its pin. Two builds of one pin can use a landed and a compiled program, as two hosts can today.
-- **Record:** the row in `resources` gains an optional `landed` with the build and the version. Without it the program was compiled.
+- **Record:** the row in `resources` gains an optional `landed` with the build and the version. A `made` or `taken` row without it has a compiled program. A `missing` row has no program and no `landed`.
 
 ## What the other repository must give
 
@@ -105,6 +121,13 @@ Check all three before a recipe declares `landed`.
 | 4 | Take the artifact of this host, else compile. | builder | 3 | hgl-ai#8257 |
 | 5 | Fetch it from another builder. | builder | 4 | hgl-ai#8258 |
 | 6 | The recipes declare `landed`. | each consumer's own repository | 4 | to file in each repository |
+
+Slice 4 has a test for each of these, besides those that its issue names:
+
+- `fresh` replaces the artifact at an unchanged pin. The next gate, Ready and artifact build take the new one, and none is answered by a pass with the old one.
+- The artifact is replaced while a build waits for the one that it follows.
+- A pass that compiled does not answer a build that chooses the artifact, and the other way round.
+- A pin that has not landed ends the build as not run for each purpose, and `run` does not start.
 
 `units/checks` reads the recipes of this repository alone and refuses an unknown key.
 It needs `landed` only when a unit here declares one.

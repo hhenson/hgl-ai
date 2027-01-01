@@ -76,14 +76,14 @@ pub(crate) fn compare_in_context(
 ) -> Comparison {
     let mut out = Comparison::default();
     let peers = (!shared).then(Vec::new);
-    let callers = callers.filter(|_| shared);
+    let elsewhere = callers.map(|callers| Elsewhere { callers, shared });
     node(
         (old, new),
         &[],
         "",
         shared,
         peers.as_deref(),
-        callers,
+        elsewhere,
         &mut out,
     );
     out.refused.sort();
@@ -239,15 +239,35 @@ fn number(v: &Value) -> Option<f64> {
     v.as_f64()
 }
 
-/// `peers` is all else that the old schema says about the same instance, or `None` where a
-/// caller of a shared schema can say more; `callers` then has what they say.
+/// Where to ask what the rest of the tree says of an instance.
+#[derive(Clone, Copy)]
+struct Elsewhere<'a> {
+    callers: &'a Callers<'a>,
+    /// Whether a caller can constrain the file that is compared.
+    shared: bool,
+}
+
+impl<'a> Elsewhere<'a> {
+    /// In a file that no caller constrains, the new version's other words are judged where
+    /// they stand: only the old ones tell whether a property is new.
+    fn said(self, old: &Value, new: &Value) -> Option<Said<'a>> {
+        if self.shared {
+            self.callers.at(old, new)
+        } else {
+            self.callers.before(old)
+        }
+    }
+}
+
+/// `peers` is all else that the old schema says about the same instance, or `None` where
+/// that is not known here, as in a shared schema; `elsewhere` then finds it in the tree.
 fn node(
     (old, new): (&Value, &Value),
     required_above: &[&str],
     at: &str,
     shared: bool,
     peers: Option<&[&Value]>,
-    callers: Option<&Callers>,
+    elsewhere: Option<Elsewhere>,
     out: &mut Comparison,
 ) {
     let all: Option<Vec<&Value>> = peers.map(|p| p.iter().copied().chain([old]).collect());
@@ -363,7 +383,7 @@ fn node(
                     &here,
                     children_shared,
                     peers.as_deref(),
-                    callers,
+                    elsewhere,
                     out,
                 );
             }
@@ -388,7 +408,7 @@ fn node(
                 &here,
                 children_shared,
                 inner,
-                callers,
+                elsewhere,
                 &mut value,
             );
             out.refused.append(&mut value.refused);
@@ -402,7 +422,7 @@ fn node(
             &join(at, "items"),
             children_shared,
             inner,
-            callers,
+            elsewhere,
             out,
         ),
         (None, Some(_)) => stricter(out, at, "items", "items is new".into()),
@@ -418,7 +438,7 @@ fn node(
             &join(at, "additionalProperties"),
             children_shared,
             inner,
-            callers,
+            elsewhere,
             out,
         ),
         (None, Some(_)) => stricter(
@@ -452,7 +472,7 @@ fn node(
                     &here,
                     true,
                     all.as_deref(),
-                    callers,
+                    elsewhere,
                     out,
                 );
             }
@@ -463,21 +483,20 @@ fn node(
                     closed_list(out, at, "oneOf", &format!("oneOf[{i}] is new"));
                 }
             }
-            let known = match callers {
-                Some(callers) => callers.at(parent, now).map(Known::Callers),
-                None => all.map(Known::Here),
-            };
-            second_matches(
-                [parent, now],
-                [o, n],
-                &required_here,
-                known.as_ref(),
-                at,
-                out,
-            );
+            // Each is enough to tell that a property is new: the tree also follows a
+            // reference, where the words here stop.
+            let said = elsewhere.and_then(|elsewhere| elsewhere.said(parent, now));
+            let known: Vec<Known> = all
+                .map(Known::Here)
+                .into_iter()
+                .chain(said.map(Known::Elsewhere))
+                .collect();
+            second_matches([parent, now], [o, n], &required_here, &known, at, out);
         }
         (None, Some(branches)) => {
-            let said = callers.and_then(|callers| callers.at(parent, now));
+            let said = elsewhere
+                .filter(|_| shared)
+                .and_then(|elsewhere| elsewhere.said(parent, now));
             let is_new = |name: &str| {
                 new_props.contains_key(name)
                     && !old_props.contains_key(name)
@@ -534,14 +553,16 @@ fn second_matches(
     [parent, now]: [&Value; 2],
     [old_branches, new_branches]: [&[Value]; 2],
     required_above: &[&str],
-    known: Option<&Known>,
+    known: &[Known],
     at: &str,
     out: &mut Comparison,
 ) {
     for (j, branch) in new_branches.iter().enumerate() {
         let grown = match old_branches.get(j) {
             Some(was) => accepts_more(was, branch, required_above),
-            None => !known.is_some_and(|old| needs_new_field(branch, old, Some(parent), Some(now))),
+            None => !known
+                .iter()
+                .any(|old| needs_new_field(branch, old, Some(parent), Some(now))),
         };
         // What the schema around the branches says holds for every old value too, such as
         // an `enum` that did not have the branch's value yet.
@@ -573,17 +594,17 @@ fn accepts_more(old: &Value, new: &Value, required_above: &[&str]) -> bool {
 
 /// All that is known of one instance before a property is added to it.
 enum Known<'a> {
-    /// What the schema itself says, where no other file can say more.
+    /// What the schema itself says, where nothing else can say more.
     Here(Vec<&'a Value>),
-    /// In a shared schema, what its callers say too.
-    Callers(Said<'a>),
+    /// What the whole tree says.
+    Elsewhere(Said<'a>),
 }
 
 impl Known<'_> {
     fn names(&self, name: &str) -> bool {
         match self {
             Self::Here(old) => knows(old, name),
-            Self::Callers(said) => said.names(name),
+            Self::Elsewhere(said) => said.names(name),
         }
     }
 
@@ -591,7 +612,7 @@ impl Known<'_> {
     fn property(&self, name: &str) -> Option<Self> {
         match self {
             Self::Here(old) => about(old, name).map(Self::Here),
-            Self::Callers(said) => Some(Self::Callers(said.property(name))),
+            Self::Elsewhere(said) => Some(Self::Elsewhere(said.property(name))),
         }
     }
 }
@@ -1425,6 +1446,108 @@ mod tests {
             kinds(old, new),
             [(Kind::Stricter, "oneOf[0].oneOf".to_owned())]
         );
+    }
+
+    /// A list below a choice, as in `file.release.release.v1`, whose items gain `b` and an
+    /// exclusion that requires it; `branch` is a branch of the outer choice. The items have
+    /// a choice of their own before the change where `choice` gives one.
+    fn below_a_choice(branch: &Value, choice: Option<Value>) -> [Value; 2] {
+        let mut item = props(json!({"a": {}}));
+        let mut grown = props(json!({"a": {}, "b": {}}));
+        let exclusion = json!({"required": ["b"], "properties": {"b": {"maximum": 0}}});
+        grown["oneOf"] = json!([{}, exclusion]);
+        if let Some(choice) = choice {
+            grown["oneOf"] = json!([choice, exclusion]);
+            item["oneOf"] = json!([choice]);
+        }
+        [item, grown].map(|item| {
+            let mut outer = props(json!({"kind": {}, "target": {"items": item}}));
+            outer["oneOf"] = json!([{"required": ["kind"]}, branch]);
+            props(json!({"release": {"items": outer}}))
+        })
+    }
+
+    #[test]
+    fn an_exclusion_for_a_new_field_passes_below_an_existing_choice() {
+        for branch in [
+            json!({"required": ["target"]}),
+            json!({"properties": {"target": {"items": {"required": ["a"]}}}}),
+            // It names the field of another object.
+            json!({"required": ["b"]}),
+            json!({"properties": {"kind": {"required": ["b"]}}}),
+        ] {
+            let [old, new] = below_a_choice(&branch, None);
+            let found = compare(&old, &new);
+            assert!(found.refused.is_empty(), "{branch}: {found:?}");
+            assert_eq!(
+                found.added,
+                ["properties.release.items.properties.target.items.properties.b"]
+            );
+            let [old, new] = below_a_choice(&branch, Some(json!({"required": ["a"]})));
+            let found = kinds(old, new);
+            assert!(
+                found.iter().all(|(kind, _)| *kind == Kind::ClosedList),
+                "{branch}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_exclusion_is_refused_where_an_outer_branch_can_name_the_field() {
+        for item in [
+            json!({"properties": {"b": {}}}),
+            json!({"required": ["b"]}),
+            json!({"const": {"a": 1, "b": 0}}),
+            json!({"additionalProperties": {"minimum": 0}}),
+            json!({"oneOf": [{"required": ["b"]}]}),
+            // What it refers to is not known.
+            json!({"$ref": "gone.json"}),
+        ] {
+            let branch = json!({"properties": {"target": {"items": item}}});
+            for choice in [None, Some(json!({"required": ["a"]}))] {
+                let [old, new] = below_a_choice(&branch, choice);
+                let at = "properties.release.items.properties.target.items.oneOf";
+                let found = kinds(old, new);
+                assert!(
+                    found.contains(&(Kind::Stricter, at.to_owned())),
+                    "{branch}: {found:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_appended_exclusion_is_judged_through_an_outer_branchs_reference() {
+        let appended = |target: Value, referred: Value| {
+            let [old, new] = [json!([{}]), json!([{}, {"required": ["b"]}])].map(|branches| {
+                let mut inner = props(json!({"a": {}}));
+                if branches.as_array().unwrap().len() > 1 {
+                    inner["properties"]["b"] = json!({});
+                }
+                inner["oneOf"] = branches;
+                let mut root = props(json!({"target": inner, "referred": referred}));
+                root["oneOf"] = json!([{"properties": {"target": target}}]);
+                root
+            });
+            kinds(old, new)
+        };
+        let refused = [(Kind::Stricter, "properties.target.oneOf".to_owned())];
+        let here = json!({"$ref": "#/properties/referred"});
+        let nested = json!({"oneOf": [here]});
+        for target in [here, nested] {
+            assert_eq!(appended(target.clone(), json!({})), []);
+            assert_eq!(appended(target, json!({"properties": {"b": {}}})), refused);
+        }
+        // Nothing tells what it refers to.
+        let gone = json!({"$ref": "gone.json"});
+        assert_eq!(appended(gone, json!({})), refused);
+    }
+
+    #[test]
+    fn an_exclusion_below_a_choice_needs_the_tree_to_be_known() {
+        let [old, new] = below_a_choice(&json!({"required": ["target"]}), None);
+        let found = compare_in_context(&old, &new, true, None);
+        assert_eq!(found.refused.len(), 1, "{found:?}");
     }
 
     #[test]
