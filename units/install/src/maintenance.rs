@@ -9,7 +9,13 @@ use std::{
 
 use anyhow::{Result, ensure};
 use async_nats::jetstream::Context;
-use hgl_ai_kit::hub::nats::maintenance::{BucketMaintenance, Cursor, History};
+use hgl_ai_kit::{
+    hub::nats::{
+        bucket,
+        maintenance::{BucketMaintenance, Cursor, History},
+    },
+    testing::layout::Layout,
+};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::{files, plan};
@@ -20,12 +26,26 @@ pub fn shared(home: &Path) -> Result<files::DirectoryLock> {
     files::DirectoryLock::shared(files::directory(&root, false)?)
 }
 
+fn protected_stream(layout: &Layout, unit: &str) -> Result<String> {
+    ensure!(
+        layout
+            .units
+            .iter()
+            .any(|u| u.unit == unit && u.identity.is_some()),
+        "unknown bucket owner: {unit}"
+    );
+    Ok(format!("KV_{}", bucket(unit)))
+}
+
 pub async fn manual(home: &Path, unit: &str) -> Result<()> {
+    let stream = protected_stream(&crate::hub::contracts()?, unit)?;
     ensure!(stdin().is_terminal(), "need an interactive terminal");
     let _held = shared(home)?;
     let js = plan::admin(&plan::profile(home)?.1).await?;
     let lock = BucketMaintenance::acquire(&js, unit).await?;
-    eprintln!("Locked {unit}. After the server confirms replacement, type 'finished {unit}'.");
+    eprintln!(
+        "Locked {stream} for {unit}. After the server confirms replacement, type 'finished {unit}'."
+    );
     let line = tokio::task::spawn_blocking(|| {
         let mut line = String::new();
         stdin().read_line(&mut line)?;
@@ -50,14 +70,8 @@ fn passes<'a>(units: &[&'a str]) -> Result<Vec<Pass<'a>>> {
     let layout = crate::hub::contracts()?;
     let mut work = Vec::new();
     for (i, &unit) in units.iter().enumerate() {
-        ensure!(
-            !units[..i].contains(&unit)
-                && layout
-                    .units
-                    .iter()
-                    .any(|u| u.unit == unit && u.identity.is_some()),
-            "duplicate or unknown bucket: {unit}"
-        );
+        protected_stream(&layout, unit)?;
+        ensure!(!units[..i].contains(&unit), "duplicate unit: {unit}");
         let mut add = |history| {
             work.push(Pass {
                 unit,
@@ -127,6 +141,18 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_lock_names_the_stream_and_requires_its_owner() {
+        let layout = crate::hub::contracts().unwrap();
+        assert_eq!(
+            protected_stream(&layout, "coordinator").unwrap(),
+            "KV_doc_coordinator"
+        );
+        for wrong in ["doc_coordinator", "KV_doc_coordinator", "missing"] {
+            assert!(protected_stream(&layout, wrong).is_err());
+        }
+    }
 
     #[test]
     fn only_named_buckets_and_only_coordinator_evidence() {

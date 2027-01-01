@@ -15,8 +15,11 @@ use async_nats::jetstream::{
     consumer::{AckPolicy, DeliverPolicy, PullConsumer, pull},
     stream::Stream,
 };
-use futures::{StreamExt, TryStreamExt};
-use hgl_ai_kit::{Clock, HubError, UtcClock, hub::is_id};
+use futures::StreamExt;
+use hgl_ai_kit::{
+    Clock, HubError, UtcClock,
+    hub::{is_id, nats::maintenance::BucketMaintenance},
+};
 
 const BUCKET: &str = "KV_doc_builder";
 /// The kit's documents of the two requests, and of no other (`kit/README.md`, "Kit
@@ -49,11 +52,8 @@ const READER_IDLE: Duration = Duration::from_secs(30);
 const ANSWER: Duration = Duration::from_secs(10);
 
 pub async fn run(js: &Context) -> Result<()> {
-    let lock =
-        hgl_ai_kit::hub::nats::maintenance::BucketMaintenance::acquire(js, "builder").await?;
     let before = i128::from(UtcClock.now().timestamp() - KEPT_SECS) * 1_000_000_000;
     let (purged, keys) = clear(js, before, PAGE).await?;
-    lock.finish().await?;
     report!(
         "purged {purged} records of artifact and log reads; the builder's bucket now holds {keys} keys, markers included"
     );
@@ -63,6 +63,16 @@ pub async fn run(js: &Context) -> Result<()> {
 /// Purge the reads' records from before `before`, in nanoseconds since the epoch. Gives
 /// how many went, and how many keys the bucket then holds, markers included.
 async fn clear(js: &Context, before: i128, page: usize) -> Result<(u64, u64)> {
+    let lock = BucketMaintenance::acquire(js, "builder").await?;
+    let mut purging = false;
+    let result = scan(js, before, page, &mut purging).await;
+    if !purging {
+        lock.finish().await?;
+    }
+    result
+}
+
+async fn scan(js: &Context, before: i128, page: usize, purging: &mut bool) -> Result<(u64, u64)> {
     let mut bucket = js.get_stream(BUCKET).await?;
     let (mut from, mut purged) = (1, 0);
     loop {
@@ -73,13 +83,21 @@ async fn clear(js: &Context, before: i128, page: usize) -> Result<(u64, u64)> {
         });
         let mut purges = futures::stream::iter(purges).buffer_unordered(AT_ONCE);
         let earlier = purged;
-        while let Some(done) = purges.try_next().await.map_err(|e| {
-            let why = format!("stopped after {purged} records, run it again to go on: {e}");
-            anyhow::Error::new(e).context(why)
-        })? {
+        // A failed request can also leave other buffered purges in flight.
+        // Only a fully drained batch makes it safe to release on a read error.
+        *purging = true;
+        while let Some(reply) = purges.next().await {
+            let recovery = || {
+                format!(
+                    "stopped after {purged} records, recover MAINT_doc_builder before retrying (Document maintenance)"
+                )
+            };
+            let done = reply.map_err(|e| anyhow::Error::new(e).context(recovery()))?;
+            anyhow::ensure!(done.success, "purge refused, {}", recovery());
             purged += done.purged;
         }
         drop(purges);
+        *purging = false;
         if found.end {
             break;
         }

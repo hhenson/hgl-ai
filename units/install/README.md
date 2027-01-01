@@ -1939,8 +1939,10 @@ without advancing it. Restarting begins fresh scans. TERM and INT allow
 the current page to finish.
 
 * For a live replacement or restore run `install hold-bucket UNIT` in a
-  terminal on the hub host. Wait for `Locked UNIT` before starting work
-  in another terminal. Keep the holder running until the server confirms
+  terminal on the hub host. Give the unit name, for example `coordinator`.
+  Check that the locked stream printed (`KV_doc_coordinator` in this example)
+  matches the replacement target before starting work in another terminal.
+  Keep the holder running until the server confirms
   all operations and the restored bucket is verified. Only then type
   `finished UNIT`. Never remove or restore the lock stream with the bucket.
   Apply, clear-reads and maintenance take this same per-unit lock.
@@ -1974,9 +1976,9 @@ service login; the services go on. It
   the hub is never held for the whole job;
 - says how many records went and how many keys the bucket then holds, markers included.
 
-After interruption, follow Document maintenance above for the builder's lock.
-Run it again for what is left and for the
-records that came since.
+Read failures release the lock once all purges have been confirmed.
+After interruption or an unconfirmed purge, follow Document maintenance
+above for the builder's lock before retrying.
 
 ### Rights from the versions in use
 
