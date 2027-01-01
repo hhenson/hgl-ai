@@ -95,11 +95,11 @@ still reads the limits in the kept ones.
 - With a bad value the last good one stays in force (`<logins>/.keep_transcripts`), and
   `health` shows both. Where that file is there and cannot be read, nothing is deleted until
   the setting is corrected. Nor is anything deleted by a good value that cannot be kept there: `forget` then keeps
-  the transcript also with `0d`.
+  the transcript also with `0d`, and `health` warns.
 - What is kept is a checked copy, made in `sessions/.ending/` where no turn can write, and
   moved to `.ended/` when it is whole. So `forget` needs the room for it, and fails and can
   be repeated without: its error names the step, and a repeat notes the session in
-  `.forgotten/` once. The next `forget` of a binding clears what one that was cut off left.
+  `.forgotten/` once and keeps the newest copy of a transcript alone. The next `forget` of a binding clears what one that was cut off left.
   One `forget` of a login runs at a time, and `usage` does not read `sessions/.ending/`.
 - An earlier version refuses the key and deletes none of these: before a roll back, take the
   key out of the host file and remove `sessions/.ended/` and

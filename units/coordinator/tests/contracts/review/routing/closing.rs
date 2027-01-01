@@ -1,7 +1,7 @@
 //! One landing or one confirmed closure ends a task, once, for every seat.
 use super::*;
 
-fn landed(seq: u64, issue: Option<u64>, pr: Option<u64>) -> Message {
+pub(super) fn landed(seq: u64, issue: Option<u64>, pr: Option<u64>) -> Message {
     let mut m = event("lander/evt.lander.landed.v1.examples/ok/by-rules", seq);
     let a = m.env.about.as_mut().unwrap();
     a.repo = Some("demo".into());
@@ -12,20 +12,28 @@ fn landed(seq: u64, issue: Option<u64>, pr: Option<u64>) -> Message {
 }
 
 pub(super) fn issue(seq: u64, kind: &str) -> Message {
+    issue_of(seq, 12, kind)
+}
+
+pub(super) fn issue_of(seq: u64, number: u64, kind: &str) -> Message {
     let mut m = event("forge/evt.forge.issue.v1.examples/ok/labelled", seq);
     m.env.about.as_mut().unwrap().repo = Some("demo".into());
-    m.body = json!({"kind":kind,"number":12});
+    m.body = json!({"kind":kind,"number":number});
     if kind == "issue-closed" {
         m.body["closed_at"] = json!("2026-12-20T09:00:00Z");
     }
     m
 }
 
-fn pull(seq: u64, number: u64, kind: &str) -> Message {
+pub(super) fn pull(seq: u64, number: u64, kind: &str) -> Message {
     let mut m = pr(seq, "merged", HEAD, None);
     m.env.about.as_mut().unwrap().pr = Some(number);
-    if kind == "pull-request-closed" {
-        m.body = json!({"kind":kind,"closed_at":"2026-12-20T09:00:00Z"});
+    match kind {
+        "pull-request-closed" => {
+            m.body = json!({"kind":kind,"closed_at":"2026-12-20T09:00:00Z"});
+        }
+        "pull-request-opened" => m.body = json!({"kind":kind}),
+        _ => (),
     }
     m
 }

@@ -108,6 +108,12 @@ its own `model` on the login that its `profile` names, where its `runtime` is th
 account's. One with a limit of the scope `all` covers every model of that login. Where
 nothing is missing the answer has no `warnings`.
 
+Set `lander.group_conflict.REPO` to `"wait"` or `"turn"`: what happens to a head that
+conflicts only with a landing group. `wait`, the default, parks it until another landing
+judgement is due. `turn` sends it to its author at once. The coordinator reads it on each
+look. Like `lander.batch.REPO`, the owner and the operator may set it, and null removes
+that repository's override alone.
+
 The key of a `builder` figure is a host name (`build-1`, not `build_1`).
 Edits and reverts may not add or change another key. A stored one can be
 removed and blocks no other edit.
@@ -136,7 +142,7 @@ that breaks one of these blocks no other edit, hold expiry or recovery.
 `SETTERS` in `src/edit.rs` is the one table of who may set which key. A key
 without a row is open to the owner, the operator and the controller. The rows
 for the owner and the operator alone are `runbook`, `seat`, `context`,
-`screen_rules`, `review`, `deputy`, `powers`, `ways`, `wakes`, `builder`,
+`screen_rules`, `review`, `lander`, `deputy`, `powers`, `ways`, `wakes`, `builder`,
 `tester` and `roles` (their figures), an account's host, user or runtime,
 `fleet.bridge_hosts` and `fleet.owner_only`. To widen one, add the asker to its row. The controller
 may not name those keys. Its field edits, replacements and reverts must
