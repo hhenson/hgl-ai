@@ -56,7 +56,7 @@ pub struct LimitsPlan {
 }
 
 /// Non-destructive admission plan. Never acquires admission locks or holds a share;
-/// on Linux under seccomp filtering, `admission::confined()` briefly probes an
+/// on Linux under seccomp filtering, `host::confined()` briefly probes an
 /// ephemeral abstract socket name to detect whether named Unix sockets are blocked.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AdmissionPlan {
@@ -118,15 +118,15 @@ pub fn method_from_probe(probe: &MethodProbe) -> (Method, String) {
 fn admission_from_inputs(
     mem_bytes: u64,
     host_file: Option<&Path>,
-    nested: io::Result<crate::admission::PreviewNested>,
+    nested: io::Result<crate::host::PreviewNested>,
     host_ram: Option<u64>,
 ) -> AdmissionPlan {
-    use crate::admission::{self, PreviewNested};
+    use crate::host::{self, PreviewNested};
 
-    let (settings, settings_note) = match admission::inspect_settings(host_file) {
+    let (settings, settings_note) = match host::inspect_settings(host_file) {
         Ok(s) => (s, None),
         Err(why) => (
-            admission::inspect_settings(None).expect("good defaults"),
+            host::inspect_settings(None).expect("good defaults"),
             Some(format!(
                 "invalid host admission settings ({why}); defaults apply"
             )),
@@ -189,7 +189,7 @@ fn admission_from_inputs(
 
 #[cfg(target_os = "linux")]
 fn inspect_admission(mem_bytes: u64) -> AdmissionPlan {
-    use crate::admission;
+    use crate::host;
 
     if std::env::var_os(crate::POOLED_ENV).is_some() {
         return AdmissionPlan {
@@ -200,8 +200,8 @@ fn inspect_admission(mem_bytes: u64) -> AdmissionPlan {
             detail: Some("HGL_AI_STEP_POOLED is set; no host share needed".into()),
         };
     }
-    if admission::confined() {
-        return match admission::in_sandbox() {
+    if host::confined() {
+        return match host::in_sandbox() {
             Ok(()) => AdmissionPlan {
                 mode: "inside-sandbox",
                 counted_bytes: None,
@@ -221,8 +221,8 @@ fn inspect_admission(mem_bytes: u64) -> AdmissionPlan {
     let share = std::env::var(crate::SHARE_ENV).ok();
     let slice = std::env::var(crate::SLICE_ENV).ok();
     let file = hgl_ai_kit::settings::default_path().ok();
-    let nested = admission::preview_nested(share.as_deref(), slice.as_deref());
-    let ram = admission::host_ram().ok();
+    let nested = host::preview_nested(share.as_deref(), slice.as_deref());
+    let ram = host::host_ram().ok();
     admission_from_inputs(mem_bytes, file.as_deref(), nested, ram)
 }
 
@@ -933,7 +933,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn admission_preview_uses_admission_settings_reader_and_accurate_loose_wording() {
-        use crate::admission::PreviewNested;
+        use crate::host::PreviewNested;
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("host.toml");

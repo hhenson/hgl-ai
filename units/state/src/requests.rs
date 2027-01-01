@@ -833,11 +833,11 @@ impl Requests {
                 continue;
             }
             // The note of a stop names its run, and `end_stop` took it. A
-            // custom test has no verdict, so the note of a retry with a result
-            // has to end the wait too. The tester makes no retry of a run whose
-            // result stands, only a `fresh` one, which says what it replaces.
-            // So a run with a result is from after a stop that replaces none.
-            // The order of the events proves nothing: a start can come late.
+            // custom test has no verdict, so the note of another run with a
+            // result has to end the wait too. Which of the two is later does
+            // not matter: the bridge holds a result that does not end the ask,
+            // and a retry that stopped beside it does not keep the ask open.
+            // Only a `fresh` stop can be of an ask that waits again since.
             if waits[i].stopped()
                 && (run.is_none()
                     || !self.judged.contains(id)

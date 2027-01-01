@@ -2093,6 +2093,18 @@ async fn the_note_of_a_retry_ends_the_wait_of_a_stopped_custom_test() {
     ] {
         assert_no_wait(&play(&events).await, "retry").await;
     }
+    // Two retries of one stopped run, and the other one stopped. The bridge ends
+    // the ask by the result, so nothing waits for the one that stopped.
+    let mut first = stop.clone();
+    first["body"]["id"] = json!("20261220-095900-ab0000");
+    let mut sibling = stop.clone();
+    sibling["body"]["retry_of"] = first["body"]["id"].clone();
+    for events in [
+        [seat, &first, run, ended, &sibling, start, end],
+        [seat, &first, &sibling, run, ended, start, end],
+    ] {
+        assert_no_wait(&play(&events).await, "sibling").await;
+    }
     let mut fresh = stop.clone();
     fresh["body"]["replaces"] = json!(STOPPED[1]);
     let mut other = stop.clone();
