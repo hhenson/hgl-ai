@@ -2739,12 +2739,12 @@
         },
         "growth_bytes_per_hour": {
           "type": "integer",
-          "description": "The change of used_bytes over the last hub_store_growth_over, as bytes in an hour. Negative: the store shrinks. Absent: not measured yet."
+          "description": "The change of used_bytes over the last hub_store_growth_over, as bytes in an hour, rounded up to a whole byte: a store that grows has at least 1. Negative: the store shrinks. Absent: not measured yet."
         },
         "hours_left": {
           "type": "integer",
           "minimum": 0,
-          "description": "Whole hours, rounded down, until the store is full at growth_bytes_per_hour. 0: less than one hour, or full. Only where the store grows."
+          "description": "Whole hours, rounded down, until the store is full at its growth before that is rounded. 0: less than one hour, or full. Only where the store grows."
         },
         "largest": {
           "type": "array",
@@ -2809,35 +2809,56 @@
       ],
       "oneOf": [
         {
-          "description": "Without the hours: `high` by the first share, or `critical` by the second.",
+          "description": "`high`: the first share, with or without the hours.",
           "properties": {
-            "hours_left": {
-              "enum": [],
-              "description": "Absent (no value passes an empty enum)."
+            "level": {
+              "const": "high"
+            },
+            "limit": {
+              "properties": {
+                "name": {
+                  "enum": [
+                    "hub_store_percent"
+                  ]
+                }
+              }
             }
           },
           "oneOf": [
             {
+              "description": "The hours are not given.",
               "properties": {
-                "level": {
-                  "const": "high"
-                },
-                "limit": {
-                  "properties": {
-                    "name": {
-                      "enum": [
-                        "hub_store_percent"
-                      ]
-                    }
-                  }
+                "hours_left": {
+                  "enum": [],
+                  "description": "Absent (no value passes an empty enum)."
                 }
               }
             },
             {
+              "description": "The hours are given, so the store grows.",
               "properties": {
-                "level": {
-                  "const": "critical"
-                },
+                "growth_bytes_per_hour": {
+                  "minimum": 1
+                }
+              },
+              "required": [
+                "growth_bytes_per_hour",
+                "hours_left"
+              ]
+            }
+          ]
+        },
+        {
+          "description": "`critical`: the second share, with or without the hours, or the time left, always with them.",
+          "properties": {
+            "level": {
+              "const": "critical"
+            }
+          },
+          "oneOf": [
+            {
+              "$ref": "#/oneOf/38/oneOf/0/oneOf/0",
+              "properties": {
                 "limit": {
                   "properties": {
                     "name": {
@@ -2848,42 +2869,10 @@
                   }
                 }
               }
-            }
-          ]
-        },
-        {
-          "description": "With the hours, so the store grows: the same, or `critical` by the hours.",
-          "properties": {
-            "growth_bytes_per_hour": {
-              "minimum": 1
-            }
-          },
-          "required": [
-            "growth_bytes_per_hour",
-            "hours_left"
-          ],
-          "oneOf": [
-            {
-              "properties": {
-                "level": {
-                  "const": "high"
-                },
-                "limit": {
-                  "properties": {
-                    "name": {
-                      "enum": [
-                        "hub_store_percent"
-                      ]
-                    }
-                  }
-                }
-              }
             },
             {
+              "$ref": "#/oneOf/38/oneOf/0/oneOf/1",
               "properties": {
-                "level": {
-                  "const": "critical"
-                },
                 "limit": {
                   "properties": {
                     "name": {

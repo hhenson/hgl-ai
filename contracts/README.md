@@ -1432,11 +1432,14 @@ The rows are in `stall_limits` of `doc.rules.v2`. Where one is absent, its defau
 | `hub_store_full_within`; zero: the time left is not judged | 6h |
 | `hub_store_growth_over`, more than zero | 30m |
 
-Growth is the change of the use over the last `hub_store_growth_over`, as bytes in an hour.
+Growth is the change of the use over the last `hub_store_growth_over`, as bytes in an hour. The
+watcher judges the time left, and works out `hours_left`, by the growth before any rounding.
+`growth_bytes_per_hour` is that growth rounded up to a whole byte, so a store that grows, however
+slowly, has at least 1.
 Until the watcher has figures for that long, also after a restart, `growth_bytes_per_hour` is
 absent, and the time left raises no alarm and ends none. Figures that cannot be read also
 do neither. `hours_left` is there only where the store grows, in whole hours rounded down: 0
-is less than an hour. The time limit is judged before the rounding.
+is less than an hour.
 
 The schema cannot say these, so the reader checks them: `largest` has at most three streams,
 largest first, and the second share is above the first, with the default for an absent row. A
@@ -1457,13 +1460,19 @@ no `unit.toml` names, and the watcher can write each kind as v9.
 3. A row of `urgent` in `doc.rules` names `hub_store` with the level `critical`, in the
    defaults and in the rules in force (hgl-ai#8416). Without it the alarm goes to the digest
    alone.
-4. The watcher writes v9 and no other version, and reports `hub_store` (hgl-ai#8402). A kind
-   whose own rollout is not done is not reported yet.
-5. The readers drop the older versions once the hub holds no such event. The next contracts
-   change then deletes each version that no `unit.toml` names.
+4. The watcher writes v9 and no other version, and reports `hub_store` (hgl-ai#8402). Its
+   `unit.toml` adds v9 to `provides` and keeps v2, v4 and v6 there: the hub still holds such
+   events of it, and deploy holds a watcher that drops a version which an installed or kept
+   reader consumes. So this roll needs no change of deploy. A kind whose own rollout is not
+   done is not reported yet.
+5. Once the hub holds no event of v2, v4 or v6, at most the stream's age after step 4 is
+   installed, State and the notifier drop them from `consumes`.
+6. The watcher drops them from `provides`. Deploy holds that roll until no installed or kept
+   reader consumes them. The next contracts change then deletes each version that no
+   `unit.toml` names.
 
-To go back before step 5, the watcher writes its earlier versions again. The readers keep v9
-while the hub holds such an event.
+To go back before step 5, a new version of the watcher writes the earlier versions again and
+keeps v9 in `provides`, for the same reason.
 
 ## Rights follow the names
 
