@@ -2,6 +2,7 @@
 //! touch, is a fault of main or of the program, and not of the change (hgl-ai#4453).
 use super::{read_log, step::StepContext};
 use crate::{
+    build::{StepStatus, StepSummary},
     exec::{Cancel, StepSpec},
     lane::Landed,
     recipe::Step,
@@ -10,6 +11,8 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::Write as _,
+    path::Path,
     sync::Mutex,
 };
 
@@ -37,6 +40,9 @@ pub struct Main {
     pub judge: String,
     /// It, unless it is the installed one.
     pub program: Option<Landed>,
+    /// The version of `units/checks` that main has, where the program is not known to be of
+    /// it. Its findings are no verdict on a change then (hgl-ai#8350).
+    pub outdated: Option<String>,
     /// What the steps of the build met.
     pub met: Mutex<Vec<Fault>>,
 }
@@ -138,6 +144,46 @@ pub(super) enum Compared {
 }
 
 impl StepContext<'_> {
+    /// Name the program at the end of a built-in check's log, where a reader of a failure
+    /// looks. A check that left no log gets none.
+    pub(super) fn name_judge(&self, step: &Step, log: &Path) {
+        let Some(main) = self.opts.main.as_ref() else {
+            return;
+        };
+        if !crate::lane::reserved_check(step) {
+            return;
+        }
+        let behind = main.outdated.as_ref().map(|newest| {
+            format!(", not known to be of the version of main, units/checks at {newest:.12}")
+        });
+        let line = format!("\njudged by {}{}\n", main.judge, behind.unwrap_or_default());
+        let file = std::fs::OpenOptions::new().append(true).open(log);
+        match file.and_then(|mut file| file.write_all(line.as_bytes())) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(step = %step.name, error = %e, "cannot name the checks program");
+            }
+            _ => {}
+        }
+    }
+
+    /// Why the findings of this step are no verdict on the change: the program that judged
+    /// can be older than the rules of main.
+    pub(super) fn outdated(&self, step: &Step, done: &StepSummary) -> Option<String> {
+        let main = self.opts.main.as_ref()?;
+        let newest = main.outdated.as_ref()?;
+        let found = crate::lane::reserved_check(step)
+            && done.status == StepStatus::Fail
+            && done.exit == Some(FOUND)
+            && done.limit.is_none();
+        found.then(|| {
+            format!(
+                "no verdict on the change: {} judged, and main has units/checks at \
+                 {newest:.12}. Update the checks program of this host",
+                main.judge
+            )
+        })
+    }
+
     pub(super) fn of_main(
         &self,
         step: &Step,

@@ -1092,7 +1092,8 @@ async fn the_remote_commands_of_a_gate_do_not_grow_with_its_group() {
         [home.commands(&tip), home.commands(&tip)]
     });
     // The first gate also reads the unit's recipe.
-    assert_eq!(counts, [[32, 26], [31, 26]]);
+    // Each asks once for the versions of the checks program on main (hgl-ai#8350).
+    assert_eq!(counts, [[33, 27], [32, 27]]);
 }
 
 /// A member may not change another unit, whatever the other members are of.

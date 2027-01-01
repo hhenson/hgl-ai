@@ -1517,6 +1517,67 @@ fn the_findings_of_a_retry_are_compared_with_main_too() {
     }
 }
 
+/// hgl-ai#8350: a program that main has passed by gives no verdict on a change. One of main
+/// does, and the log of the step names either.
+#[test]
+fn the_findings_of_an_outdated_program_fail_no_change() {
+    let report = |at: &str, rules: &[&str]| {
+        let found = |rule: &&str| serde_json::json!({"rule":rule,"file":"f","message":"m"});
+        let found: Vec<_> = rules.iter().map(found).collect();
+        format!("at {at}\n{}\n", serde_json::json!({"findings":found}))
+    };
+    let newest = "b".repeat(40);
+    // The step, its exit, whether main has all that it finds, and if the program is outdated.
+    for (name, exit, of_main, outdated, status) in [
+        ("checks-units", 3, false, true, StepStatus::NotRun),
+        ("checks-units", 3, false, false, StepStatus::Fail),
+        ("checks-change", 3, false, true, StepStatus::NotRun),
+        // A fault of main is one by any program.
+        ("checks-units", 3, true, true, StepStatus::Pass),
+        ("checks-units", 0, false, true, StepStatus::Pass),
+        // It did not judge, or is no built-in check.
+        ("checks-units", 1, false, true, StepStatus::Fail),
+        ("unit", 3, false, true, StepStatus::Fail),
+    ] {
+        let mut build = Build::new(&[(name, &[])]);
+        build.opts.main = Some(std::sync::Arc::new(super::known::Main {
+            commit: "older".into(),
+            judge: "checks aaaaaaaaaaaa of build x".into(),
+            outdated: outdated.then(|| newest.clone()),
+            ..Default::default()
+        }));
+        let main_has: &[&str] = if of_main { &["old", "new"] } else { &["old"] };
+        let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+            let both = report("tree", &["old", "new"]) + &report("older", main_has);
+            std::fs::write(log, both).unwrap();
+            let compares = step.name.ends_with("@main");
+            StepRun {
+                exit: Some(if compares { 0 } else { exit }),
+                ..Default::default()
+            }
+        });
+        let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+        let step = &s.steps[0];
+        let case = format!("{name} {exit} {of_main} {outdated}");
+        assert_eq!(step.status, status, "{case}");
+        let why = step.reason.as_deref().unwrap_or_default();
+        let named = why.contains("aaaaaaaaaaaa") && why.contains(&newest[..12]);
+        assert_eq!(named, status == StepStatus::NotRun, "{case}: {why}");
+        if status == StepStatus::NotRun {
+            assert_eq!(s.status, BuildStatus::NotRun, "{case}");
+        }
+        let log = std::fs::read_to_string(build.opts.log_dir.join(format!("{name}.log"))).unwrap();
+        let last = log.lines().last().unwrap();
+        let judged = last.starts_with("judged by checks aaaaaaaaaaaa of build x");
+        assert_eq!(judged, name != "unit", "{case}: {last}");
+        assert_eq!(
+            judged && last.contains(&newest[..12]),
+            judged && outdated,
+            "{case}: {last}"
+        );
+    }
+}
+
 #[test]
 fn replay_matching_tree_platform_and_step_outcomes() {
     use std::sync::atomic::{AtomicUsize, Ordering};

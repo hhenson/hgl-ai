@@ -46,18 +46,25 @@ installed `checks` knows the rules of its last update only.
 
 - **Which program:** the newest passed artifact of `units/checks` on this host whose version
   that main holds. If there is none, the installed one (`checks`, `remote.checks`).
+  The installed one also judges where the commit in the `version` of its `health` is a newer version of main than that artifact.
 - **Why not built from the tree:** the artifact was built from main and is there already, and
   its change passed its tests. A build of it would add a compile of the kit to the first
   build after each landing, and could fail for a reason of the host.
 - **Until the artifact of a new rule is built** the one before it judges. What that finds
-  wrongly in main fails no build, by the next rule. In a file of the change it does.
+  wrongly in main fails no build, by the next rule.
+- **An outdated program** (#8350) is one that is not known to be of the newest version of `units/checks` that main holds.
+  The installed one counts as outdated while its `version` names no commit.
+  What it finds in a change is no verdict: the step and the build end as not run, and the reason names the program and main's version.
+  A pass stays a pass, and a refusal of `checks change` before the steps stays one.
+  Past it: build the artifact of `checks` on that host, or install a program that names its commit.
+- **The log** of each built-in check ends with the program that judged, its version and, for an artifact, its build.
 - With several builders on one platform, only the one that built the artifact has it. The
   others use an older one of theirs, or the installed one.
 
 **Past a landed program that cannot judge** (it fails on every tree, so its repair and its
 revert fail too): name its version in `checks_skip` of `[builder]`, a list of commits with
 12 to 40 digits each, and restart the builder. The program before it judges then, or the
-installed one. A refusal of `checks change` names the program and its version, and `build
+installed one. An artifact before it does not count as outdated. A refusal of `checks change` names the program and its version, and `build
 list` has the artifacts of `checks`. Do so on each host that has the artifact. Remove the
 entry after the repair has landed: it only names that version. The builder never goes past
 a program by itself, since it cannot tell a fault of the program from one of the change.

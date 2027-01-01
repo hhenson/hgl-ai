@@ -16,7 +16,7 @@ const UNIT: &str = "checks";
 const PROGRAM: &str = "hgl-ai-checks";
 
 /// A passed artifact of `units/checks` whose files are here.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Landed {
     /// The commit of main that last changed the unit.
     pub version: String,
@@ -34,9 +34,60 @@ pub(super) struct Judge {
     pub name: String,
     /// It, unless it is the installed one.
     pub program: Option<Landed>,
+    /// The version that main has, unless this one is known to be that (hgl-ai#8350).
+    pub outdated: Option<String>,
+}
+
+/// The commit in a program's `version`, as the kit's `service::version` writes it.
+fn stamp(version: &str) -> Option<&str> {
+    let (_, commit) = version.strip_suffix(')')?.rsplit_once(" (")?;
+    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    (commit.len() == 12 && commit.bytes().all(hex)).then_some(commit)
+}
+
+/// Which program judges.
+#[derive(Debug, PartialEq)]
+enum Choice<'a> {
+    Landed(&'a Landed),
+    /// The installed one, by its version where it is one of main's.
+    Installed(Option<&'a str>),
+}
+
+/// The newest program by `versions`, those of main with the newest first, and the version
+/// that main has where the program is not known to be of it. `installed` gives the commit of
+/// the installed program. It is asked only where no landed one is of the newest version.
+fn choose<'a>(
+    versions: &[&'a str],
+    landed: &'a [Landed],
+    installed: impl FnOnce() -> Option<String>,
+) -> (Choice<'a>, Option<&'a str>) {
+    let Some(newest) = versions.first().copied() else {
+        return (Choice::Installed(None), None);
+    };
+    let held = versions.iter().enumerate().find_map(|(at, version)| {
+        let program = landed.iter().rfind(|l| l.version == *version)?;
+        Some((at, program))
+    });
+    if let Some((0, program)) = held {
+        return (Choice::Landed(program), None);
+    }
+    let own = installed().and_then(|commit| versions.iter().position(|v| v.starts_with(&commit)));
+    let (choice, at) = match held {
+        Some((at, program)) if own.is_none_or(|own| at <= own) => {
+            (Choice::Landed(program), Some(at))
+        }
+        _ => (Choice::Installed(own.map(|own| versions[own])), own),
+    };
+    (choice, (at != Some(0)).then_some(newest))
 }
 
 impl Lane {
+    /// Whether the operator has set this version of the program aside.
+    fn skips_checks(&self, version: &str) -> bool {
+        let skips = &self.cfg.checks_skip;
+        skips.iter().any(|skip| version.starts_with(skip.as_str()))
+    }
+
     /// The program that build `id` packed.
     fn packed_checks(&self, id: &str) -> PathBuf {
         let artifacts = self.cfg.root.join("artifacts");
@@ -46,9 +97,7 @@ impl Lane {
     /// `row` as a program that can judge, if it is one.
     pub(crate) fn landed_checks(&self, row: &Value, work: &str) -> Option<Landed> {
         let version = row["version"].as_str().unwrap_or_default();
-        let skipped = |skip: &String| version.starts_with(skip.as_str());
-        let ours =
-            row["repo"] == HOME && row["unit"] == UNIT && !self.cfg.checks_skip.iter().any(skipped);
+        let ours = row["repo"] == HOME && row["unit"] == UNIT && !self.skips_checks(version);
         (ours && crate::build::check_build_id(work).is_ok() && self.packed_checks(work).is_file())
             .then(|| {
             Some(Landed {
@@ -86,34 +135,40 @@ impl Lane {
         Ok(json!({"installed":self.installed_checks()?,"landed":landed}))
     }
 
-    /// The newest of `landed` that `main` holds, else the installed one.
+    /// The newest program that `main` holds: one of `landed`, or the installed one where it
+    /// says that it is newer. Without either, the installed one. A version that the operator
+    /// set aside counts as none, so the one before it is not outdated.
     pub(super) fn judge(&self, ws: &Workspace, main: &str, landed: &[Landed]) -> Result<Judge> {
         let dir = crate::unit::dir(UNIT);
-        let versions = match landed {
-            [] => String::new(),
-            _ => self.git(
-                &ws.src,
-                &[
-                    "log",
-                    "--first-parent",
-                    "-m",
-                    "--format=%H",
-                    main,
-                    "--",
-                    &dir,
-                ],
-            )?,
-        };
-        let held = versions
-            .lines()
-            .find_map(|version| landed.iter().rfind(|l| l.version == version));
-        let Some(program @ Landed { version, build }) = held else {
-            return Ok(Judge {
-                path: self.checks()?.to_owned(),
-                identity: self.installed_checks()?,
-                name: "the installed checks".into(),
-                program: None,
-            });
+        let versions = self.git(
+            &ws.src,
+            &[
+                "log",
+                "--first-parent",
+                "-m",
+                "--format=%H",
+                main,
+                "--",
+                &dir,
+            ],
+        )?;
+        let versions: Vec<_> = versions.lines().filter(|v| !self.skips_checks(v)).collect();
+        let (choice, newest) = choose(&versions, landed, || {
+            stamp(&self.installed_version()?).map(String::from)
+        });
+        let outdated = newest.map(String::from);
+        let program @ Landed { version, build } = match choice {
+            Choice::Landed(program) => program,
+            Choice::Installed(version) => {
+                let version = version.map(|v| format!(" {v:.12}")).unwrap_or_default();
+                return Ok(Judge {
+                    path: self.checks()?.to_owned(),
+                    identity: self.installed_checks()?,
+                    name: format!("the installed checks{version}"),
+                    program: None,
+                    outdated,
+                });
+            }
         };
         // Beside the scratch of the steps, which can read it there and not write it.
         let file = self.packed_checks(build);
@@ -140,6 +195,7 @@ impl Lane {
             identity: json!(program),
             name: format!("checks {version:.12} of build {build}"),
             program: Some(program.clone()),
+            outdated,
         })
     }
 
@@ -194,7 +250,76 @@ impl Lane {
             changed,
             judge: judge.name,
             program: judge.program,
+            outdated: judge.outdated,
             met: Default::default(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAIN: [&str; 3] = [
+        "cccccccccccccccccccccccccccccccccccccccc",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ];
+
+    /// hgl-ai#8350: the newest program judges, wherever it is, and an older one is known.
+    #[test]
+    fn the_newest_program_judges_and_an_older_one_is_outdated() {
+        let [new, mid, old] = MAIN;
+        let of = |version: &str| Landed {
+            version: version.into(),
+            build: "b".into(),
+        };
+        let own = |version| Choice::Installed(Some(version));
+        // The landed programs here, the installed one, who judges, and what main has instead.
+        for (landed, installed, judge, outdated) in [
+            (vec![], None, Choice::Installed(None), Some(new)),
+            (
+                vec![],
+                Some("dddddddddddd"),
+                Choice::Installed(None),
+                Some(new),
+            ),
+            (vec![], Some(&mid[..12]), own(mid), Some(new)),
+            (vec![], Some(&new[..12]), own(new), None),
+            (vec![of(old)], None, Choice::Landed(&of(old)), Some(new)),
+            (vec![of(old)], Some(&mid[..12]), own(mid), Some(new)),
+            (vec![of(old)], Some(&new[..12]), own(new), None),
+            (
+                vec![of(mid)],
+                Some(&old[..12]),
+                Choice::Landed(&of(mid)),
+                Some(new),
+            ),
+            (
+                vec![of(mid)],
+                Some(&mid[..12]),
+                Choice::Landed(&of(mid)),
+                Some(new),
+            ),
+        ] {
+            let chosen = choose(&MAIN, &landed, || installed.map(String::from));
+            assert_eq!(chosen, (judge, outdated), "{landed:?} {installed:?}");
+        }
+        // The installed one is not asked where a landed one is of the newest version.
+        let landed = [of(new), of(old)];
+        let chosen = choose(&MAIN, &landed, || panic!("asked"));
+        assert_eq!(chosen, (Choice::Landed(&landed[0]), None));
+        // A main without the unit has no version to be behind.
+        let chosen = choose(&[], &landed, || panic!("asked"));
+        assert_eq!(chosen, (Choice::Installed(None), None));
+    }
+
+    #[test]
+    fn the_commit_is_read_as_the_kit_writes_it() {
+        let written = hgl_ai_kit::service::version("0.1.0", Some(MAIN[0]));
+        assert_eq!(stamp(&written), Some(&MAIN[0][..12]));
+        for none in ["0.1.0", "0.1.0 (dev)", "0.1.0 (CCCCCCCCCCCC)", ""] {
+            assert_eq!(stamp(none), None, "{none}");
+        }
     }
 }

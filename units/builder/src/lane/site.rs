@@ -170,6 +170,24 @@ impl Lane {
         }
     }
 
+    /// What the installed checks program says its version is, if it does.
+    pub(super) fn installed_version(&self) -> Option<String> {
+        #[cfg(test)]
+        if self.cfg.script.is_some() {
+            return None;
+        }
+        let checks = self.checks().ok()?;
+        if let Some(ssh) = &self.ssh {
+            return ssh.version(checks);
+        }
+        let mut command = Command::new(checks);
+        command.args(["health", "--json"]);
+        let launcher = self.exec.unit_launcher()?;
+        let out = launcher.unit_output("checks", &[], &mut command).ok()?;
+        let health: Value = serde_json::from_slice(&out.stdout).ok()?;
+        Some(health["version"].as_str()?.to_owned())
+    }
+
     pub(super) fn logs(&self, ws: &Workspace, id: &str, task: bool) -> Result<PathBuf> {
         if task && self.ssh.is_none() {
             Ok(Path::new(&ws.src)

@@ -356,7 +356,34 @@ impl StepContext<'_> {
         }
     }
 
+    /// Run the step and, where it fails, its retry. What an outdated checks program finds
+    /// ends the step as not run (hgl-ai#8350).
     pub fn execute(
+        &self,
+        step: &Step,
+        spec: StepSpec,
+        st: StepSummary,
+        cancel: &Cancel,
+        retrying: impl FnOnce(),
+    ) -> Completion {
+        let mut done = self.attempts(step, spec, st, cancel, retrying);
+        if let Some(why) = self.outdated(step, &done.summary) {
+            done.summary.status = StepStatus::NotRun;
+            let own = done.summary.reason.take();
+            let all: Vec<_> = [Some(why), own].into_iter().flatten().collect();
+            done.summary.reason = Some(all.join("; "));
+        }
+        done
+    }
+
+    fn attempt(&self, step: &Step, spec: &StepSpec, cancel: &Cancel) -> StepRun {
+        let log = self.log(step);
+        let run = self.exec.run_step(self.ws, spec, &log, cancel);
+        self.name_judge(step, &log);
+        run
+    }
+
+    fn attempts(
         &self,
         step: &Step,
         spec: StepSpec,
@@ -367,7 +394,7 @@ impl StepContext<'_> {
         let cancel = &cancel.for_worker(self.build_stop);
         let build_stopped = || self.build_stop.is_cancelled();
         let mut versions = BTreeSet::new();
-        let run = self.exec.run_step(self.ws, &spec, &self.log(step), cancel);
+        let run = self.attempt(step, &spec, cancel);
         let mut first = self.finish(step, &spec, st.clone(), cancel, &mut versions, run);
         if first.summary.status != StepStatus::Fail
             || first.summary.limit.is_some()
@@ -422,8 +449,7 @@ impl StepContext<'_> {
                 ..Default::default()
             }
         } else {
-            self.exec
-                .run_step(self.ws, &retry_spec, &self.log(step), cancel)
+            self.attempt(step, &retry_spec, cancel)
         };
         let lost = run.unreachable && run.launched.is_none();
         let refused = run

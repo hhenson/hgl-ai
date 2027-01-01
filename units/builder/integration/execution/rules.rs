@@ -161,6 +161,65 @@ async fn the_operator_can_go_past_a_landed_program_that_cannot_judge() {
     assert_eq!((&step["exit"], &step["reason"]), (&json!(0), &Value::Null));
 }
 
+/// hgl-ai#8350: this host has no program of the rules that main has. What the older one
+/// finds is no fault of the change, and once the newer one is here it is.
+#[tokio::test]
+async fn an_outdated_program_gives_no_verdict_on_a_change() {
+    let home = Home::with_old_rules().await;
+    let own = "units/demo/list.toml";
+    let older = home.land(&[(PROGRAM, "first\n")]);
+    let head = home.change(&[(own, Some("name\n"))]);
+    let log = |n| {
+        let dir = home.site.worker.lane.log_dir(&id(n)).unwrap();
+        fs::read_to_string(dir.join("checks-literals.log")).unwrap()
+    };
+    let (built, step) = home.rows("ready", &id(0), &head).await;
+    assert_eq!(built["status"], "not-run", "{built}");
+    assert_eq!(step["status"], "not-run", "{step}");
+    // No fault of the request, so it is asked for again.
+    assert_eq!(built["not_run_cause"], Value::Null, "{built}");
+    let why = built["reason"].as_str().unwrap();
+    assert!(
+        why.contains("the installed checks") && why.contains(&older[..12]),
+        "{why}"
+    );
+    assert!(
+        log(0).contains("judged by the installed checks, not known"),
+        "{}",
+        log(0)
+    );
+
+    home.built_checks(&id(1), "-").await;
+    let (built, step) = home.rows("ready", &id(2), &head).await;
+    assert_eq!(
+        (&built["status"], &step["status"]),
+        (&json!("fail"), &json!("fail"))
+    );
+    let named = format!("judged by checks {older:.12} of build {}\n", id(1));
+    assert!(log(2).ends_with(&named), "{}", log(2));
+
+    // Main moves on, and that artifact is the older one now.
+    let newest = home.land(&[(PROGRAM, "second\n")]);
+    let head = home.change(&[(own, Some("name too\n"))]);
+    let (built, _) = home.rows("ready", &id(3), &head).await;
+    assert_eq!(built["status"], "not-run", "{built}");
+    let why = built["reason"].as_str().unwrap();
+    assert!(
+        why.contains(&older[..12]) && why.contains(&newest[..12]),
+        "{why}"
+    );
+    // An installed program that says it is of main goes before it.
+    let text = format!(
+        "#!/bin/sh\nif [ \"$1\" = health ]; then echo '{{\"unit\":\"checks\",\"version\":\"1 ({newest:.12})\",\"checks\":[]}}'; exit; fi\n{}",
+        program("-")
+    );
+    install(&home.installed(), &text);
+    let (built, _) = home.rows("ready", &id(4), &head).await;
+    assert_eq!(built["status"], "fail", "{built}");
+    let named = format!("judged by the installed checks {newest:.12}\n");
+    assert!(log(4).ends_with(&named), "{}", log(4));
+}
+
 /// Later rules than those of its own main do not judge a tree.
 #[tokio::test]
 async fn a_program_that_main_does_not_hold_judges_nothing() {
