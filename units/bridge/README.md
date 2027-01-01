@@ -126,17 +126,28 @@ seat's.
 
 ### Open files of a worker
 
-- A worker that waits has one open file, its seat lock. The lock stays while its inbox is
-  open, a note or a write is not settled, or a turn or a chore runs (`Bound::loosen`).
+- A worker that waits has one open file, its seat lock. Everything here that acts for the seat
+  shares it: also a recovery, a retirement of the reader, a bind and an override.
+- The seat lock stays while its inbox is open, a turn or a chore runs, a note is not settled,
+  a write may still land, or a check of the worker is under way (`Bound::loosen`). It closes
+  once none of these is left and nobody shares it: as the worker is cleared, moves or is let
+  go at the gentle stop, and also as a failed step sets the seat aside with nothing in hand.
+  A later beat then takes it again.
 - With no turn it still protects the inbox: this bridge takes the seat's notes and writes its
   document at any moment. Without it a bridge that ends its last turns beside this one could
   take the seat for a `ready` or a `seat renew`, and both would act for it. So a wait does
-  not close it. It goes when the worker is cleared or moves, or at the gentle stop.
-- A recovery, a retirement of the reader, a bind and an override share that open file, and
-  open no second one.
-- A turn that runs adds the lock of its tree, its endpoint with the connections to it, its
-  request file and the two pipes of its command. One that waits to start has the two locks
-  alone.
+  not close it.
+- A turn admitted for a task's tree adds the lock of that tree, from its admission until its
+  command has ended, also between the tries of a start. The other turns there share it. A
+  turn with no such tree has none.
+- A command that runs adds its endpoint with the connections to it, its request file and two
+  pipes. Between the tries of a start none of these is open.
+- A result with a closing message (`last_message`) adds one temporary file for its text
+  (`role_service/output.rs`). It outlives the command: it closes once the turn's end is
+  written, and stays while that write is tried again. An empty text, or one over the limit of
+  the spool, keeps none.
+- A chore that runs a command adds its request file and one pipe, and a `roles follow` the
+  lock of its tree, until its cleanup is done.
 
 ## The gentle stop
 
