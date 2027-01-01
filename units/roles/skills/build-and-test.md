@@ -1,10 +1,11 @@
 - Compile and test with `hgl-ai roles run-build`, {way} The builder and the tester have the compiled code of the farm at hand, and no turn waits for them.
 - Make the change whole and read it through. Then ask once, with the tests that it touches. Do not ask for each line.
 - Ask with `hgl-ai roles run-build{unit} --tests A,B`. {which}A and B are names of steps in the unit's `tests.toml` that run on the platform, and a wrong name is answered with the right ones. `--platform linux|macos|windows` picks another platform. Without `--tests` it compiles and runs the checks of the build recipe alone.
+- `--steps C,D` names steps of the unit's `recipe.toml`, also beside `--tests`: for a step that only main runs (its `on` has `main` and no `pull-request`), such as one that compiles and runs its tests in the build. Of the build steps only those run then, and what they and the named tests need. A step whose `on` lacks `main` is refused. Leave the option out for the usual build.
 - Which tests: the step for changed tests where there is one, and what the issue names. For example, a unit whose `tests.toml` has the step `unit` is tested with `--tests unit`. `--times N` runs each N times, for a failure that comes and goes.
 - The answer `deferred` is no result. End the turn: the role commits and pushes your work, and asks for the build at that commit. A refused push asks for none. The build is no Ready, and nobody reviews it.
 - The result starts the next turn as a `note.build` or a `note.test`. Read its summary first: it names what failed, with the text of the failure. Where you need more, read the log of the failed step, and not the whole log.
-- One build at a time: while one has no answer, no other is asked for. The same ask at a commit that has its answer is refused: change the work or name other tests.
+- One build at a time: while one has no answer, no other is asked for. The same ask at a commit that has its answer is refused: change the work or name other steps or tests.
 - When the build and the tests that you named have passed at your head, ask for Ready.
 - The few checks that need no compiler stay in this turn, such as the format and the lists that a script checks.
 - No test writer can be started yet: `hgl-ai note send --kind write-tests` is refused at once.

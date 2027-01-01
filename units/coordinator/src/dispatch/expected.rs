@@ -541,7 +541,7 @@ pub async fn watch(
     let mut changes = None;
     let mut failed = false;
     loop {
-        tuning.refresh();
+        tuning.refresh_from(hub.as_ref()).await;
         if let Some(landing) = tuning.landing() {
             monitor.followed = landing.followed_repos();
         }

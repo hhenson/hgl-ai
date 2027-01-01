@@ -71,7 +71,7 @@ static SOURCE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static PASSED: LazyLock<Regex> = LazyLock::new(|| {
     regex(
-        r"^passed\s+(?:rejection|executable)\s|^test .+ \.\.\. ok$|^\s*\d+/\d+ Test +#\d+: .* Passed |^\S+::\S+ PASSED\b",
+        r"^passed\s+(?:rejection|executable)\s|^test .+ \.\.\. ok(?: <\d+\.\d+s>)?$|^\s*\d+/\d+ Test +#\d+: .* Passed |^\S+::\S+ PASSED\b",
     )
 });
 static NOT_RUN: LazyLock<Regex> = LazyLock::new(|| regex(r"^not run\s+(?:rejection|executable)\s"));

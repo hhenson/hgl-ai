@@ -456,18 +456,13 @@ pub(super) async fn start(
         let shutdown = bridge.bus.link.clone().expect("serving bridge");
         let sweep_bus = bridge.bus.clone();
         let sweep_data = bridge.opts.data_dir.clone();
-        let sweep_file = bridge.opts.file.clone();
+        bridge.retune();
+        let sweep_settings = bridge.shown.clone();
         let (stop_sweep, sweep_stopped) = tokio::sync::watch::channel(());
         // Dropping the sender stops the sweep between readers, even if this task is
         // aborted. The sweep still holds the seat lock through an active update.
         let sweep = tokio::spawn(async move {
-            bound::sweep_readers(
-                &sweep_bus,
-                &sweep_data,
-                sweep_file.as_deref(),
-                sweep_stopped,
-            )
-            .await;
+            bound::sweep_readers(&sweep_bus, &sweep_data, &sweep_settings, sweep_stopped).await;
         });
         let serve = async {
             let served = tokio::select! {

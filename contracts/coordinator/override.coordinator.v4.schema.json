@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.coordinator.v4 (hgl-ai#7722): the body of req.coordinator.override v4 for a designer's read. The operator names the task and the pull request with its head as read. The coordinator checks the current pull request and head before requesting the read. Common override.v2 bounds apply, including the 16384-byte encoded item limit checked by the reader.",
+  "$ref": "../common/override.v2.schema.json",
+  "required": [
+    "value"
+  ],
+  "properties": {
+    "way": {
+      "const": "step"
+    },
+    "item": {
+      "required": [
+        "repo",
+        "issue",
+        "pr",
+        "head"
+      ],
+      "properties": {
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "value": {
+      "type": "object",
+      "required": [
+        "step"
+      ],
+      "properties": {
+        "step": {
+          "const": "read"
+        },
+        "to": {
+          "enum": []
+        },
+        "seat": {
+          "enum": []
+        },
+        "host": {
+          "enum": []
+        },
+        "account": {
+          "enum": []
+        },
+        "model": {
+          "enum": []
+        },
+        "over": {
+          "enum": []
+        },
+        "carried": {
+          "enum": []
+        },
+        "wrote": {
+          "enum": []
+        },
+        "set_aside": {
+          "enum": []
+        }
+      }
+    },
+    "reason": {
+      "pattern": "\\S"
+    }
+  }
+}

@@ -250,15 +250,15 @@ function activeTask(state, reason) {
 
 /**
  * The usual duration in whole seconds for an active task's current step from
- * `doc.state.usual.<repo>`, preferring its unit's row over the repository-wide row.
+ * `doc.state.usual.<repo>`. Use the repository row unless one unit row matches.
  */
-function usualFor(docs, t, unit) {
+function usualFor(docs, t) {
   const rows = docs[USUAL + token(t.repo)]?.rows;
   if (!rows?.length) return null;
   const state = t.state;
   const same = (r) => r.state === state.name && (r.for ?? null) === (state.for ?? null);
-  const matched = (unit ? rows.find((r) => same(r) && r.unit === unit) : null)
-    ?? rows.find((r) => same(r) && !r.unit);
+  const units = rows.filter((r) => same(r) && r.unit && t.labels?.includes(`unit:${r.unit}`));
+  const matched = units.length === 1 ? units[0] : rows.find((r) => same(r) && !r.unit);
   return typeof matched?.usual_s === "number" && matched.usual_s >= 0 ? matched.usual_s : null;
 }
 
@@ -319,7 +319,7 @@ export function row(key, t, status, title = "", asked = false, locale = [], docs
   const fixed = landed && PRIORITY.test(title) ? "Fixed: " : "";
   const stopped = t.state?.for === "owner" || (labelledBlocked(t) && !busy.has(key));
   const usualSec = docs && !stopped && !t.closed_at && activeTask(stateName, state?.for)
-    ? usualFor(docs, t, area) : null;
+    ? usualFor(docs, t) : null;
   const usualMs = usualSec === null ? null : usualSec * 1000;
   // Eligibility can change without a change of state.
   const since = stateName === "QUEUED" ? null : state?.since ?? null;
@@ -1613,7 +1613,7 @@ function lines({ now = {} }) {
 
 /** Pieces of one line, each a list of `{ at, share }`: none where a figure is not known. */
 function pieces(load, { of, all }) {
-  const rows = all ? (load.history ?? []) : [];
+  const rows = all && load.history_every_s > 0 ? (load.history ?? []) : [];
   const out = [];
   let last = null;
   for (const row of rows) {
