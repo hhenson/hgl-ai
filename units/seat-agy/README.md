@@ -116,8 +116,8 @@ second end in the same millisecond is `<binding>.again-2.<end, UTC>`. Copies are
 together in `sessions/.ended/.staged` and published by one rename, so a database and its
 log stay together (#7900). The next `forget`, `where` or `usage` clears what one that was
 cut off left there; the binding still has all of it. One that is cut off just after it
-published leaves a second whole transcript. If a conversation changes while it is copied,
-nothing is published and `forget` fails. A `forget` that fails names the step
+published leaves a second whole transcript. If a conversation changes before the
+binding has lost it, `forget` fails and takes back what it published. A `forget` that fails names the step
 and can be repeated: it notes a name or id once.
 
 - `forget`, `where` and `usage` delete what ended `keep_transcripts` ago or

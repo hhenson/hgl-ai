@@ -1215,30 +1215,33 @@ fn open_conversations(dir: &Held) -> io::Result<Option<(OwnedFd, OwnedFd)>> {
 /// staged, one rename publishes them, and only then does the binding lose its own. Each
 /// of these is on the disk before the next. Cut off before the publication, this leaves
 /// the binding whole. Cut off between that and the last rename, the next forget keeps a
-/// second whole transcript. What a process that a turn left running writes while they are
-/// copied fails this, and the next forget tries again.
+/// second whole transcript.
+///
+/// A process that a turn left running can write all the while. So what the binding lost is
+/// compared with what was copied, after nothing finds it by its name any more. If they
+/// differ, both steps are undone, and the next forget tries again.
 fn keep(
     login: &Path,
     dir: &Held,
     now: DateTime<Utc>,
     mut reached: impl FnMut(Step),
 ) -> io::Result<()> {
-    use rustix::fs::{Stat, fstat, renameat};
     let Some((parent, from)) = open_conversations(dir)? else {
         return Ok(());
     };
-    let mut files = Vec::new();
-    for (name, _) in conversation_files(&from)? {
-        let file = open_to_copy(&from, &name)?;
-        files.push((name, file));
-    }
-    if files.is_empty() {
+    let found = conversation_files(&from)?;
+    if found.is_empty() {
         return Ok(());
     }
-    // What is copied, once the owner's permissions are back on all of it.
-    let mut before = Vec::new();
-    for (name, file) in &files {
-        before.push((name.clone(), fstat(file)?));
+    // The owner's permissions come back first: that changes a file's state.
+    for (name, _) in &found {
+        open_to_copy(&from, name)?;
+    }
+    let files = conversation_files(&from)?;
+    let names =
+        |files: &[(String, _)]| -> Vec<_> { files.iter().map(|(name, _)| name.clone()).collect() };
+    if names(&files) != names(&found) {
+        return Err(changed());
     }
     reached(Step::Opened);
     // The binding's directory name, which also tells keys apart that differ in case.
@@ -1249,18 +1252,16 @@ fn keep(
     transaction::remove(&staged)?;
     private_dir(&staged)?;
     let published = (|| {
-        for (name, file) in &files {
-            copy(file, &staged.join(name))?;
+        // One open at a time: a binding can have more files than a process can open.
+        for (name, stat) in &files {
+            let file = open_to_copy(&from, name)?;
+            if state(&rustix::fs::fstat(&file)?) != state(stat) {
+                return Err(changed());
+            }
+            copy(&file, &staged.join(name))?;
             reached(Step::Copied);
         }
-        // Also none that came meanwhile, as a log does.
-        let states = |files: &[(String, Stat)]| -> Vec<_> {
-            let of = files.iter().map(|(name, stat)| (name.clone(), state(stat)));
-            of.collect()
-        };
-        if states(&conversation_files(&from)?) != states(&before) {
-            return Err(changed());
-        }
+        unchanged(&from, &files)?;
         sync_dir(&staged)?;
         publish_ended(&ended, &name, now)
     })();
@@ -1273,20 +1274,67 @@ fn keep(
         }
     };
     let detached = (|| {
-        sync_dir(&ended)?;
-        // That can be new too.
-        sync_dir(ended.parent().unwrap())?;
+        // The second can be new too.
+        sync_dir(&ended)
+            .and_then(|()| sync_dir(ended.parent().unwrap()))
+            .map_err(|e| (e, true))?;
         reached(Step::Published);
-        // All at once, so that a forget that fails after this keeps none of them again.
-        let conversations = Path::new(CONVERSATIONS).file_name().unwrap();
-        let aside = format!("conversations.{}", uuid::Uuid::new_v4());
-        Ok(renameat(&parent, conversations, &parent, aside)?)
+        detach(&parent, &from, &files, || reached(Step::Detached))
     })();
-    if detached.is_err() {
-        // The binding still has all of it, and each retry would add another.
-        let _ = transaction::remove(&published);
+    match detached {
+        Ok(()) => Ok(()),
+        Err((e, whole)) => {
+            // Each retry would add another.
+            if whole {
+                let _ = transaction::remove(&published);
+            }
+            Err(e)
+        }
     }
-    detached
+}
+
+/// Take the conversations `from` out of `parent`, all at once, so that a forget that fails
+/// after this keeps none of them again. They have to be the copied `files` still, or they
+/// go back. An error comes with whether the binding has them under their name.
+fn detach(
+    parent: &OwnedFd,
+    from: &OwnedFd,
+    files: &[(String, rustix::fs::Stat)],
+    detached: impl FnOnce(),
+) -> Result<(), (io::Error, bool)> {
+    use rustix::fs::{AtFlags, fstat, renameat, statat};
+    let conversations = Path::new(CONVERSATIONS).file_name().unwrap();
+    let aside = format!("conversations.{}", uuid::Uuid::new_v4());
+    renameat(parent, conversations, parent, &aside).map_err(|e| (e.into(), true))?;
+    detached();
+    let checked = (|| {
+        let (copied, now) = (
+            fstat(from)?,
+            statat(parent, &aside, AtFlags::SYMLINK_NOFOLLOW)?,
+        );
+        // A turn can have put another directory in the place of the copied one.
+        if (copied.st_dev, copied.st_ino) != (now.st_dev, now.st_ino) {
+            return Err(changed());
+        }
+        unchanged(from, files)
+    })();
+    checked.map_err(|e| {
+        // This fails where something has the name again. Then the copies are all that a
+        // later forget would find.
+        let back = renameat(parent, &aside, parent, conversations);
+        (e, back.is_ok())
+    })
+}
+
+/// Whether the conversations in `from` are `files` still, and none came, as a log does.
+fn unchanged(from: &OwnedFd, files: &[(String, rustix::fs::Stat)]) -> io::Result<()> {
+    let now = conversation_files(from)?;
+    let same = now.len() == files.len()
+        && now
+            .iter()
+            .zip(files)
+            .all(|((a, now), (b, then))| a == b && state(now) == state(then));
+    if same { Ok(()) } else { Err(changed()) }
 }
 
 /// How far [`keep`] is, for a test that stops it there or changes a file.
@@ -1295,6 +1343,7 @@ enum Step {
     Opened,
     Copied,
     Published,
+    Detached,
 }
 
 fn changed() -> io::Error {
@@ -1645,7 +1694,7 @@ mod tests {
     #[test]
     fn a_transcript_that_changes_while_it_is_copied_is_not_published() {
         type Change = fn(&Path);
-        let cases: [(&str, Step, Change); 6] = [
+        let cases: [(&str, Step, Change); 8] = [
             ("cut short", Step::Opened, |dir| {
                 fs::write(dir.join("C1.db-wal"), "l").unwrap()
             }),
@@ -1665,6 +1714,14 @@ mod tests {
             }),
             ("a file more", Step::Copied, |dir| {
                 fs::write(dir.join("C2.db-wal"), "log").unwrap()
+            }),
+            ("longer once it is published", Step::Published, |dir| {
+                fs::write(dir.join("C1.db-wal"), "log and more").unwrap()
+            }),
+            ("another directory", Step::Published, |dir| {
+                fs::rename(dir, dir.with_file_name("moved")).unwrap();
+                fs::create_dir(dir).unwrap();
+                fs::write(dir.join("C1.db"), "another").unwrap();
             }),
         ];
         for (name, when, change) in cases {
@@ -1691,6 +1748,43 @@ mod tests {
             assert!(forget(login, &b).unwrap(), "{name}");
             assert_eq!(ended(login).len(), 1, "{name}");
         }
+    }
+
+    /// A writer that has a file open needs no name: what it adds after the binding lost
+    /// its conversations is kept too.
+    #[test]
+    fn a_write_after_the_conversations_are_detached_is_not_lost() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = worker();
+        import_as(login, b"C1\ndata").unwrap();
+        let held = prepare(login, &b).unwrap();
+        let conversations = held.join(CONVERSATIONS);
+        let file = conversations.join("C1.pb");
+        let mut writer = fs::OpenOptions::new().append(true).open(&file).unwrap();
+        let refused = keep(login, &held, at(0), |step| {
+            if step == Step::Detached {
+                assert!(!conversations.exists());
+                writer.write_all(b" and more").unwrap();
+            }
+        });
+        assert!(refused.is_err() && ended(login).is_empty());
+        assert_eq!(fs::read(&file).unwrap(), b"data and more");
+        // Where the name is taken again they cannot go back: the copies stay.
+        let refused = keep(login, &held, at(1), |step| {
+            if step == Step::Detached {
+                writer.write_all(b", late").unwrap();
+                fs::create_dir(&conversations).unwrap();
+                fs::write(conversations.join("C2.pb"), "new").unwrap();
+            }
+        });
+        assert!(refused.is_err());
+        let kept = ended(login);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(fs::read(kept[0].join("C1.pb")).unwrap(), b"data and more");
+        drop(held);
+        assert!(super::forget(login, &b, at(2)).unwrap());
+        assert_eq!(ended(login).len(), 2);
     }
 
     /// A second end in the same millisecond replaces no transcript.
