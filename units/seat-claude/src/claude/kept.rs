@@ -230,6 +230,31 @@ pub fn lock(logins: &Logins) -> Option<(PathBuf, Lock)> {
     }
 }
 
+/// Whether `path` itself carries a flag, immutable or append-only, that refuses a rename
+/// over it or, for a directory, within it.
+#[cfg(target_os = "linux")]
+fn pinned(path: &Path) -> bool {
+    use rustix::fs::{AtFlags, CWD, StatxAttributes, StatxFlags, statx};
+
+    let pins = StatxAttributes::IMMUTABLE | StatxAttributes::APPEND;
+    statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::empty())
+        .is_ok_and(|stat| stat.stx_attributes.intersects(pins))
+}
+
+#[cfg(target_os = "macos")]
+fn pinned(path: &Path) -> bool {
+    use std::os::macos::fs::MetadataExt as _;
+
+    let pins = libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND;
+    path.symlink_metadata()
+        .is_ok_and(|meta| meta.st_flags() & pins != 0)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn pinned(_path: &Path) -> bool {
+    false
+}
+
 /// Why [`lock`] and then [`write_atomic`] of `name` would fail in `dir`, a [`safe_root`], as
 /// far as that shows without making, locking or writing anything.
 pub(super) fn foresee(dir: &Path, name: &str) -> io::Result<()> {
@@ -250,8 +275,15 @@ pub(super) fn foresee(dir: &Path, name: &str) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    // A rename replaces anything but a directory.
-    match dir.join(name).symlink_metadata() {
+    let file = dir.join(name);
+    for (path, what) in [(dir, "the logins root"), (file.as_path(), "the file")] {
+        if pinned(path) {
+            let why = format!("{what} is immutable or append-only");
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+        }
+    }
+    // Else a rename replaces anything but a directory.
+    match file.symlink_metadata() {
         Ok(meta) if meta.is_dir() => Err(io::ErrorKind::IsADirectory.into()),
         _ => Ok(()),
     }

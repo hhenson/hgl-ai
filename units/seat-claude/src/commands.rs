@@ -1920,6 +1920,44 @@ mod tests {
         }
     }
 
+    /// Review of hgl-ai#8276: a saved time with a file flag cannot be replaced either. Only
+    /// macOS lets a file's owner set one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn health_foresees_a_saved_time_that_a_file_flag_pins() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        for pin in [libc::UF_IMMUTABLE, libc::UF_APPEND] {
+            let d = tempfile::tempdir().unwrap();
+            let home = d.path().canonicalize().unwrap();
+            let (host, logins) = (home.join("host.toml"), home.join("logins"));
+            hgl_ai_kit::adaptor::login::private_dir(&logins).unwrap();
+            let saved = logins.join(".keep_transcripts");
+            write_private(&saved, "14d", 0o600);
+            let text = format!(
+                "[seat-claude]\nlogins = \"{}\"\nkeep_transcripts = \"0d\"\n",
+                logins.display()
+            );
+            std::fs::write(&host, text).unwrap();
+            let name = std::ffi::CString::new(saved.as_os_str().as_bytes()).unwrap();
+            // SAFETY: the name is a valid NUL-terminated path.
+            let flag = |flags| unsafe { libc::chflags(name.as_ptr(), flags) };
+
+            assert_eq!(flag(pin), 0);
+            let looked = Config::look(&host, &Default::default());
+            let loaded = Config::load(&host, &Default::default());
+            // Cleared before an assertion can fail, so that the directory can go.
+            assert_eq!(flag(0), 0);
+
+            assert_eq!(loaded.unwrap().keep_transcripts.time, None, "{pin}");
+            assert_eq!(std::fs::read_to_string(&saved).unwrap(), "14d");
+            let list = checks(looked);
+            let check = check_of(&list, "transcripts");
+            assert_eq!(check.level, hgl_ai_kit::way::Level::Warn, "{check:?}");
+            assert!(check.detail.contains("the file is immutable"), "{check:?}");
+        }
+    }
+
     fn retention_case(
         root: &Path,
         written: &str,
