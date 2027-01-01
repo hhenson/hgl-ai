@@ -35,9 +35,10 @@ pub struct Cancel(Arc<Mutex<CancelState>>, Option<Arc<Mutex<CancelState>>>);
 pub(crate) trait Launches: Send + Sync {
     /// Wait until it is known whether the run goes on, or `step` is stopped. It can take long.
     fn goes_on(&self, step: &Cancel) -> bool;
-    /// Just before a step starts, when its time already counts: only for what others do at once.
-    /// `None`: the run is over. Else it is held until the step can be stopped.
-    fn hold(&self) -> std::io::Result<Option<Box<dyn Send>>>;
+    /// Just before `step` starts. This waits only while somebody tries to end the run.
+    /// `None`: the run is over, or `step` is stopped. Else it is held until the step can be
+    /// stopped.
+    fn hold(&self, step: &Cancel) -> std::io::Result<Option<Box<dyn Send>>>;
 }
 
 #[derive(Default)]
@@ -138,7 +139,7 @@ impl Cancel {
         &self,
         start: impl FnOnce() -> Result<(T, F), E>,
     ) -> Result<Option<(T, Hook)>, E> {
-        let _held = match self.launches().map(|l| l.hold()) {
+        let _held = match self.launches().map(|l| l.hold(self)) {
             None => None,
             Some(Ok(Some(held))) => Some(held),
             Some(Ok(None)) => {

@@ -388,11 +388,15 @@ Ready from being built again. A start removes the documents of runs that are ove
   disk. A run that went back to the queue does not start.
 - All testers of a host share one lock for each task, `logs.live/.task-<digest>`, or for the
   run where it has no task. A close decision, a new assignment, an end and the save of a result
-  take it. A close decision marks the runs as closed before the task. Each end first leaves
-  `logs.live/.end-RUN`, under the lock `.launch`, which a step takes just before it starts.
-  Where that file cannot be written, nothing ends and the caller is told. So
+  take it. A close decision marks the runs as closed before the task. So
   after any of these no step of the run starts and no pass is saved, also once the task is open
   again. A step that waits for the memory of the host is in the way of no end.
+- Just before a step starts, it takes the lock `logs.live/.launch-RUN`. An end holds that while
+  it leaves the file `.end-RUN` and writes to the hub. Where the file is there, the step asks
+  the hub whether the run goes on. So an end that the hub refused, or that was cut short, stops
+  no step. Where the file cannot be written, the end of this run is not written to the hub, and
+  the caller is told. A close decision can have ended other runs of its task by then. It is
+  given again.
 - Where the document cannot be written, `cancel` is accepted all the same, and the new tester
   or the next one tries again until the old one hears of it.
 - After it gave the work up, the old tester asks the hub before each step whether the run goes

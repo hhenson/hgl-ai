@@ -810,12 +810,15 @@ impl Ends {
     }
     /// What the kit gets for `override end`.
     async fn way(&self) -> Option<WayOutcome> {
+        self.way_by(self.site.h.clone()).await
+    }
+    async fn way_by(&self, hub: Bus) -> Option<WayOutcome> {
         let m = self.end();
         let ov: Override = serde_json::from_value(m.body.clone()).unwrap();
         let tester = Tester::new(Contracts::built().unwrap(), self.new.clone());
         let ctx = Ctx {
             unit: "tester".into(),
-            hub: self.site.h.clone(),
+            hub,
         };
         tester.way_or_later(&ctx, &m, &ov).await
     }
@@ -868,6 +871,24 @@ impl Ends {
     async fn launches(&self) -> bool {
         let run = self.run().await;
         self.old.may_start(self.h(), &run, &self.cancel).await
+    }
+    /// The start of a step that has looked at the hub before. Whether it does start.
+    fn launch(&self, run: &Value) -> tokio::task::JoinHandle<bool> {
+        let cancel = Cancel::default();
+        let h = &self.site.h;
+        self.old.guard_launches(h, run, &cancel).unwrap();
+        tokio::task::spawn_blocking(move || {
+            let started = cancel.launch(|| Ok::<_, ()>(((), || {}))).unwrap();
+            assert_eq!(started.is_none(), cancel.is_cancelled());
+            started.is_some()
+        })
+    }
+    async fn starts(&self) -> bool {
+        self.launch(&self.run().await).await.unwrap()
+    }
+    /// The lock of the steps of the run, if nobody has it.
+    fn launch_lock(&self) -> Option<FileLock> {
+        FileLock::try_lock(&self.old.launch_file(RUN)).unwrap()
     }
     async fn is_over(&self, by: By) {
         let run = self.run().await;
@@ -985,7 +1006,7 @@ async fn no_step_starts_after_an_end() {
 #[tokio::test(start_paused = true)]
 async fn a_closure_waits_for_a_step_that_is_starting() {
     let ends = Ends::handed_over().await;
-    let starting = ends.old.hold_launch(RUN).unwrap();
+    let starting = ends.launch_lock();
     assert!(starting.is_some());
     {
         let mut close = std::pin::pin!(ends.close());
@@ -996,7 +1017,7 @@ async fn a_closure_waits_for_a_step_that_is_starting() {
         close.await;
         assert!(closing::is_closed(ends.h(), &t).await.unwrap());
     }
-    assert!(ends.old.hold_launch(RUN).unwrap().is_none());
+    assert!(!ends.starts().await);
     cancelled(&ends.cancel).await;
     ends.stop().await;
 }
@@ -1092,8 +1113,9 @@ async fn the_fence_is_one_for_each_task_and_leaves_no_file() {
     let held = old.fence_run(&of(7)).await.unwrap();
     std::fs::write(dir.join(".task-00"), b"").unwrap();
     std::fs::write(dir.join(format!(".end-{RUN}")), b"").unwrap();
+    std::fs::write(old.launch_file(RUN), b"").unwrap();
     ends::sweep(dir, &BTreeSet::from([RUN.to_owned()])).unwrap();
-    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 3);
     ends::sweep(dir, &BTreeSet::new()).unwrap();
     assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
     drop(held);
@@ -1116,25 +1138,21 @@ async fn an_end_while_cap_waits_for_memory_is_answered_and_keeps_the_step_from_s
         ends.tell(by).await;
         // The watch has the cancel of the run itself, and here none reached the step.
         assert!(!run.is_cancelled());
-        let started = step.launch(|| Ok::<_, ()>(((), || {}))).unwrap();
-        assert!(started.is_none(), "{by:?}");
+        let launch = move || step.launch(|| Ok::<_, ()>(((), || {}))).unwrap().is_some();
+        let started = tokio::task::spawn_blocking(launch).await.unwrap();
+        assert!(!started, "{by:?}");
         assert!(run.is_cancelled());
         ends.pass().await;
         ends.is_over(by).await;
-        assert!(
-            !ends
-                .old
-                .lane
-                .live
-                .dir()
-                .join(format!(".end-{RUN}"))
-                .exists()
-        );
+        for file in [".end-", ".launch-"] {
+            let file = ends.old.lane.live.dir().join(format!("{file}{RUN}"));
+            assert!(!file.exists());
+        }
         ends.stop().await;
     }
 }
 
-/// The launch itself asks nothing of the hub, as the time of the step counts by then.
+/// The launch itself asks nothing of the hub where nobody wants to end the run.
 #[tokio::test(start_paused = true)]
 async fn a_step_that_was_let_through_starts_without_the_hub() {
     let ends = Ends::handed_over().await;
@@ -1200,13 +1218,13 @@ async fn no_step_starts_from_before_the_end_is_on_the_hub() {
         let mark = ends.site.p.hub.gate(&format!("put:{}", key(RUN)));
         tokio::join!(ends.tell(by), async {
             mark.reached().await;
-            // A tester that dies here leaves this, and the end is given again.
             let run = ends.run().await;
             assert!(run["ending"].is_null() && run["closed"].is_null());
-            assert!(ends.old.hold_launch(RUN).unwrap().is_none(), "{by:?}");
+            // A step would wait here for what the hub says.
+            assert!(ends.launch_lock().is_none(), "{by:?}");
             mark.open();
         });
-        assert!(ends.old.hold_launch(RUN).unwrap().is_none());
+        assert!(!ends.starts().await, "{by:?}");
         assert!(!ends.cancel.is_cancelled());
         ends.pass().await;
         ends.is_over(by).await;
@@ -1238,14 +1256,115 @@ async fn an_end_that_cannot_stop_the_steps_changes_nothing() {
         }
         assert_eq!(ends.run().await, before, "{by:?}");
         assert!(!ends.asked().await);
-        assert!(ends.old.hold_launch(RUN).unwrap().is_some());
+        assert!(ends.starts().await);
 
         std::fs::remove_file(&file).unwrap();
         ends.tell(by).await;
-        assert!(ends.old.hold_launch(RUN).unwrap().is_none());
+        assert!(!ends.starts().await);
         cancelled(&ends.cancel).await;
         ends.pass().await;
         ends.is_over(by).await;
+        ends.stop().await;
+    }
+}
+
+/// The hub refuses the end once the steps were told to ask, or the new tester dies there. A
+/// step that starts meanwhile, or later, is not stopped by it.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_is_not_on_the_hub_stops_no_step() {
+    for by in ALL {
+        for refused in [true, false] {
+            let mut ends = Ends::handed_over().await;
+            // One that can read everything, and write what comes before the end alone.
+            let hub = ends.site.p.connect("lander");
+            let before = "doc.tester.override-before.>";
+            ends.site.p.hub.grant("lander", before);
+            let run = ends.run().await;
+            let mark = ends.site.p.hub.gate(&format!("put:{}", key(RUN)));
+            let closure = ends.closure();
+            let launch = {
+                let mut end = std::pin::pin!(async {
+                    match by {
+                        By::Cancel => ends.new.cancel_beside(hub.as_ref(), &run).await.is_err(),
+                        By::Closure => ends.new.handle(hub.as_ref(), &closure).await.is_err(),
+                        By::End => {
+                            let way = ends.way_by(hub.clone()).await;
+                            matches!(way, Some(WayOutcome::Refused(_)))
+                        }
+                    }
+                });
+                tokio::select! {
+                    _ = &mut end => panic!("the hub has not answered"),
+                    () = mark.reached() => {}
+                }
+                let launch = ends.launch(&run);
+                if refused {
+                    mark.open();
+                    assert!(end.await, "{by:?}");
+                }
+                launch
+            };
+            assert!(launch.await.unwrap(), "{by:?}");
+            assert!(ends.starts().await);
+            assert_eq!(ends.run().await, run);
+            assert!(!ends.cancel.is_cancelled());
+
+            ends.tell(by).await;
+            assert!(!ends.starts().await);
+            ends.pass().await;
+            ends.is_over(by).await;
+            ends.stop().await;
+        }
+    }
+}
+
+/// An end that got no answer is tried again, which needs the lock of the steps.
+#[tokio::test(start_paused = true)]
+async fn a_step_that_cannot_ask_the_hub_waits_without_the_lock() {
+    let ends = Ends::handed_over().await;
+    let run = get(ends.h(), RUN).await.unwrap();
+    std::fs::write(ends.old.lane.live.dir().join(format!(".end-{RUN}")), b"").unwrap();
+    let read = || ends.site.p.hub.gate(&format!("get:{}", key(RUN)));
+    let first = read();
+    // This read fails, as where the hub is away, and the next one does not.
+    ends.h().doc_delete(&run.name, run.revision).await.unwrap();
+    let launch = ends.launch(&run.value);
+    first.reached().await;
+    assert!(ends.launch_lock().is_none());
+    ends.h().doc_create(&run.name, run.value).await.unwrap();
+    let second = read();
+    first.open();
+    second.reached().await;
+    assert!(ends.launch_lock().is_some());
+    second.open();
+    assert!(launch.await.unwrap());
+    ends.stop().await;
+}
+
+/// The hub can still have the first write of the document, which got no answer. It refuses
+/// that once the name was written again and removed, so the retry does both in any case.
+#[tokio::test(start_paused = true)]
+async fn a_wake_without_an_answer_is_settled_after_the_run_is_over() {
+    for lands in [true, false] {
+        let mut ends = Ends::handed_over().await;
+        let name = format!("doc.tester.end.{RUN}");
+        ends.site.p.hub.cut(&name, 0);
+        ends.tell(By::Cancel).await;
+        ends.pass().await;
+        ends.is_over(By::Cancel).await;
+        let again = ends.site.p.hub.gate(&format!("create:{name}"));
+        let mut docs = ends.site.watch(&name).await;
+        ends.site.p.clock.advance(chrono::Duration::seconds(1));
+        again.reached().await;
+        if lands {
+            let first = json!({"id":RUN,"by":"cancel"});
+            ends.h().doc_create(&name, first).await.unwrap();
+        }
+        again.open();
+        while !docs.next().await.unwrap().unwrap().is_deleted() {}
+        assert!(!ends.asked().await);
+        let writes = ends.site.p.hub.writes();
+        assert_eq!(writes.iter().filter(|w| w.name == name).count(), 1);
         ends.stop().await;
     }
 }
