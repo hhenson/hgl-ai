@@ -128,7 +128,7 @@ fn raising_the_soft_limit_preserves_the_hard_limit_and_is_idempotent() {
     assert_eq!(limits().unwrap(), given);
 }
 
-/// As launchd starts a service: a soft limit of 256.
+/// As launchd starts a service: a soft limit of 256, or less where the host allows no more.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn a_service_raises_its_soft_limit_as_it_starts() {
     use hgl_ai_kit::hub::memory::MemoryHub;
@@ -139,7 +139,7 @@ fn a_service_raises_its_soft_limit_as_it_starts() {
 
     let initial = limits().unwrap();
     let given = Limits {
-        soft: 256,
+        soft: (initial.hard / 2).min(256),
         ..initial
     };
     set(given).unwrap();
@@ -163,6 +163,6 @@ fn a_service_raises_its_soft_limit_as_it_starts() {
     // macOS may allow a process fewer.
     #[cfg(target_os = "linux")]
     assert_eq!(after.soft, SERVICE.min(given.hard));
-    assert_eq!(raise_to(after, 256).unwrap(), None);
+    assert_eq!(raise_to(after, given.soft).unwrap(), None);
     assert_eq!(limits().unwrap(), after);
 }

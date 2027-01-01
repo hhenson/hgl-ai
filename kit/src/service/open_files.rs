@@ -4,11 +4,18 @@
 
 use crate::way::Check;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const NAME: &str = "open-files";
 
 /// Why the limit could not be raised, where it could not.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone)]
 pub(super) struct OpenFiles(Option<String>);
+
+/// No such limit is known here.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[derive(Clone)]
+pub(super) struct OpenFiles;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl OpenFiles {
@@ -35,17 +42,22 @@ impl OpenFiles {
     }
 
     fn of(&self, limit: std::io::Result<libc::rlim_t>) -> Check {
-        let limit = match limit {
-            Ok(libc::RLIM_INFINITY) => "no limit on open files".to_owned(),
-            Ok(limit) => format!("at most {limit} open files"),
-            Err(e) => format!("the limit on open files is not known: {e}"),
+        let (known, limit) = match limit {
+            Ok(libc::RLIM_INFINITY) => (true, "no limit on open files".to_owned()),
+            Ok(limit) => (true, format!("at most {limit} open files")),
+            Err(e) => (false, format!("the limit on open files is not known: {e}")),
         };
         match &self.0 {
-            None => Check::ok(NAME, limit),
             Some(why) => Check::warn(
                 NAME,
                 format!("{limit}; it could not be raised: {why}"),
                 "raise the soft limit on open files where the service is defined, and restart it",
+            ),
+            None if known => Check::ok(NAME, limit),
+            None => Check::warn(
+                NAME,
+                limit,
+                "ask again; if it stays, see why this host refuses getrlimit",
             ),
         }
     }
@@ -54,7 +66,7 @@ impl OpenFiles {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl OpenFiles {
     pub(super) fn raise() -> Self {
-        Self(None)
+        Self
     }
 
     pub(super) fn check(&self) -> Option<Check> {
@@ -68,7 +80,7 @@ mod tests {
     use crate::way::Level;
 
     #[test]
-    fn health_has_the_limit_in_force_and_warns_where_the_raise_failed() {
+    fn health_has_the_limit_in_force_and_warns_where_the_raise_or_the_read_failed() {
         let check = OpenFiles(None).of(Ok(65_536));
         assert_eq!((check.name.as_str(), check.level), (NAME, Level::Ok));
         assert_eq!(check.detail, "at most 65536 open files");
@@ -81,5 +93,10 @@ mod tests {
             check.detail,
             "at most 256 open files; it could not be raised: not permitted"
         );
+
+        let unread = std::io::Error::from_raw_os_error(libc::EPERM);
+        let check = OpenFiles(None).of(Err(unread));
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.detail.contains("is not known"), "{check:?}");
     }
 }

@@ -383,11 +383,11 @@ silent_after = 3      # the default; from 2 to 100 beats
 `Service::start` first raises the process's soft limit on open files to 65,536 (`nofile::SERVICE`), since launchd gives a service 256 (hgl-ai#7997).
 Where the hard limit or, on macOS, `kern.maxfilesperproc` is lower, it takes that.
 A higher soft limit stays, and the hard limit is never changed.
-The check `open-files` of health has the limit in force, and warns where the raise failed; the service goes on.
+The check `open-files` of health has the limit in force, and warns where the raise or the read failed; the service goes on.
 
 A program that the service starts inherits the raised limit.
 A unit whose children must not have it reads `nofile::limits` before `start`, and sets that between fork and exec with `nofile::set`, as the bridge does for its turns.
-A command unit, such as `tree`, is no service: it keeps the limit of its caller.
+A command starts no `Service`, so it keeps the limit of its caller unless it calls `nofile::raise_to` itself; `tree` is to do so (hgl-ai#8044).
 Windows has no such limit, and no such check.
 
 ## Windows services
