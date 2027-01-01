@@ -203,13 +203,14 @@ A new pull request is created with these lines. On an existing one the adaptor e
 the description. Forgejo has no conditional edit, so a change that somebody makes
 between the read just before that write and the write itself is lost.
 
-**The author's words** stand in the description too, above the adaptor's marker, between `<!-- forge-ready -->` and `<!-- /forge-ready -->`.
+**The author's words** stand in the description too, above the adaptor's marker, between `<!-- forge-ready DIGEST -->` and `<!-- /forge-ready -->`. The digest is of the words and of this task's marker.
 They are the Ready's headline and the body that its author sent.
 What roles adds is left out: the first line, the paragraph on the model and the test result with all below it. So are the closing lines.
 Formatter diagnostics and merge remarks of roles that stand in the author's text or right below it are shown with it: the event does not tell them from a section of the author's.
 A later Ready replaces that part alone, also at the same head. The adaptor then reports no push.
 All else in the description stays. A Ready without such words changes nothing there, and neither does a pin updater's.
-If somebody took out one of the two lines, what stood there is theirs, and the words are put above the marker again. Without the marker the description is left alone.
+A part is known as an earlier Ready's only while its words have that digest. In fenced code it counts only right above the marker, where somebody left a code block open. So an example that a person wrote is never replaced.
+If somebody changed the words or took out one of the two lines, what stands there is theirs. A part from before there was a digest is not known either, nor one of two equal parts. The new words are then added above the marker, and the log says so. Without the marker the description is left alone.
 Credentials and home paths are masked.
 A space of no width parts each word from the reference after it, whatever closing words the forge is set to, and the `@` from a login. So the words close no issue and notify nobody, and the references stay links.
 They are put in only as far as the whole description, what others wrote included, then has at most 60000 characters. They are cut at a paragraph for that, and a line says so.

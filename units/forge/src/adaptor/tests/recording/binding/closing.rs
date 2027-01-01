@@ -58,9 +58,9 @@ async fn ready_updates_the_generated_closing_block() {
         if said {
             // The words have tests of their own. Here they stand right above the marker.
             let body = state.pulls.last().unwrap()["body"].as_str().unwrap();
-            let (_, part) = body.split_once("<!-- forge-ready -->").unwrap();
+            let (_, part) = body.split_once("<!-- forge-ready ").unwrap();
             let (part, _) = part.split_once("<!-- /forge-ready -->").unwrap();
-            let part = format!("<!-- forge-ready -->{part}<!-- /forge-ready -->\n\n");
+            let part = format!("<!-- forge-ready {part}<!-- /forge-ready -->\n\n");
             expected_body = expected_body.replace("<!-- forge-task", &(part + "<!-- forge-task"));
         }
         assert_eq!(state.pulls.last().unwrap()["body"], expected_body);
@@ -216,8 +216,12 @@ fn says(ingress: &Ingress, id: &str, words: &str) -> Message {
     ready
 }
 
-fn part(words: &str) -> String {
-    format!("<!-- forge-ready -->\n{words}\n<!-- /forge-ready -->\n\n<!-- forge-task-")
+/// The words as they stand above the marker of `body`, up to the marker's own id.
+fn part(body: &str, words: &str) -> String {
+    let (_, marker) = body.rsplit_once("<!-- forge-task-").unwrap();
+    let (marker, _) = marker.split_once(" -->").unwrap();
+    let digest = crate::fact::digest(&(marker, words));
+    format!("<!-- forge-ready {digest} -->\n{words}\n<!-- /forge-ready -->\n\n<!-- forge-task-")
 }
 
 fn description(state: &StdMutex<Forge>) -> String {
@@ -234,7 +238,7 @@ async fn a_later_ready_at_the_same_head_replaces_only_the_authors_words() {
     let first = says(&ingress, "first", "- #41 done.\n\nAlso settles #41");
     assert_eq!(apply(&ingress, &first).await, Handled::Done);
     let made = description(&state);
-    let words = part("- #41 done.");
+    let words = part(&made, "- #41 done.");
     let head = format!("Closes #12\nAlso settles #41\n\n{words}");
     assert!(made.starts_with(&head), "{made}");
     assert!(state.lock().unwrap().written.is_empty());
@@ -242,7 +246,7 @@ async fn a_later_ready_at_the_same_head_replaces_only_the_authors_words() {
     // Somebody writes around them, and changes the closing lines too.
     let marker = &made[made.find("<!-- forge-task-").unwrap()..];
     let around = |words: &str| {
-        let words = part(words);
+        let words = part(&made, words);
         let words = words.strip_suffix("<!-- forge-task-").unwrap();
         format!("Closes #12, by hand\n\nAbove.\n\n{words}Between.\n\n{marker}\n\nBelow.")
     };
@@ -289,7 +293,7 @@ async fn words_whose_create_or_edit_has_no_answer_are_replaced_once_it_is_found(
         assert_eq!(matches!(answer, Handled::Stuck(_)), !lose_create);
         assert_eq!(apply(&ingress, &second).await, Handled::Done);
         let body = description(&state);
-        let words = part("Two.");
+        let words = part(&body, "Two.");
         assert!(
             body.starts_with(&format!("Closes #12\n\n{words}")),
             "{body}"
@@ -315,7 +319,7 @@ async fn a_description_without_the_marker_takes_no_words_and_holds_no_ready() {
 
 #[tokio::test(start_paused = true)]
 async fn what_somebody_wrote_beside_a_broken_part_stays() {
-    for broken in ["<!-- forge-ready -->\n", "<!-- /forge-ready -->\n"] {
+    for first_line in [true, false] {
         let (bus, _) = MemoryHub::scripted();
         let state = Arc::new(StdMutex::new(Forge::default()));
         let ingress = start(&bus, &state);
@@ -323,13 +327,18 @@ async fn what_somebody_wrote_beside_a_broken_part_stays() {
         assert_eq!(apply(&ingress, &first).await, Handled::Done);
         let body = description(&state);
         let (above, marker) = body.split_once("\n\n<!-- forge-task-").unwrap();
-        let above = format!("{above}\n").replace(broken, "") + "\nBy hand.\n\n";
+        let begins = above.lines().find(|l| l.starts_with("<!-- forge-ready "));
+        let broken = match first_line {
+            true => format!("{}\n", begins.unwrap()),
+            false => "<!-- /forge-ready -->\n".to_owned(),
+        };
+        let above = format!("{above}\n").replace(&broken, "") + "\nBy hand.\n\n";
         state.lock().unwrap().pulls.last_mut().unwrap()["body"] =
             json!(format!("{above}<!-- forge-task-{marker}"));
         for (id, words) in [("second", "Two."), ("third", "Three."), ("last", "Four.")] {
             let ready = says(&ingress, id, words);
             assert_eq!(apply(&ingress, &ready).await, Handled::Done);
-            let expected = format!("{above}{}{marker}", part(words));
+            let expected = format!("{above}{}{marker}", part(&body, words));
             assert_eq!(description(&state), expected, "{broken}{id}");
         }
     }

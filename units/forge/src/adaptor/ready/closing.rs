@@ -61,6 +61,11 @@ impl<'a> Scan<'a> {
         true
     }
 
+    /// Whether the next line stands in a code block.
+    pub(super) fn fenced(&self) -> bool {
+        self.fence.is_some()
+    }
+
     /// The line that ends the code block that is open.
     pub(super) fn close(&self) -> Option<String> {
         let (mark, width, indent) = self.fence?;
