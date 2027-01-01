@@ -468,11 +468,7 @@ impl Lane {
                     &expected,
                     of_life(json!({"task":task,"user":user,"purpose":purpose,"at":head})),
                 )?
-            } else if purpose == "custom"
-                && record["asked"]["request"]["env"]["about"]["head"]
-                    .as_str()
-                    .is_some_and(|p| p != head)
-            {
+            } else if probes(record) {
                 expected.push_str("=test");
                 self.change_tree(
                     "copy",
@@ -574,6 +570,22 @@ impl Lane {
         self.prepare_tree(&ws.build, &ws.tmp)?;
         Ok(ws)
     }
+}
+
+/// Whether the custom build `record` is of a commit on top of the task's, which has a copy.
+fn probes(record: &Value) -> bool {
+    let of = &record["asked"]["request"]["env"]["about"]["head"];
+    record["purpose"] == "custom" && of.is_string() && *of != record["head"]
+}
+
+/// Whether what the build `record` compiled is where the next one of the task's own checkout
+/// looks for it: it had neither a copy of that checkout nor an output directory of its own.
+pub(crate) fn warms_task(record: &Value) -> bool {
+    request::asked_body(&record["asked"])["tree"].is_null()
+        && !probes(record)
+        // A merge beside the author's tree is in a copy.
+        && record["gate_place"] != false
+        && !gates::cold(record)
 }
 
 /// Whether tree's `holder` is a valid user other than the build `owner`

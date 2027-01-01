@@ -16,6 +16,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::built;
+use crate::contract_check::{MAX_DEPTH, compare, same, schema_at};
 
 /// The words a schema may use.
 pub const WORDS: &[&str] = &[
@@ -326,7 +327,7 @@ impl Schemas {
                 at.to_owned()
             }
         };
-        if depth > 64 {
+        if depth > MAX_DEPTH {
             errors.push(format!("{}: $ref too deep", place()));
             return;
         }
@@ -448,46 +449,6 @@ impl Schemas {
     }
 }
 
-/// Two JSON numbers in order, exactly: an integer against a float too.
-fn compare(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
-    use std::cmp::Ordering::{Equal, Greater, Less};
-    let int = |v: &Value| {
-        v.as_i64()
-            .map(i128::from)
-            .or_else(|| v.as_u64().map(i128::from))
-    };
-    // An integer against a float, by the float's floor, which is exact in i128.
-    let against = |x: i128, f: f64| match f {
-        f if f.is_nan() => None,
-        f if f >= 2f64.powi(126) => Some(Less),
-        f if f < -(2f64.powi(126)) => Some(Greater),
-        f => match x.cmp(&(f.floor() as i128)) {
-            Equal if f > f.floor() => Some(Less),
-            o => Some(o),
-        },
-    };
-    match (int(a), int(b)) {
-        (Some(x), Some(y)) => Some(x.cmp(&y)),
-        (Some(x), None) => against(x, b.as_f64()?),
-        (None, Some(y)) => against(y, a.as_f64()?).map(std::cmp::Ordering::reverse),
-        _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
-    }
-}
-
-/// JSON equality, with numbers equal by value: `1` is `1.0`.
-fn same(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Number(_), Value::Number(_)) => compare(a, b) == Some(std::cmp::Ordering::Equal),
-        (Value::Array(x), Value::Array(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same(a, b))
-        }
-        (Value::Object(x), Value::Object(y)) => {
-            x.len() == y.len() && x.iter().all(|(k, a)| y.get(k).is_some_and(|b| same(a, b)))
-        }
-        _ => a == b,
-    }
-}
-
 fn is_type(name: &str, v: &Value) -> bool {
     match name {
         "object" => v.is_object(),
@@ -499,32 +460,6 @@ fn is_type(name: &str, v: &Value) -> bool {
         "integer" => v.is_i64() || v.is_u64() || v.as_f64().is_some_and(|f| f.fract() == 0.0),
         _ => false,
     }
-}
-
-/// The schema that `pointer` names in `whole`: each step a keyword that holds a schema,
-/// or a name or an index under one that holds several; and there an object or a boolean.
-fn schema_at<'a>(whole: &'a Value, pointer: &str) -> Option<&'a Value> {
-    let mut steps = pointer.split('/').skip(1);
-    while let Some(step) = steps.next() {
-        match step {
-            "items"
-            | "additionalProperties"
-            | "not"
-            | "if"
-            | "then"
-            | "else"
-            | "contains"
-            | "propertyNames" => {}
-            "properties" | "$defs" | "definitions" | "patternProperties" | "anyOf" | "oneOf"
-            | "allOf" | "prefixItems" => {
-                steps.next()?;
-            }
-            _ => return None,
-        }
-    }
-    whole
-        .pointer(pointer)
-        .filter(|n| n.is_object() || n.is_boolean())
 }
 
 #[cfg(test)]

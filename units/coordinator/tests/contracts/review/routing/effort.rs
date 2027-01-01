@@ -525,6 +525,63 @@ async fn a_cut_repeat_sends_nothing_to_a_superseded_binding() {
     }
 }
 
+/// The start of a reviewer whose wait is over is cut before its note, and it is bound
+/// at another effort before that is taken up. Nothing else starts it, so each stop
+/// after the refusal leaves the controller to be told.
+#[tokio::test]
+async fn a_refused_start_of_a_reviewer_is_told_once_after_any_stop() {
+    let mut stopped = 0;
+    for after in 0..8 {
+        let (p, unit, ctx) = report::landed::setup_landed().await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["review"] = high_only();
+            r["mix"][0]["models"] = json!([{"model":ASTRA,"accounts":["codex-b"],"effort":"high"}]);
+        })
+        .await;
+        drop(p.answer_requests(&unit).await);
+        let ask = report::landed::wanted("rel-1", |_| ());
+        served(&p, service().request(&ctx, &ask)).await;
+        let first = asks(&p).remove(0);
+        crate::step::over(&p, &first).await;
+        let _answering = p.answer_requests(&unit).await;
+        let mut said = event("roles/evt.roles.blocked.v1.examples/ok/waits-for", 0);
+        said.env.id = "waits-1".into();
+        said.env.about = first.env.about.clone();
+        said.env.seat_parts = Some(first.env.recipient().unwrap().into());
+        said.body["waits_for"] = json!([{"issue":{"repo":"demo","issue":41}}]);
+        inject(&p, &mut said);
+        play(&ctx, &said).await;
+        let mut landed = closing::landed(0, Some(41), None);
+        landed.env.id = "landed-41".into();
+        inject(&p, &mut landed);
+        let cut = Dispatch {
+            notes: Arc::new(crate::step::CutNote(false)),
+            ..service()
+        };
+        let outcome = cut.handle(&ctx, &landed).await;
+        assert!(matches!(outcome, Handled::Stuck(_)), "{outcome:?}");
+        let key = format!("doc.bridge.seat.worker.review.demo.{}", report::landed::U);
+        rebind(&p, &key, medium()).await;
+        p.hub.cut("doc.coordinator.pool", after);
+        let outcome = service().handle(&ctx, &landed).await;
+        stopped += usize::from(outcome != Handled::Done);
+        for _ in 0..2 {
+            // A cut that no write came to is met by a later one.
+            if service().handle(&ctx, &landed).await != Handled::Done {
+                play(&ctx, &landed).await;
+            }
+        }
+        let mut told = decisions(&p, "escalate");
+        told.retain(|m| m.body["rule"] == "worker-blocked");
+        assert_eq!(told.len(), 1, "{after}");
+        let why = told[0].body["reason"].as_str().unwrap();
+        assert!(why.contains("no longer bound at the effort"), "{why}");
+        assert_eq!(asks(&p).len(), 1, "{after}");
+        assert_eq!(all(&p, "note.escalate").len(), 1, "{after}");
+    }
+    assert!(stopped > 2, "{stopped}");
+}
+
 /// The key and the seat name this task, and the document's own issue another.
 #[tokio::test]
 async fn a_document_that_names_another_task_is_waited_for() {

@@ -39,6 +39,32 @@ pub struct Assessment {
     pub bar: Option<Bar>,
 }
 
+/// A PR label can close this gap. Other errors may prevent the comparison itself.
+#[derive(Debug, Clone)]
+pub(crate) struct Shortfall {
+    pub minimum: u8,
+    pub actual: Option<u8>,
+    /// What raised the minimum, from [tier3_causes].
+    pub causes: Vec<String>,
+}
+
+impl std::fmt::Display for Shortfall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let minimum = self.minimum;
+        let said = match self.actual {
+            Some(tier) => format!("PR tier {tier} below minimum {minimum}"),
+            None => format!("missing PR tier (minimum {minimum})"),
+        };
+        // The coordinator's own tier is enough then, and is still to come.
+        if self.actual.is_none() && self.causes.is_empty() {
+            return f.write_str(&said);
+        }
+        f.write_str(&below(said, minimum, &self.causes))
+    }
+}
+
+impl std::error::Error for Shortfall {}
+
 #[derive(Deserialize)]
 struct Tier {
     review_receipt: Option<bool>,
@@ -200,22 +226,12 @@ impl Gate {
         // Git can count lines but coordinator cannot. Even a small bug stays at 2.
         let causes = tier3_causes(&risk, files, tier3_paths, labels);
         let minimum = if causes.is_empty() { 2 } else { 3 };
-        let tier = highest_tier(pr).with_context(|| {
-            let said = format!("missing PR tier (minimum {minimum})");
-            // The coordinator's own tier is enough then, and is still to come.
-            match causes.is_empty() {
-                true => said,
-                false => below(said, minimum, &causes),
-            }
+        let actual = highest_tier(pr);
+        let tier = actual.filter(|tier| *tier >= minimum).ok_or(Shortfall {
+            minimum,
+            actual,
+            causes,
         })?;
-        ensure!(
-            tier >= minimum,
-            below(
-                format!("PR tier {tier} below minimum {minimum}"),
-                minimum,
-                &causes
-            )
-        );
         let bar = (self.owner_bar
             && (self.bar == Bar::Owner
                 || self.signoff_paths.is_empty()

@@ -17,6 +17,7 @@ pub mod clock;
 pub mod command;
 pub mod command_path;
 pub mod contract;
+pub mod contract_check;
 #[cfg(any(windows, test))]
 mod drain;
 pub mod failure_log;
@@ -27,6 +28,7 @@ pub mod kept_gate;
 pub mod landing;
 pub mod lease;
 pub mod log;
+pub mod login_file;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod nofile;
 pub mod powershell;
@@ -51,9 +53,10 @@ pub use contract::{Contract, Refused};
 pub use glob::glob;
 pub use hub::HeldKeys;
 pub use hub::{
-    About, Answer, Deliveries, Delivery, Doc, Draft, Envelope, EnvelopeSeat, EventStep, Held,
-    HeldDocs, Hub, HubError, Malformed, Message, NoteInbox, Place, ReaderState, Revision,
-    Revisions, Seat, SeatKind, SendReceipt, StartBack, StreamState, key_token, read_key_token,
+    About, Answer, Deliveries, Delivery, Doc, DocRow, DocRows, Draft, Envelope, EnvelopeSeat,
+    EventStep, Held, HeldDocs, Hub, HubError, Malformed, Message, NoteInbox, Place, ReaderState,
+    Revision, Revisions, Seat, SeatKind, SendReceipt, StartBack, StreamState, UnreadDoc, key_token,
+    read_key_token,
 };
 pub use lease::{
     Lease, LeaseError, LockRecord, fenced_write, lock_acquire, lock_get, lock_take_over,

@@ -1121,13 +1121,23 @@ impl Preparer {
     }
 
     /// Take what the forge said of the issues of each repository since the last look. When to
-    /// try again what could not be taken.
+    /// try again what could not be taken. Who wants a repository meanwhile does not wait for
+    /// that: it is left to the next look there.
     pub(super) async fn take_told(&self) -> Option<Time> {
-        let _busy = self.busy.lock().await;
         let figures = self.figures();
         let mut again = None;
         for r in &self.list.releases {
-            match self.take_issues(r, &figures).await {
+            let Some(turn) = self.turns.get(&r.repo) else {
+                continue;
+            };
+            let _turn = turn.look().await;
+            let took = tokio::select! {
+                biased;
+                // Also where it was all taken: what came of it is not known here.
+                () = turn.is_wanted() => Ok(true),
+                took = self.take_issues(r, &figures) => took,
+            };
+            match took {
                 Ok(true) => self.wake(),
                 Ok(false) => {}
                 // The look says it.
