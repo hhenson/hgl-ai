@@ -165,7 +165,9 @@ pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
     {
         return false;
     }
-    let mut any = !job.generated_checks.is_empty();
+    // A fixed main always packs the pinned test inputs, even for a scripts-only pair.
+    let mut any =
+        job.purpose == crate::client::selection::Purpose::Main || !job.generated_checks.is_empty();
     let steps = steps
         .into_iter()
         .filter(|s| s.on_arch(b.arch.as_deref()))

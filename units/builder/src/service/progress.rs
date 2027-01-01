@@ -338,6 +338,7 @@ impl Worker {
                             r.as_object_mut().unwrap().remove("admission");
                         }
                         r["steps"] = json!(shown.steps);
+                        fixed::normalize(r);
                         if let Some(total) = shown.total_steps {
                             r["total_steps"] = json!(total);
                         }

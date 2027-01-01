@@ -220,11 +220,7 @@ impl Unit for Builder {
         if let Err(e) = self.check(m) {
             return Reply::refused(e.to_string());
         }
-        if matches!(
-            m.env.kind.as_str(),
-            "req.builder.artifact" | "req.builder.gate"
-        ) && m.env.reply.is_some()
-        {
+        if deferred_request(m) && m.env.reply.is_some() {
             // Serve through answer(), where a hub fault can leave the delivery unsettled.
             return Reply::accepted();
         }
@@ -239,28 +235,19 @@ impl Unit for Builder {
         m: &Message,
         reply: Reply,
     ) -> hgl_ai_kit::hub::Result<bool> {
-        let reply = if matches!(
-            m.env.kind.as_str(),
-            "req.builder.artifact" | "req.builder.gate"
-        ) && reply.state == hgl_ai_kit::State::Accepted
-        {
+        let reply = if deferred_request(m) && reply.state == hgl_ai_kit::State::Accepted {
             match self.jobs.request(ctx.hub.clone(), m).await {
                 Ok(reply) => reply,
-                Err(error) if is_away(&error) => return Ok(false),
+                Err(error) if is_away(&error) || error.is::<fixed::Verifying>() => {
+                    return Ok(false);
+                }
                 Err(error) => Reply::refused(error.to_string()),
             }
         } else {
             reply
         };
         match self.jobs.replies.answer(&ctx.hub, m, reply).await {
-            Err(HubError::Unreachable { .. })
-                if matches!(
-                    m.env.kind.as_str(),
-                    "req.builder.artifact" | "req.builder.gate"
-                ) =>
-            {
-                Ok(false)
-            }
+            Err(HubError::Unreachable { .. }) if deferred_request(m) => Ok(false),
             result => result.map(|()| true),
         }
     }
@@ -293,6 +280,13 @@ impl Unit for Builder {
     }
 }
 
+fn deferred_request(m: &Message) -> bool {
+    matches!(
+        m.env.kind.as_str(),
+        "req.builder.artifact" | "req.builder.gate"
+    ) || (m.env.kind == "req.builder.run" && m.env.v == 4)
+}
+
 #[derive(PartialEq)]
 enum Creation {
     New,
@@ -306,6 +300,7 @@ pub struct Worker {
     #[cfg(all(test, feature = "integration"))]
     missing_input: Option<Arc<tokio::sync::Barrier>>,
     admin: Arc<dyn Admin>,
+    verifying: Arc<Mutex<HashMap<String, fixed::Verification>>>,
     history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     placement_faults: Arc<Mutex<BTreeMap<&'static str, String>>>,
     retirements: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
@@ -395,6 +390,7 @@ impl Worker {
             finished: Default::default(),
             shows: Default::default(),
             admin: lane.clone(),
+            verifying: Default::default(),
             history: Default::default(),
             placement_faults: Default::default(),
             retirements: Default::default(),

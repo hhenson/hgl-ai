@@ -361,9 +361,6 @@ impl Lane {
                 latest.is_ok_and(|active| active == recipe)
             });
         let platform = self.exec.platform();
-        let main_plan = (purpose == "main")
-            .then(|| self.fixed_plan(&ws.src, unit, &recipe, reviewed.as_ref()))
-            .transpose()?;
         let decisions: Vec<_> = recipe
             .left_out
             .iter()
@@ -372,15 +369,23 @@ impl Lane {
             .collect();
         // Platform applicability belongs to the landing settings. An
         // approved target/package omission remains a step in the receipt.
-        recipe
-            .steps
-            .retain(|s| s.applies(platform) && s.on_arch(Some(&self.arch)));
         let left_out: std::collections::BTreeSet<_> = recipe
             .steps
             .iter()
+            .filter(|s| s.applies(platform) && s.on_arch(Some(&self.arch)))
             .filter(|s| omitted(&decisions, s, platform, Some(&self.arch)))
             .map(|s| s.name.clone())
             .collect();
+        let (main_plan, main_tests) = if purpose == "main" {
+            let (plan, text) =
+                self.fixed_plan(&ws.src, unit, &recipe, reviewed.as_ref(), &left_out)?;
+            (Some(plan), Some(text))
+        } else {
+            (None, None)
+        };
+        recipe
+            .steps
+            .retain(|s| s.applies(platform) && s.on_arch(Some(&self.arch)));
         let gate_plan = kept_full.then(|| {
             compile::evidence(
                 &recipe,
@@ -423,7 +428,10 @@ impl Lane {
             ))
             .into());
         }
-        ensure!(!recipe.steps.is_empty(), "no build steps for platform");
+        ensure!(
+            main_plan.is_some() || !recipe.steps.is_empty(),
+            "no build steps for platform"
+        );
         // Checks read the whole candidate tree, including other units,
         // the root lock and every contract owner. Tree IDs also cover
         // merges of independent changes to the kit.
@@ -625,6 +633,7 @@ impl Lane {
         };
         Ok(Prepared {
             main_plan,
+            main_tests,
             landed_resources,
             gate_plan,
             compile_archived,

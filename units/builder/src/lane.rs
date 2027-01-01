@@ -302,6 +302,7 @@ pub(crate) struct Unsupervised(pub Box<Summary>);
 
 pub struct Prepared {
     pub main_plan: Option<Value>,
+    pub(crate) main_tests: Option<String>,
     pub(crate) landed_resources: bool,
     /// Expected evidence from the full planner before compile-only filtering.
     pub gate_plan: Option<Value>,

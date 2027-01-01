@@ -3875,20 +3875,23 @@ async fn the_lane_passes_the_checks_proof_base_only_to_proof_compile() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn fixed_main_builds_the_requested_commit_and_reserves_one_test_plan() {
+async fn main_fixture(recipe: &str) -> Value {
     use crate::unit::HOME;
-    let site=Site::new("[[step]]\nname='compile'\nrun='true'\non=['main']\n[[step]]\nname='other'\nrun='false'\non=['nightly']").await;
+    let site = Site::new(recipe).await;
     let unit = "demo";
-    fs::write(
-        site.root
-            .path()
-            .join("task/src")
-            .join(crate::unit::path(unit, "tests.toml")),
-        format!("repo='{HOME}'\nunit='{unit}'\n[[step]]\nname='suite'\nrun='test'\non=['main']"),
-    )
-    .unwrap();
-    site.run(|_, _, _, _| Script::pass());
+    let tests = site
+        .root
+        .path()
+        .join("task/src")
+        .join(crate::unit::path(unit, "tests.toml"));
+    let original =
+        format!("repo='{HOME}'\nunit='{unit}'\n[[step]]\nname='suite'\nrun='test'\non=['main']\n");
+    fs::write(&tests, &original).unwrap();
+    let changed = original.replace("run='test'", "run='other'");
+    site.run(move |_, _, _, _| {
+        fs::write(&tests, &changed).unwrap();
+        Script::pass()
+    });
     let body = json!({"repo":HOME,"unit":unit,"purpose":"main","id":FIRST,"batch":"batch","head":HEAD,"platform":site.worker.lane.exec.platform(),"arch":site.worker.lane.arch});
     let asked = json!({"request":{"body":body,"env":{"kind":"req.builder.run","v":4,"id":"fixed","sender":"operator","reply":"_INBOX.operator.fixed","time":"20261218T163500Z","until":"20261218T164000Z"}}});
     let mut row = site.worker.initial(site.h.as_ref(), FIRST, asked);
@@ -3903,12 +3906,27 @@ async fn fixed_main_builds_the_requested_commit_and_reserves_one_test_plan() {
     site.worker.drained().await;
     assert_eq!(result["status"], "pass", "{result}");
     assert_eq!(result["checkout_sha"], HEAD);
-    assert_eq!(result["steps"][0]["status"], "pass");
-    assert_eq!(result["steps"][1]["status"], "skipped");
     assert_eq!(
         result["handoff"]["test_plan"],
         json!([{"name":"suite","status":"planned"}])
     );
+    let archive = result["steps"].as_array().unwrap().last().unwrap();
+    assert_eq!(archive["status"], "pass");
+    assert!(
+        archive["artifacts"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("artifacts/pack/tests.toml"))
+    );
+    let packed = site
+        .worker
+        .lane
+        .cfg
+        .root
+        .join("artifacts")
+        .join(FIRST)
+        .join("pack/tests.toml");
+    assert_eq!(fs::read_to_string(packed).unwrap(), original);
     let examples = crate::examples::Examples::new();
     let mut contracts = Contracts::open(&examples.roots()).unwrap();
     assert_eq!(
@@ -3923,4 +3941,52 @@ async fn fixed_main_builds_the_requested_commit_and_reserves_one_test_plan() {
     assert_eq!(site.saved(FIRST).await["handoff"], result["handoff"]);
     row["asked"]["request"]["body"]["batch"] = "other".into();
     assert!(site.worker.submit(site.h.clone(), row).await.is_err());
+    result
+}
+
+#[tokio::test(start_paused = true)]
+async fn fixed_main_builds_the_requested_commit_and_reserves_one_test_plan() {
+    let result = main_fixture(
+        r#"
+[[left_out]]
+what="package"
+package="skip"
+by="review"
+on="2026-12-01"
+why="not shipped"
+[[step]]
+name="compile"
+run="true"
+on=["main"]
+[[step]]
+name="other"
+run="false"
+on=["nightly"]
+[[step]]
+name="omitted"
+package="skip"
+run="false"
+[[step]]
+name="pack"
+platforms=["windows"]
+run="false"
+"#,
+    )
+    .await;
+    assert_eq!(result["steps"][0]["status"], "pass");
+    for index in 1..=3 {
+        assert_eq!(result["steps"][index]["status"], "skipped");
+        assert!(result["steps"][index]["reason"].is_string());
+    }
+    assert_eq!(result["steps"][3]["name"], "pack");
+    assert_eq!(result["steps"][4]["name"], "test-archive");
+}
+
+#[tokio::test(start_paused = true)]
+async fn fixed_main_packs_scripts_when_every_command_is_excluded() {
+    for filter in ["platforms=['windows']", "on=['nightly']"] {
+        let result = main_fixture(&format!("[[step]]\nname='build'\nrun='false'\n{filter}")).await;
+        assert_eq!(result["steps"][0]["status"], "skipped");
+        assert_eq!(result["steps"][1]["name"], "pack");
+    }
 }

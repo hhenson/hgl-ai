@@ -1,7 +1,53 @@
 //! The immutable admission and terminal receipt of a fixed main.
 use super::*;
+use futures::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
+
+#[derive(Debug, thiserror::Error)]
+#[error("main verification pending")]
+pub(super) struct Verifying;
+
+pub(super) struct Verification {
+    request: Value,
+    task: Shared<BoxFuture<'static, Result<String, String>>>,
+}
 
 impl Worker {
+    // Only verification runs off the serial handler. The kit redelivers the
+    // request, and that delivery alone can claim and acknowledge the build.
+    fn verified_tip(&self, m: &Message) -> Result<String> {
+        let mut checks = self.verifying.lock().unwrap();
+        let request = m.to_json();
+        if let Some(check) = checks.get(&m.env.id) {
+            ensure!(check.request == request, IdTaken);
+            let result = check.task.clone().now_or_never().context(Verifying)?;
+            checks.remove(&m.env.id);
+            return result.map_err(anyhow::Error::msg);
+        }
+        let admin = self.admin.clone();
+        let input = m.body.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            admin.main_tip(
+                field(&input, "repo")?,
+                field(&input, "unit")?,
+                field(&input, "head")?,
+                (field(&input, "platform")?, field(&input, "arch")?),
+            )
+        });
+        let task = async move {
+            handle
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
+        }
+        .boxed()
+        .shared();
+        checks.insert(m.env.id.clone(), Verification { request, task });
+        Err(Verifying.into())
+    }
+
     pub(super) async fn admit_main(&self, h: &dyn Hub, m: &Message, r: &mut Value) -> Result<()> {
         let b = &m.body;
         let id = field(b, "id")?;
@@ -10,17 +56,7 @@ impl Worker {
             check_record(&old.value)?;
             return Ok(());
         }
-        let lane = self.admin.clone();
-        let input = b.clone();
-        let tip = tokio::task::spawn_blocking(move || {
-            lane.main_tip(
-                field(&input, "repo")?,
-                field(&input, "unit")?,
-                field(&input, "head")?,
-                (field(&input, "platform")?, field(&input, "arch")?),
-            )
-        })
-        .await??;
+        let tip = self.verified_tip(m)?;
         for k in ["platform", "arch", "batch"] {
             r[k] = b[k].clone();
         }
@@ -73,6 +109,7 @@ pub(super) fn finish(r: &mut Value) {
     ] {
         r.as_object_mut().unwrap().remove(k);
     }
+    normalize(r);
     let plan = r
         .as_object_mut()
         .unwrap()
@@ -88,17 +125,6 @@ pub(super) fn finish(r: &mut Value) {
                 .position(|s| s["name"] == step["name"])
                 .map(|at| rows.remove(at));
             if step["status"] == "skipped" {
-                if step["name"] == "pack"
-                    && let Some(pack) = actual.as_ref()
-                {
-                    let mut skipped = step.clone();
-                    if let Some(files) = pack.get("artifacts") {
-                        skipped["artifacts"] = files.clone();
-                    }
-                    incomplete |= pack["status"] != "pass";
-                    ordered.push(skipped);
-                    continue;
-                }
                 incomplete |= actual.is_some_and(|s| s["status"] != "skipped");
                 ordered.push(step.clone());
             } else {
@@ -121,22 +147,51 @@ pub(super) fn finish(r: &mut Value) {
             r["reason"] = "main build failed".into();
         }
     }
-    for row in &mut rows {
+    r["steps"] = rows.into();
+}
+
+pub(super) fn normalize(r: &mut Value) {
+    if r["purpose"] != "main" {
+        return;
+    }
+    // The packer always reports its work as pack. Keep the recipe skip
+    // visible even if the host disappears before the archive completes.
+    if let Some(name) = r["main_plan"]["archive"].as_str()
+        && let Some(at) = r["steps"].as_array().and_then(|rows| {
+            rows.iter()
+                .position(|row| row["name"] == "pack" && row["status"] != "skipped")
+        })
+        && let Some(skip) = r["main_plan"]["build"]
+            .as_array()
+            .and_then(|steps| steps.iter().find(|step| step["name"] == "pack"))
+    {
+        let name = Value::from(name);
+        let skip = skip.clone();
+        let rows = r["steps"].as_array_mut().unwrap();
+        rows[at]["name"] = name;
+        rows.insert(at, skip);
+    }
+    let terminal = !pending(r);
+    for row in r["steps"].as_array_mut().into_iter().flatten() {
         for k in ["selection", "left_for"] {
             row.as_object_mut().unwrap().remove(k);
         }
-        if row["status"] == "running" {
+        if terminal && row["status"] == "running" {
             row["status"] = "stopped".into();
         }
         if matches!(
             row["status"].as_str(),
             Some("skipped" | "stopped" | "not-run")
-        ) && !row["reason"].is_string()
+        ) && row["reason"].as_str().is_none_or(str::is_empty)
         {
-            row["reason"] = "build stopped or prerequisite did not pass".into();
+            row["reason"] = if !row["trigger_skip"].is_null() {
+                "excluded by main trigger"
+            } else {
+                "build stopped or prerequisite did not pass"
+            }
+            .into();
         }
     }
-    r["steps"] = rows.into();
 }
 
 /// A restart must not combine a request with another checkout or platform.
@@ -146,6 +201,9 @@ pub(super) fn check_record(r: &Value) -> Result<()> {
     if r["purpose"] != "main" && b["purpose"] != "main" {
         return Ok(());
     }
+    let message = Message::decode(&serde_json::to_vec(ask)?, hgl_ai_kit::Place::new("REQ", 1))
+        .map_err(anyhow::Error::msg)?;
+    request::check(&message)?;
     ensure!(
         ask["env"]["sender"] == "operator"
             && ask["env"]["v"] == 4
@@ -166,6 +224,96 @@ pub(super) fn check_record(r: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn queued() -> Value {
+        serde_json::from_str(include_str!(
+            "../../../../contracts/builder/doc.builder.build.v5.examples/ok/main.json"
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn main_verification_defers_the_claim_until_redelivery() {
+        struct Slow(Mutex<std::sync::mpsc::Receiver<()>>);
+        impl Admin for Slow {
+            fn main_tip(&self, _: &str, _: &str, head: &str, _: (&str, &str)) -> Result<String> {
+                self.0.lock().unwrap().recv()?;
+                Ok(head.into())
+            }
+            fn refresh(&self, _: &str, _: &str) -> Result<()> {
+                unreachable!()
+            }
+            fn remove_place(&self, _: &str, _: &str, _: Option<u64>) -> Result<Value> {
+                unreachable!()
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = super::super::tests::worker(root.path())
+            .await
+            .with_admin(Arc::new(Slow(Mutex::new(wait))));
+        let (_, h) = super::super::tests::hub();
+        let mut r = queued();
+        let m = Message::decode(
+            &serde_json::to_vec(&r["asked"]["request"]).unwrap(),
+            hgl_ai_kit::Place::new("REQ", 1),
+        )
+        .unwrap();
+        assert!(deferred_request(&m));
+        for _ in 0..2 {
+            let error = worker.admit_main(h.as_ref(), &m, &mut r).await.unwrap_err();
+            assert!(error.is::<Verifying>());
+        }
+        let claim = format!(
+            "doc.builder.main-ask.{}",
+            hgl_ai_kit::hub::key_token(&m.env.id).unwrap()
+        );
+        assert!(h.doc_get(&claim).await.unwrap().is_none());
+        let done = worker.verifying.lock().unwrap()[&m.env.id].task.clone();
+        release.send(()).unwrap();
+        done.await.unwrap();
+        worker.admit_main(h.as_ref(), &m, &mut r).await.unwrap();
+        assert_eq!(h.doc_get(&claim).await.unwrap().unwrap().value, r["asked"]);
+        assert!(worker.verifying.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn recovery_checks_the_persisted_main_envelope() {
+        check_record(&queued()).unwrap();
+        for (key, value) in [
+            ("about", json!({"repo":"demo","head":"2".repeat(40)})),
+            ("about", json!({"repo":"demo","issue":1})),
+            ("seat", json!("seat-a")),
+        ] {
+            let mut r = queued();
+            r["asked"]["request"]["env"][key] = value;
+            assert!(check_record(&r).is_err());
+        }
+    }
+
+    #[test]
+    fn failed_archive_keeps_its_reason_and_the_recipe_skip() {
+        let mut r = json!({"purpose":"main","status":"fail",
+            "main_plan":{"archive":"test-archive","tests":[],"build":[
+                {"name":"pack","status":"skipped","reason":"excluded"},
+                {"name":"test-archive","status":"planned"}]},
+            "steps":[{"name":"pack","status":"fail","reason":"missing binary"}]});
+        let mut interrupted = r.clone();
+        interrupted["status"] = "running".into();
+        interrupted["steps"][0] = json!({"name":"pack","status":"running"});
+        normalize(&mut interrupted);
+        assert_eq!(interrupted["steps"][1]["name"], "test-archive");
+        interrupted["status"] = "not-run".into();
+        finish(&mut interrupted);
+        assert_eq!(interrupted["steps"][0]["status"], "skipped");
+        assert_eq!(interrupted["steps"][1]["status"], "stopped");
+        assert_eq!(interrupted["steps"].as_array().unwrap().len(), 2);
+        finish(&mut r);
+        assert_eq!(r["steps"][0]["status"], "skipped");
+        assert_eq!(r["steps"][1]["name"], "test-archive");
+        assert_eq!(r["steps"][1]["reason"], "missing binary");
+        assert!(r.get("handoff").is_none());
+    }
+
     #[test]
     fn reject_wrong_main_scope_and_identity() {
         for wire in [

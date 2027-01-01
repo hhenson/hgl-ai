@@ -80,14 +80,15 @@ impl Lane {
         unit: &str,
         recipe: &Recipe,
         reviewed: Option<&Reviewed>,
-    ) -> Result<Value> {
+        left_out: &std::collections::BTreeSet<String>,
+    ) -> Result<(Value, String)> {
         let text = if let Some(plan) = reviewed {
             Some(plan.tests.clone())
         } else {
             let file = unit::path(unit, "tests.toml");
             let found = self.git(src, &["ls-tree", "HEAD", "--", &file])?;
             (!found.is_empty())
-                .then(|| self.git(src, &["show", &format!("HEAD:{file}")]))
+                .then(|| self.blob(src, &format!("HEAD:{file}")))
                 .transpose()?
         };
         let tests = text
@@ -100,15 +101,40 @@ impl Lane {
                 "wrong main tests"
             );
         }
-        let rows = |r: &Recipe| plan(r, self.exec.platform(), &self.arch);
-        let mut build = rows(recipe);
-        // execute_with_progress always packs the test inputs on success.
-        if !build.iter().any(|s| s["name"] == "pack") {
-            build.push(json!({"name":"pack","status":"planned"}));
+        let text = match text {
+            Some(text) => text,
+            None => toml::to_string(&json!({"repo":recipe.repo,"unit":unit,"step":[]}))?,
+        };
+        let os = self.exec.platform();
+        let mut build = plan(recipe, os, &self.arch);
+        for row in &mut build {
+            if left_out.contains(field(row, "name")?) {
+                row["status"] = "skipped".into();
+                row["reason"] = "left out by the landed recipe".into();
+            }
         }
-        Ok(
-            json!({"build":build,"tests":tests.as_ref().map(rows).unwrap_or_default(),"missing_tests":text.is_none()}),
-        )
+        let tests = tests
+            .as_ref()
+            .map(|r| plan(r, os, &self.arch))
+            .unwrap_or_default();
+        let mut result = json!({"tests":tests});
+        // Keep a recipe skip distinct from the archive that carries the tester inputs.
+        let pack = build.iter().find(|s| s["name"] == "pack");
+        if pack.is_none_or(|s| s["status"] == "skipped") {
+            let mut name = "pack".to_owned();
+            if pack.is_some() {
+                let mut index = 0;
+                name = "test-archive".into();
+                while build.iter().any(|s| s["name"] == name) {
+                    index += 1;
+                    name = format!("test-archive-{index}");
+                }
+                result["archive"] = name.clone().into();
+            }
+            build.push(json!({"name":name,"status":"planned"}));
+        }
+        result["build"] = build.into();
+        Ok((result, text))
     }
 }
 
