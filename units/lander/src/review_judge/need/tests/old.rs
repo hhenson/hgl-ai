@@ -67,6 +67,7 @@ impl Old<'_> {
         }
         if let Some(who) = self.policy.reviewer(stage) {
             for (key, globs) in who.keys() {
+                let key = key.as_str();
                 let value = match key {
                     "seat" => Ok(r.seat.as_str()),
                     "family" => Ok(r.family.as_str()),

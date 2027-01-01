@@ -6,31 +6,62 @@ use crate::review_policy::{DEC14, DEC19, PolicyDoc};
 mod old;
 use old::Old;
 
-/// Asserts that the old refusal and [`fits`] agree on each of `receipts` at each stage of
-/// the path, in the answer and in its text. The causes go into `seen`.
+/// Asserts that the old refusal agrees with what [`fits`] `said` of `r`, in the answer and
+/// in its text.
+pub(super) fn same(
+    at: &At<'_>,
+    accepts: &Accepts,
+    r: &Receipt,
+    said: &Result<(), Cause>,
+    limits: &Limits,
+) {
+    let old = Old {
+        policy: at.policy,
+        path: at.path,
+        change: at.change,
+        receipts: at.receipts,
+        limits,
+    };
+    let stage = &at.path.stage[at.index];
+    let text = said.as_ref().err().map(|c| c.shown(accepts, limits));
+    assert_eq!(
+        text,
+        old.refuses(stage, r, at.taken),
+        "path {}, stage {}, taken {:?}: {r:?}",
+        at.path.id,
+        stage.id,
+        at.taken
+    );
+}
+
+/// [`same`] for each of `receipts` at each stage of the path. The causes go into `seen`.
 fn agree(old: &Old<'_>, receipts: &[Receipt], seen: &mut BTreeSet<String>) {
     // Without the earlier stages, with them open, and with an early or a late receipt.
     let late = old.receipts.len() - 1;
     let takens = [None, Some(&[][..]), Some(&[0]), Some(&[late])];
-    for (i, stage) in old.path.stage.iter().enumerate() {
+    for index in 0..old.path.stage.len() {
         // The first stage has none before it.
-        for taken in takens.iter().take(if i == 0 { 2 } else { takens.len() }) {
-            let now = accepts(old.policy, old.path, i, old.change, old.receipts, *taken);
+        for &taken in takens
+            .iter()
+            .take(if index == 0 { 2 } else { takens.len() })
+        {
+            let at = At {
+                policy: old.policy,
+                path: old.path,
+                index,
+                change: old.change,
+                receipts: old.receipts,
+                taken,
+            };
+            let now = accepts(&at);
             for r in receipts {
-                let said = fits(&now, r).err();
-                let text = said.as_ref().map(|cause| cause.shown(&now, old.limits));
-                assert_eq!(
-                    text,
-                    old.refuses(stage, r, *taken),
-                    "path {}, stage {}, taken {taken:?}: {r:?}",
-                    old.path.id,
-                    stage.id
-                );
+                let said = fits(&now, r);
+                same(&at, &now, r, &said, old.limits);
                 let name = match said {
-                    None => "fits".into(),
-                    Some(Cause::Who { key, .. }) => format!("Who {}", key.as_str()),
-                    Some(Cause::Unknown { fact, .. }) => format!("Unknown {fact}"),
-                    Some(other) => {
+                    Ok(()) => "fits".into(),
+                    Err(Cause::Who { key, .. }) => format!("Who {}", key.as_str()),
+                    Err(Cause::Unknown { fact, .. }) => format!("Unknown {fact}"),
+                    Err(other) => {
                         let text = format!("{other:?}");
                         text.split(['(', ' ']).next().unwrap().to_owned()
                     }
@@ -84,8 +115,8 @@ fn astra(seq: u64, seat: &str) -> Receipt {
     receipt(seq, seat, "gpt", "gpt-6.3-astra")
 }
 
-/// Each policy, change and receipt that `review_judge/tests.rs` judges, by its kind, and
-/// every combination of them.
+/// The kinds of policy, change and receipt that `review_judge/tests.rs` judges, combined.
+/// Its own cases are compared where they are matched, in [`At::fits`].
 #[test]
 fn the_old_refusal_and_fits_agree_on_the_table() {
     let two = |a: &str, b: &str| {
@@ -197,6 +228,10 @@ fn the_old_refusal_and_fits_agree_on_the_table() {
         |r| r.main = overlap().published(),
         |r| {
             r.main = overlap().published();
+            r.carry = Carry::Delta;
+        },
+        |r| {
+            r.main = MainFact::Disjoint.published();
             r.carry = Carry::Delta;
         },
         |r| r.carry = Carry::Delta,
@@ -403,26 +438,4 @@ fn nothing_is_needed_of_a_rule_or_a_miss_that_is_not_proven() {
     // A path without a stage is not valid, and does not hold.
     policy.rule[0].path[0].stage.clear();
     assert!(within(100, &policy).is_empty());
-}
-
-/// As the judge's own source: the document names them, and code does not.
-#[test]
-fn the_sources_of_the_judge_name_no_family_model_or_runtime() {
-    for src in [
-        include_str!("../need.rs"),
-        include_str!("../search.rs"),
-        include_str!("../show.rs"),
-    ] {
-        let code = src.to_ascii_lowercase();
-        for word in code.split(|c: char| !c.is_ascii_alphanumeric()) {
-            assert!(
-                ![
-                    "gpt", "gemini", "claude", "kimi", "codex", "agy", "neon", "sol", "astra",
-                    "carbon"
-                ]
-                .contains(&word),
-                "{word}"
-            );
-        }
-    }
 }

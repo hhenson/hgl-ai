@@ -9,40 +9,8 @@ use serde::{Deserialize, Serialize};
 use super::search::{Found, Search};
 use super::{Limits, MainFact, NONE, Normal, When3, any_glob, when};
 use crate::review_facts::{Carry, Change, Fact, Proof, ProofFact, Receipt};
-use crate::review_policy::{Exclusion, Path, Policy, TrainMain};
-
-/// A fact of a receipt that a stage can select on, in the order in which they are matched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Key {
-    Seat,
-    Family,
-    Model,
-    Effort,
-    Runtime,
-}
-
-impl Key {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Seat => "seat",
-            Self::Family => "family",
-            Self::Model => "model",
-            Self::Effort => "effort",
-            Self::Runtime => "runtime",
-        }
-    }
-
-    fn of(self, r: &Receipt) -> Result<&str, &str> {
-        match self {
-            Self::Seat => Ok(&r.seat),
-            Self::Family => Ok(&r.family),
-            Self::Model => Ok(&r.model),
-            Self::Effort => r.effort.known().map(String::as_str),
-            Self::Runtime => r.runtime.known().map(String::as_str),
-        }
-    }
-}
+pub use crate::review_policy::Key;
+use crate::review_policy::{Exclusion, Path, Policy, Reviewer, TrainMain};
 
 /// Families or seats that a stage refuses, and what makes them so. While they are not
 /// known it refuses every receipt.
@@ -149,16 +117,40 @@ pub struct ReviewNeed {
     pub refused: Vec<Refused>,
 }
 
-/// What stage `index` of `path` accepts, with `taken` the receipts of the stages before
-/// it. With `None` it holds only the conditions that name no other stage.
-pub(super) fn accepts(
-    policy: &Policy,
-    path: &Path,
-    index: usize,
-    change: &Normal<'_>,
-    receipts: &[Receipt],
-    taken: Option<&[usize]>,
-) -> Accepts {
+/// A stage of a path, in the search of it.
+pub(super) struct At<'a> {
+    pub policy: &'a Policy,
+    pub path: &'a Path,
+    /// The place of the stage in `path`.
+    pub index: usize,
+    pub change: &'a Normal<'a>,
+    pub receipts: &'a [Receipt],
+    /// The receipts of the stages before it. With `None` only the conditions that name no
+    /// other stage hold.
+    pub taken: Option<&'a [usize]>,
+}
+
+impl At<'_> {
+    /// [`fits`] for a receipt at this stage, which accepts `accepts`. Each match that a
+    /// unit test makes here is compared with the old refusal.
+    pub(super) fn fits(&self, accepts: &Accepts, r: &Receipt) -> Result<(), Cause> {
+        let said = fits(accepts, r);
+        #[cfg(test)]
+        tests::same(self, accepts, r, &said, &Limits::default());
+        said
+    }
+}
+
+/// What the stage accepts.
+pub(super) fn accepts(at: &At<'_>) -> Accepts {
+    let &At {
+        policy,
+        path,
+        index,
+        change,
+        receipts,
+        taken,
+    } = at;
     let stage = &path.stage[index];
     let owned = |f: &Fact<&[String]>| match f {
         Fact::Known(v) => Fact::Known(v.to_vec()),
@@ -175,19 +167,9 @@ pub(super) fn accepts(
     let of_stage = |id: &str, name: fn(&Receipt) -> &String| {
         Fact::Known(earlier(id).map(name).into_iter().cloned().collect())
     };
-    let who = policy.reviewer(stage).into_iter().flat_map(|who| {
-        [
-            (Key::Seat, &who.seat),
-            (Key::Family, &who.family),
-            (Key::Model, &who.model),
-            (Key::Effort, &who.effort),
-            (Key::Runtime, &who.runtime),
-        ]
-    });
+    let who = policy.reviewer(stage).into_iter().flat_map(Reviewer::keys);
     Accepts {
-        who: who
-            .filter_map(|(key, globs)| Some((key, globs.clone()?)))
-            .collect(),
+        who: who.map(|(key, globs)| (key, globs.to_vec())).collect(),
         proof: stage.proof.clone(),
         writers_count: stage.writer_family_counts,
         wrote: owned(&change.authors),
@@ -244,6 +226,16 @@ pub(super) fn accepts(
     }
 }
 
+fn selected(key: Key, r: &Receipt) -> Result<&str, &str> {
+    match key {
+        Key::Seat => Ok(&r.seat),
+        Key::Family => Ok(&r.family),
+        Key::Model => Ok(&r.model),
+        Key::Effort => r.effort.known().map(String::as_str),
+        Key::Runtime => r.runtime.known().map(String::as_str),
+    }
+}
+
 /// Whether the stage takes `r`; if not, the first fact on which it fails.
 pub fn fits(accepts: &Accepts, r: &Receipt) -> Result<(), Cause> {
     let unknown = |fact: &str, why: &str| Cause::Unknown {
@@ -268,7 +260,7 @@ pub fn fits(accepts: &Accepts, r: &Receipt) -> Result<(), Cause> {
         proof => return Err(Cause::Proof(proof.clone())),
     }
     for (&key, globs) in &accepts.who {
-        let value = match key.of(r) {
+        let value = match selected(key, r) {
             Ok(v) if any_glob(globs, v) => continue,
             Ok(v) => Fact::Known(v.to_owned()),
             Err(why) => Fact::Unknown(why.to_owned()),
@@ -389,7 +381,14 @@ pub fn needs(
                     stage: stage.id.clone(),
                     role: stage.role(i),
                     last: i + 1 == path.stage.len(),
-                    accepts: accepts(policy, path, i, &change, receipts, Some(&missed.taken)),
+                    accepts: accepts(&At {
+                        policy,
+                        path,
+                        index: i,
+                        change: &change,
+                        receipts,
+                        taken: Some(&missed.taken),
+                    }),
                     refused: std::mem::take(&mut refused),
                 })
                 .collect(),

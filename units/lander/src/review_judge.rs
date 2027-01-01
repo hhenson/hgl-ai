@@ -19,7 +19,7 @@ pub mod need;
 mod search;
 mod show;
 
-use need::{accepts, fits};
+use need::{At, accepts};
 use search::{Found, Search};
 use show::{Shown, alternatives};
 
@@ -207,8 +207,16 @@ impl Judgement {
         let paths = policy.rule.iter().filter(|x| x.id == rule);
         paths.flat_map(|x| &x.path).any(|path| {
             path.stage.iter().enumerate().any(|(i, stage)| {
+                let at = At {
+                    policy,
+                    path,
+                    index: i,
+                    change: &change,
+                    receipts: &[],
+                    taken: None,
+                };
                 (!by_role || !wrote || role.as_ref() == Some(&stage.role(i)))
-                    && fits(&accepts(policy, path, i, &change, &[], None), r).is_ok()
+                    && at.fits(&accepts(&at), r).is_ok()
             })
         })
     }
@@ -530,7 +538,14 @@ fn judge_rule(
     }
     let (path, attempt) = nearest.expect("a validated rule has a path");
     let missing = attempt.taken.len();
-    let needed = accepts(policy, path, missing, c, receipts, Some(&attempt.taken));
+    let needed = accepts(&At {
+        policy,
+        path,
+        index: missing,
+        change: c,
+        receipts,
+        taken: Some(&attempt.taken),
+    });
     let refused = attempt.refused.into_iter().map(|r| Refusal {
         seq: r.seq,
         seat: r.seat,

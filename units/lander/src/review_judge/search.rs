@@ -1,7 +1,7 @@
 //! The search of one path: which receipt takes which stage.
 
 use super::Normal;
-use super::need::{self, Accepts, Refused, fits};
+use super::need::{At, Refused, accepts};
 use crate::review_facts::Receipt;
 use crate::review_policy::{Path, Policy};
 
@@ -53,25 +53,25 @@ impl<'a> Search<'a> {
         };
         s.candidates = (0..path.stage.len())
             .map(|stage| {
-                let accepts = s.accepts(stage, None);
+                let at = s.at(stage, None);
+                let accepts = accepts(&at);
                 (0..receipts.len())
-                    .filter(|&i| fits(&accepts, &receipts[i]).is_ok())
+                    .filter(|&i| at.fits(&accepts, &receipts[i]).is_ok())
                     .collect()
             })
             .collect();
         s
     }
 
-    /// What `stage` accepts after `taken` ([`need::accepts`]).
-    pub(super) fn accepts(&self, stage: usize, taken: Option<&[usize]>) -> Accepts {
-        need::accepts(
-            self.policy,
-            self.path,
-            stage,
-            self.change,
-            self.receipts,
+    fn at<'b>(&'b self, index: usize, taken: Option<&'b [usize]>) -> At<'b> {
+        At {
+            policy: self.policy,
+            path: self.path,
+            index,
+            change: self.change,
+            receipts: self.receipts,
             taken,
-        )
+        }
     }
 
     pub(super) fn run(&mut self) -> Found {
@@ -104,7 +104,8 @@ impl<'a> Search<'a> {
     /// The receipts that can take the next stage, latest first, and the others with
     /// the fact each failed on.
     fn choices(&self, taken: &[usize]) -> (Vec<usize>, Vec<Refused>) {
-        let accepts = self.accepts(taken.len(), Some(taken));
+        let at = self.at(taken.len(), Some(taken));
+        let accepts = accepts(&at);
         let mut choices = Vec::new();
         let mut refused = Vec::new();
         for (i, r) in self.receipts.iter().enumerate() {
@@ -115,7 +116,7 @@ impl<'a> Search<'a> {
             {
                 continue;
             }
-            match fits(&accepts, r) {
+            match at.fits(&accepts, r) {
                 Ok(()) => choices.push(i),
                 Err(cause) => refused.push(Refused {
                     seq: r.seq,
