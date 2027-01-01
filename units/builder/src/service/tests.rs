@@ -948,7 +948,7 @@ impl Looks {
         let script = crate::lane::scripted::Script::default();
         script.tree.lock().unwrap().list = Some(json!([]));
         let file = root.path().join("host.toml");
-        let others = "[builder.waits]\nreread = '1h'\nkept_retry = '1h'\nalive_every = '20m'\nalive_for = '1h'\n";
+        let others = "[builder.waits]\nreread = '1h'\nkept_retry = '1h'\nrules_retry = '1h'\nalive_every = '20m'\nalive_for = '1h'\n";
         std::fs::write(&file, others).unwrap();
         let mut cfg: crate::lane::Settings = serde_json::from_value(json!({"host":"host-a",
             "root":root.path(),"tree":"unused","checks":"unused",

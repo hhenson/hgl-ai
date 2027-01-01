@@ -19,9 +19,15 @@ async fn site() -> Site {
     site
 }
 
+/// The name of its directory on the disk.
+fn folder(of: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(of))
+}
+
 fn row() -> Row {
     serde_json::from_value(json!({"name":"democ","unit":"demo","step":"build",
-        "file":"democ","with":["core"]}))
+        "file":"out/bin/democ","with":["out/lib"]}))
     .unwrap()
 }
 
@@ -30,7 +36,7 @@ async fn passes_of_unlanded_changes_give_no_program_and_main_is_built_anew() {
     let site = site().await;
     let rules = site.memory.connect("rules");
     let programs = json!({"turn_programs":{"hgl-ai":[{"name":"democ","unit":"demo",
-        "step":"build","file":"democ","with":["core"],"for":"Compiles."}]}});
+        "step":"build","file":"out/bin/democ","with":["out/lib"],"for":"Compiles."}]}});
     rules.doc_create("doc.rules.rules", programs).await.unwrap();
     let steps = Arc::new(Mutex::new(Vec::new()));
     let seen = steps.clone();
@@ -98,11 +104,11 @@ async fn passes_of_unlanded_changes_give_no_program_and_main_is_built_anew() {
     // It is no build for anyone else.
     assert!(site.h.doc_get(&key(id)).await.unwrap().is_none());
     let digest = doc["kept"]["digest"].as_str().unwrap();
-    let tar = site.worker.lane.cfg.root.join("programs").join(of);
+    let tar = site.worker.lane.cfg.root.join("programs").join(folder(&of));
     let tar = fs::read(tar.join(digest)).unwrap();
     assert_eq!(doc["kept"]["size"], tar.len());
     let has = |name: &str| tar.windows(name.len()).any(|part| part == name.as_bytes());
-    assert!(has("democ") && has("core") && !has("other"));
+    assert!(has("out/bin/democ") && has("out/lib/core") && !has("other"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -126,7 +132,12 @@ async fn a_failed_step_is_the_reason_and_its_log_stays() {
         "{error}"
     );
     let of = crate::lane::programs::key("hgl-ai", &lane.platform(), "democ").unwrap();
-    let log = lane.cfg.root.join("programs").join(of).join("failed-log");
+    let log = lane
+        .cfg
+        .root
+        .join("programs")
+        .join(folder(&of))
+        .join("failed-log");
     assert!(log.join("generate.log").is_file());
     assert!(!lane.cfg.root.join("logs").join(FIRST).exists());
 }

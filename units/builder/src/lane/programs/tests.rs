@@ -62,38 +62,68 @@ fn a_program_takes_its_file_and_whole_directories_by_their_own_names() {
 }
 
 #[test]
+fn a_prerequisite_of_other_platforms_alone_holds_up_nothing() {
+    let mut recipe = Recipe::parse(
+        "repo='demo'\n\
+         [[step]]\nname='sign'\nrun='true'\nplatforms=['macos']\n\
+         [[step]]\nname='build'\nrun='true'\nneeds=['step:sign']\n",
+    )
+    .unwrap();
+    // As the preparation leaves it.
+    recipe.steps.retain(|s| s.applies(Platform::Linux));
+    assert_eq!(
+        needed(&recipe, "build").unwrap(),
+        ["build".to_owned()].into()
+    );
+    assert!(needed(&recipe, "sign").is_err());
+}
+
+#[test]
 fn a_sweep_leaves_what_a_document_names_and_the_last_failed_log() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::new(root.path());
     let of = key("demo", "linux-x86_64", "democ").unwrap();
     assert_eq!(of, "demo.linux-x86_5f64.democ");
-    let gone = key("demo", "linux-x86_64", "gone").unwrap();
-    let old = Built::of(root.path(), b"old");
-    let new = Built::of(root.path(), b"new");
-    for built in [&old, &new] {
-        store.keep(&of, built).unwrap();
-        store.keep(&gone, built).is_ok().then_some(()).unwrap();
-    }
+    // Each `_` takes three bytes in the key.
+    let gone = key(&"_".repeat(90), "linux-x86_64", "gone").unwrap();
+    assert!(gone.len() > 255);
+    let built = |bytes: &[u8]| Built::of(root.path(), bytes);
+    let (old, new) = (built(b"old"), built(b"new"));
+    store.keep(&of, &old).unwrap();
+    store.keep(&of, &new).unwrap();
+    store.keep(&gone, &built(b"gone")).unwrap();
     let logs = root.path().join("logs");
     fs::create_dir(&logs).unwrap();
     store.log(&of, Some(&logs)).unwrap();
     let named = BTreeMap::from([(of.clone(), Some(new.digest.clone()))]);
-    let staged = new.dir.path().to_owned();
-    store.sweep(&named, true).unwrap();
-    assert!(staged.exists());
+    // One build still has its directory, and one was cut off.
+    let live = built(b"live");
+    let left = store.0.join(".pack-20261218-163500-4c2a19-left");
+    fs::create_dir(&left).unwrap();
+    store.sweep(&named).unwrap();
+    assert!(!left.exists());
     assert!(store.has(&of, &new.digest) && !store.has(&of, &old.digest));
-    assert!(store.dir(&of).unwrap().join(LOG).is_dir());
-    assert!(!store.dir(&gone).unwrap().exists());
-    store.sweep(&named, false).unwrap();
-    assert!(!staged.exists());
+    assert!(store.dir(&of).join(LOG).is_dir());
+    assert!(!store.dir(&gone).exists());
+    store.keep(&of, &live).unwrap();
+    assert!(store.has(&of, &live.digest));
     // Another host has the program now.
-    store.sweep(&[(of.clone(), None)].into(), false).unwrap();
-    assert!(!store.has(&of, &new.digest));
+    store.sweep(&[(of.clone(), None)].into()).unwrap();
+    assert!(!store.has(&of, &live.digest));
     // Changed bytes are not the program.
-    store.keep(&of, &Built::of(root.path(), b"new")).unwrap();
+    store.keep(&of, &built(b"new")).unwrap();
     fs::write(store.path(&of, &new.digest).unwrap(), b"bad").unwrap();
     assert!(!store.has(&of, &new.digest));
-    for of in ["", ".new-a", "a/b", ".."] {
-        assert!(store.dir(of).is_err(), "{of}");
-    }
+    assert!(store.path(&of, "../other").is_err());
+}
+
+#[test]
+fn a_tar_that_is_gone_is_not_kept() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path());
+    let of = key("demo", "linux-x86_64", "democ").unwrap();
+    let built = Built::of(root.path(), b"bytes");
+    fs::remove_file(built.dir.path().join(TAR)).unwrap();
+    let error = store.keep(&of, &built).unwrap_err();
+    assert_eq!(error.to_string(), "the tar of the program is gone");
 }

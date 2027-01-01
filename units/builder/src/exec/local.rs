@@ -2518,7 +2518,6 @@ cargo fetch --offline --locked --target "$host""#;
         cancel: &Cancel,
     ) -> super::Collected {
         use std::os::unix::fs::MetadataExt;
-        let dest = target.dir;
         let base = Path::new(&ws.src).join(cwd);
         let mut out = super::Collected::default();
         'patterns: for p in patterns {
@@ -2532,6 +2531,7 @@ cargo fetch --offline --locked --target "$host""#;
                 (Some(d), Some(f)) => (d.to_path_buf(), f.to_string_lossy().into_owned()),
                 _ => continue,
             };
+            let dest = &target.place(&dir.to_string_lossy());
             let (directory, names, odd) = loop {
                 match artifact_names(ws, &dir, &pat) {
                     Ok(found) => break found,

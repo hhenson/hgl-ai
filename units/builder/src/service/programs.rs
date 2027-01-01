@@ -6,7 +6,7 @@ use super::*;
 use crate::lane::programs::{Ask, Built, Maker, Row, Seen, Store, key as program_key};
 use hgl_ai_kit::clock::{Time, parse_stamp};
 use hgl_ai_kit::hub::Revisions;
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 
 const RULES: &str = "doc.rules.rules";
 const PROGRAMS: &str = "doc.builder.program.";
@@ -15,7 +15,7 @@ const ROWS: usize = 8;
 /// How long a build may take where `waits.build_limit` sets no limit. Another builder takes
 /// over after it.
 const LIMIT: Duration = Duration::from_secs(4 * 3600);
-/// The longest pause after failed looks, in `waits.rules_retry`.
+/// The longest pause after failed looks at a repository, in `waits.rules_retry`.
 const LONGEST: u32 = 32;
 /// The longest reason that the document takes.
 const REASON: usize = 200;
@@ -29,12 +29,14 @@ type Rows = BTreeMap<String, Result<Vec<Row>, String>>;
 
 pub(super) struct Programs {
     maker: Arc<dyn Maker>,
-    /// What the looks found to build, each with whether a failure at the same tip counts.
-    due: Mutex<BTreeMap<Program, Due>>,
+    /// What the looks found to build, in the order found, and each program once. So one whose
+    /// main moves with every build waits behind the others.
+    due: Mutex<VecDeque<(Program, Due)>>,
     added: tokio::sync::Notify,
     /// The repositories with programs, by the last look.
     repos: Mutex<BTreeSet<String>>,
-    /// Asks for a look.
+    /// The repositories to look at now, also where the last look failed.
+    asked: Mutex<BTreeSet<String>>,
     look: tokio::sync::Notify,
     /// What is being built now.
     building: Mutex<Option<(Program, Row, String)>>,
@@ -47,7 +49,43 @@ pub(super) struct Programs {
 #[derive(Clone, Debug, PartialEq)]
 struct Due {
     row: Row,
+    /// Whether a failure at the same tip is tried again.
     again: bool,
+}
+
+/// What the looks have seen so far.
+#[derive(Default)]
+struct Looks {
+    /// The section of the rules that the last one went by.
+    section: Value,
+    /// When each row was last looked at by the clock, and as what.
+    rows: BTreeMap<Program, (Row, Time)>,
+    /// By repository how often in a row its look failed, and when the next one is due. One
+    /// that is set wrong fails until somebody changes it, and holds up no other.
+    late: BTreeMap<String, (u32, Time)>,
+}
+
+impl Looks {
+    /// When the clock asks for the next look.
+    fn due(&self) -> Time {
+        let rows = self.rows.iter();
+        let rows = rows.filter(|((repo, _), _)| !self.late.contains_key(repo));
+        rows.map(|(_, (row, at))| *at + hours(row) / 4)
+            .chain(self.late.values().map(|(_, at)| *at))
+            .min()
+            .unwrap_or(Time::MAX_UTC)
+    }
+
+    fn failed(&mut self, repo: &str, now: Time, retry: chrono::Duration) {
+        let fails = self.late.get(repo).map_or(0, |(fails, _)| *fails);
+        let mut pause = retry * LONGEST.min(1 << fails.min(16)) as i32;
+        for ((of, _), (row, _)) in &self.rows {
+            if of == repo {
+                pause = pause.min(hours(row) / 4);
+            }
+        }
+        self.late.insert(repo.into(), (fails + 1, now + pause));
+    }
 }
 
 impl Programs {
@@ -57,6 +95,7 @@ impl Programs {
             due: Default::default(),
             added: Default::default(),
             repos: Default::default(),
+            asked: Default::default(),
             look: Default::default(),
             building: Default::default(),
             main: Default::default(),
@@ -178,8 +217,13 @@ impl Worker {
     /// the commit that it names goes nowhere.
     pub(super) fn landed_programs(&self, repo: &str) {
         if self.programs.repos.lock().unwrap().contains(repo) {
-            self.programs.look.notify_one();
+            self.ask_look(repo);
         }
+    }
+
+    fn ask_look(&self, repo: &str) {
+        self.programs.asked.lock().unwrap().insert(repo.into());
+        self.programs.look.notify_one();
     }
 
     /// Keep the programs of this builder's platform for ever.
@@ -200,11 +244,8 @@ impl Worker {
     async fn look_at_main(&self, h: &dyn Hub) {
         let clock = h.clock();
         let waits = &self.lane.cfg.waits;
-        // When each row was last looked at by the clock, and as what.
-        let mut looked: BTreeMap<Program, (Row, Time)> = BTreeMap::new();
+        let mut looks = Looks::default();
         let mut watch: Option<Revisions> = None;
-        // A repository that is set wrong fails until somebody changes it.
-        let mut pauses = 1;
         loop {
             if watch.is_none() {
                 match h.doc_watch(RULES).await {
@@ -214,22 +255,14 @@ impl Worker {
                     }
                 }
             }
-            let mut section = Value::Null;
-            let known = self.look_at_programs(h, &mut looked, &mut section).await;
+            let known = self.look_at_programs(h, &mut looks).await;
             if let Err(error) = &known {
                 tracing::warn!(%error, "looking at the programs of turns needs retry");
             }
+            // The hub did not answer: until it does, no row can be looked at.
             let retry = known.is_err() || watch.is_none();
-            let pause = pauses;
-            pauses = if retry { LONGEST.min(pause * 2) } else { 1 };
             let paused_from = clock.now();
-            // After a failure the pause alone counts: what is overdue is so until a look.
-            let periodic = looked
-                .values()
-                .filter(|_| !retry)
-                .map(|(row, at)| *at + hours(row) / 4)
-                .min()
-                .unwrap_or(Time::MAX_UTC);
+            let due = if retry { Time::MAX_UTC } else { looks.due() };
             loop {
                 let rules = async {
                     match &mut watch {
@@ -239,12 +272,12 @@ impl Worker {
                 };
                 tokio::select! {
                     () = self.programs.look.notified() => break,
-                    () = clock.until(periodic) => break,
-                    () = waits.pause_since(clock.as_ref(), paused_from, |w| w.rules_retry * pause),
+                    () = clock.until(due) => break,
+                    () = waits.pause_since(clock.as_ref(), paused_from, |w| w.rules_retry),
                         if retry => break,
                     doc = rules => match doc {
                         // Most changes of the rules are of other sections.
-                        Some(Ok(doc)) if doc.value["turn_programs"] == section => {}
+                        Some(Ok(doc)) if doc.value["turn_programs"] == looks.section => {}
                         Some(Ok(_)) => break,
                         _ => {
                             watch = None;
@@ -258,16 +291,14 @@ impl Worker {
 
     /// Look at main of each repository with programs: say that a program is still of the tip,
     /// note what is to be built and remove what no row or no commit of main stands for any
-    /// more. `section` is then that of the rules that this went by, also where it failed.
-    async fn look_at_programs(
-        &self,
-        h: &dyn Hub,
-        looked: &mut BTreeMap<Program, (Row, Time)>,
-        section: &mut Value,
-    ) -> Result<()> {
+    /// more. An error is the hub's. That of a repository delays only its own next look.
+    async fn look_at_programs(&self, h: &dyn Hub, looks: &mut Looks) -> Result<()> {
         let rules = h.doc_get(RULES).await?;
-        if let Some(rules) = &rules {
-            *section = rules.value["turn_programs"].clone();
+        let section = rules.as_ref().map(|rules| &rules.value["turn_programs"]);
+        let section = section.cloned().unwrap_or_default();
+        if section != looks.section {
+            looks.section = section;
+            looks.late.clear();
         }
         let rows = rows(rules.as_ref());
         *self.programs.repos.lock().unwrap() = rows.keys().cloned().collect();
@@ -286,29 +317,41 @@ impl Worker {
             .chain(docs.keys().map(|(repo, _)| repo))
             .cloned()
             .collect();
-        looked.retain(|(repo, name), _| match rows.get(repo) {
+        looks.rows.retain(|(repo, name), _| match rows.get(repo) {
             Some(Ok(rows)) => rows.iter().any(|row| row.name == *name),
             other => other.is_some(),
         });
-        let mut result = Ok(());
+        looks.late.retain(|repo, _| repos.contains(repo));
         let none = Ok(Vec::new());
         for repo in &repos {
+            let now = h.clock().now();
+            let asked = self.programs.asked.lock().unwrap().remove(repo);
+            if !asked && looks.late.get(repo).is_some_and(|(_, at)| now < *at) {
+                continue;
+            }
             let done = match rows.get(repo).unwrap_or(&none) {
-                Ok(rows) => self.look_at_repo(h, repo, rows, &docs, looked).await,
+                Ok(rows) => {
+                    self.look_at_repo(h, repo, rows, &docs, &mut looks.rows)
+                        .await
+                }
                 Err(why) => {
                     tracing::warn!(%repo, %why, "turn_programs cannot be taken");
-                    let of_repo = looked.iter_mut().filter(|((of, _), _)| of == repo);
-                    of_repo.for_each(|(_, (_, at))| *at = h.clock().now());
-                    continue;
+                    let of_repo = looks.rows.iter_mut().filter(|((of, _), _)| of == repo);
+                    of_repo.for_each(|(_, (_, at))| *at = now);
+                    Ok(())
                 }
             };
-            if let Err(error) = done {
-                tracing::warn!(%repo, %error, "cannot look at the programs of landed main");
-                result = Err(error);
+            match done {
+                Ok(()) => drop(looks.late.remove(repo)),
+                Err(error) => {
+                    tracing::warn!(%repo, %error, "cannot look at the programs of landed main");
+                    let retry = self.lane.cfg.waits.get().rules_retry;
+                    let retry = chrono::Duration::from_std(retry)?;
+                    looks.failed(repo, h.clock().now(), retry);
+                }
             }
         }
-        self.sweep_programs(h, &platform).await?;
-        result
+        self.sweep_programs(h, &platform).await
     }
 
     async fn look_at_repo(
@@ -331,7 +374,7 @@ impl Worker {
             .due
             .lock()
             .unwrap()
-            .retain(|(of, _), due| of != repo || rows.contains(&due.row));
+            .retain(|((of, _), due)| of != repo || rows.contains(&due.row));
         if rows.is_empty() {
             return Ok(());
         }
@@ -371,10 +414,14 @@ impl Worker {
             match next((&host, now), row, &value, &seen.tip, bytes, again) {
                 Next::Build if !under_way => {
                     let mut due = self.programs.due.lock().unwrap();
-                    let was = due.get(&program).is_some_and(|due| due.again);
-                    let again = again || was;
                     let row = row.clone();
-                    due.insert(program.clone(), Due { row, again });
+                    match due.iter_mut().find(|(of, _)| *of == program) {
+                        Some((_, was)) => {
+                            let again = again || was.again;
+                            *was = Due { row, again };
+                        }
+                        None => due.push_back((program.clone(), Due { row, again })),
+                    }
                     self.programs.added.notify_one();
                 }
                 Next::Renew => {
@@ -451,15 +498,16 @@ impl Worker {
                 named.insert(of.to_owned(), digest.map(str::to_owned));
             }
         }
-        let building = self.programs.building.lock().unwrap().is_some();
         let store = Store::new(&self.lane.cfg.root);
-        self.on_checkout(move || store.sweep(&named, building))
-            .await
+        if let Err(error) = self.on_checkout(move || store.sweep(&named)).await {
+            tracing::warn!(%error, "what no program needs is left to the next look");
+        }
+        Ok(())
     }
 
     async fn build_programs(&self, h: &Bus) {
         loop {
-            let next = self.programs.due.lock().unwrap().pop_first();
+            let next = self.programs.due.lock().unwrap().pop_front();
             let Some((program, due)) = next else {
                 self.programs.added.notified().await;
                 continue;
@@ -468,7 +516,7 @@ impl Worker {
             if let Err(error) = self.make_program(h, program, due).await {
                 tracing::warn!(%repo, %name, %error, "a program of landed main needs another look");
                 self.result_pause(h.as_ref()).await;
-                self.programs.look.notify_one();
+                self.ask_look(&repo);
             }
             if self.starts_none() {
                 return std::future::pending().await;
@@ -543,9 +591,8 @@ impl Worker {
         let under_way = (program.clone(), row.clone(), seen.tip.clone());
         *self.programs.building.lock().unwrap() = Some(under_way);
         let ended = async {
-            let built = self.run_program(h, &r, ask, (&cancel, until)).await;
-            // The document can have to wait for the hub. Nothing else here has to.
-            drop((tree, place));
+            let held = (tree, place);
+            let built = self.run_program(h, (&r, held), ask, (&cancel, until)).await;
             let error = match built {
                 Ok(Some(built)) => self
                     .keep_program(hub, &program, (&trying, seen_at), row, built)
@@ -556,7 +603,7 @@ impl Worker {
                 Err(error) => Some(error),
             };
             // Without an effect once the program is kept.
-            self.end_program(hub, &id, &doc, &trying, error.as_ref())
+            self.end_program(hub, (&id, &program, row), &trying, error.as_ref())
                 .await
         };
         let ended = ended.await;
@@ -564,11 +611,12 @@ impl Worker {
         ended
     }
 
-    /// Run the build on a thread of its own. `None`: this builder stops.
+    /// Run the build on a thread of its own. `None`: this builder stops. The place on the host
+    /// that is `held` is given back then, as the document can have to wait for the hub.
     async fn run_program(
         &self,
         h: &Bus,
-        r: &Value,
+        (r, held): (&Value, (Option<queue::Hold>, queue::Hold)),
         ask: Ask,
         (cancel, until): (&Cancel, Time),
     ) -> Result<Option<Built>> {
@@ -576,19 +624,24 @@ impl Worker {
         let _end = End(cancel.clone(), stop.clone());
         let (maker, ends) = (self.programs.maker.clone(), cancel.clone());
         let work = self.blocking(self.writing(r)?, move || maker.build(&ask, &ends));
+        let mut work = std::pin::pin!(crate::exec::BUILD_STOP.scope(stop.clone(), work));
         let clock = h.clock();
         tokio::select! {
-            built = crate::exec::BUILD_STOP.scope(stop.clone(), work) => built?.map(Some),
-            () = clock.until(until) => {
-                self.stop_writer(h.as_ref(), stop);
-                cancel.request_stop();
-                bail!("the build took too long")
-            }
+            built = &mut work => return built?.map(Some),
+            () = clock.until(until) => {}
             () = self.none_starts() => {
                 self.stop_writer(h.as_ref(), stop);
                 cancel.request_stop();
-                Ok(None)
+                return Ok(None);
             }
+        }
+        self.stop_writer(h.as_ref(), stop);
+        cancel.request_stop();
+        // As after the limit of any build. No other program starts beside its last command.
+        drop(held);
+        tokio::select! {
+            _ = work => bail!("the build took too long"),
+            () = self.none_starts() => Ok(None),
         }
     }
 
@@ -650,10 +703,16 @@ impl Worker {
                     }
                 } else {
                     tracing::warn!(%repo, %name, %tip, "main or the row has left the build behind");
-                    self.programs.look.notify_one();
                 }
+                let current = d.value["kept"]["main_sha"] == seen.tip && same;
                 match h.doc_update(&doc, d.value, d.revision).await {
-                    Ok(_) => return Ok(()),
+                    Ok(_) => {
+                        // No event need have come for what this has seen.
+                        if !current {
+                            self.ask_look(repo);
+                        }
+                        return Ok(());
+                    }
                     Err(HubError::Conflict { .. }) => {}
                     Err(error) => return Err(error.into()),
                 }
@@ -663,15 +722,18 @@ impl Worker {
     }
 
     /// The build of the claim `trying` gave no program, for `error`. Without one it was
-    /// stopped, which says nothing of the commit. `kept` stays.
+    /// stopped, which says nothing of the commit. `kept` stays. Nor does a failure count once
+    /// the row is another one or gone: then a look settles what is left.
     async fn end_program(
         &self,
         h: &dyn Hub,
-        id: &str,
-        doc: &str,
+        (id, program, row): (&str, &Program, &Row),
         trying: &Value,
         error: Option<&anyhow::Error>,
     ) -> Result<()> {
+        let (repo, name) = program;
+        let of = program_key(repo, &self.lane.platform(), name)?;
+        let doc = &format!("{PROGRAMS}{of}");
         if let Some(error) = error {
             tracing::warn!(%id, %doc, %error, "a program of landed main was not built");
         }
@@ -684,7 +746,8 @@ impl Worker {
                     return Ok(());
                 }
                 remove(&mut d.value, "trying");
-                if let Some(error) = error {
+                let same = self.program_row(h, program).await?.as_ref() == Some(row);
+                if let Some(error) = error.filter(|_| same) {
                     let reason = crate::redact::single_line(&error.to_string(), REASON);
                     let reason = Some(reason).filter(|r| !r.trim().is_empty());
                     d.value["failed"] = json!({"main_sha":trying["main_sha"],
@@ -692,7 +755,13 @@ impl Worker {
                         "reason":reason.as_deref().unwrap_or("the build failed")});
                 }
                 match h.doc_update(doc, d.value, d.revision).await {
-                    Ok(_) => return Ok(()),
+                    Ok(_) => {
+                        // Main can have gone on without an event.
+                        if !same || error.is_some() {
+                            self.ask_look(repo);
+                        }
+                        return Ok(());
+                    }
                     Err(HubError::Conflict { .. }) => {}
                     Err(error) => return Err(error.into()),
                 }
@@ -733,7 +802,7 @@ impl Worker {
             Err(error) => {
                 tracing::warn!(%of, %error, "the bytes of a program are lost");
                 // The next look builds the tip again.
-                self.programs.look.notify_one();
+                self.ask_look(repo);
                 Ok(Reply::refused("this builder has lost the program"))
             }
         }

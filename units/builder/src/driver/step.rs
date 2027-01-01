@@ -707,6 +707,14 @@ impl StepContext<'_> {
         let mut left_out = false;
         if !step.artifacts.is_empty() {
             let dest = log_dir.join("artifacts").join(&step.name);
+            let below = match self.opts.artifact_paths {
+                true => vec![
+                    format!("{}/{}", ws.src, step.cwd),
+                    ws.build.clone(),
+                    ws.src.clone(),
+                ],
+                false => Vec::new(),
+            };
             let mut spent = crate::exec::Spent::default();
             let mut all = crate::exec::Collected::default();
             let limit = self.opts.artifact_limit.get();
@@ -714,6 +722,7 @@ impl StepContext<'_> {
             let mut collect = |seen: &mut BTreeSet<(PathBuf, String)>, kept: &[PathBuf]| {
                 let target = crate::exec::ArtifactTarget {
                     dir: &dest,
+                    below: &below,
                     kept,
                     spent: &mut spent,
                     seen,

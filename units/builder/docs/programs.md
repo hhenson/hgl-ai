@@ -7,7 +7,8 @@ The turns of a repository's authors and reviewers can run its own programs, buil
 
 One task of the owner looks at main of each repository with rows, and another one builds, one program at a time.
 It looks at its start, at each landing of such a repository, when the section changes, and for each row after a quarter of its `max_age_hours`.
-A look that fails is tried again after `waits.rules_retry`, and after each further failure the pause doubles, up to 32 times that.
+A repository whose look fails is tried again after `waits.rules_retry`. With each further failure the pause doubles, up to 32 times that and at most a quarter of the age of its own rows. The looks at the others go on.
+A build that found main further on, or failed, asks for a look too, as no event need have come.
 A landing only says when to look. The commit comes from the fetched main and from no message.
 
 - A section that fails the reader checks (at most 8 rows, each name once, the name as the last part of `file`) changes nothing of that repository. The log says why.
@@ -16,12 +17,13 @@ A landing only says when to look. The commit comes from the fetched main and fro
 
 ## The build
 
-It waits in the line of the host as the operator's build of main does: after every other build, without aging.
+Programs are built in the order in which the looks found them due. One that is due again goes to the end.
+The build waits in the line of the host as the operator's build of main does: after every other build, without aging.
 It reads the tip once it has its place, and claims `trying` only then.
-The claim ends after `waits.build_limit`, or 4 hours where that is 0. So does the build.
-A stop of the builder ends the build, and writes no failure.
+The claim ends after `waits.build_limit`, or 4 hours where that is 0. So does the build. Its place is free then, and the next program waits for its last command.
+A stop of the builder ends the build, and writes no failure. Nor does one whose row is another one by then, or gone.
 
-It runs the step and what that needs, by main's own recipe, and shares nothing that a change's build can write:
+It runs the step and what that needs on this platform, by main's own recipe, and shares nothing that a change's build can write:
 
 | Input | Here |
 | --- | --- |
@@ -37,11 +39,13 @@ A missing SDK is not installed for a program: the build fails and says so.
 
 ## The tar and its document
 
-`file` and `with` are names below `artifacts/<step>/`. The builder collects a step's files there by their last name, without directories, so a row names `democ` and not `bin/democ`.
+In this build the step's artifacts keep their directories below `artifacts/<step>/`, where others have them by their last name alone.
+The path is the one from the step's directory, else from the build directory (`target/release/democ`), else from the checkout.
+`file` and `with` name them by that path. A directory in `with` takes each artifact below it, and the recipe's patterns say which those are.
 A failure names what the step made.
 
-The tar is `programs/<repo>.<platform>.<name>/<digest>` below the builder's root, outside `artifacts/` and its pruning.
-It is there before the document names it. Each look removes what no document names.
+The tar is `programs/<program>/<digest>` below the builder's root, outside `artifacts/` and its pruning. `<program>` is the SHA-256 of what follows `doc.builder.program.` in the document's name.
+It is there before the document names it. Each look removes what no document names, but for the directory that a running build has locked.
 Before `kept` is written the builder fetches main again: the commit must still be in it, and not older than the last `kept`.
 `failed-log` beside the tar has the logs of the last failed build, until the next build. It is on the host alone.
 

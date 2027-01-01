@@ -49,6 +49,7 @@ pub struct Ask {
 /// A program that was built: its tar lies in `dir` until it is kept.
 pub struct Built {
     dir: tempfile::TempDir,
+    _writer: crate::lock::FileLock,
     pub tree: String,
     pub recipe_rev: u64,
     pub size: u64,
@@ -59,7 +60,8 @@ pub struct Built {
 impl Built {
     /// The program `bytes` of the builder with `root`, as if it had been built.
     pub(crate) fn of(root: &Path, bytes: &[u8]) -> Self {
-        let dir = Store::new(root).stage().unwrap();
+        let id = crate::build::new_build_id();
+        let (dir, _writer) = Store::new(root).stage(&id).unwrap();
         fs::write(dir.path().join(TAR), bytes).unwrap();
         Self {
             tree: "b".repeat(40),
@@ -67,6 +69,7 @@ impl Built {
             size: bytes.len() as u64,
             digest: resource::sha256(&dir.path().join(TAR)).unwrap(),
             dir,
+            _writer,
         }
     }
 }
@@ -80,11 +83,10 @@ pub trait Maker: Send + Sync + 'static {
 }
 
 const TAR: &str = "tar";
-const STAGING: &str = ".new-";
 const LOG: &str = "failed-log";
 
 /// The tars of the programs, outside `artifacts/` and its pruning. Each program has a
-/// directory, and each tar its digest as its name.
+/// directory, by the SHA-256 of its name, and each tar its digest as its name.
 pub(crate) struct Store(PathBuf);
 
 impl Store {
@@ -92,14 +94,14 @@ impl Store {
         Self(root.join("programs"))
     }
 
-    /// `of` names the program, as the end of its document's name.
-    fn dir(&self, of: &str) -> Result<PathBuf> {
-        let safe = |c: u8| c.is_ascii_alphanumeric() || b"_-.".contains(&c);
-        ensure!(
-            of.bytes().all(safe) && !of.starts_with('.') && !of.is_empty(),
-            "invalid program key"
-        );
-        Ok(self.0.join(of))
+    /// `of` names the program, as the end of its document's name. That can be longer than the
+    /// name of a directory.
+    fn folder(of: &str) -> String {
+        hex::encode(Sha256::digest(of))
+    }
+
+    fn dir(&self, of: &str) -> PathBuf {
+        self.0.join(Self::folder(of))
     }
 
     pub(crate) fn path(&self, of: &str, digest: &str) -> Result<PathBuf> {
@@ -107,25 +109,23 @@ impl Store {
             digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()),
             "invalid program digest"
         );
-        Ok(self.dir(of)?.join(digest))
+        Ok(self.dir(of).join(digest))
     }
 
-    fn stage(&self) -> Result<tempfile::TempDir> {
+    /// A directory for the build `id` that no sweep removes while it is locked.
+    fn stage(&self, id: &str) -> Result<(tempfile::TempDir, crate::lock::FileLock)> {
         fs::create_dir_all(&self.0)?;
-        Ok(tempfile::Builder::new()
-            .prefix(STAGING)
-            .tempdir_in(&self.0)?)
+        crate::pack::stage(&self.0, id)
     }
 
     pub(crate) fn keep(&self, of: &str, built: &Built) -> Result<()> {
         let to = self.path(of, &built.digest)?;
-        fs::create_dir_all(to.parent().context("no program directory")?)?;
+        fs::create_dir_all(self.dir(of))?;
         let from = built.dir.path().join(TAR);
-        if from.exists() {
-            fs::File::open(&from)?.sync_all()?;
-            fs::rename(from, to)?;
-        }
-        Ok(())
+        fs::File::open(&from)
+            .and_then(|tar| tar.sync_all())
+            .and_then(|()| fs::rename(from, to))
+            .context("the tar of the program is gone")
     }
 
     /// Whether the tar is here with these bytes.
@@ -135,13 +135,12 @@ impl Store {
     }
 
     /// Remove what no document names. `named` has each program with a document, and the
-    /// digest that it names here. No build may be between its tar and its document now, and
-    /// while one is `building` the staging directories stay.
-    pub(crate) fn sweep(
-        &self,
-        named: &BTreeMap<String, Option<String>>,
-        building: bool,
-    ) -> Result<()> {
+    /// digest that it names here. No tar may be on its way from here to its document now.
+    pub(crate) fn sweep(&self, named: &BTreeMap<String, Option<String>>) -> Result<()> {
+        let named: BTreeMap<_, _> = named
+            .iter()
+            .map(|(of, digest)| (Self::folder(of), digest))
+            .collect();
         let entries = match fs::read_dir(&self.0) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             entries => entries?,
@@ -149,14 +148,11 @@ impl Store {
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with(STAGING) {
-                if !building {
+            let Some(digest) = named.get(&name) else {
+                // A staging directory is locked while its build may still use it.
+                if let Some(_left) = crate::pack::lock_stage(&entry.path())? {
                     fs::remove_dir_all(entry.path())?;
                 }
-                continue;
-            }
-            let Some(digest) = named.get(&name) else {
-                fs::remove_dir_all(entry.path())?;
                 continue;
             };
             for file in fs::read_dir(entry.path())? {
@@ -172,12 +168,12 @@ impl Store {
 
     /// Keep the logs `from` of the program's last failure, or with `None` no more.
     fn log(&self, of: &str, from: Option<&Path>) -> Result<()> {
-        let to = self.dir(of)?.join(LOG);
+        let to = self.dir(of).join(LOG);
         if to.exists() {
             fs::remove_dir_all(&to)?;
         }
         if let Some(from) = from {
-            fs::create_dir_all(self.dir(of)?)?;
+            fs::create_dir_all(self.dir(of))?;
             fs::rename(from, to)?;
         }
         Ok(())
@@ -195,16 +191,17 @@ pub(crate) fn key(repo: &str, platform: &str, name: &str) -> Result<String> {
     ))
 }
 
-/// The step `name` and all that it needs, by the steps of `recipe` for this platform.
+/// The step `name` and all that it needs, by the steps of `recipe` for this platform. What it
+/// needs on other platforms alone is not among those, and holds up nothing here.
 fn needed(recipe: &Recipe, name: &str) -> Result<BTreeSet<String>> {
+    let find = |name: &str| recipe.steps.iter().find(|s| s.name == name);
+    let step = find(name).with_context(|| format!("no step {name} for this platform"))?;
     let mut wanted = BTreeSet::new();
-    let mut next = vec![name.to_owned()];
-    while let Some(name) = next.pop() {
-        let step = recipe.steps.iter().find(|s| s.name == name);
-        let step = step.with_context(|| format!("no step {name} for this platform"))?;
-        if wanted.insert(name) {
-            next.extend(step.needs().into_iter().filter_map(|need| match need {
-                Need::Step(name) => Some(name),
+    let mut next = vec![step];
+    while let Some(step) = next.pop() {
+        if wanted.insert(step.name.clone()) {
+            next.extend(step.needs().iter().filter_map(|need| match need {
+                Need::Step(name) => find(name),
                 _ => None,
             }));
         }
@@ -372,24 +369,12 @@ impl Lane {
         }
         // Made for this build alone, and never taken from the store.
         job.landed_resources = false;
+        // A program finds its companions by their places beside it.
+        job.opts.artifact_paths = true;
         let wanted = needed(&job.recipe, &row.step)?;
         job.recipe.steps.retain(|s| wanted.contains(&s.name));
-        let mut resources = resource::Build {
-            lane: self,
-            job: &job,
-            staged: None,
-        };
         // What it could save for later builds is dropped here.
-        let (driven, _) = driver::drive_for_pack(
-            self.exec.as_ref(),
-            &job.ws,
-            &job.recipe,
-            &job.meta,
-            &job.opts,
-            Some(&mut resources),
-            cancel,
-            &mut |_| (),
-        );
+        let driven = self.run_steps(&job, cancel, &mut |_| ()).driven;
         ensure!(!cancel.is_cancelled(), "ended");
         ensure!(!driven.unreachable, "the executor was lost");
         let summary = driven.summary;
@@ -397,7 +382,7 @@ impl Lane {
         let step = summary.steps.iter().find(|s| s.name == row.step);
         let step = step.filter(|s| s.status == StepStatus::Pass);
         let step = step.with_context(|| format!("step {} did not run", row.step))?;
-        let dir = Store::new(&self.cfg.root).stage()?;
+        let (dir, _writer) = Store::new(&self.cfg.root).stage(id)?;
         let from = job.opts.log_dir.join("artifacts").join(&step.name);
         let files = dir.path().join("files");
         for path in taken(row, step)? {
@@ -418,6 +403,7 @@ impl Lane {
             tree: job.tree.clone(),
             recipe_rev: job.meta.recipe_rev.context("no recipe revision")?,
             dir,
+            _writer,
         })
     }
 }

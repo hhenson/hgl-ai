@@ -169,7 +169,8 @@ async fn program(hub: &dyn Hub, root: &Path, c: &Contracts) {
     let mut doc = kept.value.clone();
     doc["kept"]["host"] = "host-a".into();
     let of = "demo.linux-x86_5f64.demo-check";
-    let dir = root.join("programs").join(of);
+    let folder = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(of));
+    let dir = root.join("programs").join(folder);
     fs::create_dir_all(&dir).unwrap();
     let size = doc["kept"]["size"].as_u64().unwrap() as usize;
     fs::write(

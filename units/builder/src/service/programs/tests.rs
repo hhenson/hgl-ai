@@ -7,6 +7,8 @@ use tokio::sync::Notify;
 
 const DEMO: &str = "demo";
 const PEER: &str = "host-b";
+/// A repository that cannot be looked at.
+const BROKEN: &str = "broken";
 
 fn commit(c: char) -> String {
     c.to_string().repeat(40)
@@ -43,7 +45,8 @@ impl Main {
 }
 
 impl Maker for Main {
-    fn look(&self, _: &str, commits: &[String], _: &[Row]) -> Result<Seen> {
+    fn look(&self, repo: &str, commits: &[String], _: &[Row]) -> Result<Seen> {
+        ensure!(repo != BROKEN, "no such repository");
         let main = self.commits.lock().unwrap();
         let behind = |c: &String| {
             let at = main.iter().position(|m| m == c)?;
@@ -79,7 +82,7 @@ struct Site {
     h: Bus,
     worker: Worker,
     main: Arc<Main>,
-    looked: BTreeMap<Program, (Row, Time)>,
+    looks: Looks,
 }
 
 fn rule() -> Value {
@@ -108,7 +111,7 @@ impl Site {
             h,
             worker: worker.with_programs(main.clone()),
             main,
-            looked: Default::default(),
+            looks: Default::default(),
         };
         site.set(json!({DEMO:[rule()]})).await;
         site
@@ -139,14 +142,19 @@ impl Site {
             .unwrap();
     }
 
+    fn follow(&self) -> tokio::task::JoinHandle<()> {
+        let (worker, h) = (self.worker.clone(), self.h.clone());
+        tokio::spawn(async move { worker.follow_programs(&h).await })
+    }
+
     /// One look, and the builds that it asks for.
     async fn look(&mut self) {
         self.worker
-            .look_at_programs(self.h.as_ref(), &mut self.looked, &mut Value::Null)
+            .look_at_programs(self.h.as_ref(), &mut self.looks)
             .await
             .unwrap();
         loop {
-            let next = self.worker.programs.due.lock().unwrap().pop_first();
+            let next = self.worker.programs.due.lock().unwrap().pop_front();
             let Some((program, due)) = next else { return };
             self.worker
                 .make_program(&self.h, program, due)
@@ -168,7 +176,8 @@ impl Site {
 
     fn bytes(&self) -> Vec<String> {
         let of = self.name().strip_prefix(PROGRAMS).unwrap().to_owned();
-        let dir = self.worker.lane.cfg.root.join("programs").join(of);
+        let dir = self.worker.lane.cfg.root.join("programs");
+        let dir = dir.join(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(of)));
         let entries = std::fs::read_dir(dir).into_iter().flatten();
         let names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
         names.collect()
@@ -266,10 +275,7 @@ fn what_is_due_follows_main_the_row_the_bytes_and_the_age() {
 #[tokio::test(start_paused = true)]
 async fn a_start_a_landing_a_setting_and_the_clock_each_build_the_tip() {
     let site = Site::new().await;
-    let follow = {
-        let (worker, h) = (site.worker.clone(), site.h.clone());
-        tokio::spawn(async move { worker.follow_programs(&h).await })
-    };
+    let follow = site.follow();
     check(&site.kept('a').await);
 
     // The commit that the event names is not in main.
@@ -310,9 +316,9 @@ async fn gates_and_ready_builds_go_first_and_the_tip_is_read_after_the_wait() {
         let first = json!({"id":"first","repo":DEMO,"purpose":"ready","issue":1});
         site.worker.slots.for_build(&first, &end).await.unwrap()
     };
-    let mut looked = BTreeMap::new();
+    let mut looks = Looks::default();
     site.worker
-        .look_at_programs(site.h.as_ref(), &mut looked, &mut Value::Null)
+        .look_at_programs(site.h.as_ref(), &mut looks)
         .await
         .unwrap();
     let (program, due) = site
@@ -321,7 +327,7 @@ async fn gates_and_ready_builds_go_first_and_the_tip_is_read_after_the_wait() {
         .due
         .lock()
         .unwrap()
-        .pop_first()
+        .pop_front()
         .unwrap();
     let mut made = Box::pin(site.worker.make_program(&site.h, program, due));
     assert!(futures::poll!(&mut made).is_pending());
@@ -525,16 +531,12 @@ async fn a_look_that_fails_is_tried_again_after_a_growing_pause() {
     }));
     let site = Site::with(memory, clock).await;
     site.main.commits.lock().unwrap().clear();
-    let follow = {
-        let (worker, h) = (site.worker.clone(), site.h.clone());
-        tokio::spawn(async move { worker.follow_programs(&h).await })
-    };
+    let follow = site.follow();
     for seconds in [30, 60, 120, 240, 480, 960] {
         let pause = loop {
-            // The last pause can be armed twice, as the rules are heard meanwhile. Without a
-            // row that was looked at, the periodic look is never.
+            // The last pause can be armed twice, as the rules are heard meanwhile.
             let wait = waits.recv().await.unwrap();
-            if wait.num_seconds() >= seconds && wait < chrono::Duration::days(1) {
+            if wait.num_seconds() >= seconds {
                 break wait;
             }
         };
@@ -542,7 +544,150 @@ async fn a_look_that_fails_is_tried_again_after_a_growing_pause() {
         site.clock.advance(pause);
     }
     site.main.land('a');
-    site.worker.programs.look.notify_one();
+    site.worker.landed_programs(DEMO);
     site.kept('a').await;
+    follow.abort();
+}
+
+#[test]
+fn a_repository_that_fails_delays_its_own_looks_alone() {
+    let now = parse_stamp("20270103T000000Z").unwrap();
+    let row = |hours: u32| {
+        let mut row = rule();
+        row["max_age_hours"] = hours.into();
+        rows_of(DEMO, &json!([row])).unwrap().remove(0)
+    };
+    let program = |repo: &str| (repo.to_owned(), "democ".to_owned());
+    let mut looks = Looks::default();
+    assert_eq!(looks.due(), Time::MAX_UTC);
+    looks.rows.insert(program(DEMO), (row(1), now));
+    looks.rows.insert(program(BROKEN), (row(2), now));
+    let retry = chrono::Duration::minutes(1);
+    let minutes = chrono::Duration::minutes;
+    // The pause never passes a quarter of the age of its own rows.
+    for (fails, pause) in [1, 2, 4, 8, 16, 30, 30].into_iter().enumerate() {
+        looks.failed(BROKEN, now, retry);
+        assert_eq!(looks.late[BROKEN], (fails as u32 + 1, now + minutes(pause)));
+        assert_eq!(looks.due(), now + minutes(pause.min(15)));
+    }
+    // Overdue rows of the one that fails ask for nothing before that.
+    looks.rows.get_mut(&program(BROKEN)).unwrap().1 = now - minutes(300);
+    assert_eq!(looks.due(), now + minutes(15));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failing_repository_does_not_stop_the_periodic_look_of_another() {
+    let site = Site::new().await;
+    let mut hourly = rule();
+    hourly["max_age_hours"] = 1.into();
+    site.set(json!({BROKEN:[rule()], DEMO:[hourly]})).await;
+    let follow = site.follow();
+    site.kept('a').await;
+    site.main.land('b');
+    site.clock.advance(chrono::Duration::minutes(15));
+    site.kept('b').await;
+    follow.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_program_whose_main_moves_waits_behind_the_others() {
+    let site = Site::new().await;
+    let mut other = rule();
+    other["name"] = "another".into();
+    other["file"] = "out/another".into();
+    site.set(json!({DEMO:[other, rule()]})).await;
+    let mut looks = Looks::default();
+    let order = || {
+        let due = site.worker.programs.due.lock().unwrap();
+        let names = due.iter().map(|((_, name), _)| name.clone());
+        names.collect::<Vec<_>>()
+    };
+    let h = site.h.as_ref();
+    site.worker.look_at_programs(h, &mut looks).await.unwrap();
+    assert_eq!(order(), ["another", "democ"]);
+    for c in ['b', 'c'] {
+        let first = site.worker.programs.due.lock().unwrap().pop_front();
+        let (program, due) = first.unwrap();
+        let name = program.1.clone();
+        site.worker
+            .make_program(&site.h, program, due)
+            .await
+            .unwrap();
+        site.main.land(c);
+        // Each asks for the same again, once.
+        for _ in 0..2 {
+            site.worker.ask_look(DEMO);
+            site.worker.look_at_programs(h, &mut looks).await.unwrap();
+        }
+        assert_eq!(order().last(), Some(&name));
+        assert_eq!(order().len(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tip_that_only_the_last_fetch_has_seen_is_built_next() {
+    for fails in [None, Some("step build failed")] {
+        let site = Site::new().await;
+        let (started, go) = site.main.hold();
+        let follow = site.follow();
+        started.await.unwrap();
+        *site.main.fails.lock().unwrap() = fails;
+        let mut docs = site.h.doc_watch(&site.name()).await.unwrap();
+        // Neither an event nor the clock tells of it.
+        site.main.land('b');
+        go.send(()).unwrap();
+        while docs.next().await.unwrap().unwrap().value["trying"]["main_sha"] != commit('b') {}
+        follow.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_its_limit_the_last_command_of_a_build_holds_up_the_next_program() {
+    let site = Site::new().await;
+    let (started, go) = site.main.hold();
+    let row = rows_of(DEMO, &json!([rule()])).unwrap().remove(0);
+    let program = (DEMO.to_owned(), "democ".to_owned());
+    let due = Due { row, again: false };
+    let mut made = Box::pin(site.worker.make_program(&site.h, program, due));
+    tokio::select! {
+        ended = &mut made => panic!("ended before its build: {ended:?}"),
+        up = started => up.unwrap(),
+    }
+    let used = || site.worker.slots.counts().1;
+    assert_eq!(used(), 1);
+    site.clock.advance(chrono::Duration::hours(4));
+    assert!(futures::poll!(&mut made).is_pending());
+    // Its place is free for the builds of others.
+    assert_eq!(used(), 0);
+    assert!(!site.doc().await.unwrap()["trying"].is_null());
+    go.send(()).unwrap();
+    made.await.unwrap();
+    let doc = site.doc().await.unwrap();
+    assert_eq!(doc["failed"]["reason"], "the build took too long");
+    assert!(doc["trying"].is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failure_of_a_row_that_is_gone_leaves_nothing_and_a_new_row_is_built() {
+    let site = Site::new().await;
+    let (started, go) = site.main.hold();
+    let follow = site.follow();
+    started.await.unwrap();
+    *site.main.fails.lock().unwrap() = Some("step build failed");
+    let mut docs = site.h.doc_watch(&site.name()).await.unwrap();
+    site.set(json!({})).await;
+    go.send(()).unwrap();
+    loop {
+        let doc = docs.next().await.unwrap().unwrap().value;
+        assert!(doc["failed"].is_null(), "{doc}");
+        if doc.is_null() {
+            break;
+        }
+    }
+    *site.main.fails.lock().unwrap() = None;
+    let mut row = rule();
+    row["step"] = "other".into();
+    site.set(json!({DEMO:[row]})).await;
+    assert_eq!(site.kept('a').await["kept"]["step"], "other");
     follow.abort();
 }
