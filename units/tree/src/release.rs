@@ -9,7 +9,7 @@ use std::io::Write as _;
 /// `<n>.pending` for one that has not ended its claim, or was stopped before it could say so.
 pub(crate) const RELEASED: &str = "released";
 /// `--at` for a claim that cannot be read.
-const UNREADABLE: &str = "unreadable";
+pub(crate) const UNREADABLE: &str = "unreadable";
 
 /// What `tree override release` was asked.
 pub(crate) struct Ask<'a> {
@@ -75,6 +75,7 @@ impl Trees {
             }
             e => e,
         })?;
+        let p = p.claimed(at)?;
         p.settle_releases()?;
         let user = self.named_claim(&p, at)?;
         match running(&p.dir) {
@@ -92,6 +93,9 @@ impl Trees {
         let claim = p.dir.join("user.json");
         let mut record = json!({"way":"release","key":key,"at":at,
             "released_at":utc_now_stamp(),"reason":reason});
+        if let Some(name) = p.reader_name() {
+            record["reader"] = name.into();
+        }
         // A claim that cannot be read is moved whole, whatever it is.
         let kept = match &user {
             Some(user) => {
@@ -126,7 +130,7 @@ impl Trees {
     /// The claim on the tree, if it is the one that `at` names. `None` is one that cannot be
     /// read. Requires the place lock.
     fn named_claim(&self, p: &Place, at: &str) -> Result<Option<User>> {
-        let key = &p.key;
+        let key = p.reader_name().unwrap_or(&p.key);
         match p.owner() {
             Ok(Some(user)) if user.id() == at => Ok(Some(user)),
             Ok(Some(user)) => {
@@ -140,12 +144,18 @@ impl Trees {
             }
             Ok(None) => {
                 let mut why = format!("nobody has {key}");
-                if let Some(last) = p.last_release() {
-                    let claim = match User::read(&last["user"]) {
+                let last = p.last_release(|_| true);
+                // A reader's tree is found by its record, so a retry is told of that one too.
+                let asked = p
+                    .reader_name()
+                    .and_then(|_| p.last_release(|r| r["at"] == at));
+                let asked = asked.filter(|asked| Some(asked) != last.as_ref());
+                for record in asked.iter().chain(&last) {
+                    let claim = match User::read(&record["user"]) {
                         Ok(user) => format!("the claim of {}", user.named()),
                         Err(_) => "a claim that could not be read".into(),
                     };
-                    let when = last["released_at"].as_str().unwrap_or("an unknown time");
+                    let when = record["released_at"].as_str().unwrap_or("an unknown time");
                     why = format!("{why}; {claim} was released at {when}");
                 }
                 Err(TreeError::Refused("not-held", why))
@@ -310,7 +320,7 @@ impl Place {
             let text = read_record(&path).map_err(|e| unsettled(&path, &e.to_string()))?;
             let record: Value = serde_json::from_str(&text).unwrap_or_default();
             let released = whole_record(&record).map_err(|why| unsettled(&path, why))?;
-            if record["key"] != self.key {
+            if !self.is_recorded(&record) {
                 if self.is_of_place(&record["key"]) {
                     // Another tree of the place settles its own.
                     continue;
@@ -331,6 +341,30 @@ impl Place {
             }
         }
         Ok(())
+    }
+
+    /// The name of a reader's tree, which has the key of the task's.
+    fn reader_name(&self) -> Option<&str> {
+        let name = self.dir.file_name().and_then(OsStr::to_str);
+        name.filter(|_| self.suffix == Some(crate::place::READ))
+    }
+
+    /// The reader's tree in the newest record of a release that ended the claim `at`, or was
+    /// to end it. None: there is no record, or it was of the task's tree.
+    pub(crate) fn released_reader(&self, at: &str) -> Option<String> {
+        let found = self.releases().ok()?;
+        let record = found.iter().rev().find_map(|(number, pending)| {
+            let text = read_record(&self.release_path(*number, *pending)).ok()?;
+            let record: Value = serde_json::from_str(&text).ok()?;
+            (record["key"] == self.key && record["at"] == at).then_some(record)
+        })?;
+        let name = record["reader"].as_str()?;
+        (!name.contains(['/', '\\'])).then(|| name.to_owned())
+    }
+
+    /// Whether the release in `record` was of this tree.
+    fn is_recorded(&self, record: &Value) -> bool {
+        record["key"] == self.key && record["reader"].as_str() == self.reader_name()
     }
 
     fn is_of_place(&self, key: &Value) -> bool {
@@ -388,15 +422,15 @@ impl Place {
             && real_dir(dir).is_ok()
     }
 
-    /// The last release of this tree. It only explains, so one that cannot be read is
-    /// passed over.
-    fn last_release(&self) -> Option<Value> {
+    /// The last release of this tree that is `wanted`. It only explains, so one that cannot be
+    /// read is passed over.
+    fn last_release(&self, wanted: impl Fn(&Value) -> bool) -> Option<Value> {
         let found = self.releases().ok()?;
         let mut done = found.iter().rev().filter(|(_, pending)| !pending);
         done.find_map(|(number, _)| {
             let text = read_record(&self.release_path(*number, false)).ok()?;
             let record: Value = serde_json::from_str(&text).ok()?;
-            (record["key"] == self.key).then_some(record)
+            (self.is_recorded(&record) && wanted(&record)).then_some(record)
         })
     }
 }

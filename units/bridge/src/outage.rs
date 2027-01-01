@@ -88,16 +88,64 @@ pub(super) struct Link {
     fault: Arc<Mutex<Option<HubError>>>,
     /// The service is a standby's, which takes no request but health.
     standby: bool,
-    /// How many turns wait for an open file or a process, to start their command.
-    no_room: Arc<AtomicUsize>,
+    /// How many turns wait to start their command, for each [`Lack`].
+    no_room: Arc<[AtomicUsize; 3]>,
 }
 
-/// Held by a turn while its command waits for an open file or a process.
-pub(super) struct NoRoom(Arc<AtomicUsize>);
+/// What a turn's command found used up as it was to start.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Lack {
+    /// `EMFILE`: this process has as many open files as it may.
+    Files,
+    /// `ENFILE`: the whole host has.
+    HostFiles,
+    /// `EAGAIN`: no process can be made.
+    Processes,
+}
+
+impl Lack {
+    const ALL: [Self; 3] = [Self::Files, Self::HostFiles, Self::Processes];
+
+    pub fn of(code: i32) -> Option<Self> {
+        match code {
+            libc::EMFILE => Some(Self::Files),
+            libc::ENFILE => Some(Self::HostFiles),
+            libc::EAGAIN => Some(Self::Processes),
+            _ => None,
+        }
+    }
+
+    /// The limit that is reached. It opens no file: there may be none left.
+    fn limit(self) -> String {
+        match self {
+            Self::Files => match kit::nofile::in_force() {
+                Ok(limit) if limit != libc::RLIM_INFINITY => {
+                    format!("the bridge's limit of {limit} open files is reached")
+                }
+                _ => "the bridge's limit on open files is reached".into(),
+            },
+            Self::HostFiles => {
+                let setting = if cfg!(target_os = "macos") {
+                    "kern.maxfiles"
+                } else {
+                    "fs.file-max"
+                };
+                format!("the host's limit on open files ({setting}) is reached")
+            }
+            Self::Processes => "the limit on processes is reached".into(),
+        }
+    }
+}
+
+/// Held by a turn while its command waits for what it lacks.
+pub(super) struct NoRoom {
+    turns: Arc<[AtomicUsize; 3]>,
+    pub lack: Lack,
+}
 
 impl Drop for NoRoom {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.turns[self.lack as usize].fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -180,21 +228,26 @@ impl Link {
         }
     }
 
-    pub fn no_room(&self) -> NoRoom {
-        self.no_room.fetch_add(1, Ordering::Relaxed);
-        NoRoom(self.no_room.clone())
+    pub fn no_room(&self, lack: Lack) -> NoRoom {
+        self.no_room[lack as usize].fetch_add(1, Ordering::Relaxed);
+        NoRoom {
+            turns: self.no_room.clone(),
+            lack,
+        }
     }
 
-    /// What health says while turns wait to start.
+    /// What health says while turns wait to start: how many, and for which limit.
     pub fn room_check(&self) -> Option<kit::Check> {
-        let turns = self.no_room.load(Ordering::Relaxed);
-        (turns > 0).then(|| {
+        let waits = Lack::ALL.into_iter().filter_map(|lack| {
+            let turns = self.no_room[lack as usize].load(Ordering::Relaxed);
+            (turns > 0).then(|| format!("{turns} turn(s) wait to start: {}", lack.limit()))
+        });
+        let waits: Vec<_> = waits.collect();
+        (!waits.is_empty()).then(|| {
             kit::Check::warn(
                 "starts",
-                format!(
-                    "{turns} turn(s) wait to start: this host has no open file or process left"
-                ),
-                "raise the host's limits on open files and processes, or place fewer workers here",
+                waits.join("; "),
+                "raise that limit, or place fewer workers here",
             )
         })
     }

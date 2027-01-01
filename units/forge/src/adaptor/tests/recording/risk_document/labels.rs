@@ -464,11 +464,17 @@ async fn a_null_row_that_a_second_read_does_not_confirm_makes_the_history_unknow
             json!({"state":"unknown","reason":"a record of the history could not be read"})
         );
         assert_eq!(doc["read"]["complete"], false);
-        // What the second read shows is remembered.
+        // Neither read establishes a complete history. Both can show IDs,
+        // including the closing reference on the first page.
+        let last = if shows { 301 } else { 212 };
+        assert_eq!(
+            doc["seen"]["timelines"],
+            json!([{"full_repo":HERE,"number":12,"last":last}])
+        );
         if shows {
             assert_eq!(seen(&doc), [(12, "risk-high".to_owned(), Some(301))]);
         } else {
-            assert!(doc.get("seen").is_none());
+            assert!(seen(&doc).is_empty());
         }
     }
 }

@@ -23,7 +23,7 @@ pub(super) struct Job {
     /// What the answer is about, where the note asks a designer's topic for a contract
     /// read ([`work::contract_read`]).
     pub read: Option<kit::About>,
-    /// The lock of the task's tree, for as long as the command runs.
+    /// The lock of the task's tree, until the result of the command is handled.
     pub tree: Option<Arc<SeatLock>>,
     /// For the turn to be given back, where its command never runs.
     pub undo: give_back::Undo,
@@ -120,12 +120,9 @@ impl NotStarted {
         json!(self.to_string().chars().take(512).collect::<String>())
     }
 
-    /// Whether the host had no open file or process left.
-    fn no_room(&self) -> bool {
-        matches!(
-            os_error_code(&self.error),
-            Some(libc::EMFILE | libc::ENFILE | libc::EAGAIN)
-        )
+    /// The open files or processes that had run out, where that was the cause.
+    fn lack(&self) -> Option<outage::Lack> {
+        os_error_code(&self.error).and_then(outage::Lack::of)
     }
 }
 
@@ -221,12 +218,13 @@ impl Starts {
     /// Return when the start, which failed for `why`, is to be made again. The error is that
     /// it is not. The caller holds nothing of the failed start meanwhile.
     async fn again(&mut self, why: NotStarted) -> Result<()> {
-        if !why.no_room() {
+        let Some(lack) = why.lack() else {
             return Err(why.into());
-        }
-        if self.waits.is_none() {
+        };
+        // Each try can find another limit reached.
+        if self.waits.as_ref().is_none_or(|waits| waits.lack != lack) {
             tracing::warn!("{} is tried again every {START_AGAIN_S} s: {why}", self.id);
-            self.waits = self.link.as_ref().map(outage::Link::no_room);
+            self.waits = self.link.as_ref().map(|link| link.no_room(lack));
         }
         let link = self.link.clone();
         let stopped = async {
@@ -814,7 +812,7 @@ mod tests {
     }
 
     /// hgl-ai#7576: a start that finds no file or process left waits, in whatever seat, and
-    /// health says so meanwhile.
+    /// health says so meanwhile, with the limit that the last try found reached.
     #[tokio::test]
     async fn a_start_without_a_file_or_process_left_is_tried_again() {
         let mut bus = Bus::test_bus();
@@ -825,7 +823,18 @@ mod tests {
         let mut starts = Starts::new(&bus, "turn-1", rx);
         starts.clock = Arc::new(clock.clone());
         assert!(link.room_check().is_none());
-        for code in [libc::EMFILE, libc::ENFILE, libc::EAGAIN] {
+        let limit = kit::nofile::in_force().unwrap();
+        let files = if limit == libc::RLIM_INFINITY {
+            "the bridge's limit on open files".to_owned()
+        } else {
+            format!("the bridge's limit of {limit} open files")
+        };
+        let limits = [
+            (libc::EMFILE, files.as_str()),
+            (libc::ENFILE, "the host's limit on open files"),
+            (libc::EAGAIN, "the limit on processes"),
+        ];
+        for (code, limit) in limits {
             let mut again = std::pin::pin!(starts.again(not_started(code)));
             assert!(futures::poll!(&mut again).is_pending(), "{code}");
             let line = link.room_check().unwrap().line();
@@ -833,9 +842,19 @@ mod tests {
                 line.starts_with("warn") && line.contains("1 turn"),
                 "{line}"
             );
+            assert!(line.contains(limit), "{line}");
+            assert_eq!(line.matches("is reached").count(), 1, "{line}");
             clock.advance(chrono::Duration::seconds(START_AGAIN_S));
             again.await.unwrap();
         }
+        // Turns that wait for different limits are each named.
+        let other = link.no_room(outage::Lack::Files);
+        let line = link.room_check().unwrap().line();
+        assert!(
+            line.contains(&files) && line.contains("on processes"),
+            "{line}"
+        );
+        drop(other);
         // Another cause ends the turn, with the reason.
         let error = starts.again(not_started(libc::ENOENT)).await.unwrap_err();
         let out = TurnOut::crashed(&error);
