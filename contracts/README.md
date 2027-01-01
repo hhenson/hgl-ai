@@ -1015,12 +1015,14 @@ repository for good, without landing events and without a clock (hgl-ai#8050). A
 the number of commits on main's first-parent line from the root up to and with the commit.
 Count on the full history, without grafts or replace refs.
 
-Places compare only on one line. A push straight to main can take it to a commit whose
-first parent is not the old tip, and a forced push can drop commits. After either, a newer
-commit may have a lower place, so a new line starts, and a line only goes forward. The
-builders of all hosts share `doc.builder.main-line.v1`, one per repository, and its `line`
-goes into each record. At admission, before the build ID is claimed, the builder reads it
-and compares the observed tip with the stored one:
+Places compare only on one line. A push straight to main can take it to a tip whose
+first-parent line does not hold the old tip, and a forced push can drop commits. After
+either, a newer commit may have a lower place, so a new line starts, and a line only goes
+forward. A push of several commits whose first-parent line holds the old tip stays on the
+line. The builders of all hosts share `doc.builder.main-line.v1`, one per repository, and
+its `line` goes into each record. At each admission, before the build ID is claimed, the
+builder reads it, then fetches and observes the primary's main, in this order, and compares
+the observed tip with the stored one:
 
 | The observed tip | The document |
 | --- | --- |
@@ -1029,13 +1031,12 @@ and compares the observed tip with the stored one:
 | Has the stored tip on its own first-parent line | Same `line`, with the observed tip and its place |
 | Any other, also one behind the stored tip | A new `line` ID, the observed tip and its place |
 
-- The last row applies only to a tip observed after the document was read. So fetch and
-  observe main again first, and compare again: a clone that was only late is then at the
-  stored tip or past it.
-- The tip observed last is `main_head`. Check the membership of `head` against it, and refuse
-  as above if that fails: a forced push may have dropped `head` in between.
-- Each write is by revision. If it fails or its answer is lost, read again, observe main again
-  and decide again, with another new ID where a line starts.
+- No row takes a tip observed before that read. Main may have moved back since, and another
+  builder may have started a new line on which that tip never was.
+- The tip observed then is `main_head`. Check the membership of `head` against it, and refuse
+  as above if that fails: a forced push may have dropped `head` since an earlier look.
+- Each write is by revision. If it fails or its answer is lost, begin again with the read, and
+  observe main again after it. Where a line starts, take another new ID.
 - The place is part of the admission. An exact replay returns it as stored, and nothing adds
   or changes it later. Each outcome event copies it from the record.
 - If the history or the document cannot be read or written, the build goes on without
@@ -1063,12 +1064,16 @@ of a newer one changes nothing: the newer stays the newest tested.
 
 **Lag.** The reader takes main's current line from `doc.builder.main-line.v1`. For a commit
 with a place on that `line`, the document's `place` less the commit's is the number of
-commits that main gained after it, up to the document's `tip`. Pushes without a landing are
-among them, so it is no number of landings. No builder may have seen what came after that
-tip: call it "at least", as of that tip, unless main is known to stand there still. For a head
-without a place, count from its own `main_head` on that line, which gives a lower bound. The
-lag to today's main is unknown without `main_place`, for a commit placed only on an earlier
-line, and where the document cannot be read.
+commits that main gained after it, up to the document's `tip`. For a head without a place,
+count from its own `main_head` on that line, which gives a lower bound. The lag counts
+commits, also those pushed without a landing, so it is no number of landings. No builder may
+have seen what came after that tip: call the lag "at least", as of that tip, unless main is
+known to stand there still.
+
+Subtract only if the document's `place` is at or above each place in the record. A document
+read before the build was admitted may be behind: read it again. The lag to today's main is
+unknown where the document is still behind or cannot be read, without `main_place`, for a
+commit placed only on an earlier line, and for a record with a fault named above.
 
 **Rollout.** The field is optional, so the versions stay, and a record without it is valid
 with its order unknown. The readers of hgl-ai#7984 and hgl-ai#7985 take it before the
