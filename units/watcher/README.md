@@ -90,9 +90,11 @@ gives one event. An instance whose write is overtaken starts its round again at 
 ledger as it is then, and is not stuck. What one leaves owed the other sends, under the same
 id.
 
-Both need a program that knows the outbox (below). The
-restart at once needs a program with hgl-ai#7298 on both. An older one that is overtaken is
-stuck on its tick, or does not watch the heartbeat, for 30 seconds, and then goes on.
+Both instances must support the same ledger and outbox. For the transition to or
+from stall v6, stop every running watcher and confirm each has exited before
+starting the other version. A pre-v6 instance can discard turn history, clear
+an active crossing or send an owed v6 report as v2. Before going back, drain the
+outbox as below. Keep the existing durable and ledger on upgrade.
 
 ## Turns at the time limit
 
@@ -105,6 +107,14 @@ and again only after the count falls below it before a new end.
 The ledger keeps the turn id and the hub's first acceptance time even while
 reporting is off. A replay of a recorded turn adds no end. The watcher can forget
 an id once the period has passed and the hub has dropped the event.
+The period still protects ids while the threshold is absent. An older end
+given by `unskip` can contribute to a later window but cannot change a crossing
+already decided for its host.
+
+On upgrade the watcher reads retained turns through the tick reader's
+acknowledgment floor in hub order before adding the turn filter. This seeds
+the ledger once without reporting past crossings. Later deliveries use the
+same durable.
 
 ## The ledger
 

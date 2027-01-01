@@ -152,10 +152,8 @@ impl Rules {
             queued_build: dur(&s.queued_build),
             shutdown_requeues: dur(&s.shutdown_requeues),
             turn_timeout: dur(&s.turn_timeout),
-            turns_at_limit: s
-                .turns_at_limit
-                .zip(dur(&s.turns_at_limit_period))
-                .filter(|(count, period)| *count > 0 && *period > TimeDelta::zero()),
+            turns_at_limit: s.turns_at_limit,
+            turns_at_limit_period: dur(&s.turns_at_limit_period),
             ready_stalled: dur(&s.ready_stalled),
             operator_silent: dur(&s.operator_silent),
             nightly: dur(&s.nightly),
@@ -253,7 +251,8 @@ pub struct Limits {
     pub queued_build: Option<TimeDelta>,
     pub shutdown_requeues: Option<TimeDelta>,
     pub turn_timeout: Option<TimeDelta>,
-    pub turns_at_limit: Option<(u32, TimeDelta)>,
+    pub turns_at_limit: Option<u32>,
+    pub turns_at_limit_period: Option<TimeDelta>,
     pub ready_stalled: Option<TimeDelta>,
     pub operator_silent: Option<TimeDelta>,
     pub nightly: Option<TimeDelta>,

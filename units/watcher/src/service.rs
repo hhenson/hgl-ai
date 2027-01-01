@@ -455,6 +455,7 @@ pub async fn start_with_placements(
     hub: Arc<dyn Hub>,
     placements: Placements,
 ) -> hgl_ai_kit::hub::Result<Running> {
+    turns::seed(hub.as_ref()).await?;
     let round = Arc::new(tokio::sync::Mutex::new(()));
     let watcher = Watcher {
         placements,

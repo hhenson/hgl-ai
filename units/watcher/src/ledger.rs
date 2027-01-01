@@ -47,6 +47,10 @@ pub struct Ledger {
     pub readers: crate::readers::Waits,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) ends: BTreeMap<String, crate::turns::End>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) last_end: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub(crate) turns_seeded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +105,8 @@ impl Ledger {
             && self.first_seen.is_empty()
             && self.readers.is_empty()
             && self.ends.is_empty()
+            && self.last_end.is_empty()
+            && !self.turns_seeded
             && self.schedules.is_empty()
             && self.idle.seats.is_empty()
             && self.idle.checked_at.is_empty()
