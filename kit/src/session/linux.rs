@@ -1,43 +1,75 @@
-use super::Entry;
+use super::{Entry, Listing};
 use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-use std::os::unix::fs::{DirEntryExt, MetadataExt};
+use std::os::unix::fs::MetadataExt as _;
 
 // new-copy: exception: cap #7669 will use the kit's process listing.
 pub fn pids() -> io::Result<Vec<u32>> {
-    Ok(list()?.into_iter().map(|entry| entry.pid).collect())
+    scan()?.map(|entry| Ok(entry?.pid)).collect()
 }
 
 // procfs creates a new directory inode for a replacement process. Keep
 // the inode from getdents itself, never a lookup of the PID after listing.
 // A failed cache fill can supply a placeholder inode (1).
-pub(super) fn list() -> io::Result<Vec<Entry>> {
-    let mut entries = Vec::new();
-    for entry in std::fs::read_dir("/proc")? {
-        let entry = entry?;
-        if let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) {
-            let ino = entry.ino();
-            entries.push(Entry {
-                pid,
-                identity: (ino > 1).then_some(u128::from(ino)),
-                zombie: false,
-                #[cfg(test)]
-                before: None,
-            });
+//
+// Read a few entries at a time, each only when it is asked for: std and libc
+// read over a thousand ahead, and on a busy host some of those exit before
+// the caller comes to them. No name directly in /proc is near 100 bytes.
+fn scan() -> io::Result<impl Iterator<Item = io::Result<Entry>>> {
+    let proc = std::fs::File::open("/proc")?;
+    let mut buf = [0u8; 128];
+    let (mut at, mut end) = (0, 0);
+    let mut next = move || -> io::Result<Option<Entry>> {
+        loop {
+            if at == end {
+                // SAFETY: the call writes at most the buffer's length to it.
+                let n = unsafe {
+                    libc::syscall(
+                        libc::SYS_getdents64,
+                        proc.as_raw_fd(),
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                    )
+                };
+                end = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+                at = 0;
+                if end == 0 {
+                    return Ok(None);
+                }
+            }
+            // struct linux_dirent64: inode, offset, record length, type, and
+            // a name that ends with a NUL.
+            let row = &buf[at..end];
+            let ino = u64::from_ne_bytes(row[..8].try_into().unwrap());
+            let len = usize::from(u16::from_ne_bytes([row[16], row[17]]));
+            at += len;
+            let name = row[19..len].split(|b| *b == 0).next();
+            if let Some(pid) = name
+                .and_then(|name| std::str::from_utf8(name).ok())
+                .and_then(|name| name.parse().ok())
+            {
+                return Ok(Some(Entry {
+                    identity: (ino > 1).then_some(u128::from(ino)),
+                    ..Entry::unidentified(pid)
+                }));
+            }
         }
-    }
-    Ok(entries)
+    };
+    Ok(std::iter::from_fn(move || next().transpose()))
 }
 
 // /proc is walked in PID order, not atomically. A parent missed in the
-// first walk can leave a new child anywhere. During the second walk that
-// child can pass work behind the directory cursor only if PID allocation
-// has wrapped since the first walk began. Check even when the parent was
+// first walk can leave a new child anywhere. During a later walk that
+// child can pass work behind the directory cursor if PID allocation has
+// wrapped since the first walk began. Check even when the parent was
 // gone before the first directory entry could be read.
-pub(super) fn lists() -> impl FnMut() -> io::Result<Vec<Entry>> {
-    ordered_lists(list, |edge| {
-        allocation(edge, |path| std::fs::read_to_string(path))
-    })
+// Two cases escape the check: a PID chosen with clone3's set_tid, and a
+// whole lap by failed launches, which the fork count leaves out.
+pub(super) fn lists() -> impl FnMut() -> io::Result<Listing<'static>> {
+    ordered_lists(
+        || Ok(Listing(Box::new(scan()?))),
+        |edge| allocation(edge, |path| std::fs::read_to_string(path)),
+    )
 }
 
 enum Edge {
@@ -45,6 +77,7 @@ enum Edge {
     After,
 }
 
+#[derive(Clone, Copy)]
 struct Allocation {
     last: u64,
     limit: u64,
@@ -98,45 +131,56 @@ fn allocation(
     })
 }
 
-fn ordered_lists(
-    mut read: impl FnMut() -> io::Result<Vec<Entry>>,
-    mut sample: impl FnMut(Edge) -> io::Result<Allocation>,
-) -> impl FnMut() -> io::Result<Vec<Entry>> {
+fn ordered_lists<'a, L: Into<Listing<'a>>>(
+    mut read: impl FnMut() -> io::Result<L>,
+    sample: impl Fn(Edge) -> io::Result<Allocation> + Copy + 'a,
+) -> impl FnMut() -> io::Result<Listing<'a>> {
     let mut first = None;
     move || {
         let before = sample(Edge::Before);
-        let entries = read()?;
+        let Listing(entries) = read()?.into();
         // A missing allocation sample blocks proof of emptiness, never
         // the first sweep's opportunity to signal known members.
         let Some(start) = first.take() else {
             first = Some(before);
-            return Ok(entries);
+            // Read to the end: the members need the directory's descriptor.
+            return Ok(entries.collect::<io::Result<Vec<_>>>()?.into());
         };
         let start = start?;
+        first = Some(Ok(start));
         let middle = before?;
-        let end = sample(Edge::After)?;
-        // Also reject a possible whole lap between samples. Each existing
-        // thread can keep a TID, group and session number allocated. Allow
-        // the same for every new fork and exclude Linux's reserved low PIDs.
-        let occupied = start
-            .threads
-            .saturating_add(end.forks.saturating_sub(start.forks))
-            .saturating_mul(3)
-            .saturating_add(300);
-        if start.limit != middle.limit
-            || middle.limit != end.limit
-            || start.last > middle.last
-            || middle.last > end.last
-            || middle.forks < start.forks
-            || end.forks < middle.forks
-            || (occupied >= start.limit && middle.forks != end.forks)
-        {
-            return Err(io::Error::other(
-                "possible PID wrap during session enumeration",
-            ));
-        }
-        Ok(entries)
+        let check = move || {
+            sample(Edge::After)
+                .and_then(|end| no_wrap(start, middle, end))
+                .err()
+        };
+        let check = std::iter::once_with(check).flatten().map(Err);
+        Ok(Listing(Box::new(entries.chain(check))))
     }
+}
+
+fn no_wrap(start: Allocation, middle: Allocation, end: Allocation) -> io::Result<()> {
+    // Also reject a possible whole lap between samples. Each existing
+    // thread can keep a TID, group and session number allocated. Allow
+    // the same for every new fork and exclude Linux's reserved low PIDs.
+    let occupied = start
+        .threads
+        .saturating_add(end.forks.saturating_sub(start.forks))
+        .saturating_mul(3)
+        .saturating_add(300);
+    if start.limit != middle.limit
+        || middle.limit != end.limit
+        || start.last > middle.last
+        || middle.last > end.last
+        || middle.forks < start.forks
+        || end.forks < middle.forks
+        || (occupied >= start.limit && middle.forks != end.forks)
+    {
+        return Err(io::Error::other(
+            "possible PID wrap during session enumeration",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn unchanged(entry: Entry) -> bool {
@@ -214,50 +258,52 @@ impl Handle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{Seen, census};
+    use crate::session::{PASSES, Seen, census, tests::entries};
+    use std::cell::{Cell, RefCell};
     use std::collections::HashSet;
 
     #[test]
     fn closing_count_includes_launches_that_hide_the_wrap() {
-        let mut round = 0;
-        let mut reads = Vec::new();
-        {
-            let mut lists = ordered_lists(
-                || Ok(Vec::new()),
-                |edge| {
-                    round += 1;
-                    let (cursor, mut forks) = match round {
-                        1 => (3998, 0),
-                        2 => (3999, 1),
-                        // The second fork wrapped to 301. By the time the
-                        // cursor is sampled, 3699 more launches have occurred.
-                        _ => (4000, 2),
-                    };
-                    allocation(edge, |path| {
-                        Ok(match path {
-                            "/proc/stat" => {
-                                reads.push("forks");
-                                format!("processes {forks}\n")
+        let round = Cell::new(0);
+        let reads = RefCell::new(Vec::new());
+        let mut lists = ordered_lists(
+            || Ok(Vec::new()),
+            |edge| {
+                round.set(round.get() + 1);
+                let (cursor, mut forks) = match round.get() {
+                    1 => (3998, 0),
+                    2 => (3999, 1),
+                    // The second fork wrapped to 301. By the time the
+                    // cursor is sampled, 3699 more launches have occurred.
+                    _ => (4000, 2),
+                };
+                allocation(edge, |path| {
+                    Ok(match path {
+                        "/proc/stat" => {
+                            reads.borrow_mut().push("forks");
+                            format!("processes {forks}\n")
+                        }
+                        "/proc/sys/kernel/ns_last_pid" => {
+                            reads.borrow_mut().push("cursor");
+                            if round.get() == 3 {
+                                forks += 3699;
                             }
-                            "/proc/sys/kernel/ns_last_pid" => {
-                                reads.push("cursor");
-                                if round == 3 {
-                                    forks += 3699;
-                                }
-                                cursor.to_string()
-                            }
-                            "/proc/loadavg" => "0 0 0 1/10 0".into(),
-                            "/proc/sys/kernel/pid_max" => "4096".into(),
-                            _ => panic!("unexpected sample"),
-                        })
+                            cursor.to_string()
+                        }
+                        "/proc/loadavg" => "0 0 0 1/10 0".into(),
+                        "/proc/sys/kernel/pid_max" => "4096".into(),
+                        _ => panic!("unexpected sample"),
                     })
-                },
-            );
-            lists().unwrap();
-            assert!(lists().is_err());
-        }
+                })
+            },
+        );
+        assert_eq!(lists().unwrap().0.count(), 0);
+        let Listing(mut second) = lists().unwrap();
+        // The closing sample waits for the last entry.
+        assert_eq!(round.get(), 2);
+        assert!(second.next().unwrap().is_err());
         assert_eq!(
-            reads,
+            *reads.borrow(),
             ["forks", "cursor", "forks", "cursor", "cursor", "forks"]
         );
     }
@@ -265,50 +311,48 @@ mod tests {
     #[test]
     fn a_fork_behind_the_directory_cursor_invalidates_the_empty_walk() {
         for (last, forks, clean) in [(301, 2, false), (4000, 5000, false), (3999, 1, true)] {
-            let mut samples = [(3998, 0), (3999, 1), (last, forks)].into_iter();
-            let mut walks = [vec![7, 9], vec![7]].into_iter();
-            let lists = ordered_lists(
-                || {
-                    Ok(walks
-                        .next()
-                        .unwrap()
-                        .into_iter()
-                        .map(|pid| Entry {
-                            pid,
-                            identity: Some(pid.into()),
-                            zombie: false,
-                            before: None,
+            // The same holds after a walk that an exit spoiled.
+            for spoiled in [0, 1] {
+                let mut samples = vec![(3998, 0)];
+                samples.resize(2 + 2 * spoiled, (3999, 1));
+                samples.push((last, forks));
+                let mut walks: Vec<&[u32]> = vec![&[7, 9]];
+                walks.resize(1 + spoiled, &[7, 10]);
+                walks.push(&[7]);
+                let round = Cell::new(0);
+                let mut walks = walks.into_iter();
+                let lists = ordered_lists(
+                    || Ok(entries(walks.next().unwrap())),
+                    |_| {
+                        let (last, forks) = samples[round.replace(round.get() + 1)];
+                        Ok(Allocation {
+                            last,
+                            limit: 4096,
+                            threads: 10,
+                            forks,
                         })
-                        .collect())
-                },
-                |_| {
-                    let (last, forks) = samples.next().unwrap();
-                    Ok(Allocation {
-                        last,
-                        limit: 4096,
-                        threads: 10,
-                        forks,
-                    })
-                },
-            );
-            let result = census(
-                7,
-                &mut HashSet::new(),
-                lists,
-                |entry, _| {
-                    if entry.pid == 9 {
-                        // 9 forks 3999 before inspection. While the next walk
-                        // is past 301 but before 3999, 3999 forks 301 and
-                        // is reaped. Neither child appears in that walk.
-                        Ok(Seen::<()>::Missing)
-                    } else {
-                        Ok(Seen::NewlyDead)
-                    }
-                },
-                || Ok(()),
-                |_| panic!("no visible member"),
-            );
-            assert_eq!(matches!(result, Ok(true)), clean);
+                    },
+                );
+                let result = census(
+                    PASSES,
+                    7,
+                    &mut HashSet::new(),
+                    lists,
+                    |entry, _| {
+                        Ok(if entry.pid == 7 {
+                            Seen::NewlyDead
+                        } else {
+                            // 9 forks 3999 before inspection. While the last walk
+                            // is past 301 but before 3999, 3999 forks 301 and
+                            // is reaped. Neither child appears in that walk.
+                            Seen::<()>::Missing
+                        })
+                    },
+                    || Ok(()),
+                    |_| panic!("no visible member"),
+                );
+                assert_eq!(matches!(result, Ok(true)), clean);
+            }
         }
     }
 }

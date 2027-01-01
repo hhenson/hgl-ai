@@ -1,0 +1,28 @@
+{
+  "purpose": "main",
+  "batch": "merged-4f1d2c3b4a5968778695a4b3",
+  "repo": "demo",
+  "head": "4444444444444444444444444444444444444444",
+  "main_head": "4444444444444444444444444444444444444444",
+  "host": "build-a",
+  "builds": [
+    {
+      "unit": "cli",
+      "platform": "linux",
+      "arch": "x86_64",
+      "id": "20261231-210000-cc0001"
+    },
+    {
+      "unit": "cli",
+      "platform": "linux",
+      "arch": "aarch64",
+      "id": "20261231-210000-cc0003"
+    }
+  ],
+  "place": {
+    "evt_created": "2026-12-20T04:15:30.123456789Z",
+    "seq": 5231,
+    "opted_in_after": 5200,
+    "opt_in": "2026-12-31-a"
+  }
+}

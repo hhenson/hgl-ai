@@ -936,6 +936,8 @@ impl Worker {
                 // What a kill left: the commands of those runs have ended.
                 lane.clear_scratch(None);
             }
+            // Also beside an earlier tester, whose disk stays.
+            lane.count_memory_disk()?;
             let local = lane::unmarked_runs(&lane.cfg.root);
             Ok::<_, anyhow::Error>((beside, local))
         })
