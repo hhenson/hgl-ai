@@ -175,6 +175,16 @@ impl Schemas {
         self.check(id, &d.value)?;
         Ok(d)
     }
+
+    async fn order_rules(&self, h: &dyn Hub) -> Result<hgl_ai_kit::Doc> {
+        let mut doc = h.doc_get(RULES).await?.context("missing rules")?;
+        // The limits reader validates and reports on the deploy section independently.
+        if let Some(rules) = doc.value.as_object_mut() {
+            rules.remove("deploy");
+        }
+        self.check("doc.rules.v2", &doc.value)?;
+        Ok(doc)
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
