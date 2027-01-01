@@ -4,55 +4,22 @@
   "$ref": "main-steps-test.v1.schema.json",
   "oneOf": [
     {
+      "description": "Every step of the plan passed; none is skipped.",
+      "$ref": "evt.tester.verdict.v3.schema.json#/oneOf/0",
       "properties": {
-        "status": {
-          "const": "pass"
-        },
         "steps": {
           "items": {
             "properties": {
               "status": {
-                "enum": [
-                  "pass"
-                ]
-              },
-              "tests": {
-                "properties": {
-                  "failed": {
-                    "const": 0
-                  }
-                }
+                "const": "pass"
               }
             }
           }
-        },
-        "tests": {
-          "properties": {
-            "failed": {
-              "const": 0
-            }
-          }
         }
-      },
-      "required": [
-        "recipe_rev",
-        "tests"
-      ]
+      }
     },
     {
-      "properties": {
-        "status": {
-          "const": "fail"
-        },
-        "steps": {
-          "$ref": "../builder/evt.builder.built.v5.schema.json#/oneOf/1/properties/steps"
-        }
-      },
-      "required": [
-        "recipe_rev",
-        "reason",
-        "tests"
-      ]
+      "$ref": "evt.tester.verdict.v3.schema.json#/oneOf/1"
     },
     {
       "properties": {

@@ -1230,8 +1230,8 @@ What only shows after acceptance ends as `not-run` with the cause `invalid-reque
 
 **Replay.** As for v4. The build ID is claimed in one write with the request and the admission.
 The same envelope ID, build ID, sender and body get the recorded acceptance, and unfinished
-work goes on under the same record. Another request under either ID is refused. The run ID is
-reserved in the passing record before the event goes out, and is used again on recovery.
+work goes on under the same record. Another request under either ID is refused. Only a pass with
+`part` `test` reserves a run ID: in its record, before the event goes out. Recovery uses it again.
 
 **What runs.** The named steps and what they need, from the recipes at `head`:
 
@@ -1242,6 +1242,11 @@ reserved in the passing record before the event goes out, and is used again on r
 A named step runs whatever its `on` and `paths` say, since it may have failed in a Ready or a
 gate. `platforms`, `arch` and what the recipe leaves out still hold. A step that reads a base
 gets none. The record and the events have a row for each of these steps and for no other.
+
+**The checkout.** Every host checks out exactly `head`, also when main has moved, and
+`checkout_sha` equals `head` wherever it is present. The builder reserves no run and hands nothing
+over from another checkout: it ends as `not-run`, without `checkout_sha`. The tester refuses a
+handoff with another `checkout_sha`, and the coordinator takes no answer from such an outcome.
 
 **Order.** It starts only while no gate, group compile or Ready work waits that the host could
 take, at the builder and at the tester. It may be paused or stopped for such work, and holds up

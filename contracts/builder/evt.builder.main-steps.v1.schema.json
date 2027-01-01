@@ -4,17 +4,9 @@
   "$ref": "main-steps-build.v1.schema.json",
   "oneOf": [
     {
-      "description": "The named build steps passed.",
       "properties": {
         "status": {
           "const": "pass"
-        },
-        "named": {
-          "properties": {
-            "part": {
-              "const": "build"
-            }
-          }
         },
         "steps": {
           "items": {
@@ -26,47 +18,44 @@
               }
             }
           }
-        },
-        "handoff": {
-          "enum": []
         }
       },
       "required": [
         "checkout_sha",
         "tree",
         "recipe_rev"
-      ]
-    },
-    {
-      "description": "What the named test steps need is built.",
-      "properties": {
-        "status": {
-          "const": "pass"
-        },
-        "named": {
+      ],
+      "oneOf": [
+        {
+          "description": "The named build steps passed.",
           "properties": {
-            "part": {
-              "const": "test"
+            "named": {
+              "properties": {
+                "part": {
+                  "const": "build"
+                }
+              }
+            },
+            "handoff": {
+              "enum": []
             }
           }
         },
-        "steps": {
-          "items": {
-            "properties": {
-              "status": {
-                "enum": [
-                  "pass"
-                ]
+        {
+          "description": "What the named test steps need is built.",
+          "properties": {
+            "named": {
+              "properties": {
+                "part": {
+                  "const": "test"
+                }
               }
             }
-          }
+          },
+          "required": [
+            "handoff"
+          ]
         }
-      },
-      "required": [
-        "checkout_sha",
-        "tree",
-        "recipe_rev",
-        "handoff"
       ]
     },
     {

@@ -18,6 +18,7 @@
       "$ref": "summary.v1.schema.json#/properties/head"
     },
     "checkout_sha": {
+      "description": "The commit that was checked out. Equal to `head` when present (reader check).",
       "$ref": "summary.v1.schema.json#/properties/checkout_sha"
     },
     "tree": {
