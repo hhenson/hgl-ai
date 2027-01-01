@@ -1,4 +1,5 @@
 # unit	name	default	source	live	reason	reader
+lander	figures.not_ready_seconds	900	service	file	move: service policy #7621	lander/settings:Figures
 lander	coordinator.review_search_limit	100000	rules	yes	rules: shared review judge budget	doc.rules.v2#coordinator.review_search_limit
 lander	figures.train_reads	4	service	file	move: limit concurrent pull reads per repository #7621	lander/settings:Figures
 lander	lander.figures	type default	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures

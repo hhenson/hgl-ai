@@ -311,7 +311,7 @@ async fn measure(n: u64, width: usize) -> anyhow::Result<()> {
             assert!(
                 lane.told
                     .values()
-                    .all(|value| value["lines"][5]["status"] == "holds")
+                    .all(|report| report.body()["lines"][5]["status"] == "holds")
             );
             // Only the live receiver question scales with the queue. The other
             // three commands read main, the staged bases and the queued refs.

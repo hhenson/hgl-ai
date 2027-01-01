@@ -171,7 +171,12 @@ fn mailbox(sender: &str) -> Result<String> {
 
 // The new lease holder supplies only a reference. Read the original
 // draft here, under the identity that the hub bound to its request ID.
-async fn resend(bus: &Bus, reference: &Value, until: Time) -> Result<Value> {
+async fn resend(
+    bus: &Bus,
+    reference: &Value,
+    until: Time,
+    stage: &mut &'static str,
+) -> Result<Value> {
     let seat = reference["seat"].as_str().context("invalid seat")?;
     let parts = seat::parts(seat)?;
     if let Some(id) = reference["event"].as_str() {
@@ -189,28 +194,35 @@ async fn resend(bus: &Bus, reference: &Value, until: Time) -> Result<Value> {
                     .context("missing replay revision")?,
             ))
         };
+        *stage = "event";
         let refused =
             events::Event::at_sender(bus, seat, owner, id, authorization, Some(until)).await?;
         return Ok(json!({"event":id,"protocol":events::REPLAY_PROTOCOL,"refused":refused}));
     }
     let key = seat::document(seat);
+    *stage = "read-seat";
     let record = bus.hub.doc_get(&key).await?.context("missing seat")?.value;
+    *stage = "verify-owner";
     ensure!(
         bindings::holder(&record).is_some_and(|host| reference["owner"] == host)
             && record["seat"] == json!(parts),
         "seat moved"
     );
+    *stage = "find-ask";
     let ask = record["asks"]
         .as_array()
         .into_iter()
         .flatten()
         .find(|a| a["id"] == reference["id"] && a["request"]["sender"] == bus.hub.identity())
         .context("ask no longer pending")?;
+    *stage = "draft";
     let draft = draft_for(bus, seat, ask)?;
+    *stage = "submit";
     ensure!(bus.hub.clock().now() < until, "replay expired");
     let kit::Answer::Reply(reply) = bus.hub.request(draft.clone(), until).await? else {
         anyhow::bail!("unanswered replay")
     };
+    *stage = "check-reply";
     checked(bus, &draft, &reply)?;
     Ok(reply.to_json())
 }
@@ -290,7 +302,31 @@ async fn answer_attempt(
     until: Time,
 ) -> Result<()> {
     // Uncertain replies leave the seat's journal intact.
-    let answer = resend(bus, &request, until).await.unwrap_or(Value::Null);
+    let mut stage = "reference";
+    let answer = resend(bus, &request, until, &mut stage)
+        .await
+        .unwrap_or_else(|error| {
+            let request_id = request["id"]
+                .as_str()
+                .or_else(|| request["event"].as_str())
+                .filter(|id| kit::hub::is_id(id))
+                .unwrap_or("invalid");
+            let category = match error.downcast_ref::<kit::HubError>() {
+                Some(kit::HubError::Unreachable { .. }) => "unreachable",
+                Some(kit::HubError::Denied { .. }) => "denied",
+                Some(kit::HubError::Conflict { .. }) => "conflict",
+                Some(kit::HubError::NoRoute(_)) => "unrouted",
+                Some(kit::HubError::Invalid(_)) => "invalid",
+                None => match stage {
+                    "read-seat" | "find-ask" => "missing",
+                    "verify-owner" => "moved",
+                    "submit" => "unanswered",
+                    _ => "invalid",
+                },
+            };
+            tracing::warn!("replay {request_id} failed at {stage} ({category})");
+            Value::Null
+        });
     let entry = json!({"reply":answer,"until":utc_stamp(until)});
     update_mailbox(bus, key, &id, entry).await
 }
@@ -503,4 +539,35 @@ pub(super) async fn resume(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_seat_names_the_replay_and_stage_without_its_payload() {
+        let bus = Bus::test_bus();
+        let until = bus.hub.clock().now() + tuning::beat();
+        let key = mailbox(bus.hub.identity()).unwrap();
+        let request = json!({"seat":"desk","id":"ask-42","owner":"private-marker"});
+        bus.hub
+            .doc_create(
+                &key,
+                json!({"attempt":{"request":request,"until":utc_stamp(until)}}),
+            )
+            .await
+            .unwrap();
+        tuning::tests::capture();
+        answer_attempt(&bus, &key, "attempt".into(), request, until)
+            .await
+            .unwrap();
+        let log = tuning::tests::captured();
+        assert!(
+            log.contains("ask-42") && log.contains("read-seat") && log.contains("missing"),
+            "{log}"
+        );
+        assert!(!log.contains("private-marker"));
+        let row = bus.hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(row.value["attempt"].get("reply"), Some(&Value::Null));
+    }
 }

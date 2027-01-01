@@ -8,14 +8,14 @@ impl Lander {
         lane: &mut Lane,
         r: &Repo,
         s: &Settings,
-        asks: &[&LandAsk],
+        stack: IndividualStack<'_>,
         main: &str,
         tip: &Staged,
     ) -> Result<bool> {
         let mut train = Train::default();
         let mut members = Vec::new();
         let mut candidates = Vec::new();
-        for &ask in asks {
+        for ask in stack.asks {
             self.keep_lease(&lane.repo, r, s).await?;
             self.same_evt().await?;
             // Rejudge on each proposed parent. Restore individual mode even
@@ -113,7 +113,7 @@ impl Lander {
         let work = TrainWork {
             gate,
             passes,
-            stack: true,
+            stack: Some(stack.mirror_refs),
         };
         let mark = lane.mark.take().context("no stack mark")?;
         let land = self.land_train(s, r, remote, mark, work, &candidates, None);

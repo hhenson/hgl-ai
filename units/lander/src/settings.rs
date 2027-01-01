@@ -87,6 +87,8 @@ pub struct Figures {
     pub recheck_seconds: u32,
     /// Independent pull reads in flight during train formation.
     pub train_reads: u32,
+    /// How long stale evidence may block a landing before health warns.
+    pub not_ready_seconds: u32,
     /// How long a builder has to answer a gate request.
     pub ask_seconds: u32,
     /// How many asks have a gate under way at once. 1: only the first in line.
@@ -182,6 +184,7 @@ impl Default for Figures {
             refusal_retry_seconds: 3,
             recheck_seconds: 60,
             train_reads: 4,
+            not_ready_seconds: 900,
             ask_seconds: 30,
             gates_ahead: 6,
             batch: 16,
@@ -277,6 +280,7 @@ impl Figures {
             ("refusal_retry_seconds", self.refusal_retry_seconds),
             ("recheck_seconds", self.recheck_seconds),
             ("train_reads", self.train_reads),
+            ("not_ready_seconds", self.not_ready_seconds),
             ("ask_seconds", self.ask_seconds),
             ("gates_ahead", self.gates_ahead),
             ("risk_seconds", self.risk_seconds),
@@ -381,7 +385,7 @@ impl Figures {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
              refusal_retry_seconds {}, \
-             recheck_seconds {}, train_reads {}, ask_seconds {}, gates_ahead {}, batch {}, trains {}, red_builds {}, \
+             recheck_seconds {}, train_reads {}, not_ready_seconds {}, ask_seconds {}, gates_ahead {}, batch {}, trains {}, red_builds {}, \
              recipe_min_others {}, recipe_max_trains {}, train_recheck_seconds {}, stack_ahead {}, \
              risk_seconds {}, \
              git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, \
@@ -400,6 +404,7 @@ impl Figures {
             self.refusal_retry_seconds,
             self.recheck_seconds,
             self.train_reads,
+            self.not_ready_seconds,
             self.ask_seconds,
             self.gates_ahead,
             self.batch,
@@ -1050,6 +1055,7 @@ mod tests {
             "override_judge_seconds=0",
             "override_late_seconds=59",
             "overdue_seconds=0",
+            "not_ready_seconds=0",
             "override_request_seconds=0",
             "attempts_counted=100000",
             "attempts_counted=200\nattempts_reason_chars=100000",
