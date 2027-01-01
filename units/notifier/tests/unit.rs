@@ -831,6 +831,105 @@ async fn a_release_is_tried_again_and_told_once() {
     assert_eq!(items.unwrap(), [format!("doc.notifier.item.{id}")]);
 }
 
+/// The `ok` example `name` of a standing role's place.
+fn place(name: &str) -> Value {
+    let path = format!("coordinator/evt.coordinator.place.v1.examples/ok/{name}.json");
+    serde_json::from_str(&CONTRACTS[&path]).unwrap()
+}
+
+impl Fleet {
+    fn placed(&self, event: &Value) -> hgl_ai_kit::Place {
+        let bytes = serde_json::to_vec(event).unwrap();
+        self.bus.inject("evt.coordinator.place", bytes)
+    }
+}
+
+/// hgl-ai#7268: no row of the rules names it here, and the event names no task.
+#[tokio::test]
+async fn a_standing_role_that_moves_waits_or_serves_again_is_told() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    let mut unknown = place("all-full");
+    unknown["env"]["id"] = json!("place-waits-architect-2");
+    unknown["body"]["wait"] = json!(2);
+    let first = unknown["body"]["first"].as_object_mut().unwrap();
+    first.remove("until").unwrap();
+    for (event, title, priority) in [
+        (
+            place("controller-moved"),
+            "controller moved from claude-b (model-a, host-a) to codex-b (model-b, host-b): \
+             claude-b: 5h is spent",
+            Priority::Normal,
+        ),
+        (
+            place("all-full"),
+            "architect waits. Room first: claude-b (model-a) at 2026-12-31 16:00 UTC. It is at \
+             codex-b (model-b, host-b): claude-a is at its stop, claude-b and codex-b are spent",
+            Priority::High,
+        ),
+        (
+            unknown,
+            "architect waits. Room first: claude-b (model-a) at an unknown time. It is at \
+             codex-b (model-b, host-b): claude-a is at its stop, claude-b and codex-b are spent",
+            Priority::High,
+        ),
+        (
+            place("room-again"),
+            "architect serves again at codex-b (model-b, host-b): codex-b: a new reading has room",
+            Priority::Normal,
+        ),
+    ] {
+        fleet.placed(&event);
+        let sent = fleet.attempts.recv().await.unwrap();
+        assert_eq!(sent.title, title);
+        assert_eq!(sent.priority, priority);
+        assert_eq!(sent.link, "https://console.example/");
+        let id = event["env"]["id"].as_str().unwrap();
+        assert_eq!(fleet.settled(id, "sent", "").await["title"], title);
+    }
+}
+
+#[tokio::test]
+async fn a_long_reason_of_a_move_is_cut_and_its_places_are_whole() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    let mut event = place("controller-moved");
+    event["body"]["reason"] = json!("why ".repeat(50).trim());
+    fleet.placed(&event);
+    let title = fleet.attempts.recv().await.unwrap().title;
+    let places =
+        "controller moved from claude-b (model-a, host-a) to codex-b (model-b, host-b): why";
+    assert!(title.starts_with(places), "{title}");
+    assert!(title.chars().count() == 200 && title.ends_with('…'));
+}
+
+/// The same event again, also after a restart, is one line.
+#[tokio::test]
+async fn a_move_given_again_is_told_once() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let event = place("controller-moved");
+    let id = "place-moved-controller-2";
+    fleet.placed(&event);
+    fleet.attempts.recv().await.unwrap();
+    fleet.settled(id, "sent", "").await;
+    for restart in [false, true] {
+        if restart {
+            up.stop().await;
+            up = fleet.start().await;
+        }
+        let again = fleet.placed(&event);
+        let status = up
+            .running
+            .wait(|s| s.handled.iter().any(|(at, ..)| at.seq == again.seq))
+            .await;
+        let last = status.handled.last().unwrap();
+        assert_eq!((last.1.as_str(), &last.2), (id, &Handled::Done));
+        fleet.check("delivery").await;
+        assert!(fleet.attempts.try_recv().is_err(), "told once");
+    }
+}
+
 /// v2's `an_undelivered_p1_is_kept_and_retried` and `disk_notifications_are_kept_until_
 /// delivered_and_sent_once`.
 #[tokio::test]

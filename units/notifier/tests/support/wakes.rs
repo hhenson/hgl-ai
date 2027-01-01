@@ -402,6 +402,18 @@ async fn a_release_is_told_whatever_the_rules_are() {
     assert_eq!(handled(&mut up, id).await, Handled::Done);
 }
 
+/// Nor the line of a standing role.
+#[tokio::test]
+async fn a_move_is_told_whatever_the_rules_are() {
+    let mut fleet = Fleet::waking(json!([]), 0).await;
+    fleet.rule("urgent", json!(["evt.x.y"])).await;
+    let mut up = fleet.start().await;
+    fleet.placed(&place("controller-moved"));
+    fleet.attempts.recv().await.unwrap();
+    let id = "place-moved-controller-2";
+    assert_eq!(handled(&mut up, id).await, Handled::Done);
+}
+
 #[tokio::test]
 async fn past_the_limit_of_a_day_no_note_is_sent_and_the_count_goes_on() {
     let rows = json!([{ "event": BACK, "stage": "beside", "per_day": 2 }]);

@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use crate::{
     notify::{Notification, Priority},
+    place,
     redact::bound,
     release, schema,
     settings::Settings,
@@ -161,8 +162,9 @@ use hgl_ai_kit::clock::compact::option as stamp;
 
 impl Item {
     /// The item of `msg`, to be sent now. Written so before the first attempt, it shows as
-    /// not delivered until a channel took it (PROTO-26, rule 12). A release that is out is
-    /// news and no alarm; every other event here is one that a row makes urgent.
+    /// not delivered until a channel took it (PROTO-26, rule 12). A release that is out
+    /// and the place of a standing role are news and no alarm; every other event here is one
+    /// that a row makes urgent.
     pub fn new(msg: &Message, settings: &Settings, now: Time) -> Self {
         Self::build(msg, false, false, None, settings, now)
     }
@@ -190,6 +192,9 @@ impl Item {
         let (title, priority, link) = if msg.env.kind == release::KIND {
             let (text, link) = release::message(msg, settings);
             (text, Priority::Normal, link)
+        } else if msg.env.kind == place::KIND {
+            let (text, priority) = place::message(msg, settings.tuning.title_chars as usize);
+            (text, priority, settings.link(msg.env.about.as_ref()))
         } else if msg.env.kind == stall::KIND {
             let target = stall::about(msg);
             let on = about(target.as_ref());
