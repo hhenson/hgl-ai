@@ -223,6 +223,8 @@ impl Lander {
                 let standing = &mut group.judged(ask)?.standing;
                 standing.replace(item, why);
                 standing.replace(9, on(9, line));
+                // It was of the change before, and a moved head leaves no event here.
+                standing.minimum = None;
                 found.left = true;
             }
             all.push(found);
