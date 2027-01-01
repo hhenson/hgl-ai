@@ -368,6 +368,7 @@ async fn the_record_is_of_the_run_that_the_field_states() {
         "beside a rule",
         "override",
         "other build",
+        "other build beside a rule",
         "unknown run",
         "replaced",
     ] {
@@ -392,6 +393,10 @@ async fn the_record_is_of_the_run_that_the_field_states() {
                 }
                 "override" => body["override"] = json!("request-1"),
                 "other build" => body["tested"]["build"] = json!(MAKER),
+                "other build beside a rule" => {
+                    body["tested"]["build"] = json!(MAKER);
+                    body["rule"] = json!({"id":"compiler","rev":812,"needs":[]});
+                }
                 _ => (),
             }
         });

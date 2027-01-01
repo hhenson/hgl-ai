@@ -37,10 +37,26 @@ pub(super) fn waits(p: &Player) -> usize {
 /// Sent back for the first reviewer's findings. The places of the setup's
 /// events are behind EVT's.
 async fn found(day: u8) -> (Player, UnitToml, Ctx, Message, Answering) {
+    found_by(day, false).await
+}
+
+/// A Ready at HEAD: one that states no run, or one that states the pass there.
+fn claim(p: &Player, by_pass: bool, id: &str, text: &str) -> Message {
+    if by_pass {
+        stated(p, id, text)
+    } else {
+        said(p, id, HEAD, text)
+    }
+}
+
+async fn found_by(day: u8, by_pass: bool) -> (Player, UnitToml, Ctx, Message, Answering) {
     let (p, unit, ctx, _) = setup_route(day, true, false).await;
     upgrade(&p, 20);
     let answering = p.answer_requests(&unit).await;
-    give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
+    if by_pass {
+        give(&ctx, &verdict(&p, RUN, HEAD, |_| ())).await;
+    }
+    give(&ctx, &claim(&p, by_pass, "ready-1", "Ready")).await;
     let finding = answer(&p, &asks(&p)[0], "finding-1", NEON, "findings");
     give(&ctx, &finding).await;
     assert_eq!(all(&p, "note.sendback").len(), 1);
@@ -98,29 +114,35 @@ async fn a_dispute_answered_clean_goes_on_to_the_lander() {
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
+/// Also where each Ready states the same pass, as roles sends it with no new build (#8135).
 #[tokio::test]
 async fn a_dispute_answered_with_findings_goes_back_once_and_then_waits_for_a_new_head() {
-    let (mut p, unit, ctx, finding, _a) = found(14).await;
-    give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
-    let note = asks_again(&p, &finding);
-    let stands = answer(&p, &note, "answer", NEON, "findings");
-    give(&ctx, &stands).await;
-    give(&ctx, &stands).await;
-    let backs = all(&p, "note.sendback");
-    assert_eq!((backs.len(), decisions(&p, "sendback").len()), (2, 2));
-    let only = "only a new head enters review again";
-    assert!(!text(&backs[0]).contains(only));
-    assert!(text(&backs[1]).contains(only));
-    // It has what the reviewer answered, and not what it answered to.
-    assert!(text(&backs[1]).contains("answer: `src/a.rs:3`"));
-    assert!(!text(&backs[1]).contains("finding-1"));
-    for (n, id) in ["ready-3", "ready-4"].into_iter().enumerate() {
-        give(&ctx, &said(&p, id, HEAD, WORDS)).await;
-        assert_eq!((asks(&p).len(), waits(&p)), (2, n + 1), "{id}");
+    for by_pass in [false, true] {
+        let (mut p, unit, ctx, finding, _a) = found_by(14, by_pass).await;
+        give(&ctx, &claim(&p, by_pass, "ready-2", WORDS)).await;
+        let note = asks_again(&p, &finding);
+        // New words while the reviewer answers are no second dispute.
+        give(&ctx, &claim(&p, by_pass, "ready-3", "Other words")).await;
+        assert_eq!((asks(&p).len(), waits(&p)), (2, 0), "{by_pass}");
+        let stands = answer(&p, &note, "answer", NEON, "findings");
+        give(&ctx, &stands).await;
+        give(&ctx, &stands).await;
+        let backs = all(&p, "note.sendback");
+        assert_eq!((backs.len(), decisions(&p, "sendback").len()), (2, 2));
+        let only = "only a new head enters review again";
+        assert!(!text(&backs[0]).contains(only));
+        assert!(text(&backs[1]).contains(only));
+        // It has what the reviewer answered, and not what it answered to.
+        assert!(text(&backs[1]).contains("answer: `src/a.rs:3`"));
+        assert!(!text(&backs[1]).contains("finding-1"));
+        for (n, id) in ["ready-4", "ready-5"].into_iter().enumerate() {
+            give(&ctx, &claim(&p, by_pass, id, WORDS)).await;
+            assert_eq!((asks(&p).len(), waits(&p)), (2, n + 1), "{by_pass} {id}");
+        }
+        assert_eq!(all(&p, "note.sendback").len(), 2);
+        assert!(asked(&p).is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
-    assert_eq!(all(&p, "note.sendback").len(), 2);
-    assert!(asked(&p).is_empty());
-    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -415,28 +437,5 @@ async fn a_ready_with_other_words_and_the_same_pass_keeps_the_review_round() {
     assert_eq!((asks(&p).len(), asked(&p).len()), (2, 1));
     assert!(all(&p, "note.sendback").is_empty());
     assert_eq!(waits(&p), 0);
-    assert_eq!(p.check_published(&unit), Vec::<String>::new());
-}
-
-/// After a send-back for findings the same Ready is the head's one dispute.
-#[tokio::test]
-async fn a_ready_with_the_same_pass_after_findings_is_one_dispute() {
-    let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
-    upgrade(&p, 20);
-    let _a = p.answer_requests(&unit).await;
-    give(&ctx, &verdict(&p, RUN, HEAD, |_| ())).await;
-    give(&ctx, &stated(&p, "ready-1", "Ready")).await;
-    let finding = answer(&p, &asks(&p)[0], "finding-1", NEON, "findings");
-    give(&ctx, &finding).await;
-    give(&ctx, &stated(&p, "ready-2", WORDS)).await;
-    let note = asks_again(&p, &finding);
-    // New words while the reviewer answers are no second dispute.
-    give(&ctx, &stated(&p, "ready-3", "Other words")).await;
-    assert_eq!((asks(&p).len(), waits(&p)), (2, 0));
-    give(&ctx, &answer(&p, &note, "answer", NEON, "findings")).await;
-    assert_eq!(all(&p, "note.sendback").len(), 2);
-    give(&ctx, &stated(&p, "ready-4", WORDS)).await;
-    assert_eq!((asks(&p).len(), waits(&p)), (2, 1));
-    assert!(asked(&p).is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
