@@ -157,6 +157,16 @@ put_back() {
     fi
     "$manager" keep "$1" "$rejected" "$good"
 }
+
+# The agent notes in its stage that the new process still stands by, as the handoff that
+# the switch asked for can have failed. Without that note nothing is signalled: to most
+# programs a second stop signal says to cut their work short.
+ask_again() {
+    [ -e "$stage/again" ] || return 0
+    private_dir "$stage"
+    /usr/bin/rm -f -- "$stage/again"
+    "$manager" again "$1" "$2"
+}
 pair() {
     [ -n "$manager" ] || die 'not a service'
     retire=retire abandon=abandon
@@ -175,7 +185,7 @@ pair() {
             select_slot "start $old"
             "$manager" start "$old" ;;
         drain)
-            [ "$selection" != "$incoming" ] || return 0
+            if [ "$selection" = "$incoming" ]; then ask_again "$old" "$incoming"; return; fi
             "$manager" ready "$incoming"
             select_slot "switch $incoming"
             "$manager" "$retire" "$old" "$incoming"

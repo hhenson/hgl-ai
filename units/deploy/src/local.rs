@@ -14,6 +14,10 @@ const LIMIT: u64 = 128 * 1024;
 /// In the stage of a service on a Mac: the PID of the process that the agent proved healthy.
 /// The drain keeps that process and no other.
 pub(crate) const PROVED: &str = "proved";
+/// In the stage of a service on Linux: the next drain asks the old process once more to hand
+/// over, which the switch alone does once. No other unit may get a second stop signal: it
+/// would cut the work of its old process short.
+const AGAIN: &str = "again";
 
 /// What a call of the helper needs of the host. A test gives the time and plays the helper.
 pub(crate) trait System: Send + Sync {
@@ -251,6 +255,11 @@ pub trait Helper: Send + Sync {
     }
     /// End the hand-over, by the new version or by the one put back.
     async fn settle(&self, success: bool) -> Result<Settled>;
+    /// The new process still stands by after `settle(true)`, or after `settle(false)` put it
+    /// back: ask the old one again to hand over. It does not wait for that.
+    async fn ask_again(&self) -> Result<()> {
+        Ok(())
+    }
     async fn command_health(&self) -> Result<Value>;
     fn install_in_flight(&self) -> Result<bool> {
         Ok(false)
@@ -650,6 +659,14 @@ impl Helper for Local {
             _ => Settled::Done,
         })
     }
+    async fn ask_again(&self) -> Result<()> {
+        // launchd signals a service that it unloads once. The helper of a Mac has no other way.
+        if self.service && cfg!(target_os = "linux") {
+            self.staging_file(AGAIN)?.persist(self.stage.join(AGAIN))?;
+            self.helper("drain").await?;
+        }
+        Ok(())
+    }
     async fn command_health(&self) -> Result<Value> {
         let most = self.live.get().command_health();
         let answer = ask_health(&self.binary, &self.host_file);
@@ -837,6 +854,21 @@ mod tests {
             call("reboot", from + limits.reboot_wait()),
         ];
         assert_eq!(system.calls(), want);
+    }
+    /// hgl-ai#8557: only the note tells the helper that a second signal is wanted.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_is_noted_as_a_repeat_only_if_the_old_process_is_asked_again() {
+        let stage = tempfile::tempdir().unwrap();
+        let system = Played::new(&["", ""]);
+        let mut local = system.local(Path::new("/binary"));
+        local.stage = stage.path().into();
+        local.settle(true).await.unwrap();
+        assert!(!stage.path().join(AGAIN).exists());
+        local.ask_again().await.unwrap();
+        assert!(stage.path().join(AGAIN).exists());
+        let until = system.now() + Limits::default().helper_wait();
+        assert_eq!(system.calls(), [call("drain", until), call("drain", until)]);
     }
     #[tokio::test(start_paused = true)]
     async fn an_inspection_ends_at_its_own_wait_or_the_deadline_of_the_caller() {

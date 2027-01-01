@@ -30,6 +30,7 @@ pub mod round;
 mod service;
 pub mod slots;
 pub mod status;
+mod takeover;
 pub mod upgrade;
 mod ways;
 pub mod windows;
@@ -308,6 +309,9 @@ pub struct Record {
     /// the unit than that of the version put back. It says nothing for another order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alone: Option<String>,
+    /// The healthy process of the order under way stands by, and the old one still serves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover: Option<takeover::Takeover>,
     pub rollback: Option<Value>,
     /// The order that this unit is in the middle of. The service takes it from here where
     /// the set no longer has it.

@@ -373,6 +373,7 @@ can be set in `deploy.limits` in `doc.rules.rules`. An omitted field uses
 | `health_every_seconds` | 2 | Between two health questions of the agent after a hand-over. |
 | `health_seconds` | 300 | From a hand-over to a healthy answer, and from the start of a roll-back to a restored service. |
 | `health_restored_seconds` | 30 | The least time to ask a version already put back. |
+| `takeover_seconds` | 10800 | How long a healthy process may stand by until the old one hands over, see [A new process that stands by](docs/takeover.md). Keep it above `handoff_seconds` of state. |
 | `own_end_seconds` | 120 | The least time a roll of `deploy` waits for the old agent to see its new program and end. `health_seconds` if that is more. |
 | `authorisation_seconds` | 30 | How long the agent's last look at the set authorises the start of the incoming slot of a hand-over, counted from before its save. The agent looks again at its next pass, with no build marked failed, if the start has not reached its worker by then. An end decided after that look counts as an end after the hand-over: the slot is then judged by its health. |
 | `missing_round_seconds` | 900 | A host whose report did not change for so long after a round is gone: health has `missing-round`, it gets no order and its flight can be ended. The larger of the service's figure and the one in the host's report counts. |
@@ -407,7 +408,7 @@ are set independently of these rules. Effective values are checked together: `0 
 `inspect_every_seconds` and `inspect_once_seconds` at most `inspect_seconds`,
 `2 * binary_every_seconds <= max(own_end_seconds, health_seconds)`,
 `max(helper_seconds, health_seconds) + 120 + fetch_save_seconds <= missing_round_seconds <= 86400`,
-`ready_seconds` and `behind_seconds` at most 86400, `exit_poll_milliseconds` at most
+`ready_seconds`, `takeover_seconds` and `behind_seconds` at most 86400, `exit_poll_milliseconds` at most
 1000, each wait is above 0, each count is at
 least 1, and full request histories and queues must fit below
 `warn`. If the effective limits are refused, the last good figures stay, also over a
@@ -659,7 +660,7 @@ cannot hold them:
 
 `a/new/digests` has the `sha256sum` line of `profile`, then `HASH  BINARY`.
 `stage` is the one directory of the deploy login: mode 0700, its parents root's.
-The agent reserves `program.next`, `commit.next` and `proved.next` there.
+The agent reserves `program.next`, `commit.next`, `proved.next` and `again.next` there, and `again`, which the Linux helper removes.
 The Linux helper reserves `BINARY.deploy-next` beside the executable.
 Each writer removes its interrupted copy under its lock before writing again.
 Linux and Mac helpers read the last transaction of older journals and publish
@@ -697,6 +698,7 @@ beside the new one, for hours if need be:
 - `drain` tells the old slot to stop and does not wait for its end. The next
   install and start are refused until it has ended, also if it ended with an
   error.
+- A roll is over after the drain, unless the new process says that it waits for the old one to hand over: [A new process that stands by](docs/takeover.md).
 - `abandon` of a start ends the new slot and leaves the old process alone. It
   starts the old slot only if that has ended by itself.
 - `abandon` after the switch ends the new slot and starts it again from the

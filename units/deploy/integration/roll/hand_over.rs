@@ -6,9 +6,23 @@ const PIN: &str = "req.rules.set";
 struct Answer {
     id: Option<&'static str>,
     ok: bool,
+    /// The detail of a check that is OK.
+    detail: Option<&'static str>,
 }
 const fn says(id: &'static str, ok: bool) -> Answer {
-    Answer { id: Some(id), ok }
+    Answer {
+        id: Some(id),
+        ok,
+        detail: None,
+    }
+}
+/// As state answers beside the one that it replaces.
+const fn stands_by(id: &'static str) -> Answer {
+    Answer {
+        id: Some(id),
+        ok: true,
+        detail: Some("standby: reading"),
+    }
 }
 
 async fn as_service(f: &Fleet) {
@@ -53,6 +67,10 @@ async fn apply(f: &Fleet, p: &Plan, local: &Fake, answers: &[Answer]) -> usize {
             let mut health = example(&format!("common/health.v1.examples/ok/{name}"));
             if let Some(id) = a.id {
                 health["id"] = json!(id);
+            }
+            if let Some(detail) = a.detail {
+                let check = json!({"name":"picture","level":"ok","detail":detail});
+                health["checks"].as_array_mut().unwrap().push(check);
             }
             match a.id {
                 Some("new") => health["running_commit"] = json!(MAIN),
@@ -347,11 +365,23 @@ async fn an_answer_only_from_another_process_fails_the_roll_in_time() {
         let (f, running) = memory().await;
         let (p, local) = verifying(&f).await;
         let start = tokio::time::Instant::now();
-        let asked = apply(&f, &p, &local, &[Answer { id, ok: true }]).await;
+        let asked = apply(
+            &f,
+            &p,
+            &local,
+            &[Answer {
+                id,
+                ..says("", true)
+            }],
+        )
+        .await;
         assert!(asked > 2);
         assert!(start.elapsed() <= std::time::Duration::from_secs(300));
         // The version put back runs alone, so there it is enough.
-        let answers = [Answer { id: None, ok: true }];
+        let answers = [Answer {
+            id: None,
+            ..says("", true)
+        }];
         restored(&f, &local, &answers).await;
         running.stop().await.unwrap();
     }
@@ -601,7 +631,10 @@ async fn a_repaired_service_ends_its_flight_only_once_it_has_started() {
     start(&f, "restored", None).await;
     ends::asked(&f, &mut running, "e2", flight).await;
     let p = f.tick().await;
-    let plain = [Answer { id: None, ok: true }];
+    let plain = [Answer {
+        id: None,
+        ..says("", true)
+    }];
     let (asked, pin) = tokio::join!(
         apply(&f, &p, &local, &plain),
         f.answer("rules", PIN, json!({"changed":1}))
@@ -642,4 +675,146 @@ async fn a_new_process_of_the_same_boot_is_kept_whatever_its_clock_said() {
         assert_eq!(state(&f).await, expected, "{id}");
         running.stop().await.unwrap();
     }
+}
+
+/// What the report shows of the wait for a takeover.
+async fn waits(f: &Fleet) -> String {
+    let report = f.report().await;
+    let shown = &report["units"]["builder"]["takeover"]["shown"];
+    shown.as_str().unwrap_or_default().into()
+}
+fn drains(local: &Fake) -> [usize; 2] {
+    *local.drains.lock().unwrap()
+}
+async fn later(f: &Fleet, seconds: i64) -> Plan {
+    let clock = &f.memory.as_ref().unwrap().1;
+    clock.advance(chrono::Duration::seconds(seconds));
+    f.tick().await
+}
+
+/// hgl-ai#8557: long after the health limit, and only once the new one serves.
+#[tokio::test(start_paused = true)]
+async fn a_standby_that_takes_over_late_ends_the_roll_only_then() {
+    let (f, running) = memory().await;
+    let (mut p, local) = verifying(&f).await;
+    let order = p.flight.as_ref().unwrap().id().to_owned();
+    for again in 0..4 {
+        apply(&f, &p, &local, &[says("old", true), stands_by("new")]).await;
+        assert_eq!(state(&f).await, "verifying");
+        assert_eq!(waits(&f).await, "waits to take over: standby: reading");
+        assert_eq!(drains(&local), [1, again]);
+        p = later(&f, 1000).await;
+        assert_eq!(p.flight.as_ref().unwrap().id(), order);
+    }
+    apply(&f, &p, &local, &[says("old", true), says("new", true)]).await;
+    assert_eq!(
+        (state(&f).await.as_str(), installed(&f).await),
+        ("idle", json!(MAIN))
+    );
+    assert_eq!((drains(&local), waits(&f).await), ([1, 3], "".into()));
+    assert!(f.report().await["units"]["builder"]["reason"].is_null());
+    assert!(f.tick().await.flight.is_none());
+    running.stop().await.unwrap();
+}
+
+/// hgl-ai#8557: the service manager starts one that withdrew again. Each time the old one
+/// serves on and is asked again. In the end the version is taken back, and that is over only
+/// once the version put back serves.
+#[tokio::test(start_paused = true)]
+async fn a_standby_that_withdraws_is_no_roll_and_is_taken_back_at_the_limit() {
+    let (f, running) = memory().await;
+    let (p, local) = verifying(&f).await;
+    apply(&f, &p, &local, &[stands_by("new")]).await;
+    up(&f, "again", MAIN).await;
+    let p = later(&f, 60).await;
+    apply(&f, &p, &local, &[stands_by("again")]).await;
+    assert_eq!(state(&f).await, "verifying");
+    let shown = waits(&f).await;
+    assert!(
+        shown.ends_with("last handoff failed: the new process started again"),
+        "{shown}"
+    );
+    assert_eq!(drains(&local), [1, 1]);
+
+    let p = later(&f, 10_800).await;
+    apply(&f, &p, &local, &[stands_by("again")]).await;
+    assert_eq!(
+        (state(&f).await.as_str(), installed(&f).await),
+        ("restoring", json!(OLD))
+    );
+    let failed = f.report().await["units"]["builder"]["failed"][MAIN].clone();
+    let why = failed.as_str().unwrap();
+    assert!(
+        why.starts_with("the new version did not take over in 10800 s"),
+        "{why}"
+    );
+
+    up(&f, "restored", OLD).await;
+    let p = f.tick().await;
+    apply(&f, &p, &local, &[stands_by("restored")]).await;
+    assert_eq!(state(&f).await, "restoring");
+    // Its switch is over, so that one is asked for at once.
+    assert_eq!(drains(&local), [1, 2]);
+    let p = later(&f, 1000).await;
+    let answers = [says("restored", true)];
+    let (_, pin) = tokio::join!(
+        apply(&f, &p, &local, &answers),
+        f.answer("rules", PIN, json!({"changed":1}))
+    );
+    assert_eq!(pin.body["value"]["version"], OLD);
+    assert_eq!(state(&f).await, "idle");
+    running.stop().await.unwrap();
+}
+
+/// hgl-ai#8557
+#[tokio::test(start_paused = true)]
+async fn a_version_put_back_that_never_takes_over_breaks_the_unit() {
+    let (f, running) = memory().await;
+    let (p, local) = verifying(&f).await;
+    apply(&f, &p, &local, &[says("new", false)]).await;
+    up(&f, "restored", OLD).await;
+    let p = f.tick().await;
+    apply(&f, &p, &local, &[stands_by("restored")]).await;
+    let p = later(&f, 10_800).await;
+    apply(&f, &p, &local, &[stands_by("restored")]).await;
+    assert_eq!(state(&f).await, "broken");
+    let reason = f.report().await["units"]["builder"]["reason"].clone();
+    let why = reason.as_str().unwrap();
+    assert!(
+        why.starts_with("the version put back did not take over"),
+        "{why}"
+    );
+    running.stop().await.unwrap();
+}
+
+/// hgl-ai#8557: no answer for a while is no failure, as the old one serves.
+#[tokio::test(start_paused = true)]
+async fn a_standby_that_is_gone_is_taken_back_after_the_health_limit() {
+    let (f, running) = memory().await;
+    let (p, local) = verifying(&f).await;
+    apply(&f, &p, &local, &[stands_by("new")]).await;
+    let p = later(&f, 299).await;
+    apply(&f, &p, &local, &[says("old", true)]).await;
+    assert_eq!(state(&f).await, "verifying");
+    assert!(waits(&f).await.contains("no healthy answer"));
+    assert_eq!(drains(&local), [1, 0]);
+    let p = later(&f, 1).await;
+    apply(&f, &p, &local, &[says("old", true)]).await;
+    assert_eq!(state(&f).await, "restoring");
+    running.stop().await.unwrap();
+}
+
+/// hgl-ai#8557: the old process of a bridge ends its work, for hours. Nobody waits for it,
+/// and a second signal would cut it short.
+#[tokio::test(start_paused = true)]
+async fn a_standby_that_needs_nothing_of_the_old_process_ends_the_roll_at_once() {
+    let (f, running) = memory().await;
+    let (p, local) = verifying(&f).await;
+    let bridge = Answer {
+        detail: Some("no work until the other bridge ends"),
+        ..says("new", true)
+    };
+    apply(&f, &p, &local, &[bridge]).await;
+    assert_eq!((state(&f).await.as_str(), drains(&local)), ("idle", [1, 0]));
+    running.stop().await.unwrap();
 }
