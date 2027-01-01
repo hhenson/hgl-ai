@@ -464,14 +464,14 @@ fn settle(cfg: &Config, login: &Path) -> anyhow::Result<()> {
 }
 
 /// Delete the transcripts of ended tasks whose time is up; nothing waits for it.
-fn expire(cfg: &Config, login: &Path, now: chrono::DateTime<chrono::Utc>) {
+pub(crate) fn expire(cfg: &Config, login: &Path, now: chrono::DateTime<chrono::Utc>) {
     let keep = &cfg.keep_transcripts;
     let Some(time) = keep.time else {
-        tracing::warn!("transcript retention is unknown; skipping expiry");
+        let why = keep.bad.as_deref().unwrap_or_default();
+        tracing::warn!("transcript retention is unknown; skipping expiry: {why}");
         return;
     };
-    let gone = keep.note().and_then(|()| session::expire(login, time, now));
-    if let Err(e) = gone {
+    if let Err(e) = session::expire(login, time, now) {
         tracing::warn!("deleting the old transcripts: {e}");
     }
 }

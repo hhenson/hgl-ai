@@ -110,14 +110,15 @@ impl Kept {
     pub fn keep(&self, dir: &Path, _lock: &Lock) {
         let kept = serde_json::to_vec(&self.good)
             .map_err(io::Error::from)
-            .and_then(|bytes| write_atomic(dir, &bytes));
+            .and_then(|bytes| write_atomic(dir, FILE, &bytes));
         if let Err(e) = kept {
             tracing::warn!("keeping the settings in {}: {e}", dir.display());
         }
     }
 }
 
-fn write_atomic(dir: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Replace `dir`'s file `name` in one step.
+pub(super) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let tmp = dir.join(format!(".hgl-settings.tmp-{}", uuid::Uuid::new_v4()));
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -131,7 +132,7 @@ fn write_atomic(dir: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&tmp, dir.join(FILE)) {
+    if let Err(e) = fs::rename(&tmp, dir.join(name)) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }

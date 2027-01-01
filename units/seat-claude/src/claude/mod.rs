@@ -132,7 +132,8 @@ pub struct Settings {
 /// last good one keeps, and each command is a process of its own, so that one is in a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kept {
-    /// Absent when a bad setting leaves the retention period unknown.
+    /// Absent when a bad setting leaves the retention period unknown, or a good one cannot
+    /// be noted.
     pub time: Option<Duration>,
     /// Why the value in force is not the one written.
     pub bad: Option<String>,
@@ -140,37 +141,23 @@ pub struct Kept {
 }
 
 const KEEP_TRANSCRIPTS: Duration = Duration::from_secs(14 * 86_400);
+/// The last good value, beside the logins.
+const LAST_GOOD: &str = ".keep_transcripts";
 
 impl Kept {
     fn of(written: &Option<serde_json::Value>, logins: &std::path::Path) -> Self {
         // No account's name begins with a dot.
-        let last_good = logins.join(".keep_transcripts");
-        let read = |s: &str| hgl_ai_kit::settings::parse_duration(s);
+        let last_good = logins.join(LAST_GOOD);
         let (time, bad) = match written {
             None => (Some(KEEP_TRANSCRIPTS), None),
-            Some(v) => match v.as_str().and_then(read) {
+            Some(v) => match v.as_str().and_then(hgl_ai_kit::settings::parse_duration) {
                 Some(time) => (Some(time), None),
                 None => {
-                    let mut bad = format!("keep_transcripts is not a duration (`14d`): {v}");
-                    let time = match std::fs::read_to_string(&last_good) {
-                        Ok(text) => read(&text).or_else(|| {
-                            bad.push_str("; .keep_transcripts does not contain a duration");
-                            None
-                        }),
-                        // A read also reports NotFound for a dangling symlink.
-                        Err(e)
-                            if e.kind() == std::io::ErrorKind::NotFound
-                                && std::fs::symlink_metadata(&last_good)
-                                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-                        {
-                            Some(KEEP_TRANSCRIPTS)
-                        }
-                        Err(e) => {
-                            bad.push_str(&format!("; cannot read .keep_transcripts: {e}"));
-                            None
-                        }
-                    };
-                    (time, Some(bad))
+                    let bad = format!("keep_transcripts is not a duration (`14d`): {v}");
+                    match Self::read(&last_good) {
+                        Ok(last) => (Some(last.unwrap_or(KEEP_TRANSCRIPTS)), Some(bad)),
+                        Err(why) => (None, Some(format!("{bad}; {why}"))),
+                    }
                 }
             },
         };
@@ -181,20 +168,45 @@ impl Kept {
         }
     }
 
-    /// Note a good value that comes into force.
-    pub fn note(&self) -> std::io::Result<()> {
-        let Some(time) = self.time.filter(|_| self.bad.is_none()) else {
-            return Ok(());
-        };
-        let text = format!("{}s", time.as_secs());
-        if std::fs::read_to_string(&self.last_good).is_ok_and(|last| last == text) {
-            return Ok(());
+    /// The last good value in `file`, or none where there is no file.
+    fn read(file: &std::path::Path) -> Result<Option<Duration>, String> {
+        let missing = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+        match std::fs::read_to_string(file) {
+            Ok(text) => hgl_ai_kit::settings::parse_duration(&text)
+                .map(Some)
+                .ok_or_else(|| format!("{LAST_GOOD} does not contain a duration")),
+            // A read also reports NotFound for a dangling symlink.
+            Err(e)
+                if missing(&e) && std::fs::symlink_metadata(file).is_err_and(|e| missing(&e)) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(format!("cannot read {LAST_GOOD}: {e}")),
         }
-        let part = self
-            .last_good
-            .with_extension(format!("{}", std::process::id()));
-        std::fs::write(&part, text)?;
-        std::fs::rename(part, &self.last_good)
+    }
+
+    /// The good value that is still to be noted: a bad one after it would give another.
+    fn unnoted(&self) -> Option<Duration> {
+        let time = self.time.filter(|_| self.bad.is_none())?;
+        let last = Self::read(&self.last_good).map(|last| last.unwrap_or(KEEP_TRANSCRIPTS));
+        (last != Ok(time)).then_some(time)
+    }
+
+    /// Note in `root` a good value that comes into force, read under the `lock` of `root`.
+    fn note(&mut self, root: &std::path::Path, _lock: &kept::Lock) {
+        if let Some(time) = self.unnoted() {
+            let text = format!("{}s", time.as_secs());
+            if let Err(e) = kept::write_atomic(root, LAST_GOOD, text.as_bytes()) {
+                self.not_noted(&e.to_string());
+            }
+        }
+    }
+
+    /// A value that cannot be noted deletes nothing: a slip after it would delete what it
+    /// keeps.
+    fn not_noted(&mut self, why: &str) {
+        self.time = None;
+        self.bad = Some(format!("cannot write {LAST_GOOD}: {why}"));
     }
 }
 
@@ -279,6 +291,8 @@ pub struct Config {
     pub renew_before_bad: Option<String>,
     pub keep_transcripts: Kept,
 }
+
+const UNSAFE_ROOT: &str = "the logins root is not safe or cannot be locked";
 
 const USAGE: &str = "usage_timeout";
 const USAGE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -394,6 +408,9 @@ impl Config {
         let settings = Self::read(path)?;
         let mut seen = Self::resolve(&settings, ctx)?;
         seen.kept.recall(&seen.logins, defaults.good());
+        if seen.keep_transcripts.unnoted().is_some() && kept::safe_root(&seen.logins).is_none() {
+            seen.keep_transcripts.not_noted(UNSAFE_ROOT);
+        }
         seen.apply_renewal(&settings);
         Ok(seen)
     }
@@ -415,11 +432,16 @@ impl Config {
         loop {
             let settings = read()?;
             let mut seen = Self::resolve(&settings, ctx)?;
-            if !seen.kept.recall(&seen.logins, defaults.good()) {
+            let unkept = seen.kept.recall(&seen.logins, defaults.good());
+            let unnoted = seen.keep_transcripts.unnoted().is_some();
+            if !unkept && !unnoted {
                 seen.apply_renewal(&settings);
                 return Ok(seen);
             }
             let Some((root, lock)) = kept::lock(&seen.logins) else {
+                if unnoted {
+                    seen.keep_transcripts.not_noted(UNSAFE_ROOT);
+                }
                 seen.apply_renewal(&settings);
                 return Ok(seen);
             };
@@ -433,6 +455,7 @@ impl Config {
             if now.kept.recall(&now.logins, defaults.good()) {
                 now.kept.keep(&root, &lock);
             }
+            now.keep_transcripts.note(&root, &lock);
             now.apply_renewal(&settings);
             return Ok(now);
         }
@@ -575,7 +598,6 @@ mod tests {
             let kept = Config::load(&host, &Ctx::default())
                 .unwrap()
                 .keep_transcripts;
-            kept.note().unwrap();
             (
                 kept.time.map(|time| time.as_secs() / 86_400),
                 kept.bad.is_some(),
@@ -604,6 +626,92 @@ mod tests {
         std::fs::create_dir(&last_good).unwrap();
         assert_eq!(read("keep_transcripts = 3"), (None, true));
         assert!(last_good.is_dir());
+        // A good one that cannot be noted is not in force.
+        assert_eq!(read("keep_transcripts = \"30d\""), (None, true));
+    }
+
+    /// hgl-ai#7901: a command that read the host file before another noted a longer time
+    /// does not put the shorter one back, and a slip after it deletes nothing.
+    #[test]
+    fn a_slow_command_undoes_no_longer_time_for_transcripts() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap().join("logins");
+        let login = root.join("claude-a");
+        let ended = login.join("sessions/.ended/worker.impl.demo.12.1.20261201T000000000Z");
+        std::fs::create_dir_all(&ended).unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-21T00:00:00Z")
+            .unwrap()
+            .to_utc();
+        let at = |time: &str| Settings {
+            logins: Some(root.to_str().unwrap().into()),
+            keep_transcripts: Some(time.into()),
+            ..Settings::default()
+        };
+        let ctx = Ctx::default();
+        let load = |time: &str| Config::load_with(&ctx, || Ok(at(time))).unwrap();
+        let days = |c: &Config| c.keep_transcripts.time.map(|t| t.as_secs() / 86_400);
+
+        // It pauses between its first read and the lock.
+        let mut reads = 0;
+        let slow = Config::load_with(&ctx, || {
+            reads += 1;
+            if reads == 1 {
+                assert_eq!(days(&load("30d")), Some(30));
+                return Ok(at("0d"));
+            }
+            Ok(at("30d"))
+        })
+        .unwrap();
+        assert_eq!((days(&slow), reads), (Some(30), 2));
+        assert_eq!(days(&load("soon")), Some(30));
+
+        // It pauses after its load: what it does later notes nothing.
+        let slow = load("0d");
+        load("30d");
+        let other = root.join("claude-b");
+        std::fs::create_dir_all(&other).unwrap();
+        crate::commands::expire(&slow, &other, now);
+        let slip = load("soon");
+        assert_eq!(days(&slip), Some(30));
+        crate::commands::expire(&slip, &login, now);
+        assert!(ended.is_dir());
+    }
+
+    /// The time noted by an earlier version holds, and a root that is not safe gets none.
+    #[test]
+    fn a_time_for_transcripts_is_noted_in_a_safe_root_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let (host, root) = (home.join("host.toml"), home.join("logins"));
+        let last_good = root.join(LAST_GOOD);
+        let ctx = Ctx::default();
+        let set = |time: &str| {
+            let logins = root.display();
+            let text =
+                format!("[seat-claude]\nlogins = \"{logins}\"\nkeep_transcripts = \"{time}\"\n");
+            std::fs::write(&host, text).unwrap();
+        };
+        let time = |c: Config| c.keep_transcripts.time.map(|t| t.as_secs() / 86_400);
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(&last_good, "7776000s").unwrap();
+        set("soon");
+        assert_eq!(time(Config::load(&host, &ctx).unwrap()), Some(90));
+        assert_eq!(std::fs::read_to_string(&last_good).unwrap(), "7776000s");
+
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o775)).unwrap();
+        set("30d");
+        for c in [Config::look(&host, &ctx), Config::load(&host, &ctx)] {
+            let c = c.unwrap();
+            let bad = c.keep_transcripts.bad.clone().unwrap();
+            assert!(bad.contains(UNSAFE_ROOT), "{bad}");
+            assert_eq!(time(c), None);
+        }
+        // What is noted already needs no write.
+        set("90d");
+        assert_eq!(time(Config::load(&host, &ctx).unwrap()), Some(90));
+        assert_eq!(std::fs::read_to_string(&last_good).unwrap(), "7776000s");
     }
 
     #[test]
