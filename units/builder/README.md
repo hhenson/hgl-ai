@@ -260,6 +260,7 @@ One subject, one page. A change edits the page of its subject.
 - [Landed programs as inputs (proposal)](docs/landed-inputs.md)
 - [Test programs and packs](docs/packs.md)
 - [Placement: where a build runs](docs/placement.md)
+- [Programs of landed main](docs/programs.md)
 - [Ready builds and the comparison base](docs/ready.md)
 - [Target of a change, rules of main, reviewed plans, pins](docs/recipes.md)
 - [What a pending record states](docs/record.md)
