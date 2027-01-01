@@ -6,7 +6,7 @@
   ],
   "exit": 0,
   "request": {
-    "account": "claude-b",
+    "account": "agy-a",
     "binding": {
       "seat": {
         "kind": "worker",
@@ -20,7 +20,8 @@
   "result": {
     "dir": "sessions/impl-demo-12.2",
     "login_files": [
-      ".credentials.json"
+      ".gemini/antigravity-cli/antigravity-oauth-token-unified",
+      ".gemini/antigravity-cli/antigravity-oauth-token-unified-session"
     ]
   }
 }

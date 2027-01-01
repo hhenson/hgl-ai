@@ -15,7 +15,7 @@
           },
           "program": {
             "type": "string",
-            "pattern": "^[a-z][a-z0-9-]{0,22}$",
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
             "description": "The seat adaptor's program, which is also its unit's name and its table in the host file. Not the vendor's own CLI."
           },
           "family": {
@@ -26,7 +26,7 @@
           "login_dir": {
             "type": "string",
             "pattern": "^[A-Z][A-Z0-9_]{0,63}$",
-            "description": "The environment variable that points the vendor's CLI at a login's directory, as `login_dir.name` of `cmd.seat.describe`. Absent: the CLI has none, and the OS user has one login, in its home."
+            "description": "The environment variable that points the vendor's CLI at a login's directory, as `login_dir.name` of `cmd.seat.describe`. Absent: the adaptor keeps no login outside the CLI's default place (`login_dir.available` of `cmd.seat.describe` is false), and the OS user has one login, in its home."
           },
           "login_files": {
             "type": "array",
