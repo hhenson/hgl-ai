@@ -114,8 +114,9 @@ State follows the forge: an opening that State has not read yet is not seen. Its
 Another process, as a bridge, can change the place after that look.
 Tree therefore gets what was judged, and checks it under its own lock.
 That is the opening in tree's list: a place that was opened since stays, in the same life too.
-Where the list gives none, it is the last opening that a build has on record here.
-Without one, or where the end found the place in none of those on record, it is the life: a place of a later life stays.
+Where the list gives none, it is the last opening that a build has on record here, unless the end found the place in none of those.
+Where neither gives one, it is the life: a place of a later life stays.
+An opening that the list gives only after the place was listed is a change, and the builder refuses.
 Tree lets a removed place be made again in the same life only after a `tree reopen` by hand.
 The life does not tell such a place apart, the opening does (hgl-ai#7391, hgl-ai#7756).
 

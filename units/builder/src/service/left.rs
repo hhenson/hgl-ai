@@ -431,9 +431,12 @@ impl Worker {
                 None => None,
             };
             let ask = hold.is_none().then(|| {
+                // Tree's own word of the opening too: one that it lists only later is a change,
+                // also where a build has the same one on record.
                 let of = json!([
                     key,
                     place.life,
+                    place.opening,
                     opening,
                     place.trees,
                     closed,

@@ -11,8 +11,9 @@ pub(super) struct Pending {
 }
 
 pub trait Admin: Send + Sync + 'static {
-    /// Tree's row of the place `key`, with its `life` and `opening`. Null where there is none.
-    fn row(&self, _key: &str) -> Result<Value> {
+    /// The `life` and `opening` of the task's place `key` by tree's list, from whichever of its
+    /// trees still stand. Null where tree states none.
+    fn listed_place(&self, _key: &str) -> Result<Value> {
         Ok(Value::Null)
     }
     fn remove_place(&self, key: &str, id: &str, life: Option<u64>) -> Result<Value>;
@@ -24,11 +25,21 @@ pub trait Admin: Send + Sync + 'static {
 }
 
 impl Admin for Lane {
-    fn row(&self, key: &str) -> Result<Value> {
+    fn listed_place(&self, key: &str) -> Result<Value> {
         let list = self.listed()?;
-        let mut rows = list.as_array().context("invalid tree list")?.iter();
-        let row = rows.find(|row| row["key"] == key);
-        Ok(row.cloned().unwrap_or_default())
+        let mut place = json!({"life":null,"opening":null});
+        for row in list.as_array().context("invalid tree list")? {
+            let rest = row["key"].as_str().and_then(|k| k.strip_prefix(key));
+            if !rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('=')) {
+                continue;
+            }
+            for k in ["life", "opening"] {
+                if !row[k].is_null() {
+                    place[k] = row[k].clone();
+                }
+            }
+        }
+        Ok(place)
     }
 
     fn remove_place(&self, key: &str, id: &str, life: Option<u64>) -> Result<Value> {
@@ -40,7 +51,7 @@ impl Admin for Lane {
         } else if key.split('=').count() == 3 {
             // No life to give tree for a retired or damaged place. A
             // checkout may have appeared while the plan was being saved.
-            let life = self.row(key)?["life"].as_u64();
+            let life = self.listed_place(key)?["life"].as_u64();
             ensure!(life.is_none(), "{key} now has a life, ask again");
         }
         self.tree("remove", &args, None)
@@ -245,7 +256,7 @@ impl Worker {
                         None => {
                             let admin = self.admin.clone();
                             let place = key.to_owned();
-                            self.on_checkout(move || admin.row(&place)).await?
+                            self.on_checkout(move || admin.listed_place(&place)).await?
                         }
                     };
                     for k in ["life", "opening"] {
