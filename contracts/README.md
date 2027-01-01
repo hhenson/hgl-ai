@@ -925,6 +925,11 @@ boot, or one without that evidence, is no running version.
 3. `turns_at_limit` waits for step 1's readers, but not for `doc.state.host.v2`, and for
    the watcher card (`design/v3/3-contracts.md`) to list `evt.bridge.turn` under Reads
    (hgl-ai#7420). The watcher then consumes `evt.bridge.turn.v2` and `.v3` and reports it.
+   The kind also waits until the notifier of hgl-ai#8052 runs. An older one reads v6 but records
+   what it told by host and turn, without `since`, so after its upgrade a replay could be
+   told twice or a new crossing stay silent. If the watcher that reports it (hgl-ai#7969)
+   has to run first, `stall_limits.turns_at_limit` stays unset in `doc.rules.v2` until that
+   notifier runs: without it the check is off.
 
 Until then the watcher keeps v2 and v4, and both stay for the readers and the stored
 events that have them.
