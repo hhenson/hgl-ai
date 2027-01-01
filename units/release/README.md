@@ -94,6 +94,19 @@ service goes on from it. A read that fails is tried again every `retry_every` fo
 then the run stops with `hgl-ai release again REPO`. What trying again does not mend, such as a
 cut that names no release, stops it at once with `hgl-ai release withdraw REPO`.
 
+A look at a run can take long: a fetch, the answer of another unit, a published file. A command on
+the repository, an override, the owner's answer to its question and a start do not wait for that
+(hgl-ai#7910). The look is given up where it is, as by a stop of the service, and is made anew once
+they are done. What is for another repository leaves it alone. An event of an issue gives up no
+look and waits for none (`doc.release.heard.REPO`, below).
+
+One thing still waits for a look at its own repository, and so does what comes after it: **a command
+from the push of the tag to the forge on,** or from where a look finds it there, to the end of that
+look. The tag says that the release is out, so no command ends the run before that is written down.
+The wait has the push itself, also one that hangs or is refused, the reads after it, and where the
+tag was there already the files and the tap once more: each up to its own limit (`fetch_wait`,
+`file_wait`).
+
 ### Past a stop
 
 | Command | On | What it does |
