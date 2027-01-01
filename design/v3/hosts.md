@@ -22,12 +22,10 @@ about a host is typed on another host.
   are stated as not known, which is not the same as none.
 - It says whether the host takes work and, if not, why: a drain, a handover or a stop. A
   host whose offer is too old is silent and takes none.
-- It states the places and those in use.
+- It states the places, those in use, and how many gates of each repository run.
 - It lists the asks that wait for a place and for nothing else, each with its class,
-  priority, repository and time asked. They stand as [asks ahead](#asks-ahead) compares
-  them, the first one first.
-  Where the list is cut, it states how many more there are. An ask that waits for a
-  checkout or for memory is not in it.
+  priority, repository and time asked. Where the list is cut, it states how many more
+  there are. An ask that waits for a checkout or for memory is not in it.
 
 A new host is staged and given its key, which stays root's step. It publishes its offers
 and is used. No other host's file changes and no service restarts.
@@ -139,14 +137,18 @@ that is tied to a closed host cannot move: it ends as not run, with the reason.
 ### Asks ahead
 
 The choice is made from the ask, the offers, the section `hosts` and the time, and reads
-nothing else. It counts the listed asks that go before this one by age, class, priority and
-time asked. It leaves out the rule on the gates of a repository, as an offer does not state
-the gates that run. The line of the host applies that rule when it starts work.
+nothing else. For each offer it ranks this ask and the listed ones by the whole of
+[the order](#order), all at its own time and under the rules that it has read. The running
+gates of each repository are those that the offer states. The order in which the offer
+lists the asks counts for nothing.
 
-Where the list is cut, the asks that it leaves out come after the last one listed. So if
-this ask goes before that one, none of them is ahead, and otherwise all of them count as
-ahead. The count is an estimate: it chooses a host, and never the order in which work
-starts.
+An ask that a cut list leaves out counts as ahead, whatever this ask is, also where the
+list is empty. Its class and age are not known, and since the offer was written age or a
+change of the rules can have put it first. So a cut list can make a line look longer for
+this ask than it is, and never shorter.
+
+The count is of the moment of the offer. It chooses a host, and the line of that host
+decides when the work starts.
 
 ## Until it is built
 
