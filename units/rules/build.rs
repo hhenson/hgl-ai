@@ -157,6 +157,11 @@ fn main() {
             &mut schemas,
         );
     }
+    // A part of the lander's request, so no unit.toml names it.
+    include_schema(
+        &root.join("lander/check-rules-answer.v1.schema.json"),
+        &mut schemas,
+    );
     fs::write(
         out.join("schemas.json"),
         serde_json::to_vec(&schemas).unwrap(),

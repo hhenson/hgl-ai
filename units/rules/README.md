@@ -197,7 +197,8 @@ is sent to the active lander first (`req.lander.check-rules.v1`), unless the doc
 sets `lander.group_proof.REPO` to `full` for each repository that is new. A new fault, a
 check that could not be made or no answer within 60 seconds refuses the edit, and nothing
 is published. Faults from before the edit are warnings in its answer. Ask again under a new
-request ID. Until a lander answers this request (hgl-ai#7674), each such edit is refused.
+request ID. Deploy a lander that answers this request (hgl-ai#7674) before this version: without
+one each such edit is refused. On a rollback take this version back first.
 
 ## The deputy
 

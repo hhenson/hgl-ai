@@ -3,9 +3,9 @@
 use crate::{
     flow,
     glob::{self, Budget},
-    operating,
     redact::single_line,
-    validate::{MAX_WARNINGS, map},
+    schema,
+    validate::map,
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Answer, Draft, Hub, HubError, Message, Reply, State, hub};
@@ -16,7 +16,6 @@ use std::collections::{BTreeMap, BTreeSet};
 const KIND: &str = "req.lander.check-rules";
 /// The lander reads a landed plan per repository. An asker waits five minutes.
 const WAIT_SECONDS: i64 = 60;
-const LINE_BYTES: usize = 200;
 
 #[derive(Deserialize)]
 struct Checked {
@@ -51,7 +50,7 @@ fn widens(doc: &Value, old: &Value, mut budget: Budget) -> bool {
     let exempt: Vec<_> = before.into_iter().chain(full(doc)).collect();
     flow::land_globs(doc)
         .into_iter()
-        .any(|pattern| glob::covers(&exempt, pattern, &mut budget) != Some(true))
+        .any(|pattern| glob::covers_repos(&exempt, pattern, &mut budget) != Some(true))
 }
 
 /// The repositories that the two documents alone show to be affected. The lander adds
@@ -71,7 +70,11 @@ fn affected<'a>(doc: &'a Value, old: &'a Value) -> BTreeSet<&'a str> {
                 .filter(move |(repo, _)| new.get(repo) != old.get(repo))
                 .map(|(repo, _)| repo.as_str())
         });
-    compile.chain(changed).collect()
+    // A stored key that names no repository can be in no valid answer.
+    compile
+        .chain(changed)
+        .filter(|repo| hub::is_repo(repo))
+        .collect()
 }
 
 fn snapshot(doc: &Value) -> Value {
@@ -83,6 +86,10 @@ fn snapshot(doc: &Value) -> Value {
 }
 
 fn read(m: &Message, id: &str, affected: &BTreeSet<&str>) -> Result<Vec<Row>> {
+    ensure!(
+        schema::accepts("check-rules-answer.v1", &m.body),
+        "its reply breaks check-rules-answer.v1"
+    );
     let (answered, reply) = Reply::of(&m.body).context("its reply cannot be read")?;
     ensure!(
         m.env.sender == "lander"
@@ -152,21 +159,15 @@ pub async fn check(h: &dyn Hub, doc: &Value, old: &Value) -> Result<Vec<String>>
             );
         }
     }
-    let mut warnings: Vec<_> = found
+    // All of them: the limit of `rules.max_warnings` is for the offers of the mix.
+    Ok(found
         .iter()
         .flat_map(|row| row.existing.iter().map(move |why| (&row.repo, why)))
         .map(|(repo, why)| {
             let line = format!("landing of {repo} had this fault before: {why}");
-            single_line(&line, LINE_BYTES)
+            single_line(&line, usize::MAX)
         })
-        .collect();
-    let most = operating::count(doc, "max_warnings", MAX_WARNINGS);
-    if warnings.len() > most {
-        let more = warnings.len() - most;
-        warnings.truncate(most);
-        warnings.push(format!("{more} more landing faults were there before"));
-    }
-    Ok(warnings)
+        .collect())
 }
 
 #[cfg(test)]
@@ -216,6 +217,8 @@ mod tests {
                 json!({"b":"compile"}),
                 true,
             ),
+            // The empty string names no repository.
+            (json!([land(&["?*"])]), json!([any]), json!({}), false),
             // No list of names can be all that a glob covers.
             (json!([]), json!([land(&["b*"])]), json!({"b":"full"}), true),
         ] {

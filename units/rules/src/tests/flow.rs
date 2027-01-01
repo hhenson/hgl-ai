@@ -61,7 +61,10 @@ async fn a_wider_landing_policy_is_not_published_while_the_lander_is_down() {
 #[tokio::test]
 async fn the_landers_answer_decides_a_wider_landing_policy() {
     let (bus, ctx) = fixture();
-    let start = json!({"lander":{"group_proof":{"hgl-a":"compile"}}});
+    let start = json!({
+        "lander":{"group_proof":{"hgl-a":"compile"}},
+        "rules":{"max_warnings":1},
+    });
     ctx.hub.doc_create(RULES, start.clone()).await.unwrap();
     let answer = |rows: Value| {
         let scope: Vec<_> = rows
@@ -91,7 +94,18 @@ async fn the_landers_answer_decides_a_wider_landing_policy() {
             Reply::value(json!({"scope":["hgl-a"],"repositories":[]})),
             "do not match its scope",
         ),
-        (Reply::done(), "has no result"),
+        (Reply::done(), "breaks check-rules-answer.v1"),
+        (
+            answer(json!([result("hgl-a", "resolved", "")])),
+            "breaks check-rules-answer.v1",
+        ),
+        (
+            answer(json!([
+                result("hgl-a", "existing", "no train"),
+                {"repo":"bad/name","existing":[],"introduced":[],"resolved":[],"unavailable":[]}
+            ])),
+            "breaks check-rules-answer.v1",
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -101,22 +115,28 @@ async fn the_landers_answer_decides_a_wider_landing_policy() {
         assert_eq!(refused.state, State::Refused, "{why}");
         let reason = refused.reason.unwrap();
         assert!(reason.contains(why), "{reason}, not {why}");
-        assert_eq!(asked.body["current"], start);
+        assert_eq!(asked.body["current"], json!({"lander":start["lander"]}));
         assert_eq!(asked.body["proposed"]["lander"], start["lander"]);
         assert_eq!(asked.body["proposed"]["flow"][0]["id"], "wide");
         assert_eq!(current(&ctx).await, start);
     }
 
-    let known = answer(json!([result("hgl-a", "existing", "no train")]));
+    let known = answer(json!([
+        result("hgl-a", "existing", "no train"),
+        result("hgl-b", "existing", "no plan"),
+    ]));
     let m = set("yes", "flow", wide());
     let (reply, _) = checked(&bus, &ctx, &m, known).await;
     assert_eq!(reply.state, State::Done, "{reply:?}");
     let changed = reply.value.unwrap();
-    let first = changed["warnings"][0].as_str().unwrap();
-    assert!(
-        first.contains("hgl-a") && first.contains("no train"),
-        "{first}"
-    );
+    // Each fault is told, whatever the limit for the offers of the mix.
+    for (i, (repo, why)) in [("hgl-a", "no train"), ("hgl-b", "no plan")]
+        .iter()
+        .enumerate()
+    {
+        let line = changed["warnings"][i].as_str().unwrap();
+        assert!(line.contains(repo) && line.contains(why), "{line}");
+    }
     assert_eq!(ok(&ctx, &m).await, changed);
 
     // Less coverage needs no answer. A revert that widens it again does.
