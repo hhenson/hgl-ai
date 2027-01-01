@@ -39,6 +39,12 @@ const KEPT: usize = 256;
 const MOST_BYTES: usize = MAX_MESSAGE_BYTES;
 const MAX_FIELDS_BYTES: usize = 1024;
 const MAX_IDS: usize = 64;
+const GB: u64 = 1_000_000_000;
+const BUCKET: &str = "bucket_size";
+/// One day: how often a `bucket_size` repeats where the rules have no `bucket_alert_every`.
+const BUCKET_EVERY_SECS: u64 = 86_400;
+/// The watcher counts from its own clock, so its repeat can come this much early.
+const BUCKET_EARLY_SECS: u64 = 60;
 
 /// Core short scalar identifiers retained alongside fields explicitly named in
 /// `doc.rules.urgent`, so rule narrowing (e.g. filtering by `level`, `host`, `on`, or
@@ -176,9 +182,14 @@ pub struct ActiveStall {
     #[serde(with = "compact")]
     pub last_seen: Time,
     pub seen_in_cycle: bool,
+    /// Of a `bucket_size`: the interval of the rules, in seconds, at its last report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_secs: Option<u64>,
     pub pushed: u32,
     #[serde(with = "compact")]
     pub last_pushed: Time,
+    /// No push before this. For a `bucket_size` it is only the end of a hold, and its interval
+    /// is taken from the rules at each report ([`ActiveStall::is_due`]).
     #[serde(with = "compact")]
     pub next_push: Time,
 }
@@ -281,6 +292,38 @@ fn push_capped(list: &mut Vec<String>, id: String, limit: usize) {
 
 fn add_wait(at: Time, wait: Duration) -> Time {
     at.checked_add_signed(wait).unwrap_or(at)
+}
+
+/// Whole seconds from `from` to `to`. Intervals are compared as such: the rules take some
+/// whose end is no stamp.
+fn seconds_between(from: Time, to: Time) -> u64 {
+    (to - from).num_seconds().max(0) as u64
+}
+
+impl ActiveStall {
+    /// Whether a fresh report at `at` is pushed again. The interval of a bucket does not double
+    /// and has no cut: the watcher reports it once in each, and after a report that is not
+    /// pushed none comes for as long again.
+    fn is_due(&self, at: Time, rules: &Value) -> bool {
+        let waited = self.kind != BUCKET || {
+            let every = bucket_every_secs(rules);
+            let early = BUCKET_EARLY_SECS.min(every / 10);
+            seconds_between(self.last_pushed, at) >= every - early
+        };
+        waited && at >= self.next_push
+    }
+
+    /// Whether the silence of the watcher says at the tick `at` that a stall without a state
+    /// document is over. Most are reported in each `watch` cycle. A bucket is reported once in
+    /// each interval, and no event says that it is over: it is, two intervals after its last
+    /// report, pushed or not. Where the rules changed since, the longer interval counts.
+    pub fn is_quiet(&self, at: Time, rules: &Value) -> bool {
+        if self.kind != BUCKET {
+            return !self.seen_in_cycle;
+        }
+        let every = bucket_every_secs(rules).max(self.every_secs.unwrap_or_default());
+        seconds_between(self.last_seen, at) >= every.saturating_mul(2)
+    }
 }
 
 impl Ledger {
@@ -436,7 +479,8 @@ pub(crate) fn gate_ids(b: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// What the schema of v6 cannot say (`contracts/README.md`). An older version has none of it.
+/// What the schemas from v6 on cannot say (`contracts/README.md`). An older version has none
+/// of it.
 pub(crate) fn reader_check(msg: &Message) -> Result<(), &'static str> {
     if msg.env.v < 6 {
         return Ok(());
@@ -456,7 +500,7 @@ pub(crate) fn reader_check(msg: &Message) -> Result<(), &'static str> {
         }
         "disk" => {
             let budget = b["target_budget_gb"].as_u64().unwrap_or_default();
-            let budget = budget.saturating_mul(1_000_000_000);
+            let budget = budget.saturating_mul(GB);
             let within = |row: &Value| row["build_bytes"].as_u64().is_some_and(|n| n <= budget);
             if rows("over_budget").iter().any(within) {
                 return Err("a tree in over_budget is within the budget");
@@ -472,6 +516,33 @@ pub(crate) fn reader_check(msg: &Message) -> Result<(), &'static str> {
             }
             if parse_stamp(text(b, "since")).is_none() {
                 return Err("since is no time");
+            }
+        }
+        "train_held" => {
+            let members: BTreeSet<_> = rows("members").iter().map(Value::as_u64).collect();
+            if members.len() != rows("members").len() {
+                return Err("a member is named twice");
+            }
+            let [spent, next, figure] =
+                ["spent", "next", "figure"].map(|f| b[f].as_u64().unwrap_or_default());
+            if figure != 0 && spent.saturating_add(next) <= figure {
+                return Err("the next step fits in the figure");
+            }
+        }
+        BUCKET => {
+            let limit = &b["limit"];
+            let (size, most) = match text(limit, "name") {
+                "bucket_keys" => (b["keys"].as_u64(), limit["keys"].as_u64()),
+                _ => {
+                    let gb = limit["gb"].as_u64();
+                    (b["bytes"].as_u64(), gb.map(|n| n.saturating_mul(GB)))
+                }
+            };
+            if size <= most {
+                return Err("the bucket is within the limit");
+            }
+            if b["messages"].as_u64() < b["keys"].as_u64() {
+                return Err("fewer messages than keys");
             }
         }
         _ => {}
@@ -566,6 +637,7 @@ pub(crate) async fn decide(
     msg: &Message,
     urgent: bool,
     at: Time,
+    rules: &Value,
 ) -> hub::Result<(Decision, Observation)> {
     let (ledger, _) = load(hub).await?;
     let observation = ledger.observation(msg, urgent);
@@ -589,7 +661,7 @@ pub(crate) async fn decide(
             repeat: false,
             state_backed: entry.state_backed,
         },
-        Some(entry) if at >= entry.next_push => Decision::Push {
+        Some(entry) if entry.is_due(at, rules) => Decision::Push {
             repeat: true,
             state_backed: entry.state_backed,
         },
@@ -722,8 +794,13 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     };
     let kind = text(&msg.body, "kind").to_owned();
     let rule_every = rule_every_secs(input.rules, &kind);
+    let every_secs = (kind == BUCKET).then(|| bucket_every_secs(input.rules));
     let ids = gate_ids(&msg.body);
     let base = input.hold.map_or(input.at, |h| h.until.max(input.at));
+    let next_push = |pushed| match kind == BUCKET {
+        true => base,
+        false => add_wait(base, input.tuning.stall_backoff(pushed, rule_every)),
+    };
     change(hub, Some(k), |ledger| {
         if ledger.seen_events.contains(&msg.env.id) {
             return false;
@@ -752,6 +829,7 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                 entry.state_backed |= state_backed;
                 entry.last_seen = input.at;
                 entry.seen_in_cycle = true;
+                entry.every_secs = every_secs;
                 if input.pushed {
                     entry.event_id = msg.env.id.clone();
                     entry.event_seq = Some(msg.place.seq);
@@ -768,8 +846,7 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                         entry.pushed = entry.pushed.saturating_add(1);
                     }
                     entry.last_pushed = input.at;
-                    let wait = input.tuning.stall_backoff(entry.pushed, rule_every);
-                    entry.next_push = add_wait(base, wait);
+                    entry.next_push = next_push(entry.pushed);
                 } else if !matches!(entry.target, StateTarget::PrGate { .. }) {
                     // Refresh live readings (e.g. current disk free_gb or custom tags) even
                     // inside backoff, while leaving gate subsets untouched.
@@ -783,7 +860,6 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
             }
             None => {
                 let count = u32::from(input.pushed).max(1);
-                let wait = input.tuning.stall_backoff(count, rule_every);
                 ledger.active.insert(
                     k.to_owned(),
                     ActiveStall {
@@ -803,9 +879,10 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                         first_seen: input.at,
                         last_seen: input.at,
                         seen_in_cycle: true,
+                        every_secs,
                         pushed: count,
                         last_pushed: input.at,
-                        next_push: add_wait(base, wait),
+                        next_push: next_push(count),
                     },
                 );
             }
@@ -1254,9 +1331,14 @@ pub fn rule_every_secs(rules: &Value, kind: &str) -> Option<u64> {
     let field = match kind {
         "disk" => "disk_alert_every",
         "unread_inbox" => "controller_inbox_alert_every",
+        BUCKET => "bucket_alert_every",
         _ => return None,
     };
     parse_duration(limits.get(field)?.as_str()?)
+}
+
+fn bucket_every_secs(rules: &Value) -> u64 {
+    rule_every_secs(rules, BUCKET).unwrap_or(BUCKET_EVERY_SECS)
 }
 
 fn raw_scalar(v: &Value) -> Option<String> {
@@ -1697,6 +1779,15 @@ pub fn key(b: &Value) -> String {
         ),
         "version_drift" => format!("version_drift:{}:{}", text(b, "unit"), text(b, "since")),
         "test_queue_idle" => format!("test_queue_idle:{}:{}", text(b, "host"), text(b, "since")),
+        "train_held" => format!(
+            "train_held:{}:{}:{}:{}:{}",
+            text(b, "repo"),
+            text(b, "since"),
+            num(b, "spent"),
+            num(b, "next"),
+            num(b, "figure")
+        ),
+        BUCKET => format!("{BUCKET}:{}:{}", text(b, "unit"), text(&b["limit"], "name")),
         // Two crossings can fall in one second, so `since` is no key.
         "turns_at_limit" => format!("turns_at_limit:{}:{}", text(b, "host"), text(b, "turn")),
         other => format!("other:{other}"),
@@ -1713,9 +1804,14 @@ pub fn title(on: &str, b: &Value, repeat: bool) -> String {
 /// What a channel delivers of a stall: its title within `max` characters. Where the tasks of
 /// `turns_at_limit` do not fit there, they follow whole on a line of their own, as many as a
 /// channel takes with `link` and the longest message of the deputy. The rest is counted, with
-/// the command that shows all.
+/// the command that shows all. The command of a `train_held` has its own line, whole.
 pub(crate) fn message(on: &str, b: &Value, repeat: bool, max: usize, link: &str) -> String {
     let line = title(on, b, repeat);
+    if text(b, "kind") == "train_held" {
+        // One line by its schema. Its spaces can be part of an argument.
+        let command = hgl_ai_kit::redact::redact(text(b, "command"));
+        return format!("{}\nTo go on: {command}", shown(&line, max));
+    }
     let tasks = b["tasks"].as_array().map(Vec::as_slice).unwrap_or_default();
     if text(b, "kind") != "turns_at_limit"
         || tasks.is_empty()
@@ -1995,8 +2091,49 @@ fn detail(on: &str, b: &Value) -> String {
             }
             s
         }
+        "train_held" => format!(
+            "{} train held by the red build limit since {}: {} spent, next step {}, limit {}",
+            text(b, "repo"),
+            text(b, "since"),
+            num(b, "spent"),
+            num(b, "next"),
+            num(b, "figure")
+        ),
+        BUCKET => {
+            let limit = &b["limit"];
+            let count = |v: &Value| grouped(v.as_u64().unwrap_or_default());
+            let (size, most) = match text(limit, "name") {
+                "bucket_keys" => (format!("{} keys", count(&b["keys"])), count(&limit["keys"])),
+                _ => {
+                    // Rounded up, so that it is never shown as the limit itself.
+                    let tenths = b["bytes"].as_u64().unwrap_or_default().div_ceil(GB / 10);
+                    (
+                        format!("{}.{} GB", grouped(tenths / 10), tenths % 10),
+                        format!("{} GB", count(&limit["gb"])),
+                    )
+                }
+            };
+            format!(
+                "{} bucket has {size} (limit {most}) since {}",
+                text(b, "unit"),
+                text(b, "since")
+            )
+        }
         other => format!("{other} on {on}"),
     }
+}
+
+/// `n` with a comma before each group of three digits.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 fn task_display(task: &Value) -> String {
@@ -2062,6 +2199,19 @@ mod tests {
         assert_eq!(rule_every_secs(&rules, "unread_inbox"), Some(7200));
         assert_eq!(rule_every_secs(&rules, "ready_stalled"), None);
         assert_eq!(rule_every_secs(&json!({}), "disk"), None);
+    }
+
+    #[test]
+    fn numbers_are_grouped_by_thousands() {
+        for (n, want) in [
+            (0, "0"),
+            (999, "999"),
+            (1000, "1,000"),
+            (283_566, "283,566"),
+            (2_021_160, "2,021,160"),
+        ] {
+            assert_eq!(grouped(n), want);
+        }
     }
 
     #[test]
@@ -2271,6 +2421,7 @@ mod tests {
                     first_seen: at,
                     last_seen: at,
                     seen_in_cycle: true,
+                    every_secs: None,
                     pushed: 1,
                     last_pushed: at,
                     next_push: at + Duration::hours(1),

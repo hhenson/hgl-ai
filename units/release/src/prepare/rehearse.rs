@@ -26,8 +26,9 @@ use crate::{
     waits::{self, Flow, Rehearsal, Stage},
 };
 
+pub(super) use crate::waits::REHEARSAL;
+
 pub(super) const SYNC: &str = "sync";
-pub(super) const REHEARSAL: &str = "rehearsal";
 
 /// The steps of a release on GitHub before the question, in their order.
 pub fn steps(r: &Entry) -> &'static [&'static str] {
