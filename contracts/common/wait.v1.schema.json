@@ -172,7 +172,7 @@
         "retry",
         "alarm"
       ],
-      "description": "What comes at `until`: `retry`, the writer looks again and writes a new `until`; `alarm`, nobody looks before the alarm. The reader's grace holds for both, as `until` says."
+      "description": "What comes at `until`: `retry`, the writer looks again and, if the unit still holds the open item, writes a new `until`, else deletes the record; `alarm`, nobody looks before the alarm. The reader's grace holds for both, as `until` says."
     },
     "tries": {
       "type": "integer",

@@ -60,6 +60,28 @@ maps, and a map stays a map. `$schema` is at the top. Never `additionalPropertie
 false`: a reader ignores what it does not know. Require only what a reader cannot act
 without, so that a later fix is an addition.
 
+### Integers
+
+Where a schema says `integer`, a writer spells the number with digits alone, after a `-`
+if it is negative: `12`, not `12.0` or `1.2e1`. Most readers need that: they refuse the
+other spellings as they refuse a wrong type, and do not round or convert them.
+
+These fields are the exception. Their own readers take every spelling of a whole number,
+so `2.0` is two, and go on doing so in this major version:
+
+- `times`, how often a test runs, in the asks, events and documents of builds and test
+  runs, where the builder, the tester or the bridge reads it;
+- `largest`, `reopen_after` and `wait` under `watcher` in `doc.rules.v2`, as the watcher
+  reads them.
+
+Another reader of the same message may still refuse it, so digits alone are safe there too.
+
+JSON Schema 2020-12 goes by the value, and so does the kit's checker
+(`testing::schema`): for the type `integer` it takes `12.0`, and the field's other words,
+such as `minimum`, hold as for `12`. So a pass there does not show that each reader takes
+the message. An example that only its spelling makes wrong is no `bad` example. It is a
+`reader-bad` one ("Its files"), for a reader that refuses it.
+
 ### Lists of values
 
 A list of values is closed unless it is written as open; nothing marks a closed one.
@@ -920,8 +942,8 @@ parts, each a token in the form of `key-token.v1`:
   It keeps a record of a kind that it does not know, shows it as "other" and holds it to its
   `until` as any other.
 - `since` is when the wait began. A retry keeps it, moves `until` and adds one to `tries`,
-  which begins at 0. A wait for something else, or owed by another, is a new one with its
-  own `since`.
+  which begins at 0 and stays at 4294967295 once it is there. A wait for something else, or
+  owed by another, is a new one with its own `since`.
 - An `until` that has passed by more than the reader's grace is an alarm, whatever `then`
   says. So is an open item that has had no record for longer than the grace, and a wait that
   is too old by its `since`, however often `until` has moved.
@@ -1053,6 +1075,36 @@ An OS-only entry means `linux-x86_64`, `macos-arm64` (`mac` or `macos`), or
 Refuse admission if the matrix cannot be resolved or omits the requested pair.
 Step filters do not supply pairs. A host may take a pair only if it can run it.
 The caller keeps one build ID per (unit, platform, arch) in the batch.
+
+Each request names the whole batch in `matrix`: every (unit, platform, arch) with
+its build ID, the same list in each (hgl-ai#8012). It covers every recipe platform
+of every unit of the repository at that SHA: each `units/<unit>/` with a `unit.toml`,
+`kit` and `contracts` where the repository has them beside `units/`, and `repository`
+where it has a root `recipe.toml`. Before it accepts, the builder resolves the same
+set and refuses a `matrix` that misses a pair, has one that is not in the set, names
+a pair or an ID twice, or gives this request's pair another ID. A caller that wants
+less than a full run leaves `matrix` out. Such a request stays valid.
+
+The builder keeps the request, so each `doc.builder.build.v5` of the batch has the
+list in `asked.request.body.matrix`. Events do not repeat it: their reader takes it
+from the build record, by the build's ID. A refused request leaves no record, and
+the records of the other pairs still name it. Readers hold a batch to these rules:
+
+- It is complete only when each row of `matrix` has its build record, by ID, with a
+  terminal build state and, where that has a handoff, a terminal test outcome. The
+  record's batch, repository, head, unit and pair match the row and the batch.
+- It is a pass only when it is complete, each build passed and each test outcome is
+  `pass` or `skipped`.
+- A row without a record is missing and is shown as such. It may be refused or not yet
+  taken. It is never a pass, and no record outside `matrix` stands in for it.
+- A failure that a record holds counts at once, also in an incomplete batch.
+- Where a record of the batch has no `matrix`, or two records differ in it, the
+  coverage is unknown. Unknown is never complete.
+
+For example, `cli` on `linux-x86_64` passes its build and tests, and its request for
+`linux-arm64` is refused. The one record names both, so the batch is incomplete.
+The list says what to expect and permits nothing. An automatic start, whatever
+authorizes it (hgl-ai#7994), states the same list under the same rules.
 
 The builder requires the hub-authenticated `operator` identity, and verifies that
 the requested head is the tip or an ancestor of the configured primary's

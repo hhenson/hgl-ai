@@ -1,4 +1,4 @@
-//! `[cap]` of the host file for [`admission`](crate::admission): when a cap starts its
+//! `[cap]` of the host file for [`host`](crate::host): when a cap starts its
 //! command (hgl-ai#3177). The same table has keys of others, which are left alone.
 
 use std::path::{Path, PathBuf};
