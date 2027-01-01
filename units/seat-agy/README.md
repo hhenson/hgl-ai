@@ -112,15 +112,19 @@ The last four are there only when something is wrong.
 `<login>/sessions/.ended/<binding>.<end, UTC>/` and deletes the rest of the
 directory, the login names too (#4655). A person reads them there. No run
 continues them. Links, files with a second name and anything else there go. A
-second end in the same millisecond is `<binding>.again-2.<end, UTC>`. Copies are put
-together in `sessions/.ended/.staged` and published by one rename, so a database and its
-log stay together (#7900). The next `forget`, `where` or `usage` clears what one that was
-cut off left there; the binding still has all of it. One that is cut off just after it
-published leaves a second whole transcript. A `forget` first takes the
-conversations from their name, so once it has begun no run continues them. If one changes
-before it is kept, `forget` fails and takes back what it published, and the next one keeps
-what is there then. A `forget` that fails names the step
-and can be repeated: it notes a name or id once.
+second end in the same millisecond is `<binding>.again-2.<end, UTC>`.
+
+A `forget` can fail or be cut off at any step and is then repeated (#7900):
+
+- It first moves the conversations to `sessions/.leaving/<binding>/`, out of the turn's
+  home. So once it has begun no run continues them. The next `forget` keeps what is there.
+- Copies are put together in `sessions/.ended/.staged` and published by one rename, so a
+  database and its log stay together. The next `forget`, `where` or `usage` clears a stage
+  that was cut off.
+- If a conversation changes before the end, or a new one comes, `forget` fails and takes
+  back the copies that are out of date. One that is cut off after it published leaves a
+  second whole transcript.
+- Its error names the step. It notes a name or id once.
 
 - `forget`, `where` and `usage` delete what ended `keep_transcripts` ago or
   longer (default `14d`), also after the native login is removed. The bridge
@@ -130,7 +134,8 @@ and can be repeated: it notes a name or id once.
   and `health` shows both. If the last good values cannot be read or kept,
   nothing is deleted, and `health` warns.
 - An earlier version refuses the key and deletes none of these: before a roll
-  back, take the key out of the host file and remove `sessions/.ended/`.
+  back, take the key out of the host file and remove `sessions/.ended/`. Nor does it know
+  `sessions/.leaving/`: repeat each `forget` that failed before.
 
 ## Known limit: a checkout's MCP servers
 
