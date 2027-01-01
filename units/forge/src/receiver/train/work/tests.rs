@@ -582,6 +582,46 @@ async fn repository_proof_requires_every_platform_and_the_exact_producers() {
 
 const LINUX: &[&str] = &["linux-x86_64"];
 
+/// The gate of a group of one ran on its staged merge. The same tree at the head
+/// of the PR is other work, and nothing may be left over.
+#[tokio::test(start_paused = true)]
+async fn a_group_of_one_is_proved_on_its_tip_alone() {
+    let mut e = whole();
+    assert_eq!(e.train.members.len(), 1);
+    e.repository(LINUX).await.unwrap();
+    let tip = e.train.tip.clone();
+    for (seqs, head) in [([11, 21], false), ([11, 21], true), ([12, 22], true)] {
+        let mut e = whole();
+        for seq in seqs {
+            let row = e.at(seq);
+            row["checkout_sha"] = json!("b".repeat(40));
+            if head {
+                row["head"] = json!("b".repeat(40));
+            }
+            if let Some(request) = row["asked"].get_mut("request").filter(|_| head) {
+                request["env"]["about"]["head"] = json!("b".repeat(40));
+                request["body"]["head"] = json!("b".repeat(40));
+            }
+        }
+        let err = e.repository(LINUX).await.unwrap_err().to_string();
+        assert_eq!(err, "incomplete or different gate work", "{seqs:?} {head}");
+    }
+    // The whole gate on the head of the PR, each record true to the others.
+    for seq in [11, 12, 21, 22] {
+        let text = e.at(seq).to_string().replace(&tip, &"b".repeat(40));
+        *e.at(seq) = serde_json::from_str(&text).unwrap();
+    }
+    assert!(e.repository(LINUX).await.is_err());
+    e.train.tip = "b".repeat(40);
+    e.repository(LINUX).await.unwrap();
+
+    let mut extra = e.at(11).clone();
+    extra["id"] = json!("20261219-120000-ab9999");
+    e.save(31, Build, extra);
+    let err = e.repository(LINUX).await.unwrap_err().to_string();
+    assert_eq!(err, "incomplete repository work");
+}
+
 #[tokio::test(start_paused = true)]
 async fn repository_comparisons_cover_the_statement_and_the_maker() {
     for seq in [11, 21] {

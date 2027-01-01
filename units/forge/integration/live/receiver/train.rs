@@ -352,9 +352,25 @@ async fn scoped_repo<'a>(forge: &'a Forge, name: &str) -> Repo<'a> {
         .marked()
 }
 
+/// The attempt for PR 1 alone, which the gate proved on its staged merge.
+async fn group_of_one(r: &mut Repo<'_>, tree: &str) -> Value {
+    r.merge = merge(r, tree, &r.base, &r.head, 1);
+    let land = r.land().await;
+    let evidence = land.evidence.unwrap();
+    json!({
+        "v":9, "receiver":r.receiver, "nonce":hgl_ai_kit::hub::new_id(),
+        "land":{"by":"rules", "base":r.base, "tip":r.merge, "tree":tree,
+            "members":[{"pr":1, "head":r.head, "merge":r.merge, "issues":[],
+                "visit":land.visit, "facts":evidence.facts}],
+            "evidence":{"settings":evidence.settings, "hub":evidence.hub}
+        }
+    })
+}
+
 /// Stop after pre-receive, then put 200 turns inside the final check, and after
 /// each a label on an issue. One case puts the hold label on a member instead,
-/// and one writes the rules again.
+/// and one writes the rules again. The cases that begin with `one` have a single
+/// member and the mark for that.
 #[tokio::test]
 async fn only_unrelated_events_let_both_refs_advance() {
     let forge = Forge::start().await;
@@ -372,6 +388,10 @@ async fn only_unrelated_events_let_both_refs_advance() {
         "legacy",
         "held",
         "ruled",
+        "one",
+        "onewithdraw",
+        "oneheld",
+        "onecompile",
     ]
     .into_iter()
     .enumerate()
@@ -393,11 +413,25 @@ async fn only_unrelated_events_let_both_refs_advance() {
             r.forge.dir.path(),
             &["manager", "flush-queues"],
         ));
-        let mut body = add_last(&mut r).await;
+        let one = case.starts_with("one");
+        if case == "onecompile" {
+            let old = rules.doc_get(RULES).await.unwrap().unwrap();
+            let mut value = old.value;
+            value["lander"] = json!({"group_proof":{case:"compile"}});
+            rules.doc_update(RULES, value, old.revision).await.unwrap();
+        }
+        let mut body = if one {
+            group_of_one(&mut r, &tree).await
+        } else {
+            add_last(&mut r).await
+        };
+        let member = if one { 7 } else { 13 };
         let land = &mut body["land"];
         land["repo"] = json!(case);
         land["members"][0]["issue"] = json!(7);
-        land["members"][1]["issue"] = json!(13);
+        if !one {
+            land["members"][1]["issue"] = json!(13);
+        }
         let docs = scoped_documents(hub, land, index, None).await;
         let bounds = land["evidence"]["hub"].as_array_mut().unwrap();
         bounds.retain(|b| b["stream"] != "EVT" && b["stream"] != "KV_doc_builder");
@@ -407,9 +441,17 @@ async fn only_unrelated_events_let_both_refs_advance() {
         }
         if case != "legacy" {
             land["mode"] = json!("repository");
-            body["v"] = json!(7);
+            body["v"] = json!(if one { 9 } else { 7 });
         }
-        if case == "unrelated" {
+        if one {
+            refused(&r, &body, "repository train admission is not enabled");
+            r.set(&format!("repository_train_repositories=['{case}']"));
+        }
+        if case == "onecompile" {
+            refused(&r, &body, "lander.group_proof");
+            continue;
+        }
+        if matches!(case, "unrelated" | "one") {
             let mut wrong = body.clone();
             wrong["land"]["members"][0]["issue"] = json!(99);
             refused(&r, &wrong, "risk task disagrees");
@@ -437,8 +479,8 @@ async fn only_unrelated_events_let_both_refs_advance() {
                     .unwrap();
                 blocking = Some(new.0);
             }
-            let withdraw = n == 89 && case == "withdraw";
-            let issue = if withdraw { 13 } else { 100 + n };
+            let withdraw = n == 89 && case.ends_with("withdraw");
+            let issue = if withdraw { member } else { 100 + n };
             let turn = json!({
                 "id":format!("20261228T120000Z-host-a-review-{n}"), "host":"host-a",
                 "seat":{"kind":"worker","repo":case.to_ascii_uppercase(),"issue":issue,"role":"review"},
@@ -457,12 +499,12 @@ async fn only_unrelated_events_let_both_refs_advance() {
             if case == "legacy" {
                 continue;
             }
-            let held = n == 89 && case == "held";
+            let held = n == 89 && case.ends_with("held");
             let about = hgl_ai_kit::About {
                 repo: Some(case.into()),
                 ..Default::default()
             };
-            let number = if held { 13 } else { 1000 + n };
+            let number = if held { member } else { 1000 + n };
             let label = json!({"kind":"issue-labelled","number":number,
                 "created_at":"2026-12-30T10:00:00Z","updated_at":"2026-12-30T18:00:00Z",
                 "labels":[1],"names":[if held {"hold"} else {"tooling"}]});
@@ -476,7 +518,7 @@ async fn only_unrelated_events_let_both_refs_advance() {
         }
         r.open("before", &push);
         let out = r.wait_output("push wait_with_output", push);
-        if case == "unrelated" {
+        if matches!(case, "unrelated" | "one") {
             assert!(out.status.success(), "{} {}", text(&out), r.refusals());
             r.assert_landed(&next);
         } else {

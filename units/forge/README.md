@@ -1060,8 +1060,9 @@ recorded setter, reason and deadline.
 ### Scoped attempts
 
 Version 6 adds a repository and task to a rules single. Version 7 adds
-them to repository and unit trains. Each PR has its own task. Versions
-5, 6 and 7 can pass a [later event of other work](#later-events). Other versions keep the strict
+them to repository and unit trains. Version 9 is for a repository train of
+exactly one PR, which version 7 refuses. Each PR has its own task. Versions
+5, 6, 7 and 9 can pass a [later event of other work](#later-events). Other versions keep the strict
 subject check even with extra fields. The protected landing settings
 must be available locally. The destination, gate mode, settings digest,
 review dependencies and each member's source and merge must still agree.
@@ -1083,6 +1084,14 @@ that build to have compared against published main. On a release cut
 every applicable release step must appear in the plan and pass, including
 in reused work. A single may test an independent merge commit with the
 same tree. Its gate still names the PR head and base.
+
+A version 9 attempt has the checks of a version 7 repository train. Its gate
+must name the staged merge: work on the head of the PR fails, also with the
+same tree, and so does a kept compile. `[receiver].repository_train_repositories`
+must list the repository. At the last read of the hub the rules revision must be
+the bound one, and a `lander.train_repositories` or `lander.group_proof` entry for
+the repository must be `true` or `full`. Without an entry the list and the full
+gate stand. Two entries that differ only in case refuse.
 
 Check for later document changes and confirm stream identity before
 reporting a blocking place. Take one
@@ -1128,7 +1137,9 @@ refuse every later event.
 Deploy lander and log readers for both refusal prefixes (#6917) before
 this receiver emits v2. Deploy this receiver (#6845), the install access
 window reader (#6909) and all recovery readers before enabling scoped
-writes (#6850). Disable writes first on rollback
+writes (#6850). Before a lander writes version 9 (#7777), deploy this receiver
+and the access window reader for it (#7811), and fill
+`repository_train_repositories`. Disable writes first on rollback
 and keep readers while reachable marks or saved attempts use them.
 Leave waiver writes off. The receiver lacks access to waiver documents
 and refuses that mode until it can verify the decision and residual proof.
@@ -1307,6 +1318,7 @@ answer_wait = "2s"                  # once per source repository, once for
                                     # the database and once for the holder
 landing_settings = "/etc/example/landing.toml" # no default
 unit_train_repositories = []       # require v4 here for rules landings
+repository_train_repositories = [] # accept v9 here, a repository train of one
 max_gate_file_bytes = 1048576       # each manifest, recipe or release list
 max_gate_diff_bytes = 1048576       # each branch or merge diff (raw, both modes)
 max_gate_tree_bytes = 4194304       # each inventory or file listing
