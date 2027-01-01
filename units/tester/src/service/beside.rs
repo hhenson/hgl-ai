@@ -270,6 +270,7 @@ impl Worker {
             return Ok(());
         }
         let own = self.for_run(&r);
+        let mut ids = vec![id.to_owned()];
         if r["status"] == "queued" {
             let mut intake = self.intake.lock().await;
             self.register(&mut intake, id, &r);
@@ -279,13 +280,16 @@ impl Worker {
         } else {
             // Also a published one: its output may still have to be let age out.
             own.recover(h.as_ref(), id).await?;
-            in_force::take_retry(self, h.as_ref(), &r).await?;
+            ids.extend(in_force::take_retry(self, h.as_ref(), &r).await?);
         }
         let Some(t) = task(&r) else { return Ok(()) };
-        if r["closed"] == true || closing::is_closed(h.as_ref(), &t).await? {
-            self.end(h.as_ref(), id).await?;
-            self.complete(h.as_ref(), id).await?;
-            let ids = vec![id.to_owned()];
+        // Read anew: a closure can have marked it since.
+        let closed = get(h.as_ref(), id).await?.value["closed"] == true;
+        if closed || closing::is_closed(h.as_ref(), &t).await? {
+            for id in &ids {
+                self.end(h.as_ref(), id).await?;
+                self.complete(h.as_ref(), id).await?;
+            }
             self.retire(h.as_ref(), t, ids.clone(), ids).await?;
         }
         Ok(())

@@ -1577,6 +1577,7 @@ impl Worker {
         }
         // A peer closed it. The task can be open again, and this run stays over.
         ensure!(d.value["closed"] != true, "ended");
+        in_force::check_gate(h.as_ref(), &d.value).await?;
         *held = Some(self.lane.live.register(id, d.revision.0)?);
         let r = &d.value;
         ensure!(r["kind"] != "rehearsal", "rehearsals retired");
@@ -2022,6 +2023,8 @@ impl Worker {
     async fn check_open(&self, h: &dyn Hub, r: &Value, cancel: &Cancel) -> Result<()> {
         if let Some(t) = task(r) {
             ensure!(!closing::is_closed(h, &t).await?, "ended");
+            // After the tombstone: once that is lifted, the gate run has its mark.
+            in_force::check_gate(h, r).await?;
         }
         self.lane.launcher.check()?;
         ensure!(!cancel.is_cancelled(), "ended");

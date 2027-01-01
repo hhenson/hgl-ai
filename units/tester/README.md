@@ -337,8 +337,8 @@ past their preparation. It keeps the file of each such run, `logs.live/<run>` be
 - leaves each of them alone and serves its log. When the old tester lets one go, also by
   its death, the new one ends the commands that were left, frees the place, and ends the
   run or finishes its sends as after a restart. It also starts the retry of a gate that the
-  old one queued for a withheld result. While it cannot read what was left, no test
-  starts, no step that waits for its permit gets it, `health` says so, and it looks again
+  old one queued for a withheld result, or ends it if the gate's run is closed. While it
+  cannot read what was left, no test starts, no step that waits for its permit gets it, `health` says so, and it looks again
   each second. Where a command that was left may still run, the same holds until the host is
   restarted. The other runs stay queued;
 - cannot stop them yet (hgl-ai#7289). `override end` of such a run is refused. A stop by

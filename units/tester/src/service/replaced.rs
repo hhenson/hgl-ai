@@ -313,6 +313,42 @@ mod tests {
         Ok((gate, replace_leader(h.as_ref()).await?))
     }
 
+    /// A tester in `dir` that gave the work up and still has to send the result of a gate.
+    async fn owing_gate(p: &Player, h: &Bus, dir: &std::path::Path) -> Result<(Worker, Value)> {
+        let earlier = worker(dir);
+        earlier.start(h.clone()).await?;
+        earlier.finish_discovery().await;
+        let gate = reusing_gate(p).await?;
+        let held = earlier.lane.live.register(OLD, 1)?;
+        for _ in 0..2 {
+            p.hub.cut("evt.tester.verdict", 0);
+        }
+        let result = Ok(serde_json::from_value(gate.clone())?);
+        let own = earlier.for_run(&gate);
+        own.finish_job(h.clone(), OLD, result, Some(held)).await;
+        earlier.quiesce();
+        earlier.hand_over().await;
+        Ok((earlier, gate))
+    }
+
+    /// The next tester in `dir`, which has read all runs, and the IDs of those it begins.
+    async fn next_tester(
+        h: &Bus,
+        dir: &std::path::Path,
+    ) -> Result<(Worker, tokio::sync::mpsc::UnboundedReceiver<Value>)> {
+        let (begin, begun) = tokio::sync::mpsc::unbounded_channel();
+        let play: lane::Play = Arc::new(move |r| {
+            begin.send(r["id"].clone()).unwrap();
+            Box::pin(async { bail!("no steps here") })
+        });
+        let next = worker(dir);
+        *next.lane.play.lock().unwrap() = Some(play);
+        next.start(h.clone()).await?;
+        next.finish_discovery().await;
+        assert!(next.is_beside(OLD));
+        Ok((next, begun))
+    }
+
     /// hgl-ai#7288: the earlier tester still sends the result of the gate after it gave the
     /// work up, and the next one has read all runs by then.
     #[tokio::test(start_paused = true)]
@@ -322,30 +358,8 @@ mod tests {
             let p = Player::new(&e.roots()).map_err(anyhow::Error::msg)?;
             let h = p.connect("tester");
             let dir = tempfile::tempdir()?;
-            let earlier = worker(dir.path());
-            earlier.start(h.clone()).await?;
-            earlier.finish_discovery().await;
-            let gate = reusing_gate(&p).await?;
-            let held = earlier.lane.live.register(OLD, 1)?;
-            for _ in 0..2 {
-                p.hub.cut("evt.tester.verdict", 0);
-            }
-            let result = Ok(serde_json::from_value(gate.clone())?);
-            let own = earlier.for_run(&gate);
-            own.finish_job(h.clone(), OLD, result, Some(held)).await;
-            earlier.quiesce();
-            earlier.hand_over().await;
-
-            let (begin, mut begun) = tokio::sync::mpsc::unbounded_channel();
-            let play: lane::Play = Arc::new(move |r| {
-                begin.send(r["id"].clone()).unwrap();
-                Box::pin(async { bail!("no steps here") })
-            });
-            let next = worker(dir.path());
-            *next.lane.play.lock().unwrap() = Some(play);
-            next.start(h.clone()).await?;
-            next.finish_discovery().await;
-            assert!(next.is_beside(OLD));
+            let (earlier, gate) = owing_gate(&p, &h, dir.path()).await?;
+            let (next, mut begun) = next_tester(&h, dir.path()).await?;
             let mut retry = replace_leader(h.as_ref()).await?;
             assert!(h.doc_get(&key(&retry)).await?.is_none());
             if occupied {
@@ -368,15 +382,75 @@ mod tests {
         Ok(())
     }
 
-    async fn close_and_reopen(p: &Player, w: &Worker, h: &dyn Hub, id: &str) -> Result<Value> {
+    /// The closure at the next tester finds the gate run alone: the retry is written, and
+    /// only the earlier tester knows of it. The task is open again before that one goes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_gate_retry_from_before_a_closure_never_starts() -> Result<()> {
+        for restart in [false, true] {
+            let e = Examples::new();
+            let p = Player::new(&e.roots()).map_err(anyhow::Error::msg)?;
+            let h = p.connect("tester");
+            let dir = tempfile::tempdir()?;
+            let (earlier, gate) = owing_gate(&p, &h, dir.path()).await?;
+            let (mut next, mut begun) = next_tester(&h, dir.path()).await?;
+            let retry = replace_leader(h.as_ref()).await?;
+            // Its next write after the retry, before it lets the gate run go.
+            let written = p.hub.gate(&format!("put:{}", key(OLD)));
+            p.clock.advance(chrono::Duration::seconds(1));
+            written.reached().await;
+
+            let t = task(&gate).unwrap();
+            close_task(&p, &next, h.as_ref(), &t).await?;
+            assert_eq!(get(h.as_ref(), OLD).await?.value["closed"], true);
+            assert_eq!(get(h.as_ref(), &retry).await?.value["status"], "queued");
+            let mut rows = h.doc_watch(&key(&retry)).await?;
+            let mut ended = async |flag: &str| -> Result<Value> {
+                loop {
+                    let r = rows.next().await.context("no row")??.value;
+                    if r[flag] == true {
+                        return Ok(r);
+                    }
+                }
+            };
+            if restart {
+                // This start finds the retry in the queue.
+                next.shutdown().await;
+                (next, begun) = next_tester(&h, dir.path()).await?;
+                let r = ended("published").await?;
+                assert_eq!(
+                    (&r["status"], &r["closed"]),
+                    (&json!("not-run"), &json!(true))
+                );
+            }
+            written.open();
+            let r = ended("gone").await?;
+            assert_eq!(
+                (&r["status"], &r["closed"]),
+                (&json!("not-run"), &json!(true))
+            );
+            assert_eq!(r["not_run_cause"], "ended");
+            next.drained().await;
+            assert!(begun.try_recv().is_err());
+            earlier.shutdown().await;
+            next.shutdown().await;
+        }
+        Ok(())
+    }
+
+    /// The task `t` is over, and then given out again.
+    async fn close_task(p: &Player, w: &Worker, h: &dyn Hub, t: &Value) -> Result<()> {
         use crate::examples::{example, message};
 
-        let t = task(&get(h, id).await?.value).unwrap();
         let mut close = example(p, "evt.coordinator.decision.v2", "assign.json");
         close["env"]["about"] = t.clone();
         close["body"]["action"] = "closed".into();
         w.handle(h, &message(&close)).await?;
-        closing::open_again(h, &t, 2).await?;
+        closing::open_again(h, t, 2).await
+    }
+
+    async fn close_and_reopen(p: &Player, w: &Worker, h: &dyn Hub, id: &str) -> Result<Value> {
+        let t = task(&get(h, id).await?.value).unwrap();
+        close_task(p, w, h, &t).await?;
         let ended = get(h, id).await?.value;
         assert_eq!(ended["status"], "not-run");
         assert_eq!(ended["closed"], true);
