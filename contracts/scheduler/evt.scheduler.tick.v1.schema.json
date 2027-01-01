@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "evt.scheduler.tick: v2's TickEvent (crates/proto/src/events.rs), with manual_id, by and reason added (hgl-ai#6183). The scheduler does none of the work. As v2's PendingTick::to_event (crates/proto/src/timer/engine.rs): env.id is tick_event_id (crates/proto/src/timer/wire.rs), tick-<schedule>-<created>-g<generation>-<seq> (a schedule holding = or _ escaped), created the HGL_TIMERS stream's creation in Unix nanoseconds and seq this seq; env.time is the instant it fired.",
+  "description": "evt.scheduler.tick: v2's TickEvent (crates/proto/src/events.rs), with manual_id, by and reason added (hgl-ai#6183); the scheduler writes them as their descriptions say, and the schema refuses no other value, as before. The scheduler does none of the work. As v2's PendingTick::to_event (crates/proto/src/timer/engine.rs): env.id is tick_event_id (crates/proto/src/timer/wire.rs), tick-<schedule>-<created>-g<generation>-<seq> (a schedule holding = or _ escaped), created the HGL_TIMERS stream's creation in Unix nanoseconds and seq this seq; env.time is the instant it fired.",
   "properties": {
     "schedule": {
       "type": "string",
@@ -28,19 +28,13 @@
       "description": "A tick that somebody asked for, from one of two sources: `hgl-ai schedule trigger` (req.scheduler.trigger), which adds none of manual_id, by and reason, or the operator's `hgl-ai schedule tick`, which adds all three. Absent is false: a planned slot, with none of them."
     },
     "manual_id": {
-      "type": "string",
-      "minLength": 1,
-      "description": "Added (hgl-ai#6183): the operator's call, `manual-` and a SHA-256 in hex. Calls for one schedule, UTC second, operator and reason share it and give one event. Absent: no operator tick."
+      "description": "Added (hgl-ai#6183): a string, the operator's call: `manual-` and a SHA-256 in hex. Calls for one schedule, UTC second, operator and reason share it and give one event. Absent: no operator tick."
     },
     "by": {
-      "type": "string",
-      "minLength": 1,
-      "description": "Added (hgl-ai#6183): the hub identity of the operator who gave the tick. Absent: no operator tick. A triggered tick does not say who asked."
+      "description": "Added (hgl-ai#6183): a nonempty string, the hub identity of the operator who gave the tick. Absent: no operator tick. A triggered tick does not say who asked."
     },
     "reason": {
-      "type": "string",
-      "minLength": 1,
-      "description": "Added (hgl-ai#6183): why the operator gave it, one line of at most 200 bytes. Absent: no operator tick."
+      "description": "Added (hgl-ai#6183): a nonempty string, why the operator gave it: one line of at most 200 bytes. Absent: no operator tick."
     }
   },
   "required": [
