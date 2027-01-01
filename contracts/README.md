@@ -922,6 +922,62 @@ boot, or one without that evidence, is no running version.
 Until then the watcher keeps v2 and v4, and both stay for the readers and the stored
 events that have them.
 
+## A train held by the red build limit
+
+Where the next step of a red train does not fit in `figures.red_builds`, the train waits
+for a person (hgl-ai#8013). Three contracts show it:
+
+| Contract | For |
+| --- | --- |
+| `doc.lander.held.v1`, key `doc.lander.held.<repo>` | the watcher, and the notifier before it reminds |
+| `held` in a row of `cmd.lander.status.v1` | a person who runs `hgl-ai land status` |
+| `train_held` of `evt.watcher.stall.v7` | state and the notifier |
+
+**The document** is there only while the train is held.
+
+| At a look of the lander | Document |
+| --- | --- |
+| The next step does not fit and no work is under way | created, with `since` of now |
+| Still held, another value differs | replaced, `since` stays |
+| Still held, nothing differs | not written |
+| The next step is sent, the train lands or is given up, or it waits for another reason | deleted |
+
+A drop, a higher figure or a move of `main` deletes nothing by itself: the look after it
+decides. The lander writes and deletes by revision under its queue lease. After a restart
+it first settles the document against its dispatch document and keeps `since`. A missing
+document says that no train is known to be held, which also holds for a lander that does
+not write it yet.
+
+**The stall.** The watcher reports at the first tick that finds the document, and again once
+for each change of `spent`, `next` or `figure`. A stall is over when the document is gone or
+has another `since`, `spent`, `next` or `figure`: the later report takes its place. A change
+of `members` or `command` alone is not reported, so a reminder takes both from the document
+as it is then. The `--at` of a drop command can change so.
+
+v7 takes v6 whole by reference, so v6's schema stays as long as v7 does. Its reader checks
+are v6's and, for `train_held` as for the document: each member once, and `spent` and `next`
+together more than `figure` unless that is 0. The `reader-bad` examples show each.
+
+The examples follow one train of `demo`. `hold` needs 43 builds more with 20 of 24 spent.
+In `figure-raised-too-little` the figure is 40, so the document is replaced and a second
+stall goes out. At 63 the train goes on: the document is deleted, and `train-goes-on` of
+the status has no `held`. `held-again-after-recovery` is a later hold with its own `since`.
+
+**Rollout.** In order, but for the lander's write of the document. That needs no reader and
+may come at any time before step 4.
+
+1. The cards (`design/v3/3-contracts.md`) name `doc.lander.held`: the lander's under Owns,
+   the watcher's and the notifier's under Reads (hgl-ai#8019).
+2. State and the notifier read v7, with its reader checks. A notifier without it reads a v7
+   as v2 and refuses it. Before a reminder of a `train_held` the notifier reads
+   `doc.lander.held.v1`, to see whether the stall is over.
+3. A row of `urgent` in `doc.rules` names `train_held`. Without it the stall goes to the
+   digest alone, with no reminder. Before step 4 the row matches nothing and does no harm.
+4. Once all of this and the lander's write are in place everywhere, the watcher consumes the
+   document and publishes `train_held` as v7. Its other kinds keep their versions.
+
+To go back, stop the watcher's v7 first. The readers stay while the hub holds such an event.
+
 ## Full runs of a fixed main
 
 The operator sends `req.builder.run.v4` once per recipe platform, with a common
