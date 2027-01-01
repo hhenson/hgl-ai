@@ -224,8 +224,10 @@ edit. The next whole body removes both.
 
 A comment made on a pull request has its number as `pr` in the thread
 (hgl-ai#7217), from `about.pr` of its event. One without `pr` is not proved to be
-on the issue: an older fold did not keep it. A full read fills it in. An edit or
-deletion without `about.pr` follows the comment's other events, in either order.
+on the issue: an older fold did not keep it. A full read fills it in. An edit
+without `about.pr` follows the comment's other events, in either order. A deletion
+without it does so once an earlier event placed the comment in a task by its pull
+request. A deletion that comes before its comment leaves no mark.
 
 The task's `headline` is from its newest Ready that states one (hgl-ai#3881).
 
