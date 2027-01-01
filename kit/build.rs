@@ -1,6 +1,6 @@
 //! Lists the files that the kit's tests read, for the test programs alone: from a pack they
 //! refuse any others (`src/testing/data.rs`). And puts the contracts that a program reads
-//! as it runs, the schemas and each `hub.toml`, into it (`src/testing/built.rs`).
+//! as it runs, the schemas and each `hub.toml`, into it (`src/contract/built.rs`).
 
 use std::fmt::Write as _;
 use std::path::Path;

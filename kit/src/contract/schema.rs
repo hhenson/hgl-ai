@@ -1,10 +1,11 @@
 //! Checks a JSON value against a schema in the words that `contracts/README.md` allows:
 //! `type`, `properties`, `required`, `items`, `enum`, `const`, `pattern`, `minimum`,
 //! `maximum`, `minLength`, `maxLength`, `oneOf`, `$ref` to a file under `contracts/`,
-//! `description`, and `additionalProperties` with a schema, for a map. `$schema` is a
-//! note. Nothing else is a word: a schema that uses one is refused, and so is
-//! `additionalProperties: false`, since a reader ignores what it does not know. No
-//! third-party validator.
+//! `description`, `default`, and `additionalProperties` with a schema, for a map.
+//! `$schema`, `description` and `default` are notes: a value is not checked against them,
+//! and no default is filled in. Nothing else is a word: a schema that uses one is refused,
+//! and so is `additionalProperties: false`, since a reader ignores what it does not know.
+//! No third-party validator.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -32,6 +33,7 @@ pub const WORDS: &[&str] = &[
     "oneOf",
     "$ref",
     "description",
+    "default",
     "additionalProperties",
     "$schema",
 ];
@@ -634,7 +636,7 @@ mod tests {
                         "id": { "$ref": "../common/id.v1.schema.json" },
                         "n": { "type": "integer", "minimum": 0, "maximum": 9 },
                         "kind": { "enum": ["a", "b"] },
-                        "v": { "const": 1 },
+                        "v": { "const": 1, "default": 1 },
                         "tags": { "type": "array", "items": { "type": "string" } },
                         "either": { "oneOf": [{ "type": "string" }, { "type": "integer" }] }
                     }

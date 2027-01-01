@@ -13,6 +13,14 @@ pub(crate) fn files() -> impl Iterator<Item = (&'static str, &'static str)> {
     FILES.iter().copied()
 }
 
+/// Each schema: its contract's id and its path in the tree.
+pub(crate) fn schemas() -> impl Iterator<Item = (&'static str, &'static str)> {
+    files().filter_map(|(path, _)| {
+        let id = path.strip_suffix(".schema.json")?.rsplit('/').next()?;
+        Some((id, path))
+    })
+}
+
 /// The path of the file that `path` names, with its `..` taken out: the one key of a file.
 pub(crate) fn resolve(path: &Path) -> Result<PathBuf, String> {
     let missing = || format!("{}: not built into this program", path.display());
