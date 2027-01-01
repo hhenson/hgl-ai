@@ -153,6 +153,16 @@ pub(crate) fn turn_task(body: &serde_json::Value) -> serde_json::Result<Task> {
     serde_json::from_value(task.clone())
 }
 
+/// The entries of this task's workers, which lie together. Each task in hand asks for
+/// its own, so a walk over all of them costs the square of what is open (#8273).
+fn of_task<'a, T>(
+    all: &'a BTreeMap<Worker, T>,
+    task: &'a Task,
+) -> impl Iterator<Item = (&'a Worker, &'a T)> {
+    all.range(task.worker("")..)
+        .take_while(move |(w, _)| w.task == *task)
+}
+
 impl Snapshot {
     pub fn seat(&mut self, doc: serde_json::Value) -> anyhow::Result<()> {
         self.read(&doc)
@@ -355,8 +365,7 @@ impl Snapshot {
     /// on: a worker of it asked, or a question of any seat holds it. A worker
     /// whose document cannot be read is in doubt, and so at work.
     pub(crate) fn waits_for_owner(&self, task: &Task) -> bool {
-        let own = self.workers.iter();
-        let own = own.filter(|(w, h)| w.task == *task && !h.cleared);
+        let own = of_task(&self.workers, task).filter(|(_, h)| !h.cleared);
         let mut asks = self.asked.contains(task);
         for (_, h) in own {
             asks |= h.asks_owner;
@@ -367,9 +376,9 @@ impl Snapshot {
     /// Whether a worker of the task runs a turn, waits for a build, a test run or
     /// a helper, or is about to be bound.
     pub(crate) fn at_work(&self, task: &Task) -> bool {
-        let mut own = self.workers.iter().filter(|(w, _)| w.task == *task);
+        let mut own = of_task(&self.workers, task);
         own.any(|(w, h)| !h.cleared && (h.busy || self.ask_open(w)))
-            || self.pending.keys().any(|w| w.task == *task)
+            || of_task(&self.pending, task).next().is_some()
     }
 
     /// The tasks with a worker bound or about to be. The implementor's binding

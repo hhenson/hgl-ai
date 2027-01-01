@@ -91,6 +91,7 @@ fn parse_args(ctx: &Ctx) -> Result<(Options, Vec<String>)> {
     if ctx.request.is_some() && (options.root.is_some() || !options.rules.is_empty()) {
         bail!("a request gives the tree: --root and --rule are not taken with it");
     }
+    options::known("layers", &options.rules)?;
     if files.is_empty() {
         bail!("layers needs at least one file");
     }
@@ -967,6 +968,7 @@ mod tests {
         for args in [
             &["layers", "a.md", "--rule"][..],
             &["layers", "--rule=", "a.md"][..],
+            &["layers", "--rule", "recipe", "a.md"][..],
         ] {
             let err = parse_args(&ctx(args)).unwrap_err();
             assert_eq!(exit_code_for(&err), EXIT_USAGE, "{args:?}: {err:#}");

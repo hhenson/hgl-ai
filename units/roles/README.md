@@ -389,20 +389,24 @@ It is no Ready: no Ready follows from its result, and `note.build` or `note.test
 - `--tests` names steps of the unit's `tests.toml`. A name that is not there, or whose step does not run on the platform and processor asked for, is refused, as the tester would give no result for it.
 - A named step whose `on` lacks `main` is refused too, also beside others that would run: the run of named tests would skip it, and could still pass (#7437). The refusal names each such step, its `on` and whether a Ready or the landing runs it, for the unit `repository` with the limits of its test plan: platform, paths and a release cut.
 - `--steps` names steps of the unit's `recipe.toml`, alone or beside `--tests` (#7867). The request has them in `steps`, with `worktree_trigger` `manual`, so the builder runs them whatever else their `on` has, with the steps that they and the named tests need. Use it for a step that only main runs. Refused, as the builder would refuse it: a name that the recipe does not have for the platform and processor, and a named step, or one that it needs there, whose `on` lacks `main`. Where the builder chooses the host, a need is refused only if no host would take the step. A need that a `left_out` decision names there is left to the builder, which knows whether main has the decision; what it needs in turn is still checked.
-- Without `--steps` and `--tests` the request names each step of the unit's `recipe.toml` that runs on the platform: the builder refuses an author's `iterate` build that names nothing. Both files of `kit`, `contracts` and a unit that has none yet are those of its plan, `units/builder/plans/REPO/UNIT/`, as the checkout has it.
+- Without `--steps` and `--tests` the request names each step of the unit's `recipe.toml` that runs on the platform, without `worktree_trigger`. Each then keeps to its `on`: one that has an `on` without `pull-request` is skipped.
+- To the builder an absent list is not an empty one. It takes an implementor's `iterate` request with neither `steps` nor `test`, and then runs the steps of the platform and processor that their `on` allows. For the same platform and processor, and without `worktree_trigger`, these are the same as when each is named. Where the request leaves the platform open, the builder can choose another one, with other steps. With `test` alone it runs the steps that `on` allows too, with those that make what the named tests read. An empty `steps` or `test.steps` is refused, and never means all or none. The role sends neither list empty: it leaves out `test` without `--tests`, and `steps` with `--tests` alone.
+- Both files of `kit`, `contracts` and a unit that has none yet are those of its plan, `units/builder/plans/REPO/UNIT/`, as the checkout has it.
 - For the unit `repository` the builder chooses the host. The request names this host's platform where neither option is given, or where the steps that they name differ by platform, and a processor where they differ by that: the one that alone runs all that is asked for on that platform. Where both do, the builder chooses. A recipe with steps for each processor gets this host's. For another platform it is refused then, as nothing here says which processor a builder there has.
 - The command looks in the checkout, so that a wrong name can be corrected, and the round end again at the pushed commit, which decides.
 - A refused push, or a run that failed, asks for nothing.
 - The journal has the last ask in `build`: its ID, head, request and turn and, once a turn brought it, the status. An answer is matched by the turn that asked, since a build that is made again has another ID.
 - A task has one such build at a time. While the seat waits for one, no other is asked for, also not at a new head. To end the older one for the newer is the builder's (#7372).
-- The same ask at the same head is refused once it is answered. Where the seat waits for nothing and no answer came, the builder refused the ask or the wait was ended, so it goes again.
+- The same ask at the same head is refused once it passed or failed. After a build or tests that did not run it goes again. Where the seat waits for nothing and no answer came, the builder refused the ask or the wait was ended, so it goes again.
 - Where the rules give no builder a place for the repository (`builder.test_slots.HOST.REPO`), the command is refused, since the build would stay in the queue. The prompt says so. Rules that could not be read refuse nothing.
 
 The prompt shows each failed test of a `note.build` with its step, its message and the file and bytes where that stands, and then the excerpts of the failed steps.
 
-A build that did not run gives no note (`evt.builder.not_run`, note.build.v1), so the author goes on waiting.
-The coordinator asks for it again a number of times, or not at all where the request is invalid, and then tells the controller.
-#7373 is to give the author the reason.
+Where the build did not run, `note.build.v2` says so. Where it passed and the tests planned with it did not run, `note.test.v2` does (#7373, #8307).
+It ends the wait and starts a turn, and the prompt shows the reason, such as "no place on HOST after 1200s".
+What did not run has neither passed nor failed. The author puts right what the reason names, asks for the same build again at the same head, or goes on without it and says so in Ready.
+roles takes either note only for an implementor's `iterate` build, of the build, head and platform that it asked for. For a Ready and for any other role it is refused, and the wait stays.
+Until the bridge, the builder and the tester have these versions too, no such note comes and the author goes on waiting (contracts/README.md).
 
 The rule `roles.author_cargo.HOST.REPO` switches a repository of a host from compiling in the turn to these builds. Give them a place first (units/builder/docs/shares.md):
 

@@ -438,9 +438,10 @@ fn valid_stall(b: &Value) -> bool {
             let number = |field: &str| u128::from(b[field].as_u64().unwrap_or(0));
             let members = rows(&b["members"]);
             let distinct: BTreeSet<_> = members.iter().map(Value::as_u64).collect();
-            let figure = number("figure");
+            let (next, figure) = (number("next"), number("figure"));
+            // Only a figure of 0 holds a train whose next step takes no build.
             distinct.len() == members.len()
-                && (figure == 0 || number("spent") + number("next") > figure)
+                && (figure == 0 || next > 0 && number("spent") + next > figure)
         }
         "bucket_size" => {
             let size = |v: &Value| u128::from(v.as_u64().unwrap_or(0));
@@ -1135,9 +1136,9 @@ impl Picture {
         if let Some(t) = e.task() {
             tasks.insert(t);
         }
-        // The record of a close names the question alone. Its tasks are those
-        // that wait on it.
-        if let Some(ask) = tasks::closed_ask(e) {
+        // A close names the question alone, and an answer the task that asked it.
+        // Each task that waits on the question is changed by its end.
+        if let Some(ask) = tasks::ended_ask(e) {
             tasks.extend(
                 self.work
                     .iter()
