@@ -777,11 +777,32 @@ impl NatsHub {
         Self::connect_with(url, &credential, clock).await
     }
 
+    /// As [`Self::connect`], for a unit that goes on where the hub is slow to answer: each
+    /// write and read of one document has `wait`, in place of the client's 5 and 10 s.
+    /// A write without an answer is not sent again, and may be there.
+    pub async fn connect_waiting(
+        url: &str,
+        seed_file: &Path,
+        clock: Arc<dyn Clock>,
+        wait: Duration,
+    ) -> Result<Self> {
+        Self::open(url, &Credential::read(seed_file)?, clock, Some(wait)).await
+    }
+
     /// Connect to `url` with `credential`.
     pub async fn connect_with(url: &str, cred: &Credential, clock: Arc<dyn Clock>) -> Result<Self> {
+        Self::open(url, cred, clock, None).await
+    }
+
+    async fn open(
+        url: &str,
+        cred: &Credential,
+        clock: Arc<dyn Clock>,
+        wait: Option<Duration>,
+    ) -> Result<Self> {
         let denials = Arc::new(Denials::default());
         let seen = denials.clone();
-        let client = async_nats::ConnectOptions::new()
+        let client = waiting(async_nats::ConnectOptions::new(), wait)
             .name(format!("hgl-ai {}", cred.identity))
             .connection_timeout(CONNECT_TIMEOUT)
             // An identity may subscribe to its own inbox only (hgl-ai#111).
@@ -815,7 +836,7 @@ impl NatsHub {
             return Err(HubError::Invalid(why));
         }
         let conn = Conn {
-            js: jetstream::with_prefix(client.clone(), API_PREFIX),
+            js: context(&client, wait),
             create_for: Mutex::new(create_setting(settings::process_path().ok())),
             client,
             identity: known,
@@ -2346,6 +2367,25 @@ fn is_the_hubs_state(refusal: &jetstream::Error) -> bool {
     refusal.code() >= 500
 }
 
+/// A read of one document is a request of the client, a write one of the context.
+fn waiting(
+    options: async_nats::ConnectOptions,
+    wait: Option<Duration>,
+) -> async_nats::ConnectOptions {
+    match wait {
+        Some(_) => options.request_timeout(wait),
+        None => options,
+    }
+}
+
+fn context(client: &async_nats::Client, wait: Option<Duration>) -> jetstream::Context {
+    let mut js = jetstream::with_prefix(client.clone(), API_PREFIX);
+    if let Some(wait) = wait {
+        js.set_timeout(wait);
+    }
+    js
+}
+
 fn create_setting(file: Option<PathBuf>) -> Every {
     Every::new(file, "create_for", 60, 600)
 }
@@ -3488,6 +3528,25 @@ mod tests {
         assert_eq!(first.cached_info().created, second.cached_info().created);
         let admin = server.admin().get_stream(stream).await.unwrap();
         assert_eq!(admin.cached_info().state.consumer_count, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_waits_for_an_answer_as_long_as_it_was_told() {
+        for (wait, write, read) in [(None, 5, 10), (Some(Duration::from_secs(60)), 60, 60)] {
+            // Nothing listens there, so nothing answers.
+            let options = async_nats::ConnectOptions::new().retry_on_initial_connect();
+            let client = waiting(options, wait).connect("127.0.0.1:1").await.unwrap();
+            let started = tokio::time::Instant::now();
+            let sent = context(&client, wait)
+                .publish("a", "1".into())
+                .await
+                .unwrap();
+            assert!(is_unreachable(&sent.await.unwrap_err()));
+            assert_eq!(started.elapsed().as_secs(), write);
+            let started = tokio::time::Instant::now();
+            client.request("a", "1".into()).await.unwrap_err();
+            assert_eq!(started.elapsed().as_secs(), read);
+        }
     }
 
     #[tokio::test(start_paused = true)]
