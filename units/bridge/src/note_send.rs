@@ -511,7 +511,19 @@ impl Handler {
             .flatten();
         let named = tree.or(body.get("tree")).cloned();
         if let Some(named) = &named {
-            ensure!(own.as_ref().is_some_and(|own| named == own), "foreign tree");
+            // An implementor's build of an earlier commit runs in the task's test tree,
+            // since its own tree stands at the branch's head.
+            let earlier =
+                (role == "impl" && kind == "req.builder.run" && body["purpose"] == "iterate")
+                    .then(|| seat::tree(seat, self.cfg.binding["host"].as_str()?))
+                    .flatten()
+                    .map(|task| format!("{task}=test"));
+            ensure!(
+                own.as_ref()
+                    .or(earlier.as_ref())
+                    .is_some_and(|own| named == own),
+                "foreign tree"
+            );
         }
         // A debug or test worker builds its own copy, never the task's tree.
         if kind == "req.builder.run"
@@ -2317,6 +2329,56 @@ mod relay_tests {
         let refused =
             handler.check_worker(&seat, "req.builder.run", None, &mut about, &mut primary);
         assert!(refused.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_implementors_iterate_build_alone_may_name_its_tasks_test_tree() {
+        let (_p, handler) = bound_relay().await;
+        let seat = seat::parts("worker.impl.demo.12").unwrap();
+        let task = format!("{}=demo=12", kit::testing::player::PLAYED_HOST);
+        let test = format!("{task}=test");
+        let check = |kind: &str, tree: Option<&Value>, mut body: Value| {
+            let mut about = kit::About::default();
+            handler
+                .check_worker(&seat, kind, tree, &mut about, &mut body)
+                .map(|()| body)
+        };
+        let build = "req.builder.run";
+
+        // The body or the send names it, and the builder gets it in the body.
+        let in_body = check(build, None, json!({"purpose":"iterate","tree":test})).unwrap();
+        assert_eq!(in_body["tree"], test);
+        let in_send = check(build, Some(&json!(test)), json!({"purpose":"iterate"})).unwrap();
+        assert_eq!(in_send["tree"], test);
+
+        // The bridge fills in none.
+        for purpose in ["iterate", "ready", "custom"] {
+            let body = json!({"purpose":purpose});
+            assert_eq!(check(build, None, body.clone()).unwrap(), body);
+        }
+
+        let foreign = |kind: &str, purpose: &str, tree: &str| {
+            let body = json!({"purpose":purpose,"tree":tree});
+            let refused = check(kind, None, body).unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                "foreign tree",
+                "{kind} {purpose} {tree}"
+            );
+        };
+        for tree in [
+            task.clone(),
+            format!("{task}=debug"),
+            format!("{task}=gate"),
+            format!("{}=demo=13=test", kit::testing::player::PLAYED_HOST),
+            format!("{}=other=12=test", kit::testing::player::PLAYED_HOST),
+            "another-host=demo=12=test".into(),
+        ] {
+            foreign(build, "iterate", &tree);
+        }
+        foreign(build, "ready", &test);
+        foreign(build, "custom", &test);
+        foreign("req.tester.run", "iterate", &test);
     }
 
     #[tokio::test(start_paused = true)]
