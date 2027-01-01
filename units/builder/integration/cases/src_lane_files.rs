@@ -69,25 +69,37 @@ mod tests {
     fn the_kit_is_that_of_the_commit_and_not_a_later_one() {
         let place = tempfile::tempdir().unwrap();
         let src = place.path().canonicalize().unwrap();
-        let commit = |path: &str, text: &str| {
+        // Each has a committer time of its own, and none has its author's.
+        let commit = |path: &str, text: &str, time: &str| {
             fs::create_dir_all(src.join(path).parent().unwrap()).unwrap();
             fs::write(src.join(path), text).unwrap();
             git(&src, &["add", "."]);
-            git(&src, &["commit", "-m", text]);
+            let made = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Example",
+                    "-c",
+                    "user.email=example@example.invalid",
+                ])
+                .args(["-c", "commit.gpgsign=false", "commit", "-q", "-m", text])
+                .env("GIT_COMMITTER_DATE", time)
+                .current_dir(&src)
+                .status();
+            assert!(made.unwrap().success());
             git(&src, &["rev-parse", "HEAD"])
         };
         git(&src, &["init", "-b", "main"]);
-        let bare = commit("README.md", "no kit");
-        let kit = commit("kit/src/lib.rs", "kit");
-        let head = commit("units/demo/unit.toml", "unit");
-        commit("kit/src/lib.rs", "later");
+        let bare = commit("README.md", "no kit", "2026-12-15T08:00:00+00:00");
+        let kit = commit("kit/src/lib.rs", "kit", "2026-12-16T10:30:12+01:00");
+        let head = commit("units/demo/unit.toml", "unit", "2026-12-17T11:00:00+00:00");
+        commit("kit/src/lib.rs", "later", "2026-12-18T12:00:00+00:00");
         let at = |rev: &str| {
             crate::history::kit_at(rev, |args| Ok(git(&src, args).trim().to_owned())).unwrap()
         };
         assert_eq!(at(&bare), None);
-        let seconds = git(&src, &["show", "-s", "--format=%ct", &kit]);
-        let time = chrono::DateTime::from_timestamp(seconds.trim().parse().unwrap(), 0);
-        let time = hgl_ai_kit::clock::utc_stamp(time.unwrap());
-        assert_eq!(at(&head), Some(json!({"commit":kit,"time":time})));
+        assert_eq!(
+            at(&head),
+            Some(json!({"commit":kit,"time":"20261216T093012Z"}))
+        );
     }
 }
