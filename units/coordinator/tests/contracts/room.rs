@@ -1509,13 +1509,10 @@ async fn recheck_retires_capacity_when_start_labels_exclude_the_waiters() {
 #[tokio::test]
 async fn recheck_validates_a_preexisting_wake() {
     let (_p, _, ctx, _) = full().await;
-    let revision = async |key| ctx.hub.doc_get(key).await.unwrap().unwrap().revision.0;
+    let rules = ctx.hub.doc_get("doc.rules.rules").await.unwrap().unwrap();
+    let pool = row::pool(&ctx).await;
     let slot = ctx.hub.clock().now().timestamp() / 300;
-    let id = format!(
-        "queue-{}-{}-{slot}",
-        revision("doc.rules.rules").await,
-        revision(POOL).await
-    );
+    let id = format!("queue-{}-{}-{slot}", rules.revision.0, pool.revision.0);
     ctx.hub
         .publish(Draft::new("evt.coordinator.decision", json!({})).id(id))
         .await

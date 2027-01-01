@@ -270,10 +270,7 @@ async fn one_task_is_assigned_once_at_one_place_of_each_evt() {
         assert_eq!(decided[0].env.id, step);
         keys.push(step);
 
-        let pool = row::pool(&ctx).await;
-        let revision = pool.revision;
-        let own = p.connect("coordinator");
-        own.doc_delete(POOL, revision).await.unwrap();
+        row::delete_pool(&p).await;
         remake(&p);
     }
     assert_eq!(sent(&p, "req.bridge.bind").len(), 4);

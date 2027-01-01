@@ -297,7 +297,7 @@ async fn slice_two_pool_and_archive_recover_the_first_worker_from_retained_start
         if archive {
             labels(&p, &ctx, 20, "demo", 13, "ordinary").await;
         }
-        row::edit_of(&p, "demo", 12, |row| {
+        row::edit_in(&p, archive, ("demo", 12), |row| {
             let row = row.as_object_mut().unwrap();
             row.remove("proofs");
             row.remove("routing");
@@ -665,7 +665,7 @@ async fn a_legacy_pin_completion_needs_its_own_valid_retained_event() {
             if archive {
                 labels(&p, &ctx, 12, "demo", 13, "ordinary").await;
             }
-            row::edit_of(&p, "demo", 12, |row| {
+            row::edit_in(&p, archive, ("demo", 12), |row| {
                 let writers = row["review"]["writers"].as_object_mut().unwrap();
                 writers.remove("first_worker");
                 writers.remove("originals");
@@ -719,7 +719,7 @@ async fn slice_two(p: &Player, ctx: &Ctx, archive: bool) {
     if archive {
         labels(p, ctx, 20, "demo", 13, "ordinary").await;
     }
-    row::edit_of(p, "demo", 12, |row| {
+    row::edit_in(p, archive, ("demo", 12), |row| {
         let writers = row["review"]["writers"].as_object_mut().unwrap();
         writers.remove("first_worker");
         writers.remove("originals");

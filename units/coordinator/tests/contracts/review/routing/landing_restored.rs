@@ -85,8 +85,8 @@ pub(crate) async fn unmark(ctx: &Ctx) {
             _ => (),
         }
     }
+    row::edit_pool_if_any(ctx, strip).await;
     for key in [
-        POOL,
         "doc.coordinator.pull.demo.40",
         "doc.coordinator.pull.demo.41",
     ] {

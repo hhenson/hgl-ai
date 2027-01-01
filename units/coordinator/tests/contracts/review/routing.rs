@@ -1589,9 +1589,10 @@ async fn five_moves_for_sixty_waiting_changes() {
     assert_eq!(main.value["at"], backlog.last().unwrap().place.seq);
     assert_eq!(main.value["main"], format!("{:040x}", 5));
     assert!(main.value.get("reviews_due").is_none());
+    let pool = row::pool(&ctx).await;
     for (n, m) in backlog[240..].iter().enumerate() {
         let issue = 100 + n as u64;
-        let row = row::of(&ctx, "demo", issue).await;
+        let row = row::of_at(&ctx, &pool, "demo", issue).await;
         let heard = &row["refusals"]["heard"];
         assert_eq!(heard[format!("land-{n}")]["seq"], m.place.seq);
     }
