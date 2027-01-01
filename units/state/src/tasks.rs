@@ -181,11 +181,13 @@ struct BlockedNote {
 }
 
 // The newest blocked turn: the place of its word, and that of the owner's wait
-// that stands for it. An escalation of that word begins a new wait.
+// that stands for it. An escalation of that word begins a new wait. One that
+// names no seat leaves the next step to the owner.
 #[derive(Clone, Serialize, Deserialize)]
 struct Stopped {
     said: u64,
     wait: u64,
+    left_to_owner: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -705,12 +707,14 @@ impl Work {
             self.stopped = Some(Stopped {
                 said: place,
                 wait: place,
+                left_to_owner: false,
             });
         } else if let Some(stopped) = &mut self.stopped
             && e.b["action"] == "escalate"
             && e.b["trigger"] == stopped.said
         {
             stopped.wait = place;
+            stopped.left_to_owner = !e.b["to"].is_string();
         }
         let key = if on == "allowance" && e.b["action"] == "park" && e.pr().is_some() {
             Wait::ReviewAllowance(place)
@@ -1642,6 +1646,17 @@ impl Work {
         let stopped = self.stopped.as_ref();
         matches!(key, Wait::Owner { place, .. } if stopped.is_some_and(|s| s.wait == *place))
     }
+    /// Where a wait for the owner comes from: a `report` of a block that nobody
+    /// has left to the owner, or a `decision` of the coordinator. The detail can
+    /// read the same for both.
+    fn owner_origin(&self) -> &'static str {
+        let left = self.stopped.as_ref().is_some_and(|s| s.left_to_owner);
+        match self.primary_wait() {
+            Some((key, _)) if left || !self.stands_for_block(key) => "decision",
+            // With no wait the label alone holds the task, for its last note.
+            _ => "report",
+        }
+    }
     /// What the last blocked note says, while the issue has the label `blocked`.
     fn block_named(&self) -> Option<&String> {
         let blocked = |name: &Value| text(name).eq_ignore_ascii_case("blocked");
@@ -2012,6 +2027,7 @@ impl Work {
             |k, _| !matches!(k, Wait::Request { key, .. } if fleet.requests.get(key).is_none()),
         );
         let (name, on, detail, paused) = self.state();
+        let origin = (on == "owner").then(|| self.owner_origin());
         let held = matches!(on, "build" | "test" | "turn") && self.holds_assign(t, fleet);
         let prev = &self.row["state"];
         let mut ended = None;
@@ -2026,14 +2042,18 @@ impl Work {
         let from = prev["name"].as_str().unwrap_or("QUEUED");
         let changed =
             name != from || text(&prev["for"]) != on || (prev["paused"] == true) != paused;
-        if changed || prev["name"].is_null() || text(&prev["detail"]) != detail {
+        if changed
+            || prev["name"].is_null()
+            || text(&prev["detail"]) != detail
+            || prev["origin"].as_str() != origin
+        {
             let mut state = json!({"name":name,"since":e.at,"place":e.msg.place.seq});
             if paused {
                 state["paused"] = json!(true);
             }
             if !changed && !prev["name"].is_null() {
-                // Only the detail differs: the same wait goes on, and the
-                // timeline has no change to point at.
+                // Only the detail or the origin differs: the same wait goes on,
+                // and the timeline has no change to point at.
                 extend(&mut state, pick(prev, &["since", "place"]));
             } else if changed {
                 row["change"] = json!({"from":from,"to":name});
@@ -2060,6 +2080,9 @@ impl Work {
             }
             if !detail.is_empty() {
                 state["detail"] = json!(detail);
+            }
+            if let Some(origin) = origin {
+                state["origin"] = json!(origin);
             }
             self.row["state"] = state;
         }

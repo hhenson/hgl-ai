@@ -9479,6 +9479,69 @@ async fn a_task_labelled_blocked_says_what_its_last_blocked_note_said() {
     assert_eq!(ended["for"], "review");
 }
 
+/// hgl-ai#7586: the label, `for` and the detail are the same for both.
+#[tokio::test]
+async fn a_wait_for_the_owner_says_whether_it_is_a_report_or_a_decision() {
+    let said = "Blocked: demo#12 waits on demo#41";
+    let blocked = || {
+        let mut v = example("evt.roles.blocked.v1", "blocked");
+        v["body"]["text"] = json!(said);
+        v
+    };
+    let decide = |action: &str, trigger: u64, to: Value| {
+        let mut v = park();
+        v["body"]["action"] = json!(action);
+        v["body"]["reason"] = json!(said);
+        v["body"]["trigger"] = json!(trigger);
+        v["body"]["to"] = to;
+        v
+    };
+    let label = || labelled(&["blocked"]);
+    let to_controller = || decide("escalate", 2, json!("controller"));
+    let to_owner = || decide("escalate", 2, json!(null));
+    let parked = || decide("park", 1, json!(null));
+    // The origin after each event from the third on.
+    for (then, origins) in [
+        (vec![parked(), blocked()], vec!["decision", "report"]),
+        (
+            vec![to_controller(), to_owner()],
+            vec!["report", "decision"],
+        ),
+        (vec![to_owner(), blocked()], vec!["decision", "report"]),
+        // An escalation of something else is no word on the report.
+        (
+            vec![decide("escalate", 1, json!("controller"))],
+            vec!["decision"],
+        ),
+        // The label outlasts the decision, and then stands for the note alone.
+        (
+            vec![to_owner(), decide("unblock", 0, json!(null))],
+            vec!["decision", "report"],
+        ),
+    ] {
+        let mut events = vec![label(), blocked()];
+        events.extend(then);
+        let tasks = tasks_after(&events).await;
+        let first = &tasks[1]["state"];
+        assert_eq!(first["origin"], "report", "{first}");
+        assert_waits(&tasks[1], "owner", said);
+        for (task, origin) in tasks[2..].iter().zip(origins) {
+            let mut expected = first.clone();
+            expected["origin"] = json!(origin);
+            assert_eq!(task["state"], expected);
+        }
+    }
+    // Before the label, and without any report.
+    assert_eq!(last_state(&[blocked()]).await["origin"], "report");
+    assert_eq!(last_state(&[parked()]).await["origin"], "decision");
+    // No other wait has one.
+    for next in [park_for("room"), readied("demo", 12)] {
+        let state = last_state(&[label(), blocked(), next]).await;
+        assert_ne!(state["for"], "owner", "{state}");
+        assert!(state.get("origin").is_none(), "{state}");
+    }
+}
+
 #[tokio::test]
 async fn a_task_shows_the_headline_of_its_newest_ready_that_states_one() {
     let (_, c) = context();
