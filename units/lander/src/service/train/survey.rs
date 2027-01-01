@@ -4,7 +4,7 @@ use super::*;
 use crate::{journal::Survey, landing::MARK};
 
 impl Survey {
-    pub(super) async fn start(
+    pub(in crate::service) async fn start(
         lander: &Lander,
         lane: &mut Lane,
         pulls: impl Iterator<Item = u64>,
@@ -36,7 +36,7 @@ impl Survey {
         Ok(scan)
     }
 
-    pub(super) async fn read(
+    pub(in crate::service) async fn read(
         &mut self,
         lander: &Lander,
         lane: &Lane,

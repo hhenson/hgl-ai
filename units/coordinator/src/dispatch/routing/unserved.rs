@@ -379,7 +379,12 @@ impl Row {
     /// the present head has a Ready build or its release run that is open or has
     /// passed. Its answer moves the task on, and a turn for the refusal would
     /// only move the head again (#7316).
-    async fn moved_on(&self, hub: &dyn Hub, back: &HandBack, reads: usize) -> Result<bool> {
+    async fn moved_on(
+        &self,
+        hub: &dyn Hub,
+        back: &HandBack,
+        sets: &crate::dispatch::held::Sets,
+    ) -> Result<bool> {
         let refused = self.refused_ready.as_ref();
         if !refused.is_some_and(|r| r.cause == "moved" && r.ready().is(&back.ready())) {
             return Ok(false);
@@ -393,7 +398,7 @@ impl Row {
             if ask["kind"] == "build"
                 && ask["purpose"] == "ready"
                 && self
-                    .builds_now(hub, &doc, ask, (now, &back.head), reads)
+                    .builds_now(hub, &doc, ask, (now, &back.head), sets)
                     .await?
             {
                 return Ok(true);
@@ -406,7 +411,7 @@ impl Row {
         let matched = doc["turn"]["matched"].as_object();
         let matched = matched.into_iter().flat_map(|m| m.values());
         let admitted: Vec<_> = matched.filter(|ask| ask["purpose"] == "ready").collect();
-        tested::passed_at(hub, &self.routing.tested, &admitted, now, reads).await
+        tested::passed_at(hub, &self.routing.tested, &admitted, now, sets).await
     }
 
     /// Whether this open ask is for the present head and still gets an answer.
@@ -416,9 +421,9 @@ impl Row {
         doc: &Value,
         ask: &Value,
         (now, refused): (Option<&str>, &str),
-        reads: usize,
+        sets: &crate::dispatch::held::Sets,
     ) -> Result<bool> {
-        let Some(head) = rerun::builds_at(hub, ask, &self.reruns, reads).await? else {
+        let Some(head) = rerun::builds_at(hub, ask, &self.reruns, sets).await? else {
             return Ok(false);
         };
         // A turn asks at the head that it pushed, before its own end is on record.
@@ -583,14 +588,13 @@ impl Handling<'_> {
     ) -> Result<()> {
         let mut at = 0;
         while let Some(back) = j.row.unserved.get(at).cloned() {
-            let reads = self.tuning.get().history_reads;
             let newest = j.row.review.newest_ready();
             let held = self.landing.followed(&j.row.task.repo) || j.row.held;
             let mut current =
                 !j.row.work.ended && newest.is_none_or(|(at, _)| !at.newer(&back.ready()));
             // While it is held nothing goes out, and this is asked again after.
             if current && !held {
-                current = !Box::pin(j.row.moved_on(hub, &back, reads)).await?;
+                current = !Box::pin(j.row.moved_on(hub, &back, &self.kept.sets)).await?;
             }
             let refused = j.row.refused_ready.as_mut();
             if let Some(r) = refused.filter(|r| r.ready().is(&back.ready())) {

@@ -694,25 +694,21 @@ fn fact(row: &Value) -> Result<Message> {
 // The hub already parsed the document. Keep Message::decode's object and
 // envelope checks, moving the body out of the row without a JSON round trip.
 fn decode_row(mut row: Value) -> Result<Message> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Wire {
-        env: hub::Envelope,
-        body: Value,
-    }
     let seq = place(&row)?;
     let mut place = Place::new(hub::EVENTS, seq);
     if let Some(at) = row.get_mut("accepted_at") {
         place = place.with_accepted_at(serde_json::from_value(at.take())?);
     }
     let invalid = || anyhow::anyhow!("invalid evidence at EVT {seq}");
-    let value = row
-        .get_mut("message")
-        .filter(|v| v.is_object())
-        .ok_or_else(invalid)?;
-    let Wire { env, body } = serde_json::from_value(value.take()).map_err(|_| invalid())?;
-    env.check().map_err(|_| invalid())?;
-    Ok(Message { env, body, place })
+    let wire = row.get_mut("message").ok_or_else(invalid)?;
+    // Wire accepts any JSON body. Leave its key in place for the kit to
+    // validate, including the distinction between null and a missing key.
+    let body = wire.get_mut("body").map(Value::take);
+    let mut message = Message::decode(&serde_json::to_vec(wire)?, place).map_err(|_| invalid())?;
+    if let Some(body) = body {
+        message.body = body;
+    }
+    Ok(message)
 }
 
 /// A page of the copy of the EVT made at `made`. A repair tells by that time whose places

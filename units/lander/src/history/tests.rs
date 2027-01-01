@@ -2451,6 +2451,13 @@ async fn archived_rows_require_an_object_with_a_valid_envelope_and_body() -> Res
     let m = event(&hub, "evt.forge.pr", 1).await;
     let saved = row(&m);
     assert_eq!(decode_row(saved.clone())?, m);
+    for body in [Value::Null, json!([1, {"key": "value"}]), json!("text")] {
+        let mut row = saved.clone();
+        row["message"]["body"] = body;
+        let live = Message::decode(&serde_json::to_vec(&row["message"])?, m.place.clone())
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(decode_row(row)?, live);
+    }
     let wire = &saved["message"];
     for value in [
         json!([wire["env"], wire["body"]]),

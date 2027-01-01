@@ -89,7 +89,7 @@ impl<T: Shape> Following<T> {
     }
 }
 
-/// The six sets.
+/// Sets shared by successive messages.
 #[derive(Default)]
 pub(super) struct Sets {
     pub seats: Set<Seats>,
@@ -98,6 +98,78 @@ pub(super) struct Sets {
     pub questions: Set<Questions>,
     pub usage: Set<Usage>,
     pub served: Set<Served>,
+    pub builds: Set<Attempts<false>>,
+    pub runs: Set<Attempts<true>>,
+}
+
+/// Producer document keys by original ask, and Ready rebuild fences by build.
+/// A revision can move the same key between asks or remove a fence.
+#[derive(Clone, Default)]
+pub(super) struct Attempts<const TEST: bool> {
+    #[cfg(test)]
+    changes: usize,
+    asks: BTreeMap<String, BTreeSet<String>>,
+    fences: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl<const TEST: bool> Shape for Attempts<TEST> {
+    const PREFIX: &'static str = if TEST {
+        "doc.tester.run."
+    } else {
+        "doc.builder.build."
+    };
+
+    fn change(&mut self, key: &str, old: Option<&Doc>, new: Option<&Arc<Doc>>) -> Result<()> {
+        #[cfg(test)]
+        {
+            self.changes += 1;
+        }
+        for (add, doc) in [(false, old), (true, new.map(Arc::as_ref))] {
+            let Some(doc) = doc else { continue };
+            let asked = &doc.value["asked"];
+            let event = &asked["event"];
+            let update = |index: &mut BTreeMap<String, BTreeSet<String>>, id: &Value| {
+                let Some(id) = id.as_str() else { return };
+                if add {
+                    list(index, id, key);
+                } else {
+                    unlist(index, id, key);
+                }
+            };
+            update(&mut self.asks, &asked["request"]["env"]["id"]);
+            update(&mut self.asks, &event["ask"]);
+            if TEST
+                && doc.value["ready_rebuild"] == true
+                && key.strip_prefix(Self::PREFIX) == doc.value["id"].as_str()
+            {
+                update(&mut self.fences, &event["build"]);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<const TEST: bool> Set<Attempts<TEST>> {
+    /// Refresh even on a miss. Another producer can supersede an attempt
+    /// without an intervening event for this task.
+    pub async fn attempts(&self, hub: &dyn Hub, ask: &str) -> Result<Vec<Arc<Doc>>> {
+        let (index, docs) = self.newest(hub).await?;
+        Ok(index
+            .asks
+            .get(ask)
+            .into_iter()
+            .flatten()
+            .map(|key| docs[key].clone())
+            .collect())
+    }
+}
+
+impl Attempts<true> {
+    pub fn fenced(&self, build: &str, since: &str) -> bool {
+        self.fences.get(build).into_iter().flatten().any(|key| {
+            key.strip_prefix(Self::PREFIX).and_then(|id| id.get(..15)) >= since.get(..15)
+        })
+    }
 }
 
 /// The bridges' seats.
@@ -115,15 +187,27 @@ pub(super) struct Seats {
     bad: BTreeSet<String>,
 }
 
-fn list(index: &mut BTreeMap<Task, BTreeSet<String>>, task: &Task, key: &str) {
-    index.entry(task.clone()).or_default().insert(key.into());
+fn list<K: Ord + ToOwned + ?Sized>(
+    index: &mut BTreeMap<K::Owned, BTreeSet<String>>,
+    id: &K,
+    key: &str,
+) where
+    K::Owned: Ord,
+{
+    index.entry(id.to_owned()).or_default().insert(key.into());
 }
 
-fn unlist(index: &mut BTreeMap<Task, BTreeSet<String>>, task: &Task, key: &str) {
-    if let Some(keys) = index.get_mut(task) {
+fn unlist<K: Ord + ToOwned + ?Sized>(
+    index: &mut BTreeMap<K::Owned, BTreeSet<String>>,
+    id: &K,
+    key: &str,
+) where
+    K::Owned: Ord,
+{
+    if let Some(keys) = index.get_mut(id) {
         keys.remove(key);
         if keys.is_empty() {
-            index.remove(task);
+            index.remove(id);
         }
     }
 }
@@ -466,6 +550,42 @@ mod tests {
             Some(old) => hub.doc_update(key, value, old.revision).await.unwrap(),
             None => hub.doc_create(key, value).await.unwrap(),
         };
+    }
+
+    #[tokio::test]
+    async fn retries_and_fences_follow_revisions_and_deletions() {
+        let hub = client("tester");
+        let set = Set::<Attempts<true>>::default();
+        let id = "20261220-020200-cd0001";
+        let key = format!("doc.tester.run.{id}");
+        let doc = |ask: &str, build: &str| {
+            json!({"id":id,"ready_rebuild":true,
+            "asked":{"event":{"ask":ask,"build":build}}})
+        };
+        write(&hub, &key, doc("first", "old")).await;
+        let other = "doc.tester.run.20261220-020200-cd0002";
+        write(&hub, other, json!({"asked":{"event":{"ask":"other"}}})).await;
+        let (before, cold) = set.newest(&hub).await.unwrap();
+        assert_eq!(cold.len(), 2);
+        assert_eq!(before.changes, cold.len());
+        let (same, warm) = set.newest(&hub).await.unwrap();
+        assert!(Arc::ptr_eq(&before, &same));
+        assert!(Arc::ptr_eq(&cold, &warm));
+        assert!(before.fenced("old", id));
+        assert_eq!(set.attempts(&hub, "first").await.unwrap().len(), 1);
+        write(&hub, &key, doc("second", "new")).await;
+        assert!(set.attempts(&hub, "first").await.unwrap().is_empty());
+        let (now, docs) = set.newest(&hub).await.unwrap();
+        assert_eq!(now.changes, before.changes + 1);
+        assert!(Arc::ptr_eq(&cold[other], &docs[other]));
+        assert!(!Arc::ptr_eq(&cold[&key], &docs[&key]));
+        assert!(before.fenced("old", id));
+        assert!(!now.fenced("old", id));
+        assert!(now.fenced("new", id));
+        assert_eq!(set.attempts(&hub, "second").await.unwrap().len(), 1);
+        hub.doc_delete(&key, docs[&key].revision).await.unwrap();
+        assert!(set.attempts(&hub, "second").await.unwrap().is_empty());
+        assert!(!set.newest(&hub).await.unwrap().0.fenced("new", id));
     }
 
     #[tokio::test]

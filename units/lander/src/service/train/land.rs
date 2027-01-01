@@ -95,7 +95,32 @@ impl Lander {
                 let journal = self.journal(&mut slot, repo, &s.figures).await?;
                 journal.proving(remote, &gate, &member.staged).await?
             };
-            let proof = proving.wait(&gate).await?;
+            let proof = if work.stack {
+                proving.wait(&gate).await?
+            } else {
+                match proving.train(&gate).await {
+                    Ok(proof) => proof,
+                    Err(e) => {
+                        let hold = e.downcast::<risk::Persistent>()?;
+                        let mut slot = r.slot.lock().await;
+                        ensure!(slot.fenced, "lost train fence");
+                        let journal = self.journal(&mut slot, repo, &s.figures).await?;
+                        let active = journal.train_gate().cloned();
+                        ensure!(
+                            active.as_ref() == (!work.passes.is_empty()).then_some(&work.gate)
+                                && journal.queue().asks().contains(c.ask),
+                            "train changed during risk refresh"
+                        );
+                        let mut wait = journal.review_wait().clone();
+                        wait.hold_risk(&c.ask.request, hold);
+                        journal
+                            .save_train(journal.train().to_vec(), active, wait)
+                            .await?;
+                        // The caller schedules another formation after a passed gate.
+                        return Ok(());
+                    }
+                }
+            };
             checks.push(MemberCheck {
                 planned: c.flow.as_ref(),
                 ask: c.ask,

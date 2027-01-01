@@ -11,6 +11,7 @@ use std::{
 
 type Calls = BTreeMap<String, usize>;
 tokio::task_local! {
+    static PUSHED: u64;
     static CALLS: RefCell<(Calls,Calls)>;
 }
 fn read(key: String) {
@@ -22,41 +23,8 @@ struct Count(
     Arc<tokio::sync::Semaphore>,
     Arc<Notify>,
 );
-#[async_trait]
-impl Hub for Count {
-    fn identity(&self) -> &str {
-        self.0.identity()
-    }
-    fn host(&self) -> Option<&str> {
-        self.0.host()
-    }
-    fn clock(&self) -> Arc<dyn Clock> {
-        self.0.clock()
-    }
-    async fn publish(&self, event: Draft) -> Result<SendReceipt> {
-        self.0.publish(event).await
-    }
-    async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
-        self.0.send_note(seat, note).await
-    }
-    async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
-        self.0.send_note_to(seat, note).await
-    }
-    async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
-        self.0.request(request, until).await
-    }
-    async fn requests(&self, unit: &str) -> Result<Deliveries> {
-        self.0.requests(unit).await
-    }
-    async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
-        self.0.pass(request, host).await
-    }
-    async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        self.0.answer(request, body).await
-    }
-    async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
-        self.0.consume(durable, filters).await
-    }
+super::forward::forward_hub! {
+    Count,
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
         read(format!("fetch {:?}", id));
         self.0.fetch(id).await
@@ -111,21 +79,9 @@ impl Hub for Count {
         read(format!("doc_get_at {:?}", (name, revision)));
         self.0.doc_get_at(name, revision).await
     }
-    async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
-        self.0.doc_create(name, value).await
-    }
-    async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
-        self.0.doc_update(name, value, revision).await
-    }
-    async fn doc_delete(&self, _name: &str, _revision: Revision) -> Result<()> {
-        self.0.doc_delete(_name, _revision).await
-    }
     async fn doc_hold(&self, prefix: &str) -> Result<hub::Held> {
         read(format!("doc_hold {prefix}"));
         self.0.doc_hold(prefix).await
-    }
-    async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-        self.0.doc_watch(name).await
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         read(format!("doc_keys {:?}", prefix));
@@ -153,6 +109,7 @@ fn git(cmd: &tokio::process::Command, input: Option<&[u8]>, name: &str) -> anyho
             .entry(format!("{} {data}", args.join(" ")))
             .or_default() += 1
     });
+    let head = |pr| id(PUSHED.try_with(|n| *n).unwrap_or(pr));
     let mut code = 0;
     let mut err = String::new();
     let out = match name {
@@ -164,11 +121,12 @@ fn git(cmd: &tokio::process::Command, input: Option<&[u8]>, name: &str) -> anyho
                 let oid = match *r {
                     MAIN => id(100),
                     crate::landing::MARK => id(101),
-                    _ => id(r
-                        .strip_prefix("refs/pull/")?
-                        .strip_suffix("/head")?
-                        .parse()
-                        .ok()?),
+                    _ => head(
+                        r.strip_prefix("refs/pull/")?
+                            .strip_suffix("/head")?
+                            .parse()
+                            .ok()?,
+                    ),
                 };
                 Some(format!("{oid}\t{r}\n"))
             })
@@ -209,8 +167,8 @@ fn git(cmd: &tokio::process::Command, input: Option<&[u8]>, name: &str) -> anyho
                 .find_map(|s| s.strip_prefix("--push-option=hgl-pr="))
             {
                 let pr = pr.parse::<u64>()?;
-                reply["source"] =
-                    json!({"pr":pr,"visit":"b".repeat(64),"head":id(pr),"facts":"c".repeat(64)});
+                let visit = if head(pr) == id(pr) { "b" } else { "d" };
+                reply["source"] = json!({"pr":pr,"visit":visit.repeat(64),"head":head(pr),"facts":"c".repeat(64)});
             }
             code = 1;
             err = format!("hgl-receiver {reply}");
@@ -378,7 +336,49 @@ async fn measure(n: u64, width: usize) -> anyhow::Result<()> {
             assert_eq!(reads["doc_hold doc.owner.thread."], 1);
         }
     }
+    if width == 1 {
+        let ask = repo
+            .slot
+            .lock()
+            .await
+            .journal
+            .as_ref()
+            .unwrap()
+            .queue()
+            .asks()[0]
+            .clone();
+        moved_after_survey(&lander, &mut lane, &ask).await?;
+    }
     Ok(())
+}
+
+// A path failure on a cached merge must not hide a push between the
+// repository snapshot and this pull's receiver probe.
+async fn moved_after_survey(lander: &Lander, lane: &mut Lane, ask: &LandAsk) -> anyhow::Result<()> {
+    let settings = lander.settings.current();
+    let main = id(100);
+    assert!(lane.merges[&ask.request].matches(&main, ask));
+    let mut survey = crate::journal::Survey::start(lander, lane, [ask.pr].into_iter()).await?;
+    assert_eq!(survey.refs[&pull_ref(ask.pr)], ask.head);
+    PUSHED
+        .scope(90, async {
+            survey
+                .read(lander, lane, &settings, [(ask.pr, ask.task())].into_iter())
+                .await?;
+            let failure = (main, crate::standing::fails(1, "path list too large"));
+            let (answer, _, judged) = lander
+                .look(lane, &settings, ask, Some(failure), Some(&survey))
+                .await?;
+            assert!(answer.is_err_and(|reason| reason.contains(&id(90))));
+            let (end, why) = judged
+                .standing
+                .end()
+                .context("moved head must end the ask")?;
+            assert_eq!(end.kind, "BLOCKED");
+            assert!(why.contains(&id(90)), "{why}");
+            Ok(())
+        })
+        .await
 }
 
 #[tokio::test(start_paused = true)]

@@ -455,6 +455,7 @@ impl Gate<'_> {
         hub: &dyn Hub,
         ask: &LandAsk,
         lease: hgl_ai_kit::Time,
+        train: bool,
     ) -> Result<risk::Proof> {
         let target = Target {
             repo: &ask.repo,
@@ -474,6 +475,15 @@ impl Gate<'_> {
             }
         }
         let (seen, _) = crate::tier::bound(target, &originals)?;
+        if train {
+            let read = risk::Read {
+                events: self.events,
+                issues: self.issues,
+                seen: &seen,
+            };
+            return risk::train_proof(hub, target, self.full_repo, &read, lease, self.risk_wait)
+                .await;
+        }
         let until = lease.min(hub.clock().now() + self.risk_wait);
         let proof = risk::ask(hub, target, seen.stay, until).await;
         proof.map_err(|e| on(1, format!("{e:#}")))
@@ -619,6 +629,7 @@ impl Gate<'_> {
             None => risk::labels(hub, target, self.full_repo, &read, proof).await,
         };
         let risk = st.take(1, risk);
+        st.risk_complete = risk.as_ref().is_some_and(|(at, _)| at.complete());
         let holds = (self.hold_labels)();
 
         let names = risk.as_ref().map(|(_, labels)| &labels.issue.current[..]);
@@ -896,20 +907,11 @@ impl Gate<'_> {
                 .as_ref()
                 .is_some_and(|(tier, _)| tier.bar == Some(crate::tier::Bar::Architect));
         let merge = async {
-            if let (Some(s), Stage::Member { base, merge }) = (survey, stage) {
+            if let (Some(s), Stage::Member { merge, .. }) = (survey, stage) {
                 ensure!(merge == staged.merge, "staged merge changed");
-                use crate::landing::{MAIN, MARK, pull_ref};
-                for (name, expected) in [
-                    (MAIN, Some(base)),
-                    (&pull_ref(target.pr), Some(target.head)),
-                    (MARK, mark),
-                ] {
-                    ensure!(
-                        expected.is_none() || s.refs.get(name).map(String::as_str) == expected,
-                        "landing ref moved or missing: {name}"
-                    );
-                }
-                return Ok(());
+                return crate::tier::check_target_refs(target, mark, stage, |name| {
+                    Ok(s.refs.get(name).cloned())
+                });
             }
             ensure!(
                 remote.verify_target(target, mark, stage).await? == staged.merge,

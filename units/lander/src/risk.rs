@@ -13,6 +13,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{About, Answer, Draft, Hub, Message, Reply, Revision, State, Time, hub};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,7 +30,7 @@ pub(crate) fn short(repo: &str) -> String {
 }
 
 /// The stay at the head: since the pull request was opened, or since a push.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Stay {
     Opened,
     Push(u64),
@@ -80,6 +81,22 @@ pub(crate) async fn ask(hub: &dyn Hub, t: Target<'_>, stay: Stay, until: Time) -
     };
     ensure!(hub.clock().now() < until, "the risk refresh came too late");
     proof(&m, id)
+}
+
+/// Give a quiet held PR another read. This request supplies no dispatch
+/// proof. Formation judges the new document against its own event history.
+pub(crate) async fn recheck(hub: &dyn Hub, t: Target<'_>, stay: Stay, until: Time) -> Result<bool> {
+    let Some(doc) = hub.doc_get(&key(t.repo, t.pr)?).await? else {
+        return Ok(false);
+    };
+    let read = &doc.value["read"];
+    if doc.value["state"] != "read" || read["head"] != t.head || read["complete"] != false {
+        return Ok(false);
+    }
+    // A failed timeline read can leave the current visit unknown. Ask
+    // about the stay validated by both reads that established the hold.
+    ask(hub, t, stay, until).await?;
+    Ok(true)
 }
 
 fn proof(m: &Message, id: String) -> Result<Proof> {
@@ -165,6 +182,7 @@ pub(crate) struct Read<'a> {
 /// The document as it was found. The attempt binds its key and revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct At {
+    gap: Option<Gap>,
     pub key: String,
     pub revision: Revision,
     /// The issues that it names in the pull request's own repository.
@@ -174,6 +192,10 @@ pub(crate) struct At {
 }
 
 impl At {
+    pub(crate) fn complete(&self) -> bool {
+        self.gap.is_none()
+    }
+
     /// The receiver answers for the issues that it was asked about. A newer
     /// document can name more, whose labels no part of the attempt covers.
     pub fn covered(&self, asked: &[u64]) -> Result<()> {
@@ -246,12 +268,103 @@ pub(crate) fn from_doc(
     }
     let labels = judge(&doc.value, t, full, read)?;
     let at = At {
+        gap: gap(&doc.value),
         key,
         revision: doc.revision,
         issues: within(&doc.value["read"], full, t.pr).collect(),
         others: others(&doc.value["read"], full)?,
     };
     Ok((at, labels))
+}
+
+// Compare the unknown histories, not the refresh metadata or unrelated labels.
+// judge has already checked the visit, task, closing issues and current names.
+type Gap = BTreeMap<Identity, (String, BTreeSet<String>)>;
+
+fn gap(doc: &Value) -> Option<Gap> {
+    let read = &doc["read"];
+    if read["complete"] == true {
+        return None;
+    }
+    let mut gaps = Gap::new();
+    for s in read["subjects"].as_array().into_iter().flatten() {
+        if let Some(reason) = s["transitions"]["reason"].as_str()
+            && let Ok(id) = identity(s)
+        {
+            let labels = doc["seen"]["labels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| identity(r).as_ref().ok() == Some(&id))
+                .filter_map(|r| r["label"].as_str().map(str::to_owned))
+                .collect();
+            gaps.insert(id, (reason.to_owned(), labels));
+        }
+    }
+    Some(gaps)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Persistent {
+    pub stay: Stay,
+    pub reason: String,
+}
+
+impl std::fmt::Display for Persistent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for Persistent {}
+
+/// Only two distinct requested reads can displace a passed train member.
+/// A failed request, stale document or changed gap leaves the gate in place.
+pub(crate) async fn train_proof(
+    hub: &dyn Hub,
+    t: Target<'_>,
+    full: &str,
+    read: &Read<'_>,
+    lease: Time,
+    wait: chrono::Duration,
+) -> Result<Proof> {
+    let refresh = async || {
+        let until = lease.min(hub.clock().now() + wait);
+        let proof = ask(hub, t, read.seen.stay, until).await?;
+        let (at, _) = labels(hub, t, full, read, Some(&proof)).await?;
+        anyhow::Ok((proof, at.gap))
+    };
+    let (first, gap) = refresh().await?;
+    let Some(gap) = gap else { return Ok(first) };
+    let (second, next) = refresh().await?;
+    ensure!(
+        first.refresh != second.refresh && second.revision.0 > first.revision.0,
+        "risk refresh was repeated"
+    );
+    let Some(next) = next else { return Ok(second) };
+    ensure!(
+        gap == next,
+        "risk evidence for PR #{} is still changing",
+        t.pr
+    );
+    let ((repo, number), (reason, labels)) = gap
+        .first_key_value()
+        .context("incomplete risk evidence without an unknown history")?;
+    let names = labels.iter().cloned().collect::<Vec<_>>().join(", ");
+    let names = if names.is_empty() {
+        names
+    } else {
+        format!(" ({names})")
+    };
+    let reason = format!(
+        "PR #{} needs a complete risk read. {repo}#{number}{names} after two refreshes: {reason}",
+        t.pr
+    );
+    Err(Persistent {
+        stay: read.seen.stay,
+        reason,
+    }
+    .into())
 }
 
 /// The issues that the pull request closes beside its task, each where it is
@@ -482,4 +595,4 @@ fn subject(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
