@@ -619,6 +619,10 @@ value holds, such as `<repo>.<n>`) give the key of a contract's examples, and a 
 is not a document's is a finding. A service has one value for each name: a contract's good
 fixtures in place of its examples.
 
+A document that a unit writes is checked against each major of its contract that the unit's `provides` names.
+Its contract is the one with the longest stem that its name is or falls under: with `doc.sample.run.v1`, `doc.sample.run.v2` and `doc.sample.v1` provided, `doc.sample.run.a` is checked against the two of `doc.sample.run` alone.
+It passes if it fits one of them, and the finding names them all if it fits none.
+
 A unit that names `envelope.v1` in its `consumes`, and has no static filter of notes,
 takes notes of any kind by inboxes that it opens as it runs, and reads their envelopes
 alone. The player waits for the first inbox, so `prepare` gives what opens it, and gives
