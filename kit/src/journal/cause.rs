@@ -28,18 +28,67 @@ pub enum Cause {
     },
 }
 
-/// A cause as the document has it: of an event or a note the place alone.
+/// The most bytes of an input that the lane's document has itself. That document has one
+/// limit for all its entries.
+const HERE: usize = 4 << 10;
+
+/// A message, kept whole: the hub's streams let it go with its age, and a lane can be held
+/// for longer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Input {
+    Here(Value),
+    /// In a document of its own, which goes once the entry is done.
+    Doc(String),
+}
+
+impl Input {
+    /// `name`, the document's, is of this one input: where it exists, it was written before.
+    pub async fn keep(hub: &dyn Hub, name: String, value: Value) -> Result<Self> {
+        if value.to_string().len() <= HERE {
+            return Ok(Self::Here(value));
+        }
+        match hub.doc_create(&name, value).await {
+            Ok(_) | Err(HubError::Conflict { .. }) => Ok(Self::Doc(name)),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// A message with what its bytes do not say.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Whole {
+    pub input: Input,
+    pub place: Place,
+    pub at: Option<Time>,
+}
+
+impl Whole {
+    async fn message(self, hub: &dyn Hub) -> Result<Message> {
+        let value = match self.input {
+            Input::Here(value) => value,
+            Input::Doc(name) => {
+                let doc = hub.doc_get(&name).await?;
+                let gone = || HubError::Invalid(format!("{name} is gone"));
+                doc.ok_or_else(gone)?.value
+            }
+        };
+        let place = match self.at {
+            Some(at) => self.place.with_accepted_at(at),
+            None => self.place,
+        };
+        Message::decode(value.to_string().as_bytes(), place).map_err(HubError::Invalid)
+    }
+}
+
+/// A cause as the document has it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Entry {
-    Message {
-        place: Place,
-        id: String,
-    },
-    /// Whole: the hub keeps only the last reply of a subject.
+    Message(Whole),
     Answer {
         ask: String,
-        reply: Option<(Value, Place, Option<Time>)>,
+        reply: Option<Whole>,
     },
     Wake {
         tag: String,
@@ -56,29 +105,28 @@ pub(super) enum Entry {
 }
 
 impl Entry {
-    /// Read what the document names by its place or its name alone.
+    /// The document of its own that it has its input in.
+    pub fn doc(self) -> Option<String> {
+        let kept = match self {
+            Self::Message(kept) => kept,
+            Self::Answer { reply, .. } => reply?,
+            _ => return None,
+        };
+        match kept.input {
+            Input::Doc(name) => Some(name),
+            Input::Here(_) => None,
+        }
+    }
+
+    /// With what the document has by its name alone.
     pub async fn cause(self, hub: &dyn Hub) -> Result<Cause> {
         Ok(match self {
-            Entry::Message { place, id } => {
-                let found = hub.read_at(&place).await?.filter(|m| m.env.id == id);
-                let gone = || HubError::Invalid(format!("{id} is no longer at {place}"));
-                Cause::Message(found.ok_or_else(gone)?)
-            }
-            Entry::Answer { ask, reply: None } => Cause::Answer {
-                answer: Answer::NoAnswer { id: ask.clone() },
-                ask,
-            },
-            Entry::Answer {
-                ask,
-                reply: Some((message, place, at)),
-            } => {
-                let place = match at {
-                    Some(at) => place.with_accepted_at(at),
-                    None => place,
+            Entry::Message(kept) => Cause::Message(kept.message(hub).await?),
+            Entry::Answer { ask, reply } => {
+                let answer = match reply {
+                    Some(kept) => Answer::Reply(Box::new(kept.message(hub).await?)),
+                    None => Answer::NoAnswer { id: ask.clone() },
                 };
-                let reply = Message::decode(message.to_string().as_bytes(), place)
-                    .map_err(|e| HubError::Invalid(format!("the reply to {ask}: {e}")))?;
-                let answer = Answer::Reply(Box::new(reply));
                 Cause::Answer { ask, answer }
             }
             Entry::Wake { tag } => Cause::Wake { tag },

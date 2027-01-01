@@ -14,6 +14,7 @@
 //! result.
 
 use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -886,6 +887,36 @@ impl Draft {
     }
 }
 
+/// Refuse a draft that no later send could get to the hub, by what the sends themselves
+/// check: its name, its envelope, its recipient `to` and its size. Its id, a new one where it
+/// has none.
+pub(crate) fn preflight(hub: &dyn Hub, draft: &Draft, to: Option<&Seat>) -> Result<String> {
+    /// The `until` and the reply subject that a request gets as it is sent.
+    const OF_REQUEST: usize = 512;
+    let (env, body) = draft.clone().stamp(hub.identity(), &*hub.clock());
+    let place = Place::new("", 0);
+    let mut msg = Message { env, body, place };
+    let kind = msg.env.kind.clone();
+    let mut room = nats::MAX_MESSAGE_BYTES;
+    match to {
+        Some(seat) => drop(msg.address_note(NoteTarget::Seat(seat))?),
+        None if kind.starts_with("req.") => {
+            check_name("req", &kind)?;
+            room -= OF_REQUEST;
+        }
+        None => check_name("evt", &kind)?,
+    }
+    let invalid = |why: String| HubError::Invalid(format!("{kind}: {why}"));
+    msg.env.check().map_err(&invalid)?;
+    let bytes = msg.encode().len();
+    if bytes > room {
+        return Err(invalid(format!(
+            "{bytes} bytes encoded; the limit is {room}"
+        )));
+    }
+    Ok(msg.env.id)
+}
+
 /// Host requests have a separate prefix from the shared queue. Keep the entire
 /// request name after the routing tokens, including any further dots.
 pub(crate) const HOST_PREFIX: &str = "_req";
@@ -1067,6 +1098,35 @@ impl Delivery {
     /// Still at work on it: the hub waits longer before it gives it again.
     pub async fn in_progress(&self) -> Result<()> {
         self.acker.in_progress().await
+    }
+
+    /// Run `work`, and while it is polled tell the hub after each `every` that it goes on. A
+    /// try that fails goes to `failed`, and the next one is made in its turn.
+    pub fn keep_while<T>(
+        &self,
+        clock: &dyn Clock,
+        every: Duration,
+        failed: impl Fn(HubError),
+        work: impl Future<Output = T>,
+    ) -> impl Future<Output = T> {
+        // Boxed before the loop has it, or each caller holds the whole work twice.
+        let mut work = Box::pin(work);
+        async move {
+            loop {
+                let next = clock.now() + every;
+                let extend = async {
+                    clock.until(next).await;
+                    self.in_progress().await
+                };
+                tokio::select! {
+                    biased;
+                    done = &mut work => return done,
+                    extended = extend => if let Err(error) = extended {
+                        failed(error);
+                    }
+                }
+            }
+        }
     }
 }
 

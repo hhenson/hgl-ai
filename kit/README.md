@@ -478,9 +478,14 @@ ack_wait = "300s"   # the default and the most; from 90s
 retry = "30s"       # the default and the most; from 1s
 ```
 
-- While the unit's code runs on a message or a request, the service extends its delivery
-  every 30 s, however long that takes. So `ack_wait` is how long the hub waits for a process
-  that was killed, and no limit of a handler.
+- From the first read for a message or a request to its settlement the service tries to
+  extend its delivery every 30 s, and that of a stuck message while it waits. So work may
+  take longer than `ack_wait`, which is how long the hub waits for a process that was killed.
+- That is no promise of one delivery. Where the runtime stalls, the hub does not get the
+  extensions or a settlement is slow, the message can come again while its work runs. A
+  unit still has to bear that.
+- `Delivery::keep_while` is the same for a unit that reads by itself, with its own interval
+  and its own way with a try that failed.
 - `retry`: how long a stuck message, a deferred reply or an override left waiting takes
   before it is tried again. `Service::retry` takes its place.
 - Both are read as the service starts. A bad value gives a line in the log and the default.
@@ -496,19 +501,32 @@ state and what is to go out in one put-if-revision, then sends it. Each send has
 that write, so after a stop it is the same one that is sent again.
 
 - The order of an owner: `open` each of `lanes` at the start; `take` a message, then
-  acknowledge it; for each `cause` its step, then `done`; `wait` for answers, wakes and
-  changes.
+  acknowledge it; for each `cause` its step, then `done`; `wait` for answers, wakes,
+  changes and what another lane hands over.
 - A step that did not reach `done` is given again. It sees the state that its commits left,
   and does by it only what is left.
 - After an error drop the lane and open it again: the write may have been made.
 - One process owns a lane. Where another one moved it on, the first has `HubError::Conflict`
   and sends nothing.
-- Within the hub's duplicate window an unsent effect is sent again under its id. Past it the
-  lane asks by the id first, which needs the read of what it sent: a unit that writes notes
-  and reads none is refused.
+- `take` keeps the message whole, one over 4 KiB in `doc.<unit>.lane-input.<key>.<id>`, so a
+  held lane has it for longer than the hub's 14 days. `done` deletes that document.
+- An effect that no write says is sent goes again by its age, from its commit:
+
+  | Age | |
+  | --- | --- |
+  | to 23 h | Sent again under its id: the hub stores it once. |
+  | to 14 days less 1 h | Looked for by its id, and sent where the hub has none. That needs the read of what it sent: a unit that writes notes and reads none is refused. |
+  | past that, or another message has its id | Not sent. The lane is held, and `held` names the effect. Somebody looks, then `release`. |
+
+- An ask waits for 23 hours at most. Past its `until` it is not asked again, and its cause is
+  `NoAnswer`, also where an answer came while no process waited for it.
+- `commit` refuses what the hub would never take, as a wrong name, seat or size, and two
+  effects of one id.
 - `take` knows a message given again by its place, so it is for a serial durable. A message
   from before the last one taken, as from an `unskip`, is not appended.
-- A closed lane's document stays until the hub has the acknowledgement of its messages.
+- A closed lane's document stays until the hub has the acknowledgement of its messages, and
+  the lanes that handed to it know that they did. `sweep` deletes it then: call it after
+  the last acknowledgement, and for each closed lane at the start and from time to time.
 
 ## Stopped by SIGTERM
 

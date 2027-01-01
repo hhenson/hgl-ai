@@ -2039,6 +2039,11 @@ impl Once {
     fn done(&self) -> bool {
         self.done.load(Ordering::SeqCst)
     }
+
+    /// A settlement is on its way: bounded, and not to be overtaken by an extension.
+    fn busy(&self) -> bool {
+        self.one.try_lock().is_err()
+    }
 }
 
 /// One delivery's settlement on JetStream.
@@ -2087,7 +2092,7 @@ impl Acker for NatsAck {
 
     /// Not a settlement: bounded, as a hub that does not answer must not hold the caller.
     async fn in_progress(&self) -> Result<()> {
-        if self.settled.done() {
+        if self.settled.done() || self.settled.busy() {
             return Ok(());
         }
         let what = "extending";

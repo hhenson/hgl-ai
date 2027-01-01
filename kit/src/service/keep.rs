@@ -49,31 +49,14 @@ impl Waits {
     }
 }
 
-/// Run `work` on the message of `d`, and tell the hub at each [`BEAT`] that it goes on. A
-/// beat that fails is logged: the next one may reach the hub in time.
-pub(super) fn kept<'a, T: 'a>(
-    clock: &'a dyn Clock,
-    d: &'a Delivery,
-    work: impl Future<Output = T> + 'a,
-) -> impl Future<Output = T> + 'a {
-    // Boxed before the loop has it, or each caller holds the unit's whole work twice.
-    let mut work = Box::pin(work);
-    async move {
-        loop {
-            let beat = clock.now() + BEAT;
-            let extend = async {
-                clock.until(beat).await;
-                d.in_progress().await
-            };
-            tokio::select! {
-                biased;
-                done = &mut work => return done,
-                extended = extend => if let Err(error) = extended {
-                    tracing::warn!(place = %d.place(), %error, "could not keep a delivery");
-                }
-            }
-        }
-    }
+/// Run `work`, all that the service does with `d`, and try to extend `d` at each [`BEAT`].
+pub(super) fn kept<T>(
+    clock: &dyn Clock,
+    d: &Delivery,
+    work: impl Future<Output = T>,
+) -> impl Future<Output = T> {
+    let failed = |error| tracing::warn!(place = %d.place(), %error, "could not keep a delivery");
+    d.keep_while(clock, BEAT, failed, work)
 }
 
 #[cfg(test)]
@@ -152,6 +135,69 @@ mod tests {
             }
             assert_eq!(hub.progress_count(place), 12);
         }
+    }
+
+    /// Gets past no message, and answers once a test lets it.
+    struct Blocked;
+
+    #[async_trait]
+    impl Unit for Blocked {
+        async fn handle(&self, _: &Ctx, _: &Message) -> Handled {
+            Handled::Stuck("no way on".into())
+        }
+
+        async fn request(&self, ctx: &Ctx, _: &Message) -> Reply {
+            drop(ctx.hub.doc_get("doc.worker.slow").await);
+            Reply::done()
+        }
+    }
+
+    /// Before the handler, as it is stuck, beside a request, and before its settlement.
+    #[tokio::test]
+    async fn a_delivery_is_kept_from_its_first_read_to_its_settlement() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.only("req.worker.work", &["asker"]);
+        let worker = Arc::new(hub.connect("worker"));
+        let beat = chrono::Duration::from_std(BEAT).unwrap();
+        let read = hub.gate("get:doc.worker.stuck.one");
+        let _running = Service::new("worker", "v1", worker.clone())
+            .boot(clock.now(), None)
+            .consume(&["evt.worker.x"])
+            .retry(chrono::Duration::days(1))
+            .start(Blocked)
+            .await
+            .unwrap();
+        let event = Draft::new("evt.worker.x", Value::Null).id("one");
+        let place = worker.publish(event).await.unwrap().place;
+        read.reached().await;
+        clock.advance(beat);
+        hub.until(|h| h.progress_count(&place) == 1).await;
+        read.open();
+        // The service extends it once more as it marks it stuck.
+        hub.until(|h| h.writes().iter().any(|w| w.name == "doc.worker.stuck.one"))
+            .await;
+        let marked = hub.progress_count(&place);
+        assert_eq!(marked, 2);
+        let slow = hub.gate("get:doc.worker.slow");
+        let asker = hub.connect("asker");
+        let until = clock.now() + chrono::Duration::hours(1);
+        let asked = tokio::spawn(async move {
+            let ask = Draft::new("req.worker.work", Value::Null);
+            asker.request(ask, until).await
+        });
+        slow.reached().await;
+        for beats in 1..=4 {
+            clock.advance(beat);
+            hub.until(|h| h.progress_count(&place) == marked + beats)
+                .await;
+        }
+        slow.open();
+        asked.await.unwrap().unwrap();
+        // It waits for its next try alone. What was due meanwhile may come first.
+        let marked = hub.progress_count(&place);
+        clock.advance(beat);
+        hub.until(|h| h.progress_count(&place) > marked).await;
+        assert!(hub.events(&place).is_empty());
     }
 
     #[test]

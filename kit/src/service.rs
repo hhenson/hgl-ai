@@ -694,11 +694,13 @@ impl Running {
 }
 
 struct Stuck {
-    delivery: Delivery,
+    delivery: Arc<Delivery>,
     message: Message,
     why: String,
     /// When it is tried again, on the hub's clock.
     again: crate::Time,
+    /// When its delivery is extended next, where that is before.
+    beat: crate::Time,
 }
 
 /// Where the delivery of a message that the unit could not get past stands.
@@ -963,6 +965,7 @@ enum Work {
     Request(Delivery),
     Message(Delivery),
     Retry,
+    Beat,
 }
 
 impl<U: Unit> Runner<U> {
@@ -1111,17 +1114,21 @@ impl<U: Unit> Runner<U> {
         pull: bool,
     ) -> Option<Result<Work>> {
         let clock = self.ctx.hub.clock();
-        let again = self.stuck.as_ref().map(|s| s.again);
-        let retry = async {
-            match again {
-                Some(t) => clock.until(t).await,
-                None => futures::future::pending().await,
+        let stuck = self.stuck.as_ref().map(|s| (s.again, s.beat));
+        let held = async {
+            let Some((again, beat)) = stuck else {
+                return futures::future::pending().await;
+            };
+            clock.until(again.min(beat)).await;
+            match clock.now() >= again {
+                true => Work::Retry,
+                false => Work::Beat,
             }
         };
         tokio::select! {
             r = requests.next(), if pull => r.map(|d| d.map(Work::Request)),
             m = messages.next(), if self.stuck.is_none() => m.map(|d| d.map(Work::Message)),
-            () = retry => Some(Ok(Work::Retry)),
+            work = held => Some(Ok(work)),
         }
     }
 
@@ -1132,13 +1139,29 @@ impl<U: Unit> Runner<U> {
                     .instance
                     .take()
                     .map(|hub| std::mem::replace(&mut self.ctx.hub, hub));
-                let result = self.request(d, false).await;
+                // A stuck message waits out the request, however long that runs.
+                let held = self.stuck.as_ref().map(|s| s.delivery.clone());
+                let clock = self.ctx.hub.clock();
+                let request = self.request(d, false);
+                let result = match &held {
+                    Some(held) => keep::kept(&*clock, held, request).await,
+                    None => request.await,
+                };
                 if let Some(hub) = original {
                     self.ctx.hub = hub;
                 }
                 result
             }
             Work::Message(d) => self.message(d).await,
+            Work::Beat => {
+                let now = self.ctx.hub.clock().now();
+                let stuck = self.stuck.as_mut().expect("stuck");
+                stuck.beat = now + keep::BEAT;
+                if let Err(error) = stuck.delivery.in_progress().await {
+                    tracing::warn!(%error, "could not keep a stuck message");
+                }
+                Ok(())
+            }
             Work::Retry => {
                 let Stuck {
                     delivery, message, ..
@@ -1158,7 +1181,7 @@ impl<U: Unit> Runner<U> {
 
     async fn message(&mut self, d: Delivery) -> Result<()> {
         match d.message.clone() {
-            Ok(m) => self.handle(d, m).await,
+            Ok(m) => self.handle(Arc::new(d), m).await,
             Err(bad) => {
                 tracing::warn!(unit = %self.ctx.unit, subject = %bad.subject, why = %bad.reason,
                     "a message the kit cannot read");
@@ -1175,19 +1198,32 @@ impl<U: Unit> Runner<U> {
     /// One message, given or tried again. Where its stuck document is at its place, the
     /// delivery goes by it: one past is acknowledged, one set aside is terminated, and one
     /// stuck is taken to try, so that no `skip` takes it meanwhile.
-    async fn handle(&mut self, d: Delivery, m: Message) -> Result<()> {
+    async fn handle(&mut self, d: Arc<Delivery>, m: Message) -> Result<()> {
         let clock = self.ctx.hub.clock();
-        let (at, handled) = match self.begin(&m).await? {
-            Begin::Hand(at) => {
-                let work = self.unit.handle(&self.ctx, &m);
-                (at, keep::kept(&*clock, &d, work).await)
-            }
-            Begin::Retry(revision, held) => {
-                match keep::kept(&*clock, &d, self.try_again(&m, revision, held)).await {
-                    Some(result) => result,
-                    None => return self.lost(d).await,
-                }
-            }
+        // From the first read of the hub through the settlement.
+        let work = self.handle_kept(&d, &m);
+        if let Some(why) = keep::kept(&*clock, &d, work).await? {
+            let now = clock.now();
+            self.stuck = Some(Stuck {
+                delivery: d,
+                message: m,
+                why,
+                again: now + self.retry,
+                beat: now + keep::BEAT,
+            });
+        }
+        Ok(())
+    }
+
+    /// Why the unit cannot get past the message, which is then held; `None`: it has its end
+    /// here.
+    async fn handle_kept(&mut self, d: &Delivery, m: &Message) -> Result<Option<String>> {
+        let (at, handled) = match self.begin(m).await? {
+            Begin::Hand(at) => (at, self.unit.handle(&self.ctx, m).await),
+            Begin::Retry(revision, held) => match self.try_again(m, revision, held).await {
+                Some(result) => result,
+                None => return self.lost(d).await.map(|()| None),
+            },
             settled => {
                 let handled = match settled {
                     Begin::Term(aside) => {
@@ -1204,7 +1240,7 @@ impl<U: Unit> Runner<U> {
                     }
                     Begin::Ack(past) => {
                         d.ack().await?;
-                        self.trim_past(&m, past).await;
+                        self.trim_past(m, past).await;
                         Handled::Done
                     }
                     Begin::Hand(_) | Begin::Retry(..) => unreachable!(),
@@ -1213,26 +1249,20 @@ impl<U: Unit> Runner<U> {
                     s.stuck = None;
                     s.handled.push((m.place.clone(), m.env.id.clone(), handled));
                 });
-                return Ok(());
+                return Ok(None);
             }
         };
         if let Handled::Stuck(why) = &handled {
             let why = short_refusal(why);
             tracing::warn!(unit = %self.ctx.unit, id = %m.env.id, %why, "cannot get past a message");
             d.in_progress().await?;
-            if self.mark(&m, at, Hold::Stuck, &why).await?.is_none() {
+            if self.mark(m, at, Hold::Stuck, &why).await?.is_none() {
                 // Another instance took it, given again: it comes again, and is not held.
-                return self.lost(d).await;
+                return self.lost(d).await.map(|()| None);
             }
             let stuck = (m.env.id.clone(), why.clone());
             self.note(|s| s.stuck = Some(stuck));
-            self.stuck = Some(Stuck {
-                delivery: d,
-                message: m,
-                why,
-                again: self.ctx.hub.clock().now() + self.retry,
-            });
-            return Ok(());
+            return Ok(Some(why));
         }
         if let Handled::Refused(why) = &handled {
             tracing::warn!(unit = %self.ctx.unit, id = %m.env.id, %why, "refused");
@@ -1240,30 +1270,30 @@ impl<U: Unit> Runner<U> {
         // Past before it is acknowledged: given again, it is acknowledged, not handed again.
         let mut past = None;
         if matches!(at, Had::Taken(_)) {
-            past = self.mark(&m, at, Hold::Past, "got past it").await?;
+            past = self.mark(m, at, Hold::Past, "got past it").await?;
             if past.is_none() {
                 let held = self.read_at::<Held>(&self.held_name(&m.env.id)).await?;
                 let Some((h, revision)) = held else {
-                    return self.lost(d).await;
+                    return self.lost(d).await.map(|()| None);
                 };
                 if h.place != m.place
                     || h.hold != Hold::Past
                     || h.consumer != self.ctx.hub.identity()
                 {
-                    return self.lost(d).await;
+                    return self.lost(d).await.map(|()| None);
                 }
                 past = Some(revision);
             }
         }
         d.ack().await?;
         if let Some(revision) = past {
-            self.trim_past(&m, revision).await;
+            self.trim_past(m, revision).await;
         }
         self.note(|s| {
             s.stuck = None;
-            s.handled.push((m.place, m.env.id.clone(), handled));
+            s.handled.push((m.place.clone(), m.env.id.clone(), handled));
         });
-        Ok(())
+        Ok(None)
     }
 
     // Only after confirmed settlement. Cleanup failure cannot undo the ack.
@@ -1293,7 +1323,7 @@ impl<U: Unit> Runner<U> {
     }
 
     /// A delivery whose stuck document another instance moved on: left to come again.
-    async fn lost(&self, d: Delivery) -> Result<()> {
+    async fn lost(&self, d: &Delivery) -> Result<()> {
         self.note(|s| s.stuck = None);
         d.nak(self.retry.to_std().unwrap_or_default()).await
     }
@@ -1655,6 +1685,12 @@ impl<U: Unit> Runner<U> {
     }
 
     async fn request(&mut self, d: Delivery, expired: bool) -> Result<()> {
+        let clock = self.ctx.hub.clock();
+        // From the first read of the hub through the settlement.
+        keep::kept(&*clock, &d, self.request_kept(&d, expired)).await
+    }
+
+    async fn request_kept(&mut self, d: &Delivery, expired: bool) -> Result<()> {
         let m = match d.message.clone() {
             Ok(m) => m,
             Err(bad) => {
@@ -1667,7 +1703,6 @@ impl<U: Unit> Runner<U> {
                 return d.ack().await;
             }
         };
-        let clock = self.ctx.hub.clock();
         let id = m.env.id.clone();
         let own = format!("req.{}.", self.ctx.unit);
         let name = m.env.kind.strip_prefix(&own).unwrap_or_default();
@@ -1684,7 +1719,7 @@ impl<U: Unit> Runner<U> {
             && m.env.host.is_none()
             && let Some(here) = here
         {
-            match keep::kept(&*clock, &d, self.route(&m, here, read_only)).await? {
+            match self.route(&m, here, read_only).await? {
                 To::Here => {}
                 To::Refused(why) => unrouted = Some(why),
                 To::Host { host, .. } if !is_host(&host) => {
@@ -1746,7 +1781,7 @@ impl<U: Unit> Runner<U> {
                     .collect::<Vec<_>>()
                     .join(", ")
             )),
-            "override" => match keep::kept(&*clock, &d, self.override_(&m, late)).await? {
+            "override" => match self.override_(&m, late).await? {
                 Some(reply) => reply,
                 None => {
                     tracing::info!(unit = %self.ctx.unit, %id, "not yet: asked again");
@@ -1757,7 +1792,7 @@ impl<U: Unit> Runner<U> {
             },
             "health" if late => Reply::refused(LATE),
             "health" => {
-                let checks = keep::kept(&*clock, &d, self.checks()).await;
+                let checks = self.checks().await;
                 Reply::value(self.up.health(&self.ctx.unit, &checks))
             }
             // Asked again it changes nothing, so nothing is kept of it.
@@ -1765,17 +1800,16 @@ impl<U: Unit> Runner<U> {
                 .unit
                 .late_request(&m)
                 .unwrap_or_else(|| Reply::refused(LATE)),
-            _ if read_only => keep::kept(&*clock, &d, self.unit.request(&self.ctx, &m)).await,
+            _ if read_only => self.unit.request(&self.ctx, &m).await,
             _ => match self.refusal(&m, late).await? {
                 Some(why) => Reply::refused(why),
-                None => keep::kept(&*clock, &d, self.unit.request(&self.ctx, &m)).await,
+                None => self.unit.request(&self.ctx, &m).await,
             },
         }
         .with_reason();
         let mut answered = true;
         if m.env.reply.is_some() {
-            let answer = self.unit.answer_or_later(&self.ctx, &m, reply);
-            match keep::kept(&*clock, &d, answer).await {
+            match self.unit.answer_or_later(&self.ctx, &m, reply).await {
                 Ok(true) => {}
                 Ok(false) => {
                     self.note(|s| s.deferred.push(id));
