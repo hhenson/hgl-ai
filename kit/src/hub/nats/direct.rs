@@ -348,6 +348,70 @@ struct Subjects {
     subjects: HashMap<String, u64>,
 }
 
+/// The pages of one `STREAM.INFO` listing, put together.
+struct Listed<W> {
+    wanted: W,
+    budget: usize,
+    /// Those that `wanted` takes.
+    names: BTreeSet<String>,
+    /// How many subjects the pages held, wanted or not.
+    seen: usize,
+    /// The last subject of the pages so far.
+    last: Option<String>,
+    cut: Option<(time::OffsetDateTime, u64, usize)>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    More,
+    Whole,
+    /// The pages are not of one listing.
+    Broken,
+}
+
+impl<W: Fn(&str) -> bool> Listed<W> {
+    fn new(budget: usize, wanted: W) -> Self {
+        Self {
+            wanted,
+            budget,
+            names: BTreeSet::new(),
+            seen: 0,
+            last: None,
+            cut: None,
+        }
+    }
+
+    fn add(&mut self, page: Page) -> Result<Step> {
+        let (last_seq, total) = (page.state.last_seq, page.total);
+        let now = (page.created, last_seq, total);
+        if self.cut.replace(now).is_some_and(|was| was != now) {
+            return Ok(Step::Broken);
+        }
+        let subjects = page.state.subjects;
+        // The hub cuts its pages from the sorted subjects. One that does not start after the
+        // page before repeats subjects, and as many others would be missing.
+        let first = subjects.keys().min();
+        if self.last.is_some() && first.is_some() && first <= self.last.as_ref() {
+            return Ok(Step::Broken);
+        }
+        let more = !subjects.is_empty();
+        self.last = subjects.keys().max().cloned().or(self.last.take());
+        self.seen += subjects.len();
+        for name in subjects.into_keys().filter(|name| (self.wanted)(name)) {
+            self.budget = KeyListing::spend(self.budget, &name)?;
+            self.names.insert(name);
+        }
+        // A bucket that nothing was written to has no sequence and no names.
+        if self.seen == total && (last_seq != 0 || self.seen == 0) {
+            return Ok(Step::Whole);
+        }
+        if !more || self.seen > total {
+            return Ok(Step::Broken);
+        }
+        Ok(Step::More)
+    }
+}
+
 /// One directory and the bucket life in which its sequences have meaning.
 /// A file restore can keep the creation time but requires a reconnect.
 struct Directory {
@@ -388,18 +452,15 @@ impl Conn {
         stream: &str,
         filter: &str,
         info: &str,
-        mut budget: usize,
+        budget: usize,
         wanted: impl Fn(&str) -> bool,
     ) -> Result<Option<Directory>> {
         let api = format!("STREAM.INFO.{stream}");
         let line = connects(self);
-        let mut cut = None;
-        let mut names = BTreeSet::new();
-        // All that the pages held, wanted or not.
-        let mut seen = 0;
+        let mut listed = Listed::new(budget, wanted);
         loop {
             // STREAM.INFO pages use offsets. They must describe the same state.
-            let request = json!({"subjects_filter": filter, "offset": seen});
+            let request = json!({"subjects_filter": filter, "offset": listed.seen});
             let page: Page = self
                 .guarded(info, async {
                     self.js
@@ -408,31 +469,18 @@ impl Conn {
                         .map_err(|e| self.failed("listing KV subjects", e))
                 })
                 .await?;
-            let now = (page.created, page.state.last_seq, page.total);
-            if line != connects(self) || cut.replace(now).is_some_and(|was| was != now) {
+            if line != connects(self) {
                 return Ok(None);
             }
-            let before = seen;
-            seen += page.state.subjects.len();
-            for name in page.state.subjects.into_keys().filter(|name| wanted(name)) {
-                budget = KeyListing::spend(budget, &name)?;
-                if !names.insert(name) {
-                    return Ok(None);
+            let (created, at) = (page.created, page.state.last_seq);
+            match listed.add(page)? {
+                Step::More => {}
+                Step::Broken => return Ok(None),
+                Step::Whole => {
+                    let life = Life { created, line, at };
+                    let names = listed.names;
+                    return Ok(Some(Directory { life, names }));
                 }
-            }
-            // A bucket that nothing was written to has no sequence and no names.
-            if seen == page.total && (page.state.last_seq != 0 || seen == 0) {
-                return Ok(Some(Directory {
-                    life: Life {
-                        created: page.created,
-                        line,
-                        at: page.state.last_seq,
-                    },
-                    names,
-                }));
-            }
-            if seen <= before || seen > page.total {
-                return Ok(None);
             }
         }
     }
@@ -797,6 +845,37 @@ mod tests {
         assert_eq!(some.len(), 5);
         let all = hub.doc_keys("doc.state.rows.").await;
         assert_eq!(all, Err(KeyListing::over()));
+    }
+
+    /// A page that repeats subjects stands for names that are missing, also where none of
+    /// those that it repeats is asked for (hgl-ai#8090).
+    #[test]
+    fn pages_that_overlap_are_no_whole_listing() {
+        let page = |keys: &[&str]| Page {
+            created: time::OffsetDateTime::UNIX_EPOCH,
+            total: 4,
+            state: Subjects {
+                last_seq: 9,
+                subjects: keys.iter().map(|k| (k.to_string(), 1)).collect(),
+            },
+        };
+        // Room for the one name that is asked for.
+        let budget = 200;
+        let listed = || Listed::new(budget, |name: &str| name.starts_with("rows.2"));
+
+        let mut whole = listed();
+        assert_eq!(whole.add(page(&["rows.10", "rows.11"])), Ok(Step::More));
+        assert_eq!(whole.add(page(&["rows.12", "rows.20"])), Ok(Step::Whole));
+        assert_eq!(whole.names, BTreeSet::from(["rows.20".to_owned()]));
+
+        for second in [["rows.10", "rows.11"], ["rows.11", "rows.12"]] {
+            let mut broken = listed();
+            assert_eq!(broken.add(page(&["rows.10", "rows.11"])), Ok(Step::More));
+            assert_eq!(broken.add(page(&second)), Ok(Step::Broken), "{second:?}");
+        }
+        let mut short = listed();
+        assert_eq!(short.add(page(&["rows.10", "rows.11"])), Ok(Step::More));
+        assert_eq!(short.add(page(&[])), Ok(Step::Broken));
     }
 
     #[tokio::test]
