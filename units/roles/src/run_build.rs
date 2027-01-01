@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 
 const USAGE: &str = "usage: hgl-ai roles run-build [--unit U] [--platform linux|macos|windows] \
      [--steps A,B] [--tests A,B [--times N]]; a debugger has --custom in place of --unit, \
-     --platform and --steps";
+     --platform and --steps. --steps names steps of recipe.toml, for one that the usual build \
+     leaves out, such as a step that only main runs: an `on` that it has must list main. --tests \
+     names steps of tests.toml";
 pub const ONE_END: &str = "this turn has asked for its build already: a turn ends with one build \
      or with one Ready";
 

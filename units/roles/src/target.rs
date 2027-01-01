@@ -293,15 +293,9 @@ impl Picked<'_> {
             on if on.is_empty() => on,
             on => format!(" for {on}"),
         };
-        // A decision of the recipe can leave a step out, and then the builder does not ask
-        // for its `on`. That is the builder's to judge.
-        let judged = option == "--steps" && self.recipe.left_out.is_empty();
-        // Where the builder chooses the host, a need that is not on each of them may be none.
-        let sure = here.iter().filter(|step| step.is_sure_on(os, arch));
-        let sure: Vec<_> = sure.copied().collect();
-        let barred = |step: &Step| {
-            let need = judged.then(|| step.needs_off_main(&sure)).flatten();
-            need.map(Step::off_main_told)
+        let barred = |step: &Step| match option {
+            "--steps" => self.recipe.barred(&step.name, os, arch),
+            _ => None,
         };
         for name in self.names.into_iter().flatten() {
             let Some(step) = here.iter().find(|step| step.name == *name) else {
@@ -463,6 +457,8 @@ struct Step {
     arch: Option<Vec<String>>,
     on: Option<Vec<String>>,
     needs: Option<Vec<String>>,
+    target: Option<String>,
+    package: Option<String>,
 }
 
 impl Step {
@@ -488,8 +484,13 @@ impl Step {
     }
 
     /// The first step that this one needs, itself or through others, and that main does not
-    /// run. A need that is not among `here`, the steps of the platform, is none there.
-    fn needs_off_main<'a>(&'a self, here: &[&'a Step]) -> Option<&'a Step> {
+    /// run. A need that is not among `here`, the steps of the platform, is none there. One that
+    /// `may_omit` takes is no fault, but what it needs still is.
+    fn needs_off_main<'a>(
+        &'a self,
+        here: &[&'a Step],
+        may_omit: impl Fn(&Step) -> bool,
+    ) -> Option<&'a Step> {
         let mut seen = vec![];
         let mut due = vec![self];
         while let Some(step) = due.pop() {
@@ -502,7 +503,7 @@ impl Step {
                 let Some(needed) = here.iter().find(|s| s.name == name) else {
                     continue;
                 };
-                if needed.off_main() {
+                if needed.off_main() && !may_omit(needed) {
                     return Some(needed);
                 }
                 if !seen.contains(&name) {
@@ -552,13 +553,6 @@ impl Step {
         self.platforms.is_some() || self.arch.is_some() || self.run.is_table()
     }
 
-    /// Whether it runs on `os` and `arch`, and also on any other where one is not known.
-    fn is_sure_on(&self, os: Option<&str>, arch: Option<&str>) -> bool {
-        self.runs_on(os, arch)
-            && (os.is_some() || self.platforms.is_none() && !self.run.is_table())
-            && (arch.is_some() || self.arch.is_none())
-    }
-
     /// Whether it runs on `os` and `arch`. One that is not known limits nothing.
     fn runs_on(&self, os: Option<&str>, arch: Option<&str>) -> bool {
         let has = |list: &Option<Vec<String>>, one: Option<&str>| {
@@ -579,7 +573,58 @@ struct Steps {
     step: Vec<Step>,
     /// The decisions that leave out a step on a platform.
     #[serde(default)]
-    left_out: Vec<toml::Value>,
+    left_out: Vec<Decision>,
+}
+
+#[derive(serde::Deserialize)]
+struct Decision {
+    what: Option<String>,
+    platform: Option<String>,
+    arch: Option<String>,
+    target: Option<String>,
+    package: Option<String>,
+}
+
+impl Decision {
+    /// Whether it leaves `step` out on `os` and `arch`, by the builder's rule (`omitted` in
+    /// `units/builder/src/lane/prepare.rs`), once main has the decision too.
+    fn may_omit(&self, step: &Step, (os, arch): (&str, &str)) -> bool {
+        let same = |own: &Option<String>, of: &Option<String>| own.is_some() && own == of;
+        self.platform.as_deref().is_none_or(|p| p == os)
+            && self.arch.as_deref().is_none_or(|a| a == arch)
+            && match self.what.as_deref() {
+                Some("target") => same(&self.target, &step.target),
+                Some("package") => same(&self.package, &step.package),
+                _ => false,
+            }
+    }
+}
+
+impl Steps {
+    /// The need for which the builder refuses the build step `name` wherever it can run. Where
+    /// `os` or `arch` is not known the builder chooses, so one host that takes it is enough.
+    fn barred(&self, name: &str, os: Option<&str>, arch: Option<&str>) -> Option<String> {
+        let mut first = None;
+        for on in ["linux", "macos", "windows"] {
+            for cpu in ["x86_64", "aarch64"] {
+                if os.is_some_and(|os| os != on) || arch.is_some_and(|arch| arch != cpu) {
+                    continue;
+                }
+                let here = self.step.iter().filter(|s| s.runs_on(Some(on), Some(cpu)));
+                let here: Vec<_> = here.collect();
+                let Some(step) = here.iter().find(|step| step.name == name) else {
+                    continue;
+                };
+                let may_omit = |step: &Step| {
+                    let mut decisions = self.left_out.iter();
+                    decisions.any(|decision| decision.may_omit(step, (on, cpu)))
+                };
+                let need = step.needs_off_main(&here, may_omit)?;
+                first.get_or_insert_with(|| need.off_main_told());
+            }
+        }
+        first
+    }
 }
 
 fn steps(text: &str, path: &str) -> Result<Steps> {
@@ -1155,7 +1200,6 @@ mod tests {
         const TESTS: &str = "[[step]]\nname = 'unit'\nrun = 'a'\n\
             [[step]]\nname = 'mac-unit'\nrun = 'a'\nplatforms = ['macos']\n\
             [[step]]\nname = 'arm-unit'\nrun = 'a'\narch = ['aarch64']\n";
-        const DECIDED: &str = "[[left_out]]\nwhat = 'target'\n";
         let trial_in = |recipe: &str, unit: &str, os: Option<&str>, steps: &str, tests: &str| {
             let choice = Choice::new(Some(unit.into()), os.map(Into::into)).unwrap();
             let names = |text: &str| -> Vec<String> {
@@ -1246,10 +1290,48 @@ mod tests {
             let got = trial(unit, os, steps, tests).unwrap_err();
             assert!(got.contains(why), "{why}: {got}");
         }
-        // Where a decision can leave out the need, the builder judges it.
-        let decided = format!("{RECIPE}{DECIDED}");
-        assert!(trial_in(&decided, "demo", None, "top", "").is_ok());
-        assert!(trial_in(&decided, "demo", None, "night", "").is_err());
+        // Of a need, `more` says where it runs. The builder chooses the host of `repository`.
+        let needs = |more: &str, rest: &str, unit: &str, os: Option<&str>| {
+            let recipe = format!(
+                "[[step]]\nname = 'slow'\nrun = 'a'\nneeds = ['prep']\n\
+                 [[step]]\nname = 'prep'\non = ['nightly']\n{more}\n{rest}"
+            );
+            trial_in(&recipe, unit, os, "slow", "")
+        };
+        for (more, everywhere) in [
+            ("run.default = 'a'", true),
+            ("run = {linux = 'a', macos = 'a', windows = 'a'}", true),
+            ("run = 'a'\nplatforms = ['windows', 'macos', 'linux']", true),
+            ("run = 'a'\narch = ['aarch64', 'x86_64']", true),
+            ("run = {linux = 'a', macos = 'a'}", false),
+            ("run.default = 'a'\nplatforms = ['linux']", false),
+            ("run = 'a'\narch = ['aarch64']", false),
+        ] {
+            let got = needs(more, "", REPOSITORY, None);
+            assert_eq!(got.is_err(), everywhere, "{more}: {got:?}");
+        }
+        // A decision is of one need on its platform. What that need needs is judged too.
+        let decided = |platform: &str, what: &str, rest: &str| {
+            let rest = format!(
+                "[[left_out]]\nwhat = '{what}'\n{what} = 'musl'\nplatform = '{platform}'\n\
+                 arch = 'x86_64'\n{rest}"
+            );
+            needs("run = 'a'\ntarget = 'musl'", &rest, "demo", None)
+        };
+        assert!(decided("linux", "target", "").is_ok());
+        for (platform, what) in [("macos", "target"), ("linux", "package")] {
+            let why = decided(platform, what, "").unwrap_err();
+            assert!(why.contains("refuses prep (on: nightly;"), "{why}");
+        }
+        let deeper = "[[left_out]]\nwhat = 'target'\ntarget = 'musl'\nplatform = 'linux'\n\
+            arch = 'x86_64'\n[[step]]\nname = 'deep'\nrun = 'a'\non = ['train']\n";
+        let why = needs(
+            "run = 'a'\ntarget = 'musl'\nneeds = ['deep']",
+            deeper,
+            "demo",
+            None,
+        );
+        assert!(why.unwrap_err().contains("refuses deep (on: train;"));
     }
 
     #[test]
