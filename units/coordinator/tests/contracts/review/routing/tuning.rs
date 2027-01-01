@@ -1,7 +1,7 @@
 //! One running coordinator while its figures change on disk and in the rules.
 use super::*;
 use hgl_ai_coordinator::Tuning;
-use hgl_ai_kit::way::Level;
+use hgl_ai_kit::{HubError, way::Level};
 
 async fn done(d: &Dispatch, ctx: &Ctx, m: &Message) {
     assert_eq!(d.handle(ctx, m).await, Handled::Done);
@@ -630,18 +630,36 @@ async fn why_finds_the_placements_of_a_task_in_a_long_history_of_others() {
         (builds, beside)
     };
 
-    // A build that cannot be read is named, and hides none of the others.
-    let mut hub = Altered::new(&ctx);
-    hub.fail_document = Some(names[bad].clone());
-    let (builds, beside) = shown(&hub).await;
-    assert_eq!(builds, [id(first), id(last)]);
-    let named = format!("cannot read Ready placement {}: ", names[bad]);
-    let lines = beside.iter().filter(|l| l.starts_with(&named));
-    assert_eq!(lines.count(), 1, "{beside:?}");
-    assert_eq!(*hub.gets.lock().unwrap(), (0, 3));
+    // A build that cannot be read is named, and hides none of the others. A denial ends
+    // the kit's listing, and an invalid value does not.
+    let invalid = HubError::Invalid("no JSON".into());
+    let denied = HubError::Denied {
+        subject: names[bad].clone(),
+        who: "coordinator".into(),
+    };
+    for (error, lists) in [(invalid, 1), (denied.clone(), 2)] {
+        let mut hub = Altered::new(&ctx);
+        hub.fail_document = Some((names[bad].clone(), error.clone()));
+        let (builds, beside) = shown(&hub).await;
+        assert_eq!(builds, [id(first), id(last)], "{error}");
+        let named = format!("cannot read Ready placement {}: {error}", names[bad]);
+        assert_eq!(beside, [named]);
+        assert_eq!(*hub.gets.lock().unwrap(), (0, 3));
+        let calls = hub.calls.lock().unwrap();
+        let listed = calls.iter().filter(|c| *c == "doc_keys doc.builder.build.");
+        assert_eq!(listed.count(), lists, "{error}");
+    }
 
-    // A listed build that goes before its read ends the listing. What came before it
-    // is shown, and a line says that it is not all.
+    // Where the builds after it cannot be listed, a line says that these are not all.
+    let mut hub = Altered::new(&ctx);
+    hub.fail_document = Some((names[bad].clone(), denied));
+    hub.fail_relist = Some("doc.builder.build.");
+    let (builds, beside) = shown(&hub).await;
+    assert_eq!(builds, [id(first)]);
+    let cut = "Ready placements under doc.builder.build. are incomplete: second listing failed";
+    assert_eq!(beside, [cut]);
+
+    // A build that goes between the listing and its read is passed over.
     let builder = p.connect("builder.host-b");
     let gone = names[bad].clone();
     let hub = Altered::new(&ctx);
@@ -653,8 +671,6 @@ async fn why_finds_the_placements_of_a_task_in_a_long_history_of_others() {
         }),
     ));
     let (builds, beside) = shown(&hub).await;
-    assert_eq!(builds, [id(first)]);
-    let cut = "Ready placements under doc.builder.build. are incomplete: ";
-    let lines = beside.iter().filter(|l| l.starts_with(cut));
-    assert_eq!(lines.count(), 1, "{beside:?}");
+    assert_eq!(builds, [id(first), id(last)]);
+    assert_eq!(beside, [""; 0]);
 }

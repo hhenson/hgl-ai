@@ -11,16 +11,20 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use futures::StreamExt;
 use hgl_ai_kit::{
-    DocRow, EventStep, Hub, HubError, Message, Place, Seat, UnreadDoc,
+    Doc, DocRow, EventStep, Hub, HubError, Message, Place, Seat, UnreadDoc,
     clock::utc_stamp,
     command::{self, Done},
     hub::{EVENTS, is_repo},
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fmt::Write};
+use std::{
+    collections::BTreeMap,
+    fmt::{Display, Write},
+};
 
 const USAGE: &str = "usage: hgl-ai coordinator why REPO#N";
 const DECISION: &str = "evt.coordinator.decision";
+const BUILDS: &str = "doc.builder.build.";
 
 /// The task that the arguments ask about, or none where they start the
 /// service. Any other invocation fails, before a file or the hub is read. The
@@ -389,6 +393,24 @@ async fn blocked(hub: &dyn Hub, task: &Task) -> Result<Value> {
     Ok(value)
 }
 
+/// The row of a build record that is a Ready placement of this task.
+fn placement(doc: &Doc, task: &Task) -> Option<Value> {
+    let b = &doc.value;
+    let about = &b["asked"]["request"]["env"]["about"];
+    if b["purpose"] != "ready"
+        || b["repo"] != task.repo
+        || about["repo"] != task.repo
+        || about["issue"] != task.issue
+        || b.get("ready_placement").is_none()
+        || !crate::schema::accepts_at("summary.v1", "#/properties/id", &b["id"])
+        || doc.name.strip_prefix(BUILDS) != b["id"].as_str()
+    {
+        return None;
+    }
+    let row = json!({"build":b["id"], "host":b["host"], "reason":b["ready_placement"]});
+    crate::schema::accepts("ready-placement-answer.v1", &row).then_some(row)
+}
+
 /// Read the builder's applied choices, including a later takeover. The host
 /// and reason must come from one revision. A recommendation may never run.
 async fn ready_placements(
@@ -397,9 +419,11 @@ async fn ready_placements(
     reads: usize,
     beside: &mut Vec<String>,
 ) -> Vec<Value> {
-    const BUILDS: &str = "doc.builder.build.";
-    // Not `doc_list`: it holds every record at once, and nothing bounds how many builds
-    // are kept. Here only `reads` of them and the rows that match are held.
+    let unread =
+        |name: &str, why: &dyn Display| line(&format!("cannot read Ready placement {name}: {why}"));
+    // Not `doc_list`: it holds the body of every record at once, and nothing bounds how
+    // many builds are kept. Here at most `reads` bodies are read ahead, in batches where
+    // the hub has them. The names of all builds are held either way.
     let mut builds = match hub.doc_rows(BUILDS, reads).await {
         Ok(builds) => builds,
         Err(e) => {
@@ -410,38 +434,42 @@ async fn ready_placements(
         }
     };
     let mut rows = Vec::new();
-    while let Some(read) = builds.next().await {
-        let doc = match read {
-            Ok(DocRow::Doc(doc)) => doc,
-            Ok(DocRow::Unread(UnreadDoc { name, reason, .. })) => {
-                beside.push(line(&format!(
-                    "cannot read Ready placement {name}: {reason}"
-                )));
-                continue;
+    let mut last = String::new();
+    loop {
+        match builds.next().await {
+            None => return rows,
+            Some(Ok(DocRow::Doc(doc))) => {
+                rows.extend(placement(&doc, task));
+                last = doc.name;
             }
-            // The last item: the builds after it were not looked at.
-            Err(e) => {
-                beside.push(line(&format!(
-                    "Ready placements under {BUILDS} are incomplete: {e}"
-                )));
-                break;
+            Some(Ok(DocRow::Unread(UnreadDoc { name, reason, .. }))) => {
+                beside.push(unread(&name, &reason));
+                last = name;
             }
-        };
-        let b = &doc.value;
-        let about = &b["asked"]["request"]["env"]["about"];
-        if b["purpose"] != "ready"
-            || b["repo"] != task.repo
-            || about["repo"] != task.repo
-            || about["issue"] != task.issue
-            || b.get("ready_placement").is_none()
-            || !crate::schema::accepts_at("summary.v1", "#/properties/id", &b["id"])
-            || doc.name.strip_prefix(BUILDS) != b["id"].as_str()
-        {
-            continue;
+            // It ends the stream and does not say which build it is of.
+            Some(Err(_)) => break,
         }
-        let row = json!({"build":b["id"], "host":b["host"], "reason":b["ready_placement"]});
-        if crate::schema::accepts("ready-placement-answer.v1", &row) {
-            rows.push(row);
+    }
+    drop(builds);
+
+    // The builds after the last one given, each by itself, so that an error of one is
+    // named and hides none of the others.
+    let keys = match hub.doc_keys(BUILDS).await {
+        Ok(keys) => keys,
+        Err(e) => {
+            beside.push(line(&format!(
+                "Ready placements under {BUILDS} are incomplete: {e}"
+            )));
+            return rows;
+        }
+    };
+    let mut builds = futures::stream::iter(keys.into_iter().filter(|key| *key > last))
+        .map(|key| async move { (hub.doc_get(&key).await, key) })
+        .buffered(reads);
+    while let Some((read, key)) = builds.next().await {
+        match read {
+            Ok(doc) => rows.extend(doc.and_then(|doc| placement(&doc, task))),
+            Err(e) => beside.push(unread(&key, &e)),
         }
     }
     rows
@@ -477,6 +505,12 @@ pub async fn why(hub: &dyn Hub, task: &Task, tuning: &Tuning) -> Result<(Done, V
                 field("clears")
             )?;
         }
+    }
+    // For a person: the result has no field for it.
+    match crate::waits_for::of(hub, task).await? {
+        Some(Ok(waiting)) => writeln!(out, "{}", waiting.shown())?,
+        Some(Err(why)) => beside.push(format!("what the task waits for cannot be read: {why}")),
+        None => (),
     }
     let decisions: Vec<Value> = decisions.values().map(|m| shown(task, m)).collect();
     // No task is taken from a seat in v3: doc.bridge.seat.v2 replaced the

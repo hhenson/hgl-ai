@@ -6,6 +6,21 @@ use super::*;
 use crate::events::AskedBy;
 use hgl_ai_kit::hub::NOTES;
 
+/// Why a reviewer is not asked again.
+pub(in crate::dispatch) enum NotAgain {
+    /// A note or a turn is not over yet, which ends by itself.
+    Busy(String),
+    Refused(String),
+}
+
+impl From<NotAgain> for String {
+    fn from(why: NotAgain) -> Self {
+        match why {
+            NotAgain::Busy(why) | NotAgain::Refused(why) => why,
+        }
+    }
+}
+
 /// Why an order is a repeat of the one that it supersedes.
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Again {
@@ -24,6 +39,9 @@ pub(super) struct Again {
 impl Again {
     /// What the note says after the request's own text.
     pub(super) fn text(&self) -> String {
+        if self.by.wait {
+            return format!(". What it waited for is over: {}", self.by.reason);
+        }
         let who = self.by.who();
         format!(". Asked again, by {who}'s word: {}", self.by.reason)
     }
@@ -58,6 +76,16 @@ impl Order {
         }
     }
 
+    pub(in crate::dispatch) fn reviewer_role(&self) -> Option<&str> {
+        let (worker, _) = self.intent.reviewer.as_ref()?;
+        Some(&worker.role)
+    }
+
+    /// The change that it is for: its PR and head.
+    pub(in crate::dispatch) fn change(&self) -> (u64, &str) {
+        (self.intent.pr, &self.intent.head)
+    }
+
     pub(in crate::dispatch) fn set_aside(&self) -> &[String] {
         self.again.as_ref().map_or(&[], |a| &a.set_aside)
     }
@@ -87,7 +115,7 @@ impl Row {
 
     /// Whether a receipt of its reviewer answers this request, even one that
     /// earns no credit and so leaves the request as it is.
-    pub(super) async fn answered(&self, hub: &dyn Hub, order: &Order) -> Result<bool> {
+    pub(in crate::dispatch) async fn answered(&self, hub: &dyn Hub, order: &Order) -> Result<bool> {
         let Some(seat) = &order.intent.recipient else {
             return Ok(false);
         };
@@ -212,8 +240,9 @@ impl Handling<'_> {
         s: &Snapshot,
         (pr, head): (u64, &str),
         by: AskedBy,
-    ) -> Result<Result<Order, String>> {
-        let refused = |why: String| Ok(Err(why));
+    ) -> Result<Result<Order, NotAgain>> {
+        let refused = |why: String| Ok(Err(NotAgain::Refused(why)));
+        let busy = |why: String| Ok(Err(NotAgain::Busy(why)));
         if let Some(landed) = &row.routing.landed {
             // Its pull request is none of the task's, and has no Ready here.
             if (landed.pr, landed.head.as_str()) != (pr, head) {
@@ -235,7 +264,9 @@ impl Handling<'_> {
                 return refused(format!("the newest Ready is at another head: {ready}"));
             }
         }
-        let rejection = row.review_rejected().filter(|_| by.seat.is_none());
+        let rejection = row
+            .review_rejected()
+            .filter(|_| by.seat.is_none() && !by.wait);
         if rejection.is_some()
             && row.routing.last_review.is_none()
             && !row
@@ -257,7 +288,7 @@ impl Handling<'_> {
             return refused("no review request stands for this change".into());
         };
         if !order.sent {
-            return refused("the review request that stands is not out yet".into());
+            return busy("the review request that stands is not out yet".into());
         }
         let (worker, binding) = order.intent.reviewer.as_ref().context("missing reviewer")?;
         let name = worker.seat().written();
@@ -272,7 +303,7 @@ impl Handling<'_> {
         }
         let note = order.note_id();
         if let Some(why) = reviewer_busy(hub, worker, &note, None).await? {
-            return refused(why);
+            return busy(why);
         }
         let mut notes = order.again.as_ref().map_or(Vec::new(), |a| a.notes.clone());
         let sent = hub.fetch(&note).await?.map(|n| n.place.seq).or_else(|| {
@@ -282,7 +313,7 @@ impl Handling<'_> {
         });
         notes.extend(sent);
         let answers = row.answers(&order.intent, &notes, &worker.seat());
-        if by.seat.is_some() && answers > 0 && row.routing.landed.is_none() {
+        if (by.seat.is_some() || by.wait) && answers > 0 && row.routing.landed.is_none() {
             let rules = rules(hub).await?;
             let candidate = row.review.current(&row.task, &rules, &self.landing);
             if let Some(mut c) = candidate.and_then(|c| c.choice.ok()) {
@@ -420,10 +451,10 @@ impl Handling<'_> {
                 previous = ancestor;
                 continue;
             }
-            let Some(id) = previous.body["supersedes"]
-                .as_str()
-                .filter(|_| previous.body["override"]["request"].is_string())
-            else {
+            let Some(id) = previous.body["supersedes"].as_str().filter(|_| {
+                previous.body["override"]["request"].is_string()
+                    || previous.body["rule"] == crate::waits_for::OVER
+            }) else {
                 break;
             };
             let Some(ancestor) = hub.fetch(id).await? else {
