@@ -120,18 +120,9 @@ impl command::Command for Program {
             ["status", rest @ ..] => {
                 let filter = status::Filter::parse(rest)?;
                 let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
-                let local = ctx
-                    .host_file()
-                    .ok()
-                    .and_then(|file| Options::load_host(&file).ok());
+                let local = local_host(ctx);
                 return on_hub(ctx, async |hub: &Arc<dyn Hub>| {
-                    status::look(
-                        hub,
-                        contracts,
-                        &filter,
-                        local.as_ref().map(|opts| opts.host.as_str()),
-                    )
-                    .await
+                    status::look(hub, contracts, &filter, local.as_deref()).await
                 });
             }
             _ => return Err(command::Usage(USAGE.into()).into()),
@@ -224,19 +215,29 @@ fn local_checks(ctx: &command::Ctx) -> (Vec<Check>, Option<Programs>) {
 fn end(ctx: &command::Ctx, words: &[&str]) -> Result<command::Done> {
     let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
     let end = ending::parse(words, &mut contracts)?;
-    let tuning = tuning::for_command(ctx.host_file());
     on_hub(ctx, async |hub: &Arc<dyn Hub>| {
-        end.send(&**hub, &tuning).await
+        end.send(&**hub, &in_force(ctx, &**hub).await).await
     })
 }
 
 fn way_out(ctx: &command::Ctx, words: &[&str]) -> Result<command::Done> {
     let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
     let order = super::command::parse(words, &mut contracts)?;
-    let tuning = tuning::for_command(ctx.host_file());
     on_hub(ctx, async |hub: &Arc<dyn Hub>| {
-        order.send(&**hub, &tuning).await
+        order.send(&**hub, &in_force(ctx, &**hub).await).await
     })
+}
+
+/// The figures of this command: the host file's, and the live wait of the bridge's host
+/// where the file names one.
+async fn in_force(ctx: &command::Ctx, hub: &dyn Hub) -> tuning::InForce {
+    let host = local_host(ctx);
+    tuning::with_live_wait(hub, host.as_deref(), tuning::for_command(ctx.host_file())).await
+}
+
+fn local_host(ctx: &command::Ctx) -> Option<String> {
+    let opts = Options::load_host(&ctx.host_file().ok()?).ok()?;
+    Some(opts.host)
 }
 
 /// The hub takes an override and an end from the operator, so a command goes with the
