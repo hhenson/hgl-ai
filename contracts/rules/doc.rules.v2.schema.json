@@ -2200,6 +2200,66 @@
         "description": "At least one."
       }
     },
+    "turn_programs": {
+      "type": "object",
+      "description": "Added (hgl-ai#7877): by repository, the programs of its own landed main that a turn of its implementors and reviewers may run (contracts/README.md, \"Programs of landed main in a turn\"). A change holds from the next turn. A repository that is not in the map, or no map: none. At most 8 rows for a repository, each `name` once (reader check). Only the owner, after a tap, and the operator set it.",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$",
+              "description": "The command as the author types it. It equals the last part of `file` (reader check)."
+            },
+            "unit": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,31}$",
+              "description": "The unit whose recipe has the step. `repository` names the recipe at the root."
+            },
+            "step": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$",
+              "description": "The build step that makes the file. The program exists for each Linux and macOS platform that this step runs on."
+            },
+            "file": {
+              "type": "string",
+              "pattern": "^([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+)(/([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+))*$",
+              "description": "The program, one of the step's artifacts, by its path below `artifacts/<step>/` of a build."
+            },
+            "with": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+)(/([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+))*$"
+              },
+              "description": "Further artifacts of the step that the program needs beside it, such as its library: a file, or a directory whole, by the same kind of path. None of them becomes a command in the turn, whatever its name. Absent: none."
+            },
+            "for": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$",
+              "description": "What it is for, in one line for the prompt."
+            },
+            "max_age_hours": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 720,
+              "description": "A program whose `current_at` (doc.builder.program.v1) is longer ago is too old to show. Default 72."
+            }
+          },
+          "required": [
+            "name",
+            "unit",
+            "step",
+            "file",
+            "for"
+          ]
+        }
+      }
+    },
     "freezes": {
       "type": "object",
       "additionalProperties": {

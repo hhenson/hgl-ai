@@ -1491,6 +1491,53 @@ tree, no round end, and a new session. The note gives the controller no new righ
 3. The coordinator publishes the decision and sends the note (hgl-ai#7984). Until then it
    does neither, since a note sent earlier would only fail its turn.
 
+## Programs of landed main in a turn
+
+An implementor or a reviewer can run programs of its repository that were built from landed main (hgl-ai#7877).
+`turn_programs` in `doc.rules.v2` names them, and no code names a repository or a tool.
+
+It takes from a kept resource (`resource.v1`) the tar and its digest, and has a record of its own.
+A resource's key names its inputs and no commit, a change's build can fill the store where its inputs are main's, and its producer has no network.
+An author has to know the commit, and nothing that a change's build wrote may reach another's turn.
+
+**The builder** writes `doc.builder.program.v1`, one document for a repository, platform and name.
+
+- It looks at the tip of the configured primary's `refs/heads/main` at each `evt.lander.landed` of the repository, at its own start, when the setting changes, and at least once in each quarter of `max_age_hours`.
+  The event only says when to look. The commit comes from that branch, never from a message.
+- Where the tip is `kept.main_sha` and the row's `unit`, `step`, `file` and `with` are those of `kept`, no build is needed while `kept.host` has the bytes:
+  - Only the builder of `kept.host` writes `current_at` alone, and only while it has the bytes of `kept.digest`. Where it has lost them, it builds the tip again.
+  - Another builder of the platform builds the tip again once `current_at` is older than half of `max_age_hours`.
+- In those two cases, and wherever the tip or one of the four fields differs, it claims `trying` by revision and builds the tip: `step` and what that needs, by the recipe of that commit.
+  A tip that comes meanwhile is built next, and those between are left out. Gates and Ready builds go first.
+- The build has a checkout and a build directory of its own. It reads no cache, artifact or resource that a change's build can write.
+- It takes no output of another build, also not of a gate or a Ready with the same tree.
+- Before it writes `kept` it checks that the commit is still in that branch and not older there than the `kept` before. Else it only removes its `trying`.
+- The bytes of `kept` are outside the pruning of artifacts. A builder removes bytes of its own that the document no longer names.
+  Where `kept.main_sha` is no longer in main, or the row is gone, it removes `kept` and its bytes.
+- It publishes no built event and no proof. A failure is in `failed`, and `kept` stays. The same tip is tried again only at the periodic look or after a changed setting.
+
+**The bridge** reads the rules and the document when a turn starts, for its host's platform.
+
+- It takes `kept` only where the four fields are still the row's and `current_at` is not older than `max_age_hours`.
+- It fetches by `req.builder.program.v1`, checks size and digest, and unpacks into a directory named by the digest. It refuses a link, a special file and a path that climbs.
+  A later turn uses the same directory. It goes when no turn uses it and no document names it.
+- It has no right to `req.builder.artifact`, so it can fetch no change's build.
+- Whatever is missing, too old, refused or late, the turn starts, and its row in `request.programs` has `missing`.
+
+**Roles** gives the turn read access to `dir`.
+
+- Roles makes one directory for the turn, which the turn cannot write, with one entry for each row that is there, called `name`. It comes last on PATH, so that it hides no other command.
+  No directory of a tar is on PATH. So a file of `with`, or any other file beside a program, is never a command, also not where another row has its name and is missing.
+  Examples: `turn-programs-companion-has-the-name-of-a-row` in `doc.rules.v2`, and the two `programs-companion-…` in `cmd.roles.turn.v3`.
+- An entry starts `dir`/`file` by that path, with the arguments as given, so the program finds its `with` at the same relative places.
+- Where the name is on PATH already, roles makes no entry and says so.
+- The program runs inside the turn's own cap. Its HOME, caches and temporary files are in the turn's folder.
+- The prompt has one line for each row: the name, what it is for, the first 12 digits of the commit, the age, and that the author's own change is not in it. For one with `missing` it has the name and the reason.
+
+Order of the parts: these contracts, rules (hgl-ai#7884), the builder (hgl-ai#7881), the cards of `design/v3/3-contracts.md` (hgl-ai#7892), roles (hgl-ai#7882), the bridge (hgl-ai#7883), and then the setting.
+A rules from before its part refuses the key. Its part also keeps the key to the owner and the operator, and refuses two rows with one `name`, which would share one document.
+Before the bridge's part no request has `programs`. A roles from before its part ignores the field.
+
 ## Rights follow the names
 
 A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, and nothing else.
