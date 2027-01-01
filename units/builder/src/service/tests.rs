@@ -2375,7 +2375,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","claim_look":"120s","claim_late":"3600s","left_look":"600s","left_measure":"21600s","artifact_copy":"60s",
         "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s",
         "keep_limit":"86400s","keep_sweep":"60s","transfer_idle":"300s","kept_bytes":68_719_476_736u64,"artifact_cache":16,"reply_refusals":5,"reply_sweep_floor":1000,"progress_per_minute":4});
-    assert_eq!(shown, json!({ "in_force": first }));
+    assert_eq!(shown, json!({ "in_force": first, "host_file": first }));
 
     // A wait that runs takes up the change, without a restart.
     let retry = worker.clone();
@@ -2393,12 +2393,12 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","claim_look":"120s","claim_late":"3600s","left_look":"600s","left_measure":"21600s","artifact_copy":"60s",
         "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s",
         "keep_limit":"86400s","keep_sweep":"60s","transfer_idle":"300s","kept_bytes":68_719_476_736u64,"artifact_cache":16,"reply_refusals":5,"reply_sweep_floor":1000,"progress_per_minute":2});
-    assert_eq!(shown, json!({ "in_force": good }));
+    assert_eq!(shown, json!({ "in_force": good, "host_file": good }));
     kept.await.unwrap();
 
     set("kept_retry = '0s'");
     clock.advance(chrono::Duration::seconds(30));
-    let bad = json!({"in_force":good,"refused":"waits.kept_retry is not from 1s to 3600s"});
+    let bad = json!({"in_force":good,"host_file":good,"refused":"waits.kept_retry is not from 1s to 3600s"});
     assert_eq!(watch.next().await.unwrap(), bad);
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());

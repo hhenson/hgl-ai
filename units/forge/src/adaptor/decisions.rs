@@ -35,7 +35,7 @@ const PLACED: &str = "doc.forge.decided.";
 /// How far the events of each kind are saved: a start reads on from there.
 const DECISIONS: &str = "doc.forge.decisions";
 const ANSWERS: &str = "doc.forge.answers";
-const RULES: &str = "doc.rules.rules";
+use super::rules::RECORD as RULES;
 const THREAD: &str = "doc.owner.thread.";
 const HUB: &str = "the hub could not be read or written";
 const BEHIND: &str = "it waits for an earlier one on the same issue or of the same decision";
@@ -551,7 +551,7 @@ struct Open {
 /// What is not settled, by its place in the hub's order. A start finds it in the
 /// documents again.
 pub(super) struct Decisions {
-    figures: Source<Figures>,
+    pub(in crate::adaptor) figures: Source<Figures>,
     due: Due,
     /// A try and an unskip of one decision take turns, by its key, so that neither goes by a
     /// place or an event's document that the other is about to change.

@@ -706,6 +706,7 @@ fn absent(e: &jetstream::context::GetStreamError) -> bool {
 /// The bucket of a unit as `Layout::apply` makes it. That call also brings
 /// every other stream to the layout, which an established hub must not get.
 async fn add_bucket(js: &jetstream::Context, unit: &str) -> Result<()> {
+    let lock = nats::maintenance::BucketMaintenance::acquire(js, unit).await?;
     js.create_key_value(jetstream::kv::Config {
         bucket: nats::bucket(unit),
         history: nats::HISTORY,
@@ -715,6 +716,7 @@ async fn add_bucket(js: &jetstream::Context, unit: &str) -> Result<()> {
     })
     .await
     .with_context(|| format!("cannot make the bucket of {unit}"))?;
+    lock.finish().await?;
     report!("made the empty bucket of the new identity {unit}");
     Ok(())
 }
@@ -751,7 +753,9 @@ pub async fn provision(
 ) -> Result<Duration> {
     if matches!(missing, Missing::Create) {
         let mut made = 0;
-        layout
+        let mut streams = layout.clone();
+        streams.units.clear();
+        streams
             .apply(js, |_| made += 1)
             .await
             .map_err(anyhow::Error::msg)?;
@@ -809,10 +813,12 @@ pub async fn provision(
     }
     let mut to_make = vec![];
     for u in layout.units.iter().filter(|u| u.identity.is_some()) {
-        if let Missing::Allow(new) | Missing::Add(new) = &missing
-            && new.contains(&u.unit)
-            && let Err(e) = js.get_stream(format!("KV_{}", nats::bucket(&u.unit))).await
-        {
+        let may_create = match &missing {
+            Missing::Create => true,
+            Missing::Allow(new) | Missing::Add(new) => new.contains(&u.unit),
+            Missing::Refuse => false,
+        };
+        if may_create && let Err(e) = js.get_stream(format!("KV_{}", nats::bucket(&u.unit))).await {
             if !absent(&e) {
                 return Err(e.into());
             }
@@ -822,7 +828,7 @@ pub async fn provision(
         check_bucket(js, &u.unit).await?;
     }
     // Only once everything older is there and as it should be.
-    if matches!(missing, Missing::Add(_)) {
+    if matches!(missing, Missing::Create | Missing::Add(_)) {
         for unit in to_make {
             add_bucket(js, unit).await?;
             check_bucket(js, unit).await?;

@@ -469,6 +469,82 @@ If it stopped before the notes are sent, the author would get neither a new try 
 Until it stops, it asks nothing once the bridge no longer lists the ask.
 If it asks again before the note is admitted, the bridge refuses that note, since a later attempt is in force, and the new attempt sends its own.
 
+## Checking landing rules
+
+For edits requiring comparison under `doc.rules.v2` (`lander`, #7605),
+Rules sends `req.lander.check-rules.v1` before publication with the
+complete `lander` and `flow` sections before and after the edit, including a revert.
+Omit absent sections and entries. Apply deletions first. Never fill in
+defaults at the writer. Use a fresh request id for each comparison. If the
+rules revision changes before publication, start again from that revision.
+
+Only the active Lander answers. Compare both snapshots with the same active
+service defaults, service train list, landing settings and landed plans
+(one main revision per repository). Read only. Never queue, start or cancel
+work, write landing state or issue evidence.
+
+* Include every repository whose `train_repositories` entry is added,
+  changed or removed. Rules requires an answer for each, even if no other
+  setting changes. Apply each snapshot's membership overrides separately
+  to the same service list. An absent entry inherits membership from that
+  list. In `train-membership.json`, changing `demo` from true to false
+  introduces a fault because it inherits `compile` on both sides.
+* Include each repository whose compile ahead entry or group proof changes
+  on the wire, including removal. Resolve each setting independently as in
+  `doc.rules.v2` (#7605). Absence inherits. Explicit `off` and `full` override.
+  On each side use that side's effective group proof to decide whether
+  compile ahead requires a test executable producer.
+* For a flow change also include every repository with effective `compile`
+  on either side, including service defaults outside the train list.
+  Use the union of `when.repo` globs of all rows with `steps.land`.
+  A missing repository condition covers every repository. Coverage
+  conflicts with `compile` in either order of activation, even with no
+  queued change (Flow landing marks).
+* Compile ahead and `compile` each require train membership. For `compile`,
+  require a valid nonempty plan per required target and platform under
+  [Compile group gates](#compile-group-gates), whether ahead or on demand.
+  Only compile ahead for `full` needs a test executable producer in each
+  kept compile selection, even at zero concurrency. Thus `held-ahead.json`
+  checks membership for both modes and `inherit.json` checks a full gate
+  with inherited compile ahead.
+
+Before checking plans, record the affected names in `value.scope` of
+`check-rules-answer.v1`. Determine scope from the snapshots and active
+defaults independently of the results. Keep a repository in scope even
+if its plan cannot be read. With no affected repositories send both
+`scope: []` and `repositories: []`.
+
+Compare faults by repository, setting and failed requirement for each
+mode independently. Report every reason, even when another check fails.
+A fault on both sides is existing, one added is
+introduced and one removed is resolved. Put an indeterminate comparison
+in unavailable. Refuse with a reason if the scope or common inputs cannot
+be established. A complete proposed pass has empty existing, introduced
+and unavailable lists.
+
+Rules checks the reply kind, sender, version and request id. Require scope
+to include every repository known to be affected from the edit. Lander
+supplies the names only it can determine from inherited defaults.
+Require exactly the same names in scope and results, once each in any
+order. Treat no answer, refusal, invalid replies and any mismatch as
+unavailable. For edits requiring an answer under `doc.rules.v2`, refuse
+introduced faults and unavailable comparisons. Report existing faults
+as warnings. If Rules cannot establish the flow coverage or the explicit
+`full` exemption from the two documents, require an answer.
+
+When a changed `group_proof.REPO` becomes explicit `full`, ask unless the
+proposed document explicitly sets `compile_ahead.REPO` to `off`. Refuse
+this switch only for a fault listed in `introduced`, as in `full-ahead.json`.
+Give the repository and reason and say to set `lander.compile_ahead.REPO`
+to `off` first. Otherwise, with no answer, a refusal or an unavailable check, write
+`full` with a warning that compile ahead was not checked for that repository.
+Existing faults only warn. Explicit `off`, `batch`, `review_wait` and
+`write_scoped` alone need no check. In a mixed edit, other changes that
+require an answer still require one.
+
+Deploy the contracts, hub rights and responder before enabling the
+validating writer (#7597). Disable that writer first on rollback.
+
 ## Flow at join and landing
 
 The examples for issue 691 in `demo` follow one head. The task waits for
