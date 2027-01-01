@@ -48,10 +48,9 @@ impl Seen {
         if call.positional && !only_data {
             return Err(Unreadable);
         }
-        if !only_data {
-            self.startup(&call.words)?;
-        }
-        self.command(after_prefix(&call.words), depth)?;
+        let command = after_prefix(&call.words);
+        self.startup(&call.words[..call.words.len() - command.len()])?;
+        self.command(command, depth)?;
         let data = |words: &[String]| matches!(words, [name, rest @ ..] if takes_data(name, rest));
         // The program can run what it reads.
         self.script |= call.inputs.iter().any(|file| is_script(file)) && !data(&call.words);
@@ -145,6 +144,8 @@ impl Seen {
         depth: usize,
     ) -> Result<(), Unreadable> {
         self.quoted(arguments)?;
+        // As in `export BASH_ENV=FILE`.
+        self.startup(arguments)?;
         self.found |= arguments.iter().any(|word| word.contains(FOUND));
         let mut lone = false;
         for (at, word) in arguments.iter().enumerate() {
@@ -390,7 +391,6 @@ impl Seen {
             }
             words.extend(text.split_ascii_whitespace().map(str::to_owned));
             words.extend_from_slice(rest);
-            self.startup(&words)?;
             return self.command(&words, depth);
         }
         // After `--` such a word is the program.
@@ -408,6 +408,7 @@ impl Seen {
                 if programs.iter().any(|start| word.starts_with(start)) {
                     break;
                 }
+                self.startup(std::slice::from_ref(word))?;
                 options = Options::read(wrapper.name, rest)?;
             }
         }
@@ -429,6 +430,7 @@ impl Seen {
             while let [word, rest @ ..] = command
                 && word.contains('=')
             {
+                self.startup(std::slice::from_ref(word))?;
                 command = rest;
             }
         }
@@ -436,6 +438,7 @@ impl Seen {
             // A shell takes `a=b/c` after its keyword `time` as an assignment, and the
             // program `time` runs it. So it is read both ways.
             let rest = after_prefix(command);
+            self.startup(&command[..command.len() - rest.len()])?;
             let is_path = |word: &String| word.contains('/') || word.contains(FOUND);
             if rest.len() < command.len() && command.first().is_some_and(is_path) {
                 self.command(command, depth)?;
@@ -504,12 +507,17 @@ impl Seen {
         }
     }
 
-    /// The files of variables such as `BASH_ENV`, also as arguments of `env` or `export`.
+    /// The files of variables such as `BASH_ENV`, where the words can be assignments.
     fn startup(&mut self, words: &[String]) -> Result<(), Unreadable> {
         for word in words {
             if let Some((name, file)) = unescaped(word).split_once('=')
                 && in_set("startup", name.trim_end_matches('+'))
             {
+                // The shell expands the value when it starts, also where quotes kept it, and
+                // that can run a command.
+                if file.contains(['$', '`']) {
+                    return Err(Unreadable);
+                }
                 self.file(file)?;
             }
         }
@@ -901,12 +909,16 @@ fn runs_tests(program: &str, arguments: &[String], expanded: bool) -> bool {
             let Some(rest) = after_action(program, arguments, &action, sight) else {
                 return false;
             };
-            // An expansion can be the `--` too. The value of an option is no flag, as in
-            // `go test -run -c`.
+            // An expansion can be several words and hold the `--` too, also as the value of an
+            // option. Such a value is no flag, as in `go test -run -c`.
+            let hidden = arguments.iter().position(|word| is_expanded(word));
+            let shown = match hidden.filter(|_| expanded) {
+                Some(at) => &arguments[..at],
+                None => &arguments[..],
+            };
             let ends = options_of("ends", name);
-            let mut options = targets(name, arguments).take_while(|word| {
-                *word != "--" && !ends.contains(&&word[..]) && !(expanded && is_expanded(word))
-            });
+            let mut options =
+                targets(name, shown).take_while(|word| *word != "--" && !ends.contains(&&word[..]));
             // Where the action itself is not certain, the other pass has looked at `rest`.
             flag == "-"
                 || !options.any(|word| word == flag)
@@ -1055,12 +1067,18 @@ fn starts_action<'a>(
     if sight == Sight::Possible && is_expanded(word) {
         return Some(words);
     }
-    // Python runs the package `NAME` by its module `NAME.__main__`.
-    let same = |word: &str| word.strip_suffix(".__main__").unwrap_or(word) == *want;
-    if same(word) {
+    // After `-m`, Python runs the package `NAME` also by its module `NAME.__main__`.
+    let is_module = |word: &str, want: &str| word.strip_suffix(".__main__") == Some(want);
+    let after_option = |words: &'a [String]| match (words, action) {
+        ([name, rest @ ..], [module, action @ ..]) if *want == "-m" && is_module(name, module) => {
+            after_action(program, rest, action, sight)
+        }
+        _ => starts_action(program, words, action, sight),
+    };
+    if word == want {
         // Options can also stand between two words, as in `npm run --silent test`.
         return if want.starts_with('-') {
-            starts_action(program, words, action, sight)
+            after_option(words)
         } else {
             after_action(program, words, action, sight)
         };
@@ -1071,8 +1089,8 @@ fn starts_action<'a>(
         .strip_prefix('-')
         .filter(|word| !word.starts_with('-'))?;
     match (options.split_once(short)?.1, action) {
-        ("", _) => starts_action(program, words, action, sight),
-        (name, [want, action @ ..]) if name.strip_suffix(".__main__").unwrap_or(name) == *want => {
+        ("", _) => after_option(words),
+        (name, [want, action @ ..]) if name == *want || short == "m" && is_module(name, want) => {
             starts_action(program, words, action, sight)
         }
         _ => None,
