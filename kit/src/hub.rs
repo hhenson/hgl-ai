@@ -751,11 +751,28 @@ impl Message {
     /// Decode the bytes of one message at its place. An envelope that `envelope.v1`
     /// refuses is not read.
     pub fn decode(bytes: &[u8], place: Place) -> Result<Self, String> {
-        // An object: `Wire` takes both keys, no other, and each once.
-        if bytes.trim_ascii_start().first() != Some(&b'{') {
+        let object = bytes.trim_ascii_start().first() == Some(&b'{');
+        Self::from_wire(object, || serde_json::from_slice(bytes), place)
+    }
+
+    /// [`Message::decode`] for a message that is already JSON, such as one from an
+    /// archive. It takes the value and serializes nothing. A key given twice is for the
+    /// parser of the value to refuse: a [`Value`] no longer shows it.
+    pub fn from_value(value: Value, place: Place) -> Result<Self, String> {
+        Self::from_wire(value.is_object(), || serde_json::from_value(value), place)
+    }
+
+    /// The checks of both forms. `Wire` takes both keys, no other, and each once, but
+    /// serde also reads it from an array of the two: only an object is a message.
+    fn from_wire(
+        object: bool,
+        read: impl FnOnce() -> serde_json::Result<Wire>,
+        place: Place,
+    ) -> Result<Self, String> {
+        if !object {
             return Err("a message is an object of `env` and `body`".into());
         }
-        let Wire { env, body } = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let Wire { env, body } = read().map_err(|e| e.to_string())?;
         env.check()?;
         Ok(Self { env, body, place })
     }
@@ -2005,6 +2022,75 @@ mod tests {
         three["also"] = Value::Null;
         let three = serde_json::to_vec(&three).unwrap();
         assert!(Message::decode(&three, Place::new(EVENTS, 4)).is_err());
+    }
+
+    /// Both ways to read a message take the same ones and give the same message.
+    #[test]
+    fn a_message_from_a_value_is_the_one_from_its_bytes() {
+        use serde_json::json;
+        let read = |value: Value| {
+            let place = Place::new(EVENTS, 4).with_accepted_at(Time::UNIX_EPOCH);
+            let bytes = serde_json::to_vec(&value).unwrap();
+            let decoded = Message::decode(&bytes, place.clone());
+            let owned = Message::from_value(value.clone(), place.clone());
+            assert_eq!(owned.is_ok(), decoded.is_ok(), "{value}: {owned:?}");
+            if let (Ok(owned), Ok(decoded)) = (&owned, &decoded) {
+                assert_eq!(owned, decoded);
+                assert_eq!(owned.place, place);
+                assert_eq!(owned.accepted_at(), place.accepted_at);
+                assert_eq!(owned.to_json(), value);
+            }
+            owned
+        };
+        let env = json!({ "id": "a", "kind": "evt.x.y", "v": 1, "time": "20261218T000000Z",
+            "sender": "x", "about": { "repo": "r", "later": 1 }, "later": { "n": [1, null] } });
+        for body in [
+            json!({ "n": 1.5 }),
+            json!([1, { "a": null }]),
+            json!("s"),
+            Value::Null,
+        ] {
+            let m = read(json!({ "env": env, "body": body })).unwrap();
+            assert_eq!(m.body, body);
+            assert_eq!(m.env.extra["later"], env["later"]);
+            assert_eq!(m.env.about.unwrap().extra["later"], 1);
+        }
+        for value in [
+            json!([env, {}]),
+            json!([]),
+            json!("env"),
+            Value::Null,
+            json!({}),
+            json!({ "env": env }),
+            json!({ "body": {} }),
+            json!({ "env": env, "body": {}, "also": null }),
+            json!({ "env": [], "body": {} }),
+            json!({ "env": null, "body": {} }),
+        ] {
+            assert!(read(value.clone()).is_err(), "{value}");
+        }
+        // Refused by the types of the envelope, and by `Envelope::check`.
+        for (field, bad) in [
+            ("v", json!("1")),
+            ("time", json!("yesterday")),
+            ("reply", Value::Null),
+            ("about", json!(["r"])),
+            ("id", json!("")),
+            ("kind", json!("evt.x")),
+            ("v", json!(0)),
+            ("sender", json!("X")),
+            ("host", json!("host-a")),
+            ("about", json!({ "issue": 0 })),
+        ] {
+            let mut env = env.clone();
+            env[field] = bad;
+            assert!(read(json!({ "env": env, "body": {} })).is_err(), "{env}");
+        }
+        for field in ["id", "kind", "v", "time", "sender"] {
+            let mut env = env.clone();
+            env.as_object_mut().unwrap().remove(field);
+            assert!(read(json!({ "env": env, "body": {} })).is_err(), "{field}");
+        }
     }
 
     /// `envelope.v1`'s examples: each `ok` one is read, and no `bad` one.
