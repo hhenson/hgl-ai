@@ -719,7 +719,7 @@ impl Login {
         let mut out = vec![Check::warn(
             "single-user Mac",
             "every service has your own UID, and Seatbelt alone holds what they run",
-            "use accounts of their own (packaging/v3-macos) on a shared or unattended Mac",
+            "use accounts of their own (units/install/mac) on a shared or unattended Mac",
         )];
         if let Err(e) = self.alone() {
             let fix = "keep one of the two installations";

@@ -1,6 +1,6 @@
-//! This process's limit on open files (hgl-ai#7576). The bridge holds a lock file for each
-//! worker in hand, and pipes and connections for each turn that runs. The soft limit that a
-//! service gets, 256 from launchd, runs out long before the host's hard one.
+//! This process's limit on open files (hgl-ai#7576). The bridge has pipes and
+//! connections for each turn that runs, and a lock file for each task with one. The soft
+//! limit that a service gets, 256 from launchd, runs out long before the host's hard one.
 //!
 //! The kit reads and raises the limit. The bridge has its start line, and the programs that
 //! it starts keep the soft limit that it was given ([`keep`]).

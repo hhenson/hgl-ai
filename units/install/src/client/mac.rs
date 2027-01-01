@@ -1,4 +1,4 @@
-//! The two homes of a Mac, as `packaging/v3-macos/bootstrap.sh` prepares them
+//! The two homes of a Mac, as `units/install/mac/bootstrap.sh` prepares them
 //! (#2663). The seat role can also run the scheduler. The build role runs the builder and
 //! the tester, and has no logins and no bridge (#2775). A home is adopted as it
 //! is: nothing here makes an account or a directory of the bootstrap, asks for
@@ -1013,7 +1013,7 @@ const BETWEEN_LOOKS: u32 = 11;
 const TRIED: &str = "stopped; launchd still tries";
 
 /// What installs the start scripts, and so has their text.
-const BOOTSTRAP: &str = include_str!("../../../../packaging/v3-macos/bootstrap.sh");
+const BOOTSTRAP: &str = include_str!("../../mac/bootstrap.sh");
 
 /// The start script after its settings (`launcher` of the bootstrap), up to the start of the
 /// program.
@@ -1241,7 +1241,7 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
             (Local::Stopped, _) if job == Job::Unregistered => Check::fail(
                 name,
                 "inactive, its launchd job is not registered",
-                "finish the Mac bootstrap, see packaging/v3-macos",
+                "finish the Mac bootstrap, see units/install/mac",
             ),
             (Local::Stopped, false) => Check::ok(name, "inactive, no program staged"),
             (Local::Stopped, true) if app == SCHEDULER => Check::warn(
