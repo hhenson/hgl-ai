@@ -589,44 +589,7 @@ async fn a_lost_or_refused_write_is_told_and_done_once() {
     }
 }
 
-impl Producer for Rig {
-    const QUIET: &'static str = QUIET;
-    const AFTER: &'static [&'static str] = &[PULL, ISSUE];
-
-    async fn begin() -> Self {
-        let rig = Rig::bound().await;
-        rig.forge(|f| f.delay_comment = true);
-        rig.hear(event(Some(12))).await;
-        rig
-    }
-
-    fn state(&self) -> &StdMutex<Forge> {
-        &self.state
-    }
-
-    async fn pass(&self, seconds: i64) {
-        self.clock.advance(chrono::Duration::seconds(seconds));
-        self.idle().await;
-    }
-
-    async fn restart(&mut self) {
-        Rig::restart(self).await;
-    }
-
-    fn trouble(&self) -> String {
-        Rig::trouble(self)
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_delayed_comment_commit_survives_retry_and_restart_without_a_second_post() {
-    arrives_late::<Rig>().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_comment_that_never_arrived_is_sent_again_after_settlement() {
-    never_arrives::<Rig>().await;
-}
+settles_comments!(Rig::bound(), event(Some(12)), [PULL, ISSUE]);
 
 /// The answer to the comment is lost, a retry finds it, and the close then fails.
 #[tokio::test(start_paused = true)]

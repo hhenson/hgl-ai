@@ -1217,6 +1217,51 @@ async fn never_arrives<P: Producer>() {
     rig.done(2);
 }
 
+/// The shared cases for the `Rig` of a module: how it is made, the event that makes it
+/// comment, and what it writes after the comment.
+macro_rules! settles_comments {
+    ($rig:expr, $event:expr, $after:expr) => {
+        impl Producer for Rig {
+            const QUIET: &'static str = QUIET;
+            const AFTER: &'static [&'static str] = &$after;
+
+            async fn begin() -> Self {
+                let rig = $rig.await;
+                rig.forge(|f| f.delay_comment = true);
+                rig.hear($event).await;
+                rig
+            }
+
+            fn state(&self) -> &StdMutex<Forge> {
+                &self.state
+            }
+
+            async fn pass(&self, seconds: i64) {
+                self.clock.advance(chrono::Duration::seconds(seconds));
+                self.idle().await;
+            }
+
+            async fn restart(&mut self) {
+                Rig::restart(self).await;
+            }
+
+            fn trouble(&self) -> String {
+                Rig::trouble(self)
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_delayed_comment_commit_survives_retry_and_restart_without_a_second_post() {
+            arrives_late::<Rig>().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_comment_that_never_arrived_is_sent_again_after_settlement() {
+            never_arrives::<Rig>().await;
+        }
+    };
+}
+
 mod claim;
 mod closing;
 mod feed;

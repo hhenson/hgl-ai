@@ -268,44 +268,7 @@ async fn a_failure_is_told_and_tried_again_and_a_lost_answer_writes_no_second_on
     assert_eq!(rig.comments().len(), 1);
 }
 
-impl Producer for Rig {
-    const QUIET: &'static str = QUIET;
-    const AFTER: &'static [&'static str] = &[];
-
-    async fn begin() -> Self {
-        let rig = Rig::new().await;
-        rig.forge(|f| f.delay_comment = true);
-        rig.hear(&example("evt-1", 5)).await;
-        rig
-    }
-
-    fn state(&self) -> &StdMutex<Forge> {
-        &self.state
-    }
-
-    async fn pass(&self, seconds: i64) {
-        self.clock.advance(chrono::Duration::seconds(seconds));
-        self.idle().await;
-    }
-
-    async fn restart(&mut self) {
-        Rig::restart(self).await;
-    }
-
-    fn trouble(&self) -> String {
-        Rig::trouble(self)
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_delayed_comment_commit_survives_retry_and_restart_without_a_second_post() {
-    arrives_late::<Rig>().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_comment_that_never_arrived_is_sent_again_after_settlement() {
-    never_arrives::<Rig>().await;
-}
+settles_comments!(Rig::new(), &example("evt-1", 5), []);
 
 #[tokio::test(start_paused = true)]
 async fn a_marker_that_a_review_quotes_hides_no_comment() {
