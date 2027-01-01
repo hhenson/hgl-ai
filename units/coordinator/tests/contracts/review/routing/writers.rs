@@ -4,35 +4,71 @@ use super::*;
 #[tokio::test]
 async fn a_restart_can_leave_unchanged_turns_behind() {
     const OLDER_MAIN: &str = "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695";
-    for (case, turns, expected) in [
+    const ABANDONED_BASE: &str = "8d2f3a4b5c6d7e8f90112233445566778899aabb";
+    for (case, carried, turns, expected, set_aside) in [
         (
             "one unchanged turn",
+            false,
             &[(OLDER_MAIN, Some(OLDER_MAIN)), (MAIN, Some(HEAD))][..],
             Ok(()),
+            false,
         ),
         (
             "two unchanged turns",
+            false,
             &[
                 (OLDER_MAIN, Some(OLDER_MAIN)),
                 (NEXT, Some(NEXT)),
                 (MAIN, Some(HEAD)),
             ],
             Ok(()),
+            false,
         ),
         (
             "unchanged turn in the middle",
+            false,
             &[(MAIN, Some(NEXT)), (NEXT, Some(NEXT)), (NEXT, Some(HEAD))],
             Ok(()),
+            false,
         ),
         (
             "disconnected change",
+            false,
             &[(OLDER_MAIN, Some(NEXT)), (MAIN, Some(HEAD))],
             Err(format!("gap in writer chain to {HEAD}: {NEXT}")),
+            false,
+        ),
+        (
+            "unchanged carried turn",
+            true,
+            &[(OLDER_MAIN, Some(OLDER_MAIN)), (MAIN, Some(HEAD))],
+            Ok(()),
+            false,
+        ),
+        (
+            "disconnected carried change",
+            true,
+            &[(OLDER_MAIN, Some(NEXT)), (MAIN, Some(HEAD))],
+            Err(format!("gap in writer chain to {HEAD}: {NEXT}")),
+            false,
+        ),
+        (
+            "unchanged carried turn with a line set aside",
+            true,
+            &[
+                (OLDER_MAIN, Some(OLDER_MAIN)),
+                (ABANDONED_BASE, Some(NEXT)),
+                (MAIN, Some(HEAD)),
+            ],
+            Err(format!("gap in writer chain to {HEAD}: {NEXT}")),
+            true,
         ),
         (
             "missing end",
+            false,
             &[(OLDER_MAIN, None), (MAIN, Some(HEAD))],
             Err("missing writer end".into()),
+            false,
         ),
     ] {
         let (p, unit, ctx) = setup_unopened(14, false, Some(MAIN), None).await;
@@ -46,6 +82,10 @@ async fn a_restart_can_leave_unchanged_turns_behind() {
             started.body["start_head"] = json!(start);
             started.body["model"] = json!("model-a");
             started.body["family"] = json!("gpt");
+            if carried && index == 0 {
+                started.body["carried"] = json!(start);
+                started.body["wrote"] = json!(["previous"]);
+            }
             play(&ctx, &started).await;
             if let Some(end) = end {
                 let mut ended = writer(place + 1);
@@ -62,10 +102,27 @@ async fn a_restart_can_leave_unchanged_turns_behind() {
 
         let choice = one(&ctx).await.choice;
         if let Ok(candidate) = &choice {
-            assert_eq!(candidate.writers, ["gpt".into()].into(), "{case}");
+            let mut writers = std::collections::BTreeSet::from(["gpt".into()]);
+            if carried {
+                writers.insert("previous".into());
+            }
+            assert_eq!(candidate.writers, writers, "{case}");
         }
         assert_eq!(choice.map(|_| ()), expected, "{case}");
         assert_eq!(asks(&p).len(), usize::from(expected.is_ok()), "{case}");
+        if set_aside {
+            let request = ask_again::step("set-aside-writers", |body| {
+                body["value"]["set_aside"] = json!(NEXT);
+            });
+            let outcome = ask_again::take(&landing::lands(), &ctx, &request).await;
+            assert_eq!(
+                crate::step::set_aside(outcome),
+                [format!("detached writer line at {NEXT}")]
+            );
+            let choice = one(&ctx).await.choice.unwrap();
+            assert_eq!(choice.writers, ["gpt".into(), "previous".into()].into());
+            assert_eq!(asks(&p).len(), 1);
+        }
         assert!(answering.findings().is_empty());
     }
 }

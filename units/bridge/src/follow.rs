@@ -292,7 +292,7 @@ impl Watch {
                     continue;
                 }
             };
-            let roles = opts.roles.clone();
+            let roles = (opts.roles.clone(), bridge.state.tuning.tree_limit_s);
             let activity = self.activity.clone();
             self.scans.spawn(async move {
                 if let (Some(seat), Some(page)) = (&author, &mut snapshot)
@@ -303,8 +303,15 @@ impl Watch {
                     drop(lock);
                     return input.scan(bus, author, cursor).await;
                 }
+                let lock = Arc::new(lock);
                 input
-                    .apply(&bus, author, roles, &activity, snapshot)
+                    .apply(
+                        &bus,
+                        author,
+                        (roles.0, roles.1, Some(lock.clone())),
+                        &activity,
+                        snapshot,
+                    )
                     .await?;
                 drop(lock);
                 Ok(None)
@@ -703,7 +710,12 @@ impl Input {
         Some(source)
     }
 
-    async fn invoke(&self, bus: &Bus, roles: PathBuf, offer: Option<Revision>) -> Result<Value> {
+    async fn invoke(
+        &self,
+        bus: &Bus,
+        roles: (PathBuf, u32, Option<Arc<FileLock>>),
+        offer: Option<Revision>,
+    ) -> Result<Value> {
         let mut request = json!(self);
         let (command, contract) = if let Some(revision) = offer {
             request["offer_revision"] = json!(revision.0);
@@ -713,7 +725,16 @@ impl Input {
         };
         let args = [command];
         let failure = format!("roles {command} failed");
-        let result = chores::request_json(roles, &args, &request, &failure).await?;
+        let result = chores::request_json(
+            bus,
+            chrono::Duration::seconds(roles.1.into()),
+            roles.0,
+            &args,
+            &request,
+            &failure,
+            roles.2,
+        )
+        .await?;
         bus.check(
             contract,
             &json!({"args":args,"request":request,"exit":0,"result":result}),
@@ -868,7 +889,7 @@ impl Input {
         &self,
         bus: &Bus,
         author: Option<Seat>,
-        roles: PathBuf,
+        roles: (PathBuf, u32, Option<Arc<FileLock>>),
         activity: &ActivityDocs,
         snapshot: Option<Snapshot>,
     ) -> Result<()> {
@@ -1196,26 +1217,70 @@ mod tests {
         row["prepared"] = json!(true);
         let saved = bus.hub.doc_create(flight, row.clone()).await?;
         let roles = PathBuf::new();
-        input.apply(&bus, None, roles, &activity, None).await?;
+        input
+            .apply(
+                &bus,
+                None,
+                (roles, Tuning::default().tree_limit_s, None),
+                &activity,
+                None,
+            )
+            .await?;
         assert!(bus.hub.doc_get(flight).await?.is_none());
         row["prepared"] = json!(false);
         let late = bus.hub.doc_update(flight, row.clone(), saved).await;
         assert!(late.is_err());
         bus.hub.doc_create(flight, row).await?;
         let armed = bus.hub.doc_get(flight).await?.unwrap();
-        let failed = input.apply(&bus, None, PathBuf::new(), &activity, None);
+        let failed = input.apply(
+            &bus,
+            None,
+            (PathBuf::new(), Tuning::default().tree_limit_s, None),
+            &activity,
+            None,
+        );
         assert!(failed.await.unwrap_err().is::<chores::NotStarted>());
         let held = bus.hub.doc_get(flight).await?.unwrap();
         assert_eq!(held.revision, armed.revision);
         assert_eq!(held.value, armed.value);
         let warning = health(&bus).await?.unwrap();
         assert!(warning.detail.contains("demo#40"));
+        let data = tempfile::tempdir()?;
+        let (mut bridge, _) = service::tests::maintenance().await;
+        bridge.opts.data_dir = data.path().into();
+        let task = json!({"repo":input.repo,"issue":input.issue});
+        let tree = seat::task_tree(&task, &bridge.opts.host).unwrap();
+        let admission = bridge.trees().await.admission(&task, &[]);
+        let reservation = Arc::new(lock::alone(data.path(), &tree)?.unwrap());
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let (first, expired) = tokio::sync::oneshot::channel();
+        let cleanup = tokio::spawn(chores::keep_reserved(
+            (reservation, bus.bound.sessions.register()?),
+            first,
+            async { anyhow::bail!("cleanup expired") },
+            async {
+                wait.await.unwrap();
+            },
+        ));
+        assert!(expired.await?.is_err());
         let pr = json!({"repo":"demo","number":40,"head":input.head,"closed":true});
         state.doc_create("doc.state.pr.demo.40", pr).await?;
         let roles = PathBuf::new();
-        input.apply(&bus, None, roles, &activity, None).await?;
+        input
+            .apply(
+                &bus,
+                None,
+                (roles, Tuning::default().tree_limit_s, None),
+                &activity,
+                None,
+            )
+            .await?;
         assert!(bus.hub.doc_get(flight).await?.is_none());
         assert!(health(&bus).await?.is_none());
+        assert!(admission.hold(&bus).await.is_none());
+        release.send(()).unwrap();
+        cleanup.await?;
+        assert!(admission.hold(&bus).await.unwrap().tree.is_some());
         Ok(())
     }
 
@@ -1249,7 +1314,15 @@ mod tests {
         // Neither the stale intermediate head nor a newer revision with
         // that same head is evidence of a move after the negative check.
         let activity = ActivityDocs::default();
-        let run = || first.apply(&bus, None, PathBuf::new(), &activity, None);
+        let run = || {
+            first.apply(
+                &bus,
+                None,
+                (PathBuf::new(), Tuning::default().tree_limit_s, None),
+                &activity,
+                None,
+            )
+        };
         run().await?;
         pr["draft"] = json!(true);
         let at = state.doc_update(key, pr.clone(), at).await?;
@@ -1293,7 +1366,13 @@ mod tests {
         let activity = ActivityDocs::default();
         for _ in 0..2 {
             input
-                .apply(&bus, Some(author.clone()), PathBuf::new(), &activity, None)
+                .apply(
+                    &bus,
+                    Some(author.clone()),
+                    (PathBuf::new(), Tuning::default().tree_limit_s, None),
+                    &activity,
+                    None,
+                )
                 .await?;
         }
         assert!(bus.hub.doc_get(flight).await?.is_none());
