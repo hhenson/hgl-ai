@@ -364,7 +364,28 @@ impl<'a> Held<'a> {
     fn make_void(&self, binding: &Path) -> io::Result<()> {
         private_dir(&self.login.join(VOID))?;
         replace(&self.void_note(binding), b"")?;
-        session::end_ready(binding)
+        // The note decides. What a turn does to its own directory holds up no sign-in.
+        if let Err(e) = session::end_ready(binding) {
+            tracing::warn!("a binding's mark for a run: {e}");
+        }
+        Ok(())
+    }
+
+    /// The same for all: the login becomes another, and no copy of before may come back.
+    fn make_all_void(&self) -> io::Result<()> {
+        self.bindings()?
+            .iter()
+            .try_for_each(|dir| self.make_void(dir))
+    }
+
+    /// A person signed in or out by hand in the native place since the login was bound. That
+    /// is found out only now, and ends every copy of before like a sign-in through here.
+    fn end_earlier(&self, own: &Own) -> io::Result<()> {
+        if self.record().is_some() && !self.is_bound(own) {
+            self.make_all_void()?;
+            remove(&self.login.join(ACCOUNT))?;
+        }
+        Ok(())
     }
 
     /// The held binding has its copy of the login as it is now.
@@ -604,15 +625,15 @@ impl<'a> Held<'a> {
 
     /// The run that holds a void binding can go on with the login as it is now, where its CLI
     /// finds it. It gets no refresh token: what it made of that would not count either, and
-    /// the login would be without one.
+    /// the login would be without one. Else it loses what it has, which is of another login.
     fn lend(&self, vendor: &impl Vendor, own: &Own, dir: &Path) -> io::Result<()> {
-        if !self.can_exchange(vendor, own, dir) {
-            return Ok(());
+        if self.can_exchange(vendor, own, dir) {
+            match session::exchange_credential(dir, &own.file, &lent(own)) {
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+                lent => return lent.and_then(|()| session::drop_exchanged(dir, &own.file)),
+            }
         }
-        match session::exchange_credential(dir, &own.file, &lent(own)) {
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(()),
-            lent => lent.and_then(|()| session::drop_exchanged(dir, &own.file)),
-        }
+        session::place_login(dir, None)
     }
 
     /// The same for a binding that is held. What it offers is looked at again: a CLI can have
@@ -624,14 +645,19 @@ impl<'a> Held<'a> {
         if !copies.is_empty() {
             return Ok(true);
         }
+        self.write_in(own, dir)?;
+        Ok(false)
+    }
+
+    /// Both files of the login as they are here, over whatever the held binding has.
+    fn write_in(&self, own: &Own, dir: &session::Held) -> io::Result<()> {
         let given = self.given(own);
         match session::place_login(dir, Some((&own.config, &own.file, &given))) {
             // No run was prepared there yet.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             placed => placed?,
         }
-        self.make_ready(dir)?;
-        Ok(false)
+        self.make_ready(dir)
     }
 
     fn restore_access(&self, own: &Own, dir: &session::Held) -> io::Result<()> {
@@ -639,13 +665,6 @@ impl<'a> Held<'a> {
             session::restore_access(dir, &name)?;
         }
         Ok(())
-    }
-
-    /// Give a binding the new sign-in of a person, whatever it has: that is of the old one,
-    /// also where it is of the same account. One that a run holds is void until that ends.
-    fn sign_in(&self, vendor: &impl Vendor, own: &Own, dir: &Path) -> io::Result<()> {
-        self.make_void(dir)?;
-        self.put_right(vendor, own, dir).map(drop)
     }
 
     /// The login is signed out: no binding keeps a copy, and nothing of it comes back. One
@@ -684,10 +703,10 @@ impl<'a> Held<'a> {
             session::place_login(dir, None)?;
             return Ok(false);
         };
-        // With an offer it has a copy of this login too, and a newer one.
-        if self.place_in(&own, dir)? {
-            self.make_ready(dir)?;
-        }
+        // What a worker wrote is no login to begin a run with, also while the vendor has not
+        // answered for it. It is kept here until then.
+        self.save_offers(dir)?;
+        self.write_in(&own, dir)?;
         Ok(true)
     }
 
@@ -766,6 +785,7 @@ pub(super) async fn settle_by<'a>(
         return Ok(held);
     };
     // Once more where a CLI renewed in between. What comes later yet is still an offer.
+    held.end_earlier(&own)?;
     for _ in 0..2 {
         held.recover(&mut own)?;
         held.take_offers(vendor, &mut own).await?;
@@ -887,7 +907,9 @@ async fn signed_in_by(
         return Ok(false);
     };
     let held = Held::lock(cfg, login)?;
-    // What was renewed or offered is of the old sign-in.
+    // What was renewed or offered is of the old sign-in, also by the same account. That comes
+    // first and has to succeed: whatever stops this command later, nothing of it comes back.
+    held.make_all_void()?;
     held.clear()?;
     let native = held.native();
     let credentials = native.join(auth::CREDENTIALS_DIR);
@@ -901,7 +923,7 @@ async fn signed_in_by(
     };
     held.account(vendor, &own).await?;
     for dir in held.bindings()? {
-        if let Err(e) = held.sign_in(vendor, &own, &dir) {
+        if let Err(e) = held.put_right(vendor, &own, &dir) {
             tracing::warn!("a binding's copy of the new sign-in: {e}");
         }
     }
@@ -957,6 +979,8 @@ mod tests {
         renewed: RefCell<u32>,
         silent: bool,
         nameless: bool,
+        /// It never answers whose a sign-in is.
+        stuck: bool,
         /// The file system cannot exchange.
         plain: bool,
         /// What a CLI writes in its binding just before that gets a copy.
@@ -987,6 +1011,9 @@ mod tests {
         }
 
         async fn account(&self, _: &[u8], token: &str) -> Result<String, String> {
+            if self.stuck {
+                return std::future::pending().await;
+            }
             if self.nameless {
                 return Err("out of reach".into());
             }
@@ -1472,7 +1499,7 @@ mod tests {
 
     /// Signed in anew during a run, also by the same account: what the old CLI writes last is
     /// of the sign-in before and does not come back. Under the same name the run goes on with
-    /// the new one, which it cannot renew. Under another it keeps the old to its end.
+    /// the new one, which it cannot renew. Under another it loses the old one.
     #[tokio::test]
     async fn a_new_sign_in_is_not_undone_by_the_run_that_holds_the_binding() {
         for name in ["kimi-code", "kimi-code-env-1"] {
@@ -1492,12 +1519,13 @@ mod tests {
             let done = signed_in_by(&host.cfg, &vendor, &host.login, &staged).await;
             assert!(done.unwrap());
             assert!(host.is_void(&one));
-            let now = read_copies(&one, FILE).unwrap().remove(0);
+            let now = read_copies(&one, FILE).unwrap();
             if file == FILE {
-                assert_eq!(now.access(), Some("a-5-access"));
-                assert_eq!(now.token("refresh_token"), None);
+                assert_eq!(now[0].access(), Some("a-5-access"));
+                assert_eq!(now[0].token("refresh_token"), None);
             } else {
-                assert_eq!(now.token("refresh_token"), Some("a-1"));
+                // Nothing of the former login is left for it, or for a run after it.
+                assert!(now.is_empty() && session::read_config(&one).is_none());
             }
             // A turn can write the mark for a run, but not the adaptor's own.
             std::fs::write(one.join(".hgl-ready"), "").unwrap();
@@ -1516,6 +1544,102 @@ mod tests {
             assert_eq!(session::read_config(&one).unwrap(), config.as_bytes());
             assert_eq!(session::read_credential(&one, FILE).is_some(), file == FILE);
         }
+    }
+
+    /// While the vendor does not answer, a run begins with the login's copy all the same, and
+    /// not with what the run before left in its place.
+    #[tokio::test]
+    async fn a_run_begins_with_nothing_that_a_worker_wrote() {
+        let host = Host::new(&sign_in("a-1", NOW + LIFE));
+        let vendor = Fake::default();
+        host.settle(&vendor, NOW).await;
+        let one = host.binding(1);
+        host.write(&one, &sign_in("b-2", NOW + 2 * LIFE));
+        replace(&one.join(".kimi-code/config.toml"), b"[providers]\n").unwrap();
+        let silent = Fake {
+            silent: true,
+            ..Default::default()
+        };
+        host.settle(&silent, NOW).await;
+        assert_eq!(refresh_of(&one), "b-2");
+        assert_eq!(host.binding(1), one);
+        assert_eq!(refresh_of(&one), "a-1");
+        let config = session::read_config(&one).unwrap();
+        assert_eq!(config, super::super::testing::CONFIG.as_bytes());
+        assert_eq!(entries(&host.login.join(LEFT)).unwrap().len(), 1);
+    }
+
+    fn staged(host: &Host, new: &Value) -> Staged {
+        let staged = Staged::new(&host.cfg, &host.login).unwrap();
+        host.sign_in(staged.dir(), new);
+        staged
+    }
+
+    /// A sign-in that is stopped while the vendor is asked for the account: an old renewal of
+    /// the same account does not take the new one's place.
+    #[tokio::test]
+    async fn a_stopped_sign_in_brings_nothing_old_back() {
+        let host = Host::new(&sign_in("a-1", NOW + LIFE));
+        let vendor = Fake::default();
+        host.settle(&vendor, NOW).await;
+        let one = host.binding(1);
+        let run = running(&host, 1);
+        let stuck = Fake {
+            stuck: true,
+            ..Default::default()
+        };
+        let new = staged(&host, &sign_in("a-5", NOW + LIFE));
+        {
+            let mut done = Box::pin(signed_in_by(&host.cfg, &stuck, &host.login, &new));
+            tokio::select! {
+                biased;
+                _ = &mut done => panic!("it waits for the vendor"),
+                () = std::future::ready(()) => {}
+            }
+        }
+        assert_eq!(host.refresh(), "a-5");
+        assert!(host.is_void(&one));
+        host.write(&one, &sign_in("a-2", NOW + 2 * LIFE));
+        for run in [Some(run), None] {
+            host.settle(&vendor, NOW).await;
+            assert_eq!(host.refresh(), "a-5");
+            assert_eq!(*vendor.renewed.borrow(), 0);
+            drop(run);
+        }
+        assert_eq!(refresh_of(&one), "a-5");
+    }
+
+    /// Without a note that the bindings are void the login stays what it was.
+    #[tokio::test]
+    async fn a_sign_in_that_cannot_end_the_old_copies_is_refused() {
+        let host = Host::new(&sign_in("a-1", NOW + LIFE));
+        let vendor = Fake::default();
+        host.settle(&vendor, NOW).await;
+        let one = host.binding(1);
+        std::fs::write(host.login.join(VOID), "").unwrap();
+        let new = staged(&host, &sign_in("a-5", NOW + LIFE));
+        let done = signed_in_by(&host.cfg, &vendor, &host.login, &new).await;
+        assert!(done.is_err());
+        assert_eq!(host.refresh(), "a-1");
+        assert_eq!(refresh_of(&one), "a-1");
+    }
+
+    /// The same account by hand in the native place, where no command could note anything.
+    #[tokio::test]
+    async fn a_sign_in_by_hand_of_the_same_account_ends_the_old_copies() {
+        let host = Host::new(&sign_in("a-1", NOW + LIFE));
+        let vendor = Fake::default();
+        host.settle(&vendor, NOW).await;
+        let one = host.binding(1);
+        host.write(&one, &sign_in("a-2", NOW + 2 * LIFE));
+        host.sign_in(
+            &host.cfg.home.join(auth::NATIVE),
+            &sign_in("a-5", NOW + LIFE),
+        );
+        host.settle(&vendor, NOW).await;
+        assert_eq!(*vendor.renewed.borrow(), 0);
+        assert_eq!(host.refresh(), "a-5");
+        assert_eq!(refresh_of(&one), "a-5");
     }
 
     /// Half of a copy is none: the next command gives both parts.

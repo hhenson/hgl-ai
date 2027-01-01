@@ -101,12 +101,17 @@ binding that would replace a link, and the login's own refresh token can be used
   written over, and what it took the place of is looked at.
 - Where the file system cannot exchange, or a binding lacks a part of its copy, it is put
   right as a whole, and only while no run holds it.
-- Signed out in the native place, each binding loses its copy at the next `where`, `usage`
-  or `forget`. A new sign-in goes to each, with its configuration. A binding that a run
-  holds then is void, as noted in `<login>/renewal.void/`: what is written there counts for
-  nothing, and the next of these commands after the run puts it right. Until that run ends
-  it has the new access token where its CLI can find it, without what renews it.
-- A run begins only with `.hgl-ready` in its binding, which goes when the binding is void.
+- A sign-out, and a new sign-in also of the same account, ends every copy of before. Each
+  binding is first noted as void in `<login>/renewal.void/`, where no worker can write: what
+  is written there counts for nothing until a command has put the binding right, which it
+  does while no run holds it. Only then does `seat-kimi login` install the new sign-in. One
+  made by hand in the native place is found by the next `where`, `usage` or `forget`.
+- A run that holds its binding then goes on with the new access token, without what renews
+  it, where its CLI finds that under the same name. Else it loses its copy.
+- A run begins only with `.hgl-ready` in its binding, which goes when the binding is void. A
+  worker can write that file, so it guards against a mistake and not against a worker. What
+  a caller can trust is `where`, before each run as **roles** does it: it is outside the
+  sandbox, fails while a run holds the binding, and puts both files of the login right.
 - `where`, `usage` and `forget`, and `run` where it has no sandbox, renew a login once half of
   its life is over, at the latest 20 minutes before its end, and give it to every binding. A
   running CLI reads its file again before each request.
