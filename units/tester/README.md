@@ -12,7 +12,8 @@ then done. The worker reads the recipes beside the service, saves which
 runs remain, and queues them. So a builder that is slow or away delays the
 night alone. Redelivery and a restart go on from that document even if
 newer artifacts have arrived.
-Named runs can repeat a test. Only release runs produce verdicts.
+Named runs can repeat a test. Only release runs and runs of a
+[fixed main](docs/main.md) produce verdicts.
 
 A gate or Ready build of the unit `repository` can have a `test_plan`
 (hgl-ai#3548). Its release run then follows that plan in place of each
@@ -86,9 +87,10 @@ twice or none, whose build record is missing or invalid, or that leaves no
 space for a result in a hub message, is refused: it starts no run and holds
 up no later event.
 A Ready merged onto main comes as `evt.builder.built.v4`. The run and
-`evt.tester.verdict.v2` keep its `head`, `base_sha` and `tree`. A Ready of the
-head alone, and every other purpose, keeps verdict v1.
+`evt.tester.verdict.v2` keep its `head`, `base_sha` and `tree`. The verdict
+of any other release run, also of a Ready of the head alone, is v1.
 A passing build of a fixed main comes as `evt.builder.built.v5` and reserves its one run ([Fixed main](docs/main.md)).
+If that run ends with a verdict, it is v3.
 Keep the builder's `waits.ready_mode` at `head` until the readers that
 contracts/README.md names under "Ready on current main" are deployed: this
 tester, state (hgl-ai#7392), release and deploy (hgl-ai#7506).
@@ -304,8 +306,9 @@ joined by `&&`, and the last one is a program:
   quotes: no argument can be `&&`. Variables, patterns and pipes do not work.
 
 Each path is relative and has no `..`. Before the first step starts, the tester checks the
-command of every step that is due (hgl-ai#7140). If one cannot start, the run fails at once
-and no step runs. The reason of the step names the part that is not accepted, by its text
+command of every step that is due (hgl-ai#7140). If one cannot start, its step
+fails. A run of a [fixed main](docs/main.md) then goes on with the steps that do not need that
+one, and fails at its end. Any other run fails at once and no step runs. The reason of the step names the part that is not accepted, by its text
 or its number, and these forms. It is the number where the part can have an absolute path.
 That is a result as any other, and the run is not asked for again. In a request for
 [named programs](#named-programs-for-stack-diagnosis) such a program is `not_run` instead.
@@ -446,10 +449,13 @@ A `left:` and `right:` that are too long show the part around their first differ
 no block is found, the last lines are shown without warnings, and the closing line says so.
 If no failed test can be read, the step itself is the one failure, under its own name and
 with its own output.
-So `tests.failed` is never 0 in a run that failed by a step; for such a step it is the
-least that failed. A result names up to 20 tests of each step. `start` and `end` say where
-the whole output is, for `hgl-ai test log`. A result too large for a hub message gives up
-these lines first: the reasons after the others, then the closing line, and the names last.
+In a run of a [fixed main](docs/main.md#the-result) that failure is only named in
+`tests.failures`: `tests.failed` counts the cases that the steps reported, and can be 0.
+In any other run it counts as one, so `tests.failed` is never 0 in a run that failed by a
+step; for such a step it is the least that failed. A result names up to 20 tests of each
+step. `start` and `end` say where the whole output is, for `hgl-ai test log`. A result too
+large for a hub message gives up these lines first: the reasons after the others, then the
+closing line, and the names last.
 
 For readers of saved messages (hgl-ai#7237), the final line begins, for example,
 `[reasons 5, shown 2; parser 1; block lines 3,1; left out:`. Skip the first line if
