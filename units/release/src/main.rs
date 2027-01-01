@@ -17,6 +17,7 @@ use hgl_ai_release::{
     forge::{self, Fleet},
     git::{Copies, Shelf},
     github::{Client, http::Http, proof::prove},
+    hosted::{Run, Step, programs::Real},
     installed::Installed,
     intake::{self, Intake},
     prepare::Preparer,
@@ -72,6 +73,7 @@ impl command::Command for Release {
             .build()?
             .block_on(async {
                 match &cmd {
+                    Cmd::Hosted(step) => return hosted(ctx, step).await,
                     Cmd::Serve => return serve(ctx.host_file()?).await,
                     Cmd::GithubProof(repo) => return github_proof(ctx.host_file()?, repo).await,
                     _ => {}
@@ -95,7 +97,11 @@ impl command::Command for Release {
                     }
                     Cmd::Act(asked) => act(hub.as_ref(), asked).await,
                     Cmd::Override(order) => way::send(hub.as_ref(), order).await,
-                    Cmd::Serve | Cmd::Plan(_) | Cmd::Ways | Cmd::GithubProof(_) => {
+                    Cmd::Serve
+                    | Cmd::Plan(_)
+                    | Cmd::Ways
+                    | Cmd::GithubProof(_)
+                    | Cmd::Hosted(_) => {
                         unreachable!("done above")
                     }
                 }
@@ -118,6 +124,19 @@ fn github(host_file: &Path, shelf: Arc<Shelf>, list: Arc<List>) -> Result<Client
     let git = Arc::new(Copies::new(shelf, figures.clone(), list.clone()));
     let http = Arc::new(Http::new()?);
     Ok(Client::new(figures, list, http, git, Arc::new(UtcClock)))
+}
+
+/// In the checkout of the released commit, which is where the workflow starts it.
+async fn hosted(ctx: &command::Ctx, step: &Step) -> Result<command::Done> {
+    let run = Run {
+        env: ctx.env.clone(),
+        root: std::env::current_dir()?,
+        list: Arc::new(List::own()?),
+        http: Arc::new(Http::new()?),
+        programs: Box::new(Real),
+        clock: Arc::new(UtcClock),
+    };
+    run.step(step).await
 }
 
 async fn github_proof(host_file: PathBuf, repo: &str) -> Result<command::Done> {

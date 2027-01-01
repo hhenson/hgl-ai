@@ -41,6 +41,8 @@ mod since;
 mod start;
 #[path = "support/twin.rs"]
 mod twin;
+#[path = "support/wake.rs"]
+mod wake;
 #[path = "support/ways.rs"]
 mod ways;
 
@@ -116,7 +118,7 @@ impl Fleet {
         let (bus, clock) = MemoryHub::scripted();
         for unit in [
             "common", "owner", "bridge", "release", "rules", "state", "forge", "lander", "deploy",
-            "builder", "tester",
+            "builder", "tester", "notifier",
         ] {
             let text = &CONTRACTS[&format!("{unit}/hub.toml")];
             let mut rights: Value = toml::from_str(text).unwrap();

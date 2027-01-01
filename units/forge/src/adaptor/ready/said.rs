@@ -162,21 +162,12 @@ pub(super) struct Numbers {
 /// part that is there can be a copy, and what is left of the last one stands elsewhere.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Tally {
-    /// How often its words stood there.
+    /// How often its words stood there, outside the adaptor's closing lines.
     words: usize,
-    /// How many more last lines of a part there were than first lines.
-    loose: i64,
-}
-
-impl Tally {
-    fn of(body: &str, words: &str) -> Self {
-        let body = body.replace("\r\n", "\n");
-        let count = |line: &str| body.matches(line).count() as i64;
-        Self {
-            words: body.matches(words).count(),
-            loose: count(END) - count(MARK),
-        }
-    }
+    /// How many first lines of a part were broken or had no last line, and the other way
+    /// round. Each counts for itself: one can be what is left of the last part.
+    firsts: usize,
+    lasts: usize,
 }
 
 impl Numbers {
@@ -248,8 +239,42 @@ impl Intent {
         self.numbers.last = self.numbers.last.max(FIRST);
         let marker = self.marked(body);
         if let Some((_, words)) = marker.and_then(|marker| self.newest(body, marker)) {
-            self.numbers.seen = Tally::of(body, &words);
+            self.numbers.seen = self.tally(body, &words);
         }
+    }
+
+    fn tally(&self, body: &str, words: &str) -> Tally {
+        let body = body.replace("\r\n", "\n");
+        let (mut whole, mut begun) = (0, None);
+        for (place, line) in lines(&body) {
+            if line == END
+                && let Some((begins, first)) = begun.take()
+            {
+                let said: &str = &body[begins..place.start];
+                whole += usize::from(self.sound(first, said));
+            } else if line.contains(MARK) || line.contains(END) {
+                begun = Some((place.end, line));
+            }
+        }
+        Tally {
+            words: closing::below(&body, self.issue).matches(words).count(),
+            firsts: body.matches(MARK).count() - whole,
+            lasts: body.matches(END).count() - whole,
+        }
+    }
+
+    /// Whether these are the first line of a part and what follows it, as the adaptor wrote
+    /// them, or as an example has them: with no number and digest.
+    fn sound(&self, first: &str, said: &str) -> bool {
+        let Some(words) = first.strip_prefix(BEGIN) else {
+            return false;
+        };
+        let number = words.split_once(' ').and_then(|(n, _)| n.parse().ok());
+        let said = said.strip_prefix('\n').and_then(|s| s.strip_suffix('\n'));
+        words == "-->"
+            || number
+                .zip(said)
+                .is_some_and(|(n, said)| first == begin(n, &self.digest(n, said)))
     }
 
     /// The only part with the last number, and its words. None also where somebody changed
@@ -309,7 +334,7 @@ impl Intent {
             let (_, words) = part.split_once('\n')?;
             let words = words.strip_suffix(END)?.strip_suffix('\n')?;
             let body = format!("{before}{part}{after}");
-            let seen = Tally::of(&body, words);
+            let seen = self.tally(&body, words);
             Some(Placed {
                 body,
                 numbers: Numbers { last, seen },
@@ -322,7 +347,7 @@ impl Intent {
             if self.part(self.numbers.last, said, before, after)? == now {
                 return None;
             }
-            if Tally::of(body, &words) == self.numbers.seen {
+            if self.tally(body, &words) == self.numbers.seen {
                 return with(before, after, false);
             }
         }
@@ -379,7 +404,10 @@ mod tests {
     /// The claim once it has given that number, where the words stood once.
     fn wrote(last: u64) -> Intent {
         let mut intent = intent();
-        let seen = Tally { words: 1, loose: 0 };
+        let seen = Tally {
+            words: 1,
+            ..Tally::default()
+        };
         intent.numbers = Numbers { last, seen };
         intent
     }
@@ -400,8 +428,7 @@ mod tests {
             SAMPLE.to_owned(),
             format!("```md\n{SAMPLE}\n```"),
             format!("~~~\n{SAMPLE}\n~~~"),
-            // A number that no part has yet.
-            one.replace("ready 1", "ready 9").replace("One.", "Mine."),
+            part(7, "Mine."),
         ] {
             for (above, expected) in [
                 (format!("{one}\n\n{sample}"), format!("{two}\n\n{sample}")),
@@ -495,6 +522,11 @@ mod tests {
             format!("<!-- forge-ready 7 x -->\n{words}\n{END}"),
             format!("<!-- Notes -->\nOne, by hand.\n{END}"),
             format!("> {END}"),
+            format!("<!-- forge-ready example, edited by hand -->\nOne, by hand.\n{END}"),
+            "<!-- forge-ready example, edited by hand -->\nOne, by hand.".to_owned(),
+            format!("<!-- forge-ready 9 x -->\nOne, by hand.\n{END}"),
+            format!("Text <!-- forge-ready -->\nOne, by hand.\n{END}"),
+            format!("<!-- forge-ready -->\n<!-- forge-ready x -->\nOne, by hand.\n{END}"),
             words.to_owned(),
             one.clone(),
         ] {
@@ -530,14 +562,23 @@ mod tests {
     }
 
     #[test]
-    fn the_words_of_a_create_are_known_though_they_stand_in_it_twice() {
-        let mut intent = intent();
-        // The closing line has them too.
-        let body = intent.body(None, Some("Closes"));
-        intent.created(&body);
-        let (now, unknown) = write(&mut intent, &body, "Two.").unwrap();
-        let expected = format!("Closes #12\n\n{}\n\n{MARKER}", part(2, "Two."));
-        assert_eq!((now, unknown), (expected, false));
+    fn the_adaptors_own_closing_lines_do_not_count_as_the_words() {
+        for (said, next) in [
+            ("Closes", "Part of #12\n\n"),
+            ("#12", "Closes #12\nAlso settles #41, #43\n\n"),
+            ("Also settles", "Closes #12\nAlso settles #41\n\n"),
+        ] {
+            for ends in ["\n", "\r\n"] {
+                let mut intent = intent();
+                let body = intent.body(None, Some(said));
+                intent.created(&body);
+                // The closing lines change with the words, or in an edit before.
+                let body = body.replace("Closes #12\n\n", next).replace('\n', ends);
+                let (now, unknown) = write(&mut intent, &body, "Two.").unwrap();
+                let expected = format!("{next}{}\n\n{MARKER}", part(2, "Two."));
+                assert_eq!((now.replace("\r\n", "\n"), unknown), (expected, false));
+            }
+        }
     }
 
     #[test]

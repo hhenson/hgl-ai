@@ -428,6 +428,33 @@ async fn an_edit_that_was_not_sent_is_made_in_place_by_the_next_attempt() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_edit_of_the_closing_lines_keeps_the_words_known() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    let first = says(&ingress, "first", "Closes");
+    assert_eq!(apply(&ingress, &first).await, Handled::Done);
+    // One edit of the closing lines alone, and one with new words.
+    for (id, text, closes, number, shown) in [
+        ("alone", "Part of #12", "Part of #12", 1, "Closes"),
+        (
+            "both",
+            "Two.\n\nAlso settles #41",
+            "Closes #12\nAlso settles #41",
+            2,
+            "Two.",
+        ),
+    ] {
+        let ready = says(&ingress, id, text);
+        assert_eq!(apply(&ingress, &ready).await, Handled::Done, "{id}");
+        let now = description(&state);
+        let expected = format!("{closes}\n\n{}", part(&now, number, shown));
+        assert!(now.starts_with(&expected), "{now}");
+        assert_eq!(now.matches("<!-- /forge-ready -->").count(), 1, "{now}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn closing_lines_are_left_alone_if_the_marker_is_only_in_a_code_block() {
     for end in ["\n```", ""] {
         let (bus, _) = MemoryHub::scripted();

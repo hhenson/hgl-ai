@@ -200,7 +200,7 @@ impl Rules {
     pub fn unmeasured(&self, step: &Step) -> u64 {
         match step.memcap_gb {
             Some(_) => step.memcap_bytes(),
-            None => self.unmeasured,
+            None => self.unmeasured.min(self.total),
         }
     }
 

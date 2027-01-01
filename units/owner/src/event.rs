@@ -76,6 +76,15 @@ impl Ask {
     }
 }
 
+/// `s` as a title: its words on one line, and no more of them than a title has. The bridge
+/// makes the title of a wake's turn the same way (`Wake::of` in `units/bridge/src/deputy.rs`),
+/// so a cut behind a word leaves no space here either.
+pub(crate) fn title_line(s: &str) -> String {
+    let words = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut: String = words.chars().take(TITLE_MAX).collect();
+    cut.trim_end().to_owned()
+}
+
 fn check_title(title: &str) -> Result<(), String> {
     if title.trim().is_empty() || title.chars().count() > TITLE_MAX || title.contains('\n') {
         return Err(format!(
@@ -83,6 +92,15 @@ fn check_title(title: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// What lets a message of the deputy open a closed conversation again, or open a new one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opens {
+    /// The message is in the thread that the wake names: only that one may be new.
+    pub named: bool,
+    pub title: String,
+    pub issue: Option<String>,
 }
 
 /// The words of one message. An agent's: `ask`, `message`, `withdraw`. The owner's:
@@ -110,6 +128,10 @@ pub enum Body {
         /// Never read from a body: the envelope says which model said it.
         #[serde(skip)]
         model: Option<String>,
+        /// Never read with the rest of a body: the unit sets it once it knows that the message
+        /// is of a wake's turn ([`crate::store::question`]).
+        #[serde(skip)]
+        opens: Option<Opens>,
     },
     Withdraw {
         #[serde(default)]
@@ -509,6 +531,14 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
                     ..opened(ThreadKind::Conversation, seat, title, issue)
                 })
             }
+            // The deputy's answer to a wake: its subject has no thread yet.
+            (Body::Message { opens: Some(o), .. }, Sender::Seat(_))
+                if o.named && ev.thread.starts_with("c-") =>
+            {
+                check_title(&o.title).map_err(refuse)?;
+                let new = opened(ThreadKind::Conversation, seat, o.title.trim(), &o.issue);
+                folded(Some(&new), ev, seat)
+            }
             (Body::Act { act, request, .. }, _) => {
                 let said = ask::sentence(*act, request);
                 let title: String = said.chars().take(TITLE_MAX).collect();
@@ -542,9 +572,18 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
             asks_back,
             thread_only,
             model,
+            opens,
         } => {
             if text.trim().is_empty() {
                 return Err(refuse("an empty message"));
+            }
+            // Something new has happened. A question keeps its end, and so does a day's record.
+            if opens.is_some()
+                && t.kind == ThreadKind::Conversation
+                && t.state == ThreadState::Closed
+                && t.day.is_none()
+            {
+                t.state = ThreadState::Open;
             }
             t.messages.push(Message {
                 outcome: *outcome && t.owner_spoke(),
@@ -994,6 +1033,7 @@ mod tests {
             asks_back: false,
             thread_only: false,
             model: None,
+            opens: None,
         };
         assert!(fold(Some(&t), &owner(ID, "r-1", text()), "").is_err());
         let closed = || Body::Closed {
@@ -1048,6 +1088,7 @@ mod tests {
                 asks_back: false,
                 thread_only: false,
                 model: None,
+                opens: None,
             },
         );
         reply.thread = C.into();
@@ -1133,6 +1174,7 @@ mod tests {
                 asks_back: false,
                 thread_only: false,
                 model: None,
+                opens: None,
             };
             let ev = agent(&format!("m-{i}"), 2 + i, body);
             fold(Some(t), &ev, "").unwrap()

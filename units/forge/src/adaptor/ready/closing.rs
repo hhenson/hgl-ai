@@ -125,6 +125,21 @@ fn directive(line: &str, issue: u64) -> Option<String> {
 
 const ALSO_SETTLES: &str = "Also settles ";
 
+/// What stands below the closing lines that the adaptor wrote, or all of it.
+pub(super) fn below(body: &str, issue: u64) -> &str {
+    let Some((block, rest)) = body.split_once("\n\n") else {
+        return body;
+    };
+    let (first, second) = block.split_once('\n').unwrap_or((block, ALSO_SETTLES));
+    let own = ["Closes", "Part of", "Refs"]
+        .iter()
+        .any(|verb| first == format!("{verb} #{issue}"));
+    match own && second.starts_with(ALSO_SETTLES) && !second.contains('\n') {
+        true => rest,
+        false => body,
+    }
+}
+
 fn issue_number(reference: &str) -> Option<u64> {
     reference
         .strip_prefix('#')
