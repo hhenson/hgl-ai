@@ -1381,7 +1381,14 @@ async fn a_save_that_was_overtaken_writes_no_text_where_one_was_just_removed() {
 
 #[tokio::test]
 async fn a_save_replaces_a_head_that_is_no_object() {
-    for broken in [json!([1]), json!("text"), json!(null), json!({"saving":1})] {
+    for broken in [
+        json!([1]),
+        // The fields of a head, in their order.
+        json!(["epoch", 1, 1, false, false, {}, {}, []]),
+        json!("text"),
+        json!(null),
+        json!({"saving":1}),
+    ] {
         let (bus, c) = context();
         let p = Projector::saving_as("a", 1);
         apply(&p, &c, edit(1), 1).await;

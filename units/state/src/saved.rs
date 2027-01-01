@@ -99,6 +99,13 @@ struct Head {
     sizes: BTreeMap<String, u64>,
     sections: Vec<Section>,
 }
+impl Head {
+    /// None: it is no head. Serde would also take a list of the fields for one.
+    fn read(doc: Value) -> Option<Self> {
+        let object = Some(doc).filter(Value::is_object)?;
+        serde_json::from_value(object).ok()
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct Section {
     name: String,
@@ -233,7 +240,7 @@ async fn resume_at(
     reading: &Reading,
 ) -> Result<Result<Picture, String>> {
     let no = |why: &str| Ok(Err(why.to_owned()));
-    let Ok(head) = serde_json::from_value::<Head>(head) else {
+    let Some(head) = Head::read(head) else {
         return no("the saved picture was set aside");
     };
     let writer = hub.doc_get(WRITER).await?;
@@ -426,9 +433,7 @@ async fn write(hub: &dyn Hub, picture: &Picture, beside: bool, reading: &Reading
     if !beside {
         check_writer(hub, picture.writer).await?;
     }
-    let last = old
-        .as_ref()
-        .and_then(|doc| serde_json::from_value::<Head>(doc.value.clone()).ok());
+    let last = old.as_ref().and_then(|doc| Head::read(doc.value.clone()));
     let held = last.as_ref().map(Held::of).unwrap_or_default();
     // Nothing is written of a picture that does not fit.
     let (packed, left_out) = fit(picture, fold, &held, beside, reading).await?;
@@ -856,7 +861,7 @@ async fn reclaim(hub: &dyn Hub, picture: &Picture, reading: &Reading) -> Result<
         let at = doc.as_ref().map(|doc| doc.revision);
         // None: it was discarded, or no longer holds.
         let head = doc
-            .and_then(|doc| serde_json::from_value::<Head>(doc.value).ok())
+            .and_then(|doc| Head::read(doc.value))
             .filter(|head| head.epoch == picture.epoch);
         let through = head.as_ref().map(|head| head.through);
         others.push((through, at, Fold(fold.clone()), head));
