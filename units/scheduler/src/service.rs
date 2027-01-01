@@ -870,42 +870,80 @@ mod tests {
             .unwrap();
     }
 
+    struct TriggerFixture {
+        memory: MemoryHub,
+        clock: ScriptedClock,
+        reader: MemoryClient,
+        ctx: Ctx,
+        unit: SchedulerUnit,
+    }
+
+    impl TriggerFixture {
+        async fn new() -> Self {
+            let (memory, clock, reader, _) = seeded_hub().await;
+            let ctx = Ctx {
+                unit: "scheduler".into(),
+                hub: Arc::new(memory.connect("scheduler")),
+            };
+            let active = Active::acquire(ctx.hub.clone(), "primary", SchedulerSettings::default())
+                .await
+                .unwrap();
+            let unit = SchedulerUnit {
+                shared: Shared::new("primary".into(), Some(active)),
+            };
+            step_active(&unit, &clock).await;
+            Self {
+                memory,
+                clock,
+                reader,
+                ctx,
+                unit,
+            }
+        }
+
+        async fn edit_rules(&self, edit: impl FnOnce(&mut Value)) {
+            let rules = self.memory.connect("rules");
+            let mut doc = rules.doc_get(RULES_DOC).await.unwrap().unwrap();
+            edit(&mut doc.value);
+            rules
+                .doc_update(RULES_DOC, doc.value, doc.revision)
+                .await
+                .unwrap();
+        }
+
+        async fn trigger(&self, schedule: &str, id: &str) -> Reply {
+            let (env, body) = Draft::new(
+                TRIGGER_KIND,
+                json!({"schedule": schedule, "by": "operator"}),
+            )
+            .id(id)
+            .stamp("operator", &self.clock);
+            let msg = Message {
+                env,
+                body,
+                place: hub::Place::new("REQ", 1),
+            };
+            self.unit.request(&self.ctx, &msg).await
+        }
+    }
+
     #[tokio::test]
     async fn trigger_reconciles_a_new_schedule_with_its_settings_before_driver_wakes() {
-        let (memory, clock, reader, _) = seeded_hub().await;
-        let ctx = Ctx {
-            unit: "scheduler".into(),
-            hub: Arc::new(memory.connect("scheduler")),
-        };
-        let active = Active::acquire(ctx.hub.clone(), "primary", SchedulerSettings::default())
-            .await
-            .unwrap();
-        let unit = SchedulerUnit {
-            shared: Shared::new("primary".into(), Some(active)),
-        };
-        step_active(&unit, &clock).await;
+        let fixture = TriggerFixture::new().await;
+        fixture
+            .edit_rules(|doc| {
+                let mut def = doc["schedules"]["watch"].clone();
+                def["name"] = json!("new");
+                doc["schedules"]["new"] = def;
+                doc["scheduler"] = json!({"hb_every": 20, "lease_ttl": 40});
+            })
+            .await;
 
-        let rules = memory.connect("rules");
-        let mut doc = rules.doc_get(RULES_DOC).await.unwrap().unwrap();
-        let mut def = doc.value["schedules"]["watch"].clone();
-        def["name"] = json!("new");
-        doc.value["schedules"]["new"] = def;
-        doc.value["scheduler"] = json!({"hb_every": 20, "lease_ttl": 40});
-        rules
-            .doc_update(RULES_DOC, doc.value, doc.revision)
-            .await
-            .unwrap();
-
-        let (env, body) = Draft::new(TRIGGER_KIND, json!({"schedule": "new", "by": "operator"}))
-            .id("trigger-new")
-            .stamp("operator", &clock);
-        let msg = Message {
-            env,
-            body,
-            place: hub::Place::new("REQ", 1),
-        };
-        assert_eq!(unit.request(&ctx, &msg).await.state, State::Accepted);
-        let state = schedule_get(&reader, &TimerName::new("new").unwrap())
+        assert_eq!(
+            fixture.trigger("new", "trigger-new").await.state,
+            State::Accepted
+        );
+        let state = schedule_get(&fixture.reader, &TimerName::new("new").unwrap())
             .await
             .unwrap()
             .unwrap();
@@ -914,45 +952,27 @@ mod tests {
 
     #[tokio::test]
     async fn trigger_for_registered_schedule_queues_before_failing_engine_step() {
-        let (memory, clock, reader, _) = seeded_hub().await;
-        let ctx = Ctx {
-            unit: "scheduler".into(),
-            hub: Arc::new(memory.connect("scheduler")),
-        };
-        let active = Active::acquire(ctx.hub.clone(), "primary", SchedulerSettings::default())
-            .await
-            .unwrap();
-        let unit = SchedulerUnit {
-            shared: Shared::new("primary".into(), Some(active)),
-        };
-        step_active(&unit, &clock).await;
+        let fixture = TriggerFixture::new().await;
+        fixture
+            .edit_rules(|doc| doc["scheduler"] = json!({"hb_every": 20}))
+            .await;
+        fixture
+            .clock
+            .advance(Duration::seconds(crate::wire::LEASE_REFRESH_EVERY));
+        fixture.memory.cut(LEASE_DOC, 0);
 
-        let rules = memory.connect("rules");
-        let mut doc = rules.doc_get(RULES_DOC).await.unwrap().unwrap();
-        doc.value["scheduler"] = json!({"hb_every": 20});
-        rules
-            .doc_update(RULES_DOC, doc.value, doc.revision)
-            .await
-            .unwrap();
-        clock.advance(Duration::seconds(crate::wire::LEASE_REFRESH_EVERY));
-        memory.cut(LEASE_DOC, 0);
-
-        let (env, body) = Draft::new(TRIGGER_KIND, json!({"schedule": "watch", "by": "operator"}))
-            .id("trigger-registered")
-            .stamp("operator", &clock);
-        let msg = Message {
-            env,
-            body,
-            place: hub::Place::new("REQ", 1),
-        };
-        assert_eq!(unit.request(&ctx, &msg).await.state, State::Accepted);
+        assert_eq!(
+            fixture.trigger("watch", "trigger-registered").await.state,
+            State::Accepted
+        );
         let name = TimerName::new("watch").unwrap();
         assert!(
-            trigger_accepted(&reader, &name, "trigger-registered")
+            trigger_accepted(&fixture.reader, &name, "trigger-registered")
                 .await
                 .unwrap()
         );
-        assert_eq!(schedule_get(&reader, &name).await.unwrap().unwrap().seq, 0);
+        let state = schedule_get(&fixture.reader, &name).await.unwrap().unwrap();
+        assert_eq!(state.seq, 0);
     }
 
     #[tokio::test]
