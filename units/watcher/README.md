@@ -5,6 +5,7 @@ for what is stuck and publishes `evt.watcher.stall`. It never acts on a stall an
 no limit in its code.
 
 - **Provides:** `evt.watcher.stall.v2`, `evt.watcher.stall.v4` and `evt.watcher.stall.v6`.
+  It writes every stall as v6. v2 and v4 stay for the events that the hub still holds.
 - **Consumes:** `evt.bridge.turn.v2` and `.v3`, `evt.scheduler.tick.v1`, `doc.scheduler.heartbeat.v1`, `doc.rules.v2`,
   `doc.state.task.v1`, `doc.state.pr.v1`, `doc.state.seat.v2`, `doc.state.host.v1`,
   `doc.state.host.v2`, `doc.state.unit.v1`, `doc.deploy.host.v1`, `doc.tester.resources.v1`.
@@ -65,7 +66,7 @@ override requests. Removing a setting from valid rules restores its default.
 
 ## Stopped event readers
 
-Deploy State (#7003) and Notifier (#7004) with v4 support before setting
+Deploy State (#7003) and Notifier (#7004) with v6 support before setting
 `stall_limits.reader_stopped` in `doc.rules.v2`. That setting enables the check.
 Owner notifications also require a matching Notifier urgent rule.
 
@@ -198,7 +199,7 @@ Copied and adapted from v2 at `main` `96f595fd`:
 
 | v2 path | v3 path | Change |
 | --- | --- | --- |
-| `crates/build-client/src/fleet_health.rs`, `crates/build-client/src/fleet_health/priority.rs` | `src/fleet_health.rs` | Pure evaluator takes `HealthLimits` from `doc.rules.v2` (no constants in code); reads `doc.state.*`; `Finding` converts to `evt.watcher.stall.v2`. |
+| `crates/build-client/src/fleet_health.rs`, `crates/build-client/src/fleet_health/priority.rs` | `src/fleet_health.rs` | Pure evaluator takes `HealthLimits` from `doc.rules.v2` (no constants in code); reads `doc.state.*`; `Finding` converts to `evt.watcher.stall.v6`. |
 | `crates/gh/src/coord/fleet_health.rs` | `src/ledger.rs`, `src/service.rs` | Tick loop and write-before-publish incident ledger (`doc.watcher.ledger`) move; an event that is not confirmed is kept whole (#5959); controller notes go to coordinator. |
 | `crates/gh/src/fleet_priority.rs` | `src/fleet_health.rs` (`priority_join`, `snapshot_from_state`) | Reads open priority tasks and handoff times from `doc.state.task.*` and holds from `doc.rules.v2`. |
 | `crates/gh/src/coord/idle.rs` | `src/checks.rs` (`idle`) | Standing-seat idle tracking moves; notes become `dispatch_idle` stalls; v3 worker stalls (`unbound_work`, `bound_after_task`, `handover_open`, `round_end_owed`) added per `#2445`. |
