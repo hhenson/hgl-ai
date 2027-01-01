@@ -107,6 +107,11 @@ async fn ask(p: &mut Player, service: &mut Running, contract: &str, request: &Va
     answer(p, service, request, before, place).await
 }
 
+/// The reply of a `fresh` that is done: it names what it set aside.
+fn fresh_done() -> Reply {
+    Reply::value(json!({"set_aside": ["reuse"]}))
+}
+
 async fn answer(
     p: &Player,
     service: &mut Running,
@@ -421,7 +426,7 @@ async fn committed_fresh_survives_failed_creation_in_service_and_recovery() {
         let key = format!("doc.tester.run.{id}");
         p.hub.cut(&key, 0);
         let reply = ask(&mut p, &mut service, "override.tester.v2", &ov).await;
-        assert_eq!(reply, Reply::done());
+        assert_eq!(reply, fresh_done());
         let changes = events(&p, "evt.tester.override");
         assert_eq!(changes[1].body["after"]["id"], id);
         assert_eq!(

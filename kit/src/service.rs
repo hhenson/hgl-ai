@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 
 use crate::clock::{Clock, UtcClock, utc_stamp, whole_second_up};
@@ -2948,12 +2948,15 @@ fn unread(e: HubError) -> Result<Option<Reply>> {
     }
 }
 
+/// The answer that `record` gives, also when it is asked again. Done, it names what the
+/// way set aside, as the record does.
 fn answer_of(record: &Record) -> Reply {
     match record.outcome {
         Outcome::Refused => {
             Reply::refused(record.refusal.clone().unwrap_or_default()).with_reason()
         }
-        Outcome::Done => Reply::done(),
+        Outcome::Done if record.changed.set_aside.is_empty() => Reply::done(),
+        Outcome::Done => Reply::value(json!({ "set_aside": record.changed.set_aside })),
     }
 }
 

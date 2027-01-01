@@ -26,7 +26,7 @@ async fn an_event_published_again_a_day_later_gives_no_second_run_and_fresh_stil
     ov["env"]["until"] = utc_stamp(now + lifetime).into();
     ov["body"]["item"]["id"] = t.first.clone();
     let reply = ask(&mut t.p, &mut t.service, "override.tester.v2", &ov).await;
-    assert_eq!(reply, Reply::done());
+    assert_eq!(reply, fresh_done());
     t.w.drained().await;
     t.p.clock.advance(day);
     t.built["env"]["time"] = utc_stamp(t.p.clock.now()).into();

@@ -74,7 +74,7 @@ async fn fresh_is_not_refused_for_a_flag_written_before_it() {
     }
     p.clock.advance(chrono::Duration::seconds(1));
     let reply = answer(&p, &mut service, &ov, before, place).await;
-    assert_eq!(reply, Reply::done());
+    assert_eq!(reply, fresh_done());
     assert!(cut.competed());
     w.drained().await;
     let old = h.doc_get(&name).await.unwrap().unwrap().value;
