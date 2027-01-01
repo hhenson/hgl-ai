@@ -133,14 +133,24 @@ impl SeatRt {
 
 impl Bridge {
     pub(super) async fn beat_seats(&mut self, bus: &Bus) -> Result<()> {
-        for name in self.seats.keys().cloned().collect::<Vec<_>>() {
-            let seat = self.seats.get_mut(&name).context("no seat")?;
-            let was_held = seat.held.is_some();
-            if !seat.look_again(bus).await? {
-                self.let_go(&name).await;
-            } else if let Err(error) = seat.on_beat(bus, was_held).await {
-                seat.failed(bus, error).await?;
-            }
+        // Each seat owns its documents. Keep its steps in order, but
+        // don't add the latency of every other seat to its renewal.
+        let mut passes = Vec::with_capacity(self.seats.len());
+        for (name, seat) in &mut self.seats {
+            passes.push(async move {
+                let was_held = seat.held.is_some();
+                if !seat.look_again(bus).await? {
+                    return Ok::<_, anyhow::Error>(Some(name.clone()));
+                }
+                if let Err(error) = seat.on_beat(bus, was_held).await {
+                    seat.failed(bus, error).await?;
+                }
+                Ok(None)
+            });
+        }
+        let released = futures::future::try_join_all(passes).await?;
+        for name in released.into_iter().flatten() {
+            self.let_go(&name).await;
         }
         Ok(())
     }

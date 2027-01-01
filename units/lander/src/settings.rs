@@ -85,6 +85,8 @@ pub struct Figures {
     pub retry_seconds: u32,
     /// The longest wait between two looks at an open ask.
     pub recheck_seconds: u32,
+    /// How long stale evidence may block a landing before health warns.
+    pub not_ready_seconds: u32,
     /// How long a builder has to answer a gate request.
     pub ask_seconds: u32,
     /// Maximum number of repository rounds running together.
@@ -181,6 +183,7 @@ impl Default for Figures {
             retry_seconds: 30,
             refusal_retry_seconds: 3,
             recheck_seconds: 60,
+            not_ready_seconds: 900,
             ask_seconds: 30,
             repository_rounds: 4,
             gates_ahead: 6,
@@ -276,6 +279,7 @@ impl Figures {
             ("retry_seconds", self.retry_seconds),
             ("refusal_retry_seconds", self.refusal_retry_seconds),
             ("recheck_seconds", self.recheck_seconds),
+            ("not_ready_seconds", self.not_ready_seconds),
             ("ask_seconds", self.ask_seconds),
             ("repository_rounds", self.repository_rounds),
             ("gates_ahead", self.gates_ahead),
@@ -381,7 +385,7 @@ impl Figures {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
              refusal_retry_seconds {}, \
-             recheck_seconds {}, ask_seconds {}, repository_rounds {}, gates_ahead {}, batch {}, trains {}, red_builds {}, \
+             recheck_seconds {}, not_ready_seconds {}, ask_seconds {}, repository_rounds {}, gates_ahead {}, batch {}, trains {}, red_builds {}, \
              recipe_min_others {}, recipe_max_trains {}, train_recheck_seconds {}, stack_ahead {}, \
              risk_seconds {}, \
              git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, \
@@ -399,6 +403,7 @@ impl Figures {
             self.retry_seconds,
             self.refusal_retry_seconds,
             self.recheck_seconds,
+            self.not_ready_seconds,
             self.ask_seconds,
             self.repository_rounds,
             self.gates_ahead,
@@ -1064,6 +1069,7 @@ mod tests {
             "override_judge_seconds=0",
             "override_late_seconds=59",
             "overdue_seconds=0",
+            "not_ready_seconds=0",
             "override_request_seconds=0",
             "attempts_counted=100000",
             "attempts_counted=200\nattempts_reason_chars=100000",

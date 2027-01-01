@@ -167,6 +167,7 @@ impl Lander {
     async fn rounds(&self, name: String, rounds: &Rounds, repo: &Repo) {
         let mut news = repo.news.subscribe();
         let mut lane = Lane::new(name);
+        let mut warned = BTreeSet::<String>::new();
         loop {
             let permit = rounds.enter(&self.settings).await;
             news.borrow_and_update();
@@ -183,6 +184,18 @@ impl Lander {
                 result
             };
             let figures = self.settings.current().figures;
+            // Give each PR its own health entry and room for its reason.
+            let alarms = lane.stale_evidence(self.now(), figures.not_ready_seconds);
+            for key in &warned {
+                if !alarms.contains_key(key) {
+                    self.note(key, None);
+                }
+            }
+            warned.clear();
+            for (key, why) in alarms {
+                self.note(&key, Some(why));
+                warned.insert(key);
+            }
             let retry = lane.retry_delay(&figures);
             let (wait, why) = match result {
                 Ok((true, _)) => continue,

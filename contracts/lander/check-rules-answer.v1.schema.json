@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The reply.v1 body for req.lander.check-rules. A part, each example is the body alone. Echo the request id. Done means the comparison returned results, even when it found faults. Refuse with a reason when the comparison as a whole is unavailable. See contracts/README.md, Checking landing rules.",
+  "$ref": "../common/reply.v1.schema.json",
+  "oneOf": [
+    {
+      "properties": {
+        "state": {"const": "refused"},
+        "value": {"enum": []}
+      }
+    },
+    {
+      "required": ["value"],
+      "properties": {
+        "state": {"const": "done"},
+        "value": {
+          "type": "object",
+          "required": ["scope", "repositories"],
+          "properties": {
+            "scope": {
+              "description": "Affected repositories established by the active Lander before checking plans, including inherited settings. List each once. Send [] when none are affected. Refuse if unknown.",
+              "type": "array",
+              "items": {"$ref": "../common/envelope.v1.schema.json#/properties/about/properties/repo"}
+            },
+            "repositories": {
+              "description": "Exactly one result for each name in scope and no others, including passes and unavailable checks. Rules checks this equality by name.",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["repo", "existing", "introduced", "resolved", "unavailable"],
+                "properties": {
+                  "repo": {"$ref": "#/oneOf/1/properties/value/properties/scope/items"},
+                  "existing": {
+                    "description": "Faults on both sides. Give a human reason per fault, naming the setting, any inherited value and the failed requirement.",
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1}
+                  },
+                  "introduced": {
+                    "description": "Reasons for faults only in proposed.",
+                    "$ref": "#/oneOf/1/properties/value/properties/repositories/items/properties/existing"
+                  },
+                  "resolved": {
+                    "description": "Reasons for faults only in current.",
+                    "$ref": "#/oneOf/1/properties/value/properties/repositories/items/properties/existing"
+                  },
+                  "unavailable": {
+                    "description": "Checks that could not be compared and why. Any entry means the result is incomplete.",
+                    "$ref": "#/oneOf/1/properties/value/properties/repositories/items/properties/existing"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

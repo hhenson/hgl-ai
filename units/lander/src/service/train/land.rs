@@ -95,7 +95,7 @@ impl Lander {
                 let journal = self.journal(&mut slot, repo, &s.figures).await?;
                 journal.proving(remote, &gate, &member.staged).await?
             };
-            let proof = if work.stack {
+            let proof = if work.stack.is_some() {
                 proving.wait(&gate).await?
             } else {
                 match proving.train(&gate).await {
@@ -142,7 +142,7 @@ impl Lander {
             Ok((place, turns))
         };
         *r.heard.lock().expect("heard") = Some(Vec::new());
-        let stack = work.stack;
+        let stack = work.stack.is_some();
         let allowed = || {
             ensure!(
                 s.write_v5 == self.settings.for_repo(repo).write_v5,
