@@ -1276,3 +1276,73 @@ async fn reopening_with_invalid_rules_restores_only_the_reopened_timeline() {
     );
     assert!(c.hub.doc_get(other).await.unwrap().is_none());
 }
+
+/// The documents, without the index, the saved pictures and the service's own.
+async fn documents(c: &Ctx) -> BTreeMap<String, Value> {
+    let docs = c.hub.doc_list("doc.state.", 8).await.unwrap();
+    let apart = |name: &str| {
+        let own = ["event.", "picture.", "alive."];
+        own.iter()
+            .any(|of| name["doc.state.".len()..].starts_with(of))
+    };
+    let docs = docs.into_iter().filter(|doc| !apart(&doc.name));
+    docs.map(|doc| (doc.name, doc.value)).collect()
+}
+
+// `near` decides which events a full read folds with no document of a task.
+#[tokio::test]
+async fn a_full_read_gives_what_event_by_event_gives() {
+    let (_, live) = context();
+    let p = Projector::default();
+    let examples = example_events(|name| name.starts_with("evt."));
+    let examples: Vec<_> = examples.map(|(_, m)| m.to_json()).collect();
+    // These fill parts of a timeline and of a thread that then gets shorter.
+    let large = (1..=5).flat_map(|n| [whole::dropped_note(n), whole::comment(n)]);
+    let mut shorter = whole::comment(4);
+    shorter["body"]["body"] = json!("b");
+    let events = examples.iter().cloned().chain(large).chain([shorter]);
+    let events = events.chain(examples.iter().cloned()).chain([issue(9_001)]);
+    for (seq, event) in (1..).zip(events) {
+        p.handle(&live, &msg(event, seq)).await;
+    }
+    let index = live.hub.doc_list("doc.state.event.", 8).await.unwrap();
+    assert!(index.len() > 100, "{}", index.len());
+    let docs = documents(&live).await;
+    let mut pictures = Vec::new();
+    for near in [1, 40, 1_000_000] {
+        let (bus, c) = context();
+        let rules = json!({"timeline_kept":"9999d","state":{"near":near}});
+        let of_rules = bus.connect("rules");
+        of_rules.doc_create("doc.rules.rules", rules).await.unwrap();
+        for doc in index.iter().filter(|d| !d.name.ends_with(".writer")) {
+            c.hub
+                .doc_create(&doc.name, doc.value.clone())
+                .await
+                .unwrap();
+        }
+        let p = Projector::saving_as("whole", 1);
+        let running = hgl_ai_state::start_with(c.hub.clone(), p).await.unwrap();
+        running.stop().await.unwrap();
+        let found = documents(&c).await;
+        for (key, doc) in &docs {
+            assert_eq!(found.get(key), Some(doc), "{near}: {key}");
+        }
+        let more: Vec<_> = found
+            .keys()
+            .filter(|key| !docs.contains_key(*key))
+            .collect();
+        assert!(more.is_empty(), "{near}: {more:?}");
+        let head = c.hub.doc_get("doc.state.picture.head.whole").await;
+        let mut picture = head.unwrap().unwrap().value["sections"].take();
+        // `near` also decides how many copies for late links there are.
+        let sections = picture.as_array_mut().unwrap();
+        sections
+            .retain(|s| s["name"] != "docs" && !s["name"].as_str().unwrap().starts_with("point/"));
+        pictures.push(picture);
+    }
+    assert!(docs.contains_key("doc.state.timeline.demo.20.3"));
+    assert!(docs.contains_key("doc.state.thread.demo.17.2"));
+    // A part is named by its digest.
+    assert_eq!(pictures[0], pictures[2]);
+    assert_eq!(pictures[1], pictures[2]);
+}
