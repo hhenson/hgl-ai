@@ -349,10 +349,9 @@ impl Choice {
     }
 
     /// The unit and the platform for what is `named`. Where that is nothing, it names each
-    /// build step of the platform, so that each that its `on` allows runs whatever its `paths`
-    /// say. The builder also takes an implementor's `iterate` request where `steps` and `test`
-    /// are absent, and can then leave out a step for its `paths`. It refuses
-    /// an empty list, so none is sent. `file` reads a path of the repository.
+    /// build step of the platform, and the builder runs those that their `on` allows. It runs the
+    /// same ones for an implementor's `iterate` request where `steps` and `test` are absent. It
+    /// refuses an empty list, so none is sent. `file` reads a path of the repository.
     fn trial_of(
         &self,
         units: bool,
