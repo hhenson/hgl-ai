@@ -67,6 +67,14 @@ impl Drop for States {
 }
 
 impl States {
+    /// Only a successfully recorded empty change set lets a retry skip
+    /// this prerequisite. A missing or unreadable workspace proves nothing.
+    pub fn unchanged(&self, step: &str) -> bool {
+        let finished = self.finished.lock().unwrap();
+        matches!(finished.get(step).map(Arc::as_ref), Some(Ok(c))
+            if c.written.is_empty() && c.removed.is_empty())
+    }
+
     pub fn attempt(&self, ws: &Workspace, step: &StepSpec, cancel: &Cancel) -> Result<Workspace> {
         let scratch = Path::new(step.scratch.as_ref().ok_or(ErrorKind::InvalidInput)?);
         let root = scratch.with_extension("run");
@@ -135,28 +143,23 @@ impl States {
     }
 
     /// The step has ended. Keep its changes if another step builds on them.
-    pub fn settle(&self, step: &str, keep: bool) -> bool {
+    pub fn settle(&self, step: &str, keep: bool) {
         let Some((root, before)) = self.started.lock().unwrap().remove(step) else {
-            return false;
+            return;
         };
         // A step that builds on this one gets a new home too.
         discard(&home(&root));
         if !keep {
-            discard(&root);
-            return false;
+            return discard(&root);
         }
         let changes = Changes::new(&root, before).map_err(|e| {
             discard(&root);
             e.to_string()
         });
-        let unchanged = changes
-            .as_ref()
-            .is_ok_and(|c| c.written.is_empty() && c.removed.is_empty());
         self.finished
             .lock()
             .unwrap()
             .insert(step.into(), Arc::new(changes));
-        unchanged
     }
 }
 
@@ -600,20 +603,23 @@ mod tests {
         let generate = |run: &Run| {
             let ws = run.attempt(0, "generate", &[]);
             fs::write(Path::new(&ws.src).join("data/one"), "generated").unwrap();
-            run.states.settle("generate", true)
+            run.states.settle("generate", true);
         };
         let first = Run::new();
-        let written = generate(&first);
+        assert!(!first.states.unchanged("generate"));
+        generate(&first);
         let check = first.attempt(1, "check", &["generate"]);
         assert_eq!(read(&check, "data/one").as_deref(), Some("generated"));
-        let clean = first.states.settle("check", true);
-        drop(first);
+        first.states.settle("check", true);
+        assert!(!first.states.unchanged("generate"));
+        assert!(first.states.unchanged("check"));
         let prior = Resume::from_run(&serde_json::json!({"id":"first","steps":[
-            {"name":"generate","status":"pass","unchanged":written},
-            {"name":"check","status":"pass","unchanged":clean},
+            {"name":"generate","status":"pass","unchanged":first.states.unchanged("generate")},
+            {"name":"check","status":"pass","unchanged":first.states.unchanged("check")},
             {"name":"consume","status":"not-run"}
         ]}))
         .unwrap();
+        drop(first);
         let opts = driver::Options {
             resume: Some(prior),
             ..Default::default()
@@ -626,7 +632,8 @@ mod tests {
         }
         let recheck = retry.attempt(1, "check", &["generate"]);
         assert_eq!(read(&recheck, "data/one").as_deref(), Some("generated"));
-        assert!(retry.states.settle("check", true));
+        retry.states.settle("check", true);
+        assert!(retry.states.unchanged("check"));
         let consumer = retry.attempt(2, "consume", &["generate", "check"]);
         assert_eq!(read(&consumer, "data/one").as_deref(), Some("generated"));
     }
