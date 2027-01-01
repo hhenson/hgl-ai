@@ -657,7 +657,7 @@ readers. Enable the v5 lander writer only after those readers are live
 everywhere. Activate rows
 with a `land` step only after both deployments. Once any such row
 can apply to a repository, refuse every other mark with `by: rules` there
-(v1, v2, v4, v6, v7 and v8). Existing override and fence paths retain their
+(v1, v2, v4, v6, v7, v8 and v9). Existing override and fence paths retain their
 own checks. For rollback, remove those
 land steps through the rules first, then disable v5 writes. Retain v5
 readers while saved attempts or reachable marks can still name v5.
@@ -1001,7 +1001,8 @@ when it is empty. In order:
 
 ## Scoped landing marks
 
-These rules are part of `landing-attempt.v6`, `landing-attempt.v7` and `landing-attempt.v8`
+These rules are part of `landing-attempt.v6`, `landing-attempt.v7`,
+`landing-attempt.v8` and `landing-attempt.v9`
 (#6844). Version 5 uses the last check and refusal format below, with
 the evidence requirements under Flow landing marks above.
 Dispatch by `v` alone. Refuse unknown versions. For v1 through v4 every
@@ -1014,11 +1015,12 @@ later matching message still refuses the push, even with extra scope fields.
 | v7 `waiver` | v3 gate waiver, including the waiver document and remaining proof |
 | v7 `units` | v4 unit gate, including trains of one |
 | v8 | v7 repository or units train with Compile group gates below |
+| v9 `repository` | v7 repository checks with exactly one member (#7149) |
 
 Check eligibility against protected settings. Refuse a downgrade, a mixed
 mode or a missing proof. Keep v1 fences and individual overrides.
 Each mark binds the destination `land.repo`. For v6 take `issue` and `pr`
-from `land`, for v7 and v8 from **each** ordered member. The writer copies the
+from `land`, for v7 through v9 from **each** ordered member. The writer copies the
 task used for judgement, including the PR fallback when no task was named.
 The receiver checks the repository against the destination and the members
 against the locked PRs and merge chain. Compare repository names without
@@ -1026,6 +1028,40 @@ regard to ASCII case when checking the destination, reconciling names
 within a turn and comparing the turn with every member. Require complete,
 unambiguous scopes consistent with all available evidence. Refuse duplicate PRs.
 The Forge facts list `issues` cannot supply a missing task.
+
+### Repository group of one
+
+With `write_scoped` enabled, write v9 for a rules train of exactly one
+member with a full repository gate and no build compiled ahead. Keep v6
+for eligible individual landings and v7 `repository` for eligible groups
+of two or more. Keep the existing marks for stacks and other gates.
+
+Apply all v7 `repository` checks except the member count. The reader
+must count exactly one. Verify train eligibility, repository-only targets
+and effective `group_proof` of `full` from protected settings and bound
+rules. Refuse a flow land step, a kept compile or a missing release pass.
+
+1. Under the v2 locks verify the member's task against the exact risk
+   record for the locked PR and head. Check its review, visit and facts.
+   Require the v2 batch subject, parents `[base, head]` in that order
+   and the clean merge tree. Require `base` to be old main, `tip` to be
+   the member's merge and new main, and `tree` to be its tree.
+2. Derive all required repository platforms independently. For each,
+   prove a passing gate build and release run from the bound records.
+   Both must name `tip` as head, `base` as base_sha and the exact tree.
+   Any checkout_sha must equal `tip`. Check the build comparison against
+   `base`, the plan, results, artifact and originals behind reuse as for
+   v7. Producers alone cannot cover a platform. Refuse missing or extra
+   work. A gate on the PR head fails even with the same tree.
+3. Apply Evidence and Last check below. In v9 `ok/one-member.json`, a
+   later turn for demo issue 7 or PR 12 refuses both refs. A turn proved
+   unrelated under step 3 of Last check passes. Apply step 4 to receipts,
+   Ready and build events too.
+
+Follow Rollout and recovery below for v9 even where earlier scoped
+writes are enabled. After success publish one landed event with
+`previous_main` equal to `base` and both `merge_commit` and
+`resulting_main` equal to `tip`. Omit `train_remaining`.
 
 ### Evidence
 
@@ -1075,7 +1111,7 @@ last. Any failure refuses both refs.
    prove nothing. Pass only if every named (repository, number) differs
    from **both** the task and PR of **every** member in that repository.
    A relevant reviewer turn alone refuses, even before a withdrawal receipt.
-4. For any other bound event of a v5, v6, v7 or v8 attempt apply the rule in
+4. For any other bound event of a v5, v6, v7, v8 or v9 attempt apply the rule in
    `units/forge/README.md`, Later events (#7131). Anything uncertain refuses.
    An event that names an issue or a PR must give its repository in the
    envelope's `about`. A repository in the body alone is not enough. The body
@@ -1097,7 +1133,7 @@ The receipt at 4105 is one for a member, such as PR 12. A later receipt or
 `evt.forge.issue` that passes step 4 does not refuse the push.
 
 Use the line prefix `hgl-refused-v2 ` for refusals of recognized v5, v6,
-v7 and v8 attempts with a readable nonce. Report the first blocking EVT message
+v7, v8 and v9 attempts with a readable nonce. Report the first blocking EVT message
 in sequence order, skipping only events that pass by steps 3 and 4. Omit
 `hub` for a gap, unreadable place or lost stream. Keep `hgl-refused ` and
 `receiver-refusal.v1` for earlier marks and unreadable attempts. In v1
