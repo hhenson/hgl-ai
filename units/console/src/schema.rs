@@ -73,6 +73,10 @@ pub(crate) fn of(id: &str) -> &'static Value {
 pub fn accepts(id: &str, v: &Value) -> bool {
     FILES.get(id).is_some_and(|s| check(s, s, v, 0))
 }
+pub(crate) fn accepts_at(id: &str, reference: &str, value: &Value) -> bool {
+    resolve(of(id), reference).is_some_and(|(root, target)| check(root, target, value, 0))
+}
+
 fn of_type(t: &Value, v: &Value) -> bool {
     match t.as_str() {
         Some("object") => v.is_object(),

@@ -358,21 +358,22 @@ impl Handling<'_> {
             return WayOutcome::Refused(why);
         }
         let tuning = self.tuning.get();
-        let mut last = String::new();
+        let mut last = None;
         // Kept here too, for when the row that names it cannot be saved.
         let mut voided = None;
         for _ in 0..tuning.step_tries {
             self.reading.end();
             match Box::pin(self.try_step(hub, &req.env.id, &ask, &mut voided)).await {
                 Ok(answer) => return answer,
-                Err(e) => last = e.to_string(),
+                Err(e) => last = Some(e),
             }
         }
+        let last = last.unwrap_or_else(|| anyhow::anyhow!("no try"));
         if ask.land.is_some() || ask.closes {
             return WayOutcome::Refused(format!(
                 "no outcome after {} tries: {}",
                 tuning.step_tries,
-                single_line(&last, tuning.escalation_bytes),
+                single_line(&last.to_string(), tuning.escalation_bytes),
             ));
         }
         // Even the last try can save a refusal and then fail to publish
@@ -448,10 +449,18 @@ impl Handling<'_> {
     }
 
     /// What is said of a step whose outcome is not known after its tries.
-    pub(super) async fn no_outcome(&self, hub: &dyn Hub, task: &Task, mut last: String) -> String {
+    pub(super) async fn no_outcome(
+        &self,
+        hub: &dyn Hub,
+        task: &Task,
+        error: anyhow::Error,
+    ) -> String {
         let tuning = self.tuning.get();
         // For the health check alone: the entry is there since before the bind.
-        if let Err(e) = again::silent(&STEP, hub, task).await {
+        let mut last = error.to_string();
+        let reason =
+            (!error.is::<Unanswered>()).then(|| single_line(&last, tuning.step_reason_bytes));
+        if let Err(e) = again::step_error(hub, task, reason).await {
             last = format!("{last}; {e}");
         }
         let Task { repo, issue } = task;
@@ -550,6 +559,11 @@ impl Handling<'_> {
             Some(rev) if open => match self.resume(hub, &mut j, rev, Some(trigger)).await {
                 Ok((_, rev)) => {
                     self.park(hub, &mut j, rev).await?;
+                }
+                Err(e) if !e.is::<Unanswered>() => {
+                    let reason = single_line(&e.to_string(), tuning.step_reason_bytes);
+                    return again::failed_step(hub, task, rev, trigger, self.step_due(hub), reason)
+                        .await;
                 }
                 Err(_) => {
                     let later = Later::Unanswered(self.step_due(hub));

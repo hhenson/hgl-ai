@@ -256,9 +256,11 @@ impl Lander {
             let may_join = judged.standing.can_join()
                 && (reviews.before_gate.contains(&ask.request)
                     || judged.standing.review_wait().is_none());
-            if !waiting && (alone || may_join) {
-                reviews.release(&ask.request);
-            }
+            reviews.reconsider(
+                &ask.request,
+                root.risk_complete,
+                !waiting && (alone || may_join),
+            );
             // No gate starts a review timer here. Exclude a waiting root
             // immediately, together with every ask that could carry it.
             if waiting && reviews.hold_before_gate(&ask.request) {
@@ -283,7 +285,9 @@ impl Lander {
                 }
             }
             if reviews.excluded.contains_key(&ask.request) {
-                let why = if lane.flow_destination {
+                let why = if let Some(reason) = reviews.risk_reason(&ask.request) {
+                    reason
+                } else if lane.flow_destination {
                     "waiting for landing proofs on this change or a predecessor"
                 } else {
                     "waiting for review after the green train timed out"
@@ -718,7 +722,8 @@ impl Lander {
         if let Some(first) = train.members.first() {
             let remote = lane.remotes.as_ref().context("no Git remotes")?;
             ensure!(
-                remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() == Some(&first.main),
+                remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref()
+                    == Some(&first.staged.main),
                 "main moved during train formation"
             );
         }
@@ -1115,7 +1120,7 @@ impl Lander {
             let body = judged.status(ask, place)?;
             if lane.told.get(&ask.request) != Some(&body) {
                 if let Some(note) = train.notes.get(&ask.pr) {
-                    tracing::info!(repo=%ask.repo,pr=ask.pr,position=?train.members.iter().position(|m|m.pr==ask.pr).map(|i|i+1),work=%note,"stack progress");
+                    tracing::info!(repo=%ask.repo,pr=ask.pr,position=?train.members.iter().position(|m|m.staged.pr==ask.pr).map(|i|i+1),work=%note,"stack progress");
                 }
                 self.tell(ask, &body).await?;
                 lane.told.insert(ask.request.clone(), body);

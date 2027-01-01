@@ -54,6 +54,8 @@ fn main() -> ExitCode {
             // SAFETY: still in single-threaded startup.
             unsafe { hgl_ai_kit::service::take_socket() };
             assert!(std::env::var_os("NOTIFY_SOCKET").is_none());
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            raising_the_soft_limit_preserves_the_hard_limit_and_is_idempotent();
             return ExitCode::SUCCESS;
         }
         _ => {}
@@ -96,4 +98,29 @@ fn main() -> ExitCode {
     assert!(interrupted.status.success(), "{interrupted:?}");
     assert!(interrupted.stderr.is_empty());
     ExitCode::SUCCESS
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn raising_the_soft_limit_preserves_the_hard_limit_and_is_idempotent() {
+    use hgl_ai_kit::nofile::{Limits, in_force, limits, raise, set};
+
+    let initial = limits().unwrap();
+    let given = Limits {
+        soft: (initial.soft / 2).min(256),
+        ..initial
+    };
+    set(given).unwrap();
+    assert_eq!(limits().unwrap(), given);
+
+    let raised = raise(given).unwrap().unwrap();
+    let after = limits().unwrap();
+    assert!(raised > given.soft);
+    assert_eq!(after.soft, raised);
+    assert_eq!(after.hard, given.hard);
+    let effective = in_force().unwrap();
+    assert!(effective > given.soft && effective <= raised);
+    assert_eq!(raise(after).unwrap(), None);
+
+    set(given).unwrap();
+    assert_eq!(limits().unwrap(), given);
 }
