@@ -2421,8 +2421,8 @@
         },
         "bucket_alert_every": {
           "type": "string",
-          "pattern": "^\\s*0*[1-9][0-9]*(s|m|h|d)?\\s*$",
-          "description": "Added (hgl-ai#8072): how often a `bucket_size` stall repeats while it holds. Longer than zero. Absent: 1d. No v2 value."
+          "pattern": "^\\s*0*[1-9][0-9]{0,6}(s|m|h|d)?\\s*$",
+          "description": "Added (hgl-ai#8072): how often a `bucket_size` stall repeats while it holds. Longer than zero, and at most seven digits after leading zeros, so that every reader can hold it. Absent: 1d. No v2 value."
         },
         "turns_at_limit": {
           "type": "integer",
