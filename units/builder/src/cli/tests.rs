@@ -717,7 +717,8 @@ async fn a_change_tells_what_its_builds_and_runs_waited_compiled_and_ran() {
         {"name": "compile", "status": "pass", "wall_ms": 20_000, "cpu_ms": 90_000,
             "start_offset_ms": 1000, "admission_wait_ms": 300, "cache": "miss"}
     ]);
-    let mut gate = row(1, "gate", json!({"repo": "demo", "issue": 7, "pr": 9}));
+    // It names its pull request alone.
+    let mut gate = row(1, "gate", json!({"repo": "demo", "pr": 9}));
     gate["issue"] = 9.into();
     gate["slot"] = "warm".into();
     gate["reused"] = json!({"from": id(0), "host": "host-a", "how": "pass"});
@@ -736,6 +737,14 @@ async fn a_change_tells_what_its_builds_and_runs_waited_compiled_and_ran() {
         let name = format!("doc.tester.run.{}", id(n));
         tester.doc_create(&name, run).await.unwrap();
     }
+    // A record of before the steps had their place.
+    let mut old = row(6, "iterate", json!({"repo": "demo", "issue": 11}));
+    old["steps"] = json!([{"name": "fmt", "status": "pass", "wall_ms": 1000}]);
+    let name = format!("{PREFIX}{}", id(6));
+    builder.doc_create(&name, old).await.unwrap();
+    let pull = json!({"repo": "demo", "number": 9, "task": {"repo": "demo", "issue": 7}});
+    let state = hub.connect("state");
+    state.doc_create("doc.state.pr.demo.9", pull).await.unwrap();
     let change = async |of: &str| client(&op, "change", &[of.to_owned()], None).await.unwrap();
 
     let done = change("demo#7").await;
@@ -746,7 +755,8 @@ async fn a_change_tells_what_its_builds_and_runs_waited_compiled_and_ran() {
     assert_eq!(first["total_ms"], 60_000);
     assert_eq!(first["waited_ms"], 39_000);
     assert_eq!(first["compiled_ms"], 20_000);
-    assert_eq!(first["ran_ms"], 1000);
+    assert_eq!(first["ran_ms"], 0);
+    assert_eq!(first["unknown_ms"], 1000);
     assert_eq!(
         first["steps"][1],
         json!({"name": "compile", "status": "pass", "did": "compiled", "wall_ms": 20_000,
@@ -763,12 +773,20 @@ async fn a_change_tells_what_its_builds_and_runs_waited_compiled_and_ran() {
     assert!(second.get("tree").is_none());
     assert_eq!(
         done.value["sum"],
-        json!({"total_ms": 176_000, "waited_ms": 148_000, "compiled_ms": 20_000,
-            "ran_ms": 8000})
+        json!({
+            "count": 3, "total": {"count": 3, "ms": 176_000},
+            "waited": {"count": 3, "ms": 148_000}, "compiled": {"count": 3, "ms": 20_000},
+            "ran": {"count": 3, "ms": 7000}, "unknown": {"count": 3, "ms": 1000}
+        })
     );
-    assert!(done.text.starts_with(
-        "demo#7: builds 2, test runs 1; in sum waited 2m28s, compiled 20s, ran 8.0s\n"
-    ));
+    assert!(
+        done.text.starts_with(
+            "demo#7: builds 2, test runs 1; in sum waited 2m28s, compiled 20s, ran 7.0s, \
+             unknown 1.0s\n"
+        ),
+        "{}",
+        done.text
+    );
     assert!(done.text.contains("build ready kit"), "{}", done.text);
     assert!(done.text.contains("test ready kit"), "{}", done.text);
 
@@ -776,10 +794,19 @@ async fn a_change_tells_what_its_builds_and_runs_waited_compiled_and_ran() {
     assert_eq!(change("demo#9").await.value["builds"], *builds);
     assert_eq!(change("demo#70").await.text, "no builds of demo#70\n");
 
+    // What no record tells is no zero.
+    let untold = change("demo#11").await;
+    assert_eq!(untold.value["sum"]["compiled"], json!({"count": 0}));
+    assert!(
+        untold.text.contains("compiled - (0 of 1 tell it)"),
+        "{}",
+        untold.text
+    );
+
     // `speed` splits its builds the same way, and a reused one is none of them.
     let speed = client(&op, "speed", &["--limit=9".to_owned()], None).await;
     let group = &speed.unwrap().value["demo/kit/linux-x86_64"];
-    assert_eq!(group["count"], 2);
+    assert_eq!(group["count"], 3);
     let compiled = json!({"count": 2, "median_ms": 10_000.0, "p90_ms": 20_000});
     assert_eq!(group["compiled"], compiled);
 }

@@ -80,24 +80,30 @@ for before an artifact counts as not taken.
 passed builds that were neither reused, replaced nor run with `without`, taking the N
 newest by the time in the ID when `--limit` is given; a bad value, a repeated flag or
 unit, or an unknown option is a usage error. Without `--json`, `speed` prints a table of
-group (`repo/unit/platform-arch`), count, p50, p90, max duration, what the builds waited,
-compiled and ran (p50/p90 each) and hosts, and
+group (`repo/unit/platform-arch`), count, p50, p90, max duration, the split of their time
+(p50/p90 each) and hosts, and
 `resources [HOST]` shows each host's slots, slots in use, waiting builds (also the landed
 artifacts claimed for it that it has not taken yet), CPUs per
 step, one-minute load, memory pool, rules revision and status. `--json` includes
 the full figures and refusal details.
 `change REPO#N` reports each build of a task or its pull request, and each test run of
-those builds but the nightly ones: total, waited, compiled and ran, a `cold` or `warm` tree,
-and of each step the wall and processor time and the wait at the step pool (#8243).
-`speed` and `change` read the records alone and split the time from the ask to the end:
-- *compiled*: a step runs whose Cargo artifacts were not all fresh or that called the C++
-  compiler through the cache. A step that also tests counts here whole.
-- *ran*: only other steps run. Steps side by side count once.
+those builds but the nightly ones: the split of its time, a `cold` or `warm` tree, and of
+each step the wall and processor time and the wait at the step pool (#8243). N is either
+number: `doc.state.pr` ties the two.
+`speed` and `change` read the records alone. Each moment from the ask to the end counts
+once, under the first that holds:
+- *compiled*: a step runs that built a Cargo artifact or called the C++ compiler.
+- *unknown*: a step runs, and its record does not tell. It compiled and tested in one, had
+  only hits of the C++ cache, or reports neither artifacts nor tests, as a format check.
+- *ran*: a step runs that tested, or found all its Cargo artifacts fresh.
 - *waited*: no step runs. That is the queue, and also the checkout, the fetch of artifacts
-  and the clean-up, which the record does not tell apart. Stamps have whole seconds.
+  and the clean-up, which the record does not tell apart.
 
-A figure that a record does not give is left out (`-`). A reused result only waited. A gate
-of several pull requests is found under the one that it names. A run has no tree state.
+A record gives no split, but its total, where it lacks the place of a step: an old one, one
+with a step of several attempts or that met a limit, and a run with `times`. Such figures
+are left out (`-`), and a sum or a percentile says how many records it is of. A reused
+result only waited. A gate of several pull requests is found under the one that it names.
+A run has no tree state.
 `status BUILD` prints a human-readable summary of the build (identity, commits, step
 outcomes and any `way_out` command hint) without `--json`, and the full build record
 (including `way_out` and any artifact `files`) with `--json`.

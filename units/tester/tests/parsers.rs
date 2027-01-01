@@ -179,6 +179,43 @@ fn a_should_panic_failure_keeps_its_message() {
     assert!(at(&log, wrong.start, wrong.end).starts_with("---- wrong_text stdout ----"));
 }
 
+/// hgl-ai#8089: libtest's `--report-time` puts the time behind the result.
+#[test]
+fn cargo_tests_with_and_without_a_time() {
+    let log = b"test a::plain ... ok\n\
+        test a::timed ... ok <1.234s>\n\
+        test b::plain ... FAILED\n\
+        test b::timed ... FAILED <0.005s>\n\
+        test c::named <1s> ... ok\n\
+        test c::both <1s> ... FAILED <12.000s>\n\
+        test c::skipped ... ignored\n\
+        \n\
+        failures:\n\
+        \n\
+        ---- b::timed stdout ----\n\
+        thread 'b::timed' panicked at src/lib.rs:3:5:\n\
+        too slow\n";
+    let p = parse(ParserKind::Cargo, log, None, &Reports { files: vec![] });
+    let t: Vec<_> = p
+        .tests
+        .iter()
+        .map(|t| (t.name.as_str(), t.outcome))
+        .collect();
+    assert_eq!(
+        t,
+        [
+            ("a::plain", Outcome::Pass),
+            ("a::timed", Outcome::Pass),
+            ("b::plain", Outcome::Fail),
+            ("b::timed", Outcome::Fail),
+            ("c::named <1s>", Outcome::Pass),
+            ("c::both <1s>", Outcome::Fail),
+            ("c::skipped", Outcome::Skip),
+        ]
+    );
+    assert_eq!(p.tests[3].message, "too slow\nat src/lib.rs:3:5");
+}
+
 /// A test case with two failures keeps the first one's message.
 #[test]
 fn junit_two_failures_in_one_case() {

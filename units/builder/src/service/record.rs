@@ -222,7 +222,12 @@ pub(super) fn change(r: &Value) -> About {
 /// Every build record, for a command that looks once: one stream with the values. A running
 /// builder has [`Worker::history`].
 pub async fn records(h: &dyn Hub) -> Result<Vec<Value>> {
-    match h.doc_hold(PREFIX).await {
+    documents(h, PREFIX).await
+}
+
+/// The value of every document under `prefix`, as [`records`] reads the builds.
+pub(crate) async fn documents(h: &dyn Hub, prefix: &str) -> Result<Vec<Value>> {
+    match h.doc_hold(prefix).await {
         Ok(held) => {
             let docs = held.newest().await?;
             return Ok(docs.values().map(|doc| doc.value.clone()).collect());
@@ -232,7 +237,7 @@ pub async fn records(h: &dyn Hub) -> Result<Vec<Value>> {
         Err(e) => return Err(e.into()),
     }
     let mut out = Vec::new();
-    for name in h.doc_keys(PREFIX).await? {
+    for name in h.doc_keys(prefix).await? {
         if let Some(d) = h.doc_get(&name).await? {
             out.push(d.value);
         }

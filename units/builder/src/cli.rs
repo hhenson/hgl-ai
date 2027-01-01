@@ -1452,8 +1452,8 @@ pub(crate) async fn client(
                     median_ms: stats.median_ms,
                     p90_ms: stats.p90_ms,
                     max_ms: stats.max_ms,
-                    parts: [&stats.waited, &stats.compiled, &stats.ran]
-                        .map(|part| part.as_ref().map(|p| (p.median_ms, p.p90_ms))),
+                    parts: [&stats.waited, &stats.compiled, &stats.ran, &stats.unknown]
+                        .map(|part| part.as_ref().map(|p| (p.median_ms, p.p90_ms, p.count))),
                     hosts: stats.hosts.clone(),
                 })
                 .collect();
@@ -1774,6 +1774,8 @@ struct Stats {
     compiled: Option<Part>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ran: Option<Part>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unknown: Option<Part>,
     hosts: BTreeSet<String>,
 }
 /// The median, the 90th percentile and the longest of `times`, which it sorts.
@@ -1797,6 +1799,7 @@ fn summarize(runs: &[(Summary, Split)]) -> Stats {
         waited: part(|s| s.waited_ms),
         compiled: part(|s| s.compiled_ms),
         ran: part(|s| s.ran_ms),
+        unknown: part(|s| s.unknown_ms),
         hosts: runs
             .iter()
             .map(|(r, _)| &r.host)
