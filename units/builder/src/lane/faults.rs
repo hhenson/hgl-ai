@@ -5,15 +5,12 @@ use super::{Landed, Lane, Prepared};
 use crate::driver::known::Fault;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     fs,
     io::{ErrorKind, Write as _},
     path::PathBuf,
 };
-
-/// The longest message of a finding: escaped, it still fits what an event may show.
-const MESSAGE: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES / 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Met {
@@ -26,20 +23,6 @@ pub(crate) struct Met {
     pub program: Option<Landed>,
     /// All of them, each as an event tells it.
     pub findings: Vec<Value>,
-}
-
-/// A finding as an event tells it.
-fn told(finding: &Value) -> Value {
-    let message = finding["message"].as_str().unwrap_or_default();
-    let mut message = crate::redact::redact(message);
-    while message.len() > MESSAGE {
-        message.pop();
-    }
-    let mut told = json!({"rule":finding["rule"],"file":finding["file"],"message":message});
-    if !finding["line"].is_null() {
-        told["line"] = finding["line"].clone();
-    }
-    told
 }
 
 impl Lane {
@@ -63,7 +46,7 @@ impl Lane {
             main: main.commit.clone(),
             judge: main.judge.clone(),
             program: main.program.clone(),
-            findings: findings.iter().map(told).collect(),
+            findings,
         };
         let met: Vec<_> = faults.into_iter().map(of).collect();
         let path = self.met_file(&job.meta.id);

@@ -80,7 +80,7 @@ If the first run judged nothing or its comparison did not finish, the findings o
 are compared in the same way. The retry and each comparison share the time of one attempt.
 The same holds for a step of the recipe whose whole command is `"$HGL_AI_CHECKS" CHECK ...`
 with plain arguments (#8424). Not compared are the check `change`, a step that does more, and
-one with a `--root` other than the top of the repository. A head that has no commit in common
+one with a `--request` or with a `--root` other than the top of the repository. A head that has no commit in common
 with main has no main to compare with, so there each finding fails its step.
 
 **One alert:** the builder sends `evt.builder.fault` for such a fault, once.
@@ -89,7 +89,7 @@ with main has no main to compare with, so there each finding fails its step.
   not by its line, the commit, the build or the program. `doc.builder.fault.<repo>.<step>`
   holds what was told, so that holds for every build, builder and start.
 - A finding that several steps of a build met is told for one of them: for the built-in check
-  if that met it, and else for the step of the recipe.
+  if that met it, and else for the first step of the recipe by name.
 - The message is redacted and cut at 16 KiB before its key is made. So two findings with the
   same rule and file whose messages differ only after that count as one.
 - An event names only the findings that were not told before. A fault that no build met for

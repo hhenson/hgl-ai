@@ -1625,6 +1625,8 @@ fn only_a_plain_check_of_the_whole_repository_is_a_guard() {
         (" layers --root sub AGENTS.md", "", false),
         (" layers --root=sub AGENTS.md", "", false),
         (" layers --root . --root sub AGENTS.md", "", false),
+        (" units --request tree.json", "", false),
+        (" units --request=tree.json", "", false),
         (" change", "", false),
         ("\tchecks\tchange", "", false),
         (" --json change", "", false),
@@ -1669,6 +1671,19 @@ fn a_finding_is_told_for_one_step_of_a_build() {
         ]
     );
     assert!(main.met.lock().unwrap().is_empty());
+
+    // Two steps of the recipe, in either order of their ends. Their messages differ only
+    // after the cut of what an event tells.
+    let long = |end: &str| {
+        let message = "m ".repeat(1 << 20) + end;
+        serde_json::json!({"rule":"r","file":"f","message":message})
+    };
+    for steps in [["a", "b"], ["b", "a"]] {
+        *main.met.lock().unwrap() = steps.map(|step| fault(step, &[long(step)])).into();
+        let met = main.take_met();
+        let met: Vec<_> = met.iter().map(|fault| fault.step.as_str()).collect();
+        assert_eq!(met, ["a"], "{steps:?}");
+    }
 }
 
 /// A first run that judged nothing, or whose comparison did not finish, leaves the findings
