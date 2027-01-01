@@ -31,7 +31,15 @@ cd "$session" || exit 1
 cat >prompt || exit 1
 echo '{"line":"started","session_id":"played"}'
 
-if [ "$HGL_AI_ROLE" = triage ]; then
+if [ "$HGL_AI_ROLE" = implementor ]; then
+  issue=${HGL_AI_SEAT##*#}
+  # Hold a lock of the test's own from before the ready byte until this process exits.
+  exec 9>"live.$issue"
+  flock -n 9 || exit 1
+  printf x >"ready.$issue" || exit 1
+  read -r go <"go.$issue" || exit 1
+  echo "$go" >"finished.$issue"
+elif [ "$HGL_AI_ROLE" = triage ]; then
   cat .credentials.json >login.out || exit 1
   hgl-ai note send --kind done --body 'Triaged demo.' >/dev/null || exit 1
 else

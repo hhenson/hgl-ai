@@ -62,6 +62,15 @@ impl Launcher {
     pub fn fenced(&self) -> bool {
         self.fenced.load(Ordering::Acquire)
     }
+    pub fn why(&self) -> Option<super::Why> {
+        self.fenced().then_some(super::Why::Unproven)
+    }
+
+    /// An error while no command may start.
+    pub fn check(&self) -> Result<()> {
+        ensure!(!self.fenced(), RECOVERY);
+        Ok(())
+    }
 
     // Windows rolls use side-by-side programs. Pin this one until the
     // last owner finishes, even if the active service changes.

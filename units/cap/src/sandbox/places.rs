@@ -1,6 +1,9 @@
 //! The programs of units that stand in protected places (hgl-ai#7333). `unit_places` in
 //! `[cap]` of the host file names the directory of the places, `PLACES/UNIT`. Of each, a
 //! run may read and execute `bin` and nothing beside it.
+// On macOS an ACL can let others write where the mode does not.
+#[cfg(target_os = "macos")]
+use hgl_ai_kit::acl::has_extended as has_acl;
 use rustix::fs::{CWD, Dir, Mode, OFlags};
 use std::fs::File;
 use std::io;
@@ -92,30 +95,6 @@ fn trusted(dir: &File) -> io::Result<bool> {
 #[cfg(target_os = "linux")]
 fn has_acl(_: &File) -> io::Result<bool> {
     Ok(false)
-}
-
-// On macOS an ACL can let others write where the mode does not.
-#[cfg(target_os = "macos")]
-fn has_acl(dir: &File) -> io::Result<bool> {
-    use std::os::fd::AsRawFd;
-    // Darwin <sys/acl.h>.
-    const ACL_TYPE_EXTENDED: libc::c_int = 0x100;
-    unsafe extern "C" {
-        fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut libc::c_void;
-        fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
-    }
-    // SAFETY: the descriptor stays open during the call.
-    let acl = unsafe { acl_get_fd_np(dir.as_raw_fd(), ACL_TYPE_EXTENDED) };
-    if acl.is_null() {
-        let error = io::Error::last_os_error();
-        return match error.kind() {
-            io::ErrorKind::NotFound => Ok(false),
-            _ => Err(error),
-        };
-    }
-    // SAFETY: the call above gave it, and it is freed once.
-    unsafe { acl_free(acl) };
-    Ok(true)
 }
 
 #[cfg(test)]

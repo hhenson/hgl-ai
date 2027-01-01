@@ -3,7 +3,7 @@
 //!
 //! Once every preparation step holds, the unit checks again that the cut is on `main`, the
 //! proofs and reviews are still in force, no P1 bug or `release-blocker` is open (or appeared
-//! since), and the version is free. With `approval` `none` and nothing missing, the run moves
+//! since), and the version is free. With `approval` `none` and nothing missing or waived, the run moves
 //! to `publishing` with `approval` `none` written before anything else is done. With `owner`,
 //! or with something missing under `override publish`, the unit stores the question with its
 //! version and commit before publishing `evt.release.question`, and takes a `yes` only from
@@ -50,6 +50,7 @@ const QUESTION_KIND: &str = "evt.release.question";
 const QUESTION_CONTRACT: &str = "evt.release.question.v1";
 const UNREAD_BUGS: &str = "The known open P1 bugs could not be read.";
 const UNREAD_BLOCKERS: &str = "The open release-blockers could not be read.";
+const WAIVED_BLOCKERS: &str = "Blockers were set aside by override.";
 const OPEN_BLOCKER_PREFIX: &str = "Open release-blocker: ";
 const UNREVIEWED_PREFIX: &str = "Unreviewed landing: ";
 const UNREAD_STATUSES_PREFIX: &str = "The commit statuses of the cut are not known: ";
@@ -321,9 +322,11 @@ fn question_body(
         release["known_bugs"] = json!(bugs);
     }
     if !missing.is_empty() {
+        let ov = run
+            .override_id
+            .as_ref()
+            .context("missing items require an override")?;
         release["missing"] = json!(missing);
-    }
-    if let Some(ov) = &run.override_id {
         release["override"] = json!(ov);
     }
     Ok(json!({
@@ -830,6 +833,7 @@ impl Preparer {
         let mut unreviewed_missing = Vec::new();
         if check_step("reviews") {
             *step = "reviews";
+            let rows = self.rows(repo).await?;
             let revoked = self.rules.now().map_or(Revoked::Unknown, Revoked::Rows);
             for change in &run.changes {
                 let Some(landing) = main.iter().find(|l| l.commit == change.commit) else {
@@ -838,12 +842,12 @@ impl Preparer {
                         "a landing is not on the forge's main".into(),
                     ));
                 };
-                let of = reviews::review(hub, repo, change.pr, landing, &revoked).await?;
+                let of = reviews::review(&rows, change.pr, landing, &revoked).await?;
                 if of.review == Review::Clean {
                     continue;
                 }
                 if let (Review::Findings(_, at), Some(issue)) = (&of.review, of.issue)
-                    && reviews::mended(hub, repo, &run.changes, issue, *at).await?
+                    && reviews::mended(&rows, &run.changes, issue, *at).await?
                 {
                     continue;
                 }
@@ -857,6 +861,7 @@ impl Preparer {
         } else {
             // Keep `*step = RECHECK` when `reviews` is waived so a transient landing-row read
             // failure never overwrites `reviews = set_aside` with `open`.
+            let rows = self.rows(repo).await?;
             let revoked = self.rules.now().map_or(Revoked::Unknown, Revoked::Rows);
             for change in &run.changes {
                 let Some(landing) = main.iter().find(|l| l.commit == change.commit) else {
@@ -864,12 +869,12 @@ impl Preparer {
                         "a landing is not on the forge's main".into(),
                     ));
                 };
-                let of = reviews::review(hub, repo, change.pr, landing, &revoked).await?;
+                let of = reviews::review(&rows, change.pr, landing, &revoked).await?;
                 if of.review == Review::Clean {
                     continue;
                 }
                 if let (Review::Findings(_, at), Some(issue)) = (&of.review, of.issue)
-                    && reviews::mended(hub, repo, &run.changes, issue, *at).await?
+                    && reviews::mended(&rows, &run.changes, issue, *at).await?
                 {
                     continue;
                 }
@@ -1056,6 +1061,7 @@ impl Preparer {
             .filter(|m| {
                 m.as_str() != UNREAD_BUGS
                     && m.as_str() != UNREAD_BLOCKERS
+                    && m.as_str() != WAIVED_BLOCKERS
                     && m.as_str() != UNSET_STATUS_BY
                     && !m.starts_with(OPEN_BLOCKER_PREFIX)
                     && !m.starts_with(UNREVIEWED_PREFIX)
@@ -1068,6 +1074,11 @@ impl Preparer {
 
         if overridden {
             if !check_step("proof") {
+                if proof_waiver_missing.is_empty()
+                    && proofs.iter().all(|p| p.state == ProofState::Passed)
+                {
+                    add_missing(&mut missing, "Proofs were set aside by override.".into());
+                }
                 for note in proof_waiver_missing {
                     add_missing(&mut missing, note);
                 }
@@ -1084,10 +1095,6 @@ impl Preparer {
                             ),
                         );
                     }
-                }
-                if proofs.is_empty() && !missing.iter().any(|m| m.to_lowercase().contains("proof"))
-                {
-                    add_missing(&mut missing, "Proofs were set aside by override.".into());
                 }
             }
             if !check_step("reviews") {
@@ -1217,6 +1224,7 @@ impl Preparer {
             let newest = main.last().map(|l| l.commit.clone());
             let mut w = waits::of(hub, run).await?;
             let both_readable = blockers_readable && bugs_readable;
+            let rows = self.rows(repo).await?;
             let mut move_cut = false;
             let mut kept = Vec::with_capacity(w.waits.causes.len());
             for mut cause in std::mem::take(&mut w.waits.causes) {
@@ -1245,7 +1253,7 @@ impl Preparer {
                 }
                 if let (Some(ended), Some(issue)) = (&cause.ended, cause.issue) {
                     match self
-                        .closer(repo, after, issue, ended, &cause, figures)
+                        .closer(&rows, after, issue, ended, &cause, figures)
                         .await?
                     {
                         Closer::At(_) | Closer::Until(_) => {
@@ -1311,6 +1319,10 @@ impl Preparer {
                     step: "blockers",
                     reason: "a blocker was closed by hand after a newer landing".into(),
                 });
+            }
+            // A closed blocker can leave the waiver as the only reason to ask.
+            if missing.is_empty() {
+                missing.push(WAIVED_BLOCKERS.into());
             }
             known_bugs
         };
