@@ -4,11 +4,12 @@ use std::{
     collections::BTreeMap,
     io,
     os::{
-        fd::AsFd,
+        fd::{AsFd, OwnedFd},
         unix::{ffi::OsStrExt, process::ExitStatusExt},
     },
     path::{Path, PathBuf},
     process::{Command, ExitCode, ExitStatus, Stdio},
+    rc::Rc,
 };
 
 pub const ARG: &str = "--tester-exec-packed";
@@ -179,60 +180,82 @@ pub(crate) fn command_in(
 /// The unpacked workspace. A path can be relative and free of `..` and still
 /// lead out through a link, so the boundary holds for what a path resolves to. Its
 /// device and inode tell it under another name.
-struct Boundary(PathBuf, (u64, u64));
+struct Boundary(PathBuf, rustix::fs::Stat);
 
-fn identity(path: &Path) -> io::Result<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path)?;
-    Ok((meta.dev(), meta.ino()))
-}
+const DIRECTORY_FLAGS: rustix::fs::OFlags = rustix::fs::OFlags::DIRECTORY
+    .union(rustix::fs::OFlags::NOFOLLOW)
+    .union(rustix::fs::OFlags::CLOEXEC);
 
-/// Read the link `path`, which no other link leads to. The system takes a path of a
-/// limited length, so a longer one is opened by its parts.
-fn read_link(path: &Path) -> io::Result<PathBuf> {
-    use rustix::fs::{Mode, OFlags, open, openat, readlinkat};
-    /// Below the limit of each system.
-    const SHORT: usize = 1000;
-    let long = |e: &io::Error| e.raw_os_error() == Some(libc::ENAMETOOLONG);
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return std::fs::read_link(path);
-    };
-    match std::fs::read_link(path) {
-        Err(e) if long(&e) => {}
-        other => return other,
-    }
-    let mut start = parent.ancestors();
-    let start = start.find(|p| p.as_os_str().len() < SHORT);
-    let start = start.unwrap_or(Path::new("/"));
-    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    // Only to pass through: as for a path, the right to search is enough.
+fn search_flags() -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+
+    // Traversal only requires search permission.
     #[cfg(target_os = "linux")]
-    let flags = flags | OFlags::PATH;
+    let search = OFlags::PATH;
     #[cfg(target_os = "macos")]
-    let flags = flags | OFlags::from_bits_retain(libc::O_SEARCH as _);
-    let mut dir = open(start, flags, Mode::empty())?;
-    for part in parent.strip_prefix(start).map_err(io::Error::other)? {
-        dir = openat(&dir, part, flags, Mode::empty())?;
-    }
-    let target = readlinkat(&dir, name, Vec::new())?;
-    Ok(std::ffi::OsStr::from_bytes(target.as_bytes()).into())
+    let search = OFlags::from_bits_retain(libc::O_SEARCH as _);
+    DIRECTORY_FLAGS | search
 }
 
-/// Where each link followed by hand ends; `None` while that is not known.
-type Ends = BTreeMap<PathBuf, Option<PathBuf>>;
+fn open_link_dir(parent: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<Option<OwnedFd>> {
+    use rustix::{
+        fs::{Mode, openat},
+        io::Errno,
+    };
+
+    // ENOTDIR can mean that the directory was replaced by a link.
+    match openat(parent, name, search_flags(), Mode::empty()) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// A resolved prefix. Cache directory identities without holding descriptors
+/// for ancestors or for branches that the resolution has left.
+struct Prefix {
+    parent: Option<Rc<Self>>,
+    dir: Option<rustix::fs::Stat>,
+    inside: bool,
+}
+
+impl Prefix {
+    fn reopen(&self, path: &Path) -> io::Result<OwnedFd> {
+        use rustix::fs::{Mode, open, openat};
+
+        let chain: Vec<_> =
+            std::iter::successors(Some(self), |&prefix| prefix.parent.as_deref()).collect();
+        let mut fd = open("/", search_flags(), Mode::empty())?;
+        for (name, prefix) in path.iter().zip(chain.into_iter().rev()) {
+            if name != "/" {
+                fd = openat(&fd, name, search_flags(), Mode::empty())?;
+            }
+            prefix.verify(&fd)?;
+        }
+        Ok(fd)
+    }
+
+    fn verify(&self, fd: &OwnedFd) -> io::Result<()> {
+        let actual = rustix::fs::fstat(fd)?;
+        if self.dir.as_ref().is_some_and(|expected| {
+            expected.st_dev == actual.st_dev && expected.st_ino == actual.st_ino
+        }) {
+            Ok(())
+        } else {
+            Err(io::Error::other("directory changed during link resolution"))
+        }
+    }
+}
 
 impl Boundary {
     fn new(root: &Path) -> io::Result<Self> {
         let root = root.canonicalize()?;
-        let id = identity(&root)?;
-        Ok(Self(root, id))
+        let meta = rustix::fs::lstat(&root)?;
+        Ok(Self(root, meta))
     }
 
-    /// Whether `path`, which no link is part of, is in the workspace. A file system that
-    /// folds case has other names for it.
-    fn holds(&self, path: &Path) -> bool {
-        let same = |above: &Path| identity(above).is_ok_and(|id| id == self.1);
-        path.starts_with(&self.0) || path.ancestors().any(same)
+    fn is_workspace(&self, meta: &rustix::fs::Stat) -> bool {
+        meta.st_dev == self.1.st_dev && meta.st_ino == self.1.st_ino
     }
 
     /// A path that `run` names, from its directory `cwd`. A missing one is named as
@@ -269,13 +292,9 @@ impl Boundary {
         use rustix::fs::FileType;
 
         let mut dirs = vec![self.0.clone()];
-        let mut ends = Ends::new();
         while let Some(dir) = dirs.pop() {
             before_open(&dir);
-            let Some(entries) = self
-                .open_dir(&dir, &mut ends)
-                .map_err(|e| self.at(&dir, e))?
-            else {
+            let Some((fd, entries)) = self.open_dir(&dir)? else {
                 continue;
             };
             for entry in entries {
@@ -287,12 +306,10 @@ impl Boundary {
                 let path = dir.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
                 match entry.file_type() {
                     FileType::Directory => dirs.push(path),
-                    FileType::Symlink => self
-                        .check_link(&path, &mut ends)
-                        .map_err(|e| self.at(&path, e))?,
+                    FileType::Symlink => self.check_link(&path).map_err(|e| self.at(&path, e))?,
                     FileType::Unknown
                         if self
-                            .still_dir(&path, &mut ends)
+                            .still_dir(&fd, name, &path)
                             .map_err(|e| self.at(&path, e))? =>
                     {
                         dirs.push(path);
@@ -316,95 +333,211 @@ impl Boundary {
         io::Error::new(error.kind(), Unfit { path, cause })
     }
 
-    fn open_dir(&self, dir: &Path, ends: &mut Ends) -> io::Result<Option<rustix::fs::Dir>> {
+    fn open_dir(&self, dir: &Path) -> io::Result<Option<(OwnedFd, rustix::fs::Dir)>> {
         use rustix::{
-            fs::{Dir, Mode, OFlags, open},
+            fs::{Dir, Mode, openat},
             io::Errno,
         };
 
-        let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        match open(dir, flags, Mode::empty()) {
-            Ok(fd) => Ok(Some(Dir::new(fd)?)),
-            // A replaced child can give ELOOP or ENOTDIR for a link.
-            Err(e @ (Errno::NOENT | Errno::NOTDIR | Errno::LOOP)) if dir != self.0 => {
-                if self.still_dir(dir, ends)? {
-                    return Err(e.into());
+        use rustix::fs::open;
+
+        let mut names = dir.iter().skip(1).peekable();
+        let mut path = PathBuf::from("/");
+        let flags = if names.peek().is_some() {
+            search_flags()
+        } else {
+            DIRECTORY_FLAGS
+        };
+        let mut fd = open("/", flags, Mode::empty()).map_err(|e| self.at(&self.0, e.into()))?;
+        while let Some(name) = names.next() {
+            path.push(name);
+            let flags = if names.peek().is_some() {
+                search_flags()
+            } else {
+                DIRECTORY_FLAGS
+            };
+            let reported = if path.starts_with(&self.0) {
+                &path
+            } else {
+                &self.0
+            };
+            match openat(&fd, name, flags, Mode::empty()) {
+                Ok(child) => fd = child,
+                Err(e @ (Errno::NOENT | Errno::NOTDIR | Errno::LOOP))
+                    if path != self.0 && path.starts_with(&self.0) =>
+                {
+                    let still_dir = self
+                        .still_dir(&fd, name, &path)
+                        .map_err(|e| self.at(&path, e))?;
+                    if still_dir {
+                        return Err(self.at(&path, e.into()));
+                    }
+                    return Ok(None);
                 }
-                Ok(None)
+                Err(e) => return Err(self.at(reported, e.into())),
             }
-            Err(e) => Err(e.into()),
         }
+
+        let listing =
+            rustix::io::fcntl_dupfd_cloexec(&fd, 0).map_err(|e| self.at(dir, e.into()))?;
+        let entries = Dir::new(listing).map_err(|e| self.at(dir, e.into()))?;
+        Ok(Some((fd, entries)))
     }
 
-    fn still_dir(&self, path: &Path, ends: &mut Ends) -> io::Result<bool> {
-        let metadata = match std::fs::symlink_metadata(path) {
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(false);
-            }
+    fn still_dir(
+        &self,
+        parent: &OwnedFd,
+        name: impl rustix::path::Arg,
+        path: &Path,
+    ) -> io::Result<bool> {
+        use rustix::{
+            fs::{AtFlags, FileType, statat},
+            io::Errno,
+        };
+
+        let metadata = match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT | Errno::NOTDIR) => return Ok(false),
             other => other?,
         };
-        if metadata.is_symlink() {
-            self.check_link(path, ends)?;
+        let kind = FileType::from_raw_mode(metadata.st_mode);
+        if kind == FileType::Symlink {
+            self.check_link(path)?;
         }
-        Ok(metadata.is_dir())
+        Ok(kind == FileType::Directory)
     }
 
     /// Read where `link` leads, name by name, so that the system follows no link. A
     /// name that does not exist yet, or is below a file, stands for a file or directory
     /// that can still be made there. Each link is read once, and one that needs its own
     /// end leads nowhere, so no count is needed.
-    fn check_link(&self, link: &Path, ends: &mut Ends) -> io::Result<()> {
+    fn check_link(&self, link: &Path) -> io::Result<()> {
+        self.resolve_link(link, |_| {})
+    }
+
+    fn resolve_link(&self, link: &Path, mut before_access: impl FnMut(&Path)) -> io::Result<()> {
+        use rustix::{
+            fs::{AtFlags, FileType, Mode, fstat, open, openat, readlinkat, statat},
+            io::Errno,
+        };
         use std::path::Component;
-        let mut at = PathBuf::new();
-        // What is left of each path, and the link whose target it is.
+
+        let root_fd = open("/", search_flags(), Mode::empty())?;
+        let meta = fstat(&root_fd)?;
+        // Retain the nearest directory even when its child is missing or a file.
+        let mut current = Some(root_fd);
+        let root = Rc::new(Prefix {
+            inside: self.is_workspace(&meta),
+            parent: None,
+            dir: Some(meta),
+        });
+        let mut prefix = root.clone();
+        let mut at = PathBuf::from("/");
+        // Cache each link's resolved prefix. An unfinished link marks a cycle.
+        let mut ends = BTreeMap::new();
         let mut rest = vec![(link.to_owned(), None)];
         while let Some((path, of)) = rest.pop() {
             let mut parts = path.components();
             let Some(part) = parts.next() else {
                 if let Some(link) = of {
-                    ends.insert(link, Some(at.clone()));
+                    ends.insert(link, Some((at.clone(), prefix.clone())));
                 }
                 continue;
             };
             rest.push((parts.as_path().to_owned(), of));
-            match part {
-                Component::ParentDir => drop(at.pop()),
-                Component::CurDir => {}
-                part => at.push(part),
-            }
-            if !matches!(part, Component::Normal(_)) {
-                continue;
-            }
-            match read_link(&at) {
-                Ok(target) => match ends.get(&at) {
-                    Some(Some(end)) => at = end.clone(),
-                    // Without an end, neither has any link that is still open here.
-                    Some(None) => return Ok(()),
-                    None => {
-                        ends.insert(at.clone(), None);
-                        let link = at.clone();
-                        at.pop();
-                        rest.push((target, Some(link)));
+            let name = match part {
+                Component::RootDir => {
+                    at = PathBuf::from("/");
+                    if prefix.parent.is_some() {
+                        current = None;
                     }
-                },
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::NotFound
-                            | io::ErrorKind::NotADirectory
-                            | io::ErrorKind::InvalidInput
-                    ) => {}
-                // The name alone is too long, so nothing can have it.
-                Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => return Ok(()),
-                Err(e) => return Err(e),
+                    prefix = root.clone();
+                    continue;
+                }
+                Component::ParentDir => {
+                    if let Some(parent) = &prefix.parent {
+                        if let Some(fd) = prefix.dir.as_ref().and(current.as_ref()) {
+                            let above = openat(fd, "..", search_flags(), Mode::empty())?;
+                            parent.verify(&above)?;
+                            current = Some(above);
+                        }
+                        at.pop();
+                        prefix = parent.clone();
+                    }
+                    continue;
+                }
+                Component::Normal(name) => name,
+                _ => continue,
+            };
+            if current.is_none() && prefix.dir.is_some() {
+                current = Some(prefix.reopen(&at)?);
             }
+            at.push(name);
+            let child = if let Some(parent) = prefix.dir.as_ref().and(current.as_ref()) {
+                match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(meta) => match FileType::from_raw_mode(meta.st_mode) {
+                        FileType::Symlink => {
+                            before_access(&at);
+                            match readlinkat(parent, name, Vec::new()) {
+                                Ok(target) => {
+                                    match ends.get(&at) {
+                                        Some(Some((end, resolved))) => {
+                                            at = end.clone();
+                                            prefix = Rc::clone(resolved);
+                                            current = None;
+                                        }
+                                        Some(None) => return Ok(()),
+                                        None => {
+                                            let target =
+                                                std::ffi::OsStr::from_bytes(target.as_bytes());
+                                            ends.insert(at.clone(), None);
+                                            let link = at.clone();
+                                            at.pop();
+                                            rest.push((target.into(), Some(link)));
+                                        }
+                                    }
+                                    continue;
+                                }
+                                Err(Errno::NOENT) => None,
+                                Err(Errno::INVAL) => {
+                                    match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+                                        Ok(meta) => match FileType::from_raw_mode(meta.st_mode) {
+                                            FileType::Directory => open_link_dir(parent, name)?,
+                                            FileType::Symlink => return Err(Errno::INVAL.into()),
+                                            _ => None,
+                                        },
+                                        Err(Errno::NOENT) => None,
+                                        Err(e) => return Err(e.into()),
+                                    }
+                                }
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+                        FileType::Directory => {
+                            before_access(&at);
+                            open_link_dir(parent, name)?
+                        }
+                        _ => None,
+                    },
+                    Err(Errno::NOENT) => None,
+                    // The name alone is too long, so nothing can have it.
+                    Err(Errno::NAMETOOLONG) => return Ok(()),
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                None
+            };
+            let dir = child.as_ref().map(fstat).transpose()?;
+            if child.is_some() {
+                current = child;
+            }
+            let inside = prefix.inside || dir.as_ref().is_some_and(|meta| self.is_workspace(meta));
+            prefix = Rc::new(Prefix {
+                parent: Some(prefix),
+                dir,
+                inside,
+            });
         }
-        if self.holds(&at) {
+        if prefix.inside {
             Ok(())
         } else {
             Err(io::Error::other("link leaves the test workspace"))
@@ -630,6 +763,95 @@ fn walk_rechecks_a_listed_directory_before_opening_it() {
     }
 }
 
+#[test]
+fn walk_rechecks_an_ancestor_before_opening_a_listed_child() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("pack");
+    let sibling = tmp.path().join("sibling");
+    fs::create_dir_all(root.join("parent/work")).unwrap();
+    fs::create_dir_all(sibling.join("work")).unwrap();
+    let boundary = Boundary::new(&root).unwrap();
+    let parent = boundary.0.join("parent");
+    let child = parent.join("work");
+    let error = boundary
+        .walk_links(|path| {
+            if path == child {
+                fs::rename(&parent, root.join("renamed")).unwrap();
+                symlink("../sibling", &parent).unwrap();
+            }
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "parent: link leaves the test workspace");
+}
+
+#[test]
+fn link_resolution_rejects_an_ancestor_replaced_after_classification() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("pack");
+    fs::create_dir_all(root.join("parent")).unwrap();
+    let boundary = Boundary::new(&root).unwrap();
+    let parent = boundary.0.join("parent");
+    let link = parent.join("link");
+    symlink("missing", &link).unwrap();
+
+    let mut replaced = false;
+    let result = boundary.resolve_link(&link, |path| {
+        if path == parent {
+            fs::rename(&parent, boundary.0.join("renamed")).unwrap();
+            symlink("renamed", &parent).unwrap();
+            replaced = true;
+        }
+    });
+    assert!(replaced);
+    assert!(result.is_err());
+}
+
+#[test]
+fn link_resolution_allows_a_link_to_disappear_after_classification() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("pack");
+    fs::create_dir(&root).unwrap();
+    let boundary = Boundary::new(&root).unwrap();
+    let link = boundary.0.join("link");
+    for replace_with_file in [false, true] {
+        symlink("../outside", &link).unwrap();
+        let mut changed = false;
+        boundary
+            .resolve_link(&link, |path| {
+                if path == link {
+                    fs::remove_file(path).unwrap();
+                    if replace_with_file {
+                        fs::write(path, []).unwrap();
+                    }
+                    changed = true;
+                }
+            })
+            .unwrap();
+        assert!(changed);
+    }
+}
+
+#[test]
+fn walk_can_list_a_readable_directory_without_search_permission() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("pack");
+    let child = root.join("child");
+    fs::create_dir_all(&child).unwrap();
+    let boundary = Boundary::new(&root).unwrap();
+    fs::set_permissions(&child, fs::Permissions::from_mode(0o400)).unwrap();
+    let result = boundary.check_links();
+    fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).unwrap();
+    result.unwrap();
+}
+
 /// hgl-ai#7509: a link through a file, which a test had left, stopped the next step.
 #[test]
 fn a_link_that_leads_nowhere_stops_no_step_and_one_that_leads_out_is_named() {
@@ -691,8 +913,12 @@ fn a_link_is_inside_by_the_identity_of_the_workspace() {
     // The same directory by another name, on any file system.
     let moved = at.join("moved");
     fs::rename(&root, &moved).unwrap();
-    assert!(boundary.holds(&moved.join("missing/file")));
-    assert!(!boundary.holds(&at.join("outside")));
+    let link = at.join("link");
+    symlink(moved.join("missing/file"), &link).unwrap();
+    boundary.check_link(&link).unwrap();
+    fs::remove_file(&link).unwrap();
+    symlink(at.join("outside"), &link).unwrap();
+    assert!(boundary.check_link(&link).is_err());
 }
 
 #[test]
@@ -744,7 +970,7 @@ fn a_link_is_followed_past_the_longest_path_of_the_system() {
         set(&deep, mode);
         set(deep.parent().unwrap(), mode);
         for (name, inside) in cases {
-            let ends = boundary.check_link(&root.join(name), &mut Ends::new());
+            let ends = boundary.check_link(&root.join(name));
             got.push((mode, name, inside, ends));
         }
         // Back to where each path is short, and open, so that all can be removed.

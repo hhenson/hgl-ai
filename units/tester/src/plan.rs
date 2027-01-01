@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 mod kept;
 pub(crate) use kept::{check_pack, check_result, gate_stamp};
 mod rehearsal;
+pub(crate) mod resume;
 
 pub fn selectors(r: &Value) -> Result<Option<Vec<String>>> {
     let ask = &r["asked"];
@@ -240,8 +241,8 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
     let body = &m.body;
     let kind = field(body, "kind")?;
     let id = field(body, "id")?;
+    let asked = json!({"request":m.to_json()});
     if kind == "rehearsal" {
-        let asked = json!({"request":m.to_json()});
         // Keep the legacy request answerable during the contract transition.
         // It is never executed and cannot contribute a verdict.
         ensure!(m.env.sender == "deploy", "unsupported test kind");
@@ -259,19 +260,11 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
         return Ok(r);
     }
     let b = lane.build(h, field(body, "build")?).await?;
-    request_on_build(h, host, m, &b)
-}
-
-pub(crate) fn request_on_build(h: &dyn Hub, host: &str, m: &Message, b: &Value) -> Result<Value> {
-    let body = &m.body;
-    let kind = field(body, "kind")?;
-    let id = field(body, "id")?;
-    let asked = json!({"request":m.to_json()});
     ensure!(
         body.get("repo").is_none_or(|repo| repo == &b["repo"]),
         "wrong repository"
     );
-    let mut r = initial(h, host, id, kind, asked, b)?;
+    let mut r = initial(h, host, id, kind, asked, &b)?;
     if let Some(a) = &m.env.about {
         ensure!(
             a.repo.as_deref().is_none_or(|repo| repo == b["repo"]),
@@ -293,7 +286,7 @@ pub(crate) fn request_on_build(h: &dyn Hub, host: &str, m: &Message, b: &Value) 
             r[k] = v.clone()
         }
     }
-    freeze_plan(&mut r, b);
+    freeze_plan(&mut r, &b);
     selectors(&r)?;
     Ok(r)
 }

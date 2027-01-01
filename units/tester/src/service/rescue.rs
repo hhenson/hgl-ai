@@ -11,19 +11,6 @@ pub(super) fn claim(r: &Value) -> (&str, usize) {
     )
 }
 
-pub(super) fn append_claim(row: &mut Value, previous: Value) -> Result<()> {
-    let claims = row
-        .as_object_mut()
-        .context("invalid claim")?
-        .entry("claims")
-        .or_insert_with(|| json!([]));
-    claims
-        .as_array_mut()
-        .context("invalid claim history")?
-        .push(previous);
-    Ok(())
-}
-
 fn open(name: &str, row: &Value) -> bool {
     if name.starts_with(nightly::PLANS) {
         nightly::open(row)
@@ -236,7 +223,7 @@ impl Worker {
             || !closing::stays_open(h, r).await?
             || self.claim_ready(h, r).await?.is_some();
         let mut next = r.clone();
-        line::clear(&mut next);
+        line::clear_finished(&mut next);
         next.as_object_mut().unwrap().remove("fetching");
         if ended {
             not_run(&mut next, "Ready ended or replaced", Some("ended"));
@@ -313,12 +300,18 @@ impl Worker {
                 "state":d.value[state]
             });
             let mut next = d.value;
-            append_claim(&mut next, previous)?;
+            let history = next
+                .as_object_mut()
+                .context("invalid claim")?
+                .entry("claims")
+                .or_insert_with(|| json!([]));
+            let claims = history.as_array_mut().context("invalid claim history")?;
+            claims.push(previous);
             next["host"] = self.lane.cfg.host.clone().into();
             if night {
                 nightly::compact(h, &mut next).await?;
             } else {
-                line::clear(&mut next);
+                line::clear_for_requeue(&mut next);
                 next["status"] = "queued".into();
                 next["steps"] = json!([]);
                 next["started_at"] = utc_stamp(now).into();

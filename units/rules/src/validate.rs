@@ -8,7 +8,7 @@ use crate::{
     schedule::ScheduleDef,
     schema,
     screen::{ScreenMode, ScreenRule},
-    store,
+    standing, store,
     usage_dispatch::Policy,
     ways,
 };
@@ -32,7 +32,7 @@ pub async fn observe(h: &dyn Hub, host: &str, m: &Message) -> Result<()> {
     let key = login_key(host, b["login"].as_str().unwrap());
     let report = json!({"seq":m.place.seq,"signed_in":b["signed_in"],"user":b["user"],"runtime":b["runtime"],
         "separate":b["adaptor"]["runtime"]==b["runtime"] && b["adaptor"]["login_dir"]["available"]==true});
-    for _ in 0..crate::ATTEMPTS {
+    for _ in 0..crate::operating::attempts(h).await? {
         let old = h.doc_get(&key).await?;
         if old
             .as_ref()
@@ -174,19 +174,30 @@ fn deputy_faults(doc: &Value) -> Vec<String> {
     faults
 }
 
-/// Earlier versions stored the section unchecked. As with [`changed_rows`], a stored one
-/// stays until it is corrected or removed, and its faults block no other change. A change
-/// of the section must leave none, and no other change may add one.
-fn deputy(doc: &Value, old: &Value) -> Result<()> {
-    let stored = if doc.get("deputy") == old.get("deputy") {
-        deputy_faults(old)
+/// Earlier versions stored the section unchecked. As with [`changed_rows`], the faults of a
+/// stored one block no other change. Such a change may clear one, as where it adds a row
+/// that the section names, and may add none. A change of the section must leave none.
+pub(crate) fn no_new_fault(
+    section: &str,
+    faults: fn(&Value) -> Vec<String>,
+    doc: &Value,
+    old: &Value,
+) -> Result<()> {
+    let stored = if doc.get(section) == old.get(section) {
+        faults(old)
     } else {
         vec![]
     };
-    if let Some(fault) = deputy_faults(doc).into_iter().find(|f| !stored.contains(f)) {
+    if let Some(fault) = faults(doc).into_iter().find(|f| !stored.contains(f)) {
         anyhow::bail!(fault);
     }
     Ok(())
+}
+
+/// Whether an account of `runtime` takes `effort`. Only kimi's efforts are known here.
+pub(crate) fn takes_effort(runtime: &Value, effort: Option<&Value>) -> bool {
+    runtime != "kimi"
+        || effort.is_none_or(|e| matches!(text(e), "low" | "medium" | "high" | "xhigh" | "max"))
 }
 
 fn bindings(doc: &Value) -> Result<()> {
@@ -217,14 +228,10 @@ fn bindings(doc: &Value) -> Result<()> {
             model.is_object() && row.get("family").is_none_or(|f| *f == model["family"]),
             "missing model or mismatched family"
         );
-        if account["runtime"] == "kimi"
-            && let Some(e) = row.get("effort")
-        {
-            ensure!(
-                matches!(text(e), "low" | "medium" | "high" | "xhigh" | "max"),
-                "invalid kimi effort"
-            );
-        }
+        ensure!(
+            takes_effort(&account["runtime"], row.get("effort")),
+            "invalid kimi effort"
+        );
     }
     for row in rows(&doc["mix"]) {
         for offer in rows(&row["models"]) {
@@ -282,16 +289,17 @@ pub fn warnings(doc: &Value, keys: &Value) -> Vec<String> {
     if !whole && accounts.is_empty() {
         return flow_warnings;
     }
+    let max_warnings = crate::operating::count(doc, "max_warnings", MAX_WARNINGS);
     let found = unguarded(doc, |account| whole || accounts.contains(account));
     let mut lines: Vec<_> = found
         .iter()
-        .take(MAX_WARNINGS)
+        .take(max_warnings)
         .map(|(account, model)| {
             format!("the mix offers account {account} with model {model}: no usage guard")
         })
         .collect();
-    if found.len() > MAX_WARNINGS {
-        let more = found.len() - MAX_WARNINGS;
+    if found.len() > max_warnings {
+        let more = found.len() - max_warnings;
         lines.push(format!("{more} more offers of the mix have no usage guard"));
     }
     lines.extend(flow_warnings);
@@ -478,7 +486,7 @@ pub fn typed(doc: &Value) -> Result<()> {
             "schedule name mismatch: schedules.{name}"
         );
         entry
-            .check()
+            .check_with_min_period(crate::schedule::MIN_PERIOD)
             .map_err(|e| anyhow::anyhow!("{e}: schedules.{name}"))?;
     }
     let mut seen = BTreeSet::new();
@@ -579,6 +587,7 @@ async fn acting(
     rule: &ScreenRule,
     before: Option<&ScreenRule>,
     event: &Value,
+    shadow_days: i64,
 ) -> Result<()> {
     // A revert may bring back a row that was retired: it cannot act.
     if rule.retired_at.is_some() && event.get("reverted_to").is_some() {
@@ -604,8 +613,8 @@ async fn acting(
     let since = defined_at(h, rule).await?;
     let start = parse_stamp(&since).context("invalid archive stamp")?;
     ensure!(
-        h.clock().now() - start >= chrono::Duration::days(SHADOW_DAYS),
-        "a screen rule needs {SHADOW_DAYS} days with its definition before it acts"
+        h.clock().now() - start >= chrono::Duration::days(shadow_days),
+        "a screen rule needs {shadow_days} days with its definition before it acts"
     );
     let thread = h.doc_get(&format!("{}{id}", ruling::THREAD)).await?;
     ruling::check(rule, id, thread.as_ref().map(|d| &d.value), &since)
@@ -614,17 +623,20 @@ async fn acting(
 pub async fn document(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> Result<()> {
     ways::check(doc, old)?;
     typed(doc)?;
+    crate::operating::check(doc, old)?;
     figure_hosts("builder", doc, old)?;
     figure_hosts("roles", doc, old)?;
     changed_rows(doc, old)?;
     repositories(doc, old)?;
-    deputy(doc, old)?;
+    no_new_fault("deputy", deputy_faults, doc, old)?;
+    standing::check(doc, old)?;
     for (id, v) in map(&doc["screen_rules"]) {
         let rule: ScreenRule = serde_json::from_value(v.clone())?;
         let before: Option<ScreenRule> =
             serde_json::from_value(old["screen_rules"][id].clone()).ok();
         if rule.mode == ScreenMode::Act && before.as_ref() != Some(&rule) {
-            acting(h, &rule, before.as_ref(), event).await?;
+            let shadow_days = crate::operating::count(doc, "shadow_days", SHADOW_DAYS as usize);
+            acting(h, &rule, before.as_ref(), event, shadow_days as i64).await?;
         }
     }
     accounts(h, doc, old, event).await

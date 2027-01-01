@@ -9,12 +9,18 @@ mod recipe;
 #[cfg(test)]
 mod tests;
 
-pub(in crate::service) fn conflict(enabled: bool, why: &str) -> anyhow::Error {
-    if enabled {
-        gone("CONFLICT", why)
-    } else {
-        on(6, why)
-    }
+pub(in crate::service) fn conflict(judged: &mut Judged, enabled: bool, conflict: &PrefixConflict) {
+    judged.prefix_conflict = true;
+    let why = conflict.to_string();
+    let decision = match conflict {
+        PrefixConflict::Merge(member) if enabled => {
+            judged.blocking_member = Some(member.clone());
+            gone("CONFLICT", why)
+        }
+        // An included ancestor still needs its own flow judgement.
+        _ => on(6, why),
+    };
+    judged.standing.take::<()>(6, Err(decision));
 }
 
 impl Job {
@@ -997,7 +1003,7 @@ impl Lander {
         if !later && ready && tip.compiled && passes.len() + failures.len() == tip.jobs.len() {
             return Ok(Progress::Passed(Box::new(TrainWork {
                 gate: gate.clone(),
-                stack: false,
+                stack: None,
                 passes,
             })));
         }

@@ -138,10 +138,12 @@ impl Ingress {
             if !self.kept.items().get(&item).is_some_and(own) {
                 return;
             }
+            let live = self.rules.get(|f| &f.events);
+            let subscriptions = live.as_deref().unwrap_or(&self.subscriptions);
             let result = match row.as_ref() {
                 Notice::Delete(d) => {
                     let delivery = Delivery::Comment { pull: d.pull };
-                    if record_delivery(self, repo, *number, delivery, d.payload())
+                    if record_delivery(self, repo, *number, delivery, d.payload(), subscriptions)
                         .await
                         .is_err()
                     {
@@ -162,7 +164,15 @@ impl Ingress {
                     Ok(())
                 }
                 Notice::Push { payload, until } if self.hub.clock().now() < *until => {
-                    record_delivery(self, repo, *number, Delivery::Sync, payload.clone()).await
+                    record_delivery(
+                        self,
+                        repo,
+                        *number,
+                        Delivery::Sync,
+                        payload.clone(),
+                        subscriptions,
+                    )
+                    .await
                 }
                 Notice::Push { .. } => {
                     tracing::warn!(repo=%name,number,"a kept push notice was given up");

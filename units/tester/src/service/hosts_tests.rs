@@ -4,7 +4,6 @@ use super::*;
 use crate::{config::Peer, examples::Examples};
 use hgl_ai_kit::{State, testing::player::Player};
 
-mod budgets;
 mod gates;
 mod intents;
 mod kept;
@@ -47,21 +46,12 @@ impl Two {
         }
     }
     fn tester(&mut self, host: &str, here: Peer, peers: &[(&str, Peer)]) -> (Bus, Tester) {
-        self.tester_with_resources(host, here, peers, json!({}))
-    }
-    fn tester_with_resources(
-        &mut self,
-        host: &str,
-        here: Peer,
-        peers: &[(&str, Peer)],
-        resources: Value,
-    ) -> (Bus, Tester) {
         let dir = tempfile::tempdir().unwrap();
         let peers: serde_json::Map<_, _> = peers
             .iter()
             .map(|(host, p)| ((*host).into(), json!({"platform":p.platform,"arch":p.arch})))
             .collect();
-        let cfg = json!({"host":host,"root":dir.path(),"peers":peers,"resources":resources});
+        let cfg = json!({"host":host,"root":dir.path(),"peers":peers});
         let mut lane = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
         lane.here = here;
         self._dirs.push(dir);
@@ -334,9 +324,15 @@ async fn only_the_owner_ends_replaces_or_finishes_a_run() {
     w.finish(h.as_ref(), OLD, &Err(anyhow::anyhow!("ended")))
         .await
         .unwrap();
-    w.run_job(h.clone(), OLD, &Cancel::default(), &Default::default())
-        .await
-        .unwrap();
+    w.run_job(
+        h.clone(),
+        OLD,
+        &Cancel::default(),
+        &Default::default(),
+        &mut None,
+    )
+    .await
+    .unwrap();
     assert_eq!(two.p.hub.writes().len(), writes);
     assert!(two.p.hub.stored().is_empty());
 }
@@ -1965,6 +1961,190 @@ async fn a_full_nightly_plan_can_move_twice_without_losing_selection_or_history(
 mod programs;
 
 #[tokio::test(start_paused = true)]
+async fn ready_retry_runs_only_the_missing_step_and_proves_the_whole_plan() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-b", linux(), &[]);
+    two.row(OLD, "test-b", &linux(), |r| {
+        r["status"] = "not-run".into();
+        r["steps"][0]["flaky"] = true.into();
+        r["steps"][2] = json!({"name":"integration","status":"not-run"});
+    })
+    .await;
+    let mut again = two.example("req.tester.again.v1", "coordinator.json");
+    again["body"]["id"] = OLD.into();
+    let reply = tester.request(&ctx(&h), &message(&again)).await;
+    assert_eq!(reply.state, State::Accepted, "{reply:?}");
+    let id = field(reply.value.as_ref().unwrap(), "id").unwrap();
+    let r = get(h.as_ref(), id).await.unwrap().value;
+    assert_eq!(r["retry_steps"], json!(["integration"]));
+    assert!(plan::resume::load(h.as_ref(), &r, 8).await.is_err());
+    for key in ["head", "platform", "arch", "build", "unit", "asked"] {
+        let mut changed = r.clone();
+        changed[key] = "different".into();
+        assert!(
+            plan::resume::load(h.as_ref(), &changed, 7).await.is_err(),
+            "{key}"
+        );
+    }
+    let prior = plan::resume::load(h.as_ref(), &r, 7)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut result = crate::driver::scripted::ready_retry(prior, false);
+    result.recipe_rev = Some(7);
+    tester
+        .jobs
+        .finish(h.as_ref(), id, &Ok(result))
+        .await
+        .unwrap();
+    let events: Vec<_> = two
+        .p
+        .hub
+        .stored()
+        .iter()
+        .filter_map(|s| s.decode().ok())
+        .collect();
+    let verdict = events
+        .iter()
+        .find(|e| e.env.kind == "evt.tester.verdict")
+        .unwrap();
+    assert_eq!(verdict.body["id"], id);
+    assert_eq!(verdict.body["retry_of"], OLD);
+    assert_eq!(verdict.body["word"], "pass");
+    assert_eq!(verdict.body["purpose"], "ready");
+    assert_eq!(verdict.body["tests"]["passed"], 497);
+    assert!(verdict.body["steps"][0]["tests"].is_null());
+    assert_eq!(verdict.body["steps"][2]["tests"]["passed"], 1);
+    assert_eq!(verdict.body["steps"][0]["carried_from"], OLD);
+    assert_eq!(verdict.body["steps"][0]["flaky"], true);
+    assert!(verdict.body["steps"][2]["carried_from"].is_null());
+    assert_eq!(verdict.body["steps"].as_array().unwrap().len(), 3);
+    assert!(
+        verdict.body["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["status"] == "pass")
+    );
+    let note = events.iter().find(|e| e.env.kind == "note.test").unwrap();
+    assert_eq!(note.body["status"], "pass");
+    assert_eq!(
+        note.env.about.as_ref().unwrap().ask.as_deref(),
+        r["asked"]["event"]["ask"].as_str()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_step_prevents_automatic_retry_even_if_the_run_says_not_run() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-b", linux(), &[]);
+    two.row(OLD, "test-b", &linux(), |r| {
+        r["status"] = "not-run".into();
+        r["steps"][1]["status"] = "fail".into();
+        r["steps"][2] = json!({"name":"integration","status":"not-run"});
+    })
+    .await;
+    let mut again = two.example("req.tester.again.v1", "coordinator.json");
+    again["body"]["id"] = OLD.into();
+    let reply = tester.request(&ctx(&h), &message(&again)).await;
+    assert_eq!(reply, Reply::refused("a test step failed"));
+    assert_eq!(records(h.as_ref()).await.unwrap().len(), 1);
+}
+
+async fn retry_partial(two: &Two, h: &Bus, tester: &Tester) -> (Value, Reply) {
+    two.row(OLD, "test-b", &linux(), |r| {
+        r["status"] = "not-run".into();
+        r["steps"][2] = json!({"name":"integration","status":"not-run"});
+    })
+    .await;
+    let mut again = two.example("req.tester.again.v1", "coordinator.json");
+    again["body"]["id"] = OLD.into();
+    let first = tester.request(&ctx(h), &message(&again)).await;
+    assert_eq!(first.state, State::Accepted, "{first:?}");
+    (again, first)
+}
+
+#[tokio::test(start_paused = true)]
+async fn setup_failures_keep_the_original_proof_and_the_direct_retry_link() {
+    for scratch in [false, true] {
+        let mut two = Two::new();
+        let (h, tester) = two.tester("test-b", linux(), &[]);
+        let (mut again, first) = retry_partial(&two, &h, &tester).await;
+        let middle = field(first.value.as_ref().unwrap(), "id").unwrap();
+        let attempt = if scratch {
+            let r = get(h.as_ref(), middle).await.unwrap().value;
+            let prior = plan::resume::load(h.as_ref(), &r, 7)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut s = crate::driver::scripted::ready_retry(prior, true);
+            assert!(s.reason.as_deref().unwrap().starts_with("step scratch:"));
+            assert!(s.total_steps.is_none());
+            s.recipe_rev = Some(7);
+            Ok(s)
+        } else {
+            Err(anyhow::anyhow!("fetch failed"))
+        };
+        tester
+            .jobs
+            .finish(h.as_ref(), middle, &attempt)
+            .await
+            .unwrap();
+        again["env"]["id"] = "again-after-fetch".into();
+        again["body"]["id"] = middle.into();
+        let second = tester.request(&ctx(&h), &message(&again)).await;
+        let last = field(second.value.as_ref().unwrap(), "id").unwrap();
+        let r = get(h.as_ref(), last).await.unwrap().value;
+        assert_eq!(r["retry_of"], middle);
+        assert_eq!(r["retry_steps"], json!(["integration"]));
+        let resume = plan::resume::load(h.as_ref(), &r, 7)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resume.rows["unit"].carried_from.as_deref(), Some(OLD));
+        assert!(plan::resume::load(h.as_ref(), &r, 8).await.is_err());
+        amend(h.as_ref(), middle, |doc| {
+            doc["head"] = "changed".into();
+            Ok(true)
+        })
+        .await
+        .unwrap();
+        assert!(plan::resume::load(h.as_ref(), &r, 7).await.is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn oversized_failed_retry_cannot_be_skipped_as_a_fetch_failure() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-b", linux(), &[]);
+    let (mut again, first) = retry_partial(&two, &h, &tester).await;
+    let middle = field(first.value.as_ref().unwrap(), "id").unwrap();
+    let compact = amend(h.as_ref(), middle, |r| {
+        r["status"] = "fail".into();
+        r["steps"] = json!([{"name":"integration","status":"fail","resources":[{"name":"x".repeat(RUN_LIMIT)}]}]);
+        // A failing command need not have reported any test cases.
+        r["tests"] = json!({"passed":0,"failed":0,"skipped":0});
+        fit_result(r)?;
+        Ok(true)
+    }).await.unwrap().value;
+    assert_eq!(compact["status"], "not-run");
+    assert_eq!(compact["steps"], json!([]));
+    assert_eq!(compact["compacted_failure"], true);
+    assert!(!plan::resume::unscheduled(&compact));
+    let mut legacy = compact.clone();
+    legacy.as_object_mut().unwrap().remove("compacted_failure");
+    legacy["tests"]["failed"] = 1.into();
+    assert!(plan::resume::failed(&legacy));
+    assert!(!plan::resume::unscheduled(&legacy));
+
+    again["env"]["id"] = "again-after-failure".into();
+    again["body"]["id"] = middle.into();
+    let reply = tester.request(&ctx(&h), &message(&again)).await;
+    assert_eq!(reply, Reply::refused("a test step failed"));
+    assert_eq!(records(h.as_ref()).await.unwrap().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn startup_resumes_the_same_history_after_a_lost_batch() {
     let mut two = Two::new();
     let (h, tester) = two.tester("test-a", linux(), &[]);
@@ -1995,7 +2175,10 @@ async fn a_lost_queue_read_rechecks_the_owner_before_launch() {
     cut.fail_next_read(&key(OLD));
     let cancel = Cancel::default();
     let begun = AtomicBool::new(false);
-    let job = tester.jobs.run_job(cut.clone(), OLD, &cancel, &begun);
+    let mut held = None;
+    let job = tester
+        .jobs
+        .run_job(cut.clone(), OLD, &cancel, &begun, &mut held);
     tokio::pin!(job);
     assert!(futures::poll!(&mut job).is_pending());
     amend(h.as_ref(), OLD, |r| {

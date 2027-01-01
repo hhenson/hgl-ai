@@ -15,10 +15,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::to_value;
 
 use crate::{
-    build_speed::{self, Windows},
+    build_speed::{History, Windows},
     item::{Item, ItemState},
     sender::Queue,
-    settings::{Live, Settings},
+    settings::{Live, Settings, Tuning},
 };
 
 /// The scheduler's job that asks for it.
@@ -28,8 +28,6 @@ pub const NAME: &str = "doc.notifier.gate-speed";
 /// The page's item: there is one for a hub, ever.
 pub const PAGE: &str = "gate-speed-lift";
 const HOUR: i64 = 3600;
-/// How many hours' reports are kept.
-const KEPT: usize = 24;
 /// How long until an hour that waits, or a hub that failed, is tried again.
 const RETRY: Duration = Duration::seconds(60);
 
@@ -131,6 +129,15 @@ pub async fn ask(hub: &dyn Hub, due: &str) -> hub::Result<()> {
 
 /// Report each hour that was asked for, in order. `true`: one waits for its gates.
 pub async fn round(hub: &dyn Hub, repos: &[String]) -> hub::Result<bool> {
+    round_with(hub, repos, &Tuning::default(), &mut History::default()).await
+}
+
+async fn round_with(
+    hub: &dyn Hub,
+    repos: &[String],
+    tuning: &Tuning,
+    history: &mut History,
+) -> hub::Result<bool> {
     let Some(state) = state(hub).await? else {
         return Ok(false);
     };
@@ -140,7 +147,9 @@ pub async fn round(hub: &dyn Hub, repos: &[String]) -> hub::Result<bool> {
             // The scheduler's clock is ahead of this one: the hour is not over here.
             return Ok(true);
         }
-        let report = build_speed::read(hub, Windows::hour(end), now, repos).await?;
+        let report = history
+            .read(hub, Windows::hour(end), now, repos, tuning.target_ms)
+            .await?;
         if report.awaiting() {
             return Ok(true);
         }
@@ -155,7 +164,10 @@ pub async fn round(hub: &dyn Hub, repos: &[String]) -> hub::Result<bool> {
                 end,
                 body: body.clone(),
             });
-            let over = state.reports.len().saturating_sub(KEPT);
+            let over = state
+                .reports
+                .len()
+                .saturating_sub(tuning.gate_speed_hours as usize);
             state.reports.drain(..over);
             if report.freeze_lift() && state.lift.is_none() {
                 state.lift = repos.first().map(|repo| Lift {
@@ -164,11 +176,27 @@ pub async fn round(hub: &dyn Hub, repos: &[String]) -> hub::Result<bool> {
                     told: false,
                 });
             }
+            fit_reports(state);
             true
         })
         .await?;
     }
     Ok(false)
+}
+
+// Keep the newest reports that fit the hub document even when the hour limit is high.
+fn fit_reports(state: &mut State) {
+    let mut bytes = serde_json::to_vec(state).expect("the record is JSON").len();
+    let mut drop = 0;
+    for hour in &state.reports {
+        if bytes <= hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES {
+            break;
+        }
+        drop += 1;
+        let separator = usize::from(drop < state.reports.len());
+        bytes -= serde_json::to_vec(hour).expect("the hour is JSON").len() + separator;
+    }
+    state.reports.drain(..drop);
 }
 
 /// Hand the page to the sender, once. A stop between the two writes finds the item there.
@@ -220,11 +248,15 @@ pub(crate) struct Speed {
 impl Speed {
     pub(crate) async fn run(&self) {
         let clock = self.hub.clock();
+        let mut history = History::default();
         loop {
-            let again = self.once().await.unwrap_or_else(|e| {
+            let again = self.once(&mut history).await.unwrap_or_else(|e| {
                 tracing::warn!("the gate-speed report: {e}; tried again");
                 true
             });
+            if !again {
+                history = History::default();
+            }
             let next = clock.now() + RETRY;
             tokio::select! {
                 () = self.stir.notified() => {}
@@ -233,14 +265,14 @@ impl Speed {
         }
     }
 
-    async fn once(&self) -> hub::Result<bool> {
-        let settings = self.live.refresh();
+    async fn once(&self, history: &mut History) -> hub::Result<bool> {
+        let settings = self.live.effective(self.hub.as_ref()).await;
         if settings.gate_speed.is_empty() {
             return Ok(false);
         }
         let hub = self.hub.as_ref();
         // Neither holds the other: a page of an earlier hour goes while a later one waits.
-        let waits = round(hub, &settings.gate_speed).await;
+        let waits = round_with(hub, &settings.gate_speed, &settings.tuning, history).await;
         page(hub, &settings, &self.queue).await?;
         waits
     }

@@ -120,13 +120,23 @@ impl command::Command for Program {
             ["status", rest @ ..] => {
                 let filter = status::Filter::parse(rest)?;
                 let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
+                let local = ctx
+                    .host_file()
+                    .ok()
+                    .and_then(|file| Options::load_host(&file).ok());
                 return on_hub(ctx, async |hub: &Arc<dyn Hub>| {
-                    status::look(hub, contracts, &filter).await
+                    status::look(
+                        hub,
+                        contracts,
+                        &filter,
+                        local.as_ref().map(|opts| opts.host.as_str()),
+                    )
+                    .await
                 });
             }
             _ => return Err(command::Usage(USAGE.into()).into()),
         }
-        // Before the first worker's lock. Not by `tracing`, whose filter is `warn` for a service.
+        // Before the first worker's lock and the kit's service. Not by `tracing`, whose filter is `warn` for a service.
         eprintln!("{}", nofile::start());
         let opts = Options::load_from(&ctx.host_file()?)?;
         let (url, credential) = credential(&opts)?;

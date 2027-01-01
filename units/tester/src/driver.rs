@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::build::{BUILD_VERSION, BuildStatus, NotRunCause, Platform, Summary, Tests};
+use crate::build::{
+    BUILD_VERSION, BuildStatus, NotRunCause, Platform, StepStatus, StepSummary, Summary, Tests,
+};
 use crate::config::{AfterFailure, DEFAULT_AFTER_FAILURE_MINUTES};
 use crate::exec::{Cancel, Executor, HostError, Workspace};
 use crate::recipe::{Recipe, Step, StepTrigger};
@@ -112,8 +114,7 @@ impl std::fmt::Debug for FailureSource {
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
-    /// Processor of the candidate host when planning placement.
-    pub arch: Option<String>,
+    pub(crate) resume: Option<crate::plan::resume::Resume>,
     /// A finding runs each selected step once. Map internal step names
     /// to requested binaries or to identifiers in an opted-in runner.
     pub(crate) program_ids: Option<BTreeMap<String, Vec<String>>>,
@@ -221,16 +222,15 @@ pub struct Driven {
     pub unreachable: bool,
 }
 /// Why no run on this host has the step.
-fn elsewhere(step: &Step, platform: Platform, opts: &Options) -> Option<&'static str> {
+fn elsewhere(step: &Step, platform: Platform) -> Option<&'static str> {
     if !step.applies(platform) {
         return Some("does not run on this platform");
     }
-    (!step.on_arch(Some(opts.arch.as_deref().unwrap_or(std::env::consts::ARCH))))
-        .then_some("does not run on this processor")
+    (!step.on_arch(Some(std::env::consts::ARCH))).then_some("does not run on this processor")
 }
 /// Why the run's scope leaves out a step, whoever named it.
 fn scope_exclusion(step: &Step, platform: Platform, opts: &Options) -> Option<&'static str> {
-    if let Some(why) = elsewhere(step, platform, opts) {
+    if let Some(why) = elsewhere(step, platform) {
         return Some(why);
     }
     let selected = match (opts.release, &opts.trigger) {
@@ -290,7 +290,7 @@ pub(crate) fn plan<'a>(
         None => None,
         Some(rows) => {
             let mut here = steps.clone();
-            here.retain(|step| elsewhere(step, platform, opts).is_none());
+            here.retain(|step| elsewhere(step, platform).is_none());
             Some(selection::by_step(
                 rows,
                 &here,
@@ -307,7 +307,7 @@ pub(crate) fn plan<'a>(
             && opts.ready
             && opts.only.is_none()
             && opts.trigger != Trigger::Nightly
-            && elsewhere(step, platform, opts).is_none()
+            && elsewhere(step, platform).is_none()
             && step.waits_for_train()
     };
     let left_out = |step: &Step| match row(step) {
@@ -320,7 +320,7 @@ pub(crate) fn plan<'a>(
     let named = opts.only.is_some();
     // Whoever names a step is shown what became of it, so the plan keeps one
     // that its trigger leaves out.
-    let planned: Vec<_> = steps
+    let mut planned: Vec<_> = steps
         .into_iter()
         .filter(|step| {
             named || row(step).is_some() || ready_omission(step) || left_out(step).is_none()
@@ -359,7 +359,7 @@ pub(crate) fn plan<'a>(
         .collect();
     // A build's plan can leave out every step, and its run passes.
     let none = match by_plan {
-        Some(_) => planned.is_empty(),
+        Some(_) => false,
         None => planned
             .iter()
             .all(|(_, plan)| plan.trigger_skip.is_some() && plan.left_for.is_none()),
@@ -367,10 +367,48 @@ pub(crate) fn plan<'a>(
     if none {
         return Err("no matching test plan for this platform".to_owned().into());
     }
+    if let Some(prior) = &opts.resume
+        && (prior.rows.len() != planned.len()
+            || planned.iter().any(|(step, how)| {
+                !prior.rows.contains_key(&step.name)
+                    || (how.is_skipped() && prior.passed(&step.name))
+            }))
+    {
+        return Err("retry steps differ from the original plan"
+            .to_owned()
+            .into());
+    }
+    if let Some(prior) = &opts.resume {
+        prior.plan(&mut planned, &absent);
+    }
     Ok(Plan {
         rows: planned,
         absent,
     })
+}
+
+pub(crate) fn skipped_step(
+    index: usize,
+    name: &str,
+    plan: selection::StepPlan,
+    opts: &Options,
+) -> StepSummary {
+    let mut step = StepSummary::new(name, StepStatus::Skipped);
+    step.index = u32::try_from(index + 1).ok();
+    step.selection = plan.selection;
+    step.trigger_skip = plan.trigger_skip;
+    step.left_for = plan.left_for;
+    if plan.omitted {
+        step.reason = Some(
+            if opts.without.as_deref() == Some(name) {
+                "left out by the override (without)"
+            } else {
+                "left out by the landed recipe"
+            }
+            .into(),
+        );
+    }
+    step
 }
 
 pub fn drive(
@@ -440,11 +478,22 @@ fn drive_at_width<const WIDTH: usize>(
             return failed(s, refused.why);
         }
     };
-    s.total_steps = Some(planned.len() as u32);
+    if planned.is_empty() {
+        s.total_steps = Some(0);
+        s.status = BuildStatus::Pass;
+        if cancel.is_cancelled() {
+            s = cancelled(s, "ended");
+        }
+        s.ended_at = Some(utc_now_stamp());
+        return Driven {
+            summary: s,
+            unreachable: false,
+        };
+    }
     let indices: Vec<_> = planned
         .iter()
         .enumerate()
-        .filter(|(_, (_, p))| !p.is_skipped())
+        .filter(|(_, (_, p))| !p.is_skipped() && !p.carried)
         .map(|(i, _)| i)
         .collect();
     let scratch_root = if indices.is_empty() || cancel.is_cancelled() {
@@ -466,6 +515,8 @@ fn drive_at_width<const WIDTH: usize>(
             }
         }
     };
+    // Only scheduled attempts have a plan size. Scratch failure leaves the prior proof intact.
+    s.total_steps = Some(planned.len() as u32);
     let context = StepContext {
         started,
         exec,
@@ -479,7 +530,7 @@ fn drive_at_width<const WIDTH: usize>(
     schedule::run(&context, planned, absent, s, cancel, progress, WIDTH)
 }
 #[cfg(test)]
-mod scripted;
+pub(crate) mod scripted;
 
 #[cfg(test)]
 fn compiler_recipe() -> Recipe {

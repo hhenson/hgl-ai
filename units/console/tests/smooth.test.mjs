@@ -382,6 +382,15 @@ async function howYouWork(t, lines, settings = {}) {
   return page;
 }
 
+test("the archive catches up after the live ways", options, async (t) => {
+  let lines = { tables: PAST.tables };
+  const page = await howYouWork(t, { short: SHORT }, { past: () => [200, { lines }] });
+  lines = PAST;
+  const { now, status } = whole({ draw_ms: 0, archive: 1 });
+  page.say({ now, status });
+  await page.run(() => until(() => document.querySelector('[data-row="short"] details')));
+});
+
 test("a line is corrected, and one that somebody else changed is shown again first", options, async (t) => {
   const page = await howYouWork(t, { short: SHORT });
   await page.run(() => tap("edit-way-short"));

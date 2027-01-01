@@ -751,6 +751,7 @@ async fn an_order_counts_only_on_the_timeline_that_it_came_from() {
     let doc = asked(&rig, "f").await;
     assert_eq!(history(&doc, TOOLS), "unknown");
     assert_eq!(seen(&doc), [row(6, 361), row(5, 401)]);
+    assert!(risk::missing_label(&doc).unwrap().contains("owner/tools#5"));
     let rig = rig.restarted().await;
     assert_eq!(history(&asked(&rig, "g").await, TOOLS), "unknown");
     added_and_removed(&rig, TOOLS, 410);

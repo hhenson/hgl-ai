@@ -560,7 +560,7 @@ async fn a_placed_ready_closed_while_its_owner_was_away_never_starts() {
     assert!(closing::is_closed(a.as_ref(), &t).await.unwrap());
     closing::open_again(a.as_ref(), &t, 2).await.unwrap();
     assert_eq!(get(a.as_ref(), &id).await.unwrap().value["closed"], true);
-    let begun = owner.jobs.begin(b.as_ref(), &id, None, 0).await;
+    let begun = owner.jobs.begin(b.as_ref(), &id, None).await;
     assert_eq!(begun.unwrap_err().to_string(), "ended");
 
     owner.jobs.start(b.clone()).await.unwrap();
@@ -716,7 +716,7 @@ async fn a_closure_beats_the_start_that_an_owner_is_writing() {
         let starts = two.p.hub.gate(&format!("put:{}", key(&id)));
         let start = {
             let (w, h, id) = (owner.jobs.clone(), b.clone(), id.clone());
-            tokio::spawn(async move { w.begin(h.as_ref(), &id, None, 0).await })
+            tokio::spawn(async move { w.begin(h.as_ref(), &id, None).await })
         };
         starts.reached().await;
         let looks = two.p.hub.gate(&format!("newest:{PREFIX}"));
@@ -750,7 +750,7 @@ async fn a_claim_made_while_its_task_is_closed_never_starts() {
     peer.jobs.close_task(a.as_ref(), &t, 2).await.unwrap();
     peer.jobs.handle(a.as_ref(), &m).await.unwrap();
     closing::open_again(a.as_ref(), &t, 3).await.unwrap();
-    let start = owner.jobs.begin(b.as_ref(), &id, None, 0).await;
+    let start = owner.jobs.begin(b.as_ref(), &id, None).await;
     assert_eq!(start.unwrap_err().to_string(), "ended");
     assert_eq!(begun(&two), Vec::<String>::new());
 }
@@ -847,7 +847,7 @@ async fn a_fresh_run_of_a_task_that_was_given_out_again_starts() {
     let mut two = Two::new();
     let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
     let (_, next) = fresh(&two, &owner, &b).await;
-    let start = owner.jobs.begin(b.as_ref(), &next, None, 0).await.unwrap();
+    let start = owner.jobs.begin(b.as_ref(), &next, None).await.unwrap();
     assert_eq!(start.unwrap().value["status"], "running");
     assert_eq!(begun(&two), [next]);
 }
@@ -991,7 +991,10 @@ async fn the_rescue_of_a_retry_from_before_a_closure_keeps_no_later_one_out() {
     let slot = ready::slot(&get(a.as_ref(), &old).await.unwrap().value);
     assert!(a.doc_get(&slot).await.unwrap().is_none());
     let (cancel, started) = (Cancel::default(), AtomicBool::new(false));
-    let run = owner.jobs.run_job(b.clone(), &new, &cancel, &started).await;
+    let run = owner
+        .jobs
+        .run_job(b.clone(), &new, &cancel, &started, &mut None)
+        .await;
     run.unwrap();
     assert_eq!(begun(&two), [new]);
     ends.open();

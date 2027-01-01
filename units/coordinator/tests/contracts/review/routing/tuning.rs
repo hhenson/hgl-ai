@@ -1,4 +1,4 @@
-//! One running coordinator while its figures change in the host file.
+//! One running coordinator while its figures change on disk and in the rules.
 use super::*;
 use hgl_ai_coordinator::Tuning;
 use hgl_ai_kit::way::Level;
@@ -19,6 +19,7 @@ async fn health_shows_the_values_in_force_and_what_was_refused() {
     };
     let defaults = "history_reads 64 (default 64), review_search_limit 100000 (default 100000), \
                     round_evidence_bytes 1200 (default 1200), escalation_bytes 1024 (default 1024), \
+                    contract_rounds 4 (default 4), \
                     review_value_bytes 128 (default 128), review_reason_bytes 256 (default 256), \
                     policy_id_bytes 80 (default 80), policy_error_bytes 512 (default 512), \
                     sendback_evidence_bytes 16384 (default 16384), \
@@ -81,6 +82,72 @@ async fn health_shows_the_values_in_force_and_what_was_refused() {
 }
 
 #[tokio::test]
+async fn rules_override_local_settings_until_removed() {
+    let file = HostFile::new("rules");
+    let (p, _, ctx, _) = setup_route(19, true, false).await;
+    let d = file.start(service());
+    file.set("document_reads = 16\n[coordinator.follow.demo]\ninterval_seconds = 90");
+    let checks = async || {
+        let checks = d.checks(&ctx).await;
+        checks
+            .into_iter()
+            .find(|c| c.name == "operating-rules")
+            .unwrap()
+    };
+    let local = checks().await;
+    assert_eq!(
+        local.detail,
+        "bind_seconds 30, follow demo enabled false interval_seconds 90"
+    );
+    assert_eq!(d.tuning.get().document_reads, 16);
+
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["coordinator"] = json!({
+            "document_reads": 8,
+            "review_search_limit": 17,
+            "failed_turn_tries": 0,
+            "step_reason_bytes": 512,
+            "bind_seconds": 45,
+            "follow": {"demo": {"enabled": true}}
+        });
+    })
+    .await;
+    let active = checks().await;
+    assert_eq!(active.level, Level::Ok);
+    assert_eq!(
+        active.detail,
+        "bind_seconds 45, follow demo enabled true interval_seconds 90"
+    );
+    let tuning = d.tuning.get();
+    assert_eq!(tuning.document_reads, 8);
+    assert_eq!(tuning.review_search_limit, 17);
+    assert_eq!(tuning.failed_turn_tries, 0);
+    assert_eq!(tuning.step_reason_bytes, 512);
+
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["coordinator"]["document_reads"] = json!(0);
+        r["coordinator"]["bind_seconds"] = json!(5);
+    })
+    .await;
+    let refused = checks().await;
+    assert_eq!(refused.level, Level::Warn);
+    assert!(refused.detail.ends_with(&active.detail));
+    assert_eq!(d.tuning.get(), tuning);
+
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r.as_object_mut().unwrap().remove("coordinator");
+    })
+    .await;
+    let restored = checks().await;
+    assert_eq!((restored.level, restored.detail), (Level::Ok, local.detail));
+    assert_eq!(d.tuning.get().document_reads, 16);
+    assert_eq!(
+        d.tuning.get().review_search_limit,
+        Tuning::default().review_search_limit
+    );
+}
+
+#[tokio::test]
 async fn a_raised_search_limit_lets_the_next_event_ask_for_the_missing_stage() {
     let file = HostFile::new("search");
     let (p, unit, ctx, m) = setup_route(19, true, false).await;
@@ -101,7 +168,10 @@ async fn a_raised_search_limit_lets_the_next_event_ask_for_the_missing_stage() {
     done(&d, &ctx, &changed(42)).await;
     assert_eq!((asks(&p).len(), decisions(&p, "escalate").len()), (1, 1));
 
-    file.set("review_search_limit = 1000");
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["coordinator"] = json!({"review_search_limit": 1000});
+    })
+    .await;
     done(&d, &ctx, &changed(43)).await;
     assert_eq!(asks(&p).len(), 2, "{:?}", decisions(&p, "escalate"));
     assert_eq!(decisions(&p, "review")[1].body["binding"]["model"], CARBON);

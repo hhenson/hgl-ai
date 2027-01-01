@@ -32,7 +32,7 @@ pub(super) fn check(dir: &Path) -> io::Result<()> {
 }
 
 /// Whether anything has this name, without following a link.
-fn there(path: &Path) -> io::Result<bool> {
+pub(super) fn there(path: &Path) -> io::Result<bool> {
     match path.symlink_metadata() {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),

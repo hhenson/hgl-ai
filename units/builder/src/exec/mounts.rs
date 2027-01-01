@@ -240,6 +240,24 @@ fn permitted() -> io::Result<bool> {
     decide(&PERMITTED, trial)
 }
 
+#[cfg(all(test, feature = "integration"))]
+pub(super) fn require_private_mounts(test: &str) -> bool {
+    let reason = if unsafe { libc::geteuid() } == 0 {
+        "private job mounts require a non-root builder"
+    } else {
+        match permitted() {
+            Ok(true) => return true,
+            Ok(false) => "the host refuses private job mounts",
+            Err(error) if error.raw_os_error() == Some(libc::EROFS) => {
+                "the host's read-only filesystem prevents private job mounts"
+            }
+            Err(error) => panic!("cannot probe private job mounts: {error}"),
+        }
+    };
+    writeln!(io::stderr(), "not run: {test}: {reason}").unwrap();
+    false
+}
+
 fn decide(
     cache: &Mutex<Option<bool>>,
     trial: impl FnOnce() -> io::Result<ExitStatus>,

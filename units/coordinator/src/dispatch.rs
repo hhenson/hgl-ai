@@ -34,6 +34,7 @@ use std::{
 mod asks;
 mod documents;
 mod fold;
+mod group;
 mod journal;
 #[allow(unused_imports)]
 pub use documents::NotInMix;
@@ -178,6 +179,10 @@ struct Handling<'a> {
 }
 
 impl<'a> Handling<'a> {
+    fn bind_seconds(&self) -> u32 {
+        self.tuning.bind_seconds(self.dispatch.bind_seconds)
+    }
+
     fn new(dispatch: &'a Dispatch) -> Self {
         Self {
             dispatch,
@@ -218,6 +223,10 @@ impl std::ops::Deref for Handling<'_> {
 
 #[derive(Serialize, Deserialize)]
 struct Journal {
+    /// Open tasks outside the pool, committed with the row and reservations.
+    /// Older pools need one complete listing before they can supply this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open_archives: Option<BTreeSet<Task>>,
     // Until the bridge document is visible, keep the binding that was asked.
     reservations: Vec<(Worker, Binding)>,
     // A later ask reuses a visible binding. Only the ask's own transition
@@ -378,6 +387,9 @@ struct Row {
     // back by itself. Set for each route, and never saved.
     #[serde(skip)]
     forge_conflicts: bool,
+    // Live policy for all member-only refusals, including staged asks.
+    #[serde(skip)]
+    member_turn: bool,
     // When the record that this row was read from was saved. It tells of a place
     // with no EVT whether it can be of today's.
     #[serde(skip)]
@@ -479,8 +491,11 @@ impl Row {
     /// left are collected where the row is loaded for a change.
     fn look<'b>(hub: &'b dyn Hub, task: &'b Task) -> BoxFuture<'b, Result<Box<Self>>> {
         Box::pin(async move {
-            let saved = beside::<Archive>(hub, &Self::key(task)).await?;
-            Ok(saved.map_or_else(|| Box::new(Self::new(task)), |saved| saved.row))
+            let saved = beside_dated::<Archive>(hub, &Self::key(task)).await?;
+            Ok(saved.map_or_else(
+                || Box::new(Self::new(task)),
+                |(saved, at)| saved.row.saved(at),
+            ))
         })
     }
 
@@ -531,11 +546,17 @@ impl Journal {
             let (mut journal, revision) = match found {
                 Some((mut journal, revision, at)) => {
                     journal.row = journal.row.saved(at);
-                    loaded = reading.loaded(hub, Some((revision, &*journal.row))).await?;
+                    loaded = reading.loaded(hub, Some((revision, &mut journal))).await?;
                     if journal.row.task != *task {
                         // Its copy is saved now, which tells less than the pool's time.
                         journal.row.date(hub).await?;
                         journal.row.archive(hub, revision).await?;
+                        if let Some(open) = &mut journal.open_archives {
+                            if !journal.row.work.ended {
+                                open.insert(journal.row.task.clone());
+                            }
+                            open.remove(task);
+                        }
                         journal.row = Row::read(hub, task).await?;
                     }
                     (journal, Some(revision))
@@ -545,6 +566,7 @@ impl Journal {
                     let row = Row::read(hub, task).await?;
                     (
                         Self {
+                            open_archives: None,
                             reservations: Vec::new(),
                             reserved_asks: Vec::new(),
                             row,
@@ -806,6 +828,7 @@ impl Dispatch {
 
     /// The review inputs of every task. Routing fences the bind separately.
     pub async fn review_inputs(&self, hub: &dyn Hub) -> Result<Vec<crate::ReviewDecision>> {
+        self.tuning.refresh_from(hub).await;
         Handling::new(self).review_inputs(hub).await
     }
 
@@ -991,6 +1014,7 @@ impl Handling<'_> {
 #[async_trait]
 impl Unit for Dispatch {
     async fn checks(&self, ctx: &Ctx) -> Vec<Check> {
+        self.tuning.refresh_from(ctx.hub.as_ref()).await;
         let rules = rules(ctx.hub.as_ref()).await;
         let writers = match &rules {
             Ok(Rules {
@@ -1054,6 +1078,7 @@ impl Unit for Dispatch {
             Check::ok("start-labels", starts),
             self.check_followed(),
             self.tuning.check(),
+            self.tuning.check_rules(self.bind_seconds),
             crate::wake::check(ctx.hub.as_ref()).await,
             crate::again::check(&crate::again::LAND, ctx.hub.as_ref()).await,
             crate::again::check(&crate::again::STEP, ctx.hub.as_ref()).await,
@@ -1065,6 +1090,15 @@ impl Unit for Dispatch {
             refill::check(hub, rules.as_ref().ok()).await,
             Check::ok("nightly", "switched off"),
         ];
+        match Handling::new(self).group_health(hub).await {
+            Ok(Some(check)) => checks.push(check),
+            Err(_) => checks.push(Check::warn(
+                "group-conflict",
+                "cannot check landing group waits",
+                "check the pool and lander queue",
+            )),
+            Ok(None) => (),
+        }
         if rules.as_ref().is_ok_and(|r| join::unreadable(&r.flow)) {
             checks.push(Check::warn(
                 "flow",
@@ -1076,7 +1110,7 @@ impl Unit for Dispatch {
         checks
     }
     async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
-        self.tuning.refresh();
+        self.tuning.refresh_from(ctx.hub.as_ref()).await;
         Handling::new(self)
             .take_step(ctx.hub.as_ref(), req, ov)
             .await
@@ -1096,13 +1130,13 @@ impl Unit for Dispatch {
         if !crate::place::WAYS.contains(&ov.way.as_str()) {
             return Some(self.way(ctx, req, ov).await);
         }
-        self.tuning.refresh();
+        self.tuning.refresh_from(ctx.hub.as_ref()).await;
         let reading = || Reading::new(&self.kept, self.tuning.get());
         let tries = self.tuning.get().step_tries;
         Box::pin(crate::place::way(ctx.hub.as_ref(), reading, req, tries)).await
     }
     async fn request(&self, ctx: &Ctx, req: &Message) -> Reply {
-        self.tuning.refresh();
+        self.tuning.refresh_from(ctx.hub.as_ref()).await;
         if req.env.kind == crate::place::MOVE {
             let reading = || Reading::new(&self.kept, self.tuning.get());
             let tries = self.tuning.get().step_tries;
@@ -1117,22 +1151,42 @@ impl Unit for Dispatch {
         Box::pin(Handling::new(self).take_again(ctx.hub.as_ref(), req)).await
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
-        self.tuning.refresh();
         let hub = ctx.hub.as_ref();
-        let mut pass = Handling::new(self);
-        // What a seat of no task says is of no use here.
-        if m.env.kind != "evt.bridge.seat" || !named(m).is_empty() {
-            pass.evt = match Origin::today(hub).await {
+        let seat = m.env.kind == "evt.bridge.seat";
+        if seat {
+            // Use the overlay from rules changes for the repeat filter. A
+            // duplicate or irrelevant statement needs no extra document read.
+            self.tuning.refresh();
+        } else if m.env.kind == "evt.rules.changed" {
+            self.tuning.rules_changed(hub).await;
+        } else {
+            self.tuning.refresh_from(hub).await;
+        }
+        let task = !seat || !named(m).is_empty();
+        let evt = if task {
+            match Origin::today(hub).await {
                 Ok(evt) => Some(evt),
                 Err(e) => return Handled::Stuck(e.to_string()),
-            };
-        }
+            }
+        } else {
+            None
+        };
         let seconds = self.tuning.get().seat_repeat_s;
-        let done = match seats::says_now(hub, m, seconds, pass.evt).await {
-            Ok(seats::Now::New) => Box::pin(pass.take(hub, m)).await,
-            Ok(seats::Now::Again) => return Handled::Done,
-            Ok(seats::Now::Aside) => Handled::Done,
+        let now = match seats::says_now(hub, m, seconds, evt).await {
+            Ok(now) => now,
             Err(e) => return Handled::Stuck(e.to_string()),
+        };
+        if matches!(now, seats::Now::Again) {
+            return Handled::Done;
+        }
+        if seat && task && matches!(now, seats::Now::New) {
+            self.tuning.refresh_from(hub).await;
+        }
+        let mut pass = Handling::new(self);
+        pass.evt = evt;
+        let done = match now {
+            seats::Now::New => Box::pin(pass.take(hub, m)).await,
+            seats::Now::Again | seats::Now::Aside => Handled::Done,
         };
         // Also of an event that is refused, or that no task's row is changed by.
         if !matches!(done, Handled::Stuck(_))

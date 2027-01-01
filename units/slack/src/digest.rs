@@ -95,7 +95,7 @@ impl Adapter {
         };
         let mut retry = Backoff::default();
         while let Err(e) = self.web.verify_channel(channel).await {
-            pause(&mut retry, Some(e), "Slack status channel").await;
+            pause(&self.web, &mut retry, Some(e), "Slack status channel").await;
         }
         self.drain_status(channel).await;
     }
@@ -127,7 +127,9 @@ impl Adapter {
         if batch.v != VERSION || batch.is_empty() {
             return Ok(());
         }
-        let (text, blocks) = render(&batch, through, &self.console_origin, self.timezone);
+        let rules = self.web.operating().await;
+        let timezone = rules.timezone.unwrap_or(self.timezone);
+        let (text, blocks) = render(&batch, through, &self.console_origin, timezone);
         // Posted without blocks when Slack permanently refuses them: the console
         // keeps every report the digest could not fit or format.
         let fallback = if self.console_origin.is_empty() {

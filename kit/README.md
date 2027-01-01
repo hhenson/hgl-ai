@@ -8,17 +8,18 @@ A package of its own: the root workspace does not see it, and it links no crate 
 
 | Module | |
 | --- | --- |
+| `acl` | macOS only. `has_extended` says whether an open file has an extended ACL, or gives the error of the lookup. |
 | `admission` | Tester and builder queue markers during pool handover. `snapshot_held` also asks whether a legacy PID holds its ledger itself. |
 | `adaptor::forgotten` | Unix forgotten marks. Hold the adaptor lock through recovery, import and tag publication or rollback. |
 | `hub` | The trait, the envelope, a message with its place, a revision. |
 | `hub::memory` | The hub with no process and no real time, for the unit tier; rights from `hub.toml`. |
 | `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
 | `hub::relay` | The hub of a command in a control seat's turn: its bridge's relay. |
-| `landing` | Replay pull request visits and format individual landing exceptions for status and PR comments. |
+| `landing` | Replay pull request visits and format individual landing exceptions for status and PR comments. `cancellation` reads and checks the lander's saved stop of one build. |
 | `ready` | Match platform alternatives and check the asking seat and notification target of a Ready build. |
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
-| `session` | Linux and macOS. Keep the child unreaped until `Session::cleanup` verifies its session empty. Dropping the guard also runs bounded cleanup. |
+| `session` | Linux and macOS. Keep the child unreaped until `Session::cleanup` verifies its session empty. Dropping the guard also runs bounded cleanup. On macOS use `Session::cleanup_unreaped` if the leader exited before pinning. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
 | `tuning` | `[bridge.tuning]` of the host file, for the bridge and install: the defaults, the rules and their constants. `Tuning::from_table` reads and checks it; an error names the key and no value. |
 | `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM. |
@@ -27,6 +28,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
 | `redact` | The masking rule: credentials and home paths, in a text, a byte range or a diff; `credentials`, without the home paths; the escape and the cut of one line. |
+| `schedule` (feature `schedule`) | Decode and check `doc.rules.v2` schedule rows, cron fields and windows. Use `ScheduleDef::check_for_key` with the map key and effective minimum period. |
 | `windows` | Windows only. Pinned directories and file locks. `job` assigns a waiting worker to a private Job Object with a tree-wide commit limit and drains it before reuse. |
 | `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied. |
 
@@ -40,7 +42,12 @@ the operator by the common `hub.toml`'s.
 
 `Message::accepted_at()` returns the hub's original storage time for a request
 or reply. A retained retry keeps that record's time and place. Use `place.seq`
-for stream order. The sender's clock remains in `env.time`.
+for stream order. The sender's clock supplies `env.time` by default.
+
+For a durable event, persist the id, firing time and body together. On every
+attempt publish `Draft::new(kind, body).id(id).event_time(fired)`. The hub
+still measures the duplicate window from storage. Requests, replies and notes
+use the clock at sending.
 
 `Hub::event_next(filters, &after, &through)` reads the events up to a fixed place with
 no consumer and no acknowledgement. Take `through` once from `Hub::events_tail()`, begin
@@ -123,10 +130,12 @@ what the wake was published for, where a plain watch can still be behind it.
   after the read, in one life of the bucket: the same creation time, on the same connection.
   The hub gives a bucket that it restores a new creation time, and must stop for files that are
   put back in its store. Never swap those under a server that runs.
-- It reads all again where it cannot show that it goes on in the same life of the bucket: one
-  made again or restored, and each time that the connection was made again. So too after a key
-  was purged by hand. If the last revision it was given is gone, it reads on if it receives
-  a later revision or deletion marker for that key. Otherwise it reads all again.
+- After reconnecting, a completed copy resumes at its last revision if the bucket has the
+  same creation time, its tail has not moved back and that revision still has its timestamp.
+  After a read with concurrent writes or gaps in stored history, it also checks the subject
+  list. It fills again if the pages disagree, a known key is gone or replay misses a listed key.
+  On the same connection a later
+  revision or deletion marker for the same key can also replace a missing last revision.
 - Not seen: one revision taken out by hand with an older one of its key kept, where something
   else was written to the bucket during the call before or since. No unit may do it. The next
   write of that document mends it.
@@ -430,6 +439,21 @@ ready_every = "5s"   # the default; from 1s to 60s
 - A program that runs without a `Service`, such as deploy's agent, awaits
   `service::tell_ready` beside its work, once it does that work. It asks no health. A notice
   that cannot be sent is logged and tried again every `ready_every`.
+
+## A hub that is slow to answer
+
+`NatsHub::connect_waiting` gives the hub a longer time for the write or the read of one
+document than `connect`: 5 s for a write and 10 s for a read. It is for a unit that loses much
+work if it stops there, and the unit keeps the figure as its own setting. A hub that went away
+is then noticed later too. The kit sends no write again: after `HubError::Unreachable` it may be
+there, so read the document before you write at its revision.
+
+## Opening a reader
+
+Each creation attempt reads `[kit] create_for` from the host file. The default is
+`"60s"`. Accept 6 to 600 seconds and keep the last good value on error.
+After a timeout the kit retries up to three times with the same name and configuration.
+The pauses grow from 0.5–1 second to 1–2 and 2–4 seconds.
 
 ## What a reader gives back as it stops
 

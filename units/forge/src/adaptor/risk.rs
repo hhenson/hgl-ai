@@ -1,5 +1,5 @@
 //! The two retained documents of each open pull request: its risk,
-//! `doc.forge.risk.*` (contracts/forge/doc.forge.risk.v1), and the owner's
+//! `doc.forge.risk.*` (contracts/forge/doc.forge.risk.v2), and the owner's
 //! review, `doc.forge.owner-review.*`. Each has its own queue, with one worker
 //! that makes every attempt: it writes `refreshing`, reads the forge, and commits
 //! what it read at that revision. A document is current only after that second write.
@@ -40,6 +40,36 @@ type Target = (String, u64);
 pub(crate) fn watched(doc: &Value) -> impl Iterator<Item = Target> {
     let known = memory::known(doc).into_iter();
     known.map(|issue| (issue.full_repo, issue.number))
+}
+
+/// The lander's refusal states this as it is, beside the labels in an order of
+/// its own. So it says where the one label is found.
+pub(crate) const UNACCOUNTED: &str = "the history does not account for a label that was seen here, the first \
+    of this subject in seen.labels of doc.forge.risk. \
+    The owner has to add and remove that label again on the forge";
+
+/// The writer puts the unexplained label first among its subject's rows.
+/// Only a committed read has that order. A webhook can rewrite it afterwards.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn missing_label(doc: &Value) -> Option<String> {
+    if doc["state"] != "read" {
+        return None;
+    }
+    let subject = doc["read"]["subjects"]
+        .as_array()?
+        .iter()
+        .find(|s| s["transitions"]["reason"] == UNACCOUNTED)?;
+    let row = doc["seen"]["labels"]
+        .as_array()?
+        .iter()
+        .find(|r| r["full_repo"] == subject["full_repo"] && r["number"] == subject["number"])?;
+    Some(format!(
+        "PR #{} has incomplete risk history for label {} on {}#{}. Have the owner add and remove the label again on the forge",
+        doc["pr"],
+        row["label"],
+        row["full_repo"].as_str()?,
+        row["number"]
+    ))
 }
 
 /// Which of the documents.
@@ -241,7 +271,16 @@ pub(super) struct Fence<'a> {
 impl Fence<'_> {
     async fn write(&self, hub: &dyn Hub, sighting: &Sighting) -> Result<(), HubError> {
         for target in &self.targets {
-            keep(hub, self.queue.kind, target, sighting, Some(self.cause)).await?;
+            keep(
+                hub,
+                self.queue.kind,
+                target,
+                sighting,
+                Some(self.cause),
+                None,
+                &mut None,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -283,7 +322,7 @@ pub(super) struct Queue {
     kind: Kind,
     /// The full name of each configured repository.
     full: BTreeMap<String, String>,
-    figures: Source<Figures>,
+    pub(in crate::adaptor) figures: Source<Figures>,
     state: Mutex<State>,
     wake: Notify,
     #[cfg(test)]
@@ -891,7 +930,7 @@ pub(super) fn see(doc: &mut Value, who: &Value, label: &str) {
         who["full_repo"].as_str().unwrap(),
         who["number"].as_u64().unwrap(),
     );
-    Sighting::shown(&who, &[json!(label)]).write(doc);
+    Sighting::shown(&who, &[json!(label)]).write(doc, false);
 }
 
 /// Before the first event is published: which issues each document has.
@@ -981,6 +1020,8 @@ struct Begun {
     /// The last result there, complete or not.
     read: Option<Value>,
     memory: Memory,
+    /// The pull request changed while it was read.
+    moved: bool,
 }
 
 // The place is the hub's and comes before any read of the forge. Whatever an
@@ -1040,6 +1081,7 @@ async fn begin(
                     complete,
                     read,
                     memory,
+                    moved: false,
                 });
             }
             Err(HubError::Conflict { .. }) => (),
@@ -1075,11 +1117,22 @@ async fn attempt(ingress: &Ingress, queue: &Queue, target: &Target, taken: &mut 
         return outcome;
     }
     // No result says what this attempt saw, so the document itself does.
-    let sighting = begun.memory.unread();
+    let sighting = begun.memory.unread(begun.moved);
     if sighting.is_empty() {
         return outcome;
     }
-    while let Err(e) = keep(hub, queue.kind, target, &sighting, None).await {
+    let mut sent = None;
+    while let Err(e) = keep(
+        hub,
+        queue.kind,
+        target,
+        &sighting,
+        None,
+        Some(begun.revision),
+        &mut sent,
+    )
+    .await
+    {
         if !transient_lookup(&e) {
             return Outcome::Failed(HUB);
         }
@@ -1111,7 +1164,10 @@ async fn result(
     };
     let evidence = match seen {
         Seen::Read(evidence) => evidence,
-        Seen::Moved => return Outcome::Again,
+        Seen::Moved => {
+            begun.moved = true;
+            return Outcome::Again;
+        }
         Seen::Unreadable(why) => return Outcome::Failed(why),
         Seen::Closed => return gone(hub, queue, repo, target, task, begun).await,
     };
@@ -1159,13 +1215,16 @@ async fn result(
 
 // Write what was seen into the document, which is then not current. With a cause
 // this is a new `refreshing`, also where the document is one already, so that an
-// attempt that runs cannot commit.
+// attempt that runs cannot commit. `sent` is what was written at `began`: a
+// document that is the same has it, though the answer was lost.
 async fn keep(
     hub: &dyn Hub,
     kind: Kind,
     target: &Target,
     sighting: &Sighting,
     cause: Option<Cause>,
+    began: Option<Revision>,
+    sent: &mut Option<Value>,
 ) -> Result<(), HubError> {
     let name = kind.name(target)?;
     loop {
@@ -1175,12 +1234,21 @@ async fn keep(
             (None, Some(_)) => json!({"repo":target.0,"pr":target.1}),
             (None, None) => return Ok(()),
         };
+        if sent.as_ref() == Some(&value) {
+            return Ok(());
+        }
         if cause.is_some() || value["state"] != "refreshing" {
             let causes = BTreeSet::from([cause.unwrap_or(Cause::Event)]);
             value["refreshing"] = refresh(hub, &causes).await?;
             value["state"] = json!("refreshing");
         }
-        sighting.write(&mut value);
+        // Recheck after every conflict. A webhook may have added the
+        // same label without an order since the attempt began.
+        let unchanged = doc.as_ref().is_some_and(|d| Some(d.revision) == began);
+        sighting.write(&mut value, unchanged);
+        if unchanged {
+            *sent = Some(value.clone());
+        }
         let written = match doc {
             Some(doc) if doc.value == value => return Ok(()),
             Some(doc) => hub.doc_update(&name, value, doc.revision).await,

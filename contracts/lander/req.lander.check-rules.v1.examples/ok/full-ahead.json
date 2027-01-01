@@ -1,0 +1,45 @@
+{
+  "env": {
+    "id": "check-full-ahead",
+    "kind": "req.lander.check-rules",
+    "v": 1,
+    "time": "20261231T202000Z",
+    "sender": "rules",
+    "until": "20261231T202100Z",
+    "reply": "_INBOX.rules.check-full-ahead"
+  },
+  "body": {
+    "current": {
+      "lander": {
+        "group_proof": {
+          "demo": "compile"
+        },
+        "compile_ahead": {
+          "demo": {
+            "at_once": 2,
+            "length": 3,
+            "keep_seconds": 600,
+            "timeout_seconds": 300,
+            "checks": true
+          }
+        }
+      }
+    },
+    "proposed": {
+      "lander": {
+        "group_proof": {
+          "demo": "full"
+        },
+        "compile_ahead": {
+          "demo": {
+            "at_once": 2,
+            "length": 3,
+            "keep_seconds": 600,
+            "timeout_seconds": 300,
+            "checks": true
+          }
+        }
+      }
+    }
+  }
+}

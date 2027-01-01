@@ -1,0 +1,25 @@
+console	console.answer_seconds	15	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.answer_seconds
+console	console.beat_seconds	10	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.beat_seconds
+console	console.draw_ms	1000	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.draw_ms
+console	console.first_days	8	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.first_days
+console	console.glide_ms	300	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.glide_ms
+console	console.hub_answer_seconds	5	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.hub_answer_seconds
+console	console.hub_check_seconds	5	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.hub_check_seconds
+console	console.kept	20_000	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.kept
+console	console.landed_hours	168	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.landed_hours
+console	console.message_minutes	60	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.message_minutes
+console	console.quiet_hours	4	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.quiet_hours
+console	console.reads	16	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.reads
+console	console.sign_in.figures.apple_secret_seconds	300	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.sign_in.figures.apple_secret_seconds
+console	console.sign_in.figures.clock_leeway_seconds	60	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.sign_in.figures.clock_leeway_seconds
+console	console.sign_in.figures.keys_again_seconds	60	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.sign_in.figures.keys_again_seconds
+console	console.sign_in.figures.keys_hours	24	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.sign_in.figures.keys_hours
+console	console.sign_in.figures.keys_unstated_minutes	60	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.sign_in.figures.keys_unstated_minutes
+console	console.sign_in.figures.pending_minutes	10	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.sign_in.figures.pending_minutes
+console	console.sign_in.figures.pending_most	1000	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.sign_in.figures.pending_most
+console	console.sign_in.figures.provider_seconds	15	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.sign_in.figures.provider_seconds
+console	console.sign_in.figures.session_days	30	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.sign_in.figures.session_days
+console	console.turn_minutes	120	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.turn_minutes
+console	console.weekday_days	6	rules	yes	rules: doc.rules.v2	doc.rules.v2#console.weekday_days
+console	tuning.feed_changes	4096	service	file	move: service policy #7616	console/settings:Tuning
+console	tuning.question_reads	4	service	file	move: service policy #7616	console/settings:Tuning

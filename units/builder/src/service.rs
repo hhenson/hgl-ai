@@ -59,6 +59,7 @@ mod gate;
 mod reservations;
 pub use admin::Admin;
 mod beside;
+mod budget;
 mod cancel;
 mod deadline;
 pub(crate) use accepted::is_unplaced;

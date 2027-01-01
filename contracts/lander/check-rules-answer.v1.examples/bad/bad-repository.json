@@ -1,0 +1,18 @@
+{
+  "id": "check-bad-repository",
+  "state": "done",
+  "value": {
+    "scope": [
+      "demo"
+    ],
+    "repositories": [
+      {
+        "repo": "bad/repo",
+        "existing": [],
+        "introduced": [],
+        "resolved": [],
+        "unavailable": []
+      }
+    ]
+  }
+}

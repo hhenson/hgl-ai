@@ -88,6 +88,8 @@ const LATE: &str = "late: received after its until";
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Routing {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) group: Option<Box<group::Wait>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pin: Option<Box<pin::Block>>,
     review: Option<Order>,
     // A landing problem can need attention while a reviewer is still due.
@@ -132,6 +134,8 @@ pub(super) struct Routing {
     // The designer's read of the change, with what came of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<Box<contract_read::Read>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    architect_rounds: Option<Box<sendback::ArchitectRounds>>,
     // The review request whose turn ran out of allowance or failed, until one
     // is out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -439,6 +443,7 @@ impl Intent {
             told_findings: None,
             edits: None,
             excerpt: false,
+            architect_whole: false,
             untold: false,
             stamp: None,
             answered: None,
@@ -691,6 +696,11 @@ impl Order {
             again.unwrap_or_default()
         );
         let text = if i.action == "escalate" {
+            let mut text = text;
+            if let Some(detail) = &i.text {
+                text.push('\n');
+                text.push_str(detail);
+            }
             bound_escalation(text, &self.id)
         } else {
             text
@@ -1273,6 +1283,7 @@ impl Handling<'_> {
         // The objection that a new sign-off request names, and the Ready that
         // disputes it.
         let mut contested = None;
+        let mut signed_pr = None;
         let main = hub.doc_get(&main_key(&task.repo)?).await?;
         let pending = main.as_ref().filter(|d| d.value.get("train").is_some());
         let known = main.as_ref().and_then(|d| known_main(&d.value));
@@ -1292,6 +1303,12 @@ impl Handling<'_> {
             return Ok(ControlFlow::Break(None));
         }
         let newer = newer.as_deref();
+        j.row.member_turn = rules_doc.value["lander"]["group_conflict"][&task.repo] == "turn";
+        let group = boxed(|| group::current(hub, &j.row, newer)).await?;
+        if j.row.routing.group != group {
+            j.row.routing.group = group.clone();
+            rev = j.save(hub, Some(rev)).await?;
+        }
         if sendback.is_some()
             && ready_at.is_some()
             && boxed(|| j.row.conflicts_anew(hub, known)).await?
@@ -1413,6 +1430,61 @@ impl Handling<'_> {
             let withheld = withheld
                 .filter(|_| c.assessment.bar == Some(Bar::Architect))
                 .cloned();
+            let mut architect_stop = false;
+            if let Some(o) = &withheld {
+                let named = o.named();
+                let rounds = j.row.routing.architect_rounds(c.pr);
+                let count = rounds.map_or(0, |rounds| rounds.count);
+                let new = rounds.is_none_or(|rounds| named.at.newer(&rounds.last.at));
+                let source = crate::evt::event_at(hub, o.at()).await?;
+                let whole = source.as_ref().and_then(|m| m.body["text"].as_str());
+                let archived = if whole.is_none() {
+                    crate::proof::objection_text(hub, o.archive.as_deref()).await?
+                } else {
+                    None
+                };
+                let reason = whole.or(archived.as_deref()).unwrap_or_else(|| o.text());
+                let needs_operator = contract_read::needs_operator(reason);
+                if needs_operator || (new && count >= tuning.contract_rounds) {
+                    let detail = sendback::objection_archive(o.archive.as_deref()).or_else(|| {
+                        whole.map(|_| {
+                            format!(
+                                "Read the full event with {}.",
+                                contract_read::read_event(named.at.seq)
+                            )
+                        })
+                    });
+                    let count = contract_read::round_count(count);
+                    let why = format!(
+                        "{count}; architect withheld sign-off at EVT {}. {}",
+                        named.at.seq,
+                        o.text()
+                    );
+                    let why = Why {
+                        whole: format!("{why}\n{}", detail.as_deref().unwrap_or_default()),
+                        text: why,
+                    };
+                    let mut stop = Intent::escalate(c, &rules, why, tuning.escalation_bytes);
+                    stop.text = detail;
+                    stop.rule = Some(sendback::FINDINGS.into());
+                    signoff = Some(stop);
+                    architect_stop = true;
+                } else if !j.row.routing.in_dispute(&named)
+                    && sendback.as_ref().is_some_and(|back| {
+                        back.objection.is_none()
+                            || (new
+                                && o.step.as_ref().is_some_and(|step| {
+                                    j.row.routing.signoff.as_ref().is_some_and(|ask| {
+                                        ask.sent && ask.id == *step && j.row.visits(ask)
+                                    })
+                                }))
+                    })
+                    && sendback::has_objection_text(reason)
+                {
+                    // Include new architect feedback alongside the earlier findings.
+                    sendback = None;
+                }
+            }
             if sendback.is_none() {
                 let mut objections: Vec<_> = checked
                     .as_ref()
@@ -1427,7 +1499,10 @@ impl Handling<'_> {
                     })
                     .unwrap_or_default();
                 let undisputed = |o: &&Withheld| !j.row.routing.in_dispute(&o.named());
-                let told = withheld.as_ref().filter(undisputed);
+                let told = withheld
+                    .as_ref()
+                    .filter(|_| !architect_stop)
+                    .filter(undisputed);
                 objections.extend(told.map(Withheld::objection));
                 let raised = sendback::Raised {
                     objections: &objections,
@@ -1479,9 +1554,12 @@ impl Handling<'_> {
             });
             let signed = c.assessment.bar != Some(Bar::Architect)
                 || checked.as_ref().is_ok_and(|v| v.signed);
+            if signed && c.assessment.bar == Some(Bar::Architect) {
+                signed_pr = Some(c.pr);
+            }
             // The author has an objection that no Ready disputes. The architect
             // is asked again at a new head, or once a Ready at this one does.
-            if !signed && (contested.is_some() || !objected) {
+            if !architect_stop && !signed && (contested.is_some() || !objected) {
                 signoff = Some(if independent {
                     let mut why = match &contested {
                         Some((o, ready)) => dispute::sign_again(o, ready.seq),
@@ -1501,6 +1579,7 @@ impl Handling<'_> {
                     if checked.as_ref().is_ok_and(|v| v.signoff_unproved) {
                         why += "; EVT no longer shows that an earlier signoff is new: sign again, in answer to this request";
                     }
+                    why += ". If you cannot read the change, begin your blocked answer with `could not read`. If you need a person to decide, begin with `needs a human decision`.";
                     Intent::new(c, "signoff", signer, why)
                 } else {
                     Intent::escalate(
@@ -1668,6 +1747,10 @@ impl Handling<'_> {
                 spent = rules.spent(&usage, &signed_out, now);
             }
         }
+        if signed_pr.is_some_and(|pr| j.row.routing.architect_rounds(pr).is_some()) {
+            j.row.routing.architect_rounds = None;
+            rev = j.save(hub, Some(rev)).await?;
+        }
         if j.row.routing.waits_for_account() || !spent.is_empty() {
             // It waits for an account only while no reviewer can be picked.
             let refused = |i: &Intent| i.waits.is_some() || i.missing.is_some();
@@ -1683,6 +1766,7 @@ impl Handling<'_> {
         let ask = candidate.as_ref().zip(evidence).map(|(c, (newest, join))| {
             let ready = ready_at.unwrap_or_default();
             Ask {
+                group: group.as_deref(),
                 change: c,
                 join,
                 ready,

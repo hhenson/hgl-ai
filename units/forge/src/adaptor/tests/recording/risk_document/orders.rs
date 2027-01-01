@@ -425,7 +425,7 @@ async fn run(seed: u64) -> Reached {
         let doc = asked(&rig, turn).await;
         truth.check(&rig, &doc, truth.id, labels);
         assert_eq!(doc["read"]["complete"], true, "{turn}: {doc:#}");
-        valid("doc.forge.risk.v1", &doc);
+        valid("doc.forge.risk.v2", &doc);
     }
     for place in [leads(&rig), TASK] {
         assert_eq!(truth.sighted[place], None);

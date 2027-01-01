@@ -1,0 +1,19 @@
+{
+  "id": "check-duplicate-scope",
+  "state": "done",
+  "value": {
+    "scope": [
+      "demo",
+      "demo"
+    ],
+    "repositories": [
+      {
+        "repo": "demo",
+        "existing": [],
+        "introduced": [],
+        "resolved": [],
+        "unavailable": []
+      }
+    ]
+  }
+}

@@ -106,6 +106,11 @@ impl Handle {
         Ok(generation(self.pid)?.1 == self.uniqueid)
     }
 
+    pub(super) fn start_token(&self) -> io::Result<u64> {
+        self.still(self.pid)?;
+        Ok(self.uniqueid)
+    }
+
     pub fn signal(&self, sig: c_int) -> io::Result<()> {
         let mut t = AuditToken { val: [0; 8] };
         t.val[5] = self.pid;
@@ -123,6 +128,15 @@ pub fn bsd(pid: u32) -> io::Result<libc::proc_bsdinfo> {
     pidinfo::<libc::proc_bsdinfo>(pid as c_int, libc::PROC_PIDTBSDINFO, 1)
         .filter(|b| b.pbi_pid == pid)
         .ok_or_else(|| io::Error::other("cannot verify process state"))
+}
+
+pub(super) fn child_birth(pid: u32) -> io::Result<u128> {
+    let b = bsd(pid)?;
+    if b.pbi_ppid != std::process::id() || b.pbi_status != libc::SZOMB {
+        return Err(io::Error::other("expected an unreaped child"));
+    }
+    darwin::birth(b.pbi_start_tvsec, b.pbi_start_tvusec)
+        .ok_or_else(|| io::Error::other("missing child birth time"))
 }
 
 /// Darwin process and memory statistics from one read of a live process.
@@ -166,18 +180,20 @@ fn list() -> io::Result<Vec<Entry>> {
     let mut entries: Vec<_> = pids()?
         .into_iter()
         .map(|pid| {
+            let mut zombie = false;
             let identity = generation(pid)
                 .ok()
                 .filter(|(_, id)| *id != 0)
                 .map(|(_, id)| u128::from(id))
                 .or_else(|| {
                     let b = bsd(pid).ok()?;
+                    zombie = b.pbi_status == libc::SZOMB;
                     darwin::birth(b.pbi_start_tvsec, b.pbi_start_tvusec)
                 });
             Entry {
                 pid,
                 identity,
-                zombie: false,
+                zombie,
                 before: None,
             }
         })
@@ -227,4 +243,40 @@ pub(super) fn unchanged(entry: Entry) -> bool {
     let mut row = [0; darwin::RECORD];
     query(libc::KERN_PROC_PID, entry.pid as c_int, &mut row)
         .is_some_and(|after| darwin::unchanged(entry, after))
+}
+
+#[cfg(all(test, feature = "integration"))]
+mod integration {
+    use super::Handle;
+    use crate::session::Process;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn stale_audit_token_cannot_signal_the_current_pid_holder() {
+        let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let pid = child.id();
+        let current = Process::open(pid);
+        let results = current.map(|current| {
+            let stale = Process {
+                pid,
+                handle: Handle {
+                    idversion: current.handle.idversion.wrapping_sub(1),
+                    ..current.handle
+                },
+            };
+            let signal = stale.signal(libc::SIGKILL);
+            let stale_token = stale.start_token();
+            let current_token = current.start_token();
+            (signal, stale_token, current_token, current.handle.uniqueid)
+        });
+        // Waiting closes the pipe, letting the current holder exit on EOF.
+        assert!(
+            child.wait().unwrap().success(),
+            "the current holder was killed"
+        );
+        let (signal, stale_token, current_token, uniqueid) = results.unwrap();
+        assert_eq!(signal.unwrap_err().raw_os_error(), Some(libc::ESRCH));
+        assert_eq!(stale_token.unwrap_err().raw_os_error(), Some(libc::ESRCH));
+        assert_eq!(current_token.unwrap(), uniqueid);
+    }
 }

@@ -80,9 +80,11 @@ pub struct SeatLock {
 }
 
 /// The hold of the one that serves a control seat, retires it or forgets its sessions.
-pub struct Serving(Arc<SeatLock>);
+pub type Serving = Arc<ServingLock>;
 
-impl Drop for Serving {
+pub struct ServingLock(Arc<SeatLock>);
+
+impl Drop for ServingLock {
     fn drop(&mut self) {
         self.0.served.store(false, Ordering::Release);
     }
@@ -93,6 +95,9 @@ impl Drop for Serving {
 /// (hgl-ai#4953). A topic goes by the lock of its control seat. A task's tree has a lock
 /// too, by its key `HOST=REPO=ISSUE`, which is no seat's name: the turns there share it,
 /// and what frees a claim has it alone ([`alone`], hgl-ai#5032).
+///
+/// Each lock is one open file for as long as anything here has it. The README, "Open files of
+/// a worker", says what does.
 #[derive(Default)]
 pub struct SeatLocks(Mutex<BTreeMap<String, Weak<SeatLock>>>);
 
@@ -121,7 +126,7 @@ impl SeatLocks {
         let lock = self.share(data, name)?;
         Ok(lock
             .filter(|lock| !lock.served.swap(true, Ordering::AcqRel))
-            .map(Serving))
+            .map(|lock| Arc::new(ServingLock(lock))))
     }
 
     /// Whether another process has the lock `name`.

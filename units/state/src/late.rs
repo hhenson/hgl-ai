@@ -4,11 +4,6 @@
 //! then need folding again. The result is that of a full fold.
 use super::*;
 
-/// Number of unresolved links for which a copy is kept.
-const POINTS: usize = 8;
-/// How near its end a full read keeps copies.
-pub(super) const NEAR: usize = 1_000;
-
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) enum Link {
     Pr(String, u64),
@@ -16,7 +11,7 @@ pub(super) enum Link {
 }
 
 /// The picture before the first event needing `link`, at `place`. It is
-/// without the IDs, `stored` and `listed`, which the later picture has too. The tasks and
+/// without the IDs and `stored`, which the later picture has too. The tasks and
 /// documents are shared until they change.
 #[derive(Clone)]
 pub(super) struct Point {
@@ -48,11 +43,19 @@ pub(super) fn rewind(old: &Picture, entries: &[Entry], delivering: Option<u64>) 
 }
 
 impl Picture {
+    pub(super) fn trim_points(&mut self, limit: usize) {
+        let excess = self.points.len().saturating_sub(limit);
+        if excess > 0 {
+            self.points.drain(..excess);
+            self.resave = true;
+        }
+    }
+
     /// Before the fold of `e`: keep a copy if a later link can change it.
-    pub(super) fn keep_point(&mut self, e: &Event) {
+    pub(super) fn keep_point(&mut self, e: &Event, limit: usize) {
         if let Some(id) = self.fleet.requests.missing_source(e) {
             if !self.far {
-                self.keep_link(e, Link::Build(id.into()));
+                self.keep_link(e, Link::Build(id.into()), limit);
             }
             self.fleet.requests.defer(id);
             return;
@@ -64,18 +67,16 @@ impl Picture {
         if !self.table.unseen(&pr) || self.table.link(&pr).is_some() {
             return;
         }
-        self.keep_link(e, Link::Pr(pr.0, pr.1));
+        self.keep_link(e, Link::Pr(pr.0, pr.1), limit);
     }
 
-    fn keep_link(&mut self, e: &Event, link: Link) {
+    fn keep_link(&mut self, e: &Event, link: Link, limit: usize) {
         let ids = std::mem::take(&mut self.ids);
         let dirty = std::mem::take(&mut self.dirty);
         let stored = std::mem::take(&mut self.stored);
-        let listed = self.listed.take();
         let mut points = std::mem::take(&mut self.points);
-        if points.len() == POINTS {
-            points.remove(0);
-        }
+        let excess = points.len().saturating_sub(limit - 1);
+        points.drain(..excess);
         points.push(Point {
             link,
             place: e.msg.place.seq,
@@ -84,7 +85,6 @@ impl Picture {
         self.ids = ids;
         self.dirty = dirty;
         self.stored = stored;
-        self.listed = listed;
         self.points = points;
     }
 
@@ -136,7 +136,7 @@ impl Picture {
                 return Ok(Some(format!("{named} contradicts earlier NOTE evidence")));
             }
         }
-        self.publish_summaries(reading.shown)?;
+        self.publish_summaries(reading.policy)?;
         Ok(None)
     }
 }
@@ -187,8 +187,8 @@ pub(super) async fn refold(
     new.ids = old.ids;
     new.ids.retain(|_, seq| *seq < from);
     new.points = old.points;
+    new.timelines.published(old.timelines);
     new.stored = old.stored;
-    new.listed = old.listed;
     new.writer = old.writer;
     new.epoch = old.epoch;
     new.last_excluded = old.last_excluded;
@@ -230,9 +230,37 @@ pub(super) async fn refold(
     // As a full read does with them (`repair_partial`).
     for (key, doc) in gone {
         let kind = key.split('.').nth(2).unwrap_or_default().to_owned();
-        if new.retires(&kind) && doc["withdrawn"] != true && !days::past(&key, hub.clock().now()) {
+        if new.retires(&kind)
+            && doc["withdrawn"] != true
+            && !days::past(&key, hub.clock().now(), reading.policy.event_keep_days)
+        {
             new.withdraw(key, &kind, &doc, None);
         }
     }
     Ok(Some(new))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reducing_the_point_limit_keeps_the_newest_and_marks_the_picture_for_save() {
+        let mut picture = Picture {
+            points: (1..=3)
+                .map(|place| Point {
+                    link: Link::Build(place.to_string()),
+                    place,
+                    picture: Picture::default(),
+                })
+                .collect(),
+            ..Picture::default()
+        };
+
+        picture.trim_points(1);
+
+        assert_eq!(picture.points.len(), 1);
+        assert_eq!(picture.points[0].place, 3);
+        assert!(picture.resave);
+    }
 }

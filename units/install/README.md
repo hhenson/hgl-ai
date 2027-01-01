@@ -100,6 +100,44 @@ the command line.
    before this has the table from its next stage on: `[limits]` with one
    figure is enough.
 
+   On the hub host, these commands use the existing operator connection to
+   read `install.client.<host>` from `doc.rules.rules`. An explicit wait for
+   `install start` bypasses the rules read. With the default wait, start
+   reads `start_health_seconds` alone. A read or validation error stops the
+   command before it starts any services. The landing-window health check
+   reads `health_seconds` alone and reports a read or validation error as
+   unknown lander health. Doctor uses `adaptor_seconds`,
+   `command_seconds`, `usage_age_seconds`, `health_seconds`,
+   `store_warn_percent` and `store_fail_percent` and reports the effective
+   figures. Removing a field restores its staged value or the default above.
+   Both store thresholds must be ordered after applying the overrides. Doctor
+   reports a failed rules read or invalid value and uses the staged limits.
+
+   The remaining installer settings stay local for these reasons.
+
+   - Stage can run before the hub is reachable. It uses local command and
+     program size limits and saves fallbacks for connected commands.
+     Build-home setup uses its local read deadline and default to prepare
+     the host. The single-user bridge exit deadline is written into the
+     launch configuration during setup. The bridge reads its thresholds from
+     `[hub_store]`.
+   - Pair limits govern a local transition and the service files it writes.
+     The clock margin checks local file timestamps, the lander stop
+     limit goes into the service file, and the command answer ceiling bounds
+     what the local helper returns. These paths have no rules reader.
+   - Owner, console, release and pair-manager plan waits, reload intervals,
+     shared command and forge call budgets, forge feed rows, sudo answer size
+     and root window rounds belong to root-owned deployment operations.
+     Hub reply retention and worker name length are bootstrap inputs.
+   - Forge backup and restore can run offline. Both sides use the same
+     manifest size ceiling. Restore takes its age limit from the command line
+     or its fixed default.
+   - Read cleanup uses the hub administrator's stream context. Its page,
+     fetch, concurrency, age, idle and answer limits have no rules reader.
+     The login redaction length, login and weight file ceilings, generic
+     command timeout and window history length are local safeguards without
+     corresponding installer rules fields.
+
    `[load]` names the volumes that this host's bridge reports (units/bridge,
    `now.volumes`), on the hub's host and in a seat home:
 
@@ -217,6 +255,13 @@ the command line.
    `systemctl --user stop hgl-v3-<component>.service`. In a Mac's seat home
    empty `queue-bridge`, and have the launchd job `org.hgl-ai.v3.bridge`
    stopped (`launchctl print system/org.hgl-ai.v3.bridge` says `not running`).
+   launchd can also keep `spawn scheduled` and start the job every 10 seconds with
+   an empty queue. That counts as stopped where two looks 11 seconds apart say so,
+   no process of the service is seen and no request comes or goes from the first to
+   the second, and root's start script is the bootstrap's own, which refuses
+   without a request. `install stopped bridge` says by this rule
+   whether it is, with exit code 0, and doctor shows `stopped; launchd still tries`.
+   The builder and the tester in the build home have the same rule.
    Settings alone may change while it runs, and
    those that it reads only at its start need a restart. The word may stay in
    the table. The contracts tree, the landing policy, the skills and
@@ -254,16 +299,34 @@ the command line.
    where the reason has a code, an address, a credential or control characters.
    A retry verifies the registered sign-in with usage. Use `--reauth`
    for an explicit new sign-in. Native logins are limited to one per
-   user and runtime. AGY needs `--pasted`, and its one account selected before
-   the sign-in, by a stage of `seat-agy` with this:
+   user and runtime. AGY needs `--pasted`. AGY and Kimi need their one account selected
+   before the sign-in, AGY's by a stage of `seat-agy` with this:
 
    ```toml
    [program.seat-agy.settings]
    account = "agy-a"
    ```
 
-   No seat program takes another setting. The selection registers nothing, and
-   later stages keep it with or without the table. Another account is refused.
+   The selection registers nothing, and later stages keep it with or without the table.
+   Another account is refused.
+   A seat takes the settings that its manifest declares by the keys of its own table, as in
+   `settings = ["account", "usage"]` of its `unit.toml`, and stage refuses every other key.
+   One that declares none takes none. `seat-agy` takes `account` also without a declaration.
+   A given setting replaces the one of the same key, and one left out stays.
+   `logins` and `host` are stage's own. Stage takes any `seat-<runtime>`, without a list of them.
+   Kimi needs both of its settings before the sign-in.
+   The manifest that is staged with it has to declare them, `settings = ["account", "usage"]`.
+   One from before hgl-ai#8095 does not, and stage says "unexpected program settings":
+
+   ```toml
+   [program.seat-kimi.settings]
+   account = "kimi-1"
+   [program.seat-kimi.settings.usage]
+   managed = "managed:kimi-code"
+   default_region = "mainland"
+   regions = [{ name = "mainland", base = "https://usage.example/v1" }]
+   ```
+
    The host file is
    `bridge/host.toml` on Linux and `host.toml` on Mac. It contains paths,
    never seeds. The bridge supplies account reports and binding checks
@@ -271,7 +334,7 @@ the command line.
 6. The first hosts need no further user: every login there runs under the
    bridge's own. A login of another user is reported and takes no turn yet
    (#2684), so give no worker or control seat to one. It would be needed for a
-   second account of a runtime whose CLI keeps one login per user: AGY.
+   second account of a runtime whose CLI keeps one login per user: AGY and Kimi.
 
    For an existing further user, `install root BRIDGE USER` **prints** the
    owner script. Both dedicated logins must already belong to
@@ -574,8 +637,12 @@ Run `install stage` and `doctor` as the build user, with its `HOME`.
   newer build comes with its own tree and `replace = true`. The older tree
   stays, and may be removed once no file in `services/` names it.
 - Stage makes the work roots `build` and `test`. It makes no other directory of
-  the bootstrap and changes no queue. A worker is not staged for the first time
+  the bootstrap and makes no request. A worker is not staged for the first time
   or replaced while its queue holds a request, since launchd would start it.
+- While stage puts a service of either home in its place, its queue has mode 0500, and
+  `launch-<job>` takes no request. Ask again after the stage. If the stage is cut off, the
+  queue stays so until a stage is complete: repeat it. Doctor has a `<job> queue` row then,
+  also after a first stage, and the bootstrap refuses that queue.
 - The launchers take the Git directory from launchd's `PATH`. The toolchain
   (`toolchain/bin`) and `CARGO_HOME` (`cargo`) are always the home's own.
 - If the tester's settings name `scratch` and a non-zero `scratch_memory_gib`,
@@ -846,7 +913,8 @@ For each component, one at a time:
 `install start [--wait DUR] NAMES...` starts staged services on the hub's host in
 order and waits for each one's health report before moving to the next. Without
 `--wait DUR` (or a leading positional `WAIT` duration, kept for existing scripts),
-it waits `[limits] start_health_seconds` (default 90 s). Any non-`ok` check other
+it uses the host's live `start_health_seconds` when set, then the staged
+`[limits] start_health_seconds` or the 90 s default. Any non-`ok` check other
 than a failed `release list` check — including a `"starting: ..."` warning such as
 the builder's `"starting: reads the working copies"` — is reported as not ready yet
 and treated as alive so `install start` continues with subsequent services.
@@ -1921,6 +1989,47 @@ The console's key may also change, or go to a login of its own and back, this wa
 and the release under their own logins count as services that run: prepare and apply name them
 with the others.
 
+### Document maintenance
+
+Off by default. As the service login on the hub host, run one supervised
+`install maintain --coordinated SECONDS RECORDS UNIT...` in the foreground.
+List only units for which **every** administrator, restore tool and manual
+procedure follows the exclusion below. Leave a unit out if this cannot be
+assured. Stop older tools before enabling it. No unit grants change.
+
+For example, `install maintain --coordinated 60 100 builder coordinator`
+examines at most 100 records, waits 60 seconds after completion and moves
+to the next history. Both numbers must be positive. Each unit gets a turn
+for settled stuck deliveries. The coordinator gets another for evidence
+part purge markers. Each scan resumes independently up to its original
+ceiling, then starts again from zero. A busy lock or failure skips the turn
+without advancing it. Restarting begins fresh scans. TERM and INT allow
+the current page to finish.
+
+* For a live replacement or restore run `install hold-bucket UNIT` in a
+  terminal on the hub host. Give the unit name, for example `coordinator`.
+  Check that the locked stream printed (`KV_doc_coordinator` in this example)
+  matches the replacement target before starting work in another terminal.
+  Keep the holder running until the server confirms
+  all operations and the restored bucket is verified. Only then type
+  `finished UNIT`. Never remove or restore the lock stream with the bucket.
+  Apply, clear-reads and maintenance take this same per-unit lock.
+* For a whole-store restore, stop maintenance and all admin writers,
+  disable restarts, settle every operation and stop the hub before moving
+  any files. Use `install restore` on the hub directory. It locks the
+  destination exclusively against live work and refuses to overwrite
+  persistent locks. Never swap directories around the locked destination.
+  Keep the installation isolated until the restored store and any locks
+  brought back with it have been checked.
+* After interruption, never expire or steal `MAINT_doc_UNIT`. Stop and
+  fence all holders and their supervisors, including remote administrators.
+  Drain outstanding requests. If completion is uncertain, stop the server
+  completely and restart it isolated with only the recovery administrator.
+  Verify the bucket and settle any partial replacement under the existing
+  lock. Only then use JetStream administration to delete that exact lock
+  stream, confirm deletion and resume work. If any step is uncertain,
+  leave the lock and cleanup disabled.
+
 ### Records of the builder's reads
 
 `install clear-reads` takes away the documents that the kit wrote for each
@@ -1935,8 +2044,9 @@ service login; the services go on. It
   the hub is never held for the whole job;
 - says how many records went and how many keys the bucket then holds, markers included.
 
-Stopped or failed, run it again: it goes on with what is left. Run it again too for the
-records that came since.
+Read failures release the lock once all purges have been confirmed.
+After interruption or an unconfirmed purge, follow Document maintenance
+above for the builder's lock before retrying.
 
 ### Rights from the versions in use
 
@@ -2554,7 +2664,8 @@ the same manifest as before, and older backups still restore. An older
    command is killed, remove that stage by hand: no restore removes a
    directory that it did not make.
    With `--replace`, DEST may hold live data in the layout of a backup. Stop
-   its servers first. What the backup replaces, with the old database's
+   its servers first and follow Document maintenance above for the hub.
+   What the backup replaces, with the old database's
    journals, moves to `.replaced-ID` in DEST and is never deleted. Other
    entries stay. A bad backup or a failed move leaves DEST as it was. It is
    refused if DEST has `repos/`, `app.ini` or `buckets` and the backup does

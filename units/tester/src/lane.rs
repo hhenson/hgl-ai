@@ -40,23 +40,10 @@ pub(crate) mod reuse;
 pub(crate) mod scratch;
 use followed::{Followed, InForce};
 
-fn reuse_seconds() -> u64 {
-    7 * 24 * 3600
-}
-
-fn queue_stall_seconds() -> u32 {
-    180
-}
-
 #[derive(Deserialize)]
 pub struct Settings {
     pub host: String,
     pub root: PathBuf,
-    /// Alert when a queued test has free capacity but no step starts.
-    #[serde(default = "queue_stall_seconds")]
-    pub queue_stall_seconds: u32,
-    #[serde(default = "reuse_seconds")]
-    pub reuse_seconds: u64,
     /// The local builder's service root, set independently of any file offer.
     pub builder_root: Option<PathBuf>,
     #[serde(flatten)]
@@ -69,18 +56,9 @@ pub struct Settings {
     #[serde(default)]
     pub resources: crate::config::Builder,
     /// The directory in which a run's scratch lives. Without it that is inside `root`.
-    /// A restart applies a change of this and the next two.
+    /// Changing the directory requires restart.
     #[serde(default)]
     pub scratch: Option<PathBuf>,
-    /// What must be free there when a run starts. 0: no limit.
-    #[serde(default = "scratch_free_gib")]
-    pub scratch_free_gib: u32,
-    /// How much of the host's memory `scratch` can take. 0: it is not in memory.
-    #[serde(default)]
-    pub scratch_memory_gib: u32,
-}
-fn scratch_free_gib() -> u32 {
-    2
 }
 impl Settings {
     #[cfg(unix)]
@@ -111,14 +89,13 @@ impl Settings {
             _ => Ok(()),
         }
     }
-    /// The memory that is for scratch and not for steps, in bytes.
-    fn scratch_memory(&self) -> u64 {
-        match self.scratch {
-            Some(_) => u64::from(self.scratch_memory_gib) << 30,
-            None => 0,
-        }
-    }
 }
+#[cfg(test)]
+pub(crate) type Play = Arc<
+    dyn Fn(Value) -> futures::future::BoxFuture<'static, Result<crate::build::Summary>>
+        + Send
+        + Sync,
+>;
 pub struct Lane {
     pub cfg: Settings,
     /// The root as set and as the system names it.
@@ -126,6 +103,9 @@ pub struct Lane {
     scratch: Option<scratch::Scratch>,
     #[cfg(all(test, feature = "integration"))]
     pub(crate) before_startup_clear: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Stands for the preparation and the steps of a run.
+    #[cfg(test)]
+    pub(crate) play: Mutex<Option<Play>>,
     pub launcher: Launcher,
     /// Held while a run's directory is made, and while a task's empty one is removed.
     task_dirs: Mutex<()>,
@@ -282,6 +262,21 @@ pub(crate) fn check_version(r: &Value, b: &Value) -> Result<()> {
 }
 
 #[derive(Debug)]
+pub(crate) struct PackedRecipe {
+    pub(crate) recipe: Recipe,
+    pub(crate) revision: u64,
+    bytes: Vec<u8>,
+    mode: u64,
+    taken: Option<String>,
+}
+
+pub(crate) enum ReleaseRecipe {
+    Unchecked,
+    Empty(Vec<crate::build::StepSummary>, u64),
+    Runnable(Box<PackedRecipe>),
+}
+
+#[derive(Debug)]
 enum Part {
     #[cfg(unix)]
     File(local::Source),
@@ -304,6 +299,7 @@ struct Pieces<'a> {
     local_only: bool,
     /// Holds the recipe, which then comes first, to the request before any other file.
     check: Option<RecipeCheck<'a>>,
+    recipe: Option<PackedRecipe>,
     #[cfg(unix)]
     reported: BTreeSet<String>,
 }
@@ -322,6 +318,7 @@ impl<'a> Pieces<'a> {
             once: false,
             local_only: false,
             check: None,
+            recipe: None,
             #[cfg(unix)]
             reported: BTreeSet::new(),
         }
@@ -490,6 +487,17 @@ fn check_owner(recipe: &Recipe, v: &Value) -> Result<()> {
     Ok(())
 }
 
+fn check_run_recipe(recipe: &Recipe, r: &Value) -> Result<()> {
+    check_owner(recipe, r)?;
+    #[cfg(windows)]
+    for step in &recipe.steps {
+        // Names also become step log and report filenames.
+        hgl_ai_kit::windows::validate(Path::new(&step.name))?;
+        hgl_ai_kit::windows::validate(Path::new(&step.cwd))?;
+    }
+    Ok(())
+}
+
 /// The builder may keep more than a tester takes: each has its own limit.
 fn oversized(path: &str, size: u64, most: u64, left: u64) -> String {
     let show = crate::cap::format_size;
@@ -605,12 +613,20 @@ fn check_listed(r: &Value, b: &Value, names: &[String], path: &Path, any_case: b
     Ok(driver::check_names(&recipe, platform, &opts)?)
 }
 
-fn selection_options(r: &Value, b: &Value, only: Option<Vec<String>>) -> Result<driver::Options> {
+fn trigger(r: &Value) -> Result<driver::Trigger> {
+    let asked = r.get("worktree_trigger").cloned();
+    Ok(asked
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default())
+}
+
+fn run_scope(r: &Value, b: &Value, only: Option<Vec<String>>) -> Result<driver::Options> {
     Ok(driver::Options {
-        arch: b["arch"].as_str().map(str::to_owned),
         release: r["kind"] == "release",
         ready: r["purpose"] == "ready",
-        train: r["purpose"] == "gate",
+        train: landing(r),
+        times: crate::plan::times(&r["times"])?,
         only,
         plan: crate::plan::test_plan(r, b)
             .cloned()
@@ -621,12 +637,34 @@ fn selection_options(r: &Value, b: &Value, only: Option<Vec<String>>) -> Result<
     })
 }
 
-pub(crate) fn trigger(r: &Value) -> Result<driver::Trigger> {
-    let asked = r.get("worktree_trigger").cloned();
-    Ok(asked
-        .map(serde_json::from_value)
-        .transpose()?
-        .unwrap_or_default())
+/// Fingerprint the selected steps and recipe-wide execution settings.
+pub(crate) fn timing_steps(recipe: &Recipe, r: &Value, b: &Value) -> Result<u64> {
+    let opts = run_scope(r, b, crate::plan::selectors(r)?)?;
+    let platform = crate::build::Platform::current().context("unknown tester platform")?;
+    let plan = driver::plan(recipe, platform, &opts)?;
+    let selected: Vec<_> = plan
+        .rows
+        .into_iter()
+        .filter_map(|(step, how)| (!how.is_skipped()).then_some(step))
+        .collect();
+    let scope = (
+        &recipe.env,
+        &recipe.sources,
+        &recipe.git_dependencies,
+        &recipe.generated,
+        selected,
+    );
+    Ok(digest(&serde_json::to_vec(&scope)?))
+}
+
+fn offers_recipe(b: &Value) -> bool {
+    b["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["status"] == "pass")
+        .flat_map(|row| row["artifacts"].as_array().into_iter().flatten())
+        .any(|path| path == TESTS)
 }
 
 async fn fetch(
@@ -692,9 +730,20 @@ async fn fetch_paths(
         let mut offer = true;
         let digest = loop {
             ensure!(!cancel.is_cancelled(), "ended");
-            let part = tokio::select! {
-                part = pieces.range(path, offset, offer) => part?,
-                _ = stop.notified() => bail!("ended")
+            let part = match (path, offset) {
+                (TESTS, 0) => pieces
+                    .recipe
+                    .take()
+                    .map(|recipe| Part::Data(recipe.bytes.len() as u64, recipe.mode, recipe.bytes)),
+                _ => None,
+            };
+            let part = if let Some(part) = part {
+                part
+            } else {
+                tokio::select! {
+                    part = pieces.range(path, offset, offer) => part?,
+                    _ = stop.notified() => bail!("ended")
+                }
             };
             offer = false;
             let (size, mode, data) = match part {
@@ -845,8 +894,16 @@ impl Lane {
             let figures = followed.clone();
             launcher.following_weight(move || figures.read().figures.cpu_weight)
         };
+        // Not its size in memory: that is a figure, and each tester takes its own off the pool.
+        let shared = (cfg.scratch.as_deref())
+            .map(|dir| format!("{:016x}", digest(dir.as_os_str().as_encoded_bytes())));
+        let beside = format!(
+            "1 pool={} scratch={}",
+            admission.is_some(),
+            shared.as_deref().unwrap_or("none")
+        );
         Ok(Self {
-            live: Live::new(&logs),
+            live: Live::stating(&logs, beside),
             here: Peer::here(),
             launcher,
             task_dirs: Mutex::default(),
@@ -859,12 +916,21 @@ impl Lane {
             scratch,
             #[cfg(all(test, feature = "integration"))]
             before_startup_clear: Mutex::default(),
+            #[cfg(test)]
+            play: Mutex::default(),
             cfg,
             admission,
             step_times: Arc::new(Mutex::new(driver::times::StepTimes::default())),
             contracts: Mutex::new(build_contracts()?),
             packs: Default::default(),
         })
+    }
+    /// What two testers must have in common to work side by side in a roll: how they mark
+    /// their runs, whether a pool counts the steps, and where the scratch is. A change of any of
+    /// them waits until the earlier tester has ended. Without a pool the number of places
+    /// does not matter: no run starts beside one that is held (`Line::held_back`).
+    pub(crate) fn beside(&self) -> &str {
+        self.live.stated()
     }
     /// Only after takeover. Even the write probe makes a temporary file.
     pub(crate) fn prepare_scratch(&self) {
@@ -876,13 +942,19 @@ impl Lane {
     }
     /// Where the scratch of the runs is, if that is set.
     pub(crate) fn scratch_check(&self) -> Option<hgl_ai_kit::Check> {
-        self.scratch.as_ref().map(scratch::Scratch::check)
+        self.scratch
+            .as_ref()
+            .map(|scratch| scratch.check(self.in_force_now().figures.scratch_free_gib))
     }
     /// The place of a run's scratch outside `root`, made anew. An error is why the run
     /// cannot start.
     pub(crate) fn place(&self, id: &str) -> Result<Option<scratch::Place>> {
         match &self.scratch {
-            Some(scratch) => scratch.place(id, &self.cfg.root.canonicalize()?),
+            Some(scratch) => scratch.place(
+                id,
+                &self.cfg.root.canonicalize()?,
+                self.figures().scratch_free_gib,
+            ),
             None => Ok(None),
         }
     }
@@ -966,17 +1038,12 @@ impl Lane {
     pub(crate) fn step_figures(&self) -> (Value, Option<u64>) {
         let now = self.in_force_now();
         let mut report = now.rules.report();
+        driver::figures::report_figures(&now.figures, &mut report);
         report["after_failure"] = json!(now.figures.after_failure);
         report["after_failure_minutes"] = json!(now.figures.after_failure_minutes);
         let pool = self.admission.as_ref().map(|_| now.rules.total);
         (report, pool)
     }
-    pub(crate) fn step_budget(&self) -> Option<u64> {
-        self.admission
-            .as_ref()
-            .map(|_| self.in_force_now().rules.total)
-    }
-
     /// Whether all steps are below one slice, whose weight [`Lane::weigh`] sets.
     #[cfg(unix)]
     pub(crate) fn has_slice(&self) -> bool {
@@ -993,7 +1060,11 @@ impl Lane {
     pub(crate) fn weight_check(&self) -> hgl_ai_kit::Check {
         self.launcher.share().check(self.figures().cpu_weight)
     }
-    /// Told when the host file changed a step figure or the CPU weight.
+    #[cfg(unix)]
+    pub(crate) fn cpu_weight_changes(&self) -> tokio::sync::watch::Receiver<u32> {
+        self.followed.cpu_weight()
+    }
+    /// Told when a host-file edit changes the effective figures.
     pub(crate) fn step_figure_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.followed.changes()
     }
@@ -1131,74 +1202,109 @@ impl Lane {
 
     /// A build's own test recipe alone, without the pack around it.
     pub async fn recipe(&self, h: &dyn Hub, b: &Value) -> Result<Recipe> {
-        Ok(self.read_recipe(h, b).await?.0)
+        Ok(self.read_recipe(h, b, false, true).await?.recipe)
     }
-    /// Explicit memory needed by the steps selected for this run.
-    pub(crate) async fn required_step_budget(
+    /// Read the packed recipe using the same placement constraint as execution.
+    pub(crate) async fn timing_recipe(
         &self,
         h: &dyn Hub,
         r: &Value,
         b: &Value,
-    ) -> Result<u64> {
-        let paths = inventory(b)?;
-        if !paths.contains(&TESTS) {
-            return Ok(0);
-        }
-        let mut recipe = self.recipe(h, b).await?;
-        let only = crate::plan::selectors(r)?;
-        if let Some(names) = &only {
-            add_packed(&mut recipe, names, |file| {
-                paths.contains(&format!("artifacts/pack/tests/{file}").as_str())
-            })?;
-        }
-        let opts = selection_options(r, b, only)?;
-        Ok(
-            driver::plan(&recipe, field(b, "platform")?.parse()?, &opts)?
-                .rows
-                .into_iter()
-                .filter(|(step, row)| step.memcap_gb.is_some() && !row.is_skipped())
-                .map(|(step, _)| step.memcap_bytes())
-                .max()
-                .unwrap_or(0),
-        )
+    ) -> Result<(Recipe, u64)> {
+        let packed = self
+            .read_recipe(h, b, crate::plan::placed_ready(r, b), true)
+            .await?;
+        Ok((packed.recipe, packed.revision))
     }
 
-    /// The `recipe_rev` that a run of the build `b` will have.
-    pub(crate) async fn recipe_rev(&self, h: &dyn Hub, b: &Value) -> Result<u64> {
-        Ok(self.read_recipe(h, b).await?.1)
+    /// A Ready release may leave every step for the train without a recorded plan.
+    pub(crate) fn needs_ready_recipe(r: &Value, b: &Value) -> bool {
+        r["kind"] == "release"
+            && r["purpose"] == "ready"
+            && crate::plan::test_plan(r, b).is_none()
+            && offers_recipe(b)
     }
-    async fn read_recipe(&self, h: &dyn Hub, b: &Value) -> Result<(Recipe, u64)> {
+
+    /// Verify a release selection without fetching the rest of the pack.
+    pub(crate) async fn release_recipe(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        b: &Value,
+        check_ready: bool,
+    ) -> Result<ReleaseRecipe> {
+        if r["kind"] != "release" {
+            return Ok(ReleaseRecipe::Unchecked);
+        }
+        let opts = run_scope(r, b, crate::plan::selectors(r)?)?;
+        if opts.only.is_some()
+            || match &opts.plan {
+                Some(rows) => rows.iter().any(|row| {
+                    row.trigger_skip.is_none()
+                        && row.selection != Some(crate::build::StepSelection::Unrelated)
+                }),
+                None => !check_ready,
+            }
+        {
+            return Ok(ReleaseRecipe::Unchecked);
+        }
+        let packed = self
+            .read_recipe(h, b, crate::plan::placed_ready(r, b), false)
+            .await?;
+        let recipe = &packed.recipe;
+        check_run_recipe(recipe, r)?;
+        self.check_jobs(recipe)?;
+        crate::plan::check_pack(r, b, recipe, packed.revision, &opts)?;
+        let platform = crate::build::Platform::current().context("unknown tester platform")?;
+        let planned = driver::plan(recipe, platform, &opts)?;
+        if planned.rows.iter().all(|(_, how)| how.is_skipped()) {
+            let steps = planned
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(index, (step, how))| driver::skipped_step(index, &step.name, *how, &opts))
+                .collect();
+            Ok(ReleaseRecipe::Empty(steps, packed.revision))
+        } else {
+            Ok(ReleaseRecipe::Runnable(Box::new(packed)))
+        }
+    }
+
+    async fn read_recipe(
+        &self,
+        h: &dyn Hub,
+        b: &Value,
+        local_only: bool,
+        once: bool,
+    ) -> Result<PackedRecipe> {
         let mut text = Vec::new();
         let mut expected = None;
         let mut pieces = Pieces {
-            once: true,
+            once,
+            local_only,
             ..Pieces::of(h, self, b)
         };
         // Unlike fetch, this read does not iterate the build's inventory.
-        let mut offer = b["steps"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|row| row["status"] == "pass")
-            .flat_map(|row| row["artifacts"].as_array().into_iter().flatten())
-            .any(|path| path == TESTS);
+        let mut offer = offers_recipe(b);
         loop {
             let at = text.len() as u64;
             let part = pieces.range(TESTS, at, offer).await?;
             offer = false;
-            let (size, data) = match part {
+            let (size, mode, data) = match part {
                 #[cfg(unix)]
                 Part::File(source) => match source.recipe() {
-                    Ok(data) => (source.size, data),
+                    Ok(data) => (source.size, u64::from(source.mode), data),
                     Err(e) => {
                         pieces.refused(e);
                         continue;
                     }
                 },
-                Part::Data(size, _, data) => (size, data),
+                Part::Data(size, mode, data) => (size, mode, data),
             };
             ensure!(
-                size <= crate::recipe::MAX_BYTES && *expected.get_or_insert(size) == size,
+                size <= crate::recipe::MAX_BYTES
+                    && mode <= 0o777
+                    && *expected.get_or_insert((size, mode)) == (size, mode),
                 "inconsistent or oversized tests.toml"
             );
             text.extend(data);
@@ -1206,7 +1312,13 @@ impl Lane {
                 let recipe = Recipe::parse(std::str::from_utf8(&text)?)?;
                 check_owner(&recipe, b)?;
                 // Nightly selection reads metadata. Prepare validates the execution host.
-                return Ok((recipe, digest(&text)));
+                return Ok(PackedRecipe {
+                    recipe,
+                    revision: digest(&text),
+                    bytes: text,
+                    mode,
+                    taken: pieces.taken,
+                });
             }
         }
     }
@@ -1489,13 +1601,14 @@ impl Lane {
         Ok(())
     }
 
-    pub async fn prepare(
+    pub(crate) async fn prepare(
         &self,
         h: &dyn Hub,
         r: &Value,
         dir: PathBuf,
         cancel: &Cancel,
         progress: tokio::sync::watch::Sender<Value>,
+        checked: Option<(&Value, PackedRecipe)>,
     ) -> Result<Prepared> {
         let b = self.build(h, field(r, "build")?).await?;
         ensure!(
@@ -1514,14 +1627,19 @@ impl Lane {
         crate::plan::same_plan(r, &b)?;
         crate::plan::check_plan(r, &b)?;
         self.in_force(h, &b).await?;
-        self.prepare_pack(h, r, &b, dir, cancel, progress).await
+        // If the builder record changed while we waited, use its current pack.
+        let recipe = checked
+            .filter(|(before, _)| **before == b)
+            .map(|(_, recipe)| recipe);
+        self.prepare_pack(h, r, (&b, recipe), dir, cancel, progress)
+            .await
     }
 
     pub(crate) async fn prepare_pack(
         &self,
         h: &dyn Hub,
         r: &Value,
-        b: &Value,
+        (b, mut recipe): (&Value, Option<PackedRecipe>),
         dir: PathBuf,
         cancel: &Cancel,
         progress: tokio::sync::watch::Sender<Value>,
@@ -1546,6 +1664,8 @@ impl Lane {
             false => crate::plan::selectors(r)?,
         };
         let pieces = Pieces {
+            taken: recipe.as_mut().and_then(|recipe| recipe.taken.take()),
+            recipe,
             local_only: crate::plan::placed_ready(r, b),
             check: named.map(|names| -> RecipeCheck<'_> {
                 Box::new(move |path| check_named(r, b, &names, path))
@@ -1634,13 +1754,7 @@ impl Lane {
                 let recipe = Recipe::parse(&text)?;
                 (text, recipe)
             };
-        check_owner(&recipe, r)?;
-        #[cfg(windows)]
-        for step in &recipe.steps {
-            // Names also become step log and report filenames.
-            hgl_ai_kit::windows::validate(Path::new(&step.name))?;
-            hgl_ai_kit::windows::validate(Path::new(&step.cwd))?;
-        }
+        check_run_recipe(&recipe, r)?;
         let mut program_ids = BTreeMap::new();
         let only = if diagnostic {
             let names: Vec<String> = serde_json::from_value(r["programs"].clone())?;
@@ -1691,10 +1805,11 @@ impl Lane {
             recipe_rev: Some(digest(text.as_bytes())),
             ..Default::default()
         };
-        let times = crate::plan::times(&r["times"])?;
+        let scope = run_scope(r, b, only)?;
         let after_failure = Some(self.after_failure(r));
-        let step_usual_ms = self.step_usual_ms(r, &recipe, &build_only, times);
+        let step_usual_ms = self.step_usual_ms(r, &recipe, &build_only, scope.times);
         let opts = driver::Options {
+            resume: crate::plan::resume::load(h, r, digest(text.as_bytes())).await?,
             program_ids: diagnostic.then_some(program_ids),
             admission: self
                 .admission
@@ -1702,7 +1817,6 @@ impl Lane {
                 .map(|h| h.build().for_gate(landing(r))),
             serial_processors: self.admission.is_none().then_some(self.followed.processors),
             measured_as: peaks::scope(r),
-            times,
             keep_going: r["kind"] == "release"
                 || r["asked"]["request"]["body"]["keep_going"] == true,
             after_failure,
@@ -1714,7 +1828,7 @@ impl Lane {
             run: field(r, "id")?.to_owned(),
             failed: figures.failed,
             log_dir: dir,
-            ..selection_options(r, b, only)?
+            ..scope
         };
         crate::plan::check_pack(r, b, &recipe, digest(text.as_bytes()), &opts)?;
         #[cfg(unix)]
@@ -1722,7 +1836,7 @@ impl Lane {
             let mut opts = opts;
             opts.reuse = Some(reuse::Store::new(
                 &self.cfg.root,
-                self.cfg.reuse_seconds,
+                figures.reuse_seconds,
                 &recipe.repo,
                 r,
                 b,
