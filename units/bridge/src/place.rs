@@ -270,7 +270,7 @@ impl SeatRt {
 impl Bridge {
     /// Read every place document before the first seat is taken. The watch is open by then.
     pub(super) async fn read_places(&mut self) -> Result<()> {
-        for doc in documents(&*self.bus.hub, PLACES).await? {
+        for doc in documents(&*self.bus.hub, PLACES, DOC_READS).await? {
             self.state.places.take(&self.bus, &doc);
         }
         Ok(())

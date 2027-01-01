@@ -20,7 +20,7 @@ async fn closed() -> kit::hub::Result<Doc> {
 // visible after a restart, even before the next recovery pass.
 pub(super) async fn health(bus: &Bus) -> Result<Option<kit::Check>> {
     let mut waiting = Vec::new();
-    for doc in documents(&*bus.hub, FLIGHT).await? {
+    for doc in documents(&*bus.hub, FLIGHT, DOC_READS).await? {
         if doc.value["host"] == bus.host()?
             && doc.value["prepared"] != true
             && doc.value.get("observed").is_none()
@@ -119,7 +119,7 @@ pub(super) async fn blocked(bus: &Bus, seat: &Seat, taking: Option<&str>) -> Res
             }
         }
         Err(kit::HubError::Invalid(_)) => {
-            for doc in documents(&*bus.hub, &prefix).await? {
+            for doc in documents(&*bus.hub, &prefix, DOC_READS).await? {
                 if relevant(&doc.value) {
                     rows.push(Arc::new(doc));
                 }
@@ -839,7 +839,7 @@ impl Input {
         let pr = &state.value;
         let mut due = false;
         let prefix = format!("{flight}.");
-        let pairs = scan_documents(&*bus.hub, &prefix).await?;
+        let pairs = scan_documents(&*bus.hub, &prefix, DOC_READS).await?;
         tokio::pin!(pairs);
         while let Some(doc) = pairs.try_next().await? {
             let input = Self::saved(&doc).context("invalid retained follow pair")?;

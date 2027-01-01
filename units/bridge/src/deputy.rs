@@ -121,6 +121,38 @@ pub(super) fn thread_of(msg: &Message) -> Option<&str> {
     note_send::is_thread(thread, &json!("message")).then_some(thread)
 }
 
+/// Characters of a title at most, as `evt.roles.question.v1` has it.
+const TITLE_MAX: usize = 200;
+
+/// What the bridge writes into each message of a turn that a wake started. It is for unit
+/// owner to open the thread of the wake by, where there is none (hgl-ai#5138).
+#[derive(Debug, PartialEq)]
+pub(super) struct Wake {
+    /// One line. None: the wake has no title that the contract takes.
+    pub title: Option<String>,
+    /// `repo#n`, where the wake names both.
+    pub issue: Option<String>,
+}
+
+impl Wake {
+    /// None: another note than a wake started the turn.
+    pub(super) fn of(msg: &Message) -> Option<Self> {
+        if msg.env.kind != WAKE {
+            return None;
+        }
+        let title = msg.body["event"]["title"].as_str().unwrap_or_default();
+        let line = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line: String = line.chars().take(TITLE_MAX).collect();
+        let line = line.trim_end();
+        let about = msg.env.about.as_ref();
+        let task = about.and_then(|a| Some((a.repo.as_deref()?, a.issue?)));
+        Some(Self {
+            title: (!line.is_empty()).then(|| line.to_owned()),
+            issue: task.map(|(repo, issue)| format!("{repo}#{issue}")),
+        })
+    }
+}
+
 /// Why no turn may start under one account now.
 struct Block {
     /// None: its first reading is still out.
