@@ -8,17 +8,13 @@ const UNIT_LINT: &str = "cargo clippy --all-targets --locked -- -D warnings";
 const INTEGRATION_LINT: &str =
     "cargo clippy --bins --test 'integration*' --all-features --locked -- -D warnings";
 
-fn integration_lint(cmd: &str) -> bool {
-    cmd == INTEGRATION_LINT
-        || cmd
-            .strip_prefix(UNIT_LINT)
-            .and_then(|s| s.strip_prefix(" && "))
-            == Some(INTEGRATION_LINT)
-}
-
-/// The lander checks the exact rows of a kept gate against the landed recipe.
-/// Extend the ordinary lint in place, sharing its Cargo output and failure status.
-pub(super) fn add_integration_lint(recipe: &mut Recipe, platform: Platform) -> Result<()> {
+/// Apply after compile selection and pack script verification. The lander checks
+/// the exact rows of a kept gate against the landed recipe.
+pub(super) fn add_integration_lint(
+    recipe: &mut Recipe,
+    platform: Platform,
+    b: &Value,
+) -> Result<()> {
     if let Some(step) = recipe.steps.iter_mut().find(|s| {
         s.run_for(platform) == Some(UNIT_LINT)
             && matches!(s.compile, None | Some(CompileKind::Check))
@@ -28,6 +24,26 @@ pub(super) fn add_integration_lint(recipe: &mut Recipe, platform: Platform) -> R
             && s.package.is_none()
     }) {
         step.run = crate::recipe::Run::One(format!("{UNIT_LINT} && {INTEGRATION_LINT}"));
+    } else if kept_full(b) {
+        // A kept plan has at least one active producer. Run the lint before
+        // the first active command, even if that command ends with an exit.
+        let trigger = request::trigger(b);
+        let step = recipe
+            .steps
+            .iter_mut()
+            .find(|s| !skipped(s, None, &trigger))
+            .ok_or_else(|| invalid("no active build step for integration lint"))?;
+        let run = step.run_for(platform).context("missing build command")?;
+        let depth = Path::new(&step.cwd)
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .count();
+        let lint = if depth == 0 {
+            INTEGRATION_LINT.to_owned()
+        } else {
+            format!("(cd {} && {INTEGRATION_LINT})", "../".repeat(depth))
+        };
+        step.run = crate::recipe::Run::One(format!("{lint} || exit $?\n{run}"));
     } else {
         let name = "integration-clippy";
         ensure!(
@@ -46,9 +62,6 @@ pub(super) fn add_integration_lint(recipe: &mut Recipe, platform: Platform) -> R
 // Only reviewed shell commands and literal Cargo arguments. In particular
 // never accept Cargo aliases or arguments after a test separator.
 fn classify(cmd: &str) -> Option<CompileKind> {
-    if integration_lint(cmd) {
-        return Some(CompileKind::Check);
-    }
     match cmd {
         "sh pack.sh"
         | "cargo test --locked --manifest-path units/checks/Cargo.toml --lib --no-run --message-format=json"
@@ -275,10 +288,6 @@ fn select_steps(
         }
         let cargo = s.parser == crate::ParserKind::Cargo;
         match compile_kind(s, platform) {
-            // Integration lint is mandatory even without a quick-step request.
-            Some(CompileKind::Check) if s.run_for(platform).is_some_and(integration_lint) => {
-                names.insert(s.name.clone());
-            }
             Some(command @ (CompileKind::Suites | CompileKind::Build)) => {
                 suites |= command == CompileKind::Suites && (s.compile.is_some() || cargo);
                 names.insert(s.name.clone());
@@ -440,9 +449,9 @@ mod tests {
         let mut recipe = Recipe::parse(include_str!("../../recipe.toml")).unwrap();
         let b = json!({"purpose":"gate","full":true,"compile_only":{"keep":{}}});
         let before = evidence(&recipe, None, true, &b, "tree", 1);
-        add_integration_lint(&mut recipe, Platform::Linux).unwrap();
-        assert_eq!(evidence(&recipe, None, true, &b, "tree", 1), before);
         select(&mut recipe, &b, Platform::Linux).unwrap();
+        add_integration_lint(&mut recipe, Platform::Linux, &b).unwrap();
+        assert_eq!(evidence(&recipe, None, true, &b, "tree", 1), before);
         let lint = recipe.steps.iter().find(|s| s.name == "clippy").unwrap();
         assert_eq!(
             lint.run_for(Platform::Linux),

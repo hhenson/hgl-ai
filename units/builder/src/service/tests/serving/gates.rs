@@ -55,8 +55,15 @@ async fn kept_compile(
 ) -> Value {
     let until = utc_stamp(site.h.clock().now() + chrono::Duration::hours(1));
     let mut ask = gate(site, id, unit)["asked"].take();
-    ask["request"]["env"]["v"] = 3.into();
+    ask["request"]["env"] = json!({
+        "id": format!("ask-{id}"), "kind":"req.builder.run", "v":3, "sender":"lander",
+        "time":utc_stamp(site.h.clock().now()), "until":until, "reply":"_INBOX.lander.keep",
+        "about":{"repo":"hgl-ai","pr":12,"head":HEAD}
+    });
     let body = &mut ask["request"]["body"];
+    body["requester"] = "lander".into();
+    body["platform"] = "linux".into();
+    body["arch"] = site.worker.lane.arch.clone().into();
     body["compile_only"] = json!({"keep":{"stack":id,"until":until}});
     options(body);
     let request = site.worker.initial(site.h.as_ref(), id, ask);
@@ -64,6 +71,11 @@ async fn kept_compile(
     let row = site.ended(id).await;
     site.worker.drained().await;
     row
+}
+
+fn integration_marker(site: &Site, unit: &str) {
+    let path = crate::unit::path(unit, "integration.toml");
+    fs::write(site.root.path().join("task/src").join(path), "").unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -78,13 +90,7 @@ parser = "cargo"
     )
     .await;
     // The marker is new in the checkout. The landed build recipe is still plain Clippy.
-    fs::write(
-        site.root
-            .path()
-            .join("task/src/units/demo/integration.toml"),
-        "",
-    )
-    .unwrap();
+    integration_marker(&site, "demo");
     site.run(|_, step, _, _| {
         assert_eq!(step.name, "clippy");
         assert_eq!(step.cwd, "units/demo/.");
@@ -114,13 +120,7 @@ parser = "cargo"
 #[tokio::test(start_paused = true)]
 async fn ready_lints_integration_even_without_a_lint_in_the_recipe() {
     let site = Site::new("[[step]]\nname='compile'\nrun='true'\n").await;
-    fs::write(
-        site.root
-            .path()
-            .join("task/src/units/demo/integration.toml"),
-        "",
-    )
-    .unwrap();
+    integration_marker(&site, "demo");
     site.submit(FIRST).await;
     let row = site.ended(FIRST).await;
     site.worker.drained().await;
@@ -132,6 +132,70 @@ async fn ready_lints_integration_even_without_a_lint_in_the_recipe() {
             .iter()
             .any(|s| { s["name"] == "integration-clippy" && s["status"] == "pass" })
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn kept_fallback_preserves_the_landers_build_rows_and_admits_the_pack() {
+    let steps = r#"
+[[step]]
+name = "compile"
+run = "cargo test --no-run --message-format=json"
+parser = "cargo"
+"#;
+    let site = compile_site("demo", steps, "compile").await;
+    integration_marker(&site, "demo");
+    let produce = site.script.run.lock().unwrap().clone().unwrap();
+    site.run(move |ws, step, log, cancel| {
+        assert_eq!(step.script,
+            "cargo clippy --bins --test 'integration*' --all-features --locked -- -D warnings || exit $?\n\
+             cargo test --no-run --message-format=json");
+        produce(ws, step, log, cancel)
+    });
+    let quick: Vec<_> = crate::lane::generated_checks("gate")
+        .map(|name| format!("checks-{name}"))
+        .collect();
+    let row = kept_compile(&site, FIRST, "demo", |body| {
+        body["full"] = true.into();
+        body["compile_only"]["quick_steps"] = json!(quick);
+    })
+    .await;
+    assert_eq!(row["proof"], "compiled", "{row}");
+    // The lander expects the built-ins, the recipe's compile step and the pack.
+    let expected = [
+        "checks-change",
+        "checks-contracts",
+        "checks-units",
+        "checks-literals",
+        "compile",
+        "pack",
+    ];
+    let rows = row["steps"].as_array().unwrap();
+    assert_eq!(rows.len(), expected.len());
+    for name in expected {
+        let mut matches = rows.iter().filter(|s| s["name"] == name);
+        let step = matches.next().unwrap();
+        assert!(matches.next().is_none());
+        assert_eq!(step["status"], "pass");
+        assert!(step["trigger_skip"].is_null() && step["selection"].is_null());
+        assert!(step.get("left_for").is_none() && step.get("changed_paths").is_none());
+    }
+    let tests = fs::read(site.root.path().join("task/src/units/demo/tests.toml")).unwrap();
+    let env = &row["asked"]["request"]["env"];
+    let gate = json!({
+        "env":{"id":"gate-demo","sender":"lander","v":1,"kind":"req.builder.gate",
+            "host":row["host"],"time":env["time"],"until":env["until"],
+            "reply":"_INBOX.lander.gate","about":env["about"]},
+        "body":{"build":FIRST,"unit":"demo","tree":row["tree"],"base_sha":row["base_sha"],
+            "stack":FIRST,"platform":row["platform"],"arch":row["arch"],"recipe_rev":row["recipe_rev"],
+            "test_rev":crate::digest(&tests),"plan":[{"name":"tiers"}]}
+    });
+    let gate = Message::decode(
+        gate.to_string().as_bytes(),
+        hgl_ai_kit::Place::new("REQ", 2),
+    )
+    .unwrap();
+    let answer = site.worker.request(site.h.clone(), &gate).await.unwrap();
+    assert_eq!(answer.state, hgl_ai_kit::State::Accepted, "{answer:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -219,6 +283,9 @@ run = "sh pack.sh"
 "#;
     for unit in ["demo", crate::unit::REPOSITORY] {
         let site = compile_site(unit, steps, "compile").await;
+        if unit == crate::unit::REPOSITORY {
+            integration_marker(&site, unit);
+        }
         let quick: Vec<_> = crate::lane::generated_checks("gate")
             .map(|name| format!("checks-{name}"))
             .collect();

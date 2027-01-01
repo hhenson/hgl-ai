@@ -378,16 +378,6 @@ impl Lane {
             .filter(|s| omitted(&decisions, s, platform, Some(&self.arch)))
             .map(|s| s.name.clone())
             .collect();
-        if proof && b["steps"].is_null() && !recipe.steps.is_empty() {
-            let path = crate::unit::path(package, "integration.toml");
-            let entry = self.git(
-                &ws.src,
-                &["--literal-pathspecs", "ls-tree", "HEAD", "--", &path],
-            )?;
-            if !entry.is_empty() {
-                compile::add_integration_lint(&mut recipe, platform)?;
-            }
-        }
         let gate_plan = kept_full.then(|| {
             compile::evidence(
                 &recipe,
@@ -414,6 +404,20 @@ impl Lane {
                 recipe.steps.iter().all(|s| !left_out.contains(&s.name)),
                 compile::invalid("compile step omitted")
             );
+        }
+        if proof
+            && unit != crate::unit::REPOSITORY
+            && b["steps"].is_null()
+            && !recipe.steps.is_empty()
+        {
+            let path = crate::unit::path(package, "integration.toml");
+            let entry = self.git(
+                &ws.src,
+                &["--literal-pathspecs", "ls-tree", "HEAD", "--", &path],
+            )?;
+            if !entry.is_empty() {
+                compile::add_integration_lint(&mut recipe, platform, b)?;
+            }
         }
         let without = record["without"].as_str();
         let custom = purpose == "custom";
