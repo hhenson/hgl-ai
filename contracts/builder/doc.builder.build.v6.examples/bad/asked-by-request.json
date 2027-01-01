@@ -18,20 +18,20 @@
         "kind": "req.builder.run",
         "v": 4,
         "sender": "operator",
-        "id": "ask-main-linux",
-        "time": "20261231T192000Z",
+        "id": "merged-4f1d2c3b4a5968778695a4b3",
+        "time": "20261231T210000Z",
         "reply": "_INBOX.operator.main",
-        "until": "20261231T192500Z"
+        "until": "20261231T210500Z"
       },
       "body": {
         "purpose": "main",
-        "batch": "main-20261231-01",
+        "batch": "merged-4f1d2c3b4a5968778695a4b3",
         "repo": "demo",
-        "head": "1111111111111111111111111111111111111111",
+        "head": "4444444444444444444444444444444444444444",
         "unit": "cli",
         "platform": "linux",
         "arch": "x86_64",
-        "id": "20261231-192000-aa0001"
+        "id": "20261231-210000-cc0001"
       }
     }
   }

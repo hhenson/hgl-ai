@@ -48,5 +48,10 @@
       "platform": "linux",
       "arch": "aarch64"
     }
-  ]
+  ],
+  "place": {
+    "evt_created": "2026-12-20T04:15:30.123456789Z",
+    "seq": 5231,
+    "opted_in_after": 5200
+  }
 }

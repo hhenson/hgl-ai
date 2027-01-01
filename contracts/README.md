@@ -939,24 +939,46 @@ reserved names. Absent or empty is off, and that is the default. It is no sectio
 `doc.rules`, so a sender of `req.rules.set` cannot grant it. The builder that claims a
 batch goes by its own setting. The claim then authorizes exactly its builds on any host.
 
+**From when** the setting counts is a place in EVT, in the hub's order. Each builder keeps
+it in `doc.builder.main-opt-in.v1`, one for its host and the repository. It compares
+setting and document when it starts and when it reads its settings again, before it
+decides or settles any landing by them:
+
+- On, and the document is absent, `off` or of another EVT: write `on` with the last place
+  in EVT now. Every landing up to there is decided: it starts nothing.
+- On, and the document is `on`: keep it, also when the list of units changes.
+- Off, and the document is `on`: write `off`. Turning it on again takes a new place.
+
+A setting that goes off and on again while the builder is down was never off to it. Each
+builder decides for itself: one that is off settles no landing for another.
+
+If the document cannot be written, no new batch is claimed and no landing of the
+repository is settled.
+A landing that the hub stored again counts at the first place of its envelope ID, here
+and in the order below.
+
 **Evidence** is an `evt.lander.landed.v1` from the hub-authenticated `lander`, with any
 `mark`. `head` is its `merge.resulting_main`. `about.head` is the pull request's and
 never the one to build. Where `head` has its claim already, the builder resumes that and
 checks no more. Else, before it claims, it checks that:
 
-1. its setting lists units for `about.repo`;
+1. its setting lists units for `about.repo`, and the landing stands after the place in its
+   `doc.builder.main-opt-in.v1`, in the same EVT;
 2. no later landing of that repository is on the hub, by the hub's order;
 3. `head` is the tip or an ancestor of the configured primary's `refs/heads/main`. The
    observed tip is `main_head`;
 4. the matrix of each listed unit at `head` resolves, by the rules above.
 
 It then creates `doc.builder.main-batch.v1` under the repository and `head`, only if it
-is absent, with the landing whole and an ID for each build. That one write is the
-claim, before any build record, event or work. It is never changed.
+is absent, with the landing whole, its place, and for each build an ID that no other row
+has. That one write is the claim, before any build record, event or work. It is never
+changed. The builder refuses a claim with a pair or an ID twice, before the write and on
+each read.
 
 | Landing | Result |
 | --- | --- |
-| Repository not opted in | No claim, record or event. Opting in later does not revive it. |
+| Repository not opted in | No claim, build record or event. |
+| Stands at or before the opt-in, also delivered again after it | No claim. Opting in revives no landing: the next one is the first that counts. |
 | Another repository | Nothing for this one. Each repository has its own setting and claims. |
 | Touches none of the listed units | A batch: `units` of the landing selects nothing, as a change outside a unit can break it. |
 | A later landing is on the hub | No claim. The later one decides. |

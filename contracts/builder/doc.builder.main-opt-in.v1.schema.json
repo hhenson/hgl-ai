@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. doc.builder.main-opt-in.<host>.<repo>, the value: since which place in EVT the setting of this builder opts the repository in, each key part in key-token.v1. Only that builder writes it, when it sees the setting go on or off. Absent is off. See Automatic main runs after a landing.",
+  "type": "object",
+  "properties": {
+    "host": {
+      "$ref": "main-build.v1.schema.json#/properties/host"
+    },
+    "repo": {
+      "$ref": "main-scope.v1.schema.json#/properties/repo"
+    },
+    "state": {
+      "enum": [
+        "on",
+        "off"
+      ]
+    },
+    "evt_created": {
+      "description": "When the hub made the EVT stream. Places of another EVT do not compare.",
+      "$ref": "../lander/evt.lander.landed.v1.schema.json#/properties/train_remaining/properties/created"
+    },
+    "after": {
+      "description": "The last place in EVT when the builder saw the setting on. Only a landing after it can start a batch.",
+      "$ref": "../lander/evt.lander.landed.v1.schema.json#/properties/train_remaining/properties/after"
+    }
+  },
+  "required": [
+    "host",
+    "repo",
+    "state"
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "state": {
+          "const": "on"
+        }
+      },
+      "required": [
+        "evt_created",
+        "after"
+      ]
+    },
+    {
+      "properties": {
+        "state": {
+          "const": "off"
+        },
+        "evt_created": {
+          "enum": []
+        },
+        "after": {
+          "enum": []
+        }
+      }
+    }
+  ]
+}

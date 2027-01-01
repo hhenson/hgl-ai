@@ -64,7 +64,7 @@
       ]
     },
     "builds": {
-      "description": "Each recipe platform of each opted-in unit at head, once, with its build id. Never empty (reader check).",
+      "description": "Each recipe platform of each opted-in unit at head, once, each with a build id of its own. Never empty, no pair twice and no id twice (reader checks).",
       "type": "array",
       "items": {
         "type": "object",
@@ -89,6 +89,29 @@
           "id"
         ]
       }
+    },
+    "place": {
+      "description": "Where the landing stands in EVT, and the boundary of the claiming builder's doc.builder.main-opt-in.v1 in the same EVT. Seq is greater than opted_in_after (reader check).",
+      "type": "object",
+      "properties": {
+        "evt_created": {
+          "description": "When the hub made the EVT stream. Places of another EVT do not compare.",
+          "$ref": "../lander/evt.lander.landed.v1.schema.json#/properties/train_remaining/properties/created"
+        },
+        "seq": {
+          "description": "The first place of the landing's envelope id.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "opted_in_after": {
+          "$ref": "doc.builder.main-opt-in.v1.schema.json#/properties/after"
+        }
+      },
+      "required": [
+        "evt_created",
+        "seq",
+        "opted_in_after"
+      ]
     }
   },
   "required": [
@@ -99,6 +122,7 @@
     "main_head",
     "host",
     "landing",
-    "builds"
+    "builds",
+    "place"
   ]
 }
