@@ -824,10 +824,13 @@ impl Writers {
                 return Err("cyclic writer chain".into());
             }
         }
-        // The lander checks that a stationary carried head off the line is on main.
-        if links.is_empty()
-            && carried.is_none_or(|(h, stationary)| h == cursor || stationary && !seen.contains(h))
-        {
+        // The lander checks that a stationary carried head off both lines is on main.
+        let carried_fits = |seen: &BTreeSet<&str>, detached_root| {
+            carried.is_none_or(|(h, stationary)| {
+                h == cursor || Some(h) == detached_root || stationary && !seen.contains(h)
+            })
+        };
+        if links.is_empty() && carried_fits(&seen, None) {
             return Ok(writers);
         }
 
@@ -841,9 +844,10 @@ impl Writers {
             if aside == Some(*tip) {
                 let mut end = *tip;
                 while let Some(start) = links.remove(end) {
+                    seen.insert(end);
                     end = start;
                 }
-                if links.is_empty() && carried.is_none_or(|(h, _)| h == cursor || h == end) {
+                if links.is_empty() && carried_fits(&seen, Some(end)) {
                     return Ok(writers);
                 }
             }
