@@ -210,6 +210,10 @@ struct Lane {
     stack: Stack,
     /// Per-look train state. Rebuild from the journal on every look.
     train: Option<train::Train>,
+    /// The members of the gate that is saved: a label that only delays a start is late.
+    started: BTreeSet<String>,
+    /// The next look forms another group, so such a label counts for each of them.
+    afresh: bool,
     batch: Batch,
     flow_destination: bool,
     merges: BTreeMap<String, train::Merges>,
@@ -262,6 +266,8 @@ impl Lane {
             changes: BTreeMap::new(),
             stack: Stack::default(),
             train: None,
+            started: BTreeSet::new(),
+            afresh: false,
             batch: Batch::Unavailable,
             flow_destination: false,
             merges: BTreeMap::new(),

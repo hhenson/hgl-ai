@@ -104,6 +104,10 @@ impl Lander {
             .flat_map(|g| g.members.iter())
             .map(|m| &m.request)
             .collect::<BTreeSet<_>>();
+        lane.started = match std::mem::take(&mut lane.afresh) {
+            true => BTreeSet::new(),
+            false => pinned.iter().map(|id| (*id).clone()).collect(),
+        };
         // Preserve first admission through restarts. Queue order breaks
         // ties between changes first found ready in this look.
         let places: BTreeMap<_, _> = active
@@ -569,6 +573,17 @@ impl Lander {
                 .as_ref()
                 .is_none_or(|g| g.members[..] != ready[..candidates.len()]);
         if unsaved {
+            // Another group needs another gate. Look again without those that may start none.
+            let waits = statuses.iter().any(|(ask, _, judged)| {
+                judged.standing.waits && candidates.iter().any(|c| c.ask.request == ask.request)
+            });
+            if waits {
+                lane.afresh = true;
+                lane.train.as_mut().expect("preview").again = true;
+                return Ok(());
+            }
+            // Nor does one count as started that is judged again for it.
+            lane.started.clear();
             let grouped: Vec<_> = candidates.iter().map(|c| &c.ask.request).collect();
             let group = recheck::Group {
                 ready: &mut ready,

@@ -211,6 +211,8 @@ impl Lander {
             issues: &view.issues,
             risk_wait: seconds(s.figures.risk_seconds),
             hold_labels,
+            wait_labels: &s.wait_labels,
+            started: false,
             limits: s.figures.review(),
             unit,
             rows: Some(rows),

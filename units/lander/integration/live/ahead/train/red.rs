@@ -1201,12 +1201,13 @@ async fn a_probe_at_fault_is_named_to_a_person() -> Result<()> {
 
 /// The label `hold` on this pull request, as the operator puts it.
 async fn is_held(play: &Play, pr: u64) -> Result<()> {
+    is_labelled(play, pr, &["tier-2", "hold"]).await
+}
+
+async fn is_labelled(play: &Play, pr: u64, names: &[&str]) -> Result<()> {
     let fleet = &play.run.fleet;
-    let on = pull_labelled(
-        &fleet.facts().await?,
-        &format!("held-{pr}"),
-        &["tier-2", "hold"],
-    );
+    let id = format!("{}-{pr}", names.join("-"));
+    let on = pull_labelled(&fleet.facts().await?, &id, names);
     let head = fleet.on(&format!("refs/pull/{pr}/head")).await?;
     let on = for_other(&[on], &fleet.rig.staged.head, &head, pr - 34);
     fleet.publish(&on).await
@@ -1364,5 +1365,66 @@ async fn a_search_whose_members_are_all_held_ends_without_a_replacement() -> Res
     play.run.until(gone).await?;
     assert!(is_given_up(&play, &probe).await?);
     assert_eq!(requests(&play.run).len(), before.len());
+    play.stop().await
+}
+
+const LATER: &str = "no new gate under the label later";
+
+/// Two with units under their gate, where the label `later` only delays a start.
+async fn pair_with_a_wait_label() -> Result<Play> {
+    let play = stack_of(&UNITS[..2], Work::Pass, 24, |_, _| false).await?;
+    let file = play.run.fleet.dir.path().join("host.toml");
+    let text = std::fs::read_to_string(&file)?;
+    let list = "[lander]\nwait_labels=['later']\n";
+    std::fs::write(file, text.replacen("[lander]\n", list, 1))?;
+    Ok(play)
+}
+
+/// The members of the gate that is saved.
+fn saved(hub: &MemoryHub) -> Vec<u64> {
+    let doc = last_of(hub, KEY);
+    let members = doc["train_gate"]["members"].as_array();
+    let pr = |m: &Value| m["staged"]["pr"].as_u64().unwrap();
+    members.into_iter().flatten().map(pr).collect()
+}
+
+/// #8492: the label comes after the last build and test, and before the look at them.
+#[tokio::test]
+async fn a_passed_group_lands_though_a_member_may_start_no_gate_any_more() -> Result<()> {
+    let mut play = pair_with_a_wait_label().await?;
+    let before = requests(&play.run).len();
+    play.answer().await?;
+    is_labelled(&play, 35, &["tier-2", "later"]).await?;
+    let play = play.lands(&[34, 35]).await?;
+    assert_eq!(requests(&play.run).len(), before);
+    play.stop().await
+}
+
+#[tokio::test]
+async fn a_hold_after_the_last_test_still_keeps_a_passed_group_from_landing() -> Result<()> {
+    let mut play = pair_with_a_wait_label().await?;
+    play.answer().await?;
+    is_held(&play, 35).await?;
+    play.run.until(|hub| saved(hub) == [34]).await?;
+    assert!(pushes(&play.run).is_empty());
+    play.lands(&[34]).await?.stop().await
+}
+
+/// The group falls apart by the hold, so what is left needs a new gate, and that one waits.
+#[tokio::test]
+async fn a_wait_label_counts_again_once_the_group_needs_another_gate() -> Result<()> {
+    let mut play = pair_with_a_wait_label().await?;
+    let before = requests(&play.run).len();
+    is_labelled(&play, 35, &["tier-2", "later"]).await?;
+    is_held(&play, 34).await?;
+    play.answer().await?;
+    let waits = |hub: &MemoryHub| {
+        let last = told(hub, 35).pop();
+        saved(hub).is_empty() && last.is_some_and(|m| row(&m, 7) == ("fails", LATER))
+    };
+    play.run.until(waits).await?;
+    idle(&play.run).await;
+    assert_eq!(requests(&play.run).len(), before);
+    assert!(pushes(&play.run).is_empty());
     play.stop().await
 }

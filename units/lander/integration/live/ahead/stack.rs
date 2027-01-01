@@ -127,6 +127,28 @@ async fn a_pass_on_top_of_another_lands_without_a_new_gate() -> Result<()> {
     Ok(())
 }
 
+/// #8492: without a train, the label comes while the gate runs.
+#[tokio::test]
+async fn a_passed_gate_lands_under_a_label_that_only_delays_a_start() -> Result<()> {
+    let run = begun(&SAME[..1], (6, 0), "").await?;
+    let file = run.fleet.dir.path().join("host.toml");
+    let text = std::fs::read_to_string(&file)?;
+    let list = "[lander]\nwait_labels=['later']\n";
+    std::fs::write(file, text.replacen("[lander]\n", list, 1))?;
+    run.until(|hub| gates(hub).len() == 1).await?;
+    let facts = run.fleet.facts().await?;
+    let wait = crate::risk::pull_labelled(&facts, "label-on", &["tier-2", "later"]);
+    run.fleet.publish(&[wait]).await?;
+    let held = ("fails", "no new gate under the label later");
+    run.until(|hub| told(hub, 34).pop().is_some_and(|m| row(&m, 7) == held))
+        .await?;
+    end(&run, 34, Work::Pass).await?;
+    run.until(|hub| landings(hub) == [34]).await?;
+    assert_eq!(gates(&run.hub).len(), 1);
+    run.running.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_hold_below_the_passing_tip_prevents_the_whole_landing() -> Result<()> {
     let run = begun(&SAME[..2], (6, 3), "").await?;

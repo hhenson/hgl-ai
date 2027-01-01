@@ -13,6 +13,7 @@
 | `write_scoped` | false | write [scoped landing marks](flow-landings.md#scoped-landing-marks) for the other destinations |
 | `write_v9_repositories` | [] | repositories where `write_scoped` also covers a [repository group of one](flow-landings.md#scoped-landing-marks). Only once the receiver lists them too |
 | `hold_labels` | `["hold", "freeze"]` | labels that block a pull request when `no-hold` is required. Only with `write_v5` may the list be empty. An empty list cannot prove `no-hold` anywhere. Blank entries are invalid |
+| `wait_labels` | [] | labels that only keep a new gate from starting, where `no-hold` is required. Work that is [already tested](trains.md#a-member-that-changes-7897) lands all the same. Take such a label out of `hold_labels`, also out of `lander.hold_labels.<repo>` in the rules, as a label in both is a hold. Blank entries are invalid |
 | `gate.stop_on_failure` | true | end sibling builds and tests when a gate build or test fails. Set to false for all results |
 | `wide.at_once` | 1 | how many `kit/` and `contracts/` landings may have a gate or land [at once](gates-ahead.md#wide-landings). With 0 new ones wait |
 | `wide.hours` | `"00:00-24:00"` | UTC hours `HH:MM-HH:MM` (may wrap midnight) when new `kit/` and `contracts/` gates [may begin](gates-ahead.md#wide-landings) |
@@ -65,7 +66,7 @@
 | `figures.receiver_error_chars` | 100 | characters kept of a forge receiver error in a `queue-renew` diagnostic, at least 1 |
 
 A change acts on the running service. A bad value keeps the last good one. The
-health check `settings` shows the figures, wide settings and hold labels in force and the length of each held
+health check `settings` shows the figures, wide settings, hold and wait labels in force and the length of each held
 lease. `hub` needs a restart. The commands `pending` and `override` read `figures` at each
 run. They have no last good value: with a bad one they go by the defaults and say so.
 

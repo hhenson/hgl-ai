@@ -7,7 +7,7 @@
 //! revision of the look is as it was judged.
 use super::*;
 use crate::{
-    journal::{ReviewWait, require_unheld},
+    journal::{ReviewWait, require_no_wait, require_unheld},
     tier,
 };
 
@@ -233,8 +233,11 @@ impl Lander {
     }
 
     fn held(&self, ask: &LandAsk, labels: &[String]) -> Option<Why> {
-        let holds = self.settings.for_repo(&ask.repo).hold_labels;
-        require_unheld(labels, &holds).err().map(|why| (7, why))
+        let settings = self.settings.for_repo(&ask.repo);
+        let held = require_unheld(labels, &settings.hold_labels);
+        // The group is not saved, so its gate has not started either.
+        let held = held.and_then(|()| require_no_wait(labels, &settings.wait_labels));
+        held.err().map(|why| (7, why))
     }
 
     /// Under landing rules a change that lacks a proof and has no gate of its own keeps out all

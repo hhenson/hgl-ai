@@ -122,6 +122,10 @@ pub struct Gate<'a> {
     /// The labels that keep a pull request from landing, as they are in force
     /// at each call.
     pub hold_labels: &'a (dyn Fn() -> Vec<String> + Sync),
+    /// Those that only keep a gate from starting.
+    pub wait_labels: &'a [String],
+    /// Whether it is a member of the group whose gate is saved.
+    pub started: bool,
     /// The review judge's figures.
     pub limits: Limits,
     /// The target that changed. What else is to be proved is worked out again
@@ -246,16 +250,28 @@ pub(crate) fn require_unheld(pr: &[String], holds: &[String]) -> Result<()> {
         !holds.is_empty() && holds.iter().all(|label| !label.trim().is_empty()),
         "no-hold requires nonempty hold_labels"
     );
-    let held = pr.iter().filter(|label| {
-        let label = label.trim();
-        holds.iter().any(|h| h.trim().eq_ignore_ascii_case(label))
-    });
-    let held: Vec<_> = held.map(String::as_str).collect();
-    if held.is_empty() {
-        return Ok(());
+    match matching(pr, holds) {
+        Some(held) => Err(fails(7, format!("held by the pull request's label {held}"))),
+        None => Ok(()),
     }
-    let why = format!("held by the pull request's label {}", held.join(", "));
-    Err(fails(7, why))
+}
+
+/// A label that only delays a start. It says nothing of work that began or is tested.
+pub(crate) fn require_no_wait(pr: &[String], waits: &[String]) -> Result<()> {
+    match matching(pr, waits) {
+        Some(label) => Err(fails(7, format!("no new gate under the label {label}"))),
+        None => Ok(()),
+    }
+}
+
+/// The labels of the pull request that are on this list, in whatever case.
+fn matching(pr: &[String], list: &[String]) -> Option<String> {
+    let on = pr.iter().filter(|label| {
+        let label = label.trim();
+        list.iter().any(|l| l.trim().eq_ignore_ascii_case(label))
+    });
+    let on: Vec<_> = on.map(String::as_str).collect();
+    (!on.is_empty()).then(|| on.join(", "))
 }
 
 impl Decision {
@@ -852,6 +868,16 @@ impl Gate<'_> {
                 }
             },
         };
+        if let Some((_, labels)) = &risk
+            && let Err(e) = require_no_wait(&labels.pr.current, self.wait_labels)
+        {
+            let tested = gate.as_ref().is_ok_and(|(_, passes, _)| !passes.is_empty());
+            if tested || self.started {
+                st.waits = st.heeds(7);
+            } else {
+                st.proof::<()>(7, Err(e));
+            }
+        }
         let gate = st.take(5, gate);
         if !st.needs(5) && train.is_none() {
             // Standing only. A v5 write always goes through dispatch_train.
@@ -1617,6 +1643,15 @@ mod tests {
     fn an_empty_list_cannot_prove_no_hold() {
         assert!(require_unheld(&[], &[]).is_err());
         assert!(require_unheld(&[], &[" ".into()]).is_err());
+    }
+
+    #[test]
+    fn a_wait_label_is_matched_in_whatever_case_and_an_empty_list_has_none() {
+        let on = ["bug".into(), "Later".into()];
+        let why = require_no_wait(&on, &["later".into()]).unwrap_err();
+        assert_eq!(why.to_string(), "no new gate under the label Later");
+        assert!(require_no_wait(&on, &["hold".into()]).is_ok());
+        assert!(require_no_wait(&on, &[]).is_ok());
     }
 
     #[tokio::test(start_paused = true)]

@@ -77,6 +77,18 @@ a later look can ask about the open pull request.
 - **A hold while the group builds** stops no build, as the label can go again. If it goes
   before they end, the group goes on. Else the group ends with them, and the rest gets a new
   gate. Only [a search](trains-red.md#a-red-train) ends at once, with its builds.
+- **Which labels count until when** (#8492):
+
+  | Label of a member | Counts until | Then |
+  | --- | --- | --- |
+  | in `hold_labels`, such as `hold` | the push | the group does not land |
+  | of an open question to the owner, or an open thread | the push | the group does not land |
+  | in `wait_labels`, which only delays a start | its group's gate is saved | ignored: the gate goes on, and the group lands once it has passed |
+
+  A label in both lists is a hold. Where the group changes or `main` moves, a new gate is
+  due, and `wait_labels` count for it again: the member is left out, and line 7 names the
+  label. A change whose individual gate has passed on `main` lands too, whatever
+  `wait_labels` came since.
 - **Before the push** there is no further read: the [landing](../README.md#service) has Forge
   read the labels of each member again, and the receiver compares the heads itself.
 - A compile ahead for the next train reads only the head again before it is sent.

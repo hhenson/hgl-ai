@@ -895,7 +895,7 @@ impl Lander {
         let scope: Vec<_> = j.scope.iter().map(String::as_str).collect();
         let full = s.full(&ask.repo);
         let holds = || s.hold_labels.clone();
-        let judge = Self::decision_gate(
+        let mut judge = Self::decision_gate(
             s,
             asked,
             view,
@@ -908,6 +908,7 @@ impl Lander {
             &|| false,
             &|| Box::pin(async { Ok(()) }),
         );
+        judge.started = lane.train.is_some() && lane.started.contains(&ask.request);
         j.standing = judge
             .standing(
                 self.hub.as_ref(),
