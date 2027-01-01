@@ -247,8 +247,10 @@ as split in hgl-ai#2391. All paths below are relative to the v2 source tree.
 
 For #2669 the same port keeps the table and pipeline tests. No tests were
 omitted from #2391. Typed requester and ask matching has no v2 source.
-State reads built v1 to v4. A name selects a control seat. Worker and
-topic results use the kit's seat parts. Only the request envelope ID
+State reads built v1 to v4 and verdicts v1 and v2. A v2 verdict ends the wait
+of its Ready only if its `build`, `head`, `base_sha` and `tree` are those of the
+build that State waits on (hgl-ai#7392). A name selects a control seat. Worker
+and topic results use the kit's seat parts. Only the request envelope ID
 correlates a result with its ask, within that seat and task.
 A result of any version ends the progress of its build, also progress that is
 delivered after it. A compile-only v3 that passed is `compiled` in the timeline

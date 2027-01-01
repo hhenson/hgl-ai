@@ -87,6 +87,35 @@ struct Build {
     // Tester reports the handed-off ID. Fresh replaces the original work.
     id: String,
     work: String,
+    // What was built. None where only the tester has named the build.
+    source: Option<Source>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Source {
+    head: Value,
+    base_sha: Value,
+    tree: Value,
+}
+
+impl Source {
+    fn read(b: &Value) -> Self {
+        Self {
+            head: b["head"].clone(),
+            base_sha: b["base_sha"].clone(),
+            tree: b["tree"].clone(),
+        }
+    }
+
+    // The reader check of evt.tester.verdict.v2. A verdict of the head alone
+    // need not state the tree.
+    fn tested_by(&self, b: &Value) -> bool {
+        let mut tested = Self::read(b);
+        if tested.base_sha.is_null() && tested.tree.is_null() {
+            tested.tree = self.tree.clone();
+        }
+        *self == tested
+    }
 }
 
 fn retry_wait(e: &Event) -> Value {
@@ -312,6 +341,13 @@ impl Attempts {
         {
             return false;
         }
+        if e.kind == "evt.tester.verdict"
+            && e.msg.env.v >= 2
+            && let Some(source) = self.build.as_ref().and_then(|build| build.source.as_ref())
+            && !source.tested_by(b)
+        {
+            return false;
+        }
         if let Some(p) = pending {
             return p.wait["on"] == "test" && p.custom == (b["kind"] == "custom");
         }
@@ -342,6 +378,7 @@ impl Attempts {
                 self.build = Some(Build {
                     id: text(&b["id"]).into(),
                     work: pipeline::ResultWork::read(e).id,
+                    source: Some(Source::read(b)),
                 });
             }
         } else if self.build.is_none()
@@ -350,6 +387,7 @@ impl Attempts {
             self.build = Some(Build {
                 id: id.into(),
                 work: id.into(),
+                source: None,
             });
         }
     }

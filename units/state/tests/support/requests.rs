@@ -99,6 +99,65 @@ async fn handoff_retry_and_verdict_replay_after_a_gap_and_interrupted_write() {
 }
 
 #[tokio::test]
+async fn only_the_verdict_of_the_merged_ready_ends_its_wait_also_after_a_replay() {
+    let key = "seat.worker.impl.demo.7";
+    let pass = example("evt.builder.built.v4", "ready-merged");
+    let verdict = example("evt.tester.verdict.v2", "ready-merged");
+    let mut events = vec![seat(&pass), pass];
+    for (field, other) in [
+        ("build", json!("20261220-020100-ab0009")),
+        ("base_sha", json!("3".repeat(40))),
+        ("tree", json!("3".repeat(40))),
+    ] {
+        let mut wrong = verdict.clone();
+        wrong["body"][field] = other;
+        events.push(wrong);
+    }
+    let mut failed = verdict.clone();
+    failed["body"]["status"] = json!("fail");
+    failed["body"]["word"] = json!("fail");
+    for last in [verdict, failed] {
+        let (_, live) = context();
+        let (_, replayed) = context();
+        let p = Projector::default();
+        for (seq, v) in (1..).zip(&events) {
+            apply(&p, &live, v.clone(), seq).await;
+            // Each event meets a projector that has to read the picture again.
+            apply(&Projector::default(), &replayed, v.clone(), seq).await;
+            if seq > 1 {
+                let wait = &get(&live, key).await["waits"];
+                assert_eq!(wait["on"], "test", "{seq}");
+                assert_eq!(wait["result"], "running", "{seq}");
+            }
+        }
+        let seq = events.len() as u64 + 1;
+        apply(&p, &live, last.clone(), seq).await;
+        apply(&Projector::default(), &replayed, last.clone(), seq).await;
+        assert!(get(&live, key).await["waits"].is_null());
+        assert_eq!(get(&live, "task.demo.7").await["state"]["name"], "QUEUED");
+        assert_eq!(picture(&live).await, picture(&replayed).await);
+        assert_replays(&live, &last, seq).await;
+    }
+}
+
+#[tokio::test]
+async fn a_verdict_of_the_head_alone_ends_its_wait_and_not_that_of_a_merged_ready() {
+    for (build, ends) in [("ready-head-alone", true), ("ready-merged", false)] {
+        let pass = example("evt.builder.built.v4", build);
+        let mut verdict = example("evt.tester.verdict.v2", "ready-head-alone");
+        verdict["env"]["about"] = pass["env"]["about"].clone();
+        verdict["body"]["build"] = pass["body"]["id"].clone();
+        let (_, c) = context();
+        let p = Projector::default();
+        for (seq, v) in (1..).zip([seat(&pass), pass, verdict]) {
+            apply(&p, &c, v, seq).await;
+        }
+        let waits = &get(&c, "seat.worker.impl.demo.7").await["waits"];
+        assert_eq!(waits.is_null(), ends, "{build}: {waits}");
+    }
+}
+
+#[tokio::test]
 async fn same_task_asks_survive_other_seats_late_failures_and_gates() {
     let (_, c) = context();
     let p = Projector::default();
