@@ -79,14 +79,22 @@ pub(super) fn is_sound(run: &Value, old: &Value) -> bool {
     let Some(report) = run.get("ready_budget") else {
         return true;
     };
-    let planned = |told: &Value| match old["test_plan"].as_array() {
-        Some(plan) => plan.iter().any(|row| is_skip(told, row)),
-        None => is_skip(told, &for_train(&told["name"])),
+    let plan = old["test_plan"].as_array();
+    // The step that was refused is one that runs, so no row can skip it.
+    let refused = |row: &Value| row["name"] == report["step"];
+    let runs = plan.is_none_or(|plan| plan.iter().any(|row| refused(row) && !left_out(row)));
+    let planned = |told: &Value| {
+        !refused(told)
+            && match plan {
+                Some(plan) => plan.iter().any(|row| is_skip(told, row)),
+                None => is_skip(told, &for_train(&told["name"])),
+            }
     };
     let (required, pool) = (&report["required_bytes"], &report["pool_bytes"]);
     run["ended_at"].is_string()
         && run["reason"].as_str().is_some_and(|s| !s.trim().is_empty())
         && run["note_owed"].is_null()
+        && runs
         && tells_only_skips(run, planned)
         && [&run["host"], &run["builder"], &old["host"]]
             .iter()

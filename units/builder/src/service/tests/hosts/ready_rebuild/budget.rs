@@ -358,6 +358,9 @@ async fn a_linked_refusal_is_held_to_its_plan_without_the_pack() {
     let skip = json!({"name":"docs-links","status":"skipped","selection":"unrelated"});
     let train = json!({"name":"train","status":"skipped",
         "trigger_skip":"trigger-mismatch","left_for":"train"});
+    // In the form of a step for the train, but it is the one that was refused.
+    let mut refused = train.clone();
+    refused["name"] = "unit".into();
     for (whole, steps, counts) in [
         (true, json!([skip]), true),
         (true, json!([{"name":"test","status":"skipped"}]), false),
@@ -370,6 +373,8 @@ async fn a_linked_refusal_is_held_to_its_plan_without_the_pack() {
         (false, json!([train]), true),
         (false, json!([{"name":"unit","status":"skipped"}]), false),
         (false, json!([train, train]), false),
+        (false, json!([refused]), false),
+        (false, json!([train, refused]), false),
     ] {
         let text = if whole { WHOLE } else { TESTS };
         let mut f = Fenced::new(|old, run| {
