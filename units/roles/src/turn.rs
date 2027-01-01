@@ -513,7 +513,7 @@ impl Checkout {
             return Ok(None);
         };
         let read = async |name: String| document(&bridge, &name).await;
-        let asked = standing::replaced(read, &pass.run, &pass.build);
+        let asked = standing::replaced(read, pass);
         control.step(asked).await
     }
     /// Drop the kept pass of `head` where it counts no more, so that a Ready there asks for a
@@ -725,7 +725,7 @@ impl Checkout {
         control: &mut Control<'_>,
     ) -> Result<Option<String>> {
         if let ReadyAtHead::Passed(pass, _) = ready {
-            let pass = (pass, true);
+            let pass = (&**pass, true);
             return self.pass_waits(env, j, pass, Some(said), control).await;
         }
         let limits = match limits {
@@ -942,7 +942,7 @@ enum ReadyAtHead {
     Build(Value),
     Pushed(Vec<String>),
     /// The release tests passed at this head already: only the words are new.
-    Passed(Pass, Vec<String>),
+    Passed(Box<Pass>, Vec<String>),
 }
 
 impl ReadyAtHead {
@@ -956,7 +956,7 @@ impl ReadyAtHead {
         let build = (!j.ready_on_push()).then(build).transpose()?;
         Ok(match (pass, build) {
             (Some(pass), build) if build.as_ref().is_none_or(|b| pass.covers(b)) => {
-                Self::Passed(pass, remarks)
+                Self::Passed(Box::new(pass), remarks)
             }
             (_, Some(build)) => Self::Build(build),
             (_, None) => Self::Pushed(remarks),

@@ -4,37 +4,44 @@
 //! The rule is the coordinator's (`stands` in
 //! units/coordinator/src/dispatch/routing/tested.rs), also that a record which has gone says
 //! nothing.
-use crate::job::build_id;
+//!
+//! No fence of another retry is looked for. The tester lets one run of a placed Ready state a
+//! result or be fenced (`claim_ready` in units/tester/src/service/ready.rs), and names another
+//! only once this one is replaced, which its own record then says.
+use crate::{job::build_id, note_send::Pass};
 use anyhow::Result;
 use serde_json::Value;
 
 const RUNS: &str = "doc.tester.run.";
 const BUILDS: &str = "doc.builder.build.";
 
-/// Why the pass of `run`, which tested `build`, counts no more, if so. `read` gives a document
-/// by its name, null where there is none.
+/// Why `pass` counts no more, if so. `read` gives a document by its name, null where there is
+/// none.
 pub(crate) async fn replaced(
     read: impl AsyncFn(String) -> Result<Value>,
-    run: &str,
-    build: &str,
+    pass: &Pass,
 ) -> Result<Option<String>> {
-    let record = record(&read, RUNS, Some(run)).await?;
-    // The tester fences a run whose build has to be made again.
-    if !record["replaced"].is_null() || record["ready_rebuild"] == true {
-        return Ok(Some(told("test run", run, &record)));
+    let run = record(&read, RUNS, Some(&pass.run)).await?;
+    if taken_back(&run) {
+        return Ok(Some(told("test run", &pass.run, &run)));
     }
-    if let Some(why) = build_replaced(&read, Some(build)).await? {
+    if let Some(why) = build_replaced(&read, Some(&pass.build)).await? {
         return Ok(Some(why));
     }
     // The run whose result this one states. A `fresh` of either is written there alone.
-    let Some(from) = record["reused"]["from"].as_str() else {
+    let Some(from) = run["reused"]["from"].as_str().or(pass.from.as_deref()) else {
         return Ok(None);
     };
-    let leader = self::record(&read, RUNS, Some(from)).await?;
-    if !leader["replaced"].is_null() {
+    let leader = record(&read, RUNS, Some(from)).await?;
+    if taken_back(&leader) {
         return Ok(Some(told("test run", from, &leader)));
     }
     build_replaced(&read, leader["build"].as_str()).await
+}
+
+/// The tester fences a run whose build has to be made again.
+fn taken_back(run: &Value) -> bool {
+    !run["replaced"].is_null() || run["ready_rebuild"] == true
 }
 
 /// The same for a build and the one whose work it states. A fence replaces that one for its
@@ -90,7 +97,22 @@ mod tests {
     const MAKER: &str = "20261218-161000-5d3e7d";
     const NEW: &str = "20261219-161000-5d3e7e";
 
+    fn pass(from: Option<&str>) -> Pass {
+        let pass = json!({"head":"a".repeat(40),"run":RUN,"build":BUILD,"from":from,"result":""});
+        serde_json::from_value(pass).unwrap()
+    }
+
     async fn why(run: Value, leader: Value, build: Value, maker: Value) -> Option<String> {
+        why_of(&pass(None), run, leader, build, maker).await
+    }
+
+    async fn why_of(
+        pass: &Pass,
+        run: Value,
+        leader: Value,
+        build: Value,
+        maker: Value,
+    ) -> Option<String> {
         let all = [
             (format!("{RUNS}{RUN}"), run),
             (format!("{RUNS}{LEADER}"), leader),
@@ -101,7 +123,7 @@ mod tests {
             let found = all.iter().find(|(key, _)| *key == name);
             Ok(found.unwrap_or_else(|| panic!("read {name}")).1.clone())
         };
-        replaced(read, RUN, BUILD).await.unwrap()
+        replaced(read, pass).await.unwrap()
     }
 
     #[tokio::test]
@@ -121,6 +143,13 @@ mod tests {
         // A `fresh` of a run that reused a result is written on the run that has it.
         let leader = why(from(LEADER), gone(), none(), none()).await.unwrap();
         assert!(leader.contains(LEADER), "{leader}");
+        // The note named it too, where the record of the run has gone.
+        let told = pass(Some(LEADER));
+        for over in [gone(), json!({"ready_rebuild":true})] {
+            let leader = why_of(&told, none(), over, none(), none()).await.unwrap();
+            assert!(leader.contains(LEADER), "{leader}");
+        }
+        assert_eq!(why_of(&told, none(), none(), none(), none()).await, None);
         let build = why(none(), none(), gone(), none()).await.unwrap();
         assert!(build.contains(BUILD), "{build}");
         let maker = why(none(), none(), from(MAKER), gone()).await.unwrap();
@@ -139,6 +168,6 @@ mod tests {
     #[tokio::test]
     async fn a_record_that_cannot_be_read_is_no_word_that_the_pass_counts() {
         let read = async |_: String| anyhow::bail!("away");
-        assert!(replaced(read, RUN, BUILD).await.is_err());
+        assert!(replaced(read, &pass(None)).await.is_err());
     }
 }

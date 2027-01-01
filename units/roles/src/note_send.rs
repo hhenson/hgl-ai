@@ -264,6 +264,10 @@ const MAX_OPERATOR: usize = 400;
 /// What a blocked worker waits for, as evt.roles.blocked.v1 has it (hgl-ai#8336). `own` says
 /// whether an issue or a pull request is the worker's task itself.
 fn waits_for(given: &[String], own: impl Fn(&str, u64) -> bool) -> Result<Vec<Value>> {
+    ensure!(
+        given.len() <= MAX_WAITS,
+        "a blocked note names at most {MAX_WAITS} things that it waits for"
+    );
     let mut list = Vec::new();
     for text in given {
         let entry = if crate::ask::names_thread(text) {
@@ -295,10 +299,6 @@ fn waits_for(given: &[String], own: impl Fn(&str, u64) -> bool) -> Result<Vec<Va
             list.push(entry);
         }
     }
-    ensure!(
-        list.len() <= MAX_WAITS,
-        "a blocked note names at most {MAX_WAITS} things that it waits for"
-    );
     Ok(list)
 }
 
@@ -699,6 +699,9 @@ pub struct Pass {
     /// The tester's run, and the build that it tested.
     pub run: String,
     pub build: String,
+    /// The run whose result this one states, by the note: the run's own record can go first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     /// What was built. None: neither the note nor the build's record stated it, or the journal
     /// is from before the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -730,6 +733,7 @@ impl Pass {
             head: head.to_owned(),
             run: id("id")?,
             build: id("build")?,
+            from: body["reused"]["from"].as_str().map(str::to_owned),
             unit: text("unit"),
             platform: text("platform"),
             arch: text("arch"),
@@ -1366,6 +1370,7 @@ mod tests {
         }
         let many: Vec<_> = (1..=9).map(|n| format!("other#{n}")).collect();
         assert!(waits_for(&many[..8], own).is_ok() && waits_for(&many, own).is_err());
+        assert!(waits_for(&given(&["demo#41"; 9]), own).is_err());
     }
     #[test]
     fn a_debugger_sends_its_report_alone() {
