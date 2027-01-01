@@ -127,6 +127,28 @@ So a message that sends no new work asks for each prefix once, and each piece of
 adds at most two readings, however many tasks wait or have a request out. A question to
 the owner that opens between the last reading and the send can still be missed.
 
+An event looks at the tasks that wait for what it gives, and at no other (#8273):
+
+| Event | Reviews that it routes |
+|---|---|
+| An end, a helper's finished ask, or a rule whose keys are all of `tasks_in_hand`, `dispatch_hold` and `fleet.open_prs` | Those that wait for a place, those with a pick that is not out yet, and those that are due with nothing out. Where a hold changed, also those that wait for an allowance or were told to the controller |
+| A landing | Those too, and each of its repository, whose main moved. For a train its first member alone does that. Each member routes the changes that waited for it in the landing group, but for one whose bind waits for its next try |
+| A refusal by the lander | Its own. Each of its repository only if it names a main that is new |
+| Any other rule, an allowance or a login that is back, and the regular round (`recheck-queue`, each `progress_seconds`) | Each open one |
+
+A task that waits for the issue that ends, as its worker said, is routed by each end at once.
+
+What ends one after the other is one look (`src/dispatch/ends.rs`). Each end is folded as
+it comes, and the last of those that wait in EVT offers what all of them freed, at most
+100 places after the first. Until then it is owed in memory alone: a fresh process begins
+with the regular round. Other rules look at once, for what is owed too.
+
+A task in the queue whose last refusal still holds is judged from the reading, whatever
+it waits for, so it costs no call to the hub and no save. Tasks that are alike in all that
+a pick goes by (repository, class, risk, labels) share one. One that waits for an
+allowance is tried in any case once an allowance is back and at the regular round: only
+a new try asks for its next wake.
+
 Each save of `doc.coordinator.pool` commits the current task and the set of open
 archived tasks together. A cold reader or one that sees another writer's revision
 loads only those rows. It reads ended tasks by name. A legacy pool gets its set

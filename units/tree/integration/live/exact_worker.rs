@@ -182,6 +182,74 @@ fn a_moved_task_needs_its_branch_named_whatever_the_forge_has_at_its_head() {
     at(&f, &f.ok(&["make"], unnamed(&f.head)), "topic", &f.head);
 }
 
+/// Every file below `dir` with its bytes.
+fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files(&path));
+        } else {
+            let bytes = fs::read(&path).unwrap();
+            found.push((path, bytes));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The refusal comes before the later life is recorded: the earlier one still gets in.
+#[test]
+fn an_unknown_branch_is_refused_before_a_later_life_or_a_gates_merge_changes_the_place() {
+    let f = Fixture::new();
+    f.topic();
+    second_host(&f);
+    let places = f.root.join("second/.tasks");
+    let of = |life: u64| {
+        let mut ask = make();
+        ask["create"]["refuse_unknown_branch"] = true.into();
+        ask["life"] = life.into();
+        ask
+    };
+    let refused = |ask: Value, code: &str| {
+        let before = files(&places);
+        f.err(&["make"], ask, code);
+        assert_eq!(files(&places), before);
+    };
+    let mut merge = make();
+    merge["user"] = build();
+    merge["merge"] = json!({"head": f.head, "base": f.base});
+    merge["create"]["refuse_unknown_branch"] = true.into();
+    refused(of(70), "branch-unknown");
+    refused(merge.clone(), "branch-unknown");
+
+    // The reader's tree names no branch, and a request of the first life still gets it.
+    let reader = json!({"task": task(), "user": turn("review"), "at": f.base});
+    f.ok(&["make"], reader.clone());
+    refused(of(70), "in-use");
+    f.free(SECOND_KEY, turn("review"));
+    refused(of(70), "branch-unknown");
+    refused(merge.clone(), "branch-unknown");
+    f.ok(&["make"], reader);
+    f.free(SECOND_KEY, turn("review"));
+
+    // Nor is a removed place opened, and a late request is still told that it is removed.
+    f.ok(&["remove", SECOND_KEY], Value::Null);
+    refused(of(70), "branch-unknown");
+    let mut late = of(70);
+    late.as_object_mut().unwrap().remove("life");
+    refused(late, "removed");
+
+    // With the branch named the later life is let in, and then it is on record.
+    let mut named = of(70);
+    named["create"]["branch"] = "topic".into();
+    at(&f, &f.ok(&["make"], named), "topic", &f.head);
+    f.free(SECOND_KEY, turn("impl"));
+    // The build gets past the refusal, to the rule that a writer's tree is not moved.
+    f.err(&["make"], merge, "not-at-head");
+    at(&f, &f.ok(&["make"], of(71)), "topic", &f.head);
+}
+
 /// The caller that does not ask for the refusal gets a name from the title, as before.
 #[test]
 fn a_moved_task_gets_a_name_from_the_title_unless_the_refusal_is_asked_for() {

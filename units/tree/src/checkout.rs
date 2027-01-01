@@ -23,6 +23,7 @@ fn clone_tree(_source: &Path, _target: &Path) -> std::io::Result<()> {
 }
 
 use crate::place::{Actor, Place, User, build_id, invalid, parse, real_dir, turn_id};
+use crate::reopen::Life;
 use crate::submodule::Fill;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -274,7 +275,9 @@ impl Trees {
             _ => user,
         };
         if p.task.is_some() {
-            self.admit(p, ask.life, holder)?;
+            self.admit(p, ask.life, holder, &|life| {
+                self.check_branch_known(p, &ask, request, holder, life)
+            })?;
         } else {
             // Clears a stale journal of the main tree.
             p.removed()?;
@@ -379,16 +382,21 @@ impl Trees {
 
     /// The tree of its own that the reader `user` gets (hgl-ai#8146): where the task's tree is
     /// a writer's, wherever that stands, or is in use. None: it takes the task's tree, as on a
-    /// host where the task is not worked, or it is no reader.
+    /// host where the task is not worked, or it is no reader. An error where another turn of
+    /// its seat has either tree.
     fn own_reading(&self, p: &Place, user: &User) -> Result<Option<Place>> {
         let (Some(own), Some(task)) = (p.reader(user), &p.task) else {
             return Ok(None);
         };
         // A request that comes again gets the tree that the first one took.
-        if own.owner()?.as_ref() == Some(user) {
+        // Another turn of the seat in it is refused, also where the task's tree is free.
+        if own.check_user(Some(user))? {
             return Ok(Some(own));
         }
         let apart = match p.owner() {
+            Ok(Some(owner)) if owner != *user && owner.same_seat(user) => {
+                return Err(owner.busy(&p.key));
+            }
             Ok(Some(owner)) => owner != *user,
             // Somebody may work there.
             Err(_) => true,
@@ -677,13 +685,49 @@ impl Trees {
     /// The branch that this host has on record for the task: its standing tree's, or the one
     /// that a removed place had, with which a place that is opened again goes on.
     fn own_branch(&self, p: &Place, task: &TaskKey) -> Result<Option<String>> {
-        if p.dir.join(TASK_FILE).is_file() {
-            let file = p.file(task)?;
-            if !file.review && file.branch.is_some() {
-                return Ok(file.branch);
-            }
+        match self.tree_branch(p, task)? {
+            Some(branch) => Ok(Some(branch)),
+            None => Ok(p.life()?.branch),
         }
-        Ok(p.life()?.branch)
+    }
+
+    fn tree_branch(&self, p: &Place, task: &TaskKey) -> Result<Option<String>> {
+        if !p.dir.join(TASK_FILE).is_file() {
+            return Ok(None);
+        }
+        let file = p.file(task)?;
+        Ok(file.branch.filter(|_| !file.review))
+    }
+
+    /// With `refuse_unknown_branch`, refuse where no branch is named or on record: no ref on the
+    /// forge proves whose it is. `life` is the place's record before the request is let in, so
+    /// the refusal changes nothing. Whoever has the tree is named first.
+    fn check_branch_known(
+        &self,
+        p: &Place,
+        ask: &Ask,
+        request: &Value,
+        holder: &User,
+        life: &Life,
+    ) -> Result<()> {
+        let create = &request["create"];
+        let (Some(task), Some(Create::Implement { .. })) = (&p.task, &ask.create) else {
+            return Ok(());
+        };
+        if create["refuse_unknown_branch"] != true || create.get("branch").is_some() {
+            return Ok(());
+        }
+        p.check_user(Some(holder))?;
+        if life.branch.is_some() || real_dir(&p.dir)? && self.tree_branch(p, task)?.is_some() {
+            return Ok(());
+        }
+        Err(TreeError::Refused(
+            "branch-unknown",
+            format!(
+                "the branch of {}#{} is not known on this host, and the request names none",
+                task.repo, task.issue
+            ),
+        ))
     }
 
     fn branch_for(
@@ -698,17 +742,6 @@ impl Trees {
                 Some(b) => parse(b)?,
                 None => match self.own_branch(p, task)? {
                     Some(branch) => branch,
-                    // No ref on the forge proves whose it is, so none is guessed.
-                    None if create["refuse_unknown_branch"] == true => {
-                        return Err(TreeError::Refused(
-                            "branch-unknown",
-                            format!(
-                                "the branch of {}#{} is not known on this host, and the request \
-                                 names none",
-                                task.repo, task.issue
-                            ),
-                        ));
-                    }
                     None => slug::branch_name(
                         &self.remote.branch_prefix,
                         task.issue,

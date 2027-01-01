@@ -141,6 +141,42 @@ fn two_readers_of_one_head_do_not_see_each_others_files() {
     }
 }
 
+/// No writer: the first reader has the task's tree and the second one its own. Whichever is
+/// freed first, a second turn of the seat that still reads gets neither.
+#[test]
+fn a_second_turn_of_a_reader_is_refused_in_both_orders_of_freeing() {
+    for (freed, reads) in [("review", "review-final"), ("review-final", "review")] {
+        let f = Fixture::new();
+        let first = dir(&f.ok(&["make"], review("review", &f.head)));
+        let other = dir(&f.ok(&["make"], review("review-final", &f.head)));
+        assert_ne!(first, other);
+        let held = if reads == "review" { first } else { other };
+        let mut second = review(reads, &f.head);
+        second["user"]["turn"] = format!("20261219T104500Z-{reads}").into();
+        f.err(&["make"], second.clone(), "in-use");
+        assert_eq!(f.free(KEY, turn(freed)), true);
+        f.err(&["make"], second.clone(), "in-use");
+        // The first turn still finds its tree, and the seat is free after it.
+        assert_eq!(dir(&f.ok(&["make"], review(reads, &f.head))), held);
+        assert_eq!(f.free(KEY, turn(reads)), true);
+        f.ok(&["make"], second.clone());
+        assert_eq!(f.free(KEY, second["user"].clone()), true);
+    }
+}
+
+/// The reviewer of another task is another seat, though its role is the same.
+#[test]
+fn a_reviewer_of_another_task_is_no_second_turn_of_the_seat() {
+    let f = Fixture::new();
+    let first = dir(&f.ok(&["make"], review("review", &f.head)));
+    let mut ask = review("review", &f.head);
+    ask["user"]["seat"]["issue"] = 13.into();
+    let other = dir(&f.ok(&["make"], ask.clone()));
+    assert_ne!(first, other);
+    assert_eq!(f.free(KEY, ask["user"].clone()), true);
+    assert_eq!(f.free(KEY, turn("review")), true);
+}
+
 /// A seat reads in a topic of its own, such as the architect's for a sign-off.
 #[test]
 fn a_topic_that_reads_has_a_tree_of_its_own() {
