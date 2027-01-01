@@ -15,13 +15,7 @@ const QUESTIONS: &str = "doc.owner.thread.";
 
 /// demo#11 found no account, for which the questions and the allowances were read.
 fn refused(name: &str, pool: &Value) -> bool {
-    name == "doc.coordinator.pool" && pool["row"]["task"]["issue"] == 11
-}
-
-/// The row that the pool holds.
-async fn pool(ctx: &Ctx) -> Value {
-    let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-    pool.unwrap().value["row"].clone()
+    name == POOL && row::within(pool)["task"]["issue"] == 11
 }
 
 /// The account of this reading has no allowance left.
@@ -294,7 +288,7 @@ async fn an_unsent_review_of_a_landed_change_is_planned_by_a_reading_of_its_own(
             p.hub.cut("evt.coordinator.decision", 0);
             let cut = service().handle(&ctx, &crash).await;
             assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
-            let order = &pool(&ctx).await["routing"]["review"];
+            let order = &row::saved(&ctx).await["routing"]["review"];
             assert_eq!(
                 (&order["sent"], &order["bind"]),
                 (&json!(false), &json!(false))

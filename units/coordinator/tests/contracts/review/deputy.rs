@@ -31,8 +31,7 @@ fn about_the_task() -> [Message; 2] {
 
 /// What a review step can change: the task's row, and what was sent.
 async fn state(p: &Player, ctx: &Ctx) -> (Value, u64, usize) {
-    let doc = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-    let doc = doc.unwrap();
+    let doc = row::pool(ctx).await;
     (doc.value, doc.revision.0, p.hub.sent_calls().len())
 }
 

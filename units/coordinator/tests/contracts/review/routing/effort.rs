@@ -384,7 +384,7 @@ fn medium() -> Value {
 }
 
 /// Make the coordinator's record what a version before `needs_effort` saved.
-async fn as_saved_before(p: &Player, key: &str) {
+async fn as_saved_before(p: &Player) {
     fn strip(value: &mut Value) -> usize {
         match value {
             Value::Object(o) => {
@@ -396,8 +396,8 @@ async fn as_saved_before(p: &Player, key: &str) {
         }
     }
     let mut found = 0;
-    revise(p, "coordinator", key, |d| found = strip(d)).await;
-    assert!(found > 0, "{key}");
+    row::edit_pool(p, |d| found = strip(d)).await;
+    assert!(found > 0);
 }
 
 /// What a cut order is taken up with.
@@ -427,7 +427,7 @@ impl Saved {
     async fn set(self, p: &Player) {
         const RULES: &str = "doc.rules.rules";
         if self != Self::Now {
-            as_saved_before(p, "doc.coordinator.pool").await;
+            as_saved_before(p).await;
         }
         let rules = p.connect("rules");
         let old = rules.doc_get(RULES).await.unwrap().unwrap();
@@ -562,7 +562,7 @@ async fn a_refused_start_of_a_reviewer_is_told_once_after_any_stop() {
         assert!(matches!(outcome, Handled::Stuck(_)), "{outcome:?}");
         let key = format!("doc.bridge.seat.worker.review.demo.{}", report::landed::U);
         rebind(&p, &key, medium()).await;
-        p.hub.cut("doc.coordinator.pool", after);
+        p.hub.cut(POOL, after);
         let outcome = service().handle(&ctx, &landed).await;
         stopped += usize::from(outcome != Handled::Done);
         for _ in 0..2 {

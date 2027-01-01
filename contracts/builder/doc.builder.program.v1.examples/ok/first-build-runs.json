@@ -1,0 +1,10 @@
+{
+  "repo": "demo",
+  "platform": "linux-x86_64",
+  "name": "demo-check",
+  "trying": {
+    "main_sha": "4f1d2c3b4a5968778695a4b3c2d1e0f901234567",
+    "host": "lab1",
+    "until": "20270101T090000Z"
+  }
+}

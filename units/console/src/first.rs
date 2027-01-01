@@ -93,7 +93,7 @@ fn run(value: &Value) -> Option<Run> {
     };
     let platform = [text("platform"), text("arch")];
     Some(Run {
-        made: text("id")?.get(..15)?.to_owned(),
+        made: second(text("id")?)?.to_owned(),
         repo: text("repo")?.to_owned(),
         platform: platform.into_iter().flatten().collect::<Vec<_>>().join("-"),
         build: text("build")?.to_owned(),
@@ -191,6 +191,11 @@ impl Tests {
             })
             .collect()
     }
+}
+
+/// The second in an ID of a build or a run. What follows it is a hash, and no order.
+pub(crate) fn second(id: &str) -> Option<&str> {
+    id.get(..15)
 }
 
 /// Hold `new` under this name, or nothing. Whether that changes what is held.

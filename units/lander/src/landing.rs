@@ -73,6 +73,14 @@ fn a_prior_landing_names_the_whole_train_at_each_merge() -> Result<()> {
         }
         assert!(Made::from_train("demo", &train.land.base, &train)?.is_none());
     }
+    let one =
+        include_str!("../../../contracts/lander/landing-attempt.v9.examples/ok/one-member.json");
+    let Mark::Train(one) = Mark::read(&format!("lander mark\n\n{one}"))? else {
+        panic!("expected a train");
+    };
+    let made = Made::from_train("demo", &one.land.tip, &one)?.unwrap();
+    assert_eq!((made.pr, made.train), (12, vec![12]));
+    assert_eq!(made.base, one.land.base);
     Ok(())
 }
 

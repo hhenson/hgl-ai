@@ -54,7 +54,7 @@ impl Policy {
     }
 
     fn deadline(&self, build: &Build) -> Option<Time> {
-        if self.order.is_empty() {
+        if self.order.is_empty() || build.purpose == "main" {
             return None;
         }
         build
@@ -77,6 +77,9 @@ impl Held {
         now: Option<Time>,
         running: usize,
     ) -> Rank {
+        if build.purpose == "main" {
+            return Rank::Ordinary(usize::MAX, true, running);
+        }
         if self.policy.order.is_empty() {
             return Rank::Ordinary(usize::from(!gate), false, running);
         }
@@ -103,6 +106,9 @@ impl Held {
             return (String::new(), None);
         };
         let gate = self.is_gate(*turn, build);
+        if build.purpose == "main" {
+            return ("after foreground builds".into(), None);
+        }
         let deadline = self.policy.deadline(build);
         if deadline.is_some_and(|at| now >= at) {
             return (
