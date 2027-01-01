@@ -896,7 +896,10 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 Ok(Fact::StepAgain(task(about()?.issue)?))
             } else if b["rule"] == crate::again::BIND.rule && b["state"] == "not-acted" {
                 Ok(Fact::BindAgain(task(about()?.issue)?))
-            } else if b["rule"] == crate::question::OVER && b["state"] == "not-acted" {
+            } else if (b["rule"] == crate::question::OVER
+                || b["rule"] == crate::waits_for::THREAD_OVER)
+                && b["state"] == "not-acted"
+            {
                 Ok(Fact::Answered(task(about()?.issue)?))
             } else if b["rule"] == crate::question::ASKED && b["state"] == "not-acted" {
                 Ok(Fact::Asked(task(about()?.issue)?))
@@ -1197,6 +1200,9 @@ pub(crate) struct AskedBy {
     /// so the step sends none of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keeps: Option<String>,
+    /// Nobody asked: what the worker waited for is over, and `reason` says how.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wait: bool,
 }
 
 impl AskedBy {
@@ -1207,6 +1213,7 @@ impl AskedBy {
         let digest = format!("{:x}", Sha256::digest(&self.request));
         let by = match self.seat {
             Some(_) => "asked",
+            None if self.wait => "wait",
             None => "override",
         };
         format!("{by}-{}", &digest[..32])
@@ -1215,6 +1222,7 @@ impl AskedBy {
     pub fn who(&self) -> &'static str {
         match self.seat {
             Some(_) => "the controller",
+            None if self.wait => "what it waited for is over",
             None => "the operator",
         }
     }
@@ -1226,6 +1234,7 @@ impl AskedBy {
                 body["rule"] = json!("asked");
                 body["asked"] = json!({"request":self.request,"seat":seat});
             }
+            None if self.wait => body["rule"] = json!(crate::waits_for::OVER),
             None => {
                 body["rule"] = json!("override");
                 body["override"] = json!({"request":self.request});
@@ -1253,6 +1262,13 @@ impl AskedBy {
                 );
                 let body = json!({"text":text,"conflict":{"base":c.base}});
                 ("note.sendback", body)
+            }
+            None if self.wait => {
+                let text = format!(
+                    "[coord] Assign {}#{}. What it waited for is over: {}",
+                    task.repo, task.issue, self.reason
+                );
+                ("note.assign", json!({"text":text}))
             }
             None => {
                 let text = format!(
