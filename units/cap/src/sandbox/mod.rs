@@ -891,8 +891,8 @@ impl Launch {
             run.toolchain(&home)?;
         }
         // Without usable places the run starts all the same, with no grant for them.
-        for bin in &opts.unit_programs() {
-            run.grant_readable(&root::named(bin)?)?;
+        for bin in places::names(&opts.unit_programs()) {
+            run.grant_readable(&bin)?;
         }
         let mut path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
         // The builder and the tester give their steps the tools that they chose.

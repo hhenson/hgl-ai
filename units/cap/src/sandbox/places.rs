@@ -47,6 +47,20 @@ pub(super) fn programs(places: &Path) -> io::Result<Vec<File>> {
     Ok(found)
 }
 
+/// The paths of `programs`, by which Seatbelt grants them. One that has gone or was replaced
+/// since is left out, and the others stay.
+#[cfg(target_os = "macos")]
+pub(super) fn names(programs: &[File]) -> Vec<std::path::PathBuf> {
+    let name = |dir: &File| -> io::Result<Option<std::path::PathBuf>> {
+        let path = super::root::named(dir)?;
+        // The system can still have the old path of a directory that is gone.
+        let (was, is) = (dir.metadata()?, path.symlink_metadata()?);
+        Ok(((was.dev(), was.ino()) == (is.dev(), is.ino())).then_some(path))
+    };
+    let names = programs.iter().map(name);
+    names.filter_map(|name| name.ok().flatten()).collect()
+}
+
 // Relative to the open parent, so a directory changed meanwhile redirects no grant.
 fn child(parent: impl AsFd, name: &Path) -> io::Result<File> {
     // A place need not be listable.
@@ -170,6 +184,22 @@ mod tests {
         for refused in ["link", "link/", "parent/units", "parent/units/", "absent"] {
             assert!(programs(&at(refused)).is_err(), "{refused}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_bin_that_is_gone_since_it_was_found_leaves_the_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let places = tmp.path().canonicalize().unwrap().join("units");
+        for dir in ["", "tree", "tree/bin", "roles", "roles/bin"] {
+            make(&places.join(dir), 0o755);
+        }
+        let found = programs(&places).unwrap();
+        assert_eq!(names(&found).len(), 2);
+        fs::remove_dir(places.join("roles/bin")).unwrap();
+        assert_eq!(names(&found), [places.join("tree/bin")]);
+        make(&places.join("roles/bin"), 0o755);
+        assert_eq!(names(&found), [places.join("tree/bin")]);
     }
 
     crate::integration_items!("src_sandbox_places_tests.rs");
