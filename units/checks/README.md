@@ -55,6 +55,9 @@ added task- or worker-state contract (across contract kinds, including schemas t
 task/worker state fields or `$ref` state targets, or a new major version of a contract that
 declared `Level:`) must carry a valid one.
 
+`unit-toml` holds each `unit.toml` to the schema of `file.unit.v1` that the program was built
+with, and its `name` to its directory. A new field of the schema needs no code here.
+
 `recipe` also enforces the page 5 platform and release-list rules when `recipe.toml` is
 valid (`design/v3/5-build-and-change.md`):
 - Each platform in a unit's `unit.toml` `platforms`, each platform on which
