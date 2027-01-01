@@ -56,7 +56,10 @@ pub(super) fn of(body: &Value, head: &str, issue: u64) -> Option<String> {
         None => ("", text),
     };
     let rest = authored(rest, head);
+    // Roles saves the headline and the author's text as one, so with a headline this sentence
+    // is the author's too.
     let absent = rest.strip_prefix(ABSENT);
+    let absent = absent.filter(|_| body["headline"].is_null());
     if absent.is_some_and(|more| more.is_empty() || more.starts_with(REMARKS)) {
         return None;
     }
@@ -249,6 +252,8 @@ mod tests {
             "The bridge added this result to the page.\n\nMore.".to_owned(),
             format!("One.{}By hand.\n\nMore.", RESULTS[0]),
             format!("It no longer says so: {ABSENT}"),
+            ABSENT.to_owned(),
+            format!("{ABSENT}{REMARKS}check incomplete: a\n\nMore."),
             format!("One.{REMARKS}check incomplete: the replay needs another pass."),
             format!("One.{REMARKS}None.\n\nMore."),
             "One.\n\nTurn-end formatter diagnostics\nrustfmt skipped generated files.".to_owned(),
@@ -258,8 +263,6 @@ mod tests {
             let kept = format!("{headline}\n\n{words}");
             assert_eq!(said(Some(headline), &text), Some(kept));
         }
-        let text = format!("{headline}\n\n{MODEL}\n\n{ABSENT}");
-        assert_eq!(said(Some(headline), &text), None);
     }
 
     #[test]
