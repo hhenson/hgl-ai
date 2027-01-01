@@ -7,6 +7,8 @@ pub mod chat;
 pub mod feed;
 pub mod find;
 pub mod first;
+pub mod landings;
+pub mod mains;
 pub mod program;
 pub mod schema;
 pub mod service;
