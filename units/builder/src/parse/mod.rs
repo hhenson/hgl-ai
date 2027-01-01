@@ -117,6 +117,25 @@ impl Parsed {
         }
     }
 
+    /// Take the findings of an `earlier` output that now stands before this one in the
+    /// same log. This one starts at `at`.
+    pub(crate) fn follow(&mut self, earlier: Parsed, at: u64) {
+        for f in self.errors.iter_mut().chain(&mut self.warnings) {
+            if f.source.is_none() {
+                f.start += at;
+                f.end += at;
+            }
+        }
+        for t in &mut self.tests {
+            if t.source.is_none() {
+                t.start += at;
+                t.end += at;
+            }
+        }
+        self.errors.splice(0..0, earlier.errors);
+        self.warnings.splice(0..0, earlier.warnings);
+    }
+
     /// Fold identical errors and warnings (same file, line, column, code and message)
     /// into the first, counting them, and keep one result per test (the last): the same
     /// name in the same binary or report. A name in another binary is another test.

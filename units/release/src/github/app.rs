@@ -54,6 +54,16 @@ pub(super) struct Token {
     pub until: Time,
 }
 
+impl Token {
+    /// One that the caller was given. Nobody here can renew it, so its end is not known.
+    pub(super) fn given(token: &str) -> Self {
+        Self {
+            secret: Secret(token.to_owned()),
+            until: Time::MAX_UTC,
+        }
+    }
+}
+
 /// The App's key, read at each use. No error shows what the file holds.
 fn key(app: &App) -> Result<PrivateKeyDer<'static>> {
     ensure!(
