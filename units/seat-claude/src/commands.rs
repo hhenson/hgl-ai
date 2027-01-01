@@ -1874,6 +1874,52 @@ mod tests {
         assert!(check.detail.contains("root is not safe"), "{check:?}");
     }
 
+    /// hgl-ai#8184: health warns where a command cannot note the time, and writes nothing.
+    #[test]
+    fn health_foresees_a_time_that_no_command_can_note() {
+        use hgl_ai_kit::way::Level as HealthLevel;
+
+        for (made, obstacle) in [
+            (true, None),
+            (true, Some(".keep_transcripts")),
+            (true, Some(".hgl-settings.lock")),
+            // The root is still to be made.
+            (false, None),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let home = d.path().canonicalize().unwrap();
+            let (host, logins) = (home.join("host.toml"), home.join("logins"));
+            if made {
+                hgl_ai_kit::adaptor::login::private_dir(&logins).unwrap();
+            }
+            if let Some(name) = obstacle {
+                std::fs::create_dir(logins.join(name)).unwrap();
+            }
+            let text = format!(
+                "[seat-claude]\nlogins = \"{}\"\nkeep_transcripts = \"0d\"\n",
+                logins.display()
+            );
+            std::fs::write(&host, text).unwrap();
+
+            let looked = Config::look(&host, &Default::default()).unwrap();
+            assert_eq!(logins.exists(), made);
+            let there = std::fs::read_dir(&logins).map_or(0, Iterator::count);
+            assert_eq!(there, usize::from(obstacle.is_some()), "{obstacle:?}");
+            let time = looked.keep_transcripts.time;
+            let list = checks(Ok(looked));
+            let check = check_of(&list, "transcripts");
+            let (level, detail) = match obstacle {
+                Some(_) => (HealthLevel::Warn, "skipped: cannot write .keep_transcripts"),
+                None => (HealthLevel::Ok, "kept for 0d"),
+            };
+            assert_eq!(check.level, level, "{check:?}");
+            assert!(check.detail.contains(detail), "{check:?}");
+            // A command finds the same.
+            let loaded = Config::load(&host, &Default::default()).unwrap();
+            assert_eq!(loaded.keep_transcripts.time, time, "{obstacle:?}");
+        }
+    }
+
     fn retention_case(
         root: &Path,
         written: &str,
