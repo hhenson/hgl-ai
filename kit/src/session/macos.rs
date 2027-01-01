@@ -159,15 +159,13 @@ impl Handle {
     }
 }
 
-pub(super) const PASSES: usize = 2;
-
 // Observe identity before checking the SID. Matching it after the next
 // proc_listallpids brackets that enumeration. A zombie may no longer have
 // a task, so use its BSD birth record in a separate namespace.
 pub(super) fn lists() -> impl FnMut() -> io::Result<Vec<Entry>> {
     let mut previous = None;
     move || {
-        // Only the verification pass needs evidence from before the list.
+        // Only a verification pass needs evidence from before its list.
         let before = previous.and_then(birth_table);
         let mut entries = list()?;
         previous = Some(entries.len());

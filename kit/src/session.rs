@@ -176,7 +176,7 @@ fn cleanup_session(
             }
             let mut delivered = Vec::new();
             let result = census(
-                imp::PASSES,
+                PASSES,
                 sid,
                 &mut known,
                 imp::lists(),
@@ -324,6 +324,12 @@ fn member(
         },
     )
 }
+
+// On a busy host an unrelated process can exit between its listing and its
+// inspection. Nothing then tells it from a member that forked and exited, so
+// list again. On Linux at 8,000 forks a second about every other list needed
+// that. An exit in each later pass leaves the sweep inconclusive.
+const PASSES: usize = 16;
 
 // Two passes at least. Each further one only replaces a pass that could not
 // tell the session of some new process.

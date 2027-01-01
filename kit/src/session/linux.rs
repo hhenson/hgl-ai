@@ -58,12 +58,6 @@ fn scan() -> io::Result<impl Iterator<Item = io::Result<Entry>>> {
     Ok(std::iter::from_fn(move || next().transpose()))
 }
 
-// On a busy host an unrelated process can still exit between its listing and
-// its inspection. Nothing then tells it from a member that forked and exited,
-// so list again. At 8,000 forks a second about every other list needed that.
-// An exit in each of these passes leaves the sweep inconclusive.
-pub(super) const PASSES: usize = 16;
-
 // /proc is walked in PID order, not atomically. A parent missed in the
 // first walk can leave a new child anywhere. During a later walk that
 // child can pass work behind the directory cursor if PID allocation has
@@ -264,7 +258,7 @@ impl Handle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{Seen, census, tests::entries};
+    use crate::session::{PASSES, Seen, census, tests::entries};
     use std::cell::{Cell, RefCell};
     use std::collections::HashSet;
 
