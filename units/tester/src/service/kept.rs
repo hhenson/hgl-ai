@@ -42,25 +42,12 @@ impl Worker {
         Ok(check.err().map(|e| e.to_string()))
     }
 
-    pub(super) async fn recover_kept(&self, h: &dyn Hub, r: &Value) -> Result<()> {
-        let why = match serde_json::from_value::<Summary>(r.clone()) {
-            Ok(s) => self.kept_error(h, r, &s).await?,
-            Err(_) => Some("unreadable kept gate result".into()),
-        };
-        if let Some(why) = why {
-            amend(h, field(r, "id")?, |current| {
-                if !self.current(current)
-                    || current["published"] == true
-                    || current["sent_verdict"] == true
-                {
-                    return Ok(false);
-                }
-                not_run(current, &why, None);
-                Ok(true)
-            })
-            .await?;
+    /// What is wrong with the saved verdict of the kept gate `r`.
+    pub(super) async fn kept_fault(&self, h: &dyn Hub, r: &Value) -> Result<Option<String>> {
+        match serde_json::from_value::<Summary>(r.clone()) {
+            Ok(s) => self.kept_error(h, r, &s).await,
+            Err(_) => Ok(Some("unreadable kept gate result".into())),
         }
-        Ok(())
     }
 
     pub(super) async fn take_kept(&self, h: &dyn Hub, d: &Doc) -> Result<()> {

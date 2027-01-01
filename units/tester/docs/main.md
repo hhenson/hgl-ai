@@ -13,7 +13,7 @@ An event that is published again, or read by another host, finds that run.
 `test again`, `test override fresh`, a direct request and named programs are refused for a main build: another run needs a new main build.
 `test override end RUN` works.
 A run that still waits can move to another tester if its own is lost.
-One that had started ends as not run: its steps never run a second time.
+One that had started ends as not run, with the rows that it reached: its steps never run a second time.
 
 ## Behind other work
 

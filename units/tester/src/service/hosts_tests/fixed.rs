@@ -395,40 +395,70 @@ async fn an_empty_plan_needs_a_recipe_of_its_own_unit_that_has_no_step() {
     }
 }
 
-/// A queued claim can move. One that a lost tester had started ends, and its steps do not
-/// run again.
+/// A peer takes the claim of a lost tester. A queued run goes on. One that was started ends
+/// with the rows that it reached, and its steps do not run again.
 #[tokio::test(start_paused = true)]
 async fn a_started_run_of_a_lost_tester_is_never_run_again() {
-    for state in ["queued", "running"] {
+    for running in [false, true] {
         let mut two = Two::new();
-        let (a, first) = two.tester("test-a", linux(), &[]);
-        let (b, second) = two.tester("test-b", linux(), &[]);
+        let (a, first) = two.tester("test-a", linux(), &[("test-b", linux())]);
+        let (b, second) = two.tester("test-b", linux(), &[("test-a", linux())]);
         let mut pair = handoff(&two);
-        both(&mut pair, |b| b["handoff"]["test_plan"] = json!([]));
+        if running {
+            let slow = json!({"name":"slow","status":"planned"});
+            both(&mut pair, |b| {
+                let plan = b["handoff"]["test_plan"].as_array_mut().unwrap();
+                plan.insert(1, slow.clone());
+            });
+        } else {
+            both(&mut pair, |b| b["handoff"]["test_plan"] = json!([]));
+        }
         save(&two, &pair.0).await;
         take(&a, &first, &pair.1).await;
-        let moved = amend(a.as_ref(), RUN, |r| {
-            r["claims"] = json!([{"host":"test-a","state":state}]);
-            r["host"] = "test-b".into();
-            Ok(true)
-        })
-        .await
-        .unwrap();
-        let worker = second.jobs.for_run(&moved.value);
+        let passed = json!({"name":"unit","status":"pass",
+            "tests":{"passed":2,"failed":0,"skipped":0}});
+        let night = json!({"name":"nightly","status":"skipped",
+            "reason":"requires nightly trigger"});
+        if running {
+            first.jobs.begin(a.as_ref(), RUN, None).await.unwrap();
+            amend(a.as_ref(), RUN, |r| {
+                r["steps"] = json!([passed, {"name":"slow","status":"running"}, night]);
+                Ok(true)
+            })
+            .await
+            .unwrap();
+        }
+        two.p.clock.advance(chrono::Duration::seconds(300));
+        let name = key(RUN);
+        let rescue = second.jobs.rescue_one(b.as_ref(), &name);
+        rescue.await.unwrap();
+        let moved = saved(&b).await;
+        assert_eq!(moved["host"], "test-b");
+        assert_eq!(moved["status"], "queued");
+        check_record(&mut two, &moved);
+
+        let worker = second.jobs.for_run(&moved);
         let (cancel, begun) = (Cancel::default(), AtomicBool::new(false));
         let done = worker.run_job(b.clone(), RUN, &cancel, &begun).await;
-        assert_eq!(begun.load(Ordering::Relaxed), state == "queued");
+        assert_eq!(begun.load(Ordering::Relaxed), !running);
         if let Err(why) = done {
             worker.finish(b.as_ref(), RUN, &Err(why)).await.unwrap();
         }
         let r = saved(&b).await;
         check_record(&mut two, &r);
-        let expected = if state == "queued" {
-            "skipped"
-        } else {
-            "not-run"
-        };
-        assert_eq!(r["status"], expected);
+        let told = told(&mut two);
+        if !running {
+            assert_eq!(r["status"], "skipped");
+            continue;
+        }
+        assert_eq!(r["status"], "not-run");
+        assert_eq!(r["not_run_cause"], "ended");
+        assert_eq!((&r["steps"][0], &r["steps"][2]), (&passed, &night));
+        assert_eq!(r["steps"][1]["status"], "stopped");
+        assert!(r["steps"][1]["reason"].is_string());
+        let last = told.last().unwrap();
+        assert_eq!(last["env"]["kind"], "evt.tester.not_run");
+        assert_eq!(last["body"]["steps"], r["steps"]);
     }
 }
 

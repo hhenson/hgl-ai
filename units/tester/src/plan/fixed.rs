@@ -172,7 +172,8 @@ pub(crate) fn explain(r: &mut Value) {
             .find(|row| !row.planned() && step["name"] == row.name.as_str());
         let why = match step["status"].as_str() {
             Some("skipped") if skip.is_some() => skip.and_then(|row| row.reason.as_deref()),
-            Some("skipped" | "not-run" | "stopped") if step["reason"].is_null() => {
+            Some("stopped") if step["reason"].is_null() => Some("the run ended while it ran"),
+            Some("skipped" | "not-run") if step["reason"].is_null() => {
                 Some("the run ended before it")
             }
             _ => None,

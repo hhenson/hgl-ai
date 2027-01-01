@@ -126,6 +126,10 @@ fn judged(r: &Value) -> bool {
     // Only a fixed main is `skipped`: it has no test that applies.
     matches!(r["status"].as_str(), Some("pass" | "fail" | "skipped"))
 }
+/// Whether a verdict is saved that is still to be published.
+fn owes_verdict(r: &Value) -> bool {
+    judged(r) && r["published"] != true && r["sent_verdict"] != true
+}
 fn pending(r: &Value) -> bool {
     matches!(r["status"].as_str(), Some("running" | "queued"))
 }
@@ -1031,16 +1035,33 @@ impl Worker {
             };
             self.finish(h, id, &result).await
         } else {
-            if judged(&r)
-                && r["published"] != true
-                && r["sent_verdict"] != true
-                && kept::handed(h, &r).await?
-            {
-                self.recover_kept(h, &r).await?;
+            if owes_verdict(&r) {
+                let fault = if plan::fixed::is(&r) {
+                    plan::fixed::check_run(&r).err().map(|e| e.to_string())
+                } else if kept::handed(h, &r).await? {
+                    self.kept_fault(h, &r).await?
+                } else {
+                    None
+                };
+                if let Some(why) = fault {
+                    self.withdraw(h, id, &why).await?;
+                }
             }
-            self.recover_main(h, &r).await?;
             self.complete(h, id).await
         }
+    }
+
+    /// End a run as not run whose saved verdict nobody was told and that proves nothing.
+    async fn withdraw(&self, h: &dyn Hub, id: &str, why: &str) -> Result<()> {
+        amend(h, id, |r| {
+            let ours = self.current(r) && owes_verdict(r);
+            if ours {
+                not_run(r, why, None);
+            }
+            Ok(ours)
+        })
+        .await
+        .map(drop)
     }
 
     // One failed delivery must not hold a slot or block other runs. Retry
