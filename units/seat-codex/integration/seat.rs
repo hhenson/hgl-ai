@@ -671,6 +671,32 @@ fn two_bindings_keep_two_copies_and_forgetting_one_keeps_the_other() {
     assert_eq!(list().count(), 0);
 }
 
+/// hgl-ai#7496: the next session of a binding has the name of the forgotten one.
+#[test]
+fn a_fresh_session_goes_on_by_the_name_of_a_forgotten_one() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let id = |out: &Out| out.result()["session_id"].as_str().unwrap().to_owned();
+    let old = id(&h.run("codex-a", 1, MODEL, None, "first"));
+    let req = json!({"account": "codex-a", "binding": binding(1)});
+    assert_eq!(h.request("forget", req.clone()).code, 0);
+    let new = id(&h.run("codex-a", 1, MODEL, None, "second"));
+    assert_ne!(new, old);
+
+    let name = format!("{MODEL}-[impl-demo#12]");
+    let by_name = h.run("codex-a", 1, MODEL, Some(&name), "go on");
+    assert_eq!(by_name.code, 0, "{}", by_name.stdout);
+    assert_eq!(id(&by_name), new);
+    let export = |session: &str| {
+        let mut req = req.clone();
+        req["session"] = session.into();
+        req["out"] = h.root.join("bundle").to_str().unwrap().into();
+        h.request("export", req)
+    };
+    assert_eq!(export(&name).code, 0);
+    assert_eq!(export(&old).result()["code"], "forgotten");
+}
+
 /// #4824: the triage control seat, which has no topic, has a directory of its own.
 #[test]
 fn where_and_forget_take_a_control_seat_without_a_topic() {

@@ -1074,7 +1074,7 @@ fn write_file_atomic_at(dir: BorrowedFd<'_>, target: &str, bytes: &[u8]) -> io::
 /// Validates the exact encoded key by reconstructing the `Binding` and checking
 /// `binding.key() == name`, excluding dated rollout directories (`2026`), dot-directories,
 /// unencoded uppercase repo names, and out-of-range case masks.
-fn is_binding_key(name: &str) -> bool {
+pub(super) fn is_binding_key(name: &str) -> bool {
     let candidate = if let Some(rest) = name.strip_prefix("control.") {
         let Some((seat, number)) = rest.split_once('.') else {
             return false;

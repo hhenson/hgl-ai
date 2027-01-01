@@ -11,7 +11,7 @@ use hgl_ai_kit::{
     Ctx, Draft, Handled, Hub, Reply, Unit,
     command::{self as kit_cmd, EXIT_FAIL, WithValue, exit_code_for},
     hub::memory::MemoryHub,
-    testing::{contract, contract_fixtures, hub_process::OwnedDir, schema::Schemas},
+    testing::{contract, hub_process::OwnedDir, schema::Schemas},
 };
 use hgl_ai_usage::{QuotaRefusal, UsageRecord, UsageService, command, program, schema, spent};
 use serde_json::{Value, json};
@@ -24,11 +24,18 @@ const UNITS: [&str; 6] = ["common", "bridge", "forge", "lander", "roles", "usage
 
 /// The kit's player reads a directory: the contracts of `UNITS` and the unit's manifest in one.
 fn staged() -> OwnedDir {
-    let (dir, _, _) =
-        contract_fixtures::stage_unit("usage-contracts", include_str!("../unit.toml"), |name| {
-            UNITS.contains(&name.split('/').next().unwrap())
-        })
-        .unwrap();
+    let dir = OwnedDir::new("usage-contracts").unwrap();
+    let of_units = |name: &str| {
+        UNITS
+            .iter()
+            .any(|unit| name.split('/').next() == Some(unit))
+    };
+    for (name, text) in CONTRACTS.iter().filter(|(name, _)| of_units(name)) {
+        let path = dir.path().join("contracts").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    fs::write(dir.path().join("unit.toml"), include_str!("../unit.toml")).unwrap();
     dir
 }
 

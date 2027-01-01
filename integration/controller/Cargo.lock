@@ -460,6 +460,7 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "hgl-ai-kit",
+ "rustix",
  "serde_json",
  "tempfile",
  "tokio",

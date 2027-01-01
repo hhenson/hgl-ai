@@ -1,16 +1,14 @@
 //! Contract tests for `units/owner/` against `contracts/`.
 
 use std::{
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use hgl_ai_kit::{
     Hub, Reply, Seat,
-    testing::{
-        contract, contract_fixtures, hub_process::OwnedDir, player::Fixtures, player::Player,
-        schema::Schemas,
-    },
+    testing::{contract, hub_process::OwnedDir, player::Fixtures, player::Player, schema::Schemas},
 };
 use hgl_ai_owner::{
     command::{self, Cmd},
@@ -44,11 +42,18 @@ const NEXT: &str = "owner/req.owner.find.v1.examples/ok/decisions-next.json";
 /// The kit's player reads a directory: the contracts and the unit's manifest in one, less
 /// the files whose names begin as one of `without`.
 fn staged(without: &[&str], unit: &str) -> OwnedDir {
-    let (dir, _, _) = contract_fixtures::stage_unit("owner-contracts", unit, |name| {
-        UNITS.contains(&name.split('/').next().unwrap())
-            && !without.iter().any(|start| name.starts_with(start))
-    })
-    .unwrap();
+    let dir = OwnedDir::new("owner-contracts").unwrap();
+    for (name, text) in CONTRACTS.iter() {
+        let owner = name.split('/').next().unwrap();
+        let left_out = without.iter().any(|start| name.starts_with(start));
+        if !UNITS.contains(&owner) || left_out {
+            continue;
+        }
+        let path = dir.path().join("contracts").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    fs::write(dir.path().join("unit.toml"), unit).unwrap();
     dir
 }
 

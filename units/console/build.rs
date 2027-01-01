@@ -1,5 +1,7 @@
 //! Package the unit's contract schemas with the executable. The kit's test reader
 //! looks up files in a checkout, which a deployed service does not have.
+//! The test programs also run without one, from a build's pack. They embed
+//! every contract and example, as the kit's player reads the whole directory.
 use serde_json::Value;
 use std::{collections::BTreeMap, env, fs, path::Path};
 
@@ -50,7 +52,10 @@ fn collect(root: &Path, dir: &Path, files: &mut BTreeMap<String, String>) {
         let kind = entry.file_type().unwrap();
         if kind.is_dir() {
             collect(root, &path, files);
-        } else if path.file_name().is_some_and(|name| name == "hub.toml") {
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext == "json" || ext == "toml")
+        {
             assert!(kind.is_file(), "{}: not a regular file", path.display());
             let name = path.strip_prefix(root).unwrap().to_str().unwrap();
             files.insert(name.into(), fs::read_to_string(&path).unwrap());
@@ -66,6 +71,11 @@ fn main() {
     collect(root, root, &mut files);
     let out = env::var_os("OUT_DIR").unwrap();
     let out = Path::new(&out);
+    fs::write(
+        out.join("contracts.json"),
+        serde_json::to_vec(&files).unwrap(),
+    )
+    .unwrap();
     // Each unit that is on the hub: a watch is of one unit's documents.
     let alive: String = files
         .iter()

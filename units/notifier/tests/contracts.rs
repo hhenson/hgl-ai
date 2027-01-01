@@ -1,14 +1,13 @@
 //! Contract tests for `units/notifier/` against `contracts/`.
 
 use std::{
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use async_trait::async_trait;
-use hgl_ai_kit::testing::{
-    contract, contract_fixtures, hub_process::OwnedDir, player::Fixtures, schema::Schemas,
-};
+use hgl_ai_kit::testing::{contract, hub_process::OwnedDir, player::Fixtures, schema::Schemas};
 use hgl_ai_notifier::{
     item::Item,
     notify::{Error, Notification},
@@ -47,11 +46,17 @@ const UNITS: [&str; 17] = [
 
 /// The kit's player reads a directory: the contracts and the unit's manifest in one.
 fn staged() -> OwnedDir {
-    let (dir, _, _) =
-        contract_fixtures::stage_unit("notifier-contracts", include_str!("../unit.toml"), |name| {
-            UNITS.contains(&name.split('/').next().unwrap())
-        })
-        .unwrap();
+    let dir = OwnedDir::new("notifier-contracts").unwrap();
+    for (name, text) in CONTRACTS.iter() {
+        let unit = name.split('/').next().unwrap();
+        if !UNITS.contains(&unit) {
+            continue;
+        }
+        let path = dir.path().join("contracts").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    fs::write(dir.path().join("unit.toml"), include_str!("../unit.toml")).unwrap();
     dir
 }
 
@@ -69,7 +74,7 @@ impl Deliver for Taken {
 }
 
 /// Every good example is taken and every bad one refused. Each kind is urgent here, and
-/// a release needs no row, so each good example leaves an item, checked against its contract.
+/// a release and a standing role need no row, so each good example leaves an item, checked against its contract.
 /// Only a message for its thread alone leaves none.
 #[tokio::test]
 async fn the_service() {
@@ -95,7 +100,7 @@ async fn the_service() {
     let wake = |k: &&str| json!({ "event": k, "stage": "beside", "per_day": 1000 });
     let rows: Vec<_> = kinds
         .iter()
-        .chain(&["evt.release.published"])
+        .chain(&["evt.release.published", "evt.coordinator.place"])
         .map(wake)
         .collect();
     rules["wakes"] = json!({ "rows": rows, "gather_minutes": 0 });

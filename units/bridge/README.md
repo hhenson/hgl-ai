@@ -318,8 +318,11 @@ drained seats do not stop it.
 - `hub_store` (#4021) is there only with a top-level `[hub_store]` in the host file,
   which install writes on the hub's host: `monitor`, `warn_percent` and
   `fail_percent`. The bridge has no defaults for these and reads them again at each
-  sample. A bad value keeps the last good ones; health's `load` says why, and shows
-  those in force. The figures are of `/varz` on the monitor port, as `doctor` reads
+  sample. Rules at `install.client.<host>.store_warn_percent` and
+  `store_fail_percent` overlay the local thresholds. The effective warning must
+  precede failure. An invalid pair keeps the last usable thresholds. Health's
+  `load` shows the effective thresholds and any fault. A complete local
+  `[hub_store]` still supplies the monitor address and fallback values. The figures are of `/varz` on the monitor port, as `doctor` reads
   them, and so is the level. Where the port gives none within `hub_store_wait_s`,
   `hub_store` is left out, the rest is written and health's `load` warns.
 - `now.volumes` (#4118) has the volumes that a top-level `[load]` in the host file names,
@@ -404,7 +407,24 @@ most `load_history_rows` times `load_history_every_s`), `load_history_rows` (288
 read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
-and why the file's are not taken.
+and any rejected settings.
+
+For a connected bridge, `doc.rules.rules` overlays these figures at
+`bridge.<field>.<host>`. Removing a value restores the current host file value
+or the default above. The bridge checks the combined values, including the
+history cadence and the configured volume count, before replacing its figures.
+`override_wait_s` is read locally by the operator command.
+`note_reader_idle_s` is local as well. Parked readers keep the inactivity
+threshold configured when they were opened.
+
+`bridge.note_readers_per_minute.<host>` overlays the sweep's file limit (50 by
+default). `bridge.repositories_at_once.<host>` limits concurrent repository
+checks (4). `bridge.max_in_flight.<host>` limits accepted concurrent note relay
+exchanges (8), and `bridge.ready_attempts.<host>` sets the Ready comparison
+retry limit (8). These limits apply to new work. `bridge status` uses
+`bridge.document_reads.<host>` for document reads (32) when its local bridge
+configuration identifies the host.
+
 A worker that is served here states what it does now at once when that changes, and
 again after `state_beats` beats without a change (hgl-ai#4679). No reader takes the
 repeat for a lease: a binding is in force by `doc.bridge.seat.<seat>`. A control seat
@@ -418,7 +438,12 @@ the key there to preserve a custom interval. Remove it from `[bridge.tuning]`
 before starting any release whose kit predates the nested key. If the rollback
 release also predates the `[bridge]` key, remove it from both tables.
 Topics do not publish their own state.
-Legacy tier rows use `models.<family>.<tier>` pins.
+Legacy tier rows use `models.<family>.<tier>` pins. Rules at
+`bridge.models.<host>.<family>.<tier>` can replace a configured pin with a
+model catalogued under that family in the rules. Removing the override restores
+the local pin. Explicit seat model pins take precedence. Login grants, adaptor
+paths, monitor addresses and the names and paths of sampled volumes come from
+local configuration.
 
 The host loop watches `doc.rules.rules` in order. A control seat consumes
 its own inbox, keeping each delivery until the command ends and the
@@ -571,12 +596,15 @@ without its group is one of these.
 - `turns` leaves out what is no end of the document's own seat and task: `left_out` in the record.
 - `seat renew` (`src/ways/renew.rs`, `override.bridge.v2`; the other ways go as v1) rewrites a
   seat's document that this bridge cannot read. Health's `seat-documents` states the command.
-  The raw document is kept first in `doc.bridge.before.<request>`, the record's `before`; one
-  too large for the record is only there, and the record says so. Then each part that the
-  contract and `seat::check` take alone stays as it was, and the document's `renewed` names
-  the others, as do the record's `set_aside` and the command. A field whose name the contract
-  does not take is `other_<digest>` there. Where the result still cannot be
-  read, or is too large, only the seat, its binding numbers and `renewed` are written.
+  The raw document is kept first in `doc.bridge.before.<request>`, the record's `before`,
+  which is in parts (`override-part.v1`) where the event has no room for it, as is `after`.
+  Then each part that the contract and `seat::check` take alone stays as it was, and the
+  document's `renewed` names the others. A field whose name the contract does not take is
+  `other_<digest>` there. Where the result still cannot be read, or is too large, only the
+  seat, its binding numbers and `renewed` are written. The record's `after` has the row of
+  `renewed` as it was written: its `lost` ends in `other` where not each name had room. The
+  record's `set_aside` has bounds too. The command gives the full list: for `other` it takes
+  the names from the raw document in `doc.bridge.before.<request>`.
   - `voided` gets each number that no kept binding has, up to the greatest that the raw
     document, `evt.coordinator.decision` or `evt.bridge.turn` shows. Each place after the last
     decision or start that the hub does not show can have had one more. Of what aged
@@ -790,7 +818,8 @@ reports a send failure after eight unsuccessful attempts.
   tree, and health (`claims`) names the tree and why. Where tree names another user the
   turn owes no free, and nothing is held for it.
 - `chores.rs`: forgetting a copy and clearing. A failure is tried again at the
-  next beat. Each forget has `usage_limit_s`. On expiry the bridge kills the
+  next beat, and the warning shows the adaptor's `error`, to 500 characters.
+  Each forget has `usage_limit_s`. On expiry the bridge kills the
   command group, reaps the child and keeps the copy pending. The adaptor
   is not run for a binding that no turn ran under.
 - `topics.rs`: a control seat's note that names a task runs in the topic's
@@ -1214,6 +1243,10 @@ uncertain outcome leaves the draft for recovery.
   and `withdraw` name a question. A message leaves no ask open.
 - Into a `message` of a control seat, also in a topic, the bridge writes as `note` the id of
   the note that started the turn, where one alone did. It refuses a `note` that a role wrote.
+- Into a `message` of a turn that a `note.wake` started, it also writes `title` (the wake's, one
+  line, at most 200 characters) and `issue` (`repo#n`, where the wake names both), for unit
+  owner to open the thread by (#5138). It refuses a `title` or an `issue` that any role wrote into
+  a `message`.
 
 The bridge checks encoded size before saving a role event in `events`
 alongside the ask. Identical sends by the same role and sender in one

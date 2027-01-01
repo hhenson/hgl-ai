@@ -1,15 +1,16 @@
 //! Contract tests for `units/scheduler/` against `contracts/`.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Duration;
 use futures::StreamExt;
 use hgl_ai_kit::hub::memory::MemoryHub;
+use hgl_ai_kit::testing::contract;
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 use hgl_ai_kit::testing::player::{Fixtures, Player};
 use hgl_ai_kit::testing::schema::Schemas;
-use hgl_ai_kit::testing::{contract, contract_fixtures};
 use hgl_ai_kit::{Hub, Time};
 use hgl_ai_scheduler::{Hb, RULES_DOC, TICK_KIND, TickEvent, TriggerBody, rules, schema, service};
 use serde_json::{Value, json};
@@ -27,37 +28,15 @@ fn contract_inputs() -> (Option<OwnedDir>, Vec<PathBuf>, PathBuf) {
         return (None, UNITS.map(|name| contracts.join(name)).into(), unit);
     }
 
-    let (dir, _, unit) = contract_fixtures::stage_unit(
-        "scheduler-contracts",
-        include_str!("../unit.toml"),
-        |name| {
-            let (owner, file) = name.split_once('/').unwrap();
-            matches!(owner, "common" | "scheduler") && !file.contains('/')
-                || matches!(
-                    name,
-                    "bridge/seat-parts.v1.schema.json"
-                        | "rules/doc.rules.v2.schema.json"
-                        | "rules/hub.toml"
-                )
-                || [
-                    "rules/doc.rules.v2.examples",
-                    "scheduler/doc.scheduler.heartbeat.v1.examples",
-                    "scheduler/evt.scheduler.tick.v1.examples",
-                    "scheduler/req.scheduler.trigger.v1.examples",
-                ]
-                .iter()
-                .any(|dir| {
-                    name.strip_prefix(dir).is_some_and(|rest| {
-                        let case = rest
-                            .strip_prefix("/ok/")
-                            .or_else(|| rest.strip_prefix("/bad/"));
-                        case.is_some_and(|file| !file.contains('/'))
-                    })
-                })
-        },
-    )
-    .unwrap();
+    let dir = OwnedDir::new("scheduler-contracts").unwrap();
     let root = dir.path().join("contracts");
+    for (name, text) in CONTRACTS.iter() {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let unit = dir.path().join("unit.toml");
+    fs::write(&unit, include_str!("../unit.toml")).unwrap();
     (Some(dir), UNITS.map(|name| root.join(name)).into(), unit)
 }
 

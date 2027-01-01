@@ -35,6 +35,9 @@ pub struct Release {
     known_bugs: Option<Vec<Bug>>,
     #[serde(default)]
     missing: Vec<String>,
+    /// The envelope id of the override that it goes out under, where something is missing.
+    #[serde(default, rename = "override")]
+    override_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -89,8 +92,30 @@ impl Release {
                 "a release's question has the options yes and not_now",
             ));
         }
-        serde_json::from_value(body["release"].clone())
-            .map_err(|e| refuse(format!("its release cannot be read: {e}")))
+        let release: Self = serde_json::from_value(body["release"].clone())
+            .map_err(|e| refuse(format!("its release cannot be read: {e}")))?;
+        let missing = !release.missing.is_empty();
+        if release.known_bugs.is_none() && !missing {
+            return Err(refuse(
+                "its release has no known_bugs, and missing does not say so",
+            ));
+        }
+        match (missing, release.override_id.is_some()) {
+            (true, false) => Err(refuse("its release has something missing and no override")),
+            (false, true) => Err(refuse("its release has an override and nothing missing")),
+            _ => Ok(release),
+        }
+    }
+
+    /// Whether the body of a `withdraw` has nothing of an `ask`.
+    pub fn check_withdraw(body: &Value) -> Result<(), Refused> {
+        match ["options", "release"]
+            .into_iter()
+            .find(|field| body.get(field).is_some())
+        {
+            Some(field) => Err(refuse(format!("a release's withdraw has no {field}"))),
+            None => Ok(()),
+        }
     }
 
     /// What the owner has to know before a yes: what is missing comes first.

@@ -1,11 +1,18 @@
 //! Contract tests for `units/watcher/` against `contracts/`.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use hgl_ai_kit::testing::{
-    contract, contract_fixtures, hub_process::OwnedDir, player::Fixtures, schema::Schemas,
+    contract,
+    hub_process::OwnedDir,
+    player::{Fixtures, Player, UnitToml},
+    schema::Schemas,
 };
-use hgl_ai_watcher::{schema, service, way};
+use hgl_ai_watcher::{command, schema, service, way};
 use serde_json::{Value, json};
 
 #[path = "support/inputs.rs"]
@@ -24,11 +31,17 @@ const UNITS: [&str; 8] = [
 ];
 
 fn staged() -> OwnedDir {
-    let (dir, _, _) =
-        contract_fixtures::stage_unit("watcher-contracts", include_str!("../unit.toml"), |name| {
-            UNITS.contains(&name.split('/').next().unwrap())
-        })
-        .unwrap();
+    let dir = OwnedDir::new("watcher-contracts").unwrap();
+    for (name, text) in CONTRACTS.iter() {
+        let unit = name.split('/').next().unwrap();
+        if !UNITS.contains(&unit) {
+            continue;
+        }
+        let path = dir.path().join("contracts").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    fs::write(dir.path().join("unit.toml"), include_str!("../unit.toml")).unwrap();
     dir
 }
 
@@ -82,20 +95,66 @@ async fn the_service() {
     report.assert_clean();
 }
 
+const HOSTS: [&str; 2] = ["doc.state.host.v1", "doc.state.host.v2"];
+
+/// Bad as `doc.state.host.v2`, and good as v1, which has the same key. A reader of both
+/// refuses only what is bad as each (the ruling on hgl-ai#8009).
+const BAD_V2_GOOD_V1: [&str; 2] = ["main-with-string-user", "task-with-forged-seat"];
+
 /// Every consumed document contract (`doc.*` in `unit.toml`): all `ok` examples accepted
-/// (with unknown fields) and all `bad` examples refused.
+/// (with unknown fields) and all `bad` examples refused, but for [`BAD_V2_GOOD_V1`].
 #[tokio::test]
 async fn the_consumed_documents() {
     let dir = staged();
     let unit = dir.path().join("unit.toml");
-    let prepare = |player: &mut hgl_ai_kit::testing::player::Player| {
+    let prepare = |player: &mut Player| {
         player.fixtures = Fixtures::new()
             .key("doc.rules.v2", "rules")
             .key("doc.scheduler.heartbeat.v1", "");
     };
-    let report =
+    let mut report =
         contract::documents_with(&roots(dir.path()), &unit, prepare, service::read_doc).await;
+    for name in BAD_V2_GOOD_V1 {
+        let read = format!("the unit reads doc.state.host.bad-{name}, which is bad");
+        let before = report.findings.len();
+        report.findings.retain(|f| !f.ends_with(&read));
+        assert_eq!(report.findings.len() + 1, before, "{name}");
+    }
     report.assert_clean();
+}
+
+/// A check takes a host document that either version takes, and names any other as unread.
+#[tokio::test]
+async fn a_check_reads_the_host_examples_of_v1_and_v2_under_one_key() {
+    let dir = staged();
+    let unit = UnitToml::load(&dir.path().join("unit.toml")).unwrap();
+    let mut player = Player::new(&roots(dir.path())).unwrap();
+    let (mut cases, findings) = player.doc_cases(&unit);
+    assert!(findings.is_empty(), "{findings:?}");
+    cases.retain(|case| HOSTS.contains(&case.id.as_str()));
+    let hub = player.connect(&player.identity("watcher"));
+    let rules = player.connect(&player.identity("rules"));
+    let (mut seen, mut overlaps) = (BTreeSet::new(), BTreeSet::new());
+    for case in cases {
+        player.give_doc(&case).await.unwrap();
+        rules
+            .doc_create("doc.rules.rules", json!({}))
+            .await
+            .unwrap();
+        let taken = HOSTS.iter().any(|id| schema::accepts(id, &case.value));
+        let (_, picture) = service::check_once(hub.as_ref()).await.unwrap();
+        assert_eq!(picture.hosts.len(), usize::from(taken), "{}", case.from);
+        let err = command::run_check(hub.as_ref()).await.err();
+        let refused = err.is_some_and(|e| e.to_string().contains(&case.name));
+        assert_eq!(refused, !taken, "{}", case.from);
+        assert!(taken || !case.good, "{}", case.from);
+        if taken && !case.good {
+            overlaps.insert(case.name.replace("doc.state.host.bad-", ""));
+        }
+        seen.insert((case.id, case.good));
+    }
+    assert_eq!(seen.len(), 4, "{seen:?}");
+    assert_eq!(overlaps, BAD_V2_GOOD_V1.map(str::to_owned).into());
 }
 
 /// Every `evt.watcher.stall.v2` example passes or fails the embedded schema checker as marked.

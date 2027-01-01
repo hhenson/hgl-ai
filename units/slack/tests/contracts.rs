@@ -1,16 +1,33 @@
 //! Contract tests for `units/slack/` against `contracts/`.
 
-use std::path::PathBuf;
+use std::{fs, path::PathBuf};
 
-use hgl_ai_kit::testing::{
-    contract, contract_fixtures, hub_process::OwnedDir, player::Contracts, schema::Schemas,
-};
+use hgl_ai_kit::testing::{contract, hub_process::OwnedDir, player::Contracts, schema::Schemas};
 use hgl_ai_slack::{read_document, schema, service, settings::Slack, way};
+
+#[path = "support/inputs.rs"]
+mod inputs;
+use inputs::CONTRACTS;
 
 /// The kit's player reads a directory: the contracts and the unit's manifest in one.
 fn staged() -> (OwnedDir, Vec<PathBuf>, PathBuf) {
-    contract_fixtures::stage_unit("slack-contracts", include_str!("../unit.toml"), |_| true)
-        .unwrap()
+    let dir = OwnedDir::new("slack-contracts").unwrap();
+    let mut roots = Vec::new();
+    for (name, text) in CONTRACTS.iter() {
+        let path = dir.path().join("contracts").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+        let root = dir
+            .path()
+            .join("contracts")
+            .join(name.split('/').next().unwrap());
+        if root.is_dir() && !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    let unit = dir.path().join("unit.toml");
+    fs::write(&unit, include_str!("../unit.toml")).unwrap();
+    (dir, roots, unit)
 }
 
 fn test_settings() -> Slack {

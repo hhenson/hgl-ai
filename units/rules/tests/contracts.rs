@@ -1,4 +1,4 @@
-use hgl_ai_kit::testing::{contract, contract_fixtures, hub_process::OwnedDir};
+use hgl_ai_kit::testing::{contract, hub_process::OwnedDir};
 use hgl_ai_rules::{RULES, schema};
 use serde_json::{Value, json};
 use std::fs;
@@ -9,17 +9,19 @@ use inputs::CONTRACTS;
 
 /// The kit's player reads a directory: the contracts and the unit's manifest in one.
 fn staged() -> OwnedDir {
-    let (dir, _, _) =
-        contract_fixtures::stage_unit("rules-contracts", include_str!("../unit.toml"), |_| true)
-            .unwrap();
-    // Three published examples name the owner's channel from before hgl-ai#3965.
-    for (name, text) in CONTRACTS
-        .iter()
-        .filter(|(name, _)| name.starts_with("rules/req.rules.set.v1.examples/ok/"))
-    {
-        let text = text.replace(r#""sender": "console""#, r#""sender": "owner""#);
-        fs::write(dir.path().join("contracts").join(name), text).unwrap();
+    let dir = OwnedDir::new("rules-contracts").unwrap();
+    for (name, text) in CONTRACTS.iter() {
+        let path = dir.path().join("contracts").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // An example is never changed, and three name the owner's channel of before
+        // hgl-ai#3965. Unit owner has its place.
+        let text = match name.starts_with("rules/req.rules.set.v1.examples/ok/") {
+            true => text.replace(r#""sender": "console""#, r#""sender": "owner""#),
+            false => text.clone(),
+        };
+        fs::write(path, text).unwrap();
     }
+    fs::write(dir.path().join("unit.toml"), include_str!("../unit.toml")).unwrap();
     dir
 }
 
