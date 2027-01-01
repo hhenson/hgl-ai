@@ -212,6 +212,7 @@ If somebody took out one of the two lines, what stood there is theirs, and the w
 Credentials and home paths are masked.
 A space of no width parts each word from the reference after it, whatever closing words the forge is set to, and the `@` from a login. So the words close no issue and notify nobody, and the references stay links.
 The description has at most 60000 characters with them, what others wrote included. The words are cut at a paragraph for that, and a line says so.
+Where what others wrote leaves no room for that line, the description stays as it is.
 
 **A refusal** says its cause and what to do, in the log and in the health check
 `ready`, which shows the newest ones, one for each task. A task's refusal goes once a

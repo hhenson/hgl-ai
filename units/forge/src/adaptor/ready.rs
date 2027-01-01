@@ -287,11 +287,11 @@ impl Intent {
         let generated = self.text("Closes", self.starts.len());
         let (block, marker) = generated.split_once("\n\n").unwrap_or_default();
         let block = closing.map_or_else(|| format!("{block}\n\n"), str::to_owned);
-        let Some(said) = said else {
-            return format!("{block}{marker}");
-        };
         let after = format!("\n\n{marker}");
-        format!("{block}{}{after}", said::part(said, &block, &after))
+        match said.and_then(|said| said::part(said, &block, &after)) {
+            Some(part) => format!("{block}{part}{after}"),
+            None => format!("{block}{marker}"),
+        }
     }
 
     fn text(&self, verb: &str, again: usize) -> String {
@@ -586,7 +586,7 @@ struct Work {
     pr: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     closing: Option<Vec<String>>,
-    /// What its author wrote ([`said::of`]), whole.
+    /// What its author wrote ([`said::of`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     said: Option<String>,
     /// Its place in EVT. One queued before this was saved has none.

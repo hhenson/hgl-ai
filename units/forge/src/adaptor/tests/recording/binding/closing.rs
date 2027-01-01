@@ -340,7 +340,7 @@ async fn a_pin_updaters_ready_leaves_the_authors_words() {
     let (bus, _) = MemoryHub::scripted();
     let state = Arc::new(StdMutex::new(Forge::default()));
     let ingress = start(&bus, &state);
-    let mut ready = says(&ingress, "pins", "Merge loss check\nOne remark.");
+    let mut ready = says(&ingress, "pins", "Merge loss check\ncheck incomplete: one.");
     let seat = json!(ready.env.seat_parts).to_string();
     let seat = seat.replace("\"impl\"", "\"pin\"");
     ready.env.seat_parts = serde_json::from_str(&seat).unwrap();
@@ -348,4 +348,18 @@ async fn a_pin_updaters_ready_leaves_the_authors_words() {
     let work = ready::slot_for_test(&ingress, &ready).await;
     assert_eq!(work["worker"], "pin");
     assert!(work.get("said").is_none(), "{work}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_description_stays_and_its_ready_goes_on() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    assert_eq!(apply(&ingress, &ready_note(&ingress)).await, Handled::Done);
+    let full = format!("{}\n\n{}", description(&state), "x".repeat(60_000));
+    state.lock().unwrap().pulls.last_mut().unwrap()["body"] = json!(full);
+    let ready = says(&ingress, "words", "One.");
+    assert_eq!(apply(&ingress, &ready).await, Handled::Done);
+    assert_eq!(description(&state), full);
+    assert!(state.lock().unwrap().written.is_empty());
 }
