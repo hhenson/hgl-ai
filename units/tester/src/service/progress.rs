@@ -433,6 +433,15 @@ async fn keep_rows(
 
 /// The passes that this host has of the tests of `r`, by whichever recipe.
 pub(super) fn passes<'a>(r: &Value, runs: impl Iterator<Item = &'a Value>) -> Vec<&'a Value> {
+    comparable_passes(r, runs, true)
+}
+
+/// Candidates whose packed selection can establish that the same steps ran.
+pub(super) fn comparable_passes<'a>(
+    r: &Value,
+    runs: impl Iterator<Item = &'a Value>,
+    same_plan: bool,
+) -> Vec<&'a Value> {
     // What runs. A record that cannot tell is like no other.
     let scope = |v: &Value| {
         let named = plan::selectors(v).ok()?.map(BTreeSet::from_iter);
@@ -440,7 +449,7 @@ pub(super) fn passes<'a>(r: &Value, runs: impl Iterator<Item = &'a Value>) -> Ve
             Value::Null => json!("full"),
             trigger => trigger.clone(),
         };
-        let left_out = v["test_plan"].clone();
+        let left_out = same_plan.then(|| v["test_plan"].clone());
         Some((named, plan::times(&v["times"]).ok()?, trigger, left_out))
     };
     let Some(own) = scope(r) else {
