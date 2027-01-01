@@ -2,7 +2,7 @@
 //! tester's verdict comes before the Ready that it makes, so its place is in
 //! the row when the request goes out. What the request says is read from the
 //! verdict and from the builder's document: the author states none of it.
-use super::rerun::{RUNS, made_since};
+use super::rerun::RUNS;
 use super::sendback::encoded;
 use super::*;
 use crate::{
@@ -129,7 +129,7 @@ pub(super) async fn passed_at(
     runs: &[Tested],
     admitted: &[&Value],
     head: &str,
-    reads: usize,
+    sets: &crate::dispatch::held::Sets,
 ) -> Result<bool> {
     let mut passed = Vec::new();
     for run in runs.iter().filter(|run| run.head == head) {
@@ -150,10 +150,8 @@ pub(super) async fn passed_at(
     let Some(oldest) = builds.first() else {
         return Ok(false);
     };
-    let fence = |r: &Value| r["ready_rebuild"] == true;
-    let fences = made_since(hub, (RUNS, oldest), reads, fence).await?;
-    let fenced = |build: &str| fences.iter().any(|r| r["asked"]["event"]["build"] == build);
-    Ok(builds.iter().any(|build| !fenced(build)))
+    let (runs, _) = sets.runs.newest(hub).await?;
+    Ok(builds.iter().any(|build| !runs.fenced(build, oldest)))
 }
 
 /// Whether this build and the one whose work it states stand. A fence replaces

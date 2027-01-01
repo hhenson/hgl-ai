@@ -19,6 +19,7 @@ async fn health_shows_the_values_in_force_and_what_was_refused() {
     };
     let defaults = "history_reads 64 (default 64), review_search_limit 100000 (default 100000), \
                     round_evidence_bytes 1200 (default 1200), escalation_bytes 1024 (default 1024), \
+                    contract_rounds 4 (default 4), \
                     review_value_bytes 128 (default 128), review_reason_bytes 256 (default 256), \
                     policy_id_bytes 80 (default 80), policy_error_bytes 512 (default 512), \
                     sendback_evidence_bytes 16384 (default 16384), \

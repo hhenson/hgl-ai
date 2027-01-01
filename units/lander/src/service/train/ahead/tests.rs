@@ -7,16 +7,13 @@ fn restart(book: &Book) -> Result<Book> {
 }
 
 #[test]
-fn long_compile_note_keeps_gate_and_refusal_count_on_line_nine() {
+fn long_compile_note_keeps_gate_and_refusal_count_on_line_nine() -> Result<()> {
     let (active, mut active_judged) = formation::tests::member(1, "bravo");
     let (next, mut next_judged) = formation::tests::member(2, "bravo");
     let gate = "test run-1 build gate-1";
     let note = format!("{gate}, compiled: {}", "build-20261230, ".repeat(50));
     let train = Train {
-        members: vec![
-            active_judged.staged.clone().unwrap(),
-            next_judged.staged.clone().unwrap(),
-        ],
+        members: formation::tests::whole(2)?.members,
         active: 1,
         refusals: 2,
         notes: BTreeMap::from([(active.pr, note.clone()), (next.pr, note)]),
@@ -37,6 +34,7 @@ fn long_compile_note_keeps_gate_and_refusal_count_on_line_nine() {
     let record = status["lines"][8]["record"].as_str().unwrap();
     assert!(record.contains(gate), "{record}");
     assert!(!record.contains("refused attempts:"), "{record}");
+    Ok(())
 }
 
 #[test]
@@ -148,19 +146,24 @@ fn no_pack_or_missing_builder_is_no_author_failure() -> Result<()> {
 }
 
 #[test]
-fn merge_conflict_only_ends_the_conflicting_member() {
-    assert!(
-        conflict(true, "conflicts with #1")
-            .downcast_ref::<Unmet>()
-            .unwrap()
-            .is_end()
-    );
-    assert!(
-        !conflict(false, "conflicts with #1")
-            .downcast_ref::<Unmet>()
-            .unwrap()
-            .is_end()
-    );
+fn only_an_enabled_merge_conflict_ends_the_ask() {
+    let merge = PrefixConflict::Merge(BlockingMember {
+        pr: 1,
+        head: "a".repeat(40),
+        request: "ask-1".into(),
+    });
+    for (enabled, reason, ends) in [
+        (true, &merge, true),
+        (false, &merge, false),
+        (true, &PrefixConflict::Included, false),
+        (false, &PrefixConflict::Included, false),
+    ] {
+        let mut judged = Judged::default();
+        conflict(&mut judged, enabled, reason);
+        assert!(judged.prefix_conflict);
+        assert_eq!(judged.standing.end().is_some(), ends);
+        assert_eq!(judged.blocking_member.is_some(), ends);
+    }
 }
 
 #[test]
@@ -922,12 +925,17 @@ async fn moved_head_fences_only_the_suffix_and_a_conflict_ends_only_its_ask() ->
     let repo = peer.lander.repo("demo");
     let mut judged = Judged {
         main: Some(first.member.staged.main.clone()),
-        prefix_conflict: true,
         ..Default::default()
     };
-    judged
-        .standing
-        .take::<()>(6, Err(conflict(true, "conflicts with #1")));
+    conflict(
+        &mut judged,
+        true,
+        &PrefixConflict::Merge(BlockingMember {
+            pr: first.member.staged.pr,
+            head: first.member.staged.head.clone(),
+            request: first.member.request.clone(),
+        }),
+    );
     let (end, why) = judged.standing.end().context("missing conflict decision")?;
     peer.lander
         .terminal(&repo, &peer.settings, &ask, &judged, end, &why)
@@ -939,6 +947,21 @@ async fn moved_head_fences_only_the_suffix_and_a_conflict_ends_only_its_ask() ->
     assert_eq!(j.queue().asks().len(), 1);
     assert_eq!(j.queue().asks()[0].pr, 1);
     assert_eq!(peer.sent("evt.lander.refused"), 1);
+    let refusal = peer
+        .lander
+        .hub
+        .fetch(&crate::standing::refused_id(&ask.request))
+        .await?
+        .context("missing conflict refusal")?;
+    assert_eq!(refusal.body["request"], ask.request);
+    assert_eq!(
+        refusal.body["blocking_member"],
+        json!({
+            "pr": first.member.staged.pr,
+            "head": first.member.staged.head,
+            "request": first.member.request,
+        })
+    );
     assert_eq!(peer.sent("req.builder.run"), 3);
     Ok(())
 }
