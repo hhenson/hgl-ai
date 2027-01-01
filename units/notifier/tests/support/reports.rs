@@ -747,6 +747,50 @@ async fn report_list_appends_tasks_paused_hosts_holds_and_yesterdays_landings() 
     assert!(later.text.contains("hold #7"), "{}", later.text);
 }
 
+/// State writes v1 or v2 under the same key. The trees of each example are refused by the other.
+#[tokio::test]
+async fn report_list_shows_a_paused_host_the_same_from_v1_and_v2() {
+    let fleet = Fleet::new(&[]).await;
+    let hub = fleet.notifier();
+    let _up = fleet.start().await;
+    report::post(&hub, "seat-a", "Status.").await.unwrap();
+    let cmd = report::parse(&["list"], None).unwrap();
+
+    let (v1, v2) = ("doc.state.host.v1", "doc.state.host.v2");
+    for (id, other) in [(v1, v2), (v2, v1)] {
+        let path = format!("state/{id}.examples/ok/from-bridge-host.json");
+        let mut host: Value = serde_json::from_str(&CONTRACTS[&path]).unwrap();
+        host["host"] = json!("host-a");
+        host["boot"] = json!("20261218T040000Z");
+        host["power"] = json!({ "state": "sleeping", "since": 1000, "grace_until": 2000 });
+        host["bridge"] = json!({
+            "id": "b1",
+            "pid": 123,
+            "upgrading": false,
+            "draining_since": "20261218T150000Z"
+        });
+        host["drain"] = json!({ "hold": 6, "boot": "20261218T040000Z", "outcome": "stopped" });
+        host["seats"] = json!([{
+            "seat": "w3",
+            "role": "implementor",
+            "runtime": "codex",
+            "family": "gpt",
+            "model": "gpt-6.1-sol",
+            "held": { "id": 6, "reason": "kernel update", "queued": 1, "rules": 52 }
+        }]);
+        assert!(schema::accepts(id, &host), "{host}");
+        assert!(!schema::accepts(other, &host), "{host}");
+        fleet.state("doc.state.host.host-a", host).await;
+
+        let text = report::list(&hub, &cmd).await.unwrap().text;
+        let paused = "--- paused hosts and holds ---\n\
+                      host host-a: sleeping; draining since 20261218T150000Z; \
+                      drained (hold #6); seat w3 held #6: kernel update\n\
+                      --- yesterday's landings";
+        assert!(text.contains(paused), "{id}: {text}");
+    }
+}
+
 #[tokio::test]
 async fn report_list_handles_empty_and_missing_state_documents() {
     let fleet = Fleet::new(&[]).await;
