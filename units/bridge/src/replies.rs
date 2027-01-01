@@ -758,6 +758,29 @@ fn clean(body: &Value) -> bool {
         })
 }
 
+/// What keeps a run that states a pass from being [`clean`].
+fn unclean(run: &Value) -> String {
+    let count = |key: &str| match run["tests"][key].as_u64() {
+        Some(n) => format!("{n} {key}"),
+        None => format!("no count of {key}"),
+    };
+    let counts = ["passed", "failed", "skipped"].map(count).join(", ");
+    let Some(steps) = run["steps"].as_array() else {
+        return format!("tests: {counts}; no steps");
+    };
+    let bad: Vec<_> = steps
+        .iter()
+        .filter(|s| !matches!(s["status"].as_str(), Some("pass" | "skipped")))
+        .map(|s| s["name"].as_str().unwrap_or("unnamed"))
+        .collect();
+    let steps = if bad.is_empty() {
+        "none".into()
+    } else {
+        bad.join(", ")
+    };
+    format!("tests: {counts}; steps that did not pass: {steps}")
+}
+
 fn tested(ask: &Value, body: &Value) -> bool {
     let Some(kind) = body["kind"].as_str() else {
         return false;
@@ -1428,7 +1451,7 @@ async fn gone(bus: &Bus, build: &Value, run: Option<&str>, last: bool) -> Result
 }
 
 /// How often [`still_tested`] reads in all, where what it read changes meanwhile.
-const READINGS: usize = 5;
+pub(super) const READINGS: usize = 5;
 
 /// Refuse the Ready `draft` whose `tested` names a run that is no release pass of its
 /// head, or a run or a build that no longer counts, by the rules of its admission
@@ -1440,17 +1463,13 @@ pub(super) async fn still_tested(bus: &Bus, draft: &Draft) -> Result<()> {
     };
     let head = draft.about.as_ref().and_then(|about| about.head.as_deref());
     let head = head.context("a Ready with `tested` names no head")?;
-    let mut refused = None;
     for _ in 0..READINGS {
         let (counts, reads) = tracked(tested_counts(bus, tested, head)).await;
         if reads.current(bus).await {
             return counts;
         }
-        refused = counts.err();
     }
-    Err(refused.unwrap_or_else(|| {
-        anyhow::anyhow!("the records of the Ready's test run are not known to be current")
-    }))
+    anyhow::bail!("the records of the Ready's test run are not known to be current")
 }
 
 /// One reading for [`still_tested`]. It takes the retries that the index has so far, which
@@ -1477,8 +1496,13 @@ async fn tested_counts(bus: &Bus, tested: &Value, head: &str) -> Result<()> {
     of_head(&format!("test run {run_id}"), &run)?;
     let status = run["status"].as_str().unwrap_or("unknown");
     ensure!(
-        status == "pass" && clean(&run),
-        "test run {run_id} is no clean pass: its status is {status}"
+        status == "pass",
+        "test run {run_id} did not pass: its status is {status}"
+    );
+    ensure!(
+        clean(&run),
+        "test run {run_id} states a pass, and its results are not clean: {}",
+        unclean(&run)
     );
     ensure!(
         run["kind"] == "release" && run["purpose"] == "ready",
@@ -1507,6 +1531,20 @@ async fn tested_counts(bus: &Bus, tested: &Value, head: &str) -> Result<()> {
     }
     let build = read(BUILDS, build_id).await?;
     of_head(&format!("build {build_id}"), &build)?;
+    let status = build["status"].as_str().unwrap_or("unknown");
+    ensure!(
+        status == "pass",
+        "build {build_id} did not pass: its status is {status}"
+    );
+    ensure!(
+        build["purpose"] == "ready",
+        "build {build_id} is not a Ready build"
+    );
+    let (event, request) = (&run["asked"]["event"], &build["asked"]["request"]["body"]);
+    ensure!(
+        restates(&run, event, &build) && frozen(event, request, &build),
+        "test run {run_id} is not the one that build {build_id} was to have"
+    );
     if let Some(Gone { of, id, why }) = gone(bus, &build, Some(run_id), false).await? {
         let what = if of == RUNS { "test run" } else { "build" };
         match why {

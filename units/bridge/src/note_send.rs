@@ -1143,6 +1143,12 @@ fn refusal(error: &anyhow::Error) -> String {
     )
 }
 
+/// What the log says of a message of this kind that did not go out. An error can quote the
+/// message, or the hub's address with its login.
+pub(super) fn unsent_detail(kind: &Value, error: &anyhow::Error) -> String {
+    redact::single_line(&format!("{kind} is not sent: {error:#}"), 1024)
+}
+
 /// What the end of a turn says of a message that did not go out, on one line, as its
 /// contract bounds it. Every error has a text here.
 pub(super) fn unsent(error: &anyhow::Error) -> String {
@@ -2163,9 +2169,42 @@ mod relay_tests {
         let error = handler.publish(other, None).await.unwrap_err();
         assert!(error.to_string().contains("names no head"), "{error}");
         type Case = (&'static str, fn(&mut Value), &'static str);
-        let cases: [Case; 4] = [
+        let cases: [Case; 8] = [
             (RUNS, |r| r["status"] = json!("fail"), "its status is fail"),
-            (RUNS, |r| r["tests"]["failed"] = json!(1), "no clean pass"),
+            (
+                RUNS,
+                |r| r["tests"]["failed"] = json!(1),
+                "1 passed, 1 failed",
+            ),
+            (
+                RUNS,
+                |r| r["steps"][0]["status"] = json!("fail"),
+                "0 failed, 0 skipped; steps that did not pass: unit",
+            ),
+            (
+                BUILDS,
+                |b| b["status"] = json!("fail"),
+                "build 20261217-000000-aaaaaa did not pass: its status is fail",
+            ),
+            (
+                BUILDS,
+                |b| {
+                    b["purpose"] = json!("iterate");
+                    b["asked"]["request"]["body"]["purpose"] = json!("iterate");
+                    for of in ["/test", "/asked/request/body/test"] {
+                        *b.pointer_mut(of).unwrap() = json!({"steps":["unit"]});
+                    }
+                },
+                "build 20261217-000000-aaaaaa is not a Ready build",
+            ),
+            (
+                BUILDS,
+                |b| {
+                    b["unit"] = json!("other");
+                    b["asked"]["request"]["body"]["unit"] = json!("other");
+                },
+                "is not the one that build 20261217-000000-aaaaaa was to have",
+            ),
             (
                 RUNS,
                 |r| {
@@ -2254,8 +2293,42 @@ mod relay_tests {
         let out = out.unwrap();
         assert_eq!(out.outcome, "failed");
         assert_eq!(out.ending, Some(json!({"kind":"crashed"})));
-        let why = format!("test run {LATER} is no clean pass: its status is fail");
+        let why = format!("test run {LATER} did not pass: its status is fail");
         assert_eq!(out.diagnostics["error"], why);
+        assert!(p.hub.stored().is_empty());
+    }
+
+    /// Each reading finds a failed run that changes before the check of the revisions, and
+    /// at last passes. No such reading says why the Ready is refused.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_on_records_that_changed_is_not_stated() {
+        let (p, handler, ready) = tested_relay().await;
+        let failed = changed(&release(LATER), |r| r["status"] = json!("fail"));
+        put_work(&p, RUNS, &failed).await;
+        let gate = || p.hub.gate(&format!("get:{RUNS}{LATER}"));
+        let mut read = gate();
+        let send = handler.publish(ready, None);
+        tokio::pin!(send);
+        for n in 1..=replies::READINGS {
+            tokio::select! {
+                result = &mut send => panic!("missed reading {n}: {result:?}"),
+                () = read.reached() => {}
+            }
+            // What it read is the record from before this write.
+            let last = n == replies::READINGS;
+            let next = if last { release(LATER) } else { failed.clone() };
+            put_work(&p, RUNS, &next).await;
+            let check = gate();
+            read.open();
+            tokio::select! {
+                result = &mut send => panic!("missed check {n}: {result:?}"),
+                () = check.reached() => {}
+            }
+            read = gate();
+            check.open();
+        }
+        let error = send.await.unwrap_err().to_string();
+        assert!(error.contains("not known to be current"), "{error}");
         assert!(p.hub.stored().is_empty());
     }
 
@@ -2276,6 +2349,15 @@ mod relay_tests {
             let why = unsent(&error);
             assert!(!why.is_empty() && why.len() <= 512, "{why}");
             assert!(!why.contains('\n') && !why.contains("s3cret"), "{why}");
+            // The log has the detail too, and no credential either.
+            let logged = unsent_detail(&json!("evt.roles.done"), &error);
+            assert!(logged.contains("evt.roles.done"), "{logged}");
+            assert!(
+                !logged.contains('\n') && !logged.contains("s3cret"),
+                "{logged}"
+            );
+            let away = error.is::<kit::HubError>();
+            assert_eq!(logged.contains("unreachable"), away, "{logged}");
         }
     }
 

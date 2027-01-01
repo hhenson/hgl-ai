@@ -425,7 +425,8 @@ pub(super) async fn finish_result(job: &Job, handler: &Handler, result: Value) -
             if closing.is_some() {
                 failed.result["unsent"] = json!(true);
             }
-            tracing::warn!("{}: {} is not sent: {error:#}", job.id, message["kind"]);
+            let detail = note_send::unsent_detail(&message["kind"], &error);
+            tracing::warn!("{}: {detail}", job.id);
             let why = note_send::unsent(&error);
             failed.diagnostics.insert("error".into(), json!(why));
             out = failed;
