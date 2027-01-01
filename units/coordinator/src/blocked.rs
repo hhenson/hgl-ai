@@ -1,8 +1,12 @@
 //! `hgl-ai coordinator blocked [--repo REPO] [--json]`: list all tasks currently
 //! blocked by the coordinator from `doc.coordinator.blocked.*`, including each
 //! document's revision for `coordinator override unblock --at REV` (#5533).
-//! It reads and never writes.
-use crate::{Task, redact};
+//! After them it lists each task that waits for something named, from
+//! `doc.coordinator.waiting.*` (#7240). It reads and never writes.
+use crate::{
+    Task, redact,
+    waits_for::{self, Waiting},
+};
 use anyhow::{Error, Result};
 use futures::StreamExt;
 use hgl_ai_kit::{
@@ -155,8 +159,8 @@ struct DocError {
     error: String,
 }
 
-fn parse_key(key: &str) -> Option<Task> {
-    let rest = key.strip_prefix(PREFIX)?;
+fn parse_key(prefix: &str, key: &str) -> Option<Task> {
+    let rest = key.strip_prefix(prefix)?;
     let (repo_tok, issue_str) = rest.split_once('.')?;
     if issue_str.is_empty()
         || issue_str.starts_with(['0', '+'])
@@ -172,11 +176,11 @@ fn parse_key(key: &str) -> Option<Task> {
     Some(Task { repo, issue })
 }
 
-fn key_matches_repo(key: &str, key_task: Option<&Task>, wanted: &str) -> bool {
+fn key_matches_repo(prefix: &str, key: &str, key_task: Option<&Task>, wanted: &str) -> bool {
     if let Some(task) = key_task {
         return task.repo == wanted;
     }
-    let Some(rest) = key.strip_prefix(PREFIX) else {
+    let Some(rest) = key.strip_prefix(prefix) else {
         return false;
     };
     let Ok(token) = key_token(wanted) else {
@@ -265,9 +269,14 @@ fn decode(key_task: Option<Task>, doc: Doc) -> Result<BlockedRow, String> {
     })
 }
 
-fn render_text(rows: &[BlockedRow], errors: &[DocError], filter: &Asked) -> String {
+fn render_text(
+    rows: &[BlockedRow],
+    waiting: &[Waiting],
+    errors: &[DocError],
+    filter: &Asked,
+) -> String {
     let mut out = String::new();
-    if rows.is_empty() {
+    if rows.is_empty() && waiting.is_empty() {
         let _ = match &filter.repo {
             Some(repo) => writeln!(out, "no blocked tasks for {repo}"),
             None => writeln!(out, "no blocked tasks"),
@@ -313,6 +322,10 @@ fn render_text(rows: &[BlockedRow], errors: &[DocError], filter: &Asked) -> Stri
             }
         }
     }
+    for wait in waiting {
+        let Task { repo, issue } = &wait.task;
+        let _ = writeln!(out, "{repo}#{issue} {}", wait.shown());
+    }
     for err in errors {
         let (key, why) = (&err.key, &err.error);
         let _ = writeln!(out, "warning: unreadable document {key}: {why}");
@@ -320,16 +333,22 @@ fn render_text(rows: &[BlockedRow], errors: &[DocError], filter: &Asked) -> Stri
     out
 }
 
-/// Read all `doc.coordinator.blocked.*` documents, filter according to `filter`,
-/// and format both plain text and JSON output.
-pub async fn show(hub: &dyn Hub, filter: &Asked) -> Result<Done> {
-    let keys = hub.doc_keys(PREFIX).await?;
+/// Each live document under this prefix that `filter` lets through, decoded. What
+/// cannot be read goes to `errors`.
+async fn listed<T>(
+    hub: &dyn Hub,
+    prefix: &str,
+    filter: &Asked,
+    errors: &mut Vec<DocError>,
+    decode: impl Fn(Option<Task>, Doc) -> Result<T, String>,
+) -> Result<Vec<T>> {
+    let keys = hub.doc_keys(prefix).await?;
     let selected: Vec<(String, Option<Task>)> = keys
         .into_iter()
         .filter_map(|key| {
-            let key_task = parse_key(&key);
+            let key_task = parse_key(prefix, &key);
             if let Some(wanted) = &filter.repo
-                && !key_matches_repo(&key, key_task.as_ref(), wanted)
+                && !key_matches_repo(prefix, &key, key_task.as_ref(), wanted)
             {
                 return None;
             }
@@ -338,7 +357,6 @@ pub async fn show(hub: &dyn Hub, filter: &Asked) -> Result<Done> {
         .collect();
 
     let mut rows = Vec::new();
-    let mut errors = Vec::new();
     let mut reads = futures::stream::iter(selected)
         .map(|(key, key_task)| async move {
             let got = hub.doc_get(&key).await;
@@ -346,26 +364,46 @@ pub async fn show(hub: &dyn Hub, filter: &Asked) -> Result<Done> {
         })
         .buffered(READS);
     while let Some((key, key_task, got)) = reads.next().await {
-        match got {
-            Ok(None) => {}
-            Ok(Some(doc)) if doc.is_deleted() || doc.value["withdrawn"] == true => {}
+        let why = match got {
+            Ok(None) => continue,
+            Ok(Some(doc)) if doc.is_deleted() || doc.value["withdrawn"] == true => continue,
             Ok(Some(doc)) => match decode(key_task, doc) {
-                Ok(row) => rows.push(row),
-                Err(why) => errors.push(DocError {
-                    key: redact::line(&key),
-                    error: redact::line(&why),
-                }),
+                Ok(row) => {
+                    rows.push(row);
+                    continue;
+                }
+                Err(why) => why,
             },
-            Err(e) => errors.push(DocError {
-                key: redact::line(&key),
-                error: redact::line(&e.to_string()),
-            }),
-        }
+            Err(e) => e.to_string(),
+        };
+        errors.push(DocError {
+            key: redact::line(&key),
+            error: redact::line(&why),
+        });
     }
+    Ok(rows)
+}
+
+/// Read all `doc.coordinator.blocked.*` and `doc.coordinator.waiting.*` documents,
+/// filter according to `filter`, and format both plain text and JSON output.
+pub async fn show(hub: &dyn Hub, filter: &Asked) -> Result<Done> {
+    let mut errors = Vec::new();
+    let mut rows = listed(hub, PREFIX, filter, &mut errors, decode).await?;
+    let read = |_, doc: Doc| Waiting::read(&doc.name, &doc.value);
+    // A reader can have the right to the first alone, as through a turn's relay.
+    let waiting = listed(hub, waits_for::PREFIX, filter, &mut errors, read).await;
+    let mut waiting = waiting.unwrap_or_else(|e| {
+        errors.push(DocError {
+            key: waits_for::PREFIX.into(),
+            error: redact::line(&e.to_string()),
+        });
+        Vec::new()
+    });
 
     rows.sort_by(|a, b| a.task.cmp(&b.task));
+    waiting.sort_by(|a, b| a.task.cmp(&b.task));
     errors.sort_by(|a, b| a.key.cmp(&b.key));
-    let text = render_text(&rows, &errors, filter);
-    let value = json!({ "blocked": rows, "errors": errors });
+    let text = render_text(&rows, &waiting, &errors, filter);
+    let value = json!({ "blocked": rows, "waiting": waiting, "errors": errors });
     Ok(Done::new(value, text))
 }

@@ -755,10 +755,11 @@ mod tests {
         .unwrap_err();
         assert!(error.is::<Deferred>(), "{error:#}");
     }
-    /// The time moves only when a test moves it, and each call of the helper gets the next
-    /// answer.
+    /// The time moves only as a test says, and each call of the helper gets the next answer.
     struct Played {
         now: Mutex<Instant>,
+        /// How far each read moves the time on, for the next one.
+        tick: Mutex<Duration>,
         answers: Mutex<VecDeque<String>>,
         calls: Mutex<Vec<Call>>,
     }
@@ -771,6 +772,7 @@ mod tests {
         fn new(answers: &[&str]) -> Arc<Self> {
             Arc::new(Self {
                 now: Mutex::new(Instant::now()),
+                tick: Mutex::default(),
                 answers: Mutex::new(answers.iter().map(|s| s.to_string()).collect()),
                 calls: Mutex::default(),
             })
@@ -797,7 +799,9 @@ mod tests {
     }
     impl System for Played {
         fn now(&self) -> Instant {
-            *self.now.lock().unwrap()
+            let now = *self.now.lock().unwrap();
+            self.advance(*self.tick.lock().unwrap());
+            now
         }
         fn run(&self, cmd: &sys::Cmd, reservation: Option<File>) -> std::io::Result<sys::Output> {
             let verb = cmd.args.last().unwrap().clone();
@@ -848,6 +852,18 @@ mod tests {
         }
         let want = [own, deadline, deadline].map(|until| call("status", until));
         assert_eq!(system.calls(), want);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn an_inspection_keeps_the_deadline_of_its_first_read_of_the_time() {
+        let system = Played::new(&[&clean()]);
+        let local = system.local(Path::new("/binary"));
+        let (from, tick) = (system.now(), Duration::from_secs(1));
+        *system.tick.lock().unwrap() = tick;
+        local.inspect().await.unwrap();
+        // It read the time twice, and the later read did not move its end.
+        assert_eq!(system.now(), from + 2 * tick);
+        let until = from + Limits::default().inspect_once();
+        assert_eq!(system.calls(), [call("status", until)]);
     }
     /// Its save and its look at the set take this long.
     struct Slow(Arc<Played>, Duration);
