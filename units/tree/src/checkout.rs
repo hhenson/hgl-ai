@@ -376,16 +376,22 @@ impl Trees {
 
     /// The tree of its own that the reader `user` gets (hgl-ai#8146): where the task's tree is
     /// a writer's, wherever that stands, or is in use. None: it takes the task's tree, as on a
-    /// host where the task is not worked, or it is no reader.
+    /// host where the task is not worked, or it is no reader. An error where another turn of
+    /// its seat has either tree.
     fn own_reading(&self, p: &Place, user: &User) -> Result<Option<Place>> {
         let (Some(own), Some(task)) = (p.reader(user), &p.task) else {
             return Ok(None);
         };
         // A request that comes again gets the tree that the first one took.
-        if own.owner()?.as_ref() == Some(user) {
+        // Another turn of the seat in it is refused, also where the task's tree is free.
+        if own.check_user(Some(user))? {
             return Ok(Some(own));
         }
+        let same_seat = |owner: &User| p.reader(owner).is_some_and(|its| its.dir == own.dir);
         let apart = match p.owner() {
+            Ok(Some(owner)) if owner != *user && same_seat(&owner) => {
+                return Err(owner.busy(&p.key));
+            }
             Ok(Some(owner)) => owner != *user,
             // Somebody may work there.
             Err(_) => true,
