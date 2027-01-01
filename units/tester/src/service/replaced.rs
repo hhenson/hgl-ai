@@ -386,7 +386,7 @@ mod tests {
     /// only the earlier tester knows of it. The task is open again before that one goes on.
     #[tokio::test(start_paused = true)]
     async fn a_gate_retry_from_before_a_closure_never_starts() -> Result<()> {
-        for restart in [false, true] {
+        for case in ["released", "restarted", "taken over"] {
             let e = Examples::new();
             let p = Player::new(&e.roots()).map_err(anyhow::Error::msg)?;
             let h = p.connect("tester");
@@ -403,7 +403,18 @@ mod tests {
             close_task(&p, &next, h.as_ref(), &t).await?;
             assert_eq!(get(h.as_ref(), OLD).await?.value["closed"], true);
             assert_eq!(get(h.as_ref(), &retry).await?.value["status"], "queued");
-            let mut rows = h.doc_watch(&key(&retry)).await?;
+            let peers = case == "taken over";
+            if peers {
+                amend(h.as_ref(), &retry, |r| {
+                    r["host"] = "test-b".into();
+                    r["claims"] = json!([{"host":"test-a"}]);
+                    Ok(true)
+                })
+                .await?;
+            }
+            let before = get(h.as_ref(), &retry).await?;
+            let watched = if peers { OLD } else { &retry };
+            let mut rows = h.doc_watch(&key(watched)).await?;
             let mut ended = async |flag: &str| -> Result<Value> {
                 loop {
                     let r = rows.next().await.context("no row")??.value;
@@ -412,7 +423,7 @@ mod tests {
                     }
                 }
             };
-            if restart {
+            if case == "restarted" {
                 // This start finds the retry in the queue.
                 next.shutdown().await;
                 (next, begun) = next_tester(&h, dir.path()).await?;
@@ -424,11 +435,17 @@ mod tests {
             }
             written.open();
             let r = ended("gone").await?;
-            assert_eq!(
-                (&r["status"], &r["closed"]),
-                (&json!("not-run"), &json!(true))
-            );
-            assert_eq!(r["not_run_cause"], "ended");
+            if peers {
+                // The gate's run is gone here, and the peer's run is the peer's to end.
+                let after = get(h.as_ref(), &retry).await?;
+                assert_eq!(after.revision, before.revision);
+            } else {
+                assert_eq!(
+                    (&r["status"], &r["closed"]),
+                    (&json!("not-run"), &json!(true))
+                );
+                assert_eq!(r["not_run_cause"], "ended");
+            }
             next.drained().await;
             assert!(begun.try_recv().is_err());
             earlier.shutdown().await;

@@ -286,11 +286,16 @@ impl Worker {
         // Read anew: a closure can have marked it since.
         let closed = get(h.as_ref(), id).await?.value["closed"] == true;
         if closed || closing::is_closed(h.as_ref(), &t).await? {
+            let mut owned = Vec::new();
             for id in &ids {
-                self.end(h.as_ref(), id).await?;
-                self.complete(h.as_ref(), id).await?;
+                // A peer can have taken the retry over, and then ends it itself.
+                if self.owns(&get(h.as_ref(), id).await?.value) {
+                    self.end(h.as_ref(), id).await?;
+                    self.complete(h.as_ref(), id).await?;
+                    owned.push(id.clone());
+                }
             }
-            self.retire(h.as_ref(), t, ids.clone(), ids).await?;
+            self.retire(h.as_ref(), t, ids, owned).await?;
         }
         Ok(())
     }
