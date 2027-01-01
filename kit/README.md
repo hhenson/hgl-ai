@@ -26,6 +26,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. In a stamped build its JSON health states `running_commit`, as a service's does. |
 | `command_path` | Lexical slash paths for comparing command words with tracked or packed files. |
+| `contract_check` | Checks a value, or a part of one by its place, against the contracts that a program was built with. Yes or no: `testing::schema` gives the reasons. |
 | `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
 | `redact` | The masking rule: credentials and home paths, in a text, a byte range or a diff; `credentials`, without the home paths; the escape and the cut of one line. |
@@ -104,8 +105,15 @@ the publish.
 
 Use `Hub::doc_list(prefix, reads)` for current documents with revisions and creation
 times, in the same name order as `Hub::doc_keys(prefix)`. Both omit deletions.
+On NATS, `doc_keys` uses a filtered, headers-only consumer for the last
+message of each subject. It pulls at most 256 headers at a time. If the
+server refuses the size, it halves the request on the same consumer.
+Each listing has a 256 MiB budget for retained names, counting each string's
+capacity and four string slots for the set and result. Set it in bytes with
+`NatsHub::with_key_listing_limit`. Exceeding it fails the listing.
+
 On NATS 2.11 and later (ADR-31, multi-subject requests)
-they ask once on `$JS.API.DIRECT.GET.KV_<bucket>` (imported as
+`doc_list` asks once on `$JS.API.DIRECT.GET.KV_<bucket>` (imported as
 `JS.HUB.API.DIRECT.GET.KV_<bucket>`). This needs a streaming reply and whole-bucket
 read rights. A narrower grant keeps its filtered reader.
 
@@ -450,7 +458,10 @@ At startup the host reads `[kit]` settings `scm_start_hint` (default `90s`) and
 between progress reports for that phase. Both accept 1 to 4294967 seconds.
 These estimates do not change the worker’s deadlines.
 
-Finish cleanup before returning. Only success after a stop reports a clean exit.
+Finish cleanup before returning. Success after a stop reports a clean exit.
+Use `scm::dispatch_with_exit` to return `Exit::Retired` at startup when the pair's
+journal retires the slot. This also reports a clean exit. Use `Exit::Returned`
+for ordinary success.
 On worker error the dispatcher sends the redacted error chain to the Windows
 Application log under the service name before reporting `SERVICE_STOPPED`.
 Configure SCM restart actions and `SERVICE_CONFIG_FAILURE_ACTIONS_FLAG` so a
@@ -618,7 +629,7 @@ The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 | `doc.<unit>.request-host.<kind>.<id>` | The choice of host for a shared request, whether it was passed and whether that host has `taken` its copy, so a redelivery follows the same decision. A host writes `taken` before it acts; until then another instance may write another choice (`moves` counts them, `from` is the original that it was made for) or `refused` over it, where the host is away. Each is put-if-revision, so never both. None for a request that only reads. |
 | `doc.<unit>.request-claim.<kind>.<id>` | What was first decided of a request of the unit's own, taken in time or refused as late, with the digest of its fixed envelope and body and its place: written once, before the unit is asked or the refusal is sent, so of two deliveries the first to write decides for both. One taken goes to the unit again however late it comes, as where the unit stopped before the hub had its answer; another request under its id is refused. One refused as late and asked again, a later record, is decided anew. Kept, as the other documents of a request are: a purge would leave a marker of its size under the same key. None for a request that only reads. |
 | `doc.<unit>.override-claim.<id>` | An override's first write: a refusal (late, or no override), which is spent; or the claim to act, with the fixed envelope, the body and the event's id; then that its record is published. A unit's way that answers not yet (`Unit::way_or_later`) leaves the claim with no record and no reply, and is asked again each `Service::retry`, until it is done or refused. |
-| `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. A request over a bound of `override.v2` is refused before the way runs, and its record has `cut`. A `set_aside` over the contract's bounds is cut, and its last entry says so. |
+| `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. A request over a bound of `override.v2` is refused before the way runs, and its record has `cut`. A `set_aside` over the contract's bounds is cut, and its last entry says so. A done reply has the record's `set_aside` in its `value`, also when asked again, and no `value` where there is none. |
 | `doc.<unit>.override-part.<request>.<side>.<n>` | One part of a rewrite's `before` or `after` (`override-part.v1`), where the event has no room for the record with it inline. A way gives the whole value; the kit writes the parts, then the record. `Record::value` reads it back. |
 | `doc.<unit>.override-plan.<id>` | Which values of that rewrite are in parts, with their digests, and the attempt that writes them. An attempt takes it by revision before it writes a part, and writes only while it holds it; once it says `written`, no attempt writes a part. |
 | `doc.<unit>.aside.<id>` | A message set aside (`aside.v1`), and `accepted_at`, when the hub took it. An `unskip` takes it by revision once the `skip` that set it down has a published `done` record of it, under an attempt and a lease that it renews while the unit has the message. An attempt whose lease is taken over or ends unrenewed stops the unit's work, whose hub refuses the effects that start from then on; another takes over a retry after the lease ends. An effect started in the lease that the hub applies more than a retry later may land after the takeover: a unit keys a message's work by its id. The aside must hold the message that its key names. It writes `given` or `refused` before its record. |

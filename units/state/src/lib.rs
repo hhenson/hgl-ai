@@ -6,7 +6,9 @@ pub mod command;
 mod days;
 mod delivery;
 mod fleet;
+mod hosts;
 mod late;
+pub mod past;
 mod pipeline;
 mod policy;
 pub mod program;
@@ -27,6 +29,7 @@ use hgl_ai_kit::{
     Changed, Check, Ctx, Delivery, Doc, Handled, Hub, HubError, Message, Override, Place, Service,
     Unit, WayOutcome, clock::utc_stamp, hub::EVENTS,
 };
+pub use hosts::HostVersion;
 use policy::Policy;
 pub use reading::BesideReads;
 use reading::Reading;
@@ -149,6 +152,8 @@ struct Event<'a> {
     request: Result<Option<requests::Request>, ()>,
     confirmed_ready: Option<PendingReady>,
     moved_comments: Vec<(u64, Task, Task)>,
+    // The review of a comment whose edit names neither it nor the pull request.
+    parent: Option<u64>,
     // Progress of a build that is in `Picture::ended_builds`.
     over: bool,
     // `Picture::far`: the task that it changes is rendered later.
@@ -169,6 +174,7 @@ impl<'a> Event<'a> {
             request: Ok(None),
             confirmed_ready: None,
             moved_comments: Vec::new(),
+            parent: None,
             over: false,
             far: false,
         };
@@ -244,6 +250,15 @@ impl<'a> Event<'a> {
             .or_else(|| self.gate_pr())
             .or_else(|| self.field("pr").as_u64())?;
         Some((repo.into(), pr))
+    }
+    // The comment of a forge event, by the number that it is on.
+    fn comment(&self) -> Option<Comment> {
+        if self.kind != "evt.forge.comment" {
+            return None;
+        }
+        let repo = self.about["repo"].as_str()?;
+        let number = self.b["number"].as_u64()?;
+        Some(((repo.into(), number), self.b["comment"].as_u64()?))
     }
     fn head(&self) -> Option<&str> {
         self.about["head"]
@@ -695,6 +710,8 @@ impl Recipient {
 }
 
 type TurnKey = (String, String);
+// The repository, the number of the issue or pull request, and the comment.
+type Comment = ((String, u64), u64);
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Picture {
@@ -768,6 +785,9 @@ struct Picture {
     // The seats whose last admission was their task's closure.
     closes: BTreeSet<String>,
     table: pipeline::Table,
+    // The comments of which the first event named no pull request and was no
+    // creation. A later one can show that the number is a pull request's.
+    guesses: BTreeSet<Comment>,
     fleet: fleet::Fleet,
     #[serde(skip)]
     threads: BTreeMap<Task, Arc<thread::Thread>>,
@@ -785,6 +805,9 @@ struct Picture {
     usual: usual::Usual,
     #[serde(skip)]
     usual_limits: Option<(Shown, usize)>,
+    // Whether the hub has each host in the version of the setting.
+    #[serde(skip)]
+    hosts_compared: bool,
     #[serde(skip)]
     days: days::Days,
 }
@@ -975,34 +998,51 @@ impl Picture {
         if e.kind != "evt.forge.comment" || !e.about["pr"].is_null() {
             return;
         }
-        if let (Some(repo), Some(number), Some(id)) = (
-            e.about["repo"].as_str(),
-            e.b["number"].as_u64(),
-            e.b["comment"].as_u64(),
-        ) && self.table.has_comment(&(repo.into(), number), id)
+        if let Some((key, id)) = e.comment()
+            && self.table.has_comment(&key, id)
         {
+            let number = key.1;
             if e.about["issue"] == number {
                 remove(&mut e.about, &["issue"]);
             }
             e.about["pr"] = json!(number);
+            e.parent = self.table.comment_review(&key, id);
         }
     }
     // An edit without the pull request can also come before the event that names
-    // it. Its piece is then in the thread of an issue with that number.
-    fn take_comment(&self, task: &Task, e: &mut Event) {
-        if e.kind == "evt.forge.comment"
-            && let (Some((repo, issue)), Some(id)) = (e.pr(), e.b["comment"].as_u64())
-        {
-            let from = Task { repo, issue };
-            if from != *task
-                && self
-                    .threads
-                    .get(&from)
-                    .is_some_and(|thread| thread.comments.contains_key(&id))
-            {
-                e.moved_comments.push((id, from, task.clone()));
-            }
+    // it. It was then folded as an issue's with that number, and has to be folded
+    // again. An event of this comment that `table` knows cannot have been.
+    fn finds_comment(&self, e: &Event) -> Option<Comment> {
+        let (key, id) = e.comment().filter(|_| !e.about["pr"].is_null())?;
+        (!self.table.has_comment(&key, id) && self.has_guess(&key, id)).then_some((key, id))
+    }
+    fn has_guess(&self, key: &(String, u64), id: u64) -> bool {
+        let task = Task {
+            repo: key.0.clone(),
+            issue: key.1,
+        };
+        self.guesses.contains(&(key.clone(), id))
+            || self
+                .threads
+                .get(&task)
+                .is_some_and(|thread| thread.has_known(id))
+    }
+    // A creation without the pull request settles that it is an issue's comment.
+    // The thread then tells so.
+    fn settle_guess(&mut self, e: &Event) {
+        let Some((key, id)) = e.comment().filter(|_| e.about["pr"].is_null()) else {
+            return;
+        };
+        if e.b["kind"] == "comment-created" && self.guesses.remove(&(key.clone(), id)) {
+            let link = late::Link::Comment(key.0, key.1, id);
+            self.points.retain(|point| point.link != link);
         }
+    }
+    // The comment of an edit or a deletion that is the first event of it, and
+    // names no pull request.
+    fn guess(&self, e: &Event) -> Option<Comment> {
+        let (key, id) = e.comment().filter(|_| e.about["pr"].is_null())?;
+        (e.b["kind"] != "comment-created" && !self.has_guess(&key, id)).then_some((key, id))
     }
     // False means earlier evidence invalidated an indexed NOTE event.
     async fn fold(&mut self, hub: &dyn Hub, e: &mut Event<'_>, reading: &Reading) -> Result<bool> {
@@ -1012,6 +1052,8 @@ impl Picture {
         }
         self.find_comment_pr(e);
         self.keep_point(e, reading.policy.points);
+        self.guesses.extend(self.guess(e));
+        self.settle_guess(e);
         self.through = e.msg.place.seq;
         self.ids.insert(e.msg.env.id.clone(), self.through);
         let mut changes = BTreeMap::new();
@@ -1023,12 +1065,21 @@ impl Picture {
                 .filter(|s| hgl_ai_kit::hub::is_id(s))
         {
             if let Some(&seq) = self.ids.get(id)
-                && let Some(doc) = {
+                && let Some(message) = {
                     reading.turn(hub.clock().as_ref()).await;
-                    hub.doc_get(&entry_key(seq)).await?
+                    match hub.doc_get(&entry_key(seq)).await? {
+                        Some(doc) if doc.value["pending"] != true => Some(wire(&doc.value).clone()),
+                        // As the replay has it: a part counts over a pending entry.
+                        index => {
+                            let moved = past::Archive::new(hub, reading).find(seq).await?;
+                            moved
+                                .map(|entry| entry.msg.to_json())
+                                .or_else(|| index.map(|doc| wire(&doc.value).clone()))
+                        }
+                    }
                 }
             {
-                self.fleet.skip(e, seq, wire(&doc.value).clone());
+                self.fleet.skip(e, seq, message);
             } else if let Some(doc) = hub.doc_get(&format!("doc.state.aside.{id}")).await? {
                 // Even when the first index write failed, the kit keeps
                 // state's original wire and place for every unit's skip.
@@ -1087,7 +1138,6 @@ impl Picture {
                 "evt.coordinator.decision" | "evt.bridge.note" | "evt.bridge.turn"
             )
         {
-            self.take_comment(&t, e);
             tasks.insert(t);
         }
         // Progress can identify a waiting task even if the result did
@@ -1264,7 +1314,7 @@ impl Picture {
         if !e.admitted.is_empty() && self.fleet.current(e) {
             self.reserve_notes(e);
         }
-        self.publish_changes(changes)?;
+        self.publish_changes(changes, reading.hosts)?;
         Ok(true)
     }
     // A full read folds the events that are far from its end with no document of a
@@ -1278,17 +1328,24 @@ impl Picture {
             if let Some(work) = self.work.get_mut(t) {
                 Arc::make_mut(work).render(t, &mut changes);
             }
-            self.publish_changes(changes)?;
+            self.publish_changes(changes, reading.hosts)?;
         }
         Ok(())
     }
-    fn publish_changes(&mut self, changes: BTreeMap<String, Value>) -> Result<()> {
-        for (key, doc) in changes {
+    fn publish_changes(
+        &mut self,
+        changes: BTreeMap<String, Value>,
+        hosts: HostVersion,
+    ) -> Result<()> {
+        for (key, mut doc) in changes {
             let kind = key.split('.').nth(2).context("invalid projection key")?;
-            let version = if matches!(kind, "seat" | "thread") {
-                2
-            } else {
-                1
+            let version = match kind {
+                "seat" | "thread" => 2,
+                "host" => {
+                    doc = hosts.document(doc);
+                    hosts.number()
+                }
+                _ => 1,
             };
             ensure!(
                 schema::accepts(&format!("doc.state.{kind}.v{version}"), &doc),
@@ -1327,19 +1384,33 @@ impl Picture {
             }
         }
     }
-    // Have the next `publish` compare every usual document with the stored one,
-    // which can be of another `usual_durations`. Gives the keys that `docs` had
-    // not, for the caller to take out again.
-    fn compare_usual(&mut self, policy: Policy) -> Vec<String> {
-        self.usual_limits = Some((policy.shown, policy.usual_bytes));
+    // Have the next `publish` compare `docs` with the stored ones. Gives the keys
+    // that `self.docs` had not, for the caller to take out again.
+    fn stage(&mut self, docs: Vec<(String, Value)>) -> Vec<String> {
         let mut added = Vec::new();
-        for (key, doc) in self.usual.all(policy.shown, policy.usual_bytes) {
+        for (key, doc) in docs {
             self.dirty.insert(key.clone());
             if self.docs.insert(key.clone(), Arc::new(doc)).is_none() {
                 added.push(key);
             }
         }
         added
+    }
+    // The stored ones can be of another `usual_durations`.
+    fn compare_usual(&mut self, policy: Policy) -> Vec<String> {
+        self.usual_limits = Some((policy.shown, policy.usual_bytes));
+        let docs = self.usual.all(policy.shown, policy.usual_bytes);
+        self.stage(docs.into_iter().collect())
+    }
+    // The stored ones can be of another `host_version`. `stored` does not tell: it
+    // is as old as the saved picture. So a host that sends no more heartbeats is
+    // written again too.
+    fn compare_hosts(&mut self, version: HostVersion) -> Vec<String> {
+        self.hosts_compared = true;
+        let hosts = self.fleet.hosts();
+        let docs = hosts.map(|(key, host)| (key, version.document(host.clone())));
+        let docs = docs.collect();
+        self.stage(docs)
     }
 }
 
@@ -1383,8 +1454,9 @@ async fn retry_applied(hub: &dyn Hub, id: &str, matches_skip: bool) -> Result<bo
 // given again since. Its retry begins an epoch before it commits, and the next one
 // comes with the record of the unskip. A picture read in between holds in the first.
 async fn given_again(hub: &dyn Hub, picture: &Picture, reading: &Reading) -> Result<Option<u64>> {
+    let archive = past::Archive::new(hub, reading);
     for (&seq, (id, skip)) in &picture.skipped {
-        let retried = Entry::read(hub, seq, reading).await?.retried;
+        let retried = archive.retried(seq).await?;
         if retried.is_some() && retry_applied(hub, id, retried == Some(*skip)).await? {
             return Ok(Some(seq));
         }
@@ -1455,6 +1527,7 @@ async fn restore(
     Ok(picture)
 }
 
+#[derive(Clone)]
 struct Entry {
     at: String,
     msg: Message,
@@ -1469,28 +1542,37 @@ impl Entry {
             && Event::new(&self.msg, self.at.clone()).valid()
     }
 
-    async fn read(hub: &dyn Hub, seq: u64, reading: &Reading) -> Result<Self> {
-        reading.turn(hub.clock().as_ref()).await;
-        Self::admitted(hub, seq).await
+    fn new(
+        seq: u64,
+        message: &Value,
+        at: String,
+        pending: bool,
+        retried: Option<u64>,
+    ) -> Result<Self> {
+        let msg = Message::decode(&serde_json::to_vec(message)?, Place::new(EVENTS, seq))
+            .map_err(|cause| anyhow::anyhow!("{} at EVT {seq}: {cause}", entry_key(seq)))?;
+        Ok(Self {
+            at,
+            msg,
+            pending,
+            retried,
+        })
     }
 
-    // One whose turn has come.
-    async fn admitted(hub: &dyn Hub, seq: u64) -> Result<Self> {
-        let key = entry_key(seq);
-        let doc = hub.doc_get(&key).await?;
-        let doc = doc.with_context(|| format!("{key} at EVT {seq}: missing event"))?;
-        let msg = Message::decode(
-            &serde_json::to_vec(wire(&doc.value))?,
-            Place::new(EVENTS, seq),
-        )
-        .map_err(|cause| anyhow::anyhow!("{key} at EVT {seq}: {cause}"))?;
+    // As the index has it. `past::entry` also gives one that has moved.
+    async fn indexed(hub: &dyn Hub, seq: u64) -> Result<Option<Self>> {
+        let Some(doc) = hub.doc_get(&entry_key(seq)).await? else {
+            return Ok(None);
+        };
         let at = doc.value["at"].as_str().map(str::to_owned);
-        Ok(Self {
-            at: at.unwrap_or_else(|| utc_stamp(doc.created)),
-            msg,
-            pending: doc.value["pending"] == true,
-            retried: doc.value["retried_after"].as_u64(),
-        })
+        Self::new(
+            seq,
+            wire(&doc.value),
+            at.unwrap_or_else(|| utc_stamp(doc.created)),
+            doc.value["pending"] == true,
+            doc.value["retried_after"].as_u64(),
+        )
+        .map(Some)
     }
 }
 
@@ -1505,61 +1587,9 @@ fn read_named_doc<'a, T: Send + 'a>(
     })
 }
 
-// Pipeline a bounded number of reads while yielding entries in index order.
-fn index_reads<'a>(
-    hub: &'a dyn Hub,
-    places: &'a [u64],
-    reading: &'a Reading,
-) -> futures::stream::BoxStream<'a, Result<Entry>> {
-    use futures::{StreamExt, stream};
-
-    // One turn after the other: only a read whose turn has come joins the others.
-    stream::iter(places)
-        .then(move |&seq| async move {
-            reading.turn(hub.clock().as_ref()).await;
-            seq
-        })
-        .map(move |seq| Entry::admitted(hub, seq))
-        .buffered(reading.policy.index_reads)
-        .boxed()
-}
-
-async fn read_entries(
-    hub: &dyn Hub,
-    places: &[u64],
-    what: &str,
-    reading: &Reading,
-) -> Result<Vec<Entry>> {
-    use futures::StreamExt;
-
-    let mut reads = index_reads(hub, places, reading);
-    let mut entries = Vec::with_capacity(places.len());
-    reading.step(what, 0, places.len()).await;
-    while let Some(entry) = reads.next().await {
-        entries.push(entry?);
-        reading.step(what, entries.len(), places.len()).await;
-    }
-    Ok(entries)
-}
 fn entry_key(seq: u64) -> String {
     format!("doc.state.event.{seq:020}")
 }
-// The places of the index in order. The hub lists names without values.
-async fn places(hub: &dyn Hub) -> Result<Vec<u64>> {
-    let keys = match hub.doc_keys("doc.state.event.").await {
-        Err(HubError::Unreachable { .. }) => hub.doc_keys("doc.state.event.").await?,
-        result => result?,
-    };
-    let mut places = Vec::new();
-    for key in keys {
-        if key != WRITER {
-            places.push(key.rsplit('.').next().unwrap().parse()?);
-        }
-    }
-    places.sort_unstable();
-    Ok(places)
-}
-
 // Cold NOTE validation uses only the earlier fold. It must not claim
 // the writer, index the event or repair any documents.
 async fn replay(
@@ -1570,27 +1600,21 @@ async fn replay(
     defer_tail: bool,
     reading: &Reading,
 ) -> Result<()> {
-    use futures::StreamExt;
-
-    let mut places = places(hub).await?;
-    if let Some(limit) = before {
-        places.retain(|&seq| seq < limit);
-    }
-    let total = places.len();
+    let past = past::History::list(hub, reading).await?;
+    let mut reads = past.entries(0..before.unwrap_or(u64::MAX)).await?;
+    let total = reads.total;
     let mut provisional = None;
     let mut history = Vec::with_capacity(total);
     let mut decisions = BTreeMap::new();
     let mut excluded = BTreeMap::new();
     let mut skipped = BTreeMap::new();
     let mut pending_tail = None;
-    let mut reads = index_reads(hub, &places, reading);
     reading.step("events read", 0, total).await;
-    while let Some(entry) = reads.next().await {
-        let entry = entry?;
+    while let Some(entry) = reads.next().await? {
         // Rebuilds must keep the place of a pending entry in their coverage:
         // it can commit while they prepare and must fence their decision.
         if defer_tail
-            && places.last() == Some(&entry.msg.place.seq)
+            && past.last() == Some(entry.msg.place.seq)
             && entry.can_defer()
             && !decisions.contains_key(&entry.msg.env.id)
         {
@@ -1936,10 +1960,11 @@ impl Picture {
     }
 
     // A more precise PR link can move a review and its comments even
-    // when no event was skipped. Retire obsolete parts in the same pass.
+    // when no event was skipped. Retire obsolete parts in the same pass, and the
+    // task that an edit without the pull request had made.
     // A late event can likewise leave a repository with no duration.
     fn retires(&self, kind: &str) -> bool {
-        self.last_excluded.is_some() || matches!(kind, "thread" | "timeline" | "usual")
+        self.last_excluded.is_some() || matches!(kind, "task" | "thread" | "timeline" | "usual")
     }
     fn withdraw(&mut self, key: String, kind: &str, old: &Value, excluded: Option<&Value>) {
         let folded = excluded
@@ -1996,7 +2021,11 @@ async fn newer_fold(hub: &dyn Hub, old: &Value, through: u64) -> Result<bool> {
     let Some(place) = old["folded"]["place"].as_u64().filter(|&p| p > through) else {
         return Ok(false);
     };
-    let known = hub.doc_get(&entry_key(place)).await?.is_some();
+    let known = hub.doc_get(&entry_key(place)).await?.is_some()
+        || past::Archive::new(hub, &Reading::default())
+            .find(place)
+            .await?
+            .is_some();
     if !known {
         tracing::warn!(place, "a document names an event that state does not have");
     }
@@ -2115,6 +2144,17 @@ impl Projector {
         }))
     }
 
+    /// State the hosts as `version` of `doc.state.host` has them, in place of v1.
+    pub fn stating_hosts(version: HostVersion) -> Self {
+        Self::default().with_hosts(version)
+    }
+
+    fn with_hosts(mut self, version: HostVersion) -> Self {
+        let inner = Arc::get_mut(&mut self.0).expect("a new projector is not shared");
+        inner.reading.hosts = version;
+        self
+    }
+
     // One snapshot for the operation, including its replay, publication and save.
     // Call with the picture lock held so an older read cannot replace a newer one.
     async fn limits(&self, hub: &dyn Hub, refresh: bool) -> Reading {
@@ -2162,12 +2202,15 @@ impl Projector {
     ) -> Result<()> {
         picture.days.refresh(reading.policy, hub.clock().now());
         picture.publish_summaries(reading.policy)?;
-        let added =
+        let mut added =
             if picture.usual_limits != Some((reading.policy.shown, reading.policy.usual_bytes)) {
                 picture.compare_usual(reading.policy)
             } else {
                 Vec::new()
             };
+        if !picture.hosts_compared {
+            added.extend(picture.compare_hosts(reading.hosts));
+        }
         publish(hub, picture, reading, delivering, cause).await?;
         for key in added {
             picture.docs.remove(&key);
@@ -2214,6 +2257,7 @@ impl Projector {
             && disposition(msg).is_none()
             && p.fleet.requests.late_source(&event).is_none()
             && !p.table.needs_discovery(&event)
+            && p.finds_comment(&event).is_none()
     }
 
     /// Handle an event that needs more than one fold before the service takes
@@ -2347,37 +2391,70 @@ impl Projector {
         {
             return Ok(Handled::Done);
         }
+        // One that comes again can have moved to a part, and then has no key to conflict
+        // with. What came after this picture is still in the index while this is the writer.
+        let archive = past::Archive::new(hub, reading);
+        let again = slot.as_ref().is_none_or(|p| msg.place.seq <= p.through);
+        let mut moved = if again {
+            archive.known(msg.place.seq).await?
+        } else {
+            None
+        };
         // Keep the time at which the hub took the event from the first write
         // on. State can handle a backlog long after that.
         let mut entry = json!({"message":msg.to_json(),"pending":true});
         if let Some(taken) = msg.accepted_at() {
             entry["at"] = json!(utc_stamp(taken));
         }
-        let created = match hub.doc_create(&key, entry).await {
-            Ok(_) => true,
-            Err(HubError::Conflict { .. }) => false,
-            Err(err) => return Err(err.into()),
+        let (mut created, mut saved) = (false, None);
+        if moved.is_none() {
+            created = match hub.doc_create(&key, entry).await {
+                Ok(_) => true,
+                Err(HubError::Conflict { .. }) => false,
+                Err(err) => return Err(err.into()),
+            };
+            saved = hub.doc_get(&key).await?;
+            if saved.is_none() {
+                // Another writer moved it after the conflict.
+                moved = archive.known(msg.place.seq).await?;
+            }
+        }
+        let writes = match slot.as_ref() {
+            Some(previous) => owns(hub, previous.writer).await?,
+            None => false,
         };
-        let saved = hub.doc_get(&key).await?.context("missing event")?;
-        ensure!(
-            *wire(&saved.value) == msg.to_json(),
-            "EVT place reused by a different event"
-        );
-        // An entry without it has the time of its index write, as on a replay.
-        let mut e = Event::new(
-            msg,
-            saved.value["at"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| utc_stamp(saved.created)),
-        );
-        if let Some(previous) = slot.as_ref()
-            && !owns(hub, previous.writer).await?
-        {
+        if !writes {
             *slot = None;
         }
+        // Another writer can have moved it before the key was made, or the last delete of
+        // one before this writer was still to come.
+        if (again || !writes) && saved.as_ref().is_some_and(|d| d.value["pending"] == true) {
+            moved = archive.known(msg.place.seq).await?;
+        }
+        let (known, at, pending, revision) = match (moved, saved) {
+            (Some(moved), _) => {
+                created = false;
+                (moved.msg.to_json(), moved.at, false, None)
+            }
+            (None, saved) => {
+                let saved = saved.context("missing event")?;
+                // An entry without it has the time of its index write, as on a replay.
+                let at = saved.value["at"].as_str().map(str::to_owned);
+                (
+                    wire(&saved.value).clone(),
+                    at.unwrap_or_else(|| utc_stamp(saved.created)),
+                    saved.value["pending"] == true,
+                    Some(saved.revision),
+                )
+            }
+        };
+        ensure!(
+            known == msg.to_json(),
+            "EVT place reused by a different event"
+        );
+        let mut e = Event::new(msg, at);
         let appends = |p: &Picture| match &p.pending_tail {
-            Some((seq, _)) => *seq == msg.place.seq && saved.value["pending"] == true,
+            Some((seq, _)) => *seq == msg.place.seq && pending,
             None => created,
         };
         let next = match slot.take() {
@@ -2408,14 +2485,17 @@ impl Projector {
         if unfit {
             rebuild::begin_epoch(hub, &reading.fold, &mut picture).await?;
         }
-        if saved.value["pending"] == true || retry.is_some() {
+        if pending || retry.is_some() {
             check_writer(hub, picture.writer).await?;
-            hub.doc_update(
-                &key,
-                json!({"message":msg.to_json(),"at":e.at,"retried_after":retry}),
-                saved.revision,
-            )
-            .await?;
+            let entry = json!({"message":msg.to_json(),"at":e.at,"retried_after":retry});
+            match revision {
+                Some(revision) => hub.doc_update(&key, entry, revision).await?,
+                // It has moved. From now on the index counts for it again.
+                None => {
+                    archive.again(msg.place.seq).await?;
+                    hub.doc_create(&key, entry).await?
+                }
+            };
         }
         // A successor can have scanned our pending entry while its
         // commit was in flight and restored the pre-delivery picture.
@@ -2446,7 +2526,7 @@ impl Projector {
         let mut guard = self.0.slot.lock().await;
         *guard = None;
         let reading = self.limits(hub, true).await;
-        rebuild::run(hub, req, ov, reading.policy).await
+        rebuild::run(hub, req, ov, &reading).await
     }
 }
 #[async_trait::async_trait]
@@ -2584,4 +2664,56 @@ async fn a_full_read_renders_a_task_once() {
     let whole = Projector::saving_as("another", 1_000);
     whole.load(hub.as_ref()).await.unwrap();
     assert_eq!(renders(&whole).await, 1);
+}
+
+// A comment whose creation state has seen is no guess, also once it is deleted.
+#[tokio::test]
+async fn a_late_edit_of_a_deleted_issue_comment_keeps_no_guess() {
+    let (bus, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let ctx = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let event = |seq: u64, kind: &str, id: u64| {
+        macro_rules! example {
+            ($name:literal) => {
+                include_str!(concat!(
+                    "../../../contracts/forge/evt.forge.comment.v1.examples/ok/",
+                    $name
+                ))
+            };
+        }
+        let text = match kind {
+            "comment-created" => example!("created-with-text.json"),
+            "comment-edited" => example!("edited-reply.json"),
+            _ => example!("deleted.json"),
+        };
+        let mut v: Value = serde_json::from_str(text).unwrap();
+        v["env"]["id"] = json!(format!("event-{seq}"));
+        v["env"]["about"] = json!({"repo":"demo","issue":17});
+        v["body"]["number"] = json!(17);
+        v["body"]["comment"] = json!(id);
+        let wire = serde_json::to_vec(&v).unwrap();
+        Message::decode(&wire, Place::new(EVENTS, seq)).unwrap()
+    };
+    let (created, edited, deleted) = ("comment-created", "comment-edited", "comment-deleted");
+    let p = Projector::default();
+    let mut seq = 0;
+    for (id, kinds, guesses) in [
+        (501, vec![created, deleted, edited, deleted, edited], 0),
+        // The creation comes last, and settles the guess.
+        (502, vec![edited, created, deleted, edited], 0),
+        (503, vec![deleted, created, deleted, edited], 0),
+        (504, vec![edited, edited], 1),
+    ] {
+        for kind in kinds {
+            seq += 1;
+            let handled = p.handle(&ctx, &event(seq, kind, id)).await;
+            assert_eq!(handled, Handled::Done, "{kind} {id}");
+        }
+        let slot = p.0.slot.lock().await;
+        let picture = slot.as_ref().unwrap();
+        assert_eq!(picture.guesses.len(), guesses, "{id}");
+        assert_eq!(picture.points.len(), guesses, "{id}");
+    }
 }

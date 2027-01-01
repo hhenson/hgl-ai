@@ -40,9 +40,9 @@ use crate::hub::{
     ExpectedTail, HOST_PREFIX, Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox,
     NoteTarget, Place, ReplyTarget, Result, Revision, Revisions, Seat, SendReceipt, StreamState,
     binding, bucket_made_again, check_durable, check_event_filters, check_inbox_filters,
-    check_limit, check_message_stream, check_name, control_inbox_filters, covers, event_step,
-    expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host, is_token,
-    matches, needs_host, reply_kind, stream_and_subject, unit_of,
+    check_limit, check_message_stream, check_name, check_reader, control_inbox_filters, covers,
+    event_step, expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host,
+    is_seat, is_token, matches, needs_host, reply_kind, stream_and_subject, unit_of,
 };
 use crate::testing::layout::DUPLICATE_WINDOW;
 use crate::way::is_late;
@@ -62,6 +62,48 @@ fn stream_of(subject: &str) -> Option<&'static str> {
         "note" => Some(NOTES),
         "req" | HOST_PREFIX => Some(REQUESTS),
         _ => None,
+    }
+}
+
+/// Whether a call can take a cut of this name: the forms of each `take_cut`.
+fn is_cut(name: &str) -> bool {
+    // A reply is named by the subject that its request is stored on. Neither
+    // [`MemoryHub::inject`] nor [`MemoryHub::unit`] checks its text, so a unit is any token
+    // and its rest any text, a colon included.
+    if let Some(of) = name.strip_prefix("reply.") {
+        return of.split_once('.').is_some_and(|(unit, _)| !unit.is_empty());
+    }
+    if let Some((point, of)) = name.split_once(':') {
+        return match point {
+            "ack" => of.split_once('/').is_some_and(|(stream, seq)| {
+                [EVENTS, NOTES, REQUESTS].contains(&stream)
+                    && seq
+                        .parse::<u64>()
+                        .is_ok_and(|n| n > 0 && n.to_string() == seq)
+            }),
+            "reader" => of.split_once('/').is_some_and(|(stream, consumer)| {
+                let parts = consumer.split_once('~');
+                parts.is_some_and(|(identity, durable)| {
+                    let identity = identity.replace('+', ".");
+                    check_reader(&identity, durable, stream).is_ok()
+                        && super::nats::consumer_name(&identity, durable) == consumer
+                })
+            }),
+            "stream" => {
+                let unit = of.strip_prefix("KV_doc_");
+                of == EVENTS || unit.is_some_and(is_token)
+            }
+            "newest" => check_under(of).is_ok(),
+            _ => false,
+        };
+    }
+    match name.split('.').next() {
+        Some("doc") => check_doc(name).is_ok(),
+        Some("note") => name
+            .strip_prefix("note.")
+            .is_some_and(|seat| is_seat(seat) || Seat::from_key(seat).is_ok()),
+        Some(kind @ ("evt" | "req")) => check_name(kind, name).is_ok(),
+        _ => false,
     }
 }
 
@@ -766,7 +808,13 @@ impl MemoryHub {
     /// `reader:EVT/state~state` fails a read of that durable's state.
     /// `stream:<stream>` is a read of [`Hub::stream_state`], as `stream:KV_doc_rules`, and
     /// `newest:<prefix>` one of a held set, as `newest:doc.state.task.`.
+    ///
+    /// # Panics
+    /// Where no call can take `name`: such a cut would interrupt nothing, and its test
+    /// would pass without its case. A case with no interruption makes no cut.
+    #[track_caller]
     pub fn cut(&self, name: &str, after: usize) {
+        assert!(is_cut(name), "no call takes a cut at {name:?}");
         self.lock().cuts.push((name.to_owned(), after));
     }
 
@@ -1803,7 +1851,9 @@ impl MemoryClient {
             )));
         };
         let subject = &target.subject;
-        if unit_of(&routed) != self.hub.unit_of(&self.identity).as_deref() {
+        // A subject that names no unit is a request to none, also for an identity of none.
+        let unit = unit_of(&routed);
+        if unit.is_none() || unit != self.hub.unit_of(&self.identity).as_deref() {
             return Err(State::denied(&self.identity, subject));
         }
         let kind = match routed.strip_prefix(&format!("{HOST_PREFIX}.")) {
@@ -3080,6 +3130,149 @@ mod tests {
         assert!(hub.stored().is_empty());
         assert!(matches!(ask().await, Ok(Answer::NoAnswer { .. })));
         assert_eq!(hub.stored().len(), 1);
+    }
+
+    /// Each name is taken by the call itself, once: the check lets through what the calls
+    /// form.
+    #[tokio::test]
+    async fn a_cut_has_the_name_of_a_point_that_a_call_takes() {
+        async fn cut_once<T: std::fmt::Debug>(
+            hub: &MemoryHub,
+            name: &str,
+            call: impl AsyncFn() -> Result<T>,
+        ) {
+            hub.cut(name, 0);
+            let cut = call().await;
+            let away = matches!(cut, Err(HubError::Unreachable { .. }));
+            assert!(away, "{name}: {cut:?}");
+            let next = call().await;
+            assert!(next.is_ok(), "{name}: {next:?}");
+        }
+        let (hub, _) = MemoryHub::scripted();
+        hub.grant("a", "note.>");
+        let a = hub.connect("a");
+        let filters = ["evt.a.x".into(), "note.desk".into()];
+        let mut inbox = a.consume("worker", &filters).await.unwrap();
+
+        let event = async || a.publish(Draft::new("evt.a.x", json!({})).id("e")).await;
+        cut_once(&hub, "evt.a.x", event).await;
+        let note = async || {
+            a.send_note("desk", Draft::new("note.note", json!({})))
+                .await
+        };
+        cut_once(&hub, "note.desk", note).await;
+        for _ in 0..2 {
+            let d = inbox.next().await.unwrap().unwrap();
+            let point = format!("ack:{}", d.place());
+            cut_once(&hub, &point, async || d.nak(Duration::ZERO).await).await;
+            let d = inbox.next().await.unwrap().unwrap();
+            assert_eq!(point, format!("ack:{}", d.place()));
+            cut_once(&hub, &point, async || d.ack().await).await;
+        }
+
+        let doc = "doc.a.b.c/d=e";
+        cut_once(&hub, doc, async || a.doc_create(doc, json!(1)).await).await;
+        let held = a.doc_hold("doc.a.b.").await.unwrap();
+        cut_once(&hub, "newest:doc.a.b.", async || held.newest().await).await;
+        for (name, of) in [("stream:EVT", "evt.a.x"), ("stream:KV_doc_a", doc)] {
+            cut_once(&hub, name, async || a.stream_state(of).await).await;
+        }
+        for (name, identity, stream) in [
+            ("reader:EVT/a~worker", "a", EVENTS),
+            ("reader:NOTE/pool+b~worker", "pool.b", NOTES),
+        ] {
+            let state = async || a.reader_state(identity, "worker", stream).await;
+            cut_once(&hub, name, state).await;
+        }
+
+        // A reply has the name of the subject that its request came on.
+        hub.unit("b!", "b", false);
+        hub.unit("c:d", "c", false);
+        for (who, subject, name) in [
+            ("a", "req.a.x.y", "reply.a.x.y"),
+            ("a", "_req.a.host-a.to.x.y", "reply.a.x.y"),
+            ("a", "req.a.x!", "reply.a.x!"),
+            ("a", "req.a.x:y", "reply.a.x:y"),
+            ("a", "_req.a.host-a", "reply.a."),
+            ("b", "req.b!.x", "reply.b!.x"),
+            ("c", "req.c:d.x", "reply.c:d.x"),
+        ] {
+            let (request, body) = asked(&hub, subject);
+            let unit = hub.connect(who);
+            let answer = async || unit.answer(&request, body.clone()).await;
+            cut_once(&hub, name, answer).await;
+            assert_eq!(hub.replies().last().unwrap().1.env.kind, name);
+        }
+    }
+
+    /// A request injected on `subject`, and the body of its reply.
+    fn asked(hub: &MemoryHub, subject: &str) -> (Message, Value) {
+        let id = format!("r{}", hub.stored().len());
+        let wire = json!({
+            "env": {"kind": "req.a.x.y", "id": id, "sender": "op", "v": 1,
+                    "time": "20261217T010203Z", "reply": format!("_reply.a.op.{id}")},
+            "body": {}
+        });
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        let place = hub.inject(subject, bytes.clone());
+        let request = Message::decode(&bytes, place).unwrap();
+        (request, json!({"id": id, "ok": true}))
+    }
+
+    /// Neither the subject nor the identity has a unit: that makes them no pair.
+    #[tokio::test]
+    async fn a_request_on_a_subject_of_no_unit_is_answered_by_nobody() {
+        let (hub, _) = MemoryHub::scripted();
+        for who in ["a", "pool.b"] {
+            for subject in ["req", "req.a", "req..x", "_req.a"] {
+                let (request, body) = asked(&hub, subject);
+                let answer = hub.connect(who).answer(&request, body).await;
+                assert!(denied(&answer), "{who} {subject}: {answer:?}");
+            }
+        }
+        assert!(hub.replies().is_empty());
+    }
+
+    #[test]
+    fn a_cut_that_no_call_can_take_is_refused_by_its_name() {
+        let hub = MemoryHub::scripted().0;
+        for name in [
+            "",
+            "none",
+            "note",
+            "evt.forge",
+            "evt.forge.>",
+            "evnt.forge.pr",
+            "doc.docs",
+            "doc.docs.a..b",
+            "doc.docs.",
+            "note.",
+            "note.Desk",
+            "note.worker.impl.demo",
+            "_INBOX.a.x",
+            "reply",
+            "reply.a",
+            "reply..x",
+            "put:doc.docs.a",
+            "ack:EVT",
+            "ack:EVT/x",
+            "ack:EVT/0",
+            "ack:EVT/01",
+            "ack:EVENTS/1",
+            "reader:REQ/state~state",
+            "reader:EVT/state",
+            "reader:EVT/pool.b~worker",
+            "stream:NOTE",
+            "stream:doc_rules",
+            "newest:doc.docs.a",
+            "newest:evt.forge.",
+        ] {
+            let cut = std::panic::AssertUnwindSafe(|| hub.cut(name, 0));
+            let why = std::panic::catch_unwind(cut).expect_err(name);
+            let why = why.downcast_ref::<String>().unwrap();
+            assert!(why.contains(&format!("{name:?}")), "{why}");
+        }
+        assert!(hub.lock().cuts.is_empty());
     }
 
     async fn note_for_desk() -> (MemoryHub, MemoryClient, Deliveries, Place) {
