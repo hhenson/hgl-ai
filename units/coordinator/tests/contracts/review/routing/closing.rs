@@ -1032,3 +1032,43 @@ async fn an_ended_task_settles_its_open_bind_once_the_document_can_be_read() {
     assert!(end["binds"].as_array().is_none_or(Vec::is_empty), "{end}");
     assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
 }
+
+#[tokio::test]
+async fn interrupted_reopen_does_not_repeat_completed_unrelated_ranges() {
+    use super::altered::{Altered, counted};
+    let (p, _, ctx, _) = setup_route(19, true, false).await;
+    play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+    play(&ctx, &issue(21, "issue-closed")).await;
+    assert!(ended(&ctx).await);
+    let opened = issue(30, "issue-opened");
+    let range = hgl_ai_coordinator::Tuning::default().history_reads as u64;
+    let mut other = issue(0, "issue-opened");
+    other.body["number"] = json!(99);
+    other.env.about.as_mut().unwrap().issue = Some(99);
+    for n in 0..(30 + 3 * range) {
+        other.env.id = format!("other-{n}");
+        if n % 2 == 0 {
+            let mut skipped = event("rules/evt.rules.changed.v1.examples/ok/set", 0);
+            skipped.env.id = other.env.id.clone();
+            inject(&p, &mut skipped);
+        } else {
+            inject(&p, &mut other);
+        }
+    }
+    let mut cut = ctx.clone();
+    cut.hub = Arc::new(Altered {
+        interrupt_after: Some(other.place.seq - 1),
+        ..Altered::new(&ctx)
+    });
+    let result = service().handle(&cut, &opened).await;
+    assert!(matches!(result, Handled::Stuck(_)), "{result:?}");
+    let (restart, calls) = counted(&ctx);
+    play(&restart, &opened).await;
+    assert!(!ended(&ctx).await);
+    let calls = calls.lock().unwrap();
+    let reads = calls
+        .iter()
+        .filter(|c| c.starts_with("event_next evt.forge.issue,"))
+        .count();
+    assert!(reads <= range as usize + 1, "{reads} reads after restart");
+}

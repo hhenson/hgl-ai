@@ -569,10 +569,15 @@ The index grows with history: [where old events live](docs/old-events.md) propos
 how to end that. Each entry
 keeps the time at which the hub took the event. An entry that an earlier
 version wrote keeps the time of its index write.
-The CLI applies timeline retention using the hub clock. Expired documents
-remain in storage because the kit has no delete operation. The rule
-`timeline_kept` counts from the task's end; without it a timeline expires as
-the task ends. `status REPO#N` then gives the line on the task and
+The closing row ends the timeline until the task reopens. The CLI hides
+expired timelines by the hub clock. On startup and event publication the
+writer removes expired parts by revision. A reader beside it omits those
+parts from its saved picture and leaves removal to the writer. Invalid
+rules suspend removal and give a `timeline retention` health warning.
+Reopening or extending retention restores the history from the event index.
+The rule `timeline_kept` counts
+from the task's end. With rules but no such setting it expires immediately.
+`status REPO#N` then gives the line on the task and
 says why its timeline is not shown (hgl-ai#3665). With `--json` that is an
 object with `task`, `timeline` (null) and `why`, in place of the rows.
 

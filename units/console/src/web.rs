@@ -89,7 +89,9 @@ async fn guard(State(app): State<Arc<App>>, mut request: Request, next: Next) ->
 
 /// One stream for each open page: all there is, then each change as it comes, and a beat
 /// where nothing changes. A slow page is given the last of several changes.
-async fn live(State(app): State<Arc<App>>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+async fn live<const SUMMARIES: bool>(
+    State(app): State<Arc<App>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let changes = app.feed.changes();
     let updates =
         futures::stream::unfold((app, changes, 0), |(app, mut changes, from)| async move {
@@ -99,7 +101,7 @@ async fn live(State(app): State<Arc<App>>) -> Sse<impl Stream<Item = Result<Even
                 let _ = tokio::time::timeout(beat, changes.changed()).await;
             }
             changes.borrow_and_update();
-            let (at, update) = app.feed.since(from, app.hub.clock().now());
+            let (at, update) = app.feed.update(from, app.hub.clock().now(), SUMMARIES);
             let event = Event::default().data(update.to_string());
             Some((Ok(event), (app, changes, at)))
         });
@@ -126,6 +128,14 @@ fn failed(e: &HubError) -> Response {
     };
     let why = single_line(&e.to_string(), 300);
     (status, Json(json!({ "why": why }))).into_response()
+}
+
+/// The same masked thread used to check search hits, including recent message bodies.
+async fn thread(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+    match app.feed.doc(&format!("doc.owner.thread.{id}")) {
+        Some(doc) => Json(doc).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn timeline(State(app): State<Arc<App>>, Path(key): Path<String>) -> Response {
@@ -167,17 +177,20 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/", file(html, include_str!("../web/index.html")))
         .route("/app.css", file(css, include_str!("../web/app.css")))
         .route("/app.js", file(js, include_str!("../web/app.js")))
+        .route("/live.js", file(js, include_str!("../web/live.js")))
         .route("/model.js", file(js, include_str!("../web/model.js")))
         .route("/chat.js", file(js, include_str!("../web/chat.js")))
         .route("/find.js", file(js, include_str!("../web/find.js")))
         .route("/drafts.js", file(js, include_str!("../web/drafts.js")))
         .route("/smooth.js", file(js, include_str!("../web/smooth.js")))
         .route("/tap.js", file(js, include_str!("../web/tap.js")))
-        .route("/api/live", get(live))
+        .route("/api/live", get(live::<false>))
+        .route("/api/live/v2", get(live::<true>))
         .route("/api/timeline/{key}", get(timeline))
         .route("/api/turns/{key}", get(turns))
         .route("/api/find", post(find::find))
         .route("/api/chat", post(chat::say))
+        .route("/api/threads/{id}", get(thread))
         .route("/api/threads/{id}/answer", post(answer::answer))
         .route("/api/ways", get(ways::past))
         .route("/api/ways/{id}", post(ways::change))
