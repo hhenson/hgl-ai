@@ -122,11 +122,11 @@ pub(super) async fn pairs(site: &Site, ask: &Message, wanted: For) -> Vec<String
 }
 
 /// One look of `site` at the accepted request for the build `id`.
-async fn look(site: &Site, id: &str) -> Result<bool> {
+pub(super) async fn look(site: &Site, id: &str) -> Result<bool> {
     site.worker.place_accepted(&site.h, &key(id)).await
 }
 
-async fn accept(site: &Site, ask: &Message) -> Result<String> {
+pub(super) async fn accept(site: &Site, ask: &Message) -> Result<String> {
     let reply = site.worker.request(site.h.clone(), ask).await?;
     Ok(reply.value.unwrap()["id"].as_str().unwrap().to_owned())
 }

@@ -39,6 +39,7 @@ checks and the compressed archive size ceiling.
 | `progress_per_minute` | 4 | nonnegative integer | ordinary progress events per rolling minute per build. First, step starts and final progress bypass the limit. |
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
 | `ready_ask` | `30s` | 1 s to 5 min | for the coordinator's choice of a Ready's host ([Placement](placement.md#placement)); the asker's own deadline ends it earlier |
+| `warm_wait` | `5m` | 0 s to 24 h | the longest expected wait on a host that has compiled an author's change before, for which its next build still goes there ([Placement](placement.md#an-authors-own-build)); 0: only where it starts at once. The host file alone sets it until `doc.rules.v2` has it. |
 | `kept_retry` | `30s` | 1 s to 1 h | between checks for missed task ends and retries to free checkouts that remote commands may still write |
 | `owner_retry` | `30s` | 1 s to 1 h | between two tries to take a queued build, or to state what it waits for, after the hub did not answer |
 | `build_limit` | `0s` | 0 s to 7 days | from taking a slot to the result, excluding time spent solely waiting for a place, step admission or a resource lock. Preparation, running steps, packing and cleanup count. Zero uses ten times the usual duration, with a 15 minute minimum. A change keeps the time already spent. |

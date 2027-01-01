@@ -528,7 +528,7 @@ impl Worker {
                                 let due=match fences {
                                     true=>r["ready_rebuild"]==true,
                                     false=>r["placing"].is_object()
-                                        || r["ready_placement"].is_string() && r["status"]=="queued",
+                                        || super::accepted::is_placed(r) && r["status"]=="queued",
                                 };
                                 if !due {continue}
                                 BTreeSet::from([doc.name])

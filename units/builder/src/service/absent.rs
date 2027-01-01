@@ -350,7 +350,7 @@ impl Worker {
         }
         let resolved = resolved(&row);
         let mut r = self.initial(hub, id, row["asked"].clone());
-        if !over && row["ready_placement"].is_string() {
+        if !over && accepted::is_placed(&row) {
             let request = &row["asked"]["request"];
             let choice = self
                 .choose_ready(hub, request, &resolved, For::Recovery)
@@ -360,7 +360,7 @@ impl Worker {
             }
             self.verify_ready(hub, &request["body"], &resolved, For::Recovery)
                 .await?;
-            r["ready_placement"] = choice["reason"].clone();
+            r[accepted::reason_key(&row)] = choice["reason"].clone();
         } else if !over {
             match self.takeover(hub, &row, None).await? {
                 None => return Ok(()),
@@ -376,8 +376,9 @@ impl Worker {
         }
         carry_attempt(hub, &row, &mut r, resolved, false);
         if over {
-            if row["ready_placement"].is_string() {
-                r["ready_placement"] = row["ready_placement"].clone();
+            if accepted::is_placed(&row) {
+                let key = accepted::reason_key(&row);
+                r[key] = row[key].clone();
             }
             let why = match by {
                 Some(by) => {

@@ -43,6 +43,11 @@ pub struct Waits {
     /// ends it earlier.
     #[serde(with = "text")]
     pub ready_ask: Duration,
+    /// The longest expected wait on the host that holds the compiled files of an author's
+    /// change, for which its next build still goes there.
+    /// setting: 300s | file | move: service policy #7614
+    #[serde(with = "text")]
+    pub warm_wait: Duration,
     /// Between two reads of this table.
     #[serde(with = "text")]
     pub reread: Duration,
@@ -130,6 +135,8 @@ impl Default for Waits {
             ready_placement: false,
             ready_mode: Default::default(),
             ready_ask: Duration::from_secs(30),
+            // About what compiling afresh costs.
+            warm_wait: Duration::from_secs(300),
             reread: Duration::from_secs(30),
             kept_retry: Duration::from_secs(30),
             owner_retry: Duration::from_secs(30),
@@ -221,6 +228,7 @@ impl Waits {
                 "keep_sweep" => &mut waits.keep_sweep,
                 "transfer_idle" => &mut waits.transfer_idle,
                 "ready_ask" => &mut waits.ready_ask,
+                "warm_wait" => &mut waits.warm_wait,
                 "reread" => &mut waits.reread,
                 "kept_retry" => &mut waits.kept_retry,
                 "owner_retry" => &mut waits.owner_retry,
@@ -324,6 +332,7 @@ impl Waits {
             }
         };
         within("ready_ask", self.ready_ask, 1, 300)?;
+        within("warm_wait", self.warm_wait, 0, 86400)?;
         within("reread", self.reread, 1, 3600)?;
         within("kept_retry", self.kept_retry, 1, 3600)?;
         within("owner_retry", self.owner_retry, 1, 3600)?;
@@ -666,6 +675,10 @@ mod tests {
             (
                 "[builder.waits]\nready_ask = '6m'\n",
                 "waits.ready_ask is not from 1s to 300s",
+            ),
+            (
+                "[builder.waits]\nwarm_wait = '25h'\n",
+                "waits.warm_wait is not from 0s to 86400s",
             ),
             (
                 "[builder.waits]\nfetch_main = '9s'\n",

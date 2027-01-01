@@ -1,5 +1,6 @@
 //! The original Ready stays in asked.request. Only the eligibility check
 //! sees a request narrowed to one candidate's actual platform and CPU.
+//! An author's own build goes the same way (`own.rs`).
 use super::*;
 use hgl_ai_kit::{Answer, State, Time};
 
@@ -97,22 +98,30 @@ fn only_windows(b: &Value) -> bool {
 }
 
 impl Worker {
-    /// Whether the coordinator chooses the host for the Ready that `request` asked for,
-    /// which `m` brings now or asks for again.
+    /// Whether the Ready or the author's own build that `request` asked for, which `m` brings
+    /// now or asks for again, gets the host with room.
     pub(in crate::service) async fn place_ready(
         &self,
         h: &dyn Hub,
         m: &Message,
         request: &Value,
     ) -> Result<bool> {
-        Ok(request["body"]["purpose"] == "ready"
-            && m.env.host.is_none()
-            && !only_windows(&request["body"])
-            && self.lane.cfg.waits.get().ready_placement
-            && !pinned(h, request).await?)
+        let b = &request["body"];
+        let ready = b["purpose"] == "ready";
+        if !(ready || superseded::author_asks(request))
+            || m.env.host.is_some()
+            || only_windows(b)
+            || !self.lane.cfg.waits.get().ready_placement
+            || pinned(h, request).await?
+        {
+            return Ok(false);
+        }
+        // An author can build a unit that no host has a recipe of yet, and tests that only the
+        // commit has. Such a build goes its former way.
+        Ok(ready || self.has_pair(h, b, For::Ask).await?)
     }
 
-    /// The builder and tester pairs that can serve the Ready `b` now.
+    /// The builder and tester pairs that can serve the Ready or the author's build `b` now.
     pub(in crate::service) async fn candidates(
         &self,
         h: &dyn Hub,
@@ -124,6 +133,10 @@ impl Worker {
         let now = alive::hub_now(h, &self.lane.cfg.host).await?;
         let (repo, unit) = (field(b, "repo")?, field(b, "unit")?);
         let checks = repo == crate::unit::HOME;
+        let tests = match b["purpose"] == "iterate" {
+            true => Some(self.tests(h, repo).await?),
+            false => None,
+        };
         // Whether another offered pair has a plan without a reserved name, also where its
         // host is away: a build that the checkout must refuse is no way around that.
         let mut clean = false;
@@ -183,6 +196,13 @@ impl Worker {
                 counts(h, "builder", host, Some(epoch)).await?,
                 counts(h, "tester", host, None).await?,
             ) {
+                let build = match &tests {
+                    None => build,
+                    Some(tests) => match tests.tighter(host, build) {
+                        Some(build) => build,
+                        None => continue,
+                    },
+                };
                 let pair = json!({"host":host,"platform":os,"build":build,"test":test});
                 let active = row.state == "active" && !tester_drains(h, host).await?;
                 found.push((active, reserved, pair));
@@ -209,7 +229,8 @@ impl Worker {
         Ok(!pairs.is_empty())
     }
 
-    /// Ask the coordinator which pair gets the Ready of `request`.
+    /// Ask the coordinator which pair gets the build of `request`. An author's own goes to a
+    /// host that has compiled the change before, if it starts soon there.
     pub(in crate::service) async fn choose_ready(
         &self,
         h: &dyn Hub,
@@ -220,6 +241,11 @@ impl Worker {
         let b = &request["body"];
         let candidates = self.candidates(h, b, resolved, wanted).await?;
         ensure!(!candidates.is_empty(), NO_PAIR);
+        if superseded::author_asks(request)
+            && let Some(choice) = self.warm(h, request, &candidates).await?
+        {
+            return Ok(choice);
+        }
         let mut body = json!({"candidates":candidates});
         if let Some(author) = request["env"]["sender"]
             .as_str()

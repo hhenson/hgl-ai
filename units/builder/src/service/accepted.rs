@@ -1,4 +1,4 @@
-//! A Ready that the coordinator places, or a retry of one. This service serves one request
+//! A Ready or an author's own build that the coordinator places, or a retry of one. This service serves one request
 //! at a time, and so does the coordinator, which may be waiting for an answer from here. So
 //! the request is accepted first: its build gets its record at once, queued at the builder
 //! that accepted it and marked `placing`. That record is what a stop, a status or another
@@ -12,6 +12,20 @@ pub(crate) fn is_unplaced(r: &Value) -> bool {
     r["placing"].is_object() && pending(r)
 }
 
+/// Where the record of a placed build says why it is on its host. The contract has
+/// `ready_placement` for a Ready alone, and its readers hold such a build to more.
+pub(super) fn reason_key(r: &Value) -> &'static str {
+    match r["purpose"] == "ready" {
+        true => "ready_placement",
+        false => "author_placement",
+    }
+}
+
+/// Whether the build `r` was placed by room.
+pub(super) fn is_placed(r: &Value) -> bool {
+    r[reason_key(r)].is_string()
+}
+
 /// The coordinator's own retry goes to active pairs only.
 fn wanted(r: &Value) -> For {
     match r["automatic_retry"] == true {
@@ -21,7 +35,7 @@ fn wanted(r: &Value) -> For {
 }
 
 impl Worker {
-    /// Accept the Ready `m`, or the retry `m` of the Ready `old`, and leave its placement to
+    /// Accept the request `m`, or the retry `m` of the build `old`, and leave its placement to
     /// [`Self::place_accepted`]. `None`: the coordinator does not place it.
     pub(super) async fn accept_ready(
         &self,
@@ -29,7 +43,11 @@ impl Worker {
         m: &Message,
         old: Option<&Value>,
     ) -> Result<Option<Reply>> {
-        if h.host().is_none() || old.unwrap_or(&m.body)["purpose"] != "ready" {
+        let by_room = match old {
+            Some(old) => old["purpose"] == "ready" || superseded::by_author(old),
+            None => m.body["purpose"] == "ready" || superseded::author_asks(&m.to_json()),
+        };
+        if h.host().is_none() || !by_room {
             return Ok(None);
         }
         let (id, asked) = match old {
@@ -43,6 +61,9 @@ impl Worker {
         let mut r = self.initial(h, &id, asked);
         if let Some(old) = old {
             repeats(&mut r, m, old);
+            if !old["asked_order"].is_null() {
+                r["asked_order"] = old["asked_order"].clone();
+            }
         }
         r["placing"] = json!({});
         // Those of this builder say nothing yet.
@@ -64,7 +85,7 @@ impl Worker {
             if ids::identity(&d.value) == own {
                 ensure!(request::same_ask(&d.value["asked"], &r["asked"]), IdTaken);
                 let placed = d.value["placing"].is_object()
-                    || d.value["ready_placement"].is_string()
+                    || is_placed(&d.value)
                     || d.value["host"] != self.lane.cfg.host;
                 return Ok(accepted(true).filter(|_| placed));
             }
@@ -80,10 +101,15 @@ impl Worker {
             if !self.placed_anew(h, old).await? {
                 return Ok(None);
             }
+            if let Some(by) = self.superseded(h, old).await? {
+                bail!(superseded::reason(&by));
+            }
             // A stop of the former build is none of a retry that somebody asks for.
             if let Some((reason, _)) = self.over(h, &r).await? {
                 bail!(reason);
             }
+        } else {
+            self.note_order(h, m, &mut r).await?;
         }
         // Known at once, so that the asker can tell of it.
         ensure!(
@@ -107,7 +133,9 @@ impl Worker {
                 }
             }
         });
-        Ok(accepted(repeated.await?))
+        let repeated = repeated.await?;
+        self.end_older(h, &r).await;
+        Ok(accepted(repeated))
     }
 
     /// Why nobody waits for the build `r` any more, and the cause that its record gives.
@@ -119,8 +147,19 @@ impl Worker {
         if let Some(reason) = cancel::reason(h, r).await? {
             return Ok(Some((reason, Some("ended"))));
         }
+        if let Some(by) = self.superseded(h, r).await? {
+            return Ok(Some((superseded::reason(&by), Some("ended"))));
+        }
         let over = self.task_over(h, r).await?;
         Ok(over.then(|| (absent::TASK_OVER.into(), Some("ended"))))
+    }
+
+    /// Name in `r`, which ends, the newer build of its author that takes its place.
+    async fn note_newer(&self, h: &dyn Hub, r: &mut Value) -> Result<()> {
+        if let Some(by) = self.superseded(h, r).await? {
+            r["superseded_by"] = by.into();
+        }
+        Ok(())
     }
 
     /// Place the accepted build of the record `name`. The builder that accepted it asks for a
@@ -134,10 +173,7 @@ impl Worker {
         let id = field(&d.value, "id")?.to_owned();
         if !d.value["placing"].is_object() {
             // Placed. This builder can have stopped or failed between the record and its start.
-            if d.value["host"] != here
-                || d.value["status"] != "queued"
-                || !d.value["ready_placement"].is_string()
-            {
+            if d.value["host"] != here || d.value["status"] != "queued" || !is_placed(&d.value) {
                 return Ok(true);
             }
             if !self.can_start(hub).await? {
@@ -161,6 +197,7 @@ impl Worker {
             if !self.acts_for(hub, &d.value).await? {
                 return Ok(false);
             }
+            self.note_newer(hub, &mut d.value).await?;
             not_run(hub, &mut d.value, &reason, cause);
             hub.doc_update(name, d.value, d.revision).await?;
             self.try_publish_ended(hub, &id).await?;
@@ -218,7 +255,8 @@ impl Worker {
                 next[k] = d.value[k].clone();
             }
         }
-        next["ready_placement"] = choice["reason"].clone();
+        let why = reason_key(&next);
+        next[why] = choice["reason"].clone();
         // The revision decides, also against a stop or if another choice came meanwhile.
         match hub.doc_update(name, next, d.revision).await {
             Ok(_) => {}
@@ -253,6 +291,7 @@ impl Worker {
                     Some(over) => over,
                     None => ("ended before a builder took it".into(), Some("ended")),
                 };
+                self.note_newer(h, &mut d.value).await?;
                 not_run(h, &mut d.value, &reason, cause);
                 match h.doc_update(&d.name, d.value, d.revision).await {
                     Ok(_) => {}
