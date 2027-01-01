@@ -232,6 +232,7 @@ One subject, one page. A change edits the page of its subject.
 - [Compile-only gates and kept packs](docs/compile-only.md)
 - [Grants and repository-built resources](docs/grants.md)
 - [Start, standby, handover and stop](docs/handover.md)
+- [Landed programs as inputs (proposal)](docs/landed-inputs.md)
 - [Test programs and packs](docs/packs.md)
 - [Placement: where a build runs](docs/placement.md)
 - [Ready builds and the comparison base](docs/ready.md)

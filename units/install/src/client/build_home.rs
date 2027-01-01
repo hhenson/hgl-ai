@@ -407,7 +407,7 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
             format!("{e:#}"),
             format!(
                 "put the whole Rust {SERIES} distribution in place of toolchain, see \
-                 packaging/v3-macos. Then stage the builder with its fingerprint"
+                 units/install/mac. Then stage the builder with its fingerprint"
             ),
         ),
     };

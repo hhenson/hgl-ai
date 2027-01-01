@@ -1,6 +1,7 @@
 //! The execution half of v2 service::Lane and execute_job. The caller owns
 //! publication. A tree is taken through its command, never a second clone.
 mod checkouts;
+pub(crate) use checkouts::warms_task;
 mod execute;
 mod fixed;
 mod prepare;
