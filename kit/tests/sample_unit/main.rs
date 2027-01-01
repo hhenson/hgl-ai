@@ -181,6 +181,16 @@ async fn reads_its_settings_answers_health_and_publishes_up() {
         health["checks"][1],
         json!({ "name": "greeting", "level": "ok", "detail": "set" })
     );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let limit = hgl_ai_kit::nofile::in_force().unwrap();
+        let detail = format!("at most {limit} open files");
+        let checks = health["checks"].as_array().unwrap();
+        assert_eq!(
+            checks.iter().find(|c| c["name"] == "open-files").unwrap(),
+            &json!({ "name": "open-files", "level": "ok", "detail": detail })
+        );
+    }
 
     // One instance at a time takes the unit's requests.
     running.stop().await.unwrap();
