@@ -57,8 +57,8 @@ struct State {
     // Time already spent eligible, saved across changes in group eligibility.
     paused: BTreeMap<(u64, usize), WaitTime>,
     waiter_dirty: bool,
-    /// What the other testers can read of the queue.
-    waits: Waits,
+    /// The longest waits in the ledger's file. None: not known, as after a failed write.
+    waits: Option<Waits>,
     peaks: Peaks,
     wakes: BTreeMap<u64, Wake>,
     /// The most that comes free with no step in the pool, once a watch showed it to be
@@ -1751,9 +1751,11 @@ impl Ledger {
         if state.waiter_dirty {
             publish(&self.path, !state.queue.is_empty())?;
         }
-        let waits = state.longest_waits(now);
+        let waits = Some(state.longest_waits(now));
         if waits != state.waits {
             state.waiter_dirty = true;
+            // A write that fails can leave a part, which equals no waits.
+            state.waits = None;
             std::fs::write(longest(&self.path), serde_json::to_vec(&waits)?)?;
             state.waits = waits;
         }
@@ -3433,6 +3435,44 @@ mod tests {
         old.retry_waiter();
         assert!(!old.state.lock().unwrap().waiter_dirty);
         assert_eq!(shown(&new)["waiting_steps"], 1);
+    }
+
+    /// The queue is then as it was before the failed write, but the file is not.
+    #[test]
+    fn a_failed_write_is_made_good_when_the_line_is_as_before() {
+        for recovers_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let [(old, _), (new, _)] = two_testers(dir.path());
+            let work = step("jobs=20\nmemory_per_job_mib=1024");
+            let client = |run| old.build().client(|| {}).for_run(run);
+            let ask = |c: &Client, index| c.admit_ready(index, "demo", &work).unwrap();
+            let (first, second) = (client("run-a"), client("run-b"));
+            let _held = ask(&first, 0).unwrap();
+            assert!(ask(&first, 1).is_none());
+            let before = shown(&new);
+            assert_eq!(before["waiting_steps"], 1);
+
+            let path = longest(&old.ledger.as_ref().unwrap().path);
+            let whole = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            assert!(ask(&second, 0).is_none());
+            let recover = || {
+                std::fs::remove_dir(&path).unwrap();
+                std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+                assert!(new.memory().is_err());
+            };
+            if recovers_first {
+                recover();
+                second.end_wait(0);
+            } else {
+                second.end_wait(0);
+                recover();
+                old.retry_waiter();
+            }
+            assert_eq!(shown(&new), before);
+            assert!(!old.state.lock().unwrap().waiter_dirty);
+        }
     }
 
     #[test]
