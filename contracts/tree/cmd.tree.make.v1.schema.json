@@ -91,7 +91,7 @@
               ]
             }
           ],
-          "description": "Added (card): the tree's one user: a turn (of a worker or a topic, by its seat and the turn's id), a build (the builder) or a test run (the tester). One at a time in each checkout; a second user of the same checkout is refused (`in-use`) while the first has it. Added (hgl-ai#8146): a reader, a turn that names `at`, is not refused for the user of the task's tree: it gets a tree of its own (`at`), with itself as that tree's one user."
+          "description": "Added (card): the tree's one user: a turn (of a worker or a topic, by its seat and the turn's id), a build (the builder) or a test run (the tester). One at a time in each checkout; a second user of the same checkout is refused (`in-use`) while the first has it. Added (hgl-ai#8146): a reader (a reviewer's or a topic's turn that names `at`) is not refused for the user of the task's tree: it gets a tree of its own (`at`), with itself as that tree's one user."
         },
         "task": {
           "type": "object",
@@ -528,7 +528,7 @@
                 "start",
                 "created_at"
               ],
-              "description": "v2 TaskFile, task.json (crates/proto/src/task_tree.rs). Left out: none. `seat` is v2's and not required: the tree is the task's."
+              "description": "v2 TaskFile, task.json (crates/proto/src/task_tree.rs). Left out: none. `seat` is v2's and not required: the tree is the task's. Added (hgl-ai#8146): for a reader's own tree (`request.at`) this is that tree's own record, never the writer's: `review` is true, `head`, `base`, `main` and `start` are `at`, and there is no `branch`."
             },
             "reused": {
               "type": "boolean",

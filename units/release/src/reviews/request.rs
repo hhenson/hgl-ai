@@ -4,6 +4,8 @@
 //! sent, so a stop between the two sends the same one. Only the coordinator's own answer
 //! spends its id.
 
+use std::sync::Arc;
+
 use anyhow::{Context as _, Result};
 use chrono::Duration;
 use hgl_ai_kit::{
@@ -15,7 +17,7 @@ use hgl_ai_kit::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{Found, Row, change, read, select};
+use super::{Found, Row, Rows, change, read, select};
 use crate::{
     ask::{self, Refused},
     issue::{self, Comment},
@@ -341,9 +343,10 @@ async fn prior(hub: &dyn Hub, of: &Follow<'_>, key: &str, request: &mut Request)
 pub async fn follow(hub: &dyn Hub, of: &Follow<'_>) -> Result<Followed> {
     let Found {
         key,
-        row: mut held,
+        row: held,
         revision,
-    } = select(hub, of.repo, Some(of.pr), &of.landing.commit).await?;
+    } = select(&Rows::direct(hub, of.repo), Some(of.pr), &of.landing.commit).await?;
+    let mut held = Arc::unwrap_or_clone(held);
     revision.context("the landing has no row")?;
     let row = async || {
         let row = read(hub, &key).await?;
