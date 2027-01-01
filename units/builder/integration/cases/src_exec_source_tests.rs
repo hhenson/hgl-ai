@@ -45,10 +45,14 @@ fn a_real_archive_is_extracted_and_installed() {
             fs::write(run.join("archive"), &bytes).unwrap();
             ok()
         }
-        _ => crate::exec::local::run_capped_piped(
+        _ => run_child(
+            crate::exec::launch::Launcher::unrecorded()
+                .start("source", &[run], &[])
+                .unwrap(),
             cmd,
             crate::cap::CapSpec::new(1 << 30).with_time(std::time::Duration::from_secs(60)),
-            log,
+            (log, run),
+            phase,
             &cancel,
         ),
     };

@@ -144,6 +144,27 @@ printf unfinished >&2"#,
     );
 }
 
+/// hgl-ai#8164: the stdout that is read as data holds nothing else.
+#[cfg(feature = "integration")]
+#[test]
+fn a_commands_data_is_its_stdout_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let [data, log] = ["data", "log"].map(|name| dir.path().join(name));
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "echo out; echo err >&2"]);
+    let launch = || Launcher::unrecorded().start("source", &[], &[]).unwrap();
+    let (spec, cancel) = (|| CapSpec::new(1 << 30), Cancel::default());
+    let run = launch().run_split(&cmd, spec(), &data, &log, &cancel);
+    assert_eq!((run.exit, run.error), (Some(0), None));
+    let read = |file: &Path| std::fs::read_to_string(file).unwrap();
+    assert_eq!(read(&data), "out\n");
+    assert!(read(&log).ends_with("err\n") && !read(&log).contains("out"));
+    let (run, answer) = launch().run_query(&cmd, spec(), &log, &cancel);
+    assert_eq!((run.exit, run.error), (Some(0), None));
+    assert_eq!(answer, "out\n");
+    assert!(read(&log).ends_with("err\nout\n"));
+}
+
 /// hgl-ai#3134
 #[cfg(feature = "integration")]
 #[test]

@@ -120,7 +120,7 @@ impl Producer<'_> {
             .unit_launcher()
             .context("missing resource launcher")?;
         // Each invocation searches for configuration from a fresh neutral cwd.
-        let invoke = |action: &str, args: &[&str]| -> Result<()> {
+        let invoke = |action: &str, args: &[&str]| -> Result<String> {
             let run = base.join(action);
             fs::create_dir_all(run.join("home"))?;
             let mut vars = fetch_env::base(&run);
@@ -137,12 +137,8 @@ impl Producer<'_> {
             let spec = crate::cap::CapSpec::new(recipe::DEFAULT_MEMCAP_GB << 30)
                 .with_address_limit(false)
                 .with_time(crate::config::parse_duration(recipe::DEFAULT_TIME).unwrap());
-            let result = launcher.start("fetch", &[&run, &cargo], &reads)?.run_piped(
-                &cmd,
-                spec,
-                log,
-                self.cancel,
-            );
+            let launch = launcher.start("fetch", &[&run, &cargo], &reads)?;
+            let (result, answer) = launch.run_query(&cmd, spec, log, self.cancel);
             ensure!(
                 result.exit == Some(0)
                     && result.error.is_none()
@@ -151,12 +147,11 @@ impl Producer<'_> {
                     && !result.unreachable,
                 "cargo {action} failed"
             );
-            Ok(())
+            Ok(answer)
         };
         // A member may have a stale sibling lock. Ask Cargo which manifest
         // owns the workspace before allowing fetch to contact a registry.
-        invoke("locate-project", &["--workspace", "--offline"])?;
-        let located = fs::read_to_string(log)?;
+        let located = invoke("locate-project", &["--workspace", "--offline"])?;
         let workspace = located.lines().find_map(|line| {
             serde_json::from_str::<serde_json::Value>(line)
                 .ok()
