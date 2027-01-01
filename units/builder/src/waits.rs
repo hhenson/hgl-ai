@@ -382,7 +382,7 @@ mod text {
 pub struct Shown {
     pub in_force: Waits,
     /// Last valid host table, independent of live rules and their effective values.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub(crate) host_file: Option<Waits>,
     /// Why the host file's table is not in force.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -133,10 +133,17 @@ struct Posted {
 /// With a bad table: the last good waits, which the hub still has from the builder before.
 pub(crate) async fn restore_waits(h: &dyn Hub, host: &str, waits: &Live) -> Result<()> {
     let last = h.doc_get(&waits_doc(host)).await?;
-    if let Some(baseline) = last
-        .and_then(|d| serde_json::from_value::<Posted>(d.value).ok())
-        .and_then(|last| last.shown.host_file)
-    {
+    if let Some(baseline) = last.and_then(|doc| {
+        // Before live overrides, the effective waits were the host-file baseline.
+        // New rows always distinguish a missing baseline with an explicit null.
+        let legacy = doc.value.get("host_file").is_none();
+        let last: Posted = serde_json::from_value(doc.value).ok()?;
+        if legacy {
+            Some(last.shown.in_force)
+        } else {
+            last.shown.host_file
+        }
+    }) {
         waits.restore(baseline);
     }
     Ok(())
@@ -898,6 +905,21 @@ mod tests {
         clock.set(clock.now() - chrono::Duration::hours(2));
         let (fourth, _) = claim(&h, OWNER).await.unwrap();
         assert!(Some(fourth) > marker.timestamp_nanos_opt());
+    }
+
+    #[tokio::test]
+    async fn effective_rules_without_a_host_baseline_are_not_restored() {
+        let (memory, _) = MemoryHub::scripted();
+        let h = memory.connect("builder");
+        let dir = tempfile::tempdir().unwrap();
+        let live = Live::of(dir.path().join("missing.toml"));
+        let mut last = Shown::default();
+        last.in_force.standby_return = std::time::Duration::from_secs(45);
+        post_waits(&h, "host-a", 1, &last).await.unwrap();
+
+        restore_waits(&h, "host-a", &live).await.unwrap();
+        assert_eq!(live.get(), crate::waits::Waits::default());
+        assert!(live.shown().host_file.is_none());
     }
 
     #[tokio::test]
