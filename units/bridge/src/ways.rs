@@ -656,7 +656,7 @@ pub(super) async fn tree_request(
 
 pub(super) struct Ways {
     bus: Bus,
-    /// Has the seats' lock files.
+    /// Has the locks of the seats.
     data: std::path::PathBuf,
     tree: Arc<dyn Adaptor>,
     shown: tuning::Shown,

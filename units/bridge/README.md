@@ -26,7 +26,7 @@ contracts in the program"), so an old and a new bridge on one host each read the
 own. It reads no contracts directory. The key `contracts`, which install still
 writes for an older bridge, is accepted and not read.
 
-At its start the bridge raises its own soft limit on open files to what the host allows (`src/nofile.rs`, hgl-ai#7576), since it holds a lock file for each worker in hand.
+At its start the bridge raises its own soft limit on open files to what the host allows (`src/nofile.rs`, hgl-ai#7576), since each turn that runs has pipes, connections and the lock file of its tree.
 Its first line on standard error names the limit in force, and says so where the raise failed; the service goes on.
 On macOS that is the kernel's own ceiling where the soft limit is higher.
 Every program that the bridge starts keeps the limit that the bridge was given.
@@ -97,8 +97,22 @@ program, and the tests with the files that they read.
 ## Two bridges of one host
 
 Both have the identity `bridge.HOST`, so the hub does not tell them apart. The lock
-file of a seat does (hgl-ai#4953): `DATA/seats/NAME.lock`, for a topic its control
-seat's.
+of a seat does (hgl-ai#4953), for a topic its control seat's. A worker that waits for a
+build or a review keeps it, since its inbox stays open. So the locks of all seats are
+bytes of one file, `DATA/bridge.seats`, which a bridge opens once (`src/lock.rs`,
+hgl-ai#8045):
+
+| Open lock files of a bridge | before | now |
+|---|---|---|
+| seats: `W` workers and `C` control seats, no turn | `W + C` | 1 |
+| trees: `T` turns whose command runs | `T` | `T` |
+| trees: workers that wait | 0 | 0 |
+
+A `follow` command or a claim that is being freed also has the file of its tree.
+A bridge from before that knows a seat by `DATA/seats/NAME.lock` alone. So a bridge looks
+at that file before it takes a seat, and one that leaves takes it for each seat that it
+keeps, before it lets `bridge.lock` go. Where it cannot, it keeps `bridge.lock` until its
+end.
 
 - Without the lock a bridge only reads the seat: it opens no inbox, recovers no turn, and
   writes and publishes nothing for it. It tries again at each beat, and looks then for
@@ -133,7 +147,8 @@ seat's.
 2. closes every inbox, returns the notes that no turn has, and ends its request service and
    its reports. A request that is under way has `[kit] stop_for`, and then goes back to the
    hub for the next bridge;
-3. lets go of each seat with no turn, and then of `bridge.lock`: the standby serves;
+3. lets go of each seat with no turn, takes the own lock file of each other one, and then
+   lets go of `bridge.lock`: the standby serves;
 4. keeps the lease and the lock of each seat with a turn. It answers the host's mailbox for
    these seats alone, follows their documents and serves the commands of their turns. It
    lets each go once the turn's end is published, and the next bridge takes it at its beat;

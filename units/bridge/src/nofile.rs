@@ -1,6 +1,6 @@
-//! This process's limit on open files (hgl-ai#7576). The bridge holds a lock file for each
-//! worker in hand, and pipes and connections for each turn that runs. The soft limit that a
-//! service gets, 256 from launchd, runs out long before the host's hard one.
+//! This process's limit on open files (hgl-ai#7576). The bridge has pipes, connections and a
+//! lock file for each turn that runs. The soft limit that a service gets, 256 from launchd,
+//! runs out long before the host's hard one.
 //!
 //! A hard limit is not always one that the kernel takes as a soft one: launchd states an
 //! infinite one, and macOS refuses more than its own ceiling. So the kernel is asked by
