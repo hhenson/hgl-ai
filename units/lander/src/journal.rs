@@ -554,6 +554,8 @@ pub(crate) use trains::{Admission, Cost, Red, Search, TrainGate, TrainJob, Train
 #[allow(unused_imports)]
 pub use trains::{Held, TrainStatus};
 mod gate;
+#[cfg(test)]
+pub(crate) use gate::unmet_tier;
 mod landed;
 mod renew;
 mod train;

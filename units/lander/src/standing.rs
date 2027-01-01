@@ -235,6 +235,9 @@ pub struct Standing {
     pub(crate) flow: Option<crate::flow::Flow>,
     join_failed: bool,
     rows: BTreeMap<usize, Row>,
+    /// A tier that is missing or too low, also where another reason has its line.
+    /// Only the local alarm reads it.
+    shortfall: Option<String>,
     /// In the order judged, for a caller that needs every item to hold.
     pub(crate) first: Option<anyhow::Error>,
     review: Option<Value>,
@@ -247,7 +250,7 @@ pub struct Standing {
 /// Classify the original proof before a join-only failure moves to line 9.
 /// A gate wait may mention an older build while its replacement is running.
 fn stale_proof(item: usize, error: &anyhow::Error) -> bool {
-    if error.is::<crate::contract_read::Rejected>() {
+    if error.is::<crate::contract_read::Rejected>() || error.is::<crate::tier::Shortfall>() {
         return true;
     }
     if !matches!(item, 2 | 3) {
@@ -283,8 +286,15 @@ impl Standing {
             Err(e) => e,
         };
         let stale = stale_proof(item, &e);
+        self.note_shortfall(&e, e.to_string());
         self.record_error(item, e, stale);
         None
+    }
+
+    fn note_shortfall(&mut self, e: &anyhow::Error, why: String) {
+        if e.is::<crate::tier::Shortfall>() {
+            self.shortfall.get_or_insert_with(|| line(&why));
+        }
     }
 
     fn record_error(&mut self, item: usize, e: anyhow::Error, stale: bool) {
@@ -342,7 +352,9 @@ impl Standing {
                     .is_some_and(|u| u.status == Status::Fails);
             self.join_failed |= join || veto;
             if join && !land {
-                let reason = on(9, format!("cannot join: {e}"));
+                let why = format!("cannot join: {e}");
+                self.note_shortfall(e, why.clone());
+                let reason = on(9, why);
                 self.record_error(9, reason, stale_proof(item, e));
             }
         }
@@ -444,6 +456,7 @@ impl Standing {
             .values()
             .find(|row| row.status == Status::Missing && row.stale)
             .map(|row| row.record.as_str())
+            .or(self.shortfall.as_deref())
     }
 
     pub fn holds(&self) -> bool {
