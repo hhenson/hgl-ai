@@ -1573,7 +1573,7 @@ impl Lane {
         );
         Ok(Some(dir))
     }
-    fn attempt_dir(&self, r: &Value) -> Result<Option<PathBuf>> {
+    pub(crate) fn attempt_dir(&self, r: &Value) -> Result<Option<PathBuf>> {
         let id = field(r, "id")?;
         let generation = r["claims"].as_array().map_or(0, Vec::len);
         let mut suffix = PathBuf::from(id);

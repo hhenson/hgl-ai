@@ -375,11 +375,48 @@ past their preparation. It keeps the file of each such run, `logs.live/<run>` be
   cannot read what was left, no test starts, no step that waits for its permit gets it, `health` says so, and it looks again
   each second. Where a command that was left may still run, the same holds until the host is
   restarted. The other runs stay queued, but a release without a step to run settles;
-- cannot stop them yet (hgl-ai#7289). `override end` of such a run is refused. A stop by
-  the lander or the end of its task ends it as not run, but only when its steps have ended,
-  and its output is removed after that, by the next start where this tester has ended;
+- has the old tester end them (hgl-ai#7289), as below. The output of a run whose task is over
+  is removed once that run is let go, by the next start where this tester has ended;
 - removes no scratch but that of the runs that it takes over, and mounts none. The next
   start that finds no such run does both.
+
+A `cancel` of the lander, `override end` and the end of a task reach such a run through
+`doc.tester.end.RUN`. The new tester writes it, and the old one watches for it from when it
+gives the work up. It then stops the steps, saves the run as not run and removes the document.
+`ending` in the run's own record is written first. It makes a result that is still being written
+fail. It also holds where the document is not written or the host goes away, and keeps a placed
+Ready from being built again. A start removes the documents of runs that are over.
+
+- `cancel` is answered once the end is on the hub. `override end` is answered once the run has ended: until then
+  the kit gives the request again, and other requests go on. A version from before hgl-ai#7289
+  does not watch, so there the answer comes when the steps have ended.
+- A result that was saved before stands, and `override end` is then refused.
+- If the old tester dies first, the new one ends the run, also where a pass was left on the
+  disk. A run that went back to the queue does not start.
+- All testers of a host share one lock for each task, `logs.live/.task-<digest>`, or for the
+  run where it has no task. A close decision, a new assignment, an end and the save of a result
+  take it. A close decision marks the runs as closed before the task. So
+  after any of these no step of the run starts and no pass is saved, also once the task is open
+  again. A step that waits for the memory of the host is in the way of no end.
+- An end holds the lock `logs.live/.launch-RUN` while it leaves the file `.end-RUN` and writes
+  to the hub. Until the hub has answered, no step of the run starts. Where the hub refuses the
+  write, the file goes and the run goes on. Where no answer comes, or the new tester dies, the
+  file stays. The next step then reads the run and, if that goes on, writes it anew, so that a
+  late write of the end is refused. Then it removes the file and starts.
+- A step that finds such an end when its cap has started gives the cap back. It asks for a new
+  one once the matter is settled, so none of this counts as time of the step.
+- `override end` is refused only where nothing of it is on the hub or can still get there. Until
+  that is known the kit gives the request again. `cancel` is neither
+  accepted nor refused until then, and comes again in the same way. Other requests go on. The
+  reason that the lander has saved keeps each further step from starting meanwhile.
+- Where the file cannot be written, the end of this run is not written to the hub, and the
+  caller is told. A close decision can have ended other runs of its task by then. It is given
+  again.
+- Where the document cannot be written, `cancel` is accepted all the same, and the new tester
+  or the next one tries again until the old one hears of it.
+- After it gave the work up, the old tester asks the hub before each step whether the run goes
+  on, and before the time of the step counts. While the hub is away, such a step waits. Steps
+  that run go on.
 
 The old tester keeps the lock to its end, as before, where one of these is so:
 
