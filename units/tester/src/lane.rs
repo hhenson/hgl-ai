@@ -114,7 +114,7 @@ pub struct Lane {
     pub live: Arc<Live>,
     /// What this host runs.
     pub(crate) here: Peer,
-    admission: Option<Arc<driver::admission::Host>>,
+    pub(crate) admission: Option<Arc<driver::admission::Host>>,
     step_times: Arc<Mutex<driver::times::StepTimes>>,
     // Those that this program was built with.
     contracts: Mutex<Contracts>,

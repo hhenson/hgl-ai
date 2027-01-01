@@ -301,6 +301,9 @@ pub struct Host {
     ledger: Option<Ledger>,
     #[cfg(test)]
     queued: std::sync::Condvar,
+    /// Told once a repair has written what was torn or due.
+    #[cfg(test)]
+    pub(crate) repaired: tokio::sync::Notify,
     #[cfg(feature = "integration")]
     pub(crate) blocked: tokio::sync::Notify,
 }
@@ -571,6 +574,8 @@ impl Host {
             ledger,
             #[cfg(test)]
             queued: Default::default(),
+            #[cfg(test)]
+            repaired: Default::default(),
             #[cfg(feature = "integration")]
             blocked: Default::default(),
         })
@@ -715,20 +720,17 @@ impl Host {
 
     /// Rewrite this pool's record if its last write failed (hgl-ai#1530 r23): a pool that
     /// tore the write of its last release and then went idle would otherwise leave its
-    /// peers stopped on that record until it reserved again. The lane calls this each
-    /// heartbeat. A write that fails again leaves the record as it was, read as no
-    /// capacity, and is tried again next time.
-    pub fn repair(&self) -> std::io::Result<()> {
+    /// peers stopped on that record until it reserved again. The service calls this each
+    /// second to the end of its last run (hgl-ai#8360). A write that fails again leaves the
+    /// record as it was, read as no capacity, and is tried again next time. It checks no
+    /// profiles: a failed check fences the pool for good, and each reservation makes it.
+    pub(crate) fn repair(&self) -> std::io::Result<()> {
         let Some(ledger) = &self.ledger else {
             return Ok(());
         };
         let mut state = self.state.lock().unwrap();
         let stale = ledger.stale.load(std::sync::atomic::Ordering::SeqCst);
-        #[cfg(target_os = "macos")]
-        let check_profiles = self.records.is_some();
-        #[cfg(not(target_os = "macos"))]
-        let check_profiles = false;
-        if !stale && !state.waiter_dirty && !check_profiles {
+        if !stale && !state.waiter_dirty {
             return Ok(());
         }
         let _gate = ledger.gate()?;
@@ -736,10 +738,29 @@ impl Host {
             ledger.publish_state(&state)?;
         }
         ledger.publish_waiter(&mut state)?;
-        if check_profiles {
-            self.free(&state, ORDINARY)?;
-        }
+        #[cfg(test)]
+        self.repaired.notify_one();
         Ok(())
+    }
+
+    /// A pool of 100 bytes with its record in `dir`.
+    #[cfg(test)]
+    pub(crate) fn scripted(dir: &std::path::Path) -> Arc<Self> {
+        let ledger = Ledger::open(dir).unwrap();
+        Self::with_ledger(100, || Ok(Capacity { bytes: 100 }), false, Some(ledger))
+    }
+
+    /// Reserve `bytes`, if they are free now.
+    #[cfg(all(test, unix))]
+    pub(crate) fn hold(self: &Arc<Self>, bytes: u64) -> Option<Permit> {
+        self.build().client(|| {}).take(bytes, false)
+    }
+
+    /// Have each write of this pool's record stop part way, or work again.
+    #[cfg(all(test, unix))]
+    pub(crate) fn fail_writes(&self, on: bool) {
+        let ledger = self.ledger.as_ref().unwrap();
+        ledger.fail_writes.store(on, Ordering::SeqCst);
     }
 
     fn now(&self, clock: impl FnOnce() -> Duration) -> Duration {
@@ -780,7 +801,7 @@ impl Host {
         }
     }
 
-    // The outgoing heartbeat stops before its last worker drains.
+    // Sooner than the next repair, for a build that waits.
     pub(super) fn retry_waiter(&self) {
         self.publish_dirty_waiter(&mut self.state.lock().unwrap());
     }
@@ -1422,10 +1443,10 @@ impl Drop for Permit {
         if let Some(ledger) = &self.host.ledger {
             // A release that is not written leaves the file saying more than this pool
             // holds (or nothing a reader can parse): the other pools admit less, never
-            // more, until this pool's next reservation rewrites it.
+            // more, until this pool's next reservation or repair rewrites it.
             let written = ledger.gate().and_then(|_gate| {
-                // A failed waiter update stays dirty. The outgoing heartbeat
-                // may already have stopped, so always publish the release.
+                // A failed waiter update stays dirty for the next repair. Always
+                // publish the release.
                 let waiter = ledger.publish_waiter(&mut state);
                 let charge = ledger.publish_state(&state);
                 if let Err(e) = waiter {
@@ -1466,7 +1487,7 @@ pub(crate) struct Ledger {
     // Only ledgers already present when we joined can hold up our queue.
     predecessors: Predecessors,
     /// The last write of this pool's count failed: its record may be torn or say more than
-    /// it holds. The next reservation rewrites it first (hgl-ai#1530 r23).
+    /// it holds. The next reservation or repair rewrites it (hgl-ai#1530 r23).
     stale: std::sync::atomic::AtomicBool,
     /// Scripted write failures: each rewrite writes only the first byte of the record
     /// and then fails, as a full disk can part way.
@@ -2777,7 +2798,7 @@ mod tests {
         let saved = std::fs::read(&json).unwrap();
         std::fs::write(&json, b"{").unwrap();
 
-        let err = incoming.repair().unwrap_err();
+        let err = repair_and_check(&incoming).unwrap_err();
         assert!(err.to_string().contains("InvalidData"));
         assert!(incoming.fence.get().is_none());
         assert!(peer.take(1, false).is_none());
@@ -2793,12 +2814,12 @@ mod tests {
             .unwrap();
         let mut verifier = shared_pool(dir.path());
         Arc::get_mut(&mut verifier).unwrap().records = Some(records.clone());
-        assert!(verifier.repair().is_err());
+        assert!(repair_and_check(&verifier).is_err());
         assert!(verifier.fence.get().unwrap().contains("60 bytes"));
         uncovered.remove().unwrap();
 
         std::fs::write(&json, saved).unwrap();
-        incoming.repair().unwrap();
+        repair_and_check(&incoming).unwrap();
         assert!(peer.take(1, false).is_none());
         let small = Need {
             small: true,
@@ -2820,7 +2841,7 @@ mod tests {
         assert!(try_small().is_none());
         record.remove().unwrap();
         drop(permit);
-        incoming.repair().unwrap();
+        repair_and_check(&incoming).unwrap();
         assert!(incoming.fence.get().is_none());
         assert!(try_small().is_some());
         assert!(peer.take(100, false).is_some());
@@ -2865,13 +2886,13 @@ mod tests {
         let json = dir.path().join("records").join(format!("{nonce}.json"));
         let saved = std::fs::read(&json).unwrap();
         std::fs::write(&json, b"{").unwrap();
-        let err = outgoing.repair().unwrap_err();
+        let err = repair_and_check(&outgoing).unwrap_err();
         assert!(err.to_string().contains("InvalidData"));
         assert!(err.to_string().contains("Restore"));
         assert!(old.take(1, false).is_none());
         assert!(outgoing.fence.get().is_none());
         std::fs::write(&json, saved).unwrap();
-        outgoing.repair().unwrap();
+        repair_and_check(&outgoing).unwrap();
         assert!(old.take(40, false).is_some());
         // Even a telemetry-only update can tear the details. No admission
         // until repair, but the live owner need not be restarted.
@@ -2884,7 +2905,7 @@ mod tests {
         std::fs::write(&usage, b"[").unwrap();
         assert!(new.take(1, false).is_none());
         assert!(incoming.fence.get().is_none());
-        outgoing.repair().unwrap();
+        repair_and_check(&outgoing).unwrap();
         assert!(new.take(1, false).is_none());
         drop(record);
         // Lost the pool owner before the worker, including its ledger.
@@ -3457,7 +3478,16 @@ mod tests {
     }
 
     fn shared_pool(dir: &std::path::Path) -> Arc<Host> {
-        test_pool(Ledger::open(dir).unwrap())
+        Host::scripted(dir)
+    }
+
+    /// A repair, and then the check of the profiles that each reservation makes.
+    #[cfg(target_os = "macos")]
+    fn repair_and_check(pool: &Host) -> std::io::Result<()> {
+        pool.repair()?;
+        let state = pool.state.lock().unwrap();
+        let _gate = pool.ledger.as_ref().unwrap().gate()?;
+        pool.free(&state, ORDINARY).map(drop)
     }
 
     fn test_pool(ledger: Ledger) -> Arc<Host> {
