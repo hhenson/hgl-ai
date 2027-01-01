@@ -29,6 +29,8 @@ const SETTLED: &str = "doc.coordinator.settled";
 /// document. The unit's own record too.
 const EARLY: &str = "doc.coordinator.early.";
 const PART: u64 = 1000;
+/// Documents to ask for at once where the hub cannot give a prefix in one read.
+const READS: usize = 16;
 const ROLE: &str = "triage";
 /// How each note's ID begins, so that no other note's end reads a document.
 const NOTE: &str = "triage-";
@@ -160,10 +162,8 @@ async fn settle(hub: &dyn Hub, repos: impl IntoIterator<Item = String>) -> Resul
     let (mut list, revision) = settled(hub).await?;
     let before = list.len();
     for repo in repos {
-        for key in hub.doc_keys(&early_prefix(&repo)?).await? {
-            if let Some(doc) = hub.doc_get(&key).await? {
-                hub.doc_delete(&key, doc.revision).await?;
-            }
+        for doc in hub.doc_list(&early_prefix(&repo)?, READS).await? {
+            hub.doc_delete(&doc.name, doc.revision).await?;
         }
         list.insert(repo);
     }
@@ -265,10 +265,8 @@ impl Passes {
 
     async fn all(hub: &dyn Hub) -> Result<Vec<(Self, Revision)>> {
         let mut all = Vec::new();
-        for key in hub.doc_keys(DOCS).await? {
-            if let Some(doc) = hub.doc_get(&key).await? {
-                all.push((Self::decode(&key, doc.value)?, doc.revision));
-            }
+        for doc in hub.doc_list(DOCS, READS).await? {
+            all.push((Self::decode(&doc.name, doc.value)?, doc.revision));
         }
         Ok(all)
     }
@@ -399,13 +397,11 @@ impl Handling<'_> {
                 continue;
             }
             let mut new = BTreeSet::new();
-            for key in hub.doc_keys(&early_prefix(&repo)?).await? {
-                if let Some(doc) = hub.doc_get(&key).await? {
-                    let kept: Early = serde_json::from_value(doc.value)?;
-                    // Stamps of one form, as above.
-                    let kept = kept.into_iter().filter(|(_, made)| *made >= at);
-                    new.extend(kept.map(|(issue, _)| issue));
-                }
+            for doc in hub.doc_list(&early_prefix(&repo)?, READS).await? {
+                let kept: Early = serde_json::from_value(doc.value)?;
+                // Stamps of one form, as above.
+                let kept = kept.into_iter().filter(|(_, made)| *made >= at);
+                new.extend(kept.map(|(issue, _)| issue));
             }
             late.insert(repo, new);
         }

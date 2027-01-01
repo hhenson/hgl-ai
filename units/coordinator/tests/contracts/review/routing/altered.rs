@@ -30,6 +30,8 @@ pub(super) struct Altered {
     pub reads: Arc<Mutex<(usize, usize)>>,
     // The same for reads of a document.
     pub gets: Arc<Mutex<(usize, usize)>>,
+    // The hub gives a prefix in one read, and not document by document.
+    pub batch: bool,
     // Told each time a reader of this document's watch has all there is and
     // waits for more.
     pub idle: Option<(&'static str, Arc<tokio::sync::Notify>)>,
@@ -51,6 +53,7 @@ impl Altered {
             kept: Mutex::new(None),
             reads: Default::default(),
             gets: Default::default(),
+            batch: false,
             idle: None,
             calls: Default::default(),
         }
@@ -429,6 +432,25 @@ impl hgl_ai_kit::Hub for Altered {
         self.call("doc_hold", prefix);
         self.meet(prefix, &Value::Null).await;
         self.hub.doc_hold(prefix).await
+    }
+    async fn doc_list(
+        &self,
+        prefix: &str,
+        reads: usize,
+    ) -> hgl_ai_kit::hub::Result<Vec<hgl_ai_kit::Doc>> {
+        use futures::{StreamExt, TryStreamExt};
+        self.call("doc_list", prefix);
+        if self.batch {
+            return self.hub.doc_list(prefix, reads).await;
+        }
+        futures::stream::iter(self.doc_keys(prefix).await?)
+            .map(|name| async move {
+                let doc = self.doc_get(&name).await?;
+                doc.ok_or_else(|| hgl_ai_kit::HubError::Invalid(format!("{name} moved")))
+            })
+            .buffered(reads)
+            .try_collect()
+            .await
     }
     async fn doc_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<Vec<String>> {
         self.call("doc_keys", prefix);

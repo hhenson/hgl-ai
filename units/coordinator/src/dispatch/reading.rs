@@ -201,12 +201,13 @@ async fn archived(
     reads: usize,
     open: Option<&BTreeSet<Task>>,
 ) -> Result<Vec<Arc<Row>>> {
-    let keys = match open {
-        Some(tasks) => tasks.iter().map(Row::key).collect(),
-        None => hub.doc_keys("doc.coordinator.task.").await?,
+    let docs = match open {
+        // The prefix also holds every task that ended, so only these are read.
+        Some(tasks) => documents(hub, tasks.iter().map(Row::key).collect(), reads).await?,
+        None => hub.doc_list("doc.coordinator.task.", reads).await?,
     };
     let mut rows = Vec::new();
-    for doc in documents(hub, keys, reads).await? {
+    for doc in docs {
         let archive: Archive = crate::evidence::decode(hub, doc.value).await?;
         ensure!(
             Row::key(&archive.row.task) == doc.name,
@@ -855,6 +856,24 @@ mod tests {
         j.save(&own, rev).await.unwrap();
         assert_eq!(issues().await, [8, 9]);
         assert!(reading.row(&own, &task(7)).await.unwrap().work.ended);
+    }
+
+    /// A listing for a legacy pool gives every row, or none if one is not as its key says.
+    #[tokio::test]
+    async fn a_listing_with_a_row_under_another_key_is_refused() {
+        let (_hub, _, [_, own], _) = read().await;
+        let archive = async |at: u64, of: u64| {
+            let doc = json!({"revision":1,"row":Row::new(&task(of))});
+            own.doc_create(&Row::key(&task(at)), doc).await.unwrap();
+        };
+        archive(8, 8).await;
+        archive(9, 9).await;
+        let rows = archived(&own, 2, None).await.unwrap();
+        let issues: Vec<_> = rows.iter().map(|r| r.task.issue).collect();
+        assert_eq!(issues, [8, 9]);
+        archive(10, 11).await;
+        let refused = archived(&own, 2, None).await.err().unwrap();
+        assert_eq!(refused.to_string(), "wrong archived task");
     }
 
     #[tokio::test]

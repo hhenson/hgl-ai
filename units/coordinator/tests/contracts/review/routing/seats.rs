@@ -338,11 +338,16 @@ async fn a_repeated_statement_wakes_a_task_that_waits_for_the_seat() {
     assert!(answering.findings().is_empty());
 }
 
-/// Migrating a legacy pool reads its archives concurrently.
+/// Migrating a legacy pool lists its archives once. A hub without batch reads gives them
+/// concurrently.
 #[tokio::test]
-async fn the_rows_are_read_side_by_side() {
+async fn the_rows_are_read_in_one_list_or_side_by_side() {
     // As many as the host file allows, or the default of 64.
-    for (tuning, allowed) in [("document_reads = 3", 3..=3), ("", 40..=64)] {
+    for (batch, tuning, allowed) in [
+        (false, "document_reads = 3", 3..=3),
+        (false, "", 40..=64),
+        (true, "", 1..=39),
+    ] {
         let file = HostFile::new(&format!("document-reads-{}", allowed.end()));
         file.set(tuning);
         let (p, unit, ctx, m) = setup_route(14, false, false).await;
@@ -360,14 +365,25 @@ async fn the_rows_are_read_side_by_side() {
             let key = format!("doc.coordinator.task.demo.{issue}");
             own.doc_create(&key, doc).await.unwrap();
         }
-        let altered = Altered::new(&ctx);
-        let gets = altered.gets.clone();
+        let mut altered = Altered::new(&ctx);
+        altered.batch = batch;
+        let (gets, calls) = (altered.gets.clone(), altered.calls.clone());
         let mut side = ctx.clone();
         side.hub = Arc::new(altered);
         let d = file.start(service());
         assert_eq!(d.handle(&side, &m).await, Handled::Done);
         let most = gets.lock().unwrap().1;
         assert!(allowed.contains(&most), "{most}");
+        let calls = std::mem::take(&mut *calls.lock().unwrap());
+        let lists = calls
+            .iter()
+            .filter(|c| *c == "doc_list doc.coordinator.task.");
+        assert_eq!(lists.count(), 1);
+        let apart = (100..140).filter(|issue| {
+            let get = format!("doc_get doc.coordinator.task.demo.{issue}");
+            calls.contains(&get)
+        });
+        assert_eq!(apart.count(), if batch { 0 } else { 40 });
         assert!(answering.findings().is_empty());
     }
 }
