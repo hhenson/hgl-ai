@@ -1,6 +1,5 @@
 use super::Mark::{Fresh, Proved, Rejected};
 use super::*;
-use crate::slots::retired;
 use Health::{Bad, Good, Unknown};
 use Selection::{Active, Failed, Starting, Switching};
 use Service::{Runs, Stopped, Stopping};
@@ -130,10 +129,13 @@ impl World {
         };
         let slot = *slot;
         if !self.health(slot) {
+            if failed.is_empty() {
+                after(format!("bad health of {slot:?}"), self);
+            }
             for step in failed {
                 self.step(step);
+                after(format!("bad health of {slot:?}, {step:?}"), self);
             }
-            after(format!("bad health of {slot:?}"), self);
             return false;
         }
         after(format!("good health of {slot:?}"), self);
@@ -148,16 +150,12 @@ impl World {
         self.play(plan, |_, _| ())
     }
 
-    /// Windows starts what boots, and a slot that the journal retired ends by itself. But one
-    /// that did not fail serves where the slot in charge does not start.
+    /// Windows starts what boots, whatever the journal says: no worker reads it at its start
+    /// (hgl-ai#7355).
     fn reboot(&mut self) {
-        let journal = self.seen.journal.unwrap();
-        let text = journal.text().unwrap();
-        let starts = |found: &Found| found.boots && found.release.is_some();
-        let alone = matches!(journal, Active(slot) if !starts(self.seen.at(slot)));
         for at in [A, B] {
             let found = self.slot(at);
-            let runs = starts(found) && (alone || !retired(at, Some(&text)));
+            let runs = found.boots && found.release.is_some();
             found.service = if runs { Runs } else { Stopped };
             found.health = Unknown;
         }
@@ -204,8 +202,10 @@ fn states(world: &World, plan: &Plan) -> Vec<(String, World)> {
 
 /// `stands_in`: the failure of the slot is written down, as the other one can stand in.
 fn asks(slot: Slot, stands_in: bool) -> Option<Ask> {
-    let failed = stands_in.then_some(Journal(Failed(slot)));
-    let failed = failed.into_iter().collect();
+    let failed = match stands_in {
+        true => vec![Boots(slot, false), Journal(Failed(slot))],
+        false => vec![],
+    };
     Some(Ask { slot, failed })
 }
 
@@ -509,7 +509,8 @@ fn fails_in_the_switch(start: &Seen, plan: &Plan, bad: &'static str, want: &Seen
             world.seen.b.health = health;
             let plan = mend(&world.seen).unwrap();
             if health == Bad {
-                assert_eq!(plan.steps[0], Journal(Failed(B)), "{cut}");
+                let want = [Boots(B, false), Journal(Failed(B))];
+                assert_eq!(plan.steps[..2], want, "{cut}");
             } else {
                 assert_eq!(
                     (&plan.steps[..], &plan.asks),

@@ -473,6 +473,31 @@ fn only_one_checked_receipt_can_leave_a_successful_turn() {
     names(&r, "missing review receipt", &[&again(&req)]);
 }
 
+/// hgl-ai#8336: the coordinator gives the reviewer its note again once that is over.
+#[test]
+fn a_reviewer_is_blocked_only_with_what_it_waits_for() {
+    let f = Fixture::reviewer();
+    let req = f.review("review", "clean");
+    fs::remove_file(f.root.join("receipt")).unwrap();
+    fs::write(
+        f.root.join("before"),
+        "if hgl-ai note send --kind blocked --body Waits. >bad 2>&1; then exit 1; fi\n\
+         hgl-ai note send --kind blocked --waits-for other#7 --body Waits. >ack\n",
+    )
+    .unwrap();
+    let r = f.turn(&req);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let blocked = find(&r, "evt.roles.blocked").unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(
+        blocked["body"]["waits_for"],
+        json!([{"issue":{"repo":"other","issue":7}}])
+    );
+    assert_eq!(
+        blocked["about"], req["notes"][0]["note"]["env"]["about"],
+        "{r}"
+    );
+}
+
 #[test]
 fn reviewer_cannot_grant_the_task_as_its_session_or_publish_after_a_lost_release() {
     let f = Fixture::reviewer();

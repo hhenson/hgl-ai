@@ -404,8 +404,16 @@ test("main is tested up to a commit, so many landings ago", () => {
   assert.equal(further([{ head, units: ["a", "b", "c", "d"] }]).further, "1 for 4 units");
   assert.equal(further([]).further, "");
 
-  const newest = (state, at = head) => model.mainTests([{ repo: "demo", tested: [], newest: { head: at, state, of: ran.slice(0, 1) } }])[0].newest;
-  assert.deepEqual(newest("failed"), { mark: "bad", head, says: "0123456789ab failed", of: ["cli on macos-arm64"] });
+  const batch = (state, at = head, missing = []) => ({ head: at, state, of: ran.slice(0, 1), missing });
+  const last = (...newest) => model.mainTests([{ repo: "demo", tested: [], newest }])[0].newest;
+  const newest = (...of) => last(batch(...of))[0];
+  assert.deepEqual(newest("failed"), { mark: "bad", head, says: "0123456789ab failed", of: ["cli on macos-arm64"], missing: [], lacks: "" });
+  const lacking = newest("incomplete", head, ran.slice(1, 3));
+  assert.deepEqual([lacking.mark, lacking.says, lacking.missing, lacking.lacks], ["warn", "0123456789ab is not complete", ["cli, kit on linux-x86_64"], "no record of cli, kit on linux-x86_64"]);
+  assert.equal(newest("unknown").says, "0123456789ab does not say what it should hold");
+  // Two of one second: neither hides the other.
+  assert.deepEqual(last(batch("passed"), batch("failed")).map((n) => n.mark), ["good", "bad"]);
+  assert.deepEqual(model.mainTests([{ repo: "demo", tested: [] }])[0].newest, []);
   assert.equal(newest("running").mark, "work");
   assert.equal(newest("not-run", null).says, "A run of several commits gave no whole result");
   assert.deepEqual(model.mainTests(null), []);

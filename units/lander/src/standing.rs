@@ -3,12 +3,15 @@
 use crate::{
     evidence::WriterConflict,
     git::full_head,
+    history::View,
     journal::GateUnit,
     judgement::{self, Judgement, Line, Need, Needed, Told},
     overrides::is_plain,
     queue::LandAsk,
     redact::redact,
+    risk::At,
 };
+use hgl_ai_kit::Hub;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -241,6 +244,32 @@ struct Row {
     lacked: Option<String>,
 }
 
+/// The least tier of a change whose label is missing or below it, with what it rests on.
+#[derive(Debug, Clone)]
+pub(crate) struct Minimum {
+    pub tier: u8,
+    /// What the change was compared with: for a later train member no published `main`.
+    pub main: String,
+    pub risk: At,
+}
+
+impl Minimum {
+    /// Nothing about the change came up to `tail`, and the risk document is still the one
+    /// judged. That can change without an event. `view` ends where the judgement did.
+    pub(crate) async fn stands(
+        &self,
+        hub: &dyn Hub,
+        view: &mut View,
+        tail: u64,
+    ) -> anyhow::Result<bool> {
+        if view.extend(hub, tail).await? {
+            return Ok(false);
+        }
+        self.risk.verify(hub).await?;
+        Ok(true)
+    }
+}
+
 /// What the review stopped on, as data. The last one counts.
 enum Against {
     Chain(String),
@@ -253,6 +282,7 @@ pub struct Standing {
     /// The risk document that the labels are of.
     pub(crate) risk_at: Option<hgl_ai_kit::hub::Revision>,
     pub(crate) flow: Option<crate::flow::Flow>,
+    pub(crate) minimum: Option<Minimum>,
     join_failed: bool,
     rows: BTreeMap<usize, Row>,
     /// A tier that is missing or too low, also where another reason has its line.
@@ -545,6 +575,9 @@ impl Standing {
             Some(Against::Writers(wrote)) => Some(wrote.clone()),
             _ => None,
         };
+        // The contract gives it for this head on the `main` that the status names.
+        let minimum = self.minimum.as_ref();
+        let minimum = minimum.filter(|minimum| main == Some(minimum.main.as_str()));
         Judgement::new(
             head.into(),
             main.map(str::to_owned),
@@ -552,6 +585,7 @@ impl Standing {
             std::array::from_fn(|i| self.judged(i + 1)),
             batch,
             self.gone,
+            minimum.map(|minimum| minimum.tier),
         )
     }
 
@@ -630,6 +664,28 @@ mod tests {
         assert!(standing.train_recheck_pending());
         standing.take::<()>(1, Err(fails(1, "required release list is missing")));
         assert!(!standing.train_recheck_pending());
+    }
+
+    #[test]
+    fn a_minimum_tier_is_told_only_on_the_main_that_it_was_judged_on() -> anyhow::Result<()> {
+        let (ask, staged) = crate::plan::tests::staged_ask()?;
+        let mut standing = Standing::default();
+        let on = |standing: &Standing, main: Option<&str>| {
+            let body = standing.status(&ask, main, &[], (1, 1));
+            assert!(crate::schema::accepts("evt.lander.status.v1", &body));
+            body.get("minimum_tier").cloned()
+        };
+        assert_eq!(on(&standing, Some(&staged.main)), None);
+        standing.minimum = Some(Minimum {
+            tier: 3,
+            main: staged.main.clone(),
+            risk: At::with_closing_issue(),
+        });
+        assert_eq!(on(&standing, Some(&staged.main)), Some(json!(3)));
+        // Of a later train member, or of a `main` that has moved.
+        assert_eq!(on(&standing, Some(&staged.merge)), None);
+        assert_eq!(on(&standing, None), None);
+        Ok(())
     }
 
     /// Each name of the greatest length.

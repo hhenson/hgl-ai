@@ -396,6 +396,7 @@ impl Fleet {
                 .ended_asks
                 .extend(tasks::ended_ask(e).map(str::to_owned)),
             "evt.tester.run" if b["event"] == "started" => self.requests.started(e),
+            "evt.tester.run" if b["event"] == "ended" => self.requests.finished(e),
             "evt.builder.not_run"
             | "evt.tester.not_run"
             | "evt.builder.built"

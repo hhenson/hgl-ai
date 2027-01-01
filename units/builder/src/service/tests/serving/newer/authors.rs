@@ -256,7 +256,7 @@ async fn a_start_ends_a_build_with_the_reason_that_the_operator_left() {
         let h = site.h.as_ref();
         assert!(site.worker.wish_end(h, OLD, "hand in").await.unwrap());
         // A builder that asks for the same end leaves the reason.
-        site.worker.ask_end(h, OLD).await.unwrap();
+        site.worker.ask_end(h, OLD, None).await.unwrap();
         site.worker.reconcile_runs(site.h.clone()).await.unwrap();
         let row = site.ended(OLD).await;
         let reason = "ended by the operator: hand in";

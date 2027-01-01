@@ -22,6 +22,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex},
 };
+mod fixed;
 mod outputs;
 mod packages;
 mod record;
@@ -143,6 +144,7 @@ impl Builder {
     fn check(&self, m: &Message) -> Result<()> {
         let id = match m.env.kind.as_str() {
             "evt.coordinator.decision" => "evt.coordinator.decision.v2".into(),
+            "req.builder.run" if m.env.v == 4 => "req.builder.run.v4".into(),
             "req.builder.run" if m.env.v == 3 => "req.builder.run.v3".into(),
             "req.builder.run" | "req.builder.again" => format!("{}.v2", m.env.kind),
             "req.builder.override" => format!("override.builder.v{}", m.env.v),
@@ -223,11 +225,7 @@ impl Unit for Builder {
         if let Err(e) = self.check(m) {
             return Reply::refused(e.to_string());
         }
-        if matches!(
-            m.env.kind.as_str(),
-            "req.builder.artifact" | "req.builder.gate"
-        ) && m.env.reply.is_some()
-        {
+        if deferred_request(m) && m.env.reply.is_some() {
             // Serve through answer(), where a hub fault can leave the delivery unsettled.
             return Reply::accepted();
         }
@@ -242,28 +240,19 @@ impl Unit for Builder {
         m: &Message,
         reply: Reply,
     ) -> hgl_ai_kit::hub::Result<bool> {
-        let reply = if matches!(
-            m.env.kind.as_str(),
-            "req.builder.artifact" | "req.builder.gate"
-        ) && reply.state == hgl_ai_kit::State::Accepted
-        {
+        let reply = if deferred_request(m) && reply.state == hgl_ai_kit::State::Accepted {
             match self.jobs.request(ctx.hub.clone(), m).await {
                 Ok(reply) => reply,
-                Err(error) if is_away(&error) => return Ok(false),
+                Err(error) if is_away(&error) || error.is::<fixed::Verifying>() => {
+                    return Ok(false);
+                }
                 Err(error) => Reply::refused(error.to_string()),
             }
         } else {
             reply
         };
         match self.jobs.replies.answer(&ctx.hub, m, reply).await {
-            Err(HubError::Unreachable { .. })
-                if matches!(
-                    m.env.kind.as_str(),
-                    "req.builder.artifact" | "req.builder.gate"
-                ) =>
-            {
-                Ok(false)
-            }
+            Err(HubError::Unreachable { .. }) if deferred_request(m) => Ok(false),
             result => result.map(|()| true),
         }
     }
@@ -296,6 +285,13 @@ impl Unit for Builder {
     }
 }
 
+fn deferred_request(m: &Message) -> bool {
+    matches!(
+        m.env.kind.as_str(),
+        "req.builder.artifact" | "req.builder.gate"
+    ) || (m.env.kind == "req.builder.run" && m.env.v == 4)
+}
+
 #[derive(PartialEq)]
 enum Creation {
     New,
@@ -309,6 +305,7 @@ pub struct Worker {
     #[cfg(all(test, feature = "integration"))]
     missing_input: Option<Arc<tokio::sync::Barrier>>,
     admin: Arc<dyn Admin>,
+    verifying: Arc<Mutex<HashMap<String, fixed::Verification>>>,
     history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     placement_faults: Arc<Mutex<BTreeMap<&'static str, String>>>,
     retirements: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
@@ -399,6 +396,7 @@ impl Worker {
             finished: Default::default(),
             shows: Default::default(),
             admin: lane.clone(),
+            verifying: Default::default(),
             history: Default::default(),
             placement_faults: Default::default(),
             retirements: Default::default(),
@@ -692,6 +690,9 @@ impl Worker {
                 let asked = json!({"request":m.to_json()});
                 crate::build::check_build_id(id)?;
                 let mut r = self.initial(h.as_ref(), id, asked);
+                if m.env.v == 4 {
+                    self.admit_main(h.as_ref(), m, &mut r).await?;
+                }
                 if h.host().is_some()
                     && let Some(reply) = self.accept_ready(h.as_ref(), m, None).await?
                 {
@@ -726,6 +727,7 @@ impl Worker {
                     "{}",
                     doc.value["reason"].as_str().unwrap_or("ended for good")
                 );
+                ensure!(doc.value["purpose"] != "main", "ask for a new main batch");
                 // The kit gives a request again with a later time where no answer came back.
                 let by_room = doc.value["purpose"] == "ready" || superseded::by_author(&doc.value);
                 let first = match h.host().is_some() && by_room {

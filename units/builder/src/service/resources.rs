@@ -311,6 +311,12 @@ impl Following {
                 (name, operating.peer_slots.get(name).copied().unwrap_or(peer.slots).max(1))
             }).collect();
             active["peer_slots"] = json!(peer_slots);
+            if !operating.cargo_incremental.is_empty() {
+                active["cargo_incremental"] = json!(operating.cargo_incremental);
+            }
+            if !operating.rust_seed_gib.is_empty() {
+                active["rust_seed_gib"] = json!(operating.rust_seed_gib);
+            }
             if let Some(remote) = &lane.cfg.remote {
                 active["probe_ms"] = json!(operating.probe_ms.unwrap_or(remote.lan.probe_ms));
             } else {

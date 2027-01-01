@@ -520,6 +520,7 @@ impl Fixture {
         service::sent(&mut note);
         note["body"]["head"] = json!(self.head());
         note["body"]["build"] = build.clone();
+        note["body"]["unit"] = json!("repository");
         let env = note["env"].as_object_mut().unwrap();
         env.remove("to");
         env.insert("to_parts".into(), j["seat"].clone());
