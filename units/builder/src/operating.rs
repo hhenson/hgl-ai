@@ -76,9 +76,15 @@ impl Rules {
             let fields = value
                 .as_object()
                 .ok_or("builder.source needs a table of limits")?;
-            let bound = |name, default, max| {
-                number(fields.get(name), &format!("source.{name}"), 1, max)
-                    .map(|n| n.unwrap_or(default).min(default))
+            let bound = |name, default, max| -> Result<u64, String> {
+                let key = format!("source.{name}");
+                let value = number(fields.get(name), &key, 1, max)?.unwrap_or(default);
+                if value > default {
+                    return Err(format!(
+                        "builder.{key} exceeds the traversal safety ceiling of {default}"
+                    ));
+                }
+                Ok(value)
             };
             Some(Limits {
                 entries: bound("entries", LIMITS.entries as u64, u32::MAX.into())? as usize,
@@ -100,5 +106,17 @@ impl Rules {
             rules,
             for_host("waits")?.cloned().unwrap_or_else(|| json!({})),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_rules_refuse_values_above_the_traversal_ceiling() {
+        let rules = json!({"source":{"host-a":{"depth":LIMITS.depth + 1}}});
+        let error = Rules::parse(&rules, "host-a").unwrap_err();
+        assert!(error.contains("builder.source.depth"));
     }
 }

@@ -24,7 +24,7 @@ The same rules watch supplies these figures. See `builder resources --json`.
 | `builder.probe_ms.<host>` | `remote.lan.probe_ms` (800 ms by default). Applies to new probe phases. Cached routes keep their existing lifetimes. |
 | `builder.source_cache_bytes.<host>` | Host file or 8 GiB. Applies at the next local source cache trim. Zero keeps only active trees. |
 | `builder.cxx_history_rows.<host>` | Host file or 1024 commits per local C++ cache seed lookup page. |
-| `builder.source.<host>` | Local source traversal limits. Rules can lower the ceilings of 200,000 entries, 4 GiB expanded and 32 path components. Cached trees also have to meet the limits. |
+| `builder.source.<host>` | Local source traversal limits. Rules can lower the ceilings of 200,000 entries, 4 GiB expanded and 32 path components. The builder refuses larger values. Cached trees also have to meet the limits. |
 
 Peer identities, LAN addresses, SSH and executable paths remain in local
 configuration. Rules preserve identity verification, archive containment

@@ -381,6 +381,9 @@ mod text {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shown {
     pub in_force: Waits,
+    /// Last valid host table, independent of live rules and their effective values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) host_file: Option<Waits>,
     /// Why the host file's table is not in force.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
@@ -396,14 +399,14 @@ pub struct Live {
 
 #[derive(Debug)]
 struct Sources {
-    file: Waits,
+    file_refused: Option<String>,
     rules: Value,
 }
 
 impl Default for Sources {
     fn default() -> Self {
         Self {
-            file: Waits::default(),
+            file_refused: None,
             rules: serde_json::json!({}),
         }
     }
@@ -423,8 +426,11 @@ impl Live {
     /// Also waits that a table may not have.
     #[cfg(all(unix, test))]
     pub(crate) fn set(&self, in_force: Waits) {
-        self.sources.lock().unwrap().file = in_force.clone();
-        self.shown.send_modify(|shown| shown.in_force = in_force);
+        let _sources = self.sources.lock().unwrap();
+        self.shown.send_modify(|shown| {
+            shown.host_file = Some(in_force.clone());
+            shown.in_force = in_force;
+        });
     }
 
     pub fn get(&self) -> Waits {
@@ -435,20 +441,22 @@ impl Live {
         self.shown.borrow().clone()
     }
 
-    /// After a restart with a bad table: `last`, which this builder had in force before.
+    /// Recover the last valid host table if startup could not read one.
     pub fn restore(&self, last: Waits) {
-        let mut sources = self.sources.lock().unwrap();
-        // A persisted effective value may include a former rules override.
-        if sources
-            .rules
-            .as_object()
-            .is_some_and(|rules| rules.is_empty())
-            && self.shown.borrow().refused.is_some()
-            && last.check().is_ok()
-        {
-            sources.file = last.clone();
-            self.shown.send_modify(|shown| shown.in_force = last);
+        let sources = self.sources.lock().unwrap();
+        if sources.file_refused.is_none() || last.check().is_err() {
+            return;
         }
+        self.shown.send_if_modified(|shown| {
+            if shown.host_file.is_some() {
+                return false;
+            }
+            if let Ok(effective) = last.with_rules(&sources.rules) {
+                shown.in_force = effective;
+            }
+            shown.host_file = Some(last);
+            true
+        });
     }
 
     /// Commit a rules update only if the effective waits and the rest of the policy validate.
@@ -459,12 +467,19 @@ impl Live {
         apply: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
         let mut sources = self.sources.lock().unwrap();
-        let effective = sources.file.with_rules(&rules)?;
+        let shown = self.shown.borrow();
+        let effective = shown
+            .host_file
+            .clone()
+            .unwrap_or_default()
+            .with_rules(&rules)?;
+        drop(shown);
         apply()?;
         sources.rules = rules;
         self.shown.send_if_modified(|shown| {
-            let changed = shown.in_force != effective;
+            let changed = shown.in_force != effective || shown.refused != sources.file_refused;
             shown.in_force = effective;
+            shown.refused.clone_from(&sources.file_refused);
             changed
         });
         Ok(())
@@ -489,22 +504,22 @@ impl Live {
             })
             .and_then(|table| Waits::of(&table.waits));
         let mut sources = self.sources.lock().unwrap();
-        let read = read.and_then(|file| {
-            let effective = file.with_rules(&sources.rules)?;
-            sources.file = file;
-            Ok(effective)
-        });
+        sources.file_refused = read.as_ref().err().cloned();
         self.shown.send_if_modified(|shown| {
-            let new = match read {
-                Ok(in_force) => Shown {
-                    in_force,
-                    refused: None,
-                },
-                Err(why) => Shown {
-                    in_force: shown.in_force.clone(),
-                    refused: Some(why),
-                },
-            };
+            let mut new = shown.clone();
+            match read {
+                Ok(file) => {
+                    match file.with_rules(&sources.rules) {
+                        Ok(effective) => {
+                            new.in_force = effective;
+                            new.refused = None;
+                        }
+                        Err(why) => new.refused = Some(why),
+                    }
+                    new.host_file = Some(file);
+                }
+                Err(why) => new.refused = Some(why),
+            }
             let changed = *shown != new;
             if changed {
                 match &new.refused {
@@ -525,8 +540,16 @@ impl Live {
     /// Wait for the time that `pick` takes from the waits in force. A change counts from
     /// the start of the wait.
     pub async fn pause(&self, clock: &dyn Clock, pick: impl Fn(&Waits) -> Duration) {
+        self.pause_since(clock, clock.now(), pick).await;
+    }
+
+    pub(crate) async fn pause_since(
+        &self,
+        clock: &dyn Clock,
+        start: hgl_ai_kit::clock::Time,
+        pick: impl Fn(&Waits) -> Duration,
+    ) {
         let mut shown = self.shown.subscribe();
-        let start = clock.now();
         loop {
             let wait = pick(&shown.borrow_and_update().in_force);
             tokio::select! {
@@ -620,7 +643,8 @@ mod tests {
     fn a_bad_table_keeps_the_last_good_one() {
         let dir = tempfile::tempdir().unwrap();
         let live = Live::of(file(&dir, ""));
-        assert_eq!(live.shown(), Shown::default());
+        assert_eq!(live.get(), Waits::default());
+        assert!(live.shown().refused.is_none());
         file(
             &dir,
             "[builder.waits]\nkept_retry = '2m'\nremote_grace = '12s'\nstep_output = '8s'\n",
@@ -728,7 +752,8 @@ mod tests {
         }
         file(&dir, "");
         live.reread();
-        assert_eq!(live.shown(), Shown::default());
+        assert_eq!(live.get(), Waits::default());
+        assert!(live.shown().refused.is_none());
     }
 
     #[test]
@@ -767,6 +792,38 @@ mod tests {
         apply(serde_json::json!({})).unwrap();
         assert_eq!(live.get().kept_retry, Duration::from_secs(180));
         assert!(live.get().ready_mode.is_empty());
+    }
+
+    #[test]
+    fn removing_rules_uses_a_host_table_that_conflicted_with_the_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = Live::of(file(&dir, ""));
+        live.apply_rules(serde_json::json!({"alive_every": 60}), || Ok(()))
+            .unwrap();
+        file(&dir, "[builder.waits]\nalive_for = '90s'\n");
+        live.reread();
+        assert_eq!(live.get().alive_for, Duration::from_secs(120));
+        assert!(live.shown().refused.is_some());
+
+        live.apply_rules(serde_json::json!({}), || Ok(())).unwrap();
+        assert_eq!(live.get().alive_for, Duration::from_secs(90));
+        assert!(live.shown().refused.is_none());
+    }
+
+    #[test]
+    fn restoring_a_host_table_keeps_current_rule_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = Live::of(file(&dir, "[builder.waits]\nreread = '0s'\n"));
+        live.apply_rules(serde_json::json!({"kept_retry": 45}), || Ok(()))
+            .unwrap();
+        live.restore(Waits {
+            owner_retry: Duration::from_secs(90),
+            ..Waits::default()
+        });
+        assert_eq!(live.get().owner_retry, Duration::from_secs(90));
+        assert_eq!(live.get().kept_retry, Duration::from_secs(45));
+        live.apply_rules(serde_json::json!({}), || Ok(())).unwrap();
+        assert_eq!(live.get().kept_retry, Waits::default().kept_retry);
     }
 
     #[tokio::test(start_paused = true)]

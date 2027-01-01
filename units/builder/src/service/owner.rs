@@ -133,8 +133,11 @@ struct Posted {
 /// With a bad table: the last good waits, which the hub still has from the builder before.
 pub(crate) async fn restore_waits(h: &dyn Hub, host: &str, waits: &Live) -> Result<()> {
     let last = h.doc_get(&waits_doc(host)).await?;
-    if let Some(last) = last.and_then(|d| serde_json::from_value::<Posted>(d.value).ok()) {
-        waits.restore(last.shown.in_force);
+    if let Some(baseline) = last
+        .and_then(|d| serde_json::from_value::<Posted>(d.value).ok())
+        .and_then(|last| last.shown.host_file)
+    {
+        waits.restore(baseline);
     }
     Ok(())
 }
@@ -667,11 +670,15 @@ impl Worker {
         owner: i64,
         shown: &mut Option<Shown>,
         changes: &mut tokio::sync::watch::Receiver<Shown>,
+        reread_from: &mut Time,
     ) {
         let cfg = &self.lane.cfg;
         let clock = h.clock();
         tokio::select! {
-            () = cfg.waits.pause(clock.as_ref(), |w| w.reread) => cfg.waits.reread(),
+            () = cfg.waits.pause_since(clock.as_ref(), *reread_from, |w| w.reread) => {
+                cfg.waits.reread();
+                *reread_from = clock.now();
+            }
             _ = changes.changed() => {}
         }
         let now = changes.borrow_and_update().clone();
@@ -815,9 +822,16 @@ impl Worker {
                 }
             };
             let waits = async {
+                let mut reread_from = h.clock().now();
                 loop {
                     worker
-                        .next_waits(h.as_ref(), epoch, &mut shown, &mut wait_changes)
+                        .next_waits(
+                            h.as_ref(),
+                            epoch,
+                            &mut shown,
+                            &mut wait_changes,
+                            &mut reread_from,
+                        )
                         .await;
                 }
             };
@@ -898,6 +912,8 @@ mod tests {
         };
         let mut last = Shown::default();
         last.in_force.standby_return = std::time::Duration::from_secs(9);
+        last.host_file = Some(last.in_force.clone());
+        last.in_force.standby_return = std::time::Duration::from_secs(45);
         post_waits(&h, "host-a", 1, &last).await.unwrap();
         let posted = h.doc_get(&waits_doc("host-a")).await.unwrap().unwrap();
 
