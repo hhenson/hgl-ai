@@ -90,6 +90,40 @@ fn highest_tier(labels: &[String]) -> Option<u8> {
         .find_map(|(tier, name)| has_label(labels, name).then_some(tier))
 }
 
+/// `said`, the label that is enough and what raised the minimum. The label comes
+/// first and a cause is named whole or counted, so the limit of a line hides neither.
+fn below(said: String, minimum: u8, causes: &[String]) -> String {
+    let mut said = format!("{said}: add tier-{minimum} to the PR");
+    if causes.is_empty() {
+        return said + ". No change needs less";
+    }
+    said += ", or clear each cause: ";
+    for (i, cause) in causes.iter().enumerate() {
+        let sep = if i == 0 { "" } else { "; " };
+        let more = format!("{sep}{} more", causes.len() - i);
+        // Room for the count of those after this one, which is no longer.
+        let length = [said.as_str(), sep, cause, "; ", &more]
+            .iter()
+            .map(|s| s.chars().count())
+            .sum::<usize>();
+        if length > standing::LINE {
+            return said + &more;
+        }
+        said += sep;
+        said += cause;
+    }
+    said
+}
+
+/// The start of a path, so that one long name leaves room for the rest.
+fn short(path: &str) -> String {
+    const MOST: usize = 120;
+    match path.chars().count() > MOST {
+        true => path.chars().take(MOST - 3).chain("...".chars()).collect(),
+        false => path.into(),
+    }
+}
+
 pub(crate) fn owner_questions(settings: &Value, repo: &str, labels: &Labels) -> Result<()> {
     Gate::read(settings, repo)?.check_questions(labels)
 }
@@ -148,17 +182,24 @@ impl Gate {
             "invalid or conflicting task risk"
         );
         // Git can count lines but coordinator cannot. Even a small bug stays at 2.
-        let high = risk == "sensitive"
-            || [&labels.issue, &labels.pr]
-                .into_iter()
-                .chain(&labels.closing)
-                .any(|s| s.high)
-            || touches(files, tier3_paths);
-        let floor = if high { 3 } else { 2 };
-        let minimum = floor.max(highest_tier(issue).unwrap_or(0));
-        let tier =
-            highest_tier(pr).with_context(|| format!("missing PR tier (minimum {minimum})"))?;
-        ensure!(tier >= minimum, "PR tier {tier} below minimum {minimum}");
+        let causes = tier3_causes(&risk, files, tier3_paths, labels);
+        let minimum = if causes.is_empty() { 2 } else { 3 };
+        let tier = highest_tier(pr).with_context(|| {
+            let said = format!("missing PR tier (minimum {minimum})");
+            // The coordinator's own tier is enough then, and is still to come.
+            match causes.is_empty() {
+                true => said,
+                false => below(said, minimum, &causes),
+            }
+        })?;
+        ensure!(
+            tier >= minimum,
+            below(
+                format!("PR tier {tier} below minimum {minimum}"),
+                minimum,
+                &causes
+            )
+        );
         let bar = (self.owner_bar
             && (self.bar == Bar::Owner
                 || self.signoff_paths.is_empty()
@@ -177,6 +218,45 @@ impl Gate {
             bar,
         })
     }
+}
+
+/// Each fact that raises the minimum to 3, and what ends it. With none it is 2.
+fn tier3_causes(
+    risk: &str,
+    files: &BTreeSet<String>,
+    tier3_paths: &[String],
+    labels: &Labels,
+) -> Vec<String> {
+    let mut causes = Vec::new();
+    let task = &labels.task;
+    let mut listed = files.iter().filter_map(|path| {
+        let prefix = tier3_paths.iter().find(|p| path.starts_with(*p))?;
+        Some((path, prefix))
+    });
+    if let Some((path, prefix)) = listed.next() {
+        let more = match listed.count() {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        causes.push(format!(
+            "{}{more} in tier3_paths ({}), until the change leaves them out",
+            short(path),
+            short(prefix)
+        ));
+    }
+    if risk == "sensitive" {
+        causes.push(format!(
+            "risk:sensitive on task {task}, until its risk is another"
+        ));
+    }
+    if highest_tier(&labels.issue.current) == Some(3) {
+        causes.push(format!("tier-3 on task {task}, until it is removed"));
+    }
+    let all = [&labels.issue, &labels.pr]
+        .into_iter()
+        .chain(&labels.closing);
+    causes.extend(all.filter_map(|s| s.high.clone()));
+    causes
 }
 
 // Matched as in units/forge/src/adaptor/ready.rs, Assignment::owns. The scope is the

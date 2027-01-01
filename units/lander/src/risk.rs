@@ -478,11 +478,18 @@ pub(crate) fn judge(doc: &Value, t: Target<'_>, full: &str, now: &Read<'_>) -> R
         let remembered = all().any(high);
         let mut events = names.iter().map(own_events);
         let seen = events.any(|name| now.seen.high.contains(&name));
-        found.insert(id.clone(), subject(s, remembered, seen, left_out)?);
+        let what = match id {
+            id if *id == own => "PR",
+            id if *id == task => "task",
+            _ => "closing issue",
+        };
+        let name = format!("{what} {}", closing::name(full, &id.0, id.1));
+        found.insert(id.clone(), subject(s, &name, remembered, seen, left_out)?);
     }
     let pr = found[&own].clone();
     let issue = found[&task].clone();
     Ok(Labels {
+        task: closing::name(full, &task.0, task.1),
         issue,
         pr,
         closing: found
@@ -540,9 +547,10 @@ fn row<'a>(s: &'a Value, label: &str) -> Option<&'a Value> {
 /// history does not clear it. An unknown history clears nothing either.
 /// Unknown labels can also hide an owner question. `left_out`: the memory is
 /// not whole, so any label may have been seen, and only a removal with at
-/// least this id is later. With no id, none is.
+/// least this id is later. With no id, none is. `name` is for the reason.
 fn subject(
     s: &Value,
+    name: &str,
     remembered: bool,
     seen: bool,
     left_out: Option<Option<u64>>,
@@ -575,7 +583,23 @@ fn subject(
             Some(r) => r["action"] == "removed" && r["actor"]["owner"] == true && later(r),
             None => !seen && left_out.is_none(),
         };
-    let high = has_label(&current, HIGH) || !cleared;
+    let on = has_label(&current, HIGH);
+    let high = (on || !cleared).then(|| {
+        let whole = known(&s["transitions"]);
+        let fact = match (on, whole) {
+            (true, _) => format!("{HIGH} on {name}"),
+            (false, true) => format!("{HIGH} seen or possible earlier on {name}"),
+            (false, false) => format!("unknown label history of {name}"),
+        };
+        let end = match left_out {
+            Some(None) => "which no removal clears",
+            _ if on => "until the owner removes it",
+            _ if whole => "until the owner adds it and removes it again",
+            None if !remembered && !seen => "until the forge reads it whole",
+            _ => "until a whole read shows that the owner removed risk-high",
+        };
+        format!("{fact}, {end}")
+    });
     Ok(LabelHistory { current, high })
 }
 
