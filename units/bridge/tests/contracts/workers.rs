@@ -20,7 +20,7 @@ crate::integration_items! {
     mod given_up;
 }
 #[path = "handover.rs"]
-mod handover;
+pub(super) mod handover;
 #[path = "idle.rs"]
 mod idle;
 crate::integration_items! {

@@ -344,7 +344,7 @@ pub fn message_of(id: &str) -> Option<(KindOf, u32)> {
 }
 
 /// A whole message: an object of exactly the two keys `env` and `body`.
-fn is_whole(v: &Value) -> Option<(&Value, &Value)> {
+pub(crate) fn is_whole(v: &Value) -> Option<(&Value, &Value)> {
     let o = v.as_object().filter(|o| o.len() == 2)?;
     Some((o.get("env")?, o.get("body")?))
 }
