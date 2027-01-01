@@ -392,9 +392,10 @@ impl Lane {
 }
 
 /// Runs the program `$1` with `change` on each line of the input in turn. After each result
-/// come a NUL, its exit and a NUL.
+/// come a NUL, its exit and a NUL. The program gets no newline: a request can have the whole
+/// size that it takes.
 pub(crate) const CHECKS_EACH: &str = r#"while IFS= read -r request; do
-  printf '%s\n' "$request" | "$1" change --json --request -
+  printf %s "$request" | "$1" change --json --request -
   printf '\0%s\0' "$?"
 done"#;
 

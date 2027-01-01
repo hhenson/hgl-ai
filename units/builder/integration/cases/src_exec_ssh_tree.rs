@@ -118,6 +118,17 @@ fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tre
         "{\"areas\":[\"kit\"],\"findings\":[]}\n\u{0}0\u{0}\
          {\"areas\":[\"units/b\"],\"findings\":[]}\n\u{0}0\u{0}"
     );
+    // A request of the largest size arrives as it is, also before another one.
+    let size = remote.join("size");
+    crate::program::executable(&size, "#!/bin/sh\nwc -c | tr -d ' '\n");
+    let most = hgl_ai_kit::command::MAX_REQUEST_BYTES;
+    let empty_change = change("").to_string().len();
+    let largest = change(&"a".repeat(most - empty_change)).to_string();
+    let asked = ssh
+        .checks_each(size.to_str().unwrap(), &format!("{largest}\n{{}}\n"))
+        .unwrap();
+    assert!(asked.ok);
+    assert_eq!(asked.stdout, format!("{most}\n\00\02\n\00\0"));
     // What a step left in the Cargo home goes, and no link of it is followed.
     let (home, kept) = (dir.join("build/cargo-home"), remote.join("kept"));
     let renew = || {
