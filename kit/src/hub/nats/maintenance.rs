@@ -3,7 +3,7 @@
 
 use std::num::NonZeroUsize;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use async_nats::jetstream::{
     Context, ErrorCode,
     context::{ConsumerInfoErrorKind, GetStreamErrorKind},
@@ -76,11 +76,25 @@ impl<'a> BucketMaintenance<'a> {
         };
         // A sweep makes it while the lock that it takes over is still there. So where that
         // lock went, and made room for this one, the guard is seen here at the latest.
-        if exists(admin, &guard).await? {
-            held.finish().await?;
-            bail!("maintenance busy: {guard}");
+        let guarded = exists(admin, &guard).await;
+        held.unless(guarded, &guard).await
+    }
+
+    /// The lock, where the second look showed no guard. Else it is given back, also where
+    /// that look failed: nothing was done under it, and nobody else would release it.
+    async fn unless(self, guarded: Result<bool>, guard: &str) -> Result<Self> {
+        let why = match guarded {
+            Ok(false) => return Ok(self),
+            Ok(true) => anyhow!("maintenance busy: {guard}"),
+            Err(e) => e.context(format!("looking for {guard}")),
+        };
+        let lock = self.lock.clone();
+        match self.finish().await {
+            Ok(()) => Err(why),
+            Err(e) => Err(e).with_context(|| {
+                format!("{why:#}; {lock} may still be there, and is then recovered by hand")
+            }),
         }
-        Ok(held)
     }
 
     /// Release only after the server confirmed replacement. Cancellation or
@@ -417,6 +431,26 @@ mod tests {
         assert_eq!(store.entry(part(2)).await.unwrap().unwrap().revision, new);
         assert!(store.entry("ordinary").await.unwrap().is_some());
         assert!(store.entry(part(3)).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_lock_whose_second_look_fails_is_given_back() {
+        let server = start().await;
+        let admin = server.admin();
+        let guard = guard("MAINT_doc_coordinator");
+        for (look, says) in [(Err(anyhow!("no answer")), "no answer"), (Ok(true), "busy")] {
+            let lock = BucketMaintenance::acquire(admin, UNIT).await.unwrap();
+            let refused = lock.unless(look, &guard).await.map(drop).unwrap_err();
+            assert!(format!("{refused:#}").contains(says), "{refused:#}");
+        }
+        // Where it cannot be given back either, the error names the lock and both causes.
+        let lock = BucketMaintenance::acquire(admin, UNIT).await.unwrap();
+        admin.delete_stream(&lock.lock).await.unwrap();
+        let refused = lock.unless(Err(anyhow!("no answer")), &guard).await;
+        let refused = format!("{:#}", refused.map(drop).unwrap_err());
+        assert!(refused.contains("no answer") && refused.contains("MAINT_doc_coordinator may"));
+        let lock = BucketMaintenance::acquire(admin, UNIT).await.unwrap();
+        lock.finish().await.unwrap();
     }
 
     #[tokio::test]
