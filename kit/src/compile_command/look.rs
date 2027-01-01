@@ -10,9 +10,15 @@ pub(super) struct Seen {
     pub cargo: bool,
     /// A listed script.
     pub script: bool,
+    /// A program that the list does not have gets a file that `find` found.
+    found: bool,
     /// The words looked at so far.
     words: usize,
 }
+
+/// Stands for `{}` in a command of `find`, the path of a file that the text does not show.
+/// No command can hold this character.
+const FOUND: &str = "\0";
 
 /// How many shells and wrappers can hold one another, as in `env sh -c 'timeout 5 …'`.
 const DEPTH: usize = 16;
@@ -50,6 +56,10 @@ impl Seen {
     }
 
     fn text(&mut self, text: &str, depth: usize) -> Result<(), Unreadable> {
+        // The name of a file can hold any command.
+        if text.contains(FOUND) {
+            return Err(Unreadable);
+        }
         for call in shell::read(text)? {
             self.call(&call, depth)?;
         }
@@ -114,6 +124,7 @@ impl Seen {
     /// can be a value, as in `--entrypoint bash -e A=b`. So each word is looked at, also
     /// after the text of a shell.
     fn unknown(&mut self, arguments: &[String], depth: usize) -> Result<(), Unreadable> {
+        self.found |= arguments.iter().any(|word| word.contains(FOUND));
         for (at, word) in arguments.iter().enumerate() {
             let rest = &arguments[at + 1..];
             self.script |= is_script(word);
@@ -123,7 +134,7 @@ impl Seen {
             if let Some((sort, _)) = shell
                 && rest
                     .first()
-                    .is_some_and(|word| word.starts_with(['-', '+']))
+                    .is_some_and(|word| word.starts_with(['-', '+']) || word.contains(FOUND))
             {
                 let depth = depth.checked_sub(1).ok_or(Unreadable)?;
                 self.shell(sort, rest, depth)?;
@@ -144,34 +155,59 @@ impl Seen {
     /// The commands of `find`: each from a word of its `exec` row to `;`, or to a `+`
     /// after `{}`. Its other words are data.
     fn find(&mut self, starts: &str, arguments: &[String], depth: usize) -> Result<(), Unreadable> {
-        // It can find a listed script and run it as `{}`.
-        self.script |= arguments.iter().any(|word| is_script(word));
-        // An expansion can be a start or an end. A text for a shell has spaces.
+        // An expansion can be a start or an end. A text for a shell has spaces. The last
+        // path before the first option can be neither.
         let can_split = |word: &String| {
             let word = word.replace("{}", "");
             word.starts_with('$') || word.contains(['$', '{']) && !word.contains([' ', '\n'])
         };
-        if arguments.iter().any(can_split) {
+        let is_option = |word: &String| unescaped(word).starts_with('-');
+        let option = arguments.iter().position(is_option);
+        let mut others = arguments.iter().enumerate();
+        if others.any(|(at, word)| Some(at + 1) != option && can_split(word)) {
             self.unknown(arguments, depth)?;
         }
-        let mut words = arguments;
+        let (values, pairs, flags) = (
+            options_of("values", "find"),
+            options_of("pairs", "find"),
+            options_of("flags", "find"),
+        );
+        let (mut script, mut words) = (false, arguments);
+        let found_before = std::mem::take(&mut self.found);
         while let [word, rest @ ..] = words {
-            words = rest;
-            if !starts.split(' ').any(|start| unescaped(word) == start) {
+            let option = unescaped(word);
+            if !starts.split(' ').any(|start| option == start) {
+                // The next words can be its operands, also where they look like a start.
+                let operands = match &option[..] {
+                    name if values.contains(&name) => 1,
+                    name if pairs.contains(&name) => 2,
+                    name if name.starts_with('-') && !flags.contains(&name) => {
+                        if rest.first().is_some_and(is_option) {
+                            return Err(Unreadable);
+                        }
+                        0
+                    }
+                    _ => 0,
+                };
+                let (operands, rest) = rest.split_at(operands.min(rest.len()));
+                script |= is_script(word) || operands.iter().any(|word| is_script(word));
+                words = rest;
                 continue;
             }
             let ends = |at: &usize| {
                 rest[*at] == ";" || rest[*at] == "+" && *at > 0 && rest[*at - 1] == "{}"
             };
             let end = (0..rest.len()).find(ends).ok_or(Unreadable)?;
-            let command = &rest[..end];
-            // The name of the program is that of a file which the text does not show.
-            if command.first().is_some_and(|name| name.contains("{}")) {
-                return Err(Unreadable);
-            }
-            self.command(command, depth)?;
+            let command: Vec<_> = rest[..end]
+                .iter()
+                .map(|word| word.replace("{}", FOUND))
+                .collect();
+            self.command(&command, depth)?;
             words = &rest[end + 1..];
         }
+        // A program that the list does not have can run a listed script that it gets.
+        self.script |= script && self.found;
+        self.found |= found_before;
         Ok(())
     }
 
@@ -496,9 +532,9 @@ fn is_data(program: &str, arguments: &[String]) -> bool {
     })
 }
 
-/// Whether the shell can make another word of it, or several.
+/// Whether the shell or `find` can make another word of it, or the shell several.
 fn is_expanded(word: &str) -> bool {
-    word.contains(['$', '*', '?', '[', '{', '}']) || word.starts_with('@')
+    word.contains(['$', '*', '?', '[', '{', '}']) || word.contains(FOUND) || word.starts_with('@')
 }
 
 /// Whether the text shows only a part of the program's name, as in `car$x` or `./pack.s[h]`.

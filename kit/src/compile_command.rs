@@ -27,6 +27,7 @@ use shell::{Call, Unreadable};
 /// | `shell SORT PROGRAM` | Runs a file, or a text in its arguments. An `alias` is refused. |
 /// | `wrapper PROGRAM OPERANDS WORDS` | Runs the command after its options and this many operands, or after `--`. |
 /// | `values PROGRAM OPTIONS` | Options that take the next word. Shells go by their sort. `xargs -I` is left out, since it rewrites the command. |
+/// | `pairs PROGRAM OPTIONS` | Options that take the next two words. |
 /// | `flags PROGRAM OPTIONS` | Options that take none. |
 /// | `stop PROGRAM OPTIONS` | Options after which the rest is a text or a file. |
 /// | `exec PROGRAM WORDS` | Runs the command from each of these words to `;`, or to `+` after `{}`. |
@@ -35,7 +36,7 @@ use shell::{Call, Unreadable};
 /// A `pin` is the SHA-256 of the file's exact bytes. Add the new one before the script
 /// changes, and remove the old one once no published base has it.
 pub const LIST: &str = "\
-rules 6
+rules 7
 command check cargo fmt --check
 command check cargo fmt --all -- --check
 command check cargo fmt --check && rustfmt --edition 2024 --check src/lib.rs
@@ -140,6 +141,9 @@ values cmake --unset --modify
 values make -C --directory -f --file --makefile -I --include-dir -o --old-file -W
 values ninja -C -f -j -k -l -d -t -w
 exec find -exec -execdir -ok -okdir
+values find -amin -anewer -atime -cmin -cnewer -context -ctime -D -f -files0-from -flags -fls -fprint -fprint0 -fstype -gid -group -ilname -iname -inum -ipath -iregex -iwholename -links -lname -maxdepth -mindepth -mmin -mnewer -mtime -name -newer -path -perm -regex -regextype -samefile -size -type -uid -used -user -wholename -xattrname -xtype
+pairs find -fprintf
+flags find -H -L -P -E -X -d -s -x -a -and -o -or -not -daystart -delete -depth -empty -executable -false -follow -ls -mount -nogroup -noleaf -nouser -print -print0 -prune -quit -readable -true -writable -xdev
 data command -v
 data command -V
 data cmake -E echo
