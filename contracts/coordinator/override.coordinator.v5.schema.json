@@ -39,7 +39,7 @@
           "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/name"
         },
         "test": {
-          "description": "The failed test, as `tests.failures` spells its name. Absent: the step's own failure, in which no test is named. Such a ruling covers no named test of the step.",
+          "description": "The failed test, as `tests.failures` spells its name. Absent: the step's own failure, in which no test is named; an entry with the step's own name names none. Such a ruling covers no named test of the step.",
           "type": "string",
           "minLength": 1
         },

@@ -30,7 +30,7 @@
           ]
         },
         "steps": {
-          "description": "1 to 16 names, each once, in recipe order (reader check).",
+          "description": "1 to 16 names, each once, in any order (reader check).",
           "type": "array",
           "items": {
             "$ref": "summary.v1.schema.json#/properties/steps/items/properties/name"

@@ -57,56 +57,8 @@
   ],
   "oneOf": [
     {
-      "type": "object",
-      "$ref": "../builder/main-steps-scope.v1.schema.json",
+      "$ref": "main-steps-test.v1.schema.json",
       "properties": {
-        "id": {
-          "$ref": "../builder/summary.v1.schema.json#/properties/id"
-        },
-        "build": {
-          "$ref": "../builder/summary.v1.schema.json#/properties/id"
-        },
-        "builder": {
-          "$ref": "../builder/summary.v1.schema.json#/properties/host"
-        },
-        "host": {
-          "$ref": "../builder/summary.v1.schema.json#/properties/host"
-        },
-        "ask": {
-          "description": "The `env.id` of the coordinator's request, from the build.",
-          "$ref": "../common/envelope.v1.schema.json#/properties/id"
-        },
-        "tree": {
-          "$ref": "../builder/summary.v1.schema.json#/properties/tree"
-        },
-        "recipe_rev": {
-          "$ref": "../builder/summary.v1.schema.json#/properties/recipe_rev"
-        },
-        "named": {
-          "properties": {
-            "part": {
-              "const": "test"
-            }
-          }
-        },
-        "steps": {
-          "description": "A row for each step of the handed-over plan, in its order. An end of `not-run` or `stopped` has the rows that it reached.",
-          "$ref": "main-test.v1.schema.json#/properties/steps"
-        },
-        "tests": {
-          "description": "The case counts, and `failures` with the step, name and message of each failed test, as a Ready's verdict has them.",
-          "$ref": "main-test.v1.schema.json#/properties/tests"
-        },
-        "reason": {
-          "type": "string",
-          "minLength": 1
-        },
-        "not_run_cause": {
-          "$ref": "main-test.v1.schema.json#/properties/not_run_cause"
-        },
-        "set": {
-          "enum": []
-        },
         "status": {
           "enum": [
             "queued",
@@ -114,17 +66,7 @@
             "running"
           ]
         }
-      },
-      "required": [
-        "id",
-        "build",
-        "builder",
-        "host",
-        "status",
-        "ask",
-        "tree",
-        "steps"
-      ]
+      }
     },
     {
       "$ref": "evt.tester.main-steps.v1.schema.json"

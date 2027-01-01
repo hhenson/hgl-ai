@@ -1109,6 +1109,7 @@ The ids in the examples come from these outcome ids, hashed as UTF-8 with no new
 | `build` | `demo-main-macos-build-01` |
 | `test-in-failing-step` | `demo-main-linux-tests-02` |
 | `named-steps` ("The escalation") | `demo-main-steps-tests-01` |
+| `named-steps-no-earlier-pass` | `main-steps-built-clippy` |
 
 **What counts.** The outcomes are `evt.builder.built.v5` and `evt.tester.verdict.v3`.
 
@@ -1205,8 +1206,8 @@ When one failure shows in several tasks, the coordinator asks whether it is on m
 | Contract | What it says |
 | --- | --- |
 | `req.builder.main-steps.v1` | The coordinator's request: named steps of one recipe, for one unit and platform pair, at a commit of main |
-| `doc.builder.main-steps.v1`, `evt.builder.main-steps.v1` | The build's record and its end |
-| `doc.tester.main-steps.v1`, `evt.tester.main-steps.v1` | The run's record and its end, where the steps are tests |
+| `doc.builder.main-steps.v1`, `evt.builder.main-steps.v1` | The build's record and its end; `main-steps-build.v1` has the fields of both |
+| `doc.tester.main-steps.v1`, `evt.tester.main-steps.v1` | The same of the run, where the steps are tests; `main-steps-test.v1` has the fields of both |
 | `override.coordinator.v5` | The operator's ruling: it is main, or it is not |
 | `note.main-failure.v1` | The escalation |
 
@@ -1252,15 +1253,21 @@ build ID, which `req.builder.artifact` serves for these builds too, as the two `
 serve their logs. `again` and `cancel` of both units refuse these IDs. There is no
 `evt.tester.run`.
 
+**Progress.** The build and the run state theirs as any other, in `evt.builder.progress.v1` and
+`evt.tester.progress.v1`, under their own ID and with no task. Every `evt.builder.main-steps`
+ends the build's, and every `evt.tester.main-steps` the run's, whatever its status. A reader
+that keeps such progress clears it on these.
+
 **The answer.** It is about the named steps alone. The same key as in "What counts" is used.
 
 | On main | Where |
 | --- | --- |
-| A step fails | Its row says `fail` |
+| A build step fails | Its row says `fail` |
+| A test step fails in itself | Its row says `fail`, and `tests.failures` names no test of it. An entry with the step's own name names none |
 | A step passes | Its row says `pass` |
 | A test fails | The row of its step says `fail`, and `tests.failures` has the test under that step |
 | A test passes | The outcome proves it, by the rules of "What counts" |
-| Not known | Anything else, such as a build that failed before the named test steps, or a failure of a step that was only needed |
+| Not known | Anything else, such as a build that failed before the named test steps, a step that was only needed and failed, or, for a test step's own failure, a `fail` in which a test is named |
 
 `tests.failures` has the step, the name and the message of each failed test, as a Ready's has.
 
@@ -1304,9 +1311,13 @@ task and would open the topic of that one alone.
   come from the `env.id` of that `evt.builder.main-steps` or `evt.tester.main-steps`, as in the
   table of "The controller's note of a failure".
 - The first line ends in `named steps`. Then come the steps and tests that failed, each with
-  its last known pass, the held tasks with their runs, and the landings since that pass. The
-  tasks are text: nobody reads them from there, and the coordinator keeps its own list. What is
-  cut for length is counted, here too.
+  its last known pass, the held tasks with their runs, and the landings. The tasks are text:
+  nobody reads them from there, and the coordinator keeps its own list. What is cut for length
+  is counted, here too.
+- The landings are those after the oldest last known pass among the entries, up to the tested
+  head, and their line names that pass. An entry with none does not count for this. Where no
+  entry has one, the line is `Landings not listed: no earlier pass known.`, as in the example
+  `named-steps-no-earlier-pass`.
 - Its order and replay, the controller's turn and the readers that have to come first are those
   of that section. It has no streak to save. A full run that fails in the same way is told on
   its own account.
