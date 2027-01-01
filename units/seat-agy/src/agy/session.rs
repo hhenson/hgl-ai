@@ -1175,77 +1175,124 @@ fn open_up_at(at: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<()> {
     }
 }
 
-/// The held binding's conversations after the directory that they are in, opened without
-/// following a link, and with the permissions that a turn took from the owner. `None`: a
-/// turn left no directory there.
-fn open_conversations(dir: &Held) -> io::Result<Option<(OwnedFd, OwnedFd)>> {
+/// A directory of the turn's home, opened without following a link, and with the
+/// permissions that a turn took from the owner. `None`: there is no directory there.
+fn open_turns_dir(at: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<Option<OwnedFd>> {
     use rustix::{
         fs::{Mode, fchmod, openat},
         io::Errno,
     };
-    let mut at = dir.lock.0.as_fd().try_clone_to_owned()?;
-    let mut parent = None;
-    for name in Path::new(CONVERSATIONS) {
-        let open = || openat(&at, name, DIR, Mode::empty());
-        let opened = match open() {
-            // The second open tells what is there if this fails, as on a link.
-            Err(Errno::ACCESS) => {
-                if let Err(e) = open_up_at(&at, name) {
-                    tracing::warn!("the permissions of the conversations: {e}");
-                }
-                open()
+    let open = || openat(at, name, DIR, Mode::empty());
+    let opened = match open() {
+        // The second open tells what is there if this fails, as on a link.
+        Err(Errno::ACCESS) => {
+            if let Err(e) = open_up_at(at, name) {
+                tracing::warn!("the permissions of the conversations: {e}");
             }
-            opened => opened,
-        };
-        let next = match opened {
-            Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => return Ok(None),
-            opened => opened?,
-        };
-        fchmod(&next, Mode::RWXU)?;
-        parent = Some(std::mem::replace(&mut at, next));
-    }
-    Ok(parent.map(|parent| (parent, at)))
+            open()
+        }
+        opened => opened,
+    };
+    let dir = match opened {
+        Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => return Ok(None),
+        opened => opened?,
+    };
+    fchmod(&dir, Mode::RWXU)?;
+    Ok(Some(dir))
 }
+
+/// The names beside the conversations that a forget gives them: first this, until they are
+/// kept, so that the next forget finds what one that failed or was cut off left.
+const LEAVING: &str = "conversations.leaving.";
+/// And this once they are, so that no other forget keeps them again.
+const KEPT: &str = "conversations.kept.";
 
 /// Move the conversations out of the held binding, before that goes, and nothing else:
 /// it is the turn's whole home. A link among them could lead a reader to a file that it
 /// must not see, and a second name can be that of a sign-in.
 ///
-/// They go together, since a database without its log lacks messages: checked copies are
-/// staged, one rename publishes them, and only then does the binding lose its own. Each
-/// of these is on the disk before the next. Cut off before the publication, this leaves
-/// the binding whole. Cut off between that and the last rename, the next forget keeps a
-/// second whole transcript.
-///
-/// A process that a turn left running can write all the while. So what the binding lost is
-/// compared with what was copied, after nothing finds it by its name any more. If they
-/// differ, both steps are undone, and the next forget tries again.
+/// They lose their name first. So no process that a turn left running finds them by it,
+/// and what one puts there meanwhile is apart from them. Whatever then stops this, the
+/// binding has all of them as [`LEAVING`] until they are kept.
 fn keep(
     login: &Path,
     dir: &Held,
     now: DateTime<Utc>,
     mut reached: impl FnMut(Step),
 ) -> io::Result<()> {
-    let Some((parent, from)) = open_conversations(dir)? else {
-        return Ok(());
-    };
-    let found = conversation_files(&from)?;
+    use rustix::fs::{Dir, renameat};
+    let path = Path::new(CONVERSATIONS);
+    let conversations = path.file_name().unwrap();
+    let mut parent = dir.lock.0.as_fd().try_clone_to_owned()?;
+    for name in path.parent().unwrap() {
+        let Some(next) = open_turns_dir(&parent, name)? else {
+            return Ok(());
+        };
+        parent = next;
+    }
+    if open_turns_dir(&parent, conversations)?.is_some() {
+        let leaving = format!("{LEAVING}{}", uuid::Uuid::new_v4());
+        renameat(&parent, conversations, &parent, leaving)?;
+    }
+    reached(Step::Detached);
+    let mut leaving = Vec::new();
+    for entry in Dir::read_from(&parent)? {
+        let entry = entry?;
+        let name = entry.file_name().to_str();
+        if let Ok(name) = name
+            && name.starts_with(LEAVING)
+        {
+            leaving.push(name.to_owned());
+        }
+    }
+    leaving.sort();
+    // The binding's directory name, which also tells keys apart that differ in case.
+    let binding = dir.file_name().unwrap().to_string_lossy();
+    for name in leaving {
+        if let Some(from) = open_turns_dir(&parent, name.as_ref())? {
+            keep_leaving(login, &binding, (&parent, &name), &from, now, &mut reached)?;
+        }
+    }
+    // What came under the old name meanwhile is the next forget's.
+    match open_turns_dir(&parent, conversations)? {
+        Some(new) if !conversation_files(&new)?.is_empty() => Err(changed()),
+        _ => Ok(()),
+    }
+}
+
+/// Keep the conversations in `from`, which is `name` in its parent. They go together, since
+/// a database without its log lacks messages: checked copies are staged, one rename
+/// publishes them, and only then do they lose the name [`LEAVING`]. Each of these is on the
+/// disk before the next. Cut off between the last two, the next forget keeps a second whole
+/// transcript.
+///
+/// A process that has a file open can write all the while. So they are compared with what
+/// was copied at the end too. If they differ, the copies go, and the next forget tries
+/// again.
+fn keep_leaving(
+    login: &Path,
+    binding: &str,
+    (parent, name): (&OwnedFd, &str),
+    from: &OwnedFd,
+    now: DateTime<Utc>,
+    reached: &mut impl FnMut(Step),
+) -> io::Result<()> {
+    use rustix::fs::{AtFlags, fstat, renameat, statat};
+    let found = conversation_files(from)?;
     if found.is_empty() {
         return Ok(());
     }
     // The owner's permissions come back first: that changes a file's state.
     for (name, _) in &found {
-        open_to_copy(&from, name)?;
+        open_to_copy(from, name)?;
     }
-    let files = conversation_files(&from)?;
+    let files = conversation_files(from)?;
     let names =
         |files: &[(String, _)]| -> Vec<_> { files.iter().map(|(name, _)| name.clone()).collect() };
     if names(&files) != names(&found) {
         return Err(changed());
     }
     reached(Step::Opened);
-    // The binding's directory name, which also tells keys apart that differ in case.
-    let name = dir.file_name().unwrap().to_string_lossy();
     let _lock = lock_ended(login)?;
     let ended = ended_dir(login)?;
     let staged = ended.join(STAGED);
@@ -1254,16 +1301,16 @@ fn keep(
     let published = (|| {
         // One open at a time: a binding can have more files than a process can open.
         for (name, stat) in &files {
-            let file = open_to_copy(&from, name)?;
-            if state(&rustix::fs::fstat(&file)?) != state(stat) {
+            let file = open_to_copy(from, name)?;
+            if state(&fstat(&file)?) != state(stat) {
                 return Err(changed());
             }
             copy(&file, &staged.join(name))?;
             reached(Step::Copied);
         }
-        unchanged(&from, &files)?;
+        unchanged(from, &files)?;
         sync_dir(&staged)?;
-        publish_ended(&ended, &name, now)
+        publish_ended(&ended, binding, now)
     })();
     let published = match published {
         Ok(published) => published,
@@ -1273,57 +1320,28 @@ fn keep(
             return Err(e);
         }
     };
-    let detached = (|| {
-        // The second can be new too.
-        sync_dir(&ended)
-            .and_then(|()| sync_dir(ended.parent().unwrap()))
-            .map_err(|e| (e, true))?;
+    let done = (|| {
+        sync_dir(&ended)?;
+        // That can be new too.
+        sync_dir(ended.parent().unwrap())?;
         reached(Step::Published);
-        detach(&parent, &from, &files, || reached(Step::Detached))
-    })();
-    match detached {
-        Ok(()) => Ok(()),
-        Err((e, whole)) => {
-            // Each retry would add another.
-            if whole {
-                let _ = transaction::remove(&published);
-            }
-            Err(e)
-        }
-    }
-}
-
-/// Take the conversations `from` out of `parent`, all at once, so that a forget that fails
-/// after this keeps none of them again. They have to be the copied `files` still, or they
-/// go back. An error comes with whether the binding has them under their name.
-fn detach(
-    parent: &OwnedFd,
-    from: &OwnedFd,
-    files: &[(String, rustix::fs::Stat)],
-    detached: impl FnOnce(),
-) -> Result<(), (io::Error, bool)> {
-    use rustix::fs::{AtFlags, fstat, renameat, statat};
-    let conversations = Path::new(CONVERSATIONS).file_name().unwrap();
-    let aside = format!("conversations.{}", uuid::Uuid::new_v4());
-    renameat(parent, conversations, parent, &aside).map_err(|e| (e.into(), true))?;
-    detached();
-    let checked = (|| {
-        let (copied, now) = (
-            fstat(from)?,
-            statat(parent, &aside, AtFlags::SYMLINK_NOFOLLOW)?,
-        );
         // A turn can have put another directory in the place of the copied one.
-        if (copied.st_dev, copied.st_ino) != (now.st_dev, now.st_ino) {
+        let (copied, there) = (
+            fstat(from)?,
+            statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?,
+        );
+        if (copied.st_dev, copied.st_ino) != (there.st_dev, there.st_ino) {
             return Err(changed());
         }
-        unchanged(from, files)
+        unchanged(from, &files)?;
+        let kept = format!("{KEPT}{}", uuid::Uuid::new_v4());
+        Ok(renameat(parent, name, parent, kept)?)
     })();
-    checked.map_err(|e| {
-        // This fails where something has the name again. Then the copies are all that a
-        // later forget would find.
-        let back = renameat(parent, &aside, parent, conversations);
-        (e, back.is_ok())
-    })
+    if done.is_err() {
+        // The binding still has all of it, and each retry would add another.
+        let _ = transaction::remove(&published);
+    }
+    done
 }
 
 /// Whether the conversations in `from` are `files` still, and none came, as a log does.
@@ -1340,10 +1358,10 @@ fn unchanged(from: &OwnedFd, files: &[(String, rustix::fs::Stat)]) -> io::Result
 /// How far [`keep`] is, for a test that stops it there or changes a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
+    Detached,
     Opened,
     Copied,
     Published,
-    Detached,
 }
 
 fn changed() -> io::Error {
@@ -1639,28 +1657,30 @@ mod tests {
             }
         };
         // The step to stop at, and how often it is reached by then.
-        for (stop, times) in [(Step::Copied, 1), (Step::Copied, 2), (Step::Published, 1)] {
+        for (stop, times) in [
+            (Step::Detached, 1),
+            (Step::Copied, 1),
+            (Step::Copied, 2),
+            (Step::Published, 1),
+        ] {
             import_as(login, b"C1\nSQLite format 3\0data").unwrap();
             let held = prepare(login, &b).unwrap();
-            let conversations = held.join(CONVERSATIONS);
-            fs::write(conversations.join("C1.db-wal"), "log").unwrap();
-            let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fs::write(held.join(CONVERSATIONS).join("C1.db-wal"), "log").unwrap();
+            stopped(|| {
                 let mut left = times;
                 keep(login, &held, at(0), |step| {
                     left -= i32::from(step == stop);
                     assert!(left > 0, "stopped");
                 })
-            }));
-            assert!(stopped.is_err());
+            });
+            whole(&leaving(&held)[0]);
             drop(held);
-            whole(&conversations);
             let found = ended(login);
             let published = usize::from(stop == Step::Published);
-            assert_eq!(found.len(), 1);
-            if published == 1 {
-                whole(&found[0]);
-            } else {
-                assert!(found[0].ends_with(STAGED));
+            match stop {
+                Step::Published => whole(&found[0]),
+                Step::Detached => assert!(found.is_empty()),
+                _ => assert!(found[0].ends_with(STAGED)),
             }
             // Whoever is next clears what was staged, and nothing else.
             if times == 1 {
@@ -1674,6 +1694,26 @@ mod tests {
             expire(login, Duration::ZERO, at(2)).unwrap();
             assert!(ended(login).is_empty());
         }
+    }
+
+    /// As a process that stops in `keep`.
+    fn stopped(keep: impl FnOnce() -> io::Result<()>) {
+        let keep = std::panic::AssertUnwindSafe(keep);
+        assert!(std::panic::catch_unwind(keep).is_err());
+    }
+
+    /// The conversations that a forget took from their name and has not kept.
+    fn leaving(binding: &Path) -> Vec<PathBuf> {
+        let parent = binding.join(CONVERSATIONS).parent().unwrap().to_owned();
+        let all = parent.read_dir().unwrap().map(|e| e.unwrap().path());
+        all.filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(LEAVING)
+        })
+        .collect()
     }
 
     /// A forget that fails once the transcript is kept does not keep it again.
@@ -1730,11 +1770,10 @@ mod tests {
             let b = worker();
             import_as(login, b"C1\nSQLite format 3\0data").unwrap();
             let held = prepare(login, &b).unwrap();
-            let conversations = held.join(CONVERSATIONS);
-            fs::write(conversations.join("C1.db-wal"), "log").unwrap();
+            fs::write(held.join(CONVERSATIONS).join("C1.db-wal"), "log").unwrap();
             let refused = keep(login, &held, at(0), |step| {
                 if step == when {
-                    change(&conversations);
+                    change(&leaving(&held)[0]);
                 }
             });
             assert_eq!(
@@ -1743,48 +1782,94 @@ mod tests {
                 "{name}"
             );
             assert!(ended(login).is_empty(), "{name}");
-            assert!(conversations.join("C1.db").exists(), "{name}");
+            assert!(leaving(&held)[0].join("C1.db").exists(), "{name}");
             drop(held);
             assert!(forget(login, &b).unwrap(), "{name}");
             assert_eq!(ended(login).len(), 1, "{name}");
         }
     }
 
-    /// A writer that has a file open needs no name: what it adds after the binding lost
-    /// its conversations is kept too.
+    /// A writer that has a file open needs no name. What it adds before the conversations
+    /// are kept is in what the next forget keeps, however this one ended.
     #[test]
-    fn a_write_after_the_conversations_are_detached_is_not_lost() {
+    fn a_write_while_a_forget_ends_early_is_kept_by_the_next() {
+        for (name, cut_off, taken_again) in [
+            ("refused", false, false),
+            ("cut off", true, false),
+            ("refused, and the name is taken", false, true),
+            ("cut off, and the name is taken", true, true),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let login = root.path();
+            let b = worker();
+            import_as(login, b"C1\ndata").unwrap();
+            let held = prepare(login, &b).unwrap();
+            let conversations = held.join(CONVERSATIONS);
+            let file = conversations.join("C1.pb");
+            let mut writer = fs::OpenOptions::new().append(true).open(file).unwrap();
+            let ends = || {
+                keep(login, &held, at(0), |step| {
+                    if step != Step::Published {
+                        return;
+                    }
+                    writer.write_all(b", late").unwrap();
+                    if taken_again {
+                        fs::create_dir(&conversations).unwrap();
+                        fs::write(conversations.join("C2.pb"), "new").unwrap();
+                    }
+                    assert!(!cut_off, "stopped");
+                })
+            };
+            if cut_off {
+                stopped(ends);
+            } else {
+                let error = { ends }().expect_err(name).to_string();
+                assert!(error.contains("changed"), "{name}: {error}");
+            }
+            // Only one that was cut off leaves what it published.
+            assert_eq!(ended(login).len(), usize::from(cut_off), "{name}");
+            drop(held);
+            assert!(super::forget(login, &b, at(1)).unwrap(), "{name}");
+            let mut kept = Vec::new();
+            for dir in ended(login) {
+                for file in dir.read_dir().unwrap() {
+                    kept.push(fs::read_to_string(file.unwrap().path()).unwrap());
+                }
+            }
+            kept.sort();
+            let mut expected = vec!["data, late"];
+            if cut_off {
+                expected.insert(0, "data");
+            }
+            if taken_again {
+                expected.push("new");
+            }
+            assert_eq!(kept, expected, "{name}");
+        }
+    }
+
+    /// One that is written under the old name during a forget is not deleted with the rest.
+    #[test]
+    fn a_conversation_that_comes_during_a_forget_is_kept_by_the_next() {
         let root = tempfile::tempdir().unwrap();
         let login = root.path();
         let b = worker();
         import_as(login, b"C1\ndata").unwrap();
         let held = prepare(login, &b).unwrap();
         let conversations = held.join(CONVERSATIONS);
-        let file = conversations.join("C1.pb");
-        let mut writer = fs::OpenOptions::new().append(true).open(&file).unwrap();
         let refused = keep(login, &held, at(0), |step| {
-            if step == Step::Detached {
-                assert!(!conversations.exists());
-                writer.write_all(b" and more").unwrap();
-            }
-        });
-        assert!(refused.is_err() && ended(login).is_empty());
-        assert_eq!(fs::read(&file).unwrap(), b"data and more");
-        // Where the name is taken again they cannot go back: the copies stay.
-        let refused = keep(login, &held, at(1), |step| {
-            if step == Step::Detached {
-                writer.write_all(b", late").unwrap();
+            if step == Step::Published {
                 fs::create_dir(&conversations).unwrap();
                 fs::write(conversations.join("C2.pb"), "new").unwrap();
             }
         });
-        assert!(refused.is_err());
-        let kept = ended(login);
-        assert_eq!(kept.len(), 1);
-        assert_eq!(fs::read(kept[0].join("C1.pb")).unwrap(), b"data and more");
+        assert!(refused.unwrap_err().to_string().contains("changed"));
         drop(held);
-        assert!(super::forget(login, &b, at(2)).unwrap());
-        assert_eq!(ended(login).len(), 2);
+        assert!(super::forget(login, &b, at(1)).unwrap());
+        let kept = ended(login);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(fs::read(kept[0].join("C1.pb")).unwrap(), b"data");
+        assert_eq!(fs::read(kept[1].join("C2.pb")).unwrap(), b"new");
     }
 
     /// A second end in the same millisecond replaces no transcript.
