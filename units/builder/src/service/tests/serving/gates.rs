@@ -1119,8 +1119,8 @@ async fn the_processes_of_a_preparation_do_not_grow_with_the_group() {
             assert!(lane.free(&job.tree_key, id).unwrap());
         }
         // The first one proves the group. A unit's recipe is read from Git once.
-        // Each asks once for the versions of the checks program on main (hgl-ai#8350).
-        let expected = [23, 17, 18];
+        // Each asks twice for the versions of the checks program on main (hgl-ai#8350).
+        let expected = [24, 18, 19];
         assert_eq!(counts, expected[..counts.len()], "{members} members");
     }
 }

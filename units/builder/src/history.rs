@@ -34,6 +34,35 @@ pub(crate) fn version_at(
     Ok(own)
 }
 
+/// Each version that the unit in `dir` has had on `rev`, the newest first, by the rule of
+/// [`version_at`]: the first is what it gives there.
+#[cfg(any(unix, test))]
+pub(crate) fn versions(
+    dir: &str,
+    rev: &str,
+    git: impl Fn(&[&str]) -> Result<String>,
+) -> Result<Vec<String>> {
+    let log = |of: &[&str]| git(&[&LOG[..], &["--format=%H", rev, "--"], of].concat());
+    let all = log(&[dir])?;
+    if all.is_empty() {
+        return Ok(Vec::new());
+    }
+    let own = log(&[dir, &format!(":(exclude){dir}/Cargo.lock")])?;
+    if own == all {
+        return Ok(all.lines().map(String::from).collect());
+    }
+    if own.is_empty() {
+        return Ok(all.lines().take(1).map(String::from).collect());
+    }
+    let kit = log(&[crate::unit::KIT])?;
+    let [own, kit] = [&own, &kit].map(|log| {
+        let commits: std::collections::HashSet<_> = log.lines().collect();
+        commits
+    });
+    let builds = |commit: &&str| own.contains(commit) || !kit.contains(commit);
+    Ok(all.lines().filter(builds).map(String::from).collect())
+}
+
 /// The kit that `rev` has, as an artifact's record names it (`doc.builder.build.v2`, `kit`):
 /// its version as [`version_at`] has it, and the committer time of that commit. None where
 /// `rev` has no kit in its history.
@@ -62,6 +91,52 @@ mod tests {
     use serde_json::json;
 
     const KIT: &str = "9b2e47d05c8f13a6e4d7b0925f6c1a38e07d4b52";
+
+    /// hgl-ai#8350: a landing of the kit that only refreshed the unit's lock has no artifact.
+    #[test]
+    fn the_versions_of_a_unit_are_the_commits_that_build_an_artifact() {
+        const LOCK: &str = "units/checks/Cargo.lock";
+        const OWN: &str = "units/checks/src/lib.rs";
+        // The paths of each commit, the newest first, and which commits are versions.
+        let cases: [(&[&[&str]], &[usize]); 6] = [
+            (&[&["kit/a", LOCK], &["kit/a"], &[OWN]], &[2]),
+            (&[&["kit/a", LOCK], &[LOCK], &[OWN, LOCK]], &[1, 2]),
+            (&[&["kit/a", LOCK, OWN], &["kit/a", LOCK], &[OWN]], &[0, 2]),
+            (&[&[OWN], &["kit/a"], &[OWN]], &[0, 2]),
+            (&[&["kit/a", LOCK], &["kit/a", LOCK]], &[0]),
+            (&[&["kit/a"]], &[]),
+        ];
+        for (commits, versions_of) in cases {
+            let id = |at: usize| format!("{at:040x}");
+            let git = |args: &[&str]| {
+                let split = args.iter().position(|a| *a == "--").unwrap();
+                let (options, paths) = args.split_at(split);
+                let until = options.last().unwrap().strip_suffix("..main");
+                let hits = commits.iter().enumerate().filter(|(_, files)| {
+                    files.iter().any(|file| {
+                        let under = |p: &&str| file.starts_with(*p);
+                        let out = |p: &&str| p.strip_prefix(":(exclude)") == Some(*file);
+                        paths[1..].iter().any(under) && !paths[1..].iter().any(out)
+                    })
+                });
+                let hits = hits.map(|(at, _)| id(at));
+                let hits = hits.take_while(|hit| Some(hit.as_str()) != until);
+                let most = if options.contains(&"-1") {
+                    1
+                } else {
+                    usize::MAX
+                };
+                Ok(hits.take(most).collect::<Vec<_>>().join("\n"))
+            };
+            let found = versions("units/checks", "main", git).unwrap();
+            let wanted: Vec<_> = versions_of.iter().map(|at| id(*at)).collect();
+            assert_eq!(found, wanted, "{commits:?}");
+            if let Some(newest) = found.first() {
+                let at = version_at("units/checks", "main", git).unwrap();
+                assert_eq!(&at, newest, "{commits:?}");
+            }
+        }
+    }
 
     #[test]
     fn the_kit_has_its_last_commit_and_that_commits_utc_time() {

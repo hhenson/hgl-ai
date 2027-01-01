@@ -189,7 +189,10 @@ impl Worker {
         let rows = history.values().map(|doc| &doc.value);
         let landed = self.landed_checks(rows.clone());
         let (lane, repo) = (self.lane.clone(), field(r, "repo")?.to_owned());
-        let checks = tokio::task::spawn_blocking(move || lane.checks_choice(&repo, &landed));
+        let checks = tokio::task::spawn_blocking(move || {
+            let installed = lane.installed_checks(&repo)?;
+            anyhow::Ok(lane.checks_choice(installed.as_ref(), &landed))
+        });
         let base = field(r, "base")?;
         let Some(k) = self.lane.ready_key(b, base, &checks.await??) else {
             return Ok(None);

@@ -54,10 +54,12 @@ installed `checks` knows the rules of its last update only.
   wrongly in main fails no build, by the next rule.
 - **An outdated program** (#8350) is one that is not known to be of the newest version of `units/checks` that main holds.
   The installed one counts as outdated while its `version` names no commit.
+  A landing of the kit that only refreshed the lock of `units/checks` is no version: it builds no artifact.
   What it finds in a change is no verdict: the step and the build end as not run, and the reason names the program and main's version.
-  A pass stays a pass, and a refusal of `checks change` before the steps stays one.
+  The same goes for a refusal of `checks change` before the steps, which then is no `invalid-request`.
+  A pass stays a pass.
   Past it: build the artifact of `checks` on that host, or install a program that names its commit.
-- **The log** of each built-in check ends with the program that judged, its version and, for an artifact, its build.
+- **The log** of each built-in check ends with the program that judged: an artifact by its version and build, the installed one by the version that it says and its SHA-256.
 - With several builders on one platform, only the one that built the artifact has it. The
   others use an older one of theirs, or the installed one.
 
@@ -112,7 +114,7 @@ are compared in the same way. The retry and each comparison share the time of on
   that meets them sends one more alert, until main or the rule is mended.
 
 **Reuse:** the program is an input of the work, by its version and build, or the installed
-one by its content. A Ready pass answers a gate only while the same programs are there.
+one by its content and the version that it says. A Ready pass answers a gate only while the same programs are there.
 
 ## Reviewed plans
 

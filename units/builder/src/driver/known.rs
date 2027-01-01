@@ -20,7 +20,15 @@ use std::{
 /// each build, so the plan, which names the work, has this variable.
 pub const CHECKS_ENV: &str = "HGL_AI_CHECKS";
 /// "A gate is not met": the program judged, and found something (`cmd.checks.*.v1`).
-const FOUND: i32 = 3;
+pub(crate) const FOUND: i32 = 3;
+
+/// Why what `judge` finds is no fault of the change, where main has the version `newest`.
+pub(crate) fn no_verdict(judge: &str, newest: &str) -> String {
+    format!(
+        "no verdict on the change: {judge} judged, and main has units/checks at {newest:.12}. \
+         Update the checks program of this host"
+    )
+}
 
 /// What a check finds in main and no change is to blame for.
 #[derive(Debug, Clone, PartialEq)]
@@ -175,13 +183,7 @@ impl StepContext<'_> {
             && done.status == StepStatus::Fail
             && done.exit == Some(FOUND)
             && done.limit.is_none();
-        found.then(|| {
-            format!(
-                "no verdict on the change: {} judged, and main has units/checks at \
-                 {newest:.12}. Update the checks program of this host",
-                main.judge
-            )
-        })
+        found.then(|| no_verdict(&main.judge, newest))
     }
 
     pub(super) fn of_main(
