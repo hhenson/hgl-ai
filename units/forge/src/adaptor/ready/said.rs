@@ -164,8 +164,8 @@ pub(super) struct Numbers {
 struct Tally {
     /// How often its words stood there, outside the adaptor's closing lines.
     words: usize,
-    /// How many first lines of a part were broken or had no last line, and the other way
-    /// round. Each counts for itself: one can be what is left of the last part.
+    /// How many first lines were of no part that the adaptor wrote, and how many last lines.
+    /// Each counts for itself, also in an example: one can be what is left of the last part.
     firsts: usize,
     lasts: usize,
 }
@@ -264,17 +264,16 @@ impl Intent {
     }
 
     /// Whether these are the first line of a part and what follows it, as the adaptor wrote
-    /// them, or as an example has them: with no number and digest.
+    /// them.
     fn sound(&self, first: &str, said: &str) -> bool {
-        let Some(words) = first.strip_prefix(BEGIN) else {
-            return false;
-        };
-        let number = words.split_once(' ').and_then(|(n, _)| n.parse().ok());
+        let number = first
+            .strip_prefix(BEGIN)
+            .and_then(|words| words.split_once(' '))
+            .and_then(|(number, _)| number.parse().ok());
         let said = said.strip_prefix('\n').and_then(|s| s.strip_suffix('\n'));
-        words == "-->"
-            || number
-                .zip(said)
-                .is_some_and(|(n, said)| first == begin(n, &self.digest(n, said)))
+        number
+            .zip(said)
+            .is_some_and(|(n, said)| first == begin(n, &self.digest(n, said)))
     }
 
     /// The only part with the last number, and its words. None also where somebody changed
@@ -436,7 +435,10 @@ mod tests {
             ] {
                 for ends in ["\n", "\r\n"] {
                     let body = page(&above).replace('\n', ends);
-                    let (now, unknown) = write(&mut wrote(1), &body, "Two.").unwrap();
+                    // The example was there as the part was written.
+                    let mut intent = wrote(1);
+                    intent.numbers.seen = intent.tally(&body, "One.");
+                    let (now, unknown) = write(&mut intent, &body, "Two.").unwrap();
                     assert_eq!(now.replace("\r\n", "\n"), page(&expected));
                     assert!(!unknown);
                     assert_eq!(wrote(1).placed(&body, "One."), None, "{body}");
@@ -525,6 +527,11 @@ mod tests {
             format!("<!-- forge-ready example, edited by hand -->\nOne, by hand.\n{END}"),
             "<!-- forge-ready example, edited by hand -->\nOne, by hand.".to_owned(),
             format!("<!-- forge-ready 9 x -->\nOne, by hand.\n{END}"),
+            // An example that is new since then can be the last part, changed by somebody.
+            SAMPLE.to_owned(),
+            format!("```md\n{SAMPLE}\n```"),
+            format!("<!-- forge-ready -->\nOne, by hand.\n{END}"),
+            format!("```md\n<!-- forge-ready -->\nOne, by hand.\n{END}\n```"),
             format!("Text <!-- forge-ready -->\nOne, by hand.\n{END}"),
             format!("<!-- forge-ready -->\n<!-- forge-ready x -->\nOne, by hand.\n{END}"),
             words.to_owned(),
