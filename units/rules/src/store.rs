@@ -690,7 +690,7 @@ pub(crate) async fn apply_with_waiver_readers(
             })
         }
         .await;
-        let plan = match prepared {
+        let mut plan = match prepared {
             Ok(plan) => plan,
             Err(err) => {
                 let Input::Request(m) = input else {
@@ -736,6 +736,13 @@ pub(crate) async fn apply_with_waiver_readers(
             continue;
         }
         let tail = h.events_tail().await?.seq;
+        // The lander's faults take only the room that the edit leaves, so they refuse none.
+        let faults = std::mem::take(&mut plan.landing_warnings);
+        if !faults.is_empty() {
+            let used = serde_json::to_vec(&json!({"plan":plan,"tail":tail}))?.len();
+            let room = hub::nats::MAX_MESSAGE_BYTES.saturating_sub(used);
+            plan.landing_warnings = landing_check::fit(faults, room);
+        }
         let entry = json!({"plan":plan,"tail":tail});
         if serde_json::to_vec(&entry)?.len() > hub::nats::MAX_MESSAGE_BYTES {
             let Input::Request(m) = input else {

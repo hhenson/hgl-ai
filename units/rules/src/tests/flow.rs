@@ -139,6 +139,23 @@ async fn the_landers_answer_decides_a_wider_landing_policy() {
     }
     assert_eq!(ok(&ctx, &m).await, changed);
 
+    // Faults of any size and number refuse no edit.
+    ok(&ctx, &set("narrow", "flow", Value::Null)).await;
+    for (i, existing) in [json!(["\\".repeat(300 * 1024)]), json!(vec!["x"; 100_000])]
+        .into_iter()
+        .enumerate()
+    {
+        let mut row = result("hgl-a", "existing", "");
+        row["existing"] = existing;
+        let m = set(&format!("big-{i}"), "flow", wide());
+        let (reply, _) = checked(&bus, &ctx, &m, answer(json!([row]))).await;
+        assert_eq!(reply.state, State::Done, "{:?}", reply.reason);
+        let value = reply.value.unwrap();
+        let first = value["warnings"][0].as_str().unwrap();
+        assert!(first.starts_with("landing of hgl-a") && first.len() <= 200);
+        ok(&ctx, &set(&format!("undo-{i}"), "flow", Value::Null)).await;
+    }
+
     // Less coverage needs no answer. A revert that widens it again does.
     ok(&ctx, &set("clear", "flow", Value::Null)).await;
     let back = revert("back", &changed["revision"]);

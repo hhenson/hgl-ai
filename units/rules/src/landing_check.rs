@@ -16,6 +16,12 @@ use std::collections::{BTreeMap, BTreeSet};
 const KIND: &str = "req.lander.check-rules";
 /// The lander reads a landed plan per repository. An asker waits five minutes.
 const WAIT_SECONDS: i64 = 60;
+const LINE_BYTES: usize = 200;
+/// All existing faults together, as JSON. They share the answer and its receipt with
+/// the other warnings, and each of these is one message.
+const FAULT_BYTES: usize = 256 * 1024;
+/// The field's name and the line that counts what is left out.
+const FAULT_SPARE: usize = 128;
 
 #[derive(Deserialize)]
 struct Checked {
@@ -36,7 +42,8 @@ struct Row {
 
 fn full(doc: &Value) -> impl Iterator<Item = &str> {
     map(&doc["lander"]["group_proof"])
-        .filter(|(_, proof)| *proof == "full")
+        // A stored key such as `*` names no repository, so it exempts none.
+        .filter(|(repo, proof)| hub::is_repo(repo) && *proof == "full")
         .map(|(repo, _)| repo.as_str())
 }
 
@@ -124,6 +131,26 @@ fn read(m: &Message, id: &str, affected: &BTreeSet<&str>) -> Result<Vec<Row>> {
     Ok(checked.repositories)
 }
 
+/// As many of the faults as `room` bytes of JSON hold, and a count of the rest.
+pub fn fit(mut faults: Vec<String>, room: usize) -> Vec<String> {
+    let mut left = room.min(FAULT_BYTES).saturating_sub(FAULT_SPARE);
+    let kept = faults
+        .iter()
+        .take_while(|line| {
+            // With its comma.
+            let next = left.checked_sub(json!(line).to_string().len() + 1);
+            left = next.unwrap_or(left);
+            next.is_some()
+        })
+        .count();
+    let more = faults.len() - kept;
+    faults.truncate(kept);
+    if more > 0 && room >= FAULT_SPARE {
+        faults.push(format!("{more} more landing faults were there before"));
+    }
+    faults
+}
+
 /// Refuse the edit where the lander must be asked and finds a new fault or cannot
 /// answer. The result is what it found wrong before the edit too, as warnings.
 pub async fn check(h: &dyn Hub, doc: &Value, old: &Value) -> Result<Vec<String>> {
@@ -165,7 +192,7 @@ pub async fn check(h: &dyn Hub, doc: &Value, old: &Value) -> Result<Vec<String>>
         .flat_map(|row| row.existing.iter().map(move |why| (&row.repo, why)))
         .map(|(repo, why)| {
             let line = format!("landing of {repo} had this fault before: {why}");
-            single_line(&line, usize::MAX)
+            single_line(&line, LINE_BYTES)
         })
         .collect())
 }
@@ -176,6 +203,21 @@ mod tests {
 
     fn land(repo: &[&str]) -> Value {
         json!({"id":"l","when":{"repo":repo},"steps":{"land":{"needs":["tested"]}}})
+    }
+
+    #[test]
+    fn faults_fit_the_room_that_is_left() {
+        let faults = vec!["\\".repeat(200); 10_000];
+        for room in [0, 127, 128, 1_000, 100_000, usize::MAX] {
+            let kept = fit(faults.clone(), room);
+            let size = json!({"landing_warnings":kept}).to_string().len();
+            assert!(
+                kept.is_empty() || size <= room.min(FAULT_BYTES),
+                "{room}: {size}"
+            );
+            assert_eq!(kept.is_empty(), room < FAULT_SPARE);
+        }
+        assert_eq!(fit(faults[..3].to_vec(), usize::MAX), faults[..3]);
     }
 
     #[test]
@@ -226,6 +268,9 @@ mod tests {
             let new = json!({"flow":new,"lander":{"group_proof":proof}});
             assert_eq!(widens(&new, &old, Budget::new(1_000_000)), asks, "{new}");
         }
+        // A stored key that is no repository's name exempts nothing.
+        let new = json!({"flow":[any],"lander":{"group_proof":{"*":"full"}}});
+        assert!(widens(&new, &json!({}), Budget::new(1_000_000)));
         // Coverage that the budget cannot establish is asked about.
         let old = json!({"flow":[land(&["hgl-*"])]});
         let new = json!({"flow":[land(&["hgl-a*"])]});
