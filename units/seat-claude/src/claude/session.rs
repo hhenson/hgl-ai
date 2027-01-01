@@ -643,10 +643,13 @@ pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> std::io::Resu
 /// are kept until [`expire`] deletes them. `false`: there was nothing to forget. The caller
 /// holds the login's lock ([`renewal::settle`]), as an [`import`] does.
 pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> std::io::Result<bool> {
+    // Which step failed, and why: no error of these names a path.
+    let failed =
+        |what: &'static str| move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
     let marks = match open_mark_dir(login, false) {
         Ok(dir) => Some(dir),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
+        Err(e) => return Err(failed("the forgotten mark")(e)),
     };
     let dir = binding_dir(login, b);
     if std::fs::symlink_metadata(&dir).is_err() {
@@ -655,19 +658,38 @@ pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> std::io::Result<
     let tag = read_tag(&dir);
     let marks = match marks {
         Some(dir) => dir,
-        None => open_mark_dir(login, true)?,
+        None => open_mark_dir(login, true).map_err(failed("the forgotten mark"))?,
     };
     if let Some(tag) = &tag {
-        let mut f = open_mark(
-            &marks,
-            &b.key(),
-            OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND,
-        )?;
-        writeln!(f, "{}\n{}", tag.name, tag.id)?;
+        add_mark(&marks, &b.key(), tag).map_err(failed("the forgotten mark"))?;
     }
-    keep(login, b, &dir, now)?;
-    std::fs::remove_dir_all(&dir)?;
+    keep(login, b, &dir, now).map_err(failed("keeping the transcripts"))?;
+    std::fs::remove_dir_all(&dir).map_err(failed("removing the binding's directory"))?;
     Ok(true)
+}
+
+/// Add the lines of `tag`'s session that the forgotten mark does not have, in one step. A
+/// [`forget`] that failed after it is tried again and again, and adds nothing more.
+fn add_mark(dir: &OwnedFd, key: &str, tag: &Tag) -> io::Result<()> {
+    let mut text = match open_mark(dir, key, OFlags::RDONLY) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        file => io::read_to_string(file?)?,
+    };
+    let before = text.len();
+    for line in [&tag.name, &tag.id] {
+        if !text.lines().any(|l| l == line) {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    if text.len() == before {
+        return Ok(());
+    }
+    let tmp = format!(".hgl-tmp-{}", uuid::Uuid::new_v4());
+    save_at(dir, Path::new(key), Path::new(&tmp), text.as_bytes())
 }
 
 #[cfg(test)]
@@ -820,6 +842,61 @@ mod tests {
         assert_eq!(kept().len(), 1);
         expire(login, days(14), at(end + 86_400)).unwrap();
         assert!(kept().is_empty());
+    }
+
+    /// hgl-ai#7901: a cleanup that fails again and again notes its session once, says which
+    /// step failed, and is done once it can be.
+    #[test]
+    fn a_failed_forget_notes_its_session_once() {
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        let one = binding(1);
+        let dir = prepare(login, &one).unwrap();
+        session(&dir, "/w/src", "id-1", "m");
+        let mark = forgotten_mark(login, &one);
+        private_dir(mark.parent().unwrap()).unwrap();
+        // The last line of an earlier session has no end.
+        std::fs::write(&mark, "first\nid-0").unwrap();
+        std::fs::write(ended_dir(login), "no directory").unwrap();
+        let name = session_name("m", "impl-demo#12");
+        let noted = format!("first\nid-0\n{name}\nid-1\n");
+        for s in 0..3 {
+            let e = forget(login, &one, at(s)).unwrap_err().to_string();
+            assert!(e.starts_with("keeping the transcripts: "), "{e}");
+            assert!(!e.contains(login.to_str().unwrap()), "{e}");
+            assert_eq!(std::fs::read_to_string(&mark).unwrap(), noted);
+        }
+        assert!(find(&dir, "id-1").is_some());
+
+        std::fs::remove_file(ended_dir(login)).unwrap();
+        assert!(forget(login, &one, at(3)).unwrap());
+        assert!(!dir.exists());
+        for session in ["first", "id-0", &name, "id-1"] {
+            assert!(forgotten(login, &one, session).unwrap(), "{session}");
+        }
+
+        // So does one that cannot open or make the mark's directory, and it changes nothing.
+        let dir = prepare(login, &one).unwrap();
+        session(&dir, "/w/src", "id-1", "m");
+        let (marks, aside) = (mark.parent().unwrap(), login.join("aside"));
+        std::fs::rename(marks, &aside).unwrap();
+        std::fs::write(marks, "no directory").unwrap();
+        let e = forget(login, &one, at(4)).unwrap_err().to_string();
+        assert!(e.starts_with("the forgotten mark: "), "{e}");
+        assert!(find(&dir, "id-1").is_some());
+        std::fs::remove_file(marks).unwrap();
+        std::fs::rename(&aside, marks).unwrap();
+
+        // The next session has the same name: its id alone is new.
+        let dir = prepare(login, &one).unwrap();
+        session(&dir, "/w/src", "id-2", "m");
+        assert!(forget(login, &one, at(4)).unwrap());
+        let text = std::fs::read_to_string(&mark).unwrap();
+        assert_eq!(text, format!("{noted}id-2\n"));
+        assert_eq!(
+            std::fs::read_dir(mark.parent().unwrap()).unwrap().count(),
+            1
+        );
     }
 
     #[test]

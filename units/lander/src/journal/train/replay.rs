@@ -123,6 +123,7 @@ fn from_mark(mark: &str) -> Result<Kept> {
         proofs,
         train: Some(Box::new(SavedTrain {
             stack: false,
+            mirror_refs: Vec::new(),
             attempt: train,
             prefix,
             overlaps: vec![],
@@ -374,6 +375,20 @@ fn a_confirmed_stack_replays_without_a_shared_gate_or_new_jobs() -> Result<()> {
     let mut raw = kept.value()?;
     let recovered = Journal::restore("demo", &raw)?.attempt.unwrap();
     assert_eq!(recovered.stack_prefix()[0].pr, 12);
+    // Old dispatches cannot identify any individual merge.
+    kept.remember_refs(&recovered);
+    assert!(kept.unstage.is_empty());
+    let pairs = [(12, "1".repeat(40)), (14, "2".repeat(40))];
+    let mut saved = raw.clone();
+    saved["attempt"]["train"]["mirror_refs"] = json!(pairs);
+    let mut restarted = Journal::restore("demo", &saved)?;
+    assert!(restarted.unstage.is_empty());
+    let stack = restarted.attempt.clone().unwrap();
+    restarted.remember_refs(&stack);
+    restarted.remember_refs(&stack);
+    assert_eq!(restarted.unstage, pairs);
+    saved["attempt"]["train"]["mirror_refs"][0][0] = json!(99);
+    assert!(Journal::restore("demo", &saved).is_err());
     let events = recovered.events()?;
     assert_eq!(events.len(), 2);
     for event in events {
@@ -604,7 +619,7 @@ fn each_member_takes_its_own_share_of_one_proof_and_the_mark_takes_it_all() -> R
     let mut work = TrainWork {
         gate,
         passes,
-        stack: false,
+        stack: None,
     };
     let [first, second] = [0, 1].map(|i| work.gate.members[i].staged.clone());
     assert_eq!(work.of(&first)?, (wide, work.passes.clone()));
@@ -639,9 +654,12 @@ fn each_member_takes_its_own_share_of_one_proof_and_the_mark_takes_it_all() -> R
     assert_eq!(work.scope(), None);
     work.passes[0].kept = false;
     assert_eq!(work.scope(), Some(attempt::Mode::Repository));
-    work.stack = true;
+    work.stack = Some(vec![
+        (first.pr, first.merge.clone()),
+        (second.pr, second.merge.clone()),
+    ]);
     assert_eq!(work.scope(), None);
-    work.stack = false;
+    work.stack = None;
     let last = work.gate.members.pop().unwrap();
     assert_eq!(work.scope(), None);
     work.gate.members.push(last);

@@ -114,6 +114,7 @@ pub(super) fn draft(m: &Message) -> Draft {
         .id(&m.env.id)
         .v(m.env.v);
     event.about = m.env.about.clone();
+    event.seat = m.env.seat.clone();
     event.seat_parts = m.env.seat_parts.as_ref().map(|p| p.seat.clone());
     event.role = m.env.role.clone();
     event.account = m.env.account.clone();

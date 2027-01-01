@@ -335,6 +335,11 @@ pub(crate) fn visit_evidence(m: &Message) -> bool {
     matches!(
         m.env.kind.as_str(),
         "evt.roles.receipt"
+            | "evt.roles.ready"
+            | "evt.forge.pr"
+            | "evt.coordinator.decision"
+            | "evt.bridge.turn"
+            | "evt.roles.done"
             | "evt.roles.signoff"
             | "evt.roles.blocked"
             | "evt.builder.built"
