@@ -28,6 +28,7 @@ const LATER: &str = "$JS.API.STREAM.CREATE.MAINT_doc_state";
 
 /// What comes, or an error where nothing does: no wait here is without an end.
 async fn soon<T>(what: &str, it: impl Future<Output = T>) -> Result<T> {
+    // test-sleeps: exception: guard a hang. What `it` waits for is the condition.
     let out = tokio::time::timeout(Duration::from_secs(60), it).await;
     out.with_context(|| format!("waited 60 s for {what}"))
 }
