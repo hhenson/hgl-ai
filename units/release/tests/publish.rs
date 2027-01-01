@@ -1112,6 +1112,15 @@ async fn a_branch_waiver_cannot_skip_the_dry_run_on_a_tag_after_restart() {
 
 #[tokio::test]
 async fn a_cleared_blocker_still_names_the_waiver_on_the_question_and_event() {
+    cleared_blocker(true).await;
+}
+
+#[tokio::test]
+async fn a_blocker_gone_without_an_event_needs_a_fresh_yes_after_the_landing_wait() {
+    cleared_blocker(false).await;
+}
+
+async fn cleared_blocker(with_event: bool) {
     use hgl_ai_release::prepare::Waiver;
     let case = Case::new("none").await;
     case.bench.board.lock().unwrap().open.insert(
@@ -1130,15 +1139,30 @@ async fn a_cleared_blocker_still_names_the_waiver_on_the_question_and_event() {
     let asked = case.look().await;
     assert_eq!(asked["state"], "asked");
     case.bench.board.lock().unwrap().open.clear();
-    let mut closed = fleet::example("forge/evt.forge.issue.v1.examples/ok/closed.json");
-    closed["env"]["about"] = json!({"repo":"hgraph"});
-    closed["body"]["number"] = json!(793);
-    let msg = fleet::event(&case.bench, 2, closed, "evt.forge.issue.v1");
-    case.bench.preparer().issue("hgraph", &msg).await.unwrap();
+    assert!(asked["missing"].to_string().contains("hgraph#793"));
+    let missing = if with_event {
+        let mut closed = fleet::example("forge/evt.forge.issue.v1.examples/ok/closed.json");
+        closed["env"]["about"] = json!({"repo":"hgraph"});
+        closed["body"]["number"] = json!(793);
+        let msg = fleet::event(&case.bench, 2, closed, "evt.forge.issue.v1");
+        case.bench.preparer().issue("hgraph", &msg).await.unwrap();
+        json!(["Step set aside: blockers"])
+    } else {
+        let waiting = case.look().await;
+        assert_eq!(waiting["state"], "preparing");
+        assert_eq!(step(&waiting, "blockers")["state"], "open");
+        let wait = case.bench.preparer().figures().landed_wait;
+        case.bench.clock.advance(wait + Duration::seconds(1));
+        json!(["Step previously set aside: blockers"])
+    };
     let updated = case.look().await;
     assert_eq!(updated["state"], "asked", "{updated}");
+    assert_eq!(updated["commit"], case.cut);
     assert_ne!(updated["question"]["id"], asked["question"]["id"]);
-    let missing = json!(["Step set aside: blockers"]);
+    assert_eq!(updated["missing"], missing);
+    if !with_event {
+        assert_eq!(step(&updated, "blockers")["state"], "done");
+    }
     let question = case
         .bench
         .bus

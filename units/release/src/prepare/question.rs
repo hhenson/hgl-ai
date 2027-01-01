@@ -550,6 +550,18 @@ impl Preparer {
                 remove_step(&mut held.value, RECHECK);
                 // Recheck confirmed the tag is not on GitHub yet.
                 remove_step(&mut held.value, "tag");
+                if held
+                    .run
+                    .step(reopen)
+                    .is_some_and(|s| s.state == StepState::SetAside)
+                {
+                    // A missing closure event can reopen blockers without moving the cut.
+                    // Keep the waiver after the check passes, without the old open issues.
+                    let mut missing = held.run.missing.clone();
+                    missing.retain(|m| !m.starts_with(OPEN_BLOCKER_PREFIX));
+                    add_missing(&mut missing, format!("Step previously set aside: {reopen}"));
+                    held.value["missing"] = json!(missing);
+                }
                 set_step(
                     &mut held.value,
                     reopen,
@@ -1324,9 +1336,9 @@ impl Preparer {
                     missing.push(format!("{ASIDE_PREFIX}{}", step.name));
                 }
             }
-            // A recheck can have reopened the only waived step.
+            // Older runs can lack the step history. Never restore obsolete evidence.
             if missing.is_empty() {
-                missing.clone_from(&run.missing);
+                missing.push("Checks were set aside by override.".into());
             }
         }
         Ok(Recheck::Ready {
