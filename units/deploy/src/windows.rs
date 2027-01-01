@@ -21,9 +21,9 @@ use anyhow::{Context as _, Result, bail, ensure};
 use evidence::{Evidence, HubEvidence, Said};
 use files::{Files, Instance, Program};
 use hgl_ai_kit::command::{self as cli, Command, Ctx, Done, NotReady, Usage};
-use hgl_ai_kit::{HubError, Place, Time, UtcClock, hub::nats::NatsHub};
-use serde::Deserialize;
-use serde_json::json;
+use hgl_ai_kit::{Hub, HubError, Place, Time, UtcClock, hub::nats::NatsHub};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -105,6 +105,92 @@ impl Config {
             Slot::A => &self.a,
             Slot::B => &self.b,
         }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct Waits {
+    healthy_seconds: u64,
+    ask_seconds: u64,
+    look_seconds: u32,
+    soon_seconds: u32,
+    asks: u32,
+    grace_seconds: u32,
+}
+
+impl Waits {
+    fn local(config: &Config) -> Self {
+        Self {
+            healthy_seconds: config.healthy_seconds,
+            ask_seconds: config.ask_seconds,
+            look_seconds: LOOK.as_secs() as u32,
+            soon_seconds: SOON.as_secs() as u32,
+            asks: ASKS as u32,
+            grace_seconds: GRACE.as_secs() as u32,
+        }
+    }
+
+    fn with_rules(self, rules: &Value, host: &str) -> Result<Self> {
+        let Some(deploy) = rules.get("deploy") else {
+            return Ok(self);
+        };
+        let deploy = deploy
+            .as_object()
+            .context("rules deploy must be an object")?;
+        let Some(row) = deploy.get("windows") else {
+            return Ok(self);
+        };
+        let by_host = row
+            .as_object()
+            .context("rules deploy.windows must be an object")?;
+        let Some(row) = by_host.get(host) else {
+            return Ok(self);
+        };
+        let mut effective = json!(self);
+        for (key, value) in row
+            .as_object()
+            .context("Windows rules for this host must be an object")?
+        {
+            if let Some(slot) = effective.get_mut(key) {
+                *slot = value.clone();
+            }
+        }
+        let waits: Self = serde_json::from_value(effective).map_err(|_| {
+            anyhow::anyhow!("wrong type or out-of-range value in Windows deployment rules")
+        })?;
+        ensure!(
+            (1..=3600).contains(&waits.healthy_seconds),
+            "healthy_seconds is from 1 to 3600"
+        );
+        ensure!(
+            (1..=60).contains(&waits.ask_seconds),
+            "ask_seconds is from 1 to 60"
+        );
+        ensure!(
+            [
+                waits.look_seconds,
+                waits.soon_seconds,
+                waits.asks,
+                waits.grace_seconds
+            ]
+            .into_iter()
+            .all(|n| n > 0),
+            "look_seconds, soon_seconds, asks and grace_seconds must be positive"
+        );
+        Ok(waits)
+    }
+
+    async fn wait_for_look(self, deadline: Option<Instant>) {
+        let next = Instant::now() + Duration::from_secs(self.look_seconds.into());
+        tokio::time::sleep_until(deadline.map_or(next, |until| until.min(next))).await;
+    }
+
+    fn soon(self) -> Duration {
+        Duration::from_secs(self.soon_seconds.into())
+    }
+
+    fn grace(self) -> Duration {
+        Duration::from_secs(self.grace_seconds.into())
     }
 }
 
@@ -245,6 +331,7 @@ fn tell(line: &str) {
 /// One unit's pair, and what this run knows of it.
 struct Pair<'a> {
     config: Config,
+    waits: Waits,
     files: Files,
     manager: &'a dyn Manager,
     evidence: &'a dyn Evidence,
@@ -281,11 +368,17 @@ fn starts(command: &str, program: &Path) -> bool {
 }
 
 impl<'a> Pair<'a> {
-    fn open(config: &Config, manager: &'a dyn Manager, evidence: &'a dyn Evidence) -> Result<Self> {
+    fn open(
+        config: &Config,
+        waits: Waits,
+        manager: &'a dyn Manager,
+        evidence: &'a dyn Evidence,
+    ) -> Result<Self> {
         config.check()?;
         Ok(Self {
             files: Files::open(&config.root, &config.program)?,
             config: config.clone(),
+            waits,
             manager,
             evidence,
             digest: None,
@@ -309,7 +402,7 @@ impl<'a> Pair<'a> {
     }
 
     fn healthy_time(&self) -> Duration {
-        Duration::from_secs(self.config.healthy_seconds)
+        Duration::from_secs(self.waits.healthy_seconds)
     }
 
     /// Both slots, the journal and health, as they are now.
@@ -362,7 +455,7 @@ impl<'a> Pair<'a> {
         };
         if status.state == State::Running {
             let mut silent = false;
-            for _ in 0..ASKS {
+            for _ in 0..self.waits.asks {
                 let Some(said) = self.evidence.health(Duration::MAX).await? else {
                     silent = true;
                     break;
@@ -457,7 +550,7 @@ impl<'a> Pair<'a> {
             Step::Boots(slot, false) => format!("{}: does not start at boot", name(slot)),
             Step::Start(slot) => format!("{}: start", name(slot)),
             Step::Healthy(slot) | Step::Confirm(slot) => {
-                let most = self.config.healthy_seconds;
+                let most = self.waits.healthy_seconds;
                 format!("{}: healthy within {most} s?", name(slot))
             }
             Step::Stop(slot) => format!("{}: told to stop, finishes its work", name(slot)),
@@ -549,11 +642,11 @@ impl<'a> Pair<'a> {
 
     /// Windows holds the file of a process a little longer than the service.
     async fn put(&self, slot: Slot, release: &str, digest: &str) -> Result<()> {
-        let until = Instant::now() + SOON;
+        let until = Instant::now() + self.waits.soon();
         loop {
             match self.files.put(slot, release, digest) {
                 Err(e) if files::in_use(&e) && Instant::now() < until => {
-                    tokio::time::sleep(LOOK).await;
+                    self.waits.wait_for_look(Some(until)).await;
                 }
                 done => return done,
             }
@@ -601,7 +694,7 @@ impl<'a> Pair<'a> {
                 "service {} does not stop",
                 self.config.service(slot)
             );
-            tokio::time::sleep(LOOK).await;
+            self.waits.wait_for_look(Some(until)).await;
         }
     }
 
@@ -613,7 +706,7 @@ impl<'a> Pair<'a> {
                 "service {} did not end",
                 self.config.service(slot)
             );
-            tokio::time::sleep(LOOK).await;
+            self.waits.wait_for_look(until).await;
         }
         Ok(())
     }
@@ -623,7 +716,7 @@ impl<'a> Pair<'a> {
         self.fence(slot)?;
         let (name, program) = (self.config.service(slot), self.files.program(slot));
         self.manager.kill(name, &program)?;
-        self.until_stopped(slot, Some(SOON)).await
+        self.until_stopped(slot, Some(self.waits.soon())).await
     }
 
     /// The process that runs now is healthy within the time, and stays the same until then.
@@ -646,8 +739,9 @@ impl<'a> Pair<'a> {
                     return Err(self.verdict(why).await);
                 }
                 if status.state == State::Running && Instant::now() < until {
+                    let deadline = until + self.waits.grace();
                     let proof = self.proof(slot, process, until, &mut id);
-                    let Ok(proof) = tokio::time::timeout_at(until + GRACE, proof).await else {
+                    let Ok(proof) = tokio::time::timeout_at(deadline, proof).await else {
                         // The next run reads on from here.
                         if let (None, Some(since)) = (&id, &self.since[at(slot)]) {
                             self.files.note_since(slot, since)?;
@@ -682,7 +776,7 @@ impl<'a> Pair<'a> {
                     self.verdict(last).await
                 });
             }
-            tokio::time::sleep(LOOK).await;
+            self.waits.wait_for_look(Some(until)).await;
         }
     }
 
@@ -692,7 +786,7 @@ impl<'a> Pair<'a> {
         if !why.is::<Unhealthy>() {
             return why;
         }
-        match tokio::time::timeout(SOON, self.evidence.tail()).await {
+        match tokio::time::timeout(self.waits.soon(), self.evidence.tail()).await {
             Ok(Ok(_)) => why,
             Ok(Err(e)) => e,
             Err(_) => hub_silent(),
@@ -924,10 +1018,11 @@ async fn call(
     unit: &str,
     verb: Verb<'_>,
     config: &Config,
+    waits: Waits,
     manager: &dyn Manager,
     evidence: &dyn Evidence,
 ) -> Result<Done> {
-    let mut pair = Pair::open(config, manager, evidence)?;
+    let mut pair = Pair::open(config, waits, manager, evidence)?;
     // One command at a time. `look` changes nothing, so it can look at one that is at work.
     let _lock = match verb {
         Verb::Look => None,
@@ -944,7 +1039,8 @@ async fn call(
         Verb::Mend => pair.mend().await?,
     }
     let (seen, look) = pair.look().await?;
-    let done = shown(unit, &seen, &look);
+    let mut done = shown(unit, &seen, &look);
+    done.value["limits"] = json!(waits);
     if look.needs != Needs::Nothing {
         let why = NotReady(format!("the pair needs: {}", needs(&look.needs).1));
         let error = cli::WithValue::new(why, done.value).text(done.text);
@@ -979,9 +1075,26 @@ impl Command for Cli {
         runtime.block_on(async {
             let clock = Arc::new(UtcClock);
             let hub = NatsHub::connect(&settings.hub, &settings.credential, clock).await?;
-            let ask = Duration::from_secs(config.ask_seconds);
+            let local = Waits::local(config);
+            let waits = match hub.doc_get("doc.rules.rules").await {
+                Ok(Some(doc)) => match local.with_rules(&doc.value, &settings.host) {
+                    Ok(waits) => waits,
+                    Err(why) => {
+                        tell(&format!(
+                            "Windows deployment rules refused: {why}. Using local waits."
+                        ));
+                        local
+                    }
+                },
+                Ok(None) | Err(HubError::Denied { .. }) => local,
+                Err(_) => {
+                    tell("Cannot read Windows deployment rules. Using local waits.");
+                    local
+                }
+            };
+            let ask = Duration::from_secs(waits.ask_seconds);
             let evidence = HubEvidence::new(Arc::new(hub), unit, &settings.host, ask);
-            call(unit, verb, config, manager.as_ref(), &evidence).await
+            call(unit, verb, config, waits, manager.as_ref(), &evidence).await
         })
     }
 }

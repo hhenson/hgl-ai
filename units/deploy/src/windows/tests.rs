@@ -159,7 +159,8 @@ impl World {
     }
 
     fn pair(&self) -> Pair<'_> {
-        Pair::open(&self.config(), self, self).unwrap()
+        let config = self.config();
+        Pair::open(&config, Waits::local(&config), self, self).unwrap()
     }
 
     fn package(&self, release: &str) -> PathBuf {
@@ -180,7 +181,8 @@ impl World {
     }
 
     async fn call(&self, verb: Verb<'_>) -> Result<Done> {
-        call("unit", verb, &self.config(), self, self).await
+        let config = self.config();
+        call("unit", verb, &config, Waits::local(&config), self, self).await
     }
 
     async fn look(&self) -> (Seen, Look) {
@@ -1084,4 +1086,39 @@ fn the_settings_and_the_words_are_checked() {
         assert!(parse(args).is_err(), "{args:?}");
     }
     assert!(matches!(parse(&["back", "unit"]), Ok(("unit", Verb::Back))));
+}
+
+#[test]
+fn host_rules_override_windows_waits_on_each_command() {
+    let config: Config = serde_json::from_value(json!({
+        "root": "pair", "program": "unit.exe", "a": "unit-a", "b": "unit-b",
+        "healthy_seconds": 30, "ask_seconds": 1,
+    }))
+    .unwrap();
+    let local = Waits::local(&config);
+    let rules = |row| json!({"deploy": {"windows": {"demo": row}}});
+    let first = rules(json!({
+        "healthy_seconds": 120, "ask_seconds": 8, "look_seconds": 3,
+        "soon_seconds": 70, "asks": 12, "grace_seconds": 4,
+    }));
+    assert_eq!(
+        json!(local.with_rules(&first, "demo").unwrap()),
+        first["deploy"]["windows"]["demo"]
+    );
+    assert_eq!(
+        json!(local.with_rules(&first, "other").unwrap()),
+        json!(local)
+    );
+    let changed = rules(json!({"ask_seconds": 9}));
+    let effective = local.with_rules(&changed, "demo").unwrap();
+    assert_eq!(effective.ask_seconds, 9);
+    assert_eq!(effective.healthy_seconds, local.healthy_seconds);
+    assert_eq!(effective.look_seconds, local.look_seconds);
+    assert_eq!(
+        json!(local.with_rules(&json!({}), "demo").unwrap()),
+        json!(local)
+    );
+    for bad in [json!({"ask_seconds": 61}), json!({"look_seconds": 0})] {
+        assert!(local.with_rules(&rules(bad), "demo").is_err());
+    }
 }
