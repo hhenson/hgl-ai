@@ -1,100 +1,570 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "override.coordinator.v6 (hgl-ai#8327): the body of req.coordinator.override v6, for the way `main-fault` alone: the operator rules that one failure is a fault of main, or that it is not (contracts/README.md, \"The operator's ruling on a fault of main\"). The item is the failure's key. The ruling holds or sends back tasks. It is proof for no landing, gate, Ready or release. Common override.v2 bounds apply, including the 16384-byte encoded item limit checked by the reader. The other ways stay with v2 to v5.",
+  "description": "override.coordinator.v6 (hgl-ai#8327): the body of req.coordinator.override v6, with every way of the coordinator's card, so that it stands alone (contracts/README.md, \"When a version goes\"). `step`, `unblock`, `pin-seat` and `release-seat` are as in v3, the step `read` as in v4, `wait` and `unwait` as in v5, and `main-fault` is new. `skip` and `unskip` are every service's, in common's override.v2. Common override.v2 holds for every way, also its bound of 16384 bytes on the item as JSON (reader check). A reason is never blank. The record is evt.coordinator.override (override-record.v1). Asked again under the same envelope id, the coordinator answers what was done.",
   "$ref": "../common/override.v2.schema.json",
-  "required": [
-    "value"
-  ],
   "properties": {
-    "way": {
-      "const": "main-fault"
-    },
     "item": {
-      "required": [
-        "repo",
-        "unit",
-        "platform",
-        "arch",
-        "part",
-        "step"
-      ],
       "properties": {
-        "unit": {
-          "$ref": "../builder/req.builder.run.v2.schema.json#/properties/unit"
-        },
-        "platform": {
-          "$ref": "../builder/req.builder.run.v2.schema.json#/properties/platform"
-        },
-        "arch": {
-          "$ref": "../builder/req.builder.run.v2.schema.json#/properties/arch"
-        },
-        "part": {
-          "description": "Whether `step` is of the build recipe or of the test recipe.",
-          "enum": [
-            "build",
-            "test"
-          ]
-        },
-        "step": {
-          "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/name"
-        },
-        "test": {
-          "description": "The failed test, as `tests.failures` spells its name. Absent: the step's own failure, in which no test is named; an entry with the step's own name names none. Such a ruling covers no named test of the step.",
-          "type": "string",
-          "minLength": 1
-        },
-        "id": {
-          "enum": []
-        },
         "issue": {
-          "enum": []
-        },
-        "pr": {
-          "enum": []
-        },
-        "head": {
-          "enum": []
-        },
-        "at": {
-          "enum": []
-        }
-      },
-      "oneOf": [
-        {
-          "properties": {
-            "part": {
-              "const": "build"
-            },
-            "test": {
-              "enum": []
-            }
-          }
-        },
-        {
-          "properties": {
-            "part": {
-              "const": "test"
-            }
-          }
-        }
-      ]
-    },
-    "value": {
-      "type": "object",
-      "required": [
-        "ruling"
-      ],
-      "properties": {
-        "ruling": {
-          "enum": [
-            "main",
-            "not-main"
-          ]
+          "type": "integer",
+          "minimum": 1,
+          "description": "A way on a task: the task's issue, as the envelope's about.issue."
         }
       }
     },
     "reason": {
       "pattern": "\\S"
     }
-  }
+  },
+  "oneOf": [
+    {
+      "description": "step TASK STEP (override a constraint): every step but `read`.",
+      "properties": {
+        "way": {
+          "const": "step"
+        },
+        "item": {
+          "required": [
+            "repo",
+            "issue"
+          ]
+        },
+        "value": {
+          "type": "object",
+          "description": "What the step takes: the step, and the seat it goes to. A v2 step names its seat (`to`); a v3 step (#2445) names none, and may name a binding and a task carried from v2.",
+          "properties": {
+            "step": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "The seat the step goes to (RoutingEvent's to)."
+            },
+            "over": {
+              "type": [
+                "string",
+                "boolean"
+              ],
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "--over SEAT: the first seat's bridge does not answer. A v3 step (#2445): true, `--over`, with no seat: the bridge that takes the bind writes the binding over the turn that the worker's document shows."
+            },
+            "account": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "Added (#2445): `--account ACCOUNT`, a row of doc.rules accounts: the binding's account, which gives its host."
+            },
+            "model": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+              "description": "Added (#2445): `--model MODEL`, with `--account`: the binding's model. Absent: the mix's for the role and the class, on that account."
+            },
+            "carried": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "Added (#2445): `--carried HEAD`, for a task carried from v2: the head that v2 left. In the published decision and in the binding; the bridge stamps the worker's first turn with it."
+            },
+            "wrote": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{0,22}$",
+                "description": "A model family."
+              },
+              "description": "Added (#2445): `--wrote FAMILY`, with `--carried`: the families that v2 recorded for that head, which the lander counts as writers."
+            }
+          },
+          "required": [
+            "step"
+          ],
+          "oneOf": [
+            {
+              "description": "v2's step: to a seat by its name (`to`), and `over` that seat; none of a v3 step's parts.",
+              "required": [
+                "to"
+              ],
+              "properties": {
+                "over": {
+                  "type": "string"
+                },
+                "account": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "model": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "carried": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "wrote": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                }
+              }
+            },
+            {
+              "description": "Added (#2445, hgl-ai#2448): a v3 step. It goes to the worker of its role for the task, by its name, and so names no seat and no host: the account gives the host. Where the worker is not bound, or the operator names a binding, it binds it so: `account`, and where wanted `model`; without an account it names no model. `over` (`--over`) is a boolean: write over a turn on a host whose bridge does not answer.",
+              "properties": {
+                "to": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "host": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "seat": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "over": {
+                  "type": "boolean"
+                }
+              },
+              "oneOf": [
+                {
+                  "description": "A binding named: its account, and its model where wanted.",
+                  "required": [
+                    "account"
+                  ],
+                  "oneOf": [
+                    {
+                      "description": "A task carried from v2: the head that v2 left and the families that wrote it, together.",
+                      "required": [
+                        "carried",
+                        "wrote"
+                      ]
+                    },
+                    {
+                      "description": "Not carried.",
+                      "properties": {
+                        "carried": {
+                          "enum": [],
+                          "description": "Absent: no value passes an empty enum."
+                        },
+                        "wrote": {
+                          "enum": [],
+                          "description": "Absent: no value passes an empty enum."
+                        }
+                      }
+                    }
+                  ]
+                },
+                {
+                  "description": "No binding named: the coordinator's own choice.",
+                  "properties": {
+                    "account": {
+                      "enum": [],
+                      "description": "Absent: no value passes an empty enum."
+                    },
+                    "model": {
+                      "enum": [],
+                      "description": "Absent: no value passes an empty enum."
+                    }
+                  },
+                  "oneOf": [
+                    {
+                      "description": "A task carried from v2: the head that v2 left and the families that wrote it, together.",
+                      "required": [
+                        "carried",
+                        "wrote"
+                      ]
+                    },
+                    {
+                      "description": "Not carried.",
+                      "properties": {
+                        "carried": {
+                          "enum": [],
+                          "description": "Absent: no value passes an empty enum."
+                        },
+                        "wrote": {
+                          "enum": [],
+                          "description": "Absent: no value passes an empty enum."
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "oneOf": [
+        {
+          "description": "A step that acts on a change: the pull request and its head are required (the way out: a way that acts on a change names the pull request with its head, as the operator read it, and the coordinator refuses where it has moved; the card: the step is taken for the seat and the head that the operator names). A head alone does not name the change: two pull requests can share a head.",
+          "properties": {
+            "item": {
+              "required": [
+                "pr",
+                "head"
+              ]
+            },
+            "value": {
+              "properties": {
+                "step": {
+                  "enum": [
+                    "review",
+                    "sendback",
+                    "rejected_receipt",
+                    "candidate",
+                    "superseded",
+                    "carried",
+                    "park",
+                    "signoff",
+                    "land",
+                    "pin",
+                    "again"
+                  ],
+                  "description": "The step to take now: one that acts on the change at a head (a review, a receipt's step, a sign-off, a landing, its pin, a parked Ready, and again for a gate)."
+                }
+              }
+            }
+          }
+        },
+        {
+          "description": "A step that acts on no change: no head is needed, as for work with no change yet.",
+          "properties": {
+            "value": {
+              "properties": {
+                "step": {
+                  "enum": [
+                    "escalate",
+                    "forward",
+                    "alert",
+                    "assign",
+                    "landed",
+                    "closed",
+                    "debug",
+                    "write-tests",
+                    "release",
+                    "block"
+                  ],
+                  "description": "The step to take now: one that acts on the task or a seat, not on a change at a head. unblock is not a step: it is the way unblock, which names the revision of the blocked state (--at)."
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "description": "step TASK read: the designer's read of a contract. The coordinator checks the current pull request and its head before it asks for the read. It names no seat and no binding.",
+      "properties": {
+        "way": {
+          "const": "step"
+        },
+        "item": {
+          "required": [
+            "repo",
+            "issue",
+            "pr",
+            "head"
+          ]
+        },
+        "value": {
+          "type": "object",
+          "required": [
+            "step"
+          ],
+          "properties": {
+            "step": {
+              "const": "read"
+            },
+            "to": {
+              "enum": []
+            },
+            "seat": {
+              "enum": []
+            },
+            "host": {
+              "enum": []
+            },
+            "account": {
+              "enum": []
+            },
+            "model": {
+              "enum": []
+            },
+            "over": {
+              "enum": []
+            },
+            "carried": {
+              "enum": []
+            },
+            "wrote": {
+              "enum": []
+            },
+            "set_aside": {
+              "enum": []
+            }
+          }
+        }
+      },
+      "required": [
+        "value"
+      ]
+    },
+    {
+      "properties": {
+        "way": {
+          "const": "unblock",
+          "description": "unblock TASK (rewrite a record)."
+        },
+        "item": {
+          "properties": {
+            "at": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "--at REVISION: the revision of doc.coordinator.blocked that `why` showed."
+            }
+          },
+          "required": [
+            "repo",
+            "issue",
+            "at"
+          ]
+        }
+      }
+    },
+    {
+      "description": "The place of a standing role: its pin and the release.",
+      "properties": {
+        "way": {
+          "enum": [
+            "pin-seat",
+            "release-seat"
+          ]
+        },
+        "item": {
+          "description": "The standing role, by the name of its control seat (common's override.v2 item.id).",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "The seat's name in doc.rules `seat`."
+            },
+            "at": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "release-seat, `--at REVISION`: the revision of doc.coordinator.place.<seat> as the operator read it."
+            }
+          },
+          "required": [
+            "id"
+          ]
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "way": {
+              "const": "pin-seat",
+              "description": "pin-seat SEAT (override a constraint): the role serves at the named place, from its next turn, until it is released, whatever room that place or an earlier one has. A pin over a pin replaces it. Refused where the row has no such place. The coordinator writes it in doc.coordinator.place. Asked again under an id in `taken` there it is answered done, and a newer pin stays."
+            },
+            "value": {
+              "type": "object",
+              "description": "The place, one of the row's list.",
+              "properties": {
+                "account": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                  "description": "--account ACCOUNT."
+                },
+                "model": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+                  "description": "--model MODEL."
+                }
+              },
+              "required": [
+                "account",
+                "model"
+              ]
+            }
+          },
+          "required": [
+            "value"
+          ]
+        },
+        {
+          "properties": {
+            "way": {
+              "const": "release-seat",
+              "description": "release-seat SEAT --at REVISION (rewrite a record): the pin ends and the rule chooses again, from the place where the role is. Refused where the document has another revision, so that a late release cannot end a newer pin, and where there is no pin. Asked again under an id in `taken` of the document it is answered done, whatever the revision and the pin are by then."
+            },
+            "item": {
+              "required": [
+                "at"
+              ]
+            },
+            "value": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            }
+          }
+        }
+      ]
+    },
+    {
+      "properties": {
+        "way": {
+          "const": "wait",
+          "description": "wait TASK (rewrite a record): the task waits for what `value` names. The coordinator writes it in doc.coordinator.waiting with `said.sender` `operator`. It replaces a wait that is there, whoever gave it; where it names the same entries again, the first `since` stays. Refused where the task is over."
+        },
+        "item": {
+          "required": [
+            "repo",
+            "issue"
+          ]
+        },
+        "value": {
+          "type": "object",
+          "description": "What the task waits for.",
+          "properties": {
+            "waits_for": {
+              "type": "array",
+              "items": {
+                "$ref": "../roles/evt.roles.blocked.v1.schema.json#/properties/waits_for/items"
+              },
+              "description": "In the form of `waits_for` of evt.roles.blocked.v1: 1 to 8 entries, each with exactly one key, its kind (reader checks). The list of kinds is open there. A request that fails a reader check is refused and leaves the wait that is there."
+            }
+          },
+          "required": [
+            "waits_for"
+          ]
+        }
+      },
+      "required": [
+        "value"
+      ]
+    },
+    {
+      "properties": {
+        "way": {
+          "const": "unwait",
+          "description": "unwait TASK --at REVISION (rewrite a record): the wait ends as if every entry were over, whoever gave it, and doc.coordinator.waiting of the task is deleted. Refused where the document has another revision, so that a late one cannot end a newer wait, and where there is none."
+        },
+        "item": {
+          "properties": {
+            "at": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "--at REVISION: the revision of doc.coordinator.waiting that `why` showed (`waiting.revision`)."
+            }
+          },
+          "required": [
+            "repo",
+            "issue",
+            "at"
+          ]
+        },
+        "value": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      }
+    },
+    {
+      "description": "main-fault: the operator rules that one failure is a fault of main, or that it is not (contracts/README.md, \"The operator's ruling on a fault of main\"). The item is the failure's key and no task. The ruling holds or sends back tasks. It is proof for no landing, gate, Ready or release.",
+      "properties": {
+        "way": {
+          "const": "main-fault"
+        },
+        "item": {
+          "required": [
+            "repo",
+            "unit",
+            "platform",
+            "arch",
+            "part",
+            "step"
+          ],
+          "properties": {
+            "unit": {
+              "$ref": "../builder/req.builder.run.v2.schema.json#/properties/unit"
+            },
+            "platform": {
+              "$ref": "../builder/req.builder.run.v2.schema.json#/properties/platform"
+            },
+            "arch": {
+              "$ref": "../builder/req.builder.run.v2.schema.json#/properties/arch"
+            },
+            "part": {
+              "description": "Whether `step` is of the build recipe or of the test recipe.",
+              "enum": [
+                "build",
+                "test"
+              ]
+            },
+            "step": {
+              "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/name"
+            },
+            "test": {
+              "description": "The failed test, as `tests.failures` spells its name. Absent: the step's own failure, in which no test is named; an entry with the step's own name names none. Such a ruling covers no named test of the step.",
+              "type": "string",
+              "minLength": 1
+            },
+            "id": {
+              "enum": []
+            },
+            "issue": {
+              "enum": []
+            },
+            "pr": {
+              "enum": []
+            },
+            "head": {
+              "enum": []
+            },
+            "at": {
+              "enum": []
+            }
+          },
+          "oneOf": [
+            {
+              "properties": {
+                "part": {
+                  "const": "build"
+                },
+                "test": {
+                  "enum": []
+                }
+              }
+            },
+            {
+              "properties": {
+                "part": {
+                  "const": "test"
+                }
+              }
+            }
+          ]
+        },
+        "value": {
+          "type": "object",
+          "required": [
+            "ruling"
+          ],
+          "properties": {
+            "ruling": {
+              "enum": [
+                "main",
+                "not-main"
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "value"
+      ]
+    }
+  ]
 }

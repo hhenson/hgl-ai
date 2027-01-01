@@ -987,7 +987,7 @@ object with one key, its kind. One of each:
   From a control seat or its topic, as with a designer's edits or an architect's objection,
   it is passed over and makes no wait (reader check).
 - The operator can give a wait too, by `wait` of
-  [`override.coordinator.v5`](coordinator/override.coordinator.v5.schema.json), with the
+  [`override.coordinator.v6`](coordinator/override.coordinator.v6.schema.json), with the
   same `waits_for`. Then `said` names no event and no worker. `unwait` ends a wait,
   whoever gave it, at the revision that `why` shows in `waiting`. The coordinator serves
   both with hgl-ai#8002.
@@ -1505,7 +1505,7 @@ When one failure shows in several tasks, the coordinator asks whether it is on m
 | `req.builder.main-steps.v1` | The coordinator's request: named steps of one recipe, for one unit and platform pair, at a commit of main |
 | `doc.builder.main-steps.v1`, `evt.builder.main-steps.v1` | The build's record and its end; `main-steps-build.v1` has the fields of both |
 | `doc.tester.main-steps.v1`, `evt.tester.main-steps.v1` | The same of the run, where the steps are tests; `main-steps-test.v1` has the fields of both |
-| `override.coordinator.v6` | The operator's ruling: it is main, or it is not |
+| `override.coordinator.v6` | The operator's ruling, by the way `main-fault`: it is main, or it is not |
 | `note.main-failure.v1` | The escalation |
 
 **Authority.** The request has a name of its own, so the hub lets the coordinator alone send
@@ -1589,7 +1589,7 @@ reuses its result.
 
 ### The operator's ruling on a fault of main
 
-`override.coordinator.v6` has the one way `main-fault`. Its `item` is the failure's key: the
+`override.coordinator.v6` has the way `main-fault`. Its `item` is the failure's key: the
 repository, the unit, the platform pair, `part`, the step and, where one is named, the test.
 Without `test` it is the step's own failure, in which no test is named, and it covers no named
 test. `value.ruling` is `main` or `not-main`. A reason is required, and the override's record
@@ -1627,7 +1627,16 @@ task and would open the topic of that one alone.
   its own account.
 
 **Rollout.** The builder and the tester take the request and the handoff first. Then the
-coordinator asks (hgl-ai#7241). The ruling needs only the coordinator.
+coordinator asks (hgl-ai#7241).
+
+The ruling needs only the coordinator, by a change-over of its override ("When a version goes").
+v6 has every way of v2 to v5, so the version follows from no way:
+
+1. The coordinator takes v6, each way of it that it serves, beside what it takes today. `wait`
+   and `unwait` (hgl-ai#8002) come in v6 alone: nothing reads or writes v5.
+2. Its command writes v6 for every way.
+3. v2 to v4 go from its code.
+4. A later contracts change deletes v2 to v5.
 
 ## Programs of landed main in a turn
 
