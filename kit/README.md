@@ -20,6 +20,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `session` | Linux and macOS. Keep the child unreaped until `Session::cleanup` verifies its session empty. Dropping the guard also runs bounded cleanup. On macOS use `Session::cleanup_unreaped` if the leader exited before pinning. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
+| `login_file` | `logins/<account>.toml`, for the bridge and install: `Entry::decode` reads and checks it, `Entry::text` is what install writes. An error names the key and no value. |
 | `tuning` | `[bridge.tuning]` of the host file, for the bridge and install: the defaults, the rules and their constants. `Tuning::from_table` reads and checks it; an error names the key and no value. |
 | `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. In a stamped build its JSON health states `running_commit`, as a service's does. |
