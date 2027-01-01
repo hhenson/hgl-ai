@@ -1416,13 +1416,16 @@ async fn publish(
             }
             if work.said.is_some() {
                 intent.known_edit();
-                intent.numbers.created();
             }
             let last_sent = intent.sent.replace(hub.clock().now());
             let last_dispatched = intent.dispatched_at.take();
             if again {
                 // The first one can still have made a pull request, so its tips stay.
                 intent.starts.push(intent.tips.len());
+            }
+            if let Some(said) = work.said.as_deref() {
+                let body = intent.body(closing.as_deref(), Some(said));
+                intent.created(&body);
             }
             let claim = match hub.doc_update(&key, json!(intent), available).await {
                 Ok(claim) => {
@@ -1599,19 +1602,28 @@ async fn publish(
         if let Some(held) = held.as_deref_mut() {
             held.writing().await?;
         }
-        let current = ready.current(&intent, number).await?;
-        if current["body"] != pull["body"]
-            || current["base"]["sha"] != base
-            || current["head"]["sha"] != head
-        {
-            // Nothing was sent. If this is lost, the next attempt adds the words.
+        let current = ready.current(&intent, number).await;
+        let unsent = match current {
+            Ok(current)
+                if current["body"] == pull["body"]
+                    && current["base"]["sha"] == base
+                    && current["head"]["sha"] == head =>
+            {
+                None
+            }
+            Ok(_) => Some(retry(
+                "the pull request changed before updating its description",
+            )),
+            Err(stop) => Some(stop),
+        };
+        if let Some(stop) = unsent {
+            // Nothing was sent, so the part that is there stays the last one. If this is
+            // lost, the next attempt adds the words.
             if let Some(earlier) = earlier {
                 intent.numbers = earlier;
                 let _ = hub.doc_update(&key, json!(intent), revision).await;
             }
-            return Err(retry(
-                "the pull request changed before updating its description",
-            ));
+            return Err(stop);
         }
         ready.write_body(number, &body).await?;
         if let Some(held) = held.as_deref_mut() {

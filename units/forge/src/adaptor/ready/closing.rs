@@ -291,10 +291,7 @@ impl Intent {
             None => (None, None),
         };
         let now = body.as_deref().or(pull["body"].as_str());
-        let at = pull["updated_at"].as_str().unwrap_or_default();
-        let placed = now
-            .zip(said)
-            .and_then(|(now, said)| self.place(now, said, at));
+        let placed = now.zip(said).and_then(|(now, said)| self.place(now, said));
         let (numbers, placed) = placed.map(|p| (p.numbers, p.body)).unzip();
         Ok(placed.or(body).map(|body| Change {
             edit,
