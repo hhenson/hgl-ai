@@ -1,7 +1,7 @@
 //! Reads the simple commands of a shell text: quotes, comments, continued lines,
 //! redirections, blocks and substitutions. It expands nothing.
 
-use std::{iter::Peekable, str::Chars};
+use std::{collections::HashSet, iter::Peekable, str::Chars};
 
 /// One simple command. A substitution in a word is `$()`, and its content is a command
 /// of its own.
@@ -14,6 +14,10 @@ pub(super) struct Call {
     pub inputs: Vec<String>,
     /// It expands an argument of the shell or function, such as `$1` or `"$@"`.
     pub positional: bool,
+    /// Those of the words that the shell can make several words of, as an unquoted `$x`.
+    pub split: HashSet<String>,
+    /// A word holds an expansion, also in double quotes.
+    pub expands: bool,
 }
 
 /// The text has an open quote or block, or a form that this reader does not follow, such
@@ -50,6 +54,8 @@ const DEPTH: usize = 64;
 struct Open {
     call: Call,
     word: Option<String>,
+    /// The shell can make several words of it.
+    split: bool,
     /// Open braces inside the word, as in `a{b,c}`.
     braces: usize,
     /// The next word is the target of a redirection.
@@ -73,9 +79,15 @@ impl Open {
 
     fn end_word(&mut self) {
         self.braces = 0;
+        let split = std::mem::take(&mut self.split);
         if let Some(word) = self.word.take() {
             match self.target.take() {
-                None => self.call.words.push(word),
+                None => {
+                    if split {
+                        self.call.split.insert(word.clone());
+                    }
+                    self.call.words.push(word);
+                }
                 Some(Target::Input) => self.call.inputs.push(word),
                 Some(Target::Output) => {}
             }
@@ -108,8 +120,14 @@ impl Reader<'_> {
                 '\\' => self.escape(&mut open)?,
                 // PowerShell continues a line so.
                 '`' if self.text.next_if_eq(&'\n').is_some() => {}
-                '`' => self.ticks(&mut open)?,
-                '$' => self.dollar(&mut open)?,
+                '`' => {
+                    open.split = true;
+                    self.ticks(&mut open)?;
+                }
+                '$' => {
+                    open.split |= self.text.peek() != Some(&'\'');
+                    self.dollar(&mut open)?;
+                }
                 '#' if open.word.is_none() => {
                     let last = |c: &char| *c == '\n' || (end == Some('`') && *c == '`');
                     while self.text.next_if(|c| !last(c)).is_some() {}
@@ -119,15 +137,18 @@ impl Reader<'_> {
                     self.list(Some(')'))?;
                     if open.word.is_some() || !open.call.words.is_empty() {
                         open.add("()");
+                        open.split = true;
                     }
                 }
                 '{' if open.word.as_ref().is_none_or(|word| word.ends_with("()")) => {
                     self.list(Some('}'))?;
                     if open.word.is_some() || !open.call.words.is_empty() {
                         open.add("{}");
+                        open.split = true;
                     }
                 }
                 '{' => {
+                    open.split = true;
                     open.braces += 1;
                     open.push(c);
                 }
@@ -140,7 +161,11 @@ impl Reader<'_> {
                 // No block is open, so the word is a pattern of `case`, such as `*)`.
                 ')' if open.call.words.is_empty() => open = Open::default(),
                 ';' | '|' | '&' | '\n' | ')' | '}' => self.finish(&mut open),
-                _ => open.push(c),
+                _ => {
+                    // `@a` is a list in PowerShell.
+                    open.split |= matches!(c, '*' | '?' | '[') || c == '@' && open.word.is_none();
+                    open.push(c);
+                }
             }
         }
         self.finish(&mut open);
@@ -209,11 +234,13 @@ impl Reader<'_> {
         self.ticks += 1;
         self.list(Some('`'))?;
         self.ticks -= 1;
+        open.call.expands = true;
         open.add("$()");
         Ok(())
     }
 
     fn dollar(&mut self, open: &mut Open) -> Result<(), Unreadable> {
+        open.call.expands |= self.text.peek() != Some(&'\'');
         if self.text.next_if_eq(&'(').is_some() {
             self.list(Some(')'))?;
             open.add("$()");
@@ -234,6 +261,8 @@ impl Reader<'_> {
             if inner.contains('`') || inner.contains("$(") {
                 return Err(Unreadable);
             }
+            // `"${a[@]}"` is several words also in quotes.
+            open.split |= inner.contains('@');
             // Also inside, as in `${a:-$1}`.
             open.call.positional |= inner.split('$').any(is_positional);
             open.add(&format!("${{{inner}}}"));
@@ -375,6 +404,55 @@ mod tests {
             "a ${b:-$c}",
         ] {
             assert!(!read(text).unwrap()[0].positional, "{text}");
+        }
+    }
+
+    #[test]
+    fn words_that_can_be_several_are_noted() {
+        for word in [
+            "$x",
+            "a$x",
+            "${x}",
+            "$(b)",
+            "`b`",
+            "\"a\"$x",
+            "\"${x[@]}\"",
+            "a*",
+            "a?",
+            "[ab]",
+            "a{b,c}",
+            "{b,c}",
+            "@x",
+        ] {
+            let calls = read(&format!("a {word} c")).unwrap();
+            let call = calls.last().unwrap();
+            assert!(call.split.contains(&call.words[1]), "{word}");
+        }
+        for word in [
+            "b",
+            "\"$x\"",
+            "\"a $(b)\"",
+            "'$x'",
+            "'a[b]*?{c,d}'",
+            "\"a[b]\"",
+            "\\$x",
+            "a\\*",
+            "$'a*'",
+            "a@b",
+        ] {
+            let calls = read(&format!("a {word} $c")).unwrap();
+            let call = calls.last().unwrap();
+            assert!(!call.split.contains(&call.words[1]), "{word}");
+        }
+        for (text, expected) in [
+            ("a \"$x\"", true),
+            ("a $x", true),
+            ("a \"`b`\"", true),
+            ("a '$x'", false),
+            ("a \\$x", false),
+        ] {
+            let calls = read(text).unwrap();
+            assert_eq!(calls.last().unwrap().expands, expected, "{text}");
         }
     }
 

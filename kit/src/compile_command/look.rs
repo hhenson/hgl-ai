@@ -2,8 +2,9 @@
 
 use super::shell::{self, Call, Unreadable};
 use super::{in_set, rows, scripts};
+use std::collections::HashSet;
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default)]
 pub(super) struct Seen {
     pub tests: bool,
     /// Cargo, for something else than a test run.
@@ -14,11 +15,22 @@ pub(super) struct Seen {
     found: bool,
     /// The words looked at so far.
     words: usize,
+    /// The words of this command that the shell can make several words of.
+    split: HashSet<String>,
+    /// The text of this command is an argument in which a shell has expanded something. The
+    /// value can hold quotes, so those around it show nothing.
+    within: bool,
+    /// The same for a text in an argument of this command.
+    expands: bool,
 }
 
 /// Stands for `{}` in a command of `find`, the path of a file that the text does not show.
 /// No command can hold this character.
 const FOUND: &str = "\0";
+
+/// Ends a word with an expansion or a pattern that stays one word, as a quoted `"$x"` or
+/// `'[ab]'`.
+const WHOLE: char = '\u{1}';
 
 /// How many shells and wrappers can hold one another, as in `env sh -c 'timeout 5 …'`.
 const DEPTH: usize = 16;
@@ -28,7 +40,7 @@ const WORDS: usize = 4096;
 const BYTES: usize = 64 * 1024;
 
 pub(super) fn look(run: &str) -> Result<(Vec<Call>, Seen), Unreadable> {
-    if run.len() > BYTES {
+    if run.len() > BYTES || run.contains([WHOLE, '\0']) {
         return Err(Unreadable);
     }
     let calls = shell::read(run)?;
@@ -41,6 +53,29 @@ pub(super) fn look(run: &str) -> Result<(Vec<Call>, Seen), Unreadable> {
 
 impl Seen {
     fn call(&mut self, call: &Call, depth: usize) -> Result<(), Unreadable> {
+        let split = std::mem::replace(&mut self.split, call.split.clone());
+        let (within, expands) = (self.within, self.expands);
+        self.within = expands;
+        self.expands |= call.expands;
+        self.simple(call, depth)?;
+        (self.split, self.within, self.expands) = (split, within, expands);
+        Ok(())
+    }
+
+    /// The words, where each that stays one word ends with `WHOLE`, if it is expanded at all.
+    fn marked(&self, words: &[String]) -> Vec<String> {
+        let mark = |word: &String| {
+            let several = self.split.contains(&word.replace(FOUND, "{}"))
+                || self.within && word.contains('$');
+            match is_expanded(word) && !several {
+                true => format!("{word}{WHOLE}"),
+                false => word.clone(),
+            }
+        };
+        words.iter().map(mark).collect()
+    }
+
+    fn simple(&mut self, call: &Call, depth: usize) -> Result<(), Unreadable> {
         // The arguments of a shell, a function or `set` are not followed. They can be any
         // part of a command, unless it only takes data. `for` hands them on.
         let only_data = matches!(&call.words[..], [name, rest @ ..]
@@ -117,9 +152,10 @@ impl Seen {
         if has_command("launch", program, arguments, Sight::Possible) {
             return Err(Unreadable);
         }
-        if runs_tests(program, arguments, false) {
+        let marked = self.marked(arguments);
+        if runs_tests(program, &marked, false) {
             self.tests = true;
-        } else if runs_tests(program, arguments, true) {
+        } else if runs_tests(program, &marked, true) {
             return Err(Unreadable);
         } else if is_program(program, "cargo") {
             self.cargo = true;
@@ -147,6 +183,7 @@ impl Seen {
         // As in `export BASH_ENV=FILE`.
         self.startup(arguments)?;
         self.found |= arguments.iter().any(|word| word.contains(FOUND));
+        let marked = self.marked(arguments);
         let mut lone = false;
         for (at, word) in arguments.iter().enumerate() {
             let rest = &arguments[at + 1..];
@@ -176,9 +213,9 @@ impl Seen {
             if !is_runner(word) {
                 continue;
             }
-            if runs_tests(word, rest, false) {
+            if runs_tests(word, &marked[at + 1..], false) {
                 self.tests |= !is_lone(word);
-            } else if runs_tests(word, rest, true) {
+            } else if runs_tests(word, &marked[at + 1..], true) {
                 return Err(Unreadable);
             } else if is_program(word, "cargo") {
                 let next = unescaped(&rest[0]);
@@ -865,6 +902,20 @@ fn is_expanded(word: &str) -> bool {
     word.contains(['$', '*', '?', '[', '{', '}']) || word.contains(FOUND) || word.starts_with('@')
 }
 
+/// Whether the value of an option can be several words, so that a part of it can be another
+/// option or a subcommand.
+fn is_several(word: &str) -> bool {
+    is_expanded(word) && !word.ends_with(WHOLE)
+}
+
+/// Whether the word is an option, whatever its value is, as `--config="$x"`.
+fn is_option(word: &str) -> bool {
+    !is_several(word)
+        && word
+            .split_once('=')
+            .is_some_and(|(name, _)| name.starts_with('-') && !is_expanded(name))
+}
+
 /// Whether the text shows only a part of the program's name, as in `car$x` or `./pack.s[h]`.
 /// A name that starts with a variable is the mark's to vouch for.
 fn is_partly_expanded(program: &str) -> bool {
@@ -877,7 +928,8 @@ fn is_partly_expanded(program: &str) -> bool {
 }
 
 /// Whether the command runs tests. With `expanded`, whether it does for some value of the
-/// words that the shell expands, or for some meaning of an option that no row has.
+/// words that the shell expands, or for some meaning of an option that no row has. A word
+/// without the mark `WHOLE` can be several.
 fn runs_tests(program: &str, arguments: &[String], expanded: bool) -> bool {
     let sight = if expanded {
         Sight::Possible
@@ -909,16 +961,18 @@ fn runs_tests(program: &str, arguments: &[String], expanded: bool) -> bool {
             let Some(rest) = after_action(program, arguments, &action, sight) else {
                 return false;
             };
-            // An expansion can be several words and hold the `--` too, also as the value of an
-            // option. Such a value is no flag, as in `go test -run -c`.
-            let hidden = arguments.iter().position(|word| is_expanded(word));
+            // An expansion can be the `--` too, and as the value of an option it can hold one
+            // where it is several words. A value is no flag, as in `go test -run -c`.
+            let hidden = arguments.iter().position(|word| is_several(word));
             let shown = match hidden.filter(|_| expanded) {
                 Some(at) => &arguments[..at],
                 None => &arguments[..],
             };
             let ends = options_of("ends", name);
-            let mut options =
-                targets(name, shown).take_while(|word| *word != "--" && !ends.contains(&&word[..]));
+            let mut options = targets(name, shown).take_while(|word| {
+                let open = expanded && is_expanded(word) && !is_option(word);
+                *word != "--" && !ends.contains(&&word[..]) && !open
+            });
             // Where the action itself is not certain, the other pass has looked at `rest`.
             flag == "-"
                 || !options.any(|word| word == flag)
@@ -1018,7 +1072,7 @@ fn after_action<'a>(
             let [value, rest @ ..] = words else {
                 return None;
             };
-            if sight == Sight::Possible && is_expanded(value) {
+            if sight == Sight::Possible && is_several(value) {
                 return Some(words);
             }
             (words, open) = (rest, false);
