@@ -863,8 +863,7 @@ impl Ends {
     /// A step of the old tester is about to start. Whether it does.
     async fn launches(&self) -> bool {
         let run = self.run().await;
-        let permit = self.old.launch_permit(self.h(), &run, &self.cancel);
-        permit.await.is_some()
+        self.old.may_start(self.h(), &run, &self.cancel).await
     }
     async fn is_over(&self, by: By) {
         let run = self.run().await;
@@ -973,8 +972,7 @@ async fn no_step_starts_after_an_end() {
         // Whatever the watch has done by now: the look at the hub alone says so.
         let run = ends.run().await;
         let step = Cancel::default();
-        let permit = ends.old.launch_permit(ends.h(), &run, &step).await;
-        assert!(permit.is_none(), "{by:?}");
+        assert!(!ends.old.may_start(ends.h(), &run, &step).await, "{by:?}");
         ends.stop().await;
     }
 }
@@ -983,18 +981,18 @@ async fn no_step_starts_after_an_end() {
 #[tokio::test(start_paused = true)]
 async fn a_closure_waits_for_a_step_that_is_starting() {
     let ends = Ends::handed_over().await;
-    let run = ends.run().await;
-    let permit = ends.old.launch_permit(ends.h(), &run, &ends.cancel).await;
-    assert!(permit.is_some());
+    let starting = ends.old.hold_launch(RUN).unwrap();
+    assert!(starting.is_some());
     {
         let mut close = std::pin::pin!(ends.close());
         assert!(futures::poll!(&mut close).is_pending());
         let t = ends.task();
         assert!(!closing::is_closed(ends.h(), &t).await.unwrap());
-        drop(permit);
+        drop(starting);
         close.await;
         assert!(closing::is_closed(ends.h(), &t).await.unwrap());
     }
+    assert!(ends.old.hold_launch(RUN).unwrap().is_none());
     cancelled(&ends.cancel).await;
     ends.stop().await;
 }
@@ -1010,8 +1008,7 @@ async fn a_closed_run_stays_over_when_its_task_is_open_again() {
     assert!(!closing::is_closed(ends.h(), &t).await.unwrap());
     let run = ends.run().await;
     let step = Cancel::default();
-    let permit = ends.old.launch_permit(ends.h(), &run, &step).await;
-    assert!(permit.is_none());
+    assert!(!ends.old.may_start(ends.h(), &run, &step).await);
     ends.pass().await;
     ends.is_over(By::Closure).await;
     ends.stop().await;
@@ -1093,61 +1090,64 @@ async fn the_fence_is_one_for_each_task_and_leaves_no_file() {
     // What a kill leaves goes at the next start, but not a file that is in use.
     let held = old.fence_run(&of(7)).await.unwrap();
     std::fs::write(dir.join(".task-00"), b"").unwrap();
-    ends::sweep(dir).unwrap();
+    std::fs::write(dir.join(format!(".end-{RUN}")), b"").unwrap();
+    ends::sweep(dir, &BTreeSet::from([RUN.to_owned()])).unwrap();
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
+    ends::sweep(dir, &BTreeSet::new()).unwrap();
     assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
     drop(held);
 }
 
-/// The permit is asked for at the launch itself, and a run that is over stops as a whole.
+/// Cap can wait for the memory of the host between the two looks of a step. An end does not
+/// wait for that, and no step starts after it.
 #[tokio::test(start_paused = true)]
-async fn a_launch_asks_whether_the_run_goes_on() {
+async fn an_end_while_cap_waits_for_memory_is_answered_and_keeps_the_step_from_starting() {
+    for by in ALL {
+        let mut ends = Ends::handed_over().await;
+        let run = Cancel::default();
+        let row = ends.run().await;
+        ends.old.guard_launches(&ends.site.h, &row, &run).unwrap();
+        let step = Cancel::default().for_worker(&run);
+        let look = step.clone();
+        let goes_on = tokio::task::spawn_blocking(move || look.goes_on());
+        assert!(goes_on.await.unwrap());
+        // Cap waits here. Nothing of the step is in the way of the end.
+        ends.tell(by).await;
+        // The watch has the cancel of the run itself, and here none reached the step.
+        assert!(!run.is_cancelled());
+        let started = step.launch(|| Ok::<_, ()>(((), || {}))).unwrap();
+        assert!(started.is_none(), "{by:?}");
+        assert!(run.is_cancelled());
+        ends.pass().await;
+        ends.is_over(by).await;
+        assert!(
+            !ends
+                .old
+                .lane
+                .live
+                .dir()
+                .join(format!(".end-{RUN}"))
+                .exists()
+        );
+        ends.stop().await;
+    }
+}
+
+/// The launch itself asks nothing of the hub, as the time of the step counts by then.
+#[tokio::test(start_paused = true)]
+async fn a_step_that_was_let_through_starts_without_the_hub() {
     let ends = Ends::handed_over().await;
     let run = Cancel::default();
     let row = ends.run().await;
-    ends.old.guard_launches(&ends.site.h, &row, &run);
-    let launch = || {
-        let step = Cancel::default().for_worker(&run);
-        tokio::task::spawn_blocking(move || {
-            let started = step.launch(|| Ok::<_, ()>(((), || {}))).unwrap();
-            started.is_some()
-        })
-    };
-    assert!(launch().await.unwrap());
-    ends.new.close_beside(ends.h(), RUN).await.unwrap();
-    assert!(!launch().await.unwrap());
-    assert!(run.is_cancelled());
+    ends.old.guard_launches(&ends.site.h, &row, &run).unwrap();
+    let _task = ends.new.fence_run(&row).await.unwrap();
+    let _away = ends.site.p.hub.gate(&format!("get:{}", key(RUN)));
+    let started = run.launch(|| Ok::<_, ()>(((), || {}))).unwrap();
+    assert!(started.is_some());
+    drop(started);
+    drop(_task);
+    _away.open();
     ends.stop().await;
-}
-
-/// The setup of a step has a time limit, so the permit from before it is all that it needs.
-#[test]
-fn a_permit_is_asked_for_once_and_held_until_the_step_can_be_stopped() {
-    let run = Cancel::default();
-    let fence = Arc::new(());
-    let (asks, held) = (Arc::new(Mutex::new(0)), fence.clone());
-    let count = asks.clone();
-    run.set_permit(move |_| {
-        *count.lock().unwrap() += 1;
-        Some(Box::new(held.clone()))
-    });
-    let free = Arc::strong_count(&fence);
-    let step = Cancel::default().for_worker(&run);
-    let permit = step.permitted().unwrap();
-    let started = step.launch_permitted(permit, || {
-        assert_eq!(Arc::strong_count(&fence), free + 1);
-        Ok::<_, ()>(((), || {}))
-    });
-    assert!(started.unwrap().is_some());
-    assert_eq!(
-        (*asks.lock().unwrap(), Arc::strong_count(&fence)),
-        (1, free)
-    );
-
-    let permit = step.permitted().unwrap();
-    run.cancel();
-    let started = step.launch_permitted(permit, || Ok::<_, ()>(((), || {})));
-    assert!(started.unwrap().is_none());
-    assert_eq!(Arc::strong_count(&fence), free);
 }
 
 /// The hub can still have a write whose sender got no answer and has let the fence go.
@@ -1167,21 +1167,42 @@ async fn a_pass_that_lands_after_an_end_is_refused() {
     }
 }
 
-/// The mark alone ends the run where the tester died before it could wake the other one.
+/// Each is told once, and the document that wakes the old tester is not written at first.
 #[tokio::test(start_paused = true)]
-async fn an_end_that_was_cut_short_holds_and_is_completed_by_the_next_try() {
+async fn an_end_whose_wake_fails_is_accepted_and_still_stops_the_run() {
+    for by in ALL {
+        for restart in [false, true] {
+            let mut ends = Ends::handed_over().await;
+            ends.site.p.hub.cut(&format!("doc.tester.end.{RUN}"), 0);
+            ends.tell(by).await;
+            assert!(!ends.asked().await && !ends.cancel.is_cancelled());
+            if restart {
+                ends.new.shutdown().await;
+                ends.new = Worker::new(ends.site.lane());
+                ends.new.start(ends.site.h.clone()).await.unwrap();
+            }
+            ends.site.p.clock.advance(chrono::Duration::seconds(1));
+            cancelled(&ends.cancel).await;
+            ends.pass().await;
+            ends.is_over(by).await;
+            ends.stop().await;
+        }
+    }
+}
+
+/// The lander sends a cancel once, so a mark that the hub did not take is tried again.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_whose_mark_fails_is_tried_again() {
     let mut ends = Ends::handed_over().await;
-    let run = ends.run().await;
-    ends.site.p.hub.cut(&format!("doc.tester.end.{RUN}"), 0);
-    let ask = ends.new.cancel_beside(ends.h(), &run).await;
-    ask.unwrap_err();
-    assert!(!ends.asked().await);
-    assert!(!ends.launches().await);
-    ends.new.cancel_beside(ends.h(), &run).await.unwrap();
-    assert!(ends.asked().await);
+    ends.site.p.hub.cut(&key(RUN), 0);
+    let clock = ends.site.p.clock.clone();
+    let mut tell = Box::pin(ends.tell(By::Cancel));
+    assert!(futures::poll!(&mut tell).is_pending());
+    clock.advance(chrono::Duration::seconds(1));
+    tell.await;
     cancelled(&ends.cancel).await;
     ends.pass().await;
-    ends.is_over(By::End).await;
+    ends.is_over(By::Cancel).await;
     ends.stop().await;
 }
 

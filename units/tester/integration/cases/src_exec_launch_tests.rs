@@ -240,14 +240,14 @@ fn cancellation_after_forwarding_preserves_the_result_for_takeover() {
             .stderr(proof),
     )
     .unwrap();
-    let (leader, permit) = launch.permit_gate(&mut child, &cancel).unwrap().unwrap();
+    let leader = launch.permit_gate(&mut child, &cancel).unwrap().unwrap();
     let mut input = child.stdin.take().unwrap();
     let mut output = child.stdout.take().unwrap();
     let mut ack = [0];
     output.read_exact(&mut ack).unwrap();
     assert_eq!(ack, *b"R");
     let (pid, _hook) = launch
-        .start_command(child.id(), leader, &mut input, &cancel, permit)
+        .start_command(child.id(), leader, &mut input, &cancel)
         .unwrap()
         .unwrap();
     output.read_exact(&mut ack).unwrap();
@@ -385,7 +385,7 @@ fn installed_cap_drains_the_inner_command_after_owner_loss() {
             .stderr(proof),
     )
     .unwrap();
-    let (leader, _permit) = launch
+    let leader = launch
         .permit_gate(&mut child, &Cancel::default())
         .unwrap()
         .unwrap();

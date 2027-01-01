@@ -5,8 +5,10 @@
 //! the run, which watches for it once it has given the work up. It goes once the run has its
 //! final record.
 //!
-//! The fence of a task orders all testers of the host: a closure, a new opening and an
-//! end on one side, the start of a step and the save of a result on the other.
+//! The fence of a task orders a closure, a new opening and an end with the save of a result,
+//! for all testers of the host. It can be held while the hub is slow, so the start of a step
+//! has a lock of its own, `.launch`, which nobody holds for long. Under it an end leaves
+//! `.end-RUN`, before it is answered, and a step starts only where that is not there.
 use super::*;
 use crate::lock::FileLock;
 use sha2::{Digest, Sha256};
@@ -17,6 +19,9 @@ const ENDING: &str = "ending";
 const ENDS: &str = "doc.tester.end.";
 /// Before the digest of the task in the name of its lock file, beside those of the runs.
 const FENCE: &str = ".task-";
+const LAUNCH: &str = ".launch";
+/// Before the ID of a run that may start no step any more.
+const ENDED: &str = ".end-";
 
 /// The lock of a task. The file goes with it.
 pub(super) struct Fence {
@@ -38,15 +43,21 @@ fn fenced_by(r: &Value) -> Value {
     task(r).unwrap_or_else(|| r["id"].clone())
 }
 
-/// Remove the lock files that a kill left.
-pub(super) fn sweep(dir: &Path) -> std::io::Result<()> {
+/// Remove the lock files that a kill left, and the marks of runs that are not in `held`.
+pub(super) fn sweep(dir: &Path, held: &BTreeSet<String>) -> std::io::Result<()> {
     let entries = match std::fs::read_dir(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         entries => entries?,
     };
     for entry in entries {
         let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with(FENCE)
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if let Some(id) = name.strip_prefix(ENDED) {
+            if !held.contains(id) {
+                std::fs::remove_file(entry.path())?;
+            }
+        } else if name.starts_with(FENCE)
             && let path = entry.path()
             && let Some(lock) = FileLock::try_lock_existing(&path)?
         {
@@ -86,6 +97,35 @@ pub(super) async fn clear_left(h: &dyn Hub) -> Result<()> {
     Ok(())
 }
 
+/// Tell the tester that has the run `id`, whose record says that it is to end.
+async fn wake(h: &dyn Hub, id: &str, by: &str) -> Result<()> {
+    let ask = json!({"id":id,"by":by});
+    match h.doc_create(&format!("{ENDS}{id}"), ask).await {
+        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// How the steps of a run ask whether they may start.
+struct Steps {
+    worker: Worker,
+    h: Bus,
+    r: Value,
+    id: String,
+    runtime: tokio::runtime::Handle,
+}
+
+impl crate::exec::Launches for Steps {
+    fn goes_on(&self, step: &Cancel) -> bool {
+        let look = self.worker.may_start(self.h.as_ref(), &self.r, step);
+        self.runtime.block_on(look)
+    }
+    fn hold(&self) -> std::io::Result<Option<Box<dyn Send>>> {
+        let held = self.worker.hold_launch(&self.id)?;
+        Ok(held.map(|lock| Box::new(lock) as Box<dyn Send>))
+    }
+}
+
 impl Worker {
     /// The fence of the task `of`. Take it before `intake`, and never wait for a run with it.
     pub(super) async fn fence(&self, of: &Value) -> Result<Fence> {
@@ -121,17 +161,80 @@ impl Worker {
         if !pending(&d.value) || !self.owns(&d.value) {
             return Ok(());
         }
-        let ask = json!({"id":id,"by":by});
-        match h.doc_create(&format!("{ENDS}{id}"), ask).await {
-            Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
-            Err(e) => Err(e.into()),
+        // From here on the run ends, whatever fails below.
+        if let Err(e) = self.stop_launches(id).await {
+            tracing::warn!(%id, %e, "a step of this run can still start before it ends");
         }
+        if let Err(e) = wake(h, id, by).await {
+            tracing::warn!(%id, %e, "the other tester hears of this end later");
+            self.wake_later(id.into(), by.into());
+        }
+        Ok(())
     }
 
-    /// The same for the lander's `cancel`, which waits for nothing.
+    /// Wake the tester that has the run `id` until it is done. The next start goes on with
+    /// it where this one ends before.
+    pub(super) fn wake_later(&self, id: String, by: String) {
+        let Some(h) = self.serving.lock().unwrap().clone() else {
+            return;
+        };
+        let mut stop = self.stop.subscribe();
+        let clock = h.clock();
+        let start = clock.now();
+        self.retries.lock().unwrap().spawn(async move {
+            let stopped = async {
+                let _ = stop.wait_for(|s| *s).await;
+            };
+            retry_on_clock(clock, start, &id, stopped, || async {
+                if pending(&get(h.as_ref(), &id).await?.value) {
+                    wake(h.as_ref(), &id, &by).await?;
+                }
+                Ok(Some(()))
+            })
+            .await;
+        });
+    }
+
+    fn end_file(&self, id: &str) -> PathBuf {
+        self.lane.live.dir().join(format!("{ENDED}{id}"))
+    }
+
+    /// No step of the run `id` starts on this host from now on.
+    async fn stop_launches(&self, id: &str) -> std::io::Result<()> {
+        let path = self.lane.live.dir().join(LAUNCH);
+        let _lock = match FileLock::try_lock(&path)? {
+            Some(lock) => lock,
+            None => FileLock::wait(path).await?,
+        };
+        std::fs::write(self.end_file(id), b"")
+    }
+
+    /// Hold off [`Self::stop_launches`] while a step of the run `id` starts. `None`: it
+    /// may not start.
+    pub(super) fn hold_launch(&self, id: &str) -> std::io::Result<Option<FileLock>> {
+        let lock = FileLock::lock(&self.lane.live.dir().join(LAUNCH))?;
+        Ok((!self.end_file(id).try_exists()?).then_some(lock))
+    }
+
+    /// The run `id` has its final record, and none of its steps is left here.
+    pub(super) async fn forget_end(&self, h: &dyn Hub, id: &str) -> Result<()> {
+        if let Err(e) = std::fs::remove_file(self.end_file(id))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%id, %e, "the mark of an end is left for the next start");
+        }
+        clear(h, id).await
+    }
+
+    /// The same for the lander's `cancel`, which is sent once. So a write without an answer
+    /// is tried again here, and the fence is free meanwhile.
     pub(super) async fn cancel_beside(&self, h: &dyn Hub, r: &Value) -> Result<()> {
-        let _fence = self.fence_run(r).await?;
-        self.ask_end(h, field(r, "id")?, "cancel").await
+        let id = field(r, "id")?;
+        retry_unreachable(h, id, || async {
+            let _fence = self.fence_run(r).await?;
+            self.ask_end(h, id, "cancel").await
+        })
+        .await
     }
 
     /// The task of the run `id`, which an earlier tester has, is over. The caller holds
@@ -188,33 +291,26 @@ impl Worker {
         }
     }
 
-    /// Have each step of the run `r` look, just before it starts, whether the run goes on.
-    pub(super) fn guard_launches(&self, h: &Bus, r: &Value, cancel: &Cancel) {
-        let (worker, h, r) = (self.clone(), h.clone(), r.clone());
-        let runtime = tokio::runtime::Handle::current();
-        cancel.set_permit(move |step| {
-            let permit = runtime.block_on(worker.launch_permit(h.as_ref(), &r, step))?;
-            Some(Box::new(permit) as crate::exec::Permitted)
+    /// Have each step of the run `r` look, before it starts, whether the run goes on.
+    pub(super) fn guard_launches(&self, h: &Bus, r: &Value, cancel: &Cancel) -> Result<()> {
+        cancel.set_launches(Steps {
+            worker: self.clone(),
+            h: h.clone(),
+            r: r.clone(),
+            id: field(r, "id")?.into(),
+            runtime: tokio::runtime::Handle::current(),
         });
+        Ok(())
     }
 
-    /// The fence of the run `r`, to be held until the step can be stopped. `None`: the run
-    /// is over, or `step` is stopped. While the hub does not say which, the step waits.
-    pub(super) async fn launch_permit(
-        &self,
-        h: &dyn Hub,
-        r: &Value,
-        step: &Cancel,
-    ) -> Option<Fence> {
-        let look = || async {
-            let fence = self.fence_run(r).await?;
-            // Until this tester gives the work up, each end comes through this process.
-            let goes_on = !*self.stop.borrow() || self.goes_on(h, r).await?;
-            Ok(Some(goes_on.then_some(fence)))
-        };
-        let permit = async {
+    /// Whether the run `r` goes on. False too where `step` is stopped. While the hub does not
+    /// say, this waits.
+    pub(super) async fn may_start(&self, h: &dyn Hub, r: &Value, step: &Cancel) -> bool {
+        // Until this tester gives the work up, each end comes through this process.
+        let look = || async { Ok(Some(!*self.stop.borrow() || self.goes_on(h, r).await?)) };
+        let goes_on = async {
             match look().await {
-                Ok(permit) => permit.flatten(),
+                Ok(goes_on) => goes_on.unwrap_or(false),
                 Err(e) => {
                     let id = r["id"].as_str().unwrap_or_default();
                     tracing::warn!(%id, %e, "a step waits: does its run go on?");
@@ -226,8 +322,8 @@ impl Worker {
         };
         tokio::select! {
             biased;
-            () = cancelled(step) => None,
-            permit = permit => permit,
+            () = cancelled(step) => false,
+            goes_on = goes_on => goes_on,
         }
     }
 

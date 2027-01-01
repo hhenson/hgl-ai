@@ -387,13 +387,16 @@ Ready from being built again. A start removes the documents of runs that are ove
 - If the old tester dies first, the new one ends the run, also where a pass was left on the
   disk. A run that went back to the queue does not start.
 - All testers of a host share one lock for each task, `logs.live/.task-<digest>`, or for the
-  run where it has no task. A close decision, a new assignment and an end take it, and so do
-  the start of each step and the save of a result. A close decision marks the runs as closed
-  before the task. So after any of these no step of the run starts and no pass is saved, also
-  once the task is open again.
+  run where it has no task. A close decision, a new assignment, an end and the save of a result
+  take it. A close decision marks the runs as closed before the task. An end also leaves
+  `logs.live/.end-RUN`, under the lock `.launch`, which a step takes just before it starts. So
+  after any of these no step of the run starts and no pass is saved, also once the task is open
+  again. A step that waits for the memory of the host is in the way of no end.
+- Where the document cannot be written, `cancel` is accepted all the same, and the new tester
+  or the next one tries again until the old one hears of it.
 - After it gave the work up, the old tester asks the hub before each step whether the run goes
-  on, and before the time of the step counts. While the hub is away, such
-  a step waits. Steps that run go on.
+  on, and before the time of the step counts. While the hub is away, such a step waits. Steps
+  that run go on.
 
 The old tester keeps the lock to its end, as before, where one of these is so:
 

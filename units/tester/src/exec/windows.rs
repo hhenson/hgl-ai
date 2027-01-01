@@ -157,6 +157,12 @@ impl Launcher {
         let markers = self.markers()?;
         let (tx, rx) = mpsc::channel();
         let stop = tx.clone();
+        if !cancel.goes_on() {
+            return Ok(StepRun {
+                stopped: true,
+                ..Default::default()
+            });
+        }
         let started = cancel.launch(|| -> Result<_> {
             let mut child = command.spawn()?;
             let job = job::assign(&child, step.mem_bytes)?;

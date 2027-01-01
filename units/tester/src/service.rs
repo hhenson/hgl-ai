@@ -833,7 +833,7 @@ fn not_run(r: &mut Value, reason: &str, cause: Option<&str>) {
 }
 /// Send what is still to be said of a run that has ended.
 async fn announce(worker: &Worker, h: &dyn Hub, mut r: Value) -> Result<()> {
-    ends::clear(h, field(&r, "id")?).await?;
+    worker.forget_end(h, field(&r, "id")?).await?;
     if r["starting"] == true && r["sent_start"] != true {
         publish::started(h, &r).await?;
         publish::mark(h, field(&r, "id")?, "sent_start").await?;
@@ -891,13 +891,13 @@ impl Worker {
         // The work is held, so no earlier tester takes one more.
         let (beside, local) = tokio::task::spawn_blocking(move || {
             let _held = held;
-            if let Err(e) = ends::sweep(lane.live.dir()) {
-                tracing::warn!(%e, "lock files of tasks are left for the next start");
-            }
             // This also removes the files that nobody holds: what a stop left, also of a
             // run whose directory is gone.
             let beside = lane.live.others().context("runs of an earlier tester")?;
             let beside: BTreeSet<_> = beside.runs.into_keys().collect();
+            if let Err(e) = ends::sweep(lane.live.dir(), &beside) {
+                tracing::warn!(%e, "lock files of tasks are left for the next start");
+            }
             #[cfg(unix)]
             {
                 let survey = match beside.is_empty() {
@@ -959,6 +959,18 @@ impl Worker {
         }
         *self.intake.lock().await = intake;
         self.count_beside(rows.clone());
+        // The tester before this one can have ended before it woke the one that has the run.
+        let unwoken: Vec<_> = rows
+            .clone()
+            .filter(|r| pending(r) && ends::asked(r))
+            .filter_map(|r| {
+                Some((
+                    r["id"].as_str()?.to_owned(),
+                    r["ending"].as_str()?.to_owned(),
+                ))
+            })
+            .filter(|(id, _)| beside.contains(id))
+            .collect();
         for r in rows.clone() {
             if r["id"].as_str().is_some_and(|id| beside.contains(id)) {
                 continue;
@@ -1025,6 +1037,9 @@ impl Worker {
             drop(intake);
             for id in beside {
                 self.follow_former(h.clone(), id);
+            }
+            for (id, by) in unwoken {
+                self.wake_later(id, by);
             }
             for id in owed {
                 self.settle_later(h.clone(), id);
@@ -2303,7 +2318,7 @@ impl Worker {
             announce(self, h, r).await?;
         } else {
             // One from before hgl-ai#7289 leaves it.
-            ends::clear(h, id).await?;
+            self.forget_end(h, id).await?;
         }
         if prune {
             // A job can publish from inside its own active registration.

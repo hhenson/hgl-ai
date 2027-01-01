@@ -758,7 +758,7 @@ impl Launch {
             if let Some(nice) = self.nice {
                 self.share.lower(child.id(), nice);
             }
-            let Some((leader, permit)) = self.permit_gate(&mut child, cancel)? else {
+            let Some(leader) = self.permit_gate(&mut child, cancel)? else {
                 r.stopped = true;
                 return Ok(());
             };
@@ -775,13 +775,12 @@ impl Launch {
                 && ready == packed::THERE
                 && rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK).is_ok()
             {
-                self.start_command(child.id(), leader, &mut input, cancel, permit)
+                self.start_command(child.id(), leader, &mut input, cancel)
                     .unwrap_or_else(|e| {
                         r.error = Some(e.to_string());
                         None
                     })
             } else {
-                drop(permit);
                 None
             };
             let denied = r.error.clone();
@@ -881,7 +880,7 @@ impl Launch {
         &mut self,
         child: &mut std::process::Child,
         cancel: &Cancel,
-    ) -> io::Result<Option<(u64, super::Permitted)>> {
+    ) -> io::Result<Option<u64>> {
         use std::io::Write;
         let decision = (|| {
             let leader = if let Some((held, _)) = &mut self.recorded {
@@ -895,11 +894,11 @@ impl Launch {
             if let Some(before) = self.before_permit.take() {
                 before(child);
             }
-            // This can wait for the hub, so it comes before cap, whose time limit counts from
-            // its start. It is held until the command inside cap can be stopped.
-            let Some(permit) = cancel.permitted() else {
+            // This can wait for the hub, so it comes before cap. Cap can wait for memory in
+            // its turn, so the launch inside it looks again.
+            if !cancel.goes_on() {
                 return Ok(None);
-            };
+            }
             // A concurrent fork can briefly hold a dead gate's read end.
             if child.try_wait()?.is_some() {
                 return Err(io::Error::new(
@@ -908,7 +907,7 @@ impl Launch {
                 ));
             }
             child.stdin.as_mut().unwrap().write_all(b"go\n")?;
-            Ok(Some((leader, permit)))
+            Ok(Some(leader))
         })();
         if !matches!(decision, Ok(Some(_))) {
             drop(child.stdin.take());
@@ -926,10 +925,9 @@ impl Launch {
         leader: u64,
         input: &mut std::process::ChildStdin,
         cancel: &Cancel,
-        permit: super::Permitted,
     ) -> io::Result<Option<(SignalTarget, super::Hook)>> {
         use std::io::Write;
-        cancel.launch_permitted(permit, || {
+        cancel.launch(|| {
             let pid = Arc::new(std::sync::Mutex::new(Some(child)));
             let active = pid.clone();
             if let Some((held, _)) = &mut self.recorded {

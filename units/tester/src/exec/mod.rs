@@ -31,15 +31,19 @@ use crate::build::Platform;
 #[derive(Clone, Default)]
 pub struct Cancel(Arc<Mutex<CancelState>>, Option<Arc<Mutex<CancelState>>>);
 
-/// Asked before each launch. What it gives is held until the child can be stopped. `None`: the
-/// run is over, or this step was stopped.
-type Permit = dyn Fn(&Cancel) -> Option<Permitted> + Send + Sync;
-pub(crate) type Permitted = Box<dyn Send>;
+/// Whether a run may start one more step.
+pub(crate) trait Launches: Send + Sync {
+    /// Wait until it is known whether the run goes on, or `step` is stopped. It can take long.
+    fn goes_on(&self, step: &Cancel) -> bool;
+    /// Just before a step starts, when its time already counts: only for what others do at once.
+    /// `None`: the run is over. Else it is held until the step can be stopped.
+    fn hold(&self) -> std::io::Result<Option<Box<dyn Send>>>;
+}
 
 #[derive(Default)]
 struct CancelState {
     cancelled: bool,
-    permit: Option<Arc<Permit>>,
+    launches: Option<Arc<dyn Launches>>,
     next: u64,
     hooks: Vec<(u64, Box<dyn Fn() + Send>)>,
 }
@@ -100,49 +104,52 @@ impl Cancel {
         }
     }
 
-    pub(crate) fn set_permit(
-        &self,
-        permit: impl Fn(&Cancel) -> Option<Permitted> + Send + Sync + 'static,
-    ) {
+    pub(crate) fn set_launches(&self, launches: impl Launches + 'static) {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        s.permit = Some(Arc::new(permit));
+        s.launches = Some(Arc::new(launches));
     }
 
-    /// Wait for the permit of the run. `None`: nothing may start. Where the run is over, this
-    /// stops its other steps too. Call it with no lock of a `Cancel` held, as it can take long.
-    pub(crate) fn permitted(&self) -> Option<Permitted> {
+    fn launches(&self) -> Option<Arc<dyn Launches>> {
         let run = self.1.as_ref().unwrap_or(&self.0);
-        let permit = run.lock().unwrap_or_else(|e| e.into_inner()).permit.clone();
-        let held: Option<Permitted> = match permit {
-            None => Some(Box::new(())),
-            Some(permit) => permit(self),
-        };
-        if held.is_none() && !self.is_cancelled() {
+        let run = run.lock().unwrap_or_else(|e| e.into_inner());
+        run.launches.clone()
+    }
+
+    /// The run is over: its other steps stop too. A step that was stopped alone ends no run.
+    fn end_run(&self) {
+        if !self.is_cancelled() {
+            let run = self.1.as_ref().unwrap_or(&self.0);
             Cancel(run.clone(), None).cancel();
         }
-        held.filter(|_| !self.is_cancelled())
     }
 
-    /// [`Self::launch_permitted`], for a launch with no setup that takes long.
-    #[cfg(any(windows, test))]
-    pub(crate) fn launch<T, E, F: Fn() + Send + 'static>(
-        &self,
-        start: impl FnOnce() -> Result<(T, F), E>,
-    ) -> Result<Option<(T, Hook)>, E> {
-        match self.permitted() {
-            Some(permit) => self.launch_permitted(permit, start),
-            None => Ok(None),
+    /// Wait for whether the run goes on. Ask before the time of a step counts, and with no
+    /// lock held: this can take long. The launch itself looks once more.
+    pub(crate) fn goes_on(&self) -> bool {
+        if self.launches().is_some_and(|l| !l.goes_on(self)) {
+            self.end_run();
         }
+        !self.is_cancelled()
     }
 
     /// Serialize the final spawn and stop-hook registration with cancellation.
     /// Do setup before this call and wait for the child only after it returns.
-    /// `_permit` is held up to there.
-    pub(crate) fn launch_permitted<T, E, F: Fn() + Send + 'static>(
+    pub(crate) fn launch<T, E, F: Fn() + Send + 'static>(
         &self,
-        _permit: Permitted,
         start: impl FnOnce() -> Result<(T, F), E>,
     ) -> Result<Option<(T, Hook)>, E> {
+        let _held = match self.launches().map(|l| l.hold()) {
+            None => None,
+            Some(Ok(Some(held))) => Some(held),
+            Some(Ok(None)) => {
+                self.end_run();
+                return Ok(None);
+            }
+            Some(Err(e)) => {
+                tracing::warn!(%e, "a step does not start: cannot see whether its run goes on");
+                return Ok(None);
+            }
+        };
         // Always take the build lock first. Both decisions stay fenced until
         // the child is registered, even before the forwarding hook fires.
         let build = self

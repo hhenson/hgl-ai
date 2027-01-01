@@ -585,7 +585,7 @@ impl Worker {
         let (rows, stated) = tokio::sync::watch::channel(None);
         let own = self.lane.clone();
         let line = self.line.clone();
-        self.guard_launches(&h, r, &cancel);
+        self.guard_launches(&h, r, &cancel)?;
         let running = tokio::task::spawn_blocking(move || {
             let mut snapshots = Snapshots::new(send, job.opts.times);
             let mut progress = |s: &Summary| {
