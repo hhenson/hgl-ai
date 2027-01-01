@@ -13,8 +13,7 @@ pub struct Rank {
     #[serde(default)]
     pub priority: bool,
     /// When it was asked, in JSON as RFC 3339 with its fraction of a second, which `key`
-    /// compares too. Without it an entry never goes first by age, and goes last among its
-    /// equals.
+    /// compares too. Without it an entry never goes first by age.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<Time>,
 }
@@ -23,7 +22,7 @@ pub struct Rank {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Setting {
     /// The classes, first to last. A class not listed comes after them. Empty: gates
-    /// first, then fewer running gates, with neither priority nor age nor the time asked.
+    /// first, then fewer running gates, with neither priority nor age.
     pub order: Vec<String>,
     /// From this wait on, age goes before everything else.
     pub wait_minutes: u32,
@@ -41,8 +40,6 @@ enum Turn {
         class: usize,
         no_priority: bool,
         running: usize,
-        /// The earliest first, and those without a time last.
-        asked: (bool, Option<Time>),
     },
 }
 
@@ -56,7 +53,6 @@ pub fn key(rank: &Rank, setting: &Setting, now: Time, gate: Option<usize>) -> Ke
             class: usize::from(gate.is_none()),
             no_priority: false,
             running,
-            asked: (false, None),
         });
     }
     let wait = chrono::Duration::minutes(setting.wait_minutes.into());
@@ -73,7 +69,6 @@ pub fn key(rank: &Rank, setting: &Setting, now: Time, gate: Option<usize>) -> Ke
             .unwrap_or(setting.order.len()),
         no_priority: !rank.priority,
         running,
-        asked: (rank.asked.is_none(), rank.asked),
     })
 }
 
@@ -181,29 +176,17 @@ mod tests {
     }
 
     #[test]
-    fn fewer_running_gates_go_before_the_time_asked_and_that_before_arrival() {
-        let untimed = Rank {
-            asked: None,
-            ..rank("gate", false, 0)
-        };
+    fn fewer_running_gates_go_before_arrival_and_ties_keep_it() {
+        // Short of the limit the time asked orders nothing.
         let line = vec![
             ("busy", rank("gate", false, 50), Some(2)),
-            ("light, no time", untimed, Some(1)),
-            ("light, new", rank("gate", false, 10), Some(1)),
-            ("light, old", rank("gate", false, 40), Some(1)),
-            ("light, old too", rank("gate", false, 40), Some(1)),
+            ("light, first", rank("gate", false, 10), Some(1)),
+            ("light, second", rank("gate", false, 40), Some(1)),
             ("idle", rank("gate", false, 0), Some(0)),
         ];
         assert_eq!(
             sorted(&setting(&["gate"]), line),
-            [
-                "idle",
-                "light, old",
-                "light, old too",
-                "light, new",
-                "light, no time",
-                "busy"
-            ]
+            ["idle", "light, first", "light, second", "busy"]
         );
     }
 

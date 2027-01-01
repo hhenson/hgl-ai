@@ -60,6 +60,9 @@ pub(crate) struct Place {
     /// A build of main goes after all others, and never by its age.
     pub main: bool,
     key: Key,
+    /// The earliest ask first, and one without a time last. The kit's key gets this with
+    /// hgl-ai#8554, and then it goes here. With gates first alone arrival counts.
+    asked: Option<(bool, Option<Time>)>,
 }
 
 /// `queue_order` and `queue_wait_minutes` of the live rules, for this host.
@@ -137,6 +140,7 @@ impl Order {
         Place {
             main,
             key: key(&rank, &self.0, now, gate.then_some(running)),
+            asked: (!self.gates_only()).then_some((rank.asked.is_none(), rank.asked)),
         }
     }
 }
@@ -175,6 +179,24 @@ mod tests {
             let main = order.place(&old("main"), true, 0, Some(at()));
             assert!(order.place(&of("custom"), false, 0, Some(at())) < main);
         }
+    }
+
+    #[test]
+    fn the_time_asked_orders_equals_after_the_running_gates() {
+        let order = Order::default();
+        let place = |purpose, seconds: Option<i64>, running| {
+            let asked = seconds.map(|s| at() - chrono::Duration::seconds(s));
+            let rank = Rank {
+                asked,
+                ..of(purpose)
+            };
+            order.place(&rank, false, running, Some(at()))
+        };
+        for purpose in ["gate", "main"] {
+            assert!(place(purpose, Some(40), 1) < place(purpose, Some(10), 1));
+            assert!(place(purpose, Some(10), 1) < place(purpose, None, 1));
+        }
+        assert!(place("gate", Some(10), 0) < place("gate", Some(40), 1));
     }
 
     #[test]
