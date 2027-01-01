@@ -147,6 +147,9 @@ struct Forge {
     extra_comments: std::collections::BTreeMap<u64, Value>,
     extra_timeline: std::collections::BTreeMap<u64, Value>,
     write_answers: Vec<Option<u16>>,
+    /// The next comment on PR 40 gets no answer and arrives only with [`Forge::arrive`].
+    delay_comment: bool,
+    late_comment: Option<Value>,
     /// So many of them are done first, each with its answer.
     plain: usize,
     /// Before the n-th read from now of a path that starts so, this happens.
@@ -214,6 +217,8 @@ impl Default for Forge {
             extra_comments: Default::default(),
             extra_timeline: Default::default(),
             write_answers: vec![],
+            delay_comment: false,
+            late_comment: None,
             plain: 0,
             change: None,
         }
@@ -267,6 +272,11 @@ impl Forge {
                 .unwrap()
                 .parse()
                 .unwrap();
+            if number == 40 && std::mem::take(&mut self.delay_comment) {
+                self.late_comment =
+                    Some(json!({"id":90,"user":{"id":self.actor},"body":input["body"]}));
+                return Err(crate::resp("write", "lost reply"));
+            }
             let comments = match number {
                 40 => &mut self.comments,
                 41 | 43 => self
@@ -335,6 +345,11 @@ impl Forge {
             Some(_) => Err(crate::resp("write", "lost reply")),
             None => Ok(Reply::new(201, "{}")),
         }
+    }
+
+    fn arrive(&mut self) {
+        let rows = self.comments.as_array_mut().unwrap();
+        rows.extend(self.late_comment.take());
     }
 
     fn first_push(&mut self) {

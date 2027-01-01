@@ -504,7 +504,7 @@ async fn a_read_before_the_landing_is_settled_states_no_opening() {
         rig.ingress.reconcile().await.unwrap();
         rig.forge(|f| {
             f.issue_timeline = json!([says(5, "none")]);
-            f.write_answers = vec![Some(503)];
+            f.write_answers = vec![Some(403)];
             let close = turn(82, "close", DATE);
             f.timeline.as_array_mut().unwrap().push(close);
         });
@@ -586,6 +586,38 @@ async fn a_lost_or_refused_write_is_told_and_done_once() {
             assert_eq!(rig.trouble(), QUIET);
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_comment_commit_survives_retry_and_restart_without_a_second_post() {
+    let mut rig = Rig::bound().await;
+    rig.forge(|f| f.delay_comment = true);
+    rig.hear(event(Some(12))).await;
+    rig.later().await;
+    rig.restart().await;
+    assert_eq!(rig.written(), [COMMENT]);
+    let trouble = rig.trouble();
+    assert!(trouble.contains("does not say yet"), "{trouble}");
+    rig.forge(Forge::arrive);
+    rig.later().await;
+    assert_eq!(rig.written(), [COMMENT, PULL, ISSUE]);
+    assert_eq!(rig.comments().len(), 1);
+    assert_eq!(rig.trouble(), QUIET);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_comment_that_never_arrived_is_sent_again_after_settlement() {
+    let mut rig = Rig::bound().await;
+    rig.forge(|f| f.delay_comment = true);
+    rig.hear(event(Some(12))).await;
+    let settle = i64::from(WriteFigures::default().settle_s);
+    rig.clock.advance(chrono::Duration::seconds(settle - 1));
+    rig.restart().await;
+    assert_eq!(rig.written(), [COMMENT]);
+    rig.later().await;
+    assert_eq!(rig.written(), [COMMENT, COMMENT, PULL, ISSUE]);
+    assert_eq!(rig.comments().len(), 1);
+    assert_eq!(rig.trouble(), QUIET);
 }
 
 #[tokio::test(start_paused = true)]
@@ -713,7 +745,7 @@ async fn a_landing_by_an_override_is_marked_with_what_did_not_hold() {
         let mut rig = Rig::bound().await;
         rig.pull(|p| p["merged"] = json!(merged));
         // The first try fails, so the comment is written from the document after a start.
-        rig.forge(|f| f.write_answers = vec![Some(503)]);
+        rig.forge(|f| f.write_answers = vec![Some(403)]);
         assert_eq!(rig.hear(by_override(|_| ())).await, Handled::Done);
         assert_eq!(rig.comments(), Vec::<String>::new());
         for _ in 0..2 {
@@ -745,7 +777,7 @@ async fn the_longest_reason_of_an_override_fits_in_the_document() {
     let draft = by_override(|record| record["reason"] = json!("\u{1f600}".repeat(240_000)));
     let sent = message(&rig.clock, draft.clone()).encode().len();
     assert!(sent <= MAX_MESSAGE_BYTES, "{sent}");
-    rig.forge(|f| f.write_answers = vec![Some(503)]);
+    rig.forge(|f| f.write_answers = vec![Some(403)]);
     assert_eq!(rig.hear(draft).await, Handled::Done);
     let key = crate::fact::digest(&("demo", 40, MERGE));
     let key = format!("doc.forge.landed.{key}");
@@ -852,7 +884,7 @@ async fn an_issue_that_could_not_be_closed_yet_is_not_reported_as_open() {
     rig.stop();
     let lander = rig.bus.connect("lander");
     lander.publish(event(Some(12))).await.unwrap();
-    rig.forge(|f| f.write_answers = vec![Some(503)]);
+    rig.forge(|f| f.write_answers = vec![Some(403)]);
     rig.restart().await;
     assert_eq!(rig.states(), ["open", "open"]);
     rig.ingress.reconcile().await.unwrap();
@@ -926,7 +958,7 @@ async fn events_that_were_gone_before_a_start_are_told_until_the_next() {
     assert!(trouble.contains(&gone), "{trouble}");
     assert_eq!(rig.written(), Vec::<String>::new());
     // Also beside another trouble.
-    rig.forge(|f| f.write_answers = vec![Some(503)]);
+    rig.forge(|f| f.write_answers = vec![Some(403)]);
     rig.hear(event(Some(12))).await;
     let trouble = rig.trouble();
     assert!(trouble.contains("demo#40 has landed"), "{trouble}");

@@ -604,6 +604,13 @@ the task waits for a new Ready.
   A repeat finds the comment by its marker and the author, and closes only what is
   open. Once all is done nothing is closed again, so what a person opens later stays
   open.
+- A comment whose answer was lost can still arrive for `settle_s` of `[forge.write]` after
+  it was sent, and the marker does not stop a second one. So each send is saved first, in
+  `doc.forge.comment.*`, also for the [decisions](#the-owners-decisions-and-answers) and the
+  [receipts](#review-receipt). Until a read that began after that time lacks the comment, it
+  is not sent again, also after a restart or by an `unskip`. If the time of the send was not
+  saved, it counts from the next try. An answer that proves that nothing was written holds
+  back no try, and a comment that the forge confirmed is never sent again.
 - The forge's record of a close names the writer alone. So each operation that closes an
   issue, a landing or a `close_issue`, first claims it in `doc.forge.closes.*`, with its
   place in the issue's timeline. After a stop that shows whose close it was: a landing

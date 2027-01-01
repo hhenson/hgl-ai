@@ -4,14 +4,13 @@
 //! each issue. One that cannot be written is owed: the health check names it, and a skip
 //! ends it as it ends a deferred Ready.
 use super::{
-    ForgejoForge, Ingress,
+    ForgejoForge, Ingress, comments,
     due::{Due, Job, Trouble},
     figures::Source,
-    landings,
     missed::{Missed, Scan, Which, create},
     ready,
 };
-use crate::{fact::digest, http::Method};
+use crate::fact::digest;
 use hgl_ai_kit::{
     Check, Doc, Handled, Hub, HubError, Message, Place, Revision, Time, hub::is_repo,
 };
@@ -1098,7 +1097,7 @@ async fn record(
             waits = true;
             continue;
         }
-        match lacking(ingress, issue, &marker).await {
+        match sendable(ingress, hub, issue, &marker).await {
             Ok(lacks) => free.push((issue, lacks)),
             Err(why) => {
                 owed.get_or_insert(why);
@@ -1157,9 +1156,9 @@ async fn record(
         };
         let mut words = words.as_mut().filter(|_| !noted);
         match lacks {
-            Some(lacks) => {
+            Some((lacks, sending)) => {
                 let words = words.as_deref_mut().map(|words| (words, of));
-                match post(ingress, &lacks, &text, held.as_deref_mut(), words).await {
+                match post(ingress, &lacks, sending, &text, held.as_deref_mut(), words).await {
                     Ok(()) => (),
                     Err(Failed::Forge(why)) => {
                         owed.get_or_insert(why);
@@ -1268,6 +1267,24 @@ async fn lacking<'a>(
     Ok((!rows.iter().any(told)).then_some(lacks))
 }
 
+/// [`lacking`], and the record by which the comment may be sent now. An error also while an
+/// earlier send of it can still arrive.
+async fn sendable<'a>(
+    ingress: &'a Ingress,
+    hub: &'a dyn Hub,
+    issue: &'a Issue,
+    marker: &str,
+) -> Result<Option<(Lacks<'a>, comments::Record<'a>)>, String> {
+    let read_at = hub.clock().now();
+    let Some(lacks) = lacking(ingress, issue, marker).await? else {
+        return Ok(None);
+    };
+    let on = (issue.repo.as_str(), issue.issue);
+    let settle_s = ingress.writes.settle_s();
+    let record = comments::Record::missing(hub, on, marker, read_at, settle_s).await?;
+    Ok(record.map(|record| (lacks, record)))
+}
+
 enum Failed {
     /// Only this issue does not have it.
     Forge(String),
@@ -1279,12 +1296,12 @@ enum Failed {
 async fn post(
     ingress: &Ingress,
     lacks: &Lacks<'_>,
+    sending: comments::Record<'_>,
     text: &str,
     mut held: Option<&mut ready::Held<'_>>,
     mut words: Option<(&mut Words<'_>, Of<'_>)>,
 ) -> Result<(), Failed> {
     let Lacks { issue, repo, path } = lacks;
-    let body = json!({"body":text});
     let what = format!("the comment on {issue}");
     let away = |stop: ready::Stop| Failed::Hub(stop.why());
     if let Some(held) = &mut held {
@@ -1297,37 +1314,33 @@ async fn post(
         let begun = words.begin(*of, issue, true).await;
         begun.map_err(|_| Failed::Hub(HUB.into()))?;
     }
-    let sent_at = ingress.hub.clock().now();
-    let sent = landings::send(repo, Method::Post, path, &body, &what).await;
+    let sent = sending.send(repo, path, text, &what).await;
     // Also after an error, which can be a lost answer, and before the hub can fail.
     ingress.changed(&issue.repo, issue.issue);
-    let status = match sent {
-        Ok(status) => status,
-        Err(why) => {
-            if let Some((words, of)) = &mut words {
-                let _ = words.dispatched(of.at, sent_at).await;
+    match sent {
+        Ok(at) => {
+            if let Some((words, of)) = &mut words
+                && *issue != of.first
+            {
+                let _ = words.dispatched(of.at, at).await;
+            }
+        }
+        // This try leaves no comment that may be there. One of an earlier try still may.
+        Err(comments::Failed::Refused(why)) => {
+            if let (Some((words, _)), Some(before)) = (&mut words, before) {
+                let saved = words.save(before).await;
+                saved.map_err(|_| Failed::Hub(HUB.into()))?;
             }
             return Err(Failed::Forge(why));
         }
-    };
-    // The forge took nothing, so this try leaves no comment that may be there. One of an
-    // earlier try still may. Any other failure can come after the comment was made.
-    if (400..500).contains(&status) && status != 408 {
-        if let (Some((words, _)), Some(before)) = (&mut words, before) {
-            let saved = words.save(before).await;
-            saved.map_err(|_| Failed::Hub(HUB.into()))?;
+        Err(comments::Failed::Unsure(why, at)) => {
+            if let Some((words, of)) = &mut words {
+                let _ = words.dispatched(of.at, at).await;
+            }
+            return Err(Failed::Forge(why));
         }
-    } else if let Err(why) = landings::taken(status, &what) {
-        if let Some((words, of)) = &mut words {
-            let _ = words.dispatched(of.at, sent_at).await;
-        }
-        return Err(Failed::Forge(why));
-    } else if let Some((words, of)) = &mut words
-        && *issue != of.first
-    {
-        let _ = words.dispatched(of.at, sent_at).await;
+        Err(comments::Failed::Hub(why)) => return Err(Failed::Hub(why)),
     }
-    landings::taken(status, &what).map_err(Failed::Forge)?;
     match held {
         Some(held) => held.written().await.map_err(away),
         None => Ok(()),

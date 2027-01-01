@@ -269,6 +269,38 @@ async fn a_failure_is_told_and_tried_again_and_a_lost_answer_writes_no_second_on
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_delayed_comment_commit_survives_retry_and_restart_without_a_second_post() {
+    let mut rig = Rig::new().await;
+    rig.forge(|f| f.delay_comment = true);
+    rig.hear(&example("evt-1", 5)).await;
+    rig.later().await;
+    rig.restart().await;
+    assert_eq!(rig.forge(|f| f.written.clone()), [COMMENT]);
+    let trouble = rig.trouble();
+    assert!(trouble.contains("does not say yet"), "{trouble}");
+    rig.forge(Forge::arrive);
+    rig.later().await;
+    assert_eq!(rig.forge(|f| f.written.clone()), [COMMENT]);
+    assert_eq!(rig.comments().len(), 1);
+    assert_eq!(rig.trouble(), QUIET);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_comment_that_never_arrived_is_sent_again_after_settlement() {
+    let mut rig = Rig::new().await;
+    rig.forge(|f| f.delay_comment = true);
+    rig.hear(&example("evt-1", 5)).await;
+    let settle = i64::from(WriteFigures::default().settle_s);
+    rig.clock.advance(chrono::Duration::seconds(settle - 1));
+    rig.restart().await;
+    assert_eq!(rig.forge(|f| f.written.clone()), [COMMENT]);
+    rig.later().await;
+    assert_eq!(rig.forge(|f| f.written.clone()), [COMMENT, COMMENT]);
+    assert_eq!(rig.comments().len(), 1);
+    assert_eq!(rig.trouble(), QUIET);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_marker_that_a_review_quotes_hides_no_comment() {
     let rig = Rig::new().await;
     let mut m = example("evt-1", 5);
