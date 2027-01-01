@@ -124,6 +124,23 @@
       "type": "object",
       "additionalProperties": {"type": "string"}
     },
+    "kit": {
+      "description": "Added (hgl-ai#7850), only on an artifact build of a landed commit: the kit that `head` has. It is for a person to read, and nothing is decided by it. No event has it. Absent: the record does not say, as from an older builder, and a reader shows that as unknown.",
+      "type": "object",
+      "properties": {
+        "commit": {
+          "description": "The last first-parent commit of `main`, at or before `head`, that changed `kit/`.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "time": {
+          "description": "That commit's committer time, UTC, `YYYYMMDDTHHMMSSZ`.",
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+        }
+      },
+      "required": ["commit", "time"]
+    },
     "packed": {
       "description": "Added (card): the release unit's packages, each unit's artifact by the build that made it.",
       "type": "array",
