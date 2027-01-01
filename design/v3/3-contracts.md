@@ -174,8 +174,7 @@ A way that writes a value takes it as the unit's contract says. The shape is one
 for every unit, as the envelope is. A unit's own contract, `<unit>.override.v1`, lists
 its ways and what each one names.
 
-**One answer.** The reply says done or refused, with the reason. A done reply names in
-`value.set_aside` what the record says was set aside. An override is answered
+**One answer.** The reply says done or refused, with the reason. An override is answered
 once, under the id of its request, and a refused one is spent. A unit acts at most once
 for an id. Where it runs as more than one instance, its first step is a write that names
 the request, made by the kit's put-if-revision, so two instances cannot both act. Where

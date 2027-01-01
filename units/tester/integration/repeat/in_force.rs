@@ -459,7 +459,7 @@ async fn fresh(p: &mut Player, service: &mut Running) {
     let mut ov = fixture(p, "override.tester.v2", "fresh.json");
     ov["body"]["item"]["id"] = GATE_RUN.into();
     let reply = ask(p, service, "override.tester.v2", &ov).await;
-    assert_eq!(reply, fresh_done());
+    assert_eq!(reply, Reply::done());
 }
 
 /// The run `GATE_RUN` passed, and the one that replaced it gave the only verdict.

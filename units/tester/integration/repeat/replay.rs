@@ -60,7 +60,7 @@ async fn fresh_redelivery_retries_each_entry_read_after_restart() {
         assert_eq!(reply.state, State::Done, "{reply:?}");
         assert_eq!(
             ask(&mut p, &mut service, "override.tester.v2", &ov).await,
-            fresh_done().repeated()
+            Reply::done().repeated()
         );
         w.drained().await;
         let changes = events(&p, "evt.tester.override");
