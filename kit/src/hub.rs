@@ -125,7 +125,7 @@ pub struct Envelope {
     pub kind: String,
     /// The major version of the body's contract.
     pub v: u32,
-    /// The sender's clock, `YYYYMMDDTHHMMSSZ`, for a person to read. It orders nothing.
+    /// The sender's time, `YYYYMMDDTHHMMSSZ`. It orders nothing.
     #[serde(with = "compact")]
     pub time: Time,
     /// The hub identity that published; the hub checks it.
@@ -782,6 +782,8 @@ pub struct Draft {
     /// `None`: a new id. The same id publishes once in a day ([`Hub::publish`]), and asks
     /// a request again.
     pub id: Option<String>,
+    /// Original occurrence time for a durable event. Other messages use the hub clock.
+    pub event_time: Option<Time>,
     /// Require this sequence at the tail of the event stream when appending.
     pub expected_events_tail: Option<u64>,
     pub about: Option<About>,
@@ -800,6 +802,7 @@ impl Draft {
             kind: kind.into(),
             v: 1,
             id: None,
+            event_time: None,
             expected_events_tail: None,
             about: None,
             seat: None,
@@ -814,6 +817,13 @@ impl Draft {
 
     pub fn id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
+        self
+    }
+
+    /// Publish a persisted event with its original time and the same [`id`](Self::id)
+    /// on every attempt. The duplicate window still starts at storage.
+    pub fn event_time(mut self, time: Time) -> Self {
+        self.event_time = Some(time);
         self
     }
 
@@ -858,13 +868,18 @@ impl Draft {
         self
     }
 
-    /// Stamp the envelope: the id, the time from `clock` and the sender.
+    /// Stamp the envelope: the id, the event's saved time or the time from `clock`,
+    /// and the sender.
     pub fn stamp(self, sender: &str, clock: &dyn Clock) -> (Envelope, Value) {
+        let time = self
+            .event_time
+            .filter(|_| self.kind.starts_with("evt."))
+            .unwrap_or_else(|| clock.now());
         let env = Envelope {
             id: self.id.unwrap_or_else(new_id),
             kind: self.kind,
             v: self.v,
-            time: clock.now(),
+            time,
             sender: sender.to_owned(),
             about: self.about,
             to: None,
@@ -1794,6 +1809,17 @@ pub fn covers(allowed: &str, wanted: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_events_take_a_saved_time() {
+        let clock = crate::ScriptedClock::at_epoch();
+        for kind in ["req.a.x", "note.x", "reply.a.x"] {
+            let (env, _) = Draft::new(kind, Value::Null)
+                .event_time(Time::UNIX_EPOCH)
+                .stamp("a", &clock);
+            assert_eq!(env.time, clock.now());
+        }
+    }
 
     #[test]
     fn saved_reply_target_keeps_the_original_binding_after_a_pass() {

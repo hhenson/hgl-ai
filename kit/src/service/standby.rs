@@ -183,11 +183,14 @@ mod tests {
         }
 
         fn service(&self, open: &watch::Sender<bool>, event: &str) -> Service {
-            Service::new("worker", "v1", Arc::new(self.hub.connect("worker")))
+            let mut service = Service::new("worker", "v1", Arc::new(self.hub.connect("worker")))
                 .boot(self.clock.now(), None)
                 .host_file(&self.dir.path().join("host.toml"))
                 .consume(&[event])
-                .standby(open.subscribe())
+                .standby(open.subscribe());
+            // None of the test process's own: it would ask the unit's checks too.
+            service.notify = None;
+            service
         }
 
         /// Ask `kind` under `id`: the request's place.

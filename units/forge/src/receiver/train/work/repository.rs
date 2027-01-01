@@ -354,7 +354,10 @@ impl<S: Source> Proof<'_, S> {
             }
             used_runs.insert(id.as_str());
             used_runs.insert(actual["id"].as_str().context("missing run ID")?);
-            covered.insert(pass.platform);
+            ensure!(
+                covered.insert(pass.platform) || !gate.one_run,
+                "more than one release run for a platform"
+            );
         }
         ensure!(
             places.is_none_or(|p| p.is_empty())
