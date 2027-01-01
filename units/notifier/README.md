@@ -59,12 +59,13 @@ bounded so oversized unknown fields on an event cannot evict active deduplicatio
   the deputy, no reminder goes out while the hold is active and the repeat wait starts after the
   hold ends.
 - **Turns at the time limit.** `turns_at_limit` (v6) is one message for a host, with the count,
-  the period and the tasks. Its key is the host and `turn`, the turn that reached the number. It
-  is told once for that key and has no reminder. `doc.notifier.stall-told.<digest>`, private to
-  this unit, records the key and the tasks. An event that the hub took more than 14 days after
+  the period and the tasks. Its key is the host and `turn`, the turn that reached the number. A
+  crossing is told once and has no reminder. `doc.notifier.stall-told.<digest>`, private to this
+  unit, records the key, `since` and the tasks. An event that the hub took more than 14 days after
   its `since` is not told: the hub no longer holds the end of that turn. It holds an event for 14
   days, so a start deletes a record after 28 days, when no event that could be told again is left.
-  A later crossing has another `turn`, and is told. Tasks that do not fit in `title_chars` go
+  A later crossing is told. It has another `turn`, or a later `since` where the watcher counted
+  the same turn again after its first end was no longer on record. Tasks that do not fit in `title_chars` go
   whole on a second line, which leaves room for the deputy's message. The rest is counted, and
   `hgl-ai notifier tasks ID`, named there, shows all. A link of more than 1000 bytes is left out.
 - **Reader checks.** What the v6 schema cannot say is checked here, and an event that breaks it

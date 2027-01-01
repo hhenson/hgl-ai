@@ -29,7 +29,7 @@ pub const WATCH_SCHEDULE: &str = "watch";
 pub const RECORD: &str = "doc.notifier.stalls";
 /// Content-addressed exact row-tag sets for stalls whose matching rows exceed `MAX_FIELDS_BYTES`.
 pub const ROWS_PREFIX: &str = "doc.notifier.stall-rows.";
-/// One for each stall that is told once, `{ "key", "at", "tasks" }`, by the digest of its key.
+/// One for each crossing that is told once, `{ "key", "since", "at", "tasks" }`, by [`told_id`].
 /// `at` is when it was told.
 pub const TOLD_PREFIX: &str = "doc.notifier.stall-told.";
 /// Days for which the hub holds an event.
@@ -480,17 +480,22 @@ pub(crate) fn reader_check(msg: &Message) -> Result<(), &'static str> {
 }
 
 /// A count that was reached is no state that lasts: it is told once for its key, and has no
-/// reminder. The watcher reports it again under another key, after it was below the number.
+/// reminder. The watcher reports it again after it was below the number, mostly under another
+/// key ([`told_id`]).
 pub(crate) fn is_told_once(b: &Value) -> bool {
     text(b, "kind") == "turns_at_limit"
 }
 
-fn told_id(key: &str) -> String {
-    sha256_hex(key.as_bytes())[..16].to_owned()
+/// The ID of one crossing. Its key is the host and the turn, but a turn whose end the watcher no
+/// longer has on record can count again, and then reach the number again (ruling on hgl-ai#7400).
+/// `since` tells these apart: the hub took the second end later. Each report of one crossing has
+/// the same. It is no key alone, as two turns can end in one second.
+fn told_id(b: &Value) -> String {
+    sha256_hex(format!("{}\0{}", key(b), text(b, "since")).as_bytes())[..16].to_owned()
 }
 
-fn told_name(key: &str) -> String {
-    format!("{TOLD_PREFIX}{}", told_id(key))
+fn told_name(b: &Value) -> String {
+    format!("{TOLD_PREFIX}{}", told_id(b))
 }
 
 /// Whether an event that the hub took at `at` is too late to be told: the hub no longer holds
@@ -504,8 +509,10 @@ async fn record_told(hub: &dyn Hub, key: &str, body: &Value) -> hub::Result<()> 
     let now = hub.clock().now();
     // Never before `since`, by which `is_late` judges.
     let at = parse_stamp(text(body, "since")).map_or(now, |since| since.max(now));
-    let value = json!({ "key": key, "at": utc_stamp(at), "tasks": body["tasks"] });
-    match hub.doc_create(&told_name(key), value).await {
+    let value = json!({
+        "key": key, "since": body["since"], "at": utc_stamp(at), "tasks": body["tasks"],
+    });
+    match hub.doc_create(&told_name(body), value).await {
         Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
         Err(e) => Err(e),
     }
@@ -563,7 +570,7 @@ pub(crate) async fn decide(
     let (ledger, _) = load(hub).await?;
     let observation = ledger.observation(msg, urgent);
     if is_told_once(&msg.body)
-        && (is_late(&msg.body, at) || hub.doc_get(&told_name(&observation.key)).await?.is_some())
+        && (is_late(&msg.body, at) || hub.doc_get(&told_name(&msg.body)).await?.is_some())
     {
         return Ok((Decision::Duplicate, observation));
     }
@@ -1719,7 +1726,7 @@ pub(crate) fn message(on: &str, b: &Value, repeat: bool, max: usize, link: &str)
     let mut bare = b.clone();
     bare["tasks"] = json!([]);
     let mut out = shown(&title(on, &bare, repeat), max) + "\nTasks: ";
-    let all = format!("more, see hgl-ai notifier tasks {}", told_id(&key(b)));
+    let all = format!("more, see hgl-ai notifier tasks {}", told_id(b));
     // With the blank line under the deputy's message, and "and N " before `all`.
     let most = MOST_TEXT_BYTES.saturating_sub(link.len() + SAID_BYTES + 2 + all.len() + 30);
     for (n, task) in tasks.iter().enumerate() {
