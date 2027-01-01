@@ -419,6 +419,7 @@ mod tests {
             played: None,
             played_tree: None,
             played_command: None,
+            played_user: None,
         };
         let rules = json!({"accounts":{"login":{"host":"one","runtime":"codex"}},
             "models":{"model-a":{"family":"claude"}}});

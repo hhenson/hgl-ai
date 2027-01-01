@@ -13,55 +13,100 @@ pub(super) struct Edit {
     after: String,
 }
 
-pub(super) fn lines(text: &str, issue: u64) -> Option<Vec<String>> {
-    let refs = format!("Refs #{issue}");
-    let part = format!("Part of #{issue}");
-    let mut closes = Vec::new();
-    let mut fence = None;
-    let mut comment = false;
-    for line in text.lines() {
+/// Which lines of a text are its own words, outside a code block and a comment.
+#[derive(Default)]
+pub(super) struct Scan<'a> {
+    /// The open block's mark, its width and what stands before it.
+    fence: Option<(u8, usize, &'a str)>,
+    comment: bool,
+}
+
+impl<'a> Scan<'a> {
+    pub(super) fn plain(&mut self, line: &'a str) -> bool {
         let trimmed = line.trim();
         let first = trimmed.as_bytes().first().copied();
-        if !comment && let Some(mark @ (b'`' | b'~')) = first {
+        if !self.comment
+            && let Some(mark @ (b'`' | b'~')) = first
+        {
             let len = trimmed.bytes().take_while(|&byte| byte == mark).count();
-            if len >= 3 {
-                if fence.is_none() {
-                    fence = Some((mark, len));
-                } else if fence.is_some_and(|(open, width)| {
-                    open == mark && len >= width && trimmed.len() == len
-                }) {
-                    fence = None;
+            // With another backtick in its line it is a code span.
+            let span = mark == b'`' && trimmed[len..].contains('`');
+            if len >= 3 && (self.fence.is_some() || !span) {
+                match self.fence {
+                    None => {
+                        let indent = &line[..line.len() - line.trim_start().len()];
+                        self.fence = Some((mark, len, indent));
+                    }
+                    Some((open, width, _))
+                        if open == mark && len >= width && trimmed.len() == len =>
+                    {
+                        self.fence = None;
+                    }
+                    Some(_) => (),
                 }
-                continue;
+                return false;
             }
         }
-        if fence.is_some() {
-            continue;
+        if self.fence.is_some() {
+            return false;
         }
-        if comment || line.contains("<!--") {
+        if self.comment || line.contains("<!--") {
             let mut rest = line;
-            while let Some((_, tail)) = rest.split_once(if comment { "-->" } else { "<!--" }) {
-                comment = !comment;
+            while let Some((_, tail)) = rest.split_once(if self.comment { "-->" } else { "<!--" }) {
+                self.comment = !self.comment;
                 rest = tail;
             }
-            continue;
+            return false;
         }
-        let directive = trimmed.strip_suffix('.').unwrap_or(trimmed);
-        if !line.starts_with(char::is_whitespace) && (directive == refs || directive == part) {
-            closes.push(part.clone());
-        } else if line.starts_with(ALSO_SETTLES)
-            || line.strip_prefix("Closes ").is_some_and(|target| {
-                let reference = |s: &str| s.contains('#') || s.contains("://");
-                (target.split_whitespace().count() == 1 && reference(target))
-                    || target
-                        .split(',')
-                        .all(|part| reference(part) && !part.trim().contains(char::is_whitespace))
-            })
-        {
-            closes.push(line.to_owned());
-        }
+        true
     }
+
+    /// The line that ends the code block that is open.
+    pub(super) fn close(&self) -> Option<String> {
+        let (mark, width, indent) = self.fence?;
+        Some(format!(
+            "{indent}{}",
+            char::from(mark).to_string().repeat(width)
+        ))
+    }
+}
+
+pub(super) fn lines(text: &str, issue: u64) -> Option<Vec<String>> {
+    let mut scan = Scan::default();
+    let lines = text.lines().filter(|line| scan.plain(line));
+    let closes: Vec<_> = lines.filter_map(|line| directive(line, issue)).collect();
     (!closes.is_empty()).then_some(closes)
+}
+
+/// The text below its first line, which names the runtime and the action, without
+/// [`lines`].
+pub(super) fn undirected(text: &str, issue: u64) -> String {
+    let mut scan = Scan::default();
+    let words = text.lines().enumerate().filter(|(n, line)| {
+        let directs = scan.plain(line) && directive(line, issue).is_some();
+        *n > 0 && !directs
+    });
+    words.map(|(_, line)| line).collect::<Vec<_>>().join("\n")
+}
+
+fn directive(line: &str, issue: u64) -> Option<String> {
+    let part = format!("Part of #{issue}");
+    let trimmed = line.trim();
+    let directive = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if !line.starts_with(char::is_whitespace)
+        && (directive == format!("Refs #{issue}") || directive == part)
+    {
+        return Some(part);
+    }
+    let settles = line.starts_with(ALSO_SETTLES)
+        || line.strip_prefix("Closes ").is_some_and(|target| {
+            let reference = |s: &str| s.contains('#') || s.contains("://");
+            (target.split_whitespace().count() == 1 && reference(target))
+                || target
+                    .split(',')
+                    .all(|part| reference(part) && !part.trim().contains(char::is_whitespace))
+        });
+    settles.then(|| line.to_owned())
 }
 
 const ALSO_SETTLES: &str = "Also settles ";
@@ -173,7 +218,7 @@ impl Ready<'_> {
         Ok(Some(format!("{block}\n\n")))
     }
 
-    pub(super) async fn write_closing(&self, number: u64, body: &str) -> Result<()> {
+    pub(super) async fn write_body(&self, number: u64, body: &str) -> Result<()> {
         let path = format!("{}/pulls/{number}", self.api()?);
         let payload = json!({"body":body});
         super::super::landings::write(
@@ -205,17 +250,43 @@ impl Intent {
         });
     }
 
-    pub(super) fn edit_closing(
+    /// After a create or an edit with the author's words the body is no longer the
+    /// generated one, and only an edit that is known lets the marker alone prove it.
+    pub(super) fn known_edit(&mut self) -> bool {
+        let known = self.closing_edit.is_some();
+        self.closing_edit.get_or_insert_with(|| {
+            let generated = format!("Closes #{}\n\n", self.issue);
+            Edit {
+                before: generated.clone(),
+                after: generated,
+            }
+        });
+        known
+    }
+
+    /// The description as this Ready wants it, with the edit of its closing block if that
+    /// changes. Words alone ask for no such block: a person can have changed it.
+    pub(super) fn edited(
         &self,
         pull: &Value,
-        desired: &str,
-    ) -> Result<Option<(Edit, String)>> {
+        closing: Option<&str>,
+        said: Option<&str>,
+    ) -> Result<Option<(Option<Edit>, String)>> {
+        let (edit, body) = match closing {
+            Some(block) => self.edit_closing(pull, block)?.unzip(),
+            None => (None, None),
+        };
+        let now = body.as_deref().or(pull["body"].as_str());
+        let placed = now.zip(said).and_then(|(now, said)| self.place(now, said));
+        Ok(placed.or(body).map(|body| (edit, body)))
+    }
+
+    fn edit_closing(&self, pull: &Value, desired: &str) -> Result<Option<(Edit, String)>> {
         let body = pull["body"]
             .as_str()
             .ok_or_else(|| unread("the pull request description"))?;
         let generated = format!("Closes #{}\n\n", self.issue);
         let legacy = format!("Refs #{}\n\n", self.issue);
-        let marker = format!("<!-- forge-task-{}", self.marker);
         let missing = || {
             worker(
                 Cause::Branch,
@@ -223,18 +294,7 @@ impl Intent {
                     .into(),
             )
         };
-        if !body.lines().any(|line| {
-            let Some(suffix) = line
-                .strip_prefix(&marker)
-                .and_then(|line| line.strip_suffix(" -->"))
-            else {
-                return false;
-            };
-            suffix.is_empty()
-                || suffix
-                    .strip_prefix('-')
-                    .is_some_and(|n| n.parse::<usize>().is_ok())
-        }) {
+        if self.marked(body).is_none() {
             return Err(missing());
         }
 

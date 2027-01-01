@@ -2323,6 +2323,7 @@ pub(super) mod tests {
             played: None,
             played_tree: None,
             played_command: None,
+            played_user: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let hub = p.connect(&p.identity("bridge"));
@@ -2426,6 +2427,7 @@ pub(super) mod tests {
             played: None,
             played_tree: None,
             played_command: None,
+            played_user: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
@@ -2645,6 +2647,7 @@ pub(super) mod tests {
             played: None,
             played_tree: None,
             played_command: None,
+            played_user: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
@@ -2883,6 +2886,7 @@ pub(super) mod tests {
             played: None,
             played_tree: None,
             played_command: None,
+            played_user: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let clock = p.clock.clone();

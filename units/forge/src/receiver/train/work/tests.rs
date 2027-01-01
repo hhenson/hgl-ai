@@ -4,7 +4,7 @@ use crate::receiver::train::plan::{
     Root,
     tests::{RELEASE, demo, test_rev},
 };
-use crate::receiver::train::{Bounds, Member};
+use crate::receiver::train::{Bounds, Member, scope::RepositoryGate};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -524,6 +524,30 @@ impl Example {
         recipes_changed: bool,
         root: Root,
     ) -> Result<()> {
+        let gate = RepositoryGate {
+            platforms: platforms.iter().map(|p| p.to_string()).collect(),
+            recipes_changed,
+            one_run: false,
+            root,
+        };
+        self.prove(train, &gate).await
+    }
+
+    /// The proof of a v9 mark.
+    async fn group_of_one(&self) -> Result<()> {
+        let gate = RepositoryGate {
+            platforms: LINUX.iter().map(|p| p.to_string()).collect(),
+            recipes_changed: false,
+            one_run: true,
+            root: Root::repository(
+                "repo='demo'\nunit='repository'\n[[step]]\nname='unit'\nrun='true'",
+                false,
+            )?,
+        };
+        self.prove(true, &gate).await
+    }
+
+    async fn prove(&self, train: bool, gate: &RepositoryGate) -> Result<()> {
         let mut target = Target::train(&self.train)?;
         target.train = train;
         let proof = Proof::new(
@@ -534,13 +558,7 @@ impl Example {
             Some(7),
             Contracts::built().unwrap(),
         );
-        proof
-            .repository(&crate::receiver::train::scope::RepositoryGate {
-                platforms: platforms.iter().map(|p| p.to_string()).collect(),
-                recipes_changed,
-                root,
-            })
-            .await
+        proof.repository(gate).await
     }
 }
 
@@ -581,6 +599,65 @@ async fn repository_proof_requires_every_platform_and_the_exact_producers() {
 }
 
 const LINUX: &[&str] = &["linux-x86_64"];
+
+/// The gate of a group of one ran on its staged merge. The same tree at the head
+/// of the PR is other work, and nothing may be left over.
+#[tokio::test(start_paused = true)]
+async fn a_group_of_one_is_proved_on_its_tip_alone() {
+    let mut e = whole();
+    assert_eq!(e.train.members.len(), 1);
+    e.group_of_one().await.unwrap();
+    let tip = e.train.tip.clone();
+    for (seqs, head) in [([11, 21], false), ([11, 21], true), ([12, 22], true)] {
+        let mut e = whole();
+        for seq in seqs {
+            let row = e.at(seq);
+            row["checkout_sha"] = json!("b".repeat(40));
+            if head {
+                row["head"] = json!("b".repeat(40));
+            }
+            if let Some(request) = row["asked"].get_mut("request").filter(|_| head) {
+                request["env"]["about"]["head"] = json!("b".repeat(40));
+                request["body"]["head"] = json!("b".repeat(40));
+            }
+        }
+        let err = e.group_of_one().await.unwrap_err().to_string();
+        assert_eq!(err, "incomplete or different gate work", "{seqs:?} {head}");
+    }
+    // The whole gate on the head of the PR, each record true to the others.
+    for seq in [11, 12, 21, 22] {
+        let text = e.at(seq).to_string().replace(&tip, &"b".repeat(40));
+        *e.at(seq) = serde_json::from_str(&text).unwrap();
+    }
+    assert!(e.group_of_one().await.is_err());
+    e.train.tip = "b".repeat(40);
+    e.group_of_one().await.unwrap();
+
+    let mut extra = e.at(11).clone();
+    extra["id"] = json!("20261219-120000-ab9999");
+    e.save(31, Build, extra);
+    let err = e.group_of_one().await.unwrap_err().to_string();
+    assert_eq!(err, "incomplete repository work");
+}
+
+/// A second whole run on the same build is extra work, whether it ran itself or
+/// restates the same producer. A v7 mark may still bind it.
+#[tokio::test(start_paused = true)]
+async fn a_group_of_one_binds_one_run_for_each_platform() {
+    for reused in [false, true] {
+        let mut e = whole();
+        e.group_of_one().await.unwrap();
+        let mut second = e.at(12).clone();
+        second["id"] = json!("20261219-130000-c09999");
+        if !reused {
+            second.as_object_mut().unwrap().remove("reused");
+        }
+        e.save(32, Run, second);
+        e.repository(LINUX).await.unwrap();
+        let err = e.group_of_one().await.unwrap_err().to_string();
+        assert_eq!(err, "more than one release run for a platform", "{reused}");
+    }
+}
 
 #[tokio::test(start_paused = true)]
 async fn repository_comparisons_cover_the_statement_and_the_maker() {

@@ -124,6 +124,10 @@ pub struct Options {
     /// no turn has a process or a socket. No host file can set it.
     #[serde(skip)]
     pub played_command: Option<PlayedCommand>,
+    /// For tests: the user that the bridge runs as, in place of a lookup, which can ask a
+    /// name service through a socket. No host file can set it.
+    #[serde(skip)]
+    pub played_user: Option<String>,
 }
 
 /// What a command says, line by line, given its first word and its request, or why it did
@@ -148,6 +152,10 @@ pub struct Login {
 }
 
 impl Options {
+    fn own_user(&self) -> Option<String> {
+        self.played_user.clone().or_else(own_user)
+    }
+
     pub fn load() -> kit::settings::Result<Self> {
         Self::load_from(&kit::settings::default_path()?)
     }

@@ -136,7 +136,7 @@ impl command::Command for Program {
             }
             _ => return Err(command::Usage(USAGE.into()).into()),
         }
-        // Before the first worker's lock. Not by `tracing`, whose filter is `warn` for a service.
+        // Before the first worker's lock and the kit's service. Not by `tracing`, whose filter is `warn` for a service.
         eprintln!("{}", nofile::start());
         let opts = Options::load_from(&ctx.host_file()?)?;
         let (url, credential) = credential(&opts)?;
@@ -282,7 +282,7 @@ impl ProgramsInner {
             set.unwrap_or_else(|| format!("seat-{runtime}").into())
         };
         // Another user's adaptor is found in that user's own files.
-        let own = accounts::own_user();
+        let own = opts.own_user();
         let here = opts
             .logins
             .values()

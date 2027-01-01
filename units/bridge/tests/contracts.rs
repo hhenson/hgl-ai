@@ -60,7 +60,12 @@ fn rules(holds: Value) -> Value {
 
 /// The user of every login here: a turn runs under the bridge's own only.
 fn own() -> String {
-    hgl_ai_bridge::own_user().unwrap()
+    played_user().unwrap_or_else(|| hgl_ai_bridge::own_user().unwrap())
+}
+
+/// The user that the bridge of a gate test runs as. The integration tier looks it up.
+fn played_user() -> Option<String> {
+    (!cfg!(feature = "integration")).then(|| "played-user".into())
 }
 
 /// The text of a task, as state folds it: a new session starts from it.
@@ -161,6 +166,7 @@ fn options(dir: &Path, roles: PathBuf) -> Options {
         played: Some(reads(dir.into())),
         played_tree: Some(std::sync::Arc::new(no_claims)),
         played_command: no_command(),
+        played_user: played_user(),
     }
 }
 

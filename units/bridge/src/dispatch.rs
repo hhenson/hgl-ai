@@ -1220,6 +1220,7 @@ mod tests {
             played: None,
             played_tree: None,
             played_command: None,
+            played_user: None,
         };
         let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
         let old = p.connect("bridge.first");

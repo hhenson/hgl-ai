@@ -83,10 +83,14 @@ impl T {
         let asks = self.asks.clone();
         let tuning = Tuning::default();
         // The user names the reader in a test: a row does not know its name.
-        self.accounts
-            .follow(&self.bus, logins, &tuning, rules, |login| {
-                Arc::new(Play(login.user.clone(), asks.clone()))
-            });
+        self.accounts.follow(
+            &self.bus,
+            logins,
+            &tuning,
+            rules,
+            own_user().as_deref(),
+            |login| Arc::new(Play(login.user.clone(), asks.clone())),
+        );
     }
 
     async fn next(&mut self, command: &str) -> Asked {
@@ -543,6 +547,7 @@ fn another_users_adaptor_runs_through_installs_helper() {
         played: None,
         played_tree: None,
         played_command: None,
+        played_user: None,
     };
     let of = |opts: &Options, own| Program::of(opts, &login("hgl"), own);
     assert_eq!(
