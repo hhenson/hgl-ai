@@ -98,62 +98,103 @@ async fn handoff_retry_and_verdict_replay_after_a_gap_and_interrupted_write() {
     assert_eq!(picture(&c).await, snapshots[5]);
 }
 
+const IMPL: &str = "doc.state.seat.worker.impl.demo.7";
+
+fn merged() -> [Value; 2] {
+    [
+        example("evt.builder.built.v4", "ready-merged"),
+        example("evt.tester.verdict.v2", "ready-merged"),
+    ]
+}
+
+/// The verdict with another value in each field that has to match the build.
+fn mismatches(verdict: &Value) -> Vec<Value> {
+    let other = json!("3".repeat(40));
+    let fields = ["build", "head", "base_sha", "tree"];
+    let wrong = fields.map(|field| {
+        let mut v = verdict.clone();
+        v["body"][field] = other.clone();
+        match field {
+            "build" => v["body"][field] = json!("20261220-020100-ab0009"),
+            // The envelope agrees, so only the build can refute it.
+            "head" => v["env"]["about"][field] = other.clone(),
+            _ => {}
+        }
+        v
+    });
+    wrong.into()
+}
+
 #[tokio::test]
 async fn only_the_verdict_of_the_merged_ready_ends_its_wait_also_after_a_replay() {
-    let key = "seat.worker.impl.demo.7";
-    let pass = example("evt.builder.built.v4", "ready-merged");
-    let verdict = example("evt.tester.verdict.v2", "ready-merged");
-    let mut events = vec![seat(&pass), pass];
-    for (field, other) in [
-        ("build", json!("20261220-020100-ab0009")),
-        ("base_sha", json!("3".repeat(40))),
-        ("tree", json!("3".repeat(40))),
-    ] {
-        let mut wrong = verdict.clone();
-        wrong["body"][field] = other;
-        events.push(wrong);
-    }
+    let [pass, verdict] = merged();
     let mut failed = verdict.clone();
     failed["body"]["status"] = json!("fail");
     failed["body"]["word"] = json!("fail");
-    for last in [verdict, failed] {
-        let (_, live) = context();
-        let (_, replayed) = context();
-        let p = Projector::default();
-        for (seq, v) in (1..).zip(&events) {
-            apply(&p, &live, v.clone(), seq).await;
-            // Each event meets a projector that has to read the picture again.
-            apply(&Projector::default(), &replayed, v.clone(), seq).await;
-            if seq > 1 {
-                let wait = &get(&live, key).await["waits"];
-                assert_eq!(wait["on"], "test", "{seq}");
-                assert_eq!(wait["result"], "running", "{seq}");
-            }
+    for last in [&verdict, &failed] {
+        let mut events = vec![seat(&pass), pass.clone()];
+        events.extend(mismatches(&verdict));
+        events.push(last.clone());
+        // It compares the live picture with a restart and a replay at each step.
+        let states = replay_steps(&events).await;
+        let (end, waiting) = states[1..].split_last().unwrap();
+        for (n, state) in waiting.iter().enumerate() {
+            assert_eq!(state[IMPL]["waits"]["on"], "test", "{n}");
+            assert_eq!(state[IMPL]["waits"]["result"], "running", "{n}");
         }
-        let seq = events.len() as u64 + 1;
-        apply(&p, &live, last.clone(), seq).await;
-        apply(&Projector::default(), &replayed, last.clone(), seq).await;
-        assert!(get(&live, key).await["waits"].is_null());
-        assert_eq!(get(&live, "task.demo.7").await["state"]["name"], "QUEUED");
-        assert_eq!(picture(&live).await, picture(&replayed).await);
-        assert_replays(&live, &last, seq).await;
+        assert!(end[IMPL]["waits"].is_null());
+        assert_eq!(end["doc.state.task.demo.7"]["state"]["name"], "QUEUED");
+    }
+}
+
+#[tokio::test]
+async fn a_verdict_counts_only_once_its_build_is_seen() {
+    let [pass, verdict] = merged();
+    let stop = test_retry(&pass);
+    for stopped in [false, true] {
+        let mut early = vec![seat(&pass)];
+        early.extend(stopped.then(|| stop.clone()));
+        let first = early.len();
+        let open = if stopped { "not-run" } else { "running" };
+
+        // Only verdicts of another checkout came before the build.
+        let mut events = early.clone();
+        events.extend(mismatches(&verdict));
+        let built = events.len();
+        events.extend([pass.clone(), verdict.clone()]);
+        let states = replay_steps(&events).await;
+        for state in &states[first..built] {
+            assert_eq!(state[IMPL]["waits"]["result"] == "not-run", stopped);
+        }
+        assert_eq!(states[built][IMPL]["waits"]["result"], open);
+        assert!(states[built + 1][IMPL]["waits"].is_null());
+
+        // The right one came before it, and is used when the build comes.
+        let mut events = early;
+        events.extend([verdict.clone(), pass.clone()]);
+        let states = replay_steps(&events).await;
+        let waits = &states[first][IMPL]["waits"];
+        assert_eq!(waits["result"] == "not-run", stopped, "{waits}");
+        let end = &states[first + 1];
+        assert!(end[IMPL]["waits"].is_null(), "{}", end[IMPL]["waits"]);
+        assert_eq!(end["doc.state.task.demo.7"]["state"]["name"], "QUEUED");
     }
 }
 
 #[tokio::test]
 async fn a_verdict_of_the_head_alone_ends_its_wait_and_not_that_of_a_merged_ready() {
-    for (build, ends) in [("ready-head-alone", true), ("ready-merged", false)] {
-        let pass = example("evt.builder.built.v4", build);
+    let alone = example("evt.builder.built.v4", "ready-head-alone");
+    let mut with_tree = alone.clone();
+    with_tree["body"]["tree"] = json!("2".repeat(40));
+    let [pass, _] = merged();
+    for (pass, ends) in [(alone, true), (with_tree, true), (pass, false)] {
         let mut verdict = example("evt.tester.verdict.v2", "ready-head-alone");
         verdict["env"]["about"] = pass["env"]["about"].clone();
         verdict["body"]["build"] = pass["body"]["id"].clone();
-        let (_, c) = context();
-        let p = Projector::default();
-        for (seq, v) in (1..).zip([seat(&pass), pass, verdict]) {
-            apply(&p, &c, v, seq).await;
-        }
-        let waits = &get(&c, "seat.worker.impl.demo.7").await["waits"];
-        assert_eq!(waits.is_null(), ends, "{build}: {waits}");
+        let states = replay_steps(&[seat(&pass), pass, verdict]).await;
+        assert_eq!(states[1][IMPL]["waits"]["result"], "running");
+        let waits = &states[2][IMPL]["waits"];
+        assert_eq!(waits.is_null(), ends, "{waits}");
     }
 }
 

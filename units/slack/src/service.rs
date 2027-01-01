@@ -25,6 +25,7 @@ struct Status {
     connected: bool,
     startup_error: Option<String>,
     refused: BTreeSet<String>,
+    rules_unavailable: bool,
 }
 
 impl HealthState {
@@ -47,6 +48,10 @@ impl HealthState {
         }
     }
 
+    pub(crate) fn set_rules_unavailable(&self, unavailable: bool) {
+        self.lock().rules_unavailable = unavailable;
+    }
+
     fn check_connection(&self) -> Check {
         let status = self.lock();
         if status.connected {
@@ -65,6 +70,13 @@ impl HealthState {
 
     fn check_documents(&self) -> Check {
         let status = self.lock();
+        if status.rules_unavailable {
+            return Check::warn(
+                "documents",
+                "could not refresh Slack operating rules",
+                "check access to doc.rules.rules and hub connectivity",
+            );
+        }
         if let Some(first) = status.refused.first() {
             let n = status.refused.len();
             return Check::warn(
@@ -117,6 +129,7 @@ impl Runner {
             std::future::pending::<()>().await;
             return;
         };
+        let web = web.with_rules(self.hub.clone(), self.health.clone());
         let mut slack_retry = Backoff::default();
         let mut adapter = loop {
             match Adapter::new(
@@ -129,8 +142,9 @@ impl Runner {
             {
                 Ok(adapter) => break adapter,
                 Err(e) => {
+                    let cap = web.operating().await.reconnect_cap;
                     let delay =
-                        startup_failure(self.hub.as_ref(), &self.health, &mut slack_retry, &e)
+                        startup_failure(self.hub.as_ref(), &self.health, &mut slack_retry, &e, cap)
                             .await;
                     sleep(delay).await;
                 }
@@ -171,4 +185,29 @@ pub async fn start(
         health,
     };
     Ok((running, runner))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_refresh_failure_takes_precedence_over_a_previous_refusal() {
+        let health = HealthState::default();
+        health.set_refused(crate::RULES_DOC, true);
+        health.set_rules_unavailable(true);
+        assert_eq!(
+            health.check_documents().detail,
+            "could not refresh Slack operating rules"
+        );
+
+        health.set_rules_unavailable(false);
+        assert_eq!(
+            health.check_documents().detail,
+            format!(
+                "1 documents not as their contract, first {}",
+                crate::RULES_DOC
+            )
+        );
+    }
 }

@@ -42,7 +42,7 @@
 | `figures.attempts_hub_percent` | 10 | more hub refusals than this share of them is a warning |
 | `figures.overdue_seconds` | 1800 | age at which `pending` calls an ask overdue |
 | `figures.override_request_seconds` | 300 | how long the command `override` waits for its answer |
-| `figures.review_search_limit` | 100000 | stage assignments the review judge tries on one path, 1 to 10000000. Past it the review is `missing` and the line names the limit. A change counts from the next look. Keep it the same as `review_search_limit` in `[coordinator.tuning]`: a path that one judge proves within its limit can be missing in the other |
+| `figures.review_search_limit` | 100000 | stage assignments the review judge tries on one path, 1 to 10000000. Past it the review is `missing` and the line names the limit. Host fallback for the shared review search limit. Keep both host fallback values aligned |
 | `figures.review_value_bytes` | 128 | bytes of a seat, model or other value, or a list of them, in the judge's text, 16 to 16384 |
 | `figures.review_reason_bytes` | 256 | bytes of one reason in the judge's text, 16 to 16384 |
 | `figures.policy_id_bytes` | 80 | bytes of an id quoted from review rows that are refused, 16 to 16384 |
@@ -68,3 +68,36 @@ run. They have no last good value: with a bad one they go by the defaults and sa
 The two `figures.review_*_bytes` and the two `figures.policy_*_bytes` bound only the text
 shown. For refused review rows a `policy_*_bytes` figure cuts before `review_reason_bytes`.
 A status line has at most 512 characters, whatever these allow.
+
+### Live rules
+
+The service reads `doc.rules.v2` at the next look. The `settings` health check
+shows effective service figures, `operating_rules` shows effective policy for
+repositories with overrides, and `batch` shows the separate batch overrides.
+The commands read the figures once per invocation where they use them.
+
+- `lander.figures` overlays the host figures for the whole service. Missing
+  fields inherit the host file and then the defaults above. The contract has
+  no service-wide keys for `recipe_min_others` or `recipe_max_trains`.
+  Use `lander.recipe_wait.<repo>` for recipe waits.
+- `coordinator.review_search_limit` sets the search budget for both judges.
+  If absent, the lander uses `[lander.figures].review_search_limit` from its
+  host file, then 100000.
+- `lander.wide.<repo>`, `lander.recipe_wait.<repo>` and `lander.gate.<repo>`
+  overlay individual fields. `lander.hold_labels.<repo>` replaces the list.
+  An empty list requires effective `lander.write_version_five.<repo>` and
+  cannot prove `no-hold`. Removing a rule restores inheritance.
+- `lander.write_version_five.<repo>` and `lander.train_repositories.<repo>`
+  select how the lander proposes an attempt. The Forge receiver independently
+  authorizes the destination, checks unit-train admission and verifies the
+  proposed protocol and evidence. Coordinate changes with the receiver and
+  the flow-mark rollout. The service also checks inherited settings, including
+  train membership for a local compile-ahead entry. The lander can read
+  published train membership overrides. Publishing a change or removal
+  requires the validating rules writer and an active
+  `req.lander.check-rules.v1` responder (#7662).
+- `lander.batch.<repo>` still overrides the host's `figures.batch`. A rule of
+  zero holds new work while preserving gate membership already saved.
+
+Invalid operating rules keep the last good settings, with the reason in
+health. A command uses its host figures if it cannot read valid rule figures.

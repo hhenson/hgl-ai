@@ -87,10 +87,9 @@ struct Build {
     // Tester reports the handed-off ID. Fresh replaces the original work.
     id: String,
     work: String,
-    // What was built. None where only the tester has named the build.
-    source: Option<Source>,
 }
 
+/// What a Ready build was made from.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Source {
     head: Value,
@@ -341,13 +340,6 @@ impl Attempts {
         {
             return false;
         }
-        if e.kind == "evt.tester.verdict"
-            && e.msg.env.v >= 2
-            && let Some(source) = self.build.as_ref().and_then(|build| build.source.as_ref())
-            && !source.tested_by(b)
-        {
-            return false;
-        }
         if let Some(p) = pending {
             return p.wait["on"] == "test" && p.custom == (b["kind"] == "custom");
         }
@@ -378,7 +370,6 @@ impl Attempts {
                 self.build = Some(Build {
                     id: text(&b["id"]).into(),
                     work: pipeline::ResultWork::read(e).id,
-                    source: Some(Source::read(b)),
                 });
             }
         } else if self.build.is_none()
@@ -387,7 +378,6 @@ impl Attempts {
             self.build = Some(Build {
                 id: id.into(),
                 work: id.into(),
-                source: None,
             });
         }
     }
@@ -449,6 +439,11 @@ pub(super) struct Requests {
     // Judged Ready sources and the copies still missing their source.
     fresh: BTreeMap<String, String>,
     unresolved: BTreeSet<String>,
+    // The Ready builds seen for each ask, by ID, and those that a verdict named
+    // before they were seen.
+    #[serde(with = "saved::nested")]
+    sources: BTreeMap<Request, BTreeMap<String, Source>>,
+    unseen: BTreeSet<(Request, String)>,
     test_notes: BTreeMap<String, TestRun>,
     admissions: BTreeMap<String, TestAdmission>,
     // The workers that had a turn that an `assign` began.
@@ -481,7 +476,45 @@ fn replacement<'a>(e: &Event<'a>) -> Option<(&'a str, &'a str)> {
     }
 }
 
+/// The build that a verdict has to match before it is used.
+fn judged_build<'a>(e: &Event<'a>) -> Option<&'a str> {
+    let ready = e.kind == "evt.tester.verdict" && e.msg.env.v >= 2 && e.b["purpose"] == "ready";
+    ready.then(|| e.b["build"].as_str()).flatten()
+}
+
+fn ready_build<'a>(e: &Event<'a>) -> Option<(Request, &'a str)> {
+    if e.kind != "evt.builder.built" || e.b["purpose"] != "ready" {
+        return None;
+    }
+    Some((e.request.clone().ok()??, e.b["id"].as_str()?))
+}
+
 impl Requests {
+    fn source(&self, request: &Request, build: &str) -> Option<&Source> {
+        self.sources.get(request)?.get(build)
+    }
+
+    /// The build that the verdict `e` names and that was not seen yet. Until
+    /// it is, the verdict counts for nothing.
+    pub fn missing_build<'a>(&self, e: &Event<'a>) -> Option<&'a str> {
+        let id = judged_build(e)?;
+        let request = e.request.as_ref().ok()?.as_ref()?;
+        let open = self
+            .attempts
+            .get(request)
+            .is_none_or(|a| !a.over && a.build.as_ref().is_none_or(|build| build.id == id));
+        (open
+            && self.source(request, id).is_none()
+            && !self.unseen.contains(&(request.clone(), id.into())))
+        .then_some(id)
+    }
+
+    pub fn await_build(&mut self, e: &Event, id: &str) {
+        if let Ok(Some(request)) = &e.request {
+            self.unseen.insert((request.clone(), id.into()));
+        }
+    }
+
     // Only an ask already judged needs evidence that the copy replaces
     // its work. An ordinary first answer can be used immediately.
     pub fn missing_source<'a>(&self, e: &Event<'a>) -> Option<&'a str> {
@@ -502,13 +535,24 @@ impl Requests {
     }
 
     pub fn late_source<'a>(&self, e: &Event<'a>) -> Option<&'a str> {
+        if let Some((request, id)) = ready_build(e)
+            && self.source(&request, id).is_none()
+            && self.unseen.contains(&(request, id.into()))
+        {
+            return Some(id);
+        }
         let (id, _) = replacement(e)?;
         self.unresolved.contains(id).then_some(id)
     }
 
     // A source can be published after its copy. Discover the link before
     // folding so the copy and its tests take effect at their own places.
+    // So can a build after the verdict that names it.
     pub fn discover(&mut self, e: &Event) {
+        if let Some((request, id)) = ready_build(e) {
+            let builds = self.sources.entry(request).or_default();
+            builds.entry(id.into()).or_insert_with(|| Source::read(e.b));
+        }
         if let Some((id, old)) = replacement(e) {
             self.fresh.insert(id.into(), old.into());
         }
@@ -700,6 +744,11 @@ impl Requests {
             self.attempts.entry(request.clone()).or_default().over = true;
         }
         if self.attempts.get(&request).is_some_and(|a| a.over) {
+            return false;
+        }
+        if let Some(id) = judged_build(e)
+            && !self.source(&request, id).is_some_and(|s| s.tested_by(b))
+        {
             return false;
         }
         let waits = self.by_seat.entry(request.seat.clone()).or_default();
