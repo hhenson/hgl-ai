@@ -18,8 +18,8 @@ pub fn check(testers: &[Value], now: DateTime<Utc>) -> Vec<Stall> {
 }
 
 /// Whether the wait of the incident `key` goes on: its tester gives the same `idle_since`,
-/// and the check is on. A higher limit or other counts make no new wait of it, so they may
-/// not clear the incident: the same wait would be reported again.
+/// and the check is on. A higher limit and other or missing counts make no new wait of it,
+/// so they may not clear the incident: the same wait would be reported again.
 pub(crate) fn goes_on(testers: &[Value], key: &str) -> bool {
     testers
         .iter()

@@ -4090,7 +4090,7 @@ async fn an_idle_test_queue_is_reported_once_at_the_limit_and_again_after_a_step
 }
 
 #[tokio::test]
-async fn a_raised_limit_or_full_places_give_no_second_report_of_one_idle_wait() {
+async fn a_raised_limit_or_other_counts_give_no_second_report_of_one_idle_wait() {
     let pair = Pair::new().await;
     let mut running = pair.start().await;
     let key = "test-queue-idle:host-b:20261220T120000Z";
@@ -4104,11 +4104,18 @@ async fn a_raised_limit_or_full_places_give_no_second_report_of_one_idle_wait() 
     // The ordinary places are full and an extra one is free: the tester keeps the time.
     let mut full = raised.clone();
     full["used"] = json!(4);
+    let mut no_used = raised.clone();
+    no_used.as_object_mut().unwrap().remove("used");
+    let mut no_slots = raised.clone();
+    no_slots["in_force"]["figures"] = json!({});
     for (id, row) in [
         ("at-240", &raised),
         ("at-300", &raised),
         ("at-360", &full),
         ("at-420", &raised),
+        ("at-480", &no_used),
+        ("at-540", &no_slots),
+        ("at-600", &raised),
     ] {
         pair.tester_writes(row.clone()).await;
         pair.clock.advance(TimeDelta::seconds(60));
