@@ -348,7 +348,7 @@ impl Handling<'_> {
             // Judged before, or the worker has ended a later turn.
             return Ok(true);
         }
-        let no_ready = self.without_ready(hub, row, &m.body, worker).await?;
+        let no_ready = self.without_ready(hub, row, m, worker).await?;
         let sent = row.review.newest_ready().map(|(at, _)| at);
         let key = Row::reason_of(worker, m);
         let last = row.failures.entry(worker.role.clone()).or_default();
@@ -469,15 +469,17 @@ impl Handling<'_> {
     }
 
     /// The head whose release pass this failed turn of the implementor had, if no
-    /// Ready of it is in hand.
+    /// Ready of it is in hand. A turn whose Ready was refused is none of these: its
+    /// worker can put that right, so it has the tries of any failed turn.
     pub(super) async fn without_ready(
         &self,
         hub: &dyn Hub,
         row: &Row,
-        b: &Value,
+        m: &Message,
         worker: &Worker,
     ) -> Result<Option<String>> {
-        if worker.role != "impl" || not_run(b) || settled(b) {
+        let b = &m.body;
+        if worker.role != "impl" || not_run(b) || settled(b) || end_refusal(m).is_some() {
             return Ok(None);
         }
         let head = quota::ready_pass(hub, b, worker).await?;

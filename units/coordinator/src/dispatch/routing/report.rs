@@ -175,6 +175,24 @@ fn halt(m: &Message) -> Option<(Worker, Halt)> {
     Some((serde_json::from_value(b["seat"].clone()).ok()?, halt))
 }
 
+/// Add to `what` whether the request of a turn that gave no Ready goes out again,
+/// and what the task waits for if not. The rule that it is told by.
+fn say_next(what: &mut String, again: bool, next: Option<String>) -> &'static str {
+    *what += if again {
+        ". The worker gets its last request again, with this reason"
+    } else {
+        ", and it is not run again"
+    };
+    if let Some(next) = next {
+        *what += &format!(". Repair the cause first, then {next}");
+    }
+    if again {
+        "turn-failed-retrying"
+    } else {
+        "turn-failed"
+    }
+}
+
 /// What a failed turn says of its failure.
 pub(super) fn failure(b: &Value) -> Vec<(String, String)> {
     let ending = &b["ending"];
@@ -397,20 +415,8 @@ impl Halted {
                 if times > 1 {
                     what += &format!(", {times} times since its last Ready");
                 }
-                what += if again {
-                    ". The worker gets its last request again, with this reason"
-                } else {
-                    ", and it is not run again"
-                };
-                if let Some(next) = next {
-                    what += &format!(". Repair the cause first, then {next}");
-                }
                 head = Some(passed);
-                let rule = if again {
-                    "turn-failed-retrying"
-                } else {
-                    "turn-failed"
-                };
+                let rule = say_next(&mut what, again, next);
                 (rule, what, failure(b))
             }
             Halt::ReadyRefused {
@@ -426,20 +432,8 @@ impl Halted {
                 if let Some(times) = times {
                     what += &format!(", for the same reason ({times} times)");
                 }
-                what += if again {
-                    ". The worker gets its last request again, with this reason"
-                } else {
-                    ", and it is not run again"
-                };
-                if let Some(next) = next {
-                    what += &format!(". Repair the cause first, then {next}");
-                }
                 head = Some(pushed);
-                let rule = if again {
-                    "turn-failed-retrying"
-                } else {
-                    "turn-failed"
-                };
+                let rule = say_next(&mut what, again, next);
                 (rule, what, failed::told_by(m))
             }
             Halt::Unprepared { times, next } => {
@@ -896,7 +890,7 @@ impl Handling<'_> {
             let last = row.failures.get(&worker.role);
             let unready = match last.and_then(|f| f.unready_at(at)) {
                 Some(times) => {
-                    let head = self.without_ready(hub, row, &m.body, &worker).await?;
+                    let head = self.without_ready(hub, row, m, &worker).await?;
                     head.map(|head| (head, times))
                 }
                 None => None,

@@ -1872,3 +1872,39 @@ async fn a_refusal_that_names_the_wait_for_git_is_not_a_held_up_commit() {
         assert_eq!(shown.contains(&why), v == 3, "{shown}");
     }
 }
+
+/// #6701: Roles can refuse the Ready of a turn with a release pass too. Such turns
+/// have the usual tries, and leave those of a turn that sent no Ready alone.
+#[tokio::test]
+async fn a_refusal_after_a_release_pass_is_not_counted_as_an_unsent_ready() {
+    let (p, _, ctx, _, answering) = mended().await;
+    for (n, head) in [(1, MENDED), (2, NEXT)] {
+        let id = format!("refused-{n}");
+        let row = passed(&p, &id, head, true).await;
+        let end = failed(&p, &id, |m| {
+            m.env.v = 3;
+            with_pass(m, row, head);
+            m.body["error"] = json!(LOSS);
+            m.body["ready_refused"] = json!({"head":head,"reason":LOSS});
+        });
+        for _ in 0..2 {
+            play(&ctx, &end).await;
+            let out = (all(&p, "note.sendback").len(), told(&p).len());
+            assert_eq!(out, (n + 1, n));
+        }
+        refusal_told(&p, &end, head, "turn-failed-retrying", &[]);
+        let again = all(&p, "note.sendback").pop().unwrap();
+        let shown = again.body["text"].as_str().unwrap();
+        assert!(!shown.contains("release tests passed"), "{shown}");
+        if n == 1 {
+            moved(&p, &ctx, "next", &again, [MENDED, NEXT]).await;
+        }
+        crate::step::over(&p, &again).await;
+    }
+    // The first one that sent no Ready without a refusal still goes out again.
+    let end = unsent_ready(&p, "unsent-1", NEXT, true).await;
+    play(&ctx, &end).await;
+    assert_eq!((all(&p, "note.sendback").len(), told(&p).len()), (4, 3));
+    no_ready_told(&p, &end, NEXT, &["gets its last request again"]);
+    assert!(answering.findings().is_empty());
+}
