@@ -38,6 +38,34 @@
                 "type": "integer",
                 "minimum": 0,
                 "description": "Count attempts to land the current train gate that were pushed and did not land, with or without a reason from the forge. Count only attempts known to have been pushed. Resets to zero when that gate is replaced."
+              },
+              "held": {
+                "type": "object",
+                "description": "Added (hgl-ai#8013): this train is held by figures.red_builds and waits for a person, with the values of doc.lander.held.v1. Absent: it is not held, or the lander is older than this field.",
+                "properties": {
+                  "since": {
+                    "$ref": "doc.lander.held.v1.schema.json#/properties/since",
+                    "description": "As in doc.lander.held.v1. Absent: the lander has not recorded it."
+                  },
+                  "spent": {
+                    "$ref": "doc.lander.held.v1.schema.json#/properties/spent"
+                  },
+                  "next": {
+                    "$ref": "doc.lander.held.v1.schema.json#/properties/next"
+                  },
+                  "figure": {
+                    "$ref": "doc.lander.held.v1.schema.json#/properties/figure"
+                  },
+                  "command": {
+                    "$ref": "doc.lander.held.v1.schema.json#/properties/command"
+                  }
+                },
+                "required": [
+                  "spent",
+                  "next",
+                  "figure",
+                  "command"
+                ]
               }
             },
             "required": [

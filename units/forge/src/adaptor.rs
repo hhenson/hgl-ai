@@ -55,8 +55,10 @@ mod resend;
 mod risk;
 pub(crate) mod rules;
 pub use risk::Figures;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use risk::UNACCOUNTED;
 #[cfg(target_os = "linux")]
-pub(crate) use risk::watched;
+pub(crate) use risk::{missing_label, watched};
 
 mod normalize;
 mod review;

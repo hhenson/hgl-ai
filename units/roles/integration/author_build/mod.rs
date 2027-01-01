@@ -2,7 +2,9 @@
 use super::*;
 
 const RECIPE: &str = "[[step]]\nname = \"fmt\"\nrun = \"true\"\n\
-    [[step]]\nname = \"compile\"\nrun = \"true\"\n";
+    [[step]]\nname = \"compile\"\nrun = \"true\"\n\
+    [[step]]\nname = \"slow\"\nrun = \"true\"\non = [\"main\"]\n\
+    [[step]]\nname = \"night\"\nrun = \"true\"\non = [\"nightly\"]\n";
 const TESTS: &str = "[[step]]\nname = \"unit\"\nrun = \"true\"\n";
 
 /// Each request for a build in the result.
@@ -113,8 +115,36 @@ if hgl-ai note send --kind ready --headline Sooner. --body done >no-ready 2>&1; 
     let [build] = builds(&r)[..] else {
         panic!("{r}");
     };
-    assert_eq!(build["body"]["steps"], json!(["fmt", "compile"]));
+    assert_eq!(
+        build["body"]["steps"],
+        json!(["fmt", "compile", "slow", "night"])
+    );
     assert!(build["body"].get("test").is_none());
+    assert!(build["body"].get("worktree_trigger").is_none());
+}
+
+/// hgl-ai#7867
+#[test]
+fn an_author_names_a_build_step_that_only_main_runs() {
+    let f = Fixture::new();
+    f.author(
+        r#"
+if hgl-ai roles run-build --steps night >no-step 2>&1; then exit 1; fi
+hgl-ai roles run-build --steps slow --tests unit >ack
+"#,
+    );
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let [build] = builds(&r)[..] else {
+        panic!("{r}");
+    };
+    let body = &build["body"];
+    assert_eq!(body["head"], f.head());
+    assert_eq!(body["steps"], json!(["slow"]));
+    assert_eq!(body["worktree_trigger"], "manual");
+    assert_eq!(body["test"], json!({"steps":["unit"],"times":1}));
+    let why = fs::read_to_string(f.root.join("no-step")).unwrap();
+    assert!(why.contains("refuses night (on: nightly;"), "{why}");
 }
 
 #[test]

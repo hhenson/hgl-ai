@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "evt.scheduler.tick: v2's TickEvent (crates/proto/src/events.rs), unchanged. The scheduler does none of the work. As v2's PendingTick::to_event (crates/proto/src/timer/engine.rs): env.id is tick_event_id (crates/proto/src/timer/wire.rs), tick-<schedule>-<created>-g<generation>-<seq> (a schedule holding = or _ escaped), created the HGL_TIMERS stream's creation in Unix nanoseconds and seq this seq; env.time is the instant it fired.",
+  "description": "evt.scheduler.tick: v2's TickEvent (crates/proto/src/events.rs), with manual_id, by and reason added (hgl-ai#6183); the scheduler writes them as their descriptions say, and the schema refuses no other value, as before. The scheduler does none of the work. As v2's PendingTick::to_event (crates/proto/src/timer/engine.rs): env.id is tick_event_id (crates/proto/src/timer/wire.rs), tick-<schedule>-<created>-g<generation>-<seq> (a schedule holding = or _ escaped), created the HGL_TIMERS stream's creation in Unix nanoseconds and seq this seq; env.time is the instant it fired.",
   "properties": {
     "schedule": {
       "type": "string",
@@ -16,7 +16,7 @@
     "due": {
       "type": "string",
       "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-      "description": "The slot, at most the schedule's grace before env.time (step_due); for a manual tick the instant it fired, env.time, at or after the trigger's env.time (step_manual_trigger, allocate_tick)."
+      "description": "The slot, at most the schedule's grace before env.time (step_due); for a manual tick the instant it fired, env.time, for a triggered one at or after the trigger's env.time (step_manual_trigger, allocate_tick)."
     },
     "not_after": {
       "type": "string",
@@ -25,7 +25,16 @@
     },
     "manual": {
       "type": "boolean",
-      "description": "A tick from `hgl-ai schedule trigger`; absent is false."
+      "description": "A tick that somebody asked for, from one of two sources: `hgl-ai schedule trigger` (req.scheduler.trigger), which adds none of manual_id, by and reason, or the operator's `hgl-ai schedule tick`, which adds all three. Absent is false: a planned slot, with none of them."
+    },
+    "manual_id": {
+      "description": "Added (hgl-ai#6183): a string, the operator's call: `manual-` and a SHA-256 in hex. Calls for one schedule, UTC second, operator and reason share it and give one event. Absent: no operator tick."
+    },
+    "by": {
+      "description": "Added (hgl-ai#6183): a nonempty string, the hub identity of the operator who gave the tick. Absent: no operator tick. A triggered tick does not say who asked."
+    },
+    "reason": {
+      "description": "Added (hgl-ai#6183): a nonempty string, why the operator gave it: one line of at most 200 bytes. Absent: no operator tick."
     }
   },
   "required": [

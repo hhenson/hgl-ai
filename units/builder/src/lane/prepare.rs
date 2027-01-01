@@ -464,7 +464,7 @@ impl Lane {
             let found = |line: &&str| line.split_once('\t').is_some_and(|(_, at)| at == path);
             listed.lines().find(found)
         };
-        let kit = entry("kit").unwrap_or_default();
+        let kit_tree = entry("kit").unwrap_or_default();
         let marked = marker.as_deref().and_then(entry).is_some();
         let mut integration_lint = None;
         if marked && !recipe.steps.is_empty() {
@@ -494,7 +494,7 @@ impl Lane {
         // merges of independent changes to the kit.
         let mut inputs = json!({"tree":tree,"left_out":left_out,"recipe":recipe_rev,
             "checks":judge.as_ref().map(|j| &j.identity),
-            "kit":kit});
+            "kit":kit_tree});
         if let Some(lint) = &integration_lint {
             inputs["integration_lint"] = json!(lint);
         }

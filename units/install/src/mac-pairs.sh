@@ -12,6 +12,8 @@ cd /
 mode=${1:-go}
 readonly fresh_install=@FRESH@
 services='@SERVICES@'
+commands='@COMMANDS@'
+all="$services $commands deploy"
 user=@USER@
 uid=@UID@
 home=@HOME@
@@ -40,7 +42,7 @@ text() {
     esac
 }
 
-# The staged program of each unit.
+# Of each unit the staged program, and the files of its login's home that hold it.
 staged() {
     case "$1" in
 @STAGED@
@@ -51,6 +53,14 @@ staged() {
 fail() {
     echo "STOPPED: $1" >&2
     exit 1
+}
+
+# Whether unit $1 is a service with two slots.
+paired() {
+    case " $services " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
+is_command() {
+    case " $commands " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
 
 # The login that runs unit or job $1.
@@ -137,7 +147,7 @@ keep() {
 # The texts of unit $1 that stay as they were made.
 texts_of() {
     files=profile
-    [ "$1" = deploy ] || files='profile labels service-user manager_seconds a.plist b.plist'
+    if paired "$1"; then files='profile labels service-user manager_seconds a.plist b.plist'; fi
 }
 
 # The directory of unit $1 is root's alone and of this plan. Each login can see that.
@@ -201,7 +211,7 @@ make_unit() {
         who deploy
         take "$helper" "$new/hgl-ai-deploy" "$helper_sha"
         who "$unit"
-        take "$role_home/services/bin/$unit" "$new/bin/$unit" "$sha"
+        take "$role_home/${held%% *}" "$new/bin/$unit" "$sha"
         cp "$new/bin/$unit" "$new/private/a/new/$unit"
         chmod 755 "$new/hgl-ai-deploy" "$new/bin/$unit" "$new/private/a/new/$unit"
         for file in $files; do
@@ -211,7 +221,7 @@ make_unit() {
         text "$unit/digests" > "$new/private/a/new/digests"
         echo "bootstrap $release over none" > "$new/private/a/journal"
         echo complete > "$new/private/a/phase"
-        if [ "$unit" != deploy ]; then echo a > "$new/private/slot"; fi
+        if paired "$unit"; then echo a > "$new/private/slot"; fi
         ln -s a "$new/private/live"
         chown "$uid" "$new/stage"
         sync
@@ -418,7 +428,7 @@ known() {
     if there "$units"; then
         protected_dir "$units"
         for name in $(ls -A "$units"); do
-            case " $services deploy " in *" $name "*) continue ;; esac
+            case " $all " in *" $name "*) continue ;; esac
             case "$name" in
                 .new-*|.tmp.*) ;;
                 *) fail "$units has $name, which this script does not know. Take the one that names every unit there" ;;
@@ -432,7 +442,7 @@ known() {
         protected_file "$granted" 440
         echo "not checked, as only root can: $granted"
     fi
-    for unit in $services deploy; do
+    for unit in $all; do
         if there "$units/$unit"; then
             known_unit "$unit"
             private_stage "$units/$unit/stage"
@@ -452,7 +462,7 @@ previous none" ] || fail "$1 has moved on from the initial release"
         sum=$(shasum -a 256 < "$units/$1/bin/$1")
         [ "${sum%% *}" = "$sha" ] || fail "$1 has another binary"
     fi
-    if [ "$1" != deploy ]; then
+    if paired "$1"; then
         slots "$1"
         [ "$fresh_install" = no ] || [ "$slot" = a ] || fail "$1 has changed slots"
         kept "$1/$slot.plist" "$boot" 644 || :
@@ -470,7 +480,7 @@ ready() {
 # Of unit $1 nothing else is there while its directory is not: that comes first, and goes last.
 # Without it nobody could tell which slot runs, and the job of the bootstrap would run beside it.
 homeless() {
-    if there "$units/$1"; then return 0; fi
+    if there "$units/$1" || is_command "$1"; then return 0; fi
     case "$1" in
         deploy) jobs=deploy-agent boot=$guard ;;
         *) jobs="$1-a $1-b" boot=$daemons/$own.$1-a.pair.plist ;;
@@ -494,13 +504,14 @@ itself() {
 
 # All that can be seen before a change, for a look and for each run. It changes nothing.
 before() {
-    for unit in $services deploy; do ordinary "$unit"; done
+    for unit in $all; do ordinary "$unit"; done
     protected_dir "${units%/*}"
     protected_dir "$daemons"
     protected_dir "$rules"
     known
-    for unit in $services deploy; do
+    for unit in $all; do
         for job in "$unit" "$unit-a" "$unit-b"; do
+            ! is_command "$unit" || break
             case "$job" in deploy-a) job=deploy-agent ;; deploy-b) continue ;; esac
             see "$job"
             echo "$own.$job is $state"
@@ -513,13 +524,13 @@ before() {
             who deploy
             reviewed "$helper" "$helper_sha"
             who "$unit"
-            reviewed "$role_home/services/bin/$unit" "$sha"
+            reviewed "$role_home/${held%% *}" "$sha"
         elif [ "$me" != 0 ]; then
             echo "not checked, as only root can: the journal and the slot of $unit"
-        elif [ "$unit" = deploy ]; then
-            rests deploy
-        else
+        elif paired "$unit"; then
             ready "$unit"
+        else
+            rests "$unit"
         fi
     done
     [ "$mode" != back ] || return 0
@@ -550,10 +561,30 @@ drop() {
 
 # Nothing rolls, by the journals and by the note of the agent's roll of itself.
 quiet() {
-    for unit in $services deploy; do
+    for unit in $all; do
         if there "$units/$unit"; then rests "$unit"; fi
     done
     itself
+}
+
+# No file of the login starts a command from its place: that goes. The login alone changes its
+# files, and `hold_stages` keeps it from that meanwhile.
+unlaunched() {
+    for unit in $commands; do
+        there "$units/$unit" || continue
+        staged "$unit"
+        who "$unit"
+        for file in $held; do
+            # The login's own process says either word. A status can also be sudo's.
+            found=$(as_role /bin/sh -c 'if /usr/bin/grep -qF -- "$1" "$2"; then echo starts
+                elif [ "$?" = 1 ]; then echo none; fi' look "$units/$unit/bin/$unit" "$role_home/$file") || found=
+            case "$found" in
+                starts) fail "$role_home/$file starts $unit from its place. First, as $role: install pair $unit --back" ;;
+                none) ;;
+                *) fail "cannot read $role_home/$file" ;;
+            esac
+        done
+    done
 }
 
 back() {
@@ -564,6 +595,7 @@ back() {
     if [ "$fresh_install" = no ]; then
         for unit in $services deploy; do protected_file "$daemons/$own.$unit.plist" 600; done
     fi
+    unlaunched
     see deploy-agent
     if ! (quiet); then
         # An earlier run can have ended the agent in the middle of a roll.
@@ -661,17 +693,17 @@ text rules > "$tmp/rules"
 visudo -cf "$tmp/rules" >/dev/null || fail 'sudo does not take the rules'
 who deploy
 kept guard "$guard" 644 || take "$home/services/deploy.toml" "$tmp/settings" @SETTINGS_SHA@
-for one in $services deploy; do make_unit "$one"; done
+for one in $all; do make_unit "$one"; done
 place_reboot
 # From here on a stage leaves the programs and the lock as they are.
 if [ "$fresh_install" = no ]; then exec 8<&- 7<&-; fi
 keep rules "$granted" 440
 
 # All that can be refused is, before a job is touched.
-for one in $services deploy; do
+for one in $all; do
     private_stage "$units/$one/stage"
-    see "$one"
-    if [ "$one" = deploy ]; then rests deploy; else ready "$one"; fi
+    is_command "$one" || see "$one"
+    if paired "$one"; then ready "$one"; else rests "$one"; fi
 done
 itself
 see deploy-agent
@@ -687,7 +719,11 @@ for unit in $services; do
     begin "$unit-$slot" "$boot"
     proved "$unit"
 done
+for unit in $commands; do proved "$unit"; done
 keep guard "$guard" 644
 begin deploy-agent "$guard"
 proved deploy
-if [ "$fresh_install" = no ]; then echo "DONE: deploy rolls $services and itself. The jobs of the bootstrap stay disabled"; fi
+if [ "$fresh_install" = no ]; then
+    for unit in $commands; do echo "next, as $user, if not done yet: install pair $unit"; done
+    echo "DONE: deploy rolls $services${commands:+ $commands} and itself. The jobs of the bootstrap stay disabled"
+fi
