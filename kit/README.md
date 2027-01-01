@@ -386,9 +386,10 @@ silent once it is older than `silent_after` times `every_s`. `Alive` has 3 where
 does not state `silent_after`. `Alive::name(unit, host)` is its name.
 
 `Alive::sign(value, written, now)` is the one answer to whether a service is silent:
-`Sign::Alive`, `Sign::Silent { since }` or `Sign::Unreadable`, for a value that is no
-`alive.v1`. Take `written` and `now` from one clock: the document's `created` and a time of
-the hub. Whether there is a record, and whether it is of the unit and host asked for, the
+`Sign::Alive`, `Sign::Silent { since }` or `Sign::Unreadable`, for a value that does not
+decode as `Alive`. It does not check the schema: an `at` that is no stamp, or a count of 0,
+still decodes. Take `written` and `now` from one clock: the document's `created` and a time
+of the hub. Whether there is a record, and whether it is of the unit and host asked for, the
 reader checks itself.
 
 ```toml

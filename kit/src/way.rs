@@ -577,7 +577,7 @@ pub enum Sign {
     Alive,
     /// The sign holds no longer. `since` is when it was written.
     Silent { since: Time },
-    /// The value is no `alive.v1`, so it says nothing of the service.
+    /// The value does not decode as [`Alive`], so it says nothing of the service.
     Unreadable,
 }
 
@@ -593,6 +593,9 @@ impl Alive {
     /// `now`: once `now` is more than `silent_after` times `every_s` past `written`. Both
     /// times are of one clock: with [`crate::Doc::created`], `now` is a time of the hub. A
     /// sign dated after `now` holds, and so does one whose end is past the calendar.
+    ///
+    /// The value is decoded, not checked against the schema of `alive.v1`: an `at` that is
+    /// no stamp, or a count of 0, is no [`Sign::Unreadable`].
     pub fn sign(value: &Value, written: Time, now: Time) -> Sign {
         let Ok(alive) = Alive::deserialize(value) else {
             return Sign::Unreadable;
@@ -873,7 +876,11 @@ mod tests {
             (json!({ "every_s": u64::MAX }), 1, A),
             (json!({ "every_s": i64::MAX, "silent_after": 1 }), 1, A),
             (json!({ "every_s": 10_000_000_000_000_u64 }), 1, A),
-            // No `alive.v1`.
+            // Decoded, not checked against the schema: `at` is any string.
+            (json!({ "at": "invalid" }), 180, A),
+            (json!({ "at": "invalid" }), 181, S),
+            // Does not decode.
+            (json!({ "at": null }), 0, U),
             (json!({ "every_s": null }), 0, U),
             (json!({ "every_s": "60" }), 0, U),
             (json!({ "every_s": -60 }), 0, U),
