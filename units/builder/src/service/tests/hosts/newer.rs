@@ -2,6 +2,7 @@
 use super::{
     absent::{later, look, patience, rescuer},
     away::stop,
+    faulty::{Fault, Faulty},
     placement::role_request,
     *,
 };
@@ -64,6 +65,19 @@ async fn the_host_of_the_older_build_is_woken_and_stops_it() {
     assert_eq!(row["reason"], superseded::reason(NEW), "{row}");
     a.worker.active.lock().unwrap().clear();
     stop(&b.worker).await;
+}
+
+/// A build whose record names its replacement can end while the other builds cannot be read.
+#[tokio::test(start_paused = true)]
+async fn a_recorded_replacement_is_known_without_the_history() {
+    let (memory, _) = fleet();
+    let a = Site::new(&memory, LINUX).await;
+    let mut old = row(&a, &of_author(FIRST, &"a".repeat(40))).await;
+    let unread = Faulty::unheld(&a.h, |_, _, _| Fault::No);
+    let by = async |r: &Value| a.worker.superseded(unread.as_ref(), r).await;
+    assert!(by(&old).await.is_err());
+    old["superseded_by"] = NEW.into();
+    assert_eq!(by(&old).await.unwrap().as_deref(), Some(NEW));
 }
 
 /// Its ask names the host, so no other builder could run it.
