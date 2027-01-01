@@ -856,11 +856,19 @@ impl Host {
 
     /// What the running steps of every tester on this host hold, and their longest waits.
     /// Blocks on the ledger and on a pass over the processes.
+    /// It also writes this pool's own waits again where that failed: after a handover the
+    /// last run may have no step left that would, and the next tester would count them on.
     pub(crate) fn memory(&self) -> std::io::Result<Memory> {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let rules = self.rules();
         let (snapshot, mut waits) = {
             let _gate = self.ledger.as_ref().map(Ledger::gate).transpose()?;
+            if state.waiter_dirty
+                && let Some(l) = &self.ledger
+                && let Err(e) = l.publish_waiter(&mut state, self.now(monotonic))
+            {
+                tracing::warn!("step queue update: {e}");
+            }
             let snapshot = self.snapshot(&state, GATE)?;
             let waits = (snapshot.peers.paths.iter())
                 .filter_map(|path| Ledger::waits(path).transpose())
@@ -3605,6 +3613,38 @@ mod tests {
             assert_eq!(shown(&new), before);
             assert!(!old.state.lock().unwrap().waiter_dirty);
         }
+    }
+
+    /// The outgoing tester has no step left that asks, and only looks at its memory.
+    #[test]
+    fn a_look_clears_the_wait_of_the_last_step_that_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let [(old, _), (new, at_new)] = two_testers(dir.path());
+        let work = step("jobs=20\nmemory_per_job_mib=1024");
+        let client = new.build().client(|| {});
+        let _held = client.admit_ready(0, "demo", &work).unwrap().unwrap();
+        let waits = old.hold_and_wait("run-a");
+        let own = &old.ledger.as_ref().unwrap().path;
+        let path = longest(own);
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        drop(waits);
+        assert!(!waiter(own).exists());
+        // Its own look does not fail by it.
+        assert_eq!(shown(&old)["waiting_steps"], 0);
+        assert!(old.state.lock().unwrap().waiter_dirty);
+
+        // The storage is good again, and has the file from before.
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, &whole).unwrap();
+        at_new(360);
+        assert!(shown(&new)["alarm"].is_string());
+        old.memory().unwrap();
+        let row = shown(&new);
+        assert_eq!(row["waiting_steps"], 0);
+        assert!(row["alarm"].is_null(), "{row}");
+        assert!(!old.state.lock().unwrap().waiter_dirty);
     }
 
     #[test]
