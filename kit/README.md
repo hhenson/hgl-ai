@@ -433,6 +433,14 @@ ready_every = "5s"   # the default; from 1s to 60s
   `service::tell_ready` beside its work, once it does that work. It asks no health. A notice
   that cannot be sent is logged and tried again every `ready_every`.
 
+## A hub that is slow to answer
+
+`NatsHub::connect_waiting` gives the hub a longer time for the write or the read of one
+document than `connect`: 5 s for a write and 10 s for a read. It is for a unit that loses much
+work if it stops there, and the unit keeps the figure as its own setting. A hub that went away
+is then noticed later too. The kit sends no write again: after `HubError::Unreachable` it may be
+there, so read the document before you write at its revision.
+
 ## Opening a reader
 
 Each creation attempt reads `[kit] create_for` from the host file. The default is
