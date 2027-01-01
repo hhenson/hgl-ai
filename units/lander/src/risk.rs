@@ -279,7 +279,19 @@ pub(crate) fn from_doc(
 
 // Compare the unknown histories, not the refresh metadata or unrelated labels.
 // judge has already checked the visit, task, closing issues and current names.
-type Gap = BTreeMap<Identity, (String, BTreeSet<String>)>;
+type Gap = BTreeMap<Identity, Unknown>;
+
+/// The part of the forge's fixed reason that says which label it means. The
+/// committed read that a proof names has that label first.
+const FIRST: &str = "the first of this subject in seen.labels";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unknown {
+    reason: String,
+    /// The one label that the reason means, where it means one.
+    first: Option<String>,
+    labels: BTreeSet<String>,
+}
 
 fn gap(doc: &Value) -> Option<Gap> {
     let read = &doc["read"];
@@ -291,14 +303,24 @@ fn gap(doc: &Value) -> Option<Gap> {
         if let Some(reason) = s["transitions"]["reason"].as_str()
             && let Ok(id) = identity(s)
         {
-            let labels = doc["seen"]["labels"]
+            let mut labels = doc["seen"]["labels"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter(|r| identity(r).as_ref().ok() == Some(&id))
                 .filter_map(|r| r["label"].as_str().map(str::to_owned))
-                .collect();
-            gaps.insert(id, (reason.to_owned(), labels));
+                .peekable();
+            let first = labels.peek().filter(|_| reason.contains(FIRST)).cloned();
+            let labels = labels.collect();
+            let reason = reason.to_owned();
+            gaps.insert(
+                id,
+                Unknown {
+                    reason,
+                    first,
+                    labels,
+                },
+            );
         }
     }
     Some(gaps)
@@ -347,18 +369,21 @@ pub(crate) async fn train_proof(
         "risk evidence for PR #{} is still changing",
         t.pr
     );
-    let ((repo, number), (reason, labels)) = gap
+    let ((repo, number), unknown) = gap
         .first_key_value()
         .context("incomplete risk evidence without an unknown history")?;
-    let names = labels.iter().cloned().collect::<Vec<_>>().join(", ");
+    let names = match &unknown.first {
+        Some(first) => first.clone(),
+        None => Vec::from_iter(unknown.labels.iter().cloned()).join(", "),
+    };
     let names = if names.is_empty() {
         names
     } else {
         format!(" ({names})")
     };
     let reason = format!(
-        "PR #{} needs a complete risk read. {repo}#{number}{names} after two refreshes: {reason}",
-        t.pr
+        "PR #{} needs a complete risk read. {repo}#{number}{names} after two refreshes: {}",
+        t.pr, unknown.reason
     );
     Err(Persistent {
         stay: read.seen.stay,
