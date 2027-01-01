@@ -12,6 +12,9 @@ use crate::{doc, sources::wrong};
 
 const PREFIX: &str = "doc.release.heard.";
 
+/// How often one look tries to take away what it has taken.
+const TRIES: u32 = 3;
+
 /// What one event says, as far as it can matter to a release.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Said {
@@ -130,9 +133,12 @@ pub async fn let_out(hub: &dyn Hub, repo: &str, at: Option<Revision>) -> Result<
 }
 
 /// Take away what a look has taken. What came meanwhile stays, and so does the document: one that
-/// was deleted would look to [`let_out`] as if nothing had been said since.
+/// was deleted would look to [`let_out`] as if nothing had been said since. Each event that comes
+/// first has it tried again, [`TRIES`] times in all. Then the conflict is the look's error, so
+/// that events without an end do not hold the looks at the other repositories.
 pub async fn taken(hub: &dyn Hub, repo: &str, taken: &[Said]) -> Result<()> {
     let key = key(repo)?;
+    let mut tries = 1;
     loop {
         let (mut heard, revision) = read(hub, &key).await?;
         let Some(revision) = revision else {
@@ -141,7 +147,7 @@ pub async fn taken(hub: &dyn Hub, repo: &str, taken: &[Said]) -> Result<()> {
         heard.said.retain(|said| !taken.contains(said));
         match hub.doc_update(&key, json!(heard), revision).await {
             Ok(_) => return Ok(()),
-            Err(HubError::Conflict { .. }) => {}
+            Err(HubError::Conflict { .. }) if tries < TRIES => tries += 1,
             Err(e) => return Err(e.into()),
         }
     }

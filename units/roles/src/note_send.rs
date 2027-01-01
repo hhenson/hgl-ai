@@ -611,12 +611,79 @@ pub fn ready_build(
     json!({"kind":"req.builder.run","about":about,"body":body})
 }
 
+/// A release pass, as the journal keeps it for each Ready at its head (hgl-ai#8155).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Pass {
+    pub head: String,
+    /// The tester's run, and the build that it tested.
+    pub run: String,
+    pub build: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    /// The pull request that the tester's note named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
+    /// The result as a Ready shows it. Nothing is read from it.
+    pub result: String,
+    /// Why its Ready has not gone out, where the review limits could not be checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsent: Option<String>,
+}
+
+impl Pass {
+    /// The admitted `item` at `head`, which [`crate::note_checks::check_pass`] passed.
+    pub fn of(item: &Item, head: &str) -> Result<Self> {
+        let body = &item.note["body"];
+        let text = |key: &str| body[key].as_str().map(str::to_owned);
+        let id = |key: &str| {
+            let id = text(key).filter(|id| crate::job::build_id(id));
+            id.with_context(|| format!("the release pass has no valid `{key}`"))
+        };
+        Ok(Self {
+            head: head.to_owned(),
+            run: id("id")?,
+            build: id("build")?,
+            platform: text("platform"),
+            arch: text("arch"),
+            pr: item.note["env"]["about"]["pr"].as_u64().filter(|n| *n > 0),
+            result: work_result(item),
+            unsent: None,
+        })
+    }
+
+    /// Whether the run answers the Ready build `wanted` at its head too. The builder works the
+    /// unit out from the change, so at one head only the platform can be another.
+    pub fn covers(&self, wanted: &Value) -> bool {
+        let fits = |place: &Value| {
+            [("platform", &self.platform), ("arch", &self.arch)]
+                .into_iter()
+                .all(|(key, ran)| place[key].is_null() || place[key].as_str() == ran.as_deref())
+        };
+        let others = wanted["ready_alternatives"].as_array();
+        fits(wanted) || others.is_some_and(|others| others.iter().any(fits))
+    }
+
+    /// What the author at this head is told of it.
+    pub fn told(&self) -> String {
+        let mut text = "A Ready at this head needs no new build, unless you choose another platform than that run's: your headline and your body go out with that run. So send one where only the words have to change.".to_owned();
+        if let Some(why) = &self.unsent {
+            let _ = write!(
+                text,
+                "\nThe Ready of that run has not gone out, as the review limits could not be checked: {why}\nSend the Ready again. Without a change of the files it goes out with that run."
+            );
+        }
+        text
+    }
+}
+
 /// Why a Ready goes out.
 pub enum Cause<'a> {
     /// The turn's rule allows Ready at the pushed head.
     Pushed(Option<u64>),
-    /// The note of the tester's matched release pass.
-    Pass(&'a Item),
+    /// The tester's matched release pass, of this turn or of an earlier one at the same head.
+    Pass(&'a Pass),
     /// The request of an override, which set the pass aside, and the task's pull request.
     Override(&'a str, Option<u64>),
 }
@@ -746,8 +813,20 @@ pub(crate) fn work_result(item: &Item) -> String {
         let _ = writeln!(text, "The head merged onto base {base}, tree not stated.\n");
     }
     if test {
-        let build_reply = json!({"id":body["build"]});
-        result_line(&mut text, "Build", &build_reply, &result["build"]);
+        if body["status"] == "not-run" {
+            // Such a note comes only after a build that passed, for the same platform, and the
+            // bridge's match has no record of it (note.test.v2).
+            let _ = writeln!(
+                text,
+                "Build {} (pass) on {}/{}.",
+                single_line(stated(&body["build"]), 160),
+                single_line(stated(&body["platform"]), 64),
+                single_line(stated(&body["arch"]), 64),
+            );
+        } else {
+            let build_reply = json!({"id":body["build"]});
+            result_line(&mut text, "Build", &build_reply, &result["build"]);
+        }
         text.push('\n');
         result_line(&mut text, "Test run", body, &result["test"]);
     } else {
@@ -812,10 +891,7 @@ pub fn stamp_ready(
     about["head"] = json!(head);
     let (pr, tests) = match cause {
         Cause::Pushed(pr) => (*pr, String::new()),
-        Cause::Pass(item) => {
-            let pr = item.note["env"]["about"]["pr"].as_u64().filter(|n| *n > 0);
-            (pr, String::new())
-        }
+        Cause::Pass(pass) => (pass.pr, String::new()),
         Cause::Override(request, pr) => {
             let text = "The operator set the release tests aside with override";
             (*pr, format!("{text} {request}: no pass is stated."))
@@ -858,15 +934,18 @@ pub fn stamp_ready(
         b.model,
         said.unwrap_or("The author's text for this head is not at hand.")
     );
-    if let Cause::Pass(item) = cause {
+    if let Cause::Pass(pass) = cause {
         if said.is_some() {
             text.push_str("\n\nThe bridge added this result after the author's text above.\n\n");
         } else {
             text.push_str("\n\nThe bridge added this result.\n\n");
         }
-        text.push_str(&work_result(item));
+        text.push_str(&pass.result);
     }
     let mut body = json!({"text":text,"branch":branch});
+    if let Cause::Pass(pass) = cause {
+        body["tested"] = json!({"run":pass.run,"build":pass.build});
+    }
     if let Some(headline) = headline {
         body["headline"] = json!(headline);
     }
