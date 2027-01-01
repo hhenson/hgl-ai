@@ -32,14 +32,16 @@ use crate::hub::{
 use crate::settings;
 use crate::way::{
     self, Alive, Aside, Changed, Check, Claim, InParts, LATE, NO_REASON, Outcome, Override, Part,
-    Record, Reply, SKIP, Side, Taken, UNSKIP, Up, WayOutcome, short_refusal, short_way,
+    Record, Reply, SKIP, Side, Sign, Taken, UNSKIP, Up, WayOutcome, short_refusal, short_way,
 };
 
 pub(crate) mod alive;
 mod bucket;
+mod open_files;
 mod ready;
 #[cfg(any(windows, test))]
 pub mod scm;
+mod standby;
 mod stopping;
 
 pub(crate) use ready::omit_socket;
@@ -267,6 +269,7 @@ pub struct Service {
     history: usize,
     host_file: Option<PathBuf>,
     notify: Option<ready::Target>,
+    standby: Option<watch::Receiver<bool>>,
 }
 
 impl Service {
@@ -289,6 +292,7 @@ impl Service {
             history: 1024,
             host_file: settings::process_path().ok(),
             notify: ready::target(),
+            standby: None,
         }
     }
 
@@ -388,8 +392,20 @@ impl Service {
         self
     }
 
+    /// Start beside the service that this one replaces. Until `open` is true it takes no
+    /// work: it publishes `up`, answers `health` with the check `standby` and the unit's
+    /// own, gives every other request that it can read back to the hub after
+    /// `[kit] return_after_s`, and opens no consumer of events. Once seen true it stays open.
+    /// A sender that is dropped before that leaves it a standby.
+    pub fn standby(mut self, open: watch::Receiver<bool>) -> Self {
+        self.standby = Some(open);
+        self
+    }
+
     /// Take the requests, publish `up` and run until stopped or the hub's streams end.
-    pub async fn start<U: Unit>(self, unit: U) -> Result<Running> {
+    /// First it raises this process's soft limit on open files (kit/README.md, "Open files").
+    pub async fn start<U: Unit>(mut self, unit: U) -> Result<Running> {
+        let open_files = open_files::OpenFiles::raise();
         let ctx = Ctx {
             unit: self.unit.clone(),
             hub: self.hub.clone(),
@@ -398,10 +414,26 @@ impl Service {
             true => self.hub.addressed_requests(&self.unit).await?,
             false => self.hub.requests(&self.unit).await?,
         };
+        let standby = self.standby.take();
+        let standby = standby.map(|open| standby::Standby::new(open, self.host_file.clone()));
+        let standby = standby.filter(|s| !s.is_open());
+        let requests = match &standby {
+            Some(standby) => standby.requests(&self.unit, requests),
+            None => requests,
+        };
         let former = Former::default();
-        let messages = match self.filters.is_empty() {
-            true => futures::stream::pending().boxed(),
-            false => {
+        let messages = match (&standby, self.filters.is_empty()) {
+            (_, true) => futures::stream::pending().boxed(),
+            // Opened on the runner's pull, which `former` covers too.
+            (Some(standby), false) => {
+                let (hub, unit) = (self.hub.clone(), self.unit.clone());
+                let (filters, start) = (self.filters.clone(), self.start_back.clone());
+                standby.messages(async move {
+                    hub.consume_with_start(&unit, &filters, start.as_ref())
+                        .await
+                })
+            }
+            (None, false) => {
                 let opened = self.hub.consume_with_start(
                     &self.unit,
                     &self.filters,
@@ -473,6 +505,8 @@ impl Service {
             not_ready,
             former: former.clone(),
             stop_for: stop_for.clone(),
+            standby,
+            open_files,
             bucket: Arc::new(std::sync::Mutex::new(bucket)),
         };
         let task = tokio::spawn(async move {
@@ -514,7 +548,7 @@ impl Service {
                     ended = until_stopped(&gate, work, sent(stopped)) => ended,
                 }
             };
-            // A standby may open its consumer on the first pull, after start returns.
+            // A standby opens its consumer on a pull of the runner.
             let ended = returns.of(former.of(work)).await;
             // The readers are dropped, and the process may end once this task has. Each
             // return bounds its own waits.
@@ -824,6 +858,9 @@ struct Runner<U> {
     /// What a former process of the unit still holds.
     former: Former,
     stop_for: stopping::StopFor,
+    /// It started as a standby.
+    standby: Option<standby::Standby>,
+    open_files: open_files::OpenFiles,
     /// A reader has it too and asks for none.
     bucket: Arc<std::sync::Mutex<bucket::Bucket>>,
 }
@@ -1087,6 +1124,8 @@ impl<U: Unit> Runner<U> {
                 not_ready: self.not_ready.clone(),
                 former: self.former.clone(),
                 stop_for: self.stop_for.clone(),
+                standby: self.standby.clone(),
+                open_files: self.open_files.clone(),
                 bucket: self.bucket.clone(),
             };
             if let Some(hub) = d.instance.take() {
@@ -1604,13 +1643,10 @@ impl<U: Unit> Runner<U> {
         let Some(last) = sign(host).await? else {
             return away("no sign of life".into());
         };
-        // Not `alive.v1`: a document of the unit's own.
-        let Ok(alive) = serde_json::from_value::<Alive>(last.value) else {
-            return Ok(None);
-        };
-        match alive.holds_until(last.created) {
-            Some(end) if end < now => away(format!("last seen {}", utc_stamp(last.created))),
-            _ => Ok(None),
+        match Alive::sign(&last.value, last.created, now) {
+            Sign::Silent { since } => away(format!("last seen {}", utc_stamp(since))),
+            // Unreadable: a document of the unit's own.
+            Sign::Alive | Sign::Unreadable => Ok(None),
         }
     }
 
@@ -1720,6 +1756,9 @@ impl<U: Unit> Runner<U> {
         // Its `until` is a whole second, as the envelope carries it and its sender waits
         // to it: late once the clock is there, where the sender's wait ends.
         let late = expired || m.env.until.is_some_and(|t| t <= self.ctx.hub.clock().now());
+        // A standby asks its unit for nothing but its checks. Decided once, for what health
+        // says and for how it is answered: it may be opened while the unit is asked.
+        let waits = self.standby.clone().filter(|s| !s.is_open());
         // The kit's own by their exact subject and major version.
         // An override is read at each version the unit provides; health at the kit's own.
         let reads: &[u32] = match name {
@@ -1753,7 +1792,7 @@ impl<U: Unit> Runner<U> {
             },
             "health" if late => Reply::refused(LATE),
             "health" => {
-                let checks = self.checks().await;
+                let checks = self.checks(waits.as_ref()).await;
                 Reply::value(self.up.health(&self.ctx.unit, &checks))
             }
             // Asked again it changes nothing, so nothing is kept of it.
@@ -1770,7 +1809,14 @@ impl<U: Unit> Runner<U> {
         .with_reason();
         let mut answered = true;
         if m.env.reply.is_some() {
-            match self.unit.answer_or_later(&self.ctx, &m, reply).await {
+            let sent = match waits {
+                Some(_) => {
+                    let body = reply.body(&m.env.id);
+                    self.ctx.hub.answer(&m, body).await.map(|()| true)
+                }
+                None => self.unit.answer_or_later(&self.ctx, &m, reply).await,
+            };
+            match sent {
                 Ok(true) => {}
                 Ok(false) => {
                     self.note(|s| s.deferred.push(id));
@@ -1848,7 +1894,8 @@ impl<U: Unit> Runner<U> {
         }
     }
 
-    async fn checks(&self) -> Vec<Check> {
+    /// `waits`: this service, where it is a standby that is not open yet.
+    async fn checks(&self, waits: Option<&standby::Standby>) -> Vec<Check> {
         let stuck = self.stuck.as_ref();
         let stuck = stuck.map(|s| (s.message.env.id.clone(), s.why.clone()));
         let messages = match (&stuck, self.former.until().await) {
@@ -1868,10 +1915,12 @@ impl<U: Unit> Runner<U> {
             _ => messages_check(&self.ctx.unit, stuck),
         };
         let mut checks = vec![messages];
+        checks.extend(waits.iter().flat_map(|s| s.checks()));
         checks.extend(self.unit.checks(&self.ctx).await);
         checks.extend(self.alive.check());
         checks.extend(self.not_ready.as_ref().and_then(ready::Trouble::check));
         checks.extend(self.stop_for.check());
+        checks.extend(self.open_files.check());
         let mut bucket = (self.bucket.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
         checks.push(bucket.check());
         drop(bucket);
@@ -2851,6 +2900,11 @@ impl Hub for Fence {
         self.hub.events_tail().await
     }
 
+    async fn events_fence(&self, marker: Draft) -> Result<crate::EventsFence> {
+        self.open(&marker.kind)?;
+        self.hub.events_fence(marker).await
+    }
+
     async fn stream_state(&self, of: &str) -> Result<crate::StreamState> {
         self.hub.stream_state(of).await
     }
@@ -3369,6 +3423,22 @@ mod tests {
         // A read, so also once the fence is closed.
         fence.close();
         assert_eq!(fence.stream_state("doc.worker.>").await.unwrap().last, 1);
+    }
+
+    #[tokio::test]
+    async fn only_an_open_fence_takes_a_fence_of_the_events() {
+        let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
+        let hub: Arc<dyn Hub> = Arc::new(hub.connect("worker"));
+        let fence = Fence {
+            hub: hub.clone(),
+            until: std::sync::Mutex::new(Some(clock.now() + chrono::Duration::seconds(1))),
+        };
+        let marker = || Draft::new("evt.worker.fence", Value::Null);
+        let taken = fence.events_fence(marker()).await.unwrap();
+        assert_eq!(taken.seq, hub.events_tail().await.unwrap().seq);
+        fence.close();
+        assert!(fence.events_fence(marker()).await.is_err());
+        assert_eq!(hub.events_tail().await.unwrap().seq, taken.seq);
     }
 
     /// Each open of a note reader changes its limit, so a newer owner's retirement could be

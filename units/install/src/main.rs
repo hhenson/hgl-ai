@@ -105,6 +105,10 @@ struct Profile {
     remove_deploy_agents: Vec<String>,
 }
 
+const MEMORY_MIB: std::ops::RangeInclusive<u32> = 64..=4096;
+/// Up to 4 TiB. What the disk holds is checked on the host ([`linux::store_fits`]).
+const FILE_MIB: std::ops::RangeInclusive<u32> = 64..=4_194_304;
+
 fn stream_consumers() -> u32 {
     10_000
 }
@@ -196,10 +200,17 @@ impl Profile {
             ports[0] >= 1024 && ports[0] != ports[1] && ports[1] != ports[2],
             "invalid or duplicate ports"
         );
-        ensure!(
-            (64..=4096).contains(&self.memory_mib) && (64..=65536).contains(&self.file_mib),
-            "JetStream limits outside pilot bounds"
-        );
+        for (name, given, range) in [
+            ("memory_mib", self.memory_mib, MEMORY_MIB),
+            ("file_mib", self.file_mib, FILE_MIB),
+        ] {
+            ensure!(
+                range.contains(&given),
+                "{name} is {given} and must be {} to {}",
+                range.start(),
+                range.end()
+            );
+        }
         ensure!(
             (1000..=100_000).contains(&self.stream_consumers),
             "stream_consumers must be 1000 to 100000"

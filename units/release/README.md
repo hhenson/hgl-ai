@@ -1,7 +1,7 @@
 # Release
 
 Pieces R1 (hgl-ai#4348), R4 (hgl-ai#4351), R2 (hgl-ai#4349), R3 (hgl-ai#4350), R5
-(hgl-ai#4352), R6 (hgl-ai#4353), R7 (hgl-ai#4354), R8 (hgl-ai#4355), R9 (hgl-ai#4356) and R12
+(hgl-ai#4352), R6 (hgl-ai#4353), R7 (hgl-ai#4354), R8 (hgl-ai#4355), R9 (hgl-ai#4356), R10 (hgl-ai#4357) and R12
 (hgl-ai#4359) of the
 design on hgl-ai#4341: the release list, `status`, `plan`, `prepare`, which takes a release through its
 proofs, reviews, blockers, rehearsal, recheck, and where needed the question to the owner, the
@@ -21,7 +21,7 @@ starts or has run their failed jobs again, and the merge of the tap's pull reque
   `sync-REPO` (how its sync stands) and `intake-REPO` (how its intake stands),
   `evt.release.stopped.v1` (hgl-ai#4564), `evt.release.question.v1` (hgl-ai#4354),
   `evt.release.published.v1` (hgl-ai#4356), and
-  `override` v4 with `base`, `review-renew`, `skip` and `unskip`.
+  `override` v4 with `base`, `review-renew`, `publish`, `settle`, `skip` and `unskip`.
 - Consumes `evt.scheduler.tick.v1` (the schedules `release-prepare` and `github-sync`),
   `evt.lander.landed.v1`, `evt.release.published.v1`, `evt.roles.receipt.v2`,
   `evt.coordinator.decision.v2` (a review that it asked for, and the end of a task),
@@ -32,11 +32,11 @@ starts or has run their failed jobs again, and the merge of the tap's pull reque
   `landing.revoked` of `file.lander.landing.v1`.
 - Commands: `hgl-ai release serve`, `status [REPO]`, `intake [REPO]`, `plan REPO`,
   `prepare REPO [VERSION]`, `sync REPO`, `again REPO`, `withdraw REPO`,
-  `abandon REPO VERSION`, `override`, `github-proof SCRATCH_REPO`.
+  `abandon REPO VERSION`, `override`, `github-proof SCRATCH_REPO`, and for the workflow on GitHub
+  `hosted plan|verify|publish|formula|package|tap` ([docs/hosted.md](docs/hosted.md)).
 
-**Requests.** `req.release.run.v1` is served whole. `override.release.v4` is served in part:
-`publish` and `settle` come with hgl-ai#4357. Neither is in `provides` yet: a unit's contract
-test plays every example of what stands there, on a hub with no run and with no forge.
+**Requests.** The unit serves `req.release.run.v1` and `override.release.v4`. The contract
+player has no run and no forge for the request examples, so these stay outside `provides`.
 `skip` and `unskip` are read by `override.release.v2` and `v3` too, and `base` by `v3`: one that
 an earlier version left half done is finished under its own number.
 
@@ -134,7 +134,7 @@ tag was there already the files and the tap once more: each up to its own limit 
 - **A row of a landing that cannot be read** (`doc.release.landing.REPO.ROW`) is refused whole:
   the landing does not pass, in this run or a later one. That does not mend by waiting, so the run
   stops at `reviews` at once. Its reason names each such row and the commands past it, below.
-- **No way yet:** a landing that no receipt can name waits for `override publish` (hgl-ai#4357).
+- A landing that no receipt can name waits for `override publish` (hgl-ai#4357).
 
 #### Which landing a tag stands for
 
@@ -344,7 +344,8 @@ asks nothing more. The recheck is made again right before the tag.
   It changes nothing on GitHub: it reads and records each step, and stops at one that is missing or
   failed there. The owner's own command (hgl-ai#4340) does that step, and `again` goes on from it.
 - **What the workflow itself decides,** which files it builds, verifies and publishes, is in
-  `src/assets.rs` with its tests. The workflow still uses the scripts in `ci/` (hgl-ai#7203).
+  `src/assets.rs` with its tests, and the steps that go by it are `hosted` ([docs/hosted.md](docs/hosted.md)).
+  The workflow still uses the scripts in `ci/` (hgl-ai#7203).
 
 ### What came out
 
@@ -721,8 +722,18 @@ has a run.
 | The sync | `hgl-ai release sync REPO`, of the repository that has to go first |
 | The intake | `hgl-ai release sync REPO` |
 
-`override publish` comes with a later piece (hgl-ai#4357), and `status` says so. A run that
-cannot be read is named, the others are shown, and the command exits 1. With `--json`, `stops` of each row has `step`,
+`hgl-ai release override publish REPO COMMIT --reason REASON` sets aside unfinished proof,
+review, blocker and branch rehearsal steps at that cut. Sync and the final recheck still run.
+The question names what is missing. Only the owner's yes from the page lets it out, even
+with `approval` set to `none`.
+
+`hgl-ai release override settle REPO STEP [--run ID] --reason REASON` sets aside only the
+current stopped `check-` step after the tag and required approval. Status supplies the run id.
+A stop at `verify-tag` means the tag could not be confirmed before the check. It cannot be
+set aside. The override record and published event name the check. Both commands take `--id ID` for
+retries. The unit keeps the original revision and steps in `doc.release.waiver.ID`.
+
+A run that cannot be read is named, the others are shown, and the command exits 1. With `--json`, `stops` of each row has `step`,
 `reason` and `command`, `run` is the document, and `sync` has `level` and `detail`.
 
 A message that the service cannot get past holds every later one, of all repositories. It is

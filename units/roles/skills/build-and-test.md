@@ -5,7 +5,8 @@
 - Which tests: the step for changed tests where there is one, and what the issue names. For example, a unit whose `tests.toml` has the step `unit` is tested with `--tests unit`. `--times N` runs each N times, for a failure that comes and goes.
 - The answer `deferred` is no result. End the turn: the role commits and pushes your work, and asks for the build at that commit. A refused push asks for none. The build is no Ready, and nobody reviews it.
 - The result starts the next turn as a `note.build` or a `note.test`. Read its summary first: it names what failed, with the text of the failure. Where you need more, read the log of the failed step, and not the whole log.
-- One build at a time: while one has no answer, no other is asked for. The same ask at a commit that has its answer is refused: change the work or name other steps or tests.
+- Where the build did not run, the `note.build` gives the reason, such as no free place on a host. Where the build passed and its tests did not run, the `note.test` does. What did not run has neither passed nor failed, and no other result of that ask comes. Put right what is yours, ask for the same build again, or go on without it and say so in Ready.
+- One build at a time: while one has no answer, no other is asked for. The same ask at a commit where it passed or failed is refused: change the work or name other steps or tests.
 - When the build and the tests that you named have passed at your head, ask for Ready.
 - The few checks that need no compiler stay in this turn, such as the format and the lists that a script checks.
 - No test writer can be started yet: `hgl-ai note send --kind write-tests` is refused at once.

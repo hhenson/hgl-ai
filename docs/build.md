@@ -280,7 +280,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   - The supervisor then moves the tree through directory handles into its store.
 
   Every step sees `HGL_AI_SOURCE_NAME` (`-` becomes `_`). Logs:
-  `fetch-download-NAME.log` and `fetch-extract-NAME.log`.
+  `fetch-download-NAME.log`, `fetch-list-NAME.log` and `fetch-extract-NAME.log`.
   - Profiled macOS builder: the children run under the fetch profile with only their
     run directory, which is also their work root. The download alone has network; the
     listing and extraction have none, loopback included. The fetch probe checks both

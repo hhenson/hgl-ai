@@ -1217,6 +1217,7 @@ const PURPOSES = {
   release: "for a release",
   artifact: "to install",
   nightly: "for the night",
+  main: "of a fixed main",
 };
 const STATUS = { queued: "In the queue", paused: "Paused", running: "Runs" };
 
@@ -1256,6 +1257,68 @@ export function firstTests(rows, now, days = FIRST_TEST_DAYS) {
     ...share(of),
     undated: all.length - of.length,
     platforms: by(of, "platform").map(([platform, on]) => ({ platform, ...share(on) })),
+  }));
+}
+
+const MAINS = { failed: "failed", "not-run": "gave no whole result", running: "is being tested", "no-tests": "had no test to run", incomplete: "is not complete", unknown: "does not say what it should hold", passed: "passed" };
+const MAIN_MARKS = { failed: "bad", running: "work", passed: "good" };
+
+/** The values of each key, of `rows` of a key and a value. */
+const byKey = (rows) => {
+  const all = new Map();
+  for (const [key, value] of rows) {
+    if (all.has(key)) all.get(key).push(value);
+    else all.set(key, [value]);
+  }
+  return all;
+};
+
+/** The units by name, or of more than `most` how many. */
+const unitsOf = (units, most) => units.length > most ? some(units.length, "unit") : units.join(", ");
+
+/** Each unit that ran, with its platforms: "cli on linux-x86_64". Of more than `most` units how many. */
+const ranOn = (ran, most = Infinity) => {
+  const units = byKey(ran.map((r) => [r.unit, r.platform]));
+  const on = byKey([...units].map(([unit, platforms]) => [platforms.sort(text).join(", "), unit]));
+  return [...on].map(([platforms, of]) => `${unitsOf(of, most)} on ${platforms}`);
+};
+
+/** How many commits each unit has beyond those with a row of it: "2 for cli, kit". "" for none. */
+const furtherFor = (others) => {
+  const units = count(others.flatMap((o) => o.units)).sort(([a], [b]) => text(a, b));
+  const by = byKey(units.map(([unit, commits]) => [commits, unit]));
+  return list([...by].map(([commits, of]) => `${commits} for ${unitsOf(of, 3)}`));
+};
+
+/**
+ * Up to which commit the main of each repository is tested in full, and how many landings ago
+ * that was. `rows` are as the console found them; `null`: it has not read all builds yet.
+ */
+export function mainTests(rows) {
+  return (rows ?? []).map(({ repo, tested, others, newest }) => ({
+    repo,
+    others: (others ?? []).map(({ head, units }) => ({ head, units: units.join(", ") })),
+    further: furtherFor(others ?? []),
+    tested: tested.map(({ head, later, more, unordered, ran }) => ({
+      head,
+      commit: head.slice(0, 12),
+      later: later === null ? "landings since not known"
+        : more && !later ? "no later landing known"
+        : more ? `at least ${some(later, "landing")} ago`
+          : later ? `${some(later, "landing")} ago` : "no landing since",
+      ran: ranOn(ran),
+      brief: list(ranOn(ran, 3)),
+      unordered: Boolean(unordered),
+    })),
+    // More than one where they are of the same second.
+    newest: (newest ?? []).map(({ head, state, of, missing }) => ({
+      mark: MAIN_MARKS[state] ?? "warn",
+      head,
+      says: `${head ? head.slice(0, 12) : "A run of several commits"} ${MAINS[state] ?? state}`,
+      of: ranOn(of),
+      missing: ranOn(missing),
+      lacks: missing.length ? `no record of ${list(ranOn(missing, 3))}` : "",
+    })),
   }));
 }
 

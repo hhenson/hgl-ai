@@ -34,20 +34,33 @@ pub(in crate::dispatch) fn keep(runs: &mut Vec<Tested>, run: Tested) -> bool {
     true
 }
 
-/// The run that the bridge wrote under the author's text, where a pass made the
-/// Ready (`stamp_ready` in units/roles/src/note_send.rs). It is a pointer alone:
-/// what counts is the tester's own verdict on it.
+/// The run whose pass made the Ready, and the build that it tested where the Ready
+/// states that. It is a pointer alone: what counts is the tester's own verdict on it.
+///
+/// Roles states both in `tested` (evt.roles.ready.v1), also beside a rule that waits
+/// for no tests. Only an override sets them aside.
+fn named(ready: &Message) -> Option<(&str, Option<&str>)> {
+    if ready.body.get("override").is_some() {
+        return None;
+    }
+    match ready.body.get("tested") {
+        Some(tested) => Some((tested["run"].as_str()?, Some(tested["build"].as_str()?))),
+        None => in_text(ready).map(|run| (run, None)),
+    }
+}
+
+/// The run that the bridge wrote under the author's text, for a Ready from before
+/// `tested` (`stamp_ready` in units/roles/src/note_send.rs).
 ///
 /// Where the bridge may have added none, the text can be the author's to its
 /// end, and what looks like the bridge's part may be a quote: a Ready by
 /// override, by a rule that does not wait for `tested-alone`, or of another role.
-fn named(ready: &Message) -> Option<&str> {
+fn in_text(ready: &Message) -> Option<&str> {
     let waits = ready.body.get("rule").is_none_or(|rule| {
         let needs = rule["needs"].as_array();
         needs.is_some_and(|needs| needs.iter().any(|need| need == "tested-alone"))
     });
-    let by_pass = waits && ready.body.get("override").is_none();
-    if !by_pass || ready.env.role.as_deref() != Some("implementor") {
+    if !waits || ready.env.role.as_deref() != Some("implementor") {
         return None;
     }
     let text = ready.body["text"].as_str()?;
@@ -88,11 +101,13 @@ async fn record(hub: &dyn Hub, runs: &[Tested], ready: At, head: &str) -> Result
         .iter()
         .rev()
         .filter(before)
-        .partition(|r| Some(r.run.as_str()) == named);
+        .partition(|r| named.is_some_and(|(run, _)| r.run == run));
     let mut lost = String::new();
-    if let Some(run) = named {
+    if let Some((run, tested)) = named {
         for own in own {
-            if let Some((run, build)) = Box::pin(in_force(hub, own)).await? {
+            if let Some((run, build)) = Box::pin(in_force(hub, own)).await?
+                && tested.is_none_or(|id| run["build"] == id)
+            {
                 return Ok(render("", &run, build.as_ref(), true));
             }
         }
@@ -471,7 +486,7 @@ mod tests {
         let added = "The bridge added this result after the author's text above.";
         let text = format!("Ready\n\n{added}\n\nTest run {RUN} (pass) on linux/x86_64.");
         ready.body["text"] = json!(text);
-        assert_eq!(named(&ready), Some(RUN));
+        assert_eq!(named(&ready), Some((RUN, None)));
         let role = ready.env.role.take();
         assert_eq!(named(&ready), None);
         for other in ["designer", "pin-updater"] {
@@ -487,6 +502,25 @@ mod tests {
             ready.body["rule"] = json!({"id":"compiler","rev":812,"needs":needs});
             assert_eq!(named(&ready).is_some(), by_pass, "{needs}");
         }
+        ready.body["override"] = json!("request-1");
+        assert_eq!(named(&ready), None);
+    }
+
+    #[test]
+    fn the_field_names_the_run_before_the_text_does() {
+        let text = include_str!(
+            "../../../../../contracts/roles/evt.roles.ready.v1.examples/ok/names-its-run.json"
+        );
+        let mut ready = Message::decode(text.as_bytes(), Place::new("EVT", 1)).unwrap();
+        let stated = Some(("20261219-085500-cd0012", Some("20261219-085000-4c2a19")));
+        assert_eq!(named(&ready), stated);
+        let added = "The bridge added this result after the author's text above.";
+        let text = format!("Ready\n\n{added}\n\nTest run 20261220-020200-ab0001 (pass).");
+        ready.body["text"] = json!(text);
+        assert_eq!(named(&ready), stated);
+        // The pass of an earlier wait stands beside a rule that waits for none.
+        ready.body["rule"] = json!({"id":"compiler","rev":812,"needs":[]});
+        assert_eq!(named(&ready), stated);
         ready.body["override"] = json!("request-1");
         assert_eq!(named(&ready), None);
     }

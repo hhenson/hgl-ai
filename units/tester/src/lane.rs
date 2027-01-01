@@ -106,6 +106,9 @@ pub struct Lane {
     /// Stands for the preparation and the steps of a run.
     #[cfg(test)]
     pub(crate) play: Mutex<Option<Play>>,
+    /// Stands for the size in GiB of the disk in memory at the scratch directory.
+    #[cfg(test)]
+    pub(crate) disk_gib: Mutex<u32>,
     pub launcher: Launcher,
     /// Held while a run's directory is made, and while a task's empty one is removed.
     task_dirs: Mutex<()>,
@@ -114,7 +117,7 @@ pub struct Lane {
     pub live: Arc<Live>,
     /// What this host runs.
     pub(crate) here: Peer,
-    admission: Option<Arc<driver::admission::Host>>,
+    pub(crate) admission: Option<Arc<driver::admission::Host>>,
     step_times: Arc<Mutex<driver::times::StepTimes>>,
     // Those that this program was built with.
     contracts: Mutex<Contracts>,
@@ -849,26 +852,31 @@ impl Lane {
         method: Method,
         processors: usize,
     ) -> Result<Self> {
+        // Also without a pool, so that turning it on later cannot stop the start.
+        let ram = driver::admission::physical_memory()?;
         Self::with_tools(
             cfg,
             method,
-            processors,
+            (processors, ram),
             #[cfg(unix)]
             crate::exec::apple::Host::default(),
         )
+    }
+    /// On a host with `ram` bytes of memory.
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_ram(cfg: Settings, ram: u64) -> Result<Self> {
+        Self::with_tools(cfg, Method::Rlimit, (2, ram), Default::default())
     }
     /// `apple` is asked for its tools here. One that has its answer starts no process.
     fn with_tools(
         cfg: Settings,
         method: Method,
-        processors: usize,
+        (processors, ram): (usize, u64),
         #[cfg(unix)] apple: crate::exec::apple::Host,
     ) -> Result<Self> {
         ensure!(hgl_ai_kit::hub::is_host(&cfg.host), "invalid host");
         #[cfg(windows)]
         ensure!(cfg!(target_arch = "x86_64"), "tester requires Windows x64");
-        // Also without a pool, so that turning it on later cannot stop the start.
-        let ram = driver::admission::physical_memory()?;
         let followed = Arc::new(Followed::new(&cfg, ram, processors).map_err(anyhow::Error::msg)?);
         let rustup = cfg.figures.rustup_check(|name| std::env::var(name).ok());
         tracing::info!(check = %rustup.line(), "toolchain of the steps");
@@ -912,7 +920,7 @@ impl Lane {
         let shared = (cfg.scratch.as_deref())
             .map(|dir| format!("{:016x}", digest(dir.as_os_str().as_encoded_bytes())));
         let beside = format!(
-            "1 pool={} scratch={}",
+            "2 pool={} scratch={}",
             admission.is_some(),
             shared.as_deref().unwrap_or("none")
         );
@@ -932,6 +940,8 @@ impl Lane {
             before_startup_clear: Mutex::default(),
             #[cfg(test)]
             play: Mutex::default(),
+            #[cfg(test)]
+            disk_gib: Mutex::default(),
             cfg,
             admission,
             step_times: Arc::new(Mutex::new(driver::times::StepTimes::default())),
@@ -940,7 +950,7 @@ impl Lane {
         })
     }
     /// What two testers must have in common to work side by side in a roll: how they mark
-    /// their runs, whether a pool counts the steps, and where the scratch is. A change of any of
+    /// their runs and the commands that they lose, whether a pool counts the steps, and where the scratch is. A change of any of
     /// them waits until the earlier tester has ended. Without a pool the number of places
     /// does not matter: no run starts beside one that is held (`Line::held_back`).
     pub(crate) fn beside(&self) -> &str {
@@ -953,6 +963,29 @@ impl Lane {
         if let Some(check) = self.scratch_check() {
             tracing::info!(check = %check.line(), "scratch of the runs");
         }
+    }
+    /// Take the disk in memory that is mounted at the scratch directory off the pool, if it
+    /// is larger than the settings say: an earlier tester can have made it (hgl-ai#8186).
+    pub(crate) fn count_memory_disk(&self) -> Result<()> {
+        if self.admission.is_none() {
+            return Ok(());
+        }
+        let gib = self.memory_disk()?;
+        self.followed.mounted(gib).map_err(|e| {
+            anyhow::anyhow!("the disk in memory at the scratch directory has {gib} GiB: {e}")
+        })
+    }
+    #[cfg(test)]
+    fn memory_disk(&self) -> Result<u32> {
+        Ok(*self.disk_gib.lock().unwrap())
+    }
+    #[cfg(all(target_os = "macos", not(test)))]
+    fn memory_disk(&self) -> Result<u32> {
+        memory_disk::size(&self.cfg).context("cannot tell the size of the scratch disk in memory")
+    }
+    #[cfg(not(any(target_os = "macos", test)))]
+    fn memory_disk(&self) -> Result<u32> {
+        Ok(0)
     }
     /// Where the scratch of the runs is, if that is set.
     pub(crate) fn scratch_check(&self) -> Option<hgl_ai_kit::Check> {
@@ -1540,7 +1573,7 @@ impl Lane {
         );
         Ok(Some(dir))
     }
-    fn attempt_dir(&self, r: &Value) -> Result<Option<PathBuf>> {
+    pub(crate) fn attempt_dir(&self, r: &Value) -> Result<Option<PathBuf>> {
         let id = field(r, "id")?;
         let generation = r["claims"].as_array().map_or(0, Vec::len);
         let mut suffix = PathBuf::from(id);
@@ -2756,7 +2789,7 @@ mod piece_tests {
             let lane = Lane::with_tools(
                 serde_json::from_value(cfg).unwrap(),
                 Method::Rlimit,
-                2,
+                (2, 64 << 30),
                 #[cfg(unix)]
                 crate::exec::apple::Host::with(Err("not looked for".into())),
             )

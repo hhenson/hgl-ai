@@ -540,6 +540,8 @@ struct FixtureManager {
     interrupt: std::cell::Cell<bool>,
     enabled: std::cell::Cell<bool>,
     credit: std::cell::Cell<u64>,
+    /// The bytes free on the store's disk, where a test states them.
+    free: std::cell::Cell<Option<u64>>,
     busy: std::cell::RefCell<Vec<String>>,
 }
 
@@ -555,6 +557,7 @@ impl FixtureManager {
             interrupt: Default::default(),
             enabled: Default::default(),
             credit: Default::default(),
+            free: Default::default(),
             busy: Default::default(),
         }
     }
@@ -637,7 +640,10 @@ impl Manager for FixtureManager {
     fn capacity(&self, paths: &Paths, _: u64, storage: u64) -> Result<()> {
         paths.managed.check_store(&paths.root)?;
         self.credit.set(storage);
-        Ok(())
+        match self.free.get() {
+            Some(free) => crate::linux::store_fits(&self.profile, storage, free),
+            None => Ok(()),
+        }
     }
     fn control(&self, args: &[&str]) -> Result<String> {
         match args {
@@ -762,8 +768,11 @@ async fn only_authenticated_jetstream_storage_reduces_required_space() -> Result
     run(&p, &manager, Mode::Apply).await?;
     assert_eq!(manager.credit.get(), expected);
     manager.hub.take().unwrap().stop_graceful();
+    crate::managed::BLOCKS.set(Some(u64::MAX));
     run(&p, &manager, Mode::Prepare).await?;
-    assert_eq!(manager.credit.get(), 0);
+    // A stopped hub states no figure, so what its messages occupy counts.
+    let held = manager.credit.get();
+    assert!(held >= expected && held < 2 << 20, "{held}");
     assert_eq!(other.metadata()?.len(), 2 << 20);
     Ok(())
 }

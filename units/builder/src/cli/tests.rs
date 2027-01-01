@@ -692,6 +692,136 @@ async fn speed_filters_by_repo_unit_platform_and_limit_and_renders_table() {
     assert_eq!(speed("--repo=-demo").await.value, json!({}));
 }
 
+/// hgl-ai#8243: the builds of the task and of its pull request, with their test runs.
+#[tokio::test]
+async fn a_change_tells_what_its_builds_and_runs_waited_compiled_and_ran() {
+    let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    hub.rights(&crate::rights(false));
+    let (builder, op) = (hub.connect("builder"), hub.connect("operator"));
+    let tester = hub.connect("tester");
+    let id = |n: usize| format!("20261218-16000{n}-7a6b5c");
+    let row = |n: usize, purpose: &str, about: Value| {
+        json!({
+            "v": 1, "id": id(n), "repo": "demo", "unit": "kit", "purpose": purpose,
+            "host": "host-a", "platform": "linux", "arch": "x86_64", "executor": "local",
+            "status": "pass", "started_at": "20261218T160010Z",
+            "ended_at": "20261218T160100Z", "wall_ms": 30_000, "log_dir": "", "steps": [],
+            "asked": {"request": {"env": {"about": about}}}
+        })
+    };
+    let mut ready = row(0, "ready", json!({"repo": "demo", "issue": 7}));
+    ready["issue"] = 7.into();
+    ready["slot"] = "cold".into();
+    ready["steps"] = json!([
+        {"name": "fmt", "status": "pass", "wall_ms": 1000, "start_offset_ms": 0},
+        {"name": "compile", "status": "pass", "wall_ms": 20_000, "cpu_ms": 90_000,
+            "start_offset_ms": 1000, "admission_wait_ms": 300, "cache": "miss",
+            "test_counts": [0, 0, 0]}
+    ]);
+    // It names its pull request alone.
+    let mut gate = row(1, "gate", json!({"repo": "demo", "pr": 9}));
+    gate["issue"] = 9.into();
+    gate["slot"] = "warm".into();
+    gate["reused"] = json!({"from": id(0), "host": "host-a", "how": "pass"});
+    gate["steps"] = ready["steps"].clone();
+    let mut other = row(2, "ready", json!({"repo": "demo", "issue": 8}));
+    other["issue"] = 8.into();
+    for build in [&ready, &gate, &other] {
+        let name = format!("{PREFIX}{}", build["id"].as_str().unwrap());
+        builder.doc_create(&name, build.clone()).await.unwrap();
+    }
+    for (n, build, purpose) in [(3, 0, "ready"), (4, 0, "nightly"), (5, 2, "ready")] {
+        let mut run = row(n, purpose, json!({}));
+        run["build"] = id(build).into();
+        run["steps"] = json!([{"name": "unit", "status": "pass", "wall_ms": 7000,
+            "cpu_ms": 6000, "start_offset_ms": 0}]);
+        let name = format!("doc.tester.run.{}", id(n));
+        tester.doc_create(&name, run).await.unwrap();
+    }
+    // A record of before the steps had their place.
+    let mut old = row(6, "iterate", json!({"repo": "demo", "issue": 11}));
+    old["steps"] = json!([{"name": "fmt", "status": "pass", "wall_ms": 1000}]);
+    let name = format!("{PREFIX}{}", id(6));
+    builder.doc_create(&name, old).await.unwrap();
+    let pull = json!({"repo": "demo", "number": 9, "task": {"repo": "demo", "issue": 7}});
+    let state = hub.connect("state");
+    state.doc_create("doc.state.pr.demo.9", pull).await.unwrap();
+    let change = async |of: &str| client(&op, "change", &[of.to_owned()], None).await.unwrap();
+
+    let done = change("demo#7").await;
+    let builds = &done.value["builds"];
+    assert_eq!(builds.as_array().unwrap().len(), 2);
+    let first = &builds[0];
+    assert_eq!(first["tree"], "cold");
+    assert_eq!(first["total_ms"], 60_000);
+    assert_eq!(first["waited_ms"], 39_000);
+    assert_eq!(first["compiled_ms"], 20_000);
+    assert_eq!(first["ran_ms"], 0);
+    assert_eq!(first["unknown_ms"], 1000);
+    assert_eq!(
+        first["steps"][1],
+        json!({"name": "compile", "status": "pass", "did": "compiled", "wall_ms": 20_000,
+            "cpu_ms": 90_000, "waited_ms": 300})
+    );
+    assert_eq!(first["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(first["runs"][0]["id"], id(3));
+    assert_eq!(first["runs"][0]["ran_ms"], 7000);
+    // It did no work of its own, and the tree was the other build's.
+    let second = &builds[1];
+    assert_eq!(second["reused"], id(0));
+    assert_eq!(second["steps"], json!([]));
+    assert_eq!(second["waited_ms"], second["total_ms"]);
+    assert!(second.get("tree").is_none());
+    assert_eq!(
+        done.value["sum"],
+        json!({
+            "count": 3, "total": {"count": 3, "ms": 176_000},
+            "waited": {"count": 3, "ms": 148_000}, "compiled": {"count": 3, "ms": 20_000},
+            "ran": {"count": 3, "ms": 7000}, "unknown": {"count": 3, "ms": 1000}
+        })
+    );
+    assert!(
+        done.text.starts_with(
+            "demo#7: builds 2, test runs 1; in sum waited 2m28s, compiled 20s, ran 7.0s, \
+             unknown 1.0s\n"
+        ),
+        "{}",
+        done.text
+    );
+    assert!(done.text.contains("build ready kit"), "{}", done.text);
+    assert!(done.text.contains("test ready kit"), "{}", done.text);
+
+    // The pull request is the same change.
+    assert_eq!(change("demo#9").await.value["builds"], *builds);
+    assert_eq!(change("demo#70").await.text, "no builds of demo#70\n");
+
+    // What no record tells is no zero.
+    let untold = change("demo#11").await;
+    assert_eq!(untold.value["sum"]["compiled"], json!({"count": 0}));
+    assert!(
+        untold.text.contains("compiled - (0 of 1 tell it)"),
+        "{}",
+        untold.text
+    );
+
+    // `speed` splits its builds the same way, and a reused one is none of them.
+    let speed = client(&op, "speed", &["--limit=9".to_owned()], None).await;
+    let speed = speed.unwrap();
+    let group = &speed.value["demo/kit/linux-x86_64"];
+    assert_eq!(group["count"], 3);
+    let compiled = json!({"count": 2, "median_ms": 10_000.0, "p90_ms": 20_000});
+    assert_eq!(group["compiled"], compiled);
+
+    // hgl-ai#8446: the split is of the time from the ask, and the row says that time too,
+    // beside the time of the builds alone.
+    assert_eq!(group["median_ms"], 30_000.0);
+    let total = json!({"count": 3, "median_ms": 58_000.0, "p90_ms": 60_000});
+    assert_eq!(group["total"], total);
+    for name in ["BUILD P50", "BUILD P90", "BUILD MAX", "TOTAL P50/P90"] {
+        assert!(speed.text.contains(name), "{name}: {}", speed.text);
+    }
+}
+
 /// hgl-ai#5451
 #[tokio::test]
 async fn speed_refuses_a_bad_filter_as_usage() {
@@ -1959,4 +2089,75 @@ async fn the_left_places_of_a_host_are_shown_and_asked_for_one_by_one() {
         (body, asked.id.as_deref()),
         (request.body.clone(), Some(id))
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn fixed_main_cli_asks_each_pair_once_and_keeps_the_batch() {
+    let (hub, _) = hub();
+    let op = hub.connect("operator");
+    let builder = hub.connect("builder.host-a");
+    let mut requests = builder.requests("builder").await.unwrap();
+    let cfg: Settings = serde_json::from_value(json!({
+        "host":"host-a","root":"unused","tree":"unused","checks":"unused","toolchain":"fixture",
+        "main_platforms":{"demo":{"platforms":["linux","macos","linux-x86_64"]}}
+    }))
+    .unwrap();
+    let head = "a".repeat(40);
+    let args = [
+        "--purpose",
+        "main",
+        "--head",
+        &head,
+        "--repo",
+        "demo",
+        "--unit",
+        "repository",
+    ]
+    .map(String::from);
+    for full in [false, true] {
+        let send = async {
+            if full {
+                let targets = ["cli", "repository"]
+                    .map(|name| (name.into(), "linux".into(), "x86_64".into()))
+                    .into();
+                send_main(&op, "demo", &head, targets, true).await
+            } else {
+                fixed_main(&op, cfg.clone(), &args).await
+            }
+        };
+        let answer = async {
+            let mut rows = Vec::new();
+            for i in 0..2 {
+                let d = requests.next().await.unwrap().unwrap();
+                let m = d.message.clone().unwrap();
+                assert_eq!(m.env.v, 4);
+                crate::request::check(&m).unwrap();
+                let reply = if full && i == 1 {
+                    json!({"id":m.env.id,"state":"refused","reason":"pair unavailable"})
+                } else {
+                    json!({"id":m.env.id,"state":"accepted","value":{"id":m.body["id"]}})
+                };
+                builder.answer(&m, reply).await.unwrap();
+                d.ack().await.unwrap();
+                rows.push(m.body);
+            }
+            rows
+        };
+        let (result, rows) = tokio::join!(send, answer);
+        assert_eq!(rows[0]["batch"], rows[1]["batch"]);
+        assert_ne!(rows[0]["id"], rows[1]["id"]);
+        if full {
+            assert!(result.unwrap_err().to_string().contains("pair unavailable"));
+            assert_eq!(rows[0]["matrix"], rows[1]["matrix"]);
+            assert_eq!(rows[0]["matrix"].as_array().unwrap().len(), 2);
+            assert_eq!(rows[0]["matrix"][1]["id"], rows[1]["id"]);
+            assert_eq!(rows[0]["unit"], "cli");
+            assert_eq!(rows[1]["unit"], "repository");
+        } else {
+            assert!(rows.iter().all(|r| r.get("matrix").is_none()));
+            assert_eq!(rows[0]["unit"], "repository");
+            assert_eq!(rows[1]["arch"], "aarch64");
+            assert_eq!(result.unwrap().value["builds"], json!(rows));
+        }
+    }
 }

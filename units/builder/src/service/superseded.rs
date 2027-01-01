@@ -1,6 +1,7 @@
 //! A task has at most one build that its author asks for (hgl-ai#7372). A later ask at another
 //! head ends the one before. Both records are on the hub, so each builder finds this out by
 //! itself: as a build begins, as it ends, and when a peer has taken the later ask.
+//! A packaging build leaves the same way for that of a newer landing (hgl-ai#8362).
 use super::*;
 
 fn from_author(env: &Value) -> bool {
@@ -125,22 +126,50 @@ impl Worker {
         Ok(None)
     }
 
+    /// The build that takes the place of `r`, be it an author's or a landing's.
+    async fn replaced_by(&self, h: &dyn Hub, r: &Value) -> Result<Option<String>> {
+        match self.superseded(h, r).await? {
+            Some(by) => Ok(Some(by)),
+            None => self.replaced_landing(h, r).await,
+        }
+    }
+
+    /// The newer landing's build for which the build `r` was stopped, here or by the next
+    /// builder of this host. That build can have ended since, so this is not looked up again.
+    pub(super) async fn stopped_for(&self, h: &dyn Hub, r: &Value) -> Result<Option<String>> {
+        if !landing::only_landed(r) {
+            return Ok(None);
+        }
+        let id = field(r, "id")?;
+        let cancel = self.active.lock().unwrap().get(id).cloned();
+        let by = cancel.and_then(|cancel| cancel.replaced_by());
+        if by.is_some() {
+            return Ok(by);
+        }
+        let wish = h.doc_get(&handover::end_doc(id)).await?;
+        Ok(wish.and_then(|d| d.value["by"].as_str().map(str::to_owned)))
+    }
+
     /// Stop the builds of this host that a newer one replaces. Each job writes its own end. A
     /// queued build without a job ends as that begins.
     pub(super) async fn stop_superseded(&self, h: &dyn Hub) -> Result<()> {
         let history = self.history(h).await?;
         let rows = history.values().map(|doc| &doc.value);
         for r in rows.filter(|r| pending(r) && r["host"] == self.lane.cfg.host) {
-            let Some(by) = self.superseded(h, r).await? else {
+            let Some(by) = self.replaced_by(h, r).await? else {
                 continue;
             };
             let id = field(r, "id")?;
+            let landed = landing::only_landed(r);
             let cancel = self.active.lock().unwrap().get(id).cloned();
             if let Some(cancel) = cancel {
-                tracing::info!(%id, %by, "a newer build of the task replaces this one");
-                cancel.cancel();
+                tracing::info!(%id, %by, "a newer build replaces this one");
+                match landed {
+                    true => cancel.cancel_for(&by),
+                    false => cancel.cancel(),
+                }
             } else if self.held_beside(id) && !self.end_asked(h, id).await? {
-                self.ask_end(h, id).await?;
+                self.ask_end(h, id, landed.then_some(by.as_str())).await?;
             }
         }
         Ok(())
@@ -149,7 +178,7 @@ impl Worker {
     /// The build `r` is taken: end what it replaces, here and on the other hosts. The build is
     /// accepted already, so a fault here refuses nothing. The next look finds the same.
     pub(super) async fn end_older(&self, h: &dyn Hub, r: &Value) {
-        if !by_author(r) {
+        if !by_author(r) && !landing::only_landed(r) {
             return;
         }
         let ended = async {
@@ -159,8 +188,8 @@ impl Worker {
             for old in history.values().map(|doc| &doc.value) {
                 if pending(old)
                     && old["host"] != self.lane.cfg.host
-                    && rivals(r, old)
-                    && self.superseded(h, old).await?.is_some()
+                    && (rivals(r, old) || landing::rivals(r, old))
+                    && self.replaced_by(h, old).await?.is_some()
                 {
                     hosts.insert(field(old, "host")?);
                 }
@@ -171,7 +200,7 @@ impl Worker {
             anyhow::Ok(())
         };
         if let Err(error) = ended.await {
-            tracing::warn!(id = %r["id"], %error, "cannot end an older build of the task yet");
+            tracing::warn!(id = %r["id"], %error, "cannot end an older build yet");
         }
     }
 }
