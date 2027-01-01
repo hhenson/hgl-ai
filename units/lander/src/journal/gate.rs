@@ -648,7 +648,7 @@ impl Gate<'_> {
                 read.as_ref()
                     .ok()
                     .and_then(Option::as_ref)
-                    .map(|r| (r, present.after)),
+                    .map(|r| (r, present)),
             )
             .await;
         let facts = match facts {
@@ -950,7 +950,7 @@ impl Gate<'_> {
         file: &Value,
         policy: Result<&PolicyDoc, &str>,
         stage: Stage<'_>,
-        read: Option<(&contract_read::Read, u64)>,
+        read: Option<(&contract_read::Read, contract_read::Present)>,
     ) -> Result<Checked<'a>> {
         let broken = |at: String| anyhow::Error::new(Broken(at));
         ensure!(
@@ -1063,8 +1063,9 @@ impl Gate<'_> {
         // The exact reviews can only settle the rule if the last stage
         // was asked for after the designer's read.
         let mark_early = |facts: &mut Checked<'_>| {
-            if let Some((read, after)) = read {
-                facts.early = contract_read::early(target, originals, after, read, &facts.receipts);
+            if let Some((read, present)) = read {
+                facts.early =
+                    contract_read::early(target, originals, present, read, &facts.receipts);
             }
         };
         mark_early(&mut facts);

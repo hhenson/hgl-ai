@@ -167,7 +167,9 @@ struct Lane {
     mark: Option<String>,
     asked: plan::Asked,
     /// The last status of each ask.
-    told: BTreeMap<String, Value>,
+    told: BTreeMap<String, Report>,
+    /// Unchanged stale evidence and when it first blocked each ask.
+    stale: BTreeMap<String, (String, Time)>,
     /// Loaded again after an error.
     visits: Option<Visits>,
     /// Why the last attempt of an ask had no proof of the risk.
@@ -240,6 +242,7 @@ impl Lane {
             mark: None,
             asked: BTreeMap::new(),
             told: BTreeMap::new(),
+            stale: BTreeMap::new(),
             visits: None,
             unproven: BTreeMap::new(),
             stuck: None,
@@ -500,7 +503,7 @@ impl Judged {
         self.held = None;
     }
 
-    fn status(&self, ask: &LandAsk, place: (usize, usize)) -> Result<Value> {
+    fn status(&self, ask: &LandAsk, place: (usize, usize)) -> Result<Report> {
         let main = self.main.as_deref();
         let mut body = self.standing.status(ask, main, &self.targets, place);
         if let Some(batch) = self.batch {
@@ -510,10 +513,10 @@ impl Judged {
             schema::accepts("evt.lander.status.v1", &body),
             "invalid land status"
         );
-        Ok(body)
+        Ok(Report::new(body, &self.standing))
     }
 
-    fn unproven(&mut self, ask: &LandAsk, place: (usize, usize), why: &str) -> Result<Value> {
+    fn unproven(&mut self, ask: &LandAsk, place: (usize, usize), why: &str) -> Result<Report> {
         self.standing.replace(1, on(1, why));
         self.status(ask, place)
     }
@@ -521,7 +524,7 @@ impl Judged {
 
 /// The gates of one round, in the order of landing.
 struct Ahead {
-    eligible: BTreeMap<String, LandAsk>,
+    eligible: BTreeMap<String, (LandAsk, String)>,
     /// How many more asks can have one.
     left: u32,
     /// All open asks of this round (`request -> pr`), to see saved wide gates ahead of their turn.
@@ -541,14 +544,21 @@ struct Ahead {
     open: Vec<Asking>,
 }
 
+struct IndividualStack<'a> {
+    asks: Vec<&'a LandAsk>,
+    mirror_refs: Vec<(u64, String)>,
+}
+
 impl Ahead {
-    fn members(&self, under: &[String], tip: &str) -> Option<Vec<&LandAsk>> {
-        let mut members = Vec::new();
-        for request in under {
-            members.push(self.eligible.get(request)?);
+    fn members(&self, under: &[String], tip: &str) -> Option<IndividualStack<'_>> {
+        let mut asks = Vec::new();
+        let mut mirror_refs = Vec::new();
+        for request in under.iter().map(String::as_str).chain([tip]) {
+            let (ask, merge) = self.eligible.get(request)?;
+            asks.push(ask);
+            mirror_refs.push((ask.pr, merge.clone()));
         }
-        members.push(self.eligible.get(tip)?);
-        Some(members)
+        Some(IndividualStack { asks, mirror_refs })
     }
 
     /// Other wide asks currently active: already judged active in this round, confirmed begun
@@ -1046,7 +1056,7 @@ impl Lander {
         asked: Result<&Asked, &str>,
         view: &View,
         mut judged: Judged,
-        ready: Value,
+        ready: Report,
         place: (usize, usize),
     ) -> Result<Next> {
         let staged = judged.staged.take().context("nothing staged")?;

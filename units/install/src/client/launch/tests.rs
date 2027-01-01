@@ -1,20 +1,13 @@
 use super::*;
 use crate::sys::{Input as Stdin, Output};
+use crate::test_dirs::{linux_host_dirs, private_dir};
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 
 fn hub(dir: &OwnedDir) -> Host {
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let home = dir.path().canonicalize().unwrap();
-    for name in ["bin", "logins", "bridge", "nats", "services"] {
-        let dir = home.join(".local/share/hgl-v3").join(name);
-        fs::create_dir_all(&dir).unwrap();
-    }
-    for dir in [".local", ".local/share", ".local/share/hgl-v3"] {
-        fs::set_permissions(home.join(dir), fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    for name in ["bin", "logins", "bridge", "nats", "services"] {
-        let dir = home.join(".local/share/hgl-v3").join(name);
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    let base = linux_host_dirs(&home).unwrap();
+    private_dir(&base.join("services")).unwrap();
     Host::open_at(home, false).unwrap()
 }
 
@@ -118,9 +111,13 @@ fn the_agent_of_a_pair_is_asked_and_not_its_staged_copy() {
     assert_eq!(asked, staged);
 
     let services = host.home.join(".config/systemd/user");
-    fs::create_dir_all(services.join("default.target.wants")).unwrap();
-    for dir in [".config", ".config/systemd", ".config/systemd/user"] {
-        fs::set_permissions(host.home.join(dir), fs::Permissions::from_mode(0o700)).unwrap();
+    for dir in [
+        ".config",
+        ".config/systemd",
+        ".config/systemd/user",
+        ".config/systemd/user/default.target.wants",
+    ] {
+        private_dir(&host.home.join(dir)).unwrap();
     }
     let slot = "hgl-v3-deploy-agent-a.service";
     let text = "[Service]\nExecStart=/units/deploy/bin/deploy agent\n";
