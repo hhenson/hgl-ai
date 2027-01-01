@@ -16,6 +16,7 @@ use std::ffi::OsStr;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -37,6 +38,7 @@ use crate::way::{
 
 pub(crate) mod alive;
 mod bucket;
+mod cost;
 mod open_files;
 mod ready;
 #[cfg(any(windows, test))]
@@ -44,6 +46,7 @@ pub mod scm;
 mod standby;
 mod stopping;
 
+pub use cost::{Cost, Worked};
 pub(crate) use ready::omit_socket;
 pub use ready::{take_socket, tell_ready};
 pub use stopping::asked;
@@ -215,6 +218,9 @@ pub trait Unit: Send + Sync + 'static {
 pub struct Status {
     /// Each consumed message's place, id and what the unit did, in order.
     pub handled: Vec<(Place, String, Handled)>,
+    /// Each run of [`Unit::handle`] with what it cost, in order: a message tried again has
+    /// one for each try, and one that the kit settled without the unit has none.
+    pub worked: Vec<Worked>,
     /// The message that the unit cannot get past, with why.
     pub stuck: Option<(String, String)>,
     /// The ids of the requests answered.
@@ -242,6 +248,7 @@ impl Status {
             }
         }
         last(&mut self.handled, keep);
+        last(&mut self.worked, keep);
         last(&mut self.answered, keep);
         last(&mut self.unread, keep);
         last(&mut self.passed, keep);
@@ -1198,6 +1205,17 @@ impl<U: Unit> Runner<U> {
         });
     }
 
+    /// One run of the unit's handler for `m`. `until`: the end of its lease, where a retry or
+    /// an `unskip` gives the message.
+    fn run_of(&self, m: &Message, until: Option<crate::Time>) -> cost::Run {
+        let hub = self.ctx.hub.clone();
+        let fence = match until {
+            Some(until) => Fence::new(hub, until),
+            None => Fence::free(hub),
+        };
+        cost::Run::new(&self.ctx.unit, fence, m, self.status.clone(), self.history)
+    }
+
     async fn message(&mut self, d: Delivery) -> Result<()> {
         match d.message.clone() {
             Ok(m) => self.handle(d, m).await,
@@ -1219,7 +1237,10 @@ impl<U: Unit> Runner<U> {
     /// stuck is taken to try, so that no `skip` takes it meanwhile.
     async fn handle(&mut self, d: Delivery, m: Message) -> Result<()> {
         let (at, handled) = match self.begin(&m).await? {
-            Begin::Hand(at) => (at, self.unit.handle(&self.ctx, &m).await),
+            Begin::Hand(at) => {
+                let run = self.run_of(&m, None);
+                (at, self.unit.handle(&run.ctx, &m).await)
+            }
             Begin::Retry(revision, held) => match self.try_again(&m, revision, held).await {
                 Some(result) => result,
                 None => return self.lost(d).await,
@@ -1396,16 +1417,8 @@ impl<U: Unit> Runner<U> {
         let name = self.held_name(&m.env.id);
         let window = self.retry_window();
         let mut until = trying.retry_until.expect("kit retry");
-        let fence = Arc::new(Fence {
-            hub: self.ctx.hub.clone(),
-            until: std::sync::Mutex::new(Some(until)),
-        });
-        let _closing = Closing(fence.clone());
-        let ctx = Ctx {
-            unit: self.ctx.unit.clone(),
-            hub: fence.clone(),
-        };
-        let work = self.unit.handle(&ctx, m);
+        let run = self.run_of(m, Some(until));
+        let work = self.unit.handle(&run.ctx, m);
         tokio::pin!(work);
         loop {
             // The initial take or a renewal can itself arrive too late.
@@ -1427,7 +1440,7 @@ impl<U: Unit> Runner<U> {
                     Ok(Some(r)) if clock.now() < until => {
                         revision = r;
                         until = next;
-                        fence.renew(until);
+                        run.fence.renew(until);
                     }
                     Ok(_) => return None,
                     Err(error) => {
@@ -1924,6 +1937,7 @@ impl<U: Unit> Runner<U> {
         let mut bucket = (self.bucket.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
         checks.push(bucket.check());
         drop(bucket);
+        checks.push(cost::check(&self.status.borrow().worked));
         checks
     }
 
@@ -2623,18 +2637,10 @@ impl<U: Unit> Runner<U> {
             return Ok(Way::Later);
         }
         // The unit's effects go through a hub that refuses those that start once the lease
-        // is over, also from work that outlives the handler.
-        let fence = Arc::new(Fence {
-            hub: self.ctx.hub.clone(),
-            until: std::sync::Mutex::new(Some(taken.until)),
-        });
-        // Closed however this attempt ends: also where it is dropped, as by a stop that
-        // ends the running work, so that no effect starts once it is gone.
-        let _closing = Closing(fence.clone());
-        let ctx = Ctx {
-            unit: self.ctx.unit.clone(),
-            hub: fence.clone(),
-        };
+        // is over, also from work that outlives the handler. It is closed however this attempt
+        // ends: also where it is dropped, as by a stop that ends the running work, so that no
+        // effect starts once it is gone.
+        let run = self.run_of(&message, Some(taken.until));
         let this = &*self;
         let keep = async {
             let (mut at, mut kept) = (revision, aside.clone());
@@ -2651,7 +2657,7 @@ impl<U: Unit> Runner<U> {
                     renewed = this.put_at(&name, &kept, at) => match renewed {
                         Ok(Some(r)) if clock.now() < until => {
                             at = r;
-                            fence.renew(next);
+                            run.fence.renew(next);
                         }
                         // Taken over, or come back too late: the unit's work stops here.
                         Ok(_) => return Ok(()),
@@ -2664,13 +2670,13 @@ impl<U: Unit> Runner<U> {
         let handled = tokio::select! {
             biased;
             kept = keep => {
-                fence.close();
+                run.fence.close();
                 tracing::warn!(unit = %this.ctx.unit, %id, "unskip: its lease is over");
                 return kept.map(|()| Way::Later);
             }
-            handled = this.unit.handle(&ctx, &message) => handled,
+            handled = this.unit.handle(&run.ctx, &message) => handled,
         };
-        fence.close();
+        drop(run);
         let unit = &self.ctx.unit;
         match &handled {
             Handled::Done => taken.given = true,
@@ -2713,7 +2719,9 @@ impl<U: Unit> Runner<U> {
     }
 }
 
-/// The hub that a unit given a message by retry or `unskip` has: its effects (publish, note,
+/// The hub that a unit has for one message. It counts the calls ([`Cost`]).
+///
+/// Given by retry or `unskip`, it is a fence too: the unit's effects (publish, note,
 /// request, answer, write) are refused once the attempt's lease is over or the attempt
 /// has ended, by its return or by being dropped; its reads go through. The open of a note
 /// reader is an effect too: it sets or takes away the reader's inactivity limit.
@@ -2727,19 +2735,53 @@ impl<U: Unit> Runner<U> {
 /// that was stopped.
 struct Fence {
     hub: Arc<dyn Hub>,
+    /// The end of the lease; `None`, it is over.
     until: std::sync::Mutex<Option<crate::Time>>,
-}
-
-/// Closes its fence when it is dropped.
-struct Closing(Arc<Fence>);
-
-impl Drop for Closing {
-    fn drop(&mut self) {
-        self.0.close();
-    }
+    /// It has no lease and refuses nothing, also once the handler has returned.
+    free: bool,
+    calls: AtomicU32,
+    writes: AtomicU32,
 }
 
 impl Fence {
+    fn new(hub: Arc<dyn Hub>, until: crate::Time) -> Self {
+        Self {
+            hub,
+            until: std::sync::Mutex::new(Some(until)),
+            free: false,
+            calls: AtomicU32::new(0),
+            writes: AtomicU32::new(0),
+        }
+    }
+
+    fn free(hub: Arc<dyn Hub>) -> Self {
+        Self {
+            free: true,
+            ..Self::new(hub, crate::Time::UNIX_EPOCH)
+        }
+    }
+
+    /// The calls passed on so far, and the writes among them.
+    fn counted(&self) -> (u32, u32) {
+        (
+            self.calls.load(Ordering::Relaxed),
+            self.writes.load(Ordering::Relaxed),
+        )
+    }
+
+    /// The hub, for one call that writes nothing.
+    fn call(&self) -> &dyn Hub {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        &*self.hub
+    }
+
+    /// The hub, for one call that writes `what`, where the fence is open.
+    fn write(&self, what: &str) -> Result<&dyn Hub> {
+        self.open(what)?;
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        Ok(self.call())
+    }
+
     fn renew(&self, until: crate::Time) {
         if let Some(t) = self.until.lock().expect("fence").as_mut() {
             *t = until;
@@ -2751,6 +2793,9 @@ impl Fence {
     }
 
     fn open(&self, what: &str) -> Result<()> {
+        if self.free {
+            return Ok(());
+        }
         let until = *self.until.lock().expect("fence");
         match until {
             Some(t) if self.hub.clock().now() < t => Ok(()),
@@ -2780,8 +2825,7 @@ impl Hub for Fence {
     }
 
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
-        self.open(&request.env.kind)?;
-        self.hub.pass(request, host).await
+        self.write(&request.env.kind)?.pass(request, host).await
     }
 
     fn clock(&self) -> Arc<dyn Clock> {
@@ -2789,47 +2833,52 @@ impl Hub for Fence {
     }
 
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
-        self.open(&event.kind)?;
-        self.hub.publish(event).await
+        self.write(&event.kind)?.publish(event).await
     }
 
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
-        self.open(&note.kind)?;
-        self.hub.send_note(seat, note).await
+        self.write(&note.kind)?.send_note(seat, note).await
     }
 
     async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
-        self.open(&note.kind)?;
-        self.hub.send_note_to(seat, note).await
+        self.write(&note.kind)?.send_note_to(seat, note).await
     }
 
     async fn request(&self, request: Draft, until: crate::Time) -> Result<Answer> {
-        self.open(&request.kind)?;
-        self.hub.request(request, until).await
+        self.write(&request.kind)?.request(request, until).await
     }
 
     async fn requests(&self, unit: &str) -> Result<Deliveries> {
-        self.hub.requests(unit).await
+        self.call().requests(unit).await
+    }
+
+    async fn addressed_requests(&self, unit: &str) -> Result<Deliveries> {
+        self.call().addressed_requests(unit).await
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        self.open(&request.env.kind)?;
-        self.hub.answer(request, body).await
+        self.write(&request.env.kind)?.answer(request, body).await
     }
 
     async fn answer_if_empty(&self, request: &Message, body: Value) -> Result<()> {
-        self.open(&request.env.kind)?;
-        self.hub.answer_if_empty(request, body).await
+        self.write(&request.env.kind)?
+            .answer_if_empty(request, body)
+            .await
     }
 
     async fn replace_reply(&self, target: &ReplyTarget, body: Value) -> Result<()> {
-        self.open(&target.kind)?;
-        self.hub.replace_reply(target, body).await
+        self.write(&target.kind)?.replace_reply(target, body).await
+    }
+
+    async fn answer_first(&self, request: &Message, body: Value) -> Result<bool> {
+        self.write(&request.env.kind)?
+            .answer_first(request, body)
+            .await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
         self.open_notes(durable, filters)?;
-        self.hub.consume(durable, filters).await
+        self.call().consume(durable, filters).await
     }
 
     async fn consume_with_start(
@@ -2839,17 +2888,19 @@ impl Hub for Fence {
         start: Option<&crate::StartBack>,
     ) -> Result<Deliveries> {
         self.open_notes(durable, filters)?;
-        self.hub.consume_with_start(durable, filters, start).await
+        self.call()
+            .consume_with_start(durable, filters, start)
+            .await
     }
 
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<crate::NoteInbox> {
         self.open(durable)?;
-        self.hub.note_inbox(durable, seat).await
+        self.call().note_inbox(durable, seat).await
     }
 
     async fn control_inbox(&self, durable: &str, name: &str) -> Result<crate::NoteInbox> {
         self.open(durable)?;
-        self.hub.control_inbox(durable, name).await
+        self.call().control_inbox(durable, name).await
     }
 
     async fn expiring_note_inbox(
@@ -2859,7 +2910,7 @@ impl Hub for Fence {
         idle: std::time::Duration,
     ) -> Result<crate::NoteInbox> {
         self.open(durable)?;
-        self.hub.expiring_note_inbox(durable, seat, idle).await
+        self.call().expiring_note_inbox(durable, seat, idle).await
     }
 
     async fn expiring_control_inbox(
@@ -2869,11 +2920,13 @@ impl Hub for Fence {
         idle: std::time::Duration,
     ) -> Result<crate::NoteInbox> {
         self.open(durable)?;
-        self.hub.expiring_control_inbox(durable, name, idle).await
+        self.call()
+            .expiring_control_inbox(durable, name, idle)
+            .await
     }
 
     async fn note_readers(&self) -> Result<Vec<(String, Vec<String>)>> {
-        self.hub.note_readers().await
+        self.call().note_readers().await
     }
 
     async fn retire_note_reader(
@@ -2883,30 +2936,29 @@ impl Hub for Fence {
         empty_only: bool,
     ) -> Result<bool> {
         self.open(durable)?;
-        self.hub
+        self.call()
             .retire_note_reader(durable, after, empty_only)
             .await
     }
 
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
-        self.hub.fetch(id).await
+        self.call().fetch(id).await
     }
 
     async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
-        self.hub.read_at(place).await
+        self.call().read_at(place).await
     }
 
     async fn events_tail(&self) -> Result<Place> {
-        self.hub.events_tail().await
+        self.call().events_tail().await
     }
 
     async fn events_fence(&self, marker: Draft) -> Result<crate::EventsFence> {
-        self.open(&marker.kind)?;
-        self.hub.events_fence(marker).await
+        self.write(&marker.kind)?.events_fence(marker).await
     }
 
     async fn stream_state(&self, of: &str) -> Result<crate::StreamState> {
-        self.hub.stream_state(of).await
+        self.call().stream_state(of).await
     }
 
     async fn event_next(
@@ -2915,7 +2967,7 @@ impl Hub for Fence {
         after: &Place,
         through: &Place,
     ) -> Result<crate::EventStep> {
-        self.hub.event_next(filters, after, through).await
+        self.call().event_next(filters, after, through).await
     }
 
     async fn event_batch(
@@ -2925,7 +2977,9 @@ impl Hub for Fence {
         through: &Place,
         limit: std::num::NonZeroUsize,
     ) -> Result<Vec<crate::EventStep>> {
-        self.hub.event_batch(filters, after, through, limit).await
+        self.call()
+            .event_batch(filters, after, through, limit)
+            .await
     }
 
     async fn reader_state(
@@ -2934,34 +2988,31 @@ impl Hub for Fence {
         durable: &str,
         stream: &str,
     ) -> Result<Option<crate::ReaderState>> {
-        self.hub.reader_state(identity, durable, stream).await
+        self.call().reader_state(identity, durable, stream).await
     }
 
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
-        self.hub.settled(identity, durable, place).await
+        self.call().settled(identity, durable, place).await
     }
 
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
-        self.hub.doc_get(name).await
+        self.call().doc_get(name).await
     }
 
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
-        self.hub.doc_get_at(name, revision).await
+        self.call().doc_get_at(name, revision).await
     }
 
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
-        self.open(name)?;
-        self.hub.doc_create(name, value).await
+        self.write(name)?.doc_create(name, value).await
     }
 
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
-        self.open(name)?;
-        self.hub.doc_update(name, value, revision).await
+        self.write(name)?.doc_update(name, value, revision).await
     }
 
     async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
-        self.open(name)?;
-        self.hub.doc_delete(name, revision).await
+        self.write(name)?.doc_delete(name, revision).await
     }
 
     async fn doc_purge_before(
@@ -2970,36 +3021,37 @@ impl Hub for Fence {
         keep: Revision,
         created: crate::Time,
     ) -> Result<()> {
-        self.open(name)?;
-        self.hub.doc_purge_before(name, keep, created).await
+        self.write(name)?
+            .doc_purge_before(name, keep, created)
+            .await
     }
 
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-        self.hub.doc_watch(name).await
+        self.call().doc_watch(name).await
     }
 
     async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
-        self.hub.doc_watch_all(prefix).await
+        self.call().doc_watch_all(prefix).await
     }
 
     async fn doc_hold(&self, prefix: &str) -> Result<crate::Held> {
-        self.hub.doc_hold(prefix).await
+        self.call().doc_hold(prefix).await
     }
 
     async fn doc_hold_keys(&self, prefix: &str) -> Result<crate::HeldKeys> {
-        self.hub.doc_hold_keys(prefix).await
+        self.call().doc_hold_keys(prefix).await
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        self.hub.doc_keys(prefix).await
+        self.call().doc_keys(prefix).await
     }
 
     async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
-        self.hub.doc_list(prefix, reads).await
+        self.call().doc_list(prefix, reads).await
     }
 
     async fn doc_rows<'a>(&'a self, prefix: &str, reads: usize) -> Result<crate::DocRows<'a>> {
-        self.hub.doc_rows(prefix, reads).await
+        self.call().doc_rows(prefix, reads).await
     }
 }
 
@@ -3075,10 +3127,7 @@ mod tests {
     async fn only_an_open_fence_allows_conditional_and_replacement_replies() {
         let (hub, clock) = MemoryHub::scripted();
         let until = clock.now() + chrono::Duration::minutes(1);
-        let fence = Fence {
-            hub: Arc::new(hub.connect("worker")),
-            until: std::sync::Mutex::new(Some(until)),
-        };
+        let fence = Fence::new(Arc::new(hub.connect("worker")), until);
         let mut requests = fence.requests("worker").await.unwrap();
         let (_, subject) = inject_worker_request(&hub, &clock, "fenced", until);
         let delivery = requests.next().await.unwrap().unwrap();
@@ -3389,10 +3438,10 @@ mod tests {
     #[tokio::test]
     async fn only_an_open_fence_allows_deletion() {
         let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
-        let fence = Fence {
-            hub: Arc::new(hub.connect("worker")),
-            until: std::sync::Mutex::new(Some(clock.now() + chrono::Duration::seconds(1))),
-        };
+        let fence = Fence::new(
+            Arc::new(hub.connect("worker")),
+            clock.now() + chrono::Duration::seconds(1),
+        );
         let name = "doc.worker.part";
         let first = fence.doc_create(name, Value::Null).await.unwrap();
         fence.doc_delete(name, first).await.unwrap();
@@ -3409,10 +3458,7 @@ mod tests {
     async fn a_fence_passes_on_the_state_of_a_stream() {
         let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
         let hub: Arc<dyn Hub> = Arc::new(hub.connect("worker"));
-        let fence = Fence {
-            hub: hub.clone(),
-            until: std::sync::Mutex::new(Some(clock.now())),
-        };
+        let fence = Fence::new(hub.clone(), clock.now());
         hub.doc_create("doc.worker.part", Value::Null)
             .await
             .unwrap();
@@ -3429,10 +3475,7 @@ mod tests {
     async fn only_an_open_fence_takes_a_fence_of_the_events() {
         let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
         let hub: Arc<dyn Hub> = Arc::new(hub.connect("worker"));
-        let fence = Fence {
-            hub: hub.clone(),
-            until: std::sync::Mutex::new(Some(clock.now() + chrono::Duration::seconds(1))),
-        };
+        let fence = Fence::new(hub.clone(), clock.now() + chrono::Duration::seconds(1));
         let marker = || Draft::new("evt.worker.fence", Value::Null);
         let taken = fence.events_fence(marker()).await.unwrap();
         assert_eq!(taken.seq, hub.events_tail().await.unwrap().seq);
@@ -3447,10 +3490,7 @@ mod tests {
     async fn a_closed_fence_opens_and_retires_no_note_reader() {
         let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
         let hub: Arc<dyn Hub> = Arc::new(hub.connect("worker"));
-        let fence = Fence {
-            hub: hub.clone(),
-            until: std::sync::Mutex::new(Some(clock.now() + chrono::Duration::seconds(1))),
-        };
+        let fence = Fence::new(hub.clone(), clock.now() + chrono::Duration::seconds(1));
         let seat = Seat::from_key("control.desk").unwrap();
         let (notes, events) = (seat.note_filters().unwrap(), ["evt.>".to_owned()]);
         let idle = std::time::Duration::from_secs(60);
@@ -3494,10 +3534,10 @@ mod tests {
         const REPLY: &str = "_INBOX.operator.again";
         let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
         let start = async || {
-            let wrapper = Fence {
-                hub: Arc::new(hub.connect("worker")),
-                until: std::sync::Mutex::new(Some(clock.now() + chrono::Duration::days(1))),
-            };
+            let wrapper = Fence::new(
+                Arc::new(hub.connect("worker")),
+                clock.now() + chrono::Duration::days(1),
+            );
             let service = Service::new("worker", "v1", Arc::new(wrapper)).boot(clock.now(), None);
             service.start(Does).await.unwrap()
         };

@@ -66,7 +66,7 @@ pub use hub::{
 pub use lease::{
     Lease, LeaseError, LockRecord, fenced_write, lock_acquire, lock_get, lock_take_over,
 };
-pub use service::{Ctx, Handled, Running, Service, Status, Unit};
+pub use service::{Cost, Ctx, Handled, Running, Service, Status, Unit, Worked};
 pub use way::{
     Alive, Aside, Changed, Check, Claim, Item, Level, Override, Record, Reply, Sign, State, Taken,
     Up, WayOutcome,
