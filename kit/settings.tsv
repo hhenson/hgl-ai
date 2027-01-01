@@ -1,0 +1,2 @@
+# unit	name	default	source	live	reason	reader
+kit	create_for	60s	service	file	hub: reader creation deadline	kit/hub/nats:Every

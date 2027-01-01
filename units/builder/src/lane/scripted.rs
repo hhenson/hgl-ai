@@ -261,6 +261,7 @@ impl Executor for Script {
         let recipe_suffix = format!(":{recipe}");
         let head_recipe = format!("HEAD:{recipe}");
         let head_pack = format!("HEAD:{}", crate::unit::path(unit, "pack.sh"));
+        let head_tests = format!("HEAD:{}", crate::unit::path(unit, "tests.toml"));
         let unit_tree = format!("040000 tree {unit}\t{dir}");
         let change = format!("A\0{}\0", self.changed_path());
         let train = *self.train.lock().unwrap();
@@ -429,7 +430,9 @@ impl Executor for Script {
             ["cat-file", "blob", RECIPE] => &self.recipe,
             ["show", path] if *path == head_recipe && changed => merged_recipe.as_deref().unwrap(),
             ["show", path] if *path == head_recipe => &self.recipe,
-            ["show", path] if *path == "HEAD:tests.toml" || *path == head_pack => {
+            ["show", path]
+                if [head_tests.as_str(), &head_pack, "HEAD:tests.toml"].contains(path) =>
+            {
                 file = fs::read_to_string(Path::new(src).join(path.trim_start_matches("HEAD:")))
                     .map_err(|error| HostError::Failed(error.to_string()))?;
                 &file

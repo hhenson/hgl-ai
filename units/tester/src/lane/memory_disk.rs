@@ -27,7 +27,7 @@ pub(super) fn prepare(cfg: &super::Settings) {
         ensure!(status.success(), "{tool} {}: {status}", args[0]);
         Ok(String::from_utf8_lossy(&out).into_owned())
     };
-    if let Err(e) = setup(path, cfg.scratch_memory_gib, mounted, &run) {
+    if let Err(e) = setup(path, cfg.figures.scratch_memory_gib, mounted, &run) {
         tracing::warn!(scratch = %path.display(), error = %format!("{e:#}"), "cannot make scratch disk in memory");
     }
 }
