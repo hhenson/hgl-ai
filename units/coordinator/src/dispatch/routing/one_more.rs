@@ -385,7 +385,7 @@ impl Handling<'_> {
             return Reply::refused(why);
         }
         let tuning = self.tuning.get();
-        let mut last = String::new();
+        let mut last = None;
         for _ in 0..tuning.step_tries {
             self.reading.end();
             match Box::pin(self.one_more(hub, &ask)).await {
@@ -399,9 +399,10 @@ impl Handling<'_> {
                 Ok(Err(why)) => {
                     return Reply::refused(single_line(&why, tuning.escalation_bytes));
                 }
-                Err(e) => last = e.to_string(),
+                Err(e) => last = Some(e),
             }
         }
+        let last = last.unwrap_or_else(|| anyhow::anyhow!("no try"));
         Reply::refused(self.no_outcome(hub, &ask.task, last).await)
     }
 

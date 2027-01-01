@@ -847,6 +847,7 @@ mod tests {
             name,
             revision: Some(revision),
             value: value.clone(),
+            lease: None,
             writing: None,
         };
         let mut out = TurnOut::failed("restart");
@@ -1139,6 +1140,7 @@ mod tests {
             name: name.clone(),
             revision: Some(revision),
             value: value.clone(),
+            lease: None,
             writing: None,
         };
         let gate = if at_send {
@@ -1161,6 +1163,7 @@ mod tests {
             name: name.clone(),
             revision: Some(revision),
             value,
+            lease: None,
             writing: None,
         };
         // A different event can also advance the tail. The current
@@ -1268,6 +1271,7 @@ mod tests {
             name,
             revision: Some(revision),
             value: value.clone(),
+            lease: None,
             writing: None,
         };
         let mut out = TurnOut::failed("restart");

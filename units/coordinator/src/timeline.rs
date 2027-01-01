@@ -6,7 +6,7 @@ use crate::{
     evt::{At, Origin},
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{EventStep, Hub, Time};
+use hgl_ai_kit::{EventStep, Hub, Place, Time, hub::EVENTS};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -265,13 +265,14 @@ pub(crate) async fn labels(
             continue;
         }
         let m = hub
-            .fetch(&event.id)
+            .read_at(&Place::new(EVENTS, event.place))
             .await?
             .context("missing timeline issue event")?;
         ensure!(
-            m.env.kind == event.kind
+            m.env.id == event.id
+                && m.env.kind == event.kind
                 && m.env.sender == "forge"
-                && m.place.stream == "EVT"
+                && m.place.stream == EVENTS
                 && m.place.seq == event.place
                 && m.env.about.as_ref().and_then(|a| a.repo.as_ref()) == Some(&task.repo)
                 && m.body["number"] == task.issue,
@@ -287,4 +288,88 @@ pub(crate) async fn labels(
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn reads_the_timeline_copy_of_a_repeated_label() {
+    use crate::review::History;
+    use hgl_ai_kit::{About, Draft, hub::memory::MemoryHub};
+
+    let (memory, _) = MemoryHub::scripted();
+    let forge = memory.connect("forge");
+    let hub = memory.connect("coordinator");
+    let task = Task {
+        repo: "demo".into(),
+        issue: 12,
+    };
+    let kind = "evt.forge.issue";
+    let about = About {
+        repo: Some(task.repo.clone()),
+        issue: Some(task.issue),
+        ..About::default()
+    };
+    let anchor = forge
+        .publish(
+            Draft::new(kind, json!({"number": task.issue}))
+                .id("anchor")
+                .about(about.clone()),
+        )
+        .await
+        .unwrap();
+    let first = forge
+        .publish(
+            Draft::new(
+                kind,
+                json!({
+                    "kind": "issue-labelled",
+                    "number": task.issue,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z",
+                    "labels": [],
+                    "names": ["queued"]
+                }),
+            )
+            .id("label")
+            .about(about),
+        )
+        .await
+        .unwrap();
+    let message = hub.read_at(&first.place).await.unwrap().unwrap();
+    let copy = memory.inject("evt.forge.issue.v1", message.encode());
+    assert_eq!(
+        hub.fetch("label").await.unwrap().unwrap().place,
+        first.place
+    );
+    assert!(copy.seq > first.place.seq);
+
+    memory
+        .connect("state")
+        .doc_create(
+            &key(&task),
+            json!({
+                "repo": task.repo, "issue": task.issue,
+                "folded": {"place": copy.seq, "id": "label"},
+                "rows": [
+                    {"place": anchor.place.seq, "id": "anchor", "kind": kind},
+                    {"place": copy.seq, "id": "label", "kind": kind}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+
+    let found = labels(
+        &hub,
+        &task,
+        (anchor.place.seq, "anchor"),
+        (copy.seq, "label"),
+        &History::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, "label");
+    assert_eq!(found[0].at.seq, copy.seq);
+    assert_eq!(found[0].names, ["queued"]);
 }

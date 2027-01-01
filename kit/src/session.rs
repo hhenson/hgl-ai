@@ -95,6 +95,12 @@ impl Process {
         Ok(value)
     }
 
+    /// Return the Darwin unique process ID captured at open after verifying the handle.
+    #[cfg(target_os = "macos")]
+    pub fn start_token(&self) -> io::Result<u64> {
+        self.handle.start_token()
+    }
+
     /// Check the identity after looking up the session by numeric PID.
     pub fn session(&self) -> io::Result<u32> {
         self.read_checked(session_id)
@@ -173,41 +179,66 @@ impl Session {
         let Some(leader) = self.leader.take() else {
             return Ok(());
         };
-        let start = Instant::now();
-        let mut known = HashSet::new();
-        let mut sent = HashMap::new();
-        drain(
-            grace,
-            self.wait,
-            |sig| {
-                if sig != Some(libc::SIGTERM) {
-                    sent.clear();
-                }
-                let mut delivered = Vec::new();
-                let result = census(
-                    leader.pid,
-                    &mut known,
-                    imp::lists(),
-                    |entry, verifying| member(entry, leader.pid, &mut sent, verifying),
-                    || leader.handle.held(leader.pid),
-                    |p| {
-                        if let Some(s) = sig {
-                            p.signal(s)?;
-                            if s == libc::SIGTERM {
-                                delivered.push((p.pid, p));
-                            }
-                        }
-                        Ok(())
-                    },
-                );
-                sent.retain(|pid, _| known.contains(pid));
-                sent.extend(delivered);
-                result
-            },
-            || start.elapsed(),
-            std::thread::sleep,
-        )
+        cleanup_session(leader.pid, grace, self.wait, || {
+            leader.handle.held(leader.pid)
+        })
     }
+
+    /// Drain a private Darwin session whose leader exited before it could
+    /// be pinned. The caller must own the child, know it called setsid and
+    /// keep it unreaped throughout this blocking call, including on retries.
+    /// A zombie no longer reliably answers getsid. Its reserved PID keeps
+    /// another session from taking that SID. The caller reaps after success.
+    #[cfg(target_os = "macos")]
+    pub fn cleanup_unreaped(pid: u32, grace: Duration, wait: Duration) -> io::Result<()> {
+        if pid <= 1 || i32::try_from(pid).is_err() || session_id(0)? == pid {
+            return Err(io::Error::other("expected a separate session leader"));
+        }
+        let held = darwin::reserve(|| imp::child_birth(pid))?;
+        cleanup_session(pid, grace, wait, held)
+    }
+}
+
+fn cleanup_session(
+    sid: u32,
+    grace: Duration,
+    wait: Duration,
+    held: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    let start = Instant::now();
+    let mut known = HashSet::new();
+    let mut sent = HashMap::new();
+    drain(
+        grace,
+        wait,
+        |sig| {
+            if sig != Some(libc::SIGTERM) {
+                sent.clear();
+            }
+            let mut delivered = Vec::new();
+            let result = census(
+                sid,
+                &mut known,
+                imp::lists(),
+                |entry, verifying| member(entry, sid, &mut sent, verifying),
+                &held,
+                |p| {
+                    if let Some(s) = sig {
+                        p.signal(s)?;
+                        if s == libc::SIGTERM {
+                            delivered.push((p.pid, p));
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            sent.retain(|pid, _| known.contains(pid));
+            sent.extend(delivered);
+            result
+        },
+        || start.elapsed(),
+        std::thread::sleep,
+    )
 }
 
 impl Drop for Session {

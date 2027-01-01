@@ -12,6 +12,7 @@ pub mod lan;
 pub mod live;
 pub mod lock;
 pub mod log;
+mod operating;
 pub mod parse;
 pub mod placement;
 pub mod procs;

@@ -49,6 +49,11 @@ group (#2804). `health` shows the times in force. A bad `usage_timeout`,
 updates that file reads the host file again under a lock, so an older value never
 replaces a newer one. `where` copies it into the binding for a confined run.
 
+The adaptor runs without a hub identity and receives no `doc.rules.v2` record.
+Usage checks up to eight new log tails for the signed-in account and keeps up to
+20 unparsed lines per reading, clipped to 240 characters each. The program,
+account selection, login directories and credentials are controlled locally.
+
 `where` prepares and returns `<logins>/<account>/sessions/<binding>` (use
 `where`’s answer rather than assembling the path). `<binding>` is the kit’s
 lowercase binding key (`<kind>.<role-or-name>.<repo>.<issue>.<number>`, or
