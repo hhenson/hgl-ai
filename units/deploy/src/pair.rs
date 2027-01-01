@@ -291,10 +291,10 @@ pub fn mend(seen: &Seen) -> Result<Plan, Refused> {
         Some(Selection::Switching(new)) => (new, true),
     };
     let found = seen.at(new);
-    // `take_over` lets it start at boot before the journal says `switch`. So one that does not
-    // has failed, and the cut came before the journal said so.
-    let off = !found.boots && found.health != Health::Good;
-    if !switching || found.release.is_none() || found.health == Health::Bad || off {
+    // `take_over` lets it start at boot before the journal says `switch`, and only `failed` takes
+    // that away again. So one that does not has failed, and the cut came before the journal said
+    // so. Good health by now does not change that.
+    if !switching || found.release.is_none() || found.health == Health::Bad || !found.boots {
         return Ok(take_back(seen, new));
     }
     let (old, mut plan) = (new.other(), up(found, new).stands_in());

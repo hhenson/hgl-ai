@@ -448,7 +448,7 @@ impl<'a> Pair<'a> {
     }
 
     /// Find out the health of the slot, and the steps that are left. If it is not healthy, those
-    /// for that are done before this fails, with nothing in between that could fail itself.
+    /// for that are done before this fails, with no other look at the pair in between.
     async fn ask(&mut self, ask: &Ask) -> Result<Vec<Step>> {
         let slot = ask.slot;
         let most = self.config.healthy_seconds;
