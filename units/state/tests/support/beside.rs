@@ -1319,7 +1319,9 @@ async fn longer_retention_counts_the_whole_standby_replay() {
 
 #[tokio::test]
 async fn without_a_limit_only_a_standby_that_stands_still_is_given_up() {
+    const PROGRESS: &str = "doc.state.handoff.progress";
     let Pair {
+        faults,
         bus,
         clock,
         c,
@@ -1327,8 +1329,12 @@ async fn without_a_limit_only_a_standby_that_stands_still_is_given_up() {
         old,
         original,
         reading,
-        ..
     } = serving(None, 801).await;
+    // What another standby told before.
+    let progress = json!({"whole":true,"size":1,"phase":9,"done":9});
+    let other = json!({"next":"another","request":"another","progress":progress});
+    c.hub.doc_create(PROGRESS, other.clone()).await.unwrap();
+    let lost = faults.fail_watch(PROGRESS);
     let client = Arc::new(bus.connect("state"));
     let new = tokio::spawn(serve(client, of("new"), None, futures::stream::pending()));
     reading.reached().await;
@@ -1337,7 +1343,19 @@ async fn without_a_limit_only_a_standby_that_stands_still_is_given_up() {
     renewals(&c, &clock, 1).await;
     let told = get(&c, "handoff.progress").await;
     assert_eq!(told["next"], asked.value["next"]);
-    renewals(&c, &clock, 119).await;
+    assert_eq!(told["request"], asked.value["request"]);
+    assert_eq!(told["progress"]["whole"], true);
+    renewals(&c, &clock, 58).await;
+    // None of this is progress: another's word, a round that began again, and the last word
+    // once more as the watch is opened again.
+    let size = told["progress"]["size"].as_u64().unwrap();
+    let mut again = told.clone();
+    again["progress"]["size"] = json!(size + 1);
+    for word in [other, again, told] {
+        overwrite(&c, "handoff.progress", word).await;
+    }
+    lost.send(()).unwrap();
+    renewals(&c, &clock, 61).await;
     first.unbounded_send(()).unwrap();
     deliver(&bus, &c, 802).await;
     assert_eq!(get(&c, "handoff").await, asked.value);
@@ -1345,7 +1363,6 @@ async fn without_a_limit_only_a_standby_that_stands_still_is_given_up() {
     renewals(&c, &clock, 1).await;
     let again = tickets.try_next().await.unwrap().unwrap();
     assert_ne!(again.value["request"], asked.value["request"]);
-    assert_eq!(get(&c, "handoff.progress").await, told);
     deliver(&bus, &c, 803).await;
     assert_eq!(writer(&c).await, original);
     reading.open();
@@ -1378,6 +1395,9 @@ struct Long {
     first: mpsc::UnboundedSender<()>,
     old: tokio::task::JoinHandle<anyhow::Result<()>>,
     counted: Arc<rejection::RejectOnce>,
+    served: Arc<rejection::RejectOnce>,
+    /// The standby's.
+    fold: Projector,
     log: rejection::Log,
 }
 
@@ -1398,12 +1418,13 @@ async fn long(history: u64) -> Long {
     }
     let counted = rejection::RejectOnce::new(Arc::new(bus.connect("state")));
     let log = counted.log();
-    counted.tell_answers("new", log.clone());
+    let next = paced();
+    counted.tell_answers("new", log.clone(), next.clone());
     let served = rejection::RejectOnce::new(c.hub.clone());
-    served.tell_answers("old", log.clone());
+    served.tell_answers("old", log.clone(), next.clone());
     let (first, stop) = mpsc::unbounded();
     let fold = Projector::saving_as("old", 1_000);
-    let old = tokio::spawn(serve(served, fold, None, stop));
+    let old = tokio::spawn(serve(served.clone(), fold, None, stop));
     deliver(&bus, &c, 1).await;
     Long {
         bus,
@@ -1412,6 +1433,8 @@ async fn long(history: u64) -> Long {
         first,
         old,
         counted,
+        served,
+        fold: next,
         log,
     }
 }
@@ -1430,6 +1453,7 @@ async fn the_writer_waits_past_two_hours_for_a_slow_read_that_new_rules_speed_up
         first,
         old,
         counted,
+        fold,
         ..
     } = long(12_000).await;
     let rules = bus.connect("rules");
@@ -1438,7 +1462,6 @@ async fn the_writer_waits_past_two_hours_for_a_slow_read_that_new_rules_speed_up
     let slow = json!({"state":{"beside_reads_per_second":1}});
     let slow = rules.doc_create(name, slow).await.unwrap();
     let began = clock.now();
-    let fold = paced();
     let standby = serve(
         counted.clone(),
         fold.clone(),
@@ -1480,11 +1503,13 @@ async fn a_new_fold_of_a_long_history_leaves_at_most_one_round_to_the_takeover()
         first,
         old,
         counted,
+        served,
+        fold,
         log,
     } = long(HISTORY).await;
     let began = clock.now();
     log.lock().unwrap().clear();
-    let standby = serve(counted.clone(), paced(), None, futures::stream::pending());
+    let standby = serve(counted, fold, None, futures::stream::pending());
     let new = tokio::spawn(passing(clock.clone(), Duration::milliseconds(5), standby));
     // An event and a question come with each second, whatever the two do.
     let (feed, time, arrived) = (bus.clone(), clock.clone(), log.clone());
@@ -1509,7 +1534,8 @@ async fn a_new_fold_of_a_long_history_leaves_at_most_one_round_to_the_takeover()
         }
     });
     let _asked = ask_to_stop(&c, &first).await;
-    // The standby has caught up, and the old one still takes an event before it accepts that.
+    // The standby has caught up, and the old one still takes an event and answers before it
+    // accepts that.
     let ready = bus.gate("put:doc.state.handoff");
     ready.reached().await;
     let accept = bus.gate("put:doc.state.handoff");
@@ -1517,6 +1543,7 @@ async fn a_new_fold_of_a_long_history_leaves_at_most_one_round_to_the_takeover()
     accept.reached().await;
     log.lock().unwrap().push("ready".into());
     deliver(&bus, &c, 3).await;
+    served.answered.notified().await;
     accept.open();
     old.await.unwrap().unwrap();
     // Once an event after the change is in, the new one has answered as the writer too.
@@ -1544,21 +1571,23 @@ async fn a_new_fold_of_a_long_history_leaves_at_most_one_round_to_the_takeover()
     let writes = bus.writes().into_iter().filter(|w| w.name == head);
     let through = writes.filter_map(|w| w.value["through"].as_u64()).next();
     let through = through.expect("a picture saved after the first round");
-    let key = format!("doc.state.event.{:020}", through + 1);
-    let round = log.iter().position(|l| *l == key).unwrap();
+    let round = log.iter().position(|l| *l == "new: saved").unwrap();
     let in_round = arrivals(&log[..round]);
     assert_eq!(places(&log[..round]), (1..=through).collect::<Vec<_>>());
     assert!(in_round >= HISTORY as usize / 1_000, "{in_round}");
 
-    // Either one may take a question, and a standby says that it is one. So the old one
-    // answers as the writer by health, or by a document that has the newest event.
-    let as_writer = |l: &String| l.starts_with("old: history read") || l == "old: task";
-    let last = log.iter().rposition(as_writer);
-    let last = last.expect("an answer of the old one");
+    let last = log.iter().rposition(|l| l.starts_with("old: history read"));
+    let last = last.expect("an answer of the old one as the writer");
     let next = log.iter().position(|l| l.starts_with("new: history read"));
     let next = next.expect("an answer of the new one as the writer");
     let ready = log.iter().position(|l| *l == "ready").unwrap();
     assert!(ready < last && last < next, "{ready} {last} {next}");
-    let between = places(&log[last..next]);
-    assert!(between.len() <= in_round, "{in_round}: {between:?}");
+    // Each answer comes after the count of what the new one has folded by then.
+    let folds = |answer: usize| -> usize {
+        let count = log[answer - 1].strip_prefix("folds ");
+        count.and_then(|n| n.parse().ok()).unwrap()
+    };
+    assert!(folds(last) >= HISTORY as usize, "{}", folds(last));
+    let between = folds(next) - folds(last);
+    assert!((1..=in_round).contains(&between), "{between} of {in_round}");
 }

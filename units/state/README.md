@@ -561,9 +561,11 @@ can make the saved head exceed the hub document limit.
 
 When two versions that support handoff overlap, the second publishes `up` at once.
 Its `picture` check is OK with `standby: reading`. In a round it adds how far the step is,
-what is left, the real rate of the last one to two minutes and the rule, as
+what is left, the real rate of the last minute and the rule, as
 `412000 of 1540000 events read, 1128000 left, 640.0 a second, 30 min to go at that;
-beside_reads_per_second is 1000`. The fold and the save count on their own. It answers health, returns
+beside_reads_per_second is 1000`. The fold and the save count on their own. A hub
+that gives nothing for a minute shows as `0.0 a second`. While the index is listed it says that
+in place of a count. It answers health, returns
 other requests and leaves the event consumer to the writer. It folds the history
 beside the writer. Each round adds what came since the previous one.
 
@@ -588,13 +590,23 @@ the standby can take over at expiry.
 With no registered standby the writer stops as usual. With one it waits up to
 `handoff_seconds` in `[state]` (1 to 86400). Without that setting it waits as long as the
 standby gets on, however slow the hub, the fold or the save (hgl-ai#8079). Each minute the
-standby writes how far it is into `doc.state.handoff.progress`, if it got further. After
-two hours without that the writer gives it up. So it does with a standby of a version that
-writes none. The writer folds and saves meanwhile, so a way back needs no full read.
+standby writes into `doc.state.handoff.progress` how far its round is, for the request that
+it has. The writer gives it up after two hours in which that was no further than before:
 
-**The service manager must allow that wait.** Systemd kills the writer 90 seconds after the
-stop, also with nobody ready, unless its service has a longer `TimeoutStopSec`. Until
-hgl-ai#8528 a pair that `hgl-ai install pair` wrote has none for state.
+- Within a round, a later step is further, and so is a higher count in the same step.
+- A later round is further if it has fewer events to read than each one before.
+- A round that begins again is not, until it is past where the last one was. A change from
+  the later events to the whole history counts as a beginning once for each request.
+
+So rounds that never catch up end the wait too. It also ends two hours after the stop for a
+standby of a version that writes no progress. The writer folds and saves meanwhile, so a way
+back needs no full read.
+
+**Roll no pair before hgl-ai#8528 is installed on its host.** The service manager must allow
+that wait. Systemd kills the writer 90 seconds after the stop, also with nobody ready, unless
+its service has a longer `TimeoutStopSec`. A pair that `hgl-ai install pair` wrote before has
+none for state. Check on the host first that the writer serves on after a refused handoff,
+and that the standby serves after one that it took.
 
 If the standby dies or misses the deadline, the writer keeps serving. Start a
 replacement if needed and send SIGTERM again. An earlier reply cannot release the writer. A standby told

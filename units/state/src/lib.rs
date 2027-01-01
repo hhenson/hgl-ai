@@ -1048,6 +1048,7 @@ impl Picture {
     }
     // False means earlier evidence invalidated an indexed NOTE event.
     async fn fold(&mut self, hub: &dyn Hub, e: &mut Event<'_>, reading: &Reading) -> Result<bool> {
+        reading.fold_one();
         if self.ids.contains_key(&e.msg.env.id) {
             self.through = e.msg.place.seq;
             return Ok(true);
@@ -2121,6 +2122,11 @@ impl Projector {
         let inner = Arc::get_mut(&mut self.0).expect("a new projector is not shared");
         inner.reading.policy.picture_bytes = bytes;
         self
+    }
+
+    /// How many events this instance has folded. One that it folds again counts again.
+    pub fn folds(&self) -> u64 {
+        self.0.reading.folds()
     }
 
     /// As [`Projector::saving_every`], for a build whose fold is named `fold`.

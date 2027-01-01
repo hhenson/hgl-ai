@@ -9,30 +9,76 @@ use hgl_ai_kit::{
     Answer, Check, Clock, Deliveries, Doc, Draft, EventStep, Hub, Message, NoteInbox, Place,
     Revision, Revisions, Seat, SendReceipt, StreamState, Time, hub::EVENTS, hub::Result,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::{
+    cmp::Reverse,
+    collections::VecDeque,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 use tokio::sync::watch;
 
 /// The check of `health.v1` that says how far the reading is.
 const CHECK: &str = "picture";
 
-/// How far the counted step in work is, and since when.
+/// The rate that health tells is that of this time before the question.
+const WINDOW: Duration = Duration::minutes(1);
+/// How far apart the states are that are kept for it.
+const APART: Duration = Duration::seconds(5);
+
+/// How far the counted step in work is.
 struct Far {
     what: String,
     done: usize,
     total: usize,
-    /// The step at two times, a minute or more apart once it has run that long. The rate
-    /// counts from the first, so it is that of the last one to two minutes.
-    marks: [(Time, usize); 2],
+    /// When `done` last changed.
+    moved: Time,
+    /// Earlier states, the oldest first: one from before the window, and those in it.
+    before: VecDeque<(Time, usize)>,
 }
 impl Far {
+    fn new(what: &str, done: usize, total: usize, now: Time) -> Self {
+        Self {
+            what: what.into(),
+            done,
+            total,
+            moved: now,
+            before: [(now, done)].into(),
+        }
+    }
+    fn go(&mut self, done: usize, now: Time) {
+        if done == self.done {
+            return;
+        }
+        let last = self.before.back().map_or(self.moved, |(at, _)| *at);
+        if self.moved > last && (self.moved - last >= APART || now - self.moved >= APART) {
+            self.before.push_back((self.moved, self.done));
+        }
+        while self
+            .before
+            .get(1)
+            .is_some_and(|(at, _)| *at <= now - WINDOW)
+        {
+            self.before.pop_front();
+        }
+        (self.done, self.moved) = (done, now);
+    }
+    /// None: it has only begun.
+    fn rate(&self, now: Time) -> Option<f64> {
+        if self.moved <= now - WINDOW {
+            return Some(0.0);
+        }
+        let old = self.before.iter().rev();
+        let mut old = old.skip_while(|(at, _)| *at > now - WINDOW);
+        let (at, done) = old.next().or(self.before.front())?;
+        // Nothing was done for some time after a state that is older than this.
+        let seconds = (now - *at).min(WINDOW + APART).as_seconds_f64();
+        (seconds >= 1.0).then(|| (self.done - done) as f64 / seconds)
+    }
     fn told(&self, now: Time) -> String {
-        let (since, before) = self.marks[0];
         let left = self.total.saturating_sub(self.done);
-        let seconds = (now - since).as_seconds_f64();
         let mut told = format!("{} of {} {}, {left} left", self.done, self.total, self.what);
-        if seconds >= 1.0 {
-            let rate = (self.done - before) as f64 / seconds;
+        if let Some(rate) = self.rate(now) {
             told += &format!(", {rate:.1} a second");
             if rate > 0.0 {
                 let minutes = (left as f64 / rate / 60.0).ceil();
@@ -40,6 +86,44 @@ impl Far {
             }
         }
         told
+    }
+}
+
+/// How far a round beside the writer is, for the writer that waits for it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Progress {
+    /// It reads the whole history, and not only what came since the last round.
+    whole: bool,
+    /// How many events it reads.
+    size: u64,
+    /// How many counted steps of it have begun, and how far the last one is.
+    phase: u64,
+    done: u64,
+}
+
+/// The furthest that the writer was told for one request. A round of fewer events than each
+/// before is further, as the standby comes closer; then a later step is, then a higher count.
+/// So a round that begins again, or one after the other of the same size, is not, and the
+/// wait ends. The one change from later events to the whole history is no step back.
+#[derive(Default)]
+pub(super) struct Furthest {
+    whole: Option<Progress>,
+    later: Option<Progress>,
+}
+impl Furthest {
+    /// Whether `told` is further.
+    pub fn take(&mut self, told: Progress) -> bool {
+        let best = if told.whole {
+            &mut self.whole
+        } else {
+            &mut self.later
+        };
+        let key = |p: &Progress| (Reverse(p.size), p.phase, p.done);
+        let further = best.as_ref().is_none_or(|best| key(&told) > key(best));
+        if further {
+            *best = Some(told);
+        }
+        further
     }
 }
 
@@ -67,40 +151,47 @@ struct Now {
     clock: Option<Arc<dyn Clock>>,
     /// Of the round beside the writer that is in work.
     far: Option<Far>,
+    /// How many events that round reads, once it has listed them.
+    size: Option<u64>,
+    /// How many counted steps of it have begun.
+    phase: u64,
+    /// How many events were folded since the process began, each time that one was.
+    folds: u64,
     /// When the next entry's turn is. It outlasts a round, so that short ones do not
     /// each begin with a read at once.
     turn: Option<Time>,
 }
 
 impl Now {
+    /// A round begins, or begins again with the whole history.
+    fn anew(&mut self) {
+        (self.far, self.size, self.phase) = (None, None, 0);
+        self.step = "the index is listed".into();
+    }
     fn count(&mut self, what: &str, done: usize, total: usize) {
         self.step = format!("{done} of {total} {what}");
         let Some(clock) = self.clock.as_ref().filter(|_| self.beside) else {
             return;
         };
-        let mark = (clock.now(), done);
+        let now = clock.now();
         match &mut self.far {
             Some(far) if far.what == what && far.done <= done => {
-                (far.done, far.total) = (done, total);
-                if mark.0 - far.marks[1].0 >= Duration::minutes(1) {
-                    far.marks = [far.marks[1], mark];
-                }
+                far.total = total;
+                far.go(done, now);
             }
             far => {
-                *far = Some(Far {
-                    what: what.into(),
-                    done,
-                    total,
-                    marks: [mark; 2],
-                });
+                *far = Some(Far::new(what, done, total, now));
+                self.phase += 1;
             }
         }
     }
     /// With the real rate beside the one allowed, so that a slow hub shows (hgl-ai#8079).
     fn standby_told(&self) -> String {
         let mut told = "standby: reading".to_owned();
-        if let (Some(far), Some(clock)) = (&self.far, &self.clock) {
-            told += &format!(", {}", far.told(clock.now()));
+        if self.beside {
+            let far = self.far.as_ref().zip(self.clock.as_ref());
+            let far = far.map_or_else(|| self.step.clone(), |(far, c)| far.told(c.now()));
+            told += &format!(", {far}");
             if let Some(pace) = self.pace {
                 told += &format!("; beside_reads_per_second is {}", pace.0);
             }
@@ -180,7 +271,8 @@ impl Reading {
     /// The entries are read beside the writer, at the pace of the setting. Until the drop.
     pub fn beside(&self) -> Beside<'_> {
         let mut now = self.now();
-        (now.beside, now.far) = (true, None);
+        now.beside = true;
+        now.anew();
         drop(now);
         Beside(self)
     }
@@ -240,7 +332,7 @@ impl Reading {
         let mut now = self.now();
         now.whole = Some(format!("for {cause}: {why}"));
         now.from.clear();
-        now.step = "the index is listed".into();
+        now.anew();
     }
     pub fn folded(&self) {
         self.now().whole = None;
@@ -248,8 +340,26 @@ impl Reading {
     pub fn pace(&self, pace: BesideReads) {
         self.now().pace = Some(pace);
     }
-    pub fn progress(&self) -> String {
-        self.now().step.clone()
+    /// None: no round is in work, or it has not listed its events yet.
+    pub fn progress(&self) -> Option<Progress> {
+        let now = self.now();
+        let size = now.size.filter(|_| now.beside)?;
+        Some(Progress {
+            whole: now.whole.is_some(),
+            size,
+            phase: now.phase,
+            done: now.far.as_ref().map_or(0, |far| far.done as u64),
+        })
+    }
+    /// So many events are to be read. The first listing of a round tells its size.
+    pub fn listed(&self, events: usize) {
+        self.now().size.get_or_insert(events as u64);
+    }
+    pub fn fold_one(&self) {
+        self.now().folds += 1;
+    }
+    pub fn folds(&self) -> u64 {
+        self.now().folds
     }
     pub fn busy(&self) -> bool {
         self.now().busy
@@ -583,7 +693,8 @@ mod tests {
         reading.begin(Arc::new(clock.clone()), true);
         reading.pace(BesideReads::default());
         let beside = reading.beside();
-        assert_eq!(told(), "standby: reading");
+        let listing = "standby: reading, the index is listed; beside_reads_per_second is 1000";
+        assert_eq!(told(), listing);
         // A quick minute, then a hub that gives a tenth of what the rule allows.
         for (done, seconds) in [(0, 60), (60_000, 60), (66_000, 60), (72_000, 0)] {
             reading.step("events read", done, 100_000).await;
@@ -594,13 +705,44 @@ mod tests {
             "standby: reading, 72000 of 100000 events read, 28000 left, 100.0 a second, \
              5 min to go at that; beside_reads_per_second is 1000"
         );
-        // One that gives nothing more shows too.
-        clock.advance(Duration::minutes(9));
-        assert!(told().contains(" 10.0 a second"), "{}", told());
+        // One that gives nothing more shows within a minute, and so does a new start.
+        clock.advance(Duration::minutes(1));
+        assert!(told().contains(" left, 0.0 a second;"), "{}", told());
+        clock.advance(Duration::minutes(8));
+        reading.step("events read", 78_500, 100_000).await;
+        assert!(told().contains(" 100.0 a second"), "{}", told());
         reading.step("events folded", 0, 100_000).await;
         assert!(told().contains("100000 left;"), "{}", told());
+        reading.whole("a skip came", None);
+        assert_eq!(told(), listing);
         drop(beside);
         assert_eq!(told(), "standby: reading");
+    }
+
+    #[test]
+    fn only_a_standby_that_comes_closer_is_further() {
+        let mut furthest = Furthest::default();
+        let mut take = |whole, size, phase, done| {
+            furthest.take(Progress {
+                whole,
+                size,
+                phase,
+                done,
+            })
+        };
+        assert!(take(false, 90, 1, 5));
+        assert!(take(true, 1_000, 1, 0));
+        assert!(take(true, 1_000, 1, 700));
+        assert!(take(true, 1_000, 2, 3));
+        // It begins again, and is further only once it is past where it was.
+        assert!(!take(true, 1_001, 1, 900));
+        assert!(!take(true, 1_000, 2, 3));
+        assert!(take(true, 1_000, 2, 4));
+        // Rounds that come no closer, and one that does.
+        assert!(take(false, 50, 1, 0));
+        assert!(!take(false, 50, 1, 0));
+        assert!(!take(false, 60, 4, 60));
+        assert!(take(false, 49, 1, 0));
     }
 
     #[derive(Default)]

@@ -5,6 +5,7 @@ use hgl_ai_kit::{
     Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Revision, Revisions,
     Seat, SendReceipt, Time, hub::Result,
 };
+use hgl_ai_state::Projector;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
@@ -22,12 +23,15 @@ pub struct RejectOnce {
     answer: Mutex<Option<(String, Arc<Held>)>>,
     consumer: Mutex<Option<(String, Arc<Held>)>>,
     requests: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    watch: Mutex<Option<(String, tokio::sync::oneshot::Receiver<()>)>>,
     always: Mutex<Option<String>>,
     part: Mutex<Option<(usize, bool)>>,
     /// The next write of this document is made, and its answer lost.
     unanswered: Mutex<Option<String>>,
-    /// Who answers here, and the log that is told of it.
-    answers: Mutex<Option<(&'static str, Log)>>,
+    /// Who answers here, the log that is told of it, and whose folds are counted there.
+    answers: Mutex<Option<(&'static str, Log, Projector)>>,
+    /// Wakes those that wait for the next answer that is told.
+    pub answered: tokio::sync::Notify,
 }
 
 /// A call that is held until it is let go.
@@ -47,6 +51,7 @@ impl RejectOnce {
             consumer: Mutex::default(),
             requests: Mutex::default(),
             write: Mutex::default(),
+            watch: Mutex::default(),
             text: Mutex::default(),
             read: Mutex::default(),
             answer: Mutex::default(),
@@ -54,6 +59,7 @@ impl RejectOnce {
             part: Mutex::default(),
             unanswered: Mutex::default(),
             answers: Mutex::default(),
+            answered: tokio::sync::Notify::new(),
         })
     }
 
@@ -62,10 +68,11 @@ impl RejectOnce {
         self.reads.clone()
     }
 
-    /// Write into `log` each health answer of this connection, as `name: DETAIL`, and each
-    /// task's document that it brings up to date, as `name: task`.
-    pub fn tell_answers(&self, name: &'static str, log: Log) {
-        *self.answers.lock().unwrap() = Some((name, log));
+    /// Write into `log` each health answer of this connection, as `name: DETAIL`, after
+    /// `folds N` with how many events `of` has folded by then. And each picture that it has
+    /// saved, as `name: saved`.
+    pub fn tell_answers(&self, name: &'static str, log: Log, of: Projector) {
+        *self.answers.lock().unwrap() = Some((name, log, of));
     }
 
     /// Inject an error into the next request stream on signal.
@@ -73,6 +80,22 @@ impl RejectOnce {
         let (send, receive) = tokio::sync::oneshot::channel();
         *self.requests.lock().unwrap() = Some(receive);
         send
+    }
+
+    /// The next watch of the document `name` fails on signal.
+    pub fn fail_watch(&self, name: &str) -> tokio::sync::oneshot::Sender<()> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        *self.watch.lock().unwrap() = Some((name.into(), receive));
+        send
+    }
+
+    fn told_saved(&self, name: &str, saving: bool) {
+        if name.starts_with("doc.state.picture.head.")
+            && !saving
+            && let Some((who, log, _)) = &*self.answers.lock().unwrap()
+        {
+            log.lock().unwrap().push(format!("{who}: saved"));
+        }
     }
 
     pub fn hold_consumer(&self, durable: &str) -> Arc<Held> {
@@ -230,12 +253,15 @@ impl Hub for RejectOnce {
         self.hub.pass(request, host).await
     }
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        if let Some((name, log)) = &*self.answers.lock().unwrap() {
+        if let Some((name, log, of)) = &*self.answers.lock().unwrap() {
             let checks = body["value"]["checks"].as_array().into_iter().flatten();
             let picture = checks.filter(|check| check["name"] == "picture");
             let told =
                 picture.map(|check| format!("{name}: {}", check["detail"].as_str().unwrap()));
-            log.lock().unwrap().extend(told);
+            let mut log = log.lock().unwrap();
+            log.push(format!("folds {}", of.folds()));
+            log.extend(told);
+            self.answered.notify_waiters();
         }
         self.hub.answer(request, body).await
     }
@@ -272,7 +298,11 @@ impl Hub for RejectOnce {
         }
         let fails = if empties { None } else { self.fails(name) };
         if fails != Some(false) {
+            let saving = value["saving"] == true;
             let made = self.hub.doc_create(name, value).await;
+            if made.is_ok() {
+                self.told_saved(name, saving);
+            }
             self.wait(&self.answer, name).await;
             let lost = self.unanswered.lock().unwrap().take_if(|of| of == name);
             if fails.is_none() && lost.is_none() {
@@ -292,12 +322,9 @@ impl Hub for RejectOnce {
         if fails == Some(false) {
             return Err(HubError::Invalid(format!("no answer for {name}")));
         }
+        let saving = value["saving"] == true;
         let made = self.hub.doc_update(name, value, revision).await?;
-        if name.starts_with("doc.state.task.")
-            && let Some((who, log)) = &*self.answers.lock().unwrap()
-        {
-            log.lock().unwrap().push(format!("{who}: task"));
-        }
+        self.told_saved(name, saving);
         if fails.is_some() {
             return Err(HubError::Invalid(format!("no answer for {name}")));
         }
@@ -316,7 +343,16 @@ impl Hub for RejectOnce {
         self.hub.doc_delete(name, revision).await
     }
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-        self.hub.doc_watch(name).await
+        let changes = self.hub.doc_watch(name).await?;
+        let cut = self.watch.lock().unwrap().take_if(|(of, _)| of == name);
+        let Some((_, signal)) = cut else {
+            return Ok(changes);
+        };
+        let failure = futures::stream::once(async move {
+            signal.await.unwrap();
+            Err(HubError::Invalid("lost watch".into()))
+        });
+        Ok(futures::stream::select(changes, failure).boxed())
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.reads.lock().unwrap().push(format!("list:{prefix}"));

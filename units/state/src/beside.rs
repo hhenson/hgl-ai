@@ -94,9 +94,9 @@ impl Projector {
         Ok(round)
     }
 
-    /// How far the reading is, as health counts it. It reads the rules again, so a round
+    /// How far the round in work is. It reads the rules again, so a round
     /// that goes on has their pace from now on.
-    pub(super) async fn progress(&self, hub: &dyn Hub) -> String {
+    pub(super) async fn progress(&self, hub: &dyn Hub) -> Option<reading::Progress> {
         self.limits(hub, true).await.progress()
     }
 
