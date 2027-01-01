@@ -19,7 +19,7 @@ use crate::disk::{self, HostTree};
 use crate::fleet_health::{self, HealthLimits};
 use crate::heartbeat::{self, Deadline, HEARTBEAT_KEY};
 use crate::ledger::{self, Ledger};
-use crate::readers::{self, Observations, Placements};
+use crate::readers::{self, Observations};
 use crate::rules::{RULES_KEY, Rules};
 use crate::schema;
 use crate::stall::Stall;
@@ -63,7 +63,6 @@ impl Picture {
 
 async fn read_picture(
     hub: &dyn Hub,
-    placements: &Placements,
     cache: &mut state::Cache,
     live: bool,
     now: DateTime<Utc>,
@@ -81,7 +80,7 @@ async fn read_picture(
         .unknown
         .index_rounds(&picture.tasks, &picture.seats, now, limits.round_end_owed);
     picture.readers = if limits.reader_stopped.is_some() {
-        readers::read(hub, placements).await
+        readers::read(hub, &rules.watcher.placements).await
     } else {
         Observations::default()
     };
@@ -207,16 +206,9 @@ pub fn evaluate_picture(picture: &Picture, ledger: &mut Ledger, now: DateTime<Ut
 
 /// Read-only evaluation for `hgl-ai watcher check`: publishes nothing and writes no ledger.
 pub async fn check_once(hub: &dyn Hub) -> Result<(Vec<Stall>, Picture), HubError> {
-    check_once_with_placements(hub, &Placements::new()).await
-}
-
-pub async fn check_once_with_placements(
-    hub: &dyn Hub,
-    placements: &Placements,
-) -> Result<(Vec<Stall>, Picture), HubError> {
     let now = hub.clock().now();
     let mut cache = state::Cache::default();
-    read_picture(hub, placements, &mut cache, false, now).await?;
+    read_picture(hub, &mut cache, false, now).await?;
     let picture = cache.picture;
     let (mut ledger, _) = ledger::load(hub).await?;
     let stalls = evaluate_picture(&picture, &mut ledger, now);
@@ -261,7 +253,6 @@ pub async fn read_doc(hub: Arc<dyn Hub>, name: String) -> Result<(), String> {
 /// The watcher [`Unit`] implementation.
 struct Watcher {
     state: tokio::sync::Mutex<state::Cache>,
-    placements: Placements,
     /// Held for each round on the ledger: a tick's, and the deadline's.
     round: Arc<tokio::sync::Mutex<()>>,
     _deadline: Deadline,
@@ -296,7 +287,7 @@ impl Watcher {
             return Ok(());
         }
         let mut cache = self.state.lock().await;
-        read_picture(hub, &self.placements, &mut cache, true, now).await?;
+        read_picture(hub, &mut cache, true, now).await?;
         let picture = &cache.picture;
         let before_meta = (
             ledger.first_seen.clone(),
@@ -324,40 +315,25 @@ impl Watcher {
 
 /// The watcher's own health checks, of the service and of `hgl-ai watcher health`.
 pub async fn health_checks(hub: &dyn Hub) -> Vec<Check> {
-    health_checks_with_placements(hub, Some(&Placements::new())).await
-}
-
-pub async fn health_checks_with_placements(
-    hub: &dyn Hub,
-    placements: Option<&Placements>,
-) -> Vec<Check> {
     let mut cache = state::Cache::default();
     cache.refresh(hub, false).await;
-    health(hub, placements, &cache.picture).await
+    health(hub, &cache.picture).await
 }
 
-async fn health(hub: &dyn Hub, placements: Option<&Placements>, picture: &Picture) -> Vec<Check> {
+async fn health(hub: &dyn Hub, picture: &Picture) -> Vec<Check> {
     let mut out = Vec::new();
     match hub.doc_get(RULES_KEY).await {
         Ok(Some(doc)) => match Rules::from_value(&doc.value) {
             Ok(rules) => {
                 out.push(Check::ok("rules", "doc.rules.rules loaded"));
-                if rules.limits().reader_stopped.is_some() {
-                    match placements {
-                        Some(placements) if readers::placements_missing(placements) => {
-                            out.push(Check::fail(
-                                "reader-placements",
-                                readers::MISSING_PLACEMENTS,
-                                "configure expected readers in [watcher.placements] in the host file",
-                            ));
-                        }
-                        None => out.push(Check::warn(
-                            "reader-placements",
-                            "placement inventory is unavailable through the relay",
-                            "supply the Watcher host file with --host-file",
-                        )),
-                        Some(_) => {}
-                    }
+                if rules.limits().reader_stopped.is_some()
+                    && readers::placements_missing(&rules.watcher.placements)
+                {
+                    out.push(Check::fail(
+                        "reader-placements",
+                        readers::MISSING_PLACEMENTS,
+                        "set watcher.placements in doc.rules.rules",
+                    ));
                 }
             }
             Err(why) => out.push(Check::warn("rules", why, "see hgl-ai rules show")),
@@ -402,7 +378,7 @@ async fn health(hub: &dyn Hub, placements: Option<&Placements>, picture: &Pictur
 impl Unit for Watcher {
     async fn checks(&self, ctx: &Ctx) -> Vec<Check> {
         let cache = self.state.lock().await;
-        health(ctx.hub.as_ref(), Some(&self.placements), &cache.picture).await
+        health(ctx.hub.as_ref(), &cache.picture).await
     }
 
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
@@ -425,17 +401,9 @@ impl Unit for Watcher {
 
 /// Start the watcher service on `hub`.
 pub async fn start(hub: Arc<dyn Hub>) -> hgl_ai_kit::hub::Result<Running> {
-    start_with_placements(hub, Placements::new()).await
-}
-
-pub async fn start_with_placements(
-    hub: Arc<dyn Hub>,
-    placements: Placements,
-) -> hgl_ai_kit::hub::Result<Running> {
     let round = Arc::new(tokio::sync::Mutex::new(()));
     let watcher = Watcher {
         state: Default::default(),
-        placements,
         _deadline: heartbeat::keep(hub.clone(), round.clone()),
         round,
     };

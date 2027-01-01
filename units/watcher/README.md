@@ -38,24 +38,36 @@ heartbeat, the limit counts from when the watcher first missed it, also for a ti
 `watcher check`.
 This is a time-out inside a part and no timed job (hgl-ai#999, Q3, option a).
 
+## Operating rules
+
+`watcher.largest` caps each disk list in `watcher check` at five entries by
+default. `watcher.reopen_after` sets the heartbeat watch's delay after an error.
+The delay defaults to 30 seconds. During a rules read failure it uses the last
+validated value it saw.
+`watcher.wait` sets the answer deadline of each new `watcher override` request
+and defaults to 300 seconds. The command reads rules with its operator
+connection, which already has document read access. The rules do not authorize
+override requests. Removing a setting from valid rules restores its default.
+
 ## Stopped event readers
 
 Deploy State (#7003) and Notifier (#7004) with v4 support before setting
 `stall_limits.reader_stopped` in `doc.rules.v2`. That setting enables the check.
 Owner notifications also require a matching Notifier urgent rule.
 
-In the Watcher host file, list the expected placements by host and unit. Each
-value is the service's hub identity.
+Set `watcher.placements` in `doc.rules.v2` by host and unit. Each value is the
+service's hub identity. Move any existing host-file placements into rules when
+upgrading. The default inventory is empty.
 
-```toml
-[watcher.placements.host-a]
-state = "state"
-builder = "builder.host-a"
+```json
+{"watcher": {"placements": {"host-a": {"state": "state", "builder": "builder.host-a"}}}}
 ```
 
 Watcher checks the standard EVT durable for each listed service whose deployment
-report records it as installed. Update the placements and restart Watcher when
-retiring a host or service. A backlog starts aging on the first scan that sees it.
+report records it as installed. Ticks, health and `watcher check` read the current
+inventory. The inventory controls observations only. Deployment, credentials and
+broker permissions stay under their existing controls.
+A backlog starts aging on the first scan that sees it.
 If a report or reader observation is unavailable, Watcher keeps that reader's
 previous wait and continues the other checks.
 Health fails if the rule is enabled and the placement inventory is empty.
@@ -76,7 +88,7 @@ gives one event. An instance whose write is overtaken starts its round again at 
 ledger as it is then, and is not stuck. What one leaves owed the other sends, under the same
 id.
 
-Both need a program that knows the outbox (below), and the same `[watcher.placements]`. The
+Both need a program that knows the outbox (below). The
 restart at once needs a program with hgl-ai#7298 on both. An older one that is overtaken is
 stuck on its tick, or does not watch the heartbeat, for 30 seconds, and then goes on.
 

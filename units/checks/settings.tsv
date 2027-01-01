@@ -2421,13 +2421,9 @@ usage	seat.MODEL_CHARS	128	constant	no	move: operating limit #7631	usage/seat:MO
 usage	seat_days	92	service	no	move: service policy #7631	usage/program:Settings
 usage	spent_retry_s	30	service	no	move: delivery and watch retry interval #7631	usage/program:Settings
 usage	way.WAIT	Duration::minutes(5)	constant	no	move: operating limit #7631	usage/way:WAIT
-watcher	disk.LARGEST	5	constant	no	move: operating limit #7632	watcher/disk:LARGEST
-watcher	heartbeat.REOPEN_AFTER	TimeDelta::seconds(30)	constant	no	move: operating limit #7632	watcher/heartbeat:REOPEN_AFTER
 watcher	hub	common hub table	service	file	hub: command connection	watcher/main:Reader
 watcher	hub	required	service	no	hub: bootstrap address and credential	watcher/main:Settings
 watcher	ledger.DOC_ROOM	MAX_DOC_BYTES - 128	constant	no	rights: input or resource ceiling	watcher/ledger:DOC_ROOM
-watcher	placements	empty	service	file	move: service policy #7632	watcher/main:Reader
-watcher	placements	empty	service	no	move: service policy #7632	watcher/main:Settings
 watcher	stall_limits	seed table	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits
 watcher	stall_limits.backlog_max_age	20m	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.backlog_max_age
 watcher	stall_limits.bound_after_task	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.bound_after_task
@@ -2465,4 +2461,3 @@ watcher	stall_limits.turns_at_limit	absent	rules	yes	rules: doc.rules.v2	doc.rul
 watcher	stall_limits.turns_at_limit_period	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.turns_at_limit_period
 watcher	stall_limits.unbound_work	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.unbound_work
 watcher	stall_limits.version_drift	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.version_drift
-watcher	way.WAIT	Duration::minutes(5)	constant	no	move: operating limit #7632	watcher/way:WAIT

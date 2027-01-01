@@ -18,13 +18,10 @@ use tokio::task::JoinHandle;
 
 use crate::checks::{SCHEDULER_MISSING, SCHEDULER_STALE, check_scheduler_stale};
 use crate::ledger;
-use crate::rules::{RULES_KEY, Rules};
+use crate::rules::{RULES_KEY, Rules, WatcherRules};
 use crate::schema;
 
 pub const HEARTBEAT_KEY: &str = "doc.scheduler.heartbeat";
-
-/// The wait before the watches are opened again after an error of the hub.
-const REOPEN_AFTER: TimeDelta = TimeDelta::seconds(30);
 
 /// The running deadline. It ends when this is dropped.
 pub(crate) struct Deadline(JoinHandle<()>);
@@ -39,10 +36,23 @@ impl Drop for Deadline {
 pub(crate) fn keep(hub: Arc<dyn Hub>, round: Arc<Mutex<()>>) -> Deadline {
     Deadline(tokio::spawn(async move {
         let clock = hub.clock();
+        let mut reopen_after = WatcherRules::default().reopen_after;
         loop {
-            let Err(e) = follow(hub.as_ref(), &round).await;
+            let Err(e) = follow(hub.as_ref(), &round, &mut reopen_after).await;
             tracing::warn!("the scheduler's heartbeat is watched again after: {e}");
-            clock.until(clock.now() + REOPEN_AFTER).await;
+            // The watch may have failed to open, or ended before seeing a rules revision.
+            match hub.doc_get(RULES_KEY).await {
+                Ok(Some(doc)) => {
+                    if let Ok(rules) = Rules::from_value(&doc.value) {
+                        reopen_after = rules.watcher.reopen_after;
+                    }
+                }
+                Ok(None) => reopen_after = WatcherRules::default().reopen_after,
+                Err(_) => {}
+            }
+            clock
+                .until(clock.now() + TimeDelta::seconds(reopen_after.into()))
+                .await;
         }
     }))
 }
@@ -57,7 +67,11 @@ pub(crate) async fn read(hub: &dyn Hub) -> Result<Option<Value>, HubError> {
 
 /// Check at once, on each revision of the heartbeat or the rules, and when the heartbeat
 /// passes its limit. Ends only with an error.
-async fn follow(hub: &dyn Hub, round: &Mutex<()>) -> Result<Infallible, HubError> {
+async fn follow(
+    hub: &dyn Hub,
+    round: &Mutex<()>,
+    reopen_after: &mut u32,
+) -> Result<Infallible, HubError> {
     let mut beats = hub.doc_watch(HEARTBEAT_KEY).await?;
     let mut rules = hub.doc_watch(RULES_KEY).await?;
     let clock = hub.clock();
@@ -65,7 +79,7 @@ async fn follow(hub: &dyn Hub, round: &Mutex<()>) -> Result<Infallible, HubError
         let due = {
             let _round = round.lock().await;
             loop {
-                match check(hub).await {
+                match check(hub, reopen_after).await {
                     // Another instance wrote the ledger first: again, from what it wrote.
                     Err(HubError::Conflict { .. }) => continue,
                     done => break done?,
@@ -97,15 +111,16 @@ fn written(next: Option<Result<Doc, HubError>>) -> Result<(), HubError> {
 
 /// Publish what is still owed, then report or clear `scheduler_stale` alone. Gives the time
 /// at which the heartbeat passes its limit, if it is not written before.
-async fn check(hub: &dyn Hub) -> Result<Option<Time>, HubError> {
+async fn check(hub: &dyn Hub, reopen_after: &mut u32) -> Result<Option<Time>, HubError> {
     // What is owed needs no rules.
     let (mut ledger, revision) = ledger::open(hub).await?;
     let Some(rules) = hub.doc_get(RULES_KEY).await? else {
+        *reopen_after = WatcherRules::default().reopen_after;
         return Ok(None);
     };
-    let limits = Rules::from_value(&rules.value)
-        .map_err(HubError::Invalid)?
-        .limits();
+    let rules = Rules::from_value(&rules.value).map_err(HubError::Invalid)?;
+    *reopen_after = rules.watcher.reopen_after;
+    let limits = rules.limits();
     let now = hub.clock().now();
     let heartbeat = read(hub).await?;
     let before = ledger.first_seen.clone();
@@ -184,7 +199,7 @@ mod tests {
         mem.connect("rules")
             .doc_create(
                 RULES_KEY,
-                json!({ "stall_limits": { "scheduler_stale": "2m" } }),
+                json!({ "stall_limits": { "scheduler_stale": "2m" }, "watcher": { "reopen_after": 10 } }),
             )
             .await
             .unwrap();
@@ -198,7 +213,7 @@ mod tests {
         checked.reached().await;
         mem.remake_stream("KV_doc_scheduler");
         checked.open();
-        let reopened = start + REOPEN_AFTER;
+        let reopened = start + TimeDelta::seconds(10);
         waited.wait_for(|t| *t == Some(reopened)).await.unwrap();
 
         scheduler.doc_create(HEARTBEAT_KEY, beat).await.unwrap();

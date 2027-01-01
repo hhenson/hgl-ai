@@ -7,7 +7,7 @@ use chrono::TimeDelta;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::schema;
+use crate::{readers::Placements, schema};
 
 /// The single rules document key (`doc.rules.rules`).
 pub const RULES_KEY: &str = "doc.rules.rules";
@@ -21,6 +21,8 @@ pub fn parse_duration(raw: &str) -> Option<TimeDelta> {
 pub struct Rules {
     #[serde(default)]
     pub stall_limits: StallLimitsRaw,
+    #[serde(default)]
+    pub watcher: WatcherRules,
     #[serde(default)]
     pub lander: LanderRules,
     #[serde(default)]
@@ -45,6 +47,27 @@ pub struct Rules {
     pub mix: Vec<MixRow>,
     #[serde(default)]
     pub seat: Vec<SeatRule>,
+}
+
+/// Effective operating settings for the watcher.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct WatcherRules {
+    pub placements: Placements,
+    pub largest: u32,
+    pub reopen_after: u32,
+    pub wait: u32,
+}
+
+impl Default for WatcherRules {
+    fn default() -> Self {
+        Self {
+            placements: Placements::new(),
+            largest: 5,
+            reopen_after: 30,
+            wait: 300,
+        }
+    }
 }
 
 impl Rules {
