@@ -557,6 +557,31 @@ If it stopped before the notes are sent, the author would get neither a new try 
 Until it stops, it asks nothing once the bridge no longer lists the ask.
 If it asks again before the note is admitted, the bridge refuses that note, since a later attempt is in force, and the new attempt sends its own.
 
+## Steps that an author names
+
+An author's `iterate` build with `worktree_trigger` `manual` runs the steps that it names and
+those that they and its named tests need. The operator's runs exactly the named ones
+(`req.builder.run.v2`, hgl-ai#7868).
+
+These settings of `builder` in `doc.rules.v2` are maps by host, then repository:
+
+| Setting | Value | Without an entry |
+| --- | --- | --- |
+| `author_steps` | the steps an implementor may name, among those that main runs | each step that main runs |
+| `author_step_slots` | builds with named steps at a time, within `test_slots` | `test_slots` alone |
+| `cargo_incremental` | a boolean | false |
+| `rust_seed_gib` | 0 to 4096 | 0, no seed |
+
+For example, where `test-programs` needs `generate` and `generate` needs `fmt`, the list
+`["test-programs"]` lets an author name the first alone, and all three run.
+
+`req.rules.set.v3` and `evt.rules.changed.v3` take a host of 32 characters with a repository
+of 100 for each. The schema cannot bound the keys of a map, so Rules has to check both names,
+also in a write of the whole section. Until Rules splits HOST.REPO for a setting, it refuses the
+edit of one pair. A builder from before a setting ignores it and names it as unknown in
+`doc.builder.resources.v1`. Deploy the readers of `evt.rules.changed.v3` before Rules sends
+it, and the builder before a setting is made.
+
 ## Checking landing rules
 
 For edits requiring comparison under `doc.rules.v2` (`lander`, #7605),

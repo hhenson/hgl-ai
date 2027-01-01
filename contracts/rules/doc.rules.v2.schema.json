@@ -1201,6 +1201,38 @@
             "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 4294967295}
           }
         },
+        "author_steps": {
+          "type": "object",
+          "description": "Added (hgl-ai#7868): the steps of `recipe.toml` that an implementor may name in `steps` of its `manual` `iterate` build, by host then repository, for every unit of the repository. Set builder.author_steps.HOST.REPO. Missing: each step that main runs, which is one whose `on` has `main` or is absent. A list narrows that and never adds to it: a listed step that main does not run stays refused. An empty list allows none. The steps that a named step or test needs run without being listed, where main runs them. A build without `manual`, the steps of `tests.toml`, other roles and the operator's builds are not limited by it. Read when the build is accepted.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {"type": "array", "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}}
+          }
+        },
+        "author_step_slots": {
+          "type": "object",
+          "description": "Added (hgl-ai#7868): how many of the iterate builds in `test_slots` may at a time be an implementor's with named steps (`manual`), by host then repository. Set builder.author_step_slots.HOST.REPO. Missing: `test_slots` alone limits them. Each such build takes a place of `test_slots` too, so a larger number adds none. Zero holds new starts. Running builds finish.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+          }
+        },
+        "cargo_incremental": {
+          "type": "object",
+          "description": "Added (hgl-ai#8272): whether the builder's Cargo steps compile incrementally (`CARGO_INCREMENTAL`), by host then repository. Set builder.cargo_incremental.HOST.REPO. Missing: false. A build that runs keeps what it started with.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {"type": "boolean"}
+          }
+        },
+        "rust_seed_gib": {
+          "type": "object",
+          "description": "Added (hgl-ai#8272): the most space in GiB for the Rust build seed that the builder keeps, by host then repository. Set builder.rust_seed_gib.HOST.REPO. Missing or zero: no seed is kept or used. A build that runs keeps what it started with.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 4096}
+          }
+        },
         "step_jobs": {
           "type": "object",
           "description": "Default CPU ceiling per step by host. Defaults to 8 and is clamped to the execution host.",
