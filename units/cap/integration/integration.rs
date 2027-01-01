@@ -37,7 +37,7 @@ fn cap(args: &[&str]) -> Command {
 /// a step that was admitted. The cases of the admission itself skip themselves there.
 #[cfg(target_os = "linux")]
 fn in_step(mut cmd: Command) -> Command {
-    if hgl_ai_cap::admission::confined() {
+    if hgl_ai_cap::host::confined() {
         cmd.env(hgl_ai_cap::POOLED_ENV, "1");
     }
     cmd
@@ -3758,7 +3758,7 @@ fn a_sandboxed_command_inherits_no_descriptor_its_caller_left_open() {
 /// Whether this test is in a cap's sandbox, where a cap takes no share of the host.
 #[cfg(target_os = "linux")]
 fn confined() -> bool {
-    let confined = hgl_ai_cap::admission::confined();
+    let confined = hgl_ai_cap::host::confined();
     if confined {
         eprintln!("skipped: this test is in a cap's sandbox, which can take no share");
     }
@@ -4249,7 +4249,7 @@ fn a_cap_inside_a_sandboxed_run_falls_back() {
     ];
     // Without a slice the outer cap does not hold this one's share, and the sandbox lets it
     // take none. In a sandbox both are in the step that runs this test.
-    let confined = hgl_ai_cap::admission::confined();
+    let confined = hgl_ai_cap::host::confined();
     let loose = !confined && method() == "rlimit";
     let mut cmd = cap(&args);
     if !confined {
