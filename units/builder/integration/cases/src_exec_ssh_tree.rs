@@ -1,6 +1,7 @@
 #[cfg(all(test, feature = "integration"))]
 #[test]
 fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tree() {
+    use crate::exec::Lines;
     use serde_json::{Value, json};
     use std::fs;
     let tmp = tempfile::tempdir().unwrap();
@@ -90,6 +91,44 @@ fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tre
         slot: true,
     };
     ssh.prepare_tree(&ws.build, &ws.tmp).unwrap();
+    // One remote command reads many lines, and one asks for many changes (hgl-ai#8061).
+    let read = |args: &[&str], lines: Lines<'_>| {
+        let out = ssh.git_input(&ws.src, args, lines).unwrap();
+        (out.ok, out.stdout)
+    };
+    let objects = format!("{commit}\n{empty}");
+    let types = read(
+        &["cat-file", "--batch-check=%(objecttype)"],
+        Lines::Read(&objects),
+    );
+    assert_eq!(types, (true, "commit\ntree\n".into()));
+    let each = format!("-t {commit}\n-t {empty}\n");
+    let types = read(&["cat-file"], Lines::Each(&each));
+    assert_eq!(types, (true, "commit\ntree\n".into()));
+    // One that fails is the end.
+    let each = format!("-t {commit}\n-t missing\n-t {empty}\n");
+    let types = read(&["cat-file"], Lines::Each(&each));
+    assert_eq!(types, (false, "commit\n".into()));
+    let change = |path: &str| json!({"base":{},"tree":{path:"after"}});
+    let changes = format!("{}\n{}\n", change("kit/a"), change("units/b/a"));
+    let asked = ssh.checks_each(&checks, &changes).unwrap();
+    assert!(asked.ok);
+    assert_eq!(
+        asked.stdout,
+        "{\"areas\":[\"kit\"],\"findings\":[]}\n\u{0}0\u{0}\
+         {\"areas\":[\"units/b\"],\"findings\":[]}\n\u{0}0\u{0}"
+    );
+    // A request of the largest size arrives as it is, also before another one.
+    let size = remote.join("size");
+    crate::program::executable(&size, "#!/bin/sh\nwc -c | tr -d ' '\n");
+    let most = hgl_ai_kit::command::MAX_REQUEST_BYTES;
+    let empty_change = change("").to_string().len();
+    let largest = change(&"a".repeat(most - empty_change)).to_string();
+    let asked = ssh
+        .checks_each(size.to_str().unwrap(), &format!("{largest}\n{{}}\n"))
+        .unwrap();
+    assert!(asked.ok);
+    assert_eq!(asked.stdout, format!("{most}\n\00\02\n\00\0"));
     // What a step left in the Cargo home goes, and no link of it is followed.
     let (home, kept) = (dir.join("build/cargo-home"), remote.join("kept"));
     let renew = || {

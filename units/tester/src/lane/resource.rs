@@ -163,7 +163,7 @@ impl Pieces<'_> {
         };
         let mut resolved = BTreeMap::<_, Outcome<(String, Arc<ResourceDir>)>>::new();
         for (step, how) in plan.rows {
-            if how.is_skipped() {
+            if how.is_skipped() || how.carried {
                 continue;
             }
             for need in step.needs() {

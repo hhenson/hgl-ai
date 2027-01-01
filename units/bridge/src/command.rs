@@ -7,7 +7,7 @@ use kit::{
     Answer, Override, State,
     command::{Done, Usage, WithValue},
     hub::is_id,
-    way::{SKIP, UNSKIP},
+    way::{Record, SKIP, Side, UNSKIP},
 };
 use ways::{DELIVER, DROP, MOVE, READY, SEAT_RENEW, TREE_REMOVE, TREE_SET_BRANCH, TURNS};
 
@@ -212,6 +212,16 @@ fn renewal(doc: Option<kit::Doc>, id: &str) -> Value {
     row.cloned().unwrap_or_default()
 }
 
+/// The row that the record of a renewal has, inline or in parts. Null: none can be read.
+async fn recorded(hub: &dyn Hub, record: Value) -> Value {
+    let Ok(record) = serde_json::from_value::<Record>(record) else {
+        return Value::Null;
+    };
+    let after = record.value(hub, "bridge", Side::After).await;
+    let after = after.ok().flatten().unwrap_or_default();
+    after["renewed"].clone()
+}
+
 impl Order {
     /// Send it as `hub`'s identity, which has to be the operator's.
     pub async fn send(&self, hub: &dyn Hub, tuning: &tuning::InForce) -> Result<Done> {
@@ -249,11 +259,12 @@ impl Order {
                         text += &format!("  {}\n", line.as_str().unwrap_or_default());
                     }
                     value["set_aside"] = json!(bindings::list(&doc.value, "set_aside"));
-                    let mut row = doc.value["after"]["renewed"].clone();
+                    let mut row = recorded(hub, doc.value).await;
                     if row.is_null()
                         && let Some(seat) = named.or_else(|| Seat::from_key(&item).ok())
                     {
-                        // Too large for the record: the seat's document has it.
+                        // An older bridge left a large one out, or it cannot be read:
+                        // the seat's document may have it.
                         let key = seat::document(&seat::key(&seat)?);
                         row = renewal(hub.doc_get(&key).await.ok().flatten(), &id);
                     }

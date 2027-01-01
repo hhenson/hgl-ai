@@ -560,8 +560,8 @@ that, or `command_health_seconds` well below it.
   fails. After a move from `units`, the version observed counts once the agent has
   forgotten its own (Host boundary, above).
 
-A command of the kit does not state its commit yet: its `health` has no `running_commit`,
-only that of a service on the hub has. Until it does, it cannot be observed.
+A command of the kit states the commit of a stamped build in its JSON `health`. One built
+without a stamp, or before the kit did so, cannot be observed.
 
 ### Deploy itself
 

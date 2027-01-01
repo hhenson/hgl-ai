@@ -416,3 +416,64 @@ async fn a_release_context_past_record_kib_is_shortened_and_show_reads_it_whole(
     assert_eq!(reply.state, State::Done, "{reply:?}");
     assert_eq!(fleet.thread(Q).await["state"], "closed");
 }
+
+/// What the schema lets through and the contract leaves to its reader: each is refused, and
+/// opens no thread.
+#[tokio::test]
+async fn an_ask_that_the_reader_checks_refuse_opens_no_thread() {
+    let unread = "no known_bugs";
+    let no_override = "something missing and no override";
+    let nothing_missing = "an override and nothing missing";
+    let cases = [
+        ("bugs-not-read", "missing", Some(json!([])), unread),
+        ("bugs-not-read", "override", None, no_override),
+        ("ask-with-something-missing", "override", None, no_override),
+        (
+            "ask-with-something-missing",
+            "missing",
+            None,
+            nothing_missing,
+        ),
+        (
+            "ask-with-something-missing",
+            "missing",
+            Some(json!([])),
+            nothing_missing,
+        ),
+        ("ask", "override", Some(json!("o-1")), nothing_missing),
+    ];
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    for (n, (name, field, value, part)) in cases.into_iter().enumerate() {
+        let mut body = example(name);
+        let release = body["release"].as_object_mut().unwrap();
+        match value {
+            Some(value) => release.insert(field.into(), value),
+            None => release.remove(field),
+        };
+        let asked = fleet.release_says(&mut up, &format!("ask-{n}"), body).await;
+        let why = why(asked);
+        assert!(why.contains(part), "{name} {field}: {why}");
+    }
+    // None of them took the thread's id. Nothing missing may also be said by an empty list.
+    let mut body = example("ask");
+    body["release"]["missing"] = json!([]);
+    let asked = fleet.release_says(&mut up, "ask-good", body).await;
+    assert_eq!(asked, Handled::Done);
+    assert_eq!(fleet.thread(Q).await["state"], "open");
+}
+
+#[tokio::test]
+async fn a_withdraw_with_a_part_of_an_ask_is_refused() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.release_asked().await;
+    let open = fleet.thread(Q).await;
+    for field in ["options", "release"] {
+        let mut body = example("withdraw");
+        body[field] = example("ask")[field].clone();
+        let id = format!("w-{field}");
+        let why = why(fleet.release_says(&mut up, &id, body).await);
+        assert!(why.contains(&format!("has no {field}")), "{why}");
+    }
+    assert_eq!(fleet.thread(Q).await, open);
+}

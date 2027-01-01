@@ -18,7 +18,7 @@ impl Preparer {
         let mut unread = met.clone();
         let changes = run.changes.iter();
         let changes: Vec<_> = changes.map(|c| (c.pr, c.commit.as_str())).collect();
-        unread.join(reviews::unread(self.hub.as_ref(), repo, &changes).await?);
+        unread.join(reviews::unread(&self.rows(repo).await?, &changes).await?);
         let renew = unread.rows.iter();
         let renew = renew.map(|(key, at)| format!("`{}`", way::renewing(repo, name_of(key), *at)));
         let renew = renew.collect::<Vec<_>>().join(", ");
