@@ -7,7 +7,7 @@ const PR: u64 = 40;
 impl Fixture {
     /// The turn that the bridge's `ready` override starts at HEAD: the contract's example,
     /// for this fixture's task.
-    fn overrides(&self) -> Value {
+    pub fn overrides(&self) -> Value {
         let mut j =
             contract("roles/cmd.roles.turn.v3.examples/ok/ready-override.json")["request"].take();
         for part in ["seat", "target", "override"] {
@@ -16,7 +16,7 @@ impl Fixture {
         j["override"]["head"] = json!(self.head());
         j
     }
-    fn pull(&self, head: &str) {
+    pub fn pull(&self, head: &str) {
         let name = format!("refs/pull/{PR}/head");
         self.git
             .run(&self.forge, ["update-ref", &name, head])

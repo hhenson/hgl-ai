@@ -108,7 +108,8 @@ fn a_recovery_replaces_only_the_claim_of_the_owed_turn() {
         &["make"],
         json!({"task":task(),"user":turn("review"),"at":head}),
     );
-    f.err(&["make"], recovery(), "in-use");
+    // A reader has a tree of its own, and holds up no writer.
+    assert_eq!(dir(&f.ok(&["make"], recovery())), tree);
 }
 
 #[test]

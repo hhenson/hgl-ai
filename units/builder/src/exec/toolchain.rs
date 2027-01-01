@@ -206,7 +206,7 @@ fn name_ok(s: &str) -> bool {
 /// What one rustup invocation did.
 pub(crate) struct Ran {
     pub ok: bool,
-    /// Its output, bounded.
+    /// What a query wrote to stdout, bounded. Empty for an install.
     pub text: String,
 }
 
@@ -496,11 +496,11 @@ fn rustc_release(e: &Ensure<'_>, cancel: &Cancel) -> Result<String, String> {
     let readable: Vec<&Path> = readable.iter().map(PathBuf::as_path).collect();
     let log = e.log_dir.join(RUSTC_LOG);
     let failed = |why: &str| format!("the rustc on the builder's PATH {why} (log: {RUSTC_LOG})");
-    let r = e
+    let (r, text) = e
         .launcher
         .start("toolchain", &[e.root], &readable)
         .map_err(|e| failed(&format!("could not be recorded: {e}")))?
-        .run_piped(
+        .run_query(
             &cmd,
             CapSpec::new(8 << 30).with_time(QUERY_TIME),
             &log,
@@ -515,7 +515,7 @@ fn rustc_release(e: &Ensure<'_>, cancel: &Cancel) -> Result<String, String> {
     if r.exit != Some(0) || r.limit.is_some() {
         return Err(failed("does not run"));
     }
-    parse_release(&read_log(&log)).ok_or_else(|| failed("names no release"))
+    parse_release(&text).ok_or_else(|| failed("names no release"))
 }
 
 /// The release in the output of `rustc -vV`: a bounded run of version characters.
@@ -584,11 +584,8 @@ impl RustupRun<'_> {
         ];
         let mut cmd = crate::cache::fetch_env::command(program, self.cwd, &vars);
         cmd.args(args);
-        let time = if matches!(label, "install" | "default" | "seed" | "seed-copy") {
-            INSTALL_TIME
-        } else {
-            QUERY_TIME
-        };
+        let installs = matches!(label, "install" | "default" | "seed" | "seed-copy");
+        let time = if installs { INSTALL_TIME } else { QUERY_TIME };
         let log = self.log_dir.join(format!("rustup-{label}.log"));
         // What the installer writes: the rustup home (its lock is inside a lane's own).
         // The profile grants no home, so name where the program is: rustup is a link or
@@ -603,7 +600,12 @@ impl RustupRun<'_> {
             .launcher
             .start("toolchain", &[self.rustup_home, self.cwd], &readable)
             .map_err(|e| format!("rustup {label}: recording it: {e}"))?;
-        let r = launch.run_piped(&cmd, CapSpec::new(8 << 30).with_time(time), &log, cancel);
+        let spec = CapSpec::new(8 << 30).with_time(time);
+        let (r, text) = if installs {
+            (launch.run_piped(&cmd, spec, &log, cancel), String::new())
+        } else {
+            launch.run_query(&cmd, spec, &log, cancel)
+        };
         if let Some(e) = r.error {
             return Err(format!("rustup {label}: {e}"));
         }
@@ -611,7 +613,6 @@ impl RustupRun<'_> {
             return Err("stopped".into());
         }
         let ok = r.exit == Some(0) && r.limit.is_none();
-        let text = read_log(&log);
         if !ok && label == "install" {
             tracing::warn!(log = %log.display(), "a toolchain's install failed");
         }
@@ -850,15 +851,6 @@ fn remove_tree(parent: &Path, name: &str) -> Result<(), String> {
         Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
         Err(e) => Err(failed(&e)),
     }
-}
-
-fn read_log(log: &Path) -> String {
-    use std::io::Read as _;
-    let mut out = Vec::new();
-    if let Ok(f) = std::fs::File::open(log) {
-        let _ = f.take(1 << 20).read_to_end(&mut out);
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The install lock, waited for at most [`LOCK_WAIT`] and not past a stop.

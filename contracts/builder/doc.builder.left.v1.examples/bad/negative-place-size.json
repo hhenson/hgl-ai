@@ -1,0 +1,50 @@
+{
+  "host": "lab1",
+  "owner": 7,
+  "looked_at": "20261231T100000Z",
+  "count": 2,
+  "size_bytes": 1048576,
+  "unmeasured": 1,
+  "oldest": "20261229T130924Z",
+  "reasons": {
+    "no build has on record that the place was opened before the end": 2
+  },
+  "places": [
+    {
+      "place": "lab1=demo=12",
+      "repo": "demo",
+      "issue": 12,
+      "reason": "no build has on record that the place was opened before the end",
+      "since": "20261229T130924Z",
+      "created_at": "20261228T090000Z",
+      "life": 0,
+      "size_bytes": 1048576,
+      "measured_at": "20261231T095959Z",
+      "in_use": false,
+      "trees": [
+        "lab1=demo=12 20261228T090000Z"
+      ],
+      "opening": null,
+      "ask": "left-0123456789abcdef0123456789abcdef",
+      "hold": null
+    },
+    {
+      "place": "lab1=demo=13",
+      "repo": "demo",
+      "issue": 13,
+      "reason": "no build has on record that the place was opened before the end",
+      "since": "20261230T120000Z",
+      "created_at": "20261229T090000Z",
+      "life": null,
+      "size_bytes": -1,
+      "measured_at": null,
+      "in_use": false,
+      "trees": [
+        "lab1=demo=13 20261229T090000Z"
+      ],
+      "opening": null,
+      "ask": null,
+      "hold": "State does not have its task as closed"
+    }
+  ]
+}

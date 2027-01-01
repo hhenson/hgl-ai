@@ -49,6 +49,19 @@ impl Table {
     }
 }
 
+/// Of `[bridge]` the host alone, for a command.
+#[derive(Deserialize)]
+struct Named {
+    host: Option<String>,
+}
+
+/// The host that `[bridge]` names. What else is in the table, or is missing or wrong there,
+/// does not matter to a command.
+pub(super) fn local_host(file: Result<PathBuf>) -> Option<String> {
+    let named = kit::settings::load_from::<Named>(&file.ok()?, "bridge");
+    named.ok()?.host
+}
+
 /// The whole of `[bridge]`, of one parse, with its figures apart for the kit's reader.
 #[derive(Deserialize)]
 #[serde(try_from = "toml::Table")]
@@ -110,14 +123,37 @@ pub(super) fn number(value: &Value, key: &str, max: u32) -> Result<Option<u32>> 
 }
 
 fn figures(local: Tuning, rules: &Value, host: &str) -> Result<Tuning> {
-    Ok(local.with_overrides(|key| match key {
-        // The operator command reads its own wait. Parked readers keep the
-        // inactivity threshold configured when they were opened.
-        "override_wait_s" | "note_reader_idle_s" => None,
-        _ => rules["bridge"][key][host]
+    Ok(local.with_overrides(|key| {
+        rules["bridge"][key][host]
             .as_u64()
-            .and_then(|value| u32::try_from(value).ok()),
+            .and_then(|value| u32::try_from(value).ok())
     })?)
+}
+
+/// The figures of a command, with the live wait of its `host`. A way out has to go on, so
+/// rules that cannot be read leave the file's wait.
+pub(super) async fn with_live_wait(hub: &dyn Hub, host: Option<&str>, file: InForce) -> InForce {
+    let Some(host) = host else { return file };
+    let live = async {
+        let rules = hub.doc_get(RULES).await?;
+        let rules = rules.map_or(Value::Null, |doc| doc.value);
+        let key = "override_wait_s";
+        number(&rules["bridge"][key][host], key, u32::MAX)
+    };
+    match live.await {
+        Ok(Some(override_wait_s)) => {
+            let tuning = Tuning {
+                override_wait_s,
+                ..file.0
+            };
+            (tuning, None)
+        }
+        Ok(None) => file,
+        Err(error) => {
+            tracing::warn!("the wait of the live rules is not used: {error:#}");
+            file
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -300,6 +336,8 @@ impl Bridge {
             }
         }
         let local = *local;
+        let renewal_pace = local.usage_every_s.max(local.usage_min_s);
+        self.accounts.set_renewal_pace(renewal_pace);
         if let Some(file) = &self.opts.file
             && let Ok(count) = load::configured_volume_count(file)
         {
@@ -341,6 +379,15 @@ impl Bridge {
         self.opts.logins = merged;
         self.accounts.set_stamps(stamps);
         self.accounts.refresh_programs(&self.opts);
+        let tuning = &self.state.tuning;
+        if tuning.usage_every_s.max(tuning.usage_min_s) > renewal_pace
+            && self.opts.logins.values().any(accounts::renews_by_file)
+        {
+            issues.push(format!(
+                "bridge rules: the usage interval is over the host file's, by which seat-claude \
+                 renews: claude logins are read at least every {renewal_pace} s"
+            ));
+        }
         if !loaded.errors.is_empty() {
             let joined = loaded.errors.join("; ");
             tracing::warn!("login files: {joined}");
@@ -527,10 +574,11 @@ pub(crate) mod tests {
             assert_eq!(bridge.opts.tuning.quiet_beats, beats);
             assert_eq!(bridge.shown.limits().note_readers_per_minute, per_minute);
             assert_eq!(bridge.state.tuning.load_volumes, volume_limit);
-            assert_eq!(
-                bridge.state.tuning.note_reader_idle_s,
-                Tuning::default().note_reader_idle_s
-            );
+            let idle = match revision {
+                1 | 2 => 2419200,
+                _ => Tuning::default().note_reader_idle_s,
+            };
+            assert_eq!(bridge.opts.tuning.note_reader_idle_s, idle);
             let line = bridge.shown.check().line();
             assert!(line.starts_with(health), "{line}");
         }
@@ -608,6 +656,28 @@ pub(crate) mod tests {
             let (tuning, wrong) = read();
             assert_eq!(tuning, Tuning::default());
             assert!(wrong.unwrap().contains("bridge"), "{bad}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_command_waits_as_the_live_rules_of_its_host_say() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let hub = p.connect("operator");
+        let file = (
+            Tuning {
+                override_wait_s: 40,
+                ..Default::default()
+            },
+            Some("it is bad".to_owned()),
+        );
+        let wait = async |host| with_live_wait(&*hub, host, file.clone()).await;
+        assert_eq!(wait(Some("one")).await, file);
+        let rules = json!({"bridge": {"override_wait_s": {"one": 20, "bad": 0}}});
+        p.connect("rules").doc_create(RULES, rules).await.unwrap();
+        let (tuning, wrong) = wait(Some("one")).await;
+        assert_eq!((tuning.override_wait_s, wrong), (20, None));
+        for other in [Some("two"), Some("bad"), None] {
+            assert_eq!(wait(other).await, file, "{other:?}");
         }
     }
 

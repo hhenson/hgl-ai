@@ -1,6 +1,6 @@
 //! The watcher service: reads `doc.rules.v2`, `doc.scheduler.heartbeat.v1`, and
 //! `doc.state.*` on each tick and publishes `evt.watcher.stall` via its durable ledger.
-//! Each live tick catches up the held state prefixes independently.
+//! Turn ends use the same ledger and are evaluated as they arrive.
 
 mod state;
 
@@ -23,6 +23,7 @@ use crate::readers::{self, Observations, Placements};
 use crate::rules::{RULES_KEY, Rules};
 use crate::schema;
 use crate::stall::Stall;
+use crate::turns;
 
 pub const TICK_KIND: &str = "evt.scheduler.tick";
 const HOST_PREFIX: &str = "doc.state.host.";
@@ -286,14 +287,15 @@ struct Watcher {
 }
 
 impl Watcher {
-    async fn run_tick(&self, ctx: &Ctx, body: &Value) -> Result<(), HubError> {
+    async fn run_tick(&self, ctx: &Ctx, msg: &Message) -> Result<(), HubError> {
         let _guard = self.round.lock().await;
+        let body = &msg.body;
         let hub = ctx.hub.as_ref();
         let now = hub.clock().now();
         let schedule = body["schedule"].as_str().unwrap_or("");
         let due_stamp = body["due"].as_str().unwrap_or("");
         let (mut ledger, revision) = ledger::open(hub).await?;
-        let mut meta_changed = false;
+        let mut meta_changed = turns::seed(hub, &mut ledger, &msg.place).await?;
         if !schedule.is_empty() && !due_stamp.is_empty() {
             let prev = ledger.schedules.get(schedule).map(String::as_str);
             if prev.is_none_or(|p| p < due_stamp) {
@@ -333,7 +335,11 @@ impl Watcher {
             &stalls,
             now,
             force_save,
-            |key| picture.unknown.reconciles(key) && picture.readers.reconciles(key),
+            |key| {
+                !key.starts_with(turns::PREFIX)
+                    && picture.unknown.reconciles(key)
+                    && picture.readers.reconciles(key)
+            },
         )
         .await?;
         Ok(())
@@ -427,14 +433,28 @@ impl Unit for Watcher {
     }
 
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
-        if msg.env.kind != TICK_KIND {
-            return Handled::Refused(format!("{} is not read here", msg.env.kind));
-        }
-        if msg.env.v != 1 || !schema::accepts("evt.scheduler.tick.v1", &msg.body) {
-            return Handled::Refused("not evt.scheduler.tick.v1".into());
+        let contract = match (msg.env.kind.as_str(), msg.env.v) {
+            (TICK_KIND, 1) => "evt.scheduler.tick.v1",
+            (turns::KIND, 2) => "evt.bridge.turn.v2",
+            (turns::KIND, 3) => "evt.bridge.turn.v3",
+            _ => {
+                return Handled::Refused(format!(
+                    "{}.v{} is not read here",
+                    msg.env.kind, msg.env.v
+                ));
+            }
+        };
+        if !schema::accepts(contract, &msg.body) {
+            return Handled::Refused(format!("not {contract}"));
         }
         loop {
-            return match self.run_tick(ctx, &msg.body).await {
+            let result = if msg.env.kind == turns::KIND {
+                let _guard = self.round.lock().await;
+                turns::record(ctx.hub.as_ref(), msg).await
+            } else {
+                self.run_tick(ctx, msg).await
+            };
+            return match result {
                 Ok(()) => Handled::Done,
                 // Another instance wrote the ledger first: again, from what it wrote.
                 Err(HubError::Conflict { .. }) => continue,
@@ -461,7 +481,7 @@ pub async fn start_with_placements(
         round,
     };
     Service::new("watcher", env!("CARGO_PKG_VERSION"), hub)
-        .consume(&[TICK_KIND])
+        .consume(&[TICK_KIND, turns::KIND])
         .start(watcher)
         .await
 }
