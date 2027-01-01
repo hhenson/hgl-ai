@@ -3,7 +3,7 @@
 //! the review evidence and what was known of main at its place.
 use super::*;
 use crate::lander::{Review, Signoff, What};
-use hgl_ai_kit::EventStep;
+use hgl_ai_kit::{EventStep, StreamState};
 use std::num::NonZeroUsize;
 
 /// Places read in one batch. It bounds the memory of a long look ahead: the hub is
@@ -61,13 +61,14 @@ impl Handling<'_> {
         }
         let trigger = status.at.seq;
         let task = row.map(|r| &r.task);
+        let ahead = self.tuning.get().history_reads;
         let act_now = status.denial || status.retier;
         let later = self
             .kept
             .statuses
             .lock()
             .await
-            .later(hub, status, task)
+            .later(hub, status, task, ahead)
             .await?;
         // A later check can stop before judging the tier, review or signoff.
         // Act on this task's new requirements even then.
@@ -92,12 +93,24 @@ impl Handling<'_> {
     }
 }
 
+/// Whether EVT holds every place from its first to its last. Where it has a hole, a
+/// batch asks for its places one after the other. The look ahead then asks for many at once.
+async fn whole(hub: &dyn Hub, filter: &[String], state: &StreamState) -> Result<bool> {
+    let (start, last) = (Place::new(EVENTS, 0), Place::new(EVENTS, state.last));
+    let gone = match hub.event_next(filter, &start, &last).await? {
+        EventStep::Gap { last, .. } => last.seq,
+        _ => 0,
+    };
+    Ok(state.last - gone == state.messages)
+}
+
 impl Statuses {
     async fn later(
         &mut self,
         hub: &dyn Hub,
         Status { key, at, .. }: Status,
         task: Option<&Task>,
+        ahead: usize,
     ) -> Result<bool> {
         let Some(created) = at.origin.and_then(Origin::created) else {
             return Ok(false);
@@ -115,8 +128,18 @@ impl Statuses {
         let filter = ["evt.lander.status".to_owned()];
         let last = Place::new(EVENTS, state.last);
         let mut after = Place::new(EVENTS, self.through.max(at.seq));
+        let whole = after.seq < last.seq && whole(hub, &filter, &state).await?;
         while after.seq < last.seq {
-            let steps = hub.event_batch(&filter, &after, &last, BATCH).await?;
+            let steps = if whole {
+                hub.event_batch(&filter, &after, &last, BATCH).await?
+            } else {
+                let end = last.seq.min(after.seq + BATCH.get() as u64);
+                futures::stream::iter(after.seq..end)
+                    .map(|before| crate::evt::step_at(hub, &filter[0], before + 1))
+                    .buffered(ahead)
+                    .try_collect()
+                    .await?
+            };
             let Some(place) = steps.last().and_then(EventStep::place) else {
                 break;
             };

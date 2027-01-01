@@ -1625,32 +1625,62 @@ fn status_reads(calls: &[String]) -> (usize, usize) {
     )
 }
 
+/// Two statuses of one pull request with 1,000 other events between them.
+async fn far_apart(p: &Player) -> [Message; 2] {
+    let mut first = status(1000, MAIN);
+    inject(p, &mut first);
+    for n in 0..1000 {
+        let mut other = ready(2000 + n, HEAD, Some(41));
+        other.env.id = format!("between-{n}");
+        inject(p, &mut other);
+    }
+    let mut last = status(4000, NEXT);
+    last.env.id = "later-status".into();
+    inject(p, &mut last);
+    assert_eq!(last.place.seq, first.place.seq + 1001);
+    [first, last]
+}
+
 #[tokio::test]
 async fn the_look_for_a_later_status_does_not_ask_for_each_event_between() {
     let (p, _, ctx, _answering) = answered().await;
     let d = service();
-    let mut first = status(1000, MAIN);
-    inject(&p, &mut first);
-    for n in 0..1000 {
-        let mut other = ready(2000 + n, HEAD, Some(41));
-        other.env.id = format!("between-{n}");
-        inject(&p, &mut other);
-    }
-    let mut last = status(4000, NEXT);
-    last.env.id = "later-status".into();
-    inject(&p, &mut last);
-    assert_eq!(last.place.seq, first.place.seq + 1001);
-
+    let [first, last] = far_apart(&p).await;
     let (counting, calls) = altered::counted(&ctx);
     assert_eq!(d.handle(&counting, &first).await, Handled::Done);
     let seen = std::mem::take(&mut *calls.lock().unwrap());
-    assert_eq!(status_reads(&seen), (1, 0));
+    // The single one tells where EVT begins, and so that it has no hole.
+    assert_eq!(status_reads(&seen), (1, 1));
     // The later one was found: it was looked up by its ID.
     assert!(seen.iter().any(|c| c == "fetch later-status"), "{seen:?}");
 
     // Nothing is after that one, so nothing is asked for.
     assert_eq!(d.handle(&counting, &last).await, Handled::Done);
     assert_eq!(status_reads(&calls.lock().unwrap()), (0, 0));
+}
+
+#[tokio::test]
+async fn the_look_for_a_later_status_reads_places_at_once_where_evt_has_a_hole() {
+    let (p, _, ctx, _answering) = answered().await;
+    // The one before it stays, so this is no end that has aged out.
+    let [mut kept, mut lost] = [899, 900].map(|seq| ready(seq, HEAD, Some(41)));
+    inject(&p, &mut kept);
+    inject(&p, &mut lost);
+    let [first, _] = far_apart(&p).await;
+    p.hub.remove(&lost.place);
+
+    let altered = altered::Altered::new(&ctx);
+    let (calls, steps) = (altered.calls.clone(), altered.steps.clone());
+    let mut holed = ctx.clone();
+    holed.hub = Arc::new(altered);
+    assert_eq!(service().handle(&holed, &first).await, Handled::Done);
+    let seen = calls.lock().unwrap();
+    assert_eq!(status_reads(&seen), (0, 1 + 1001));
+    assert!(seen.iter().any(|c| c == "fetch later-status"), "{seen:?}");
+    assert_eq!(
+        steps.lock().unwrap().1,
+        hgl_ai_coordinator::Tuning::default().history_reads
+    );
 }
 
 #[tokio::test]

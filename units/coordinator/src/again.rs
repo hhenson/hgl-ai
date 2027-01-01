@@ -110,10 +110,14 @@ impl Later {
     }
 }
 
+/// The place in [`Asks::quiet`] of a time that an earlier version kept for all
+/// repositories. No repository has this name.
+const ALL: &str = "";
+
 #[derive(Default, PartialEq, Serialize, Deserialize)]
 struct Asks {
     /// No ask of this repository goes out before this time. An earlier version kept one
-    /// time for all, in `quiet_until`. That is not read: it is over within one retry.
+    /// time for all, in `quiet_until`. Land asks drop it, and reruns still wait for it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     quiet: BTreeMap<String, Time>,
     #[serde(default)]
@@ -169,7 +173,16 @@ impl Asks {
     async fn read(list: &List, hub: &dyn Hub) -> Result<(Self, Option<Revision>)> {
         Ok(match hub.doc_get(list.doc).await? {
             Some(d) if d.is_deleted() => (Self::default(), Some(d.revision)),
-            Some(d) => (serde_json::from_value(d.value)?, Some(d.revision)),
+            Some(mut d) => {
+                let old = d.value.get_mut("quiet_until").map(serde_json::Value::take);
+                let mut asks: Self = serde_json::from_value(d.value)?;
+                if let Some(old) = old
+                    && list.rule == RUN.rule
+                {
+                    asks.quiet.insert(ALL.into(), serde_json::from_value(old)?);
+                }
+                (asks, Some(d.revision))
+            }
             None => (Self::default(), None),
         })
     }
@@ -490,6 +503,8 @@ async fn update(list: &List, hub: &dyn Hub, edit: impl Fn(&mut Asks)) -> Result<
         if asks == before {
             return Ok(());
         }
+        let now = hub.clock().now();
+        asks.quiet.retain(|_, until| *until > now);
         let value = serde_json::to_value(&asks)?;
         let written = match revision {
             Some(r) => hub.doc_update(list.doc, value, r).await,
@@ -664,6 +679,33 @@ async fn a_silent_ask_holds_back_its_own_repository_alone() {
     for (repo, until) in [(Some("demo"), None), (Some("other"), Some(next))] {
         assert_eq!(quiet(&LAND, &hub, repo).await.unwrap(), until, "{repo:?}");
     }
+
+    // A time that is over goes with the next change of the list.
+    set(&LAND, &hub, &silent, 3, None).await.unwrap();
+    let kept = hub.doc_get(LAND.doc).await.unwrap().unwrap().value;
+    assert_eq!(kept["quiet"], serde_json::json!({"other": next}));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn reruns_keep_the_time_that_an_earlier_version_set_for_all() {
+    let (bus, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let hub = bus.connect("coordinator");
+    let retry = chrono::Duration::seconds(300);
+    let at = hub.clock().now() + retry;
+    let old = serde_json::json!({"quiet_until": at, "asks": []});
+    hub.doc_create(RUN.doc, old).await.unwrap();
+    assert_eq!(quiet(&RUN, &hub, None).await.unwrap(), Some(at));
+    // Another change of the list keeps it as well.
+    let task = Task {
+        repo: "demo".into(),
+        issue: 12,
+    };
+    let held = Some(Later::Held(at));
+    set(&RUN, &hub, &task, 1, held).await.unwrap();
+    assert_eq!(quiet(&RUN, &hub, None).await.unwrap(), Some(at));
+    clock.advance(retry);
+    assert_eq!(quiet(&RUN, &hub, None).await.unwrap(), None);
 }
 
 #[cfg(test)]

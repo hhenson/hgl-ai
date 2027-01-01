@@ -359,26 +359,38 @@ async fn only_the_matching_task_resumes_collection_on_a_frozen_stage() {
     assert!(hub.doc_get(&mark(key)).await.unwrap().is_none());
 }
 
+#[cfg(test)]
+const POOL: &str = "doc.coordinator.pool";
+
+/// A small record that was saved and loaded, and then a save of a large one that was cut:
+/// its parts are written, and the record itself is not. Gives both records, the revision
+/// of the small one and what its load saw of the mark.
+#[cfg(test)]
+async fn a_cut_save() -> (impl Hub, [Value; 2], Revision, Marked) {
+    let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let hub = memory.connect("coordinator");
+    let small = json!({"pull": {"files": ["a"]}});
+    let large = json!({"pull": {"files": ["x".repeat(600_000)]}});
+    save(&hub, POOL, None, small.clone()).await.unwrap();
+    let marks = hub.doc_keys("doc.coordinator.staged.").await.unwrap();
+    assert!(marks.is_empty());
+    let loaded = recover_marked::<Value>(&hub, POOL).await.unwrap();
+    let (_, first, _, marked) = loaded.unwrap();
+    memory.cut(POOL, 0);
+    let cut = save(&hub, POOL, Some(first), large.clone()).await;
+    assert!(cut.is_err());
+    (hub, [small, large], first, marked)
+}
+
 /// Most records never have a part, and each is read and saved many times for one event.
 /// So neither may ask the hub for a list, which costs it far more than a read.
 #[cfg(test)]
 #[tokio::test]
 async fn only_a_record_that_had_parts_is_searched_for_them() {
-    use hgl_ai_kit::hub::memory::MemoryHub;
-    let (memory, _) = MemoryHub::scripted();
-    let hub = memory.connect("coordinator");
-    let key = "doc.coordinator.pool";
+    let (hub, [small, large], first, _) = a_cut_save().await;
+    let key = POOL;
     let parts = || hub.doc_keys("doc.coordinator.evidence.");
     let marked = || hub.doc_keys("doc.coordinator.staged.");
-    let small = json!({"pull": {"files": ["a"]}});
-    let large = json!({"pull": {"files": ["x".repeat(600_000)]}});
-
-    let first = save(&hub, key, None, small.clone()).await.unwrap();
-    assert!(marked().await.unwrap().is_empty());
-
-    // Its parts are written, and the record itself is not.
-    memory.cut(key, 0);
-    assert!(save(&hub, key, Some(first), large.clone()).await.is_err());
     assert!(!parts().await.unwrap().is_empty());
     assert_eq!(marked().await.unwrap().len(), 1);
 
@@ -403,28 +415,19 @@ async fn only_a_record_that_had_parts_is_searched_for_them() {
 #[cfg(test)]
 #[tokio::test]
 async fn a_holder_looks_for_parts_only_where_some_were_staged() {
-    use hgl_ai_kit::hub::memory::MemoryHub;
-    let (memory, _) = MemoryHub::scripted();
-    let hub = memory.connect("coordinator");
-    let key = "doc.coordinator.pool";
+    // The save that was cut is of another writer, after the look of this holder.
+    let (hub, [small, large], first, marked) = a_cut_save().await;
+    let key = POOL;
     let parts = || hub.doc_keys("doc.coordinator.evidence.");
-    let small = json!({"pull": {"files": ["a"]}});
-    let large = json!({"pull": {"files": ["x".repeat(600_000)]}});
-    save(&hub, key, None, small.clone()).await.unwrap();
-
-    let load = || recover_marked::<Value>(&hub, key);
-    let (_, first, _, marked) = load().await.unwrap().unwrap();
     assert!(!marked.get());
-    // Another writer stages parts after that look, and its save is cut.
-    memory.cut(key, 0);
-    assert!(save(&hub, key, Some(first), large.clone()).await.is_err());
     let second = save_marked(&hub, key, Some(first), small.clone(), &marked)
         .await
         .unwrap();
     assert!(!parts().await.unwrap().is_empty());
 
     // The next load finds them.
-    let (_, at, _, marked) = load().await.unwrap().unwrap();
+    let loaded = recover_marked::<Value>(&hub, key).await.unwrap();
+    let (_, at, _, marked) = loaded.unwrap();
     assert_eq!(at, second);
     assert!(parts().await.unwrap().is_empty());
     assert!(!marked.get());

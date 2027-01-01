@@ -30,6 +30,8 @@ pub(crate) struct Altered {
     pub kept: Mutex<Option<Message>>,
     // Reads by place in hand now, and the most at once.
     pub reads: Arc<Mutex<(usize, usize)>>,
+    // The same for single steps over the events.
+    pub steps: Arc<Mutex<(usize, usize)>>,
     // The same for reads of a document.
     pub gets: Arc<Mutex<(usize, usize)>>,
     // Told each time a reader of this document's watch has all there is and
@@ -53,6 +55,7 @@ impl Altered {
             notes_expired: false,
             kept: Mutex::new(None),
             reads: Default::default(),
+            steps: Default::default(),
             gets: Default::default(),
             idle: None,
             calls: Default::default(),
@@ -346,6 +349,7 @@ impl hgl_ai_kit::Hub for Altered {
         if filters.len() > 1 && self.interrupt_after == Some(after.seq) {
             return Err(hgl_ai_kit::HubError::Invalid("interrupted replay".into()));
         }
+        let _begun = begin(&self.steps).await;
         self.hub.event_next(filters, after, through).await
     }
     async fn event_batch(
