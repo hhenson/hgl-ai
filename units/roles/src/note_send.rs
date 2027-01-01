@@ -38,6 +38,9 @@ pub struct Draft {
     platform: Option<String>,
     /// The ask that a helper's report answers.
     ask: Option<String>,
+    /// What a blocked worker waits for, each as `--waits-for` has it.
+    #[serde(default)]
+    waits_for: Vec<String>,
 }
 
 impl Draft {
@@ -55,7 +58,10 @@ impl Draft {
         };
         check_draft(self)?;
         ensure!(
-            self.to.is_none() && self.times.is_none() && self.ask.is_none(),
+            self.to.is_none()
+                && self.times.is_none()
+                && self.ask.is_none()
+                && self.waits_for.is_empty(),
             "a missing log takes --build or --run and the text alone"
         );
         ensure!(build_id(id), "invalid build or run ID");
@@ -82,7 +88,8 @@ impl Draft {
                 && self.run.is_none()
                 && self.times.is_none()
                 && self.unit.is_none()
-                && self.platform.is_none(),
+                && self.platform.is_none()
+                && self.waits_for.is_empty(),
             "a test writer's note takes no option but --ask"
         );
         Ok(self.ask.as_deref())
@@ -195,6 +202,7 @@ pub async fn send_in_turn(
 
 fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Draft> {
     let mut opts = BTreeMap::new();
+    let mut waits_for = Vec::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let (name, value) = if let Some(pair) = arg.split_once('=') {
@@ -208,6 +216,11 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Draft> {
         match name {
             // A task turn always drops these claims.
             "--repo" | "--issue" | "--head" | "--from" => continue,
+            // The one option that can be given more than once.
+            "--waits-for" => {
+                waits_for.push(value.to_owned());
+                continue;
+            }
             "--kind" | "--to" | "--body" | "--body-file" | "--priority" | "--build" | "--run"
             | "--times" | "--unit" | "--platform" | "--headline" | "--ask" => {}
             _ => bail!("unsupported note option"),
@@ -239,7 +252,54 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Draft> {
         unit: opts.remove("--unit"),
         platform: opts.remove("--platform"),
         ask: opts.remove("--ask"),
+        waits_for,
     })
+}
+
+/// The most entries of `waits_for` in evt.roles.blocked.v1, and the longest text of one for
+/// the operator, in characters.
+const MAX_WAITS: usize = 8;
+const MAX_OPERATOR: usize = 400;
+
+/// What a blocked worker waits for, as evt.roles.blocked.v1 has it (hgl-ai#8336). `own` says
+/// whether an issue or a pull request is the worker's task itself.
+fn waits_for(given: &[String], own: impl Fn(&str, u64) -> bool) -> Result<Vec<Value>> {
+    ensure!(
+        given.len() <= MAX_WAITS,
+        "a blocked note names at most {MAX_WAITS} things that it waits for"
+    );
+    let mut list = Vec::new();
+    for text in given {
+        let entry = if crate::ask::names_thread(text) {
+            json!({"thread":text})
+        } else if let Some(what) = text.strip_prefix("operator:") {
+            // The mask can be longer than what it hides.
+            let what = redact(what.trim());
+            ensure!(
+                (1..=MAX_OPERATOR).contains(&what.chars().count())
+                    && !what.contains(char::is_control),
+                "--waits-for operator:TEXT takes one line of at most {MAX_OPERATOR} characters: \
+                 what the operator has to do"
+            );
+            json!({"operator":what})
+        } else {
+            let named = text.split_once('#').and_then(|(repo, n)| {
+                let digits = n.bytes().all(|b| b.is_ascii_digit());
+                let n = n.parse::<u64>().ok().filter(|n| digits && *n > 0)?;
+                crate::job::matches(repo, crate::lines::REPO).then_some((repo, n))
+            });
+            let (repo, n) = named.context(
+                "--waits-for takes REPO#N for an issue or a pull request, the ID of a thread \
+                 with the owner, or operator:TEXT",
+            )?;
+            ensure!(!own(repo, n), "{text} is this task itself");
+            json!({"issue":{"repo":repo,"issue":n}})
+        };
+        if !list.contains(&entry) {
+            list.push(entry);
+        }
+    }
+    Ok(list)
 }
 
 /// The longest `headline` of evt.roles.ready.v1, in characters.
@@ -279,6 +339,10 @@ fn check_draft(d: &Draft) -> Result<()> {
         d.kind == "ready" || d.headline.is_none(),
         "--headline is for a Ready alone"
     );
+    ensure!(
+        d.kind == "blocked" || d.waits_for.is_empty(),
+        "--waits-for is for a blocked note alone"
+    );
     Ok(())
 }
 
@@ -312,11 +376,21 @@ fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()>
                 &["done", "blocked"],
                 "expected a done or a blocked note for the coordinator",
             ),
+            // Without a list its words would only reach the controller.
+            Kind::Review if !d.waits_for.is_empty() => (
+                &["blocked"],
+                "expected a blocked note for the coordinator beside --waits-for",
+            ),
             Kind::Review => (
                 &["receipt"],
-                "expected a reviewer receipt for the coordinator",
+                "expected a reviewer receipt for the coordinator, or a blocked note with \
+                 --waits-for",
             ),
         };
+        ensure!(
+            review.kind == Kind::Review || d.waits_for.is_empty(),
+            "--waits-for is for an implementor or a reviewer: no control seat is started by it"
+        );
         ensure!(
             kinds.contains(&d.kind.as_str())
                 && matches!(d.to.as_deref(), None | Some("controller" | "coordinator"))
@@ -532,6 +606,13 @@ impl TurnHandler<'_> {
         let ready = deferred.then(|| self.ready(&d)).transpose()?;
         let mut out = self.out.borrow_mut();
         let mut body = json!({"text":d.body});
+        if !d.waits_for.is_empty() {
+            let pr = j.review.as_ref().map(|r| r.pr).or(j.pr()).or(self.kept.pr);
+            let own = |repo: &str, n| {
+                repo.eq_ignore_ascii_case(j.repo()) && (n == j.issue() || Some(n) == pr)
+            };
+            body["waits_for"] = json!(waits_for(&d.waits_for, own)?);
+        }
         let mut build = Value::Null;
         if let Some(review) = &j.review {
             let scope = self.scope.context("no review checkout")?;
@@ -618,6 +699,13 @@ pub struct Pass {
     /// The tester's run, and the build that it tested.
     pub run: String,
     pub build: String,
+    /// The run whose result this one states, by the note: the run's own record can go first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// What was built. None: neither the note nor the build's record stated it, or the journal
+    /// is from before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -645,6 +733,8 @@ impl Pass {
             head: head.to_owned(),
             run: id("id")?,
             build: id("build")?,
+            from: body["reused"]["from"].as_str().map(str::to_owned),
+            unit: text("unit"),
             platform: text("platform"),
             arch: text("arch"),
             pr: item.note["env"]["about"]["pr"].as_u64().filter(|n| *n > 0),
@@ -654,8 +744,12 @@ impl Pass {
     }
 
     /// Whether the run answers the Ready build `wanted` at its head too. The builder works the
-    /// unit out from the change, so at one head only the platform can be another.
+    /// unit out from the change and refuses another, so a Ready for another one goes to it. So
+    /// does each Ready where the unit of the run is not known.
     pub fn covers(&self, wanted: &Value) -> bool {
+        if self.unit.is_none() || wanted["unit"].as_str() != self.unit.as_deref() {
+            return false;
+        }
         let fits = |place: &Value| {
             [("platform", &self.platform), ("arch", &self.arch)]
                 .into_iter()
@@ -667,7 +761,7 @@ impl Pass {
 
     /// What the author at this head is told of it.
     pub fn told(&self) -> String {
-        let mut text = "A Ready at this head needs no new build, unless you choose another platform than that run's: your headline and your body go out with that run. So send one where only the words have to change.".to_owned();
+        let mut text = "A Ready at this head needs no new build, unless you choose another unit or platform than that run's: your headline and your body go out with that run. So send one where only the words have to change.".to_owned();
         if let Some(why) = &self.unsent {
             let _ = write!(
                 text,
@@ -1170,6 +1264,7 @@ mod tests {
             format!("--run {WORK} --ask evt-1"),
             format!("--run {WORK} --priority high"),
             "--run ../other".into(),
+            format!("--build {WORK} --waits-for demo#41"),
         ] {
             let d = drafted(&format!("--kind blocked {bad} --body x"));
             assert!(d.missing_log().is_err(), "{bad}");
@@ -1259,6 +1354,8 @@ mod tests {
             "--kind blocked --platform linux",
             "--kind done --unit demo",
             "--kind done --headline Faster.",
+            "--kind done --waits-for demo#41",
+            "--kind ready --waits-for demo#41",
             "--kind done --ask evt-0034-7c1e",
             "--kind report",
             "--kind report --ask evt-0034-7c1e",
@@ -1272,6 +1369,48 @@ mod tests {
                 "{draft}"
             );
         }
+    }
+    #[test]
+    fn a_blocked_note_names_what_it_waits_for() {
+        let given = |all: &[&str]| -> Vec<String> { all.iter().map(|s| s.to_string()).collect() };
+        let own = |repo: &str, n| repo == "demo" && n == 12;
+        let d = drafted("--kind blocked --waits-for demo#41 --waits-for=q-0a1b2c3d --body x");
+        check_target(&d, None).unwrap();
+        assert_eq!(d.waits_for, ["demo#41", "q-0a1b2c3d"]);
+        // The example of the contract.
+        let example = crate::job::contract("roles/evt.roles.blocked.v1.examples/ok/waits-for.json");
+        let all = given(&[
+            "demo#41",
+            "other#7",
+            "q-0a1b2c3d",
+            "operator: Sign the build account in on host-b.",
+            "demo#41",
+        ]);
+        let list = waits_for(&all, own).unwrap();
+        assert_eq!(json!(list), example["body"]["waits_for"]);
+
+        let masked = waits_for(&given(&["operator:use token=abc"]), own).unwrap();
+        assert_eq!(masked, [json!({"operator":"use [redacted]"})]);
+        for bad in [
+            "",
+            "demo",
+            "#41",
+            "demo#0",
+            "demo#+4",
+            "demo#x",
+            "a/demo#41",
+            "q-12",
+            "operator:",
+            "operator: \n",
+            "operator:one\ntwo",
+            &format!("operator:{}", "é".repeat(MAX_OPERATOR + 1)),
+            "demo#12",
+        ] {
+            assert!(waits_for(&given(&[bad]), own).is_err(), "{bad}");
+        }
+        let many: Vec<_> = (1..=9).map(|n| format!("other#{n}")).collect();
+        assert!(waits_for(&many[..8], own).is_ok() && waits_for(&many, own).is_err());
+        assert!(waits_for(&given(&["demo#41"; 9]), own).is_err());
     }
     #[test]
     fn a_debugger_sends_its_report_alone() {
@@ -1304,6 +1443,7 @@ mod tests {
             "--times 2",
             "--unit demo",
             "--headline Faster.",
+            "--waits-for demo#41",
         ] {
             assert!(checked(&format!("--kind report {bad}")).is_err(), "{bad}");
         }
