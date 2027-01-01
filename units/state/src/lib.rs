@@ -149,6 +149,8 @@ struct Event<'a> {
     request: Result<Option<requests::Request>, ()>,
     confirmed_ready: Option<PendingReady>,
     moved_comments: Vec<(u64, Task, Task)>,
+    // The review of a comment whose edit names neither it nor the pull request.
+    parent: Option<u64>,
     // Progress of a build that is in `Picture::ended_builds`.
     over: bool,
     // `Picture::far`: the task that it changes is rendered later.
@@ -169,6 +171,7 @@ impl<'a> Event<'a> {
             request: Ok(None),
             confirmed_ready: None,
             moved_comments: Vec::new(),
+            parent: None,
             over: false,
             far: false,
         };
@@ -1000,6 +1003,7 @@ impl Picture {
                 remove(&mut e.about, &["issue"]);
             }
             e.about["pr"] = json!(number);
+            e.parent = self.table.comment_review(&key, id);
         }
     }
     // An edit without the pull request can also come before the event that names
@@ -1018,7 +1022,18 @@ impl Picture {
             || self
                 .threads
                 .get(&task)
-                .is_some_and(|thread| thread.comments.contains_key(&id))
+                .is_some_and(|thread| thread.has_known(id))
+    }
+    // A creation without the pull request settles that it is an issue's comment.
+    // The thread then tells so.
+    fn settle_guess(&mut self, e: &Event) {
+        let Some((key, id)) = e.comment().filter(|_| e.about["pr"].is_null()) else {
+            return;
+        };
+        if e.b["kind"] == "comment-created" && self.guesses.remove(&(key.clone(), id)) {
+            let link = late::Link::Comment(key.0, key.1, id);
+            self.points.retain(|point| point.link != link);
+        }
     }
     // The comment of an edit or a deletion that is the first event of it, and
     // names no pull request.
@@ -1035,6 +1050,7 @@ impl Picture {
         self.find_comment_pr(e);
         self.keep_point(e, reading.policy.points);
         self.guesses.extend(self.guess(e));
+        self.settle_guess(e);
         self.through = e.msg.place.seq;
         self.ids.insert(e.msg.env.id.clone(), self.through);
         let mut changes = BTreeMap::new();
@@ -2608,4 +2624,56 @@ async fn a_full_read_renders_a_task_once() {
     let whole = Projector::saving_as("another", 1_000);
     whole.load(hub.as_ref()).await.unwrap();
     assert_eq!(renders(&whole).await, 1);
+}
+
+// A comment whose creation state has seen is no guess, also once it is deleted.
+#[tokio::test]
+async fn a_late_edit_of_a_deleted_issue_comment_keeps_no_guess() {
+    let (bus, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let ctx = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let event = |seq: u64, kind: &str, id: u64| {
+        macro_rules! example {
+            ($name:literal) => {
+                include_str!(concat!(
+                    "../../../contracts/forge/evt.forge.comment.v1.examples/ok/",
+                    $name
+                ))
+            };
+        }
+        let text = match kind {
+            "comment-created" => example!("created-with-text.json"),
+            "comment-edited" => example!("edited-reply.json"),
+            _ => example!("deleted.json"),
+        };
+        let mut v: Value = serde_json::from_str(text).unwrap();
+        v["env"]["id"] = json!(format!("event-{seq}"));
+        v["env"]["about"] = json!({"repo":"demo","issue":17});
+        v["body"]["number"] = json!(17);
+        v["body"]["comment"] = json!(id);
+        let wire = serde_json::to_vec(&v).unwrap();
+        Message::decode(&wire, Place::new(EVENTS, seq)).unwrap()
+    };
+    let (created, edited, deleted) = ("comment-created", "comment-edited", "comment-deleted");
+    let p = Projector::default();
+    let mut seq = 0;
+    for (id, kinds, guesses) in [
+        (501, vec![created, deleted, edited, deleted, edited], 0),
+        // The creation comes last, and settles the guess.
+        (502, vec![edited, created, deleted, edited], 0),
+        (503, vec![deleted, created, deleted, edited], 0),
+        (504, vec![edited, edited], 1),
+    ] {
+        for kind in kinds {
+            seq += 1;
+            let handled = p.handle(&ctx, &event(seq, kind, id)).await;
+            assert_eq!(handled, Handled::Done, "{kind} {id}");
+        }
+        let slot = p.0.slot.lock().await;
+        let picture = slot.as_ref().unwrap();
+        assert_eq!(picture.guesses.len(), guesses, "{id}");
+        assert_eq!(picture.points.len(), guesses, "{id}");
+    }
 }

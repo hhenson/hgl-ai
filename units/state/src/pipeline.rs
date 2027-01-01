@@ -41,6 +41,10 @@ pub struct Table {
     #[serde(with = "saved::pairs")]
     // None: it is on the pull request, and no task is known for it.
     comment_tasks: BTreeMap<((String, u64), u64), Option<Task>>,
+    // The review that the first event to name a comment's pull request gives it,
+    // until that event is folded: for the edits before it.
+    #[serde(with = "saved::pairs")]
+    comment_reviews: BTreeMap<((String, u64), u64), u64>,
     // Findings whose parent review has not yet identified its task.
     #[serde(with = "saved::pairs")]
     pending_findings: BTreeMap<((String, u64), u64), BTreeSet<u64>>,
@@ -380,7 +384,12 @@ impl Table {
         if let Some(comment) = e.comment()
             && !e.about["pr"].is_null()
         {
-            self.comment_tasks.entry(comment).or_default();
+            let review = e.field("review").as_u64();
+            if !self.comment_tasks.contains_key(&comment) {
+                self.comment_tasks.insert(comment.clone(), None);
+                self.comment_reviews
+                    .extend(review.map(|review| (comment, review)));
+            }
         }
         let unowned = self.unowned(e);
         LateLink::find(e, heads).is_some_and(|link| self.keep_link(link)) && unowned
@@ -466,7 +475,10 @@ impl Table {
             "evt.forge.comment" => {
                 let id = e.b["comment"].as_u64()?;
                 let comment = (key.clone(), id);
-                if let Some(parent) = e.field("review").as_u64() {
+                if e.parent.is_none() {
+                    self.comment_reviews.remove(&comment);
+                }
+                if let Some(parent) = e.field("review").as_u64().or(e.parent) {
                     let review = (key.clone(), parent);
                     if let Some(task) = self.review_tasks.get(&review).cloned() {
                         self.link_comment(key, id, &task, e);
@@ -486,6 +498,9 @@ impl Table {
     }
     pub fn has_comment(&self, key: &(String, u64), id: u64) -> bool {
         self.comment_tasks.contains_key(&(key.clone(), id))
+    }
+    pub fn comment_review(&self, key: &(String, u64), id: u64) -> Option<u64> {
+        self.comment_reviews.get(&(key.clone(), id)).copied()
     }
     fn link_comment(&mut self, key: &(String, u64), id: u64, task: &Task, e: &mut Event) {
         if let Some(old) = self

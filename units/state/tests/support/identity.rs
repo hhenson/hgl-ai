@@ -271,7 +271,11 @@ async fn a_reply_and_its_edits_follow_the_review_even_when_it_arrives_last() {
     delete["body"]["number"] = json!(18);
     delete["body"]["comment"] = json!(503);
     for (pushed, delayed) in [(false, false), (true, false), (true, true)] {
-        for edit_first in [false, true] {
+        for (edit_first, named) in [(false, true), (true, true), (false, false), (true, false)] {
+            let mut edit = edit.clone();
+            if !named {
+                edit["env"]["about"] = json!({"repo":"demo"});
+            }
             let mut events = vec![ready_for(17, &a)];
             if pushed {
                 events.extend([
@@ -306,6 +310,20 @@ async fn a_reply_and_its_edits_follow_the_review_even_when_it_arrives_last() {
             assert_eq!(findings[0]["author"], "alex");
             assert_eq!(findings[0]["thread"], "502");
             assert!(states[last][key]["reviews"][0].get("findings").is_none());
+            // The edit is in the history of the task that the review is of.
+            if !named && !delayed {
+                // Before the last event, which is the deletion.
+                let place = if edit_first { last - 1 } else { last };
+                let count = |issue: u64| {
+                    let timeline = states[last].get(&format!("doc.state.timeline.demo.{issue}"));
+                    let rows = timeline.and_then(|doc| doc["rows"].as_array());
+                    rows.into_iter()
+                        .flatten()
+                        .filter(|row| row["place"] == place)
+                        .count()
+                };
+                assert_eq!([count(17), count(12), count(18)], [1, 0, 0], "{edit_first}");
+            }
             for state in &states[last - 1..] {
                 let pr = &state["doc.state.pr.demo.18"];
                 assert_eq!(pr["task"]["issue"], 12);

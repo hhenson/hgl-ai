@@ -223,7 +223,7 @@ on the issue: an older fold did not keep it. A full read fills it in. An edit
 without `about.pr` follows the comment's other events, in either order. So does a
 deletion without it. Until an event names the pull request, such an edit counts as one
 of an issue with that number. That event then folds again from before the edit, as a
-late link does ("Start", below), and a task that only such edits had made is withdrawn
+late link does ("Start", below), with the review that it names, and a task that only such edits had made is withdrawn
 (hgl-ai#8180). A deletion that comes before its comment leaves no mark in the thread.
 
 The task's `headline` is from its newest Ready that states one (hgl-ai#3881).
