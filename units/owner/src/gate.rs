@@ -57,7 +57,7 @@ use crate::{
 /// `<thread>.<proposal>` ([`Proposed`]).
 pub(crate) const PROPOSED: &str = "doc.owner.proposed.";
 /// `<thread>.<proposal>`: an act on its way ([`Doing`]).
-const DOING: &str = "doc.owner.doing.";
+pub(crate) const DOING: &str = "doc.owner.doing.";
 /// `<thread>.<proposal>`: an act that the operator's close ended ([`Gone`]).
 const GONE: &str = "doc.owner.gone.";
 /// `<act>`: what was done at once today ([`Count`]).
@@ -209,10 +209,6 @@ enum Out {
     Decision {
         decision: Decision,
         event: Value,
-        /// The last place among the events before the decision's event was first published: it is
-        /// looked for after it ([`store::published`]). `None`: written before this was kept.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        after: Option<u64>,
     },
 }
 
@@ -538,7 +534,7 @@ pub(crate) async fn whole(hub: &dyn Hub, t: &mut Thread) -> Result<()> {
 // ---- What the deputy proposes ----
 
 /// Refused unless `msg` is from the bridge of the deputy's host, sent for that role.
-fn from_deputy(rules: &Value, msg: &Message) -> std::result::Result<String, Refused> {
+pub(crate) fn from_deputy(rules: &Value, msg: &Message) -> std::result::Result<String, Refused> {
     let env = &msg.env;
     let name = store::deputy_name(rules).ok_or_else(|| refuse("the rules have no deputy"))?;
     let host = rules["deputy"]["host"].as_str().unwrap_or_default();
@@ -1013,11 +1009,7 @@ async fn decision(hub: &dyn Hub, t: &Thread, s: &Proposed, id: &str) -> Result<O
     after.decisions.push(decision.clone());
     let event = store::decided(hub, &ev, t, &after).await?;
     let event = event.ok_or_else(|| refuse("it is no decision"))?;
-    Ok(Out::Decision {
-        decision,
-        event,
-        after: None,
-    })
+    Ok(Out::Decision { decision, event })
 }
 
 /// Show the card of the landing `s` again with the head `now`: a new proposal that waits for a
@@ -1129,10 +1121,7 @@ async fn begin(
                             body["tapped"] = json!(true);
                         }
                     }
-                    if let Out::Decision { after, .. } = &mut out {
-                        *after = Some(hub.events_tail().await?.seq);
-                    }
-                    let mut doing = Doing {
+                    let doing = Doing {
                         by,
                         user,
                         id: act,
@@ -1144,9 +1133,6 @@ async fn begin(
                     } else if let Some(there) = read::<Doing>(hub, &name).await? {
                         (there, true)
                     } else {
-                        if let Out::Decision { after, .. } = &mut doing.out {
-                            *after = None;
-                        }
                         (doing, true)
                     }
                 }
@@ -1248,7 +1234,6 @@ async fn tell(
                 answer: false,
                 model: None,
                 proposal: Some(id.to_owned()),
-                after: None,
             };
             create(hub, &format!("{NOTE}{}", doing.id), &carried).await?;
             let mut draft = Draft::new("note.said", note.body.clone()).id(&doing.id);
@@ -1257,11 +1242,7 @@ async fn tell(
             }
             hub.send_note_to(&note.seat, draft).await?;
         }
-        Out::Decision {
-            decision,
-            event,
-            after,
-        } => {
+        Out::Decision { decision, event } => {
             if let Some(older) = &decision.replaces {
                 let newer = DecisionRef {
                     thread: thread.to_owned(),
@@ -1270,9 +1251,8 @@ async fn tell(
                 store::replace(hub, older, &newer, limits).await?;
             }
             let event_id = derived("event", &doing.id);
-            let after = after.unwrap_or_default();
             let seq = match resumed {
-                true => store::published(hub, DECIDED, &event_id, after).await?,
+                true => store::published(hub, DECIDED, &event_id).await?,
                 false => None,
             };
             let seq = match seq {

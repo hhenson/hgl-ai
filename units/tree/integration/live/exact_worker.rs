@@ -141,6 +141,7 @@ fn a_moved_task_needs_its_branch_named_whatever_the_forge_has_at_its_head() {
         let mut ask = exact("topic", head);
         ask["create"].as_object_mut().unwrap().remove("branch");
         ask["create"]["title"] = "a turn of yours failed, put this right".into();
+        ask["create"]["refuse_unknown_branch"] = true.into();
         ask
     };
     let refused = |ask| {
@@ -162,6 +163,13 @@ fn a_moved_task_needs_its_branch_named_whatever_the_forge_has_at_its_head() {
         .run(&f.seed, ["push", "origin", "main:refs/heads/early"])
         .unwrap();
     refused(unnamed(&f.base));
+    // Nor is a name made up where the request has no head.
+    let mut headless = unnamed(&f.base);
+    headless["create"].as_object_mut().unwrap().remove("head");
+    refused(headless);
+    let mut bad = unnamed(&f.head);
+    bad["create"]["refuse_unknown_branch"] = "yes".into();
+    f.err(&["make"], bad, "bad-request");
 
     at(
         &f,
@@ -172,6 +180,42 @@ fn a_moved_task_needs_its_branch_named_whatever_the_forge_has_at_its_head() {
     f.free(SECOND_KEY, turn("impl"));
     // The place stands, and its record names the branch.
     at(&f, &f.ok(&["make"], unnamed(&f.head)), "topic", &f.head);
+}
+
+/// The caller that does not ask for the refusal gets a name from the title, as before.
+#[test]
+fn a_moved_task_gets_a_name_from_the_title_unless_the_refusal_is_asked_for() {
+    for asked in [None, Some(false)] {
+        let f = Fixture::new();
+        f.topic();
+        second_host(&f);
+        let mut ask = exact("topic", &f.head);
+        ask["create"].as_object_mut().unwrap().remove("branch");
+        if let Some(asked) = asked {
+            ask["create"]["refuse_unknown_branch"] = asked.into();
+        }
+        at(&f, &f.ok(&["make"], ask), "q12-fix", &f.head);
+    }
+}
+
+/// The name on the forge depends on the host that began the task.
+#[test]
+fn a_moved_task_keeps_its_named_branch_in_each_form() {
+    for branch in ["q12-assign", "v3/q12-assign", "v3/q12-task"] {
+        let f = Fixture::new();
+        f.topic();
+        f.git
+            .run(
+                &f.seed,
+                ["push", "origin", &format!("{}:refs/heads/{branch}", f.head)],
+            )
+            .unwrap();
+        second_host(&f);
+        let mut ask = exact(branch, &f.head);
+        ask["create"]["title"] = "a turn of yours failed, put this right".into();
+        ask["create"]["refuse_unknown_branch"] = true.into();
+        at(&f, &f.ok(&["make"], ask), branch, &f.head);
+    }
 }
 
 #[test]

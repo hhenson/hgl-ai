@@ -1161,7 +1161,7 @@ async fn standalone_gate_proofs_leave_the_live_index_locked_and_unchanged() {
     let exec = &fixture.lane.exec;
     let path = src.to_str().unwrap();
     let merged = exec
-        .merge_tree(path, "hgl-ai", &fixture.empty, &fixture.head, None)
+        .merge_tree(path, "hgl-ai", &fixture.empty, &fixture.head)
         .unwrap();
     let indexed = exec.index_tree(path, "hgl-ai").unwrap();
     for proof in [merged, indexed] {
@@ -1674,7 +1674,7 @@ fn resource_cap(test: &str) -> Option<String> {
             Err(e) => panic!("cannot probe the source profile's Unix socketpair: {e}"),
         }
     };
-    writeln!(std::io::stderr(), "not run: {test}: {reason}").unwrap();
+    writeln!(std::io::stderr().lock(), "not run: {test}: {reason}").unwrap();
     None
 }
 

@@ -3,6 +3,7 @@ use hgl_ai_kit::testing::hub_process::OwnedDir;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
 mod commands;
+mod mac;
 mod moves;
 
 const OLD: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a.20261218-161000-2b3c4d";
@@ -84,6 +85,7 @@ fn unit(name: &str, apps: &[&'static str], hands_over: bool) -> Unit {
         copies: vec![],
         hands_over,
         home: "/home/svc".into(),
+        served: false,
     }
 }
 

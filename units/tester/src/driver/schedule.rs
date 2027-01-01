@@ -85,15 +85,16 @@ impl<'a> Schedule<'a> {
                     Need::Step(dep) => absent.get(dep.as_str()).cloned(),
                     _ => None,
                 });
-                // Omission bypasses this step, never its prerequisites.
-                if plan.omitted
+                // An omitted or carried step supplies no workspace. Dependents
+                // must still wait for any inputs rebuilt behind it.
+                if (plan.omitted || plan.carried)
                     && let Some(why) = &missing
                 {
                     absent.insert(step.name.as_str(), why.clone());
                 }
                 indices.insert(
                     step.name.as_str(),
-                    if plan.omitted {
+                    if plan.omitted || plan.carried {
                         deps.clone()
                     } else {
                         vec![index]
@@ -218,7 +219,13 @@ impl<'a> Schedule<'a> {
                 .rev()
                 .filter_map(|&dep| self.slots[dep].summary.as_ref())
                 .find(|s| s.status != StepStatus::Pass);
-            let spec = ctx.prepare(index, step, self.after(index));
+            let spec = ctx
+                .opts
+                .admission
+                .as_ref()
+                .filter(|_| failed_dep.is_none())
+                .map_or(Ok(()), |policy| policy.host.check_explicit_cap(step))
+                .and_then(|()| ctx.prepare(index, step, self.after(index)));
             if child.is_cancelled() && !external.is_cancelled() {
                 return false;
             }
@@ -280,7 +287,7 @@ impl<'a> Schedule<'a> {
                 && slot.missing.is_none()
                 && slot.deps.iter().all(|&dep| due[dep]);
             due.push(starts);
-            if !starts {
+            if !starts || slot.summary.is_some() {
                 continue;
             }
             let step = slot.step;
@@ -301,6 +308,9 @@ impl<'a> Schedule<'a> {
                 ..Default::default()
             };
             self.findings[index].add(&step.name, parsed);
+            if ctx.opts.main.is_some() {
+                self.findings[index].count_seen(true, false);
+            }
             self.slots[index].summary = Some(st);
             self.failed_step.get_or_insert_with(|| step.name.clone());
         }
@@ -308,6 +318,10 @@ impl<'a> Schedule<'a> {
             return;
         }
         Collect::fill_ordered(&self.findings, &mut self.summary);
+        if ctx.opts.main.is_some() {
+            // A fixed main is tested in full: only what needs such a step is left out.
+            return;
+        }
         self.stopped_by_failure = true;
         for index in 0..self.slots.len() {
             if self.slots[index].summary.is_none() {
@@ -326,7 +340,7 @@ impl<'a> Schedule<'a> {
             st.jobs = Some(permit.jobs);
             st.reserved_bytes = Some(permit.reserved);
             st.cmake_jobs = (cmake < permit.jobs).then_some(cmake);
-            spec.mem_bytes = permit.session_limit(spec.mem_bytes);
+            spec.mem_bytes = permit.step_limit(slot.step);
             spec.track_profile = permit.track_profile;
             spec.slice = Some(permit.registration());
         } else {
@@ -573,7 +587,15 @@ impl<'a> Schedule<'a> {
                 cancel.cancel();
             }
         }
+        let made_up = done.parsed.made_up_failure;
         (st.errors, st.warnings) = self.findings[index].add(&st.name, done.parsed);
+        if opts.main.is_some() {
+            self.findings[index].count_seen(made_up, st.status != StepStatus::NotRun);
+        }
+        let counts = self.findings[index].counts();
+        // A fixed main tells a step that gave no case by the absence of its counts.
+        let none = counts.passed + counts.failed + counts.skipped == 0;
+        st.tests = (opts.main.is_none() || !none).then_some(counts);
         self.slots[index].summary = Some(st);
         Collect::fill_ordered(&self.findings, &mut self.summary);
     }
@@ -647,6 +669,35 @@ pub(super) fn run(
 ) -> Driven {
     assert!(width > 0);
     let mut state = Schedule::new(plan, absent, summary, ctx.started);
+    if let Some(prior) = &ctx.opts.resume {
+        // Keep prerequisite edges and recipe positions. Logs and resource
+        // measurements belong to the execution named by carried_from.
+        for (index, slot) in state.slots.iter_mut().enumerate() {
+            if slot.plan.carried {
+                let original = &prior.rows[&slot.step.name];
+                let mut row = StepSummary::new(&slot.step.name, StepStatus::Pass);
+                row.carried_from.clone_from(&original.carried_from);
+                row.flaky = original.flaky;
+                row.unchanged = original.unchanged;
+                row.tests.clone_from(&original.tests);
+                if let Some(counts) = &row.tests {
+                    state.findings[index] = Collect::carried(counts);
+                }
+                row.index = u32::try_from(index + 1).ok();
+                row.selection = slot.plan.selection;
+                slot.summary = Some(row);
+            }
+        }
+        if let Some(counts) = &prior.legacy
+            && state
+                .slots
+                .iter()
+                .any(|slot| slot.plan.carried && prior.rows[&slot.step.name].tests.is_none())
+        {
+            state.findings.push(Collect::carried(counts));
+        }
+        Collect::fill_ordered(&state.findings, &mut state.summary);
+    }
     let child = Cancel::default();
     let forward = child.clone();
     let _hook = external.hook(move || forward.cancel());

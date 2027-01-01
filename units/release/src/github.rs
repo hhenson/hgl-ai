@@ -9,6 +9,7 @@
 
 pub mod app;
 pub mod figures;
+pub(crate) mod hosted;
 pub mod http;
 pub mod intake;
 pub mod outcome;

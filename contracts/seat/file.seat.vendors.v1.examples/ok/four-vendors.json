@@ -1,0 +1,41 @@
+{
+  "vendor": [
+    {
+      "runtime": "claude",
+      "program": "seat-claude",
+      "family": "claude",
+      "login_dir": "CLAUDE_CONFIG_DIR",
+      "login_files": [
+        ".credentials.json"
+      ]
+    },
+    {
+      "runtime": "codex",
+      "program": "seat-codex",
+      "family": "gpt",
+      "login_dir": "CODEX_HOME",
+      "login_files": [
+        "auth.json"
+      ]
+    },
+    {
+      "runtime": "agy",
+      "program": "seat-agy",
+      "family": "gemini",
+      "login_files": [
+        ".gemini/antigravity-cli/antigravity-oauth-token-unified",
+        ".gemini/antigravity-cli/antigravity-oauth-token",
+        ".gemini/antigravity-cli/antigravity-oauth-token-unified-session"
+      ]
+    },
+    {
+      "runtime": "kimi",
+      "program": "seat-kimi",
+      "family": "kimi",
+      "login_files": [
+        ".kimi-code/config.toml",
+        ".kimi-code/credentials/kimi-code.json"
+      ]
+    }
+  ]
+}

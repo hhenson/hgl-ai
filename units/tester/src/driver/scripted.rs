@@ -14,6 +14,13 @@ mod scope;
 
 pub(super) struct Script<F>(pub(super) F);
 impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Script<F> {
+    fn prepare_step_dirs(&self, ws: &Workspace, indices: &[usize]) -> Result<String, HostError> {
+        for index in indices {
+            std::fs::create_dir_all(Path::new(&ws.tmp).join(format!("s{index}")))
+                .map_err(|e| HostError::Failed(e.to_string()))?;
+        }
+        Ok(ws.tmp.clone())
+    }
     fn platform(&self) -> Platform {
         Platform::Linux
     }
@@ -1283,6 +1290,49 @@ fn a_blocked_tool_leaves_its_step_not_run_and_the_rest_run() {
     assert!(result.steps[0].log.is_none());
 }
 
+#[test]
+fn oversized_explicit_cap_is_refused_before_prerequisites() {
+    let host = super::admission::Host::new(24 << 30, 8, true);
+    let mut build = Build::new(&[("image", &["sdk:missing", "tool:stopped-while-probing"])]);
+    build.recipe.steps[0].memcap_gb = Some(28);
+    build.opts.admission = Some(host.build());
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| panic!("no step starts"));
+    let result = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(result.status, BuildStatus::NotRun);
+    assert_eq!(statuses(&result), [StepStatus::NotRun]);
+    assert_eq!(
+        result.steps[0].reason.as_deref(),
+        Some(
+            "step image requests 30064771072 bytes, host step budget is 25769803776 bytes. In tests.toml, lower the `memcap_gb = 28` line for this step"
+        )
+    );
+}
+
+#[test]
+fn oversized_explicit_cap_does_not_stop_steps_after_a_skipped_dependent() {
+    let host = super::admission::Host::new(24 << 30, 8, true);
+    let mut build = Build::new(&[
+        ("image", &["tool:sandboxed"]),
+        ("dependent", &["image"]),
+        ("other", &[]),
+    ]);
+    build.recipe.steps[1].memcap_gb = Some(28);
+    build.opts.admission = Some(host.build());
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        assert_eq!(step.name, "other");
+        pass()
+    });
+    let result = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(
+        statuses(&result),
+        [StepStatus::NotRun, StepStatus::Skipped, StepStatus::Pass]
+    );
+    assert_eq!(
+        result.steps[1].reason.as_deref(),
+        Some("needs step image, which did not pass")
+    );
+}
+
 /// hgl-ai#6124: a step names its compiler in `CC` or `CXX` and in no need. A value for all
 /// steps says nothing of one.
 #[test]
@@ -2057,11 +2107,11 @@ fn unaudited_steps_are_exclusive_barriers_even_across_distinct_groups() {
     );
     build.recipe.steps[1].parallel_safe = false;
     for s in &mut build.recipe.steps {
-        s.memcap_gb = Some(44);
+        s.memcap_gb = Some(2);
         s.jobs = Some(1);
     }
     let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
-        assert_eq!(step.mem_bytes, 44 << 30);
+        assert_eq!(step.mem_bytes, 2 << 30);
         pass()
     });
     let summary = build
@@ -2355,4 +2405,121 @@ fn diagnostic_requires_the_requested_report_and_the_final_program_start() {
         statuses(&result.summary),
         [StepStatus::Pass, StepStatus::NotRun, StepStatus::NotRun]
     );
+}
+
+pub(crate) fn ready_retry(prior: crate::plan::resume::Resume, scratch_failure: bool) -> Summary {
+    let mut build = Build::new(&[("unit", &[]), ("contract", &[]), ("integration", &[])]);
+    build.opts.ready = true;
+    build.opts.release = true;
+    build.opts.resume = Some(prior);
+    build.recipe.steps[2].parser = crate::recipe::ParserKind::Cargo;
+    if scratch_failure {
+        std::fs::write(build.tmp.path().join("s2"), "occupied").unwrap();
+    }
+    let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+        assert_eq!(step.name, "integration");
+        std::fs::write(log, "test final ... ok\n").unwrap();
+        pass()
+    });
+    build.run::<1>(&exec, &Cancel::default(), |_| {}).summary
+}
+
+#[test]
+fn partial_parser_output_is_counted_only_on_the_completed_attempt() {
+    let mut build = Build::from_recipe(
+        Recipe::parse(
+            "repo='fixture'\n[[step]]\nname='done'\nrun='done'\nparser='cargo'\n\
+         [[step]]\nname='suite'\nrun='suite'\nparser='cargo'",
+        )
+        .unwrap(),
+    );
+    let exec = Script(|spec: &StepSpec, log: &Path, _: &Cancel| {
+        std::fs::write(log, "test a ... ok\ntest b ... ignored\n").unwrap();
+        StepRun {
+            output_incomplete: spec.name == "suite",
+            ..pass()
+        }
+    });
+    let first = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(statuses(&first), [StepStatus::Pass, StepStatus::NotRun]);
+    assert_eq!((first.tests.passed, first.tests.skipped), (2, 2));
+    build.opts.resume = Some(
+        crate::plan::resume::Resume::from_run(&serde_json::json!({
+            "id":"first","steps":first.steps
+        }))
+        .unwrap(),
+    );
+    let retry = Script(|spec: &StepSpec, log: &Path, _: &Cancel| {
+        assert_eq!(spec.name, "suite");
+        std::fs::write(log, "test a ... ok\ntest b ... ignored\ntest c ... ok\n").unwrap();
+        pass()
+    });
+    let last = build.run::<1>(&retry, &Cancel::default(), |_| {}).summary;
+    assert_eq!(last.status, BuildStatus::Pass);
+    assert_eq!((last.tests.passed, last.tests.skipped), (3, 2));
+
+    // Without per-step counts, the earlier partial output cannot be
+    // separated from the pass. Measure both steps again.
+    let mut old = serde_json::json!({"id":"legacy","steps":first.steps,"tests":first.tests});
+    for row in old["steps"].as_array_mut().unwrap() {
+        row.as_object_mut().unwrap().remove("tests");
+    }
+    build.opts.resume = Some(crate::plan::resume::Resume::from_run(&old).unwrap());
+    let complete = Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+        std::fs::write(log, "test final ... ok\n").unwrap();
+        pass()
+    });
+    let last = build
+        .run::<1>(&complete, &Cancel::default(), |_| {})
+        .summary;
+    assert!(last.steps.iter().all(|s| s.carried_from.is_none()));
+    assert_eq!((last.tests.passed, last.tests.skipped), (2, 0));
+}
+
+#[test]
+fn changed_generator_output_invalidates_read_only_checks() {
+    let mut build = Build::new(&[
+        ("generate", &[]),
+        ("check", &["generate"]),
+        ("consume", &["check"]),
+        ("sibling", &["generate"]),
+        ("independent", &[]),
+    ]);
+    build.opts.keep_going = true;
+    let input = build.tmp.path().join("generated");
+    std::fs::write(&input, "A").unwrap();
+    let accepts = |expected: &str| std::fs::read_to_string(&input).unwrap() == expected;
+    assert!(accepts("A"));
+    build.opts.resume = Some(
+        crate::plan::resume::Resume::from_run(&serde_json::json!({
+            "id":"first","steps":[
+                {"name":"generate","status":"pass"},
+                {"name":"check","status":"pass","unchanged":true},
+                {"name":"consume","status":"not-run"},
+                {"name":"sibling","status":"pass","unchanged":true},
+                {"name":"independent","status":"pass"}
+            ]
+        }))
+        .unwrap(),
+    );
+    let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+        let ok = match spec.name.as_str() {
+            "generate" => {
+                std::fs::write(&input, "B").unwrap();
+                true
+            }
+            "check" | "sibling" => accepts("A"),
+            "consume" => accepts("B"),
+            other => panic!("unexpected execution of {other}"),
+        };
+        StepRun {
+            exit: Some(i32::from(!ok)),
+            ..pass()
+        }
+    });
+    let result = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(result.status, BuildStatus::Fail);
+    use StepStatus::{Fail, Pass, Skipped};
+    assert_eq!(statuses(&result), [Pass, Fail, Skipped, Fail, Pass]);
+    assert_eq!(result.steps[4].carried_from.as_deref(), Some("first"));
 }

@@ -1650,11 +1650,21 @@ async fn a_finished_place_that_no_end_is_on_record_for_is_told_too() {
 /// has to hold when the builder comes to it, not when it was asked for.
 #[tokio::test(start_paused = true)]
 async fn a_listed_place_that_is_used_again_before_its_turn_is_not_removed() {
-    for change in ["none", "opened", "made again", "to be built"] {
+    for change in [
+        "none",
+        "opened",
+        "made again",
+        "to be built",
+        "reopened",
+        "first opening",
+    ] {
         let site = Ended::again().await;
         let places = tempfile::tempdir().unwrap();
         let mut row = standing(places.path(), 12);
         row["life"] = 7.into();
+        if change != "first opening" {
+            row["opening"] = "first".into();
+        }
         let list = |row: &Value| site.script.tree.lock().unwrap().list = Some(json!([row]));
         list(&row);
         site.build(FIRST, "pass", None, None).await;
@@ -1678,6 +1688,12 @@ async fn a_listed_place_that_is_used_again_before_its_turn_is_not_removed() {
                 row["created_at"] = "20261229T090000Z".into();
                 list(&row);
             }
+            // By hand, in the same life. All else of the row is as it was.
+            "reopened" | "first opening" => {
+                site.open("second");
+                row["opening"] = "second".into();
+                list(&row);
+            }
             "to be built" => site.build(SECOND, "queued", None, None).await,
             _ => {}
         }
@@ -1694,6 +1710,9 @@ async fn a_listed_place_that_is_used_again_before_its_turn_is_not_removed() {
         let error = result.unwrap_err().to_string();
         assert!(error.contains("no longer as it was listed"), "{error}");
         assert_eq!(removed, 0, "{change}");
+        // It was refused before tree was asked.
+        let plan = format!("doc.builder.salvage.{}", m.env.id);
+        assert!(site.h.doc_get(&plan).await.unwrap().is_none(), "{change}");
         assert!(!site.worker.lane.is_fenced(TASK));
     }
 }
@@ -1712,15 +1731,30 @@ async fn undated(site: &Ended, root: &std::path::Path) -> Value {
 }
 
 /// Another process, as a bridge, can take the place after the builder's last look at it. Tree
-/// is told which one was seen: its opening where a build has it on record, or else its life.
+/// is told which one was seen: its opening by tree's list, or else by the record of a build, or
+/// else its life.
 #[tokio::test(start_paused = true)]
 async fn a_place_that_is_replaced_after_the_last_look_is_not_removed() {
-    for recorded in [true, false] {
+    // The last of each: whether a build of the task is on record at all.
+    for (listed, recorded, built) in [
+        (None, Some("first"), true),
+        (None, None, true),
+        (None, None, false),
+        (Some("first"), None, true),
+        (Some("first"), None, false),
+        (Some("first"), Some("stale"), true),
+    ] {
         let site = Ended::new().await;
         let places = tempfile::tempdir().unwrap();
         let mut row = undated(&site, places.path()).await;
-        let opening = recorded.then_some("first");
-        site.build(FIRST, "pass", None, opening).await;
+        if let Some(opening) = listed {
+            row["opening"] = opening.into();
+            site.script.tree.lock().unwrap().list = Some(json!([row]));
+        }
+        let opening = listed.or(recorded);
+        if built {
+            site.build(FIRST, "pass", None, recorded).await;
+        }
         let seen = left_doc(&site).await["places"][0].clone();
         assert_eq!(seen["opening"], json!(opening));
         let body = json!({"way":"tree-remove","item":{"host":"host-a","id":TASK},"reason":"full"});
@@ -1733,17 +1767,27 @@ async fn a_place_that_is_replaced_after_the_last_look_is_not_removed() {
         let change = async {
             write.reached().await;
             // In the same life by an opening, and in a later one without.
-            if recorded {
+            if opening.is_some() {
                 site.open("second");
+                if listed.is_some() {
+                    row["opening"] = "second".into();
+                }
             } else {
                 row["life"] = 8.into();
-                site.script.tree.lock().unwrap().list = Some(json!([row]));
             }
+            site.script.tree.lock().unwrap().list = Some(json!([row]));
             write.open();
         };
         let (result, ()) = tokio::join!(site.worker.way(site.h.clone(), &m, &ov), change);
-        if recorded {
+        if opening.is_some() {
             assert_eq!(result.unwrap_err().to_string(), "other-opening");
+            // Asked again, it keeps the opening that it took and asks tree no more.
+            *site.script.remove.lock().unwrap() = Some(Box::new(|| panic!("asked tree again")));
+            let again = site.worker.way(site.h.clone(), &m, &ov).await;
+            assert_eq!(again.unwrap_err().to_string(), "other-opening");
+            let plan = format!("doc.builder.salvage.{}", m.env.id);
+            let plan = site.h.doc_get(&plan).await.unwrap().unwrap().value;
+            assert_eq!(plan["opening"], json!(opening));
             assert_eq!(site.place(), stands("second", 0));
         } else {
             // Tree refuses this life where a later one has the place.
@@ -1751,6 +1795,73 @@ async fn a_place_that_is_replaced_after_the_last_look_is_not_removed() {
             let ends = format!("{TASK} --salvage --id {} --life 7", m.env.id);
             assert_eq!(removed, [ends]);
         }
+    }
+}
+
+/// The list gave no opening, so the request was for the one on a build's record. Tree lists an
+/// opening only since, and that is a change, also where it is the same one.
+#[tokio::test(start_paused = true)]
+async fn an_opening_that_is_first_listed_after_the_request_is_refused() {
+    let site = Ended::new().await;
+    let places = tempfile::tempdir().unwrap();
+    let mut row = undated(&site, places.path()).await;
+    site.build(FIRST, "pass", None, Some("first")).await;
+    let seen = left_doc(&site).await["places"][0].clone();
+    assert_eq!(seen["opening"], "first");
+    row["opening"] = "first".into();
+    site.script.tree.lock().unwrap().list = Some(json!([row]));
+    let body = json!({"way":"tree-remove","item":{"host":"host-a","id":TASK},"reason":"full"});
+    let ov: Override = serde_json::from_value(body.clone()).unwrap();
+    let mut m = message(&body);
+    m.env.id = format!("{}-0-0", seen["ask"].as_str().unwrap());
+    let error = site.worker.way(site.h.clone(), &m, &ov).await.unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("no longer as it was listed"), "{error}");
+    let plan = format!("doc.builder.salvage.{}", m.env.id);
+    assert!(site.h.doc_get(&plan).await.unwrap().is_none());
+    assert_eq!(site.place(), stands("first", 0));
+}
+
+/// A request that names the place itself takes the listed opening when the builder comes to it,
+/// whatever a build has on record, and keeps it. Any tree of the place that still stands tells it.
+#[tokio::test(start_paused = true)]
+async fn a_direct_request_removes_only_the_opening_that_tree_listed() {
+    for (reopened, suffix) in [(false, ""), (true, ""), (false, "=test"), (true, "=gate")] {
+        let site = Ended::new().await;
+        let (ask, ov) = salvage_request(&site);
+        let list = |opening: &str| {
+            let key = format!("{TASK}{suffix}");
+            let row = json!({"key":key,"life":7,"opening":opening});
+            // The place of another task, whose number begins the same.
+            let other = json!({"key":format!("{TASK}0"),"life":9,"opening":"other"});
+            site.script.tree.lock().unwrap().list = Some(json!([row, other]));
+        };
+        list("first");
+        site.build(FIRST, "pass", None, Some("stale")).await;
+        let write = site.memory.gate("create:doc.builder.salvage.ask");
+        let change = async {
+            write.reached().await;
+            if reopened {
+                site.open("second");
+                list("second");
+            }
+            write.open();
+        };
+        let (result, ()) = tokio::join!(site.worker.way(site.h.clone(), &ask, &ov), change);
+        *site.script.remove.lock().unwrap() = Some(Box::new(|| panic!("asked tree again")));
+        let again = site.worker.way(site.h.clone(), &ask, &ov).await;
+        for result in [result, again] {
+            match reopened {
+                true => assert_eq!(result.unwrap_err().to_string(), "other-opening"),
+                false => drop(result.unwrap()),
+            }
+        }
+        let plan = site.h.doc_get("doc.builder.salvage.ask").await.unwrap();
+        assert_eq!(plan.unwrap().value["opening"], "first");
+        let tree = site.script.tree.lock().unwrap();
+        let stands = tree.place.as_ref().unwrap().opening.as_deref();
+        assert_eq!(stands, reopened.then_some("second"));
+        assert_eq!(tree.removed.len(), usize::from(!reopened));
     }
 }
 

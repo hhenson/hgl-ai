@@ -73,7 +73,10 @@ impl Lane {
     // (hgl-ai#2688), from answering a gate. The base pins a reviewed plan.
     // `checks`: see `checks_choice`.
     pub(crate) fn ready_key(&self, b: &Value, base: &str, checks: &Value) -> Option<String> {
-        let policy = if b["repo"] != crate::unit::HOME && ready_can_answer_full_gate(b) {
+        // A pass from before #7961 can lack the integration lint of the checked-out unit.
+        let policy = if b["unit"] != crate::unit::REPOSITORY {
+            "ready.v7"
+        } else if b["repo"] != crate::unit::HOME && ready_can_answer_full_gate(b) {
             "ready.v6"
         } else {
             "ready.v5"
@@ -141,6 +144,15 @@ impl Lane {
         .map_err(anyhow::Error::msg)
     }
 
+    /// Whether `path` of `unit` is a file of the commit `rev`.
+    pub(crate) fn tracked(&self, src: &str, rev: &str, unit: &str, path: &str) -> bool {
+        let path = crate::unit::path(unit, path);
+        let list = ["--literal-pathspecs", "ls-tree", "-z", rev, "--", &path];
+        // A directory of that name is none: `tests/unit/main.rs` gives a program `tests/unit`.
+        let file = |found: String| found.starts_with("100") || found.starts_with("120000");
+        self.git(src, &list).is_ok_and(file)
+    }
+
     pub(super) fn read_recipe(
         &self,
         ws: &Workspace,
@@ -174,7 +186,7 @@ impl Lane {
         programs: &[Landed],
         cancel: &Cancel,
     ) -> Result<Prepared> {
-        self.prepare_as(record, programs, cancel, false)
+        self.prepare_as(record, programs, cancel, false, &|_| ())
     }
 
     pub(crate) fn prepare_as(
@@ -183,6 +195,7 @@ impl Lane {
         programs: &[Landed],
         cancel: &Cancel,
         reader: bool,
+        told: Told<'_>,
     ) -> Result<Prepared> {
         let packed = Value::Null;
         let b = request::asked_body(&record["asked"]);
@@ -206,6 +219,7 @@ impl Lane {
                 taken => taken?,
             }
         };
+        told("prepare: input");
         let mut meta = Meta {
             slot: Some(slot),
             slot_reason,
@@ -258,14 +272,28 @@ impl Lane {
             .transpose()?;
         let train = if let Some(judge) = judge.as_ref().filter(|_| proof) {
             let tip = (purpose == "gate" && sha == head).then_some((head, meta.issue));
-            self.check_target(&ws, (unit, purpose), main, &tree, judge, tip)?
+            self.check_target(
+                &ws,
+                (unit, purpose),
+                (main, &tree),
+                judge,
+                tip,
+                (cancel, told),
+            )?
         } else {
             false
         };
+        told("prepare: recipe");
         let version = self.version(&ws.src, &crate::unit::dir(unit))?;
         let files = (purpose == "artifact")
             .then(|| self.landed_files(&ws.src, unit, head))
             .transpose()?;
+        // Of the artifacts that are compiled with this repository's kit. It is no input of the
+        // work: a person reads it.
+        let kit = stamped(repo, purpose)
+            .then(|| crate::history::kit_at(head, |args| self.git(&ws.src, args)))
+            .transpose()?
+            .flatten();
         let package = crate::unit::package(unit);
         let reviewed = if self.planned_by_main(&ws.src, repo, unit, main)? {
             let plan = self.reviewed(&ws.src, repo, unit, main, true)?;
@@ -347,9 +375,11 @@ impl Lane {
                 "the recipe is not the one that the former builder of this build used"
             );
         }
-        if proof {
+        if proof && !pins.is_empty() {
+            told("prepare: pinned repositories");
             self.pins_landed(&ws, &pins, cancel)?;
         }
+        told("prepare: plan");
         let eligible = matches!(purpose, "artifact" | "release" | "gate" | "ready");
         let current_recipe = eligible
             && pins.is_empty()
@@ -364,6 +394,30 @@ impl Lane {
             .filter(|o| landed.left_out.contains(o) && omissions.contains(o))
             .cloned()
             .collect();
+        let mut planning = compare::planning(b, purpose)?;
+        let mut added = Vec::new();
+        let sender = record["asked"]["request"]["env"]["sender"].as_str();
+        if let Some(named) = named::Named::of(b, sender) {
+            // The tester says what is wrong with a file that cannot be read.
+            let tests = match &reviewed {
+                _ if !named.has_tests() => None,
+                Some(plan) => Some(plan.tests.clone()),
+                None => {
+                    let path = crate::unit::path(unit, "tests.toml");
+                    self.git(&ws.src, &["show", &format!("HEAD:{path}")]).ok()
+                }
+            };
+            let tests = tests.and_then(|text| Recipe::test_plan(&text).ok());
+            let site = named::Site {
+                platform,
+                arch: Some(&self.arch),
+                tracked: &|path| self.tracked(&ws.src, "HEAD", unit, path),
+                omitted: &|step| omitted(&decisions, step, platform, Some(&self.arch)),
+            };
+            added = named
+                .select(&mut recipe, &mut planning.only, tests.as_ref(), &site)
+                .map_err(InvalidSteps)?;
+        }
         // Platform applicability belongs to the landing settings. An
         // approved target/package omission remains a step in the receipt.
         recipe
@@ -402,6 +456,29 @@ impl Lane {
                 compile::invalid("compile step omitted")
             );
         }
+        // One `ls-tree` reads the kit for the key and finds the marker of integration tests.
+        // The kit and the contracts have no marker, and a path in `kit` would hide its tree.
+        let marker = (proof
+            && unit != crate::unit::REPOSITORY
+            && !crate::unit::is_area(unit)
+            && b["steps"].is_null())
+        .then(|| crate::unit::path(package, "integration.toml"));
+        let mut list = vec!["ls-tree", "HEAD", "--", "kit"];
+        list.extend(marker.as_deref());
+        let listed = self.git(&ws.src, &list)?;
+        let entry = |path: &str| {
+            let found = |line: &&str| line.split_once('\t').is_some_and(|(_, at)| at == path);
+            listed.lines().find(found)
+        };
+        let kit_tree = entry("kit").unwrap_or_default();
+        let marked = marker.as_deref().and_then(entry).is_some();
+        let mut integration_lint = None;
+        if marked && !recipe.steps.is_empty() {
+            integration_lint = compile::add_integration_lint(&mut recipe, platform, b)?;
+            if let Some(lint) = &mut integration_lint {
+                lint.cwd = crate::unit::dir(package);
+            }
+        }
         let without = record["without"].as_str();
         let custom = purpose == "custom";
         for step in &mut recipe.steps {
@@ -423,7 +500,10 @@ impl Lane {
         // merges of independent changes to the kit.
         let mut inputs = json!({"tree":tree,"left_out":left_out,"recipe":recipe_rev,
             "checks":judge.as_ref().map(|j| &j.identity),
-            "kit":self.git(&ws.src,&["ls-tree","HEAD","--","kit"])?});
+            "kit":kit_tree});
+        if let Some(lint) = &integration_lint {
+            inputs["integration_lint"] = json!(lint);
+        }
         // checks change judges the merge chain, even a member undone at the tip.
         if compiling {
             inputs["compile_only"] = json!({"planner":if kept_full {4} else {3},"base_sha":meta.base_sha,"quick_steps":b["compile_only"]["quick_steps"]});
@@ -437,9 +517,12 @@ impl Lane {
         if let Some(commit) = &stamp {
             inputs["stamp"] = commit.clone().into();
         }
+        // Other tests can need other steps of the same request.
+        if !added.is_empty() {
+            inputs["added_steps"] = json!(added);
+        }
         // A marked step's result follows its exact comparison inputs, never
         // the tree alone. The driver decides the skip from the same options.
-        let mut planning = compare::planning(b, purpose)?;
         if kept_full {
             planning.compile_only = false;
         }
@@ -590,6 +673,7 @@ impl Lane {
             only.as_deref(),
         );
         let opts = Options {
+            integration_lint,
             serial_sdk_jobs,
             left_out,
             without: without.map(str::to_owned),
@@ -632,6 +716,7 @@ impl Lane {
             version,
             stamp,
             files,
+            kit,
             packed,
             whole,
             reviewed,

@@ -2090,14 +2090,27 @@ impl ShellExecutor {
         script: &str,
         timeout: Duration,
     ) -> Result<Out, HostError> {
-        self.exec_until(
-            what,
-            roots,
-            None,
-            script,
-            timeout,
-            &super::build_stop().stop,
-        )
+        let stop = &super::build_stop().stop;
+        self.exec_until(what, roots, None, (script, None), timeout, stop)
+    }
+
+    /// [`Ssh::exec_recorded`] of a POSIX script that reads `input`. A command line takes at
+    /// most [`MAX_COMMAND`] bytes.
+    fn exec_fed(
+        &self,
+        what: &str,
+        roots: &[String],
+        (script, input): (&str, &str),
+        timeout: Duration,
+    ) -> Result<Out, HostError> {
+        if self.dialect != Dialect::Posix {
+            return Err(HostError::Failed(
+                "this remote command needs a POSIX shell".into(),
+            ));
+        }
+        let stop = &super::build_stop().stop;
+        let script = (script, Some(input.as_bytes()));
+        self.exec_until(what, roots, None, script, timeout, stop)
     }
 
     /// [`Self::exec_recorded`], which a cancel ends. The remote command may still run then:
@@ -2107,12 +2120,13 @@ impl ShellExecutor {
         what: &str,
         roots: &[String],
         clone: Option<&str>,
-        script: &str,
+        (script, input): (&str, Option<&[u8]>),
         timeout: Duration,
         cancel: &Cancel,
     ) -> Result<Out, HostError> {
         if self.recorded.is_none() {
-            return self.exec(script, timeout);
+            let cmdline = self.dialect.command(script).map_err(HostError::Failed)?;
+            return self.exec_raw(&cmdline, input, timeout, None, Until::default());
         }
         let until = Until::stop(cancel);
         self.fence_windows_starts(None, until)?;
@@ -2147,7 +2161,8 @@ impl ShellExecutor {
         }
         let out = self.exec_raw(
             &cmd.cmdline,
-            cmd.stdin.as_deref(),
+            // PowerShell reads its script there, and `input` is for a POSIX one.
+            cmd.stdin.as_deref().or(input),
             timeout,
             Some((owner, &nonce)),
             until,
@@ -2809,7 +2824,14 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
     ) -> Result<Out, HostError> {
         let script = self.dialect.git(cwd, args);
         let limit = self.waits.get().fetch_main;
-        let out = self.exec_until("git", &[cwd.to_owned()], clone, &script, limit, cancel);
+        let out = self.exec_until(
+            "git",
+            &[cwd.to_owned()],
+            clone,
+            (&script, None),
+            limit,
+            cancel,
+        );
         if cancel.is_cancelled() {
             // The caller can hold the lock of the fetch until this returns.
             self.settle(Some(cwd))?;
@@ -2971,6 +2993,17 @@ impl Executor for Ssh {
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
         let roots = [cwd.to_owned()];
         self.exec_recorded("git", &roots, &self.dialect.git(cwd, args), GIT_TIMEOUT)
+    }
+
+    fn git_input(
+        &self,
+        cwd: &str,
+        args: &[&str],
+        lines: super::Lines<'_>,
+    ) -> Result<Out, HostError> {
+        let script = lines.shell(&self.dialect.git(cwd, args));
+        let text = format!("{}\n", lines.text().trim_end_matches('\n'));
+        self.exec_fed("git", &[cwd.to_owned()], (&script, &text), GIT_TIMEOUT)
     }
 
     fn git_until(&self, cwd: &str, args: &[&str], cancel: &Cancel) -> Result<Out, HostError> {
@@ -4759,7 +4792,7 @@ mod tests {
         let (tell, told) = std::sync::mpsc::channel();
         starts.lock().waits = Some(tell.clone());
         let cancel = Cancel::default();
-        let command = || ssh.exec_until("git", &[], None, "exit 0", GIT_TIMEOUT, &cancel);
+        let command = || ssh.exec_until("git", &[], None, ("exit 0", None), GIT_TIMEOUT, &cancel);
         let (waited, out) = std::thread::scope(|s| {
             let command = s.spawn(move || {
                 let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(command));

@@ -3,6 +3,7 @@
 use super::*;
 use adaptor::{closes, moves_task, subject};
 use hgl_ai_kit::{Reply, State as Said};
+use hgl_ai_lander::settings::seconds;
 use service::{
     Fleet, LANDED, REFUSED, RETRY, STATUS, Work as Played, landed, row, saved, stated, until,
 };
@@ -31,6 +32,13 @@ async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
     let same: Reshape = |_| {};
     let keep: Rewrite = |_| {};
     let r = Rig::new().await?;
+    let below = |cause| {
+        format!("PR tier 2 below minimum 3: add tier-3 to the PR, or clear each cause: {cause}")
+    };
+    let on_the_pr = below("risk-high on PR #34, until the owner removes it");
+    let unread = below(
+        "unknown label history of task #12, until the forge reads the history whole with no risk-high that the owner did not remove",
+    );
     let cases: [(&str, Reshape, Rewrite); 14] = [
         (
             "the forge refused to refresh the risk: too large",
@@ -68,10 +76,10 @@ async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
             doc["read"]["complete"] = json!(false);
             doc["read"]["closing"] = json!({"state":"unknown","reason":"cut"});
         }),
-        ("PR tier 2 below minimum 3", same, |doc| {
+        (&on_the_pr, same, |doc| {
             doc["read"]["subjects"][0]["labels"]["names"] = json!(["tier-2", "risk-high"])
         }),
-        ("PR tier 2 below minimum 3", same, |doc| {
+        (&unread, same, |doc| {
             doc["read"]["complete"] = json!(false);
             doc["read"]["subjects"][1]["transitions"] = json!({"state":"unknown","reason":"cut"});
         }),
@@ -482,6 +490,61 @@ async fn an_ask_is_not_called_ready_before_its_own_read_is_judged() -> Result<()
     Ok(())
 }
 
+/// Only a train needs the review, so its lack already has line 9 when the tier
+/// is judged. The alarm names the tier all the same.
+#[tokio::test]
+async fn a_low_tier_behind_a_missing_review_to_join_still_warns() -> Result<()> {
+    // A third of the lease. Only the landing loop waits this long, so each
+    // such wait ends a look at the queue.
+    const LOOK: u32 = 29;
+    let (fleet, hub, idle) = Fleet::watched_for(Played::Silent, LOOK).await?;
+    let file = fleet.dir.path().join("host.toml");
+    let text = std::fs::read_to_string(&file)?;
+    std::fs::write(file, text.replace("[lander]", "[lander]\nwrite_v5=true"))?;
+    fleet.figures(&format!(
+        "retry_seconds={RETRY}\nlease_seconds={}\nnot_ready_seconds={LOOK}",
+        3 * LOOK
+    ))?;
+    let rules = fleet.hub("rules");
+    let key = "doc.rules.rules";
+    let mut doc = rules.doc_get(key).await?.unwrap();
+    doc.value["flow"] = json!([{"id":"join","steps":{
+        "join":{"needs":["reviewed"]}, "land":{"needs":["tested"]}}}]);
+    rules.doc_update(key, doc.value, doc.revision).await?;
+    fleet.adaptor.on_result(|doc| {
+        doc["read"]["subjects"][0]["labels"]["names"] = json!(["tier-1"]);
+    });
+    let mut facts = fleet.facts().await?;
+    facts.retain(|m| m.env.kind != "evt.roles.receipt");
+    fleet.publish(&facts).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let act = async {
+        hub.until(|hub| !stated(hub, STATUS).is_empty()).await;
+        // The first word can be of a wait from before the ask.
+        for _ in 0..2 {
+            idle.notified().await;
+            fleet.clock.advance(seconds(LOOK));
+        }
+        idle.notified().await;
+    };
+    tokio::select! {
+        biased;
+        () = act => {}
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    let last = stated(&hub, STATUS).pop().unwrap();
+    let (_, why) = row(&last, 9);
+    assert!(why.starts_with("cannot join: missing"), "{last:?}");
+    let shown = service::health(&fleet).await?;
+    assert!(
+        shown.contains("cannot join: PR tier 1 below minimum 2"),
+        "{shown}"
+    );
+    running.stop().await?;
+    Ok(())
+}
+
 fn readies(hub: &MemoryHub) -> usize {
     let all = stated(hub, STATUS);
     all.iter().filter(|m| m.body["outcome"] == "ready").count()
@@ -706,11 +769,12 @@ async fn a_silent_forge_is_waited_for_by_the_setting_and_asked_afresh() -> Resul
             "the forge did not refresh the risk in time",
             "the forge refused to refresh the risk: too large",
         ] {
+            // The end of the look, whose status has to say why.
             idle.notified().await;
-            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
-            assert!(!saved(&hub));
             let last = stated(&hub, STATUS).pop().unwrap();
             assert_eq!(row(&last, 1), ("missing", why));
+            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+            assert!(!saved(&hub));
             assert_eq!(readies(&hub), 0);
             fleet.clock.advance(service_seconds(RETRY));
         }
@@ -980,7 +1044,7 @@ async fn a_label_first_shown_by_the_attempts_own_read_is_named() -> Result<()> {
     let act = async {
         tokio::select! {
             () = idle.notified() => {}
-            () = hub.until(landed) => {}
+            () = hub.until(landed) => panic!("landed"),
         }
         assert!(held_by(&hub, "freeze"));
         assert!(!saved(&hub));

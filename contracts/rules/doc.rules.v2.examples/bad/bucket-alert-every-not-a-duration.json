@@ -1,0 +1,5 @@
+{
+  "stall_limits": {
+    "bucket_alert_every": "daily"
+  }
+}

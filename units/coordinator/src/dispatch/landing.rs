@@ -671,6 +671,11 @@ impl Land {
 
     /// Whether something that this answer lacked has since arrived.
     fn renewed(&self, ask: &Ask<'_>) -> bool {
+        if let Standing::Refused(r) = &self.state
+            && let Some(wait) = ask.group.filter(|w| w.at == r.at())
+        {
+            return wait.released;
+        }
         let (newest, main) = (ask.newest, ask.main);
         // One renewal when the proof that stopped this ask drops out.
         // The replacement saves the effective requirements, including waivers.
@@ -892,6 +897,7 @@ pub(super) fn reviewed(
 
 /// A change eligible to join under the current rules.
 pub(super) struct Ask<'a> {
+    pub group: Option<&'a group::Wait>,
     pub change: &'a Candidate,
     pub join: join::Join,
     /// The Ready that it rests on.
@@ -1066,6 +1072,16 @@ impl routing::Routing {
                 Ok(())
             }
         }
+    }
+
+    /// The member of the landing group that the refused step of this visit
+    /// waits for. No request of the operator renews the step before it leaves.
+    pub(super) fn group_wait(&self, now: Option<&Visit>) -> Option<&group::Wait> {
+        let Standing::Refused(r) = &self.step(now)?.state else {
+            return None;
+        };
+        let wait = self.group.as_deref()?;
+        (wait.at == r.at() && !wait.released).then_some(wait)
     }
 
     /// Take back a request that made no step. True if it was open still.
@@ -1369,6 +1385,14 @@ impl Handling<'_> {
         // Our own entry cannot be meant to follow a drop. Say so at once.
         let changed = met.is_some_and(|new| new || (!drops.is_empty() && land.listed_ours()));
         if !land.open() {
+            if let Standing::Refused(r) = &land.state
+                && let Some(wait) = ask.group.filter(|w| w.at == r.at() && !w.released)
+            {
+                return Ok(Asked::Later(
+                    wait.park(hub, &task, self.tuning.get().land_retry_seconds)
+                        .await?,
+                ));
+            }
             if changed || fresh {
                 return Ok(Asked::Changed);
             }
@@ -1657,13 +1681,16 @@ async fn put(hub: &dyn Hub, j: &mut Journal, land: &Land, rev: Revision) -> Resu
     // Our own request belongs to this visit, however old its trigger is.
     let at = land.trigger_at().or_newer(land.visit_at());
     j.row.refusals.asked(&land.request, at);
+    if !matches!(land.state, Standing::Refused(_)) {
+        j.row.routing.group = None;
+    }
     j.row.routing.land = Some(Box::new(land.clone()));
     j.save(hub, Some(rev)).await
 }
 
 /// What the lander's queue holds for this exact change.
 pub(super) struct Entry {
-    request: String,
+    pub(super) request: String,
     /// The task it was asked for, as REPO#N, if that is not ours.
     task: Option<String>,
 }

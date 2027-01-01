@@ -392,7 +392,7 @@ fn str_of<'a>(req: &'a Value, k: &str) -> &'a str {
 fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
     let login = login_of(cfg, account, Some("no-login"))?;
     // The bridge calls this at its own interval, for a signed-out login too.
-    expire(cfg, &login);
+    expire(cfg, &login, chrono::Utc::now());
     let read_credentials =
         || auth::credentials(&login).map_err(|e| refuse(None, format!("reading auth.json: {e}")));
     let signed_out = || {
@@ -426,13 +426,15 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
 }
 
 /// Delete the transcripts of ended tasks whose time is up; nothing waits for it.
-fn expire(cfg: &Config, login: &Path) {
+fn expire(cfg: &Config, login: &Path, now: chrono::DateTime<chrono::Utc>) {
     let keep = &cfg.keep_transcripts;
-    let gone = keep.note().and_then(|()| match keep.time {
-        Some(time) => session::expire(login, time, chrono::Utc::now()),
-        None => Ok(()),
-    });
-    if let Err(e) = gone {
+    if let Some(why) = &keep.unsure {
+        tracing::warn!("no old transcript is deleted: {why}");
+        return;
+    }
+    if let Some(time) = keep.time
+        && let Err(e) = session::expire(login, time, now)
+    {
         tracing::warn!("deleting the old transcripts: {e}");
     }
 }
@@ -543,20 +545,30 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     if let Err(e) = auth::retry_pending(&login) {
         tracing::warn!("retrying pending binding credentials: {e}");
     }
-    expire(cfg, &login);
+    expire(cfg, &login, chrono::Utc::now());
     Ok(json!({ "dir": dir.to_string_lossy() }))
 }
 
 fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
+    forget_at(cfg, req, chrono::Utc::now)
+}
+
+fn forget_at(
+    cfg: &Config,
+    req: &Value,
+    clock: impl Fn() -> chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<Value> {
     let b = binding_of(req)?;
     let login = login_of(cfg, str_of(req, "account"), Some("no-login"))?;
-    let kept = cfg.keep_transcripts.time != Some(std::time::Duration::ZERO);
-    let forgotten = session::forget(&login, &b, kept, chrono::Utc::now())
+    let keep = &cfg.keep_transcripts;
+    let kept = keep.unsure.is_some() || keep.time != Some(std::time::Duration::ZERO);
+    let forgotten = session::forget(&login, &b, kept, clock())
         .map_err(|e| refuse(None, format!("forgetting: {e}")))?;
     if let Err(e) = auth::retry_pending(&login) {
         tracing::warn!("retrying pending binding credentials: {e}");
     }
-    expire(cfg, &login);
+    // The copy and the wait for the login's lock can have taken long.
+    expire(cfg, &login, clock());
     Ok(json!({ "forgotten": forgotten }))
 }
 
@@ -616,9 +628,14 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
         Some(t) => format!("for {t}s"),
     };
     let time = format!("the transcript of an ended task is kept {time}");
-    out.push(match &kept.bad {
-        None => Check::ok("transcripts", time),
-        Some(bad) => Check::warn(
+    out.push(match (&kept.bad, &kept.unsure) {
+        (None, None) => Check::ok("transcripts", time),
+        (None, Some(why)) => Check::warn(
+            "transcripts",
+            format!("no transcript is deleted, though the setting reads: {time}: {why}"),
+            "correct what is named in the logins' directory",
+        ),
+        (Some(bad), _) => Check::warn(
             "transcripts",
             format!("{time}: {bad}"),
             format!("correct keep_transcripts in [{UNIT}] of the host file"),
@@ -909,6 +926,7 @@ fn account_checks(
     // Inspect staging independently when the directory is owned and not group/other writable.
     if mode & 0o022 == 0 {
         ending_checks(dir_fd.as_fd(), account, uid, out);
+        sign_in_checks(dir_fd.as_fd(), account, out);
         pending_checks(dir_fd.as_fd(), account, out);
     }
 }
@@ -925,6 +943,23 @@ fn pending_checks(dir: BorrowedFd<'_>, account: &str, out: &mut Vec<Check>) {
         Err(e) => out.push(Check::warn(
             name,
             format!("cannot inspect .auth.pending and its lock: {e}"),
+            "check permissions on the account directory",
+        )),
+    }
+}
+
+fn sign_in_checks(dir: BorrowedFd<'_>, account: &str, out: &mut Vec<Check>) {
+    let name = format!("login {account} sign-in");
+    match login::abandoned_at(dir) {
+        Ok(0) => {}
+        Ok(n) => out.push(Check::warn(
+            name,
+            format!("interrupted sign-ins left {n} private .device-* in the account directory"),
+            format!("sign in again with seat-codex login for account {account}"),
+        )),
+        Err(e) => out.push(Check::warn(
+            name,
+            format!("cannot inspect .device-*: {e}"),
             "check permissions on the account directory",
         )),
     }
@@ -1112,6 +1147,125 @@ mod tests {
         assert_eq!(e.to_string(), "the login codex-b is not signed in");
     }
 
+    /// hgl-ai#7496: the next slip in the setting would fall back on an older time.
+    #[test]
+    fn a_time_for_transcripts_that_is_not_kept_deletes_none() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("logins");
+        let host = d.path().join("host.toml");
+        let text = format!(
+            "[seat-codex]\nlogins = \"{}\"\nkeep_transcripts = \"0d\"\n",
+            root.display()
+        );
+        std::fs::write(&host, text).unwrap();
+        let load = || Config::load(&host, &Ctx::default()).unwrap();
+        let login = cfg(d.path()).logins.create("codex-a").unwrap();
+        // No file can take this name.
+        let last = root.join(".keep_transcripts");
+        std::fs::create_dir(&last).unwrap();
+        let unkept = load();
+        let b = Binding::from_value(&worker()).unwrap();
+        let rollout = include_bytes!("../fixtures/codex-rollout.jsonl");
+        session::import(&login, &b, rollout, Level::Full, "m", "1", "m").unwrap();
+        let req = json!({"account": "codex-a", "binding": worker()});
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-02T00:00:00Z").unwrap();
+        let done = forget_at(&unkept, &req, || now.into()).unwrap();
+        assert_eq!(done, json!({"forgotten": true}));
+        let ended = login.join("sessions/.ended");
+        let kept = ended.read_dir().unwrap().next().unwrap().unwrap().path();
+        assert!(kept.ends_with("worker.impl.demo.12.2.20261202T000000000Z"));
+        let file = kept.read_dir().unwrap().next().unwrap().unwrap().path();
+        assert_eq!(std::fs::read(file).unwrap(), rollout);
+
+        let old = ended.join("worker.impl.demo.12.1.20261201T000000000Z");
+        std::fs::create_dir(&old).unwrap();
+        expire(&unkept, &login, now.into());
+        assert!(old.exists());
+        std::fs::remove_dir(&last).unwrap();
+        expire(&load(), &login, now.into());
+        assert!(!old.exists());
+    }
+
+    /// hgl-ai#8182: what comes of age while a `forget` works goes with it.
+    #[test]
+    fn a_forget_expires_by_the_time_at_its_end() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = cfg(d.path());
+        let login = cfg.logins.create("codex-a").unwrap();
+        let old = login.join("sessions/.ended/worker.impl.demo.12.1.20261201T000000000Z");
+        std::fs::create_dir_all(&old).unwrap();
+        let end = chrono::DateTime::parse_from_rfc3339("2026-12-15T00:00:00Z").unwrap();
+        // The default of 14 days is up at the second reading.
+        let left = std::cell::Cell::new(1);
+        let clock = || (end - chrono::Duration::seconds(left.replace(0))).into();
+        let req = json!({"account": "codex-a", "binding": worker()});
+        forget_at(&cfg, &req, clock).unwrap();
+        assert!(!old.exists());
+    }
+
+    /// hgl-ai#8182: `health` says so when a missing root cannot be made either.
+    #[test]
+    fn health_warns_of_a_logins_root_that_cannot_be_made() {
+        use hgl_ai_kit::way::Level as CheckLevel;
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let parent = d.path().join("parent");
+        std::fs::create_dir(&parent).unwrap();
+        let root = parent.join("a/logins");
+        let host = d.path().join("host.toml");
+        let text = format!(
+            "[seat-codex]\nlogins = \"{}\"\nkeep_transcripts = \"0d\"\n",
+            root.display()
+        );
+        std::fs::write(&host, text).unwrap();
+        for (mode, level) in [(0o500, CheckLevel::Warn), (0o700, CheckLevel::Ok)] {
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
+            let got = checks(Config::look(&host, &Ctx::default()));
+            assert_eq!(level_of(&got, "transcripts"), level, "{mode:o}");
+            assert!(!parent.join("a").exists());
+            let loaded = Config::load(&host, &Ctx::default()).unwrap();
+            let unsure = loaded.keep_transcripts.unsure.is_some();
+            assert_eq!(unsure, level == CheckLevel::Warn, "{mode:o}");
+        }
+    }
+
+    /// hgl-ai#8182: `health` says so when a good time cannot be kept, as the commands then
+    /// delete nothing, and it changes nothing.
+    #[test]
+    fn health_warns_of_a_time_for_transcripts_that_cannot_be_kept() {
+        use hgl_ai_kit::way::Level as CheckLevel;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("logins");
+        let host = d.path().join("host.toml");
+        let text = format!(
+            "[seat-codex]\nlogins = \"{}\"\nkeep_transcripts = \"0d\"\n",
+            root.display()
+        );
+        std::fs::write(&host, text).unwrap();
+        let transcripts = || {
+            let got = checks(Config::look(&host, &Ctx::default()));
+            find_check(&got, "transcripts").clone()
+        };
+        // The first command makes the directory.
+        assert_eq!(transcripts().level, CheckLevel::Ok);
+        assert!(!root.exists());
+        hgl_ai_kit::adaptor::login::private_dir(&root).unwrap();
+        for name in [".keep_transcripts", ".hgl-settings.lock"] {
+            let taken = root.join(name);
+            std::fs::create_dir(&taken).unwrap();
+            let got = transcripts();
+            assert_eq!(got.level, CheckLevel::Warn, "{name}");
+            assert!(got.detail.contains("no transcript is deleted"), "{got:?}");
+            assert!(got.detail.contains(name), "{got:?}");
+            let loaded = Config::load(&host, &Ctx::default()).unwrap();
+            assert!(loaded.keep_transcripts.unsure.is_some(), "{name}");
+            std::fs::remove_dir(&taken).unwrap();
+            let _ = std::fs::remove_file(root.join(".hgl-settings.lock"));
+        }
+        assert_eq!(transcripts().level, CheckLevel::Ok);
+        assert_eq!(root.read_dir().unwrap().count(), 0);
+    }
+
     #[test]
     fn import_refuses_another_runtime_and_a_bundle_that_is_not_there() {
         let d = tempfile::tempdir().unwrap();
@@ -1286,6 +1440,17 @@ mod tests {
         let fix = ending.fix.as_deref().unwrap_or_default();
         assert!(fix.contains("forget"), "{ending:?}");
         assert!(fix.contains("sessions/.ending"), "{ending:?}");
+
+        // What a killed sign-in left warns, and the login stays good.
+        let staged = leftover.join(".device-aB3xY9");
+        std::fs::create_dir(&staged).unwrap();
+        let got = checks(Ok(cfg.clone()));
+        assert_eq!(level_of(&got, "login codex-ending"), CheckLevel::Ok);
+        assert_eq!(
+            level_of(&got, "login codex-ending sign-in"),
+            CheckLevel::Warn
+        );
+        assert!(staged.exists());
 
         // Symlinked account directory fails.
         let outside = d.path().join("outside-account");
