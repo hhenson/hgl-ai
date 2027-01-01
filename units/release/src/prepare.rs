@@ -25,7 +25,7 @@ use hgl_ai_kit::{
     way::{Check, Level},
 };
 use serde_json::{Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{MutexGuard, Notify};
 
 use crate::{
     cut,
@@ -53,6 +53,7 @@ mod publish;
 mod question;
 mod rehearse;
 mod renew;
+mod turn;
 
 pub use base::{Stands, Word};
 pub use past::{Act, Asked};
@@ -62,6 +63,7 @@ use publish::TAG;
 use question::{Decided, RECHECK, remove_step, withdraw_in_doc};
 pub use rehearse::steps as on_github;
 use rehearse::{Late, SYNC};
+use turn::Turn;
 
 /// What came of a wish to start a run.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,8 +107,8 @@ pub struct Preparer {
     rules: Rules,
     /// The sync beside it, which brings what a run needs on GitHub.
     syncer: Option<Arc<Syncer>>,
-    /// One thing at a time: a run is read, taken on and written by one.
-    busy: tokio::sync::Mutex<()>,
+    /// One thing at a time, by repository: a run is read, taken on and written by one.
+    turns: BTreeMap<String, Turn>,
     wake: Notify,
     /// The forge said something of an issue, which is kept for the next look.
     told: Notify,
@@ -139,6 +141,8 @@ impl Preparer {
         github: Arc<dyn Github>,
         rules: Rules,
     ) -> Self {
+        let turns = list.releases.iter();
+        let turns = turns.map(|r| (r.repo.clone(), Turn::default())).collect();
         Self {
             hub,
             list,
@@ -148,7 +152,7 @@ impl Preparer {
             publisher: None,
             rules,
             syncer: None,
-            busy: tokio::sync::Mutex::default(),
+            turns,
             wake: Notify::new(),
             told: Notify::new(),
             records: Records::default(),
@@ -236,6 +240,19 @@ impl Preparer {
         checks
     }
 
+    /// The turn of a repository, for what a look does not hold up. `None`: it is not released
+    /// here, so it has no run.
+    async fn take(&self, repo: &str) -> Option<MutexGuard<'_, ()>> {
+        Some(self.turns.get(repo)?.take().await)
+    }
+
+    /// The look at this repository is not given up any more.
+    fn keep_turn(&self, repo: &str) {
+        if let Some(turn) = self.turns.get(repo) {
+            turn.keep();
+        }
+    }
+
     /// Look at the open runs now.
     pub fn wake(&self) {
         self.wake.notify_one();
@@ -266,7 +283,7 @@ impl Preparer {
     }
 
     async fn start_one(&self, repo: &str, id: &str, version: Option<&str>) -> Result<Started> {
-        let _busy = self.busy.lock().await;
+        let _turn = self.take(repo).await;
         let no = |why: String| Ok(Started::No(why));
         let r = match self.released(repo) {
             Ok(r) => r,
@@ -482,7 +499,7 @@ impl Preparer {
             .iter()
             .flat_map(|run| run.abandoned.iter().map(|a| a.version.clone()))
             .collect();
-        let _busy = self.busy.lock().await;
+        let _turn = self.take(&r.repo).await;
         let view = self.view(r, &abandoned).await?;
         Ok(view.last.is_none_or(|last| now >= last.at + wait))
     }
@@ -530,9 +547,26 @@ impl Preparer {
     }
 
     /// Take the open run of a repository as far as it goes. When it is to be tried again;
-    /// `None`: there is nothing for this unit to do now.
+    /// `None`: there is nothing for this unit to do now. Who wants the repository meanwhile does
+    /// not wait for that: the look is given up where it is, and then begins anew.
     pub async fn advance(&self, r: &Entry) -> Option<Time> {
-        let _busy = self.busy.lock().await;
+        let turn = self.turns.get(&r.repo)?;
+        loop {
+            let _turn = turn.look().await;
+            tokio::select! {
+                biased;
+                () = turn.is_wanted() => {}
+                next = self.go(r) => return next,
+            }
+            tracing::info!(repo = %r.repo, "a look is given up for a request, and made anew");
+        }
+    }
+
+    /// One look at the open run of a repository. It can be dropped at any wait, as by a stop of the
+    /// service: each step is written down around what it does outside. From the tag on the forge on
+    /// it keeps its turn ([`Self::keep_turn`]): the release is out, and no command may end the run
+    /// before that is written down.
+    async fn go(&self, r: &Entry) -> Option<Time> {
         let figures = self.figures();
         match self.pass(r, &figures).await {
             Ok(next) => {
