@@ -294,14 +294,11 @@ async fn slice_two_pool_and_archive_recover_the_first_worker_from_retained_start
         for turn in [&last, &next, &end, &first] {
             play(&ctx, turn).await;
         }
-        let key = if archive {
+        if archive {
             labels(&p, &ctx, 20, "demo", 13, "ordinary").await;
-            "doc.coordinator.task.demo.12"
-        } else {
-            "doc.coordinator.pool"
-        };
-        revise(&p, "coordinator", key, |doc| {
-            let row = doc["row"].as_object_mut().unwrap();
+        }
+        row::edit_of(&p, "demo", 12, |row| {
+            let row = row.as_object_mut().unwrap();
             row.remove("proofs");
             row.remove("routing");
             let writers = row.get_mut("review").unwrap()["writers"]
@@ -641,8 +638,8 @@ async fn old_rows_recover_full_start_and_completion_identity_from_the_timeline()
             .doc_create("doc.state.timeline.demo.12", doc)
             .await
             .unwrap();
-        revise(&p, "coordinator", "doc.coordinator.pool", |doc| {
-            let writers = doc["row"]["review"]["writers"].as_object_mut().unwrap();
+        row::edit(&p, |row| {
+            let writers = row["review"]["writers"].as_object_mut().unwrap();
             assert!(writers.remove("originals").is_some());
         })
         .await;
@@ -665,14 +662,11 @@ async fn a_legacy_pin_completion_needs_its_own_valid_retained_event() {
             for turn in &turns {
                 play(&ctx, turn).await;
             }
-            let key = if archive {
+            if archive {
                 labels(&p, &ctx, 12, "demo", 13, "ordinary").await;
-                "doc.coordinator.task.demo.12"
-            } else {
-                "doc.coordinator.pool"
-            };
-            revise(&p, "coordinator", key, |doc| {
-                let writers = doc["row"]["review"]["writers"].as_object_mut().unwrap();
+            }
+            row::edit_of(&p, "demo", 12, |row| {
+                let writers = row["review"]["writers"].as_object_mut().unwrap();
                 writers.remove("first_worker");
                 writers.remove("originals");
                 for table in ["starts", "ends", "done"] {
@@ -722,14 +716,11 @@ async fn a_legacy_pin_completion_needs_its_own_valid_retained_event() {
 // Strip a fold to the slice 2 row shape: no first worker, no original event
 // identity and no account, runtime or start time in the links.
 async fn slice_two(p: &Player, ctx: &Ctx, archive: bool) {
-    let key = if archive {
+    if archive {
         labels(p, ctx, 20, "demo", 13, "ordinary").await;
-        "doc.coordinator.task.demo.12"
-    } else {
-        "doc.coordinator.pool"
-    };
-    revise(p, "coordinator", key, |doc| {
-        let writers = doc["row"]["review"]["writers"].as_object_mut().unwrap();
+    }
+    row::edit_of(p, "demo", 12, |row| {
+        let writers = row["review"]["writers"].as_object_mut().unwrap();
         writers.remove("first_worker");
         writers.remove("originals");
         for table in ["starts", "ends", "done"] {

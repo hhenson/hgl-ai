@@ -26,7 +26,7 @@ async fn parked(p: &Player, ctx: &Ctx) {
     for event in [waiting(43), waiting(43), waiting(44)] {
         give(ctx, &re(p, event)).await;
         assert_eq!(published(ctx).await, MAIN);
-        let land = &standing(ctx).await["routing"]["land"];
+        let land = &row::saved(ctx).await["routing"]["land"];
         assert_eq!(land["state"], "Queued");
         assert_eq!(land["entry"], asked(p)[0].env.id);
         assert_eq!(land["denied_at"], 0);
@@ -49,7 +49,7 @@ async fn a_prefix_wait_leaves_the_ask_until_a_real_review_is_missing() {
     give(&ctx, &missing).await;
     give(&ctx, &missing).await;
     assert_eq!(published(&ctx).await, LATER);
-    assert_eq!(standing(&ctx).await["routing"]["land"]["denied_at"], 45);
+    assert_eq!(row::saved(&ctx).await["routing"]["land"]["denied_at"], 45);
     assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2));
     let clean = seen_at(receipt(&asks(&p)[1], 46, NEON, "clean"), LATER);
     give(&ctx, &clean).await;
@@ -333,7 +333,7 @@ async fn an_unreadable_policy_cannot_fall_back_to_the_previous_review() {
             .contains("review policy not readable")
     );
     assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
-    assert_eq!(standing(&ctx).await["routing"]["land"]["state"], "Queued");
+    assert_eq!(row::saved(&ctx).await["routing"]["land"]["state"], "Queued");
     keeps_contracts(&mut p, &unit);
 }
 
@@ -598,7 +598,7 @@ async fn three(p: &Player, ctx: &Ctx) -> [Message; 3] {
 async fn each_suffix_agrees_with_the_first_even_after_a_cut_before_closure() {
     let (mut p, unit, ctx, _a) = ordinary().await;
     let [a, b, c] = three(&p, &ctx).await;
-    p.hub.cut("doc.coordinator.pool", 0);
+    p.hub.cut(POOL, 0);
     assert!(matches!(lands().handle(&ctx, &a).await, Handled::Stuck(_)));
     assert_eq!(published(&ctx).await, LATER);
     assert!(saved(&ctx).await["train"].is_object());
@@ -709,7 +709,7 @@ async fn a_member_waits_through_a_cut_before_its_pool_write() {
     give(&ctx, &a).await;
     p.hub.cut("doc.coordinator.main.demo", 0);
     assert!(matches!(lands().handle(&ctx, &b).await, Handled::Stuck(_)));
-    p.hub.cut("doc.coordinator.pool", 0);
+    p.hub.cut(POOL, 0);
     assert!(matches!(lands().handle(&ctx, &c).await, Handled::Stuck(_)));
     assert_eq!(saved(&ctx).await["known"]["at"], 47);
     for event in [&b, &changed(48), &c, &c] {
@@ -902,7 +902,10 @@ async fn proved_console(dropped_step: bool, settled: bool) {
     if dropped_step {
         queue(&p, None).await;
         give(&ctx, &re(&p, dropped(42))).await;
-        assert_eq!(standing(&ctx).await["routing"]["land"]["state"], "Dropped");
+        assert_eq!(
+            row::saved(&ctx).await["routing"]["land"]["state"],
+            "Dropped"
+        );
     }
     entries::lists(&p, "console").await;
     if settled {
@@ -926,12 +929,12 @@ async fn before_step() -> (Player, UnitToml, Ctx, Answering) {
     let open = pr(6, "opened-with-files", HEAD, Some(12));
     let (p, unit, ctx, answering, clean) = before_land(open).await;
     // Save the receipt, then stop before committing a land step.
-    p.hub.cut("doc.coordinator.pool", 1);
+    p.hub.cut(POOL, 1);
     assert!(matches!(
         lands().handle(&ctx, &clean).await,
         Handled::Stuck(_)
     ));
-    assert!(standing(&ctx).await["routing"]["land"].is_null());
+    assert!(row::saved(&ctx).await["routing"]["land"].is_null());
     (p, unit, ctx, answering)
 }
 
@@ -1015,7 +1018,7 @@ async fn step_before_prefix(renew: bool) {
             give(&ctx, &changed(43)).await;
             answering
         };
-        let land = &standing(&ctx).await["routing"]["land"];
+        let land = &row::saved(&ctx).await["routing"]["land"];
         assert_eq!(land["trigger"], 43);
         assert_eq!(land["state"], "Queued");
         assert_eq!(land["entry"], json!(entry));

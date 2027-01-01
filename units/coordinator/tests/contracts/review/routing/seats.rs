@@ -3,7 +3,6 @@ use super::*;
 
 const SEAT: &str = "doc.bridge.seat.worker.review-final.demo.12";
 const SEEN: &str = "doc.coordinator.seat.worker.review-final.demo.12";
-const POOL: &str = "doc_get doc.coordinator.pool";
 /// Which EVT is today's.
 const EVT: &str = "stream_state evt.forge.pr";
 
@@ -35,7 +34,7 @@ fn at(mut m: Message, seconds: i64) -> Message {
 }
 
 async fn routes(ctx: &Ctx, m: &Message) -> bool {
-    cost(ctx, m).await.iter().any(|call| call == POOL)
+    cost(ctx, m).await.iter().any(|call| call == row::READ)
 }
 
 #[tokio::test]
@@ -45,7 +44,7 @@ async fn a_statement_that_a_bridge_repeats_costs_two_reads() {
     play(&ctx, &m).await;
     bound_astra(&p).await;
     let first = cost(&ctx, &now(40, "idle")).await;
-    assert!(first.iter().any(|call| call == POOL), "{first:?}");
+    assert!(first.iter().any(|call| call == row::READ), "{first:?}");
     let writes = p.hub.writes().len();
     let mut again = now(41, "idle");
     // Its turns' times say nothing of the task.
@@ -66,7 +65,7 @@ async fn seat_repeats_use_the_new_limit_after_the_rules_event() {
     let route = async |m: &Message| {
         let (counting, calls) = counted(&ctx);
         assert_eq!(d.handle(&counting, m).await, Handled::Done);
-        calls.lock().unwrap().iter().any(|call| call == POOL)
+        calls.lock().unwrap().iter().any(|call| call == row::READ)
     };
     assert!(route(&m).await);
     bound_astra(&p).await;
@@ -349,8 +348,8 @@ async fn a_repeated_statement_wakes_a_task_that_waits_for_the_seat() {
     inject(&p, &mut bound);
     play(&ctx, &bound).await;
     let unjudged = async || {
-        let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-        pool.unwrap().value["row"].get("unjudged").is_some()
+        let row = row::saved(&ctx).await;
+        row.get("unjudged").is_some()
     };
     assert!(unjudged().await);
     play(&ctx, &at(now(43, "idle"), 300)).await;
@@ -370,8 +369,7 @@ async fn the_rows_are_read_side_by_side() {
         file.set(tuning);
         let (p, unit, ctx, m) = setup_route(14, false, false).await;
         let answering = p.answer_requests(&unit).await;
-        let own = p.connect("coordinator");
-        revise(&p, "coordinator", "doc.coordinator.pool", |pool| {
+        row::edit_pool(&p, |pool| {
             pool.as_object_mut().unwrap().remove("open_archives");
         })
         .await;
@@ -379,9 +377,7 @@ async fn the_rows_are_read_side_by_side() {
             let row = json!({"task":{"repo":"demo","issue":issue},
                 "work":{"class":null,"writers":[],"asks":{},"ended":true},
                 "label_id":null,"pending":null,"deferred":null});
-            let doc = json!({"revision":1,"row":row});
-            let key = format!("doc.coordinator.task.demo.{issue}");
-            own.doc_create(&key, doc).await.unwrap();
+            row::put_archive(&p, row).await;
         }
         let altered = Altered::new(&ctx);
         let gets = altered.gets.clone();

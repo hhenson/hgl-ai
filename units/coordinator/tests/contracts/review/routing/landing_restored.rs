@@ -15,7 +15,7 @@ pub(crate) fn kept(p: &Player, mut m: Message) -> Message {
 }
 
 async fn land(ctx: &Ctx) -> Value {
-    standing(ctx).await["routing"]["land"].clone()
+    row::saved(ctx).await["routing"]["land"].clone()
 }
 
 fn told(p: &Player) -> Vec<String> {
@@ -86,7 +86,7 @@ pub(crate) async fn unmark(ctx: &Ctx) {
         }
     }
     for key in [
-        "doc.coordinator.pool",
+        POOL,
         "doc.coordinator.pull.demo.40",
         "doc.coordinator.pull.demo.41",
     ] {
@@ -286,7 +286,7 @@ async fn an_undated_status_does_not_replace_a_dated_one_after_two_recreations() 
     remake(&p);
     give(&ctx, &second).await;
     give(&ctx, &train::legacy_aside(&ctx, &first).await).await;
-    let row = standing(&ctx).await;
+    let row = row::saved(&ctx).await;
     let step = &row["routing"]["land"];
     assert_eq!(
         (&step["status"], &step["denied_at"]),
@@ -304,7 +304,7 @@ async fn a_review_of_todays_evt_answers_a_higher_old_denial() {
     remake(&p);
     // Its checkout had another `main`, so it counts by a carry alone.
     give(&ctx, &receipt(&asks(&p)[1], 54, NEON, "clean")).await;
-    let row = standing(&ctx).await;
+    let row = row::saved(&ctx).await;
     assert_eq!(row["routing"]["land"]["denied_at"], 91);
     assert!(row["routing"]["review"].is_null());
     assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
@@ -335,15 +335,15 @@ async fn a_signoff_counts_against_the_landers_word_of_its_own_evt() {
             remake(&p);
         }
         assert_eq!((notes(&p), told(&p).len()), (2, 0), "{high}");
-        assert!(!standing(&ctx).await["routing"]["signoff"].is_null());
+        assert!(!row::saved(&ctx).await["routing"]["signoff"].is_null());
         // A copy of the old signoff is no new one.
         let mut copy = arch(54, HEAD);
         copy.env.id = "copied".into();
         give(&ctx, &copy).await;
-        assert!(!standing(&ctx).await["routing"]["signoff"].is_null());
+        assert!(!row::saved(&ctx).await["routing"]["signoff"].is_null());
         assert_eq!((notes(&p), told(&p).len()), (2, 0), "{high}");
         give(&ctx, &again(55)).await;
-        assert!(standing(&ctx).await["routing"]["signoff"].is_null());
+        assert!(row::saved(&ctx).await["routing"]["signoff"].is_null());
         assert_eq!((notes(&p), told(&p).len()), (2, 0), "{high}");
         keeps_contracts(&mut p, &unit);
     }
@@ -432,12 +432,12 @@ async fn a_copied_review_is_as_old_as_its_original() {
     let mut copy = receipt(&asks(&p)[0], 54, NEON, "clean");
     copy.env.id = "copied".into();
     give(&ctx, &copy).await;
-    assert!(!standing(&ctx).await["routing"]["review"].is_null());
+    assert!(!row::saved(&ctx).await["routing"]["review"].is_null());
     // The new review comes at the place that the old one had.
     let mut fresh = receipt(&asks(&p)[1], 81, NEON, "clean");
     fresh.env.id = "fresh".into();
     give(&ctx, &fresh).await;
-    let row = standing(&ctx).await;
+    let row = row::saved(&ctx).await;
     assert!(row["routing"]["review"].is_null());
     assert_eq!(row["proofs"]["conflict"], false);
     assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
@@ -450,7 +450,7 @@ async fn a_signoff_found_in_the_history_counts_at_once() {
     give(&ctx, &arch(45, HEAD)).await;
     let missing = names(entries::signs(91, "missing"), "console-ask");
     give(&ctx, &missing).await;
-    assert!(!standing(&ctx).await["routing"]["signoff"].is_null());
+    assert!(!row::saved(&ctx).await["routing"]["signoff"].is_null());
     remake(&p);
     upgrade(&p, 52);
     let mut signed = arch(0, HEAD);
@@ -464,7 +464,7 @@ async fn a_signoff_found_in_the_history_counts_at_once() {
     inject(&p, &mut answer);
     let d = originals::revoke("bridge.host-b", signed.place.seq);
     assert_eq!(d.handle(&ctx, &answer).await, Handled::Done);
-    let row = standing(&ctx).await;
+    let row = row::saved(&ctx).await;
     assert!(row["proofs"]["seen"]["signed-again"]["origin"]["created"].is_string());
     assert!(row["routing"]["signoff"].is_null());
     keeps_contracts(&mut p, &unit);
@@ -487,8 +487,8 @@ async fn an_older_ready_that_comes_late_hides_no_disagreement() {
 
 /// Leave out the whole statuses, which a still older version did not save.
 async fn unheard(p: &Player) {
-    revise(p, "coordinator", "doc.coordinator.pool", |v| {
-        let said = v["row"]["refusals"].as_object_mut().unwrap();
+    row::edit(p, |row| {
+        let said = row["refusals"].as_object_mut().unwrap();
         assert!(said.remove("heard").is_some());
     })
     .await;
@@ -552,7 +552,7 @@ async fn an_answer_to_another_request_does_not_date_an_unmarked_denial() {
     inject(&p, &mut other);
     assert_eq!(other.place.seq, 91);
     give(&ctx, &receipt(&asks(&p)[1], 54, NEON, "clean")).await;
-    let row = standing(&ctx).await;
+    let row = row::saved(&ctx).await;
     assert_eq!(row["routing"]["land"]["denied_at"], 91);
     assert!(row["routing"]["review"].is_null());
     assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
@@ -564,7 +564,7 @@ async fn an_answer_to_another_request_does_not_date_an_unmarked_signoff_cutoff()
     let (mut p, unit, ctx, _a) = console_asked().await;
     give(&ctx, &arch(45, HEAD)).await;
     give(&ctx, &names(entries::signs(91, "missing"), "console-ask")).await;
-    assert!(!standing(&ctx).await["routing"]["signoff"].is_null());
+    assert!(!row::saved(&ctx).await["routing"]["signoff"].is_null());
     unmark(&ctx).await;
     remake(&p);
     upgrade(&p, 89);
@@ -576,7 +576,7 @@ async fn an_answer_to_another_request_does_not_date_an_unmarked_signoff_cutoff()
     signed.env.id = "signed-again".into();
     signed.body["evidence"] = json!("Read again at this head.");
     give(&ctx, &signed).await;
-    assert!(standing(&ctx).await["routing"]["signoff"].is_null());
+    assert!(row::saved(&ctx).await["routing"]["signoff"].is_null());
     assert_eq!(told(&p).len(), 0);
     keeps_contracts(&mut p, &unit);
 }
@@ -629,7 +629,7 @@ async fn a_finding_of_todays_evt_does_not_reopen_the_landing_for_an_old_review()
     assert!(asked(&p).is_empty());
     remake(&p);
     give(&ctx, &found(&p, 53)).await;
-    let row = standing(&ctx).await;
+    let row = row::saved(&ctx).await;
     assert_eq!(row["proofs"]["seen"].as_object().unwrap().len(), 3);
     assert!(asked(&p).is_empty());
     keeps_contracts(&mut p, &unit);
@@ -638,10 +638,10 @@ async fn a_finding_of_todays_evt_does_not_reopen_the_landing_for_an_old_review()
 #[tokio::test]
 async fn an_old_review_does_not_answer_a_finding_of_todays_evt() {
     let (mut p, unit, ctx, _a) = queued_at(|_| (), 70).await;
-    assert!(standing(&ctx).await["routing"]["review"].is_null());
+    assert!(row::saved(&ctx).await["routing"]["review"].is_null());
     remake(&p);
     give(&ctx, &found(&p, 53)).await;
-    assert!(!standing(&ctx).await["routing"]["review"].is_null());
+    assert!(!row::saved(&ctx).await["routing"]["review"].is_null());
     keeps_contracts(&mut p, &unit);
 }
 
@@ -687,7 +687,7 @@ async fn an_unmarked_denial_stands_in_its_own_evt_if_the_rest_was_not_judged() {
             assert_eq!(step["missing"], denied);
         }
         assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2), "{later}");
-        assert!(!standing(&ctx).await["routing"]["review"].is_null());
+        assert!(!row::saved(&ctx).await["routing"]["review"].is_null());
         keeps_contracts(&mut p, &unit);
     }
 }
@@ -717,7 +717,7 @@ async fn an_unmarked_word_against_the_signoff_stands_in_its_own_evt() {
     unmark(&ctx).await;
     unheard(&p).await;
     give(&ctx, &late).await;
-    let row = standing(&ctx).await;
+    let row = row::saved(&ctx).await;
     let (step, after) = (&row["routing"]["land"], unsigned.place.seq);
     assert_eq!(
         (&step["status"], &step["signoff_after"]),
@@ -743,16 +743,16 @@ async fn a_signoff_of_an_earlier_evt_is_asked_for_again_once_the_lander_misses_i
     for m in [arch(45, HEAD), missing(47), again(81)] {
         give(&ctx, &m).await;
     }
-    assert!(standing(&ctx).await["routing"]["signoff"].is_null());
+    assert!(row::saved(&ctx).await["routing"]["signoff"].is_null());
     assert_eq!((notes(&p), told(&p).len()), (2, 0));
     remake(&p);
     give(&ctx, &missing(52)).await;
-    let row = standing(&ctx).await;
+    let row = row::saved(&ctx).await;
     assert_eq!(row["routing"]["land"]["signoff_after"], 52);
     assert!(!row["routing"]["signoff"].is_null());
     assert_eq!((notes(&p), told(&p).len()), (3, 0));
     give(&ctx, &again(54)).await;
-    assert!(standing(&ctx).await["routing"]["signoff"].is_null());
+    assert!(row::saved(&ctx).await["routing"]["signoff"].is_null());
     // Within this EVT no other is asked for.
     give(&ctx, &missing(56)).await;
     assert_eq!(land(&ctx).await["signoff_after"], 52);
@@ -802,7 +802,7 @@ async fn two_proofs_at_one_place_of_evts_that_have_gone_are_no_conflict() {
     unmark(&ctx).await;
     remake(&p);
     give(&ctx, &train::legacy_aside(&ctx, &other).await).await;
-    let proofs = standing(&ctx).await["proofs"].clone();
+    let proofs = row::saved(&ctx).await["proofs"].clone();
     assert_eq!(proofs["seen"].as_object().unwrap().len(), 2);
     assert_eq!(proofs["conflict"], false);
     keeps_contracts(&mut p, &unit);
@@ -828,8 +828,8 @@ async fn only_the_same_review_under_an_old_id_dates_the_unmarked_one() {
             change(&mut there);
             unmark(&ctx).await;
             if !digest {
-                revise(&p, "coordinator", "doc.coordinator.pool", |v| {
-                    let seen = v["row"]["proofs"]["seen"][&id].as_object_mut().unwrap();
+                row::edit(&p, |row| {
+                    let seen = row["proofs"]["seen"][&id].as_object_mut().unwrap();
                     assert!(seen.remove("original").is_some());
                 })
                 .await;
@@ -840,7 +840,7 @@ async fn only_the_same_review_under_an_old_id_dates_the_unmarked_one() {
             assert_eq!(there.place.seq, 81);
             // An old review is older than this word, so a new one is asked for.
             give(&ctx, &re(&p, stands(53, LATER, "missing"))).await;
-            let row = standing(&ctx).await;
+            let row = row::saved(&ctx).await;
             let origin = &row["proofs"]["seen"][&id]["origin"];
             assert_eq!(origin["created"].is_string(), n == 0, "{n} {digest}");
             let want = if n == 0 { 1 } else { 2 };
@@ -968,8 +968,8 @@ async fn an_undated_ask_of_an_earlier_visit_faults_no_later_one() {
         }
         unmark(&ctx).await;
         if !stands {
-            revise(&p, "coordinator", "doc.coordinator.pool", |v| {
-                v["row"]["routing"]["land"] = Value::Null;
+            row::edit(&p, |row| {
+                row["routing"]["land"] = Value::Null;
             })
             .await;
         }

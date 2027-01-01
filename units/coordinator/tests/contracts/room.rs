@@ -505,7 +505,7 @@ async fn one_end_can_admit_several_in_label_order() {
 async fn a_cut_while_the_room_is_filled_admits_one_task_once() {
     let mut cuts = 0;
     for point in [
-        "doc.coordinator.pool",
+        POOL,
         "evt.coordinator.decision",
         "req.bridge.bind",
         "note.worker.impl.hgl-ai.77",
@@ -740,7 +740,7 @@ async fn a_landed_pull_linked_only_by_its_task_releases_the_place_once() {
 async fn a_cut_offer_is_finished_past_a_task_that_its_repository_holds_back() {
     let mut cuts = 0;
     for point in [
-        "doc.coordinator.pool",
+        POOL,
         "evt.coordinator.decision",
         "req.bridge.bind",
         "note.worker.impl.demo.66",
@@ -1482,10 +1482,7 @@ async fn recheck_replaces_a_legacy_owner_park_during_pause() {
     let (p, _, ctx, m) = setup().await;
     roomy(&p, 0).await;
     assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
-    revise(&p, "coordinator", "doc.coordinator.pool", |d| {
-        d["row"]["parked"] = json!("owner")
-    })
-    .await;
+    row::edit(&p, |row| row["parked"] = json!("owner")).await;
     check_queue(&mut Monitor::default(), &ctx).await;
     let wake = work_events(&p, "evt.coordinator.decision").remove(0);
     assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
@@ -1517,7 +1514,7 @@ async fn recheck_validates_a_preexisting_wake() {
     let id = format!(
         "queue-{}-{}-{slot}",
         revision("doc.rules.rules").await,
-        revision("doc.coordinator.pool").await
+        revision(POOL).await
     );
     ctx.hub
         .publish(Draft::new("evt.coordinator.decision", json!({})).id(id))
@@ -1663,8 +1660,8 @@ async fn effort_fallback(history: LoginHistory) {
         Handled::Refused("tree in use (requested effort xhigh)".into())
     );
     if legacy {
-        revise(&p, "coordinator", "doc.coordinator.pool", |pool| {
-            let revision = &mut pool["row"]["refused_offers"][0]["revision"];
+        row::edit(&p, |row| {
+            let revision = &mut row["refused_offers"][0]["revision"];
             assert_eq!(revision[1], 1);
             revision.as_array_mut().unwrap().truncate(2);
         })
@@ -1802,13 +1799,12 @@ async fn a_wait_first_seen_with_an_offer_under_way_counts_from_then() {
     let first = dispatch().handle(&ctx, &m).await;
     assert_eq!(first, Handled::Refused("tree in use".into()));
     let mut monitor = Monitor::default();
-    let pool = "doc.coordinator.pool";
-    revise(&p, "coordinator", pool, |d| d["row"]["awaits"] = json!(1)).await;
+    row::edit(&p, |row| row["awaits"] = json!(1)).await;
     check_queue(&mut monitor, &ctx).await;
     p.clock.advance(chrono::Duration::seconds(200));
     // The offer is refused, which writes the task document again.
-    revise(&p, "coordinator", pool, |d| {
-        d["row"].as_object_mut().unwrap().remove("awaits");
+    row::edit(&p, |row| {
+        row.as_object_mut().unwrap().remove("awaits");
     })
     .await;
     revise(&p, "state", "doc.state.task.ready", |_| ()).await;

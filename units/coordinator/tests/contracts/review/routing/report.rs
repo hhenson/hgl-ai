@@ -428,8 +428,8 @@ async fn a_turn_of_a_later_evt_ends_what_an_earlier_one_says_of_its_worker() {
         play(&ctx, &idle(&p, "idle-1", |_| ())).await;
         assert_eq!(told(&p).len(), 1);
         let stalls = async || {
-            let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-            let one_more = pool.unwrap().value["row"]["one_more"].clone();
+            let row = row::saved(&ctx).await;
+            let one_more = row["one_more"].clone();
             one_more["stalls"].as_array().unwrap().len()
         };
         assert_eq!(stalls().await, 1);
@@ -588,7 +588,7 @@ async fn a_reviewer_whose_request_was_answered_or_replaced_gives_nothing() {
         inject(&p, &mut event);
         if by == "push-cut" {
             // The row has the push, and its old request is not taken back yet.
-            stopped(&p, &ctx, &event, "doc.coordinator.pool", 1).await;
+            stopped(&p, &ctx, &event, POOL, 1).await;
         } else {
             play(&ctx, &event).await;
         }
@@ -773,11 +773,7 @@ async fn an_idle_that_breaks_its_contract_is_refused() {
 
 #[tokio::test]
 async fn a_restart_at_any_write_tells_it_once_and_not_after_the_end() {
-    for (point, after) in [
-        ("doc.coordinator.pool", 0),
-        ("doc.coordinator.pool", 1),
-        ("evt.coordinator.decision", 0),
-    ] {
+    for (point, after) in [(POOL, 0), (POOL, 1), ("evt.coordinator.decision", 0)] {
         for ends in [false, true] {
             let at = format!("{point} {after} {ends}");
             let (p, _, ctx) = coding().await;
@@ -973,18 +969,16 @@ async fn a_pin_ready_resolves_the_pin_stop() {
     let seat = json!({"kind":"worker","role":"pin","repo":"demo","issue":12});
     play(&ctx, &blocked(&p, "stop", Some(seat))).await;
     assert_eq!(told(&p).len(), 1);
-    let key = "doc.coordinator.pool";
-    let pool = ctx.hub.doc_get(key).await.unwrap().unwrap();
-    let mut reports = pool.value["row"]["reports"].clone();
+    let mut reports = row::saved(&ctx).await["reports"].clone();
     inject(&p, &mut ready);
     play(&ctx, &ready).await;
     // Earlier versions kept pin reminders even after folding Ready.
-    revise(&p, "coordinator", key, |doc| {
-        assert!(doc["row"]["reports"].as_array().is_none_or(Vec::is_empty));
+    row::edit(&p, |row| {
+        assert!(row["reports"].as_array().is_none_or(Vec::is_empty));
         let old = reports[0].as_object_mut().unwrap();
         old.remove("binding");
         old.remove("reminder_seconds");
-        doc["row"]["reports"] = reports;
+        row["reports"] = reports;
     })
     .await;
     p.clock.advance(chrono::Duration::days(1));
