@@ -163,7 +163,7 @@ impl Judgment {
                     }
                     Err(error) if error.is::<replies::Pending>() => false,
                     Err(error) => {
-                        refusals.unread(note, name, ask, &error);
+                        refusals.refuse(note, name, ask, &refusals::unread(&error));
                         false
                     }
                 };
@@ -3508,29 +3508,13 @@ mod tests {
         const BUILD: &str = "20261217-000000-aaaaaa";
         let (bus, _, memory) = Bus::test_hub();
         let seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
-        let of = json!({"repo":"demo","issue":12});
-        let head = "1111111111111111111111111111111111111111";
-        let summary = json!({"v":1,"id":BUILD,"repo":"demo","head":head,"host":"build-a",
-            "platform":"linux","arch":"x86_64","executor":"local","status":"pass",
-            "steps":[{"name":"compile","status":"pass"}],"started_at":"20261217T000000Z",
-            "log_dir":""});
-        let mut record = summary.clone();
-        record["purpose"] = json!("iterate");
-        record["unit"] = json!("demo");
-        record["notify_parts"] = seat.clone();
-        record["asked"] = json!({"request":{
-            "env":{"id":"ask-a","kind":"req.builder.run","v":2,"time":"20261217T000000Z",
-                "sender":"bridge.one","about":of,"role":"implementor","seat_parts":seat,
-                "reply":"_INBOX.bridge.one.ask","until":"20261217T000500Z"},
-            "body":{"id":BUILD,"repo":"demo","issue":12,"head":head,"purpose":"iterate",
-                "unit":"demo"}}});
+        let (row, summary, record) = scripted::build(&seat, "ask-a", BUILD);
         let env = json!({"id":"reply-1","kind":"note.build","v":1,"time":"20261218T000000Z",
             "sender":"builder","to_parts":seat,
             "about":{"repo":"demo","issue":12,"ask":"ask-a"}});
         let bytes = serde_json::to_vec(&json!({"env":env,"body":summary})).unwrap();
         let reply = Message::decode(&bytes, kit::Place::new("notes", 1)).unwrap();
-        let waits = json!({"seat":seat,"repo":"demo","issue":12,
-            "asks":[{"id":"ask-a","kind":"build","ref":BUILD}]});
+        let waits = json!({"seat":seat,"repo":"demo","issue":12,"asks":[row]});
         let mut worker = Bound::open(&bus, "worker.impl.demo.12", waits.clone(), Revision(1));
         worker.pending.push_back(Delivery::detached(reply));
         let health = |worker: &Bound| {

@@ -5,7 +5,32 @@ use super::*;
 use std::collections::BTreeSet;
 
 /// The reason where a record could not be read.
-pub(super) const UNREAD: &str = "a record that it rests on cannot be read";
+const UNREAD: &str = "a record that it rests on cannot be read";
+
+/// The document that an error is about, by its name alone.
+#[derive(Debug, Clone)]
+pub(super) struct Unreadable(pub String);
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} cannot be read", self.0)
+    }
+}
+
+impl std::error::Error for Unreadable {}
+
+/// The reason where `error` left a reply unproven. What the error says itself can have
+/// text of a note or a record, so only the document that it names goes in.
+pub(super) fn unread(error: &anyhow::Error) -> Refusal {
+    let named = error.downcast_ref::<Unreadable>();
+    Refusal {
+        why: UNREAD,
+        ids: named
+            .map(|of| ("document", of.0.clone()))
+            .into_iter()
+            .collect(),
+    }
+}
 
 /// Why a reply is not proven.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,13 +83,6 @@ impl Refusals {
         let why = why.to_string();
         if self.set(note, ask, &why) {
             tracing::warn!("{note} ends no wait of {name}: {why}");
-        }
-    }
-
-    /// The same, as a record could not be read.
-    pub fn unread(&self, note: &str, name: &str, ask: &Value, error: &anyhow::Error) {
-        if self.set(note, ask, UNREAD) {
-            tracing::warn!("{note} ends no wait of {name}: {UNREAD}: {error:#}");
         }
     }
 

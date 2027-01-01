@@ -123,6 +123,17 @@ struct View {
     /// The notes here that end an ask, the one that goes first before the others, by the
     /// seat that waits and the ask's id.
     answers: BTreeMap<(String, String), Vec<Answer>>,
+    /// The reports here that cite an open ask for a helper and are not proven, by their
+    /// notes. They wait, and the ask keeps no other note back.
+    reports: BTreeMap<String, Report>,
+}
+
+/// Why a helper's report is not proven to answer the ask that it cites.
+struct Report {
+    /// The document that has the ask.
+    name: String,
+    ask: Value,
+    why: String,
 }
 
 /// A note that waits where the seat of an ask takes it, and that is the ask's reply by its
@@ -372,6 +383,7 @@ impl View {
                 .collect(),
             stated: std::mem::take(&mut history.stated),
             answers: BTreeMap::new(),
+            reports: BTreeMap::new(),
         })
     }
 
@@ -414,7 +426,44 @@ impl View {
                 *value = scoped;
             }
         }
+        self.report(bus, open).await?;
         self.order_assigns();
+        Ok(())
+    }
+
+    /// Find the reports of `open` that wait, as their admission holds them: one that an ask
+    /// of any document of its seat proves goes on.
+    async fn report(&mut self, bus: &Bus, open: &[Open]) -> Result<()> {
+        for note in open.iter().filter(|o| !o.unread) {
+            let Some(msg) = note.msg.as_ref().filter(|m| m.env.kind == "note.report") else {
+                continue;
+            };
+            let mut kept = None;
+            let seats = self.seats.iter();
+            'seats: for (name, (value, _)) in
+                seats.filter(|(name, _)| ways::ours(name, &json!(note.seat)))
+            {
+                for ask in list(value, "asks").iter().filter(|a| !dispatch::waiting(a)) {
+                    match answers(bus, value, ask, msg).await? {
+                        Some((Means::Unproven, Some(why))) => {
+                            kept = Some(Report {
+                                name: name.clone(),
+                                ask: ask.clone(),
+                                why,
+                            });
+                        }
+                        Some(_) => {
+                            kept = None;
+                            break 'seats;
+                        }
+                        None => {}
+                    }
+                }
+            }
+            if let Some(kept) = kept {
+                self.reports.insert(note.note.id.clone(), kept);
+            }
+        }
         Ok(())
     }
 
@@ -501,14 +550,22 @@ impl View {
     }
 
     /// That `name` waits for `ask`, of the task `of`, and what ends that. A reply that is
-    /// proven ends it by itself, and to end the wait would lose the reply.
-    fn waits_for(&self, name: &str, ask: &Value, of: &Value) -> String {
+    /// proven ends it by itself, and to end the wait would lose the reply. `own`: what the
+    /// note that is told of is to the ask. Where it is refused, its own reason is given, also
+    /// beside another note that ends the wait.
+    fn waits_for(&self, name: &str, ask: &Value, of: &Value, own: Option<&Answer>) -> String {
         let (kind, id) = (ask["kind"].as_str(), ask["id"].as_str());
         let (kind, id) = (kind.unwrap_or_default(), id.unwrap_or_default());
         let wait = format!("{name} waits for its {kind} {id}");
         let end = ways::end_wait(name, &ask["id"], of);
-        match self.answer_to(name, ask) {
-            None => format!("{wait}. If no reply comes: {end}"),
+        let refused = |answer: &Answer| {
+            let why = answer.unproven.as_deref().unwrap_or("no reason is known");
+            unproven(&answer.note, why)
+        };
+        let first = self.answer_to(name, ask);
+        let own = own.filter(|own| !own.proven());
+        let ends = match first {
+            None => return format!("{wait}. If no reply comes: {end}"),
             Some(Answer {
                 note,
                 after: Some(after),
@@ -521,12 +578,14 @@ impl View {
                     answer.note
                 )
             }
-            Some(answer) => format!(
-                "{wait}. Note {} answers it, but the records do not prove that it is of that \
-                 work, so it ends nothing: {}. If that stays: {end}",
-                answer.note,
-                answer.unproven.as_deref().unwrap_or("no reason is known")
-            ),
+            Some(answer) => {
+                let why = refused(own.unwrap_or(answer));
+                return format!("{wait}. {why}. If that stays: {end}");
+            }
+        };
+        match own {
+            Some(own) => format!("{ends}. {}", refused(own)),
+            None => ends,
         }
     }
 
@@ -874,7 +933,7 @@ impl View {
             let text = format!("{host} answered stopped: restart it{else_past}");
             return Ok(Why::new("stopped", text));
         }
-        if let Some(why) = self.wait(note, &docs) {
+        if let Some(why) = self.wait(note, &docs).or_else(|| self.reported(note)) {
             return Ok(why);
         }
         let deliver = way(ways::DELIVER);
@@ -1026,8 +1085,27 @@ impl View {
                 Some(Means::GivesUp) => 3,
             }
         })?;
-        let mut why = Why::new("wait", self.waits_for(name, ask, &of));
+        let mut why = Why::new("wait", self.waits_for(name, ask, &of, mine(name, ask)));
         why.ask = Some((ask["id"].clone(), of));
+        Some(why)
+    }
+
+    /// That `note` is a report which its ask for a helper keeps back.
+    fn reported(&self, note: &Note) -> Option<Why> {
+        let Report { name, ask, why } = self.reports.get(&note.id)?;
+        let of = match dispatch::ask_task(self.value(name), ask) {
+            Value::Null => note.task.clone(),
+            task => task,
+        };
+        let (kind, id) = (ask["kind"].as_str(), ask["id"].as_str());
+        let (kind, id) = (kind.unwrap_or_default(), id.unwrap_or_default());
+        let (why, end) = (
+            unproven(&note.id, why),
+            ways::end_wait(name, &ask["id"], &of),
+        );
+        let text = format!("{name} waits for its {kind} {id}. {why}. If that stays: {end}");
+        let mut why = Why::new("wait", text);
+        why.ask = of.is_object().then(|| (ask["id"].clone(), of));
         Some(why)
     }
 
@@ -1071,7 +1149,10 @@ impl View {
                 if over {
                     continue;
                 }
-                let text = format!("{tree} is kept: {}", self.waits_for(other, ask, &task));
+                let text = format!(
+                    "{tree} is kept: {}",
+                    self.waits_for(other, ask, &task, None)
+                );
                 return Some(Why::new("tree", text));
             }
             if worker && owes(value) {
@@ -1081,6 +1162,14 @@ impl View {
         }
         owed
     }
+}
+
+/// That `note` is refused as the reply that is waited for, and why.
+fn unproven(note: &str, why: &str) -> String {
+    format!(
+        "Note {note} answers it, but the records do not prove that it is of that work, so it \
+         ends nothing: {why}"
+    )
 }
 
 /// The command that clears `holds`.
@@ -1118,7 +1207,7 @@ async fn answers(
         Err(error) if outage::away(&error) => return Err(error),
         Err(error) if error.is::<replies::Pending>() => error.to_string(),
         // A record that cannot be read proves nothing.
-        Err(_) => refusals::UNREAD.into(),
+        Err(error) => refusals::unread(&error).to_string(),
     };
     Ok(Some((Means::Unproven, Some(why))))
 }
@@ -1341,7 +1430,6 @@ pub(super) async fn look(
         senders: Senders::built().map_err(anyhow::Error::msg)?,
         link: None,
     };
-    replies::snapshot(&bus);
     let mut history = History::default();
     let wanted = filter.seat.as_ref();
     let tail = hub.events_tail().await?.seq;
@@ -1374,6 +1462,7 @@ pub(super) async fn look(
             .flatten()
         })
         .map_or(DOC_READS, |count| count as usize);
+    replies::snapshot(&bus, ahead);
     let mut reads = futures::stream::iter(notes.into_values())
         .map(|note| Open::read(&bus, note))
         .buffered(ahead);
@@ -1454,7 +1543,7 @@ fn text(view: &View, hosts: &[Value], notes: &[Value], gone: u64, filter: &Filte
         }
         for ask in asks(value) {
             let task = dispatch::ask_task(value, ask);
-            lines.push(view.waits_for(name, ask, &task));
+            lines.push(view.waits_for(name, ask, &task, None));
         }
     }
     for note in notes {
@@ -1488,8 +1577,7 @@ fn text(view: &View, hosts: &[Value], notes: &[Value], gone: u64, filter: &Filte
 mod tests {
     use super::*;
     use kit::{Clock, testing::player::Player};
-
-    const TURN: &str = "20261219T120000Z-one-review-demo-13-1";
+    use scripted::{Reads, Scripted, TURN};
 
     fn worker(role: &str, issue: u64) -> Value {
         json!({"kind":"worker","role":role,"repo":"demo","issue":issue})
@@ -1568,8 +1656,17 @@ mod tests {
         }
 
         async fn look_by(&self, hub: Arc<dyn Hub>, filter: &Filter) -> Done {
+            self.try_look(hub, filter, None).await.unwrap()
+        }
+
+        async fn try_look(
+            &self,
+            hub: Arc<dyn Hub>,
+            filter: &Filter,
+            host: Option<&str>,
+        ) -> Result<Done> {
             let contracts = Contracts::open(&["../../contracts".into()]).unwrap();
-            look(&hub, contracts, filter, None).await.unwrap()
+            look(&hub, contracts, filter, host).await
         }
 
         async fn look_args(&mut self, args: &[&str]) -> Done {
@@ -2021,32 +2118,6 @@ mod tests {
             self.taken(id, &seat).await;
         }
 
-        /// The ask `ask` of `seat` for the build `build`, what the builder says of it, and
-        /// the builder's record of it.
-        fn build(seat: &Value, ask: &str, build: &str) -> (Value, Value, Value) {
-            let of = task(seat["issue"].as_u64().unwrap());
-            let row = json!({"kind":"build","id":ask,"ref":build,"purpose":"iterate",
-                "expected":"build","turn":TURN,"task":of});
-            let head = "1111111111111111111111111111111111111111";
-            let summary = json!({"v":1,"id":build,"repo":"demo","head":head,"host":"build-a",
-                "platform":"linux","arch":"x86_64","executor":"local","status":"pass",
-                "steps":[{"name":"compile","status":"pass"}],
-                "started_at":"20261217T000000Z","log_dir":""});
-            let mut record = summary.clone();
-            record["purpose"] = json!("iterate");
-            record["unit"] = json!("demo");
-            record["notify_parts"] = seat.clone();
-            let role = ["designer", "implementor"][usize::from(seat["kind"] == "worker")];
-            record["asked"] = json!({"request":{
-                "env":{"id":ask,"kind":"req.builder.run","v":2,"time":"20261217T000000Z",
-                    "sender":"bridge.one","about":of,"role":role,
-                    "seat_parts":seat,"reply":"_INBOX.bridge.one.ask",
-                    "until":"20261217T000500Z"},
-                "body":{"id":build,"repo":"demo","issue":of["issue"],"head":head,
-                    "purpose":"iterate","unit":"demo"}}});
-            (row, summary, record)
-        }
-
         /// The builder's note `id` to `seat` says what `summary` does.
         async fn replied(&self, seat: &Value, ask: &str, id: &str, summary: Value) {
             let mut about = task(seat["issue"].as_u64().unwrap());
@@ -2120,7 +2191,7 @@ mod tests {
         let mut rig = Rig::new().await;
         rig.alive("one").await;
         let seat = worker("impl", 16);
-        let (row, summary, record) = Rig::build(&seat, "a-3", BUILD);
+        let (row, summary, record) = scripted::build(&seat, "a-3", BUILD);
         rig.bound("impl", 16, "one", json!({ "asks": [row] })).await;
         rig.replied(&seat, "a-3", "reply", summary).await;
         rig.recorded(record).await;
@@ -2128,7 +2199,7 @@ mod tests {
         rig.held(worker("impl", 16), unread).await;
         rig.taken("behind", &worker("impl", 16)).await;
         let seat = worker("impl", 18);
-        let (row, summary, _) = Rig::build(&seat, "a-5", BUILD);
+        let (row, summary, _) = scripted::build(&seat, "a-5", BUILD);
         rig.bound("impl", 18, "one", json!({ "asks": [row] })).await;
         rig.replied(&seat, "a-5", "unproven", summary).await;
 
@@ -2196,7 +2267,7 @@ mod tests {
         rig.alive("one").await;
         rig.desk(json!([])).await;
         let seat = json!({"kind":"topic","name":"desk","repo":"demo","issue":21});
-        let (row, summary, record) = Rig::build(&seat, "a-7", BUILD);
+        let (row, summary, record) = scripted::build(&seat, "a-7", BUILD);
         rig.topic(21, json!([row])).await;
         rig.replied(&seat, "a-7", "reply", summary).await;
         rig.recorded(record).await;
@@ -2233,7 +2304,7 @@ mod tests {
         let old = json!([{"id":"a-8","kind":"test","task":task(22)}]);
         let desk = rig.desk(old).await;
         let seat = json!({"kind":"topic","name":"desk","repo":"demo","issue":22});
-        let (row, summary, record) = Rig::build(&seat, "a-9", BUILD);
+        let (row, summary, record) = scripted::build(&seat, "a-9", BUILD);
         rig.topic(22, json!([row])).await;
         rig.replied(&seat, "a-9", "reply", summary).await;
         rig.recorded(record).await;
@@ -2259,8 +2330,8 @@ mod tests {
         let mut rig = Rig::new().await;
         rig.alive("one").await;
         let seat = worker("impl", 24);
-        let (row, summary, record) = Rig::build(&seat, "a-11", BUILD);
-        let (stopped, _, mut over) = Rig::build(&seat, "a-12", "20261217-000000-000002");
+        let (row, summary, record) = scripted::build(&seat, "a-11", BUILD);
+        let (stopped, _, mut over) = scripted::build(&seat, "a-12", "20261217-000000-000002");
         over["status"] = json!("stopped");
         rig.bound("impl", 24, "one", json!({ "asks": [stopped, row] }))
             .await;
@@ -2292,7 +2363,7 @@ mod tests {
         rig.alive("one").await;
         let desk = rig.desk(json!([])).await;
         let seat = json!({"kind":"topic","name":"desk","repo":"demo","issue":32});
-        let (row, summary, record) = Rig::build(&seat, "a-13", BUILD);
+        let (row, summary, record) = scripted::build(&seat, "a-13", BUILD);
         rig.topic(32, json!([row])).await;
         rig.replied(&seat, "a-13", "reply", summary).await;
         rig.recorded(record).await;
@@ -2409,7 +2480,7 @@ mod tests {
             rig.alive("one").await;
             let desk = rig.desk(json!([])).await;
             let seat = json!({"kind":"topic","name":"desk","repo":"demo","issue":33});
-            let (row, summary, record) = Rig::build(&seat, "a-14", BUILD);
+            let (row, summary, record) = scripted::build(&seat, "a-14", BUILD);
             rig.topic(33, json!([row])).await;
             rig.replied(&seat, "a-14", "reply", summary).await;
             rig.recorded(record).await;
@@ -2657,7 +2728,7 @@ mod tests {
         let mut rig = Rig::new().await;
         rig.alive("one").await;
         let sibling = worker("impl", 21);
-        let (row, summary, record) = Rig::build(&sibling, "a-7", BUILD);
+        let (row, summary, record) = scripted::build(&sibling, "a-7", BUILD);
         rig.bound("impl", 21, "one", json!({"asks":[row]})).await;
         rig.recorded(record).await;
         rig.replied(&sibling, "a-7", "reply", summary).await;
@@ -2673,7 +2744,7 @@ mod tests {
     async fn a_legacy_desk_wait_is_scoped_before_selecting_tree_blockers() {
         let mut rig = Rig::new().await;
         rig.alive("one").await;
-        let (mut row, _, mut record) = Rig::build(&worker("impl", 21), "a-7", BUILD);
+        let (mut row, _, mut record) = scripted::build(&worker("impl", 21), "a-7", BUILD);
         row.as_object_mut().unwrap().remove("task");
         let desk = rig.desk(json!([row])).await;
         record.as_object_mut().unwrap().remove("notify_parts");
@@ -2871,10 +2942,12 @@ mod tests {
         );
     }
 
-    /// The hub of `inner`, which counts what is asked of it and cannot read `unread`.
+    /// The hub of `inner`, which counts what is asked of it, cannot read `unread`, and is
+    /// away when the documents under `away` are listed.
     struct Counted {
         inner: Arc<dyn Hub>,
-        unread: Option<String>,
+        unread: Vec<String>,
+        away: Option<&'static str>,
         /// The lists by prefix, and the reads by document.
         lists: Mutex<Vec<String>>,
         gets: Mutex<BTreeMap<String, usize>>,
@@ -2883,14 +2956,28 @@ mod tests {
     }
 
     impl Counted {
-        fn new(inner: Arc<dyn Hub>, unread: Option<String>) -> Arc<Self> {
-            Arc::new(Self {
+        fn new(inner: Arc<dyn Hub>, unread: Vec<String>) -> Arc<Scripted<Self>> {
+            Self::with(inner, unread, None)
+        }
+
+        fn with(
+            inner: Arc<dyn Hub>,
+            unread: Vec<String>,
+            away: Option<&'static str>,
+        ) -> Arc<Scripted<Self>> {
+            Arc::new(Scripted(Self {
                 inner,
                 unread,
+                away,
                 lists: Default::default(),
                 gets: Default::default(),
                 now: Default::default(),
-            })
+            }))
+        }
+
+        /// The most reads of documents that were under way at once.
+        fn most(&self) -> usize {
+            self.now.lock().unwrap().1
         }
 
         fn lists_of(&self, prefix: &str) -> usize {
@@ -2904,7 +2991,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl Hub for Counted {
+    impl Reads for Counted {
         fn identity(&self) -> &str {
             self.inner.identity()
         }
@@ -2913,45 +3000,6 @@ mod tests {
         }
         fn clock(&self) -> Arc<dyn Clock> {
             self.inner.clock()
-        }
-        async fn publish(&self, _: Draft) -> kit::hub::Result<kit::SendReceipt> {
-            unimplemented!()
-        }
-        async fn send_note(&self, _: &str, _: Draft) -> kit::hub::Result<kit::SendReceipt> {
-            unimplemented!()
-        }
-        async fn send_note_to(&self, _: &Seat, _: Draft) -> kit::hub::Result<kit::SendReceipt> {
-            unimplemented!()
-        }
-        async fn request(&self, _: Draft, _: Time) -> kit::hub::Result<kit::Answer> {
-            unimplemented!()
-        }
-        async fn requests(&self, _: &str) -> kit::hub::Result<kit::Deliveries> {
-            unimplemented!()
-        }
-        async fn pass(&self, _: &Message, _: &str) -> kit::hub::Result<kit::SendReceipt> {
-            unimplemented!()
-        }
-        async fn answer(&self, _: &Message, _: Value) -> kit::hub::Result<()> {
-            unimplemented!()
-        }
-        async fn consume(&self, _: &str, _: &[String]) -> kit::hub::Result<kit::Deliveries> {
-            unimplemented!()
-        }
-        async fn settled(&self, _: &str, _: &str, _: &kit::Place) -> kit::hub::Result<bool> {
-            unimplemented!()
-        }
-        async fn doc_get_at(&self, _: &str, _: Revision) -> kit::hub::Result<Option<Doc>> {
-            unimplemented!()
-        }
-        async fn doc_create(&self, _: &str, _: Value) -> kit::hub::Result<Revision> {
-            unimplemented!()
-        }
-        async fn doc_update(&self, _: &str, _: Value, _: Revision) -> kit::hub::Result<Revision> {
-            unimplemented!()
-        }
-        async fn doc_watch(&self, _: &str) -> kit::hub::Result<kit::Revisions> {
-            unimplemented!()
         }
         async fn fetch(&self, id: &str) -> kit::hub::Result<Option<Message>> {
             self.inner.fetch(id).await
@@ -2969,6 +3017,12 @@ mod tests {
         }
         async fn doc_keys(&self, prefix: &str) -> kit::hub::Result<Vec<String>> {
             self.lists.lock().unwrap().push(prefix.into());
+            if self.away == Some(prefix) {
+                return Err(kit::HubError::Unreachable {
+                    url: "nats://one".into(),
+                    reason: "closed".into(),
+                });
+            }
             self.inner.doc_keys(prefix).await
         }
         async fn doc_get(&self, name: &str) -> kit::hub::Result<Option<Doc>> {
@@ -2981,7 +3035,7 @@ mod tests {
             tokio::task::yield_now().await;
             let doc = self.inner.doc_get(name).await;
             self.now.lock().unwrap().0 -= 1;
-            if self.unread.as_deref() == Some(name) {
+            if self.unread.iter().any(|unread| unread == name) {
                 return Err(kit::HubError::Invalid("private text".into()));
             }
             doc
@@ -3001,7 +3055,7 @@ mod tests {
         for issue in 1..=AUTHORS {
             let seat = worker("impl", issue);
             let (ask, id) = (format!("a-{issue}"), format!("20261217-000000-{issue:06}"));
-            let (row, _, mut record) = Rig::build(&seat, &ask, &id);
+            let (row, _, mut record) = scripted::build(&seat, &ask, &id);
             record["status"] = json!("stopped");
             rig.recorded(record).await;
             rig.bound("impl", issue, "one", json!({ "asks": [row] }))
@@ -3013,31 +3067,31 @@ mod tests {
         }
         let old = |n: u64| format!("20261216-000000-{n:06}");
         for n in 0..HISTORY {
-            let (_, _, record) = Rig::build(&worker("impl", 99), &format!("old-{n}"), &old(n));
+            let (_, _, record) = scripted::build(&worker("impl", 99), &format!("old-{n}"), &old(n));
             rig.recorded(record).await;
         }
-        let hub = Counted::new(rig.p.connect("operator"), None);
+        let hub = Counted::new(rig.p.connect("operator"), Vec::new());
         let done = rig.look_at(hub.clone()).await;
         for issue in 1..=AUTHORS {
             // No wait keeps the `assign`: its own ends the last one.
             assert_ne!(note(&done, &format!("assign-{issue}"))["waits"], "wait");
         }
-        assert_eq!(hub.lists_of(BUILDS), 1);
+        assert_eq!(hub.0.lists_of(BUILDS), 1);
         for n in 0..HISTORY {
-            assert_eq!(hub.gets_of(&format!("{BUILDS}{}", old(n))), 1, "{n}");
+            assert_eq!(hub.0.gets_of(&format!("{BUILDS}{}", old(n))), 1, "{n}");
         }
-        let most = hub.now.lock().unwrap().1;
+        let most = hub.0.most();
         assert!((2..=DOC_READS).contains(&most), "{most}");
 
         // One of them that cannot be read proves nothing of any wait, and is not asked for
         // again at each.
         let bad = format!("{BUILDS}{}", old(7));
-        let hub = Counted::new(rig.p.connect("operator"), Some(bad.clone()));
+        let hub = Counted::new(rig.p.connect("operator"), vec![bad.clone()]);
         let done = rig.look_at(hub.clone()).await;
         for issue in 1..=AUTHORS {
             assert_eq!(note(&done, &format!("assign-{issue}"))["waits"], "wait");
         }
-        assert_eq!((hub.lists_of(BUILDS), hub.gets_of(&bad)), (2, 2));
+        assert_eq!((hub.0.lists_of(BUILDS), hub.0.gets_of(&bad)), (2, 2));
         assert!(!done.text.contains("private text"), "{}", done.text);
     }
 
@@ -3051,7 +3105,7 @@ mod tests {
         let mut late = Value::Null;
         for (issue, ask, id) in [(41, "a-1", gone), (42, "a-2", other), (43, "a-3", unread)] {
             let seat = worker("impl", issue);
-            let (row, summary, mut record) = Rig::build(&seat, ask, id);
+            let (row, summary, mut record) = scripted::build(&seat, ask, id);
             rig.bound("impl", issue, "one", json!({ "asks": [row] }))
                 .await;
             rig.replied(&seat, ask, &format!("reply-{issue}"), summary)
@@ -3066,7 +3120,7 @@ mod tests {
             rig.recorded(record).await;
         }
         let bad = format!("{BUILDS}{unread}");
-        let hub = Counted::new(rig.p.connect("operator"), Some(bad.clone()));
+        let hub = Counted::new(rig.p.connect("operator"), vec![bad.clone()]);
         let done = rig.look_at(hub).await;
         for (id, why) in [
             (
@@ -3079,7 +3133,7 @@ mod tests {
             ),
             (
                 "reply-43",
-                format!("so it ends nothing: {}.", refusals::UNREAD),
+                format!("a record that it rests on cannot be read (document {bad})."),
             ),
         ] {
             let text = text_of(&done, id);
@@ -3092,5 +3146,177 @@ mod tests {
         let done = rig.look().await;
         assert_ne!(note(&done, "reply-41")["waits"], "wait");
         assert!(!done.text.contains("has no valid record"), "{}", done.text);
+    }
+
+    /// The limit of the host that looks holds for the batch, and for the reads one by one
+    /// where the batch has a record that cannot be read.
+    #[tokio::test(start_paused = true)]
+    async fn the_records_are_read_within_the_limit_of_the_host() {
+        let rig = Rig::new().await;
+        rig.alive("one").await;
+        let rules = rig.p.connect("rules");
+        let live = rules.doc_get(RULES).await.unwrap().unwrap();
+        let mut value = live.value;
+        value["bridge"]["document_reads"] = json!({"one":1,"two":3});
+        // The limit counts in rules that are by their contract alone.
+        value["accounts"]["login"]["user"] = json!("worker");
+        value["seat"] = json!([]);
+        rules.doc_update(RULES, value, live.revision).await.unwrap();
+        let id = |n: u64| format!("20261216-000000-{n:06}");
+        for n in 0..20 {
+            let seat = worker("impl", 41);
+            let (row, _, mut record) = scripted::build(&seat, &format!("a-{n}"), &id(n));
+            if n == 0 {
+                record["status"] = json!("stopped");
+                rig.bound("impl", 41, "one", json!({ "asks": [row] })).await;
+                let assign = Draft::new("note.assign", json!({"text":"work"}));
+                rig.sent("coordinator", seat, "assign-41", task(41), assign)
+                    .await;
+            }
+            rig.recorded(record).await;
+        }
+        let all = Filter::parse(&[]).unwrap();
+        let bad: Vec<_> = (7..15).map(|n| format!("{BUILDS}{}", id(n))).collect();
+        for unread in [Vec::new(), bad] {
+            for (host, limit) in [("one", 1), ("two", 3)] {
+                let hub = Counted::new(rig.p.connect("operator"), unread.clone());
+                let done = rig.try_look(hub.clone(), &all, Some(host)).await;
+                done.unwrap();
+                // Each that the batch could not read is read once more.
+                let gets = hub.0.gets_of(&format!("{BUILDS}{}", id(9)));
+                assert_eq!(gets, 1 + usize::from(!unread.is_empty()));
+                assert_eq!(hub.0.most(), limit, "{host} {unread:?}");
+            }
+        }
+    }
+
+    /// The look at an `assign` passes over a hub that is away. A later look at the same
+    /// records is told so too, and the whole view fails as for any read.
+    #[tokio::test(start_paused = true)]
+    async fn a_list_that_the_hub_did_not_give_is_no_unreadable_record() {
+        let rig = Rig::new().await;
+        rig.alive("one").await;
+        let again = "20261217-010000-000042";
+        for (issue, ask, id) in [(41, "a-1", BUILD), (42, "a-2", "20261217-000000-000042")] {
+            let seat = worker("impl", issue);
+            let (row, summary, mut record) = scripted::build(&seat, ask, id);
+            record["status"] = json!("stopped");
+            rig.recorded(record.clone()).await;
+            rig.bound("impl", issue, "one", json!({ "asks": [row] }))
+                .await;
+            if issue == 41 {
+                let assign = Draft::new("note.assign", json!({"text":"work"}));
+                rig.sent("coordinator", seat, "assign-41", task(41), assign)
+                    .await;
+                continue;
+            }
+            // Its retry passed, which the list alone shows to be the only one.
+            let (mut summary, mut retry) = (summary, record);
+            for of in [&mut summary, &mut retry] {
+                of["id"] = json!(again);
+                of["status"] = json!("pass");
+            }
+            rig.recorded(retry).await;
+            rig.replied(&seat, ask, "reply-42", summary).await;
+        }
+        let all = Filter::parse(&[]).unwrap();
+        let hub = Counted::with(rig.p.connect("operator"), Vec::new(), Some(BUILDS));
+        let error = rig.try_look(hub.clone(), &all, None).await.err().unwrap();
+        assert!(outage::away(&error), "{error:#}");
+        assert!(hub.0.lists_of(BUILDS) > 1);
+
+        let done = rig.look_at(rig.p.connect("operator")).await;
+        for id in ["assign-41", "reply-42"] {
+            assert_ne!(note(&done, id)["waits"], "wait", "{id}");
+        }
+    }
+
+    /// Two notes that one ask refuses have a reason each, also beside the one that ends it.
+    #[tokio::test(start_paused = true)]
+    async fn each_refused_note_has_its_own_reason() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let seat = worker("impl", 41);
+        let (row, summary, record) = scripted::build(&seat, "a-1", BUILD);
+        rig.recorded(record).await;
+        rig.bound("impl", 41, "one", json!({ "asks": [row] })).await;
+        let (mut moved, mut other) = (summary.clone(), summary.clone());
+        moved["host"] = json!("build-b");
+        let stray = "20261217-000000-00000c";
+        other["id"] = json!(stray);
+        let whys = [
+            (
+                "reply-1",
+                format!("the note differs from the build's record (build {BUILD})"),
+            ),
+            (
+                "reply-2",
+                format!("the build has no valid record (build {stray})"),
+            ),
+        ];
+        for ((id, _), body) in whys.iter().zip([moved, other]) {
+            rig.replied(&seat, "a-1", id, body).await;
+        }
+        let refused = |done: &Done| {
+            for (id, why) in &whys {
+                let text = text_of(done, id);
+                assert!(text.contains(&format!("Note {id} answers it")), "{text}");
+                assert!(text.contains(why.as_str()), "{text}");
+                for (other, not) in whys.iter().filter(|(other, _)| other != id) {
+                    assert!(!text.contains(not.as_str()), "{other}: {text}");
+                }
+            }
+        };
+        refused(&rig.look().await);
+
+        rig.replied(&seat, "a-1", "reply-3", summary).await;
+        let done = rig.look().await;
+        refused(&done);
+        for (id, _) in &whys {
+            let text = text_of(&done, id);
+            assert!(
+                text.contains("which note reply-3 ends once it is taken"),
+                "{text}"
+            );
+        }
+    }
+
+    /// A report that its ask for a helper refuses says why it waits. The ask keeps no other
+    /// note back.
+    #[tokio::test(start_paused = true)]
+    async fn a_report_says_why_its_ask_keeps_it() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let (run, stray) = ("20261218-170500-9c2e41", "20261218-170500-aa0000");
+        let seat = worker("impl", 41);
+        let row = json!({"id":"a-1","kind":"debug","ref":run,"ref_kind":"run","turn":TURN,
+            "task":task(41)});
+        rig.bound("impl", 41, "one", json!({ "asks": [row] })).await;
+        let mut about = task(41);
+        about["ask"] = json!("a-1");
+        for (id, of) in [("report-1", stray), ("report-2", run)] {
+            let body = json!({"of":"debug","ask":"a-1","run":of,"text":"private text"});
+            let from = serde_json::from_value(worker("debug", 41)).unwrap();
+            let report = Draft::new("note.report", body).from_parts(from, "debugger");
+            rig.sent("bridge.one", seat.clone(), id, about.clone(), report)
+                .await;
+        }
+        let assign = Draft::new("note.assign", json!({"text":"work"}));
+        rig.sent("coordinator", seat, "assign-41", task(41), assign)
+            .await;
+        let done = rig.look().await;
+        assert_eq!(note(&done, "report-1")["waits"], "wait");
+        let text = text_of(&done, "report-1");
+        for part in [
+            "waits for its debug a-1. Note report-1 answers it",
+            &format!("the report does not fit the ask that it cites (ask a-1, asked work {run})"),
+            "bridge end wait",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        for id in ["report-2", "assign-41"] {
+            assert_ne!(note(&done, id)["waits"], "wait", "{id}");
+        }
+        assert!(!done.text.contains("private text"), "{}", done.text);
     }
 }
