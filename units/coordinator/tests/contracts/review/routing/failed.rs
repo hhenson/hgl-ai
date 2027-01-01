@@ -272,7 +272,7 @@ async fn next_head(p: &Player, ctx: &Ctx, writer: Option<Message>) {
 }
 
 #[tokio::test]
-async fn a_superseded_checkout_failure_does_not_offer_again_for_the_queued_review() {
+async fn a_checkout_failure_at_a_superseded_head_is_no_failure() {
     let (p, unit, ctx, first) = quota::reviewing(false).await;
     let answering = p.answer_requests(&unit).await;
     next_head(&p, &ctx, Some(next_writer())).await;
@@ -291,14 +291,31 @@ async fn a_superseded_checkout_failure_does_not_offer_again_for_the_queued_revie
     });
     for _ in 0..2 {
         play(&ctx, &failed).await;
-        assert_eq!(asks(&p).len(), 2);
-        assert_eq!(told(&p).len(), 1);
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
     }
-    let reports = all(&p, "note.escalate");
-    assert_eq!(reports.len(), 1);
-    let report = reports[0].body["text"].as_str().unwrap();
-    assert!(report.contains("pushed head not found"), "{report}");
-    assert!(!report.contains("coordinator again"), "{report}");
+    assert_eq!(all(&p, "note.escalate").len(), 0);
+
+    // It does not count to the failures of the review that stands.
+    let failed = reviewer_turn(&p, "ended", "checkout-2", replacement, not_prepared);
+    play(&ctx, &failed).await;
+    assert_eq!((asks(&p).len(), told(&p).len()), (3, 0));
+    let again = asks(&p).pop().unwrap();
+    assert_eq!(again.env.about.unwrap().head.as_deref(), Some(NEXT));
+    assert!(answering.findings().is_empty());
+}
+
+/// The author pushed, and its Ready is still to come.
+#[tokio::test]
+async fn a_checkout_failure_before_the_next_ready_is_superseded_too() {
+    let (p, unit, ctx, first) = quota::reviewing(false).await;
+    let answering = p.answer_requests(&unit).await;
+    let mut push = pr(0, "synchronized-with-files", NEXT, Some(12));
+    push.env.id = "pushed-next".into();
+    inject(&p, &mut push);
+    play(&ctx, &push).await;
+    let failed = reviewer_turn(&p, "ended", "checkout", &first, not_prepared);
+    play(&ctx, &failed).await;
+    assert_eq!((asks(&p).len(), told(&p).len()), (1, 0));
     assert!(answering.findings().is_empty());
 }
 

@@ -120,6 +120,27 @@
                 "minimum": 0,
                 "description": "Added (hgl-ai#4531): the life of the task that the place is of, as cmd.tree.make `life` numbers it; 0 for the first, or where no request named one. Only the service that carries out an operator's `tree-remove` takes `tree remove --life` from here, once, when it first takes the request. It passes this life only where it has no opening to pass. A caller at a task's end never does: the place can be of a later life by then, so it passes the life of the task that it ends, also where there is no row (cmd.tree.remove). A listed life does not prove that this life has ended, nor does it with a closed task in doc.state: neither is a reason to remove the place. The builder verifies the event that ended the task and removes by the `opening` that it saved (cmd.tree.remove `--opening`). Absent: a main tree, v2's, or not stated."
               },
+              "reads": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Where the tree is on this host; for this host's use only."
+                    },
+                    "user": {
+                      "type": "object",
+                      "description": "The turn that reads there now, as `user` of the row. Absent where none does, or where its record cannot be read."
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                },
+                "description": "Added (hgl-ai#8146), on the row of a task's tree: the trees of their own that readers of the task have in its place (cmd.tree.make `at`). They have no row and no key of their own, and `size_bytes` leaves them out. They stay until the place is removed. Absent: there is none."
+              },
               "opening": {
                 "type": "string",
                 "pattern": "^[A-Za-z0-9_-]{1,160}$",

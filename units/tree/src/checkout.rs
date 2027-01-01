@@ -276,6 +276,12 @@ impl Trees {
             // Clears a stale journal of the main tree.
             p.removed()?;
         }
+        if !copy
+            && ask.at.is_some()
+            && let Some(own) = self.own_reading(p, user)?
+        {
+            return self.take_reading(p, &own, &ask, user);
+        }
         p.check_user(Some(holder))?;
         let dir = &p.dir;
         let exists = real_dir(dir)?;
@@ -365,6 +371,56 @@ impl Trees {
             self.fill_place(p, Fill::Copy)?;
         }
         clean::write_fresh(dir, "user.json", user)?;
+        Ok(result)
+    }
+
+    /// The tree of its own that the reader `user` gets (hgl-ai#8146): where the task's tree is
+    /// a writer's, wherever that stands, or is in use. None: it takes the task's tree, as on a
+    /// host where the task is not worked, or it is no reader.
+    fn own_reading(&self, p: &Place, user: &User) -> Result<Option<Place>> {
+        let (Some(own), Some(task)) = (p.reader(user), &p.task) else {
+            return Ok(None);
+        };
+        // A request that comes again gets the tree that the first one took.
+        if own.owner()?.as_ref() == Some(user) {
+            return Ok(Some(own));
+        }
+        let apart = match p.owner() {
+            Ok(Some(owner)) => owner != *user,
+            // Somebody may work there.
+            Err(_) => true,
+            Ok(None) => real_dir(&p.dir)? && p.recorded()? && p.file(task)?.branch.is_some(),
+        };
+        Ok(apart.then_some(own))
+    }
+
+    /// Put the reader's `own` tree of the place `p` at the commit that it names. The task's
+    /// tree is neither moved nor claimed.
+    fn take_reading(&self, p: &Place, own: &Place, ask: &Ask, user: &User) -> Result<Value> {
+        own.check_user(Some(user))?;
+        let task = own.task.as_ref().ok_or_else(|| invalid("missing task"))?;
+        let mut reused = false;
+        if real_dir(&own.dir)? {
+            let _guard = self.lock_clone(&own.repo)?;
+            // What a stop or a fault left there is made anew: it is nobody's work.
+            reused = own.recorded()?
+                && own.file(task).is_ok()
+                && self.verify_checkout(&own.dir, &own.repo).is_ok();
+            if !reused {
+                self.remove_dir(&own.dir)?;
+            }
+        }
+        if reused {
+            self.ready_submodules(own, false)?;
+        }
+        let file = self.checkout(own, task, ask, reused)?;
+        let mut result = json!({"key":own.key,"dir":own.dir,"reused":reused,"file":file,
+            "opening":p.keep_opening()?});
+        let saved = p.earlier_saved()?;
+        if !saved.is_empty() {
+            result["saved"] = json!(saved);
+        }
+        clean::write_fresh(&own.dir, "user.json", user)?;
         Ok(result)
     }
 
@@ -932,7 +988,7 @@ impl Trees {
                 self.fill_locked(p, Fill::Copy)?;
                 return Ok(f);
             }
-            if p.suffix == Some("gate") {
+            if p.scratch() {
                 self.verify_checkout(dir, &task.repo)?;
                 self.git
                     .run(&dir.join("src"), ["reset", "--hard", "HEAD"])?;
@@ -945,7 +1001,9 @@ impl Trees {
         } else {
             None
         };
-        let seed = if p.suffix.is_some() && !reused {
+        // A reader builds nothing.
+        let copied = p.suffix.is_some() && p.suffix != Some(crate::place::READ);
+        let seed = if copied && !reused {
             let primary = p.primary(self)?;
             if let Some(owner) = primary.owner()?
                 && owner.build()
@@ -997,7 +1055,7 @@ impl Trees {
             // request closes (hgl-ai#2634). A hook may have changed the merge:
             // keep only a pushed commit or the exact merge of the named commits.
             if !staged
-                && p.suffix != Some("gate")
+                && !p.scratch()
                 && self.start_pushed(&dir.join("src"), &f, &f.start, &tips)?
             {
                 p.keep_head(&f.start)?;
@@ -1030,8 +1088,7 @@ impl Trees {
                 "checkout moved from the staged head".into(),
             ));
         }
-        let gate_copy = p.suffix == Some("gate");
-        self.fill_locked(p, if gate_copy { Fill::Gate } else { Fill::Copy })?;
+        self.fill_locked(p, if p.scratch() { Fill::Gate } else { Fill::Copy })?;
         if staged {
             // A hook can also edit just the working files. Judge them with
             // submodules in place, outside the cleanup of a failed prepare.

@@ -1948,6 +1948,10 @@ impl Trees {
         let place = Place::parse(self, key)?;
         let user = User::read(&request["user"])?;
         let _held = self.inspect_lock(&place.root)?;
+        let place = match place.reader(&user) {
+            Some(own) if own.owner()?.as_ref() == Some(&user) => own,
+            _ => place,
+        };
         let freed = place.check_user(Some(&user))?;
         if freed {
             place.remember_head(self);
@@ -2098,13 +2102,13 @@ impl Trees {
                         None
                     }
                 };
-                if let Some(seat) = filter.seat
-                    && !matches!(
-                        &user,
-                        Some(User::Turn { seat: actor, .. }) if actor.matches_seat(seat)
-                    )
-                {
-                    continue;
+                let reads = read_rows(&tree)?;
+                if let Some(seat) = filter.seat {
+                    let has = |user: &User| matches!(user, User::Turn { seat: actor, .. } if actor.matches_seat(seat));
+                    let readers = reads.iter().filter_map(|(_, user)| user.as_ref());
+                    if !user.iter().chain(readers).any(has) {
+                        continue;
+                    }
                 }
                 let (mut row, is_review) = if let Some(task) = &tree.task {
                     // As in v2, keep partial trees visible with the identity
@@ -2141,6 +2145,13 @@ impl Trees {
                 }
                 if let Some(user) = user {
                     row["user"] = json!(user);
+                }
+                if !reads.is_empty() {
+                    let rows = reads.into_iter().map(|(path, user)| match user {
+                        Some(user) => json!({"path":path,"user":user}),
+                        None => json!({"path":path}),
+                    });
+                    row["reads"] = rows.collect();
                 }
                 found.push((tree.dir, row));
             }
@@ -2180,6 +2191,18 @@ impl Trees {
         }
         Ok(Value::Array(rows))
     }
+}
+
+/// The readers' own trees beside the task's tree `tree`, each with its user.
+fn read_rows(tree: &Place) -> Result<Vec<(std::path::PathBuf, Option<User>)>> {
+    let rows = tree.readers()?.into_iter().map(|own| {
+        let user = place::user_at(&own.dir).unwrap_or_else(|e| {
+            tracing::warn!(dir = %own.dir.display(), "the user of a reader's tree: {e}");
+            None
+        });
+        (own.dir, user)
+    });
+    Ok(rows.collect())
 }
 
 #[cfg(test)]

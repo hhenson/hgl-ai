@@ -9,7 +9,7 @@ use std::io::Write as _;
 /// `<n>.pending` for one that has not ended its claim, or was stopped before it could say so.
 pub(crate) const RELEASED: &str = "released";
 /// `--at` for a claim that cannot be read.
-const UNREADABLE: &str = "unreadable";
+pub(crate) const UNREADABLE: &str = "unreadable";
 
 /// What `tree override release` was asked.
 pub(crate) struct Ask<'a> {
@@ -75,6 +75,7 @@ impl Trees {
             }
             e => e,
         })?;
+        let p = p.claimed(at)?;
         p.settle_releases()?;
         let user = self.named_claim(&p, at)?;
         match running(&p.dir) {
@@ -92,6 +93,9 @@ impl Trees {
         let claim = p.dir.join("user.json");
         let mut record = json!({"way":"release","key":key,"at":at,
             "released_at":utc_now_stamp(),"reason":reason});
+        if let Some(name) = p.reader_name() {
+            record["reader"] = name.into();
+        }
         // A claim that cannot be read is moved whole, whatever it is.
         let kept = match &user {
             Some(user) => {
@@ -310,7 +314,7 @@ impl Place {
             let text = read_record(&path).map_err(|e| unsettled(&path, &e.to_string()))?;
             let record: Value = serde_json::from_str(&text).unwrap_or_default();
             let released = whole_record(&record).map_err(|why| unsettled(&path, why))?;
-            if record["key"] != self.key {
+            if !self.is_recorded(&record) {
                 if self.is_of_place(&record["key"]) {
                     // Another tree of the place settles its own.
                     continue;
@@ -331,6 +335,17 @@ impl Place {
             }
         }
         Ok(())
+    }
+
+    /// The name of a reader's tree, which has the key of the task's.
+    fn reader_name(&self) -> Option<&str> {
+        let name = self.dir.file_name().and_then(OsStr::to_str);
+        name.filter(|_| self.suffix == Some(crate::place::READ))
+    }
+
+    /// Whether the release in `record` was of this tree.
+    fn is_recorded(&self, record: &Value) -> bool {
+        record["key"] == self.key && record["reader"].as_str() == self.reader_name()
     }
 
     fn is_of_place(&self, key: &Value) -> bool {
@@ -396,7 +411,7 @@ impl Place {
         done.find_map(|(number, _)| {
             let text = read_record(&self.release_path(*number, false)).ok()?;
             let record: Value = serde_json::from_str(&text).ok()?;
-            (record["key"] == self.key).then_some(record)
+            self.is_recorded(&record).then_some(record)
         })
     }
 }

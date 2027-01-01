@@ -144,6 +144,11 @@
               ],
               "description": "The user whose claim ended, as `user.json` named it: a turn with its seat and id, a build or a test run. Its form is that of cmd.tree.free `user`."
             },
+            "reader": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Added (hgl-ai#8146): the name of the reader's own tree that had the claim (cmd.tree.make `at`), which has the key of the task's tree. Absent: the claim was on the tree of `key` itself."
+            },
             "kept": {
               "type": "string",
               "minLength": 1,

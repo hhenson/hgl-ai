@@ -124,6 +124,41 @@ mod integration {
         f.trees.remove_place(KEY, false).unwrap();
     }
 
+    /// A reader has the key of the task's tree, and a claim of its own (hgl-ai#8146).
+    #[test]
+    fn a_readers_claim_is_released_without_the_writers() {
+        let f = Fixture::new();
+        let tree = f.make(LOST);
+        let head = f.git.run(&f.seed, ["rev-parse", "main"]).unwrap();
+        let mut user = turn(NEXT);
+        user["seat"]["role"] = json!("review");
+        let ask = json!({"task":{"repo":"demo","issue":12},"user":user,"at":head.trim()});
+        let read = || {
+            let made = f.trees.take(&ask, false).unwrap();
+            PathBuf::from(made["dir"].as_str().unwrap())
+        };
+        let own = read();
+        let done = f.release(KEY, NEXT).unwrap();
+        assert_eq!((&done["user"], &done["key"]), (&user, &json!(KEY)));
+        assert_eq!(done["reader"], "demo-12-read-review");
+        assert!(!own.join("user.json").exists() && tree.join("user.json").is_file());
+
+        // A stop left the record of the next one pending. Only the reader's tree settles it.
+        assert_eq!(read(), own);
+        let mut record = of_user(KEY, NEXT, user.clone());
+        record["reader"] = json!("demo-12-read-review");
+        std::fs::write(f.record("2.pending"), record.to_string()).unwrap();
+        f.free(LOST);
+        assert!(f.record("2.pending").exists());
+        assert!(f.trees.remove_place(KEY, false).is_err());
+        assert!(!f.record("2.pending").exists() && own.join("user.json").is_file());
+
+        std::fs::write(own.join("user.json"), "{").unwrap();
+        let done = f.release(KEY, UNREADABLE).unwrap();
+        assert_eq!(done["reader"], "demo-12-read-review");
+        f.trees.remove_place(KEY, false).unwrap();
+    }
+
     #[test]
     fn a_process_or_an_unproved_look_keeps_the_claim() {
         let f = Fixture::new();
