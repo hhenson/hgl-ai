@@ -93,10 +93,12 @@ Every line has one order, and the least rank starts first:
 - A line says for each ask its position, how many of each class are ahead, the rule that
   put it there, and when its age will put it first.
 
-**A replaced artifact build.** When a later landing queues a build of the same
-repository, unit, platform and processor, an older one that waits ends at once as not run
-and names the newer. One that runs ends too, unless it is still waited for: by a roll, a
-test run, a release or another build of the same work.
+**A replaced artifact build.** This holds only between builds that a landing alone asked
+for. When a later landing queues one of the same repository, unit, platform and processor,
+an older one that waits ends at once as not run and names the newer. One that runs ends
+too, unless another build waits for the same work or a release that has still to choose its
+packages may need it. An artifact build that somebody asked for, such as a retry or one for
+a roll, is never replaced so, waiting or running.
 
 ## Which host
 
