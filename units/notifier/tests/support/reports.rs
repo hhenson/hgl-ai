@@ -452,6 +452,32 @@ async fn two_reports_at_once_are_both_kept() {
     assert_eq!(seqs, [1, 2]);
 }
 
+/// A host that its drain has stopped, with a seat held.
+fn draining_host() -> Value {
+    json!({
+        "host": "build-1",
+        "boot": "20261218T040000Z",
+        "bridge": {
+            "id": "b1",
+            "pid": 123,
+            "upgrading": false,
+            "draining_since": "20261218T150000Z"
+        },
+        "drain": { "hold": 6, "boot": "20261218T040000Z", "outcome": "stopped" },
+        "seats": [
+            {
+                "seat": "w3",
+                "role": "implementor",
+                "runtime": "codex",
+                "family": "gpt",
+                "model": "gpt-6.1-sol",
+                "held": { "id": 6, "reason": "kernel update", "queued": 1, "rules": 52 }
+            }
+        ],
+        "folded": { "place": 202, "id": "evt-5" }
+    })
+}
+
 #[tokio::test]
 async fn report_list_appends_tasks_paused_hosts_holds_and_yesterdays_landings() {
     let fleet = Fleet::new(&[]).await;
@@ -516,28 +542,6 @@ async fn report_list_appends_tasks_paused_hosts_holds_and_yesterdays_landings() 
         "power": { "state": "sleeping", "since": 1000, "grace_until": 2000 },
         "folded": { "place": 201, "id": "evt-4" }
     });
-    let draining = json!({
-        "host": "build-1",
-        "boot": "20261218T040000Z",
-        "bridge": {
-            "id": "b1",
-            "pid": 123,
-            "upgrading": false,
-            "draining_since": "20261218T150000Z"
-        },
-        "drain": { "hold": 6, "boot": "20261218T040000Z", "outcome": "stopped" },
-        "seats": [
-            {
-                "seat": "w3",
-                "role": "implementor",
-                "runtime": "codex",
-                "family": "gpt",
-                "model": "gpt-6.1-sol",
-                "held": { "id": 6, "reason": "kernel update", "queued": 1, "rules": 52 }
-            }
-        ],
-        "folded": { "place": 202, "id": "evt-5" }
-    });
     let stale_drain = json!({
         "host": "old-boot",
         "boot": "20261218T080000Z",
@@ -576,7 +580,7 @@ async fn report_list_appends_tasks_paused_hosts_holds_and_yesterdays_landings() 
     });
     fleet.state("doc.state.host.host-a", awake).await;
     fleet.state("doc.state.host.host-b", sleeping).await;
-    fleet.state("doc.state.host.build-1", draining).await;
+    fleet.state("doc.state.host.build-1", draining_host()).await;
     fleet.state("doc.state.host.old-boot", stale_drain).await;
     fleet.state("doc.state.host.resumed", cancelled).await;
     fleet.state("doc.state.host.rebooted", rebooted).await;
@@ -760,31 +764,18 @@ async fn report_list_shows_a_paused_host_the_same_from_v1_and_v2() {
     for (id, other) in [(v1, v2), (v2, v1)] {
         let path = format!("state/{id}.examples/ok/from-bridge-host.json");
         let mut host: Value = serde_json::from_str(&CONTRACTS[&path]).unwrap();
-        host["host"] = json!("host-a");
-        host["boot"] = json!("20261218T040000Z");
+        let paused = draining_host();
+        for field in ["host", "boot", "bridge", "drain", "seats"] {
+            host[field] = paused[field].clone();
+        }
         host["power"] = json!({ "state": "sleeping", "since": 1000, "grace_until": 2000 });
-        host["bridge"] = json!({
-            "id": "b1",
-            "pid": 123,
-            "upgrading": false,
-            "draining_since": "20261218T150000Z"
-        });
-        host["drain"] = json!({ "hold": 6, "boot": "20261218T040000Z", "outcome": "stopped" });
-        host["seats"] = json!([{
-            "seat": "w3",
-            "role": "implementor",
-            "runtime": "codex",
-            "family": "gpt",
-            "model": "gpt-6.1-sol",
-            "held": { "id": 6, "reason": "kernel update", "queued": 1, "rules": 52 }
-        }]);
         assert!(schema::accepts(id, &host), "{host}");
         assert!(!schema::accepts(other, &host), "{host}");
-        fleet.state("doc.state.host.host-a", host).await;
+        fleet.state("doc.state.host.build-1", host).await;
 
         let text = report::list(&hub, &cmd).await.unwrap().text;
         let paused = "--- paused hosts and holds ---\n\
-                      host host-a: sleeping; draining since 20261218T150000Z; \
+                      host build-1: sleeping; draining since 20261218T150000Z; \
                       drained (hold #6); seat w3 held #6: kernel update\n\
                       --- yesterday's landings";
         assert!(text.contains(paused), "{id}: {text}");
