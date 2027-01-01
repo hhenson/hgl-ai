@@ -398,6 +398,8 @@ async fn ready_placements(
     beside: &mut Vec<String>,
 ) -> Vec<Value> {
     const BUILDS: &str = "doc.builder.build.";
+    // Not `doc_list`: it holds every record at once, and nothing bounds how many builds
+    // are kept. Here only the reads in flight and the rows that match are held.
     let keys = match hub.doc_keys(BUILDS).await {
         Ok(keys) => keys,
         Err(e) => {

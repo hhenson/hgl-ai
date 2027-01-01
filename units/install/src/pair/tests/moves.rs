@@ -354,12 +354,9 @@ impl Played {
         put(self.base().join(format!("services/{AGENT}.toml")), &text);
     }
     fn stage(&self, program: &str) {
-        let path = self.dir.path().join("staged");
-        put(path.clone(), program);
-        let sha = digest(program.as_bytes());
         let dir = self.base().join("services/bin");
         let places: Vec<_> = self.apps.iter().map(|app| dir.join(app)).collect();
-        self.open().adopt_program(&places, &path, &sha).unwrap();
+        self.open().adopt_program(&places, program.into()).unwrap();
     }
     /// Where the agent's note of an order is here.
     fn note(&self) -> PathBuf {

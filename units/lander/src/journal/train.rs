@@ -382,6 +382,7 @@ impl Journal {
                     repo,
                     members,
                     refused_attempts: part(&doc.value, "train_refusals")?.unwrap_or_default(),
+                    held: part(&doc.value, "train_held").unwrap_or_default(),
                 });
             }
         }
@@ -779,12 +780,13 @@ fn combined(evidence: Vec<attempt::Evidence>) -> Result<attempt::Bounds> {
 
 impl Kept {
     fn narrow(&mut self, gate: &TrainGate, next: TrainGate) {
+        // One that went back without a probe counts as one, so that a red main ends too.
+        let unprobed = self.refusal.is_some() && !self.spent().1;
         self.replace_gate((self.refusal.is_none() || next.members.len() > 1).then_some(next));
-        // From here on each build is extra, also those of what a refusal leaves.
-        let back = self.refusal.as_ref().map(|r| r.ask.request.clone());
         let red = self.red(gate);
+        red.builds += usize::from(unprobed);
+        // Each build of a probe is extra. Once a refusal is stated, the rest begins anew.
         red.charged = true;
-        red.back = back;
     }
 }
 
