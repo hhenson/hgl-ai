@@ -1,15 +1,15 @@
-# Integration tests of control-seat turns
+# Integration tests of control-seat turns and a bridge handover
 
-`sh integration/controller/run.sh` builds six programs and rehearses controller and
-triage turns through them (hgl-ai#3676, hgl-ai#6451). It needs cargo, git,
-nats-server and systemd-run on `PATH`, and Linux 6.12 with a user's systemd, as cap does.
+`sh integration/controller/run.sh` builds seven programs and rehearses controller and
+triage turns (hgl-ai#3676, hgl-ai#6451) and a bridge handover (hgl-ai#5172). It needs
+cargo, git, nats-server, systemd-run, mkfifo and flock on `PATH`, and Linux 6.12 with
+a user's systemd, as cap does.
 It starts its own hub and needs no credential.
 
-It joins five units, so it is in none of their suites. No gate and no periodic step runs
-it yet: that needs a change outside `integration/`.
+The `controller` step of `ci/v3-nightly.sh` runs it outside the unit gates.
 
 **Real:** the hub with the rights of `contracts/` and of each `unit.toml`; bridge, roles,
-cap, state and rules; the front `hgl-ai`, with the command tree where install has it.
+cap, state, rules and tree; the front `hgl-ai`, with the command tree where install has it.
 
 **Played:** the coordinator's decision and its `note.escalate` and `note.triage`, the forge's event that
 opens the issue, the operator's first rules, and the seat adaptor. The adaptor's run is
@@ -40,5 +40,13 @@ fetches `main` from a local fixture repository and launches the adaptor in cap.
 The adaptor reads its login file through the link in its session and sends its count.
 The test checks the bytes it read and the bridge's clean turn-end event.
 
-Both cases wait on events. `CONTROLLER_GUARD` (default 300) is the number of seconds after which
+In the handover, two implementors wait in cap on separate pipes. The test sends TERM to
+the first bridge and kills the second with its roles process. Roles can finish a round
+after the bridge's pipe closes, so the test kills both to leave the capped run alive.
+After restart a closure passes the interrupted note. The bridge keeps the claim while
+the run lives, so the test releases it with the closure queued. A launcher checks the
+adaptor's lock before tree makes or removes the place. The old run still holds its lock, and
+its turn ends cleanly when the test releases it.
+
+All cases wait on events. `CONTROLLER_GUARD` (default 300) is the number of seconds after which
 a hung run is stopped. A failed run prints the services' logs.

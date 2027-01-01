@@ -247,10 +247,10 @@ They are not MCP servers, so the switches above leave them (hgl-ai#3684).
     take `--cloud`; only the connectors stay off, by the environment (hgl-ai#3730).
 
 The stand-in refuses a run without the denied tools or `--agents`. `integration/seat.rs` runs the
-hooks. `tests/real/` starts the real `claude` of `PATH` with an API of its own in the
+hooks. `integration/real/` starts the real `claude` of `PATH` with an API of its own in the
 model's place, so it needs no account and reaches no other host. It reads the CLI's debug
-log, which names each remote agent that the CLI wants (2.1.354). The builders have no CLI,
-so the nightly leaves these tests out. Run them by hand, at least for each new CLI version:
+log, which names each remote agent that the CLI wants (2.1.354). The nightly runs these
+tests and fails if `claude` is missing. To run them by hand in this unit:
 `cargo test --locked --features integration --test integration_seat -- --ignored real::`
 
 ## Frame for the next adaptors

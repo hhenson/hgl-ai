@@ -5,7 +5,7 @@
 //! The CLI's debug log says when it wants a remote agent and cannot have one, as here
 //! without an account. The first test checks that it still says so.
 //!
-//! The builders have no CLI, so both are run by hand, at least for each new CLI version:
+//! The nightly runs these tests. To run them by hand:
 //! `cargo test --locked --features integration --test integration_seat -- --ignored real::`
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -236,7 +236,7 @@ fn call(kind: Option<&str>, isolation: Option<&str>) -> Value {
 
 /// The CLI alone, as a run would start it without the adaptor's agents and settings.
 #[test]
-#[ignore = "needs the real `claude` CLI on PATH; run by hand"]
+#[ignore = "needs the real `claude` CLI on PATH; run by the nightly"]
 fn the_cli_alone_sends_a_checkouts_agent_to_the_cloud() {
     for kind in ["far", "general-purpose", "Explore"] {
         let h = Host::new();
@@ -267,7 +267,7 @@ fn the_cli_alone_sends_a_checkouts_agent_to_the_cloud() {
 }
 
 #[test]
-#[ignore = "needs the real `claude` CLI on PATH; run by hand"]
+#[ignore = "needs the real `claude` CLI on PATH; run by the nightly"]
 fn no_file_of_a_checkout_sends_an_agent_of_a_run_to_the_cloud() {
     let own = Some("general-purpose");
     for (call, rewritten, runs) in [
@@ -298,7 +298,7 @@ fn no_file_of_a_checkout_sends_an_agent_of_a_run_to_the_cloud() {
 /// hgl-ai#5118: the CLI alone loads a checkout's `AGENTS.md` (when there is no `CLAUDE.md`)
 /// and its `CLAUDE.md`; a run of the adaptor loads neither.
 #[test]
-#[ignore = "needs the real `claude` CLI on PATH; run by hand"]
+#[ignore = "needs the real `claude` CLI on PATH; run by the nightly"]
 fn a_run_loads_no_project_instructions_from_the_checkout() {
     const AGENTS_TEXT: &str = "HGL_AI_CHECKOUT_AGENTS_SENTINEL";
     const CLAUDE_TEXT: &str = "HGL_AI_CHECKOUT_CLAUDE_SENTINEL";

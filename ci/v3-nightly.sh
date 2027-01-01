@@ -22,7 +22,7 @@
 #   HGL_AI_NIGHTLY_REF    the branch to test (default: main)
 #   HGL_AI_NIGHTLY_JOBS   compile jobs, and test threads before the gate's share (default: 16)
 #   HGL_AI_NIGHTLY_TELL   for --tell alone: a shell command that reads the text on its stdin
-# The tools of the integration tier must be on PATH: the gate names one that is missing.
+# The tools of the integration tier must be on PATH, including systemd-run and claude.
 # The musl step needs rustup and musl-gcc (musl-tools), and adds the Rust target itself.
 # Exit 0: every target passed. 1: one failed or did not run. 2: a usage error, or another run
 # has DIR.
@@ -180,6 +180,33 @@ judge() {
 }
 # The commands of the steps. Each runs in the copy, in a shell of its own.
 gate() { exec sh ci/v3-gate.sh "$@"; }
+# One command in a process group of its own, so that a stop ends the compilers it started too.
+apart() {
+  check=
+  trap '[ -z "$check" ] || { kill -- "-$check" || kill "$check"; wait "$check"; }; exit 143' HUP INT TERM
+  setsid "$@" &
+  check=$!
+  wait "$check"
+  status=$?
+  trap - HUP INT TERM
+  return "$status"
+}
+# These tests run outside the gate. Give judge the same report for their single target.
+rehearsal() {
+  goal=$1
+  shift
+  echo "v3-gate: gates: $goal"
+  if apart "$@"; then
+    echo "v3-gate: pass: $goal"
+  else
+    echo "v3-gate: failed:"
+    echo "  $goal: $*"
+    sed -n -e "s|^test \(.*\) \.\.\. FAILED$|  $goal: test \1|p" \
+      -e "/^failures:$/,/^test result:/s|^    \([A-Za-z_][A-Za-z0-9_:]*\)$|  $goal: test \1|p" \
+      <"$dir/logs/$step"
+    exit 1
+  fi
+}
 # Whether each unit that the release packs for x86_64 Linux compiles for musl, where libc has
 # other types than in the regular builds. A unit that does not stops no other. It ends as the
 # gate does, for `judge`. The target is added here and not in rust-toolchain.toml, by which
@@ -188,16 +215,6 @@ musl() {
   target=x86_64-unknown-linux-musl
   goals=
   red=
-  check=
-  trap '[ -z "$check" ] || { kill -- "-$check" || kill "$check"; wait "$check"; }; exit 143' HUP INT TERM
-  # One command in a process group of its own, so that a stop ends the compilers it started too.
-  apart() {
-    setsid "$@" &
-    check=$!
-    wait "$check" && set -- 0 || set -- "$?"
-    check=
-    return "$1"
-  }
   . ci/unit-platforms.sh
   for manifest in units/*/unit.toml; do
     goal=${manifest%/unit.toml}
@@ -278,5 +295,8 @@ run musl musl
 run integration gate --integration
 run hub gate --integration --hub
 run landing gate --integration --hub landing
+run controller rehearsal integration/controller sh integration/controller/run.sh
+run claude rehearsal units/seat-claude cargo test --locked --manifest-path units/seat-claude/Cargo.toml \
+  --features integration --test integration_seat -- --ignored real::
 run pack gate --pack
 finish
