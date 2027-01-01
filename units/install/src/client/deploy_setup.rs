@@ -1054,6 +1054,25 @@ mod tests {
         assert_eq!(left["rules"], observed["rules"]);
     }
 
+    /// Put `role` of `stage` into the home, and give `[tree]` of the file that its `app` reads.
+    fn tree_of(
+        host: &Host,
+        settings: &mut Settings,
+        stage: &Stage,
+        [role, app]: [&str; 2],
+        replace: bool,
+    ) -> Option<toml::Table> {
+        let mut bundle = launch::Bundle::default();
+        bundle.replacing(replace);
+        let program = &stage.program[role];
+        let staged = bundle.service(host, stage, role, DEPLOY, program, settings);
+        staged.unwrap();
+        let ready = bundle.check(host, settings).unwrap();
+        ready.publish(host).unwrap();
+        let file = launch::reader_settings(host, app).unwrap();
+        file.get("tree").and_then(|t| t.as_table()).cloned()
+    }
+
     /// The agent asks tree for its health with its own file (hgl-ai#7287).
     #[test]
     fn the_agents_file_has_the_table_of_tree() {
@@ -1062,16 +1081,8 @@ mod tests {
         let tree = toml::Table::from_iter([("host".to_owned(), "one".into())]);
         p.host.tables.insert("tree".into(), tree.clone().into());
         for app in [DEPLOY, AGENT] {
-            let mut bundle = launch::Bundle::default();
-            let program = &stage.program[app];
-            let settings = &mut p.settings;
-            let staged = bundle.service(&p.host, &stage, app, DEPLOY, program, settings);
-            staged.unwrap();
-            let ready = bundle.check(&p.host, settings).unwrap();
-            ready.publish(&p.host).unwrap();
-            let file = launch::reader_settings(&p.host, app).unwrap();
-            let has = file.get("tree").and_then(|t| t.as_table());
-            assert_eq!(has, (app == AGENT).then_some(&tree), "{app}");
+            let has = tree_of(&p.host, &mut p.settings, &stage, [app, app], false);
+            assert_eq!(has.as_ref(), (app == AGENT).then_some(&tree), "{app}");
         }
     }
 
@@ -1611,17 +1622,8 @@ mod tests {
                 let units = program.settings["agent"]["units"].as_table_mut().unwrap();
                 units.insert("tree".into(), place("tree", &dir).unwrap().into());
             }
-            let mut bundle = launch::Bundle::default();
-            bundle.replacing(true);
-            let program = &stage.program[role];
-            let settings = &mut p.settings;
-            let staged = bundle.service(&p.host, &stage, role, DEPLOY, program, settings);
-            staged.unwrap();
-            let ready = bundle.check(&p.host, settings).unwrap();
-            ready.publish(&p.host).unwrap();
-            let file = launch::reader_settings(&p.host, DEPLOY).unwrap();
-            let has = file.get("tree").and_then(|t| t.as_table());
-            assert_eq!(has, rolls.then_some(&tree));
+            let has = tree_of(&p.host, &mut p.settings, &stage, [role, DEPLOY], true);
+            assert_eq!(has.as_ref(), rolls.then_some(&tree));
         }
     }
 

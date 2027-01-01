@@ -575,10 +575,12 @@ unlaunched() {
         staged "$unit"
         who "$unit"
         for file in $held; do
-            if as_role /usr/bin/grep -qF "$units/$unit/bin/$unit" "$role_home/$file"; then found=0; else found=$?; fi
+            # The login's own process says either word. A status can also be sudo's.
+            found=$(as_role /bin/sh -c 'if /usr/bin/grep -qF -- "$1" "$2"; then echo starts
+                elif [ "$?" = 1 ]; then echo none; fi' look "$units/$unit/bin/$unit" "$role_home/$file") || found=
             case "$found" in
-                0) fail "$role_home/$file starts $unit from its place. First, as $role: install pair $unit --back" ;;
-                1) ;;
+                starts) fail "$role_home/$file starts $unit from its place. First, as $role: install pair $unit --back" ;;
+                none) ;;
                 *) fail "cannot read $role_home/$file" ;;
             esac
         done

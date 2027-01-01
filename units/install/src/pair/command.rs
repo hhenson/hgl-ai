@@ -10,6 +10,7 @@ use crate::{
     sys::{Cmd, System, shell_quote},
 };
 use hgl_ai_kit::{hub::new_id, way::Level};
+use std::io::{Read, Seek};
 
 /// By which a launcher is told from a program.
 const HEAD: &str = "#!/bin/sh\n# Written by hgl-ai install pair\n";
@@ -341,6 +342,56 @@ fn works(unit: &Unit, host: &Host, io: &impl Io) -> Result<Option<Places>> {
     confined_places(unit, host, io)
 }
 
+/// The program in the place of a unit that deploy's agent may roll meanwhile. While this is open
+/// the agent cannot install another one, as it takes the same lock alone for that. Its roll-back
+/// takes none, so what rests on the program asks [`Held::stays`] as well.
+struct Held {
+    file: fs::File,
+    path: PathBuf,
+    release: String,
+}
+
+impl Held {
+    fn take(unit: &Unit, io: &impl Io) -> Result<Self> {
+        let path = unit.program.clone();
+        let file = fs::File::open(&path).with_context(|| path.display().to_string())?;
+        file.try_lock_shared().map_err(|e| match e {
+            fs::TryLockError::WouldBlock => {
+                anyhow::anyhow!("a roll of {} is under way. Run this again", unit.name)
+            }
+            fs::TryLockError::Error(e) => e.into(),
+        })?;
+        let held = Self {
+            file,
+            path,
+            release: unit.installed(io)?,
+        };
+        held.stays(unit)?;
+        Ok(held)
+    }
+
+    fn is_there(&self) -> Result<bool> {
+        let (held, now) = (self.file.metadata()?, self.path.symlink_metadata()?);
+        Ok((held.dev(), held.ino()) == (now.dev(), now.ino()))
+    }
+
+    fn stays(&self, unit: &Unit) -> Result<()> {
+        ensure!(
+            self.is_there()?,
+            "deploy changed the program of {} meanwhile. Run this again",
+            unit.name
+        );
+        Ok(())
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>> {
+        let (mut file, mut bytes) = (&self.file, vec![]);
+        file.rewind()?;
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
 /// No roll is under way, and the helper vouches for what is in the place.
 fn settled(unit: &Unit, io: &impl Io) -> Result<()> {
     if unit.served {
@@ -352,9 +403,9 @@ fn settled(unit: &Unit, io: &impl Io) -> Result<()> {
 
 /// Deploy alone changes the place from root's step on, so what is there is the newer one. Where the
 /// login has another program, a person names the release that it then starts.
-fn accepted(unit: &Unit, io: &impl Io, release: Option<&str>) -> Result<()> {
-    let (name, now) = (&unit.name, unit.installed(io)?);
-    let same = unit.staged()? == fs::read(&unit.program)?;
+fn accepted(unit: &Unit, held: &Held, release: Option<&str>) -> Result<()> {
+    let (name, now) = (&unit.name, &held.release);
+    let same = unit.staged()? == held.bytes()?;
     ensure!(
         release.map_or(same, |release| release == now),
         "the place of {name} has {now}, and the staged program is another one. To start {now}: \
@@ -378,6 +429,9 @@ pub(super) fn switch(
     release: Option<&str>,
     io: &impl Io,
 ) -> Result<()> {
+    // To the end of this, so that what is asked and what then starts are one program.
+    let held = unit.served.then(|| Held::take(unit, io)).transpose()?;
+    let stays = || held.as_ref().map_or(Ok(()), |held| held.stays(unit));
     settle_places(unit, host)?;
     let name = &unit.name;
     let text = text(host, name, &unit.program)?;
@@ -403,6 +457,7 @@ pub(super) fn switch(
         // Such as one that moved while no cap was staged.
         if lacks {
             let places = confined_places(unit, host, io)?;
+            stays()?;
             put_places(unit, host, places)?;
         }
         return Ok(());
@@ -415,8 +470,8 @@ pub(super) fn switch(
     if launched < unit.copies.len() && !unit.served {
         unit.unserved(host, io, "until it runs from its place")?;
     }
-    if launched == 0 && unit.served {
-        accepted(unit, io, release)?;
+    if let Some(held) = held.as_ref().filter(|_| launched == 0) {
+        accepted(unit, held, release)?;
     } else if launched == 0 {
         unit.mend(io)?;
         if let Some(newer) = unit.wanted(io, release)? {
@@ -427,6 +482,7 @@ pub(super) fn switch(
     }
     let places = works(unit, host, io)?;
     let _held = no_sign_in(host, name)?;
+    stays()?;
     put_places(unit, host, places)?;
     host.put_launchers(&unit.copies, &text)?;
     report!("{name} runs from {}", unit.program.display());
@@ -453,10 +509,25 @@ pub(super) fn back(unit: &Unit, host: &mut Host, io: &impl Io) -> Result<()> {
     if !unit.served {
         unit.unserved(host, io, "first")?;
     }
-    let release = unit.installed(io)?;
-    let program = fs::read(&unit.program)?;
+    let held = unit.served.then(|| Held::take(unit, io)).transpose()?;
+    let (release, program) = match &held {
+        Some(held) => (held.release.clone(), held.bytes()?),
+        None => (unit.installed(io)?, fs::read(&unit.program)?),
+    };
     let _held = no_sign_in(host, name)?;
     host.adopt_program(&unit.copies, &unit.program, &digest(&program))?;
+    if let Some(held) = held {
+        let now = unit.installed(io).and_then(|now| {
+            held.stays(unit)?;
+            ensure!(now == held.release, "{name} has {now} now");
+            Ok(())
+        });
+        if let Err(why) = now {
+            // Deploy takes that version back, so the login must not stay with it.
+            host.put_launchers(&unit.copies, &text)?;
+            return Err(why);
+        }
+    }
     report!("{name} runs from this login again, with {release}");
     Ok(())
 }

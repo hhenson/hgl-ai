@@ -34,6 +34,7 @@ ls)
     if [ "$2" = "$(cat "$state/acl")" ]; then echo ' 0: user:other allow write'; fi ;;
 sudo)
     echo "$4" >> "$state/logins"
+    if [ -e "$state/refuse.sudo" ]; then exit 1; fi
     case "$1 $2 $3 $4" in '-n -H -u #471' | '-n -H -u #472') ;; *) exit 1 ;; esac
     shift 4
     exec "$@" ;;
@@ -525,6 +526,11 @@ fi
         // A file that cannot be looked at is no answer.
         mac.remove("seat/units/tree");
         mac.stays("cannot read");
+        // Nor is a sudo that starts nothing, whose status is that of a grep without a match.
+        launch_tree(&mac);
+        mac.put("state/refuse.sudo", "");
+        mac.stays("cannot read");
+        mac.remove("state/refuse.sudo");
         mac.put("seat/units/tree", "tree 1");
         mac.put("units/roles/private/said", "install x\n");
         mac.stays("a roll of roles is under way");

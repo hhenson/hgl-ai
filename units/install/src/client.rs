@@ -1512,7 +1512,7 @@ impl Host {
                 !unit.job.is_empty() && unit.platforms.iter().any(|p| p == platform()),
                 "unsupported program"
             );
-            if self.role == Role::Hub {
+            if matches!(self.role, Role::Hub | Role::Seat) {
                 program::keeps_place(self, &settings, name, &input.sha256)?;
             }
             if input.seat_command(self.role, role, name)? {
@@ -1769,11 +1769,10 @@ impl Host {
         for (unit, binary) in &rolled {
             // A Mac's agent is staged with its units before root makes their places. Until then
             // it can roll none of them. A command is the login's own until its launchers are
-            // there: what the agent rolls is another file, and `keeps_place` guards those.
+            // there, and `keeps_place` has looked at those.
             if self.role == Role::Seat
                 && (!mac::handed_over(self, unit)?
-                    || crate::pair::COMMANDS.contains(&unit.as_str())
-                        && crate::pair::launcher(self, &settings, unit)?.is_none())
+                    || crate::pair::COMMANDS.contains(&unit.as_str()))
             {
                 continue;
             }

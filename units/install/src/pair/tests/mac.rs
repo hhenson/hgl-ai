@@ -12,6 +12,8 @@ struct Mac {
     name: &'static str,
     release: RefCell<String>,
     confined: Cell<bool>,
+    /// What deploy does at the next look at the program, or after the next word of the helper.
+    meanwhile: Cell<Option<fn(&Mac)>>,
 }
 
 impl Io for Mac {
@@ -21,10 +23,13 @@ impl Io for Mac {
     /// The login has the right to no other word that is used here.
     fn helper(&self, _: &Unit, verb: &str) -> Result<String> {
         assert_eq!(verb, "status");
-        Ok(format!("{}\nprevious none\n", self.release.borrow()))
+        let said = format!("{}\nprevious none\n", self.release.borrow());
+        self.deploy_acts();
+        Ok(said)
     }
     fn health(&self, _: &Host, program: &Path) -> Result<Output> {
         assert_eq!(program, self.place());
+        self.deploy_acts();
         let said = serde_json::json!({"unit": self.name, "version": "1", "checks": []});
         Ok(Output::success(said.to_string()))
     }
@@ -49,6 +54,7 @@ impl Mac {
             name,
             release: RefCell::new(format!("installed {OLD}")),
             confined: Cell::new(true),
+            meanwhile: Cell::new(None),
         };
         let settings = crate::client::Settings::bootstrap("one", USER, "nats://x:1");
         mac.open().save(&settings).unwrap();
@@ -80,9 +86,29 @@ impl Mac {
         put(&path, program);
         self.open().stage_command(self.name, &path)
     }
+    fn deploy_acts(&self) {
+        if let Some(act) = self.meanwhile.take() {
+            act(self);
+        }
+    }
+    /// The program in the place becomes another file, as the helper does it.
+    fn replace(&self, program: &str, release: &str) {
+        let new = self.place().with_extension("new");
+        put(&new, program);
+        fs::rename(new, self.place()).unwrap();
+        *self.release.borrow_mut() = format!("installed {release}");
+    }
     fn roll(&self) {
-        put(self.place(), "two");
-        *self.release.borrow_mut() = format!("installed {NEW}");
+        self.replace("two", NEW);
+    }
+    /// Deploy's install, which takes the program alone first. Whether it could.
+    fn installs(&self) -> bool {
+        let program = fs::File::open(self.place()).unwrap();
+        let free = program.try_lock().is_ok();
+        if free {
+            self.roll();
+        }
+        free
     }
     fn go(&self, release: Option<&str>) -> Result<()> {
         let mut host = self.open();
@@ -152,6 +178,76 @@ fn a_place_with_another_program_is_used_once_its_release_is_named() {
     mac.go(Some(NEW)).unwrap();
     assert!(mac.launched());
     assert_eq!(fs::read_to_string(mac.place()).unwrap(), "two");
+}
+
+/// The agent runs on, so it can want to roll at any moment.
+#[test]
+fn no_install_comes_between_the_look_and_the_last_file() {
+    let mac = Mac::new("tree");
+    let refused: fn(&Mac) = |mac| assert!(!mac.installs(), "the place is not held");
+    // At the first word of the helper.
+    mac.meanwhile.set(Some(refused));
+    mac.go(None).unwrap();
+    assert!(mac.meanwhile.take().is_none() && mac.launched());
+    mac.meanwhile.set(Some(refused));
+    mac.back().unwrap();
+    assert!(mac.meanwhile.take().is_none());
+    assert!(mac.files().iter().all(|text| text == "one"));
+    // Nothing holds it afterwards.
+    assert!(mac.installs());
+
+    // And the other way round: an install that is under way is waited for by a person.
+    mac.go(Some(NEW)).unwrap();
+    let program = fs::File::open(mac.place()).unwrap();
+    program.try_lock().unwrap();
+    for end in [mac.go(None), mac.back()] {
+        let why = end.unwrap_err().to_string();
+        assert!(why.contains("a roll of tree is under way"), "{why}");
+    }
+    assert!(mac.launched());
+}
+
+/// Deploy's way back takes no lock.
+#[test]
+fn a_version_that_deploy_takes_back_meanwhile_is_not_what_the_login_gets() {
+    let taken_back: fn(&Mac) = |mac| mac.replace("one", OLD);
+    let refused = |end: Result<()>| {
+        let why = end.unwrap_err().to_string();
+        assert!(why.contains("deploy changed the program of tree"), "{why}");
+    };
+    let mac = Mac::new("tree");
+    mac.roll();
+    let before = mac.files();
+    // After the helper's word, and then while the program is asked for its health.
+    let later: fn(&Mac) = |mac| mac.meanwhile.set(Some(|mac| mac.replace("one", OLD)));
+    for act in [taken_back, later] {
+        mac.roll();
+        mac.meanwhile.set(Some(act));
+        refused(mac.go(Some(NEW)));
+        assert_eq!(mac.files(), before);
+    }
+    mac.go(None).unwrap();
+    mac.roll();
+    let launchers = mac.files();
+    // Before the login has the program, and once it has it.
+    for act in [taken_back, later] {
+        mac.roll();
+        mac.meanwhile.set(Some(act));
+        refused(mac.back());
+        assert!(mac.meanwhile.take().is_none());
+        assert_eq!(mac.files(), launchers);
+    }
+    // The helper has begun to, and the program is still the one that goes.
+    mac.roll();
+    mac.meanwhile.set(Some(|mac| {
+        *mac.release.borrow_mut() = format!("rollback {OLD} over {NEW}");
+    }));
+    let why = mac.back().unwrap_err().to_string();
+    assert!(why.contains("a roll of tree is not finished"), "{why}");
+    assert_eq!(mac.files(), launchers);
+    taken_back(&mac);
+    mac.back().unwrap();
+    assert!(mac.files().iter().all(|text| text == "one"));
 }
 
 #[test]

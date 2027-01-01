@@ -841,6 +841,9 @@ keeps its own staged commands.
   program in the place.
 - `install pair UNIT --back` gives the login the program that the place has now. The agent keeps
   the unit.
+- Both hold the program in the place to their end, so deploy cannot install another one meanwhile.
+  It cancels a roll that it begins just then. Both refuse while deploy installs, and where it took
+  the version back meanwhile. Run them again then.
 
 **The way back** is `sh SCRIPT back`, as root, and again if it was cut off. It ends the agent, takes
 the sudo rules away, and for each service unloads the pair, waits for the end of its work, and

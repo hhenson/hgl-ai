@@ -1126,7 +1126,28 @@ echo serving
         // For the way back, which may come after a roll.
         assert!(print(&plan)?.contains(&held("exit 3")));
         let next = program("exit 4", "replace=true\n")?;
-        f.refused(&layout, &next, "deploy's agent rolls checks")
+        f.refused(&layout, &next, "checks runs from its place")
+    }
+
+    /// Its program is in no directory of a unit or of the base.
+    #[test]
+    fn a_stage_does_not_take_the_front_command_from_its_place() -> Result<()> {
+        let f = Fixture::new(SEAT_DIRS)?;
+        let layout = crate::hub::workers(true)?;
+        let program = |code: &str, more: &str| f.table("cli", code, more);
+        f.stage(&layout, &program("#!/bin/sh\nexit 1\n", "")?, true)?;
+        let launcher = "#!/bin/sh\n# Written by hgl-ai install pair\nset -eu\nexec /x/cli \"$@\"\n";
+        let mut host = f.home.open()?;
+        let copies = host.settings()?.copies(&host, "cli");
+        assert_eq!(copies, [host.commands().join("bin/hgl-ai")]);
+        host.put_launchers(&copies, launcher)?;
+        drop(host);
+        let state = f.state()?;
+        let next = program("#!/bin/sh\nexit 2\n", "replace=true\n")?;
+        f.refused(&layout, &next, "cli runs from its place")?;
+        assert_eq!(f.state()?, state);
+        // The launcher itself is no other program.
+        f.stage(&layout, &program(launcher, "replace=true\n")?, true)
     }
 
     // Before root has made a directory, with the services in two homes and no signer here.
