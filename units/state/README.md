@@ -82,8 +82,9 @@ reopen removes it. That is a follow-up in a contracts change of its own: rule 1
 of `units/README.md` keeps a unit and the contracts out of one change.
 
 A task's wait on a question ends at its answer, or when the operator closes
-the question with `hgl-ai thread override close` (hgl-ai#3853). A later block
-on a closed question starts no wait. Closing an unanswered native
+the question with `hgl-ai thread override close` (hgl-ai#3853). That holds also
+where another task asked the question. A later block on a question that is over
+starts no wait (hgl-ai#8338). Closing an unanswered native
 worker question sends the asking seat one `note.answer` with `closed=true`.
 The bridge starts a turn. There is no `evt.owner.answer`. Closing an answered
 question or a conversation sends no such note (hgl-ai#5240, hgl-ai#5359).
