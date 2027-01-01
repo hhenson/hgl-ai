@@ -215,8 +215,10 @@ impl Run {
             let file = file.ok().context("a workflow's file has no plain name")?;
             if file.ends_with(".yml") || file.ends_with(".yaml") {
                 let text = fs::read_to_string(self.root.join(WORKFLOWS).join(&file))?;
-                let mut names = text.lines().filter_map(|line| line.strip_prefix("name:"));
-                if names.any(|own| own.trim().trim_matches(['"', '\'']) == name) {
+                // Any that cannot be read could have the name too.
+                let workflow: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text)
+                    .with_context(|| format!("{WORKFLOWS}/{file} is no YAML"))?;
+                if workflow["name"].as_str() == Some(name) {
                     found.push(file);
                 }
             }

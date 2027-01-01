@@ -191,7 +191,11 @@ impl Run {
             // Two units build a program of one name, so each is taken before the next is built.
             fs::copy(program, &to)?;
             let may = to.metadata()?.permissions().mode();
-            ensure!(may & 0o111 != 0, "{} is not executable", to.display());
+            ensure!(
+                may & 0o100 != 0,
+                "{} is not executable by its owner",
+                to.display()
+            );
             self.runs_alone(target, &to)?;
         }
         ensure!(

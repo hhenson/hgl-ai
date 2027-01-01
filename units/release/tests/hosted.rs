@@ -98,8 +98,8 @@ struct State {
     log: Vec<String>,
     /// The tag moves once the files of the page were read this often.
     moves_after: Option<usize>,
-    /// The unit whose program is built without the right to run it.
-    plain: &'static str,
+    /// The unit whose program is built with these rights, and not with 0755.
+    rights: Option<(&'static str, u32)>,
     /// The files of the last archive.
     packed: Vec<String>,
     front_fails: bool,
@@ -393,7 +393,8 @@ impl Programs for Hub {
                 let unit = args[7].split('/').nth(1).unwrap();
                 let program = cmd.dir.join(format!("built-{unit}"));
                 fs::write(&program, unit)?;
-                let may = if unit == state.plain { 0o644 } else { 0o755 };
+                let may = state.rights.filter(|(of, _)| unit == *of);
+                let may = may.map_or(0o755, |(_, may)| may);
                 fs::set_permissions(&program, fs::Permissions::from_mode(may))?;
                 let program = json!({ "reason": "compiler-artifact", "executable": program });
                 format!("{program}\n{}\n", json!({ "reason": "build-finished" }))
@@ -697,11 +698,21 @@ async fn a_build_of_another_workflow_at_the_ref_is_refused() {
         "{why}"
     );
     w.sign(TAG, "release.yml");
+    let named = |file: &str, text: &str| {
+        fs::write(w.at(".github/workflows").join(file), text).unwrap();
+    };
+    named("release.yml", "name: Release # publishes tags\n");
+    w.good(&Step::Verify).await;
+    w.clear();
     // Which one of two with the name publishes is not known.
-    let file = w.at(".github/workflows").join(OTHER_FILE);
-    fs::write(file, "name: \"Release\"\n").unwrap();
+    for text in ["name: Release\n", "\"name\": 'Release'\n"] {
+        named(OTHER_FILE, text);
+        let why = w.bad(&Step::Verify).await;
+        assert!(why.contains("2 files") && w.told().is_empty(), "{why}");
+    }
+    named(OTHER_FILE, "name: [\n");
     let why = w.bad(&Step::Verify).await;
-    assert!(why.contains("2 files"), "{why}");
+    assert!(why.contains("other.yml is no YAML"), "{why}");
 }
 
 #[tokio::test]
@@ -1207,12 +1218,18 @@ async fn a_package_that_is_not_whole_leaves_no_archive() {
     let why = w.bad(&package(DARWIN)).await;
     assert!(why.contains("the units cannot be read"), "{why}");
     w.units(&[("tree", "platforms = [\"macos-arm64\"]")]);
-    w.state(|s| s.plain = "tree");
-    let why = w.bad(&package(DARWIN)).await;
-    assert!(
-        why.contains("is not executable") && w.left_nothing(),
-        "{why}"
-    );
+    // The owner runs it, whatever the others may do.
+    for may in [0o644, 0o645, 0o654] {
+        w.state(|s| s.rights = Some(("tree", may)));
+        let why = w.bad(&package(DARWIN)).await;
+        assert!(
+            why.contains("is not executable") && w.left_nothing(),
+            "{why}"
+        );
+    }
+    w.state(|s| s.rights = Some(("tree", 0o744)));
+    w.good(&package(DARWIN)).await;
+    fs::remove_dir_all(w.at("packages")).unwrap();
     w.units(&[]);
     w.state(|s| s.front_fails = true);
     let why = w.bad(&package(DARWIN)).await;

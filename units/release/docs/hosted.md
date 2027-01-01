@@ -6,7 +6,8 @@ It keeps the hosted actions, the signing and the trial of the formula by Homebre
 
 Each step runs in the root of the checkout of the released commit.
 The names of the archives, their targets, the tap, its branch and the template come from `release.toml`.
-The version is read from the file that the list names first.
+Each step but `package` takes the version from `VERSION` and does not compare it with the checkout.
+`package` reads it from the file that the list names first, and refuses another `VERSION`.
 An error is shown as `::error::` too, and the exit is then 1.
 
 | Step | What it does | In place of |
