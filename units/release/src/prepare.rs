@@ -211,6 +211,13 @@ impl Preparer {
         Some(self.turns.get(repo)?.take().await)
     }
 
+    /// The look at this repository is not given up any more.
+    fn keep_turn(&self, repo: &str) {
+        if let Some(turn) = self.turns.get(repo) {
+            turn.keep();
+        }
+    }
+
     /// Look at the open runs now.
     pub fn wake(&self) {
         self.wake.notify_one();
@@ -507,8 +514,10 @@ impl Preparer {
         }
     }
 
-    /// One look at the open run of a repository. It can be dropped at any wait, as a stop of the
-    /// service does: each step is written down around what it does outside.
+    /// One look at the open run of a repository. It can be dropped at any wait, as by a stop of the
+    /// service: each step is written down around what it does outside. From the tag on the forge on
+    /// it keeps its turn ([`Self::keep_turn`]): the release is out, and no command may end the run
+    /// before that is written down.
     async fn go(&self, r: &Entry) -> Option<Time> {
         let figures = self.figures();
         let again = || Some(self.now() + figures.retry_every);

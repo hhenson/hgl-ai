@@ -9,11 +9,12 @@ use std::{
 };
 
 use chrono::Duration;
+use futures::FutureExt as _;
 use hgl_ai_kit::{Hub, adaptor::stamp::sha256_hex, hub::new_id};
 use hgl_ai_release::{
     List, formula,
     list::SHA256,
-    prepare::Act,
+    prepare::{Act, Asked, Started},
     published::{self, Aim},
     run,
     sources::Publisher as _,
@@ -271,6 +272,51 @@ impl Case {
     fn nothing_was_done(&self) {
         assert!(self.merges().is_empty());
         assert!(self.bench.world.synced().is_empty());
+    }
+}
+
+/// From the tag on the forge on the release is out, so a command that would end the run waits for
+/// the look, which writes that down.
+#[tokio::test]
+async fn a_release_that_is_out_is_not_abandoned_in_the_middle_of_a_look() {
+    for at in ["tag", "event"] {
+        let case = Case::new().await;
+        let unit = case.bench.publisher();
+        let fetches = case.bench.world.hold_fetches(COMPILER);
+        let event = case.bench.bus.gate("publish:evt.release.published");
+        let asked = Asked {
+            id: "end-1",
+            repo: COMPILER,
+            run: None,
+            version: None,
+            reason: None,
+            act: Act::Abandon(V),
+        };
+        let operator = async {
+            if at == "tag" {
+                // The fetch after the push.
+                fetches.came().await;
+                while !case.bench.world.synced().contains(&case.to_forge()[1]) {
+                    fetches.open();
+                    fetches.came().await;
+                }
+            } else {
+                fetches.stay_open();
+                event.reached().await;
+            }
+            let mut ends = Box::pin(unit.act(&asked));
+            assert!(ends.as_mut().now_or_never().is_none());
+            fetches.stay_open();
+            event.open();
+            ends.await.unwrap()
+        };
+        let (_, went) = tokio::join!(unit.advance_all(), operator);
+        let Started::No(why) = went else {
+            panic!("{at}: it was abandoned")
+        };
+        assert!(why.contains("the last one is published"), "{at}: {why}");
+        assert_eq!(case.bench.run(COMPILER).await["state"], "published");
+        assert_eq!(case.events().len(), 1);
     }
 }
 

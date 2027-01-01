@@ -2,38 +2,39 @@
 //! another unit, a published file. What the operator, the owner or the day's tick wants of the
 //! repository does not wait for that: the look is given up, as by a stop of the service, and is
 //! made anew once they are done. Each repository has a turn of its own.
+//!
+//! A look keeps its turn from where giving it up would let a command deny what is out already.
 
 use tokio::sync::{Mutex, MutexGuard, watch};
 
+#[derive(Default)]
 pub(super) struct Turn {
     busy: Mutex<()>,
-    /// How many want the turn and do not have it yet.
-    wanted: watch::Sender<usize>,
+    state: watch::Sender<State>,
 }
 
-impl Default for Turn {
-    fn default() -> Self {
-        Self {
-            busy: Mutex::default(),
-            wanted: watch::Sender::new(0),
-        }
-    }
+#[derive(Default)]
+struct State {
+    /// How many want the turn and do not have it yet.
+    wanted: usize,
+    /// The look that has the turn gives it to nobody.
+    kept: bool,
 }
 
 /// One that wants the turn, until it has it or is dropped.
-struct Wants<'a>(&'a watch::Sender<usize>);
+struct Wants<'a>(&'a watch::Sender<State>);
 
 impl Drop for Wants<'_> {
     fn drop(&mut self) {
-        self.0.send_modify(|count| *count -= 1);
+        self.0.send_modify(|state| state.wanted -= 1);
     }
 }
 
 impl Turn {
     /// Take the turn, also from a look.
     pub async fn take(&self) -> MutexGuard<'_, ()> {
-        self.wanted.send_modify(|count| *count += 1);
-        let _wants = Wants(&self.wanted);
+        self.state.send_modify(|state| state.wanted += 1);
+        let _wants = Wants(&self.state);
         self.busy.lock().await
     }
 
@@ -44,19 +45,26 @@ impl Turn {
 
     /// Take the turn for a look, behind all that want it.
     pub async fn look(&self) -> MutexGuard<'_, ()> {
-        self.until(|wanted| wanted == 0).await;
-        self.busy.lock().await
+        self.until(|state| state.wanted == 0).await;
+        let turn = self.busy.lock().await;
+        self.state.send_modify(|state| state.kept = false);
+        turn
     }
 
-    /// Until somebody wants the turn of the look that has it.
+    /// The look that has the turn keeps it to its end.
+    pub fn keep(&self) {
+        self.state.send_modify(|state| state.kept = true);
+    }
+
+    /// Until somebody wants the turn of the look that has it, and it does not keep it.
     pub async fn is_wanted(&self) {
-        self.until(|wanted| wanted > 0).await;
+        self.until(|state| state.wanted > 0 && !state.kept).await;
     }
 
-    async fn until(&self, holds: impl Fn(usize) -> bool) {
-        let mut wanted = self.wanted.subscribe();
+    async fn until(&self, holds: impl Fn(&State) -> bool) {
+        let mut state = self.state.subscribe();
         // The sender is here, so it does not end.
-        let _ = wanted.wait_for(|count| holds(*count)).await;
+        let _ = state.wait_for(|state| holds(state)).await;
     }
 }
 
@@ -79,6 +87,22 @@ mod tests {
         assert!(turn.look().now_or_never().is_none());
         drop(taken);
         drop(turn.look().await);
+    }
+
+    #[tokio::test]
+    async fn a_look_that_keeps_its_turn_gives_it_up_at_its_end_and_the_next_can_be_asked() {
+        let turn = Turn::default();
+        let look = turn.look().await;
+        turn.keep();
+        let mut taken = Box::pin(turn.take());
+        assert!(taken.as_mut().now_or_never().is_none());
+        assert!(turn.is_wanted().now_or_never().is_none());
+        drop(look);
+        drop(taken.await);
+        let _look = turn.look().await;
+        let mut taken = Box::pin(turn.take());
+        assert!(taken.as_mut().now_or_never().is_none());
+        turn.is_wanted().await;
     }
 
     #[tokio::test]

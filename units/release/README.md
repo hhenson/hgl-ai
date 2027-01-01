@@ -96,7 +96,12 @@ cut that names no release, stops it at once with `hgl-ai release withdraw REPO`.
 A look at a run can take long: a fetch, the answer of another unit, a published file. A command on
 the repository, an override, the owner's answer to its question and a start do not wait for that
 (hgl-ai#7910). The look is given up where it is, as by a stop of the service, and is made anew once
-they are done. What is for another repository leaves it alone.
+they are done. What is for another repository leaves it alone. Two things still wait for a look at
+their own repository, and so does what comes after them:
+
+- **An event of an issue** (hgl-ai#7487). They come often, and a look that each one ended would not
+  come to its end.
+- **A command once the forge has the tag.** The release is out, and the look first writes that down.
 
 ### Past a stop
 

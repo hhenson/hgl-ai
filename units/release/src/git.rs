@@ -19,7 +19,10 @@ use std::{
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use hgl_ai_kit::{Time, hub::is_head};
-use tokio::{io::AsyncWriteExt as _, sync::RwLock};
+use tokio::{
+    io::AsyncWriteExt as _,
+    sync::{OwnedRwLockWriteGuard, RwLock},
+};
 
 use crate::{
     figures::Live,
@@ -197,6 +200,9 @@ impl Git for Copies {
     }
 }
 
+/// A writer's hold on a copy, which what it started can share.
+type Alone = Arc<OwnedRwLockWriteGuard<()>>;
+
 /// One copy. Each of its functions takes the lock once, and calls no other that does.
 pub struct Copy {
     dir: PathBuf,
@@ -209,9 +215,9 @@ pub struct Copy {
 impl Copy {
     /// Bring the copy up to the forge: its `main` and its tags.
     pub async fn fetch(&self, remote: &Remote) -> Result<Seen> {
-        let _alone = self.lock.write().await;
+        let alone = self.alone().await;
         let tags = format!("+refs/tags/*:{TAGS}*");
-        let main = self.bring(remote, MAIN, &[&tags]).await?;
+        let main = self.bring(&alone, remote, MAIN, &[&tags]).await?;
         let format = format!("--format=%(refname:lstrip={})", TAGS.matches('/').count());
         let list = ["for-each-ref", &format, TAGS];
         let tags = self.checked(&list, None, None).await?;
@@ -221,22 +227,41 @@ impl Copy {
 
     /// Bring GitHub's `main` into the copy, and nothing of the forge's with it.
     pub async fn fetch_public(&self, remote: &Remote) -> Result<String> {
-        let _alone = self.lock.write().await;
-        self.bring(remote, PUBLIC, &[]).await
+        let alone = self.alone().await;
+        self.bring(&alone, remote, PUBLIC, &[]).await
+    }
+
+    async fn alone(&self) -> Alone {
+        Arc::new(self.lock.clone().write_owned().await)
+    }
+
+    /// Take the copy away. That goes on where the caller is dropped, and nobody else has the copy
+    /// before its end.
+    async fn remove(&self, alone: &Alone) -> Result<()> {
+        let (dir, alone) = (self.dir.clone(), alone.clone());
+        let removed = tokio::task::spawn_blocking(move || {
+            let _alone = alone;
+            std::fs::remove_dir_all(dir)
+        });
+        removed.await?.context("the copy cannot be removed")
     }
 
     /// Bring the remote's `main` to the ref `main`, with `more`, and give its commit. A copy
     /// that cannot take what the remote has, such as one that a stopped fetch left locked,
     /// is made anew once; one whose remote does not answer stays. A new copy has nothing of
     /// the other side: what needs both fails then, and is right after the next look.
-    async fn bring(&self, remote: &Remote, main: &str, more: &[&str]) -> Result<String> {
+    async fn bring(
+        &self,
+        alone: &Alone,
+        remote: &Remote,
+        main: &str,
+        more: &[&str],
+    ) -> Result<String> {
         if self.try_fetch(remote, main, more).await.is_err() {
             self.make().await?;
             let ask = ["ls-remote", "--heads", "--", &remote.url];
             self.checked(&ask, Some(remote), None).await?;
-            tokio::fs::remove_dir_all(&self.dir)
-                .await
-                .context("the copy cannot be removed")?;
+            self.remove(alone).await?;
             self.try_fetch(remote, main, more).await?;
         }
         self.commit_at(main).await
@@ -700,6 +725,7 @@ fn read_batch(out: &[u8], names: &[String]) -> Result<Vec<Option<String>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::FutureExt as _;
 
     #[test]
     fn who_makes_a_commit_is_one_name_and_one_address() {
@@ -731,6 +757,22 @@ mod tests {
         let _writes = one.lock.try_write().unwrap();
         assert!(same.lock.try_read().is_err());
         assert!(shelf.copy("b", wait).lock.try_write().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_is_taken_away_is_nobodys_until_it_is_gone() {
+        let dir = hgl_ai_kit::testing::hub_process::OwnedDir::new("release-copy").unwrap();
+        let shelf = Shelf::new(dir.path().into());
+        let copy = shelf.copy("a", chrono::Duration::minutes(1));
+        for i in 0..50 {
+            std::fs::create_dir_all(copy.dir.join(format!("refs/{i}"))).unwrap();
+        }
+        let alone = copy.alone().await;
+        // It is dropped once the removal has begun.
+        drop(copy.remove(&alone).now_or_never());
+        drop(alone);
+        let _next = copy.lock.read().await;
+        assert!(!copy.dir.exists());
     }
 
     #[test]
