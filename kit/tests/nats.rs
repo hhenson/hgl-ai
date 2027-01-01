@@ -312,7 +312,8 @@ async fn a_request_sequence_that_cannot_be_read_is_not_a_missing_one() {
         let sent = sent.await.unwrap().await.unwrap();
         assert!(sent.sequence > raw.sequence && !sent.duplicate);
 
-        // The ask again skips it, and the unit's answer takes its place.
+        // It is no answer to the record, so the unit's takes its place. That an asker
+        // passes over it is tested in `hub::nats`, where the order is fixed.
         let good = Reply::value(json!("good")).body(id);
         let serve = unit.answer_once(request, good.clone());
         let (answer, served) = tokio::join!(asker.request(ask(), until()), serve);

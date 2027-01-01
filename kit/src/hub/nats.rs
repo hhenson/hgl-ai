@@ -51,7 +51,7 @@ use async_nats::jetstream::{
 };
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use serde_json::Value;
 use sha2::Digest;
 
@@ -2030,6 +2030,32 @@ fn place_of(msg: &jetstream::Message) -> Result<(Place, u64)> {
     Ok((place, delivered))
 }
 
+/// The first of `replies`, those on the reply subject of the request `kind` of `id`, that is
+/// to its record `seq`. One to another record is passed over, as the last on the subject can
+/// be an older record's, and so is one that cannot be read.
+async fn first_reply(
+    mut replies: impl Stream<Item = Result<(async_nats::Message, Place)>> + Unpin,
+    kind: &str,
+    id: &str,
+    bound: &str,
+    seq: u64,
+) -> Result<Answer> {
+    while let Some(next) = replies.next().await {
+        let (m, place) = next?;
+        let headers = m.headers.as_ref();
+        let read = match request_seq(headers) {
+            Ok(tag) if !is_reply_to(tag, seq) => continue,
+            Ok(_) => Message::decode(&m.payload, place),
+            Err(why) => Err(why),
+        };
+        match read {
+            Ok(r) => return check_reply(r, headers, kind, id, bound),
+            Err(why) => tracing::warn!("a reply to {kind} {id} that is not read: {why}"),
+        }
+    }
+    Ok(Answer::NoAnswer { id: id.to_owned() })
+}
+
 /// `r`, the reply on the reply subject of the request `kind` of `id` whose binding is
 /// `bound`: of the reply kind, naming the request, and bound to what it fixed. A reply
 /// bound to other content is to another request under the id, which this one is not.
@@ -2662,24 +2688,13 @@ impl Hub for NatsHub {
                 filter_subject: reply.clone(),
                 ..Default::default()
             };
-            let mut replies = pulled(self.reader(REPLIES, config).await?);
-            while let Some(m) = replies.next().await {
+            let replies = pulled(self.reader(REPLIES, config).await?).map(|m| {
                 let m = m?;
-                // LastPerSubject can start with an older record's reply.
-                match request_seq(m.headers.as_ref()) {
-                    Ok(seq) if is_reply_to(seq, sent.place.seq) => {}
-                    Ok(_) => continue,
-                    Err(why) => {
-                        tracing::warn!("a reply on {reply} that is not read: {why}");
-                        continue;
-                    }
-                }
-                match Message::decode(&m.payload, place_of(&m)?.0) {
-                    Ok(r) => return check_reply(r, m.headers.as_ref(), &subject, &id, &bound),
-                    Err(why) => tracing::warn!("a reply on {reply} that is not read: {why}"),
-                }
-            }
-            Ok(Answer::NoAnswer { id: id.clone() })
+                let place = place_of(&m)?.0;
+                Ok((m.message, place))
+            });
+            let seq = sent.place.seq;
+            first_reply(std::pin::pin!(replies), &subject, &id, &bound, seq).await
         };
         tokio::select! {
             answer = wait => answer,
@@ -4462,6 +4477,47 @@ mod tests {
             h.insert(REQUEST_SEQ, bad);
             assert!(request_seq(Some(&h)).is_err(), "{bad:?}");
         }
+    }
+
+    /// Each has the binding of the ask, so only its sequence tells it from the answer.
+    #[tokio::test]
+    async fn an_asker_passes_over_replies_with_another_or_an_unreadable_sequence() {
+        let clock = crate::clock::ScriptedClock::at_epoch();
+        let reply = |seq: Option<&str>, value: &str| {
+            let body = crate::Reply::value(value.into()).body("r1");
+            let (env, body) = Draft::new("reply.a.x", body).stamp("a", &clock);
+            let place = Place::new(REPLIES, 1);
+            let payload = Message { env, body, place }.encode();
+            let mut h = async_nats::HeaderMap::new();
+            h.insert(REQUEST_HEADER, "bound");
+            if let Some(seq) = seq {
+                h.insert(REQUEST_SEQ, seq);
+            }
+            let m = async_nats::Message {
+                subject: "_reply.a.op.r1".into(),
+                reply: None,
+                length: payload.len(),
+                payload: payload.into(),
+                headers: Some(h),
+                status: None,
+                description: None,
+            };
+            Ok((m, Place::new(REPLIES, 1)))
+        };
+        let spoilt = ["x", "18446744073709551616", "6", "8"];
+        for good in [Some("7"), None] {
+            let stale = spoilt.map(|seq| reply(Some(seq), "stale"));
+            let all = stale.into_iter().chain([reply(good, "good")]);
+            let replies = futures::stream::iter(all);
+            let answer = first_reply(replies, "req.a.x", "r1", "bound", 7).await;
+            let Ok(Answer::Reply(r)) = answer else {
+                panic!("{good:?}: {answer:?}")
+            };
+            assert_eq!(r.body["value"], "good", "{good:?}");
+        }
+        let stale = futures::stream::iter(spoilt.map(|seq| reply(Some(seq), "stale")));
+        let none = first_reply(stale, "req.a.x", "r1", "bound", 7).await;
+        assert!(matches!(none, Ok(Answer::NoAnswer { .. })), "{none:?}");
     }
 
     #[test]
