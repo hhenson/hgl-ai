@@ -705,6 +705,15 @@ fn wall(work: &Value) -> String {
     }
 }
 
+/// The processor as it follows a platform. Empty where neither states one.
+fn arch_suffix(reply: &Value, record: &Value) -> String {
+    reply["arch"]
+        .as_str()
+        .filter(|arch| !arch.is_empty())
+        .or_else(|| record["arch"].as_str())
+        .map_or_else(String::new, |arch| format!("/{}", single_line(arch, 64)))
+}
+
 fn result_line(text: &mut String, label: &str, reply: &Value, record: &Value) {
     let field = |key: &str| {
         reply[key]
@@ -712,11 +721,7 @@ fn result_line(text: &mut String, label: &str, reply: &Value, record: &Value) {
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| stated(&record[key]))
     };
-    let arch = reply["arch"]
-        .as_str()
-        .filter(|arch| !arch.is_empty())
-        .or_else(|| record["arch"].as_str())
-        .map_or_else(String::new, |arch| format!("/{}", single_line(arch, 64)));
+    let arch = arch_suffix(reply, record);
     let _ = writeln!(
         text,
         "{label} {} ({}) on {}{arch}, host {}{}.",
@@ -818,10 +823,10 @@ pub(crate) fn work_result(item: &Item) -> String {
             // bridge's match has no record of it (note.test.v2).
             let _ = writeln!(
                 text,
-                "Build {} (pass) on {}/{}.",
+                "Build {} (pass) on {}{}.",
                 single_line(stated(&body["build"]), 160),
                 single_line(stated(&body["platform"]), 64),
-                single_line(stated(&body["arch"]), 64),
+                arch_suffix(body, &Value::Null),
             );
         } else {
             let build_reply = json!({"id":body["build"]});
@@ -1016,6 +1021,28 @@ mod tests {
         assert!(result.contains("Build build-1 (fail) on macos, host builder-a."));
         assert!(result.contains("- compile fail"));
         assert!(!result.contains("Test run"));
+    }
+
+    #[test]
+    fn the_build_of_tests_that_did_not_run_has_a_processor_only_where_one_is_stated() {
+        for (arch, place) in [(json!("x86_64"), "linux/x86_64"), (Value::Null, "linux")] {
+            let mut note = crate::job::contract("roles/note.test.v2.examples/ok/ended.json");
+            let body = note["body"].as_object_mut().unwrap();
+            body.remove("arch");
+            if !arch.is_null() {
+                body.insert("arch".into(), arch);
+            }
+            let build = body["build"].as_str().unwrap().to_owned();
+            let result = work_result(&Item {
+                seq: 1,
+                delivery: 1,
+                note,
+                matched: Some(json!({"id":"ask-1","kind":"build"})),
+            });
+            let line = format!("Build {build} (pass) on {place}.\n");
+            assert!(result.contains(&line), "{result}");
+            assert!(!result.contains("unknown"), "{result}");
+        }
     }
 
     #[test]
