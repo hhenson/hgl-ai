@@ -230,6 +230,8 @@ struct Row {
 #[derive(Default)]
 pub struct Standing {
     pub(crate) risk_complete: bool,
+    /// The risk document that the labels are of.
+    pub(crate) risk_at: Option<hgl_ai_kit::hub::Revision>,
     pub(crate) flow: Option<crate::flow::Flow>,
     join_failed: bool,
     rows: BTreeMap<usize, Row>,
@@ -381,6 +383,18 @@ impl Standing {
 
     pub(crate) fn needs(&self, item: usize) -> bool {
         self.flow.as_ref().is_none_or(|f| f.land(item))
+    }
+
+    /// Whether it keeps out what depends on it, as no gate of its own protects that.
+    /// `rules`: the landing rules apply. Without their mark nothing tells what it has to prove.
+    pub(crate) fn blocks_dependants(&self, rules: bool) -> bool {
+        (rules && self.flow.as_ref().is_none_or(|f| f.mark.is_none()))
+            || (!self.needs(5) && !self.holds())
+    }
+
+    /// Whether the item counts for joining a train or for landing.
+    pub(crate) fn heeds(&self, item: usize) -> bool {
+        self.needs(item) || self.flow.as_ref().is_some_and(|f| f.join(item))
     }
 
     pub(crate) fn can_join(&self) -> bool {

@@ -66,6 +66,10 @@ One loop for each repository of the landing settings, beside the kit's service:
    gate that began in an earlier life has begun: it keeps its order, also after a restart, and
    `wide.hours` does not hold the later one. A restart finds the retry that the builder took
    by its record, for each target, and repeats that request.
+   A train reads the head, the open state and the hold of each member once more right before
+   its gate is saved. While it builds, a new head or a close ends it and stops its builds. A
+   hold stops none, and ends it only if it is still there when they have ended
+   ([more](docs/trains.md#a-member-that-changes-7897)).
    Work is replaced when its own record or that of the work it
    reuses says so. The entry and the lease are checked again before a request. A standing pass
    at the same head is used again, on the same `main` or on a later one

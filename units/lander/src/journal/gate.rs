@@ -237,7 +237,7 @@ fn require_unfrozen(rules: &PolicyDoc, repo: &str, now: hgl_ai_kit::Time) -> Res
 /// v2's `holds_status`, by the labels of the document that gives the tier. Its
 /// revision is read again last before the push, so a label put on until then
 /// stops it.
-fn require_unheld(pr: &[String], holds: &[String]) -> Result<()> {
+pub(crate) fn require_unheld(pr: &[String], holds: &[String]) -> Result<()> {
     ensure!(
         !holds.is_empty() && holds.iter().all(|label| !label.trim().is_empty()),
         "no-hold requires nonempty hold_labels"
@@ -630,6 +630,7 @@ impl Gate<'_> {
         };
         let risk = st.take(1, risk);
         st.risk_complete = risk.as_ref().is_some_and(|(at, _)| at.complete());
+        st.risk_at = risk.as_ref().map(|(at, _)| at.revision);
         let holds = (self.hold_labels)();
 
         let names = risk.as_ref().map(|(_, labels)| &labels.issue.current[..]);

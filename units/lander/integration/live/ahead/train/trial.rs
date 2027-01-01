@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 /// The lander with the first `count` of six changes asked for, and the asks for the rest.
 /// Builds end by [pass] alone.
-async fn trial(count: usize) -> Result<(Run, Vec<Draft>)> {
+pub(super) async fn trial(count: usize) -> Result<(Run, Vec<Draft>)> {
     let rig = rig_with(&CHECKS, &[(FILES[0], "2\n")]).await?;
     let set = set_up(rig, Work::Queued, 6).await?;
     let (run, later) = split_asks(set, &FILES, "", count, None).await?;
@@ -51,7 +51,7 @@ async fn on_trains(count: usize) -> Result<(Run, Vec<Draft>)> {
 }
 
 /// Build and test each request as it stands: the merge of its two commits.
-async fn pass(run: &Run, jobs: &[Message]) -> Result<()> {
+pub(super) async fn pass(run: &Run, jobs: &[Message]) -> Result<()> {
     for job in jobs {
         let [base, head] = ["base", "head"].map(|key| job.body[key].as_str().unwrap());
         let tree = run.fleet.rig.primary.merge_tree(base, head).await?.unwrap();
@@ -184,13 +184,13 @@ async fn a_stack_grows_under_its_gate_and_the_next_gate_is_of_the_last_stack_alo
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Upset {
+pub(super) enum Upset {
     Main,
     Head,
     Closed,
 }
 
-async fn upset(run: &Run, by: Upset) -> Result<()> {
+pub(super) async fn upset(run: &Run, by: Upset) -> Result<()> {
     let ws = &run.fleet.rig.primary;
     let main = run.fleet.on(MAIN).await?;
     let (body, head) = match by {

@@ -430,6 +430,18 @@ impl Asking {
     }
 }
 
+/// The pull request is still at the head that was asked for.
+fn at_head(ask: &LandAsk, head: Option<&str>) -> Result<()> {
+    match head {
+        None => anyhow::bail!("missing pull request head ref"),
+        Some(head) if head != ask.head => Err(gone(
+            "BLOCKED",
+            format!("the pull request head moved to {head}"),
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
 impl Judged {
     /// A scan failure describes the queued head on one published main.
     /// Check the live pull ref first, even when its merge was cached.
@@ -439,12 +451,9 @@ impl Judged {
         head: Option<&str>,
         path_failure: Option<(String, anyhow::Error)>,
     ) -> bool {
-        let why = match head {
-            None => anyhow::anyhow!("missing pull request head ref"),
-            Some(head) if head != ask.head => {
-                gone("BLOCKED", format!("the pull request head moved to {head}"))
-            }
-            Some(_) => match path_failure {
+        let why = match at_head(ask, head) {
+            Err(why) => why,
+            Ok(()) => match path_failure {
                 None => return true,
                 Some((main, why)) if self.main.as_ref() == Some(&main) => why,
                 Some(_) => on(1, "main changed during the train path scan"),
