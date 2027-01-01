@@ -1,1 +1,33 @@
+coordinator	coordinator.account_wait_seconds	1800	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.account_wait_seconds
+coordinator	coordinator.accounts_look_seconds	5	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.accounts_look_seconds
+coordinator	coordinator.bind_seconds	host value	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.bind_seconds
+coordinator	coordinator.document_reads	64	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.document_reads
+coordinator	coordinator.escalation_bytes	1024	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.escalation_bytes
+coordinator	coordinator.failed_turn_tries	3	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.failed_turn_tries
+coordinator	coordinator.follow	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.follow
+coordinator	coordinator.follow.*.enabled	false	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.follow.*.enabled
+coordinator	coordinator.follow.*.interval_seconds	600	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.follow.*.interval_seconds
+coordinator	coordinator.forge_conflicts	0	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.forge_conflicts
+coordinator	coordinator.history_reads	64	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.history_reads
+coordinator	coordinator.land_ask_seconds	30	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.land_ask_seconds
+coordinator	coordinator.land_retry_seconds	300	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.land_retry_seconds
+coordinator	coordinator.land_valid_seconds	1209600	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.land_valid_seconds
+coordinator	coordinator.lander_text_bytes	1024	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.lander_text_bytes
+coordinator	coordinator.policy_error_bytes	512	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.policy_error_bytes
+coordinator	coordinator.policy_id_bytes	80	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.policy_id_bytes
+coordinator	coordinator.ready_linux_weight	1	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.ready_linux_weight
+coordinator	coordinator.ready_macos_weight	1	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.ready_macos_weight
+coordinator	coordinator.refill_files	200	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.refill_files
+coordinator	coordinator.review_reason_bytes	256	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.review_reason_bytes
+coordinator	coordinator.review_value_bytes	128	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.review_value_bytes
+coordinator	coordinator.round_evidence_bytes	1200	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.round_evidence_bytes
+coordinator	coordinator.seat_failure_threshold	3	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.seat_failure_threshold
+coordinator	coordinator.seat_repeat_s	300	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.seat_repeat_s
+coordinator	coordinator.sendback_evidence_bytes	16384	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.sendback_evidence_bytes
+coordinator	coordinator.sendback_note_bytes	262144	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.sendback_note_bytes
+coordinator	coordinator.step_reason_bytes	4096	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.step_reason_bytes
+coordinator	coordinator.step_retry_seconds	300	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.step_retry_seconds
+coordinator	coordinator.step_tries	3	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.step_tries
+coordinator	coordinator.triage_retry_seconds	600	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.triage_retry_seconds
+coordinator	coordinator.worker_stop_reminder_seconds	86400	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.worker_stop_reminder_seconds
 coordinator	tuning.contract_rounds	4	service	file	move: service policy #7678	coordinator/tuning:Tuning

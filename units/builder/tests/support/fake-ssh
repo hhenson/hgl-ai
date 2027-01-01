@@ -12,8 +12,18 @@ state=$1
 shift
 [ ! -e "$state/down" ] || exit 255
 printf '%s\n' "$*" >> "$state/log"
+# A test can count the commands.
+[ ! -e "$state/commands" ] || echo command >> "$state/commands"
 case $* in
   *'hgl-ai-boot '*) if [ -f "$state/boot" ]; then cat "$state/boot"; fi; exit 0 ;;
 esac
 unset CARGO_BUILD_BUILD_DIR
+# The command answers, and its end is lost.
+case $* in
+  *' change --json --request -'*)
+    if [ -e "$state/checks-exit-lost" ]; then
+      sh -c "$*"
+      exit 255
+    fi ;;
+esac
 exec sh -c "$*"

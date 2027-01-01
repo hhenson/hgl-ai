@@ -350,15 +350,19 @@ impl Worker {
         }
         let resolved = resolved(&row);
         let mut r = self.initial(hub, id, row["asked"].clone());
-        if !over && accepted::is_placed(&row) {
+        let budget = match over {
+            true => None,
+            false => self.budget_for(hub, &row).await?,
+        };
+        if !over && (accepted::is_placed(&row) || budget.is_some()) {
             let request = &row["asked"]["request"];
             let choice = self
-                .choose_ready(hub, &row, &resolved, For::Recovery)
+                .choose_ready(hub, &row, &resolved, For::Recovery, budget.as_ref())
                 .await?;
             if choice["host"] != here {
                 return Ok(());
             }
-            self.verify_ready(hub, request, &resolved, For::Recovery)
+            self.verify_ready(hub, request, &resolved, For::Recovery, budget.as_ref())
                 .await?;
             r[accepted::reason_key(&row)] = choice["reason"].clone();
         } else if !over {

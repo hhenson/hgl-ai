@@ -132,7 +132,7 @@ pub(super) fn either() -> Message {
 pub(super) async fn pairs(site: &Site, ask: &Message, wanted: For) -> Vec<String> {
     let (h, request) = (site.h.as_ref(), ask.to_json());
     let found = (site.worker)
-        .candidates(h, &request, &Value::Null, wanted)
+        .candidates(h, &request, &Value::Null, wanted, None)
         .await;
     let mut hosts: Vec<_> = (found.unwrap().iter())
         .map(|pair| pair["host"].as_str().unwrap().to_owned())

@@ -112,8 +112,10 @@ impl Worker {
             self.note_order(h, m, &mut r).await?;
         }
         // Known at once, so that the asker can tell of it.
+        let budget = self.budget_for(h, &r).await?;
         ensure!(
-            self.has_pair(h, &r["asked"]["request"], wanted(&r)).await?,
+            self.has_pair(h, &r["asked"]["request"], wanted(&r), budget.as_ref())
+                .await?,
             routing::NO_PAIR
         );
         ensure!(ids::hold(h, &id, &own).await?, IdTaken);
@@ -223,7 +225,11 @@ impl Worker {
         }
         let asked = d.value["asked"].clone();
         let (request, wanted) = (&asked["request"], wanted(&d.value));
-        let pairs = self.candidates(hub, request, &Value::Null, wanted).await?;
+        let budget = self.budget_for(hub, &d.value).await?;
+        let budget = budget.as_ref();
+        let pairs = self
+            .candidates(hub, request, &Value::Null, wanted, budget)
+            .await?;
         let mut choice = d.value["placing"]["choice"].clone();
         // Everyone goes by the one saved choice, for as long as its host is eligible.
         if !pairs.iter().any(|pair| pair["host"] == choice["host"]) {
@@ -231,7 +237,7 @@ impl Worker {
                 return Ok(false);
             }
             choice = self
-                .choose_ready(hub, &d.value, &Value::Null, wanted)
+                .choose_ready(hub, &d.value, &Value::Null, wanted, budget)
                 .await?;
             d.value["placing"]["choice"] = choice.clone();
             match hub.doc_update(name, d.value.clone(), d.revision).await {
@@ -243,7 +249,7 @@ impl Worker {
         if choice["host"] != here || !self.can_start(hub).await? {
             return Ok(false);
         }
-        self.verify_ready(hub, request, &Value::Null, wanted)
+        self.verify_ready(hub, request, &Value::Null, wanted, budget)
             .await?;
         // The choice took its time.
         if self.retried(hub, &d.value).await? != Other::None {

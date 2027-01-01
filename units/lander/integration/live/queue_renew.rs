@@ -7,7 +7,11 @@ use super::skip::shown;
 use super::unread::{rebuilt, spoil};
 use super::*;
 use futures::StreamExt;
-use hgl_ai_kit::{LockRecord, hub::memory::Gate};
+use hgl_ai_kit::{
+    LockRecord,
+    hub::{memory::Gate, nats::MAX_MESSAGE_BYTES},
+    way,
+};
 use hgl_ai_lander::journal::{Record, UnreadDrop};
 use serde::Deserialize;
 use std::pin::Pin;
@@ -407,6 +411,28 @@ async fn a_document_of_the_wrong_shape_is_an_empty_queue_and_each_ask_is_refused
         assert_eq!(stated(&hub, LANDED).len(), 1);
         running.stop().await?;
     }
+    Ok(())
+}
+
+/// An event has no room for it, so the kit keeps it in parts that the record names.
+#[tokio::test]
+async fn a_document_larger_than_an_event_is_whole_in_the_parts_of_the_record() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    left_queued(&fleet).await?;
+    let large = json!("x".repeat(MAX_MESSAGE_BYTES));
+    spoil(&fleet, KEY, &large).await?;
+    let own = fleet.hub("lander");
+    let at = own.doc_get(KEY).await?.unwrap().revision;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    done(renewal(&fleet, at.0).await?);
+    let said: way::Record = serde_json::from_value(record(&hub, "renew-1"))?;
+    assert!(said.changed.before.is_none() && said.changed.before_parts.is_some());
+    let before = said
+        .value(own.as_ref(), "lander", way::Side::Before)
+        .await?;
+    assert!(before.as_ref() == Some(&large));
+    assert!(!set_aside(&hub).contains("too large"));
+    running.stop().await?;
     Ok(())
 }
 

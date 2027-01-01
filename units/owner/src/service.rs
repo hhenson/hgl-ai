@@ -14,7 +14,7 @@ use hgl_ai_kit::{
     Changed, Check, Ctx, Handled, Hub, HubError, Message, Override, Reply, Running, Service, Time,
     Unit, WayOutcome, clock::utc_stamp, hub,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::{
     ask::{LANDED, NOT_LANDED, ROLLED, ROLLED_BACK},
@@ -62,6 +62,7 @@ struct Owner {
     index: Arc<Index>,
     work: Arc<Work>,
     /// They end with the service.
+    _threads: Following,
     _days: Following,
     _acts: Following,
     _cards: Following,
@@ -112,8 +113,8 @@ async fn take_over(hub: &dyn Hub, live: &Live, index: &Arc<Index>, work: &Work, 
     }
 }
 
-/// A task beside the service: the one that follows the lines of the day, the one that
-/// sends the acts, the one that counts their cards, and the one that takes over what is left.
+/// A task beside the service: the one that reads every thread after the start, the one that
+/// follows the lines of the day, the one that sends the acts, the one that counts their cards, and the one that takes over what is left.
 struct Following(tokio::task::JoinHandle<()>);
 
 impl Drop for Following {
@@ -124,21 +125,29 @@ impl Drop for Following {
 
 pub async fn start(hub: Arc<dyn Hub>, live: Arc<Live>) -> hub::Result<Running> {
     let index = Arc::new(Index::new(hub.clock().now()));
-    let ready = async {
-        let limits = live.effective(hub.as_ref()).await.limits();
-        store::resume(hub.as_ref(), &limits, live.console().as_deref()).await?;
-        store::find_projects(hub.as_ref()).await?;
-        index.refresh(hub.as_ref()).await
+    let limits = live.effective(hub.as_ref()).await.limits();
+    let resumed = {
+        let hub = &Noted::over(hub.as_ref(), &index);
+        store::resume(hub, &limits, live.console().as_deref()).await
     };
-    match ready.await {
-        Ok(()) => {}
+    let unfinished = match resumed {
+        Ok(()) => false,
+        // One late answer does not end the start: the next message or look goes on with them.
+        Err(Error::Hub(e @ HubError::Unreachable { .. })) => {
+            tracing::warn!("an input is not finished: {e}");
+            true
+        }
         Err(Error::Hub(e)) => return Err(e),
         Err(Error::Refused(why)) => return Err(HubError::Invalid(why.0)),
-    }
-    // Without them a search has no lines, and the task below tries again.
-    if let Err(e) = index.read_days(hub.as_ref()).await {
-        tracing::warn!("the lines of the day are not read: {e}");
-    }
+    };
+    // All but a search goes on without them.
+    let threads = {
+        let (hub, live, index) = (hub.clone(), live.clone(), index.clone());
+        tokio::spawn(async move {
+            let hub = &Noted::over(hub.as_ref(), &index);
+            index.read_threads(hub, &live).await;
+        })
+    };
     let days = {
         let (hub, live, index) = (hub.clone(), live.clone(), index.clone());
         tokio::spawn(async move { index.follow_days(hub.as_ref(), &live).await })
@@ -160,9 +169,10 @@ pub async fn start(hub: Arc<dyn Hub>, live: Arc<Live>) -> hub::Result<Running> {
     };
     let unit = Owner {
         live,
-        unfinished: AtomicBool::new(false),
+        unfinished: AtomicBool::new(unfinished),
         index,
         work,
+        _threads: Following(threads),
         _days: Following(days),
         _acts: Following(acts),
         _cards: Following(cards),
@@ -172,6 +182,8 @@ pub async fn start(hub: Arc<dyn Hub>, live: Arc<Live>) -> hub::Result<Running> {
     Service::new("owner", env!("CARGO_PKG_VERSION"), hub)
         .consume(&READ)
         .ways(&[CLOSE])
+        // It can wait for the texts after a start, and holds up nothing else meanwhile.
+        .read_only(&["find"])
         .start(unit)
         .await
 }
@@ -198,6 +210,11 @@ impl Owner {
         if msg.env.sender != OPERATOR {
             return Reply::refused("only the operator brings in what is old");
         }
+        if !self.index.is_whole() {
+            return Reply::refused(
+                "the threads are still being read after a start, bring it in again in a while",
+            );
+        }
         let limits = self.live.effective(hub).await.limits();
         let done = async {
             // The texts say which thread has a decision.
@@ -215,18 +232,39 @@ impl Owner {
     }
 
     /// Answered from memory. The hub is asked only for the threads that were written since the
-    /// last search.
-    async fn find(&self, hub: &dyn Hub, body: &Value) -> Reply {
+    /// last search. After a start it waits until every thread is read, and no longer than its asker.
+    async fn find(&self, hub: &dyn Hub, msg: &Message) -> Reply {
         let began = Instant::now();
-        let reply = match self.index.refresh(hub).await {
+        let was_whole = self.index.is_whole();
+        let over = async {
+            match msg.env.until {
+                Some(until) => hub.clock().until(until).await,
+                None => std::future::pending().await,
+            }
+        };
+        let read = tokio::select! {
+            biased;
+            read = self.index.ready(hub) => read,
+            () = over => {
+                let why = self.index.late().map(|why| format!(": {why}"));
+                return Reply::refused(format!(
+                    "the threads were not read in time, ask again in a while{}",
+                    why.unwrap_or_default()
+                ));
+            }
+        };
+        let reply = match read {
             Ok(()) => {
                 let bounds = self.live.effective(hub).await.found();
-                find::find(&self.index.held(), &self.index.boot, body, &bounds)
+                find::find(&self.index.held(), &self.index.boot, &msg.body, &bounds)
                     .map_or_else(|why| Reply::refused(why.0), Reply::value)
             }
             Err(e) => Reply::refused(format!("a changed thread cannot be read, ask again: {e}")),
         };
-        self.index.took(began.elapsed());
+        // The wait for the first read says nothing of how long a search takes.
+        if was_whole {
+            self.index.took(began.elapsed());
+        }
         reply
     }
 }
@@ -270,7 +308,11 @@ impl Unit for Owner {
             ),
         };
         // What was mended since is not told of any more.
-        let read = self.index.refresh(hub).await;
+        let read = match self.index.is_whole() {
+            true => self.index.refresh(hub).await,
+            // The task beside the service is at it, and the check says so.
+            false => Ok(()),
+        };
         let (tuning, settings) = self.live.check_effective(hub).await;
         let [search, mut texts] = self.index.checks(tuning.slow());
         if let Err(e) = read {
@@ -356,7 +398,7 @@ impl Unit for Owner {
         }
         let hub = &self.noted(ctx);
         if kind == FIND {
-            return self.find(hub, &msg.body).await;
+            return self.find(hub, msg).await;
         }
         if kind == IMPORT {
             return self.import(hub, msg).await;

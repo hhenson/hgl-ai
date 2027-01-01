@@ -268,7 +268,9 @@ async fn a_host_counts_by_its_test_slots() {
     offer(&memory, MAC, json!(["demo"]), 0).await;
     let verified = async || {
         let (h, request) = (b.h.as_ref(), ask.to_json());
-        let pair = b.worker.verify_ready(h, &request, &Value::Null, For::Ask);
+        let pair = b
+            .worker
+            .verify_ready(h, &request, &Value::Null, For::Ask, None);
         pair.await.is_ok()
     };
     assert!(!verified().await);
@@ -284,7 +286,9 @@ async fn a_host_counts_by_its_test_slots() {
     }
     let candidates = async |ask: &Message| {
         let request = ask.to_json();
-        let found = a.worker.candidates(h, &request, &Value::Null, For::Ask);
+        let found = a
+            .worker
+            .candidates(h, &request, &Value::Null, For::Ask, None);
         found.await.unwrap()
     };
     let full = json!({"slots":1,"used":1,"waiting":1});
