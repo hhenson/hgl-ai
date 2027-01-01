@@ -106,6 +106,9 @@ pub struct Lane {
     /// Stands for the preparation and the steps of a run.
     #[cfg(test)]
     pub(crate) play: Mutex<Option<Play>>,
+    /// Stands for the size in GiB of the disk in memory at the scratch directory.
+    #[cfg(test)]
+    pub(crate) disk_gib: Mutex<u32>,
     pub launcher: Launcher,
     /// Held while a run's directory is made, and while a task's empty one is removed.
     task_dirs: Mutex<()>,
@@ -918,6 +921,8 @@ impl Lane {
             before_startup_clear: Mutex::default(),
             #[cfg(test)]
             play: Mutex::default(),
+            #[cfg(test)]
+            disk_gib: Mutex::default(),
             cfg,
             admission,
             step_times: Arc::new(Mutex::new(driver::times::StepTimes::default())),
@@ -939,6 +944,29 @@ impl Lane {
         if let Some(check) = self.scratch_check() {
             tracing::info!(check = %check.line(), "scratch of the runs");
         }
+    }
+    /// Take the disk in memory that is mounted at the scratch directory off the pool, if it
+    /// is larger than the settings say: an earlier tester can have made it (hgl-ai#8186).
+    pub(crate) fn count_memory_disk(&self) -> Result<()> {
+        if self.admission.is_none() {
+            return Ok(());
+        }
+        let gib = self.memory_disk()?;
+        self.followed.mounted(gib).map_err(|e| {
+            anyhow::anyhow!("the disk in memory at the scratch directory has {gib} GiB: {e}")
+        })
+    }
+    #[cfg(test)]
+    fn memory_disk(&self) -> Result<u32> {
+        Ok(*self.disk_gib.lock().unwrap())
+    }
+    #[cfg(all(target_os = "macos", not(test)))]
+    fn memory_disk(&self) -> Result<u32> {
+        memory_disk::size(&self.cfg).context("cannot tell the size of the scratch disk in memory")
+    }
+    #[cfg(not(any(target_os = "macos", test)))]
+    fn memory_disk(&self) -> Result<u32> {
+        Ok(0)
     }
     /// Where the scratch of the runs is, if that is set.
     pub(crate) fn scratch_check(&self) -> Option<hgl_ai_kit::Check> {

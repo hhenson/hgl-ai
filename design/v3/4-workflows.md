@@ -701,8 +701,10 @@ sequenceDiagram
 - **An old process that crashes after the stop is not started again.** The new bridge
   then takes its seats and reports their turns as failed (restart), and the coordinator
   decides.
-- The builder does the same with its builds. The tester's standby waits until the old
-  tester has ended, so for that time the host starts no test.
+- The builder does the same with its builds. The tester's standby takes work while
+  the old tester finishes its runs, if the two can work side by side
+  ([tester](../../units/tester/README.md)). Otherwise, and always on Windows, it waits until
+  the old tester has ended, so for that time the host starts no test.
 
 ## 7. Restart and recovery
 

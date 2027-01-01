@@ -435,6 +435,48 @@ async fn a_command_that_may_still_run_keeps_the_place_and_the_claim() {
     w.shutdown().await;
 }
 
+/// The earlier tester lost a command of a run and goes on, as with another run or while the
+/// hub does not take the result (hgl-ai#8186).
+#[tokio::test(start_paused = true)]
+async fn a_command_that_a_live_tester_lost_stops_the_next_ones_starts() {
+    let site = Site::new(json!({"slots":3,"concurrency":1}));
+    let earlier = site.lane();
+    let held = site.former(&earlier).await;
+    let (command, _) = command(&earlier);
+    let w = Worker::new(site.lane());
+    w.start(site.h.clone()).await.unwrap();
+    assert!(!w.lane.launcher.fenced());
+    let mut line = w.line.subscribe();
+    // All that `Launch::finish` leaves of a cap without a result.
+    drop(command);
+    site.p.clock.advance(chrono::Duration::seconds(1));
+    line.wait_for(|l| l.fenced).await.unwrap();
+    assert!(w.lane.launcher.fenced() && w.is_beside(RUN));
+    assert_eq!(w.line.borrow().running(), [RUN]);
+    drop(held);
+    w.shutdown().await;
+}
+
+/// The disk of the earlier tester stays mounted, whatever size this one is set to.
+#[tokio::test(start_paused = true)]
+async fn the_scratch_disk_of_an_earlier_tester_counts_with_its_own_size() {
+    let site = Site::new(json!({"slots":2,"concurrency":1}));
+    let scratch = tempfile::tempdir().unwrap();
+    let lane = || {
+        let cfg = json!({"host":HOST,"root":site.dir.path(),"resources":site.resources,
+            "scratch":scratch.path(),"scratch_memory_gib":1});
+        Lane::new(serde_json::from_value(cfg).unwrap()).unwrap()
+    };
+    let held = site.former(&lane()).await;
+    let w = Worker::new(lane());
+    *w.lane.disk_gib.lock().unwrap() = 2;
+    assert_eq!(w.lane.figures().scratch_memory_gib, 1);
+    w.start(site.h.clone()).await.unwrap();
+    assert_eq!(w.lane.figures().scratch_memory_gib, 2);
+    drop(held);
+    w.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_closed_task_keeps_the_output_of_a_run_that_an_earlier_tester_has() {
     let site = Site::new(json!({}));

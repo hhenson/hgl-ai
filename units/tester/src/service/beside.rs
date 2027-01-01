@@ -186,10 +186,15 @@ impl Worker {
 
     /// A run that has its result keeps no place while that is still to be sent. Its file is
     /// read each second. Its record proves nothing: it says nothing while the hub is away,
-    /// and another host can have ended the run while the steps go on here.
+    /// and another host can have ended the run while the steps go on here. Until then a
+    /// command of the run can also be lost, which is looked for as often.
     pub(super) async fn free_place(&self, clock: &dyn hgl_ai_kit::Clock, id: &str) {
         while !self.lane.live.has_ended(id) {
-            pause(clock).await;
+            // First, as the look takes time too.
+            let next = clock.now() + chrono::Duration::seconds(1);
+            #[cfg(unix)]
+            self.watch_commands().await;
+            clock.until(next).await;
         }
         self.line.send_modify(|line| line.leave(id));
         std::future::pending().await
@@ -233,26 +238,48 @@ impl Worker {
         }
     }
 
+    /// Whether an earlier tester that still runs has lost a command (hgl-ai#8186). Its own
+    /// fence is not seen here, but the launch record that it let go is.
+    #[cfg(unix)]
+    async fn watch_commands(&self) {
+        // Nothing lifts that before the next start.
+        if self.line.borrow().fenced && self.lane.launcher.why() == Some(Why::Unproven) {
+            return;
+        }
+        let worker = self.clone();
+        match tokio::task::spawn_blocking(move || worker.look_at_commands()).await {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => tracing::error!("{RECOVERY}"),
+            Ok(Err(e)) => tracing::warn!(%e, "no test starts: launch records are unclear"),
+            Err(e) => tracing::warn!(%e, "the look at the launch records failed"),
+        }
+    }
+
+    /// End the commands whose tester let them go. While one may still run, or the records
+    /// cannot be read, neither a step nor a run starts. `false`: a command may still run.
+    #[cfg(unix)]
+    fn look_at_commands(&self) -> Result<bool> {
+        // One look at a time, until the line knows too: the last one counts for both.
+        let _one = self.looking.lock().unwrap();
+        let survey = self.lane.launcher.take_over_beside();
+        let fenced = self.lane.launcher.fenced();
+        self.line
+            .send_if_modified(|line| std::mem::replace(&mut line.fenced, fenced) != fenced);
+        Ok(survey?.unproven.is_empty())
+    }
+
     /// End the commands that a killed tester left, before the place of the run is free.
     /// `false`: a command may still run.
     async fn clear_former(&self, id: &str) -> Result<bool> {
         let held = self.root_cleanup.clone().lock_owned().await;
-        let (lane, id) = (self.lane.clone(), id.to_owned());
-        #[cfg(unix)]
-        let line = self.line.clone();
+        let (worker, id) = (self.clone(), id.to_owned());
         tokio::task::spawn_blocking(move || {
-            // Until the line knows too, so that the last look counts for both.
             let _held = held;
             #[cfg(unix)]
-            {
-                let survey = lane.launcher.take_over_beside();
-                let fenced = lane.launcher.fenced();
-                line.send_if_modified(|line| std::mem::replace(&mut line.fenced, fenced) != fenced);
-                if !survey?.unproven.is_empty() {
-                    return Ok(false);
-                }
+            if !worker.look_at_commands()? {
+                return Ok(false);
             }
-            lane.clear_scratch(Some(&id));
+            worker.lane.clear_scratch(Some(&id));
             Ok(true)
         })
         .await?

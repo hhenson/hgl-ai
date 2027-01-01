@@ -161,7 +161,7 @@ impl Records {
             ));
         }
         std::fs::create_dir_all(&self.dir)?;
-        // Only a tester that starts beside this one can have the new file, for a moment. It
+        // Only a tester beside this one can have the new file, for a moment. It
         // takes it for one whose command never started and removes it (`Records::dead`).
         let path = file(&self.dir, &record.nonce, "lock");
         let lock = loop {

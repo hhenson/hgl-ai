@@ -41,6 +41,35 @@ fn already_mounted_even_outside_volumes_is_left_alone() {
     .unwrap();
 }
 
+/// The disk of an earlier tester counts with its own size (hgl-ai#8186).
+#[test]
+fn a_mounted_disk_image_has_its_size_and_a_real_disk_none() {
+    let root = tempfile::tempdir().unwrap();
+    let size = |mount: Mount, protocol: &str, size: &str| {
+        size_at(root.path(), mount, &|tool, args| match (tool, args) {
+            (DISK, ["info", "/dev/disk10s1"]) => Ok("APFS Container: disk10".into()),
+            (DISK, ["info", "/dev/disk10"]) => Ok("APFS Physical Store: disk9".into()),
+            (DISK, ["info", "/dev/disk9"]) => {
+                Ok(format!("  Protocol:  {protocol}\n  Disk Size:  {size}"))
+            }
+            _ => panic!("{tool} {args:?}"),
+        })
+    };
+    let volume: Mount = |_, _| Ok(Some("/dev/disk10s1".into()));
+    let eight = "8.6 GB (8589934592 Bytes) (exactly 16777216 512-Byte-Units)";
+    assert_eq!(size(volume, "Disk Image", eight).unwrap(), 8);
+    assert_eq!(size(volume, "PCI-Express", eight).unwrap(), 0);
+    assert!(size(volume, "Disk Image", "unknown").is_err());
+    assert_eq!(size(|_, _| Ok(None), "Disk Image", eight).unwrap(), 0);
+    assert_eq!(
+        size_at(&root.path().join("missing"), no_mount, &|_, _| panic!(
+            "a command"
+        ))
+        .unwrap(),
+        0
+    );
+}
+
 #[test]
 fn only_the_new_volume_gets_private_permissions() {
     for (foreign, replaced) in [(false, false), (true, false), (false, true)] {
