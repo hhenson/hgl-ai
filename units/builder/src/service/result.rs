@@ -225,8 +225,47 @@ pub(super) async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<
         ids::withdraw(h, r).await?;
         return Err(IdTaken.into());
     }
+    // Give progress the first attempt, but let delivery finish even if its
+    // acknowledgement stalls. The saved snapshot covers an uncertain send.
+    let delivery = send_result(h, r, lane, id);
+    tokio::pin!(delivery);
+    let sent_progress = tokio::select! {
+        biased;
+        sent = send_final_progress(h, r, id) => {
+            delivery.await?;
+            sent
+        }
+        result = &mut delivery => {
+            result?;
+            false
+        }
+    };
+    loop {
+        let mut latest = get(h, id).await?;
+        if latest.value["published"] == true {
+            return Ok(());
+        }
+        latest.value["published"] = true.into();
+        if sent_progress {
+            latest
+                .value
+                .as_object_mut()
+                .unwrap()
+                .remove("final_progress");
+        }
+        match h
+            .doc_update(&latest.name, latest.value, latest.revision)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(HubError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+async fn send_result(h: &dyn Hub, r: &Value, lane: &Arc<Lane>, id: &str) -> Result<()> {
     let mut body = r.clone();
-    let sent_progress = send_final_progress(h, r, id).await;
     body.as_object_mut().unwrap().remove("final_progress");
     for k in [
         "gate_plan",
@@ -339,26 +378,5 @@ pub(super) async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<
             _ => h.send_note_to(&seat, note).await?,
         };
     }
-    loop {
-        let mut latest = get(h, id).await?;
-        if latest.value["published"] == true {
-            return Ok(());
-        }
-        latest.value["published"] = true.into();
-        if sent_progress {
-            latest
-                .value
-                .as_object_mut()
-                .unwrap()
-                .remove("final_progress");
-        }
-        match h
-            .doc_update(&latest.name, latest.value, latest.revision)
-            .await
-        {
-            Ok(_) => return Ok(()),
-            Err(HubError::Conflict { .. }) => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
+    Ok(())
 }

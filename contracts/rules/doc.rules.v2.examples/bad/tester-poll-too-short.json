@@ -1,0 +1,7 @@
+{
+  "tester": {
+    "step_poll_ms": {
+      "test-a": 99
+    }
+  }
+}

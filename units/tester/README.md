@@ -529,6 +529,10 @@ does not name is unknown there: that host would end its artifacts as not run.
   A saved claim ends the wait.
   The saved owner keeps it through replays and short stops. If no known tester can
   run the artifact, one of them ends the run as not run.
+  Testers also watch published passing gate builds with tests. After an
+  event expires, a missing run uses the original request and the same
+  claim and cancellation records as live delivery. The build finish time
+  (or start time) supplies only the run ID prefix if publication time is lost.
 - A tick has one plan for each platform, `doc.tester.nightly.<tick>.<os>-<arch>`.
   The owner saves its claim before scanning the build history. Only that
   tester selects the builds, resuming an interrupted selection on restart.
