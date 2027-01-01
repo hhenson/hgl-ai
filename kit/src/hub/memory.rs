@@ -67,6 +67,12 @@ fn stream_of(subject: &str) -> Option<&'static str> {
 
 /// Whether a call can take a cut of this name: the forms of each `take_cut`.
 fn is_cut(name: &str) -> bool {
+    // A reply is named by the subject that its request is stored on. Neither
+    // [`MemoryHub::inject`] nor [`MemoryHub::unit`] checks its text, so a unit is any token
+    // and its rest any text, a colon included.
+    if let Some(of) = name.strip_prefix("reply.") {
+        return of.split_once('.').is_some_and(|(unit, _)| !unit.is_empty());
+    }
     if let Some((point, of)) = name.split_once(':') {
         return match point {
             "ack" => of.split_once('/').is_some_and(|(stream, seq)| {
@@ -97,12 +103,6 @@ fn is_cut(name: &str) -> bool {
             .strip_prefix("note.")
             .is_some_and(|seat| is_seat(seat) || Seat::from_key(seat).is_ok()),
         Some(kind @ ("evt" | "req")) => check_name(kind, name).is_ok(),
-        // Named by the subject that its request is stored on, which [`MemoryHub::inject`]
-        // does not check: past the unit, any text.
-        Some("reply") => name
-            .strip_prefix("reply.")
-            .and_then(|of| of.split_once('.'))
-            .is_some_and(|(unit, _)| is_token(unit)),
         _ => false,
     }
 }
@@ -1773,7 +1773,9 @@ impl MemoryClient {
             )));
         };
         let subject = &target.subject;
-        if unit_of(&routed) != self.hub.unit_of(&self.identity).as_deref() {
+        // A subject that names no unit is a request to none, also for an identity of none.
+        let unit = unit_of(&routed);
+        if unit.is_none() || unit != self.hub.unit_of(&self.identity).as_deref() {
             return Err(State::denied(&self.identity, subject));
         }
         let kind = match routed.strip_prefix(&format!("{HOST_PREFIX}.")) {
@@ -3097,24 +3099,51 @@ mod tests {
         }
 
         // A reply has the name of the subject that its request came on.
-        for (id, subject, name) in [
-            ("r1", "req.a.x.y", "reply.a.x.y"),
-            ("r2", "_req.a.host-a.to.x.y", "reply.a.x.y"),
-            ("r3", "req.a.x!", "reply.a.x!"),
-            ("r4", "_req.a.host-a", "reply.a."),
+        hub.unit("b!", "b", false);
+        hub.unit("c:d", "c", false);
+        for (who, subject, name) in [
+            ("a", "req.a.x.y", "reply.a.x.y"),
+            ("a", "_req.a.host-a.to.x.y", "reply.a.x.y"),
+            ("a", "req.a.x!", "reply.a.x!"),
+            ("a", "req.a.x:y", "reply.a.x:y"),
+            ("a", "_req.a.host-a", "reply.a."),
+            ("b", "req.b!.x", "reply.b!.x"),
+            ("c", "req.c:d.x", "reply.c:d.x"),
         ] {
-            let wire = json!({
-                "env": {"kind": "req.a.x.y", "id": id, "sender": "op", "v": 1,
-                        "time": "20261217T010203Z", "reply": format!("_reply.a.op.{id}")},
-                "body": {}
-            });
-            let bytes = serde_json::to_vec(&wire).unwrap();
-            let place = hub.inject(subject, bytes.clone());
-            let request = Message::decode(&bytes, place).unwrap();
-            let answer = async || a.answer(&request, json!({"id": id, "ok": true})).await;
+            let (request, body) = asked(&hub, subject);
+            let unit = hub.connect(who);
+            let answer = async || unit.answer(&request, body.clone()).await;
             cut_once(&hub, name, answer).await;
             assert_eq!(hub.replies().last().unwrap().1.env.kind, name);
         }
+    }
+
+    /// A request injected on `subject`, and the body of its reply.
+    fn asked(hub: &MemoryHub, subject: &str) -> (Message, Value) {
+        let id = format!("r{}", hub.stored().len());
+        let wire = json!({
+            "env": {"kind": "req.a.x.y", "id": id, "sender": "op", "v": 1,
+                    "time": "20261217T010203Z", "reply": format!("_reply.a.op.{id}")},
+            "body": {}
+        });
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        let place = hub.inject(subject, bytes.clone());
+        let request = Message::decode(&bytes, place).unwrap();
+        (request, json!({"id": id, "ok": true}))
+    }
+
+    /// Neither the subject nor the identity has a unit: that makes them no pair.
+    #[tokio::test]
+    async fn a_request_on_a_subject_of_no_unit_is_answered_by_nobody() {
+        let (hub, _) = MemoryHub::scripted();
+        for who in ["a", "pool.b"] {
+            for subject in ["req", "req.a", "req..x", "_req.a"] {
+                let (request, body) = asked(&hub, subject);
+                let answer = hub.connect(who).answer(&request, body).await;
+                assert!(denied(&answer), "{who} {subject}: {answer:?}");
+            }
+        }
+        assert!(hub.replies().is_empty());
     }
 
     #[test]
