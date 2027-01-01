@@ -332,14 +332,22 @@ mod tests {
     }
 
     /// The next tester in `dir`, which has read all runs, and the IDs of those it begins.
+    /// Each of these ends at once, or by `drain` alone, also where it is cancelled.
     async fn next_tester(
         h: &Bus,
         dir: &std::path::Path,
+        drain: Option<Arc<tokio::sync::Notify>>,
     ) -> Result<(Worker, tokio::sync::mpsc::UnboundedReceiver<Value>)> {
         let (begin, begun) = tokio::sync::mpsc::unbounded_channel();
         let play: lane::Play = Arc::new(move |r| {
             begin.send(r["id"].clone()).unwrap();
-            Box::pin(async { bail!("no steps here") })
+            let drain = drain.clone();
+            Box::pin(async move {
+                if let Some(drain) = drain {
+                    drain.notified().await;
+                }
+                bail!("no steps here")
+            })
         });
         let next = worker(dir);
         *next.lane.play.lock().unwrap() = Some(play);
@@ -359,7 +367,7 @@ mod tests {
             let h = p.connect("tester");
             let dir = tempfile::tempdir()?;
             let (earlier, gate) = owing_gate(&p, &h, dir.path()).await?;
-            let (next, mut begun) = next_tester(&h, dir.path()).await?;
+            let (next, mut begun) = next_tester(&h, dir.path(), None).await?;
             let mut retry = replace_leader(h.as_ref()).await?;
             assert!(h.doc_get(&key(&retry)).await?.is_none());
             if occupied {
@@ -392,7 +400,7 @@ mod tests {
             let h = p.connect("tester");
             let dir = tempfile::tempdir()?;
             let (earlier, gate) = owing_gate(&p, &h, dir.path()).await?;
-            let (mut next, mut begun) = next_tester(&h, dir.path()).await?;
+            let (mut next, mut begun) = next_tester(&h, dir.path(), None).await?;
             let retry = replace_leader(h.as_ref()).await?;
             // Its next write after the retry, before it lets the gate run go.
             let written = p.hub.gate(&format!("put:{}", key(OLD)));
@@ -405,12 +413,7 @@ mod tests {
             assert_eq!(get(h.as_ref(), &retry).await?.value["status"], "queued");
             let peers = case == "taken over";
             if peers {
-                amend(h.as_ref(), &retry, |r| {
-                    r["host"] = "test-b".into();
-                    r["claims"] = json!([{"host":"test-a"}]);
-                    Ok(true)
-                })
-                .await?;
+                transfer(h.as_ref(), &retry).await?;
             }
             let before = get(h.as_ref(), &retry).await?;
             let watched = if peers { OLD } else { &retry };
@@ -426,7 +429,7 @@ mod tests {
             if case == "restarted" {
                 // This start finds the retry in the queue.
                 next.shutdown().await;
-                (next, begun) = next_tester(&h, dir.path()).await?;
+                (next, begun) = next_tester(&h, dir.path(), None).await?;
                 let r = ended("published").await?;
                 assert_eq!(
                     (&r["status"], &r["closed"]),
@@ -463,6 +466,85 @@ mod tests {
         close["body"]["action"] = "closed".into();
         w.handle(h, &message(&close)).await?;
         closing::open_again(h, t, 2).await
+    }
+
+    /// A peer takes the run `id` over, which waits there.
+    async fn transfer(h: &dyn Hub, id: &str) -> Result<Doc> {
+        amend(h, id, |r| {
+            r["claims"] = json!([{"host":"test-a","state":r["status"]}]);
+            r["host"] = "test-b".into();
+            r["status"] = "queued".into();
+            Ok(true)
+        })
+        .await
+    }
+
+    /// The gate's run is let go while an attempt of its retry still ends on this host, at
+    /// the next tester or at another earlier one. The retry itself is a peer's by then.
+    #[tokio::test(start_paused = true)]
+    async fn the_files_of_a_gate_retry_outlast_its_attempt_here() -> Result<()> {
+        for at_next in [true, false] {
+            let e = Examples::new();
+            let p = Player::new(&e.roots()).map_err(anyhow::Error::msg)?;
+            let h = p.connect("tester");
+            let dir = tempfile::tempdir()?;
+            let (earlier, gate) = owing_gate(&p, &h, dir.path()).await?;
+            let retry = replace_leader(h.as_ref()).await?;
+            let written = p.hub.gate(&format!("put:{}", key(OLD)));
+            p.clock.advance(chrono::Duration::seconds(1));
+            written.reached().await;
+
+            let other = worker(dir.path()).lane.clone();
+            let held = match at_next {
+                true => None,
+                false => {
+                    other.take(&get(h.as_ref(), &retry).await?.value)?;
+                    Some(other.live.register(&retry, 1)?)
+                }
+            };
+            let drain = Arc::new(tokio::sync::Notify::new());
+            let (next, mut begun) = next_tester(&h, dir.path(), Some(drain.clone())).await?;
+            if at_next {
+                assert_eq!(begun.recv().await.unwrap(), *retry);
+            }
+            assert_eq!(next.is_beside(&retry), !at_next);
+            let before = transfer(h.as_ref(), &retry).await?;
+
+            // At the next tester the closure waits for the attempt too.
+            let t = task(&gate).unwrap();
+            let mut close = std::pin::pin!(close_task(&p, &next, h.as_ref(), &t));
+            let mut rows = h.doc_watch(&key(OLD)).await?;
+            let mut marked = async |flag: &str| -> Result<()> {
+                while rows.next().await.context("no row")??.value[flag] != true {}
+                Ok(())
+            };
+            if at_next {
+                tokio::select! {
+                    done = &mut close => panic!("closed before the attempt ended: {done:?}"),
+                    closed = marked("closed") => closed?,
+                }
+            } else {
+                close.as_mut().await?;
+            }
+            let mut line = next.line.subscribe();
+            written.open();
+            line.wait_for(|_| !next.is_beside(OLD)).await?;
+            if at_next {
+                // Paused time moves on only once nothing else can: all wait for the attempt.
+                let second = std::time::Duration::from_secs(1);
+                let gone = tokio::time::timeout(second, marked("gone")).await;
+                assert!(gone.is_err() && other.has_output(&retry)?);
+                drain.notify_one();
+                close.await?;
+            }
+            marked("gone").await?;
+            assert_eq!(other.has_output(&retry)?, !at_next);
+            assert_eq!(get(h.as_ref(), &retry).await?.revision, before.revision);
+            drop(held);
+            earlier.shutdown().await;
+            next.shutdown().await;
+        }
+        Ok(())
     }
 
     async fn close_and_reopen(p: &Player, w: &Worker, h: &dyn Hub, id: &str) -> Result<Value> {

@@ -286,16 +286,30 @@ impl Worker {
         // Read anew: a closure can have marked it since.
         let closed = get(h.as_ref(), id).await?.value["closed"] == true;
         if closed || closing::is_closed(h.as_ref(), &t).await? {
-            let mut owned = Vec::new();
-            for id in &ids {
-                // A peer can have taken the retry over, and then ends it itself.
-                if self.owns(&get(h.as_ref(), id).await?.value) {
-                    self.end(h.as_ref(), id).await?;
-                    self.complete(h.as_ref(), id).await?;
+            let (mut over, mut owned) = (Vec::new(), Vec::new());
+            for id in ids {
+                let beside = self.is_beside(&id);
+                if !beside {
+                    // Also one that a peer has now: its files go below.
+                    self.stop_local(&id).await;
+                }
+                // A peer that has taken the retry over ends it itself.
+                let owns = self.owns(&get(h.as_ref(), &id).await?.value);
+                if beside {
+                    // An earlier tester still runs the retry. The rest follows its release.
+                    if owns {
+                        publish::mark(h.as_ref(), &id, "closed").await?;
+                    }
+                    continue;
+                }
+                if owns {
+                    self.end(h.as_ref(), &id).await?;
+                    self.complete(h.as_ref(), &id).await?;
                     owned.push(id.clone());
                 }
+                over.push(id);
             }
-            self.retire(h.as_ref(), t, ids, owned).await?;
+            self.retire(h.as_ref(), t, over, owned).await?;
         }
         Ok(())
     }
