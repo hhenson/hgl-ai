@@ -38,35 +38,53 @@ async fn past_the_duplicate_window_a_send_is_looked_for_first() {
     assert_eq!((count(&hub, MADE), b.state::<u64>().unwrap()), (2, 2));
 }
 
-/// Past the age of the hub's messages, or where another one has the id: not sent, and held.
+/// It is kept with what comes after it, until somebody says what became of it.
 #[tokio::test]
 async fn a_send_that_nothing_tells_of_holds_its_lane() {
-    for (age, taken, why) in [
-        (14, false, "too old to tell whether it was sent"),
-        (2, true, "another message has its id"),
-    ] {
+    for (age, blind, was_sent) in [(14, false, true), (14, false, false), (2, true, false)] {
         let (hub, clock) = MemoryHub::scripted();
+        if blind {
+            hub.reads("worker", &["doc.worker.>".to_owned()]);
+            hub.grant("worker", "note.>");
+        }
         hub.cut(MADE, 0);
         let a = lane(&hub, "a").await;
-        let draft = Draft::new(MADE, json!(1)).id("one");
-        let sent = a.commit(&1, vec![Effect::Publish(draft)]).await;
-        assert!(sent.is_err());
-        if taken {
-            let other = Draft::new("evt.feed.x", json!(1)).id("one");
-            hub.connect("feed").publish(other).await.unwrap();
-        }
+        let out = vec![event(1), event(2), hand("b", "t")];
+        assert!(a.commit(&1, out).await.is_err());
         days(&clock, age);
-        let a = lane(&hub, "a").await;
-        assert!(a.held().unwrap().contains(why), "{:?}", a.held());
-        // Nor by the next process, which finds the hold.
-        let a = {
-            drop(a);
-            lane(&hub, "a").await
-        };
-        assert!(a.held().is_some());
-        a.release().await.unwrap();
-        assert_eq!(lane(&hub, "a").await.held(), None);
+        for _ in 0..2 {
+            // Nor by the next process, which finds the hold.
+            let a = lane(&hub, "a").await;
+            assert!(a.held().is_some());
+            let Some(Effect::Publish(draft)) = a.doubt() else {
+                panic!("{:?}", a.doubt())
+            };
+            assert_eq!(draft.body, json!(1));
+            let refused = a.commit(&2, vec![]).await;
+            assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
+            assert_eq!(a.state::<u64>().unwrap(), 1);
+        }
         assert_eq!(count(&hub, MADE), 0);
+        assert_eq!(lane(&hub, "b").await.cause().await.unwrap(), None);
+        let mut a = lane(&hub, "a").await;
+        a.resolve(was_sent).await.unwrap();
+        if a.held().is_some() {
+            // The second is as old.
+            a = lane(&hub, "a").await;
+            let Some(Effect::Publish(draft)) = a.doubt() else {
+                panic!("{:?}", a.doubt())
+            };
+            assert_eq!(draft.body, json!(2));
+            a.resolve(false).await.unwrap();
+        }
+        assert_eq!((a.held(), a.doubt()), (None, None));
+        let made = hub.stored().into_iter().filter(|m| m.subject == MADE);
+        let made: Vec<_> = made.map(|m| m.decode().unwrap().body).collect();
+        let all = [json!(1), json!(2)];
+        assert_eq!(made, all[usize::from(was_sent)..]);
+        let handed = lane(&hub, "b").await.cause().await.unwrap();
+        assert!(handed.is_some());
+        a.commit(&2, vec![]).await.unwrap();
     }
 }
 

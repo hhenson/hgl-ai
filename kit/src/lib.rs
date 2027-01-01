@@ -7,6 +7,8 @@
 #[cfg(test)]
 extern crate self as hgl_ai_kit;
 
+#[cfg(target_os = "macos")]
+pub mod acl;
 pub mod adaptor;
 pub mod admission;
 #[cfg(unix)]
@@ -30,6 +32,8 @@ pub mod nofile;
 pub mod powershell;
 pub mod ready;
 pub mod redact;
+#[cfg(any(feature = "schedule", test))]
+pub mod schedule;
 pub mod service;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod session;

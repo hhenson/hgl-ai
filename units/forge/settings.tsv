@@ -57,3 +57,4 @@ forge	forge.write.limit_s	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#forg
 forge	forge.write.retry_s	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#forge.write.retry_s
 forge	forge.write.settle_s	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#forge.write.settle_s
 forge	forge.write.skew_s	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#forge.write.skew_s
+forge	receiver.repository_train_repositories	empty	service	file	receiver: independent push verification	forge/receiver:Config

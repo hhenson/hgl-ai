@@ -3,9 +3,10 @@ use serde_json::json;
 use super::*;
 use crate::clock::ScriptedClock;
 use crate::hub::memory::MemoryHub;
-use crate::{Answer, Clock, Draft, Seat};
+use crate::{Answer, Clock, Draft, Message, Place, Seat};
 
 mod aged;
+mod inputs;
 mod replay;
 
 const NOTE: &str = "note.control.desk";
@@ -164,7 +165,10 @@ async fn an_effect_that_the_hub_never_takes_is_not_committed() {
     };
     for bad in [
         Effect::Publish(draft("note.x")),
-        Effect::Publish(draft("evt.worker.made").id("not an id")),
+        // The hub would take it for what it has under that id.
+        Effect::Publish(draft("evt.worker.made").id("one")),
+        note(desk(), draft("note.x").id("one")),
+        ask(draft("req.other.work").id("not an id"), 1),
         Effect::Publish(draft("evt.worker.made").expected_events_tail(0)),
         Effect::Publish(Draft::new("evt.worker.made", json!(large))),
         note(nobody, draft("note.x")),
@@ -179,18 +183,36 @@ async fn an_effect_that_the_hub_never_takes_is_not_committed() {
         let refused = a.commit(&1, vec![bad.clone()]).await;
         assert!(matches!(refused, Err(HubError::Invalid(_))), "{bad:?}");
     }
-    // Two effects of one id, in one commit and over two.
-    let same = || Draft::new("evt.worker.made", Value::Null).id("one");
-    let other = || Effect::Ask {
-        request: Draft::new("req.other.work", Value::Null).id("one"),
-        until: clock.now(),
-    };
-    let both = a.commit(&1, vec![Effect::Publish(same()), other()]).await;
+    // Two asks of one id, in one commit and over two.
+    let one = || ask(draft("req.other.work").id("one"), 1);
+    let both = a.commit(&1, vec![one(), one()]).await;
     assert!(matches!(both, Err(HubError::Invalid(_))), "{both:?}");
     assert!(hub.writes().is_empty());
-    a.commit(&1, vec![other()]).await.unwrap();
-    let second = a.commit(&2, vec![Effect::Publish(same())]).await;
+    a.commit(&1, vec![one()]).await.unwrap();
+    let second = a.commit(&2, vec![one()]).await;
     assert!(matches!(second, Err(HubError::Invalid(_))), "{second:?}");
+}
+
+/// The limit of a request is that of what is sent, with its deadline and reply subject.
+#[tokio::test]
+async fn a_request_of_just_the_hubs_limit_is_committed() {
+    use crate::hub::nats::{MAX_MESSAGE_BYTES, NKEY, stamp_request};
+    let (hub, clock) = MemoryHub::scripted();
+    let a = lane(&hub, "a").await;
+    let until = clock.now() + chrono::Duration::hours(1);
+    let request = |size| Draft::new("req.other.work", json!("x".repeat(size))).id("one");
+    let (env, body) = request(0).stamp("worker", &clock);
+    let place = Place::new("", 0);
+    let mut sent = Message { env, body, place };
+    stamp_request(&mut sent, &"U".repeat(NKEY), until);
+    let room = MAX_MESSAGE_BYTES - sent.encode().len();
+    let ask = |size| Effect::Ask {
+        request: request(size),
+        until,
+    };
+    let over = a.commit(&(), vec![ask(room + 1)]).await;
+    assert!(matches!(over, Err(HubError::Invalid(_))), "{over:?}");
+    a.commit(&(), vec![ask(room)]).await.unwrap();
 }
 
 #[tokio::test]

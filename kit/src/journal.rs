@@ -20,29 +20,30 @@
 //! After an error the outcome of a write is not known: drop the lane and open it again. An
 //! owner whose lane another one moved on has [`HubError::Conflict`], and sends nothing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::hub::{EVENTS, Hub, HubError, Message, NOTES, Place, Result, Revision};
+use crate::hub::{EVENTS, Hub, HubError, NOTES, Result, Revision};
 
 mod cause;
 mod effect;
+mod input;
 mod out;
 mod record;
+mod send;
 #[cfg(test)]
 mod tests;
 mod wait;
 
 pub use cause::Cause;
-use cause::{Entry, Input, Whole};
+use cause::Entry;
 pub use effect::{Effect, Sent};
-use out::Outcome;
 pub use record::lanes;
-use record::{Mark, Record, load, prefix, put};
+use record::{Record, load, prefix, put};
 
 /// The record as last read or written, and what was sent since.
 #[derive(Default)]
@@ -53,6 +54,8 @@ struct Kept {
     sent: HashSet<u64>,
     /// How often entries were found that this owner did not append.
     grown: u64,
+    /// Inputs that were being stored when that was given up: the next write drops them.
+    left: Vec<String>,
 }
 
 /// One lane, held by its owner.
@@ -75,6 +78,7 @@ impl Lane {
     pub async fn open(hub: Arc<dyn Hub>, unit: &str, key: &str) -> Result<Self> {
         let name = format!("{}{key}", prefix(unit));
         let (record, revision) = load(&*hub, &name).await?;
+        let left = record.out.inputs.clone();
         let lane = Self {
             hub,
             unit: unit.to_owned(),
@@ -83,11 +87,15 @@ impl Lane {
             kept: Mutex::new(Kept {
                 record,
                 revision,
+                left,
                 ..Default::default()
             }),
             writing: Default::default(),
             more: Default::default(),
         };
+        if !lane.kept().left.is_empty() {
+            lane.write(false, |_| ()).await?;
+        }
         lane.send().await?;
         if !lane.kept().sent.is_empty() {
             // Else a lane that it handed to keeps its document until the next commit.
@@ -116,11 +124,9 @@ impl Lane {
     pub async fn commit<S: Serialize>(&self, state: &S, out: Vec<Effect>) -> Result<Vec<Sent>> {
         let state = serde_json::to_value(state)
             .map_err(|e| HubError::Invalid(format!("the state of {}: {e}", self.name)))?;
-        let waiting = {
-            let kept = self.kept();
-            kept.record.out.ids(&kept.sent)
-        };
-        let out = effect::checked(&*self.hub, &self.unit, out, waiting)?;
+        self.no_doubt()?;
+        let asked = self.kept().record.out.asked();
+        let out = effect::checked(&*self.hub, &self.unit, out, asked)?;
         let waits = out.iter().any(|(_, effect)| effect.is_awaited());
         let now = self.hub.clock().now();
         let add = |r: &mut Record, effect: &Effect| match effect {
@@ -175,33 +181,6 @@ impl Lane {
         kept.revision.is_none() || kept.record.closed
     }
 
-    /// Append a message of the unit's serial durable, whole; acknowledge it after that.
-    /// `false`: it was appended before, as where its acknowledgement was lost.
-    pub async fn take(&self, msg: &Message) -> Result<bool> {
-        if ![EVENTS, NOTES].contains(&msg.place.stream.as_str()) {
-            let why = format!("{} is no event or note", msg.place);
-            return Err(HubError::Invalid(why));
-        }
-        if !self.kept().record.is_new(msg) {
-            return Ok(false);
-        }
-        let name = self.input(&format!("{}-{}", msg.env.id, msg.place.seq));
-        let (place, at) = (msg.place.clone(), msg.accepted_at());
-        let input = Input::keep(&*self.hub, name, msg.to_json()).await?;
-        let whole = Whole { input, place, at };
-        self.write(false, |r| {
-            let new = r.is_new(msg);
-            if new {
-                let (place, at) = (whole.place.clone(), whole.at);
-                let mark = Mark { place, at };
-                r.taken.insert(msg.place.stream.clone(), mark);
-                r.push(Entry::Message(whole.clone()));
-            }
-            new
-        })
-        .await
-    }
-
     /// The first entry, for its step. It stays until [`Self::done`].
     pub async fn cause(&self) -> Result<Option<Cause>> {
         if self.kept().record.entries.is_empty() {
@@ -230,27 +209,17 @@ impl Lane {
         self.sweep().await.map(drop)
     }
 
-    /// The first entry cannot go on, and the lane with it, until the entry is done or the
-    /// hold is released.
+    /// The first entry cannot go on, and the lane with it, until the entry is done.
     pub async fn hold(&self, why: &str) -> Result<()> {
         self.write(true, |r| r.hold = Some(why.to_owned())).await
     }
 
-    /// Why no step of the lane may start. The journal holds a lane itself where it cannot
-    /// tell whether an effect was sent: it does not send it again.
+    /// Why no step of the lane may start: an effect is in [`Self::doubt`], or its
+    /// [`Self::hold`].
     pub fn held(&self) -> Option<String> {
-        self.kept().record.hold.clone()
-    }
-
-    /// Somebody has seen to what held the lane.
-    pub async fn release(&self) -> Result<()> {
-        self.write(true, |r| r.hold = None).await?;
-        self.sweep().await.map(drop)
-    }
-
-    /// The document of an input of its own.
-    fn input(&self, id: &str) -> String {
-        format!("doc.{}.lane-input.{}.{id}", self.unit, self.key)
+        let kept = self.kept();
+        let doubt = kept.record.out.doubt.as_ref().map(|d| d.why.clone());
+        doubt.or_else(|| kept.record.hold.clone())
     }
 
     fn kept(&self) -> MutexGuard<'_, Kept> {
@@ -261,19 +230,29 @@ impl Lane {
     /// `step`: the owner's own write, and not one that appends.
     async fn write<T>(&self, step: bool, change: impl Fn(&mut Record) -> T) -> Result<T> {
         let _one = self.writing.lock().await;
+        let now = self.hub.clock().now();
         loop {
-            let (mut record, at, sent) = {
+            let (mut record, at, sent, left) = {
                 let kept = self.kept();
-                (kept.record.clone(), kept.revision, kept.sent.clone())
+                let (sent, left) = (kept.sent.clone(), kept.left.clone());
+                (kept.record.clone(), kept.revision, sent, left)
             };
             record.out.sent(&sent);
+            for doc in &left {
+                record.out.settle_input(doc, false, now);
+            }
             let changed = change(&mut record);
+            // Of a lane that is gone, as where it was closed beside its wait.
+            if !step && at.is_none() && record.is_empty() {
+                return Ok(changed);
+            }
             record.turn += u64::from(step);
             match put(&*self.hub, &self.name, &mut record, at).await {
                 Ok(revision) => {
                     let mut kept = self.kept();
                     (kept.record, kept.revision) = (record, Some(revision));
                     kept.sent.retain(|id| !sent.contains(id));
+                    kept.left.retain(|doc| !left.contains(doc));
                     return Ok(changed);
                 }
                 Err(HubError::Conflict { .. }) => self.reload().await?,
@@ -304,88 +283,5 @@ impl Lane {
             self.more.notify_one();
         }
         Ok(())
-    }
-
-    /// [`Self::send`] for a step, which does not go on where that holds the lane.
-    async fn flush(&self) -> Result<HashMap<u64, Place>> {
-        let held = self.held().is_some();
-        let places = self.send().await?;
-        match self.held() {
-            Some(why) if !held => Err(HubError::Invalid(why)),
-            _ => Ok(places),
-        }
-    }
-
-    /// Send what is not known to be sent, in order.
-    async fn send(&self) -> Result<HashMap<u64, Place>> {
-        let (epoch, unsent) = {
-            let kept = self.kept();
-            let unsent = kept.record.out.unsent(&kept.sent);
-            (kept.record.epoch.clone(), unsent)
-        };
-        let (mut places, mut unknown) = (HashMap::new(), Vec::new());
-        for one in unsent {
-            let from = (self.unit.as_str(), self.key.as_str(), epoch.as_str());
-            match one.send(&*self.hub, from).await? {
-                Outcome::Sent(place) => places.extend(place.map(|p| (one.number, p))),
-                Outcome::Unknown(why) => unknown.push(why),
-            }
-            self.kept().sent.insert(one.number);
-        }
-        if !unknown.is_empty() {
-            let why = unknown.join("; ");
-            tracing::warn!(lane = %self.name, %why, "a lane is held");
-            self.write(true, |r| {
-                let before = r.hold.take().map(|b| format!("{b}; ")).unwrap_or_default();
-                r.hold = Some(format!("{before}{why}"));
-            })
-            .await?;
-        }
-        Ok(places)
-    }
-
-    /// Delete the document of work that is over; `true`: there is none. It stays as the mark
-    /// of what the lane took while a message or a hand of it may come again. So the owner
-    /// of a closed lane calls this after it has acknowledged the last message, and for
-    /// each of [`lanes`] that is closed; [`Self::open`] does it too.
-    pub async fn sweep(&self) -> Result<bool> {
-        let _one = self.writing.lock().await;
-        loop {
-            let (revision, taken, handed) = {
-                let Kept {
-                    record, revision, ..
-                } = &*self.kept();
-                let Some(revision) = *revision else {
-                    return Ok(true);
-                };
-                if !record.closed || !record.entries.is_empty() || record.hold.is_some() {
-                    return Ok(false);
-                }
-                (revision, record.taken.clone(), record.handed.clone())
-            };
-            for mark in taken.values() {
-                let (who, durable) = (self.hub.identity(), &self.unit);
-                if !self.hub.settled(who, durable, &mark.place).await? {
-                    return Ok(false);
-                }
-            }
-            for (from, (epoch, number)) in &handed {
-                let name = format!("{}{from}", prefix(&self.unit));
-                let (sender, _) = load(&*self.hub, &name).await?;
-                if sender.epoch == *epoch && sender.out.owes(&self.key, *number) {
-                    return Ok(false);
-                }
-            }
-            match self.hub.doc_delete(&self.name, revision).await {
-                Ok(()) => {
-                    let mut kept = self.kept();
-                    (kept.record, kept.revision) = Default::default();
-                    kept.sent.clear();
-                    return Ok(true);
-                }
-                Err(HubError::Conflict { .. }) => self.reload().await?,
-                Err(e) => return Err(e),
-            }
-        }
     }
 }

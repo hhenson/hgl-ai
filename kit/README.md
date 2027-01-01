@@ -8,6 +8,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 
 | Module | |
 | --- | --- |
+| `acl` | macOS only. `has_extended` says whether an open file has an extended ACL, or gives the error of the lookup. |
 | `admission` | Tester and builder queue markers during pool handover. `snapshot_held` also asks whether a legacy PID holds its ledger itself. |
 | `adaptor::forgotten` | Unix forgotten marks. Hold the adaptor lock through recovery, import and tag publication or rollback. |
 | `hub` | The trait, the envelope, a message with its place, a revision. |
@@ -15,7 +16,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
 | `hub::relay` | The hub of a command in a control seat's turn: its bridge's relay. |
 | `journal` | The lane of a unit's work, `doc.<unit>.lane.<key>`: state and effects in one write, each effect once. |
-| `landing` | Replay pull request visits and format individual landing exceptions for status and PR comments. |
+| `landing` | Replay pull request visits and format individual landing exceptions for status and PR comments. `cancellation` reads and checks the lander's saved stop of one build. |
 | `ready` | Match platform alternatives and check the asking seat and notification target of a Ready build. |
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
@@ -28,6 +29,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
 | `redact` | The masking rule: credentials and home paths, in a text, a byte range or a diff; `credentials`, without the home paths; the escape and the cut of one line. |
+| `schedule` (feature `schedule`) | Decode and check `doc.rules.v2` schedule rows, cron fields and windows. Use `ScheduleDef::check_for_key` with the map key and effective minimum period. |
 | `windows` | Windows only. Pinned directories and file locks. `job` assigns a waiting worker to a private Job Object with a tree-wide commit limit and drains it before reuse. |
 | `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied. |
 
@@ -41,7 +43,12 @@ the operator by the common `hub.toml`'s.
 
 `Message::accepted_at()` returns the hub's original storage time for a request
 or reply. A retained retry keeps that record's time and place. Use `place.seq`
-for stream order. The sender's clock remains in `env.time`.
+for stream order. The sender's clock supplies `env.time` by default.
+
+For a durable event, persist the id, firing time and body together. On every
+attempt publish `Draft::new(kind, body).id(id).event_time(fired)`. The hub
+still measures the duplicate window from storage. Requests, replies and notes
+use the clock at sending.
 
 `Hub::event_next(filters, &after, &through)` reads the events up to a fixed place with
 no consumer and no acknowledgement. Take `through` once from `Hub::events_tail()`, begin
@@ -508,20 +515,28 @@ that write, so after a stop it is the same one that is sent again.
 - After an error drop the lane and open it again: the write may have been made.
 - One process owns a lane. Where another one moved it on, the first has `HubError::Conflict`
   and sends nothing.
-- `take` keeps the message whole, one over 4 KiB in `doc.<unit>.lane-input.<key>.<id>`, so a
-  held lane has it for longer than the hub's 14 days. `done` deletes that document.
+- `take` keeps the message whole, one over 4 KiB in a document of its own under
+  `doc.<unit>.lane-input.<key>.`, so a held lane has it for longer than the hub's 14 days.
+  The lane names that document before it is written, so a stop at any point leaves none
+  behind: `done`, the next `open` or `sweep` deletes it.
 - An effect that no write says is sent goes again by its age, from its commit:
 
   | Age | |
   | --- | --- |
   | to 23 h | Sent again under its id: the hub stores it once. |
-  | to 14 days less 1 h | Looked for by its id, and sent where the hub has none. That needs the read of what it sent: a unit that writes notes and reads none is refused. |
-  | past that, or another message has its id | Not sent. The lane is held, and `held` names the effect. Somebody looks, then `release`. |
+  | to 14 days less 1 h | Looked for by its id, and sent where the hub has none. |
+  | past that, or where the unit may not read what it sent | In doubt. It is kept and not sent, nor is what comes after it. |
 
-- An ask waits for 23 hours at most. Past its `until` it is not asked again, and its cause is
+- While an effect is in doubt, `held` says so, `doubt` gives the effect, and no step
+  commits. Whoever looked calls `resolve`: `true`, it was sent; `false`, it is sent now.
+  Then the rest goes out in its order.
+- The journal gives each event and note its id, and `commit` refuses a draft that has one:
+  the hub takes a used id for what it already has. An ask may have its own, for a state
+  that names it. Under the id of an earlier ask it is that ask again, and with another
+  body its cause is `NoAnswer`.
+- An ask waits for 23 h at most. Past its `until` it is not asked again, and its cause is
   `NoAnswer`, also where an answer came while no process waited for it.
-- `commit` refuses what the hub would never take, as a wrong name, seat or size, and two
-  effects of one id.
+- `commit` refuses what the hub would never take, as a wrong name, seat or size.
 - `take` knows a message given again by its place, so it is for a serial durable. A message
   from before the last one taken, as from an `unskip`, is not appended.
 - A closed lane's document stays until the hub has the acknowledgement of its messages, and

@@ -28,10 +28,6 @@ pub enum Cause {
     },
 }
 
-/// The most bytes of an input that the lane's document has itself. That document has one
-/// limit for all its entries.
-const HERE: usize = 4 << 10;
-
 /// A message, kept whole: the hub's streams let it go with its age, and a lane can be held
 /// for longer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,19 +36,6 @@ pub(super) enum Input {
     Here(Value),
     /// In a document of its own, which goes once the entry is done.
     Doc(String),
-}
-
-impl Input {
-    /// `name`, the document's, is of this one input: where it exists, it was written before.
-    pub async fn keep(hub: &dyn Hub, name: String, value: Value) -> Result<Self> {
-        if value.to_string().len() <= HERE {
-            return Ok(Self::Here(value));
-        }
-        match hub.doc_create(&name, value).await {
-            Ok(_) | Err(HubError::Conflict { .. }) => Ok(Self::Doc(name)),
-            Err(e) => Err(e),
-        }
-    }
 }
 
 /// A message with what its bytes do not say.

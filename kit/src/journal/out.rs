@@ -9,14 +9,14 @@ use super::cause::Entry;
 use super::effect::Effect;
 use super::record::{load, prefix, put};
 use crate::clock::Time;
-use crate::hub::{Draft, Hub, HubError, Message, Place, Result, Revision, Seat};
+use crate::hub::{Draft, Hub, HubError, Place, Result, Revision, Seat};
 
 /// For so long after its commit an effect is sent again under its id alone: an hour less
 /// than the hub's duplicate window, as the time of a commit is that of this host's clock.
 pub(super) const WINDOW: chrono::Duration = chrono::Duration::hours(23);
 
 /// From [`WINDOW`] to here the hub's streams say whether it was sent: an hour less than they
-/// keep a message. Past it nothing does.
+/// keep a message. Past it nothing does, and the effect is in doubt.
 pub(super) const HORIZON: chrono::Duration = chrono::Duration::hours(14 * 24 - 1);
 
 const _: () = {
@@ -39,7 +39,7 @@ enum To {
         tag: String,
         body: Value,
     },
-    /// Delete the document of an input whose entry is done.
+    /// Delete the document of an input whose entry is done, or never came to be.
     Discard(String),
 }
 
@@ -48,8 +48,8 @@ enum To {
 pub(super) struct Unsent {
     /// Its own in the lane's epoch. They rise.
     pub number: u64,
-    /// When it was committed.
-    at: Time,
+    /// When it was committed, or found to be still to send.
+    pub at: Time,
     to: To,
 }
 
@@ -58,6 +58,13 @@ pub(super) enum Outcome {
     Sent(Option<Place>),
     /// It may have been sent, and nothing says so any more: it is not sent again.
     Unknown(String),
+}
+
+/// The effect that holds the lane, as nothing tells whether it was sent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Doubt {
+    number: u64,
+    pub why: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +97,9 @@ pub struct Out {
     pub(super) watches: Vec<Watched>,
     /// The last number given.
     last: u64,
+    pub(super) doubt: Option<Doubt>,
+    /// The documents of inputs that are being written, and of no entry yet.
+    pub(super) inputs: Vec<String>,
 }
 
 impl Out {
@@ -135,6 +145,46 @@ impl Out {
         self.push(To::Discard(doc), now);
     }
 
+    /// The input `doc` has its entry, or else goes.
+    pub(super) fn settle_input(&mut self, doc: &str, used: bool, now: Time) {
+        let Some(at) = self.inputs.iter().position(|d| d == doc) else {
+            return;
+        };
+        let doc = self.inputs.remove(at);
+        if !used {
+            self.discard(doc, now);
+        }
+    }
+
+    /// Nothing tells whether `one` was sent, unless somebody said so meanwhile.
+    pub(super) fn set_doubt(&mut self, one: &Unsent, why: &str) {
+        let same = |u: &Unsent| (u.number, u.at) == (one.number, one.at);
+        if self.unsent.iter().any(same) {
+            let (number, why) = (one.number, why.to_owned());
+            self.doubt = Some(Doubt { number, why });
+        }
+    }
+
+    pub(super) fn doubted(&self) -> Option<Effect> {
+        let number = self.doubt.as_ref()?.number;
+        let one = self.unsent.iter().find(|u| u.number == number)?;
+        match one.to.clone() {
+            To::Publish(draft) => Some(Effect::Publish(draft)),
+            To::Note { to, note } => Some(Effect::Note { to, note }),
+            To::Hand { .. } | To::Discard(_) => None,
+        }
+    }
+
+    pub(super) fn resolve(&mut self, sent: bool, now: Time) {
+        let Some(Doubt { number, .. }) = self.doubt.take() else {
+            return;
+        };
+        self.unsent.retain(|u| !sent || u.number != number);
+        // Its id counts anew from here.
+        let still = self.unsent.iter_mut().find(|u| u.number == number);
+        still.into_iter().for_each(|u| u.at = now);
+    }
+
     pub(super) fn sent(&mut self, numbers: &HashSet<u64>) {
         self.unsent.retain(|u| !numbers.contains(&u.number));
     }
@@ -144,15 +194,9 @@ impl Out {
         unsent.cloned().collect()
     }
 
-    /// The ids under which something is still to send or asked.
-    pub(super) fn ids(&self, sent: &HashSet<u64>) -> HashSet<String> {
-        let unsent = self.unsent.iter().filter(|u| !sent.contains(&u.number));
-        let drafts = unsent.filter_map(|u| match &u.to {
-            To::Publish(draft) | To::Note { note: draft, .. } => Some(draft),
-            To::Hand { .. } | To::Discard(_) => None,
-        });
-        let asks = self.asks.iter().map(|a| &a.request);
-        drafts.chain(asks).filter_map(|d| d.id.clone()).collect()
+    pub(super) fn asked(&self) -> HashSet<String> {
+        let ids = self.asks.iter().filter_map(|a| a.request.id.clone());
+        ids.collect()
     }
 
     /// Whether a hand to `lane`, of `number` or before, may still be sent again.
@@ -190,9 +234,7 @@ impl Unsent {
                 return Ok(Outcome::Sent(None));
             }
             To::Discard(doc) => {
-                if let Some(found) = hub.doc_get(doc).await? {
-                    hub.doc_delete(doc, found.revision).await?;
-                }
+                discard(hub, doc).await?;
                 return Ok(Outcome::Sent(None));
             }
         };
@@ -200,17 +242,18 @@ impl Unsent {
         if age >= WINDOW {
             let id = draft.id.as_deref().unwrap_or_default();
             let what = format!("{} {id}", draft.kind);
-            match hub.fetch(id).await? {
-                Some(m) if is_of(hub, &m, draft, to) => return Ok(Outcome::Sent(Some(m.place))),
-                Some(m) => {
-                    let why = format!("{what}: another message has its id, at {}", m.place);
-                    return Ok(Outcome::Unknown(why));
+            let unknown = |why| Ok(Outcome::Unknown(format!("{what}: {why}")));
+            match hub.fetch(id).await {
+                // The journal gave it this id alone.
+                Ok(Some(m)) => return Ok(Outcome::Sent(Some(m.place))),
+                Ok(None) if age >= HORIZON => {
+                    return unknown("too old to tell whether it was sent");
                 }
-                None if age >= HORIZON => {
-                    let why = format!("{what}: too old to tell whether it was sent");
-                    return Ok(Outcome::Unknown(why));
+                Ok(None) => {}
+                Err(HubError::Denied { .. }) => {
+                    return unknown("the unit may not read whether it was sent");
                 }
-                None => {}
+                Err(e) => return Err(e),
             }
         }
         let sent = match to {
@@ -221,12 +264,18 @@ impl Unsent {
     }
 }
 
-/// Whether `m` is what `draft` sends: an id alone can be of another message.
-fn is_of(hub: &dyn Hub, m: &Message, draft: &Draft, to: Option<&Seat>) -> bool {
-    m.env.sender == hub.identity()
-        && m.env.kind == draft.kind
-        && m.env.recipient().as_ref() == to
-        && m.body == draft.body
+/// Leave no document `doc`, also where its write is still on its way to the hub, as of a
+/// process that was stopped: that one creates, which fails after a deletion.
+async fn discard(hub: &dyn Hub, doc: &str) -> Result<()> {
+    loop {
+        if let Some(found) = hub.doc_get(doc).await? {
+            return hub.doc_delete(doc, found.revision).await;
+        }
+        match hub.doc_create(doc, Value::Null).await {
+            Ok(_) | Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Append `entry` of the lane `from` to the lane document `name`, once for its number.

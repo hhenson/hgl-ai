@@ -51,6 +51,11 @@ impl Record {
         self.entries.push_back(entry);
     }
 
+    /// It has no work, and names no document.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.out.inputs.is_empty()
+    }
+
     pub fn is_new(&self, msg: &Message) -> bool {
         self.taken.get(&msg.place.stream).is_none_or(|last| {
             msg.place.seq > last.place.seq || (last.at.is_some() && msg.accepted_at() > last.at)

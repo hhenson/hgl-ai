@@ -188,6 +188,28 @@ pub fn reply_subject(unit: &str, nkey: &str, kind: &str, id: &str) -> String {
     format!("{REPLY_PREFIX}.{unit}.{nkey}.{hex}")
 }
 
+/// The characters of a public key.
+pub(crate) const NKEY: usize = 56;
+
+/// Give a request its deadline and its reply subject, for the asker of `nkey`. The deadline
+/// is a whole second, as the envelope carries it: where the wait ends, the unit reads the
+/// request as late.
+pub(crate) fn stamp_request(msg: &mut Message, nkey: &str, until: Time) -> (Time, String) {
+    let until = whole_second_up(until);
+    let (kind, id) = (&msg.env.kind, &msg.env.id);
+    let reply = reply_subject(unit_of(kind).unwrap_or_default(), nkey, kind, id);
+    (msg.env.until, msg.env.reply) = (Some(until), Some(reply.clone()));
+    (until, reply)
+}
+
+pub(crate) fn check_size(subject: &str, bytes: usize, room: usize) -> Result<()> {
+    if bytes <= room {
+        return Ok(());
+    }
+    let why = format!("{subject}: {bytes} bytes encoded; the limit is {MAX_MESSAGE_BYTES}");
+    Err(HubError::Invalid(why))
+}
+
 /// A connection to the hub on NATS, as one identity.
 pub struct NatsHub {
     host: Option<String>,
@@ -1098,11 +1120,8 @@ impl NatsHub {
         let bytes = msg.encode();
         // A pass can add one bounded host field to a full-sized ask. The stream
         // already has room for this and the headers.
-        if bytes.len() > MAX_MESSAGE_BYTES + if msg.env.passed { 64 } else { 0 } {
-            let n = bytes.len();
-            let why = format!("{subject}: {n} bytes encoded; the limit is {MAX_MESSAGE_BYTES}");
-            return Err(HubError::Invalid(why));
-        }
+        let room = MAX_MESSAGE_BYTES + if msg.env.passed { 64 } else { 0 };
+        check_size(subject, bytes.len(), room)?;
         let publish = match headers {
             Some(h) => Publish::build().headers(h),
             None => Publish::build(),
@@ -2040,9 +2059,16 @@ impl Once {
         self.done.load(Ordering::SeqCst)
     }
 
-    /// A settlement is on its way: bounded, and not to be overtaken by an extension.
-    fn busy(&self) -> bool {
-        self.one.try_lock().is_err()
+    /// Send what is no settlement, in its turn: a settlement waits for its end, and it is
+    /// left out where one is made or on its way, as it may not come after that.
+    async fn beside(&self, signal: impl Future<Output = Result<()>>) -> Result<()> {
+        let Ok(_one) = self.one.try_lock() else {
+            return Ok(());
+        };
+        if self.done() {
+            return Ok(());
+        }
+        signal.await
     }
 }
 
@@ -2092,23 +2118,23 @@ impl Acker for NatsAck {
 
     /// Not a settlement: bounded, as a hub that does not answer must not hold the caller.
     async fn in_progress(&self) -> Result<()> {
-        if self.settled.done() || self.settled.busy() {
-            return Ok(());
-        }
         let what = "extending";
-        let reply = self
-            .reply
-            .clone()
-            .ok_or_else(|| self.unsettled(what, "no ack subject"))?;
-        self.conn
-            .client
-            .publish(reply, AckKind::Progress.into())
-            .await
-            .map_err(|e| self.unsettled(what, e))?;
-        match tokio::time::timeout(SIGNAL_WAIT, self.conn.client.flush()).await {
-            Ok(r) => r.map_err(|e| self.unsettled(what, e)),
-            Err(_) => Err(self.unsettled(what, format!("no answer in {SIGNAL_WAIT:?}"))),
-        }
+        let signal = async {
+            let reply = self.reply.clone();
+            let reply = reply.ok_or_else(|| self.unsettled(what, "no ack subject"))?;
+            let sent = async {
+                let progress = AckKind::Progress.into();
+                let published = self.conn.client.publish(reply, progress).await;
+                published.map_err(|e| self.unsettled(what, e))?;
+                let flushed = self.conn.client.flush().await;
+                flushed.map_err(|e| self.unsettled(what, e))
+            };
+            match tokio::time::timeout(SIGNAL_WAIT, sent).await {
+                Ok(sent) => sent,
+                Err(_) => Err(self.unsettled(what, format!("no answer in {SIGNAL_WAIT:?}"))),
+            }
+        };
+        self.settled.beside(signal).await
     }
 
     fn superseded(mut self: Box<Self>) {
@@ -2583,13 +2609,7 @@ impl Hub for NatsHub {
         let subject = request.kind.clone();
         let mut msg = self.message(request);
         let id = msg.env.id.clone();
-        let unit = unit_of(&subject).unwrap_or_default();
-        let reply = reply_subject(unit, &self.nkey, &subject, &id);
-        // The deadline as the envelope carries it, a whole second: where this wait ends,
-        // the unit reads the request as late.
-        let until = whole_second_up(until);
-        msg.env.until = Some(until);
-        msg.env.reply = Some(reply.clone());
+        let (until, reply) = stamp_request(&mut msg, &self.nkey, until);
         let bound = binding(&msg);
         self.put_once(&msg.env.request_subject(), &format!("{subject}:{id}"), &msg)
             .await?;
@@ -4273,6 +4293,41 @@ mod tests {
         assert!(once.done());
         assert_eq!(once.run(settle(false)).await, Ok(()));
         assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    /// Neither overtakes the other, also where one is held between its check and its send.
+    #[tokio::test]
+    async fn an_extension_and_a_settlement_go_one_after_the_other() {
+        let sent = Mutex::new(Vec::new());
+        let send = |what: &'static str, go: tokio::sync::oneshot::Receiver<()>| {
+            let sent = &sent;
+            async move {
+                go.await.unwrap();
+                sent.lock().unwrap().push(what);
+                Ok(())
+            }
+        };
+        let (extend, extending) = tokio::sync::oneshot::channel();
+        let (settle, settling) = tokio::sync::oneshot::channel();
+        let once = Once::default();
+        let mut first = Box::pin(once.beside(send("extension", extending)));
+        assert!(futures::poll!(&mut first).is_pending());
+        settle.send(()).unwrap();
+        let mut second = Box::pin(once.run(send("settlement", settling)));
+        assert!(futures::poll!(&mut second).is_pending());
+        assert!(sent.lock().unwrap().is_empty());
+        extend.send(()).unwrap();
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(*sent.lock().unwrap(), ["extension", "settlement"]);
+        // Beside a settlement, and after it, none is sent.
+        let unsent = || async { panic!("an extension after the settlement") };
+        once.beside(unsent()).await.unwrap();
+        let once = Once::default();
+        let (_settle, settling) = tokio::sync::oneshot::channel();
+        let mut settlement = Box::pin(once.run(send("settlement", settling)));
+        assert!(futures::poll!(&mut settlement).is_pending());
+        once.beside(unsent()).await.unwrap();
     }
 
     /// A violation ends the wait for its own subject, whether it came before the wait or

@@ -5,8 +5,10 @@ use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 
 use super::Lane;
-use super::cause::{Entry, Input, Whole};
+use super::cause::{Entry, Whole};
+use super::input::Stored;
 use super::out::{Asked, Out, Watched, Woken};
+use super::record::Record;
 use crate::hub::{Answer, Hub, HubError, Result, Revision};
 
 /// One thing that came.
@@ -120,31 +122,37 @@ impl Lane {
                     continue;
                 }
             };
-            let reply = match &came {
-                Came::Answer(asked, Answer::Reply(m)) => {
-                    let id = asked.request.id.as_deref().unwrap_or_default();
-                    let input = Input::keep(&*self.hub, self.input(id), m.to_json()).await?;
-                    Some(Whole {
-                        input,
-                        place: m.place.clone(),
-                        at: m.accepted_at(),
-                    })
-                }
-                _ => None,
-            };
+            let (mut reply, mut stored) = (None, None);
+            if let Came::Answer(asked, Answer::Reply(m)) = &came {
+                // Beside a step, which can close the lane meanwhile.
+                let wanted = |r: &Record| r.out.asks.iter().any(|a| a.number == asked.number);
+                let Some(kept) = self.store(m.to_json(), wanted).await? else {
+                    continue;
+                };
+                reply = Some(Whole {
+                    input: kept.input.clone(),
+                    place: m.place.clone(),
+                    at: m.accepted_at(),
+                });
+                stored = Some(kept);
+            }
+            let now = self.hub.clock().now();
             let appended = self.write(false, |r| {
                 let entry = entry(&mut r.out, &came, &reply);
                 let found = entry.is_some();
-                if let (true, Came::Answer(asked, Answer::NoAnswer { id })) = (found, &came) {
-                    // A stop can have left the reply's document, and no entry of it.
-                    r.out.discard(self.input(id), asked.until);
+                if let Some(stored) = &stored {
+                    stored.settle(r, found, now);
                 }
                 entry.into_iter().for_each(|e| r.push(e));
                 found
             });
-            if appended.await? {
+            let appended = appended.await?;
+            stored.into_iter().for_each(Stored::settled);
+            if appended {
                 return Ok(());
             }
+            // What it stored in vain.
+            self.sweep().await?;
         }
     }
 

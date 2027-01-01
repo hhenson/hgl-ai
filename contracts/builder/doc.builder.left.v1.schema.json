@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. Value of doc.builder.left.<host>, the builder's inventory of places left behind on that host (#7349). The builder publishes the list before measuring sizes and updates it after the walk. No v2 source.",
+  "type": "object",
+  "required": ["host", "owner", "looked_at", "count", "size_bytes", "unmeasured", "oldest", "reasons", "places"],
+  "properties": {
+    "host": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,23}$"},
+    "owner": {"type": "integer", "description": "Epoch of the builder start that wrote this inventory."},
+    "looked_at": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$", "description": "UTC time of this report."},
+    "count": {"type": "integer", "minimum": 0, "description": "Number of places."},
+    "size_bytes": {"type": "integer", "minimum": 0, "description": "Sum of the known sizes in bytes."},
+    "unmeasured": {"type": "integer", "minimum": 0, "description": "Number of places with null size_bytes."},
+    "oldest": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "The first place's since, or null for an empty list."
+    },
+    "reasons": {
+      "type": "object",
+      "description": "Number of places by reason.",
+      "additionalProperties": {"type": "integer", "minimum": 1}
+    },
+    "places": {
+      "description": "One row per task place, sorted by since and then place. Unknown dates sort last.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["place", "repo", "issue", "reason", "since", "created_at", "life", "size_bytes", "in_use"],
+        "properties": {
+          "place": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,23}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}$"},
+          "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"},
+          "issue": {"type": "integer", "minimum": 1},
+          "reason": {"type": "string", "minLength": 1},
+          "since": {
+            "type": ["string", "null"],
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC time of the recorded end, else the task's closure, else created_at with its fallback. Null when all are unknown."
+          },
+          "created_at": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$", "description": "Earliest creation time that tree reports for the place's trees. For a partial tree without a usable record, tree reports the directory's modification time, so the place can be older."},
+          "life": {"type": ["integer", "null"], "minimum": 0, "description": "Tree's life number, null when unknown."},
+          "size_bytes": {"type": ["integer", "null"], "minimum": 0, "description": "File bytes across the place's trees, counting hard links once. Null when unmeasured."},
+          "measured_at": {"type": ["string", "null"], "pattern": "^[0-9]{8}T[0-9]{6}Z$", "description": "Start of the inventory refresh that made the last measurement attempt, null before the first. The walk of this place can start much later."},
+          "in_use": {"type": "boolean", "description": "At least one tree had a user at the last look."},
+          "trees": {"type": "array", "items": {"type": "string"}, "description": "Tree keys followed by a space and their creation time."},
+          "opening": {"type": ["string", "null"], "description": "Last recorded opening ID, null when none applies."},
+          "ask": {"type": ["string", "null"], "description": "Prefix for removal requests for this listing, null when held."},
+          "hold": {"type": ["string", "null"], "description": "Reason to withhold removal, null when there is none."}
+        }
+      }
+    }
+  }
+}
