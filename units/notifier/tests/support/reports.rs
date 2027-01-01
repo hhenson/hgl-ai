@@ -452,6 +452,32 @@ async fn two_reports_at_once_are_both_kept() {
     assert_eq!(seqs, [1, 2]);
 }
 
+/// A host that its drain has stopped, with a seat held.
+fn draining_host() -> Value {
+    json!({
+        "host": "build-1",
+        "boot": "20261218T040000Z",
+        "bridge": {
+            "id": "b1",
+            "pid": 123,
+            "upgrading": false,
+            "draining_since": "20261218T150000Z"
+        },
+        "drain": { "hold": 6, "boot": "20261218T040000Z", "outcome": "stopped" },
+        "seats": [
+            {
+                "seat": "w3",
+                "role": "implementor",
+                "runtime": "codex",
+                "family": "gpt",
+                "model": "gpt-6.1-sol",
+                "held": { "id": 6, "reason": "kernel update", "queued": 1, "rules": 52 }
+            }
+        ],
+        "folded": { "place": 202, "id": "evt-5" }
+    })
+}
+
 #[tokio::test]
 async fn report_list_appends_tasks_paused_hosts_holds_and_yesterdays_landings() {
     let fleet = Fleet::new(&[]).await;
@@ -516,28 +542,6 @@ async fn report_list_appends_tasks_paused_hosts_holds_and_yesterdays_landings() 
         "power": { "state": "sleeping", "since": 1000, "grace_until": 2000 },
         "folded": { "place": 201, "id": "evt-4" }
     });
-    let draining = json!({
-        "host": "build-1",
-        "boot": "20261218T040000Z",
-        "bridge": {
-            "id": "b1",
-            "pid": 123,
-            "upgrading": false,
-            "draining_since": "20261218T150000Z"
-        },
-        "drain": { "hold": 6, "boot": "20261218T040000Z", "outcome": "stopped" },
-        "seats": [
-            {
-                "seat": "w3",
-                "role": "implementor",
-                "runtime": "codex",
-                "family": "gpt",
-                "model": "gpt-6.1-sol",
-                "held": { "id": 6, "reason": "kernel update", "queued": 1, "rules": 52 }
-            }
-        ],
-        "folded": { "place": 202, "id": "evt-5" }
-    });
     let stale_drain = json!({
         "host": "old-boot",
         "boot": "20261218T080000Z",
@@ -576,7 +580,7 @@ async fn report_list_appends_tasks_paused_hosts_holds_and_yesterdays_landings() 
     });
     fleet.state("doc.state.host.host-a", awake).await;
     fleet.state("doc.state.host.host-b", sleeping).await;
-    fleet.state("doc.state.host.build-1", draining).await;
+    fleet.state("doc.state.host.build-1", draining_host()).await;
     fleet.state("doc.state.host.old-boot", stale_drain).await;
     fleet.state("doc.state.host.resumed", cancelled).await;
     fleet.state("doc.state.host.rebooted", rebooted).await;
@@ -745,6 +749,38 @@ async fn report_list_appends_tasks_paused_hosts_holds_and_yesterdays_landings() 
     let later = report::list(&hub, &cmd).await.unwrap();
     assert!(!later.text.contains("hold #8"), "{}", later.text);
     assert!(later.text.contains("hold #7"), "{}", later.text);
+}
+
+/// State writes v1 or v2 under the same key. The trees of each example are refused by the other.
+#[tokio::test]
+async fn report_list_shows_a_paused_host_the_same_from_v1_and_v2() {
+    let fleet = Fleet::new(&[]).await;
+    let hub = fleet.notifier();
+    let _up = fleet.start().await;
+    report::post(&hub, "seat-a", "Status.").await.unwrap();
+    let cmd = report::parse(&["list"], None).unwrap();
+
+    let (v1, v2) = ("doc.state.host.v1", "doc.state.host.v2");
+    for (id, other) in [(v1, v2), (v2, v1)] {
+        let path = format!("state/{id}.examples/ok/from-bridge-host.json");
+        let mut host: Value = serde_json::from_str(&CONTRACTS[&path]).unwrap();
+        // The host stays the example's, as its trees' keys name it.
+        let paused = draining_host();
+        for field in ["boot", "bridge", "drain", "seats"] {
+            host[field] = paused[field].clone();
+        }
+        host["power"] = json!({ "state": "sleeping", "since": 1000, "grace_until": 2000 });
+        assert!(schema::accepts(id, &host), "{host}");
+        assert!(!schema::accepts(other, &host), "{host}");
+        fleet.state("doc.state.host.host-a", host).await;
+
+        let text = report::list(&hub, &cmd).await.unwrap().text;
+        let paused = "--- paused hosts and holds ---\n\
+                      host host-a: sleeping; draining since 20261218T150000Z; \
+                      drained (hold #6); seat w3 held #6: kernel update\n\
+                      --- yesterday's landings";
+        assert!(text.contains(paused), "{id}: {text}");
+    }
 }
 
 #[tokio::test]

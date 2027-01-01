@@ -102,7 +102,31 @@ impl Job {
     }
 }
 
+impl Position {
+    /// Whether this is the same admission, on the same commits.
+    fn is_of(&self, m: &Admission) -> bool {
+        self.member.request == m.request
+            && self.member.visit == m.visit
+            && self.member.staged == m.staged
+            && self.member.targets == m.targets
+    }
+}
+
 impl Book {
+    /// The rows that are of these members, up to the first one that is not.
+    pub fn prefix(&self, members: &[Admission]) -> impl Iterator<Item = &Position> {
+        let pairs = self.rows.iter().zip(members);
+        pairs
+            .take_while(|(row, m)| row.is_of(m))
+            .map(|(row, _)| row)
+    }
+
+    /// The compile requests of all rows.
+    pub fn ids(&self) -> std::collections::BTreeSet<String> {
+        let jobs = self.rows.iter().flat_map(|row| &row.jobs);
+        jobs.map(|job| job.id.clone()).collect()
+    }
+
     pub fn running(&self) -> usize {
         self.rows
             .iter()
@@ -155,10 +179,7 @@ impl Book {
             .enumerate()
             .take_while(|(i, (row, m))| {
                 let base = &members[if *i < front { 0 } else { front }].staged.main;
-                row.member.request == m.request
-                    && row.member.visit == m.visit
-                    && row.member.staged == m.staged
-                    && row.member.targets == m.targets
+                row.is_of(m)
                     && (row.jobs.is_empty()
                         || !m.targets.is_empty()
                         || row

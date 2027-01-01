@@ -1,5 +1,5 @@
 //! The v3 watcher unit (`units/watcher/`): looks for what is stuck and publishes
-//! `evt.watcher.stall.v2`.
+//! `evt.watcher.stall`.
 
 pub mod checks;
 pub mod command;
@@ -12,6 +12,7 @@ pub mod rules;
 pub mod schema;
 pub mod service;
 pub mod stall;
+mod turns;
 pub mod way;
 
 pub use service::{check_once, read_doc, start};
