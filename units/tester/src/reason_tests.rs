@@ -634,6 +634,10 @@ fn a_shortened_message_tells_what_it_still_shows() {
 /// hgl-ai#8089: a passed case with its time is left out like one without.
 #[test]
 fn a_passed_case_with_its_time_is_not_among_the_last_lines() {
-    let told = told("test a ... ok\ntest b ... ok <1.234s>\nkilled\n");
-    assert!(told.starts_with("killed\n[no reason found;"), "{told}");
+    let told = told("error[E1]: a\ntest a ... ok\ntest b ... ok <1.234s>\nend\n");
+    assert!(
+        told.starts_with("error[E1]: a\n[the last lines]\nend\n[reasons 1,"),
+        "{told}"
+    );
+    assert!(told.contains("left out: passed lines 2,"), "{told}");
 }
