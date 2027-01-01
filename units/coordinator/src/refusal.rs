@@ -484,7 +484,10 @@ impl Refusals {
             .faults(now, None)
             .into_iter()
             .rfind(|(r, _)| r.issue.is_none_or(|n| n == issue))?;
-        let base = newest.main.clone().filter(|_| fault == Fault::Conflict)?;
+        if fault != Fault::Conflict || newest.blocking_member.is_some() {
+            return None;
+        }
+        let base = newest.main.clone()?;
         Some(Conflicted {
             pr: now.pr,
             head: now.head.clone(),

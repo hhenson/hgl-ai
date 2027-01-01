@@ -26,12 +26,15 @@ Contradictory answers still go to the controller. A refusal that comes
 before its PR's task is known is kept with the PR until then.
 
 With `blocking_member`, `lander.group_conflict.REPO` applies on each look.
-The default `wait` parks the head and names the blocking PR. Its landing,
-closure, removal or replacement releases the wait. A later missing batch
-line for the same entry also prompts a fresh ask. The land retry checks
-the queue even without an event. Health warns if the wait outlives the
-entry. Only a fresh conflict with main goes back. Set `turn` to send the
-member conflict back immediately.
+The default `wait` keeps all member-only refusals from starting a turn.
+The latest refusal names the blocking PR to wait for. Its landing, closure,
+removal or replacement releases the wait. A later missing batch line for
+the same entry also prompts a fresh ask. The coordinator keeps release
+evidence by repository and PR even before it knows the waiting PR's task.
+The land retry checks the queue even without an event. Health warns if
+the wait outlives the entry. Set `turn` to send the member conflict back
+immediately. The note names the blocking PR. Only a conflict with main
+instructs an author to merge main, including on an operator assignment.
 
 A failed gate can have its fault elsewhere: in `main`, in a host, or in another
 change of a shared train. One more Ready at the same head says so, if its EVT

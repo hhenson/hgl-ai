@@ -1203,6 +1203,15 @@ async fn a_live_rule_can_send_the_waiting_head_back() {
         give(&ctx, &changed(if repo == "demo" { 45 } else { 44 })).await;
         assert_eq!(all(&p, "note.sendback").len(), usize::from(repo == "demo"));
     }
+    let note = &all(&p, "note.sendback")[0].body;
+    assert!(
+        note["text"]
+            .as_str()
+            .unwrap()
+            .contains("demo#41 in the landing group")
+    );
+    assert!(note.get("conflict").is_none());
+    assert!(!note["text"].as_str().unwrap().contains(MAIN));
     assert_eq!(asked(&p).len(), 1);
     keeps_contracts(&mut p, &unit);
 }
@@ -1237,4 +1246,82 @@ async fn two_waiters_resume_on_the_same_removal() {
     assert_eq!(resumed, [40, 41]);
     assert!(all(&p, "note.sendback").is_empty());
     keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn staged_member_refusals_wait_only_for_the_latest_admission() {
+    for release in ["older", "other", "missing", "closed"] {
+        let (mut p, unit, ctx) = prepared().await;
+        let _answering = p.answer_requests(&unit).await;
+        queue(&p, Some(&member_ask())).await;
+        for (seq, request) in [(8, "first"), (9, "second")] {
+            let mut ask = status(seq, MAIN);
+            ask.env.id = request.into();
+            give(&ctx, &conflict(seq, &ask)).await;
+        }
+        // The blocker still has the exact queue entry. Its departure
+        // reaches the coordinator before the waiting PR has an owner.
+        let seq = if release == "older" { 7 } else { 10 };
+        let mut event = if release == "closed" {
+            let mut m = pr(seq, "merged", NEXT, None);
+            m.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
+            m
+        } else {
+            let mut m = names(
+                waiting(seq),
+                if release == "other" {
+                    "previous"
+                } else {
+                    "member"
+                },
+            );
+            m.body["pr"] = json!(41);
+            m.body["head"] = json!(NEXT);
+            m
+        };
+        event.env.about = member_ask().env.about;
+        event.env.about.as_mut().unwrap().issue = None;
+        give(&ctx, &event).await;
+        for m in [
+            pr(5, "opened-with-files", HEAD, Some(12)),
+            pr(6, "read", HEAD, None),
+            ready(11, HEAD, Some(40)),
+            changed(12),
+        ] {
+            give(&ctx, &m).await;
+        }
+        assert!(all(&p, "note.sendback").is_empty(), "{release}");
+        let released = matches!(release, "closed" | "missing");
+        assert_eq!(asked(&p).len(), usize::from(released), "{release}");
+        assert_eq!(
+            decisions(&p, "park")
+                .iter()
+                .filter(|m| m.body["rule"] == "group-conflict")
+                .count(),
+            usize::from(!released),
+            "{release}"
+        );
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn operator_assign_never_treats_a_member_as_main() {
+    use crate::step::{assign, request, set_aside, take};
+    for renewed in [false, true] {
+        let (mut p, unit, ctx, _a) = waits_for_member().await;
+        if renewed {
+            queue(&p, None).await;
+            give(&ctx, &changed(44)).await;
+            assert_eq!(asked(&p).len(), 2);
+            queue(&p, asked(&p).last()).await;
+            give(&ctx, &re(&p, status(45, MAIN))).await;
+        }
+        let mut ask = request("ov-member", 12, assign());
+        ask.body["item"]["repo"] = json!("demo");
+        set_aside(take(&ctx, &ask).await);
+        assert_eq!(all(&p, "note.assign").len(), 1);
+        assert!(all(&p, "note.sendback").is_empty());
+        keeps_contracts(&mut p, &unit);
+    }
 }

@@ -2520,8 +2520,6 @@ async fn an_invalid_stall_is_never_owed() {
 /// of owed events, and on none where the ledger cannot be read.
 #[tokio::test]
 async fn incomplete_reader_check_preserves_other_stalls() {
-    use hgl_ai_watcher::readers::Placements;
-
     let (mem, clock) = MemoryHub::scripted();
     clock.set(t("20261220T120000Z"));
     let hub = mem.connect("watcher");
@@ -2539,10 +2537,6 @@ async fn incomplete_reader_check_preserves_other_stalls() {
             .iter()
             .any(|c| c.name == "reader-placements" && c.level == hgl_ai_kit::Level::Fail)
     );
-    let checks = service::health_checks_with_placements(&hub, None).await;
-    assert!(checks.iter().any(|c| c.name == "reader-placements"
-        && c.level == hgl_ai_kit::Level::Warn
-        && c.detail.contains("inventory is unavailable")));
     let err = cmd::run_check(&hub).await.unwrap_err();
     let result = err.downcast_ref::<command::WithValue>().unwrap();
     assert_eq!(result.value["stalls"], json!([]));
@@ -2550,18 +2544,120 @@ async fn incomplete_reader_check_preserves_other_stalls() {
     assert!(!result.text.contains("fleet healthy"));
 
     write_heartbeat(&mem.connect("scheduler"), "20261220T115500Z").await;
-    let placements = Placements::from([(
-        "host-a".into(),
-        BTreeMap::from([("state".into(), "state".into())]),
-    )]);
-    let err = cmd::run_check_with_placements(&hub, &placements)
+    let rules = mem.connect("rules");
+    let mut doc = rules.doc_get("doc.rules.rules").await.unwrap().unwrap();
+    doc.value["watcher"] = json!({"placements": {"host-a": {"state": "state"}}});
+    rules
+        .doc_update("doc.rules.rules", doc.value, doc.revision)
         .await
-        .unwrap_err();
+        .unwrap();
+    let err = cmd::run_check(&hub).await.unwrap_err();
     let result = err.downcast_ref::<command::WithValue>().unwrap();
     assert!(result.error.to_string().contains("state~state"));
     assert_eq!(result.value["stalls"][0]["kind"], "scheduler_stale");
     assert!(result.text.contains("scheduler heartbeat stale"));
     assert!(hub.doc_get(LEDGER_KEY).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn placement_entries_override_and_fall_back_individually() {
+    let (mem, _) = MemoryHub::scripted();
+    let watcher = mem.connect("watcher");
+    let rules = mem.connect("rules");
+    let fallback = BTreeMap::from([
+        (
+            "host-a".into(),
+            BTreeMap::from([
+                ("builder".into(), "builder.old".into()),
+                ("state".into(), "state".into()),
+            ]),
+        ),
+        (
+            "host-b".into(),
+            BTreeMap::from([("builder".into(), "builder.host-b".into())]),
+        ),
+    ]);
+    let rev = rules
+        .doc_create("doc.rules.rules", json!({}))
+        .await
+        .unwrap();
+    let current = || async {
+        service::check_once_with_placements(&watcher, &fallback)
+            .await
+            .unwrap()
+            .1
+            .rules
+            .watcher
+            .placements
+    };
+    assert_eq!(current().await, fallback);
+    let rev = rules
+        .doc_update(
+            "doc.rules.rules",
+            json!({"watcher": {
+                "placements": {"host-a": {"builder": "builder.new"}}
+            }}),
+            rev,
+        )
+        .await
+        .unwrap();
+    let mut expected = fallback.clone();
+    expected
+        .get_mut("host-a")
+        .unwrap()
+        .insert("builder".into(), "builder.new".into());
+    assert_eq!(current().await, expected);
+    rules
+        .doc_update(
+            "doc.rules.rules",
+            json!({"watcher": {"placements": {}}}),
+            rev,
+        )
+        .await
+        .unwrap();
+    assert_eq!(current().await, fallback);
+}
+
+#[tokio::test]
+async fn disk_output_uses_the_current_rules_count() {
+    let (mem, clock) = MemoryHub::scripted();
+    let watcher = mem.connect("watcher");
+    let rules = mem.connect("rules");
+    let mut body = json!({
+        "stall_limits": {"target_budget_gb": 1},
+        "watcher": {"largest": 1}
+    });
+    let rev = rules
+        .doc_create("doc.rules.rules", body.clone())
+        .await
+        .unwrap();
+    mem.connect("state")
+        .doc_create(
+            "doc.state.host.host-a",
+            json!({
+                "host": "host-a", "updated_at": utc_stamp(clock.now()),
+                "folded": {"place": 1, "id": "h1"},
+                "trees": [
+                    {"kind": "main", "key": "host-a=large", "repo": "large", "size_bytes": 4_000_000_000_u64, "build_bytes": 3_000_000_000_u64},
+                    {"kind": "main", "key": "host-a=small", "repo": "small", "size_bytes": 3_000_000_000_u64, "build_bytes": 2_000_000_000_u64}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+
+    let with_override = cmd::run_check(&watcher).await.unwrap().text;
+    assert!(with_override.contains("host-a=large"));
+    assert!(!with_override.contains("host-a=small"));
+
+    body.as_object_mut().unwrap().remove("watcher");
+    rules
+        .doc_update("doc.rules.rules", body, rev)
+        .await
+        .unwrap();
+    let with_default = cmd::run_check(&watcher).await.unwrap().text;
+    assert!(with_default.contains("host-a=large"));
+    assert!(with_default.contains("host-a=small"));
 }
 
 #[tokio::test]

@@ -460,10 +460,14 @@ async fn text(
     }
     // The newest answer describes the head best.
     for (r, fault) in faults.iter().rev() {
-        let onto = r.main.as_deref().unwrap_or("main");
-        let what = match fault {
-            Fault::Gate => "The gate failed on this head merged onto",
-            Fault::Conflict => "This head has a merge conflict with",
+        let main = r.main.as_deref().unwrap_or("main");
+        let what = match (fault, &r.blocking_member) {
+            (Fault::Gate, _) => format!("The gate failed on this head merged onto {main}"),
+            (Fault::Conflict, Some(member)) => format!(
+                "This head conflicts with {}#{} in the landing group",
+                r.repo, member.pr
+            ),
+            (Fault::Conflict, None) => format!("This head has a merge conflict with {main}"),
         };
         let by = match r.request.as_str() {
             "" => "the forge".to_owned(),
@@ -471,7 +475,7 @@ async fn text(
         };
         items.push(Item {
             seq: r.seq,
-            head: format!("\n{what} {onto} ({by} at EVT {}):\n", r.seq),
+            head: format!("\n{what} ({by} at EVT {}):\n", r.seq),
             // Bounded when it was kept.
             parts: vec![format!("\n{}", quoted(&r.line, usize::MAX))],
         });
@@ -604,7 +608,9 @@ pub(super) async fn correct(
         intent.told_findings = Some(findings.map(|o| o.named.clone()).collect());
         intent.untold = intent.objection.is_some() && !note.architect_shown;
         let mut newest = faults.iter().rev();
-        if let Some((r, _)) = newest.find(|(_, fault)| *fault == Fault::Conflict) {
+        if let Some((r, _)) =
+            newest.find(|(r, fault)| *fault == Fault::Conflict && r.blocking_member.is_none())
+        {
             intent.conflict = r.main.clone();
             let main = entry.0.filter(|_| r.request.is_empty());
             intent.clash = main.map(|(main_at, _)| {
@@ -694,7 +700,7 @@ impl Row {
         };
         let mut found = Vec::new();
         for (r, fault) in self.refusals.faults(&now, main) {
-            if self.routing.group.as_ref().is_some_and(|w| w.at == r.at()) {
+            if r.blocking_member.is_some() && !self.member_turn {
                 continue;
             }
             if newer.is_none_or(|request| r.request == request) && !self.routing.replaced(&now, r) {
@@ -716,11 +722,11 @@ impl Row {
     fn clash(&self, main: Option<(At, &str)>) -> Option<Refusal> {
         let (_, main) = main?;
         let (now, at) = self.review.unmergeable()?;
-        // A gate that failed later ran on a clean merge.
+        // A later failed gate or prefix conflict proves a clean merge with main.
         let later = self.refusals.faults(&now, None);
         let merged = later
             .iter()
-            .any(|(r, f)| *f == Fault::Gate && r.at().newer(&at));
+            .any(|(r, f)| (*f == Fault::Gate || r.blocking_member.is_some()) && r.at().newer(&at));
         (!merged).then(|| Refusal::by_forge(&self.task, &now, at, main))
     }
 

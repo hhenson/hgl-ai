@@ -1303,7 +1303,8 @@ impl Handling<'_> {
             return Ok(ControlFlow::Break(None));
         }
         let newer = newer.as_deref();
-        let group = boxed(|| group::current(hub, &j.row, &rules_doc.value, newer)).await?;
+        j.row.member_turn = rules_doc.value["lander"]["group_conflict"][&task.repo] == "turn";
+        let group = boxed(|| group::current(hub, &j.row, newer)).await?;
         if j.row.routing.group != group {
             j.row.routing.group = group.clone();
             rev = j.save(hub, Some(rev)).await?;

@@ -383,6 +383,9 @@ struct Row {
     // back by itself. Set for each route, and never saved.
     #[serde(skip)]
     forge_conflicts: bool,
+    // Live policy for all member-only refusals, including staged asks.
+    #[serde(skip)]
+    member_turn: bool,
     // When the record that this row was read from was saved. It tells of a place
     // with no EVT whether it can be of today's.
     #[serde(skip)]

@@ -2,6 +2,52 @@
 use super::*;
 use crate::{lander::What, refusal::Member};
 
+// A release can precede the waiting PR's first proved owner. Keep it
+// independently of the task pool, also across replay and queue lag.
+#[derive(Default, Serialize, Deserialize)]
+struct Releases {
+    closed: Option<At>,
+    landed: BTreeSet<String>,
+    // A return to the group can reuse the entry. Only a later missing
+    // batch line (or an end of the entry) releases a new refusal.
+    entries: BTreeMap<String, At>,
+}
+
+impl Releases {
+    fn key(repo: &str, pr: u64) -> Result<String> {
+        Ok(format!("doc.coordinator.group.{}.{pr}", token(repo)?))
+    }
+
+    fn releases(&self, wait: &Wait) -> bool {
+        let m = &wait.member;
+        self.landed.contains(&m.head)
+            || self.closed.is_some_and(|at| at.newer(&wait.at))
+            || self
+                .entries
+                .get(&format!("{}:{}", m.head, m.request))
+                .is_some_and(|at| at.newer(&wait.at))
+    }
+
+    fn record(&mut self, head: Option<&str>, request: Option<&str>, at: At) -> bool {
+        match (head, request) {
+            (Some(head), None) => self.landed.insert(head.into()),
+            (Some(head), Some(request)) => {
+                let latest = self.entries.entry(format!("{head}:{request}")).or_default();
+                if !at.newer(latest) {
+                    return false;
+                }
+                *latest = at;
+                true
+            }
+            (None, _) if self.closed.is_none_or(|old| at.newer(&old)) => {
+                self.closed = Some(at);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Wait {
     pub at: At,
@@ -13,7 +59,13 @@ impl Wait {
     async fn gone(&self, hub: &dyn Hub, task: &Task) -> Result<bool> {
         let m = &self.member;
         let entry = landing::listed(hub, task, m.pr, &m.head).await?;
-        Ok(entry.is_none_or(|e| e.request != m.request))
+        if entry.is_none_or(|e| e.request != m.request) {
+            return Ok(true);
+        }
+        let key = Releases::key(&task.repo, m.pr)?;
+        Ok(crate::evidence::recover::<Releases>(hub, &key)
+            .await?
+            .is_some_and(|(events, _)| events.releases(self)))
     }
 
     pub(super) async fn park(
@@ -38,7 +90,6 @@ impl Wait {
 pub(super) async fn current(
     hub: &dyn Hub,
     row: &Row,
-    rules: &Value,
     newer: Option<&str>,
 ) -> Result<Option<Box<Wait>>> {
     let task = &row.task;
@@ -51,10 +102,7 @@ pub(super) async fn current(
     let Some(member) = r.blocking_member.as_deref() else {
         return Ok(None);
     };
-    if newer.is_some_and(|id| id != r.request)
-        || row.routing.replaced(&now, r)
-        || rules["lander"]["group_conflict"][&task.repo] == "turn"
-    {
+    if newer.is_some_and(|id| id != r.request) || row.routing.replaced(&now, r) || row.member_turn {
         return Ok(None);
     }
     let at = r.at();
@@ -119,40 +167,29 @@ impl Handling<'_> {
             }
             _ => return Ok(()),
         };
-        let Some((rows, _)) = self.reading.rows(hub).await? else {
-            return Ok(());
+        let Some(pr) = pr else { return Ok(()) };
+        let key = Releases::key(repo, pr)?;
+        let (mut events, rev) = match crate::evidence::recover::<Releases>(hub, &key).await? {
+            Some((saved, rev)) => (saved, Some(rev)),
+            None => (Releases::default(), None),
         };
-        let at = At::read(hub, m).await?;
-        let matches = |w: &Wait| {
-            let b = &w.member;
-            Some(b.pr) == pr
-                && head.is_none_or(|h| h == b.head)
-                && request.is_none_or(|id| id == b.request)
-                && (m.env.kind == "evt.lander.landed" || at.newer(&w.at))
-        };
-        for row in rows {
-            if row.task.repo != *repo || !row.routing.group.as_deref().is_some_and(matches) {
-                continue;
-            }
-            let task = &row.task;
-            let (mut j, rev) = Journal::load(
-                hub,
-                &self.reading,
-                task,
-                None,
-                self.tuning.get().history_reads,
-            )
-            .await?;
-            let Some(w) = j.row.routing.group.as_deref_mut().filter(|w| matches(w)) else {
-                continue;
-            };
-            if !w.released {
-                w.released = true;
-                j.save(hub, rev).await?;
-            }
-            // A landing routes the repository after freeing the member's seats.
-            if m.env.kind != "evt.lander.landed" {
-                boxed(|| self.route(hub, task, m.place.seq)).await?;
+        if events.record(head, request, At::read(hub, m).await?) {
+            crate::evidence::save(hub, &key, rev, serde_json::to_value(&events)?).await?;
+        }
+        // Landings route the repository after freeing the member's seats.
+        // Other releases must wake every waiter, even on redelivery after
+        // a cut between saving the evidence and routing the last task.
+        if m.env.kind != "evt.lander.landed"
+            && let Some((rows, _)) = self.reading.rows(hub).await?
+        {
+            for row in rows {
+                if row.task.repo == *repo
+                    && let Some(w) = &row.routing.group
+                    && w.member.pr == pr
+                    && events.releases(w)
+                {
+                    boxed(|| self.route(hub, &row.task, m.place.seq)).await?;
+                }
             }
         }
         Ok(())
