@@ -50,7 +50,12 @@ struct State {
 struct Given {
     at: At,
     name: String,
-    doc: Result<Option<Doc>>,
+    change: Change,
+}
+
+enum Change {
+    Key(bool),
+    Document(Result<Option<Doc>>),
 }
 
 /// How a pull ended.
@@ -69,6 +74,8 @@ enum End {
 #[async_trait]
 trait Bucket: Send {
     async fn state(&mut self) -> Result<State>;
+    /// Distinct subjects under the filter, including deletion markers.
+    async fn count(&mut self) -> Result<u64>;
     /// Make a new reader, of each message from a sequence on, or of the last of each key.
     /// How many it is to give, as the hub counted them in its store.
     async fn open(&mut self, from: Option<u64>) -> Result<u64>;
@@ -89,6 +96,8 @@ struct Following<B> {
     seen: Option<State>,
     /// The last message given: all under the prefix before it was given too, or replaced.
     given: Option<At>,
+    /// An initial fill found no subject. There is no anchor to follow yet.
+    empty: bool,
     /// The key of the last message given.
     last_key: String,
     /// Keys whose missing anchor still needs a later message, across interrupted reads.
@@ -98,10 +107,16 @@ struct Following<B> {
 }
 
 /// A held set of the documents of `unit` whose keys begin with `under`.
-pub(super) fn source(conn: Arc<Conn>, unit: &str, under: &str) -> impl Source + 'static {
+pub(super) fn source(
+    conn: Arc<Conn>,
+    unit: &str,
+    under: &str,
+    keys_only: bool,
+) -> impl Source + 'static {
     let bucket = bucket(unit);
     Following::new(Kept {
         conn,
+        keys_only,
         of: format!("doc.{unit}."),
         stream: format!("KV_{bucket}"),
         stem: format!("$KV.{bucket}."),
@@ -117,6 +132,7 @@ impl<B: Bucket> Following<B> {
             life: None,
             seen: None,
             given: None,
+            empty: false,
             last_key: String::new(),
             owed: HashSet::new(),
             keys: HashSet::new(),
@@ -127,6 +143,7 @@ impl<B: Bucket> Following<B> {
     fn forget(&mut self, copy: &mut HeldCopy) {
         *copy = HeldCopy::default();
         self.given = None;
+        self.empty = false;
         self.last_key.clear();
         self.owed.clear();
         self.keys.clear();
@@ -135,7 +152,10 @@ impl<B: Bucket> Following<B> {
     /// Into the copy as it comes: a read that ends early, or is dropped, is gone on with.
     fn take(&mut self, given: impl IntoIterator<Item = Given>, copy: &mut HeldCopy) {
         for g in given {
-            copy.set(&g.name, g.doc);
+            match g.change {
+                Change::Key(live) => copy.set_key(&g.name, live),
+                Change::Document(doc) => copy.set(&g.name, doc),
+            }
             self.given = Some(g.at);
             self.owed.remove(&g.name);
             self.last_key.clone_from(&g.name);
@@ -147,10 +167,15 @@ impl<B: Bucket> Following<B> {
     /// else whether the bucket is as `state` says, which is then the copy's own state. `state`
     /// was asked before the read, and is asked again after it.
     async fn read(&mut self, state: &mut State, copy: &mut HeldCopy) -> Result<Option<bool>> {
-        // Counted before the read, which so knows each key that is counted.
-        let counted = self.bucket.open(None).await?;
         let Some(anchor) = self.given else {
-            if counted == 0 {
+            // A filled empty prefix needs no reader after an unrelated write, even
+            // when concurrent writes kept us from remembering a stable state.
+            if self.empty && self.bucket.count().await? == 0 {
+                return self.still(state, copy).await;
+            }
+            let counted = self.bucket.open(None).await?;
+            self.empty = counted == 0;
+            if self.empty {
                 return self.still(state, copy).await;
             }
             let mut read = 0;
@@ -165,6 +190,8 @@ impl<B: Bucket> Following<B> {
             // One replaced before it was given ends such a read too, so the next goes on.
             return Ok(None);
         };
+        // Count before following so the read includes each subject counted.
+        let counted = self.bucket.count().await?;
         let knew = self.keys.len() as u64;
         let Some(all_due) = self.follow(anchor, copy).await? else {
             return Ok(None);
@@ -297,13 +324,9 @@ impl<B: Bucket> Source for Following<B> {
     }
 }
 
-/// How often the connection was made. It is counted before the new one carries anything.
-fn connects(conn: &Conn) -> u64 {
-    conn.client.statistics().connects.load(Ordering::SeqCst)
-}
-
 /// The bucket on the hub.
 struct Kept {
+    keys_only: bool,
     conn: Arc<Conn>,
     /// `doc.<unit>.`, `KV_<bucket>`, `$KV.<bucket>.` and the filter under it.
     of: String,
@@ -335,6 +358,38 @@ impl Bucket for Kept {
         Err(self.unended("the connection does not last"))
     }
 
+    async fn count(&mut self) -> Result<u64> {
+        use jetstream::response::Response;
+
+        // The filtered total covers all pages. Ask beyond the names so even a page of
+        // 100,000 long subjects need not fit on the wire. Leave room for offset + limit.
+        #[derive(serde::Deserialize)]
+        struct Count {
+            total: u64,
+        }
+        let api = format!("STREAM.INFO.{}", self.stream);
+        let subject = format!("{API_PREFIX}.{api}");
+        let request = serde_json::json!({
+            "subjects_filter": self.filter,
+            "offset": i64::MAX / 2,
+        });
+        self.conn
+            .guarded(&subject, async {
+                let what = format!("counting {}", self.filter);
+                let response: Response<Count> = self
+                    .conn
+                    .js
+                    .request(api, &request)
+                    .await
+                    .map_err(|e| self.conn.failed(&what, e))?;
+                match response {
+                    Response::Ok(count) => Ok(count.total),
+                    Response::Err { error } => Err(self.conn.failed(&what, error)),
+                }
+            })
+            .await
+    }
+
     async fn open(&mut self, from: Option<u64>) -> Result<u64> {
         let config = pull::Config {
             deliver_policy: match from {
@@ -342,6 +397,7 @@ impl Bucket for Kept {
                 Some(start_sequence) => DeliverPolicy::ByStartSequence { start_sequence },
             },
             filter_subject: self.filter.clone(),
+            headers_only: self.keys_only,
             ..Default::default()
         };
         let reader = self.conn.open(&self.stream, config).await?;
@@ -376,9 +432,14 @@ impl Bucket for Kept {
                 let key = m.subject.as_str().strip_prefix(stem).unwrap_or_default();
                 let name = format!("{}{key}", self.of);
                 // Each marker is a deletion, as `doc_get` reads it.
-                let doc = is_put(m.headers.as_ref()).then(|| doc_of(&name, &m.payload, at.0, at.1));
-                let doc = doc.transpose();
-                given.push(Given { at, name, doc });
+                let live = is_put(m.headers.as_ref());
+                let change = if self.keys_only {
+                    Change::Key(live)
+                } else {
+                    let doc = live.then(|| doc_of(&name, &m.payload, at.0, at.1));
+                    Change::Document(doc.transpose())
+                };
+                given.push(Given { at, name, change });
             }
             Ok(given)
         });
@@ -544,6 +605,17 @@ mod tests {
             }))
         }
 
+        async fn count(&mut self) -> Result<u64> {
+            Ok(self.on(|s| {
+                s.call();
+                s.messages
+                    .values()
+                    .map(|m| &m.1)
+                    .collect::<HashSet<_>>()
+                    .len() as u64
+            }))
+        }
+
         async fn open(&mut self, from: Option<u64>) -> Result<u64> {
             Ok(self.on(|s| {
                 s.call();
@@ -598,7 +670,7 @@ mod tests {
                     given.push(Given {
                         at: (at, time(written)),
                         name,
-                        doc: if bad { Err(self::bad()) } else { Ok(doc) },
+                        change: Change::Document(if bad { Err(self::bad()) } else { Ok(doc) }),
                     });
                 }
                 let mut got = Vec::new();

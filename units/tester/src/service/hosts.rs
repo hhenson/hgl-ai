@@ -90,9 +90,10 @@ impl Worker {
                     None => {
                         let runs = match &saved {
                             Some(runs) => runs,
-                            None => saved.insert(records(h).await.unwrap_or_default()),
+                            None => saved.insert(self.history(h).await.unwrap_or_default()),
                         };
-                        runs.iter()
+                        runs.values()
+                            .map(|d| &d.value)
                             .filter(|r| pending(r) && r["host"] == host)
                             .count() as u64
                     }

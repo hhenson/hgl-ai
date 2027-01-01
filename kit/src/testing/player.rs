@@ -1145,6 +1145,15 @@ impl Player {
     /// Ask `unit` a request in the operator's name: `req.<unit>.<name>` with `body`, from
     /// the operator's identity.
     pub fn ask(&mut self, unit: &str, name: &str, body: Value) -> Result<String, String> {
+        self.ask_at(unit, name, body).map(|(id, _)| id)
+    }
+
+    pub(super) fn ask_at(
+        &mut self,
+        unit: &str,
+        name: &str,
+        body: Value,
+    ) -> Result<(String, Place), String> {
         let example = json!({
             "env": {
                 "id": "", "kind": format!("req.{unit}.{name}"), "v": 1,
@@ -1152,7 +1161,7 @@ impl Player {
             },
             "body": body,
         });
-        self.give(&example, false).map(|(id, _)| id)
+        self.give(&example, false)
     }
 
     /// The last reply to the request `id`, if one was sent.

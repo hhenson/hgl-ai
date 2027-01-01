@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000623",
+    "kind": "req.builder.override",
+    "v": 4,
+    "time": "20261231T150000Z",
+    "sender": "operator",
+    "until": "20261231T150500Z",
+    "reply": "_INBOX.operator.623"
+  },
+  "body": {
+    "way": "settle",
+    "item": {
+      "id": "7c2e9a4b6d8f01325476980badcfe13f",
+      "host": "host-a"
+    },
+    "reason": "cap was killed, and no process of the command is left"
+  }
+}

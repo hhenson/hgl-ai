@@ -2,15 +2,21 @@
 use super::*;
 
 const NEXT: &str = "3333333333333333333333333333333333333333";
+// `main` before the landing that is before that of OLD.
+const BEFORE: &str = "8888888888888888888888888888888888888888";
 const PACKED: &str = "20261218-160001-123456";
 const PACKED_RUN: &str = "20261218-170001-123456";
 const NEXT_BUILD: &str = "20261218-180001-123456";
 const EARLIER: &str = "landed-earlier";
 
-async fn land(f: &Fleet, id: &str, version: &str, unit: &str) {
+pub(super) async fn land(f: &Fleet, id: &str, version: &str, unit: &str) {
     let mut m = example("lander/evt.lander.landed.v1.examples/ok/by-rules");
     m["body"]["merge"]["resulting_main"] = json!(version);
     m["body"]["merge"]["merge_commit"] = json!(version);
+    m["body"]["merge"]["previous_main"] = json!(match version {
+        OLD => FIRST_MAIN,
+        _ => BEFORE,
+    });
     m["body"]["units"] = json!([{"unit":unit,"platforms":["linux-x86_64"]}]);
     f.check("evt.lander.landed.v1", &m["body"]);
     let event = Draft::new("evt.lander.landed", m["body"].clone())
@@ -374,6 +380,12 @@ async fn a_late_landing_is_compared_with_an_input_that_was_read_before_it() {
         remove(set, "places");
     })
     .await;
+    let build = "20261218-160000-555555";
+    f.record("release", OLD, build, LANDED_OLD).await;
+    let h = f.hub("deploy");
+    let mut host = h.doc_get(HOST).await.unwrap().unwrap();
+    host.value["units"]["release"]["build"] = json!(build);
+    h.doc_update(HOST, host.value, host.revision).await.unwrap();
     let p = f.tick().await;
     let places = json!(p.places);
     let release = places["landings"]["release"][MAIN].as_u64().unwrap();

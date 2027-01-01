@@ -1,0 +1,9 @@
+{
+  "coordinator": {
+    "follow": {
+      "demo": {
+        "enabled": 1
+      }
+    }
+  }
+}

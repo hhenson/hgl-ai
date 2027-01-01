@@ -742,3 +742,70 @@ async fn restart_leaves_an_existing_state_wake_its_single_offer() {
     assert_eq!(bind_requests(&p).len(), 1);
     assert!(answering.findings().is_empty());
 }
+
+#[tokio::test]
+async fn a_bad_retry_list_leaves_folds_running_and_reopens_on_the_repaired_list() {
+    use futures::FutureExt;
+    let (p, _, ctx, m, doc) = early().await;
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    let key = "doc.coordinator.asks";
+    let now = ctx.hub.clock().now();
+    let bad =
+        json!({"asks":[{"repo":"demo","issue":7,"trigger":1,"since":now,"unanswered":false}]});
+    ctx.hub.doc_create(key, bad.clone()).await.unwrap();
+    let tuning = Live::default();
+    let delay = chrono::Duration::seconds(tuning.get().accounts_look_seconds as i64);
+    let mut watch = Box::pin(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        tuning,
+        Default::default(),
+    ));
+    assert!(watch.as_mut().now_or_never().is_none());
+    assert_eq!(ctx.hub.doc_get(key).await.unwrap().unwrap().value, bad);
+    assert!(
+        dispatch()
+            .checks(&ctx)
+            .await
+            .iter()
+            .any(|c| c.name == "land-asks" && c.level == Level::Warn)
+    );
+    revise(&p, "coordinator", key, |list| {
+        list["asks"][0]["at"] = json!(now)
+    })
+    .await;
+    written(&p, doc).await;
+    assert!(watch.as_mut().now_or_never().is_none());
+    assert_eq!(wakes(&p).len(), 1);
+    let land = || {
+        p.hub
+            .stored()
+            .iter()
+            .filter(|s| s.decode().unwrap().body["rule"] == "land-again")
+            .count()
+    };
+    assert_eq!(land(), 0);
+    p.clock.advance(delay);
+    assert!(watch.as_mut().now_or_never().is_none());
+    assert_eq!(land(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_wake_reopens_and_reads_the_unchanged_wait() {
+    use futures::FutureExt;
+    let (p, _, ctx, m, doc) = early().await;
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    written(&p, doc).await;
+    p.hub.cut("evt.coordinator.decision", 0);
+    let tuning = Live::default();
+    let delay = chrono::Duration::seconds(tuning.get().accounts_look_seconds as i64);
+    let mut watch = Box::pin(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        tuning,
+        Default::default(),
+    ));
+    assert!(watch.as_mut().now_or_never().is_none());
+    assert!(wakes(&p).is_empty());
+    p.clock.advance(delay);
+    assert!(watch.as_mut().now_or_never().is_none());
+    assert_eq!(wakes(&p).len(), 1);
+}

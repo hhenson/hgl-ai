@@ -106,7 +106,18 @@ impl Hub for FailOnce {
         self.hub.consume(durable, filters).await
     }
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
-        self.hub.fetch(id).await
+        self.call(&format!("fetch:{id}"), self.hub.fetch(id)).await
+    }
+    async fn events_tail(&self) -> Result<Place> {
+        self.hub.events_tail().await
+    }
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> Result<hgl_ai_kit::EventStep> {
+        self.hub.event_next(filters, after, through).await
     }
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.hub.settled(identity, durable, place).await

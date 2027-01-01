@@ -2055,3 +2055,64 @@ async fn decisions_settle_clock_starts_at_http_dispatch() {
     assert!(!rig.at(12)[0].contains("newest word"));
     running.stop().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_decision_cursor_waits_for_the_stream_read_inside_save() {
+    let mut rig = Rig::new();
+    let faults = rig.faulty();
+    let body = with(decision("dec-1"), json!({"issue":"demo#12"}));
+    let event = draft(decisions::DECIDED, "e-1", body, None);
+    let place = rig.bus.connect("owner").publish(event).await.unwrap().place;
+    // The scan succeeds. Looking up the stream for the new item fails once.
+    faults.stream_failures.lock().unwrap().extend([false, true]);
+    let mut scan = std::pin::pin!(decisions::load(&rig.ingress));
+    assert!(futures::poll!(scan.as_mut()).is_pending());
+    assert!(faults.stream_failures.lock().unwrap().is_empty());
+    let cursor = "doc.forge.decisions";
+    assert!(faults.doc_get(cursor).await.unwrap().is_none());
+    rig.clock.advance(chrono::Duration::seconds(1));
+    scan.await.unwrap();
+    let saved = faults.doc_get(cursor).await.unwrap().unwrap();
+    assert_eq!(saved.value["seq"], place.seq);
+    let key = format!("doc.forge.recorded.{}", crate::fact::digest("e-1"));
+    assert!(faults.doc_get(&key).await.unwrap().is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_decision_without_its_renewed_token_is_replayed_before_advancing() {
+    let mut rig = Rig::new();
+    rig.stop();
+    let body = with(decision("dec-1"), json!({"issue":"demo#12"}));
+    let event = draft(decisions::DECIDED, "e-1", body, None);
+    rig.bus.connect("owner").publish(event).await.unwrap();
+    let key = format!("doc.forge.recorded.{}", crate::fact::digest("e-1"));
+    let create = rig.bus.gate(&format!("create:{key}"));
+    {
+        let mut scan = std::pin::pin!(decisions::catch_up(&rig.ingress, missed::Which::New));
+        assert!(futures::poll!(scan.as_mut()).is_pending());
+        create.reached().await;
+        let active = start(&rig.bus, &rig.state);
+        assert!(
+            active
+                .unfinished("doc.forge.recorded.")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        rig.bus.cut("doc.forge.owed.v2.recorded", 0);
+        create.open();
+        assert!(scan.await.is_err());
+    }
+    let hub = &rig.ingress.hub;
+    assert!(hub.doc_get(&key).await.unwrap().is_some());
+    assert!(hub.doc_get("doc.forge.decisions").await.unwrap().is_none());
+    // A second standby sees the saved decision. It must restore the
+    // token before it finishes the scan, even without a new create.
+    let standby = start(&rig.bus, &rig.state);
+    decisions::catch_up(&standby, missed::Which::New)
+        .await
+        .unwrap();
+    assert!(hub.doc_get("doc.forge.decisions").await.unwrap().is_some());
+    rig.restart().await;
+    assert_eq!(rig.at(12).len(), 1);
+}

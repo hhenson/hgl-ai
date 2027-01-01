@@ -285,8 +285,8 @@ pub(super) fn bind(
         if !over || runs_on == Some(host) {
             return refused(format!("turn {turn_id} is running"));
         }
+        give_back::take(&mut next)?;
         let fields = next.as_object_mut().unwrap();
-        fields.remove("turn");
         if admitted {
             let end = completion::displaced(turn, now)?;
             let Value::Array(turns) = fields.entry("turns").or_insert(json!([])) else {
@@ -496,6 +496,28 @@ mod tests {
         doc["ended"] = json!({"seq":1});
         assert_eq!(releasable(&doc, "one").count(), 2);
         assert!(refusal(&doc, &request(3, "one")).contains("over"));
+    }
+
+    /// hgl-ai#7576: the turn never ran, so the bind over it states no end, and the worker waits
+    /// again for what its note ended.
+    #[test]
+    fn a_bind_over_a_turn_that_is_given_back_gives_it_back() {
+        let mut doc = write(None, &request(1, "one"));
+        doc["turn"] = json!({"id":"t1","notes":["n-1"],"start":{"host":"one"}});
+        let undo = give_back::Undo {
+            asks: vec![json!({"id":"ask-a","kind":"build"})],
+            ..Default::default()
+        };
+        give_back::mark(&mut doc, &undo);
+        let mut over = request(2, "two");
+        over["over"] = json!(true);
+        let Bind::Write(next) = bind(Some(&doc), &over, "r-2", "two", false, now()).unwrap() else {
+            panic!("not written")
+        };
+        assert_eq!(next["asks"], json!(undo.asks));
+        assert!(next.get("turn").is_none());
+        assert_eq!(list(&next, "turns").len(), 0);
+        assert!(next["bindings"][1].get("over").is_none());
     }
 
     #[test]

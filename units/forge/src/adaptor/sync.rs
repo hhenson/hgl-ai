@@ -10,7 +10,7 @@ use super::super::{ForgejoForge, MAX_JSON};
 use super::normalize::id;
 
 mod creation;
-pub(super) use creation::{activity_position, opening_head, reopen_boundary};
+pub(super) use creation::{activity_position, local_head, opening_head, reopen_boundary};
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UPSTREAM: StatusCode = StatusCode::BAD_GATEWAY;
@@ -64,7 +64,7 @@ struct Push {
 
 async fn timeline(repo: &ForgejoForge, api: &str, pr: u64) -> Result<Value, StatusCode> {
     let rows = repo.timeline(&format!("{api}/issues/{pr}")).await;
-    rows.map(Value::Array).map_err(|_| UPSTREAM)
+    rows.map(Value::Array).map_err(super::read::provider_error)
 }
 
 /// Every record that the forge shows of the pull request.
@@ -137,7 +137,7 @@ pub(super) async fn close_id(
         let current = repo
             .pr_value(&repo.repo, pr, MAX_JSON)
             .await
-            .map_err(|_| UPSTREAM)?;
+            .map_err(super::read::provider_error)?;
         if current["number"] != pr
             || current["state"] != "closed"
             || current["merged"] == true
@@ -175,18 +175,29 @@ pub(super) async fn observe(
     .map_err(StatusCode::from)
 }
 
+/// Forgejo orders activities by whole creation second, then by ID.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub(super) struct Activity {
+    created: Option<i64>,
+    activity: u64,
+}
+
 /// A verified place in the repository's activity feed. A later read stops
 /// here, so its cost depends on what has happened since and not on the age
 /// of the PR.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct Anchor {
-    /// Every row of the branch up to this activity ID is accounted for.
-    activity: u64,
+    #[serde(flatten)]
+    place: Activity,
     /// The branch tip, the number of its updates since the opening and the
     /// last timeline push that they explain, all at that place.
     head: String,
     updates: u64,
     push: u64,
+    /// Close and reopen comment IDs with their reopen activity. The feed
+    /// can pass a reopen before the timeline prefix includes its next push.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reopens: Vec<((u64, u64), Activity)>,
 }
 
 /// What is known of the opening apart from the feed, and where to stop.
@@ -243,7 +254,7 @@ pub(super) struct Progress {
     /// Timeline comment and matching reopen action in the activity feed.
     /// Legacy reopen_boundary stored an unproved tip and is ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reopen_action: Option<(u64, u64)>,
+    pub reopen_action: Option<(u64, Activity)>,
     /// Feed length at the last live read, possibly ahead of that head.
     #[serde(default)]
     pub activity_length: u64,
@@ -308,7 +319,11 @@ struct Target {
 enum Source {
     Hook(i64),
     Snapshot,
-    Current { moved: bool, signed: Option<u64> },
+    Current {
+        moved: bool,
+        signed: Option<u64>,
+        preserve_visits: bool,
+    },
 }
 
 #[derive(Default)]
@@ -344,7 +359,18 @@ pub(super) async fn current_position(
     moved: bool,
     signed: Option<u64>,
 ) -> Result<Position, Unplaced> {
-    let mut rows = pushes(repo, pr, pull, Source::Current { moved, signed }, progress).await?;
+    let mut rows = pushes(
+        repo,
+        pr,
+        pull,
+        Source::Current {
+            moved,
+            signed,
+            preserve_visits: false,
+        },
+        progress,
+    )
+    .await?;
     // Both histories can still lack a return, so only a signed push ends this.
     if signed.is_none() && progress.needs_sync {
         return Err(Unplaced::Unproved);
@@ -354,6 +380,24 @@ pub(super) async fn current_position(
         updates: rows.updates,
         anchor: rows.anchor,
     })
+}
+
+// A background read publishes nothing. Keep all pending visits available
+// to the Ready or signed hook that will have to prove them again.
+pub(super) async fn background_anchor(
+    repo: &ForgejoForge,
+    pr: u64,
+    pull: &Value,
+    progress: &Progress,
+    moved: bool,
+    observed: bool,
+) -> Result<Option<Anchor>, Unplaced> {
+    let source = Source::Current {
+        moved,
+        signed: None,
+        preserve_visits: moved || observed || progress.has_gap() || progress.needs_sync,
+    };
+    Ok(pushes(repo, pr, pull, source, progress).await?.anchor)
 }
 
 async fn pushes(
@@ -463,7 +507,12 @@ async fn pushes(
         }
     }
 
-    if let Source::Current { moved, signed } = source {
+    if let Source::Current {
+        moved,
+        signed,
+        preserve_visits,
+    } = source
+    {
         // The timeline may have regressed since webhook normalization.
         // Retry without spending the signed push if it disappeared.
         if let Some(push) = signed
@@ -471,8 +520,10 @@ async fn pushes(
         {
             return Err(Unplaced::Unproved);
         }
-        let feed = creation::Feed::new(repo, pr, pull)?;
-        let proof = feed.prove_current(&timeline, &targets, progress).await?;
+        let mut feed = creation::Feed::new(repo, pr, pull)?;
+        let proof = feed
+            .prove_current(&timeline, &targets, progress, preserve_visits)
+            .await?;
         let Some(proof) = proof.filter(|proof| {
             proof.updates > progress.updates || (!moved && proof.updates == progress.updates)
         }) else {
@@ -509,7 +560,7 @@ async fn pushes(
     {
         // Opening snapshots and genuine first pushes have the same timeline
         // shape. Corroborate a real ref update using the repository feed.
-        let feed = creation::Feed::new(repo, pr, pull)?;
+        let mut feed = creation::Feed::new(repo, pr, pull)?;
         feed.prove_first_push(&timeline, progress.origin(), after_reopen)
             .await?;
         exact.push((last, head.to_owned()));

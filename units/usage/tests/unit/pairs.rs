@@ -229,6 +229,15 @@ impl Pair {
         hub.publish(draft).await.unwrap().place
     }
 
+    // The publisher runs independently after the turn has saved its refusal.
+    async fn wait_for_spent(&self, events: &[Given]) {
+        if events.iter().any(|e| e.body["outcome"] == "quota") {
+            self.bus
+                .until(|bus| bus.stored().iter().any(|m| m.subject == "evt.usage.spent"))
+                .await;
+        }
+    }
+
     /// The place that the next event will have.
     fn next_event(&self) -> Place {
         let stored = self.bus.stored();
@@ -265,7 +274,10 @@ impl Pair {
         let mut calls = Vec::new();
         for (i, write) in all.iter().enumerate().skip(writes) {
             // The kit's own sign of life is no write of the event's.
-            if write.name.starts_with("doc.usage.alive.") {
+            if write.name.starts_with("doc.usage.alive.")
+                || write.name == "doc.usage.spent-history"
+                || write.name.starts_with("doc.usage.spent-receipt.")
+            {
                 continue;
             }
             let first = !all[..i].iter().any(|before| before.name == write.name);
@@ -276,7 +288,7 @@ impl Pair {
             }
         }
         for event in self.bus.stored().iter().skip(stored) {
-            if event.subject.starts_with("evt.usage.") {
+            if event.subject.starts_with("evt.usage.") && event.subject != "evt.usage.spent" {
                 calls.push(format!("publish:{}", event.subject));
             }
         }
@@ -403,6 +415,7 @@ async fn alone(events: &[Given]) -> (Outcome, Vec<Vec<Point>>) {
         calls.push(ACK.into());
         points.push(numbered(calls));
     }
+    pair.wait_for_spent(events).await;
     one.stop().await.unwrap();
     (pair.result(), points)
 }
@@ -459,6 +472,7 @@ async fn exchanged(
         gate.open();
         stopping.await.unwrap().unwrap();
     }
+    pair.wait_for_spent(events).await;
     now.stop().await.unwrap();
     pair.result()
 }
