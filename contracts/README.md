@@ -22,7 +22,7 @@ Its name on the hub, with its major version:
 
 A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply.v1`,
 `override.v1`, `override.v2`, `override-record.v1`, `override-part.v1`, `aside.v1`, `health.v1`, `up.v1`, `alive.v1`, `file.unit.v1`,
-`file.hub.v1`, `binding.v1`, `key-token.v1`, `progress.v1`, `work-pass.v1`, `wait.v1`. A `unit.toml` names ids. The example names of page 5, such as
+`file.lib.v1`, `file.hub.v1`, `binding.v1`, `key-token.v1`, `progress.v1`, `work-pass.v1`, `wait.v1`. A `unit.toml` names ids. The example names of page 5, such as
 `bridge.seat.v1`, are read as ids: `evt.bridge.seat.v1`.
 
 ## When a version goes
@@ -188,6 +188,7 @@ common shapes:
 | `up.v1` | a whole message: `evt.<unit>.up` |
 | `alive.v1` | the value of `doc.<unit>.alive.<host>` |
 | `file.unit.v1` | the value: `unit.toml` read as JSON |
+| `file.lib.v1` | the value: `lib.toml` read as JSON |
 | `file.hub.v1` | the value: a `hub.toml` read as JSON |
 | `binding.v1` | the value: a worker's binding, a part |
 | `key-token.v1` | the value: one part of a key, a string |

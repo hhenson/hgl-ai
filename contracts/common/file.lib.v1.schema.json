@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "file.lib.v1: `libs/<name>/lib.toml` read as JSON (design/v3/2-architecture.md, V4). It describes a shared library and lists its users. The library writes it, and a change of a unit may add or remove that unit's own name in `users`. checks and lander read it. v2 has no such type. `name`, `job` and `platforms` are as in file.unit.v1, and `users` is added. There is no `provides`, `consumes`, `commands` or `settings`: a library owns no fact.",
+  "type": "object",
+  "required": [
+    "name",
+    "job",
+    "platforms",
+    "users"
+  ],
+  "properties": {
+    "name": {
+      "description": "The library: its directory under `libs/`. No unit has the same name, so that a name in `users` says which it is (reader check).",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "job": {
+      "description": "Its one job.",
+      "type": "string",
+      "minLength": 1
+    },
+    "platforms": {
+      "description": "The platforms it is built for: an operating system and a processor, as file.unit.v1 writes them.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^(linux|macos|windows)-(x86_64|arm64)$"
+      }
+    },
+    "users": {
+      "description": "Each unit and each other library whose manifest names this library by path, and no other. Its gate is the library, each user, and the users of a listed library in turn. Empty: nothing uses it yet. No name stands twice, none is the library's own, and libraries never list each other in a circle (reader check).",
+      "type": "array",
+      "items": {
+        "description": "A unit's directory under `units/`, or a library's under `libs/`, by its name alone.",
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{0,31}$"
+      }
+    }
+  }
+}
