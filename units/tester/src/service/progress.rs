@@ -511,6 +511,7 @@ pub(super) fn comparable_passes<'a>(
         v["status"] == "pass"
             && v["reused"].is_null()
             && v["replaced"].is_null()
+            && v["retry_steps"] == r["retry_steps"]
             && same.iter().all(|k| v[k] == r[k])
             // A role's own tests can have one name and differ in each build.
             && (r["purpose"] != "custom" || v["build"] == r["build"])
@@ -714,6 +715,10 @@ fn the_usual_length_is_the_median_of_the_passes_of_the_same_tests() {
     };
     let of = |r: &Value, runs: &[Value]| usual_ms(r, Some(7), runs.iter());
     assert_eq!(of(&run, &[]), None);
+    let partial = pass(12, &|v| v["retry_steps"] = json!(["last"]));
+    assert_eq!(of(&run, std::slice::from_ref(&partial)), None);
+    assert_eq!(of(&partial, std::slice::from_ref(&run)), None);
+    assert_eq!(of(&partial, std::slice::from_ref(&partial)), Some(12));
     // The purpose and the build do not change what a whole recipe runs.
     let mut runs = vec![
         pass(900, &|_| {}),
