@@ -2071,6 +2071,11 @@ impl Trees {
             } else {
                 None
             };
+            // What a removal by opening compares with, under the same lock.
+            let opening = p.opening().unwrap_or_else(|e| {
+                tracing::warn!(key = %p.key, "the opening of a place: {e}");
+                None
+            });
             for tree in self.past(&p, p.trees(self))? {
                 let kind_matches_layout = match filter.kind {
                     None => true,
@@ -2130,6 +2135,9 @@ impl Trees {
                     .into();
                 if let Some(life) = life {
                     row["life"] = life.into();
+                }
+                if let Some(opening) = &opening {
+                    row["opening"] = opening.as_str().into();
                 }
                 if let Some(user) = user {
                     row["user"] = json!(user);
