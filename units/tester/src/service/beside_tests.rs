@@ -500,7 +500,7 @@ async fn the_look_of_a_dropped_start_ends_before_the_root_is_free() {
     let mut w = counting(&site).await;
     let records = site.dir.path().join("records");
     std::fs::create_dir_all(&records).unwrap();
-    let _other = FileLock::dir(&records).unwrap();
+    let _other = FileLock::try_dir(&records).unwrap().unwrap();
     let (tell, mut waits) = mpsc::unbounded_channel();
     let (go, gone) = std::sync::mpsc::channel::<()>();
     let gone = Mutex::new(gone);

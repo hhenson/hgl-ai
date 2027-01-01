@@ -1070,12 +1070,7 @@ impl Launch {
                 let _ = temp.keep();
             }
             self.fenced.raise();
-            // Before or after the permit of another tester, never while it looks.
-            let gate = FileLock::dir(held.records().dir());
-            if let Err(e) = &gate {
-                tracing::warn!(%e, "a lost command is shown to other testers out of turn");
-            }
-            drop(held);
+            held.lose(&FileLock::try_file, &pause);
             return;
         }
         if let Container::Session {
@@ -1480,11 +1475,42 @@ mod tests {
         assert!(meanwhile.take().is_none() && fence.is_up());
     }
 
+    /// Another tester is at its permit, and the lock fails before it is only taken.
+    #[test]
+    fn a_lost_command_is_kept_until_the_permit_of_another_tester_is_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
+        let mut launch = launcher.start("step", &[]).unwrap();
+        let (mut held, _) = launch.recorded.take().unwrap();
+        held.set_container(Container::CapSetup).unwrap();
+        let records = held.records();
+        let (cancel, fence) = (Cancel::default(), super::super::Fence::default());
+        let look = || none_lost(&records, &fence, &cancel, &|| panic!("a wait"));
+        let permit = std::cell::Cell::new(Some(look().unwrap().expect("no command is lost")));
+        let tries = std::cell::Cell::new(0);
+        let take = |f: &std::fs::File| {
+            tries.set(tries.get() + 1);
+            match tries.get() {
+                1 => Err(io::Error::from_raw_os_error(libc::ENOLCK)),
+                _ => FileLock::try_file(f),
+            }
+        };
+        let wait = || {
+            assert_eq!(records.live().unwrap(), 1);
+            if tries.get() == 2 {
+                drop(permit.take());
+            }
+        };
+        held.lose(&take, &wait);
+        assert_eq!((tries.get(), records.live().unwrap()), (3, 0));
+        assert_eq!(look().err().unwrap().to_string(), RECOVERY);
+    }
+
     #[test]
     fn a_cancel_ends_the_wait_for_another_look() {
         let dir = tempfile::tempdir().unwrap();
         let records = Records::new(dir.path().to_owned());
-        let _look = FileLock::dir(dir.path()).unwrap();
+        let _look = FileLock::try_dir(dir.path()).unwrap().unwrap();
         let (cancel, fence) = (Cancel::default(), super::super::Fence::default());
         let look = none_lost(&records, &fence, &cancel, &|| cancel.cancel());
         assert!(look.unwrap().is_none());

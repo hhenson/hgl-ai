@@ -154,17 +154,31 @@ impl FileLock {
         Self::try_on(std::fs::File::open(path)?, libc::LOCK_EX)
     }
 
-    /// [`FileLock::try_dir`], waited for.
-    pub fn dir(path: &Path) -> std::io::Result<FileLock> {
-        Self::wait_on(std::fs::File::open(path)?)
+    /// Lock the open file `f` by `lock`, as [`FileLock::try_file`] does, however often that
+    /// fails. `pause` is between two tries.
+    pub(crate) fn insist(
+        f: std::fs::File,
+        lock: &dyn Fn(&std::fs::File) -> std::io::Result<bool>,
+        pause: &dyn Fn(),
+    ) -> FileLock {
+        let mut told = false;
+        loop {
+            match lock(&f) {
+                Ok(true) => return FileLock(f),
+                Ok(false) => {}
+                Err(e) if !told => {
+                    told = true;
+                    tracing::warn!(%e, "cannot take a lock yet, trying on");
+                }
+                Err(_) => {}
+            }
+            pause();
+        }
     }
 
     /// Wait for it.
     pub fn lock(path: &Path) -> std::io::Result<FileLock> {
-        Self::wait_on(open(path)?)
-    }
-
-    fn wait_on(f: std::fs::File) -> std::io::Result<FileLock> {
+        let f = open(path)?;
         loop {
             // SAFETY: a valid descriptor.
             if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0 {
