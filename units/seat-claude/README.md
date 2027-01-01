@@ -87,9 +87,11 @@ links that a worker left among them are gone.
   `0d` keeps nothing.
 - With a bad value the last good one stays in force (`<logins>/.keep_transcripts`), and
   `health` shows both. A command notes a new good value as it loads the host file, under the
-  lock of the settings. Where it cannot, nothing is deleted. In a logins root that others
-  can write, or that is a link, none is read or noted: nothing is deleted and `health` says
-  why, until the root is safe. The default alone holds there, where no time was noted.
+  lock of the settings. Where it cannot, nothing is deleted. `health` says why where that
+  shows without a write: a root, lock or file that cannot be written or replaced. It does
+  not foresee others, such as a full disk; the command's own warning names those. In a
+  logins root that others can write, or that is a link, none is read or noted, until the
+  root is safe, and `health` says so. The default alone holds there, where no time was noted.
 - An earlier version refuses the key and deletes none of these: before a roll back, take the
   key out of the host file and remove `sessions/.ended/`.
 

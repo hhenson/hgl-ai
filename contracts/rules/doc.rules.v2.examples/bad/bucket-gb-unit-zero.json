@@ -1,0 +1,9 @@
+{
+  "stall_limits": {
+    "bucket_gb": {
+      "units": {
+        "state": 0
+      }
+    }
+  }
+}

@@ -17,7 +17,7 @@ use hgl_ai_release::{
     command::{self, Cmd},
     installed::Installed,
     list::{Cut, From, How, Next, Prepare, Rehearsal},
-    plan, status,
+    plan, published, status,
 };
 use serde_json::{Value, json};
 
@@ -583,6 +583,24 @@ fn the_words_of_the_command() {
     }
 }
 
+// --- publication ----------------------------------------------------------------------
+
+/// The contract takes any value there, as the key is open in targets of other kinds.
+#[test]
+fn a_marketplace_plugin_of_number_zero_is_refused_before_the_tag() {
+    let path = "release/file.release.release.v1.examples/reader-bad/zero-marketplace-plugin.json";
+    let mut value: Value = serde_json::from_str(&CONTRACTS[path]).unwrap();
+    let can_check = |value: &Value| {
+        let list = list(&toml::to_string(value).unwrap());
+        published::can_check(&list.releases[0])
+    };
+    let why = can_check(&value).unwrap_err().to_string();
+    assert!(why.contains("`plugin` of ide"), "{why}");
+    // Nothing else in the example is refused.
+    value["release"][0]["target"][0]["plugin"] = json!(1);
+    can_check(&value).unwrap();
+}
+
 // --- status ---------------------------------------------------------------------------
 
 fn run(name: &str) -> Value {
@@ -803,14 +821,31 @@ async fn a_stop_has_its_reason_and_its_command() {
     assert!(text.contains("hgraph: publishing 0.9.42 at 89abcdef0123, since 20261224T050000Z\n"));
     let shown = "  stop at check-pypi: PyPI did not answer until the limit.\n    hgl-ai release again hgraph\n";
     assert!(text.contains(shown), "{text}");
+    let settle = stop(
+        "check-pypi",
+        &format!(
+            "hgl-ai release override settle hgraph check-pypi --run {} --reason REASON",
+            run["id"].as_str().unwrap()
+        ),
+    );
     assert_eq!(
         stops(run.clone()).await,
-        [stop("check-pypi", "hgl-ai release again hgraph")]
+        [
+            stop("check-pypi", "hgl-ai release again hgraph"),
+            settle.clone()
+        ]
     );
-    // Where a person has to act first there is no command, and the status says so.
+    // An earlier version reported a moved tag under the check's name.
     let mut run = run;
+    let abandon = "hgl-ai release abandon hgraph 0.9.42";
+    run["stop"]["command"] = json!(abandon);
+    assert_eq!(stops(run.clone()).await, [stop("check-pypi", abandon)]);
+    // Where a person has to act first there is no command, and the status says so.
     run["stop"].as_object_mut().unwrap().remove("command");
-    assert_eq!(stops(run.clone()).await, [("check-pypi".into(), None)]);
+    assert_eq!(
+        stops(run.clone()).await,
+        [("check-pypi".into(), None), settle]
+    );
     assert!(
         status(&[run])
             .await
@@ -870,7 +905,7 @@ async fn a_proof_that_is_missing_has_its_way() {
         { "platform": "macos-arm64", "state": "failed" },
         { "platform": "windows-x86_64", "state": "open", "status": "windows" },
         { "platform": "windows-arm64", "state": "replaced" },
-        { "platform": "macos-x86_64", "state": "passed" },
+        { "platform": "macos-x86_64", "state": "passed", "status": "macos" },
     ]);
     let publish = format!("hgl-ai release override publish hgraph {HEAD} --reason REASON");
     let three = [
@@ -880,7 +915,9 @@ async fn a_proof_that_is_missing_has_its_way() {
     ];
     assert_eq!(stops(run.clone()).await, three);
     // Set aside by the override, it holds nothing up.
-    run["steps"] = json!([{ "name": "proof", "state": "set_aside" }]);
+    run["missing"] = json!(["proof"]);
+    run["override"] = json!("allow");
+    run["steps"] = json!([{ "name": "proof", "state": "set_aside", "override": "allow" }]);
     assert!(stops(run).await.is_empty());
 }
 
