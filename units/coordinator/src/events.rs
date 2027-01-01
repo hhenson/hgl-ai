@@ -2,6 +2,7 @@
 //! writer stamp before it can change review eligibility.
 use crate::{
     Complexity, Recommendation, Refusal, Requirement, Task, Worker,
+    dispatch::main_results,
     evt::{At, Origin, unique},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -433,15 +434,19 @@ fn landed(b: &Value, about: &About) -> Result<()> {
     Ok(())
 }
 
+/// Whether the sender is this unit, on whatever host.
+fn sent_by(m: &Message, unit: &str) -> bool {
+    let rest = m.env.sender.strip_prefix(unit);
+    rest.is_some_and(|rest| rest.is_empty() || rest.strip_prefix('.').is_some_and(is_host))
+}
+
 /// The worker whose own build or test run this event of the builder or the
 /// tester is of. None for a gate, a release's tests or a topic's work.
 fn result_for_worker(m: &Message) -> Result<Option<Worker>> {
     let (kind, b) = (&m.env.kind, &m.body);
     let unit = kind.split('.').nth(1).unwrap_or_default();
-    let sender = m.env.sender.strip_prefix(unit);
     ensure!(
-        sender.is_some_and(|rest| rest.is_empty() || rest.strip_prefix('.').is_some_and(is_host))
-            && crate::schema::accepts(&format!("{kind}.v{}", m.env.v), b),
+        sent_by(m, unit) && crate::schema::accepts(&format!("{kind}.v{}", m.env.v), b),
         "invalid result of the {unit}"
     );
     if b["notify_parts"]["kind"] != "worker" {
@@ -790,6 +795,13 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             let w: Worker = serde_json::from_value(json!(seat))?;
             ensure!(task(about()?.issue)? == w.task, "blocked for another task");
             Ok(Fact::Blocked(w))
+        }
+        // dispatch/main_results.rs takes them. They are of no task.
+        _ if main_results::of_main(m) => {
+            let unit = m.env.kind.split('.').nth(1).unwrap_or_default();
+            ensure!(sent_by(m, unit), "invalid sender of a main run");
+            main_results::check(m)?;
+            Ok(Fact::Other)
         }
         ("evt.builder.not_run" | "evt.tester.not_run", 1) => {
             let test = m.env.kind == "evt.tester.not_run";

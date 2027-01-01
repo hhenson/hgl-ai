@@ -1982,6 +1982,8 @@ mod helper;
 mod landing;
 #[path = "contracts/late_state.rs"]
 mod late_state;
+#[path = "contracts/main_results.rs"]
+mod main_results;
 #[path = "contracts/place.rs"]
 mod place;
 #[path = "contracts/question.rs"]
