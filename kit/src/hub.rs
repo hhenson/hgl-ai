@@ -36,7 +36,7 @@ pub(crate) mod predecessor;
 pub mod relay;
 pub(crate) mod returns;
 mod seat;
-pub use held::{Held, HeldDocs};
+pub use held::{Held, HeldDocs, HeldKeys};
 pub use seat::{EnvelopeSeat, Seat, SeatKind, key_token, read_key_token};
 
 /// The streams of `contracts/common/hub.toml`.
@@ -1431,6 +1431,19 @@ pub trait Hub: Send + Sync {
         Err(HubError::Invalid("bounded reads are unsupported".into()))
     }
 
+    /// Up to `limit` ordered steps with the same coverage as [Self::event_next].
+    /// Resume after the final place. An empty batch means end. On error retry
+    /// from the previous cursor. No durable reader or acknowledgement is involved.
+    async fn event_batch(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<Vec<EventStep>> {
+        individual_steps(self, filters, after, through, limit).await
+    }
+
     /// Inspect a durable on EVT or NOTE without opening or changing it. Only a
     /// missing reader gives None. A failed or refused observation is an error.
     async fn reader_state(
@@ -1471,6 +1484,15 @@ pub trait Hub: Send + Sync {
         Err(HubError::Invalid("document deletion is unsupported".into()))
     }
 
+    /// Discard only revisions of this key strictly before a known live revision.
+    /// Match the bucket's creation time and boundary atomically with the purge.
+    /// Adapters must forward the generation too. Refuse if this cannot be guaranteed.
+    async fn doc_purge_before(&self, _name: &str, _keep: Revision, _created: Time) -> Result<()> {
+        Err(HubError::Invalid(
+            "document history purge is unsupported".into(),
+        ))
+    }
+
     /// The current value, if any, then subsequent writes and deletions. A deletion
     /// gives [Doc::is_deleted] (revision zero, value null) and the watch stays open.
     /// A purge may discard unread revisions. A bucket that is deleted and made again
@@ -1498,9 +1520,35 @@ pub trait Hub: Send + Sync {
         Err(HubError::Invalid("holding a prefix is unsupported".into()))
     }
 
+    /// Hold the live names under a whole-token prefix with the same catch-up guarantee
+    /// as [`Self::doc_hold`]. Document bodies need not be readable.
+    async fn doc_hold_keys(&self, _prefix: &str) -> Result<HeldKeys> {
+        Err(HubError::Invalid("holding keys is unsupported".into()))
+    }
+
     /// The names of the documents under `prefix` (`doc.bridge.note.`), in order
     /// (`state_keys`).
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>>;
+
+    /// The current documents, including revisions, in name order as in [`Self::doc_keys`].
+    /// Without batch reads, get at most `reads` documents concurrently (at least one).
+    /// Fail if a listed key disappears before it can be read.
+    async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
+        read_list(self, self.doc_keys(prefix).await?, reads).await
+    }
+}
+
+async fn read_list<H: Hub + ?Sized>(hub: &H, names: Vec<String>, reads: usize) -> Result<Vec<Doc>> {
+    use futures::{StreamExt, TryStreamExt};
+    futures::stream::iter(names)
+        .map(|name| async move {
+            hub.doc_get(&name)
+                .await?
+                .ok_or_else(|| HubError::Invalid(format!("{name} moved during listing")))
+        })
+        .buffered(reads.max(1))
+        .try_collect()
+        .await
 }
 
 /// One observation of a durable reader ([`Hub::reader_state`]).
@@ -1538,6 +1586,27 @@ pub struct StreamState {
     /// The last sequence that the stream gave, of any subject and also of a record that
     /// it no longer holds; zero before the first.
     pub last: u64,
+}
+
+async fn individual_steps<H: Hub + ?Sized>(
+    hub: &H,
+    filters: &[String],
+    after: &Place,
+    through: &Place,
+    limit: std::num::NonZeroUsize,
+) -> Result<Vec<EventStep>> {
+    let mut at = after.clone();
+    let mut steps = Vec::new();
+    for _ in 0..limit.get() {
+        let step = hub.event_next(filters, &at, through).await?;
+        let Some(place) = step.place() else { break };
+        at = place.clone();
+        steps.push(step);
+        if at == *through {
+            break;
+        }
+    }
+    Ok(steps)
 }
 
 /// One step of a bounded read of the events ([`Hub::event_next`]).

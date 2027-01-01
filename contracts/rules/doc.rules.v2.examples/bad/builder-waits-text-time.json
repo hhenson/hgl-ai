@@ -1,0 +1,9 @@
+{
+  "builder": {
+    "waits": {
+      "build-a": {
+        "ready_ask": "5s"
+      }
+    }
+  }
+}

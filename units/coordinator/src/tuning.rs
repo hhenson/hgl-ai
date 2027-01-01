@@ -28,6 +28,8 @@ pub struct Tuning {
     /// Bytes of an escalation's reason in its decision and note, and of the
     /// reason a pin update's send-back waits for.
     pub escalation_bytes: usize,
+    /// Author correction rounds allowed per read or sign-off on a pull request.
+    pub contract_rounds: usize,
     /// Bytes of a seat, model or other value, or a list of them, in the
     /// judge's text.
     pub review_value_bytes: usize,
@@ -110,6 +112,7 @@ impl Default for Tuning {
             review_search_limit: 100_000,
             round_evidence_bytes: 1200,
             escalation_bytes: 1024,
+            contract_rounds: 4,
             review_value_bytes: 128,
             review_reason_bytes: 256,
             policy_id_bytes: 80,
@@ -149,7 +152,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut usize,
 }
 
-const KEYS: [Key; 33] = [
+const KEYS: [Key; 34] = [
     Key {
         name: "history_reads",
         range: 1..=1024,
@@ -170,6 +173,11 @@ const KEYS: [Key; 33] = [
         name: "escalation_bytes",
         range: 64..=16_384,
         slot: |t| &mut t.escalation_bytes,
+    },
+    Key {
+        name: "contract_rounds",
+        range: 0..=1024,
+        slot: |t| &mut t.contract_rounds,
     },
     Key {
         name: "review_value_bytes",
@@ -547,6 +555,7 @@ mod tests {
             review_search_limit: 500_000,
             round_evidence_bytes: 400,
             escalation_bytes: 2048,
+            contract_rounds: 4,
             review_value_bytes: 300,
             review_reason_bytes: 700,
             policy_id_bytes: 90,

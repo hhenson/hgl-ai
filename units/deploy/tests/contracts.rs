@@ -120,6 +120,7 @@ async fn every_contract_of_the_service() {
         hub: String::new(),
         credential: PathBuf::new(),
         agent: None,
+        held: false,
         signer: None,
         installer: None,
         file: None,

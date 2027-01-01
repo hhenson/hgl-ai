@@ -214,6 +214,7 @@ struct Lane {
     /// Why the last formation that tried an ask left it out of the gate.
     passed_over: BTreeMap<String, String>,
     train_recheck_at: Option<Time>,
+    gate_wait: Option<String>,
     refused_push: bool,
     /// Synthetic gate heads must never be treated as old PR heads.
     train_tip: Option<String>,
@@ -262,6 +263,7 @@ impl Lane {
             main_wait: BTreeMap::new(),
             passed_over: BTreeMap::new(),
             train_recheck_at: None,
+            gate_wait: None,
             refused_push: false,
             train_tip: None,
             kept: None,
@@ -342,6 +344,7 @@ struct Judged {
     staged: Option<Staged>,
     /// A conflict with the proposed prefix makes this ask ineligible for its gate.
     prefix_conflict: bool,
+    blocking_member: Option<train::BlockingMember>,
     /// The paths that the change can have.
     scope: Vec<String>,
     /// The owner's rows that chose the unit.
@@ -762,10 +765,9 @@ impl Lander {
             }
             let finished = journal.finish(remotes).await;
             show(journal);
-            journal.unstage(remotes).await;
             finished?;
         }
-        Ok(())
+        journal.unstage(remotes).await
     }
 
     pub async fn open(hub: Arc<dyn Hub>, site: Box<dyn Site>, settings: Live) -> Result<Arc<Self>> {
@@ -773,9 +775,7 @@ impl Lander {
         let figures = settings.current().figures;
         let mut history = History::open(hub.clone(), &figures).await?;
         let mended = Arc::new(Mended::default());
-        if let Some((name, how)) = history.mended() {
-            mended.add(name, how);
-        }
+        history.report_mend(&mended);
         // It runs all the same: the health check says so too, and a push made
         // before can still be settled.
         if let Err(why) = crate::history::same_evt(hub.as_ref(), history.made()).await {
@@ -1267,11 +1267,10 @@ impl Unit for Front {
         let mut taken = history.take(msg, &figures).await;
         if taken.is_err() {
             // Another instance wrote first, or the write's outcome is lost.
-            if let Err(e) = lander.of_evt(history.refresh(&figures).await) {
+            let refreshed = history.refresh(&figures).await;
+            history.report_mend(&lander.mended);
+            if let Err(e) = lander.of_evt(refreshed) {
                 return Handled::Stuck(redact(&e.to_string()));
-            }
-            if let Some((name, how)) = history.mended() {
-                lander.mended.add(name, how);
             }
             taken = history.take(msg, &figures).await;
         }

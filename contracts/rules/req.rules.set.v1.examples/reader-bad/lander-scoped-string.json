@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "rs-lander-scoped-string",
+    "kind": "req.rules.set",
+    "v": 1,
+    "time": "20261231T170000Z",
+    "sender": "operator",
+    "until": "20261231T170500Z",
+    "reply": "_INBOX.operator.rs-lander-scoped-string"
+  },
+  "body": {
+    "key": "lander.write_scoped",
+    "value": "true",
+    "reason": "adjust the landing gate",
+    "by": "operator"
+  }
+}

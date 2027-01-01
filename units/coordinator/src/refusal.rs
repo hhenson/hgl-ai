@@ -13,7 +13,16 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Member {
+    pub pr: u64,
+    pub head: String,
+    pub request: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Refusal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_member: Option<Box<Member>>,
     pub repo: String,
     pub pr: u64,
     pub issue: Option<u64>,
@@ -89,6 +98,11 @@ impl Refusal {
             seq: m.place.seq,
             origin: None,
             request: text("request"),
+            blocking_member: b
+                .get("blocking_member")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?,
             failure: text("failure"),
             kind: text("kind"),
             retry: b["retry"] == true,
@@ -109,6 +123,7 @@ impl Refusal {
             seq: at.seq,
             origin: at.origin,
             request: String::new(),
+            blocking_member: None,
             failure: "blocked".into(),
             kind: "CONFLICT".into(),
             retry: false,

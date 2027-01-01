@@ -1082,3 +1082,159 @@ async fn a_later_train_does_not_discard_an_outstanding_delivery() {
     assert!(saved(&ctx).await.get("train").is_none());
     keeps_contracts(&mut p, &unit);
 }
+
+fn member_ask() -> Message {
+    let mut m = first(42, PREFIX);
+    m.env.id = "member".into();
+    m
+}
+
+fn conflict(seq: u64, request: &Message) -> Message {
+    let mut m = names(refusal(seq, "blocked", "CONFLICT", false), &request.env.id);
+    m.env.about = request.env.about.clone();
+    m.body["blocking_member"] = json!({"pr":41,"head":NEXT,"request":"member"});
+    m.body["line"] = json!("unrelated display text");
+    m
+}
+
+async fn waits_for_member() -> (Player, UnitToml, Ctx, Answering) {
+    let (p, unit, ctx, a) = queued(carries).await;
+    queue(&p, Some(&member_ask())).await;
+    let refused = conflict(43, &asked(&p)[0]);
+    give(&ctx, &refused).await;
+    give(&ctx, &refused).await;
+    assert_eq!(asked(&p).len(), 1);
+    assert!(all(&p, "note.sendback").is_empty());
+    let waits: Vec<_> = decisions(&p, "park")
+        .into_iter()
+        .filter(|m| m.body["rule"] == "group-conflict")
+        .collect();
+    assert_eq!(waits.len(), 1);
+    assert_eq!(
+        waits[0].body["reason"],
+        "waits for demo#41, which is in the landing group"
+    );
+    (p, unit, ctx, a)
+}
+
+#[tokio::test]
+async fn a_landed_member_gets_one_fresh_judgement_before_any_turn() {
+    for real in [true, false] {
+        let (mut p, unit, ctx, _a) = waits_for_member().await;
+        let event = first(44, PREFIX);
+        give(&ctx, &event).await;
+        give(&ctx, &event).await;
+        assert_eq!(asked(&p).len(), 2);
+        assert!(all(&p, "note.sendback").is_empty());
+        if real {
+            queue(&p, None).await;
+            let mut main = re(&p, refusal(45, "blocked", "CONFLICT", false));
+            main.body["main"] = json!(PREFIX);
+            give(&ctx, &main).await;
+            give(&ctx, &main).await;
+            assert_eq!(all(&p, "note.sendback").len(), 1);
+        } else {
+            queue(&p, asked(&p).last()).await;
+            give(&ctx, &re(&p, status(45, PREFIX))).await;
+            assert!(all(&p, "note.sendback").is_empty());
+        }
+        assert_eq!(asked(&p).len(), 2);
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn a_closed_unmerged_member_or_a_sendback_releases_the_wait() {
+    for close in [true, false] {
+        let (mut p, unit, ctx, _a) = waits_for_member().await;
+        let mut m = if close {
+            let mut m = pr(44, "merged", NEXT, None);
+            m.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
+            m
+        } else {
+            names(refusal(44, "build_failed", "BLOCKED", false), "member")
+        };
+        m.env.about = member_ask().env.about;
+        m.env.about.as_mut().unwrap().issue = None;
+        give(&ctx, &m).await;
+        give(&ctx, &m).await;
+        assert_eq!(asked(&p).len(), 2);
+        assert!(all(&p, "note.sendback").is_empty());
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_admission_alarms_until_the_next_look() {
+    let (mut p, unit, ctx, _a) = waits_for_member().await;
+    let mut replacement = member_ask();
+    replacement.env.id = "replacement".into();
+    queue(&p, Some(&replacement)).await;
+    assert!(
+        lands()
+            .checks(&ctx)
+            .await
+            .iter()
+            .any(|c| c.name == "group-conflict")
+    );
+    p.clock.advance(RETRY);
+    let wakes = silence::watched(&p, &ctx, 1).await;
+    give(&ctx, &wakes[0]).await;
+    assert_eq!(asked(&p).len(), 2);
+    assert!(all(&p, "note.sendback").is_empty());
+    assert!(
+        !lands()
+            .checks(&ctx)
+            .await
+            .iter()
+            .any(|c| c.name == "group-conflict")
+    );
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_live_rule_can_send_the_waiting_head_back() {
+    let (mut p, unit, ctx, _a) = waits_for_member().await;
+    for repo in ["other", "demo"] {
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["lander"]["group_conflict"][repo] = json!("turn");
+        })
+        .await;
+        give(&ctx, &changed(if repo == "demo" { 45 } else { 44 })).await;
+        assert_eq!(all(&p, "note.sendback").len(), usize::from(repo == "demo"));
+    }
+    assert_eq!(asked(&p).len(), 1);
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn two_waiters_resume_on_the_same_removal() {
+    let (mut p, unit, ctx, _a) = eligible(None).await;
+    give(&ctx, &changed(50)).await;
+    let sent = asked(&p);
+    let mut member = member_ask();
+    member.env.about.as_mut().unwrap().pr = Some(55);
+    member.env.about.as_mut().unwrap().issue = None;
+    queue(&p, Some(&member)).await;
+    for (i, request) in sent.iter().take(2).enumerate() {
+        let mut m = conflict(51 + i as u64, request);
+        m.body["blocking_member"]["pr"] = json!(55);
+        give(&ctx, &m).await;
+    }
+    assert_eq!(asked(&p).len(), 3);
+    let mut m = names(waiting(54), "member");
+    m.env.about = member.env.about;
+    m.body["pr"] = json!(55);
+    m.body["head"] = json!(NEXT);
+    give(&ctx, &names(m.clone(), "other-entry")).await;
+    assert_eq!(asked(&p).len(), 3);
+    m.place.seq = 55;
+    m.env.id = "missing-batch".into();
+    give(&ctx, &m).await;
+    give(&ctx, &m).await;
+    let mut resumed: Vec<_> = asked(&p).iter().skip(3).map(|m| on(m).1.unwrap()).collect();
+    resumed.sort();
+    assert_eq!(resumed, [40, 41]);
+    assert!(all(&p, "note.sendback").is_empty());
+    keeps_contracts(&mut p, &unit);
+}

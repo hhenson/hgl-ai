@@ -920,21 +920,24 @@ impl Drop for Hold {
 /// build holds (builds that ended, an earlier layout). Two builds sharing `base` never
 /// share or remove each other's. The name is the same in each build that has `base` to
 /// itself (hgl-ai#7522): `n` is 0 unless a live claim of the same source has it.
-pub(crate) fn claim(base: &Path, sha256: &str) -> Result<Claim, String> {
-    claim_with(base, sha256, &mut || {})
+pub(crate) fn claim(base: &Path, sha256: &str, cancel: &Cancel) -> Result<Claim, String> {
+    claim_with(base, sha256, cancel, &mut || {})
 }
 
 /// [`claim`], running `created` between making a directory and opening it: the
 /// window another build's prune can remove it in.
-fn claim_with(base: &Path, sha256: &str, created: &mut dyn FnMut()) -> Result<Claim, String> {
+fn claim_with(
+    base: &Path,
+    sha256: &str,
+    cancel: &Cancel,
+    created: &mut dyn FnMut(),
+) -> Result<Claim, String> {
     use rustix::fs::{AtFlags, FlockOperation, Mode, flock, fstat, openat, statat};
     std::fs::create_dir_all(base).map_err(|e| format!("{}: {e}", base.display()))?;
     // One claim at a time in `base`. Another claim's prune would otherwise hold or remove
     // this one's new directory, and which name a build gets would depend on that.
-    let base_lock = Hold(open_dir(base)?);
+    let base_lock = lock_dir(open_dir(base)?, true, cancel)?;
     let bfd = &base_lock.0;
-    rustix::io::retry_on_intr(|| flock(bfd, FlockOperation::LockExclusive))
-        .map_err(|e| format!("locking {}: {e}", base.display()))?;
     prune(bfd);
     let prefix = &sha256[..sha256.len().min(12)];
     let mut n = 0;
@@ -984,6 +987,133 @@ fn claim_with(base: &Path, sha256: &str, created: &mut dyn FnMut()) -> Result<Cl
         "{}: no source directory could be claimed",
         base.display()
     ))
+}
+
+fn lock_dir(fd: Fd, exclusive: bool, cancel: &Cancel) -> Result<Hold, String> {
+    use rustix::fs::{FlockOperation, flock};
+    let op = if exclusive {
+        FlockOperation::NonBlockingLockExclusive
+    } else {
+        FlockOperation::NonBlockingLockShared
+    };
+    super::ResourceWait::unbounded("source cache", cancel).until(
+        || match rustix::io::retry_on_intr(|| flock(&fd, op)) {
+            Ok(()) => Ok(Some(())),
+            Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
+            Err(e) => Err(e.into()),
+        },
+    )?;
+    Ok(Hold(fd))
+}
+
+// Serialize entry on the parent, releasing it as soon as the store is
+// locked. A waiting trimmer closes entry to new stagers while earlier
+// ones finish. Reader locks are independent and never wait on this gate.
+pub(crate) fn store_lock(path: &Path, exclusive: bool, cancel: &Cancel) -> Result<Hold, String> {
+    use rustix::fs::{Mode, openat};
+    let dir = open_dir(path)?;
+    let gate = openat(&dir, "..", DIR, Mode::empty()).map_err(|e| e.to_string())?;
+    let _gate = lock_dir(gate, true, cancel)?;
+    lock_dir(dir, exclusive, cancel)
+}
+
+pub(super) fn staging(path: &Path, cancel: &Cancel) -> Result<Hold, String> {
+    store_lock(path, false, cancel)
+}
+
+pub(super) fn readers(
+    path: &Path,
+    sources: &[Source],
+    cancel: &Cancel,
+) -> Result<Vec<Hold>, String> {
+    sources
+        .iter()
+        .map(|s| lock_dir(open_dir(&path.join(&s.sha256))?, false, cancel))
+        .collect()
+}
+
+pub(super) fn trim(path: &Path, budget: u64, cancel: &Cancel) -> Result<(), String> {
+    let store = store_lock(path, true, cancel)?;
+    let legacy = open_legacy_archives(path);
+    trim_locked(&store, legacy.as_ref(), budget, |dir| {
+        crate::cache::remove_at(dir, c".evicting").map_err(|e| e.to_string())
+    })
+}
+
+fn trim_locked(
+    store: &Hold,
+    legacy: Option<&Fd>,
+    budget: u64,
+    clear: impl Fn(&Fd) -> Result<(), String>,
+) -> Result<(), String> {
+    use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, flock, openat, statat};
+    let mut entries = Vec::new();
+    let mut total = 0u128;
+    // Evict legacy copies first, including the duplicate after promotion.
+    let dirs = [legacy, Some(&store.0)];
+    for (index, dir) in dirs.iter().copied().enumerate() {
+        let Some(dir) = dir else { continue };
+        if kind(dir, ".evicting")?.is_some() {
+            clear(dir)?;
+        }
+        let items = rustix::fs::Dir::read_from(dir).map_err(|e| e.to_string())?;
+        for item in items {
+            let item = item.map_err(|e| e.to_string())?;
+            let name = item.file_name();
+            let bytes = name.to_bytes();
+            if bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit) {
+                continue;
+            }
+            let st = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| e.to_string())?;
+            let kind = FileType::from_raw_mode(st.st_mode);
+            let size = match kind {
+                FileType::RegularFile => st.st_size as u64,
+                FileType::Directory => {
+                    let tree = openat(dir, name, DIR, Mode::empty()).map_err(|e| e.to_string())?;
+                    let mut measured = Walk::default();
+                    walk(&tree, &mut Vec::new(), &mut measured, &LIMITS)?;
+                    // Charge a stat record per entry, including the tree root.
+                    let metadata = (measured.entries.len() + 1) * std::mem::size_of_val(&st);
+                    measured.bytes + metadata as u64
+                }
+                _ => continue,
+            };
+            total += u128::from(size);
+            entries.push((
+                index,
+                st.st_mtime,
+                name.to_owned(),
+                size,
+                kind == FileType::Directory,
+            ));
+        }
+    }
+    entries.sort_unstable();
+    for (index, _, name, size, tree) in entries {
+        if total <= u128::from(budget) {
+            break;
+        }
+        let dir = dirs[index].expect("listed store");
+        if tree {
+            let fd = openat(dir, name.as_c_str(), DIR, Mode::empty()).map_err(|e| e.to_string())?;
+            match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => (),
+                Err(rustix::io::Errno::WOULDBLOCK) => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+            let _held = Hold(fd);
+            // One eviction at a time under the store lock. An interrupted
+            // removal leaves only this unpublished name.
+            rustix::fs::renameat(dir, name.as_c_str(), dir, c".evicting")
+                .map_err(|e| e.to_string())?;
+            clear(dir)?;
+        } else {
+            rustix::fs::unlinkat(dir, name.as_c_str(), AtFlags::empty())
+                .map_err(|e| e.to_string())?;
+        }
+        total -= u128::from(size);
+    }
+    Ok(())
 }
 
 /// Remove each directory in `base` whose lock is free: its build has ended.
@@ -1132,6 +1262,7 @@ mod tests {
         let c = claim(
             &f.dir.path().join(build).join("hgl-ai-sources"),
             &sum(ARCHIVE),
+            &Cancel::default(),
         )?;
         let env = stage(
             &[date()],
@@ -1160,6 +1291,72 @@ mod tests {
 
     fn log(f: &Fixture) -> String {
         fs::read_to_string(f.logs.join("fetch-download-date.log")).unwrap_or_default()
+    }
+
+    #[test]
+    fn interrupted_eviction_cannot_leave_a_cache_hit() {
+        let f = fixture();
+        let seen = RefCell::new(Vec::new());
+        shared(&f, &mut scripted(ARCHIVE, &seen)).unwrap();
+        let tree = f.shared.join(date().sha256);
+        let retired = f.shared.join(".evicting");
+        let locked = store_lock(&f.shared, true, &Cancel::default()).unwrap();
+        let result = trim_locked(&locked, None, 0, |_| {
+            assert!(!tree.exists());
+            fs::remove_file(retired.join("date-3.0.4/CMakeLists.txt")).unwrap();
+            Err("interrupted".into())
+        });
+        assert_eq!(result.unwrap_err(), "interrupted");
+        drop(locked);
+        seen.borrow_mut().clear();
+        shared(&f, &mut scripted(ARCHIVE, &seen)).unwrap();
+        assert_eq!(
+            *seen.borrow(),
+            [Phase::Download, Phase::List, Phase::Extract]
+        );
+        trim(&f.shared, u64::MAX, &Cancel::default()).unwrap();
+        assert!(!retired.exists());
+        assert!(tree.join("date-3.0.4/CMakeLists.txt").is_file());
+    }
+
+    #[test]
+    fn zero_length_entries_still_cost_space() {
+        let f = fixture();
+        let tree = f.shared.join(date().sha256);
+        fs::create_dir_all(tree.join("empty")).unwrap();
+        fs::write(tree.join("file"), []).unwrap();
+        trim(&f.shared, 0, &Cancel::default()).unwrap();
+        assert!(!tree.exists());
+    }
+
+    #[test]
+    fn a_source_budget_reclaims_only_idle_digests() {
+        let f = fixture();
+        let seen = RefCell::new(Vec::new());
+        shared(&f, &mut scripted(ARCHIVE, &seen)).unwrap();
+        let tree = f.shared.join(date().sha256);
+        let first = readers(&f.shared, &[date()], &Cancel::default()).unwrap();
+        let last = readers(&f.shared, &[date()], &Cancel::default()).unwrap();
+        drop(first);
+        trim(&f.shared, 0, &Cancel::default()).unwrap();
+        assert!(tree.exists());
+        drop(last);
+        trim(&f.shared, 0, &Cancel::default()).unwrap();
+        assert!(!tree.exists());
+
+        let _build = per_build(&f, "build", &mut scripted(ARCHIVE, &seen)).unwrap();
+        let archive = f.archives.join(date().sha256);
+        let stale = f.archives.join(sum(b"stale"));
+        fs::write(&stale, b"stale").unwrap();
+        let first = staging(&f.archives, &Cancel::default()).unwrap();
+        let last = staging(&f.archives, &Cancel::default()).unwrap();
+        drop(first);
+        assert!(archive.exists() && stale.exists());
+        drop(last);
+        trim(&f.archives, ARCHIVE.len() as u64, &Cancel::default()).unwrap();
+        assert!(!(archive.exists() && stale.exists()));
+        trim(&f.archives, 0, &Cancel::default()).unwrap();
+        assert!(!archive.exists() && !stale.exists());
     }
 
     /// The shared store: the first build downloads, lists, extracts and publishes; the
@@ -1265,8 +1462,14 @@ mod tests {
         );
         assert_eq!(fs::read(f.archives.join(&digest)).unwrap(), ARCHIVE);
 
+        trim(&f.archives, ARCHIVE.len() as u64, &Cancel::default()).unwrap();
+        assert!(f.archives.join(&digest).exists());
+        assert!(!legacy.join(&digest).exists());
+        fs::write(legacy.join(sum(b"older")), b"older").unwrap();
+        trim(&f.archives, 0, &Cancel::default()).unwrap();
+        assert!(entries(&legacy).is_empty() && entries(&f.archives).is_empty());
+
         // Tampered legacy archive is rejected, removed, and never promoted.
-        fs::remove_file(f.archives.join(&digest)).unwrap();
         fs::write(legacy.join(&digest), b"tampered").unwrap();
         seen.borrow_mut().clear();
         let err = per_build(&f, "upgrade-bad", &mut offline)
@@ -1350,7 +1553,12 @@ mod tests {
         let (one, two) = ("1".repeat(64), "2".repeat(64));
         let names = |build: &str, order: [&str; 2]| {
             let base = dir.path().join(build).join("hgl-ai-sources");
-            let claims = order.map(|sha| (sha.to_owned(), claim(&base, sha).unwrap()));
+            let claims = order.map(|sha| {
+                (
+                    sha.to_owned(),
+                    claim(&base, sha, &Cancel::default()).unwrap(),
+                )
+            });
             let mut names = claims
                 .iter()
                 .map(|(sha, c)| (sha.clone(), c.dir.strip_prefix(&base).unwrap().to_owned()))
@@ -1380,7 +1588,7 @@ mod tests {
             let base = dir.path().join(build);
             let mut claims = Vec::new();
             let staged = per_digest(sources, dir.path(), |s| {
-                let c = claim(&base, &s.sha256)?;
+                let c = claim(&base, &s.sha256, &Cancel::default())?;
                 let tree = c.dir.strip_prefix(&base).unwrap().display().to_string();
                 claims.push(c);
                 Ok(vec![(source_var(&s.name), tree)])
@@ -1418,7 +1626,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("hgl-ai-sources");
         let mut attempts = 0;
-        let mine = claim_with(&base, &sum(ARCHIVE), &mut || {
+        let mine = claim_with(&base, &sum(ARCHIVE), &Cancel::default(), &mut || {
             attempts += 1;
             if attempts == 1 {
                 prune(&open_dir(&base).unwrap());
@@ -1442,14 +1650,14 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("hgl-ai-sources");
-        let ended = claim(&base, &sum(ARCHIVE)).unwrap();
+        let ended = claim(&base, &sum(ARCHIVE), &Cancel::default()).unwrap();
         let ro = ended.dir.join("tree/docs");
         fs::create_dir_all(&ro).unwrap();
         fs::write(ro.join("README"), "").unwrap();
         fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
         fs::set_permissions(ended.dir.join("tree"), fs::Permissions::from_mode(0o555)).unwrap();
         drop(ended);
-        let next = claim(&base, &sum(ARCHIVE)).unwrap();
+        let next = claim(&base, &sum(ARCHIVE), &Cancel::default()).unwrap();
         assert_eq!(entries(&next.dir), ["runs"]);
         assert_eq!(
             entries(&base),
@@ -1464,11 +1672,11 @@ mod tests {
     fn a_released_claim_is_unlocked_despite_a_copied_descriptor() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("hgl-ai-sources");
-        let ended = claim(&base, &sum(ARCHIVE)).unwrap();
+        let ended = claim(&base, &sum(ARCHIVE), &Cancel::default()).unwrap();
         let copy = rustix::io::dup(&ended.hold.0).unwrap();
         fs::write(ended.dir.join("left"), "").unwrap();
         drop(ended);
-        let next = claim(&base, &sum(ARCHIVE)).unwrap();
+        let next = claim(&base, &sum(ARCHIVE), &Cancel::default()).unwrap();
         assert_eq!(entries(&next.dir), ["runs"]);
         assert_eq!(
             entries(&base),

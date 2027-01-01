@@ -456,18 +456,38 @@ async fn override_keeps_the_aside_at_its_original_place_until_unskip() {
     assert!(u.get("aside").is_none());
 }
 
-#[tokio::test]
-async fn expiry_uses_the_hub_clock() {
+struct Expiry {
+    bus: MemoryHub,
+    clock: hgl_ai_kit::clock::ScriptedClock,
+    c: Ctx,
+    rules: hgl_ai_kit::hub::memory::MemoryClient,
+    rev: hgl_ai_kit::Revision,
+}
+
+async fn expiry() -> Expiry {
     use hgl_ai_kit::Hub;
     let (bus, clock) = MemoryHub::scripted();
     let c = Ctx {
         unit: "state".into(),
         hub: Arc::new(bus.connect("state")),
     };
-    bus.connect("rules")
+    let rules = bus.connect("rules");
+    let rev = rules
         .doc_create("doc.rules.rules", json!({"timeline_kept":"5m"}))
         .await
         .unwrap();
+    Expiry {
+        bus,
+        clock,
+        c,
+        rules,
+        rev,
+    }
+}
+
+#[tokio::test]
+async fn expiry_uses_the_hub_clock() {
+    let Expiry { c, clock, .. } = expiry().await;
     apply(
         &Projector::default(),
         &c,
@@ -10044,6 +10064,58 @@ async fn a_reader_stopped_stall_with_zero_waiting_is_refused() {
     assert!(c.hub.doc_keys("doc.state.event.").await.unwrap().is_empty());
 }
 
+/// The examples of `evt.watcher.stall.v6` in the directory `kind`, by file name.
+fn stalls_v6(kind: &str) -> Vec<(&'static str, Value)> {
+    let dir = format!("watcher/evt.watcher.stall.v6.examples/{kind}/");
+    let stalls: Vec<_> = inputs::CONTRACTS
+        .iter()
+        .filter_map(|(file, text)| {
+            let name = file.strip_prefix(&dir)?;
+            Some((name, serde_json::from_str(text).unwrap()))
+        })
+        .collect();
+    assert!(!stalls.is_empty(), "{kind}");
+    stalls
+}
+
+#[tokio::test]
+async fn each_valid_v6_stall_is_recorded_whole() {
+    for (name, stall) in stalls_v6("ok") {
+        let (_, c) = context();
+        apply(&Projector::default(), &c, stall.clone(), 1).await;
+        let entry = get(&c, "event.00000000000000000001").await;
+        assert_eq!(entry["message"]["body"], stall["body"], "{name}");
+        assert_eq!(entry["message"]["env"]["v"], 6, "{name}");
+        assert!(entry.get("pending").is_none(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn each_v6_stall_that_the_schema_or_the_reader_refuses_leaves_no_record() {
+    for kind in ["bad", "reader-bad"] {
+        for (name, stall) in stalls_v6(kind) {
+            let (_, c) = context();
+            refuse(&Projector::default(), &c, stall, 1, name).await;
+            let kept = c.hub.doc_keys("doc.state.event.").await.unwrap();
+            assert!(kept.is_empty(), "{name}: {kept:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_reader_checks_of_a_v6_stall_take_the_bound_and_no_older_version() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut over = example("evt.watcher.stall.v6", "disk-with-trees");
+    over["body"]["over_budget"][0]["build_bytes"] = json!(50_000_000_001_u64);
+    apply(&p, &c, over.clone(), 1).await;
+    // To v4 the trees are unknown fields, which it does not judge.
+    over["body"]["over_budget"][0]["build_bytes"] = json!(50_000_000_000_u64);
+    refuse(&p, &c, over.clone(), 2, "at the budget").await;
+    over["env"]["v"] = json!(4);
+    apply(&p, &c, over, 3).await;
+}
+
 /// The coordinator's escalation, its note as the bridge takes it, and the
 /// controller's turn on it (hgl-ai#5125).
 fn escalation(reason: &str) -> [Value; 4] {
@@ -10197,16 +10269,7 @@ async fn state_list_leaves_out_withdrawn_documents_and_later_parts() {
 
 #[tokio::test]
 async fn state_list_leaves_out_a_timeline_that_state_get_refuses() {
-    use hgl_ai_kit::Hub;
-    let (bus, clock) = MemoryHub::scripted();
-    let c = Ctx {
-        unit: "state".into(),
-        hub: Arc::new(bus.connect("state")),
-    };
-    bus.connect("rules")
-        .doc_create("doc.rules.rules", json!({"timeline_kept":"5m"}))
-        .await
-        .unwrap();
+    let Expiry { c, clock, .. } = expiry().await;
     let closed = example("evt.forge.issue.v1", "closed");
     apply(&Projector::default(), &c, closed, 1).await;
     let key = "timeline.hgl-ai.2385\n";
@@ -11346,5 +11409,98 @@ async fn an_override_refused_at_publication_has_no_retry_id() {
         assert!(bus.stored().is_empty());
         bus.only("req.*.override", &["operator"]);
         bus.answered_by(&[]);
+    }
+}
+
+#[tokio::test]
+async fn closed_tree_stops_at_close_and_expires_on_replay() {
+    use hgl_ai_kit::Hub;
+    let Expiry {
+        c,
+        clock,
+        rules,
+        rev,
+        ..
+    } = expiry().await;
+    let p = Projector::default();
+    let host = example("evt.bridge.host.v1", "host");
+    let mut closed = example("evt.forge.issue.v1", "closed");
+    closed["env"]["about"]["repo"] = json!("demo");
+    closed["body"]["number"] = json!(7);
+    apply(&p, &c, host.clone(), 1).await;
+    apply(&p, &c, closed, 2).await;
+    let key = "timeline.demo.7";
+    let end = get(&c, key).await;
+    assert_eq!(end["rows"][1]["state"], "DONE");
+    apply(&p, &c, host.clone(), 3).await;
+    assert_eq!(get(&c, key).await, end);
+    clock.advance(chrono::Duration::minutes(5));
+    // A different fold has no saved picture and reads the whole index.
+    let restarted = Projector::saving_as("replay", 1);
+    for (projector, n) in [(&p, 4), (&restarted, 5)] {
+        apply(projector, &c, host.clone(), n).await;
+        assert!(
+            c.hub
+                .doc_get("doc.state.timeline.demo.7")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let shown = status(&c, &["demo#7"]).await.unwrap();
+        assert_eq!(shown.value["task"]["folded"]["place"], n);
+        let error = command::run(c.hub.as_ref(), &["get".into(), key.into()])
+            .await
+            .unwrap_err();
+        assert_eq!(shown.value["why"], error.to_string());
+    }
+    rules
+        .doc_update("doc.rules.rules", json!({"timeline_kept":"1h"}), rev)
+        .await
+        .unwrap();
+    apply(&restarted, &c, host, 6).await;
+    assert_eq!(get(&c, key).await, end);
+}
+
+#[tokio::test]
+async fn repository_reads_use_whole_tokens_before_limiting() {
+    let (_, mut c) = context();
+    let hub = rejection::RejectOnce::new(c.hub.clone());
+    c.hub = hub.clone();
+    for n in [10, 2] {
+        store(
+            &c,
+            &format!("task.a_2eb.{n}"),
+            json!({"repo":"a.b","issue":n}),
+        )
+        .await;
+        store(&c, &format!("pr.demo.{n}"), json!({})).await;
+    }
+    store(&c, "task.other.3", json!({"repo":"other","issue":3})).await;
+    hub.take_reads();
+    let result = status(&c, &["--repo", "a.b", "--limit", "1"])
+        .await
+        .unwrap();
+    assert!(result.text.contains("a.b#2"));
+    let reads = hub.take_reads();
+    assert!(
+        reads.contains(&"list:doc.state.task.a_2eb.".into()),
+        "{reads:?}"
+    );
+    assert!(!reads.contains(&"doc.state.task.other.3".into()));
+    for (prefix, under, expected) in [
+        ("demo.", "demo.", "pr.demo.10\n"),
+        ("demo.2", "demo.", "pr.demo.2\n"),
+        ("dem", "", "pr.demo.10\n"),
+        ("demo.*.", "demo.", ""),
+        ("*.demo.", "", ""),
+    ] {
+        let result = listed(&c, &["pr", "--prefix", prefix, "--limit", "1"])
+            .await
+            .unwrap();
+        assert_eq!(result.text, expected);
+        assert!(
+            hub.take_reads()
+                .contains(&format!("list:doc.state.pr.{under}"))
+        );
     }
 }

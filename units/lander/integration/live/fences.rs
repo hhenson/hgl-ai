@@ -571,8 +571,7 @@ async fn scan_race(replace: bool) -> Result<()> {
             "seat":"seat-a","created_at":"20261127T100000Z","updated_at":"20261127T100000Z","seq":1
         })
     };
-    // The first key lets us interrupt the scan after listing and before
-    // reading A. Leave this key unchanged across both checks.
+    // Keep A unchanged. Interrupt the next collect before its catch-up barrier.
     owner
         .doc_create(
             "doc.owner.thread.q-0123abca",
@@ -596,7 +595,7 @@ async fn scan_race(replace: bool) -> Result<()> {
             } else {
                 None
             };
-            let gate = hub.gate("get:doc.owner.thread.q-0123abca");
+            let gate = hub.gate("newest:doc.owner.thread.");
             assert!(send.borrow_mut().take().unwrap().send((gate, rev)).is_ok());
         }
         Ok(last_event(&hub))

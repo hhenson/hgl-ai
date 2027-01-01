@@ -16,8 +16,8 @@ pub(super) enum Link {
 }
 
 /// The picture before the first event needing `link`, at `place`. It is
-/// without the IDs and `stored`, which the later picture has too. The tasks and documents
-/// are shared until they change.
+/// without the IDs, `stored` and `listed`, which the later picture has too. The tasks and
+/// documents are shared until they change.
 #[derive(Clone)]
 pub(super) struct Point {
     pub(super) link: Link,
@@ -71,6 +71,7 @@ impl Picture {
         let ids = std::mem::take(&mut self.ids);
         let dirty = std::mem::take(&mut self.dirty);
         let stored = std::mem::take(&mut self.stored);
+        let listed = self.listed.take();
         let mut points = std::mem::take(&mut self.points);
         if points.len() == POINTS {
             points.remove(0);
@@ -83,6 +84,7 @@ impl Picture {
         self.ids = ids;
         self.dirty = dirty;
         self.stored = stored;
+        self.listed = listed;
         self.points = points;
     }
 
@@ -185,7 +187,9 @@ pub(super) async fn refold(
     new.ids = old.ids;
     new.ids.retain(|_, seq| *seq < from);
     new.points = old.points;
+    new.timelines.published(old.timelines);
     new.stored = old.stored;
+    new.listed = old.listed;
     new.writer = old.writer;
     new.epoch = old.epoch;
     new.last_excluded = old.last_excluded;

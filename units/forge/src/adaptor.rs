@@ -50,9 +50,11 @@ mod receipts;
 pub use ready::{Figures as RefusedFigures, Row as ReadyRow};
 pub use receipts::Figures as ReceiptFigures;
 mod record;
+mod recovery;
 mod resend;
 mod risk;
 pub use risk::Figures;
+#[cfg(target_os = "linux")]
 pub(crate) use risk::watched;
 
 mod normalize;
@@ -197,6 +199,7 @@ struct Ingress {
     order: [Mutex<()>; 64],
     docs: risk::Documents,
     deferred: read::Deferred,
+    snapshots: read::Snapshots,
     anchors: record::anchors::Queue,
     kept: resend::Kept,
     pulls: pulls::Pulls,
@@ -359,6 +362,7 @@ impl Receiver {
                 hub,
                 stats: Arc::default(),
                 deferred: Default::default(),
+                snapshots: Default::default(),
                 anchors: Default::default(),
                 kept: Default::default(),
                 order: std::array::from_fn(|_| Mutex::new(())),
@@ -434,6 +438,7 @@ async fn refuse(listener: TcpListener) -> std::io::Result<()> {
 
 /// What a stop left, and what came since.
 async fn load(ingress: &Arc<Ingress>) -> anyhow::Result<()> {
+    resend::load(ingress).await?;
     ready::load(ingress).await?;
     risk::load(ingress).await?;
     tiers::load(ingress).await?;
@@ -677,7 +682,31 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
     }
     let number = delivery.number(&payload)?;
     let notice = matches!(delivery, Delivery::Sync).then(|| payload.clone());
+    let deletion = if let Delivery::Comment { pull } = delivery
+        && payload["action"] == "deleted"
+    {
+        let comment = normalize::id(&payload["comment"]["id"])?;
+        if pull
+            && payload["pull_request"].is_object()
+            && payload["pull_request"]["number"] != number
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Some(resend::Deletion {
+            full: repo.full(&repo.repo),
+            number,
+            comment,
+            pull,
+        })
+    } else {
+        None
+    };
     let result = record_delivery(ingress, repo, number, delivery, payload).await;
+    if let Some(deletion) = deletion
+        && let Err(status) = result
+    {
+        ingress.retry_deletion(repo, deletion, status).await;
+    }
     if let Some(notice) = notice {
         ingress.tried(repo, number, notice, result);
     }

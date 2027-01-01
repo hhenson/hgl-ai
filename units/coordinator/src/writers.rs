@@ -386,7 +386,7 @@ impl Writers {
         }
         let (retained, folded) = crate::timeline::events(hub, task, "evt.bridge.turn").await?;
         let bound = self.legacy.park.max(self.legacy.through);
-        self.uncovered = legacy && !matches!((bound, folded), (Some(at), Some(f)) if f >= at);
+        self.uncovered = legacy && !matches!((bound, folded), (Some(at), Some((f, _))) if f >= at);
         // Read each row at its own place: a copy under an earlier ID is not
         // what that ID resolves to. A retained row inside the bound that EVT
         // no longer holds could be a contradicting copy. It withholds the

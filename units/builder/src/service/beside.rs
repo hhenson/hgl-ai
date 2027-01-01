@@ -98,6 +98,10 @@ impl Worker {
         self.beside.builds.lock().unwrap().contains(id)
     }
 
+    pub(super) fn beside_builds(&self) -> BTreeSet<String> {
+        self.beside.builds.lock().unwrap().clone()
+    }
+
     /// Whether another process of this host runs any build.
     pub(super) fn any_beside(&self) -> bool {
         !self.beside.builds.lock().unwrap().is_empty()
@@ -225,6 +229,8 @@ impl Worker {
         ended.send_modify(|ended| {
             ended.entry(id.clone()).or_insert(now);
         });
+        // Only now has end_left accounted for a dead builder's commands.
+        self.reclaim_stages(Some(&id)).await?;
         let settled = self.settle_released(h, &id).await;
         drop(place);
         ended.send_modify(|ended| {

@@ -10,7 +10,7 @@ use std::path::{Component, Path};
 
 pub use crate::pieces::MAX;
 // Redaction needs the complete source, including the start of a multiline match.
-const MAX_REDACTION_LINE: u64 = 4 << 20;
+const MAX_REDACTION_LINE: u64 = crate::pieces::stream::WINDOW as u64;
 pub fn read(
     dir: &Path,
     summary: &Summary,
@@ -223,7 +223,7 @@ fn redacted_reader(
     let mut offset = 0u64;
     let mut output = Vec::new();
     let mut line = Vec::new();
-    let mut private = false;
+    let mut keys = crate::pieces::stream::Keys::default();
     let mut long = false;
     while offset < range.end && output.len() < MAX as usize {
         line.clear();
@@ -239,35 +239,24 @@ fn redacted_reader(
         let continued = n as u64 == MAX_REDACTION_LINE && !line.ends_with(b"\n");
         // Preserve byte offsets when a compiler emits a non-UTF-8 diagnostic.
         let text = readable(&mut line);
-        let decoded = xml::unescape(text);
-        let upper = decoded.to_ascii_uppercase();
-        let began = upper.rfind("-----BEGIN ");
-        let ended = upper.rfind("-----END ");
-        let was_private = private;
-        // A marker can span the cut of an overlong line. In doubt,
-        // keep masking until the closing marker is visible.
-        if continued {
-            private = true;
-        }
-        if began.is_some() || ended.is_some() {
-            if began > ended && upper[began.unwrap()..].contains("PRIVATE KEY-----") {
-                private = true;
-            } else if ended > began && upper[ended.unwrap()..].contains("PRIVATE KEY-----") {
-                private = false;
-            }
-        }
+        // Withholding the current line does not imply a key spans the next one.
+        let was_private = keys.open();
+        keys.advance(text);
         if start < stop {
             if long || continued || was_private {
                 if !output.ends_with(b"[redacted]") {
                     output.extend_from_slice(b"[redacted]");
                 }
-                if !private && text.as_bytes()[stop - 1] == b'\n' {
+                if !keys.open() && text.as_bytes()[stop - 1] == b'\n' {
                     output.push(b'\n');
                 }
             } else if start == 0
                 && stop == n
                 && let Some(relative) = checkout.and_then(|paths| paths.repository_line(text))
-                && crate::redact::credentials(&decoded) == decoded
+                && {
+                    let decoded = xml::unescape(text);
+                    crate::redact::credentials(&decoded) == decoded
+                }
             {
                 output.extend(masked(&relative).excerpt(0..relative.len()));
             } else {
@@ -451,6 +440,26 @@ fn offer_matches(path: &Path, expected: &std::fs::Metadata) -> bool {
 mod tests {
     use super::*;
     use crate::build::{StepStatus, StepSummary};
+
+    #[test]
+    fn long_lines_hide_only_the_line_and_any_key_they_open() {
+        for (marker, hidden) in [
+            ("", false),
+            ("-----BEGIN PRIVATE KEY-----", true),
+            ("-----BEGIN&#32;PRIVATE KEY-----", true),
+        ] {
+            let pad = "x".repeat(MAX_REDACTION_LINE as usize - 12);
+            let log = format!(
+                "{pad}{marker}more ordinary text\nbody\n-----END PRIVATE KEY-----\nerror\n"
+            );
+            let tail =
+                redacted_reader(log.as_bytes(), pad.len() as u64..log.len() as u64, None).unwrap();
+            let tail = String::from_utf8(tail).unwrap();
+            assert_eq!(tail.contains("body"), !hidden);
+            assert!(tail.ends_with("error\n"));
+            assert!(!tail.contains("ordinary"));
+        }
+    }
 
     fn summary() -> Summary {
         serde_json::from_value(serde_json::json!({
@@ -683,7 +692,10 @@ mod tests {
             "rustup-install.log.bak",
             "fetch-git-compiler/fetch-cargo.log",
             "fetch-git-compiler/rustup-install.log",
+            "@fetch-tool_1-release-fast.log",
             "fetch-git-compiler/secret",
+            "@fetch-tool-.log",
+            "@fetch-tool!-plain.log",
         ] {
             std::fs::write(dir.path().join(name), name).unwrap();
         }
@@ -700,6 +712,7 @@ mod tests {
             "rustup-install.log",
             "fetch-git-compiler/fetch-cargo.log",
             "fetch-git-compiler/rustup-install.log",
+            "@fetch-tool_1-release-fast.log",
         ] {
             assert_eq!(
                 read(dir.path(), &s, Some(name), None).unwrap(),
@@ -714,8 +727,11 @@ mod tests {
             "rustup-install.log.bak",
             "../rustup-install.log",
             "../fetch-cargo.log",
+            "@fetch-tool-../secret.log",
             "x/fetch-cargo.log",
             "fetch-git-compiler/secret",
+            "@fetch-tool-.log",
+            "@fetch-tool!-plain.log",
             "fetch-git-compiler/../rustup-install.log",
         ] {
             assert!(read(dir.path(), &s, Some(name), None).is_err(), "{name}");

@@ -399,6 +399,7 @@ mod tests {
             signer: None,
             installer: None,
             agent: None,
+            held: false,
             file: None,
         };
         let mut stream = rules.requests("rules").await.unwrap();

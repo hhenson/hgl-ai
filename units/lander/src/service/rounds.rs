@@ -26,14 +26,13 @@ impl Lander {
             let figures = self.settings.current().figures;
             {
                 let mut history = self.history.lock().await;
-                if history.recovery_pending() {
-                    history.configure(&figures);
-                    if let Err(e) = history.try_recovery().await {
-                        if e.is::<Remade>() {
-                            return Err(e);
-                        }
-                        tracing::warn!(why = %redact(&e.to_string()), "writer decision recovery failed");
+                let result = history.maintain(&figures).await;
+                history.report_mend(&self.mended);
+                if let Err(e) = result {
+                    if e.is::<Remade>() {
+                        return Err(e);
                     }
+                    tracing::warn!(why = %redact(&e.to_string()), "evidence maintenance failed");
                 }
             }
             let again = self.now() + seconds(figures.recheck_seconds);
@@ -84,6 +83,64 @@ impl Lander {
     }
 
     pub(super) async fn keep(&self, name: String) {
+        let repo = self.repo(&name);
+        tokio::select! {
+            () = self.rounds(name) => {}
+            () = self.recheck_risk(&repo) => {}
+        }
+    }
+
+    /// Wait one retry interval after each attempt, rotating held roots. Neither the slot
+    /// nor the landing loop waits for Forge. A restart reads the journal.
+    pub(super) async fn recheck_risk(&self, repo: &Repo) {
+        let mut last = String::new();
+        loop {
+            let figures = self.settings.current().figures;
+            self.hub
+                .clock()
+                .until(self.now() + seconds(figures.retry_seconds))
+                .await;
+            let (ask, stay, until) = {
+                let slot = repo.slot.lock().await;
+                let Some(journal) = slot.journal.as_ref() else {
+                    continue;
+                };
+                let held = &journal.review_wait().risk;
+                let roots = journal
+                    .queue()
+                    .asks()
+                    .iter()
+                    .filter(|a| held.contains_key(&a.request));
+                let Some(ask) = roots.min_by_key(|a| (a.request <= last, &a.request)) else {
+                    continue;
+                };
+                (
+                    ask.clone(),
+                    held[&ask.request].stay,
+                    journal
+                        .until()
+                        .min(self.now() + seconds(figures.risk_seconds)),
+                )
+            };
+            last = ask.request.clone();
+            let target = Target {
+                repo: &ask.repo,
+                pr: ask.pr,
+                head: &ask.head,
+                issue: ask.task(),
+                main: "",
+            };
+            match risk::recheck(self.hub.as_ref(), target, stay, until).await {
+                Ok(true) => repo.news.send_modify(|n| *n += 1),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::debug!(pr = ask.pr, why = %redact(&e.to_string()), "held risk refresh deferred")
+                }
+            }
+        }
+    }
+
+    async fn rounds(&self, name: String) {
         let mut news = self.repo(&name).news.subscribe();
         let mut lane = Lane::new(name);
         loop {
@@ -101,6 +158,11 @@ impl Lander {
                 }
                 Ok((false, why)) => (retry, why),
                 Err(e) => (retry, Some(format!("{e:#}"))),
+            };
+            // A normal gate wait must not change the retry or lease refresh interval.
+            let why = match (lane.gate_wait.take(), why) {
+                (Some(wait), Some(other)) => Some(beside(&wait, &other)),
+                (wait, other) => wait.or(other),
             };
             self.note(&lane.repo, why);
             let next = self.now() + seconds(wait);
@@ -135,6 +197,7 @@ impl Lander {
     pub(super) async fn round(&self, lane: &mut Lane) -> Result<(bool, Option<String>)> {
         lane.main_wait.clear();
         lane.train_recheck_at = None;
+        lane.gate_wait = None;
         lane.refused_push = false;
         let s = self.settings.current();
         let r = self.repo(&lane.repo);
@@ -475,13 +538,13 @@ impl Lander {
             file?;
             if lane.train_tip.is_none() && !asks.is_empty() {
                 self.flush_pending_gates(lane, &r, &s).await?;
-                if self
+                if let Some(wait) = self
                     .cancellations
-                    .gates_running(self.hub.as_ref(), &lane.repo)
+                    .gate_wait(self.hub.as_ref(), &lane.repo)
                     .await?
                 {
-                    self.hold_train(lane, &asks, "waiting for individual gates to finish")
-                        .await?;
+                    self.hold_train(lane, &asks, &wait).await?;
+                    lane.gate_wait = Some(wait);
                     return Ok(
                         self.finish_round(lane, false, more, trouble, unseen, behind, unrecorded)
                     );

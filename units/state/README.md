@@ -297,6 +297,9 @@ Follow-up to hgl-ai#3775, which changes `units/state/` only: the bridge's
 README and the comment on `state_reads` in its `tests/contracts/workers.rs`
 still say that State sets this start aside. Correct both, then remove this note.
 
+An `evt.watcher.stall.v6` that breaks one of its contract's reader checks is
+refused. v2 and v4 have none and stay readable for replay.
+
 ## Start
 
 State saves its picture after each 1,000 events, and after a full read
@@ -318,6 +321,16 @@ pictures name stays until neither does. A `skip`, an `unskip`, an event given ag
 one, and a `rebuild` end the pictures of every fold: each begins an `epoch` in the
 writer's document, `doc.state.event.writer`, and a picture holds only in the epoch in
 which it was saved. A build that knows no epoch drops it, which ends them too.
+
+For a list of the stored parts the hub looks through its whole store (hgl-ai#7517). So
+the writer lists them before the first save after it claims, and then keeps the names
+itself. It claims at a start, and again for a full read while it runs. It also lists
+at the first save after it finds that another build tried to save beside it, whether
+that was completed or not: such a save ends with a write of `doc.state.picture.mark`,
+which the writer writes too before each list. A part that another wrote after the list
+stays until the next list. After a write with no answer the writer reads whether the
+part is its own: a part has as `after` the revision of the writer's write before it, and
+there must be no other revision of the part since.
 
 Two folds can write a document otherwise. So the picture also has a digest of each
 document as its fold left it. Where another build wrote last, a start compares every
@@ -419,8 +432,11 @@ copy is safe.
 A build whose fold has no picture can read the history while another state goes on
 writing (hgl-ai#7283). `Projector::read_beside` does one round: it folds what the index
 has, and the next round adds what came since. It does not claim the writer, and the
-only documents that it writes are those of its own fold's saved picture. So the writer
-notices nothing, and its picture stays for a way back. No command calls it yet: that is
+only documents that it writes are those of its own fold's saved picture, and
+`doc.state.picture.mark`. So the writer only lists the stored parts again, and its
+picture stays for a way back. Parts that are left over while both save go with the
+writer's first save after the one beside it has ended. Where that was cut short, they
+can stay until the next save beside the writer, or the writer's next claim. No command calls it yet: that is
 the pair of hgl-ai#7284.
 
 - It reads at most `beside_reads_per_second` entries of the index a second, from 1 to
@@ -553,10 +569,15 @@ The index grows with history: [where old events live](docs/old-events.md) propos
 how to end that. Each entry
 keeps the time at which the hub took the event. An entry that an earlier
 version wrote keeps the time of its index write.
-The CLI applies timeline retention using the hub clock. Expired documents
-remain in storage because the kit has no delete operation. The rule
-`timeline_kept` counts from the task's end; without it a timeline expires as
-the task ends. `status REPO#N` then gives the line on the task and
+The closing row ends the timeline until the task reopens. The CLI hides
+expired timelines by the hub clock. On startup and event publication the
+writer removes expired parts by revision. A reader beside it omits those
+parts from its saved picture and leaves removal to the writer. Invalid
+rules suspend removal and give a `timeline retention` health warning.
+Reopening or extending retention restores the history from the event index.
+The rule `timeline_kept` counts
+from the task's end. With rules but no such setting it expires immediately.
+`status REPO#N` then gives the line on the task and
 says why its timeline is not shown (hgl-ai#3665). With `--json` that is an
 object with `task`, `timeline` (null) and `why`, in place of the rows.
 

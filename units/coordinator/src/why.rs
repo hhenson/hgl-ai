@@ -249,7 +249,8 @@ async fn record(hub: &dyn Hub, task: &Task, reads: usize) -> Result<Record> {
         record.beside.push(what);
     }
 
-    steps_since(hub, DECISION, folded, reads, |step| match step {
+    let after = timeline::suffix_start(hub, folded).await?;
+    steps_since(hub, DECISION, after, reads, |step| match step {
         EventStep::Event(m) => record.add(task, *m),
         EventStep::Unread(m) => {
             let what = format!(
@@ -390,15 +391,35 @@ async fn blocked(hub: &dyn Hub, task: &Task) -> Result<Value> {
 
 /// Read the builder's applied choices, including a later takeover. The host
 /// and reason must come from one revision. A recommendation may never run.
-async fn ready_placements(hub: &dyn Hub, task: &Task, reads: usize) -> Result<Vec<Value>> {
+async fn ready_placements(
+    hub: &dyn Hub,
+    task: &Task,
+    reads: usize,
+    beside: &mut Vec<String>,
+) -> Vec<Value> {
     const BUILDS: &str = "doc.builder.build.";
-    let keys = hub.doc_keys(BUILDS).await?;
+    let keys = match hub.doc_keys(BUILDS).await {
+        Ok(keys) => keys,
+        Err(e) => {
+            beside.push(line(&format!(
+                "cannot list Ready placements under {BUILDS}: {e}"
+            )));
+            return Vec::new();
+        }
+    };
     let mut builds = futures::stream::iter(keys)
-        .map(|key| async move { hub.doc_get(&key).await })
+        .map(|key| async move { hub.doc_get(&key).await.map_err(|e| (key, e)) })
         .buffered(reads);
     let mut rows = Vec::new();
     while let Some(read) = builds.next().await {
-        let Some(doc) = read? else { continue };
+        let doc = match read {
+            Ok(Some(doc)) => doc,
+            Ok(None) => continue,
+            Err((key, e)) => {
+                beside.push(line(&format!("cannot read Ready placement {key}: {e}")));
+                continue;
+            }
+        };
         let b = &doc.value;
         let about = &b["asked"]["request"]["env"]["about"];
         if b["purpose"] != "ready"
@@ -416,12 +437,15 @@ async fn ready_placements(hub: &dyn Hub, task: &Task, reads: usize) -> Result<Ve
             rows.push(row);
         }
     }
-    Ok(rows)
+    rows
 }
 
 /// The result, and a line for each decision that it could not show.
 pub async fn why(hub: &dyn Hub, task: &Task, tuning: &Tuning) -> Result<(Done, Vec<String>)> {
-    let Record { decisions, beside } = record(hub, task, tuning.history_reads).await?;
+    let Record {
+        decisions,
+        mut beside,
+    } = record(hub, task, tuning.history_reads).await?;
     let blocked = blocked(hub, task).await?;
     let mut out = format!(
         "{}#{}: {} decision(s)\n",
@@ -451,7 +475,7 @@ pub async fn why(hub: &dyn Hub, task: &Task, tuning: &Tuning) -> Result<(Done, V
     // No task is taken from a seat in v3: doc.bridge.seat.v2 replaced the
     // document that held a release, and has none.
     let mut value = json!({"task":task,"decisions":decisions,"taken":[],"blocked":blocked});
-    let placements = ready_placements(hub, task, tuning.document_reads).await?;
+    let placements = ready_placements(hub, task, tuning.document_reads, &mut beside).await;
     if !placements.is_empty() {
         for row in &placements {
             writeln!(

@@ -337,6 +337,25 @@ async fn bind(bus: &MemoryHub, pr: u64, issue: u64) {
     hub.doc_create(&key, intent).await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn risk_reads_bindings_without_starting_claims_and_reuses_the_ready_scan() {
+    let (bus, _) = MemoryHub::scripted();
+    bind(&bus, 40, 12).await;
+    let hub = Arc::new(FailReads::new(Arc::new(bus.connect(ROLE))));
+    let world = Arc::new(StdMutex::new(World::new()));
+    let ingress = service_on(hub.clone(), &world);
+    let repo = &ingress.repos[HERE];
+    risk::load(&ingress).await.unwrap();
+    assert!(ingress.claims.of(repo).is_empty());
+
+    ready::load(&ingress).await.unwrap();
+    assert_eq!(ingress.claims.of(repo).len(), 1);
+    let key = format!("doc.forge.binding.{}", crate::fact::digest(&("alpha", 12)));
+    hub.reads.lock().unwrap().push_back(key);
+    risk::load(&ingress).await.unwrap();
+    assert_eq!(hub.reads.lock().unwrap().len(), 1);
+}
+
 impl Rig {
     /// A service that published the open pull request, with task 12 bound to it.
     async fn new() -> Self {

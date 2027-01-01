@@ -21,7 +21,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 futures = "0.3"
 libc = "0.2"
 regex = "1"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 # Floats read back as written, so a request's binding is the same on both sides (r18).
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
@@ -40,6 +40,7 @@ time = "0.3"
 windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_EventLog",
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Services",
