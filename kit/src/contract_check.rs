@@ -66,6 +66,7 @@ impl ContractCheck {
     /// Whether `v` holds against the schema `s` of the document `root`, after `depth`
     /// references: 0 but in a walk that follows them itself. A pattern that is in no schema
     /// of this program matches nothing.
+    // new-copy: exception: hgl-ai#7260 has each unit drop its own copy in a separate change.
     pub fn check(&self, root: &Value, s: &Value, v: &Value, depth: usize) -> bool {
         if depth > MAX_DEPTH || s.as_bool() == Some(false) {
             return false;
@@ -151,6 +152,7 @@ fn collect(v: &Value, out: &mut HashMap<String, Regex>) -> Result<(), regex::Err
 }
 
 /// `1.0` is no `integer` here, though `testing::schema` takes it for one.
+// new-copy: exception: hgl-ai#7260 has each unit drop its own copy in a separate change.
 fn of_type(t: &Value, v: &Value) -> bool {
     match t.as_str() {
         Some("object") => v.is_object(),
