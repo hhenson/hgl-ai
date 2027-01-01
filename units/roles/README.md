@@ -397,14 +397,16 @@ It is no Ready: no Ready follows from its result, and `note.build` or `note.test
 - A refused push, or a run that failed, asks for nothing.
 - The journal has the last ask in `build`: its ID, head, request and turn and, once a turn brought it, the status. An answer is matched by the turn that asked, since a build that is made again has another ID.
 - A task has one such build at a time. While the seat waits for one, no other is asked for, also not at a new head. To end the older one for the newer is the builder's (#7372).
-- The same ask at the same head is refused once it is answered. Where the seat waits for nothing and no answer came, the builder refused the ask or the wait was ended, so it goes again.
+- The same ask at the same head is refused once it passed or failed. After a build or tests that did not run it goes again. Where the seat waits for nothing and no answer came, the builder refused the ask or the wait was ended, so it goes again.
 - Where the rules give no builder a place for the repository (`builder.test_slots.HOST.REPO`), the command is refused, since the build would stay in the queue. The prompt says so. Rules that could not be read refuse nothing.
 
 The prompt shows each failed test of a `note.build` with its step, its message and the file and bytes where that stands, and then the excerpts of the failed steps.
 
-A build that did not run gives no note (`evt.builder.not_run`, note.build.v1), so the author goes on waiting.
-The coordinator asks for it again a number of times, or not at all where the request is invalid, and then tells the controller.
-#7373 is to give the author the reason.
+Where the build did not run, `note.build.v2` says so. Where it passed and the tests planned with it did not run, `note.test.v2` does (#7373, #8307).
+It ends the wait and starts a turn, and the prompt shows the reason, such as "no place on HOST after 1200s".
+What did not run has neither passed nor failed. The author puts right what the reason names, asks for the same build again at the same head, or goes on without it and says so in Ready.
+roles takes either note only for an implementor's `iterate` build, of the build, head and platform that it asked for. For a Ready and for any other role it is refused, and the wait stays.
+Until the bridge, the builder and the tester have these versions too, no such note comes and the author goes on waiting (contracts/README.md).
 
 The rule `roles.author_cargo.HOST.REPO` switches a repository of a host from compiling in the turn to these builds. Give them a place first (units/builder/docs/shares.md):
 
