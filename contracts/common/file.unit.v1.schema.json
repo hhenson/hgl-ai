@@ -51,7 +51,7 @@
       }
     },
     "settings": {
-      "description": "Added (hgl-ai#8096): the keys of its settings that the unit names, such as `account`. Names only, never a value. Absent: the manifest names none, which does not say that the unit has none.",
+      "description": "Added (hgl-ai#8096): for a seat, the keys of its own settings table in the host file that `install stage` may set, such as `account`. Names only, never a value. Stage refuses a key that is not listed (hgl-ai#8025). Absent: none is declared, so stage refuses any; `account` of `seat-agy` is taken by name until hgl-ai#8097.",
       "type": "array",
       "items": {
         "description": "One key, as its settings table spells it.",
