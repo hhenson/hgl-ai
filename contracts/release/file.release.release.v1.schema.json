@@ -248,7 +248,7 @@
             }
           },
           "pypi_files": {
-            "description": "Optional file patterns for each package in pypi. Each pattern must match a file and each file must match a pattern. Use one {version} per pattern. * matches any sequence and ? matches one character. Each is one line of plain text, at most 150 bytes in UTF-8; maxLength counts characters. The reader checks the bytes, that the text is plain (no control, format or combining character, no space but U+0020, nothing that redaction changes), that the patterns are distinct and that a nonempty list has packages in pypi.",
+            "description": "Optional file patterns for each package in pypi. Each pattern must match a file and each file must match a pattern. Use one {version} per pattern. * matches any sequence and ? matches one character. Each is one line of plain text, at most 150 bytes in UTF-8; maxLength counts characters. The reader checks the bytes, that the text is plain (the kit's `is_plain`: no character of the Unicode categories C, M and Z but U+0020) and unchanged by redaction, that there are at most 64 patterns, all distinct, and that a nonempty list has packages in pypi.",
             "type": "array",
             "items": {
               "type": "string",
