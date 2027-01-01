@@ -2580,18 +2580,28 @@ async fn new_operating_edits_reject_typos_and_impossible_partial_limits() {
             "seat_claude.usage_timeout.host-b",
             json!(14400),
         ),
-        ("renewal", "seat_claude.renew_before.host-a", json!(600)),
     ] {
         refuse(&ctx, &set(id, key, value)).await;
     }
     assert_eq!(current(&ctx).await["rules"]["max_warnings"], 1);
-    ok(
-        &ctx,
-        &set(
-            "renewal-fits",
-            "seat_claude.renew_before.host-a",
-            json!(1000),
-        ),
-    )
-    .await;
+}
+
+/// The bridge reads a `claude` login by its host file's interval, so the live one is free.
+#[tokio::test]
+async fn a_live_usage_interval_is_not_held_to_the_claude_renewal_window() {
+    let (_, ctx) = fixture();
+    let renew = "seat_claude.renew_before.host-a";
+    let timeout = "seat_claude.usage_timeout.host-a";
+    let every = "bridge.usage_every_s.host-a";
+    ok(&ctx, &set("window", renew, json!(1800))).await;
+    ok(&ctx, &set("timeout", timeout, json!(120))).await;
+    ok(&ctx, &set("as-long", every, json!(1800))).await;
+    ok(&ctx, &set("longer", every, json!(7200))).await;
+    // The window and the time-out are still held to each other.
+    refuse(&ctx, &set("window-short", renew, json!(420))).await;
+    refuse(&ctx, &set("timeout-long", timeout, json!(1500))).await;
+    ok(&ctx, &set("window-least", renew, json!(421))).await;
+    let now = current(&ctx).await;
+    assert_eq!(now["bridge"]["usage_every_s"]["host-a"], 7200);
+    assert_eq!(now["seat_claude"]["renew_before"]["host-a"], 421);
 }

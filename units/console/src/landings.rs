@@ -87,8 +87,8 @@ impl Events for &dyn Hub {
     }
 }
 
-/// The landings whose events the hub still holds. One goes when the hub drops its event from the
-/// start of the stream, so that a console counts the same however long it has run (hgl-ai#8064).
+/// The landings read. One goes when its event expires from the start of the stream, so that a
+/// running console then counts as a new one does (hgl-ai#8064).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Landings {
     created: Option<Time>,
@@ -141,7 +141,13 @@ impl Landings {
         let first = events.steps(0, self.at, NonZeroUsize::MIN).await?;
         if let Some(EventStep::Gap { last, .. }) = first.first() {
             self.missing = true;
-            self.all.retain(|at, _| *at > last.seq);
+            while self
+                .all
+                .first_key_value()
+                .is_some_and(|(at, _)| *at <= last.seq)
+            {
+                self.all.pop_first();
+            }
         }
         Ok(())
     }
