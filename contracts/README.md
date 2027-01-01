@@ -1034,6 +1034,36 @@ Refuse admission if the matrix cannot be resolved or omits the requested pair.
 Step filters do not supply pairs. A host may take a pair only if it can run it.
 The caller keeps one build ID per (unit, platform, arch) in the batch.
 
+Each request names the whole batch in `matrix`: every (unit, platform, arch) with
+its build ID, the same list in each (hgl-ai#8012). It covers every recipe platform
+of every unit of the repository at that SHA: each `units/<unit>/` with a `unit.toml`,
+`kit` and `contracts` where the repository has them beside `units/`, and `repository`
+where it has a root `recipe.toml`. Before it accepts, the builder resolves the same
+set and refuses a `matrix` that misses a pair, has one that is not in the set, names
+a pair or an ID twice, or gives this request's pair another ID. A caller that wants
+less than a full run leaves `matrix` out. Such a request stays valid.
+
+The builder keeps the request, so each `doc.builder.build.v5` of the batch has the
+list in `asked.request.body.matrix`. Events do not repeat it: their reader takes it
+from the build record, by the build's ID. A refused request leaves no record, and
+the records of the other pairs still name it. Readers hold a batch to these rules:
+
+- It is complete only when each row of `matrix` has its build record, by ID, with a
+  terminal build state and, where that has a handoff, a terminal test outcome. The
+  record's batch, repository, head, unit and pair match the row and the batch.
+- It is a pass only when it is complete, each build passed and each test outcome is
+  `pass` or `skipped`.
+- A row without a record is missing and is shown as such. It may be refused or not yet
+  taken. It is never a pass, and no record outside `matrix` stands in for it.
+- A failure that a record holds counts at once, also in an incomplete batch.
+- Where a record of the batch has no `matrix`, or two records differ in it, the
+  coverage is unknown. Unknown is never complete.
+
+For example, `cli` on `linux-x86_64` passes its build and tests, and its request for
+`linux-arm64` is refused. The one record names both, so the batch is incomplete.
+The list says what to expect and permits nothing. An automatic start, whatever
+authorizes it (hgl-ai#7994), states the same list under the same rules.
+
 The builder requires the hub-authenticated `operator` identity, and verifies that
 the requested head is the tip or an ancestor of the configured primary's
 `refs/heads/main` at admission. Refuse if identity or membership cannot be verified.
