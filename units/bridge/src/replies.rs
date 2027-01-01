@@ -340,6 +340,16 @@ impl Kin {
         Ok(state.created)
     }
 
+    /// The names of the records that are of `kin`, by a proof begun after this call. It
+    /// waits for the follower. An error: the watch ended, and the next call opens it again.
+    async fn caught_up(&self, bus: &Bus, of: &str, kin: &str) -> Result<Vec<String>> {
+        let created = self.catch_up(bus, of).await?;
+        self.change(of, |index| {
+            ensure!(index.created == Some(created), "the watch ended");
+            Ok(index.of(kin))
+        })
+    }
+
     /// The admission of `note` is decided: another one needs its own proof.
     fn spent(&self, note: &str) {
         for index in self.known.lock().unwrap().of.values_mut() {
@@ -1330,6 +1340,77 @@ async fn fenced(bus: &Bus, run: &Value) -> Result<bool> {
     Ok(tries.iter().any(|r| r["ready_rebuild"] == true))
 }
 
+/// How often a watch may end while [`fenced_now`] waits for its proof.
+const WATCHES: usize = 3;
+
+/// [`fenced`] for a caller that no later pass of the seat loop asks again. Each call has a
+/// proof of its own, as a fence can be of a retry that the watch has not given yet.
+async fn fenced_now(bus: &Bus, run: &Value) -> Result<bool> {
+    let index = &bus.bound.kin;
+    let followed = index.known.lock().unwrap().followed;
+    if !followed {
+        return fenced(bus, run).await;
+    }
+    let key = kin_of(run);
+    let mut ended = 0;
+    let names = loop {
+        match index.caught_up(bus, RUNS, &key).await {
+            Ok(names) => break names,
+            Err(error) => {
+                ended += 1;
+                if ended == WATCHES {
+                    return Err(error.context("the test runs are not followed"));
+                }
+            }
+        }
+    };
+    for name in names {
+        let doc = bus.hub.doc_get(&name).await?;
+        if doc.is_some_and(|d| kin_of(&d.value) == key && d.value["ready_rebuild"] == true) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Refuse a Ready whose `tested` names a run or a build that no longer counts, by the
+/// rules of its admission ([`worked`]).
+pub(super) async fn still_tested(bus: &Bus, tested: &Value) -> Result<()> {
+    let id = |key: &str| tested[key].as_str().context("incomplete `tested`");
+    let (run_id, build_id) = (id("run")?, id("build")?);
+    let read = async |of: &str, id: &str| {
+        let found = record(bus, of, id).await?;
+        found.with_context(|| format!("the Ready rests on {of}{id}, which has no valid record"))
+    };
+    let run = read(RUNS, run_id).await?;
+    ensure!(
+        run["build"] == build_id,
+        "test run {run_id} is not of build {build_id}"
+    );
+    let source = match run["reused"]["from"].as_str() {
+        Some(from) => Some(read(RUNS, from).await?),
+        None => None,
+    };
+    for run in std::iter::once(&run).chain(&source) {
+        ensure!(
+            !fenced_now(bus, run).await?,
+            "test run {run_id} no longer counts: its build is made again"
+        );
+    }
+    let build = read(BUILDS, build_id).await?;
+    // The fences can take a wait. So the records that a `fresh` replaces are read last.
+    let artifact = build["for"].as_str().map(|id| (BUILDS, "build", id));
+    let works = [(RUNS, "test run", run_id), (BUILDS, "build", build_id)];
+    for (of, what, id) in artifact.into_iter().chain(works) {
+        let now = read(of, id).await?;
+        ensure!(
+            now["ready_rebuild"] != true && in_force(bus, of, &now).await?,
+            "{what} {id} no longer counts: it was replaced"
+        );
+    }
+    Ok(())
+}
+
 /// Whether no other finished attempt at what `work` was asked is in force with a
 /// result of its own. Two retries of one stopped attempt leave neither current,
 /// whichever note comes first, and so do two runs of one event. Each attempt that was
@@ -2265,7 +2346,7 @@ pub(super) fn outstanding(value: &Value) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const H1: &str = "1111111111111111111111111111111111111111";
@@ -2702,9 +2783,9 @@ mod tests {
         assert!(!memory.refused_reads().is_empty());
     }
 
-    const FIRST: &str = "20261217-000000-aaaaaa";
-    const LATER: &str = "20261217-010000-bbbbbb";
-    const STRAY: &str = "20261217-020000-cccccc";
+    pub const FIRST: &str = "20261217-000000-aaaaaa";
+    pub const LATER: &str = "20261217-010000-bbbbbb";
+    pub const STRAY: &str = "20261217-020000-cccccc";
     const OF: &str = "doc.bridge.seat.control.desk";
 
     /// A bridge with the hub of the builder's and the tester's records.
@@ -2763,7 +2844,7 @@ mod tests {
         json!({"seat":{"kind":"control","name":"desk"}})
     }
 
-    fn changed(value: &Value, change: impl FnOnce(&mut Value)) -> Value {
+    pub fn changed(value: &Value, change: impl FnOnce(&mut Value)) -> Value {
         let mut next = value.clone();
         change(&mut next);
         next
@@ -2805,14 +2886,14 @@ mod tests {
     }
 
     /// The release tests `id` of the seat's Ready build.
-    fn release(id: &str) -> Value {
+    pub fn release(id: &str) -> Value {
         let event = json!({"kind":"evt.builder.built","id":"built-1","build":FIRST,
             "purpose":"ready","unit":"demo","ask":"ask-a","worktree_trigger":"full",
             "notify":"desk"});
         run(id, "release", "ready", json!({"event":event}))
     }
 
-    fn ready_build() -> Value {
+    pub fn ready_build() -> Value {
         changed(&build(FIRST, "ready"), |b| {
             b["test"] = json!({"release":true});
             b["asked"]["request"]["body"]["test"] = json!({"release":true});
