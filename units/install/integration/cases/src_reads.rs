@@ -1,9 +1,47 @@
 #[cfg(all(test, feature = "integration"))]
 mod fixtures {
     use super::*;
+    use futures::TryStreamExt;
     use hgl_ai_kit::{Hub, testing::layout::LaidOut};
     use serde_json::json;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn a_failed_lookup_releases_the_builder_lock() -> Result<()> {
+        let layout = crate::hub::workers(false)?;
+        let laid = LaidOut::start(&layout, &["builder"]).await;
+        let js = laid.admin();
+        let replacement = BucketMaintenance::acquire(js, "builder").await?;
+        js.delete_stream(BUCKET).await?;
+        replacement.finish().await?;
+        assert!(clear(js, i128::MAX, PAGE).await.is_err());
+        BucketMaintenance::acquire(js, "builder")
+            .await?
+            .finish()
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_failed_purge_retains_the_builder_lock() -> Result<()> {
+        let layout = crate::hub::workers(false)?;
+        let laid = LaidOut::start(&layout, &["builder"]).await;
+        let js = laid.admin();
+        let store = js.get_key_value("doc_builder").await?;
+        store
+            .put("request-claim.req.builder.log.a", "1".into())
+            .await?;
+        let mut config = store.stream.cached_info().config.clone();
+        config.allow_rollup = false;
+        config.deny_purge = true;
+        js.update_stream(config).await?;
+        let err = clear(js, i128::MAX, PAGE).await.unwrap_err();
+        assert!(
+            err.to_string().contains("recover MAINT_doc_builder"),
+            "{err:#}"
+        );
+        assert!(BucketMaintenance::acquire(js, "builder").await.is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn old_reads_of_the_builder_go_with_their_markers_and_the_rest_stays() {

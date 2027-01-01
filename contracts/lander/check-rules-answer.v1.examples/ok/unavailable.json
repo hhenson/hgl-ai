@@ -1,0 +1,5 @@
+{
+  "id": "check-unavailable",
+  "state": "refused",
+  "reason": "Cannot establish the active service defaults"
+}

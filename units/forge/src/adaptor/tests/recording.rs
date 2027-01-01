@@ -53,6 +53,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         ]
         .map(String::from)
         .into(),
+        rules: Arc::default(),
         review_bot: "advisory".into(),
         repos,
         hub,

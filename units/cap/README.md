@@ -6,6 +6,14 @@ The CLI comes from `crates/hgl-ai`, size formatting from `crates/output`, and
 macOS profile assembly from `crates/seatbelt` and `crates/seats/src/seatbelt.rs`.
 The builder keeps the remote helper, fetch and cache layout. There is no hub client.
 
+Cap has no rules record to follow, so the `cap` fields in `doc.rules.v2` have
+no effect on this command (#7615). The administrator's `[cap]` host settings
+and the built-in defaults still govern [Linux admission](ADMISSION.md),
+[author CPU weight and refresh](PROCESSORS.md), Linux socket calls and macOS
+process census. The command's internal sampling, cleanup and bounded-read
+limits are compiled in. Cap operates under the calling login's existing OS
+privileges and sandbox constraints.
+
 ```
 hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit]
     [--soft SIZE] [--soft-time DUR] [--profile NAME] [--writable DIR]...
