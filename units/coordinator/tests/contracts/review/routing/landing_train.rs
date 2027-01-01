@@ -1143,6 +1143,35 @@ async fn a_landed_member_gets_one_fresh_judgement_before_any_turn() {
     }
 }
 
+/// The change waits for the second member. The first one's landing finds it still waiting.
+#[tokio::test]
+async fn a_later_member_releases_what_waits_for_it_alone() {
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    let head = "d".repeat(40);
+    let mut member = member_ask();
+    let about = member.env.about.as_mut().unwrap();
+    (about.issue, about.pr, about.head) = (Some(14), Some(42), Some(head.clone()));
+    queue(&p, Some(&member)).await;
+    let mut refused = conflict(43, &asked(&p)[0]);
+    refused.body["blocking_member"] = json!({"pr":42,"head":head,"request":"member"});
+    give(&ctx, &refused).await;
+    let mut a = prefix(&p, &ctx, 45).await;
+    a.body["train_remaining"]["members"][0] =
+        json!({"pr":42,"issue":14,"head":head,"merge_commit":LATER});
+    give(&ctx, &a).await;
+    assert_eq!(published(&ctx).await, LATER);
+    assert_eq!(asked(&p).len(), 1);
+
+    let mut b = second(46);
+    b.env.about = member.env.about;
+    for _ in 0..2 {
+        give(&ctx, &b).await;
+        assert_eq!(asked(&p).len(), 2);
+    }
+    assert!(all(&p, "note.sendback").is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
 #[tokio::test]
 async fn a_closed_unmerged_member_or_a_sendback_releases_the_wait() {
     for close in [true, false] {

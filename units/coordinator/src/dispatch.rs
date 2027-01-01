@@ -67,7 +67,7 @@ mod triage;
 use closing::Lands;
 use ends::Look;
 pub(crate) use held::Questions;
-pub use reading::Kept;
+pub use reading::{Judged, Kept};
 pub(crate) use reading::{Reading, Text};
 pub use refill::Refiller;
 pub(crate) use routing::control;
@@ -895,8 +895,11 @@ impl Handling<'_> {
             }
             // One that is due with nothing out has no order that says what it waits for.
             let due = || {
-                let step = row.review.current(&row.task, &rules, &self.landing);
-                row.routing.nothing_out() && step.is_some_and(|step| step.choice.is_ok())
+                row.routing.nothing_out() && {
+                    self.kept.judges(|j| j.planned += 1);
+                    let step = row.review.current(&row.task, &rules, &self.landing);
+                    step.is_some_and(|step| step.choice.is_ok())
+                }
             };
             if !look.covers(row) && !(look.waiting && due()) {
                 continue;
@@ -908,6 +911,7 @@ impl Handling<'_> {
         unmoved(hub, revision).await?;
         let mut out = Vec::new();
         for (task, review) in open {
+            self.kept.judges(|j| j.planned += 1);
             if let Some(step) = review.current(task, &rules, &self.landing) {
                 out.push(step);
             }
@@ -1212,7 +1216,9 @@ impl Unit for Dispatch {
         if !matches!(done, Handled::Stuck(_)) {
             let given = pass.given.lock().unwrap().as_ref().map(|m| m.place.seq);
             let at = given.unwrap_or(m.place.seq);
-            if let Err(e) = Box::pin(pass.look_for_ends(hub, at)).await {
+            // A copy has the place of its original in the row and in each ID. What waits
+            // behind it is told from where it was delivered.
+            if let Err(e) = Box::pin(pass.look_for_ends(hub, m.place.seq, at)).await {
                 return Handled::Stuck(e.to_string());
             }
         }

@@ -8,6 +8,19 @@ pub(super) struct Room {
     accounts: Accounts,
     full: bool,
     spent: BTreeSet<allowance::Offered>,
+    /// The word of each refusal, and whether the repository is full, by all of a task that
+    /// a pick goes by. Tasks that are alike there get one pick while the room stands.
+    refused: BTreeMap<String, (Option<For>, bool)>,
+}
+
+/// Whether a hold or a wait names this very task, so that no other is like it.
+fn named_alone(places: &Snapshot, rules: &Rules, task: &Task) -> bool {
+    let issue = |of: &Value| of["issue"].as_u64() == Some(task.issue);
+    let holds = &rules.dispatch_hold.holds;
+    places.waiting_offers.contains_key(task)
+        || holds
+            .iter()
+            .any(|hold| issue(&hold["covers"]["task"]) || issue(&hold["covers"]["seat"]))
 }
 
 impl Handling<'_> {
@@ -36,6 +49,7 @@ impl Handling<'_> {
             accounts,
             full,
             spent,
+            refused: BTreeMap::new(),
         })))
     }
 
@@ -109,19 +123,38 @@ impl Handling<'_> {
         {
             return Ok(None);
         }
-        s.tasks.insert(task.clone(), row.work.clone());
-        if let Some(labels) = tasks.labels(task, row.labelled()) {
-            s.labels.insert(task.clone(), labels);
-        }
-        let pool = room.accounts.pool(s);
-        let choice = pool.recommend(&task.worker("impl"), class, Request::Bind, None);
-        s.tasks.remove(task);
-        s.labels.remove(task);
-        let Err(why) = choice else { return Ok(None) };
-        let repo_full = why.cause == Some(crate::Cause::RepoFull);
+        let labels = tasks.labels(task, row.labelled());
+        let alike = (!named_alone(s, &room.accounts.rules, task))
+            .then(|| {
+                let w = &row.work;
+                let own = (class, w.risk, &w.writers, &w.asks, &w.prior);
+                serde_json::to_string(&(&task.repo, own, &labels))
+            })
+            .transpose()?;
+        let known = alike.as_ref().and_then(|alike| room.refused.get(alike));
+        let (word, repo_full) = match known {
+            Some(known) => *known,
+            None => {
+                self.kept.judges(|j| j.picked += 1);
+                s.tasks.insert(task.clone(), row.work.clone());
+                if let Some(labels) = labels {
+                    s.labels.insert(task.clone(), labels);
+                }
+                let pool = room.accounts.pool(s);
+                let choice = pool.recommend(&task.worker("impl"), class, Request::Bind, None);
+                s.tasks.remove(task);
+                s.labels.remove(task);
+                let Err(why) = choice else { return Ok(None) };
+                let found = (why.word(), why.cause == Some(crate::Cause::RepoFull));
+                if let Some(alike) = alike {
+                    room.refused.insert(alike, found);
+                }
+                found
+            }
+        };
         // Without a place no allowance helps, as in `recommend`.
         let none = BTreeSet::new();
-        if why.word() != row.parked
+        if word != row.parked
             || repo_full != row.repo_full
             || !row.short_of(if room.full || repo_full {
                 &none
@@ -609,6 +642,7 @@ impl Handling<'_> {
         Result<crate::Recommendation, Refusal>,
         Option<crate::events::OfferRevision>,
     )> {
+        self.kept.judges(|j| j.picked += 1);
         let doc = hub.doc_get(RULES).await?.context("no rules document")?;
         let rules = serde_json::from_value::<Rules>(doc.value)?;
         self.reading

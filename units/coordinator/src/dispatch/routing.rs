@@ -362,6 +362,16 @@ impl Routing {
             && self.blocked.is_none()
     }
 
+    /// Whether the end of a hold can let something go out that says another word. Of two
+    /// accounts, one spent and one held, the word is the first one's. A takeover that no
+    /// account can take is told to the controller.
+    pub(super) fn waits_beside_a_hold(&self) -> bool {
+        let orders = [&self.review, &self.sendback].into_iter().flatten();
+        orders
+            .map(|o| &o.intent)
+            .any(|i| i.waits == Some(For::Allowance) || i.action == "escalate")
+    }
+
     /// Whether a place that comes free, or a hold that ends, can let something of it
     /// go out. A refusal that names no such wait counts too: nothing else ends it.
     pub(super) fn waits_for_place(&self) -> bool {
@@ -1112,6 +1122,7 @@ impl Handling<'_> {
         task: &Task,
         trigger: u64,
     ) -> Result<ControlFlow<Option<Later>>> {
+        self.kept.judges(|j| j.routed += 1);
         let tuning = self.tuning.get();
         let (mut j, rev) =
             Journal::load(hub, &self.reading, task, None, tuning.history_reads).await?;

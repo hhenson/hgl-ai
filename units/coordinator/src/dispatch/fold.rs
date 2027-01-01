@@ -431,6 +431,7 @@ impl Handling<'_> {
             // The regular round looks at each open review once, whatever ended since.
             if m.body["rule"] == expected::RECHECK {
                 boxed(|| self.route_reviews(hub, m.place.seq, Look::all(), None, None)).await?;
+                self.reviews_looked().await;
             }
             boxed(|| self.offer_room(hub, m.place.seq, true, Some(m))).await?;
             return Ok(Handled::Done);
@@ -489,6 +490,7 @@ impl Handling<'_> {
             // A review of work in hand goes before a new task.
             boxed(|| self.route_reviews(hub, m.place.seq, Look::all(), None, None)).await?;
             boxed(|| self.fill_room(hub, m.place.seq, true)).await?;
+            self.looked().await;
             return Ok(Handled::Done);
         }
         let landed = m.env.kind == "evt.lander.landed";
@@ -570,6 +572,13 @@ impl Handling<'_> {
             let own = task.as_ref().filter(|_| !landed && !began);
             let closing = task.as_ref().filter(|_| landed);
             if landed && !began {
+                // A change can have waited for this member alone.
+                if follows
+                    && let Some(about) = &m.env.about
+                    && let (Some(repo), Some(pr)) = (&about.repo, about.pr)
+                {
+                    boxed(|| self.route_released(hub, repo, pr, m.place.seq)).await?;
+                }
                 // Main moved for each review of the repository. The first member of a
                 // train says so for the whole group.
                 let moved = repo.filter(|_| !follows).map(Look::repo);

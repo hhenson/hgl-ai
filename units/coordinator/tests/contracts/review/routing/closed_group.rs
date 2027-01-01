@@ -115,6 +115,7 @@ impl Open {
     /// How many documents the event read, and the tasks whose rows it loaded.
     async fn handled(&self, m: &Message) -> (usize, BTreeSet<u64>) {
         self.calls.lock().unwrap().clear();
+        self.d.kept.take_judged();
         assert_eq!(self.d.handle(&self.ctx, m).await, Handled::Done);
         let calls = std::mem::take(&mut *self.calls.lock().unwrap());
         let rows = calls.iter().filter_map(|c| {
@@ -123,6 +124,13 @@ impl Open {
         });
         let reads = calls.iter().filter(|c| c.starts_with("doc_get "));
         (reads.count(), rows.collect())
+    }
+
+    /// How often the last event judged a task: reviews planned, tasks routed, and picks for
+    /// the queue. Most of that reads nothing of the hub.
+    fn judged(&self) -> [usize; 3] {
+        let judged = self.d.kept.take_judged();
+        [judged.planned, judged.routed, judged.picked]
     }
 
     /// The pull request of this task closes, and then its issue.
@@ -162,6 +170,7 @@ async fn forty_closed_items_are_one_look_at_the_tasks_that_wait_for_them() {
     let mut sum = 0;
     for (n, m) in &events {
         let (reads, rows) = open.handled(m).await;
+        assert_eq!(open.judged(), [0, 1, 0], "{n}");
         // Its own, and the one that the pool held.
         assert!(
             rows.iter().filter(|row| *row != n).count() <= 1,
@@ -174,6 +183,11 @@ async fn forty_closed_items_are_one_look_at_the_tasks_that_wait_for_them() {
     }
     assert!(open.of_kind("note.assign").is_empty());
     let (reads, rows) = open.handled(&last).await;
+    // The review that waits, and up to three picks for each place: in memory, by the
+    // journal, and by a fresh reading. The other 360 of the queue get one in all.
+    let [planned, routed, picked] = open.judged();
+    assert!(planned <= 1 && routed <= 3, "{planned} {routed}");
+    assert!(picked as u64 <= 3 * CLOSED + 1, "{picked} picks");
     // It gives the places to the next in the queue and lets the review go out that
     // waited. It loads no other review.
     let next: Vec<_> = (QUEUED..QUEUED + CLOSED).collect();
@@ -194,6 +208,8 @@ async fn an_end_by_itself_gives_its_place_at_once() {
     for n in 0..3 {
         for m in open.closed(1000 + 2 * n, FIRST + n) {
             let (reads, rows) = open.handled(&m).await;
+            let [planned, routed, picked] = open.judged();
+            assert!(planned <= 1 && routed <= 3 && picked <= 4, "{n}");
             assert!(rows.len() <= 4, "{n}: {rows:?}");
             let other = rows.range(FIRST..FIRST + 19).find(|row| **row != FIRST + n);
             assert_eq!(other, None, "{n}");
@@ -250,7 +266,8 @@ async fn a_rule_about_places_looks_at_the_tasks_that_wait_for_one() {
     let open = Open::new(20, 30).await;
     let waits = FIRST + 19;
     revise(&open.p, "rules", "doc.rules.rules", |r| {
-        r["dispatch_hold"]["holds"] = json!([{"id":1,"covers":{"kind":"fleet"}}]);
+        r["dispatch_hold"]["holds"] = json!([{"id":1,"covers":{"kind":"fleet"},
+                "reason":"night","by":"operator","at":"20261218T120000Z"}]);
     })
     .await;
     let rule = |seq: u64, key: &str| {
@@ -260,17 +277,95 @@ async fn a_rule_about_places_looks_at_the_tasks_that_wait_for_one() {
     };
     // Each in the queue says once that it waits for the hold now.
     let (_, rows) = open.handled(&rule(1000, "dispatch_hold.1")).await;
+    // One pick finds that the word is another, and one goes on record.
+    assert_eq!(open.judged(), [1, 1, 2 * 31]);
     let reviews = |rows: &BTreeSet<u64>| rows.range(FIRST..QUEUED).copied().collect::<Vec<_>>();
     assert!(reviews(&rows).iter().all(|n| *n == waits), "{rows:?}");
     // After that, a rule that frees none of them loads none.
     for (seq, key) in [(1001, "dispatch_hold.2"), (1002, "fleet.open_prs.other")] {
         let (_, rows) = open.handled(&rule(seq, key)).await;
-        assert!(rows.iter().all(|n| *n == waits), "{key}: {rows:?}");
+        // Of the queue one pick stands for all, since they are alike.
+        assert_eq!(open.judged(), [1, 1, 1], "{key}");
+        // The pool held one more, which is saved beside it.
+        assert!(
+            rows.iter().filter(|n| **n != waits).count() <= 1,
+            "{key}: {rows:?}"
+        );
     }
-    let (_, rows) = open.handled(&rule(1003, "review")).await;
+    // The hold ends. Each says once that it waits for room again, and then none does.
+    revise(&open.p, "rules", "doc.rules.rules", |r| {
+        r["dispatch_hold"]["holds"] = json!([]);
+    })
+    .await;
+    open.handled(&rule(1003, "dispatch_hold.1")).await;
+    assert_eq!(open.judged(), [1, 1, 2 * 31]);
+    let (_, rows) = open.handled(&rule(1004, "dispatch_hold.1")).await;
+    assert_eq!(open.judged(), [0, 0, 1]);
+    assert!(rows.is_empty(), "{rows:?}");
+    let (_, rows) = open.handled(&rule(1005, "review")).await;
     assert_eq!(reviews(&rows), (FIRST..=waits).collect::<Vec<_>>());
     // The pool held one of them, which is saved beside it.
     assert!(rows.range(QUEUED..).count() <= 1, "{rows:?}");
+    assert_eq!(open.judged(), [21, 21, 1]);
+}
+
+/// The last end is delivered twice. Its copy has a later place, and is no end to come.
+#[tokio::test]
+async fn a_copy_of_the_last_end_does_not_put_the_look_off() {
+    let open = Open::new(4, 3).await;
+    upgrade(&open.p, 1000);
+    let [mut pull, mut issue] = open.closed(0, FIRST);
+    pull.env.id = "pull".into();
+    issue.env.id = "issue".into();
+    inject(&open.p, &mut pull);
+    inject(&open.p, &mut issue);
+    let mut copy = issue.clone();
+    inject(&open.p, &mut copy);
+    assert!(copy.place.seq > issue.place.seq);
+    for m in [&pull, &issue, &copy] {
+        assert!(open.of_kind("note.assign").is_empty());
+        open.handled(m).await;
+    }
+    assert_eq!(open.of_kind("note.assign"), [QUEUED]);
+}
+
+/// The round comes between two ends. What it looked at is not looked at again.
+#[tokio::test]
+async fn a_round_between_two_ends_takes_over_their_reviews() {
+    for round in [false, true] {
+        let open = Open::new(10, 3).await;
+        upgrade(&open.p, 1000);
+        // Main moved with the first, which is for each review of the repository.
+        let mut landed = event("lander/evt.lander.landed.v1.examples/ok/by-rules", 0);
+        let about = landed.env.about.as_mut().unwrap();
+        about.repo = Some("demo".into());
+        (about.issue, about.pr) = (Some(FIRST), Some(FIRST + PULLS));
+        about.head = Some(HEAD.into());
+        let mut wake = event(
+            "coordinator/evt.coordinator.decision.v2.examples/ok/assign",
+            0,
+        );
+        wake.env.about = None;
+        wake.body = json!({"trigger":0,"rule":"recheck-queue","action":"again",
+            "state":"not-acted","to":null,"candidates":[],"reason":"recheck"});
+        let [_, last] = open.closed(0, QUEUED);
+        let mut events = vec![landed, wake, last];
+        if !round {
+            events.remove(1);
+        }
+        for (i, m) in events.iter_mut().enumerate() {
+            m.env.id = format!("event-of-group-{i}");
+            inject(&open.p, m);
+        }
+        let last = events.pop().unwrap();
+        for m in &events {
+            open.handled(m).await;
+        }
+        let (_, rows) = open.handled(&last).await;
+        let reviews = rows.range(FIRST + 1..QUEUED).count();
+        assert_eq!(reviews, if round { 0 } else { 9 }, "{round}: {rows:?}");
+        assert!(!open.of_kind("note.assign").is_empty());
+    }
 }
 
 /// The regular round looks at each open review, also while no task is in the queue.

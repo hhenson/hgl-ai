@@ -32,6 +32,8 @@ pub(super) struct Look {
     all: bool,
     /// Those that wait for a place, which an end or a rule can give.
     pub(super) waiting: bool,
+    /// Those too that a hold can keep from an account, whatever else they wait for.
+    holds: bool,
     /// Each of these repositories.
     repos: BTreeSet<String>,
 }
@@ -61,6 +63,7 @@ impl Look {
     pub(super) fn and(mut self, other: Self) -> Self {
         self.all |= other.all;
         self.waiting |= other.waiting;
+        self.holds |= other.holds;
         self.repos.extend(other.repos);
         self
     }
@@ -69,22 +72,24 @@ impl Look {
         self.all
             || self.repos.contains(&row.task.repo)
             || (self.waiting && row.routing.waits_for_place())
+            || (self.holds && row.routing.waits_beside_a_hold())
     }
 
     /// What a change of these rules can move. Places and holds decide who can be
     /// picked, and no review that is out. Any other rule can change each review.
     pub(super) fn of_rules(m: &Message) -> Self {
-        let places = |key: &Value| {
-            key.as_str().is_some_and(|key| {
-                key == "tasks_in_hand"
-                    || ["dispatch_hold", "fleet.open_prs"].iter().any(|section| {
-                        key.strip_prefix(section)
-                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-                    })
-            })
+        let of = |key: &Value, section: &str| {
+            let rest = key.as_str().and_then(|key| key.strip_prefix(section));
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
         };
+        let holds = |key: &Value| of(key, "dispatch_hold");
+        let places =
+            |key: &Value| holds(key) || of(key, "tasks_in_hand") || of(key, "fleet.open_prs");
         match m.body["keys"].as_array() {
-            Some(keys) if !keys.is_empty() && keys.iter().all(places) => Self::waiting(),
+            Some(keys) if !keys.is_empty() && keys.iter().all(places) => Self {
+                holds: keys.iter().any(holds),
+                ..Self::waiting()
+            },
             _ => Self::all(),
         }
     }
@@ -122,10 +127,18 @@ impl Handling<'_> {
         self.kept.ends.lock().await.owed = None;
     }
 
+    /// The regular round has looked at each review. What it offers leaves out some tasks,
+    /// so the room is still owed.
+    pub(super) async fn reviews_looked(&self) {
+        if let Some((look, _)) = &mut self.kept.ends.lock().await.owed {
+            *look = Look::default();
+        }
+    }
+
     /// Look once for all that ended, unless another end of the group waits. After an
     /// error it is still owed.
-    pub(super) async fn look_for_ends(&self, hub: &dyn Hub, at: u64) -> Result<()> {
-        if self.kept.ends.lock().await.owed.is_none() || self.more_ends(hub, at).await? {
+    pub(super) async fn look_for_ends(&self, hub: &dyn Hub, delivered: u64, at: u64) -> Result<()> {
+        if self.kept.ends.lock().await.owed.is_none() || self.more_ends(hub, delivered).await? {
             return Ok(());
         }
         let look = self.owed().await;

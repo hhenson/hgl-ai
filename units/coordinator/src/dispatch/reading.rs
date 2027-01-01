@@ -28,12 +28,25 @@ pub struct Kept {
     pub(super) statuses: Arc<tokio::sync::Mutex<super::status::Statuses>>,
     /// What ended, and was not yet offered to what waits.
     pub(super) ends: Arc<tokio::sync::Mutex<super::ends::Ends>>,
+    judged: Arc<Mutex<Judged>>,
     rows: Arc<Mutex<Rows>>,
     /// The documents of the other units.
     pub(super) sets: Arc<Sets>,
     /// The EVT that the row of each task is known to have on record,
     /// if there is a row.
     noted: Arc<Mutex<BTreeMap<Task, Origin>>>,
+}
+
+/// How often a task was judged, for the tests. A read of the hub does not show it: most
+/// of it goes by what is held in memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Judged {
+    /// Reviews whose step was worked out to see whether they are due.
+    pub planned: usize,
+    /// Tasks that were routed.
+    pub routed: usize,
+    /// Picks of an account for a task in the queue.
+    pub picked: usize,
 }
 
 /// The tasks' rows. Only the coordinator writes them, each with a save of the
@@ -66,6 +79,15 @@ impl Rows {
 }
 
 impl Kept {
+    /// What was judged since the last call.
+    pub fn take_judged(&self) -> Judged {
+        std::mem::take(&mut lock(&self.judged))
+    }
+
+    pub(super) fn judges(&self, count: impl FnOnce(&mut Judged)) {
+        count(&mut lock(&self.judged));
+    }
+
     /// Whether this process has seen to it that the task's row knows of this EVT.
     pub(super) fn noted(&self, task: &Task, evt: &Origin) -> bool {
         let noted = lock(&self.noted);
