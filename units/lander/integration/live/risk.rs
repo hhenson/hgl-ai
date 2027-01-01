@@ -797,43 +797,57 @@ async fn a_silent_forge_is_waited_for_by_the_setting_and_asked_afresh() -> Resul
     let began = fleet.clock.now();
     let act = async {
         answer_after_the_news(&hub).await;
-        // A look that news starts too early shows as one request too many, or at a wrong time.
-        let asked = |n: usize| hub.until(move |hub| tries(hub).len() >= n);
-        let decided = |n: usize| {
-            hub.until(move |hub| {
-                let tries = tries(hub);
-                tries.len() > n || tries.len() == n && !tries[n - 1].said.is_empty()
-            })
+        // Any end of a look ends each wait: a rest of any length, one request more, or an
+        // outcome. What it was is asserted after that, so a wrong one fails at once.
+        let out =
+            |hub: &MemoryHub| !stated(hub, LANDED).is_empty() || !stated(hub, REFUSED).is_empty();
+        let asked = async |n: usize, last: u64| {
+            let over = |hub: &MemoryHub| tries(hub).len() >= n || saved(hub) || out(hub);
+            tokio::select! {
+                biased;
+                () = hub.until(over) => {}
+                rest = idle.round_after(last) => panic!("no try {n}: {rest:?}"),
+            }
+            let tries = tries(&hub);
+            assert_eq!(tries.len(), n);
+            let asked = &tries[n - 1];
+            assert_eq!(asked.until, Some(asked.at + service_seconds(SILENT)));
         };
-        asked(1).await;
+        let mut last = 0;
+        asked(1, last).await;
         fleet.clock.advance(service_seconds(SILENT));
         for (n, why) in [
             (1, "the forge did not refresh the risk in time"),
             (2, "the forge refused to refresh the risk: too large"),
         ] {
-            decided(n).await;
-            let end = tokio::select! {
+            let over = |hub: &MemoryHub| tries(hub).len() > n || saved(hub) || out(hub);
+            let rest = tokio::select! {
                 biased;
-                () = asked(n + 1) => panic!("asked again before the delay, after try {n}"),
-                end = idle.rest() => end,
+                () = hub.until(over) => None,
+                rest = idle.round_after(last) => Some(rest),
             };
-            let said = tries(&hub).pop().unwrap().said;
-            let said: Vec<_> = said.iter().map(|m| row(m, 1)).collect();
+            let tries = tries(&hub);
+            assert_eq!(tries.len(), n, "asked again before the delay");
+            let said: Vec<_> = tries[n - 1].said.iter().map(|m| row(m, 1)).collect();
             assert_eq!(said, [("missing", why)], "try {n}");
-            assert_eq!(end, fleet.clock.now() + service_seconds(RETRY));
-            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
-            assert!(!saved(&hub));
+            assert!(!saved(&hub) && !out(&hub));
             assert_eq!(readies(&hub), 0);
-            fleet.clock.set(end);
+            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+            let rest = rest.expect("a rest after the attempt");
+            assert_eq!(rest.end, fleet.clock.now() + service_seconds(RETRY));
+            last = rest.id;
+            fleet.clock.set(rest.end);
+            asked(n + 1, last).await;
         }
-        decided(3).await;
-        let third = &tries(&hub)[2].said[0];
+        tokio::select! {
+            biased;
+            () = hub.until(|hub| tries(hub).len() > 3 || out(hub)) => {}
+            _ = idle.round_after(last) => {}
+        }
+        let tries = tries(&hub);
+        assert_eq!(tries.len(), 3);
+        let third = tries[2].said.first().expect("a decision of the third try");
         assert_eq!(third.body["outcome"], "ready", "{:?}", row(third, 1));
-        let over = |hub: &MemoryHub| {
-            let tries = tries(hub);
-            !stated(hub, LANDED).is_empty() || tries.len() > 3 || tries[2].said.len() > 1
-        };
-        hub.until(over).await;
         assert_eq!(stated(&hub, LANDED).len(), 1);
         Ok::<_, anyhow::Error>(())
     };
@@ -1100,7 +1114,9 @@ async fn a_label_first_shown_by_the_attempts_own_read_is_named() -> Result<()> {
     fleet.ask("coordinator", fleet.landing()).await?;
     // Any other end of the attempt ends the wait as well, and fails below.
     let over = |hub: &MemoryHub| {
-        let decided = tries(hub).first().is_some_and(|t| !t.said.is_empty());
+        let tries = tries(hub);
+        // A second request takes the statuses after it, so it ends the wait too.
+        let decided = tries.len() > 1 || tries.first().is_some_and(|t| !t.said.is_empty());
         decided || saved(hub) || landed(hub) || !stated(hub, REFUSED).is_empty()
     };
     until(&lander, &hub, over).await;

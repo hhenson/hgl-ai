@@ -9,10 +9,10 @@ use hgl_ai_kit::{
     hub::{memory::Ev, nats::NatsHub},
 };
 use hgl_ai_lander::{
-    service::{Lander, RISK_RETRY, Site},
+    service::{Lander, RISK_RETRY, ROUND_REST, Site},
     settings::{Live, Settings, seconds},
 };
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{collections::BTreeSet, sync::Mutex};
 
 mod ahead;
 mod attempt;
@@ -494,10 +494,11 @@ pub(super) async fn until(
     }
 }
 
-/// One read of the risk that the lander asked for: when the hub took the request, its ID, and
-/// each status stated from then to the next request. The first is the decision of its attempt.
+/// One read of the risk that the lander asked for: when the hub took the request, until when the
+/// lander waits for the answer, its ID, and each status stated from then to the next request. The first is the decision of its attempt.
 pub(super) struct Try {
     pub at: Time,
+    pub until: Option<Time>,
     pub id: String,
     pub said: Vec<Message>,
 }
@@ -509,6 +510,7 @@ pub(super) fn tries(hub: &MemoryHub) -> Vec<Try> {
         match (m.env.kind.as_str(), tries.last_mut()) {
             ("req.forge.refresh-risk", _) => tries.push(Try {
                 at: stored.accepted_at,
+                until: m.env.until,
                 id: m.env.id,
                 said: Vec::new(),
             }),
@@ -1211,7 +1213,9 @@ impl Clock for Watched {
         let beside = RISK_RETRY.try_with(|()| ()).is_ok();
         // Service fixtures that advance on errors also cover refused pushes.
         let paused = wait == self.1 || (self.1 == seconds(RETRY) && wait == seconds(3));
-        let _rest = (paused && !beside).then(|| self.2.begin(time));
+        let _rest = (paused && !beside).then(|| self.2.begin());
+        let round = ROUND_REST.try_with(|()| ()).is_ok();
+        let _round = round.then(|| self.2.begin_round(time));
         self.0.until(time).await;
     }
 }
@@ -1223,36 +1227,61 @@ pub(super) struct Idle(tokio::sync::watch::Sender<Rests>);
 #[derive(Default)]
 struct Rests {
     begun: u64,
-    /// When each is to end.
-    unheard: BTreeMap<u64, Time>,
+    unheard: BTreeSet<u64>,
+    /// The rest of the landing loop now, of any length. These tests have one loop.
+    round: Option<RoundRest>,
+}
+
+/// A rest of the landing loop between two rounds, and when it is to end.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RoundRest {
+    pub id: u64,
+    pub end: Time,
 }
 
 impl Idle {
     /// Once a loop rests that nobody has heard of. It looks when it is polled: a rest that
     /// woke it and is over by then does not count.
     pub async fn notified(&self) {
-        self.rest().await;
-    }
-
-    /// [Self::notified], with the time at which the newest such rest is to end.
-    pub async fn rest(&self) -> Time {
         let mut rests = self.0.subscribe();
         let rest = rests.wait_for(|rests| !rests.unheard.is_empty()).await;
-        let rest = rest.expect("its sender is here");
-        let end = *rest.unheard.values().next_back().expect("a rest");
-        drop(rest);
+        drop(rest.expect("its sender is here"));
         self.0.send_modify(|rests| rests.unheard.clear());
-        end
     }
 
-    fn begin(&self, end: Time) -> Rest<'_> {
+    /// Once the landing loop rests, whatever for and however long, in a rest after this one.
+    pub async fn round_after(&self, last: u64) -> RoundRest {
+        let mut rests = self.0.subscribe();
+        let newer = |rests: &Rests| rests.round.filter(|round| round.id > last);
+        let rest = rests.wait_for(|rests| newer(rests).is_some()).await;
+        newer(&rest.expect("its sender is here")).expect("a rest")
+    }
+
+    fn begin_round(&self, end: Time) -> RoundGuard<'_> {
+        self.0.send_modify(|rests| {
+            rests.begun += 1;
+            let id = rests.begun;
+            rests.round = Some(RoundRest { id, end });
+        });
+        RoundGuard(self)
+    }
+
+    fn begin(&self) -> Rest<'_> {
         let mut id = 0;
         self.0.send_modify(|rests| {
             rests.begun += 1;
             id = rests.begun;
-            rests.unheard.insert(id, end);
+            rests.unheard.insert(id);
         });
         Rest(self, id)
+    }
+}
+
+struct RoundGuard<'a>(&'a Idle);
+
+impl Drop for RoundGuard<'_> {
+    fn drop(&mut self) {
+        self.0.0.send_modify(|rests| rests.round = None);
     }
 }
 
@@ -1290,6 +1319,16 @@ async fn a_rest_that_ended_before_it_was_heard_is_none() {
     assert!(poll!(&mut heard).is_ready());
     // Each is heard once.
     assert!(poll!(pin!(idle.notified())).is_pending());
+    // A rest of the landing loop is told whatever its length, while it lasts.
+    let end = clock.now() + seconds(RETRY - 1);
+    {
+        let mut round = pin!(ROUND_REST.scope((), clock.until(end)));
+        assert!(poll!(&mut round).is_pending());
+        let rest = idle.round_after(0).await;
+        assert_eq!(rest.end, end);
+        assert!(poll!(pin!(idle.round_after(rest.id))).is_pending());
+    }
+    assert!(poll!(pin!(idle.round_after(0))).is_pending());
 }
 
 #[tokio::test]
