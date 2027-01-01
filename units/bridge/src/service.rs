@@ -396,6 +396,9 @@ pub(super) async fn start(
         senders: senders.map_err(kit::HubError::Invalid)?,
         link: Some(link.clone()),
     };
+    if let Some(played) = &opts.played_command {
+        bus.bound.sessions.play(played.clone());
+    }
     let (requests, rx) = mpsc::channel(16);
     let rules = hub.doc_watch(RULES).await?;
     let drain = Drain::load(&bus, &host, &boot).await?;
@@ -2324,6 +2327,8 @@ pub(super) mod tests {
             file: None,
             played: None,
             played_tree: None,
+            played_command: None,
+            played_user: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let hub = p.connect(&p.identity("bridge"));
@@ -2426,6 +2431,8 @@ pub(super) mod tests {
             file: None,
             played: None,
             played_tree: None,
+            played_command: None,
+            played_user: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
@@ -2644,6 +2651,8 @@ pub(super) mod tests {
             file: None,
             played: None,
             played_tree: None,
+            played_command: None,
+            played_user: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
@@ -2881,6 +2890,8 @@ pub(super) mod tests {
             file: None,
             played: None,
             played_tree: None,
+            played_command: None,
+            played_user: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let clock = p.clock.clone();
