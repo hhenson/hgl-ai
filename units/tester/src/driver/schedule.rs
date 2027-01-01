@@ -197,18 +197,8 @@ impl<'a> Schedule<'a> {
             st.status = StepStatus::Stopped;
             st.reason = Some("stopped before it started".into());
         } else if slot.plan.is_skipped() {
-            st.status = StepStatus::Skipped;
-            st.left_for = slot.plan.left_for;
-            if slot.plan.omitted {
-                st.reason = Some(
-                    if ctx.opts.without.as_ref() == Some(&step.name) {
-                        "left out by the override (without)"
-                    } else {
-                        "left out by the landed recipe"
-                    }
-                    .into(),
-                );
-            }
+            st = super::skipped_step(index, &step.name, slot.plan, ctx.opts);
+            st.admission_wait_ms = slot.unlaunched_wait_ms;
         } else if let Some(why) = &self.stop_rest {
             st.status = StepStatus::Skipped;
             st.reason = Some(why.clone());

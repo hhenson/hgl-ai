@@ -1,0 +1,7 @@
+install	install.client.*.adaptor_seconds	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#install.client.*.adaptor_seconds
+install	install.client.*.command_seconds	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#install.client.*.command_seconds
+install	install.client.*.health_seconds	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#install.client.*.health_seconds
+install	install.client.*.start_health_seconds	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#install.client.*.start_health_seconds
+install	install.client.*.store_fail_percent	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#install.client.*.store_fail_percent
+install	install.client.*.store_warn_percent	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#install.client.*.store_warn_percent
+install	install.client.*.usage_age_seconds	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#install.client.*.usage_age_seconds

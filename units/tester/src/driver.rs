@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::build::{BUILD_VERSION, BuildStatus, NotRunCause, Platform, Summary, Tests};
+use crate::build::{
+    BUILD_VERSION, BuildStatus, NotRunCause, Platform, StepStatus, StepSummary, Summary, Tests,
+};
 use crate::config::{AfterFailure, DEFAULT_AFTER_FAILURE_MINUTES};
 use crate::exec::{Cancel, Executor, HostError, Workspace};
 use crate::recipe::{Recipe, Step, StepTrigger};
@@ -357,7 +359,7 @@ pub(crate) fn plan<'a>(
         .collect();
     // A build's plan can leave out every step, and its run passes.
     let none = match by_plan {
-        Some(_) => planned.is_empty(),
+        Some(_) => false,
         None => planned
             .iter()
             .all(|(_, plan)| plan.trigger_skip.is_some() && plan.left_for.is_none()),
@@ -383,6 +385,30 @@ pub(crate) fn plan<'a>(
         rows: planned,
         absent,
     })
+}
+
+pub(crate) fn skipped_step(
+    index: usize,
+    name: &str,
+    plan: selection::StepPlan,
+    opts: &Options,
+) -> StepSummary {
+    let mut step = StepSummary::new(name, StepStatus::Skipped);
+    step.index = u32::try_from(index + 1).ok();
+    step.selection = plan.selection;
+    step.trigger_skip = plan.trigger_skip;
+    step.left_for = plan.left_for;
+    if plan.omitted {
+        step.reason = Some(
+            if opts.without.as_deref() == Some(name) {
+                "left out by the override (without)"
+            } else {
+                "left out by the landed recipe"
+            }
+            .into(),
+        );
+    }
+    step
 }
 
 pub fn drive(
@@ -452,6 +478,18 @@ fn drive_at_width<const WIDTH: usize>(
             return failed(s, refused.why);
         }
     };
+    if planned.is_empty() {
+        s.total_steps = Some(0);
+        s.status = BuildStatus::Pass;
+        if cancel.is_cancelled() {
+            s = cancelled(s, "ended");
+        }
+        s.ended_at = Some(utc_now_stamp());
+        return Driven {
+            summary: s,
+            unreachable: false,
+        };
+    }
     let indices: Vec<_> = planned
         .iter()
         .enumerate()

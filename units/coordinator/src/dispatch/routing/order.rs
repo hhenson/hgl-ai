@@ -52,6 +52,8 @@ pub(super) struct Intent {
     // The note has less than the whole of them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) excerpt: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) architect_whole: bool,
     // The note has none of its text, so no Ready can dispute it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) untold: bool,

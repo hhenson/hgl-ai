@@ -197,7 +197,7 @@ pub(in super::super) fn review_claim_offers(
     let Ok(checked) = checks.check(main, None) else {
         return offers;
     };
-    let read = contract_read::claim_gate(row, &candidate, rules, landing, tuning.escalation_bytes);
+    let read = contract_read::claim_gate(row, &candidate, rules, landing, &tuning);
     let held = contract_read::held(read.as_ref(), &checked);
     let judgement = judge_held(Ok(doc), &checked.change, &checked.receipts, &tuning, &held);
     let _: Result<(), Refusal> = alternatives_for(

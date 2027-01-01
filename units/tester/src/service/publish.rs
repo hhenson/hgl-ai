@@ -110,6 +110,7 @@ pub(super) async fn settle(worker: &Worker, h: &dyn Hub, r: &Value) -> Result<()
         "claims",
         "night_pending",
         "fingerprint",
+        "place_wait",
         "test_plan",
         "kept_gate",
         "version",
