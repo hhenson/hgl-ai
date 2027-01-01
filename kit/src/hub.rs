@@ -1611,16 +1611,13 @@ fn read_rows<'a, F>(
 where
     F: Future<Output = Result<DocRow>> + Send + 'a,
 {
-    use futures::StreamExt;
-    futures::stream::iter(names)
-        .map(get)
-        .buffered(reads.max(1))
-        .scan(false, |failed, row| {
-            let give = !*failed;
-            *failed |= row.is_err();
-            std::future::ready(give.then_some(row))
-        })
-        .boxed()
+    use futures::{StreamExt, TryStreamExt};
+    let rows = futures::stream::iter(names).map(get).buffered(reads.max(1));
+    // An error drops the gets with the state, so the end after it waits for none.
+    futures::stream::try_unfold(rows, |mut rows| async move {
+        Ok(rows.try_next().await?.map(|row| (row, rows)))
+    })
+    .boxed()
 }
 
 async fn read_list<H: Hub + ?Sized>(hub: &H, names: Vec<String>, reads: usize) -> Result<Vec<Doc>> {
@@ -1940,6 +1937,30 @@ mod tests {
                     Err(end),
                 ]
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bounded_listing_ends_at_a_failure_without_another_get() {
+        use futures::{FutureExt, StreamExt};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        // With two reads the second get is under way, and never ends.
+        for reads in [1, 2] {
+            let started = AtomicUsize::new(0);
+            let names = vec!["doc.docs.a".into(), "doc.docs.b".into()];
+            let mut rows = read_rows(names, reads, |name: String| {
+                started.fetch_add(1, SeqCst);
+                async move {
+                    if name == "doc.docs.b" {
+                        std::future::pending::<()>().await;
+                    }
+                    row_of(name, Ok(None))
+                }
+            });
+            let first = rows.next().now_or_never().unwrap();
+            assert_eq!(first, Some(Err(moved("doc.docs.a"))));
+            assert_eq!(rows.next().now_or_never(), Some(None));
+            assert_eq!(started.load(SeqCst), reads);
         }
     }
 

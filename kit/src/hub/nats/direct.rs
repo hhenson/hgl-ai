@@ -459,7 +459,8 @@ impl Conn {
                         seq = last.checked_add(1).ok_or_else(incomplete)?;
                         break;
                     }
-                    Some(503) if last == 0 => {
+                    // Only the first request can be refused. Later, a snapshot broke.
+                    Some(503) if seq == 0 && last == 0 => {
                         return Err(HubError::NoRoute(subject.to_owned()));
                     }
                     Some(code) => {
