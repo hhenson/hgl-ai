@@ -4,12 +4,19 @@
 //! A packaging build leaves the same way for that of a newer landing (hgl-ai#8362).
 use super::*;
 
-/// Whether an implementor asked for the `iterate` build `r`.
-fn by_author(r: &Value) -> bool {
-    let env = &r["asked"]["request"]["env"];
-    r["purpose"] == "iterate"
-        && env["role"] == "implementor"
+fn from_author(env: &Value) -> bool {
+    env["role"] == "implementor"
         && (env["sender"].as_str()).is_some_and(|sender| sender.starts_with("bridge."))
+}
+
+/// Whether an implementor asked for the `iterate` build `r`.
+pub(super) fn by_author(r: &Value) -> bool {
+    r["purpose"] == "iterate" && from_author(&r["asked"]["request"]["env"])
+}
+
+/// Whether `request` is an implementor's for an `iterate` build.
+pub(super) fn author_asks(request: &Value) -> bool {
+    request["body"]["purpose"] == "iterate" && from_author(&request["env"])
 }
 
 /// The ID of the first build for the ask of `r`, which each retry keeps in `asked`.
@@ -134,7 +141,8 @@ impl Worker {
             return Ok(None);
         }
         let id = field(r, "id")?;
-        let by = self.replaced.lock().unwrap().get(id).cloned();
+        let cancel = self.active.lock().unwrap().get(id).cloned();
+        let by = cancel.and_then(|cancel| cancel.replaced_by());
         if by.is_some() {
             return Ok(by);
         }
@@ -153,18 +161,13 @@ impl Worker {
             };
             let id = field(r, "id")?;
             let landed = landing::only_landed(r);
-            let cancel = {
-                let active = self.active.lock().unwrap();
-                let cancel = active.get(id).cloned();
-                // Before the stop. One that somebody else stopped first ends for that.
-                if landed && cancel.as_ref().is_some_and(|c| !c.is_cancelled()) {
-                    self.replaced.lock().unwrap().insert(id.into(), by.clone());
-                }
-                cancel
-            };
+            let cancel = self.active.lock().unwrap().get(id).cloned();
             if let Some(cancel) = cancel {
                 tracing::info!(%id, %by, "a newer build replaces this one");
-                cancel.cancel();
+                match landed {
+                    true => cancel.cancel_for(&by),
+                    false => cancel.cancel(),
+                }
             } else if self.held_beside(id) && !self.end_asked(h, id).await? {
                 self.ask_end(h, id, landed.then_some(by.as_str())).await?;
             }

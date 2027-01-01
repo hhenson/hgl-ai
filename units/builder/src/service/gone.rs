@@ -50,7 +50,7 @@ impl Worker {
     pub(super) async fn placed_anew(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
         Ok(place_retry(r)
             || (r["status"] == "not-run"
-                && r["purpose"] == "ready"
+                && (r["purpose"] == "ready" || superseded::by_author(r))
                 && self.lane.cfg.waits.get().ready_placement
                 && !routing::ready::pinned(h, &r["asked"]["request"]).await?)
             || r["status"] == "not-run" && self.is_gone(h, field(r, "host")?).await?)

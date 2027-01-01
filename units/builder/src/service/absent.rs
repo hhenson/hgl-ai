@@ -363,23 +363,17 @@ impl Worker {
             true => None,
             false => self.budget_for(hub, &row).await?,
         };
-        if !over && (row["ready_placement"].is_string() || budget.is_some()) {
+        if !over && (accepted::is_placed(&row) || budget.is_some()) {
             let request = &row["asked"]["request"];
             let choice = self
-                .choose_ready(hub, request, &resolved, For::Recovery, budget.as_ref())
+                .choose_ready(hub, &row, &resolved, For::Recovery, budget.as_ref())
                 .await?;
             if choice["host"] != here {
                 return Ok(());
             }
-            self.verify_ready(
-                hub,
-                &request["body"],
-                &resolved,
-                For::Recovery,
-                budget.as_ref(),
-            )
-            .await?;
-            r["ready_placement"] = choice["reason"].clone();
+            self.verify_ready(hub, request, &resolved, For::Recovery, budget.as_ref())
+                .await?;
+            r[accepted::reason_key(&row)] = choice["reason"].clone();
         } else if !over {
             match self.takeover(hub, &row, None).await? {
                 None => return Ok(()),
@@ -395,8 +389,9 @@ impl Worker {
         }
         carry_attempt(hub, &row, &mut r, resolved, false);
         if let Some((why, by, cause)) = ended {
-            if row["ready_placement"].is_string() {
-                r["ready_placement"] = row["ready_placement"].clone();
+            if accepted::is_placed(&row) {
+                let key = accepted::reason_key(&row);
+                r[key] = row[key].clone();
             }
             if let Some(by) = by {
                 r["superseded_by"] = by.into();

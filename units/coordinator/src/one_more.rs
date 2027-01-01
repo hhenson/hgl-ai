@@ -66,7 +66,8 @@ async fn task_of(hub: &dyn Hub, escalation: &str) -> Result<Task> {
     })
 }
 
-/// Send the request and wait for its answer.
+/// Send the request and wait for its answer, as long as the live rules say, or
+/// else the host's figures.
 pub async fn send(hub: &dyn Hub, asked: Asked, tuning: &Tuning) -> Result<Done> {
     let Task { repo, issue } = task_of(hub, &asked.escalation).await?;
     let request = Draft::new("req.coordinator.again", asked.body).about(About {
@@ -74,7 +75,8 @@ pub async fn send(hub: &dyn Hub, asked: Asked, tuning: &Tuning) -> Result<Done> 
         issue: Some(issue),
         ..About::default()
     });
-    let wait = chrono::Duration::seconds(tuning.again_request_seconds as i64);
+    let wait =
+        chrono::Duration::seconds(tuning.for_command(hub).await.again_request_seconds as i64);
     let until = hub.clock().now() + wait;
     let reply = match hub.request(request, until).await? {
         Answer::Reply(m) => m.body,
@@ -99,4 +101,66 @@ pub async fn send(hub: &dyn Hub, asked: Asked, tuning: &Tuning) -> Result<Done> 
     let decision = reply["value"]["id"].as_str().context("invalid reply")?;
     let said = format!("one more turn for the worker of {repo}#{issue}: {decision}\n");
     Ok(Done::new(reply, said))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt;
+    use hgl_ai_kit::hub::memory::MemoryHub;
+
+    #[tokio::test]
+    async fn the_command_waits_as_long_as_the_live_rules_say() {
+        let (bus, _) = MemoryHub::scripted();
+        bus.rights(&json!({"unit":"coordinator","identity":"coordinator",
+            "request":[{"name":"req.coordinator.again","senders":["controller"]}]}));
+        let task = Task {
+            repo: "demo".into(),
+            issue: 12,
+        };
+        let state = bus.connect("state");
+        let key = format!("{TASKS}demo.12");
+        state.doc_create(&key, json!({})).await.unwrap();
+        let ctx = command::Ctx {
+            args: [
+                "again",
+                &format!("idle-1-{}", scope(&task)),
+                "--reason",
+                "r",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ..Default::default()
+        };
+        let host = Tuning {
+            again_request_seconds: 50,
+            ..Tuning::default()
+        };
+        let (hub, service) = (bus.connect("controller"), bus.connect("coordinator"));
+        let mut requests = service.requests("coordinator").await.unwrap();
+        for seconds in [50, 600] {
+            if seconds == 600 {
+                let live = json!({"coordinator":{"again_request_seconds":600}});
+                let rules = bus.connect("rules");
+                rules
+                    .doc_create(crate::dispatch::RULES, live)
+                    .await
+                    .unwrap();
+            }
+            let asked = asked(&ctx).unwrap().unwrap();
+            let answer = async {
+                let d = requests.next().await.unwrap().unwrap();
+                let m = d.message.clone().unwrap();
+                let body = Reply::refused("no").body(&m.env.id);
+                service.answer(&m, body).await.unwrap();
+                // One that is not acked comes again in place of the next.
+                d.ack().await.unwrap();
+                m
+            };
+            let (sent, m) = tokio::join!(send(&hub, asked, &host), answer);
+            assert_eq!(sent.unwrap_err().to_string(), "refused: no");
+            let wait = m.env.until.unwrap() - m.env.time;
+            assert_eq!(wait.num_seconds(), seconds);
+        }
+    }
 }

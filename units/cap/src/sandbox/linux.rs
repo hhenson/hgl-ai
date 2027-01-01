@@ -245,14 +245,8 @@ impl Rules {
             }
         }
         // Without usable places the run starts all the same, with no grant for them.
-        if opts.home_tools()
-            && let Some(places) =
-                crate::settings::unit_places(hgl_ai_kit::settings::default_path().ok().as_deref())
-            && let Ok(programs) = super::places::programs(&places)
-        {
-            for bin in &programs {
-                rules.grant_fd(bin, READ)?;
-            }
+        for bin in &opts.unit_programs() {
+            rules.grant_fd(bin, READ)?;
         }
         for path in &opts.read {
             if opts.pinned_cwds.iter().any(|root| root.path == *path) {

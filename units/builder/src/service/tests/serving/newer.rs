@@ -425,11 +425,10 @@ async fn a_stranded_reservation_does_not_hide_the_newer_build() {
     }
 }
 
-/// hgl-ai#8362. Its steps have passed, and it still frees its checkout.
-#[tokio::test(start_paused = true)]
-async fn a_package_that_is_whole_outlasts_the_stop_for_a_newer_landing() {
-    for replaced in [true, false] {
-        let mut site = Site::new(LINT).await;
+impl Site {
+    /// The builder of host-a, which packs what has landed.
+    async fn of_landings() -> Self {
+        let mut site = Self::new(LINT).await;
         site.memory.unit("builder", "builder", true);
         site.h = Arc::new(site.memory.connect("builder.host-a"));
         {
@@ -438,29 +437,49 @@ async fn a_package_that_is_whole_outlasts_the_stop_for_a_newer_landing() {
             let place = crate::lane::FIRST_POOL_TREE + 1;
             tree.checkout["key"] = format!("host-a=hgl-ai={place}").into();
         }
-        let h = site.h.as_ref();
-        let packaging = |id: &str, seq: u64| {
-            let mut r = site.ask(id);
-            r["asked"]["request"]["body"]["purpose"] = "artifact".into();
-            r["purpose"] = "artifact".into();
-            r["landing"] = 12.into();
-            r["landing_seq"] = seq.into();
-            r
-        };
-        let old = packaging(FIRST, 1);
+        site
+    }
+
+    fn packaging(&self, id: &str, seq: u64) -> Value {
+        let mut r = self.ask(id);
+        r["asked"]["request"]["body"]["purpose"] = "artifact".into();
+        r["purpose"] = "artifact".into();
+        r["landing"] = 12.into();
+        r["landing_seq"] = seq.into();
+        r
+    }
+
+    /// Run [`FIRST`] until its steps have passed and it frees its checkout.
+    async fn whole(&self) -> mpsc::Sender<()> {
+        let old = self.packaging(FIRST, 1);
         let start = async {
-            site.worker.submit(site.h.clone(), old).await.unwrap();
+            self.worker.submit(self.h.clone(), old).await.unwrap();
         };
-        let go = site.hold_phase(&site.script.free, FIRST, start).await;
-        assert_eq!(site.saved(FIRST).await["phase"], "cleanup");
+        let go = self.hold_phase(&self.script.free, FIRST, start).await;
+        assert_eq!(self.saved(FIRST).await["phase"], "cleanup");
+        go
+    }
+
+    fn cancel(&self) -> Cancel {
+        self.worker.active.lock().unwrap()[FIRST].clone()
+    }
+}
+
+/// hgl-ai#8362.
+#[tokio::test(start_paused = true)]
+async fn a_package_that_is_whole_outlasts_the_stop_for_a_newer_landing() {
+    for replaced in [true, false] {
+        let site = Site::of_landings().await;
+        let h = site.h.as_ref();
+        let go = site.whole().await;
         if replaced {
-            let new = packaging(SECOND, 2);
+            let new = site.packaging(SECOND, 2);
             h.doc_create(&key(SECOND), new).await.unwrap();
             site.worker.stop_superseded(h).await.unwrap();
         } else {
-            site.worker.active.lock().unwrap()[FIRST].cancel();
+            site.cancel().cancel();
         }
-        assert!(site.worker.active.lock().unwrap()[FIRST].is_cancelled());
+        assert!(site.cancel().is_cancelled());
         go.send(()).unwrap();
         let row = site.ended(FIRST).await;
         if replaced {
@@ -472,6 +491,66 @@ async fn a_package_that_is_whole_outlasts_the_stop_for_a_newer_landing() {
         }
         site.worker.quiesce();
         site.worker.drained().await;
-        assert!(site.worker.replaced.lock().unwrap().is_empty());
+    }
+}
+
+/// The next builder asked for the end. Its wish says no more why once the build has stopped,
+/// and the newer build has no record that counts.
+#[tokio::test(start_paused = true)]
+async fn a_builder_that_hands_over_keeps_why_it_stopped_a_build() {
+    for whole in [true, false] {
+        let site = Site::of_landings().await;
+        let h = site.h.as_ref();
+        let (up, _step) = site.hold_step();
+        let go = if whole {
+            site.script.run.lock().unwrap().take();
+            Some(site.whole().await)
+        } else {
+            let old = site.packaging(FIRST, 1);
+            site.worker.submit(site.h.clone(), old).await.unwrap();
+            up.await.unwrap();
+            None
+        };
+        let freeing = (!whole).then(|| {
+            let (started, up) = oneshot::channel();
+            let (go, resume) = mpsc::channel::<()>();
+            *site.script.free.lock().unwrap() = Some(Box::new(move || {
+                let _ = started.send(());
+                let _ = resume.recv();
+            }));
+            (up, go)
+        });
+        let wishes = async {
+            let (stopped, seen) = oneshot::channel();
+            let stopped = Mutex::new(Some(stopped));
+            let _hook = site.cancel().hook(move || {
+                let _ = stopped.lock().unwrap().take().unwrap().send(());
+            });
+            site.worker.ask_end(h, FIRST, Some(SECOND)).await.unwrap();
+            seen.await.unwrap();
+            let go = match (go, freeing) {
+                (Some(go), _) => go,
+                (None, Some((up, go))) => {
+                    up.await.unwrap();
+                    go
+                }
+                (None, None) => unreachable!("one of them is held"),
+            };
+            let plain = json!({"id":FIRST});
+            owner::replace(h, &handover::end_doc(FIRST), plain)
+                .await
+                .unwrap();
+            go.send(()).unwrap();
+            site.ended(FIRST).await
+        };
+        let (row, ()) = tokio::join!(wishes, site.worker.finish_held(h));
+        if whole {
+            assert_eq!(row["status"], "pass", "{row}");
+            assert!(row["package_present"].is_boolean(), "{row}");
+        } else {
+            assert_eq!(row["status"], "not-run", "{row}");
+            assert_eq!(row["reason"], landing::replaced_reason(SECOND), "{row}");
+            assert_eq!(row["superseded_by"], SECOND, "{row}");
+        }
     }
 }

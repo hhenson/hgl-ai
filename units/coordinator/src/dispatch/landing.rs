@@ -1074,6 +1074,16 @@ impl routing::Routing {
         }
     }
 
+    /// The member of the landing group that the refused step of this visit
+    /// waits for. No request of the operator renews the step before it leaves.
+    pub(super) fn group_wait(&self, now: Option<&Visit>) -> Option<&group::Wait> {
+        let Standing::Refused(r) = &self.step(now)?.state else {
+            return None;
+        };
+        let wait = self.group.as_deref()?;
+        (wait.at == r.at() && !wait.released).then_some(wait)
+    }
+
     /// Take back a request that made no step. True if it was open still.
     pub(super) fn unwanted(&mut self, request: &str, now: Option<&Visit>) -> bool {
         let begun = self.step(now).is_some();

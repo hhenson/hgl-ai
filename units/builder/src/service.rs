@@ -312,8 +312,6 @@ pub struct Worker {
     artifact_claims: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     salvages: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
-    /// The active builds that this worker stops for that of a newer landing, each with its ID.
-    replaced: Arc<Mutex<HashMap<String, String>>>,
     slots: queue::Places,
     /// From taking the checkout through its verified release, even across
     /// cancellation of the async job and publication of its result.
@@ -407,7 +405,6 @@ impl Worker {
             #[cfg(all(test, feature = "integration"))]
             missing_input: None,
             active: Default::default(),
-            replaced: Default::default(),
             slots: queue::Places::new(slots),
             reserved: Default::default(),
             replies,
@@ -716,7 +713,8 @@ impl Worker {
             "req.builder.again" => {
                 let doc = get(h.as_ref(), field(&m.body, "id")?).await?;
                 // The kit gives a request again with a later time where no answer came back.
-                let first = match h.host().is_some() && doc.value["purpose"] == "ready" {
+                let by_room = doc.value["purpose"] == "ready" || superseded::by_author(&doc.value);
+                let first = match h.host().is_some() && by_room {
                     true => Some(as_first_asked(h.as_ref(), m, None).await?),
                     false => None,
                 };

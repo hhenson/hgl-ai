@@ -145,13 +145,19 @@ impl Worker {
             }
         };
         if let Some(cancel) = self.active.lock().unwrap().get(id) {
-            tracing::info!(%id, why, "this build is to end");
-            cancel.cancel();
+            let (why, by) = why;
+            tracing::info!(%id, why, ?by, "this build is to end");
+            // The wish can change or go before the build has ended.
+            match by {
+                Some(by) => cancel.cancel_for(&by),
+                None => cancel.cancel(),
+            }
         }
     }
 
-    /// Wait until the build `id` is to end: why.
-    async fn end_due(&self, h: &dyn Hub, id: &str) -> Result<&'static str> {
+    /// Wait until the build `id` is to end: why, and the build of a newer landing that the
+    /// wish names.
+    async fn end_due(&self, h: &dyn Hub, id: &str) -> Result<(&'static str, Option<String>)> {
         let mut asks = h.doc_watch(&end_doc(id)).await?;
         // Nobody watches the owner document any more, and a builder with another root or on
         // another machine still takes the record.
@@ -160,14 +166,16 @@ impl Worker {
             tokio::select! {
                 ask = asks.next() => {
                     // A document that is gone reads as null.
-                    if !ask.context("the watch ended")??.value.is_null() {
-                        return Ok("the next builder asks for it");
+                    let ask = ask.context("the watch ended")??.value;
+                    if !ask.is_null() {
+                        let by = ask["by"].as_str().map(str::to_owned);
+                        return Ok(("the next builder asks for it", by));
                     }
                 }
                 record = records.next() => {
                     let record = record.context("the watch ended")??;
                     if self.check_owner(&record.value).is_err() {
-                        return Ok("successor took over");
+                        return Ok(("successor took over", None));
                     }
                 }
             }
@@ -175,14 +183,16 @@ impl Worker {
     }
 
     /// Ask the builder of this host that runs the build `id` to end it. `by`: the build of a
-    /// newer landing that replaces it.
+    /// newer landing that replaces it. A wish that is there already stands as it is.
     pub(super) async fn ask_end(&self, h: &dyn Hub, id: &str, by: Option<&str>) -> Result<()> {
         let mut wish = json!({"id":id});
         if let Some(by) = by {
             wish["by"] = by.into();
         }
-        owner::replace(h, &end_doc(id), wish).await?;
-        Ok(())
+        match h.doc_create(&end_doc(id), wish).await {
+            Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Whether [`Worker::ask_end`] was called for the build `id`, and it has not ended since.

@@ -589,7 +589,7 @@ impl Admission {
         if let Some(data) = &self.data
             && let Some(key) = seat::task_tree(&self.task, &self.host)
         {
-            match bus.bound.locks.share(data, &key) {
+            match bus.bound.locks.tree(data, &key) {
                 Ok(Some(lock)) => tree = Some(lock),
                 Ok(None) => return None,
                 Err(error) => {
@@ -835,7 +835,7 @@ async fn sweep_reader(
 ) -> Result<()> {
     let host = bus.host()?;
     let name = seat::key(parts)?;
-    let Some(_lock) = lock::alone(data, &seat::lock(parts)?)? else {
+    let Some(_lock) = bus.bound.locks.sole(data, &seat::lock(parts)?)? else {
         return Ok(());
     };
     let key = seat::document(&name);

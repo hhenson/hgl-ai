@@ -102,6 +102,7 @@ pub(crate) fn build_stop() -> BuildStop {
 struct CancelState {
     next: u64,
     hooks: Vec<(u64, Box<dyn Fn() + Send>)>,
+    replaced_by: Option<String>,
     #[cfg(all(test, feature = "integration"))]
     refused: Option<std::sync::mpsc::Sender<()>>,
 }
@@ -138,6 +139,24 @@ impl Cancel {
     pub fn cancel(&self) {
         let run_hooks = self.begin_cancel();
         run_hooks();
+    }
+
+    /// [`Self::cancel`] for the build `by` of a newer landing. A stop that came before this
+    /// one keeps its own reason.
+    pub(crate) fn cancel_for(&self, by: &str) {
+        {
+            let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.is_cancelled() {
+                s.replaced_by = Some(by.into());
+            }
+        }
+        self.cancel();
+    }
+
+    /// The build that [`Self::cancel_for`] named.
+    pub(crate) fn replaced_by(&self) -> Option<String> {
+        let s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.replaced_by.clone()
     }
 
     /// Close the launch gate before sending the verdict. Run hooks after

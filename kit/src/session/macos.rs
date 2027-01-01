@@ -165,7 +165,7 @@ impl Handle {
 pub(super) fn lists() -> impl FnMut() -> io::Result<Vec<Entry>> {
     let mut previous = None;
     move || {
-        // Only the verification pass needs evidence from before the list.
+        // Only a verification pass needs evidence from before its list.
         let before = previous.and_then(birth_table);
         let mut entries = list()?;
         previous = Some(entries.len());

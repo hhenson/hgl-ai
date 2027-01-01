@@ -49,3 +49,4 @@ builder	builder.waits.*.rules_retry	30s	rules	yes	rules: doc.rules.v2	doc.rules.
 builder	builder.waits.*.standby_return	2s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.standby_return
 builder	builder.waits.*.step_output	5s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.step_output
 builder	builder.waits.*.transfer_idle	300s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.transfer_idle
+builder	waits.warm_wait	300s	service	file	move: service policy #7614	builder/waits:Waits

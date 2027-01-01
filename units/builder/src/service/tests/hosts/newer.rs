@@ -6,9 +6,9 @@ use super::{
     *,
 };
 
-const NEW: &str = "20261218-164000-1b0c33";
+pub(super) const NEW: &str = "20261218-164000-1b0c33";
 
-fn of_author(id: &str, head: &str) -> Message {
+pub(super) fn of_author(id: &str, head: &str) -> Message {
     let mut ask = role_request(id);
     ask.env.role = Some("implementor".into());
     ask.env.about.as_mut().unwrap().head = Some(head.into());
@@ -226,7 +226,10 @@ async fn a_newer_landing_stops_a_running_build_that_nothing_else_waits_for() {
         let row = get(h, FIRST).await.unwrap().value;
         assert_eq!(row["status"], "not-run", "{what}: {row}");
         assert_eq!(row["superseded_by"] == NEW, stops, "{what}: {row}");
+        // The reason goes with the entry of the job, so no later job of the build has it.
         a.worker.active.lock().unwrap().clear();
+        let old = packaging(FIRST, "demo", "running", 1);
+        assert_eq!(a.worker.stopped_for(h, &old).await.unwrap(), None, "{what}");
     }
 }
 
@@ -268,6 +271,8 @@ async fn the_wish_of_the_next_builder_names_the_newer_build() {
     let row = packaging(FIRST, "demo", "running", 1);
     h.doc_create(&key(FIRST), row).await.unwrap();
     site.worker.ask_end(h, FIRST, Some(NEW)).await.unwrap();
+    // An explicit end leaves the reason.
+    site.worker.ask_end(h, FIRST, None).await.unwrap();
     let d = get(h, FIRST).await.unwrap();
     site.worker.finish(h, d, Some("ended")).await.unwrap();
     let row = get(h, FIRST).await.unwrap().value;
