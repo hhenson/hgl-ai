@@ -899,6 +899,8 @@ reports a send failure after eight unsuccessful attempts.
 A control seat's note that names no issue opens no topic, as `note.triage`, which names
 a repository alone (#4554). Its turn is the seat's own: the request has no `topic` and
 no `binding.number`, it claims no tree, and `evt.bridge.turn` names the note and no task.
+So is the turn of a `note.main-failure`, which names a repository and a head (#8024). One
+that comes again is acknowledged by its document's `end`, also once NOTE has dropped the first.
 
 ### The workers' lines
 
