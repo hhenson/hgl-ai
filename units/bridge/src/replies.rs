@@ -1369,30 +1369,45 @@ fn has_fence(tries: &[Value]) -> bool {
 struct Gone {
     of: &'static str,
     id: String,
-    /// There is no valid record. Else it was replaced.
-    missing: bool,
+    why: Why,
+}
+
+enum Why {
+    /// There is no valid record.
+    Missing,
+    Replaced,
+    /// Another attempt is the one that answers.
+    Later,
 }
 
 /// The first work under a result of `build` that is not in force: the artifacts that `for`
 /// names, where `run` tested them, then the run and the build. A `fresh` can replace the
 /// work while a caller reads, so the records of the work itself are the last that are read.
-async fn gone(bus: &Bus, build: &Value, run: Option<&str>) -> Result<Option<Gone>> {
+/// `last`: the run and the build have to be the last attempts too. Each is looked at whole
+/// before the next one is read, as the look at the attempts can take a while.
+async fn gone(bus: &Bus, build: &Value, run: Option<&str>, last: bool) -> Result<Option<Gone>> {
     let build_id = build["id"].as_str().context("missing build id")?;
     // A build's own failure stands whatever became of its artifacts, and no other reply
     // follows it.
-    let artifact = run.and(build["for"].as_str()).map(|id| (BUILDS, id));
-    let works = [artifact, run.map(|id| (RUNS, id)), Some((BUILDS, build_id))];
-    for (of, id) in works.into_iter().flatten() {
-        let now = record(bus, of, id).await?;
-        let missing = now.is_none();
-        let stands = match now {
-            Some(now) => in_force(bus, of, &now).await?,
-            None => false,
+    let artifact = run.and(build["for"].as_str());
+    let works = [
+        artifact.map(|id| (BUILDS, id, false)),
+        run.map(|id| (RUNS, id, last)),
+        Some((BUILDS, build_id, last)),
+    ];
+    for (of, id, last) in works.into_iter().flatten() {
+        let why = match record(bus, of, id).await? {
+            None => Why::Missing,
+            Some(now) if !in_force(bus, of, &now).await? => Why::Replaced,
+            Some(now)
+                if last && !(sole(bus, of, &now).await? && is_last(bus, of, &now).await?) =>
+            {
+                Why::Later
+            }
+            Some(_) => continue,
         };
-        if !stands {
-            let id = id.to_owned();
-            return Ok(Some(Gone { of, id, missing }));
-        }
+        let id = id.to_owned();
+        return Ok(Some(Gone { of, id, why }));
     }
     Ok(None)
 }
@@ -1449,10 +1464,13 @@ async fn tested_counts(bus: &Bus, tested: &Value) -> Result<()> {
         );
     }
     let build = read(BUILDS, build_id).await?;
-    if let Some(Gone { of, id, missing }) = gone(bus, &build, Some(run_id)).await? {
-        ensure!(!missing, none(of, &id));
+    if let Some(Gone { of, id, why }) = gone(bus, &build, Some(run_id), false).await? {
         let what = if of == RUNS { "test run" } else { "build" };
-        anyhow::bail!("{what} {id} no longer counts: it was replaced");
+        match why {
+            Why::Missing => anyhow::bail!(none(of, &id)),
+            Why::Replaced => anyhow::bail!("{what} {id} no longer counts: it was replaced"),
+            Why::Later => anyhow::bail!("{what} {id} no longer counts: another attempt does"),
+        }
     }
     Ok(())
 }
@@ -2243,22 +2261,11 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
     if build.get("for") != selector {
         return Ok(None);
     }
-    // The reads above take time.
+    // The reads above take time. A later attempt at work that did not run has a reply of
+    // its own.
     let run_id = run.as_ref().map(|_| named);
-    if gone(bus, &build, run_id).await?.is_some() {
+    if gone(bus, &build, run_id, unrun).await?.is_some() {
         return Ok(None);
-    }
-    if unrun {
-        let run = run_id.map(|id| (RUNS, id));
-        for (of, id) in run.into_iter().chain([(BUILDS, build_id)]) {
-            let Some(now) = record(bus, of, id).await? else {
-                return Ok(None);
-            };
-            // A later attempt has a reply of its own.
-            if !(sole(bus, of, &now).await? && is_last(bus, of, &now).await?) {
-                return Ok(None);
-            }
-        }
     }
     // An older row recovers its scope from the request, omitted selectors too.
     let mut row = ask.clone();
@@ -5037,6 +5044,55 @@ pub(super) mod tests {
                 assert!(!at.takes(&at.card, &at.word).await, "{of}: a result");
             }
         }
+    }
+
+    /// The look at the run's other attempts can take a while, and the build is read after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_build_whose_source_goes_while_the_runs_are_listed_ends_no_wait() {
+        let mut lists = 0;
+        loop {
+            let at = Unrun::new(RUNS).await;
+            let id = at.record["build"].as_str().unwrap();
+            let build = record(&at.rig.bus, BUILDS, id).await.unwrap().unwrap();
+            let source = changed(&build, |b| {
+                b["id"] = json!(LATER);
+                b["asked"]["request"]["env"]["id"] = json!("other");
+            });
+            let reused = json!({"from":LATER,"host":build["host"],"how":"pass"});
+            at.rig.put(BUILDS, &source).await;
+            let borrower = changed(&build, |b| b["reused"] = reused);
+            at.rig.put(BUILDS, &borrower).await;
+            let point = format!("keys:{RUNS}");
+            let mut list = at.rig.memory.gate(&point);
+            let takes = at.takes(&at.card, &at.word);
+            tokio::pin!(takes);
+            let mut taken = None;
+            for n in 0..=lists {
+                tokio::select! {
+                    () = list.reached() => {}
+                    found = &mut takes => {
+                        taken = Some(found);
+                        break;
+                    }
+                }
+                if n < lists {
+                    let next = at.rig.memory.gate(&point);
+                    std::mem::replace(&mut list, next).open();
+                }
+            }
+            if let Some(taken) = taken {
+                assert!(taken, "the source stayed");
+                break;
+            }
+            let name = format!("{BUILDS}{LATER}");
+            let doc = at.rig.builder.doc_get(&name).await.unwrap().unwrap();
+            let gone = at.rig.builder.doc_delete(&name, doc.revision).await;
+            gone.unwrap();
+            list.open();
+            assert!(!takes.await, "gone at list {lists}");
+            lists += 1;
+        }
+        assert!(lists > 0);
     }
 
     /// Where the records do not show which attempt is the last, neither word is taken, and
