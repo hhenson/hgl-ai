@@ -5,6 +5,7 @@
 //! and takes only the files that it shares: `image`, `pair`, `slots` and `windows`.
 #![cfg(unix)]
 
+mod admit;
 pub mod agent;
 mod end;
 mod files;
