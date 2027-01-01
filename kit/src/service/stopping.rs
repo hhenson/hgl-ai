@@ -1,6 +1,6 @@
 //! SIGTERM, by which a service manager asks a service to stop, and how long the running
-//! unit of work then has (hgl-ai#4869). Only [`Running::join`](super::Running::join)
-//! listens: a program that stops its service by itself keeps its own way.
+//! unit of work then has (hgl-ai#4869). [`Running::join`](super::Running::join)
+//! listens for SIGTERM while the service runs.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -41,10 +41,10 @@ impl StopFor {
     }
 }
 
-/// Ends once this process gets SIGTERM. From the first call on, the signal no longer ends
-/// the process by itself.
+/// Waits for SIGTERM. Once polling installs the handler, SIGTERM no longer ends the
+/// process by itself. If the handler cannot be installed, logs a warning and stays pending.
 #[cfg(unix)]
-pub(super) async fn asked() {
+pub async fn asked() {
     use tokio::signal::unix::{SignalKind, signal};
     match signal(SignalKind::terminate()) {
         Ok(mut term) => {
@@ -57,8 +57,9 @@ pub(super) async fn asked() {
     std::future::pending().await
 }
 
+/// Waits for SIGTERM. On non-Unix platforms this stays pending.
 #[cfg(not(unix))]
-pub(super) async fn asked() {
+pub async fn asked() {
     std::future::pending().await
 }
 
