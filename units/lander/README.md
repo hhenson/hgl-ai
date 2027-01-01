@@ -66,6 +66,10 @@ One loop for each repository of the landing settings, beside the kit's service:
    gate that began in an earlier life has begun: it keeps its order, also after a restart, and
    `wide.hours` does not hold the later one. A restart finds the retry that the builder took
    by its record, for each target, and repeats that request.
+   A train reads the head, the open state and the hold of each member once more right before
+   its gate is saved. While it builds, a new head or a close ends it and stops its builds. A
+   hold stops none, and ends it only if it is still there when they have ended
+   ([more](docs/trains.md#a-member-that-changes-7897)).
    Work is replaced when its own record or that of the work it
    reuses says so. The entry and the lease are checked again before a request. A standing pass
    at the same head is used again, on the same `main` or on a later one
@@ -88,7 +92,7 @@ One loop for each repository of the landing settings, beside the kit's service:
    announces the value it just committed and rereads the record afterward.
 
    See `take_over` in [builder](../builder/src/service/absent.rs) and
-   `finish` in [its service](../builder/src/service.rs), and `rescue_one` in
+   `finish` in [its service](../builder/src/service/result.rs), and `rescue_one` in
    [tester](../tester/src/service/rescue.rs) and `conclude` and `complete`
    in [its service](../tester/src/service.rs).
 
@@ -195,7 +199,10 @@ moves them into the index, a tree of `doc.lander.evidence.index.<id>` with at mo
 `figures.evidence_index_rows` rows each (default 256): the page of each fact under
 each subject, and what Forge told of each pull request. Each page has the time when its EVT
 was made. A start reads the head's pages and the whole index, and a judgement the parts of
-the index and the pages with a fact of its change. A place that
+the index and the pages with a fact of its change. Facts that name no pull request and no
+issue concern every change, so the newest stay in memory ([how many](docs/settings.md)). A storage
+time that an old page lacks is asked of EVT once in each run, also where EVT no longer has
+the event. A place that
 was never delivered stays missing until `unskip` delivers it ([below](docs/ways-out.md#a-loss)). An `unskip` of a message from an EVT that is gone is refused, and it stays aside. Nor can
 `unskip` deliver one whose envelope the kit cannot read: the kit acknowledges that without
 the lander. The copy also keeps the time when the hub made `EVT`, saved before the first
@@ -230,7 +237,7 @@ of another way, line 8 names none. `drop` stands for
 | --- | --- | --- |
 | Evidence is missing or fails: review, sign-off, findings, gate, risk, hold label, freeze, open question, closing keyword, hygiene, a change of two units, a loss | lines 1 to 7, or `evt.lander.refused` | supply it, or `merge` |
 | The settings have no fitting row for the change | line 1 or 5 | the owner sets the row, or `merge` |
-| The designer's read of a change is asked for at an older visit, as after a push of the same commit (#4305) | line 1, with both places | `merge` |
+| The designer's read of a change is asked for at an older visit, as after a push of the same commit (#4305) | line 1, with both places | [a fresh request and read](docs/review.md#the-designers-read), or `merge` |
 | Evidence of the change cannot be read | the health checks `evidence` and `landing` | `merge` |
 | The head moved, conflicts with `main` or is on it, or the pull request is closed | `evt.lander.refused` or the override's refusal | none: ask for the new head |
 | The head holds a commit that a merge left as `main`, and `main` lacks it (#4815) | line 1, with both commits | none needed where `main` was read too early; after a rewrite of `main`, a head without that commit, or `merge` |

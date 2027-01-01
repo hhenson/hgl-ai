@@ -27,7 +27,8 @@ pub fn accepts(id: &str, value: &Value) -> bool {
         | "landing-attempt.v5"
         | "landing-attempt.v6"
         | "landing-attempt.v7"
-        | "landing-attempt.v8" => {
+        | "landing-attempt.v8"
+        | "landing-attempt.v9" => {
             // The kit compares numbers by value and resolves schema references.
             return hgl_ai_kit::testing::player::Contracts::built()
                 .is_ok_and(|mut schemas| schemas.check_value(id, value).is_empty());

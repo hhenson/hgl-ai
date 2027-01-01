@@ -30,6 +30,7 @@ use crate::{
     invalid, private_text,
 };
 mod closes;
+mod comments;
 mod decisions;
 pub use decisions::Figures as DecidedFigures;
 mod due;

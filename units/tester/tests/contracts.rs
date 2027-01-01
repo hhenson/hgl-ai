@@ -24,6 +24,7 @@ fn builds_by_id() -> Fixtures {
     Fixtures::new()
         .key_of("doc.builder.build.v2", key)
         .key_of("doc.builder.build.v4", key)
+        .key_of("doc.builder.build.v5", key)
 }
 /// The builder's records, with one for each event that answers a role. The
 /// builder writes a build's record first, and the event only restates it.
@@ -52,6 +53,20 @@ fn asked_builds(c: &mut Contracts) -> Fixtures {
             let doc = examples::asked_build(&e.value, &asked);
             all = all.doc(build, body["id"].as_str().unwrap(), doc);
         }
+    }
+    // The record of a fixed main is its event and the operator's request for it.
+    let main = "doc.builder.build.v5";
+    let (records, _) = c.examples(main).unwrap();
+    let asked = records[0].value["asked"].clone();
+    for e in c.examples("evt.builder.built.v5").unwrap().0 {
+        let mut doc = e.value["body"].clone();
+        doc["asked"] = asked.clone();
+        let request = &mut doc["asked"]["request"];
+        request["env"]["id"] = e.value["body"]["ask"].clone();
+        for (k, v) in request["body"].as_object_mut().unwrap() {
+            *v = e.value["body"][k].clone();
+        }
+        all = all.doc(main, e.value["body"]["id"].as_str().unwrap(), doc);
     }
     // The two requests for programs see a real packed recipe whose
     // only suite is unrelated. No process starts in contract playback.
@@ -152,7 +167,7 @@ async fn service() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let builder = std::sync::OnceLock::new();
-    contract::service_with(
+    let mut report = contract::service_with(
         &e.roots(),
         &e.manifest(),
         |p| {
@@ -168,8 +183,23 @@ async fn service() {
                 .await
         },
     )
-    .await
-    .assert_clean();
+    .await;
+    // The player holds each `doc.tester.run.` to the last version in `provides` alone,
+    // and v3 is for a fixed main alone. So those records are held to v3 here.
+    let mut contracts = Contracts::open(&roots).unwrap();
+    for event in contracts.examples("evt.builder.built.v5").unwrap().0 {
+        let Some(run) = event.value["body"]["handoff"]["run"].as_str() else {
+            continue;
+        };
+        let name = format!("doc.tester.run.{run}");
+        let doc = builder.get().unwrap().doc_get(&name).await.unwrap();
+        let errors = contracts.check_value("doc.tester.run.v3", &doc.unwrap().value);
+        assert!(errors.is_empty(), "{name}: {errors:?}");
+        report
+            .findings
+            .retain(|f| !(f.starts_with(&name) && f.contains(": doc.tester.run.v2: ")));
+    }
+    report.assert_clean();
 }
 /// The builder's documents reach a run through one reader, whichever way they
 /// are found. Of the rules document the tester reads its own section alone, and a bad
