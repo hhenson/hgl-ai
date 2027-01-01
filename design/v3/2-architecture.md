@@ -291,21 +291,21 @@ and a hold on all seats leaves it out unless the hold names it, as with the cont
    its gate's builds share it. It is cleared when the task is, and nothing of the task
    stays on a host under another name.
 8. **One tree to work in, and readers beside it.** A task has one tree on a host that is
-   worked and built in. A reviewer there, or a topic that reads, has a tree of its own
-   in the task's place, at the commit that it names (hgl-ai#8146). On a host where the
-   task is not worked the first reader takes the task's tree. The bridge still runs the
-   turns of the implementor and the reviewer one at a time. What keeps the tree clean
-   between turns is a step and not a habit: every turn ends with the role's round end,
-   which commits what the turn left and pushes it. The model does not choose that step
-   and cannot leave it out. So between turns the tree is clean at a pushed head, and a
-   review starts only from the head that its note names. A reviewer's run may write
-   nothing in the tree. A round end that failed is owed: its push did not reach the
-   forge. The bridge of that host runs it again, with no model, and the worker's next
-   turn there pushes what is owed. The work stays the turn's that left it, whoever
-   commits or pushes it: it is recorded under that turn's binding and family, and the
-   next turn starts where it ends. Until then no other worker takes a turn in that tree,
-   and the worker is bound again only on its own host: a commit that was not pushed is
-   on one host only, and a clean tree does not show it.
+   worked and built in. A reviewer, or a topic that reads, gets a tree of its own in the
+   task's place, at the commit that it names, where the task's tree is a writer's or
+   another turn or a build has it (hgl-ai#8146). Else it takes the task's tree. The
+   bridge still runs the turns of the implementor and the reviewer one at a time. What
+   keeps the tree clean between turns is a step and not a habit: every turn ends with
+   the role's round end, which commits what the turn left and pushes it. The model does
+   not choose that step and cannot leave it out. So between turns the tree is clean at a
+   pushed head, and a review starts only from the head that its note names. A reviewer's
+   run may write nothing in the tree. A round end that failed is owed: its push did not
+   reach the forge. The bridge of that host runs it again, with no model, and the
+   worker's next turn there pushes what is owed. The work stays the turn's that left it,
+   whoever commits or pushes it: it is recorded under that turn's binding and family,
+   and the next turn starts where it ends. Until then no other worker takes a turn in
+   that tree, and the worker is bound again only on its own host: a commit that was not
+   pushed is on one host only, and a clean tree does not show it.
 9. **What would disturb the tree has a tree of its own.** Testing that changes code and
    debugging never run in the task's tree. Each has a tree with its own build output,
    named by the task with a suffix: `hgl-ai#2734-test` and `hgl-ai#2734-debug`. They are

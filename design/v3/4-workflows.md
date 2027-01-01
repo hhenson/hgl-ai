@@ -223,12 +223,13 @@ sequenceDiagram
   it, and names the conflicted files in the prompt. A failed run undoes a merge that
   nobody worked on, and a merge does not overwrite an ignored local file. Controlled by
   `[roles] merge_main` in the host file, default `true`, read at each use.
-- A worker's turn continues its session, in the task's tree. The turn request carries the
+- A worker's turn continues its session, in the tree that **tree** selects for it: the
+  task's, a reader's own, or a helper's test or debug tree. The turn request carries the
   binding: the account, the model and the session. A new session starts with the context
   layers in their order: the core, the project's, the role's, and then the task
-  ([page 2](2-architecture.md#context-in-layers)). The task's text comes with the turn
-  request: the issue with its thread, the findings of its reviews and the handoff
-  record. The bridge takes them from documents, which do not expire as notes do.
+  ([page 2](2-architecture.md#context-in-layers)). The task's text comes with the turn request:
+  the issue with its thread, the findings of its reviews and the handoff record. The
+  bridge takes them from documents, which do not expire as notes do.
 - A spent allowance is a result of the seat adaptor, not a crash. The bridge marks the seat
   limited and publishes `evt.bridge.turn` (failed, allowance). The coordinator binds the
   worker again on another account, by rule, and the bridges hand its state over
@@ -374,13 +375,12 @@ sequenceDiagram
   disputes it and prompts one new sign-off request. An empty objection or a send-back
   with only a heading or truncation notice waits for a new head or the architect's
   sign-off. A second objection goes back once more. Only a new head then enters review.
-- A reviewer on a host where the task is worked reads in a tree of its own in the task's
-  place, `<place>-read-<role>`, which **tree** puts at the head that its note names
-  (hgl-ai#8146). The implementor's tree is neither moved nor claimed for it. So the
-  reviewer sees no edit that is not committed. Its run writes nothing in its tree. While
-  its turn runs, the bridge still starts no turn of the implementor there. On a host
-  where the task is not worked, **tree** puts the task's tree at that head, and a reader
-  that finds it in use gets one of its own.
+- **tree** puts a reviewer's tree at the head that its note names. Where the task's tree
+  is a writer's, or another turn or a build has it, that is a tree of its own in the
+  task's place, `<place>-read-<role>` (hgl-ai#8146). Else it is the task's tree. A
+  writer's tree is neither moved nor claimed for it. So the reviewer sees no edit that
+  is not committed. Its run writes nothing in its tree. While its turn runs, the bridge
+  still starts no turn of the implementor on that host.
 - On the default Ready path the build recipe's mechanical pre-check has run before
   review. Its summary goes to the author. A finding that recurs is added there.
 - A reviewer does not build or test. Code that it writes to challenge the change is a
@@ -551,9 +551,10 @@ sequenceDiagram
 - A merge by the owner's own hand goes round the lander, by the owner's right on the
   forge. The lander records it as `evt.lander.landed`, marked as the owner's, so what
   follows a landing follows it too.
-- A blocked worker can name [what it waits for](../../contracts/README.md#what-a-blocked-task-waits-for).
+- In a repository that v3 serves, a blocked implementor, or a blocked reviewer with a
+  standing request, can name [what it waits for](../../contracts/README.md#what-a-blocked-task-waits-for).
   The coordinator keeps that in `doc.coordinator.waiting.<repo>.<n>`, and starts the
-  worker again once all of it is over ([waits](../../units/coordinator/docs/waits.md)).
+  worker again once every entry is over ([waits](../../units/coordinator/docs/waits.md)).
 - A landing clears the task's workers. Each gets its `landed` note, and the turn that the
   note starts runs no model: what the worker's handoff record holds for a context layer
   is sent on (workflow 13), the task's place on that host is removed, the session is
@@ -1488,7 +1489,7 @@ sequenceDiagram
 A feature never adds a new crossing by itself. It is planned as: the contract that changes,
 the unit that provides it, the units that read it. Each is one change, gated alone, landed
 by workflow 5 and deployed by workflow 6. The contract lands first. The provider and the
-readers are then worked side by side. A worker that is blocked on another of these changes
-can name it as [what it waits for](../../contracts/README.md#what-a-blocked-task-waits-for), and is
-started again when that has landed.
+readers are then worked side by side. An implementor that is blocked on others of these
+changes can name them as [what it waits for](../../contracts/README.md#what-a-blocked-task-waits-for),
+and is started again when all of them have landed.
 See [the build and change unit](5-build-and-change.md).

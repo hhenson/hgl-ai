@@ -1067,10 +1067,11 @@ again after a stop, which it does at every upgrade. A stop of days has not been 
 After seven days without a return to v2, remove its stopped services, hub and trees.
 The deletion pass in hgl-ai#2356 removes `crates/` and `recipes/`.
 
-Until hgl-ai#2596 is done, keep the v2 hub, the Windows builder and its timer, with
-their installed command and recipe. After the switch the builder takes only Windows
-builds of `main` for the repository named by that timer. The seven-day removal applies
-to the rest.
+Until v3 makes the Windows builds of `main` for the repository that the Windows builder's
+timer names, keep the v2 hub, that builder and its timer, with their installed command and
+recipe. That work is hgl-ai#6155 and hgl-ai#6347, which follow hgl-ai#2596. The close of an
+issue alone does not end this. After the switch the builder takes only those builds. The
+seven-day removal applies to the rest.
 
 **A tree is removed only when its work is on the forge.** v3 takes a task up from its
 pushed branch, so a commit that is only in a v2 tree has one copy. The task runs the
