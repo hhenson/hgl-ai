@@ -756,11 +756,11 @@ impl Work {
         {
             return;
         }
-        // Nothing will answer a closed question, whichever event came first.
-        // It starts no wait, so it replaces none either, unless the report
-        // names something else that is not over.
-        let closed = |id: &String| fleet.closed_asks.contains(id);
-        if ask.as_ref().is_some_and(closed) {
+        // Nothing more will end a question that is over, whichever event came
+        // first. It starts no wait, so it replaces none either, unless the
+        // report names something else that is not over.
+        let ended = |id: &String| fleet.ended_asks.contains(id);
+        if ask.as_ref().is_some_and(ended) {
             let report = self.reports.get(&place);
             if report.is_none_or(|report| report.awaited.is_none()) {
                 return;
@@ -1410,9 +1410,8 @@ impl Work {
             "evt.coordinator.decision" => {
                 self.decision(e, current && self.matches_head(t, table, e.head()), fleet)
             }
-            "evt.owner.answer" => self.resolve_ask(text(&b["id"]), e.msg.place.seq, e),
-            "evt.owner.override" => {
-                if let Some(ask) = closed_ask(e) {
+            "evt.owner.answer" | "evt.owner.override" => {
+                if let Some(ask) = ended_ask(e) {
                     self.resolve_ask(ask, e.msg.place.seq, e);
                 }
             }
@@ -1493,10 +1492,10 @@ impl Work {
                 let said: Vec<_> = text(&b["text"]).split_whitespace().collect();
                 let text = single_line(&said.join(" "), 200);
                 let mut awaited = awaited(e);
-                // A question can close before the report that names it comes.
-                let closed = |id: &String| fleet.closed_asks.contains(id);
+                // A question can end before the report that names it comes.
+                let ended = |id: &String| fleet.ended_asks.contains(id);
                 if let Some(awaited) = &mut awaited {
-                    awaited.retain(|entry| !matches!(entry, Awaited::Thread(id) if closed(id)));
+                    awaited.retain(|entry| !matches!(entry, Awaited::Thread(id) if ended(id)));
                 }
                 let ask = e.about["ask"].as_str().map(str::to_owned);
                 let report = Report::new(text, ask, awaited);
@@ -2104,8 +2103,9 @@ impl Work {
             );
         } else if running
             || completion
-            // A question outlives the PR that was current when it was asked.
-            || (e.kind == "evt.owner.answer" && e.task().as_ref() == Some(t))
+            // A question outlives the PR that was current when it was asked, and
+            // a task can wait on the question of another.
+            || e.kind == "evt.owner.answer"
             || (fleet.current(e) && (current || assignment || e.kind == "evt.bridge.turn"))
         {
             self.read(t, e, fleet, current, table);
@@ -2298,9 +2298,13 @@ impl Work {
     }
 }
 
-// The question that the operator closed with no answer (hgl-ai#3853).
-pub fn closed_ask<'a>(e: &Event<'a>) -> Option<&'a str> {
+// The question that the event ends: the owner answered it, or the operator closed
+// it with no answer (hgl-ai#3853).
+pub fn ended_ask<'a>(e: &Event<'a>) -> Option<&'a str> {
     let b = e.b;
+    if e.kind == "evt.owner.answer" {
+        return b["id"].as_str();
+    }
     if e.kind != "evt.owner.override" || b["way"] != "close" || b["outcome"] != "done" {
         return None;
     }

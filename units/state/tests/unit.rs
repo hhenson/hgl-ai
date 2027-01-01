@@ -1276,7 +1276,10 @@ async fn owner_wait_ends_only_on_recovery_for_this_task() {
     let mut answer = example("evt.owner.answer.v1", "accept");
     blocked["env"]["about"]["ask"] = answer["body"]["id"].clone();
     apply(&p, &c, blocked.clone(), 1).await;
-    apply(&p, &c, answer.clone(), 2).await;
+    let mut other = answer.clone();
+    other["env"]["about"] = json!({"repo":"demo","issue":12});
+    other["body"]["id"] = json!("q-1234abcd");
+    apply(&p, &c, other, 2).await;
     assert_eq!(get(&c, key).await["state"]["for"], "owner");
     answer["env"]["about"] = json!({"repo":"demo","issue":12});
     apply(&p, &c, answer, 3).await;
@@ -1284,7 +1287,9 @@ async fn owner_wait_ends_only_on_recovery_for_this_task() {
     assert_eq!(task["state"]["name"], "QUEUED");
     assert!(task.get("waits").is_none());
 
+    blocked["env"]["about"]["ask"] = json!("q-1234abce");
     apply(&p, &c, blocked, 4).await;
+    assert_eq!(get(&c, key).await["state"]["for"], "owner");
     let mut sendback = decision("sendback", 115923);
     let [_, start, end] = worker_turn("sendback", "coordinator");
     sendback["body"]["note"]["id"] = start["body"]["notes"][0]["id"].clone();
@@ -1305,6 +1310,16 @@ fn owner_override(way: &str, item: &str, outcome: &str) -> Value {
         "reason":"asked again","outcome":outcome});
     if outcome == "refused" {
         v["body"]["refusal"] = json!("it is closed");
+    }
+    v
+}
+
+/// The answer to q-0123abcd, which the envelope places at this issue of demo or at none.
+fn answer_about(issue: Option<u64>) -> Value {
+    let mut v = example("evt.owner.answer.v1", "accept");
+    v["env"].as_object_mut().unwrap().remove("about");
+    if let Some(issue) = issue {
+        v["env"]["about"] = json!({"repo":"demo","issue":issue});
     }
     v
 }
@@ -1341,8 +1356,12 @@ async fn owner_wait_ends_when_the_operator_closes_its_question() {
 }
 
 #[tokio::test]
-async fn owner_wait_does_not_start_on_a_question_that_is_closed() {
-    for by_turn_end in [false, true] {
+async fn owner_wait_does_not_start_on_a_question_that_is_over() {
+    let close = owner_override("close", "q-0123abcd", "done");
+    for (by_turn_end, over) in [false, true]
+        .into_iter()
+        .flat_map(|by| [(by, close.clone()), (by, answer_about(Some(99)))])
+    {
         for (ask, waits) in [("q-0123abcd", false), ("q-1234abcd", true)] {
             let (_, c) = context();
             let p = Projector::default();
@@ -1351,8 +1370,7 @@ async fn owner_wait_does_not_start_on_a_question_that_is_closed() {
             blocked["env"]["about"]["ask"] = json!(ask);
             end["body"]["outcome"] = json!("blocked");
             end["env"]["about"]["ask"] = json!(ask);
-            let close = owner_override("close", "q-0123abcd", "done");
-            let mut events = vec![taken, start, close];
+            let mut events = vec![taken, start, over.clone()];
             if !by_turn_end {
                 events.push(blocked);
             }
@@ -9876,8 +9894,9 @@ async fn a_question_that_ends_leaves_what_else_the_block_waits_for() {
         v["env"]["about"]["ask"] = json!(ask);
         v
     };
-    let mut answer = example("evt.owner.answer.v1", "accept");
-    answer["env"]["about"] = json!({"repo":"demo","issue":12});
+    let answer = answer_about(Some(12));
+    // Another task asked it, or the event names none.
+    let [elsewhere, nowhere] = [answer_about(Some(99)), answer_about(None)];
     let close = owner_override("close", ask, "done");
     let mut escalate = park();
     escalate["body"]["action"] = json!("escalate");
@@ -9904,7 +9923,7 @@ async fn a_question_that_ends_leaves_what_else_the_block_waits_for() {
         (asked(json!([thread])), None),
         (blocked_on(json!([thread])), None),
     ] {
-        for end in [&answer, &close] {
+        for end in [&answer, &elsewhere, &nowhere, &close] {
             let mut orders = vec![
                 vec![said.clone(), end.clone()],
                 vec![said.clone(), escalate.clone(), end.clone()],
@@ -9937,20 +9956,27 @@ async fn a_question_that_ends_leaves_what_else_the_block_waits_for() {
     let state = last_state(&[asked(json!([operator, issue])), answer.clone()]).await;
     assert_eq!(state["for"], "owner", "{state}");
     assert_eq!(state["detail"], "blocked", "{state}");
-    // The question closed before the report came.
-    let state = last_state(&[label(), close.clone(), asked(json!([issue, later]))]).await;
-    assert_eq!(state["for"], "change", "{state}");
-    assert_eq!(state["detail"], "demo#41, other", "{state}");
+    // The question was over before the report came.
     let mut escalate_late = escalate.clone();
     escalate_late["body"]["trigger"] = json!(3);
-    for said in [blocked_on(json!([thread])), asked(json!([thread]))] {
-        let events = [label(), close.clone(), said, escalate_late.clone()];
-        for state in [
-            last_state(&events[1..3]).await,
-            last_state(&events[..3]).await,
-            last_state(&events).await,
+    for end in [&answer, &elsewhere, &nowhere, &close] {
+        for said in [
+            asked(json!([issue, later])),
+            blocked_on(json!([thread, issue, later])),
         ] {
-            assert_eq!(state["name"], "QUEUED", "{state}");
+            let state = last_state(&[label(), end.clone(), said]).await;
+            assert_eq!(state["for"], "change", "{state}");
+            assert_eq!(state["detail"], "demo#41, other", "{state}");
+        }
+        for said in [blocked_on(json!([thread])), asked(json!([thread]))] {
+            let events = [label(), end.clone(), said, escalate_late.clone()];
+            for state in [
+                last_state(&events[1..3]).await,
+                last_state(&events[..3]).await,
+                last_state(&events).await,
+            ] {
+                assert_eq!(state["name"], "QUEUED", "{state}");
+            }
         }
     }
     // The end of the turn that said it brings the question back no more.
