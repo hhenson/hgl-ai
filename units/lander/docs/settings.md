@@ -26,6 +26,7 @@
 | `figures.repository_rounds` | 4 | maximum concurrent repository rounds, at least 1. Set in the host file only. Reducing it lets active rounds finish. Idle repositories and those waiting for a lease use no place. |
 | `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](gates-ahead.md#gates-ahead), at least 1. With 1 only the first in line, and those that no builder took before. The builder's own limits say what runs |
 | `train_repositories` | [] | opt-in for repository trains with the sole `repository` target and for unit trains with named gate targets, including a single named unit. Unit trains require the coordinated Forge receiver switch described under [shared trains](trains.md#shared-trains-6010) |
+| `figures.train_reads` | 4 | maximum simultaneous pull reads per repository during train formation. Use 1 for serial reads |
 | `figures.batch` | 16 | maximum members in a new train. 0 pauses new shared trains of either kind and drains issued work and prior pushes. Individual gates under way can finish |
 | `figures.trains` | 4 | concurrent shared gates across selected repositories. 0 holds fresh trains |
 | `figures.recipe_min_others` | 4 | minimum other ready changes that can pass a root recipe edit. Set `recipe_wait.<repo>.min_others` for one repository |

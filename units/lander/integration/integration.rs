@@ -4,6 +4,8 @@
 mod adaptor;
 #[path = "live/dates.rs"]
 mod dates;
+#[path = "../src/service/tests/forward.rs"]
+mod forward;
 #[path = "live/jetstream.rs"]
 mod jetstream;
 #[path = "live/pending.rs"]

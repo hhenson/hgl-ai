@@ -19,6 +19,8 @@ pub struct RejectOnce {
     always: Mutex<Option<String>>,
     part: Mutex<Option<(usize, bool)>>,
     copies: AtomicBool,
+    /// The next write of this document is made, and its answer lost.
+    unanswered: Mutex<Option<String>>,
 }
 
 /// A removal that is held until it is let go.
@@ -50,6 +52,7 @@ impl RejectOnce {
             always: Mutex::default(),
             part: Mutex::default(),
             copies: AtomicBool::default(),
+            unanswered: Mutex::default(),
         })
     }
 
@@ -58,6 +61,10 @@ impl RejectOnce {
         let held = Arc::<Removal>::default();
         *self.removal.lock().unwrap() = Some((name.into(), held.clone()));
         held
+    }
+
+    pub fn lose_answer(&self, name: &str) {
+        *self.unanswered.lock().unwrap() = Some(name.into());
     }
 
     pub fn arm(&self, point: &str) {
@@ -207,7 +214,15 @@ impl Hub for RejectOnce {
             let value = old.map_or(value, |doc| doc.value);
             return self.hub.doc_update(name, value, revision).await;
         }
-        self.hub.doc_update(name, value, revision).await
+        let made = self.hub.doc_update(name, value, revision).await?;
+        let lost = self.unanswered.lock().unwrap().take_if(|of| of == name);
+        match lost {
+            Some(_) => Err(HubError::Unreachable {
+                url: "hub".into(),
+                reason: format!("writing {name}: timed out"),
+            }),
+            None => Ok(made),
+        }
     }
     async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
         let held = {

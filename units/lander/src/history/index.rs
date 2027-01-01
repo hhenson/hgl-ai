@@ -51,6 +51,15 @@ impl<T: Clone> Lately<T> {
         })))
     }
 
+    pub fn contains(&self, id: &str) -> bool {
+        self.0
+            .lock()
+            .expect("cache")
+            .all
+            .iter()
+            .any(|(known, _)| known == id)
+    }
+
     pub fn get(&self, id: &str) -> Option<T> {
         self.entry(id, || None)
     }
