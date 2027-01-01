@@ -283,7 +283,9 @@ impl Worker {
             // not be in force.
             if here == self.lane.cfg.host
                 && let Some(repo) = queue::test_repo(r)
-                && self.slots.test_slots(repo) == 0
+                && (self.slots.test_slots(repo) == 0
+                    || self.slots.named_slots(repo) == Some(0)
+                        && request::author_names_steps(&r["asked"]["request"]))
             {
                 return Ok(None);
             }
@@ -647,19 +649,31 @@ impl Worker {
                 && b["purpose"] == "iterate"
                 && let Some(doc) = h.doc_get("doc.rules.rules").await?
             {
-                let limits = &doc.value["builder"]["test_slots"];
+                let limits = &doc.value["builder"];
                 let repo = field(b, "repo")?;
+                // The sender says that a role asks, and not which one. This only ranks.
+                let named = plan.trigger == crate::build::Trigger::Manual
+                    && sender.is_some_and(|s| s.starts_with("bridge."));
                 let rank = |row: &BuilderRecord| {
-                    let limit = limits[&row.label][repo].as_u64().unwrap_or(0);
-                    let used = saved
-                        .iter()
-                        .filter(|r| {
+                    let of = |name: &str| &limits[name][&row.label][repo];
+                    let used = |named: bool| {
+                        let same = saved.iter().filter(|r| {
                             r["host"] == row.label
                                 && queue::test_repo(r) == Some(repo)
                                 && pending(r)
-                        })
-                        .count();
-                    (limit > 0, limit > used as u64)
+                                && (!named || request::author_names_steps(&r["asked"]["request"]))
+                        });
+                        same.count() as u64
+                    };
+                    let tests = of("test_slots").as_u64().unwrap_or(0);
+                    let most = of("author_step_slots").as_u64().filter(|_| named);
+                    let most = most.unwrap_or(u64::MAX);
+                    let allowed = !named || request::unlisted(b, of("author_steps")).is_none();
+                    (
+                        allowed,
+                        tests.min(most) > 0,
+                        tests > used(false) && most > used(true),
+                    )
                 };
                 if let Some(best) = rows.iter().map(rank).max() {
                     rows.retain(|row| rank(row) == best);

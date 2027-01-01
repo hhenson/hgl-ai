@@ -130,6 +130,20 @@ impl Worker {
         wanted: For,
         budget: Option<&Budget>,
     ) -> Result<Vec<Value>> {
+        let found = self.candidates_or_bar(h, request, resolved, wanted, budget);
+        Ok(found.await?.0)
+    }
+
+    /// As [`Self::candidates`], and why none of them lets the author name these steps. One
+    /// that does comes first, and the others stay for a build that was accepted before.
+    pub(in crate::service) async fn candidates_or_bar(
+        &self,
+        h: &dyn Hub,
+        request: &Value,
+        resolved: &Value,
+        wanted: For,
+        budget: Option<&Budget>,
+    ) -> Result<(Vec<Value>, Option<String>)> {
         let b = &request["body"];
         // It decides which steps a named one brings along. The author's own host does not come
         // first by it: each look below names a platform.
@@ -139,7 +153,11 @@ impl Worker {
         let (repo, unit) = (field(b, "repo")?, field(b, "unit")?);
         let checks = repo == crate::unit::HOME;
         let tests = match b["purpose"] == "iterate" {
-            true => Some(self.tests(h, repo).await?),
+            true => Some(self.tests(h, repo, false).await?),
+            false => None,
+        };
+        let named = match request::author_names_steps(request) {
+            true => Some(self.tests(h, repo, true).await?),
             false => None,
         };
         // Whether another offered pair has a plan without a reserved name, also where its
@@ -207,27 +225,41 @@ impl Worker {
                 counts(&builder, host, Some(epoch)),
                 counts(&tester, host, None),
             ) {
-                let build = match &tests {
-                    None => build,
+                let (mut build, mut bar) = (build, None);
+                if let Some(tests) = &tests {
+                    let limits = self.limits_of(h, host, epoch, repo).await?;
+                    let most = limits.named.filter(|_| named.is_some());
                     // Without a TEST slot it would never start there.
-                    Some(tests) => match self.test_slots_of(h, host, epoch, repo).await? {
-                        0 => continue,
-                        slots => tests.tighter(host, slots, build),
-                    },
-                };
+                    if limits.tests == 0 || most == Some(0) {
+                        continue;
+                    }
+                    build = tests.tighter(host, limits.tests, build);
+                    if let (Some(named), Some(most)) = (&named, most) {
+                        build = named.tighter(host, most, build);
+                    }
+                    bar = own::barred(request, &limits.steps, host);
+                }
                 let pair = json!({"host":host,"platform":os,"build":build,"test":test});
                 let active = row.state == "active" && tester["draining"] != true;
-                found.push((active, reserved, pair));
+                found.push((active, reserved, pair, bar));
             }
         }
-        found.retain(|(_, reserved, _)| !(clean && *reserved));
+        found.retain(|(_, reserved, ..)| !(clean && *reserved));
         let active = found.iter().any(|(active, ..)| *active);
-        found.retain(|(own, _, pair)| match wanted {
+        found.retain(|(own, _, pair, _)| match wanted {
             For::Ask => *own || !active,
             For::Recovery => *own,
             For::Same => pair["host"] == *self.lane.cfg.host,
         });
-        Ok(found.into_iter().map(|(.., pair)| pair).collect())
+        let bar = match found.iter().any(|(.., bar)| bar.is_none()) {
+            true => {
+                found.retain(|(.., bar)| bar.is_none());
+                None
+            }
+            false => found.iter().find_map(|(.., bar)| bar.clone()),
+        };
+        let pairs = found.into_iter().map(|(_, _, pair, _)| pair).collect();
+        Ok((pairs, bar))
     }
 
     /// Whether there is a pair for the build of `request` now.

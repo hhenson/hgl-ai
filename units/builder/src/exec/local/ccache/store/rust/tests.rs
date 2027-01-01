@@ -212,6 +212,53 @@ fn an_old_change_in_a_checkout_that_is_used_again_is_newer_than_the_seed() {
 }
 
 /// hgl-ai#8279: after a correction of the clock the output of main can be newer than a change.
+/// hgl-ai#8509: `eol=crlf` leaves the blob of a file as it was, and changes its bytes.
+#[test]
+fn a_blob_that_the_checkout_holds_with_other_bytes_is_no_unchanged_source() {
+    let disk = tempfile::tempdir().unwrap();
+    let work = disk.path().canonicalize().unwrap();
+    let cancel = Cancel::default();
+    let first = tree_workspace(&work, "demo#1");
+    let src = Path::new(&first.src);
+    write(&src.join("sub/.gitattributes"), "", at(1_000));
+    write(&src.join("a.txt"), "a\n", at(1_000));
+    write(&src.join("b.txt"), "b\n", at(1_000));
+    write(&Path::new(&first.build).join("target/one"), "1", at(2_000));
+    let old = [("sub/.gitattributes", "1"), ("a.txt", "2"), ("b.txt", "3")];
+    let (seed, tree) = (begun(&work, &first, &old), "a".repeat(40));
+    let published = seed.publish_with(&first, &tree, copy, &cancel);
+    assert_eq!(published.unwrap(), None);
+
+    let seed = landed(&work, &tree).unwrap();
+    let ws = tree_workspace(&work, "demo#2");
+    let (src, build) = (Path::new(&ws.src), Path::new(&ws.build));
+    write(&src.join("sub/.gitattributes"), "", at(9_000));
+    write(&src.join("a.txt"), "a\r\n", at(9_000));
+    write(&src.join("b.txt"), "b\n", at(9_000));
+    let fill = |rows: &[(&str, &str)]| seed.fill(&ws, &index(rows), copy, at(10_000), &cancel);
+    // Changed, gone, and new in another directory.
+    for (rows, path) in [
+        (
+            vec![("sub/.gitattributes", "4"), old[1], old[2]],
+            "sub/.gitattributes",
+        ),
+        (vec![old[1], old[2]], "sub/.gitattributes"),
+        (
+            vec![old[0], old[1], old[2], (".gitattributes", "5")],
+            ".gitattributes",
+        ),
+    ] {
+        let why = fill(&rows).unwrap_err().to_string();
+        assert_eq!(why, format!("{path} changed"));
+        assert!(is_fresh(build).unwrap());
+        assert_eq!(modified(&src.join("a.txt")), at(9_000));
+    }
+    // With the same attributes an old checkout can still hold what others made.
+    fill(&old).unwrap();
+    assert_eq!(modified(&src.join("a.txt")), at(10_000));
+    assert_eq!(modified(&src.join("b.txt")), at(1_000));
+}
+
 #[test]
 fn a_seed_with_an_output_that_is_not_older_than_now_is_not_taken() {
     let disk = tempfile::tempdir().unwrap();

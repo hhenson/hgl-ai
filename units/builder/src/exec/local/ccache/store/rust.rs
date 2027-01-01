@@ -232,6 +232,20 @@ fn stat(src: &Path, path: &str) -> Option<(u64, SystemTime)> {
     Some((size, meta.modified().ok()?))
 }
 
+/// An attributes file that is not the same in both. It can change the bytes that Git writes
+/// for a file whose blob stays (hgl-ai#8509).
+fn other_attributes<'a>(
+    then: &'a BTreeMap<String, Source>,
+    now: &'a BTreeMap<String, Source>,
+) -> Option<&'a str> {
+    let id = |of: &BTreeMap<String, Source>, path: &str| of.get(path).map(|s| s.id.clone());
+    let mut paths = then.keys().chain(now.keys());
+    let other = paths.find(|path| {
+        path.rsplit('/').next() == Some(".gitattributes") && id(then, path) != id(now, path)
+    });
+    other.map(String::as_str)
+}
+
 impl Seed {
     /// Clone this seed into the fresh build folder. Each source that is the same as then gets
     /// the time that it had then, and each other one `now`: Cargo and Ninja compare times, and
@@ -250,9 +264,16 @@ impl Seed {
         let entry = self.path.parent().unwrap_or(&self.path);
         let saved = io::BufReader::new(File::open(entry.join(SOURCES))?.take(INDEX_LIMIT));
         let saved: BTreeMap<String, Source> = serde_json::from_reader(saved)?;
-        let (same, changed): (Vec<_>, Vec<_>) = sources
-            .iter()
-            .partition(|(path, now)| saved.get(*path).is_some_and(|then| then.id == now.id));
+        if let Some(path) = other_attributes(&saved, sources) {
+            return Err(io::Error::other(format!("{path} changed")));
+        }
+        let src = Path::new(&ws.src);
+        // Git's filters, and a checkout that is used again, can give one blob other bytes.
+        let (same, changed): (Vec<_>, Vec<_>) = sources.iter().partition(|(path, now)| {
+            saved.get(*path).is_some_and(|then| {
+                then.id == now.id && stat(src, path).is_none_or(|(size, _)| size == then.size)
+            })
+        });
         // Cargo looks at the time of the file that a link leads to.
         if let Some((path, _)) = changed.iter().find(|(_, s)| s.id.starts_with("120000 ")) {
             return Err(io::Error::other(format!("the link {path} changed")));
@@ -273,7 +294,6 @@ impl Seed {
             if now <= tree.newest {
                 return Err(late());
             }
-            let src = Path::new(&ws.src);
             for (path, _) in &changed {
                 set_modified(&src.join(path), now)?;
                 // The file system can keep a coarser time.
@@ -291,9 +311,7 @@ impl Seed {
         // One that keeps its time is compiled again, and no more.
         let same = same
             .iter()
-            .filter(|(path, _)| {
-                set_modified(&Path::new(&ws.src).join(path), saved[*path].modified).is_ok()
-            })
+            .filter(|(path, _)| set_modified(&src.join(path), saved[*path].modified).is_ok())
             .count();
         let note = format!(
             "Rust seed of main {}: {} MiB, {same} of {} sources the same, {} ms",

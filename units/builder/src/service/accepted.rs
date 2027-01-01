@@ -113,11 +113,14 @@ impl Worker {
         }
         // Known at once, so that the asker can tell of it.
         let budget = self.budget_for(h, &r).await?;
-        ensure!(
-            self.has_pair(h, &r["asked"]["request"], wanted(&r), budget.as_ref())
-                .await?,
-            routing::NO_PAIR
-        );
+        let request = &r["asked"]["request"];
+        let (pairs, bar) = self
+            .candidates_or_bar(h, request, &Value::Null, wanted(&r), budget.as_ref())
+            .await?;
+        ensure!(!pairs.is_empty(), routing::NO_PAIR);
+        if let Some(why) = bar {
+            bail!(why);
+        }
         ensure!(ids::hold(h, &id, &own).await?, IdTaken);
         // Any builder can place the record as soon as it is there. So a write whose answer was
         // lost is never told as a refusal: this waits until the hub says what it has.

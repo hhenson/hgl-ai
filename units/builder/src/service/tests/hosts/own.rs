@@ -300,6 +300,52 @@ async fn a_host_counts_by_its_test_slots() {
     }
 }
 
+/// hgl-ai#8509: the limits of each host for the steps that an author names.
+#[tokio::test(start_paused = true)]
+async fn a_host_counts_by_what_an_author_may_name_there() {
+    let (memory, _) = setup();
+    let a = Site::new(&memory, LINUX).await;
+    enable(&a);
+    offer(&memory, LINUX, json!(["demo"]), 0).await;
+    offer(&memory, MAC, json!(["demo"]), 0).await;
+    slots(&memory, &[&a.worker], &[(LINUX, 2), (MAC, 2)]).await;
+    let h = a.h.as_ref();
+    let mut ask = open(FIRST, &"a".repeat(40));
+    ask.body["worktree_trigger"] = "manual".into();
+    let mut plain = ask.clone();
+    plain.body["worktree_trigger"] = Value::Null;
+    let mac = async |name: &str, value: Value| {
+        let doc = format!("doc.builder.resources.{MAC}");
+        let hub = memory.connect(&format!("builder.{MAC}"));
+        let mut shown = hub.doc_get(&doc).await.unwrap().unwrap().value;
+        shown["in_force"]["set"][name] = json!({"demo":value});
+        owner::replace(&hub, &doc, shown).await.unwrap();
+    };
+    let both = [LINUX, MAC];
+    let found = async |ask: &Message| pairs(&a, ask, For::Ask).await;
+    assert_eq!(found(&ask).await, both);
+
+    mac("author_step_slots", json!(0)).await;
+    assert_eq!(found(&ask).await, [LINUX]);
+    assert_eq!(found(&plain).await, both);
+    mac("author_step_slots", json!(1)).await;
+    assert_eq!(found(&ask).await, both);
+
+    mac("author_steps", json!(["fmt"])).await;
+    assert_eq!(found(&ask).await, [LINUX]);
+    assert_eq!(found(&plain).await, both);
+    // No host allows it: the ask is refused, and no record is made.
+    let section = json!({"author_steps":{LINUX:{"demo":[]}}});
+    let (rules, _) = crate::operating::Rules::parse(&section, LINUX).unwrap();
+    a.worker.lane.operating.set(rules);
+    let refused = a.worker.accept_ready(h, &ask, None).await;
+    let why = refused.err().unwrap().to_string();
+    assert!(why.contains("may not name step lint"), "{why}");
+    assert!(h.doc_get(&key(FIRST)).await.unwrap().is_none());
+    // What was accepted before a change of the rules still gets a host.
+    assert_eq!(found(&ask).await, both);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_newer_ask_ends_one_that_has_no_host_yet() {
     let (memory, _) = setup();

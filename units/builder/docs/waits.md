@@ -26,6 +26,8 @@ The same rules watch supplies these figures. See `builder resources --json`.
 | `builder.cxx_history_rows.<host>` | Host file or 1024 commits per local C++ cache seed lookup page. |
 | `builder.cargo_incremental.<host>.<repo>` | `false`. Applies to the next build ([Trials for Rust](cache.md#trials-for-rust)). |
 | `builder.rust_seed_gib.<host>.<repo>` | 0, which is off. From 0 to 4096. Applies to the next build. |
+| `builder.author_steps.<host>.<repo>` | Each step that main runs. The steps that an author may name with `manual`. Applies as a build is accepted ([TEST builds](shares.md)). |
+| `builder.author_step_slots.<host>.<repo>` | `test_slots` alone. How many builds with such steps run at a time. Zero holds new starts. |
 | `builder.source.<host>` | Local source traversal limits. Rules can lower the ceilings of 200,000 entries, 4 GiB expanded and 32 path components. The builder refuses larger values. Cached trees also have to meet the limits. |
 
 Peer identities, LAN addresses, SSH and executable paths remain in local

@@ -1,3 +1,9 @@
+builder	builder.author_step_slots	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.author_step_slots
+builder	builder.author_step_slots.*	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.author_step_slots.*
+builder	builder.author_step_slots.*.*	test_slots alone	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.author_step_slots.*.*
+builder	builder.author_steps	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.author_steps
+builder	builder.author_steps.*	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.author_steps.*
+builder	builder.author_steps.*.*	each step that main runs	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.author_steps.*.*
 builder	builder.cargo_incremental	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.cargo_incremental
 builder	builder.cargo_incremental.*	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.cargo_incremental.*
 builder	builder.cargo_incremental.*.*	false	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.cargo_incremental.*.*

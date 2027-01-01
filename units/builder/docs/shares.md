@@ -78,6 +78,11 @@ without a label.
 within the host's slots. Missing or zero holds them in the queue. Raising
 the number wakes waiters and lowering it lets running builds finish.
 
+Two rules by host and repository limit an implementor's builds with `manual`, and no others (#8509).
+`builder.author_steps` lists the steps that it may name: another one is refused by its name as the build is accepted, and an empty list allows none.
+What a named step or test needs runs without being listed.
+`builder.author_step_slots` is how many such builds run at a time within `test_slots`: zero holds them in the queue, and without it `test_slots` alone counts.
+
 A task has at most one `iterate` build of its implementor. Taking one at another head
 ends the older one of the same task and life, queued or running, on whichever host. It ends
 as `not-run`, and its reason and `superseded_by` name the newer build. If its host is away for

@@ -120,6 +120,8 @@ The coordinator ranks the same pairs, with these differences:
 - A host counts only with a TEST slot for the repository (`builder.test_slots.<host>.<repo>`) that its builder has in force.
   Its builds are counted by all its places or by these slots, whichever are fuller.
   One that is known to end for a newer ask of the author takes none of these slots, also while it still runs.
+- For a build with `manual`, `builder.author_step_slots` in force there counts in the same way, where it is set.
+  A host whose `builder.author_steps` lacks a named step is left out. If each one lacks one, the ask is refused. A build that was accepted before the rules changed still gets a host.
 - A host that has compiled this unit of the task before, and still has the files, comes first, the last one before older ones.
   It gets the build without a question to the coordinator if the expected wait there is at most `waits.warm_wait`.
   That wait is how many builds have to end first, times the median time of the last 20 builds of the repository there, over the places.
