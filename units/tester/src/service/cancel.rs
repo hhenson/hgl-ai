@@ -12,19 +12,7 @@ pub(super) async fn reason(h: &dyn Hub, r: &Value) -> Result<Option<String>> {
     {
         return Ok(None);
     }
-    let id = field(r, "build")?;
-    let Some(d) = h.doc_get(&format!("doc.lander.cancel.{id}")).await? else {
-        return Ok(None);
-    };
-    let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
-    ensure!(
-        d.value["id"] == id
-            && contracts
-                .check_value("doc.lander.cancel.v1", &d.value)
-                .is_empty(),
-        "invalid cancellation"
-    );
-    Ok(Some(field(&d.value, "reason")?.to_owned()))
+    hgl_ai_kit::landing::cancellation(h, field(r, "build")?).await
 }
 
 impl Worker {
