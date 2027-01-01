@@ -1420,13 +1420,13 @@ again after a stop, which it does at every upgrade. A stop of days has not been 
 
 ### When v2 goes
 
-v2 stays installed and stopped. After seven days in which the fleet did not return to it
-`crates/` and `recipes/` are deleted by the deletion pass that hgl-ai#2356 planned.
+After seven days without a return to v2, remove its stopped services, hub and trees.
+The deletion pass in hgl-ai#2356 removes `crates/` and `recipes/`.
 
-Until hgl-ai#2596 is done, keep the v2 hub, the builder that drives Windows builds and
-the Windows timer, with their installed command and recipe. That builder takes only
-Windows builds of hgraph’s `main` after the switch. The seven-day removal applies to
-the rest.
+Until hgl-ai#2596 is done, keep the v2 hub, the Windows builder and its timer, with
+their installed command and recipe. After the switch the builder takes only Windows
+builds of `main` for the repository named by that timer. The seven-day removal applies
+to the rest.
 
 **A tree is removed only when its work is on the forge.** v3 takes a task up from its
 pushed branch, so a commit that is only in a v2 tree has one copy. The task runs the
