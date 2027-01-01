@@ -7,6 +7,8 @@
 #[cfg(test)]
 extern crate self as hgl_ai_kit;
 
+#[cfg(target_os = "macos")]
+pub mod acl;
 pub mod adaptor;
 pub mod admission;
 #[cfg(unix)]
