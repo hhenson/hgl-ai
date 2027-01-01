@@ -137,16 +137,32 @@ async fn service_plays_examples() {
 /// The public contracts lack this bad Ready until they can take it (#2958).
 #[tokio::test]
 async fn service_refuses_the_example_of_an_empty_ready_branch() {
+    refuses_ready("first-issue-branch", "empty-branch", |body| {
+        body["branch"] = json!("");
+    })
+    .await;
+}
+
+/// The public contracts lack this one too (#7232).
+#[tokio::test]
+async fn service_refuses_the_example_of_a_tested_run_without_its_build() {
+    refuses_ready("names-its-run", "tested-without-build", |body| {
+        body["tested"].as_object_mut().unwrap().remove("build");
+    })
+    .await;
+}
+
+/// Play the contracts with one more bad Ready, which is this good one but for the edit.
+async fn refuses_ready(good: &str, name: &str, edit: impl FnOnce(&mut Value)) {
     let dir = OwnedDir::new("coordinator-contracts").unwrap();
     copy_dir(Path::new(CONTRACTS), dir.path());
-    let mut bad = example("roles/evt.roles.ready.v1.examples/ok/first-issue-branch.json");
+    let mut bad = example(&format!("roles/evt.roles.ready.v1.examples/ok/{good}.json"));
     // The player keeps a bad event's id, and an example of evt.forge.refused.v1
     // names the good Ready's. That one must not find this.
-    bad["env"]["id"] = json!("ready-empty-branch");
-    bad["body"]["branch"] = json!("");
-    let file = dir
-        .path()
-        .join("roles/evt.roles.ready.v1.examples/bad/empty-branch.json");
+    bad["env"]["id"] = json!(format!("ready-{name}"));
+    edit(&mut bad["body"]);
+    let file = format!("roles/evt.roles.ready.v1.examples/bad/{name}.json");
+    let file = dir.path().join(file);
     std::fs::write(&file, bad.to_string()).unwrap();
     let roots: Vec<_> = contracts()
         .iter()
