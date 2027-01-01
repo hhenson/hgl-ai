@@ -1053,9 +1053,13 @@ async fn shown(host: &Host, ask: &Ask, out: &mut Lander) -> Result<()> {
     // An ask to one that is stopped would wait on the hub for its start. Only `--despite` goes
     // by this, so an answer that fails holds nothing else up.
     if out.running {
-        let wait = Duration::from_secs(s.limits.health_seconds.into());
-        let checks = doctor::service_within(&hub, "lander", None, wait).await;
-        out.trouble = match checks.and_then(|checks| trouble(&checks, name)) {
+        let health = async {
+            let seconds = s.limits.connected_health(&hub, &s.host).await?;
+            let wait = Duration::from_secs(seconds.into());
+            let checks = doctor::service_within(&hub, "lander", None, wait).await?;
+            trouble(&checks, name)
+        };
+        out.trouble = match health.await {
             Ok(trouble) => trouble,
             Err(e) => Some(format!("its health is not known: {e:#}")),
         };

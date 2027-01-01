@@ -223,7 +223,7 @@ impl Worker {
             || !closing::stays_open(h, r).await?
             || self.claim_ready(h, r).await?.is_some();
         let mut next = r.clone();
-        line::clear(&mut next);
+        line::clear_finished(&mut next);
         next.as_object_mut().unwrap().remove("fetching");
         if ended {
             not_run(&mut next, "Ready ended or replaced", Some("ended"));
@@ -311,7 +311,7 @@ impl Worker {
             if night {
                 nightly::compact(h, &mut next).await?;
             } else {
-                line::clear(&mut next);
+                line::clear_for_requeue(&mut next);
                 next["status"] = "queued".into();
                 next["steps"] = json!([]);
                 next["started_at"] = utc_stamp(now).into();

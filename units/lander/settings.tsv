@@ -1,1 +1,59 @@
 lander	figures.repository_rounds	4	service	file	move: limit concurrent repository rounds #7621	lander/settings:Figures
+lander	coordinator.review_search_limit	100000	rules	yes	rules: shared review judge budget	doc.rules.v2#coordinator.review_search_limit
+lander	lander.figures	type default	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures
+lander	lander.figures.ask_seconds	30	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.ask_seconds
+lander	lander.figures.attempts_counted	20	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.attempts_counted
+lander	lander.figures.attempts_hub_percent	10	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.attempts_hub_percent
+lander	lander.figures.attempts_reason_chars	200	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.attempts_reason_chars
+lander	lander.figures.decision_recovery_tries	3	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.decision_recovery_tries
+lander	lander.figures.dispatch_compact_batch	32	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.dispatch_compact_batch
+lander	lander.figures.evidence_batch	1	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.evidence_batch
+lander	lander.figures.evidence_head_pages	16	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.evidence_head_pages
+lander	lander.figures.evidence_index_cache	64	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.evidence_index_cache
+lander	lander.figures.evidence_index_rows	256	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.evidence_index_rows
+lander	lander.figures.evidence_missing_ranges	4096	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.evidence_missing_ranges
+lander	lander.figures.evidence_page_cache	32	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.evidence_page_cache
+lander	lander.figures.gates_ahead	6	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.gates_ahead
+lander	lander.figures.git_seconds	60	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.git_seconds
+lander	lander.figures.lease_refreshes	3	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.lease_refreshes
+lander	lander.figures.lease_retries	1	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.lease_retries
+lander	lander.figures.lease_seconds	120	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.lease_seconds
+lander	lander.figures.overdue_seconds	30 * 60	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.overdue_seconds
+lander	lander.figures.override_judge_seconds	60	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.override_judge_seconds
+lander	lander.figures.override_late_seconds	600	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.override_late_seconds
+lander	lander.figures.override_merge_tries	3	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.override_merge_tries
+lander	lander.figures.override_request_seconds	300	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.override_request_seconds
+lander	lander.figures.override_wait_seconds	5	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.override_wait_seconds
+lander	lander.figures.page_bytes	128 << 10	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.page_bytes
+lander	lander.figures.policy_error_bytes	512	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.policy_error_bytes
+lander	lander.figures.policy_id_bytes	80	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.policy_id_bytes
+lander	lander.figures.receiver_error_chars	100	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.receiver_error_chars
+lander	lander.figures.recheck_seconds	60	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.recheck_seconds
+lander	lander.figures.red_builds	24	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.red_builds
+lander	lander.figures.refusal_retry_seconds	3	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.refusal_retry_seconds
+lander	lander.figures.renew_listed_bytes	256 << 10	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.renew_listed_bytes
+lander	lander.figures.renew_listed_line_chars	1024	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.renew_listed_line_chars
+lander	lander.figures.retry_seconds	30	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.retry_seconds
+lander	lander.figures.review_reason_bytes	256	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.review_reason_bytes
+lander	lander.figures.review_value_bytes	128	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.review_value_bytes
+lander	lander.figures.risk_seconds	60	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.risk_seconds
+lander	lander.figures.stack_ahead	0	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.stack_ahead
+lander	lander.figures.train_recheck_seconds	180	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.train_recheck_seconds
+lander	lander.figures.trains	4	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.figures.trains
+lander	lander.gate	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.gate
+lander	lander.gate.*	type default	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.gate.*
+lander	lander.gate.*.stop_on_failure	true	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.gate.*.stop_on_failure
+lander	lander.hold_labels	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.hold_labels
+lander	lander.hold_labels.*	hold,freeze	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.hold_labels.*
+lander	lander.recipe_wait	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.recipe_wait
+lander	lander.recipe_wait.*	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.recipe_wait.*
+lander	lander.recipe_wait.*.max_trains	figures.recipe_max_trains	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.recipe_wait.*.max_trains
+lander	lander.recipe_wait.*.min_others	figures.recipe_min_others	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.recipe_wait.*.min_others
+lander	lander.train_repositories	absent	rules	no	rules: publishing requires the validating writer and lander responder #7662	doc.rules.v2#lander.train_repositories
+lander	lander.train_repositories.*	false	rules	no	rules: publishing requires the validating writer and lander responder #7662	doc.rules.v2#lander.train_repositories.*
+lander	lander.wide	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.wide
+lander	lander.wide.*	type default	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.wide.*
+lander	lander.wide.*.at_once	1	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.wide.*.at_once
+lander	lander.wide.*.hours	00:00-24:00	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.wide.*.hours
+lander	lander.write_version_five	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.write_version_five
+lander	lander.write_version_five.*	false	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.write_version_five.*

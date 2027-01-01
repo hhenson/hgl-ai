@@ -166,7 +166,7 @@ async fn the_record_of_a_sent_note_has_the_setting_of_that_time() {
     fleet.attempts.recv().await.unwrap();
     assert_eq!(handled(&mut up, "e1").await, Handled::Done);
     // After the note is fixed, and before it is out.
-    let gate = fleet.bus.gate(&format!("get:{RULES}"));
+    let gate = fleet.bus.gate(&format!("wrote:{}", wake::RECORD));
     fleet.after(300);
     gate.reached().await;
     let sending = fleet.once(wake::RECORD, |v| v["open"][0]["post"] == "sending");

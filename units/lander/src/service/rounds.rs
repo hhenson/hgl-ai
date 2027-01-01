@@ -45,6 +45,7 @@ impl Lander {
     async fn maintain_history(&self) -> Result<()> {
         loop {
             self.save_seats().await;
+            let _ = self.settings.refresh_rules(self.hub.as_ref()).await;
             let figures = self.settings.current().figures;
             {
                 let mut history = self.history.lock().await;
@@ -169,7 +170,6 @@ impl Lander {
         loop {
             let permit = rounds.enter(&self.settings).await;
             news.borrow_and_update();
-            let figures = self.settings.current().figures;
             let result = self.round(&mut lane).await;
             drop(permit);
             // A busy lease consumes neither a slot nor a round permit.
@@ -182,6 +182,7 @@ impl Lander {
             } else {
                 result
             };
+            let figures = self.settings.current().figures;
             let retry = lane.retry_delay(&figures);
             let (wait, why) = match result {
                 Ok((true, _)) => continue,
@@ -218,7 +219,8 @@ impl Lander {
         lane.train_recheck_at = None;
         lane.gate_wait = None;
         lane.refused_push = false;
-        let s = self.settings.current();
+        let rules = self.settings.refresh_rules(self.hub.as_ref()).await;
+        let s = self.settings.for_repo(&lane.repo);
         let r = self.repo(&lane.repo);
         // An error leaves the workspace, with the history that it has fetched.
         let held = lane.remotes.as_ref();
@@ -265,8 +267,7 @@ impl Lander {
             follow::end(self.hub.as_ref(), &lane.repo).await?;
             lane.served = true;
         }
-        (lane.batch, lane.flow_destination) =
-            Batch::for_repo(self.hub.as_ref(), &lane.repo, &s).await?;
+        (lane.batch, lane.flow_destination) = Batch::for_repo(rules, &lane.repo, &s)?;
         let mut trouble = None;
         lane.stuck = None;
         lane.unread = false;
@@ -1068,8 +1069,12 @@ async fn admission_reads_the_live_limit_even_between_discovery_passes() -> Resul
     assert!(settings.shown().0.contains("repository_rounds 2"));
     let third = third.await;
     assert!(futures::poll!(&mut fourth).is_pending());
-    drop(second);
+    // A rules refresh can be the first reader of a host edit too.
+    let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    set(3)?;
+    settings.refresh_rules(&hub.connect("lander")).await?;
     drop(fourth.await);
+    drop(second);
     drop(third);
     Ok(())
 }

@@ -173,9 +173,9 @@ impl Deploy {
         self.live.clone()
     }
 
-    fn refresh(&self, p: &mut Plan) -> bool {
+    async fn refresh(&self, h: &dyn Hub, p: &mut Plan) -> bool {
         let file = self.options.file.as_deref();
-        let limits = p.limits.refresh(file);
+        let limits = p.limits.refresh(file, h.doc_get(RULES).await);
         self.live.set(p.limits.values);
         let before = p.hold.held;
         let hold = p.hold.refresh(file, &self.held);
@@ -239,7 +239,7 @@ impl Deploy {
     // the next file can be a bad one.
     async fn load(&self, h: &dyn Hub) -> Result<(Plan, Revision)> {
         let (mut p, mut rev) = Plan::load(h).await?;
-        if self.refresh(&mut p) {
+        if self.refresh(h, &mut p).await {
             rev = p.save(h, rev).await?;
         }
         Ok((p, rev))
@@ -265,7 +265,7 @@ impl Deploy {
     async fn reduce(&self, h: &dyn Hub) -> Result<()> {
         // A full set has no room for new limits until it is pruned.
         let (mut p, rev) = Plan::load(h).await?;
-        let limits = self.refresh(&mut p);
+        let limits = self.refresh(h, &mut p).await;
         let before = json!(p);
         let pruned = async {
             // An older service named a pending attempt only in its retries.
@@ -377,7 +377,7 @@ impl Deploy {
     async fn event(&self, h: &dyn Hub, m: &Message) -> Result<()> {
         // The save below stores the limits, once there is room for them.
         let (mut p, rev) = Plan::load(h).await?;
-        let limits = self.refresh(&mut p);
+        let limits = self.refresh(h, &mut p).await;
         // The kit gives an event again after a lost acknowledgement, and at
         // its old place after `unskip`. Only `ingest` can tell them apart.
         let before = (!limits && m.place.seq <= p.seq).then(|| json!(p));
@@ -464,7 +464,7 @@ impl Deploy {
         if pending.is_empty() {
             return Ok(None);
         }
-        let rules = self.schemas.doc(h, RULES, "doc.rules.v2").await?;
+        let rules = self.schemas.order_rules(h).await?;
         let now = stamp(h);
         let mut blocked = None;
         for (f, r) in pending {
@@ -744,7 +744,7 @@ impl Deploy {
                 .await?;
         }
         p.blocked = None;
-        let rules = self.schemas.doc(h, RULES, "doc.rules.v2").await?.value;
+        let rules = self.schemas.order_rules(h).await?.value;
         if let Some(roll) = override_roll {
             for host in hosts.values().filter(|h| h.units.contains_key(&roll.unit)) {
                 proof
@@ -1725,7 +1725,7 @@ impl Unit for Deploy {
                 Some(why) => Check::warn(
                     format!("{name}-limits"),
                     format!("{why}. Still in force: {}", limits.values),
-                    "correct [deploy.limits] in the host file, no restart is needed",
+                    "correct deploy.limits in the rules or [deploy.limits] in the host file",
                 ),
             });
             let warn = Limits::bytes(limits.warn);
