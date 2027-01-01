@@ -715,7 +715,7 @@ impl Lander {
             }
             let reason = format!("ended: replaced by {replacement}");
             let stop = stops.then(|| (reason.as_str(), seconds(s.figures.ask_seconds)));
-            let h = self.hub.as_ref();
+            let h = &self.hub;
             let drains = if carried {
                 false
             } else if left && let Some(stop) = stop {
@@ -1094,7 +1094,7 @@ impl Lander {
                 Progress::Passed(_)
                     if self
                         .cancellations
-                        .train_ended(self.hub.as_ref(), &lane.repo, &gate, &jobs, &answers, None)
+                        .train_ended(&self.hub, &lane.repo, &gate, &jobs, &answers, None)
                         .await?
                         .is_none() =>
                 {

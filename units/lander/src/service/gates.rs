@@ -284,7 +284,7 @@ impl Lander {
                         }
                         stop |= self
                             .cancellations
-                            .failed(self.hub.as_ref(), (&gate, sent), platform, &settings, true)
+                            .failed(&self.hub, (&gate, sent), platform, &settings, true)
                             .await?;
                     } else {
                         stop = true;
@@ -414,13 +414,7 @@ impl Lander {
                         Err(e) => {
                             if e.downcast_ref::<Unmet>().is_some_and(Unmet::gate_failed) {
                                 self.cancellations
-                                    .failed(
-                                        self.hub.as_ref(),
-                                        (&gate, sent),
-                                        platform,
-                                        &settings,
-                                        false,
-                                    )
+                                    .failed(&self.hub, (&gate, sent), platform, &settings, false)
                                     .await?;
                             }
                             return Err(e);
@@ -458,13 +452,7 @@ impl Lander {
                         if failed && settings.gate.stop_on_failure {
                             j.unplanned();
                             self.cancellations
-                                .failed(
-                                    self.hub.as_ref(),
-                                    (&gate, sent),
-                                    platform,
-                                    &settings,
-                                    false,
-                                )
+                                .failed(&self.hub, (&gate, sent), platform, &settings, false)
                                 .await?;
                             return Err(e);
                         }

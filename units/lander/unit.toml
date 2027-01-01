@@ -17,7 +17,7 @@ consumes = [
   "req.builder.cancel.v1", "req.tester.cancel.v1",
   "doc.rules.v2", "evt.roles.ready.v1", "evt.roles.receipt.v2", "evt.roles.signoff.v2",
   "evt.roles.done.v2", "evt.roles.blocked.v1", "evt.coordinator.decision.v2",
-  "cmd.checks.change.v1",
+  "cmd.checks.change.v1", "alive.v1",
   "evt.bridge.turn.v2", "evt.bridge.turn.v3", "doc.bridge.seat.v2", "doc.bridge.seat.v3",
   "evt.forge.comment.v1", "evt.forge.issue.v1", "evt.forge.pr.v1",
   "evt.forge.review.v1", "doc.forge.risk.v1", "req.forge.refresh-risk.v1",

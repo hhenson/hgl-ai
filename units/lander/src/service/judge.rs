@@ -160,7 +160,7 @@ impl Lander {
             let facts = self.evidence.read().of_pull(repo, about.0).await?;
             self.cancellations
                 .replaced(
-                    self.hub.as_ref(),
+                    &self.hub,
                     repo,
                     about.0,
                     (&source.head, own.train_tip, own.sent),
