@@ -426,6 +426,18 @@ in its own document and project events while the copy is unavailable.
 The kit receives no final answer until the result
 copy is safe.
 
+### A slow hub
+
+```toml
+[state]
+answer_for = "60s"   # how long the service waits for the hub's answer to one write or read
+```
+
+From 6 to 600 seconds, read at the start. The hub can take many seconds for the first write to
+a document that is old, and a service that gives up there folds the whole history again. A
+write names the revision that it replaces and is not sent again. If its answer is lost, the
+next pass reads the document first, and writes only what differs.
+
 ### Operating rules
 
 State reads the `state` section of `doc.rules.rules` at startup, when it handles

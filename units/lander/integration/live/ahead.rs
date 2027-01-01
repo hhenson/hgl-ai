@@ -20,13 +20,10 @@ fn units() -> String {
 pub(super) struct Run {
     pub fleet: Fleet,
     pub hub: MemoryHub,
-    pub idle: Arc<tokio::sync::Notify>,
+    pub idle: Arc<Idle>,
     pub lander: Arc<Lander>,
     pub running: Running,
 }
-
-/// More waits than any of these tests has. None of them ends without this bound.
-const WAITS: usize = 50;
 
 impl Run {
     /// Run the landing loops until `done`, then drop them as a crash would.
@@ -79,13 +76,9 @@ fn figure(fleet: &Fleet, gates: u32) -> Result<()> {
     ))
 }
 
-async fn set_up(
-    rig: Rig,
-    work: Work,
-    gates: u32,
-) -> Result<(Fleet, MemoryHub, Arc<tokio::sync::Notify>)> {
+async fn set_up(rig: Rig, work: Work, gates: u32) -> Result<(Fleet, MemoryHub, Arc<Idle>)> {
     let clock = ScriptedClock::at_epoch();
-    let idle = Arc::new(tokio::sync::Notify::new());
+    let idle = Arc::new(Idle::default());
     let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
     let of = hub.clone();
     let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
@@ -104,16 +97,12 @@ pub(super) async fn asked(work: Work, files: [&str; 3], gates: u32) -> Result<Ru
 
 /// The same with as many files, for the first of which the pull request is there. Its
 /// facts of the kind `late` are not told.
-async fn asked_of(
-    set: (Fleet, MemoryHub, Arc<tokio::sync::Notify>),
-    files: &[&str],
-    late: &str,
-) -> Result<Run> {
+async fn asked_of(set: (Fleet, MemoryHub, Arc<Idle>), files: &[&str], late: &str) -> Result<Run> {
     Ok(split_asks(set, files, late, files.len(), None).await?.0)
 }
 
 async fn split_asks(
-    set: (Fleet, MemoryHub, Arc<tokio::sync::Notify>),
+    set: (Fleet, MemoryHub, Arc<Idle>),
     files: &[&str],
     late: &str,
     first: usize,
@@ -123,7 +112,7 @@ async fn split_asks(
 }
 
 async fn split_asks_with_parent(
-    (fleet, hub, idle): (Fleet, MemoryHub, Arc<tokio::sync::Notify>),
+    (fleet, hub, idle): (Fleet, MemoryHub, Arc<Idle>),
     files: &[&str],
     late: &str,
     first: usize,
