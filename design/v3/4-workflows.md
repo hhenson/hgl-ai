@@ -118,20 +118,26 @@ sequenceDiagram
     Ro->>Se: runs the seat adaptor (run request, under cap)
     Se-->>Ro: started, usage, result
     Ro->>F: the round end: commits what the turn left, clean merge of origin's main if a ready build is asked, git push
-    Ro-->>B: turn result (the pushed head, the handoff record, a build to ask for and its purpose)
-    B->>Bu: req.builder.run (ready, the task's tree at the pushed head)
-    B->>B: writes the handoff record, publishes evt.bridge.turn (ended), the seat waits
-    Bu->>T: runs tree make (the same tree), and builds in it
-    Bu->>Te: evt.builder.built (ready, head, built, the artifacts, the release tests to follow)
-    Te->>Te: runs the unit's release tests on the artifacts
-    Te->>B: note.SEAT test (ready, head, pass or fail, the summary)
-    B->>Ro: runs roles turn (the test note)
-    alt pass
-        Ro->>Ro: checks the tree is clean and the head is the one that passed, runs no model
-        Ro->>A: evt.roles.ready (head)
+    Ro-->>B: turn result (the pushed head, the handoff record, the Ready plan)
+    alt tested-alone (default)
+        B->>Bu: req.builder.run (ready, the task's tree at the pushed head)
+        B->>B: writes the handoff record, publishes evt.bridge.turn (ended), the seat waits
+        Bu->>T: runs tree make (the same tree), and builds in it
+        Bu->>Te: evt.builder.built (ready, head, built, the artifacts, the release tests to follow)
+        Te->>Te: runs the unit's release tests on the artifacts
+        Te->>B: note.SEAT test (ready, head, pass or fail, the summary)
+        B->>Ro: runs roles turn (the test note)
+        alt pass
+            Ro->>Ro: checks the tree is clean and the head is the one that passed, runs no model
+            Ro->>A: evt.roles.ready (head)
+            A->>F: opens or updates the pull request
+        else fail
+            Ro->>Se: runs the seat adaptor with the tester's summary
+        end
+    else flow omits tested-alone
+        B->>B: writes the handoff record, publishes evt.bridge.turn (ended)
+        B->>A: evt.roles.ready (pushed head)
         A->>F: opens or updates the pull request
-    else fail
-        Ro->>Se: runs the seat adaptor with the tester's summary
     end
 ```
 
@@ -154,17 +160,20 @@ sequenceDiagram
   compiles only what changed.
 - While a seat waits on a build or a test run that it asked for, the bridge starts no
   other turn in that task's tree. A note for that task stays until the note of the build
-  or the run has come. The task's own `landed` or `closed` note ends the wait too, and so
-  does `req.bridge.run`.
+  or the run has come. Task closure ends the wait. An `assign` ends it once no try
+  can give a result. The operator can end it with `bridge end wait` (`req.bridge.run`).
 - No turn waits for the builder or tester. The role pushes, asks for the build and ends
   the turn. A note starts the next turn, as `design/` has it (builder 4): the tester's
   `test` note when the code built, the builder's `build` note when it did not. The
   build's result and the verdict are published as well, for the record.
 - The builder's job is over when the code builds. The tester then runs the unit's release
   tests on what was built.
-- A build has a purpose. An author asks for a `ready` build with a one-line headline.
-  On a pass of its release tests the role publishes Ready with no model run. On a
-  failure the model gets the summary, the builder's or the tester's.
+- The author gives a one-line headline. The bridge uses the Ready needs fixed at
+  turn start. With `tested-alone` the role asks for a `ready` build and publishes Ready
+  on the matching release pass without a model run. On failure the model gets the
+  summary. A live waiver for this head can end the wait. A flow omitting that need
+  allows Ready on push. [Pin updates](../../units/roles/README.md#pins) use their own
+  push check and no Ready build.
 - To ask the builder for a build before the work is done, an agent types `hgl-ai build run`
   and ends its turn. That build is `iterate`, of the head that the round end pushed, so a
   debug or a test can later be given exactly what was built. `hgl-ai test run` asks
@@ -277,13 +286,12 @@ sequenceDiagram
 - The coordinator asks for the review when it has both the Ready and the pull request at
   that head. If the adaptor is slow the review waits. It is never asked without a pull
   request to name.
-- A receipt names one head. A push makes `evt.forge.pr` (head moved), and every unit that
-  holds a receipt or a verdict for the old head drops it. One exception, as in `design/`: a
-  clean receipt carries over a clean merge of `main` that touches none of the reviewed
-  code (and makes no other change). The carry-over turns on that condition on the reviewed
-  code, not on why `main` was merged: the lander makes no merge on the author's branch, so
-  such a merge comes from the branch itself, whether to settle a landing conflict or from
-  a routine merge of `main` by **roles** (workflow 2). A merge of `main` after findings
+- A receipt names one head. A push makes `evt.forge.pr` (head moved) and the new
+  head needs its own gate. A stage accepting `merge` can count a clean receipt
+  across a merge of `main` only under the [lander’s carry rule](../../units/lander/docs/sources.md#sources).
+  Prove the visits and both findings cutoffs, disjoint changes at every step and
+  the same full PR diff by path, mode and object ID. This applies to a conflict
+  repair or a routine merge by **roles** (workflow 2). A merge of `main` after findings
   still makes a new head with no clean receipt, so a later Ready enters a delta review
   (with an empty delta where nothing else changed).
 - The first review of a change is full. A re-review is a delta: the named findings and
@@ -374,9 +382,8 @@ sequenceDiagram
   sees no edit that is not committed. Its run writes nothing in the tree. While its turn
   runs, the bridge starts no turn of the implementor there. On a host where the task is
   not worked, **tree** puts the task's tree at that head.
-- The mechanical pre-check has already run when the reviewer is asked. It is the first
-  steps of the build recipe, so its findings came back to the author with the build's
-  summary, at no reviewer cost. A finding that recurs is added there.
+- On the default Ready path the build recipe's mechanical pre-check has run before
+  review. Its summary goes to the author. A finding that recurs is added there.
 - A reviewer does not build or test. Code that it writes to challenge the change is a
   custom test (workflow 9), on a probe branch of its own, as review 5 and builder 12 have
   it. It writes that code in the task's test tree, never in the task's tree.
@@ -409,9 +416,11 @@ sequenceDiagram
     Bu->>K: runs checks (one change one unit, contracts only grow)
     Bu->>Bu: finds the unit the change touches, builds it by its build recipe, under cap
     Bu->>L: evt.builder.built (head, main, tree, recipe, platform, built or failed)
-    Bu->>Te: evt.builder.built (built, the artifacts, the release tests to follow)
-    Te->>Te: fetches the artifacts, runs the unit's release test recipe, under its own caps
-    Te->>L: evt.tester.verdict (the build, the test recipe, pass or fail)
+    opt full gate
+        Bu->>Te: evt.builder.built (built, the artifacts, the release tests to follow)
+        Te->>Te: fetches the artifacts, runs the unit's release test recipe, under its own caps
+        Te->>L: evt.tester.verdict (the build, the test recipe, pass or fail)
+    end
 ```
 
 - Crosses: lander, builder, checks, tree, cap, tester.
@@ -421,7 +430,7 @@ sequenceDiagram
   nightly suites separately, with no release verdict for a gate, Ready or roll.
 - The tester needs the artifacts and not the source. It runs with resources of its own:
   its own caps, and another host where the tests need one.
-- A gate's pass on a platform is two statements about one head merged onto one `main`:
+- A full gate's pass on a platform is two statements about the gated tree on one `main`:
   the builder's, that it built, and the tester's verdict. The work under either can be
   used again, whoever asked first, when everything the unit's build reads is the same: the
   unit's merged tree, the contracts it names, the kit commit, the recipe, the platform,
@@ -435,15 +444,18 @@ sequenceDiagram
   for another asker. A gate goes first to a builder
   that holds the task's tree. So on the author's platform the gate's work is usually the
   work of the `ready` build, and the gate's result is still its own.
-- **tree** prepares the gate merge from the two commits the build names. Away from the
-  author's host the builder can use the task's tree for that merge.
+- **tree** normally prepares the gate merge from the two commits the build names.
+  Only a builder's gate can use the [advertised staged head](../../units/tree/README.md)
+  by fast-forward from a base on `main` ancestral to that head. Away from the author's
+  host the builder can use the task's tree for that gate.
   On the author’s host the work of the `ready` build can answer the gate where the merge
   changed nothing that the unit's build reads. Only where it did does the builder build
   in the task's gate tree, `<repo>#N-gate`, which starts from the tree's build output.
 - The landing settings choose the gate and its platforms. See [which gate](../../units/lander/docs/gate.md#which-gate)
   and [the test plan](../../units/lander/docs/review.md#a-step-left-out) for selection and
-  omissions. A repository gate can select steps by paths. A group can use compile-only
-  proof where the effective policy permits it. See [compile group gates](../../contracts/README.md#compile-group-gates).
+  omissions. A repository gate can select steps by paths. Compile-only proof records
+  the tree and base for work ahead. The live [group policy](../../contracts/README.md#compile-group-gates)
+  reader is pending.
 - A gate whose build or tests were not run is `evt.builder.not_run` or
   `evt.tester.not_run`. The lander's status shows that gate as missing, with the reason.
   A refusal can start a wait for a new landing request. The coordinator counts retries
@@ -481,7 +493,6 @@ sequenceDiagram
     A->>F: closes the issue, one comment
     L->>C: evt.lander.landed
     C->>B: note.WORKER landed, to every worker of the task, which clears it
-    C->>C: checks declared waits against the landing
 ```
 
 - Crosses: coordinator, lander, builder, tester, forge adaptor, bridge.
@@ -541,8 +552,7 @@ sequenceDiagram
 - A merge by the owner's own hand goes round the lander, by the owner's right on the
   forge. The lander records it as `evt.lander.landed`, marked as the owner's, so what
   follows a landing follows it too.
-- A landing can satisfy a worker’s declared wait. The coordinator checks the remaining
-  conditions before waking it. See [blocked tasks](../../contracts/README.md#what-a-blocked-task-waits-for).
+- The [declared wait contract](../../contracts/README.md#what-a-blocked-task-waits-for) landed in #7239. Persistence in `doc.coordinator.waiting` and waking on landing await #7240.
 - A landing clears the task's workers. Each gets its `landed` note, and the turn that the
   note starts runs no model: what the worker's handoff record holds for a context layer
   is sent on (workflow 13), the task's place on that host is removed, the session is
@@ -822,8 +832,9 @@ sequenceDiagram
   settings on a bad read. See [live rules](../../units/lander/docs/settings.md#live-rules).
 - The live rows cover figures, batch size, wide gates, recipe waits, gate behavior, hold
   labels, train membership and version-five marks. The contract also specifies
-  `compile_ahead`, `group_proof` and `write_scoped`. The current reader takes compile
-  limits and scoped marks from the service file. See [the lander settings](../../units/lander/docs/settings.md)
+  `compile_ahead`, `group_proof` and `write_scoped`. The live `group_proof` reader is
+  pending. Existing compile-only work can precede a full gate. The current reader takes
+  compile limits and scoped marks from the service file. See [the lander settings](../../units/lander/docs/settings.md)
   and [flow landing marks](../../contracts/README.md#flow-landing-marks) for rollout.
   The administrator controls credentials, hub rights, receiver authorization, protected
   destinations and the landing file, including gate targets and override authority.
@@ -1010,7 +1021,8 @@ What is stuck, and the step that gets past it:
 | A tree that is stale, or at the wrong branch. | `hgl-ai bridge override tree remove TREE`, `tree set-branch TREE BRANCH`; `hgl-ai build override tree remove PLACE` on its host | Rewrite |
 | The count, a limit or the mix leaves a task with no worker, or its worker is on an account that cannot do the work. | `hgl-ai coordinator override step TASK assign --account ACCOUNT` | Override |
 | A question to the owner is open on a task, and one step of it must go on all the same. | `hgl-ai coordinator override step TASK assign`, `review` or `land` (for a question whose `issue` names the task, its pull request or an issue it closes, the lander still refuses until `hgl-ai thread override close THREAD` or `hgl-ai land override merge PR HEAD`) | Override |
-| A worker waits on a change that will not land. | `hgl-ai coordinator override step TASK assign` starts it again | Override |
+| A worker waits for work over without a result. | `hgl-ai coordinator override step TASK assign` starts it again | Override |
+| A host is gone with an assignment pending. | `hgl-ai coordinator override step TASK assign --account ACCOUNT` keeps the original note without a drop or second note. See [the operator's step](../../units/coordinator/docs/operator.md#an-operators-step). | Override |
 | A Land ask is stuck in the queue. | `hgl-ai land override drop PR HEAD --at REVISION --ask-id LAND_ID` from `pending` | Rewrite |
 | The lander's last attempt cannot be settled, and holds up the next ones. | `hgl-ai land override set-aside`, with the arguments that line 1 of a waiting ask shows | Rewrite |
 | A merge by another hand cannot be recorded, and those after it wait. | `hgl-ai land override skip-merge PR EVENT`, as the health check `landing` shows it | Bypass |
@@ -1020,7 +1032,8 @@ What is stuck, and the step that gets past it:
 | A build or a run will not end, or holds a tree. | `hgl-ai build override end BUILD`, `hgl-ai test override end RUN` | Rewrite |
 | A landed unit has no artifact, because a step of its recipe is at fault. | `hgl-ai build override without BUILD STEP`, then `hgl-ai deploy override roll UNIT VERSION --build BUILD` | Override |
 | A landed recipe was not taken. | `hgl-ai build override recipe UNIT` | Rewrite |
-| A note is queued for the wrong seat, or is dead. | `hgl-ai bridge override move NOTE SEAT --at REVISION`, or `drop NOTE --at REVISION`. A note moves only to a control seat or to a worker of its own task. A moved answer ends the first seat’s wait only if it still counts. A note of the coordinator is dropped, and `step` decides again. | Rewrite |
+| The note document is unreadable, even if the message is readable. | Only `hgl-ai bridge override drop NOTE --at REVISION` | Rewrite |
+| A note with a readable document is queued for the wrong seat, or is dead. | `hgl-ai bridge override move NOTE SEAT --at REVISION`, or `drop NOTE --at REVISION`. Move only to a control seat or a worker of its own task. A moved answer ends the first seat’s wait only if it still counts. Never move a coordinator note. For a pending assignment on a lost host use the account step above. For a dead coordinator note, drop it and use `step` to decide again. | Rewrite |
 | A message that a unit cannot get past. | `hgl-ai <group> override skip MESSAGE`, and `unskip MESSAGE` once the fault is mended | Bypass, rewrite |
 | An account shows as spent and is not. | `hgl-ai usage override rewrite ACCOUNT` | Rewrite |
 | A question that nothing will answer blocks a change. | `hgl-ai thread override close THREAD` | Rewrite |
@@ -1473,5 +1486,5 @@ sequenceDiagram
 A feature never adds a new crossing by itself. It is planned as: the contract that changes,
 the unit that provides it, the units that read it. Each is one change, gated alone, landed
 by workflow 5 and deployed by workflow 6. The contract lands first. The provider and the
-readers are then worked side by side. The coordinator checks each worker’s declared waits
-as dependencies land. See [the build and change unit](5-build-and-change.md).
+readers are then worked side by side. The [declared wait contract](../../contracts/README.md#what-a-blocked-task-waits-for) landed in #7239. Persistence in `doc.coordinator.waiting` and waking on landing await #7240.
+See [the build and change unit](5-build-and-change.md).
