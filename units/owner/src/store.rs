@@ -1328,9 +1328,11 @@ pub(crate) async fn find_projects(hub: &dyn Hub, docs: &HeldDocs) -> Result<()> 
 
 // ---- The agents' words ----
 
-/// What lets the message `msg` open its conversation, and the task of that one. `None` unless
-/// the deputy says it in the turn of a wake, in the thread that the wake names, with what the
-/// bridge writes on it: the wake's title and issue.
+/// What lets the message `msg` open its conversation, and the task of a new one. `None` unless
+/// the deputy says it in the turn of a wake, with what the bridge writes on it: the wake's
+/// title and issue. The deputy may have found another thread on the subject than the one that
+/// the wake names. That one opens again where it is closed, but is not made
+/// ([`Opens::named`]).
 ///
 /// An older bridge let the role write those two, and any role chooses its thread and task. So
 /// what is used is the wake's own, read from the notifier's note. Of the message only the
@@ -1361,8 +1363,6 @@ async fn of_wake(hub: &dyn Hub, msg: &Message) -> Result<Option<(Opens, Option<A
     if env.kind != "note.wake"
         || env.sender != "notifier"
         || env.to.as_deref() != Some(deputy.as_str())
-        || own.is_none()
-        || own != ask(msg)
     {
         return Ok(None);
     }
@@ -1371,6 +1371,7 @@ async fn of_wake(hub: &dyn Hub, msg: &Message) -> Result<Option<(Opens, Option<A
         .as_ref()
         .and_then(|a| Some((a.repo.as_ref()?, a.issue?)));
     let opens = Opens {
+        named: own.is_some() && own == ask(msg),
         title: title_line(wake.body["event"]["title"].as_str().unwrap_or_default()),
         issue: named.map(|(repo, issue)| format!("{repo}#{issue}")),
     };
@@ -1398,7 +1399,10 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
     let mut woken = None;
     if let Body::Message { model, opens, .. } = &mut body {
         model.clone_from(&env.model);
-        (*opens, woken) = of_wake(hub, msg).await?.unzip();
+        if let Some((by, task)) = of_wake(hub, msg).await? {
+            woken = by.named.then_some(task);
+            *opens = Some(by);
+        }
     }
     let mut release = None;
     if env.kind == RELEASE_QUESTION {

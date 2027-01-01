@@ -55,10 +55,11 @@ what is not finished.
   its role, and its notes go to the name that the rules give it now. So a new name keeps the open
   threads; their record still shows the one that they were opened with.
 - **The deputy's answer to a wake opens a conversation** where the thread that the wake names, a
-  `c-` one, is not there, and opens that one again where it is closed (hgl-ai#5138). The title,
-  the issue and the task of the owner's replies are those of the notifier's `note.wake`, which the
+  `c-` one, is not there (hgl-ai#5138). A closed conversation opens again with it, also another
+  than the wake names, as the deputy may have found one on the subject. The title,
+  the issue and the task of the owner's replies in a new one are those of the notifier's `note.wake`, which the
   unit reads by the `note` that the bridge writes on the message. The message must be the
-  deputy's, from the bridge of its host, in that thread, and its `title` and `issue` the wake's:
+  deputy's, from the bridge of its host, and its `title` and `issue` the wake's:
   an older bridge let the role write those two. Any other message is an ordinary one, and is
   refused where its thread is not there. So is that of a wake that the unit cannot read.
 - `note.answer` has the thread in `about.ask`, which ends the asker's wait. `note.said` does

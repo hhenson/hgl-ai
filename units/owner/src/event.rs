@@ -76,10 +76,13 @@ impl Ask {
     }
 }
 
-/// `s` as a title: its words on one line, and no more of them than a title has.
+/// `s` as a title: its words on one line, and no more of them than a title has. The bridge
+/// makes the title of a wake's turn the same way (`Wake::of` in `units/bridge/src/deputy.rs`),
+/// so a cut behind a word leaves no space here either.
 pub(crate) fn title_line(s: &str) -> String {
     let words = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    words.chars().take(TITLE_MAX).collect()
+    let cut: String = words.chars().take(TITLE_MAX).collect();
+    cut.trim_end().to_owned()
 }
 
 fn check_title(title: &str) -> Result<(), String> {
@@ -91,9 +94,11 @@ fn check_title(title: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// What lets a message of the deputy open its conversation, or open a closed one again.
+/// What lets a message of the deputy open a closed conversation again, or open a new one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opens {
+    /// The message is in the thread that the wake names: only that one may be new.
+    pub named: bool,
     pub title: String,
     pub issue: Option<String>,
 }
@@ -528,7 +533,7 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
             }
             // The deputy's answer to a wake: its subject has no thread yet.
             (Body::Message { opens: Some(o), .. }, Sender::Seat(_))
-                if ev.thread.starts_with("c-") =>
+                if o.named && ev.thread.starts_with("c-") =>
             {
                 check_title(&o.title).map_err(refuse)?;
                 let new = opened(ThreadKind::Conversation, seat, o.title.trim(), &o.issue);

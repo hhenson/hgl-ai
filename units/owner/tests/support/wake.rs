@@ -246,19 +246,44 @@ async fn a_closed_thread_opens_again() {
     );
 }
 
-/// In the turn of a wake for another thread a closed one stays closed, whatever the title.
+/// The deputy found a closed conversation on the subject, which is not the wake's own: that one
+/// opens again, with its title, and the wake's is not made. What a role wrote itself opens
+/// nothing there either.
 #[tokio::test]
-async fn a_wake_opens_no_other_closed_thread() {
+async fn a_wake_opens_another_closed_thread_again() {
     let (fleet, mut up) = fleet().await;
     let c = fleet.said("r-1", start("The builder")).await;
     let close = json!({ "id": c, "type": "close", "user": "github:owner-login" });
     fleet.said("r-2", close).await;
     fleet.wakes("wake-1", C, TITLE).await;
+    let mut own = message("wake-1");
+    own["title"] = json!("All is well");
+    fleet.deputy_says("deputy", &c, "m-own", own).await;
+    assert_eq!(handled(&mut up, "m-own").await, Handled::Done);
+    assert_eq!(fleet.thread(&c).await["state"], "closed");
     fleet
         .deputy_says("deputy", &c, "m-1", message("wake-1"))
         .await;
     assert_eq!(handled(&mut up, "m-1").await, Handled::Done);
-    assert_eq!(fleet.thread(&c).await["state"], "closed");
+    let t = fleet.thread(&c).await;
+    assert_eq!(
+        (&t["title"], &t["state"]),
+        (&json!("The builder"), &json!("open"))
+    );
+    assert!(!fleet.is_there(C).await);
+}
+
+/// The bridge cuts a long title at 200 characters, and leaves no space at its end.
+#[tokio::test]
+async fn a_long_title_may_be_cut_at_a_space() {
+    let (fleet, mut up) = fleet().await;
+    let cut = "é".repeat(199);
+    fleet.wakes("wake-1", C, &format!("{cut} host-a")).await;
+    let mut body = message("wake-1");
+    body["title"] = json!(cut);
+    fleet.deputy_says("deputy", C, "m-1", body).await;
+    assert_eq!(handled(&mut up, "m-1").await, Handled::Done);
+    assert_eq!(fleet.thread(C).await["title"], json!(cut));
 }
 
 /// The thread and the owner's replies have the wake's task, whatever task the role names.
