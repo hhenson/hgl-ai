@@ -362,7 +362,7 @@ fn alive_key(value: &Value) -> String {
 }
 
 /// Of the `doc.` ids, each major of the longest stem that `name` is or falls under, in
-/// their order: `doc.rules.v1` names every key of the unit, `doc.tester.run.v1` those of
+/// their order: `doc.rules.v2` names every key of the unit, `doc.tester.run.v1` those of
 /// a run.
 fn longest_stem<'a>(ids: impl Iterator<Item = &'a str>, name: &str) -> Vec<String> {
     let under: Vec<(&str, &str)> = ids
@@ -1681,7 +1681,7 @@ mod tests {
             name: "u".into(),
             consumes: [
                 "evt.feed.say.v1",
-                "doc.rules.v1",
+                "doc.rules.v2",
                 "doc.tester.run.v1",
                 "doc.deploy.set.v1",
                 "note.assign.v1",
