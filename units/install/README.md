@@ -2333,18 +2333,28 @@ The proof of a failure is the line `handoff failed; continuing to serve` in `sta
 the last stop signal. Without it the old state waits for its standby, for the hub, or for its own
 work and messages, however long that takes: let it. It serves on until a handoff is accepted.
 
+The line ends with the reason. To ask again is `systemctl --user kill --signal=SIGTERM
+--kill-whom=main SERVICE`, with the `deactivating` one:
+
+- `standby did not catch up in time`: no standby answered within `handoff_seconds`. If the other slot
+  was idle all that time and the hub was there, state waited for a standby that is gone, and asking
+  again only repeats the wait. If the hub was away meanwhile, ask again.
+- Any other, such as an error of the hub: it says nothing of the standby. Ask again. With nothing to
+  hand over to, state then ends as usual.
+
+What the two slots say:
+
 - One `deactivating`, the other `active`: a handoff is under way, unless the log has that line. After
-  it ask again: `systemctl --user kill --signal=SIGTERM --kill-whom=main SERVICE`, with the
-  `deactivating` one.
-- One `deactivating`, the other idle: it ends by itself, unless the log has that line. After it
-  nothing is left to hand over to, and asking again only repeats the wait.
+  it ask again.
+- One `deactivating`, the other idle: it ends by itself, unless the log has that line. After it go by
+  the reason.
 - One `active`, the other `inactive` or `failed`: state runs as it should. After a failed roll a stop
   of it can still wait for the standby that is gone (#8552), and then the log gets that line too.
 
-**SIGKILL is the last resort**, your choice once the log has that line and no handoff can succeed.
-It is the command above for a service that hangs. The writer then does not release its lease, so the
-next state takes over only when the two minutes of the lease have run out, and recovers as after a
-crash. If no other slot runs, start the one that is enabled.
+**SIGKILL is the last resort**, your choice once the reason shows a standby that is gone, or asking
+again fails too while the hub is there. It is the command above for a service that hangs. The writer
+then does not release its lease, so the next state takes over only when the two minutes of the lease
+have run out, and recovers as after a crash. If no other slot runs, start the one that is enabled.
 
 **State on a host from before #8528.** Its service has systemd's 90 seconds, and its profile has no
 `hands_over`, so a roll kills the old state before its standby is ready. Both have to change:
@@ -2354,9 +2364,9 @@ crash. If no other slot runs, start the one that is enabled.
    Else settle the handoff first: `--back` refuses while the other slot still works.
 3. `install pair state --back`. It waits for the end of the slot before the single service starts.
    After a failed roll, a slot that has the new limit already can wait for the standby that is gone.
-   It serves on meanwhile, and after `handoff_seconds` the log has the line above. Only then the
-   SIGKILL from another shell is a way on: the other slot is idle since step 2, so no handoff can
-   succeed. The command then goes on by itself. Without that line leave it to end.
+   It serves on meanwhile, and after `handoff_seconds` the log has the line above. Go by its reason:
+   ask again, or, if the standby is gone, choose the SIGKILL from another shell. The command then
+   goes on by itself. Without that line leave it to end.
 4. As root: remove `/opt/hgl-v3/units/state`, and run `install pairs FILE` with a `[unit.state]` of
    the program and release that run now, without `hands_over`.
 5. As the login: `install pair state`, then give it to the agent again.
