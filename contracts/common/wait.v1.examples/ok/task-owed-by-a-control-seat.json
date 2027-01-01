@@ -15,5 +15,6 @@
   },
   "since": "20270101T090000Z",
   "until": "20270101T110000Z",
-  "then": "alarm"
+  "then": "alarm",
+  "tries": 0
 }

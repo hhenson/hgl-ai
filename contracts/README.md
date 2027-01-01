@@ -919,13 +919,16 @@ parts, each a token in the form of `key-token.v1`:
   as in `waits_for` above. A reader refuses an object with no key or with two (reader check).
   It keeps a record of a kind that it does not know, shows it as "other" and holds it to its
   `until` as any other.
-- `since` is when the wait began. A retry keeps it, moves `until` and adds one to `tries`.
-  A wait for something else, or owed by another, is a new one with its own `since`.
+- `since` is when the wait began. A retry keeps it, moves `until` and adds one to `tries`,
+  which begins at 0. A wait for something else, or owed by another, is a new one with its
+  own `since`.
 - An `until` that has passed by more than the reader's grace is an alarm, whatever `then`
   says. So is an open item that has had no record for longer than the grace, and a wait that
   is too old by its `since`, however often `until` has moved.
-- The record goes when the item no longer waits or has ended. That a record is missing never
-  says that the item can go on.
+- An open item always has a next step, also while work on it runs: then the one who works
+  owes it. So the next wait takes the record's place, in one write. The unit deletes the
+  record only when the item has ended or another unit holds it. That a record is missing
+  never says that the item can go on.
 - `says` and `way` are for a person. A reader shows them as they are, takes neither apart and
   never runs `way`.
 

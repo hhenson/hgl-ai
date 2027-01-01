@@ -17,5 +17,6 @@
   },
   "since": "20270101T090000Z",
   "until": "2027-01-01T11:00:00Z",
-  "then": "alarm"
+  "then": "alarm",
+  "tries": 0
 }

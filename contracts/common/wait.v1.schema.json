@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "wait.v1: the value of `doc.<unit>.wait.<item>`: that an open item which the unit holds waits, for what, who must move next and until when (hgl-ai#8270). The unit that holds the item's next step writes it, one record for each item, and deletes it when the item no longer waits. `<item>` in the key is the kind of `item` and then its parts, each a token in key-token.v1's form: `task.<repo>.<issue>`, `pull.<repo>.<pr>`, `message.<id>`, `pass.<repo>`. The rule is in contracts/README.md, \"One record for each wait\". New: v2 has no such record. Level: the task's, where `item` is a task.",
+  "description": "wait.v1: the value of `doc.<unit>.wait.<item>`: what an open item that the unit holds waits for, who must move next and until when (hgl-ai#8270). The unit that holds the item's next step writes it, one record for each item, puts the next wait in its place, and deletes it only when the item has ended or another unit holds it. `<item>` in the key is the kind of `item` and then its parts, each a token in key-token.v1's form: `task.<repo>.<issue>`, `pull.<repo>.<pr>`, `message.<id>`, `pass.<repo>`. The rule is in contracts/README.md, \"One record for each wait\". New: v2 has no such record. Level: the task's, where `item` is a task.",
   "properties": {
     "item": {
       "type": "object",
@@ -114,92 +114,35 @@
         },
         "seat": {
           "type": "object",
-          "description": "A seat, by its parts: `seat-parts.v1`, whole. Kept inline so a reader of common/ alone can check them.",
-          "properties": {
-            "kind": {
-              "enum": [
-                "worker",
-                "control",
-                "topic"
-              ],
-              "description": "A worker (bound to a task), a control seat, or a control seat's topic."
-            },
-            "role": {
-              "type": "string",
-              "pattern": "^(impl|review|debug|test|pin|review-[a-z][a-z0-9-]{0,30})$",
-              "description": "A worker's role, one token: `impl`, `review`, `debug`, `test`, `pin` (the pin updater), or `review-<stage>` for a stage that the rules document names (`review-final`)."
-            },
-            "name": {
-              "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-              "description": "A control seat's own name, a row of the rules document: the controller, triage, the architect, the designer. The form of a control seat's name in doc.rules and of the envelope's `to`."
-            },
-            "repo": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
-              "description": "The task's repository (v2 check_repo)."
-            },
-            "issue": {
-              "type": "integer",
-              "minimum": 1,
-              "description": "The task's number."
-            }
-          },
-          "required": [
-            "kind"
-          ],
+          "description": "A seat, by its parts, in the three forms of `seat-parts.v1`. A worker and a topic are the envelope's `to_parts`, a control seat's name its `to`, so that a reader of common/ alone can check them.",
           "oneOf": [
             {
-              "properties": {
-                "kind": {
-                  "const": "worker"
-                },
-                "name": {
-                  "maxLength": 0
-                }
-              },
-              "required": [
-                "role",
-                "repo",
-                "issue"
-              ],
-              "description": "A worker: no `name`."
+              "$ref": "envelope.v1.schema.json#/properties/to_parts",
+              "description": "A worker or a control seat's topic."
             },
             {
               "properties": {
                 "kind": {
                   "const": "control"
                 },
+                "name": {
+                  "$ref": "envelope.v1.schema.json#/properties/to"
+                },
                 "role": {
-                  "maxLength": 0
+                  "enum": []
                 },
                 "repo": {
-                  "maxLength": 0
+                  "enum": []
                 },
                 "issue": {
-                  "maximum": 0
+                  "enum": []
                 }
               },
               "required": [
+                "kind",
                 "name"
               ],
               "description": "A control seat: its name alone."
-            },
-            {
-              "properties": {
-                "kind": {
-                  "const": "topic"
-                },
-                "role": {
-                  "maxLength": 0
-                }
-              },
-              "required": [
-                "name",
-                "repo",
-                "issue"
-              ],
-              "description": "A control seat's topic: the seat's name and the task."
             }
           ]
         },
@@ -229,12 +172,13 @@
         "retry",
         "alarm"
       ],
-      "description": "What comes at `until`: `retry`, the writer looks again and writes a new `until` or deletes the record; `alarm`, nobody looks before, and the wait is overdue."
+      "description": "What comes at `until`: `retry`, the writer looks again and writes a new `until`; `alarm`, nobody looks before the alarm. The reader's grace holds for both, as `until` says."
     },
     "tries": {
       "type": "integer",
       "minimum": 0,
-      "description": "How often the writer has looked again in this wait. Absent: not counted."
+      "maximum": 4294967295,
+      "description": "How often the writer has looked again in this wait: 0 when the wait begins, one more at each retry. At the maximum it stays there."
     },
     "way": {
       "type": "string",
@@ -250,6 +194,7 @@
     "owed_by",
     "since",
     "until",
-    "then"
+    "then",
+    "tries"
   ]
 }
