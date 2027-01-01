@@ -92,7 +92,14 @@ impl TimerStore {
     /// Try once to acquire `doc.scheduler.lease`. Fails with `StoreError::Lease(LeaseError::Held)`
     /// when another scheduler currently holds it.
     pub async fn try_acquire(hub: Arc<dyn Hub>, holder: &str) -> Result<Self> {
-        let ttl = Duration::seconds(LEASE_TTL);
+        Self::try_acquire_with_ttl(hub, holder, Duration::seconds(LEASE_TTL)).await
+    }
+
+    pub(crate) async fn try_acquire_with_ttl(
+        hub: Arc<dyn Hub>,
+        holder: &str,
+        ttl: Duration,
+    ) -> Result<Self> {
         let lease = lock_acquire(hub.clone(), LEASE_DOC, holder, ttl).await?;
         let stream = hub.stream_state(LEASE_DOC).await?;
         let timers_identity = time_to_nanos(stream.created);

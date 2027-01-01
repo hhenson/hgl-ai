@@ -12,7 +12,7 @@ use hgl_ai_kit::{
 };
 use tokio::sync::{Mutex, Notify, watch};
 
-use crate::rules::desired_from_def;
+use crate::rules::{SchedulerSettings, desired_from_def};
 use crate::runner::{HubSchedulerBackend, SchedulerBackend, SchedulerEngine};
 use crate::schedule::Secs;
 use crate::schema;
@@ -30,9 +30,45 @@ struct Active {
     last_wakeup: Option<Secs>,
 }
 
+#[derive(Default)]
+struct LiveSettings {
+    effective: SchedulerSettings,
+    error: Option<String>,
+}
+
+impl LiveSettings {
+    async fn reload(&mut self, hub: &dyn Hub) {
+        let result = match hub.doc_get(RULES_DOC).await {
+            Ok(Some(doc)) => SchedulerSettings::from_rules(&doc.value),
+            Ok(None) => Ok(SchedulerSettings::default()),
+            Err(e) => Err(format!("reading scheduler rules: {e}")),
+        };
+        match result {
+            Ok(settings) => {
+                self.effective = settings;
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn check(&self) -> Check {
+        let values = format!("{:?}", self.effective);
+        match &self.error {
+            Some(error) => Check::warn(
+                "scheduler rules",
+                format!("{error}; using {values}"),
+                "Correct the scheduler rules",
+            ),
+            None => Check::ok("scheduler rules", values),
+        }
+    }
+}
+
 struct Shared {
     instance: String,
     state: Mutex<Option<Active>>,
+    settings: Mutex<LiveSettings>,
     wake: Notify,
     stop: watch::Sender<bool>,
 }
@@ -43,6 +79,7 @@ impl Shared {
         Arc::new(Self {
             instance,
             state: Mutex::new(active),
+            settings: Mutex::new(LiveSettings::default()),
             wake: Notify::new(),
             stop,
         })
@@ -63,7 +100,7 @@ impl Drop for SchedulerUnit {
 impl Unit for SchedulerUnit {
     async fn checks(&self, _ctx: &Ctx) -> Vec<Check> {
         let guard = self.shared.state.lock().await;
-        match guard.as_ref() {
+        let mut checks = match guard.as_ref() {
             Some(active) => vec![
                 Check::ok(
                     "lease",
@@ -75,7 +112,9 @@ impl Unit for SchedulerUnit {
                 ),
             ],
             None => vec![Check::ok("lease", "standby: waiting for generator lease")],
-        }
+        };
+        checks.push(self.shared.settings.lock().await.check());
+        checks
     }
 
     async fn request(&self, ctx: &Ctx, msg: &Message) -> Reply {
@@ -113,6 +152,10 @@ impl Unit for SchedulerUnit {
             Ok(true) => return Reply::accepted().repeated(),
             Ok(false) => {}
             Err(e) => return Reply::refused(format!("cannot verify trigger {}: {e}", req.id)),
+        }
+        let max_age = i64::from(self.shared.settings.lock().await.effective.trigger_max_age);
+        if now.saturating_sub(req_at) >= max_age {
+            return Reply::refused("stale: trigger exceeds scheduler.trigger_max_age");
         }
         let snapshot = match read_rules_schedules(hub).await {
             Ok(snapshot) => snapshot,
@@ -230,10 +273,20 @@ pub async fn start(hub: Arc<dyn Hub>) -> hub::Result<Running> {
 /// the kit [`Running`] handle and the background [`Driver`].
 pub async fn start_with(hub: Arc<dyn Hub>, instance: String) -> hub::Result<(Running, Driver)> {
     let instance = normalize_instance(&instance);
-    let initial_active = match TimerStore::try_acquire(hub.clone(), &instance).await {
+    let mut live = LiveSettings::default();
+    live.reload(hub.as_ref()).await;
+    let settings = live.effective;
+    let initial_active = match TimerStore::try_acquire_with_ttl(
+        hub.clone(),
+        &instance,
+        Duration::seconds(i64::from(settings.lease_ttl)),
+    )
+    .await
+    {
         Ok(store) => {
             let mut backend = HubSchedulerBackend::new(hub.clone(), store);
             let mut engine = SchedulerEngine::new(&instance);
+            engine.settings = settings;
             let now = hub.clock().now().timestamp();
             match engine.step(&mut backend, now).await {
                 Ok(summary) => Some(Active {
@@ -250,6 +303,7 @@ pub async fn start_with(hub: Arc<dyn Hub>, instance: String) -> hub::Result<(Run
     };
 
     let shared = Shared::new(instance, initial_active);
+    *shared.settings.lock().await = live;
     let unit = SchedulerUnit {
         shared: shared.clone(),
     };
@@ -327,7 +381,10 @@ async fn drive(hub: Arc<dyn Hub>, shared: Arc<Shared>) {
                         let next = active.last_wakeup.map_or(maint, |w| w.min(maint));
                         (false, secs_to_time(next.max(now + 1)))
                     }
-                    None => (true, hub.clock().now() + Duration::seconds(1)),
+                    None => {
+                        let poll = shared.settings.lock().await.effective.generator_poll;
+                        (true, hub.clock().now() + Duration::seconds(i64::from(poll)))
+                    }
                 }
             };
 
@@ -341,6 +398,11 @@ async fn drive(hub: Arc<dyn Hub>, shared: Arc<Shared>) {
                         }
                     }
                     () = shared.wake.notified() => {}
+                    ev = next_rev(&mut rules_watch) => {
+                        if ev.is_none() {
+                            rules_watch = None;
+                        }
+                    }
                     ev = next_rev(&mut lease_watch) => {
                         if ev.is_none() {
                             lease_watch = None;
@@ -378,8 +440,29 @@ async fn drive(hub: Arc<dyn Hub>, shared: Arc<Shared>) {
         }
 
         let mut guard = shared.state.lock().await;
+        let settings = {
+            let mut live = shared.settings.lock().await;
+            live.reload(hub.as_ref()).await;
+            live.effective
+        };
+        // The kit captures TTL at acquisition. End this generation before contending
+        // for the new TTL. A competing scheduler can win the fenced acquisition.
+        if guard
+            .as_ref()
+            .is_some_and(|active| active.engine.settings.lease_ttl != settings.lease_ttl)
+            && let Some(active) = guard.take()
+            && let Err(e) = active.backend.into_store().release().await
+        {
+            tracing::warn!(error = %e, "could not release scheduler lease for TTL change");
+        }
         if guard.is_none() {
-            match TimerStore::try_acquire(hub.clone(), &shared.instance).await {
+            match TimerStore::try_acquire_with_ttl(
+                hub.clone(),
+                &shared.instance,
+                Duration::seconds(i64::from(settings.lease_ttl)),
+            )
+            .await
+            {
                 Ok(store) => {
                     tracing::info!(
                         instance = %shared.instance,
@@ -404,6 +487,7 @@ async fn drive(hub: Arc<dyn Hub>, shared: Arc<Shared>) {
         }
 
         if let Some(active) = guard.as_mut() {
+            active.engine.settings = settings;
             let now = hub.clock().now().timestamp();
             match active.engine.step(&mut active.backend, now).await {
                 Ok(summary) => {
@@ -810,6 +894,92 @@ mod tests {
         );
         running.stop().await.unwrap();
         driver.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rules_watch_changes_and_restores_lease_ttl() {
+        let (memory, clock, reader, _) = seeded_hub().await;
+        let rules = memory.connect("rules");
+        let hub: Arc<dyn Hub> = Arc::new(memory.connect("scheduler"));
+        let (running, driver) = start_with(hub.clone(), "primary".into()).await.unwrap();
+        let mut heartbeats = reader.doc_watch(HB_DOC).await.unwrap();
+        let mut generation = heartbeats.next().await.unwrap().unwrap().value["lease"]
+            .as_u64()
+            .unwrap();
+
+        for (overrides, ttl) in [(Some(json!({"lease_ttl": 40})), 40), (None, LEASE_TTL)] {
+            let mut doc = rules.doc_get(RULES_DOC).await.unwrap().unwrap();
+            let rules_obj = doc.value.as_object_mut().unwrap();
+            if let Some(overrides) = overrides {
+                rules_obj.insert("scheduler".into(), overrides);
+            } else {
+                rules_obj.remove("scheduler");
+            }
+            rules
+                .doc_update(RULES_DOC, doc.value, doc.revision)
+                .await
+                .unwrap();
+
+            let heartbeat = heartbeats.next().await.unwrap().unwrap();
+            let new_generation = heartbeat.value["lease"].as_u64().unwrap();
+            assert!(new_generation > generation);
+            generation = new_generation;
+            let lease = hgl_ai_kit::lock_get(hub.as_ref(), LEASE_DOC)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(lease.until, clock.now() + Duration::seconds(ttl));
+            assert!(
+                TimerStore::try_acquire(hub.clone(), "standby")
+                    .await
+                    .unwrap_err()
+                    .is_held()
+            );
+        }
+
+        running.stop().await.unwrap();
+        driver.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn settings_reload_keeps_last_usable_values_and_reports_bad_timing() {
+        let (memory, _) = MemoryHub::scripted();
+        let rules = memory.connect("rules");
+        let hub = memory.connect("scheduler");
+        let mut live = LiveSettings::default();
+        let good = json!({"scheduler": {
+            "hb_every": 20, "lease_ttl": 50, "lease_refresh_every": 5,
+            "trigger_max_age": 25, "generator_poll": 3, "slot_cap": 8
+        }});
+        let rev = rules.doc_create(RULES_DOC, good).await.unwrap();
+        live.reload(&hub).await;
+        let applied = live.effective;
+        assert_eq!(
+            applied,
+            SchedulerSettings {
+                hb_every: 20,
+                lease_ttl: 50,
+                lease_refresh_every: 5,
+                trigger_max_age: 25,
+                generator_poll: 3,
+                slot_cap: 8,
+            }
+        );
+        let rev = rules
+            .doc_update(RULES_DOC, json!({"scheduler": {"lease_ttl": 10}}), rev)
+            .await
+            .unwrap();
+        live.reload(&hub).await;
+        assert_eq!(live.effective, applied);
+        assert!(
+            live.check()
+                .detail
+                .contains("lease_refresh_every must be less")
+        );
+        rules.doc_update(RULES_DOC, json!({}), rev).await.unwrap();
+        live.reload(&hub).await;
+        assert_eq!(live.effective, SchedulerSettings::default());
+        assert!(live.error.is_none());
     }
 
     #[tokio::test]

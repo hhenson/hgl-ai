@@ -25,7 +25,7 @@ and reason share a `manual_id` and produce one event, even across restart.
 
 - **Provides:** `evt.scheduler.tick.v1`, `doc.scheduler.heartbeat.v1`,
   `req.scheduler.trigger.v1`.
-- **Consumes:** `doc.rules.v2` (`schedules` rows).
+- **Consumes:** `doc.rules.v2` (`schedules` and `scheduler`).
 - **Private documents (rule 8):** `doc.scheduler.lease` (fenced generator lease
   and schedule vault read by `schedule list`), `doc.scheduler.schedule.<name>`
   (per-schedule mirror and migration source), `doc.scheduler.trigger.<name>`
@@ -39,6 +39,26 @@ for the same registration stamped in the same second coalesce into one
 manual tick, an ID already taken emits no second tick, and the kit refuses a new request delivered after its envelope `until`. The
 CLI sets that deadline 300 seconds ahead. A request taken in time can finish
 after its deadline.
+
+## Live settings
+
+The scheduler reads `doc.rules.v2.scheduler` while running. Removing an
+override restores its default. Health shows the effective values and any
+rejected settings. Invalid combinations keep the last usable settings.
+
+| Setting | Default | Effect |
+| --- | ---: | --- |
+| `hb_every` | 30 s | Heartbeat interval. Must be below `stall_limits.scheduler_stale` when set. |
+| `lease_ttl` | 60 s | Generator lease lifetime. A change ends the old lease and contends for a new one. |
+| `lease_refresh_every` | 10 s | Lease renewal interval. Must be below the lease lifetime. |
+| `trigger_max_age` | 300 s | Age limit for a new manual trigger at intake. |
+| `generator_poll` | 1 s | Standby retry interval alongside lease and rules watches. |
+| `slot_cap` | 100000 | Maximum slots counted per schedule during catch-up. May be lowered within the existing work budget. |
+
+The hub still enforces the request envelope deadline and existing caller
+rights. Accepted trigger IDs keep their idempotent replies. Lease acquisition
+and schedule-state writes retain their hub revision fences. The watcher owns
+the stale-heartbeat threshold. The calendar search horizon is internal.
 
 ## Source
 

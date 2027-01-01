@@ -13,9 +13,9 @@ use hgl_ai_kit::{Hub, SendReceipt};
 
 use crate::engine::{
     DesiredSchedule, DueOutcome, PendingTick, ScheduleState, TickSource, allocate_tick, build_hb,
-    next_wakeup, reconcile_schedule, step_accepted_trigger, step_due, step_manual_trigger,
+    next_wakeup, reconcile_schedule, step_accepted_trigger, step_due_with_cap, step_manual_trigger,
 };
-use crate::rules::{ScheduleDefsSnapshot, desired_from_def};
+use crate::rules::{ScheduleDefsSnapshot, SchedulerSettings, desired_from_def};
 use crate::schedule::Secs;
 use crate::schema;
 use crate::store::{
@@ -23,9 +23,7 @@ use crate::store::{
     manual_outcome, read_rules_schedules, record_manual_outcome, record_trigger_group,
     trigger_group_taken,
 };
-use crate::wire::{
-    Attribution, Created, HB_EVERY, Hb, LEASE_REFRESH_EVERY, TimerName, TriggerRequest,
-};
+use crate::wire::{Attribution, Created, Hb, TimerName, TriggerRequest};
 
 /// Summary of one deterministic [`SchedulerEngine::step`] invocation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -266,6 +264,7 @@ pub struct SchedulerEngine {
     last_hb_at: Option<Secs>,
     last_hb_schedules: Option<u64>,
     last_refresh_at: Option<Secs>,
+    pub(crate) settings: SchedulerSettings,
 }
 
 impl SchedulerEngine {
@@ -275,6 +274,7 @@ impl SchedulerEngine {
             last_hb_at: None,
             last_hb_schedules: None,
             last_refresh_at: None,
+            settings: SchedulerSettings::default(),
         }
     }
 
@@ -282,8 +282,14 @@ impl SchedulerEngine {
     pub fn next_maintenance_at(&self, now: Secs) -> Secs {
         let refresh_at = self
             .last_refresh_at
-            .map_or(now + LEASE_REFRESH_EVERY, |t| t + LEASE_REFRESH_EVERY);
-        let hb_at = self.last_hb_at.map_or(now + HB_EVERY, |t| t + HB_EVERY);
+            .map_or(now + i64::from(self.settings.lease_refresh_every), |t| {
+                t + i64::from(self.settings.lease_refresh_every)
+            });
+        let hb_at = self
+            .last_hb_at
+            .map_or(now + i64::from(self.settings.hb_every), |t| {
+                t + i64::from(self.settings.hb_every)
+            });
         refresh_at.min(hb_at)
     }
 
@@ -302,7 +308,7 @@ impl SchedulerEngine {
         let mut summary = StepSummary::default();
         if self
             .last_refresh_at
-            .is_some_and(|t| now - t >= LEASE_REFRESH_EVERY)
+            .is_some_and(|t| now - t >= i64::from(self.settings.lease_refresh_every))
         {
             backend.refresh_lease().await?;
             self.last_refresh_at = Some(now);
@@ -374,7 +380,7 @@ impl SchedulerEngine {
         let names: Vec<TimerName> = states.keys().cloned().collect();
         for name in &names {
             let st = states.get_mut(name).unwrap();
-            match step_due(st, created, now) {
+            match step_due_with_cap(st, created, now, self.settings.slot_cap) {
                 DueOutcome::Idle => {}
                 DueOutcome::Skipped { missed } => {
                     backend.put_state(st).await?;
@@ -426,10 +432,12 @@ impl SchedulerEngine {
             backend.clear_trigger(&name, &req.id).await?;
         }
 
-        // 5. Heartbeat every HB_EVERY, on first step, or whenever schedule count changes.
+        // 5. Heartbeat when due, on first step, or whenever schedule count changes.
         let state_slice: Vec<ScheduleState> = states.values().cloned().collect();
         let count = state_slice.len() as u64;
-        if self.last_hb_at.is_none_or(|t| now - t >= HB_EVERY)
+        if self
+            .last_hb_at
+            .is_none_or(|t| now - t >= i64::from(self.settings.hb_every))
             || self.last_hb_schedules != Some(count)
         {
             let hb = build_hb(

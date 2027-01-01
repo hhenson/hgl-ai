@@ -1,15 +1,92 @@
-//! Reading and validating schedules from `doc.rules.v2` (`schedules` section).
+//! Reading schedules and operating settings from `doc.rules.v2`.
 //! Replaces v2's `crates/config/src/scheduler.rs` (at `96f595fd`), keeping the
 //! conversion to [`DesiredSchedule`] while taking rows from `doc.rules.rules`.
 
 use std::collections::BTreeSet;
 
 use hgl_ai_kit::clock::parse_stamp;
+use serde::Deserialize;
 use serde_json::Value;
 
-use crate::engine::DesiredSchedule;
+use crate::engine::{DesiredSchedule, SLOT_CAP};
 use crate::schema;
-use crate::wire::{ScheduleDef, ScheduleSource, TimerName};
+use crate::store::GENERATOR_POLL;
+use crate::wire::{
+    HB_EVERY, LEASE_REFRESH_EVERY, LEASE_TTL, ScheduleDef, ScheduleSource, TRIGGER_MAX_AGE,
+    TimerName,
+};
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct SchedulerSettings {
+    pub hb_every: u32,
+    pub lease_ttl: u32,
+    pub lease_refresh_every: u32,
+    pub trigger_max_age: u32,
+    pub generator_poll: u32,
+    pub slot_cap: u32,
+}
+
+impl Default for SchedulerSettings {
+    fn default() -> Self {
+        Self {
+            hb_every: HB_EVERY as u32,
+            lease_ttl: LEASE_TTL as u32,
+            lease_refresh_every: LEASE_REFRESH_EVERY as u32,
+            trigger_max_age: TRIGGER_MAX_AGE as u32,
+            generator_poll: GENERATOR_POLL.num_seconds() as u32,
+            slot_cap: SLOT_CAP,
+        }
+    }
+}
+
+impl SchedulerSettings {
+    pub(crate) fn from_rules(doc: &Value) -> Result<Self, String> {
+        let obj = doc.as_object().ok_or("doc.rules must be an object")?;
+        let settings: Self = match obj.get("scheduler") {
+            Some(value) if value.is_object() => serde_json::from_value(value.clone())
+                .map_err(|e| format!("doc.rules.scheduler: {e}"))?,
+            Some(_) => return Err("doc.rules.scheduler must be an object".into()),
+            None => Self::default(),
+        };
+        for (name, value) in [
+            ("hb_every", settings.hb_every),
+            ("lease_ttl", settings.lease_ttl),
+            ("lease_refresh_every", settings.lease_refresh_every),
+            ("trigger_max_age", settings.trigger_max_age),
+            ("generator_poll", settings.generator_poll),
+            ("slot_cap", settings.slot_cap),
+        ] {
+            if value == 0 {
+                return Err(format!("scheduler.{name} must be positive"));
+            }
+        }
+        if settings.lease_refresh_every >= settings.lease_ttl {
+            return Err("scheduler.lease_refresh_every must be less than lease_ttl".into());
+        }
+        if settings.slot_cap > SLOT_CAP {
+            return Err(format!(
+                "scheduler.slot_cap exceeds the catch-up budget of {SLOT_CAP}"
+            ));
+        }
+        if let Some(value) = doc
+            .get("stall_limits")
+            .and_then(|limits| limits.get("scheduler_stale"))
+        {
+            let limit = value
+                .as_str()
+                .and_then(hgl_ai_kit::settings::parse_duration)
+                .and_then(|duration| chrono::Duration::from_std(duration).ok())
+                .ok_or("invalid stall_limits.scheduler_stale")?;
+            if chrono::Duration::seconds(i64::from(settings.hb_every)) >= limit {
+                return Err(
+                    "scheduler.hb_every must be less than stall_limits.scheduler_stale".into(),
+                );
+            }
+        }
+        Ok(settings)
+    }
+}
 
 /// Snapshot of schedule definitions read from `doc.rules.rules`.
 /// Keys that exist in `schedules` but fail decoding, key/name match or spec validation
@@ -122,6 +199,35 @@ mod tests {
 
     use super::*;
     use crate::schedule::Schedule;
+
+    #[test]
+    fn scheduler_settings_check_effective_heartbeat_interval_and_work_budget() {
+        assert!(
+            SchedulerSettings::from_rules(&json!({
+                "scheduler": {"hb_every": 59},
+                "stall_limits": {"scheduler_stale": "1m"}
+            }))
+            .is_ok()
+        );
+        for (doc, field) in [
+            (
+                json!({"stall_limits": {"scheduler_stale": "30s"}}),
+                "hb_every",
+            ),
+            (json!({"scheduler": {"slot_cap": SLOT_CAP + 1}}), "slot_cap"),
+            (
+                json!({"scheduler": {"generator_poll": 0}}),
+                "generator_poll",
+            ),
+            (
+                json!({"scheduler": {"trigger_max_age": 4294967296_u64}}),
+                "doc.rules.scheduler",
+            ),
+        ] {
+            let error = SchedulerSettings::from_rules(&doc).unwrap_err();
+            assert!(error.contains(field), "{doc}: {error}");
+        }
+    }
 
     #[test]
     fn rules_parses_and_validates_scheduler_schedules() {
