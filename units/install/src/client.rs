@@ -1061,8 +1061,9 @@ impl Host {
             self.managed.write(&journal, &intent, before.as_deref())?;
             self.managed
                 .write(&self.file, &text, self.previous.as_deref())?;
-            self.managed.write(&journal, &next, Some(&intent))?;
+            // Before the journal, as the caller can save again after an error.
             self.previous = Some(text);
+            self.managed.write(&journal, &next, Some(&intent))?;
         } else if before.as_ref().is_some_and(|v| v.contains('\n')) {
             self.managed
                 .write(&journal, &host_digest(Some(&text)), before.as_deref())?;

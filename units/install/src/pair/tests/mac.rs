@@ -250,6 +250,78 @@ fn a_version_that_deploy_takes_back_meanwhile_is_not_what_the_login_gets() {
     assert!(mac.files().iter().all(|text| text == "one"));
 }
 
+/// Have `act` happen after `writes` more files. False from [`unused`] once it did.
+fn after(writes: usize, act: impl FnOnce() -> Result<()> + 'static) {
+    crate::managed::MEANWHILE.set(Some((writes, Box::new(act))));
+}
+fn unused() -> bool {
+    crate::managed::MEANWHILE.take().is_some()
+}
+
+/// Between any two files that the login gets.
+#[test]
+fn a_version_that_goes_during_the_writes_is_reported_and_stays_in_no_file() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        Replaced,
+        Begun,
+        ReplacedAndCut,
+    }
+    for case in [Case::Replaced, Case::Begun, Case::ReplacedAndCut] {
+        for to_place in [true, false] {
+            let mut writes = 0;
+            loop {
+                let mac = std::rc::Rc::new(Mac::new("tree"));
+                mac.roll();
+                if !to_place {
+                    mac.go(Some(NEW)).unwrap();
+                }
+                let own = mac.clone();
+                after(writes, move || {
+                    match case {
+                        Case::Begun => {
+                            *own.release.borrow_mut() = format!("rollback {OLD} over {NEW}");
+                        }
+                        _ => own.replace("one", OLD),
+                    }
+                    ensure!(case != Case::ReplacedAndCut, "no write");
+                    Ok(())
+                });
+                let end = if to_place {
+                    mac.go(Some(NEW))
+                } else {
+                    mac.back()
+                };
+                if unused() {
+                    end.unwrap();
+                    break;
+                }
+                let at = format!("{case:?}, {to_place}, {writes}");
+                assert!(end.is_err(), "{at}");
+                let left = mac.files();
+                assert!(
+                    left.iter().all(|text| text != "two"),
+                    "{at}: {left:?} {end:?}"
+                );
+                if !to_place {
+                    assert!(mac.launched(), "{at}: {left:?}");
+                }
+                // Deploy ends its way back, and the same command goes on from there.
+                mac.replace("one", OLD);
+                if to_place {
+                    mac.go(None).unwrap();
+                    assert!(mac.launched(), "{at}");
+                } else {
+                    mac.back().unwrap();
+                    assert!(mac.files().iter().all(|text| text == "one"), "{at}");
+                }
+                writes += 1;
+            }
+            assert!(writes > 3, "{case:?}, {to_place}: {writes}");
+        }
+    }
+}
+
 #[test]
 fn a_mac_refuses_a_roll_under_way_a_cap_that_does_not_know_the_place_and_a_service() {
     let mac = Mac::new("roles");

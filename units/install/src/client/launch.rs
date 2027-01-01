@@ -1,9 +1,12 @@
 //! A command tree visible to cap and private service inputs outside it.
 //! No argv, PATH or environment fragments come from the operator's TOML.
 use super::*;
+use std::rc::Rc;
 
 enum Input {
     Program(PathBuf, String),
+    /// A program that was read already, so that each of its files gets the same one.
+    Held(Rc<[u8]>),
     Script(String),
     Text(String),
 }
@@ -628,8 +631,8 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{toolchain}:{cargo
     }
 
     /// The program that a pair had, from where root keeps it.
-    pub(super) fn adopted(&mut self, dest: PathBuf, from: &Path, sha256: &str) -> Result<()> {
-        self.add(dest, Input::Program(from.into(), sha256.into()))
+    pub(super) fn adopted(&mut self, dest: PathBuf, program: Rc<[u8]>) -> Result<()> {
+        self.add(dest, Input::Held(program))
     }
 
     /// The launcher of a unit whose program is in its place.
@@ -996,6 +999,15 @@ esac
                     );
                     sha.clone()
                 }
+                Input::Held(program) => {
+                    ensure!(
+                        !program.is_empty()
+                            && program.len() as u64 <= u64::from(s.limits.program_mib) << 20,
+                        "the program is empty or larger than {} MiB (limits.program_mib)",
+                        s.limits.program_mib
+                    );
+                    digest(program)
+                }
                 Input::Text(text) | Input::Script(text) => digest(text.as_bytes()),
             };
             let pin = Pin {
@@ -1169,6 +1181,7 @@ impl Ready {
                     ensure!(digest(&bytes) == sha, "input changed during staging");
                     bytes
                 }
+                Input::Held(program) => program.to_vec(),
                 Input::Script(script) => script.into_bytes(),
             };
             put_file(

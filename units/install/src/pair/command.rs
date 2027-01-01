@@ -384,6 +384,20 @@ impl Held {
         Ok(())
     }
 
+    /// What rests on the program is written. Its version is still the one in force, and deploy has
+    /// not begun to take it back.
+    fn confirm(&self, unit: &Unit, io: &impl Io) -> Result<()> {
+        let now = unit.installed(io)?;
+        self.stays(unit)?;
+        ensure!(
+            now == self.release,
+            "{} has {now} now, not {}. Run this again",
+            unit.name,
+            self.release
+        );
+        Ok(())
+    }
+
     fn bytes(&self) -> Result<Vec<u8>> {
         let (mut file, mut bytes) = (&self.file, vec![]);
         file.rewind()?;
@@ -432,6 +446,16 @@ pub(super) fn switch(
     // To the end of this, so that what is asked and what then starts are one program.
     let held = unit.served.then(|| Held::take(unit, io)).transpose()?;
     let stays = || held.as_ref().map_or(Ok(()), |held| held.stays(unit));
+    // The launchers can stay, as they start whatever deploy leaves in the place.
+    let confirm = || {
+        let now = held.as_ref().map_or(Ok(()), |held| held.confirm(unit, io));
+        now.with_context(|| {
+            format!(
+                "{} starts from its place, but what is there may have changed meanwhile",
+                unit.name
+            )
+        })
+    };
     settle_places(unit, host)?;
     let name = &unit.name;
     let text = text(host, name, &unit.program)?;
@@ -452,7 +476,6 @@ pub(super) fn switch(
             "{name} runs from its place already, with {now}. Deploy rolls its program: hgl-ai deploy override \
              roll {name}@COMMIT --reason TEXT"
         );
-        report!("{name} runs from its place already");
         settled(unit, io)?;
         // Such as one that moved while no cap was staged.
         if lacks {
@@ -460,6 +483,8 @@ pub(super) fn switch(
             stays()?;
             put_places(unit, host, places)?;
         }
+        confirm()?;
+        report!("{name} runs from its place already");
         return Ok(());
     }
     ensure!(
@@ -485,6 +510,7 @@ pub(super) fn switch(
     stays()?;
     put_places(unit, host, places)?;
     host.put_launchers(&unit.copies, &text)?;
+    confirm()?;
     report!("{name} runs from {}", unit.program.display());
     if !unit.served {
         report!(
@@ -515,19 +541,18 @@ pub(super) fn back(unit: &Unit, host: &mut Host, io: &impl Io) -> Result<()> {
         None => (unit.installed(io)?, fs::read(&unit.program)?),
     };
     let _held = no_sign_in(host, name)?;
-    host.adopt_program(&unit.copies, &unit.program, &digest(&program))?;
-    if let Some(held) = held {
-        let now = unit.installed(io).and_then(|now| {
-            held.stays(unit)?;
-            ensure!(now == held.release, "{name} has {now} now");
-            Ok(())
-        });
-        if let Err(why) = now {
-            // Deploy takes that version back, so the login must not stay with it.
-            host.put_launchers(&unit.copies, &text)?;
-            return Err(why);
-        }
+    let put = host.adopt_program(&unit.copies, program);
+    // Also where only some of the files have it.
+    if let Some(held) = held
+        && let Err(why) = held.confirm(unit, io)
+    {
+        // Deploy takes that version back, so the login must not stay with it.
+        host.put_launchers(&unit.copies, &text).with_context(|| {
+            format!("{why:#}. The launchers of {name} are not back. First: install pair {name}")
+        })?;
+        return Err(why);
     }
+    put?;
     report!("{name} runs from this login again, with {release}");
     Ok(())
 }

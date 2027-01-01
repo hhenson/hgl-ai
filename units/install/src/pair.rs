@@ -1295,7 +1295,7 @@ pub fn back(root: &Path, host: &mut Host, name: &str, io: &impl Io) -> Result<()
         let same = unit.staged().is_ok_and(|staged| staged == program);
         // Also if it is the same: a run that was cut off can have left some of the services
         // with it, or all of them and no record.
-        host.adopt_program(&unit.copies, &unit.program, &digest(&program))?;
+        host.adopt_program(&unit.copies, program)?;
         if !same {
             report!("{name}: the single service has {release} now");
         }
