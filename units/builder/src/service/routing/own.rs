@@ -125,29 +125,32 @@ impl Worker {
     }
 
     /// What limits the builds of `repo` at `host`, by the start `owner` of its builder. The
-    /// rules can ask for other limits that it refused, or has not read yet.
+    /// rules can ask for other limits that it refused, or has not read yet. `None`: it tells
+    /// nothing.
     pub(super) async fn limits_of(
         &self,
         h: &dyn Hub,
         host: &str,
         owner: i64,
         repo: &str,
-    ) -> Result<Limits> {
+    ) -> Result<Option<Limits>> {
         if host == self.lane.cfg.host {
-            return Ok(Limits {
+            return Ok(Some(Limits {
                 tests: self.slots.test_slots(repo).into(),
                 named: self.slots.named_slots(repo).map(u64::from),
                 steps: self.author_steps(repo),
-            });
+            }));
         }
         let shown = h.doc_get(&format!("{}{host}", resources::IN_FORCE)).await?;
         let shown = shown.filter(|d| d.value["owner"] == owner);
-        let set = shown.map_or(Value::Null, |mut d| d.value["in_force"]["set"].take());
-        Ok(Limits {
-            tests: set["test_slots"][repo].as_u64().unwrap_or(0),
-            named: set["author_step_slots"][repo].as_u64(),
-            steps: set["author_steps"][repo].clone(),
-        })
+        Ok(shown.map(|d| {
+            let set = &d.value["in_force"]["set"];
+            Limits {
+                tests: set["test_slots"][repo].as_u64().unwrap_or(0),
+                named: set["author_step_slots"][repo].as_u64(),
+                steps: set["author_steps"][repo].clone(),
+            }
+        }))
     }
 
     fn author_steps(&self, repo: &str) -> Value {

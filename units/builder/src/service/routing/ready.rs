@@ -246,7 +246,9 @@ impl Worker {
             ) {
                 let (mut build, mut bar, mut shut) = (build, None, false);
                 if let Some(tests) = &tests {
-                    let limits = self.limits_of(h, host, epoch, repo).await?;
+                    let Some(limits) = self.limits_of(h, host, epoch, repo).await? else {
+                        continue;
+                    };
                     let most = limits.named.filter(|_| named.is_some());
                     // Without a TEST slot it would never start there.
                     if limits.tests == 0 {
@@ -279,10 +281,10 @@ impl Worker {
         });
         prefer(&mut found, |f| f.bar.is_none());
         let bar = found.first().and_then(|f| f.bar.clone());
+        prefer(&mut found, |f| !f.shut);
         if wanted == For::Ask {
             prefer(&mut found, |f| f.active);
         }
-        prefer(&mut found, |f| !f.shut);
         let pairs = found.into_iter().map(|f| f.pair).collect();
         Ok((pairs, bar))
     }

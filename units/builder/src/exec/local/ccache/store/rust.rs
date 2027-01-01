@@ -1,7 +1,7 @@
 //! A trial (hgl-ai#8244): the first build of a task's place starts from the build folder of
 //! the last passing main. A build takes a clone and owns it, so no step reads the store.
 use std::collections::BTreeMap;
-use std::ffi::{CStr, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
 use std::time::{Instant, SystemTime};
@@ -18,6 +18,11 @@ const OUTPUTS: [&str; 3] = ["target", "intermediates", "groups"];
 /// A clone on its way into the build folder.
 const INCOMING: &str = ".rust-seed";
 const DEPTH: usize = 64;
+/// In [`Source::bytes`], where no digest is needed.
+const DIRECTORY: &str = "directory";
+const LINK: &str = "link";
+/// The most bytes of sources that are compared, as for a source that is unpacked.
+const SOURCE_BYTES: u64 = crate::exec::source::LIMITS.bytes;
 
 /// What a build with this trial holds: the sources that it began with, and what it says.
 pub struct RustSeed {
@@ -41,7 +46,8 @@ struct Source {
     id: String,
     size: u64,
     modified: SystemTime,
-    /// As [`held`] has it. A seed from before it has none, so its files count as changed.
+    /// The digest of a file in the checkout, [`DIRECTORY`] or [`LINK`]. Empty where it is not
+    /// what the index says or cannot be read, and in a seed from before this was noted.
     #[serde(default)]
     bytes: String,
 }
@@ -122,6 +128,7 @@ impl Local {
                 return Err(io::Error::other("this host has no private job mounts"));
             }
             let mut sources = self.tracked_sources(ws)?;
+            read_bytes(Path::new(&ws.src), &mut sources, SOURCE_BYTES, cancel)?;
             let mut note = None;
             if first {
                 let url = url.ok_or_else(|| io::Error::other("no Git URL of the repository"))?;
@@ -218,15 +225,85 @@ fn is_fresh(build: &Path) -> io::Result<bool> {
     Ok(entries.iter().all(|(name, _)| left_out(name)))
 }
 
-/// Note the size, the time and the bytes of each source. One that cannot be read is left out.
+/// Note the size and the time of each source, after its bytes are read.
 fn measure(src: &Path, sources: &mut BTreeMap<String, Source>) {
-    sources.retain(|path, source| match (stat(src, path), held(src, path)) {
-        (Some((size, modified)), Ok(bytes)) => {
-            (source.size, source.modified, source.bytes) = (size, modified, bytes);
-            true
+    for (path, source) in sources.iter_mut() {
+        match stat(src, path) {
+            Some((size, modified)) => (source.size, source.modified) = (size, modified),
+            None => source.bytes.clear(),
         }
-        _ => false,
-    });
+    }
+}
+
+/// What the index says that a source is, by Git's mode. A directory of files has none.
+fn kind(source: &Source) -> FileType {
+    match source.id.split_once(' ') {
+        Some(("120000", _)) => FileType::Symlink,
+        Some(("160000", _)) | None => FileType::Directory,
+        Some(_) => FileType::RegularFile,
+    }
+}
+
+/// Note in `bytes` what the checkout holds: Git's filters make the bytes of a file, so they can
+/// differ while the blob does not (hgl-ai#8509). An earlier build may have written the checkout,
+/// so it is walked by descriptor. `most` bounds the bytes of all files.
+fn read_bytes(
+    src: &Path,
+    sources: &mut BTreeMap<String, Source>,
+    most: u64,
+    cancel: &Cancel,
+) -> io::Result<()> {
+    let root = at::open_pinned(src)?;
+    let mut left = most;
+    let mut buffer = vec![0; 1 << 16];
+    // The files of a directory follow each other, so it mostly stays open.
+    let mut open: Option<(&Path, OwnedFd)> = None;
+    for (path, source) in sources.iter_mut() {
+        if cancel.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        source.bytes.clear();
+        let path = Path::new(path);
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            // The root itself.
+            source.bytes = DIRECTORY.into();
+            continue;
+        };
+        if open.as_ref().is_none_or(|(dir, _)| *dir != parent) {
+            open = at::open_dir(&root, parent).ok().map(|dir| (parent, dir));
+        }
+        let Some((_, dir)) = &open else { continue };
+        let name = CString::new(name.as_bytes())?;
+        let kind = kind(source);
+        if kind != FileType::RegularFile {
+            let found = statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW);
+            if found.is_ok_and(|found| FileType::from_raw_mode(found.st_mode) == kind) {
+                let link = kind == FileType::Symlink;
+                source.bytes = if link { LINK } else { DIRECTORY }.into();
+            }
+            continue;
+        }
+        let Some(mut file) = at::open_file(dir, &name) else {
+            continue;
+        };
+        let mut digest = Sha256::new();
+        loop {
+            if cancel.is_cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let n = match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            left = (left.checked_sub(n as u64))
+                .ok_or_else(|| io::Error::other("the sources are too large to compare"))?;
+            digest.update(&buffer[..n]);
+        }
+        source.bytes = hex::encode(digest.finalize());
+    }
+    Ok(())
 }
 
 /// A directory's size says nothing of its names.
@@ -236,16 +313,14 @@ fn stat(src: &Path, path: &str) -> Option<(u64, SystemTime)> {
     Some((size, meta.modified().ok()?))
 }
 
-/// The digest of what the checkout holds, where that can differ from the blob: Git's filters
-/// make the bytes of a file (hgl-ai#8509). Empty for a directory and a link.
-fn held(src: &Path, path: &str) -> io::Result<String> {
-    let path = src.join(path);
-    if !path.symlink_metadata()?.is_file() {
-        return Ok(String::new());
-    }
-    let mut digest = Sha256::new();
-    io::copy(&mut File::open(path)?, &mut digest)?;
-    Ok(hex::encode(digest.finalize()))
+/// Whether the checkout holds the source `now` as the saved build had it `then`.
+fn unchanged(then: &Source, now: &Source) -> bool {
+    // A seed from before `bytes` says nothing of a file. For the others the index is enough.
+    let same = match then.bytes.is_empty() {
+        true => kind(now) != FileType::RegularFile,
+        false => then.bytes == now.bytes,
+    };
+    then.id == now.id && !now.bytes.is_empty() && same
 }
 
 impl Seed {
@@ -267,13 +342,9 @@ impl Seed {
         let saved = io::BufReader::new(File::open(entry.join(SOURCES))?.take(INDEX_LIMIT));
         let saved: BTreeMap<String, Source> = serde_json::from_reader(saved)?;
         let src = Path::new(&ws.src);
-        let holds = |path: &str, then: &Source| match held(src, path) {
-            Ok(bytes) => bytes == then.bytes,
-            Err(error) => error.kind() == io::ErrorKind::NotFound,
-        };
-        let (same, changed): (Vec<_>, Vec<_>) = sources.iter().partition(|(path, now)| {
-            (saved.get(*path)).is_some_and(|then| then.id == now.id && holds(path, then))
-        });
+        let (same, changed): (Vec<_>, Vec<_>) = sources
+            .iter()
+            .partition(|(path, now)| saved.get(*path).is_some_and(|then| unchanged(then, now)));
         // Cargo looks at the time of the file that a link leads to.
         if let Some((path, _)) = changed.iter().find(|(_, s)| s.id.starts_with("120000 ")) {
             return Err(io::Error::other(format!("the link {path} changed")));
@@ -441,7 +512,9 @@ impl RustSeed {
         let sources: BTreeMap<_, _> = self
             .sources
             .iter()
-            .filter(|(path, was)| stat(src, path) == Some((was.size, was.modified)))
+            .filter(|(path, was)| {
+                !was.bytes.is_empty() && stat(src, path) == Some((was.size, was.modified))
+            })
             .collect();
         let sources = serde_json::to_vec(&sources)?;
         if sources.len() as u64 > INDEX_LIMIT {

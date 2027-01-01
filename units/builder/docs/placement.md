@@ -123,7 +123,8 @@ The coordinator ranks the same pairs, with these differences:
 - For a build with `manual`, `builder.author_step_slots` in force there counts in the same way, where it is set.
   A host whose `builder.author_steps` lacks a named step is left out while another one allows them, also one that is draining. If each one lacks one, the ask is refused. A build that was accepted before the rules changed still gets a host.
   With zero of these slots a host comes last, and the build waits there.
-  Without `ready_placement` the author's own host gives way in the same two cases, to a peer that takes the build.
+  Without `ready_placement` the author's own host gives way in the same two cases, to a live peer that by its limits in force takes the build.
+  A build of an absent host moves to one with zero of these slots only if no other builder is better.
 - A host that has compiled this unit of the task before, and still has the files, comes first, the last one before older ones.
   It gets the build without a question to the coordinator if the expected wait there is at most `waits.warm_wait`.
   That wait is how many builds have to end first, times the median time of the last 20 builds of the repository there, over the places.

@@ -48,27 +48,16 @@ impl<'a> By<'a> {
     }
 }
 
-/// What the rules give an author's named steps on one host.
-struct Named {
+/// What one host gives an `iterate` build.
+struct Room {
+    /// It takes the steps that an author names.
     allowed: bool,
     tests: u64,
     /// Of the TEST slots, for such builds.
     most: u64,
 }
 
-impl Named {
-    /// By the `builder` section of the rules. Only an `author` has limits of its own.
-    fn of(section: &Value, host: &str, b: &Value, author: bool) -> Self {
-        let repo = b["repo"].as_str().unwrap_or_default();
-        let of = |name: &str| &section[name][host][repo];
-        let most = of("author_step_slots").as_u64().filter(|_| author);
-        Self {
-            allowed: !author || request::unlisted(b, of("author_steps")).is_none(),
-            tests: of("test_slots").as_u64().unwrap_or(0),
-            most: most.unwrap_or(u64::MAX),
-        }
-    }
-
+impl Room {
     /// Whether a build is accepted there, and starts at all.
     fn rank(&self) -> (bool, bool) {
         (self.allowed, self.tests.min(self.most) > 0)
@@ -326,15 +315,18 @@ impl Worker {
                 b[k] = r[k].clone();
             }
         }
+        let mut shut = false;
         if let Some(here) = here {
             // Without a TEST slot here it would never start. The rules can ask for one and
-            // not be in force.
+            // not be in force. One without a slot for named steps waits here, if no other
+            // builder is better.
             if here == self.lane.cfg.host
                 && let Some(repo) = queue::test_repo(r)
-                && (self.slots.test_slots(repo) == 0
-                    || by.author && self.slots.named_slots(repo) == Some(0))
             {
-                return Ok(None);
+                if self.slots.test_slots(repo) == 0 {
+                    return Ok(None);
+                }
+                shut = by.author && self.slots.named_slots(repo) == Some(0);
             }
             self.refresh_inputs(h, &b).await?;
             // A new request without the list of packages leaves the choice to the checkout.
@@ -344,7 +336,15 @@ impl Worker {
             }
         }
         let resolved = absent::resolved(r);
-        let (target, without) = (Target::Moved(here, &resolved), r["without"].as_str());
+        let without = r["without"].as_str();
+        if shut {
+            let target = Target::Moved(None, &resolved);
+            let best = self.select_plan(h, &b, by, target, without, task_issue(r));
+            if best.await?.host().as_deref() != here {
+                return Ok(None);
+            }
+        }
+        let target = Target::Moved(here, &resolved);
         let plan = self.select_plan(h, &b, by, target, without, task_issue(r));
         Ok(match plan.await? {
             Placement::Run(host) => Some(host),
@@ -380,6 +380,37 @@ impl Worker {
         let target = owner.map_or(Target::Request(None), Target::Claim);
         self.select_plan(h, b, By::default(), target, None, None)
             .await
+    }
+
+    /// The limits in force for the steps that the author's build `b` names, by host. One that
+    /// tells nothing is not there.
+    async fn rooms(
+        &self,
+        h: &dyn Hub,
+        b: &Value,
+        rows: &[BuilderRecord],
+    ) -> Result<BTreeMap<String, Room>> {
+        let repo = field(b, "repo")?;
+        let mut rooms = BTreeMap::new();
+        for host in rows.iter().map(|r| &r.label) {
+            let sign = h.doc_get(&format!("doc.builder.sign.{host}")).await?;
+            let owner = sign.and_then(|d| d.value["owner"].as_i64());
+            // This builder knows its own without a sign.
+            let owner = owner.or((*host == self.lane.cfg.host).then_some(0));
+            let limits = match owner {
+                Some(owner) => self.limits_of(h, host, owner, repo).await?,
+                None => None,
+            };
+            if let Some(limits) = limits {
+                let room = Room {
+                    allowed: request::unlisted(b, &limits.steps).is_none(),
+                    tests: limits.tests,
+                    most: limits.named.unwrap_or(u64::MAX),
+                };
+                rooms.insert(host.clone(), room);
+            }
+        }
+        Ok(rooms)
     }
 
     async fn select_plan(
@@ -554,18 +585,24 @@ impl Worker {
                     .as_ref()
                     .is_some_and(|r| sdk::can_serve(r, &plan, row))
         };
+        let conflicts =
+            |row: &BuilderRecord| checks && recipe.as_ref().is_some_and(|r| takes_reserved(r, row));
         // The sibling does not come first for an author whose steps it refuses or never
-        // starts, where a peer does better.
+        // starts, where a peer does better that the looks below leave in.
         let yields = if let Some(own) = own
             && by.author
         {
-            let rules = h.doc_get("doc.rules.rules").await?;
-            let rules = rules.map_or(Value::Null, |mut d| d.value["builder"].take());
-            let at = |host: &str| Named::of(&rules, host, b, true);
-            let here = at(own);
-            (!here.allowed || here.most == 0)
-                && (rows.iter())
-                    .any(|r| live(r) && can_serve(r) && at(&r.label).rank() > here.rank())
+            let fit = |r: &&BuilderRecord| live(r) && can_serve(r);
+            let mut fit: Vec<_> = rows.iter().filter(fit).cloned().collect();
+            if !fit.iter().all(conflicts) {
+                fit.retain(|r| !conflicts(r));
+            }
+            fit.retain(|r| r.label == own || !refusing.contains(&r.label));
+            let rooms = self.rooms(h, b, &fit).await?;
+            rooms.get(own).is_some_and(|here| {
+                (!here.allowed || here.most == 0)
+                    && rooms.values().any(|room| room.rank() > here.rank())
+            })
         } else {
             false
         };
@@ -618,8 +655,6 @@ impl Worker {
         // Prefer a conflict-free plan only among eligible hosts. If none
         // is clean, checkout reports the reserved name. A delivery address
         // must not change that choice during admission or retry.
-        let conflicts =
-            |row: &BuilderRecord| checks && recipe.as_ref().is_some_and(|r| takes_reserved(r, row));
         let all_conflict = rows.iter().all(conflicts);
         rows.retain(|row| addressed(row) && (all_conflict || !conflicts(row)));
         if rows.is_empty() {
@@ -709,14 +744,24 @@ impl Worker {
             }
             // Prefer a host with room for this repository. The host rechecks
             // its live limit under the same lock that grants the checkout.
-            if rows.len() > 1
-                && b["purpose"] == "iterate"
-                && let Some(doc) = h.doc_get("doc.rules.rules").await?
-            {
-                let limits = &doc.value["builder"];
+            if rows.len() > 1 && b["purpose"] == "iterate" {
                 let repo = field(b, "repo")?;
+                let rooms = if by.author {
+                    self.rooms(h, b, &rows).await?
+                } else if let Some(doc) = h.doc_get("doc.rules.rules").await? {
+                    let tests = &doc.value["builder"]["test_slots"];
+                    let room = |row: &BuilderRecord| Room {
+                        allowed: true,
+                        tests: tests[&row.label][repo].as_u64().unwrap_or(0),
+                        most: u64::MAX,
+                    };
+                    let rooms = rows.iter().map(|row| (row.label.clone(), room(row)));
+                    rooms.collect()
+                } else {
+                    BTreeMap::new()
+                };
                 let rank = |row: &BuilderRecord| {
-                    let named = Named::of(limits, &row.label, b, by.author);
+                    let room = rooms.get(&row.label)?;
                     let used = |named: bool| {
                         let same = saved.iter().filter(|r| {
                             r["host"] == row.label
@@ -726,8 +771,8 @@ impl Worker {
                         });
                         same.count() as u64
                     };
-                    let room = named.tests > used(false) && named.most > used(true);
-                    (named.rank(), room)
+                    let free = room.tests > used(false) && room.most > used(true);
+                    Some((room.rank(), free))
                 };
                 if let Some(best) = rows.iter().map(rank).max() {
                     rows.retain(|row| rank(row) == best);

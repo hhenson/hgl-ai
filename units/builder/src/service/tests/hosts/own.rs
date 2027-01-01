@@ -346,8 +346,19 @@ async fn a_host_counts_by_what_an_author_may_name_there() {
     };
     slots(0);
     assert_eq!(found(&ask).await, [LINUX]);
-    // With none that starts it, an accepted build still gets a host.
+    // A draining one that starts it comes before an active one that does not.
     mac("author_steps", Value::Null).await;
+    let control = async |state: &str| {
+        let hub = memory.connect(&format!("builder.{MAC}"));
+        let name = format!("doc.builder.control.{MAC}");
+        owner::replace(&hub, &name, json!({"state":state}))
+            .await
+            .unwrap();
+    };
+    control("draining").await;
+    assert_eq!(found(&ask).await, [MAC]);
+    control("active").await;
+    // With none that starts it, an accepted build still gets a host.
     mac("author_step_slots", json!(0)).await;
     assert_eq!(found(&ask).await, both);
     mac("author_step_slots", json!(1)).await;

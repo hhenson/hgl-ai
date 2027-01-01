@@ -75,9 +75,17 @@ fn landed(work: &Path, tree: &str) -> Option<Seed> {
     store(work).select(&history).unwrap()
 }
 
+/// The index with what the checkout holds.
+fn read(ws: &Workspace, rows: &[(&str, &str)]) -> BTreeMap<String, Source> {
+    let mut sources = index(rows);
+    let cancel = Cancel::default();
+    read_bytes(Path::new(&ws.src), &mut sources, SOURCE_BYTES, &cancel).unwrap();
+    sources
+}
+
 /// A build's hold on the trial, with the sources as they are now.
 fn begun(work: &Path, ws: &Workspace, rows: &[(&str, &str)]) -> RustSeed {
-    let mut sources = index(rows);
+    let mut sources = read(ws, rows);
     measure(Path::new(&ws.src), &mut sources);
     RustSeed {
         store: store(work),
@@ -159,11 +167,14 @@ fn a_first_build_begins_with_the_folder_and_the_source_times_of_main() {
     }
     write(&src.join("b/written.rs"), "b/written.rs", at(9_000));
     write(&build.join("cargo-home/file"), "mine", at(9_000));
-    let now = index(&[
-        ("a/same.rs", "1"),
-        ("a/changed.rs", "4"),
-        ("b/written.rs", "3"),
-    ]);
+    let now = read(
+        &next,
+        &[
+            ("a/same.rs", "1"),
+            ("a/changed.rs", "4"),
+            ("b/written.rs", "3"),
+        ],
+    );
     let note = landed.fill(&next, &now, copy, at(10_000), &cancel).unwrap();
     assert!(
         note.starts_with("Rust seed of main bbbbbbbbbbbb: "),
@@ -212,7 +223,7 @@ fn an_old_change_in_a_checkout_that_is_used_again_is_newer_than_the_seed() {
         set_modified(&src.join(dir), at(500)).unwrap();
     }
     assert!(is_fresh(build).unwrap());
-    let sources = index(&[("a.rs", "2"), ("sub/new.rs", "3")]);
+    let sources = read(&ws, &[("a.rs", "2"), ("sub/new.rs", "3")]);
     seed.fill(&ws, &sources, copy, at(10_000), &Cancel::default())
         .unwrap();
     assert_eq!(modified(&build.join("target/one")), at(2_000));
@@ -251,13 +262,74 @@ fn a_blob_that_the_checkout_holds_with_other_bytes_is_no_unchanged_source() {
         ("sub/filter.txt", "3", "new"),
         ("sub/same.txt", "4", "same"),
     ];
-    let sources = index(&checked_out(src, &now, at(500)));
+    let sources = read(&ws, &checked_out(src, &now, at(500)));
     seed.fill(&ws, &sources, copy, at(10_000), &Cancel::default())
         .unwrap();
     for (path, _, text) in &now[..3] {
         assert_eq!(modified(&src.join(path)), at(10_000), "{path} {text}");
     }
     assert_eq!(modified(&src.join("sub/same.txt")), at(1_000));
+}
+
+/// hgl-ai#8509: a checkout that is used again can hold another thing than its index says.
+#[test]
+fn only_what_the_index_names_is_read_and_within_its_bounds() {
+    let disk = tempfile::tempdir().unwrap();
+    let work = disk.path().canonicalize().unwrap();
+    let ws = tree_workspace(&work, "demo#1");
+    let src = Path::new(&ws.src);
+    write(&work.join("outside/a.rs"), "a", at(1));
+    write(&src.join("sub/a.rs"), "a", at(1));
+    write(&src.join("b.rs"), "b", at(1));
+    let link = |to: &str, name: &str| std::os::unix::fs::symlink(to, src.join(name)).unwrap();
+    link("b.rs", "link.rs");
+    link("b.rs", "was-a-file.rs");
+    link("../../outside", "away");
+    let rows = [
+        "100644 1 0\tsub/a.rs",
+        "100644 2 0\tb.rs",
+        "120000 3 0\tlink.rs",
+        "100644 4 0\twas-a-file.rs",
+        "100644 1 0\taway/a.rs",
+    ];
+    let mut sources = listed(&rows.join("\0")).unwrap();
+    // A link by the index, and a directory in the checkout.
+    sources.get_mut("sub").unwrap().id = "120000 5 0".into();
+    let cancel = Cancel::default();
+    read_bytes(src, &mut sources, 2, &cancel).unwrap();
+    let digest = |text: &str| hex::encode(Sha256::digest(text));
+    for (path, bytes) in [
+        ("", DIRECTORY.to_owned()),
+        ("sub/a.rs", digest("a")),
+        ("b.rs", digest("b")),
+        ("link.rs", LINK.into()),
+        ("was-a-file.rs", String::new()),
+        ("away", String::new()),
+        ("away/a.rs", String::new()),
+        ("sub", String::new()),
+    ] {
+        assert_eq!(sources[path].bytes, bytes, "{path}");
+    }
+
+    // A seed from before the digests, or of an entry that could not be read.
+    let mut old = sources.clone();
+    old.values_mut().for_each(|source| source.bytes.clear());
+    for (path, same) in [
+        ("", true),
+        ("link.rs", true),
+        ("b.rs", false),
+        ("was-a-file.rs", false),
+        ("sub", false),
+    ] {
+        assert_eq!(unchanged(&old[path], &sources[path]), same, "{path}");
+    }
+    assert!(unchanged(&sources["b.rs"], &sources["b.rs"]));
+
+    let error = read_bytes(src, &mut sources, 1, &cancel).unwrap_err();
+    assert!(error.to_string().contains("too large"), "{error}");
+    cancel.cancel();
+    let error = read_bytes(src, &mut sources, 2, &cancel).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
 }
 
 /// hgl-ai#8279: after a correction of the clock the output of main can be newer than a change.
@@ -274,7 +346,7 @@ fn a_seed_with_an_output_that_is_not_older_than_now_is_not_taken() {
     // The output is of 2000. Without a change yet, the task's next one would be hidden.
     for (now, taken) in [(1_999, false), (2_000, false), (2_001, true)] {
         for blob in ["2", "1"] {
-            let sources = index(&[("a.rs", blob)]);
+            let sources = read(&ws, &[("a.rs", blob)]);
             let filled = seed.fill(&ws, &sources, copy, at(now), &Cancel::default());
             assert_eq!(filled.is_ok(), taken, "{now} {blob}: {filled:?}");
             if taken {
@@ -421,7 +493,7 @@ fn a_seed_that_cannot_be_taken_whole_leaves_the_build_folder_as_it_was() {
 
     let next = tree_workspace(&work, "demo#2");
     write(&Path::new(&next.src).join("a.rs"), "a", at(9_000));
-    let sources = index(&[("a.rs", "1")]);
+    let sources = read(&next, &[("a.rs", "1")]);
     let half: CloneFile = |from, to| {
         if from.metadata()?.modified()? == at(2_000) && from.metadata()?.len() == 1 {
             let mut text = String::new();
