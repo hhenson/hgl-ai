@@ -308,6 +308,10 @@ impl<'a> Schedule<'a> {
             return;
         }
         Collect::fill_ordered(&self.findings, &mut self.summary);
+        if ctx.opts.main.is_some() {
+            // A fixed main is tested in full: only what needs such a step is left out.
+            return;
+        }
         self.stopped_by_failure = true;
         for index in 0..self.slots.len() {
             if self.slots[index].summary.is_none() {

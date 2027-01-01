@@ -26,6 +26,27 @@ impl Worker {
         }
     }
 
+    /// A saved verdict that contradicts its handoff is not published as one.
+    pub(super) async fn recover_main(&self, h: &dyn Hub, r: &Value) -> Result<()> {
+        if !plan::fixed::is(r) || !judged(r) || r["published"] == true || r["sent_verdict"] == true
+        {
+            return Ok(());
+        }
+        let Err(why) = plan::fixed::check_run(r) else {
+            return Ok(());
+        };
+        amend(h, field(r, "id")?, |now| {
+            let own = self.current(now) && judged(now);
+            let owed = own && now["published"] != true && now["sent_verdict"] != true;
+            if owed {
+                not_run(now, &why.to_string(), None);
+            }
+            Ok(owed)
+        })
+        .await
+        .map(drop)
+    }
+
     /// The event alone starts nothing: the builder's record has to hand over this run.
     async fn check_handoff(&self, h: &dyn Hub, r: &Value) -> Result<()> {
         let name = format!("{}{}", lane::BUILDS, field(r, "build")?);

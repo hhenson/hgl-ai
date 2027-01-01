@@ -140,6 +140,10 @@ fn check_rows(r: &Value) -> Result<()> {
     let none = Vec::new();
     let steps = r["steps"].as_array().unwrap_or(&none);
     let passed = r["status"] == "pass";
+    ensure!(
+        (r["status"] == "skipped") != plan.iter().any(Row::planned),
+        "a main run is skipped exactly where its plan runs no step"
+    );
     let fits = |(step, row): (&Value, &Row)| {
         let status = step["status"].as_str();
         step["name"] == row.name.as_str()
@@ -204,9 +208,10 @@ pub(crate) fn settle(r: &mut Value, s: &Summary) -> Result<()> {
     check_rows(r)?;
     let (mut passed, mut failed, mut skipped, mut unreported) = (0, 0, 0, 0);
     for step in &s.steps {
+        // A row can fail before its command started, and then it ran nothing.
         let executed = match step.status {
-            StepStatus::Pass | StepStatus::Fail => true,
-            StepStatus::Stopped => step.start_offset_ms.is_some(),
+            StepStatus::Pass => true,
+            StepStatus::Fail | StepStatus::Stopped => step.start_offset_ms.is_some(),
             _ => false,
         };
         match step.tests {

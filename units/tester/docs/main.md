@@ -12,11 +12,14 @@ The create of `doc.tester.run.RUN` under the reserved ID is the claim.
 An event that is published again, or read by another host, finds that run.
 `test again`, `test override fresh`, a direct request and named programs are refused for a main build: another run needs a new main build.
 `test override end RUN` works.
+A run that still waits can move to another tester if its own is lost.
+One that had started ends as not run: its steps never run a second time.
 
 ## Behind other work
 
 A main run waits for a place behind every gate, Ready and other run of the host, also behind a Ready whose recipe is still read.
-Its steps wait for memory behind those of all other runs, and hold none of them up.
+Its steps wait for memory behind those of all other runs, also small ones, and hold none of them up.
+The same holds between the two testers of a handover.
 What already runs is not stopped for them.
 
 ## The plan
@@ -24,7 +27,8 @@ What already runs is not stopped for them.
 The plan has a row for each step of the packed `tests.toml`, in order, also for a step of another platform or trigger.
 The tester works out again which steps main selects on this platform.
 A difference from the plan ends the run as not run.
-Every planned step runs, also after another one failed, whatever `after_failure` says.
+An empty plan needs a `tests.toml` of this unit without a step, or a pack without that file.
+Every planned step runs, also after another one failed or could not start, whatever `after_failure` says.
 A step that needs one left out is not run, and then the run has no pass.
 Nothing that another run left is reused ([Reusing test output](../README.md#reusing-test-output-on-one-host)).
 

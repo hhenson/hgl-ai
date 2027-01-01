@@ -84,6 +84,11 @@ fn step(name: &str, status: StepStatus, tests: Option<(u64, u64, u64)>) -> StepS
     row
 }
 
+fn started(mut row: StepSummary) -> StepSummary {
+    row.start_offset_ms = Some(1);
+    row
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_reserved_run_is_claimed_once_by_all_testers_and_publications() {
     let mut two = Two::new();
@@ -236,6 +241,21 @@ async fn each_verdict_has_the_totals_of_its_steps_and_is_followed_by_the_end() {
             false,
             Some("failed: unit"),
         ),
+        run(
+            BuildStatus::Fail,
+            vec![started(step("unit", Fail, None))],
+            json!({"passed":0,"failed":0,"skipped":0,"unreported_steps":1}),
+            false,
+            Some("failed: unit"),
+        ),
+        // Its command could not start, so it ran nothing.
+        run(
+            BuildStatus::Fail,
+            vec![step("unit", Fail, None)],
+            json!({"passed":0,"failed":0,"skipped":0,"unreported_steps":0}),
+            false,
+            Some("failed: unit"),
+        ),
     ];
     for (status, mut steps, tests, passed, reason) in cases {
         let mut two = Two::new();
@@ -320,6 +340,132 @@ async fn an_empty_plan_ends_as_skipped() {
     let told = told(&mut two);
     assert_eq!(told[1]["body"]["status"], "skipped");
     assert_eq!(told[2]["body"]["passed"], false);
+}
+
+/// What an empty plan makes of the packed `recipe`.
+async fn empty_plan_of(recipe: &str) -> Value {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut two = Two::new();
+    let (h, t) = two.tester("test-a", linux(), &[]);
+    let mut pair = handoff(&two);
+    both(&mut pair, |b| {
+        b["handoff"]["test_plan"] = json!([]);
+        b["steps"][0]["artifacts"] = json!(["artifacts/pack/tests.toml"]);
+    });
+    save(&two, &pair.0).await;
+    take(&h, &t, &pair.1).await;
+    let builder = two.p.connect("builder");
+    let mut requests = builder.requests("builder").await.unwrap();
+    let (cancel, begun) = (Cancel::default(), AtomicBool::new(false));
+    let job = t.jobs.run_job(h.clone(), RUN, &cancel, &begun);
+    let answer = async {
+        let d = requests.next().await.unwrap().unwrap();
+        let m = d.message.as_ref().unwrap();
+        let value = json!({"size":recipe.len(),"mode":0o644,"data":STANDARD.encode(recipe)});
+        let reply = Reply::value(value).body(&m.env.id);
+        builder.answer(m, reply).await.unwrap();
+        d.ack().await.unwrap();
+    };
+    let (done, ()) = tokio::join!(job, answer);
+    if let Err(why) = done {
+        t.jobs.finish(h.as_ref(), RUN, &Err(why)).await.unwrap();
+    }
+    let r = saved(&h).await;
+    check_record(&mut two, &r);
+    told(&mut two);
+    r
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_plan_needs_a_recipe_of_its_own_unit_that_has_no_step() {
+    for good in ["repo='demo'\nunit='cli'\n", "repo='demo'\nstep=[]\n"] {
+        let r = empty_plan_of(good).await;
+        assert_eq!(r["status"], "skipped", "{good}");
+        assert!(r["recipe_rev"].is_u64());
+    }
+    for bad in [
+        "repo='other'\nunit='cli'\n",
+        "repo='demo'\nunit='kit'\n",
+        "unit='cli'\n",
+        "repo='demo'\nstep='unit'\n",
+        "repo='demo'\n[step]\nname='unit'\n",
+        "repo='demo'\n[[step]]\nname='unit'\nrun='unit'\n",
+    ] {
+        assert_eq!(empty_plan_of(bad).await["status"], "not-run", "{bad}");
+    }
+}
+
+/// A queued claim can move. One that a lost tester had started ends, and its steps do not
+/// run again.
+#[tokio::test(start_paused = true)]
+async fn a_started_run_of_a_lost_tester_is_never_run_again() {
+    for state in ["queued", "running"] {
+        let mut two = Two::new();
+        let (a, first) = two.tester("test-a", linux(), &[]);
+        let (b, second) = two.tester("test-b", linux(), &[]);
+        let mut pair = handoff(&two);
+        both(&mut pair, |b| b["handoff"]["test_plan"] = json!([]));
+        save(&two, &pair.0).await;
+        take(&a, &first, &pair.1).await;
+        let moved = amend(a.as_ref(), RUN, |r| {
+            r["claims"] = json!([{"host":"test-a","state":state}]);
+            r["host"] = "test-b".into();
+            Ok(true)
+        })
+        .await
+        .unwrap();
+        let worker = second.jobs.for_run(&moved.value);
+        let (cancel, begun) = (Cancel::default(), AtomicBool::new(false));
+        let done = worker.run_job(b.clone(), RUN, &cancel, &begun).await;
+        assert_eq!(begun.load(Ordering::Relaxed), state == "queued");
+        if let Err(why) = done {
+            worker.finish(b.as_ref(), RUN, &Err(why)).await.unwrap();
+        }
+        let r = saved(&b).await;
+        check_record(&mut two, &r);
+        let expected = if state == "queued" {
+            "skipped"
+        } else {
+            "not-run"
+        };
+        assert_eq!(r["status"], expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_saved_verdict_that_contradicts_its_plan_is_not_published() {
+    let skip = |name: &str, why: &str| json!({"name":name,"status":"skipped","reason":why});
+    let night = || skip("nightly", "requires nightly trigger");
+    for (status, empty, steps) in [
+        ("skipped", false, json!([skip("unit", "left out"), night()])),
+        ("pass", true, json!([])),
+        ("fail", true, json!([])),
+    ] {
+        let mut two = Two::new();
+        let (h, t) = two.tester("test-a", linux(), &[]);
+        let mut pair = handoff(&two);
+        if empty {
+            both(&mut pair, |b| b["handoff"]["test_plan"] = json!([]));
+        }
+        save(&two, &pair.0).await;
+        take(&h, &t, &pair.1).await;
+        amend(h.as_ref(), RUN, |r| {
+            r["status"] = status.into();
+            r["steps"] = steps.clone();
+            r["reason"] = "saved".into();
+            r["recipe_rev"] = 3.into();
+            r["tests"] = json!({"passed":0,"failed":0,"skipped":0,"unreported_steps":0});
+            Ok(true)
+        })
+        .await
+        .unwrap();
+        assert!(crate::asker::of(&saved(&h).await).is_err(), "{status}");
+        t.jobs.recover(h.as_ref(), RUN).await.unwrap();
+        let r = saved(&h).await;
+        check_record(&mut two, &r);
+        assert_eq!(r["status"], "not-run", "{status}");
+        assert_eq!(kinds(&told(&mut two)), ["evt.tester.not_run"]);
+    }
 }
 
 #[tokio::test(start_paused = true)]

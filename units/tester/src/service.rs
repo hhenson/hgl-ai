@@ -1038,6 +1038,7 @@ impl Worker {
             {
                 self.recover_kept(h, &r).await?;
             }
+            self.recover_main(h, &r).await?;
             self.complete(h, id).await
         }
     }
@@ -1479,12 +1480,12 @@ impl Worker {
         {
             return Ok(());
         }
-        // A peer's claim transfer fences its writes. Never execute a kept
-        // handoff again if any previous owner could have started it.
+        // A peer's claim transfer fences its writes. Never execute a kept handoff or a
+        // fixed main again if any previous owner could have started it.
         if d.value["claims"]
             .as_array()
             .is_some_and(|claims| claims.iter().any(|c| c["state"] == "running"))
-            && kept::handed(h.as_ref(), &d.value).await?
+            && (plan::fixed::is(&d.value) || kept::handed(h.as_ref(), &d.value).await?)
         {
             bail!("tester restarted");
         }

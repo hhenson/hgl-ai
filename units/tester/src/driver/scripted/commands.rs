@@ -30,6 +30,28 @@ fn run<const WIDTH: usize>(build: &Build, cancel: &Cancel) -> (Summary, Vec<Stri
 }
 
 #[test]
+fn a_fixed_main_runs_every_step_that_does_not_need_the_refused_one() {
+    use StepStatus::{Fail, Pass, Skipped};
+    let steps: [(&str, &[&str]); 3] = [("bad", &[]), ("after", &["bad"]), ("other", &[])];
+    let mut build = build(&steps, &["bad"]);
+    let rows: Vec<_> = steps
+        .iter()
+        .map(|(name, _)| serde_json::json!({"name":name,"status":"planned"}))
+        .collect();
+    build.opts.main = Some(serde_json::from_value(rows.into()).unwrap());
+    for (s, ran) in [
+        run::<1>(&build, &Cancel::default()),
+        run::<3>(&build, &Cancel::default()),
+    ] {
+        assert_eq!(ran, ["other"]);
+        assert_eq!(s.status, BuildStatus::Fail);
+        assert_eq!(statuses(&s), [Fail, Skipped, Pass]);
+        assert_eq!(s.steps[0].reason.as_deref(), Some(WHY));
+        assert!(s.steps[1].reason.is_some());
+    }
+}
+
+#[test]
 fn a_command_that_cannot_start_fails_the_run_before_any_step_starts() {
     use StepStatus::{Fail, NotRun};
     let build = build(

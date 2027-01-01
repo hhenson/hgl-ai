@@ -1293,13 +1293,9 @@ impl Lane {
             let mut revision = None;
             if offers_recipe(b) {
                 let (text, ..) = self.read_tests(h, b, false, false).await?;
-                // `Recipe` refuses a file without steps.
-                let recipe: toml::Table = toml::from_str(std::str::from_utf8(&text)?)?;
-                let steps = recipe.get("step").and_then(toml::Value::as_array);
-                ensure!(
-                    steps.is_none_or(Vec::is_empty),
-                    "the handoff's test plan has none of the steps of tests.toml"
-                );
+                let recipe = Recipe::parse_empty(std::str::from_utf8(&text)?)
+                    .context("the handoff has no test step, and tests.toml does not say so")?;
+                check_run_recipe(&recipe, r)?;
                 revision = Some(digest(&text));
             }
             return Ok(ReleaseRecipe::Empty(Vec::new(), revision));
