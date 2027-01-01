@@ -246,6 +246,8 @@ async fn scan_session(leader: HeldLeader, budget: std::time::Duration) -> std::i
 pub(super) struct Sessions {
     leaders: Mutex<BTreeMap<String, HeldLeader>>,
     follows: Mutex<Option<tokio::sync::watch::Sender<()>>>,
+    /// What a test plays for each command, a turn's too.
+    played: std::sync::OnceLock<PlayedCommand>,
 }
 
 impl Default for Sessions {
@@ -253,11 +255,20 @@ impl Default for Sessions {
         Self {
             leaders: Mutex::default(),
             follows: Mutex::new(Some(tokio::sync::watch::Sender::new(()))),
+            played: Default::default(),
         }
     }
 }
 
 impl Sessions {
+    pub(super) fn play(&self, played: PlayedCommand) {
+        let _ = self.played.set(played);
+    }
+
+    pub(super) fn played(&self) -> Option<&PlayedCommand> {
+        self.played.get()
+    }
+
     // Register before spawn. Shutdown seals registration under the same
     // mutex, including for scans still being cancelled by the seat loop.
     pub(super) fn register(&self) -> Result<tokio::sync::watch::Receiver<()>> {
@@ -376,6 +387,10 @@ pub(super) async fn request_json(
     failure: &str,
     tree: Option<Arc<FileLock>>,
 ) -> Result<Value> {
+    if let Some(played) = bus.bound.sessions.played() {
+        let said = played(args[0], request).context(NotStarted)?;
+        return said.into_iter().next_back().context("no result");
+    }
     let file = tempfile::NamedTempFile::new().context(NotStarted)?;
     serde_json::to_writer(file.as_file(), request).context(NotStarted)?;
     let clock = bus.hub.clock();

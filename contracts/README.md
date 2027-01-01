@@ -1188,9 +1188,11 @@ v9 replaces v7 and v8, which no unit writes. The notifier reads v8 (hgl-ai#8100)
 refers to v7, so both stay until no reader names v8.
 
 1. State and the notifier read v9 beside v2, v4 and v6 (hgl-ai#8452): four versions, by the
-   exception in [when a version goes](#when-a-version-goes). One that reads v7 or
-   v8 takes v9 in its place, in the same landing: the watcher provides v2, v4 and v6 alone,
-   so the hub holds neither. The next change of the contracts then deletes v7 and v8.
+   exception in [when a version goes](#when-a-version-goes). A reader takes v9 only once no
+   other unit names v7 or v8, and drops its own in the same landing. Until then it only drops
+   them. That loses nothing: the watcher provides v2, v4 and v6 alone, so the hub holds
+   neither. So today the notifier goes first, with v9 in place of v8, and state adds v9 after
+   it. The next change of the contracts then deletes v7 and v8.
 2. With its first `train_held` or `bucket_size` the watcher writes v9 for every kind, and
    v2, v4 and v6 no more. It keeps those in `provides` while a reader consumes them, since
    deploy holds its roll else.
