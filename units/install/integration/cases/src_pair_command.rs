@@ -2,6 +2,7 @@
 #[cfg(all(test, feature = "integration"))]
 mod fixtures {
     use super::*;
+    use crate::test_dirs::{linux_host_dirs, private_dir};
     use hgl_ai_kit::testing::hub_process::OwnedDir;
     use std::os::unix::fs::PermissionsExt;
 
@@ -24,16 +25,11 @@ mod fixtures {
     #[test]
     fn a_launcher_starts_the_program_that_is_in_its_place_at_each_call() -> Result<()> {
         let dir = OwnedDir::new("repo#1 it's a place")?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
         let top = dir.path().canonicalize()?;
         let home = top.join("svc");
-        let base = home.join(".local/share/hgl-v3");
-        for sub in ["bin", "logins", "bridge", "nats"] {
-            fs::create_dir_all(base.join(sub))?;
-        }
-        for sub in ["", "bin", "logins", "bridge", "nats"] {
-            fs::set_permissions(base.join(sub), fs::Permissions::from_mode(0o700))?;
-        }
-        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+        private_dir(&home)?;
+        linux_host_dirs(&home)?;
         let host = Host::open_at(home, false)?;
         for name in ["tree", "cli"] {
             let program = top.join(name);

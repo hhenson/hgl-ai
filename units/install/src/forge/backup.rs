@@ -454,6 +454,22 @@ fn rename(from: &Path, to: &Path) -> Result<()> {
 /// Move a checked stage into the destination. What it takes the place of goes to a
 /// directory beside it, which is returned. A move that fails undoes those before it.
 fn place(stage: &Path, dst: &Path) -> Result<Option<PathBuf>> {
+    // With the server stopped, the destination lock excludes new holders.
+    // Never replace the very store that records an interrupted operation.
+    ensure!(
+        !present(&dst.join("nats.pid"))?,
+        "stop the hub before restore"
+    );
+    let streams = dst.join("store/jetstream/HUB/streams");
+    if present(&streams)? {
+        for entry in fs::read_dir(streams)? {
+            let name = entry?.file_name();
+            ensure!(
+                !name.as_encoded_bytes().starts_with(b"MAINT_doc_"),
+                "recover bucket maintenance before restore: {name:?}"
+            );
+        }
+    }
     // The manifest leaves first and comes last. A journal of the old database
     // must not meet the new one.
     const OLD: [&str; 10] = [

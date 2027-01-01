@@ -1,0 +1,16 @@
+{
+  "lander": {
+    "figures": {"trains": 2},
+    "batch": {"demo": 4, "tools": 8},
+    "hold_labels": {"tools": []},
+    "write_version_five": {"tools": true}
+  },
+  "coordinator": {"review_search_limit": 50000},
+  "notifier": {"gate_speed": []},
+  "bridge": {"usage_every_s": {"host-a": 600}},
+  "seat_claude": {
+    "usage_timeout": {"host-a": 120},
+    "renew_before": {"host-a": 1020}
+  },
+  "deploy": {"limits": {"exit_poll_milliseconds": 1000}}
+}

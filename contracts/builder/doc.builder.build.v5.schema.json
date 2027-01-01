@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. Persisted main build at doc.builder.build.<id>. Keep the authenticated original ask through placement and restart. Write terminal state before publishing its outcome.",
+  "type": "object",
+  "properties": {
+    "asked": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "env": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "req.builder.run"
+                },
+                "v": {
+                  "const": 4
+                },
+                "sender": {
+                  "const": "operator"
+                }
+              },
+              "$ref": "main-envelope.v1.schema.json",
+              "required": [
+                "reply",
+                "until"
+              ]
+            },
+            "body": {
+              "$ref": "req.builder.run.v4.schema.json"
+            }
+          },
+          "required": [
+            "env",
+            "body"
+          ]
+        }
+      },
+      "required": [
+        "request"
+      ]
+    }
+  },
+  "required": [
+    "asked"
+  ],
+  "oneOf": [
+    {
+      "$ref": "main-build.v1.schema.json",
+      "properties": {
+        "status": {
+          "enum": [
+            "queued",
+            "paused",
+            "running"
+          ]
+        },
+        "handoff": {
+          "enum": []
+        }
+      },
+      "required": [
+        "status"
+      ]
+    },
+    {
+      "$ref": "evt.builder.built.v5.schema.json"
+    },
+    {
+      "$ref": "evt.builder.not_run.v2.schema.json"
+    }
+  ]
+}

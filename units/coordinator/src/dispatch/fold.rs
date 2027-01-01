@@ -298,10 +298,11 @@ impl Handling<'_> {
         m: &Message,
         fact: Fact,
     ) -> Result<Result<Found, &'static str>> {
-        // Keep no copy of a refusal's text that is not masked and cut.
+        // Keep the row summaries bounded. Architect feedback has its own masked archive.
         let fact = match fact {
             Fact::Refusal(r) => Fact::Refusal(r.bound(self.tuning.get().lander_text_bytes)),
-            Fact::Withheld(task, said) => {
+            Fact::Withheld(task, mut said) => {
+                said.retain(hub, m).await?;
                 let kept = said.bound(self.tuning.get().round_evidence_bytes);
                 Fact::Withheld(task, Box::new(kept))
             }

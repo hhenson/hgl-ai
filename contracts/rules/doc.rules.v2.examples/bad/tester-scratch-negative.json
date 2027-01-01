@@ -1,0 +1,7 @@
+{
+  "tester": {
+    "scratch_memory_gib": {
+      "test-a": -1
+    }
+  }
+}

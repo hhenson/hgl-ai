@@ -1005,6 +1005,49 @@ async fn a_build_outlives_the_progress_that_the_hub_does_not_take() {
     );
 }
 
+async fn save_result_with_final_progress(site: &Site) -> Value {
+    let mut row = record(FIRST, "pass");
+    row["notify"] = "seat-a".into();
+    row["purpose"] = "iterate".into();
+    row["final_progress"] = json!({
+        "work":{"kind":"build","id":FIRST},
+        "platform":"linux-x86_64",
+        "fields":[{"name":"steps","value":1,"total":1}]
+    });
+    site.h.doc_create(&key(FIRST), row.clone()).await.unwrap();
+    row
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_final_progress_leaves_the_result_and_note_deliverable() {
+    let site = Site::new("").await;
+    let row = save_result_with_final_progress(&site).await;
+    let held = site.memory.gate("publish:evt.builder.progress");
+    publish(site.h.as_ref(), &row, &site.worker.lane)
+        .now_or_never()
+        .expect("result delivery waited for progress")
+        .unwrap();
+    assert!(held.reached().now_or_never().is_some());
+    let ended = site.saved(FIRST).await;
+    assert_eq!(ended["published"], true);
+    assert_eq!(ended["final_progress"], row["final_progress"]);
+    let stored = site.memory.stored();
+    let subjects: Vec<_> = stored.iter().map(|m| m.subject.as_str()).collect();
+    assert_eq!(subjects, [BUILT, "note.seat-a"]);
+
+    held.open();
+    site.worker
+        .retry_published_progress(site.h.as_ref(), &mut String::new())
+        .await
+        .unwrap();
+    let events = site.memory.stored();
+    assert_eq!(events.len(), 3);
+    let progress = events[2].decode().unwrap();
+    assert_eq!(progress.env.id, format!("progress-final-{FIRST}"));
+    assert_eq!(progress.body, row["final_progress"]);
+    assert!(site.saved(FIRST).await.get("final_progress").is_none());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_progress_rejection_leaves_the_result_and_note_deliverable() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
@@ -1015,16 +1058,7 @@ async fn a_progress_rejection_leaves_the_result_and_note_deliverable() {
             Fault::No
         }
     });
-    let mut row = record(FIRST, "pass");
-    row["notify"] = "seat-a".into();
-    row["purpose"] = "iterate".into();
-    let fields = json!({"name":"steps","value":1,"total":1});
-    row["final_progress"] = json!({
-        "work":{"kind":"build","id":FIRST},
-        "platform":"linux-x86_64",
-        "fields":[fields]
-    });
-    site.h.doc_create(&key(FIRST), row).await.unwrap();
+    let row = save_result_with_final_progress(&site).await;
     site.worker.reconcile_runs(h).await.unwrap();
 
     let ended = site.saved(FIRST).await;
@@ -1070,7 +1104,7 @@ async fn a_progress_rejection_leaves_the_result_and_note_deliverable() {
         .filter(|m| m.env.id == format!("progress-final-{FIRST}"))
         .collect();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].body["fields"][0], fields);
+    assert_eq!(events[0].body, row["final_progress"]);
     assert!(site.saved(FIRST).await.get("final_progress").is_none());
 }
 
@@ -3170,7 +3204,9 @@ async fn a_restart_keeps_the_last_good_figures_and_shows_its_own_alone() {
         next.shows.send_replace(Some(epoch));
         let row = follow(&next).await;
         assert_eq!(row["owner"], epoch);
-        assert_eq!(row["in_force"]["figures"], figures);
+        for (name, value) in figures.as_object().unwrap() {
+            assert_eq!(&row["in_force"]["figures"][name], value);
+        }
         assert_eq!(row["in_force"]["rules_revision"], good.0);
         assert_eq!(row["refused"]["rules_revision"], bad.0, "{row}");
         starts.push(next);
@@ -3198,6 +3234,71 @@ async fn a_restart_keeps_the_last_good_figures_and_shows_its_own_alone() {
     let row = follow(&next).await;
     assert_eq!(row["in_force"]["figures"]["step_backfill_seconds"], 120);
     assert_eq!(row["in_force"]["set"], json!({}));
+}
+
+#[tokio::test(start_paused = true)]
+async fn operating_rules_change_and_reset_on_the_existing_watch() {
+    let site = Site::with("[[step]]\nname='lint'\nrun='true'\n", |_| {}).await;
+    let rules = site.memory.connect("rules");
+    let name = "doc.rules.rules";
+    let follow = site.worker.follow_resources(site.h.clone()).await;
+    let mut rows = site
+        .h
+        .doc_watch("doc.builder.resources.host-a")
+        .await
+        .unwrap();
+    let mut next = async || rows.next().await.unwrap().unwrap().value;
+    let defaults = next().await;
+    let lane = &site.worker.lane;
+    let default_waits = lane.cfg.waits.get();
+    let good = json!({"builder":{
+        "waits":{"host-a":{"kept_retry":45}},
+        "source_cache_bytes":{"host-a":0},
+        "cxx_history_rows":{"host-a":20},
+        "source":{"host-a":{"depth":8}},
+        "probe_ms":{"host-a":50},
+        "peer_slots":{"host-a":{"unconfigured":2}}
+    }});
+    let revision = rules.doc_create(name, good.clone()).await.unwrap();
+    let applied = next().await;
+    assert!(applied["refused"].is_null());
+    assert_eq!(applied["in_force"]["figures"]["source_cache_bytes"], 0);
+    assert_eq!(applied["in_force"]["figures"]["cxx_history_rows"], 20);
+    assert_eq!(applied["in_force"]["figures"]["source"]["depth"], 8);
+    assert_eq!(
+        lane.cfg.waits.get().kept_retry,
+        std::time::Duration::from_secs(45)
+    );
+    assert!(lane.operating.read().peer_slots.is_empty());
+    assert_eq!(lane.operating.read().probe_ms, Some(50));
+
+    let mut bad = good;
+    bad["builder"]["waits"]["host-a"]["kept_retry"] = json!(90);
+    bad["builder"]["probe_ms"]["host-a"] = json!(49);
+    let revision = rules.doc_update(name, bad, revision).await.unwrap();
+    let refused = next().await;
+    assert!(
+        refused["refused"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("probe_ms")
+    );
+    assert_eq!(refused["in_force"], applied["in_force"]);
+    assert_eq!(
+        lane.cfg.waits.get().kept_retry,
+        std::time::Duration::from_secs(45)
+    );
+
+    rules.doc_update(name, json!({}), revision).await.unwrap();
+    let reset = next().await;
+    assert!(reset["refused"].is_null());
+    assert_eq!(
+        reset["in_force"]["figures"],
+        defaults["in_force"]["figures"]
+    );
+    assert_eq!(lane.cfg.waits.get(), default_waits);
+    assert_eq!(lane.operating.read().probe_ms, None);
+    follow.abort();
 }
 
 /// hgl-ai#3897: also on a lane without a step pool, and for the next step that ends.

@@ -608,7 +608,7 @@ impl Acts {
             // perhaps more, the write below fails, and they are counted again.
             let there = hub.doc_get(ACTS).await?;
             self.catch_up(hub).await?;
-            let most = live.refresh().acts_cards as usize;
+            let most = live.effective(hub).await.acts_cards as usize;
             let (value, newest) = {
                 let threads = &self.held().threads;
                 let newest = threads.values().map(|t| t.newest).max();
@@ -638,7 +638,7 @@ impl Acts {
             let timer = async {
                 match again {
                     true => {
-                        let wait = live.refresh().act_wait();
+                        let wait = live.effective(hub).await.act_wait();
                         clock.until(clock.now() + wait).await;
                     }
                     false => std::future::pending().await,

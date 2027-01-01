@@ -624,7 +624,7 @@ impl Writers {
         Ok(true)
     }
 
-    // Git proves ancestry of the first start on main only at the lander.
+    // The lander proves which writer heads are on main.
     // Here every observed writer must be accounted for, up to this exact tip.
     pub fn chain(
         &self,
@@ -751,7 +751,7 @@ impl Writers {
                         && !wrote.is_empty()
                         && wrote.iter().all(|f| valid_family(f)) =>
                 {
-                    if carried.replace(start).is_some() {
+                    if carried.replace((start, start == end)).is_some() {
                         return Err("conflicting carried head".into());
                     }
                     writers.extend(wrote.iter().cloned());
@@ -824,7 +824,13 @@ impl Writers {
                 return Err("cyclic writer chain".into());
             }
         }
-        if links.is_empty() && carried.is_none_or(|h| h == cursor) {
+        // The lander checks that a stationary carried head off both lines is on main.
+        let carried_fits = |seen: &BTreeSet<&str>, detached_root| {
+            carried.is_none_or(|(h, stationary)| {
+                h == cursor || Some(h) == detached_root || stationary && !seen.contains(h)
+            })
+        };
+        if links.is_empty() && carried_fits(&seen, None) {
             return Ok(writers);
         }
 
@@ -838,9 +844,10 @@ impl Writers {
             if aside == Some(*tip) {
                 let mut end = *tip;
                 while let Some(start) = links.remove(end) {
+                    seen.insert(end);
                     end = start;
                 }
-                if links.is_empty() && carried.is_none_or(|h| h == cursor || h == end) {
+                if links.is_empty() && carried_fits(&seen, Some(end)) {
                     return Ok(writers);
                 }
             }
@@ -850,7 +857,7 @@ impl Writers {
         } else if !links.is_empty() {
             links.keys().copied().collect::<Vec<_>>().join(", ")
         } else {
-            carried.unwrap_or(cursor).into()
+            carried.map_or(cursor, |(h, _)| h).into()
         };
         Err(format!("gap in writer chain to {head}: {commits}"))
     }

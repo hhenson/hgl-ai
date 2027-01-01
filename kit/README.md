@@ -18,7 +18,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `ready` | Match platform alternatives and check the asking seat and notification target of a Ready build. |
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
-| `session` | Linux and macOS. Keep the child unreaped until `Session::cleanup` verifies its session empty. Dropping the guard also runs bounded cleanup. |
+| `session` | Linux and macOS. Keep the child unreaped until `Session::cleanup` verifies its session empty. Dropping the guard also runs bounded cleanup. On macOS use `Session::cleanup_unreaped` if the leader exited before pinning. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
 | `tuning` | `[bridge.tuning]` of the host file, for the bridge and install: the defaults, the rules and their constants. `Tuning::from_table` reads and checks it; an error names the key and no value. |
 | `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM. |
@@ -560,8 +560,25 @@ delivery that a unit retries in its own queue stays with that unit.
 
 After acknowledgement the memory hub purges only revisions older than `past`
 for that key, checking the bucket generation under the same lock. JetStream
-cannot bind a filtered purge to a bucket generation. The kit warns and leaves
-those revisions in place on JetStream (hgl-ai#7594).
+cannot bind a filtered purge to a bucket generation. Unit clients warn and
+leave those revisions for administrator maintenance (hgl-ai#7594).
+
+Enable `hub::nats::maintenance::BucketMaintenance` only when every replacement
+and restore of a document bucket uses the same protocol. With the hub admin
+context, call `acquire` for the unit before replacement and `finish` only
+after confirmation. A separate persistent stream `MAINT_doc_<unit>` holds
+the lock. Never expire it. After interruption, exclude the previous holder
+and drain outstanding operations before manually removing an abandoned lock.
+No unit needs a stream purge grant.
+
+For cleanup, acquire the same lock and call `reclaim` with the configured
+nonzero record budget. It releases the lock on success. Start each history
+with `None`, then pass back `Page::next` until it returns `None`. The first
+page fixes the last sequence to scan so new writes cannot prolong the pass.
+Start another pass to revisit pending acknowledgements and cover new writes.
+Only a settled consumer floor permits
+trimming before `past`. Only the coordinator's evidence part keys lose their
+`PURGE` markers, through the observed sequence (hgl-ai#7489).
 
 The one-call harness holds the unit to what its `unit.toml` consumes: it reads the events
 and documents named there, a note, and its own unit's names, and a read beyond that is
