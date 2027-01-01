@@ -179,8 +179,10 @@ individual tuning fields, `bind_seconds`, and each repository's
 `follow.enabled` and `follow.interval_seconds`. Removing a field restores
 the host value or the existing default. The host must supply a positive
 `bind_seconds` at startup. Follow defaults to disabled with a 600-second
-interval for repositories without local settings. Standalone command waits
-use the command's host settings. Not-run retries still use `stall_limits`
+interval for repositories without local settings. The commands `override` and
+`again` take their waits from the same section, over the host file of the place
+where they run. Where they cannot read the rules, they say so and use that
+file's values. Not-run retries still use `stall_limits`
 and their local fallback.
 
 The service health checks `tuning` and `operating-rules` show effective
@@ -192,6 +194,8 @@ rules read is in flight, concurrent work can use the last usable overlay.
 Seat repeats use the overlay already in memory. Handling a rules-change
 event refreshes that overlay before subsequent repeat filtering, so an
 identical statement can be skipped between publication and event handling.
+After a start each seat statement reads the rules until usable ones were read,
+and until then no repeat is skipped.
 
 Review stages and independence requirements come from review policy. Search
 exhaustion leaves the review unproved. Reply and evidence limits bound the
