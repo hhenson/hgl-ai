@@ -13,8 +13,6 @@ pub const KIND: &str = "evt.release.published";
 pub(crate) const MOST_BYTES: usize = 4000;
 /// Bytes of an address. A longer one is counted and not shown, since a part of it is none.
 pub(crate) const LINK_BYTES: usize = 1000;
-/// Of what was missing, of the checks set aside and of the links: how many are shown.
-const LISTED: usize = 10;
 /// Characters to which the parts are cut before any of them is left out.
 const LEAST_CHARS: usize = 100;
 
@@ -34,7 +32,7 @@ impl Limits {
         } else if self.headlines > 1 {
             self.headlines -= 1;
         } else if self.listed > 1 {
-            self.listed -= 1;
+            self.listed -= (self.listed / 16).max(1);
         } else {
             return false;
         }
@@ -47,7 +45,15 @@ pub fn message(msg: &Message, settings: &Settings) -> (String, String) {
     let mut limits = Limits {
         chars: settings.tuning.title_chars as usize,
         headlines: settings.tuning.release_headlines as usize,
-        listed: LISTED,
+        listed: (settings.tuning.release_listed as usize)
+            .min(MOST_BYTES)
+            .min(
+                ["missing", "set_aside", "links"]
+                    .into_iter()
+                    .map(|key| list(&msg.body[key]).len())
+                    .max()
+                    .unwrap_or_default(),
+            ),
     };
     loop {
         let (text, link) = within(&limits, msg, settings);
