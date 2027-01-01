@@ -243,7 +243,7 @@ impl Checkout {
                 Merged::No(why) => Some(prompt::Merge::Failed(base.to_owned(), why)),
                 _ => None,
             }
-        } else if j.takes_main() && self.trees.merging(&self.dir)?.is_none() {
+        } else if self.trees.merging(&self.dir)?.is_none() && j.takes_main(&self.trees.head()?) {
             let why = self.take_main(env, MergeFor::Start).await?;
             why.map(prompt::Merge::Without)
         } else {
