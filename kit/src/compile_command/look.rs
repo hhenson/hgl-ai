@@ -76,9 +76,7 @@ impl Seen {
         if is_data(program, arguments) {
             return Ok(());
         }
-        // The text shows a part of the program's name.
-        let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
-        if name.find('$').is_some_and(|at| at > 0) {
+        if is_partly_expanded(program) {
             return Err(Unreadable);
         }
         let shell = rows("shell").filter_map(|row| row.split_once(' '));
@@ -422,6 +420,17 @@ fn is_expanded(word: &str) -> bool {
     word.contains(['$', '*', '?', '[', '{', '}']) || word.starts_with('@')
 }
 
+/// Whether the text shows only a part of the program's name, as in `car$x` or `./pack.s[h]`.
+/// A name that starts with a variable is the mark's to vouch for.
+fn is_partly_expanded(program: &str) -> bool {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    if name.starts_with('$') || matches!(name, "[" | "[[") {
+        return false;
+    }
+    // The reader leaves `{}` for a block. It reads `{a,b}` as a block with `a,b`.
+    is_expanded(&name.replace("{}", "")) && !name.starts_with('@') || name.contains(',')
+}
+
 /// Whether the command runs tests. With `expanded`, whether it does for some value of the
 /// words that the shell expands.
 fn runs_tests(program: &str, arguments: &[String], expanded: bool) -> bool {
@@ -462,13 +471,11 @@ fn targets<'a>(program: &str, arguments: &'a [String]) -> impl Iterator<Item = &
 }
 
 /// Whether `action` is the program's subcommand. Options can precede it, and a word that
-/// the shell expands. With `expanded`, such a word can be a part of the action.
+/// the shell expands. With `expanded`, such a word can be any number of its words.
 fn has_action(arguments: &[String], action: &[&str], expanded: bool) -> bool {
     let mut value = false;
     for (at, word) in arguments.iter().enumerate() {
-        let rest = &arguments[at..];
-        let same = |(word, want): (&String, &&str)| word == want || expanded && is_expanded(word);
-        if rest.len() >= action.len() && rest.iter().zip(action).all(same) {
+        if starts_action(&arguments[at..], action, expanded) {
             return true;
         }
         if !(value || word.starts_with(['-', '+', '$'])) {
@@ -477,4 +484,34 @@ fn has_action(arguments: &[String], action: &[&str], expanded: bool) -> bool {
         value = !value && in_set("option-values", word);
     }
     action.is_empty()
+}
+
+fn starts_action(words: &[String], action: &[&str], expanded: bool) -> bool {
+    let [want, action @ ..] = action else {
+        return true;
+    };
+    let [word, words @ ..] = words else {
+        return false;
+    };
+    if expanded && is_expanded(word) {
+        return true;
+    }
+    if word == want {
+        return starts_action(words, action, expanded);
+    }
+    // `-m NAME` is also `-mNAME`, and `-Bm NAME` after other short options.
+    let short = want.strip_prefix('-').filter(|want| want.len() == 1);
+    let attached = short.and_then(|want| {
+        let options = word
+            .strip_prefix('-')
+            .filter(|word| !word.starts_with('-'))?;
+        Some(options.split_once(want)?.1)
+    });
+    match (attached, action) {
+        (Some(""), _) => starts_action(words, action, expanded),
+        (Some(name), [want, action @ ..]) => {
+            name == *want && starts_action(words, action, expanded)
+        }
+        _ => false,
+    }
 }

@@ -137,6 +137,8 @@ impl Reader<'_> {
                 }
                 '<' | '>' => self.redirect(c, &mut open)?,
                 '&' if self.text.peek() == Some(&'>') => open.end_word(),
+                // No block is open, so the word is a pattern of `case`, such as `*)`.
+                ')' if open.call.words.is_empty() => open = Open::default(),
                 ';' | '|' | '&' | '\n' | ')' | '}' => self.finish(&mut open),
                 _ => open.push(c),
             }
@@ -330,6 +332,10 @@ mod tests {
             ("a <(b) c", &["b", "a $() c"]),
             ("a <<< 'b c'", &["a"]),
             ("case a in b) c;; esac", &["case a in b", "c", "esac"]),
+            (
+                "case a in b) c;; *) d;; esac",
+                &["case a in b", "c", "d", "esac"],
+            ),
             ("C:\\bin\\a.exe", &["C:\\bin\\a.exe"]),
         ] {
             let read: Vec<_> = words(text).iter().map(|call| call.join(" ")).collect();
