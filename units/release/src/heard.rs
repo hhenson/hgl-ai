@@ -8,6 +8,8 @@ use hgl_ai_kit::{Hub, HubError, Message, hub::Revision, key_token};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::sources::wrong;
+
 const PREFIX: &str = "doc.release.heard.";
 
 /// What one event says, as far as it can matter to a release.
@@ -55,16 +57,18 @@ impl Said {
     }
 }
 
-/// One that cannot be read has nothing that counts: the forge's own list still says which
-/// blockers are open.
+/// One that cannot be read is an error, and stays as it is: an issue that was closed since is in
+/// no list of the forge, so nobody could say what was lost with it.
 async fn read(hub: &dyn Hub, key: &str) -> Result<(Heard, Option<Revision>)> {
     let Some(doc) = hub.doc_get(key).await? else {
         return Ok((Heard::default(), None));
     };
-    let heard = serde_json::from_value(doc.value).unwrap_or_else(|_| {
-        tracing::warn!(%key, "it cannot be read, so nothing in it counts");
-        Heard::default()
-    });
+    let heard = serde_json::from_value(doc.value).map_err(|_| {
+        wrong(format!(
+            "{key}, what the forge said of issues, cannot be read. The start of a new run takes \
+             it away"
+        ))
+    })?;
     Ok((heard, Some(doc.revision)))
 }
 
@@ -94,6 +98,19 @@ pub async fn keep(hub: &dyn Hub, repo: &str, said: &Said) -> Result<()> {
 /// All that is there, in the order of the events.
 pub async fn all(hub: &dyn Hub, repo: &str) -> Result<Vec<Said>> {
     Ok(read(hub, &key(repo)?).await?.0.said)
+}
+
+/// Take away a document that cannot be read, before a new run: that one begins with the forge's
+/// own list.
+pub async fn clear(hub: &dyn Hub, repo: &str) -> Result<()> {
+    let key = key(repo)?;
+    if let Some(doc) = hub.doc_get(&key).await?
+        && serde_json::from_value::<Heard>(doc.value).is_err()
+    {
+        tracing::warn!(%key, "it cannot be read, and is taken away");
+        hub.doc_delete(&key, doc.revision).await?;
+    }
+    Ok(())
 }
 
 /// Take away what a look has taken. What came meanwhile stays.

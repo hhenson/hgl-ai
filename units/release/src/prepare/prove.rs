@@ -71,6 +71,15 @@ pub(super) struct Landed {
     head: Option<String>,
 }
 
+/// What the events of issues are folded into, as it was before they were read.
+struct Before {
+    history: waits::HeldIssues,
+    /// The open run and what it waits for.
+    waiting: Option<(Run, waits::Held)>,
+    /// Why the run or its waits cannot be read.
+    unread: Option<anyhow::Error>,
+}
+
 /// The open issues with a label that can make a blocker.
 #[derive(Default)]
 pub(super) struct Open {
@@ -1097,7 +1106,13 @@ impl Preparer {
             }
             None => false,
         };
-        heard::keep(hub, repo, &said).await?;
+        if let Err(e) = heard::keep(hub, repo, &said).await {
+            if !e.is::<HubError>() {
+                // The look says it.
+                self.wake();
+            }
+            return Err(e);
+        }
         if of_review || said.p1 == Some(true) || said.blocker || said.bug {
             self.wake();
         }
@@ -1115,6 +1130,8 @@ impl Preparer {
             match self.take_issues(r, &figures).await {
                 Ok(true) => self.wake(),
                 Ok(false) => {}
+                // The look says it.
+                Err(e) if !e.is::<HubError>() => self.wake(),
                 Err(e) => again = Some(self.held_up(&r.repo, &e, &figures)),
             }
         }
@@ -1122,16 +1139,30 @@ impl Preparer {
     }
 
     /// Take what [`Self::issue`] kept of the repository's issues, in its order. Whether that
-    /// changed what the run waits for. An error is the hub's, and it is all taken again then. A
-    /// run, its waits or a history that cannot be read is not mended by that, so what was said
-    /// is passed by.
+    /// changed what the run waits for. After an error of the hub it is all taken again. A run, its
+    /// waits or a history that cannot be read is not mended by that, so what was said is passed
+    /// by. Any other error is that what was said cannot be read.
     pub(super) async fn take_issues(&self, r: &Entry, figures: &Figures) -> Result<bool> {
         let (hub, repo) = (self.hub.as_ref(), r.repo.as_str());
-        let said = heard::all(hub, repo).await?;
-        if said.is_empty() {
+        if heard::all(hub, repo).await?.is_empty() {
             return Ok(false);
         }
-        let told = match self.fold(repo, figures, &said).await {
+        // Two processes can be here at once while the unit is replaced, and the slower one must
+        // not put an old closing over a later opening. So what is written over is read before
+        // what was said: whatever the other one takes after this changes the revision, and the
+        // write is refused; what it took before this is not there any more.
+        let kept = self.before(repo).await;
+        if let Err(e) = &kept
+            && e.is::<HubError>()
+        {
+            return kept.map(|_| false);
+        }
+        let said = heard::all(hub, repo).await?;
+        let told = match kept {
+            Ok(kept) => self.fold(figures, &said, kept).await,
+            Err(e) => Err(e),
+        };
+        let told = match told {
             Err(e) if !e.is::<HubError>() => {
                 let why = line(&format!("{e:#}"));
                 tracing::warn!(%repo, %why, "what the forge said of issues is passed by");
@@ -1143,9 +1174,10 @@ impl Preparer {
         Ok(told)
     }
 
-    async fn fold(&self, repo: &str, figures: &Figures, said: &[Said]) -> Result<bool> {
+    /// What [`Self::fold`] writes over.
+    async fn before(&self, repo: &str) -> Result<Before> {
         let hub = self.hub.as_ref();
-        let mut history = waits::issues_of(hub, repo).await?;
+        let history = waits::issues_of(hub, repo).await?;
         let waiting = async {
             let run = self.run(repo).await?;
             let Some(run) = run.filter(|run| !run.state.over() && !run.done("tag")) else {
@@ -1155,11 +1187,25 @@ impl Preparer {
             anyhow::Ok(Some((run, w)))
         };
         // The history is kept also where the run cannot be read.
-        let (mut waiting, unread) = match waiting.await {
+        let (waiting, unread) = match waiting.await {
             Ok(waiting) => (waiting, None),
             Err(e) if e.is::<HubError>() => return Err(e),
             Err(e) => (None, Some(e)),
         };
+        Ok(Before {
+            history,
+            waiting,
+            unread,
+        })
+    }
+
+    async fn fold(&self, figures: &Figures, said: &[Said], before: Before) -> Result<bool> {
+        let hub = self.hub.as_ref();
+        let Before {
+            mut history,
+            mut waiting,
+            unread,
+        } = before;
         let (mut told, mut list) = (false, None);
         for said in said {
             history.history.take(said);

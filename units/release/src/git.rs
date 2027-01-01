@@ -51,14 +51,25 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// What Git's words for an error say of the copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    /// Nothing, as of a full disk, a refusal or a server that is away. A new copy would meet it
+    /// too.
+    No,
+    /// It may be damaged, or what the remote has or sent is. Only the copy itself can tell.
+    Maybe,
+    /// It is locked or damaged, so only a new one can take what the remote has.
+    Yes,
+}
+
 /// A command of Git that ended with an error.
 #[derive(Debug)]
 struct Failed {
     name: String,
     /// What Git said, without an address or a credential.
     why: Option<String>,
-    /// The copy itself is locked or damaged, by Git's words.
-    broken: bool,
+    fault: Fault,
 }
 
 impl Failed {
@@ -67,7 +78,7 @@ impl Failed {
         Self {
             name: name.to_owned(),
             why: cause(&text, dir, remote),
-            broken: is_broken(&text),
+            fault: fault(&text),
         }
     }
 }
@@ -133,10 +144,8 @@ fn masked(said: &str, dir: &Path, remote: Option<&Remote>) -> String {
     }
 }
 
-/// Whether Git says that the copy is locked or damaged, so that only a new one can take what the
-/// remote has. Anything else, as a full disk, a refusal or a server that is away, is no fault of
-/// the copy, and a new one would meet it too.
-fn is_broken(text: &str) -> bool {
+/// What the words of a failed command say of the copy.
+fn fault(text: &str) -> Fault {
     const ELSEWHERE: [&str; 5] = [
         "No space left on device",
         "Disk quota exceeded",
@@ -144,22 +153,30 @@ fn is_broken(text: &str) -> bool {
         "Read-only file system",
         "Too many open files",
     ];
-    const BROKEN: [&str; 23] = [
+    // Of a lock, a ref or a file of the copy, which no remote has a part in.
+    const YES: [&str; 9] = [
         ".lock': File exists",
-        "cannot lock ref",
         // Git 2.53 says this of a ref whose lock is there, and the next of `a` beside `a/b`.
         "failed: reference already exists",
         "failed: refname conflict",
+        "; cannot create 'refs/",
+        "reference broken",
+        "broken ref",
+        "bad object refs/",
+        "does not point to a valid object",
+        // An object, with its file.
+        "(stored in ",
+    ];
+    const MAYBE: [&str; 18] = [
+        "cannot lock ref",
         "not a git repository",
         "unexpected line in",
         "bad config",
+        "bad shallow line",
         "bad object",
         "bad ref",
-        "bad shallow line",
         "bad tree",
-        "broken ref",
         "invalid sha1 pointer",
-        "does not point to a valid object",
         "is corrupt",
         "object corrupt or missing",
         "loose object",
@@ -173,7 +190,15 @@ fn is_broken(text: &str) -> bool {
     // What the server says of itself is not about the copy.
     let own = || text.lines().filter(|line| !line.starts_with("remote:"));
     let says = |words: &[&str]| own().any(|line| words.iter().any(|word| line.contains(word)));
-    !says(&ELSEWHERE) && says(&BROKEN)
+    if says(&ELSEWHERE) {
+        Fault::No
+    } else if says(&YES) {
+        Fault::Yes
+    } else if says(&MAYBE) {
+        Fault::Maybe
+    } else {
+        Fault::No
+    }
 }
 
 /// Where a repository is fetched from, with the value of its `Authorization` header.
@@ -352,25 +377,44 @@ impl Copy {
     }
 
     /// Bring the remote's `main` to the ref `main`, with `more`, and give its commit. A copy
-    /// that Git says is locked, as a stopped fetch leaves it, or damaged is made anew once, if
-    /// the remote answers. After any other failure, and one that took too long, it stays: to
+    /// that is locked, as a stopped fetch leaves it, or damaged is made anew once, if the remote
+    /// answers. After any other failure, and one that took too long, it stays: to
     /// fetch everything again would take longer still. A new copy has nothing of the other side:
     /// what needs both fails then, and is right after the next look.
     async fn bring(&self, remote: &Remote, main: &str, more: &[&str]) -> Result<String> {
         if let Err(e) = self.try_fetch(remote, main, more).await {
-            if !e.downcast_ref::<Failed>().is_some_and(|e| e.broken) {
+            let hurt = match e.downcast_ref::<Failed>().map(|e| e.fault) {
+                Some(Fault::Yes) => true,
+                Some(Fault::Maybe) => self.is_damaged().await,
+                Some(Fault::No) | None => false,
+            };
+            if !hurt {
                 return Err(e);
             }
             tracing::warn!(why = %e, "the copy is made anew");
-            self.make().await?;
             let ask = ["ls-remote", "--heads", "--", &remote.url];
-            self.checked(&ask, Some(remote), None).await?;
+            // Beside the copy: in one that is damaged Git can fail before it asks.
+            let beside = Self {
+                dir: self.dir.parent().context("the copy has no place")?.into(),
+                lock: Arc::default(),
+                wait: self.wait,
+            };
+            beside.checked(&ask, Some(remote), None).await?;
             tokio::fs::remove_dir_all(&self.dir)
                 .await
                 .context("the copy cannot be removed")?;
             self.try_fetch(remote, main, more).await?;
         }
         self.commit_at(main).await
+    }
+
+    /// Whether something that the copy's own refs need is missing or cannot be read. No remote has
+    /// a part in this. One that takes too long, or ends for another reason, says nothing.
+    async fn is_damaged(&self) -> bool {
+        let walk = ["rev-list", "--objects", "--quiet", "--all"];
+        let walked = self.checked(&walk, None, None).await;
+        let failed = walked.as_ref().err().and_then(|e| e.downcast_ref());
+        failed.is_some_and(|e: &Failed| e.fault != Fault::No)
     }
 
     /// The commit under a tag of the forge, as the last [`Self::fetch`] saw it. `None`: it has no
@@ -866,26 +910,26 @@ mod tests {
         let dir = Path::new("/srv/copies/hgraph.git");
         let said = |text: &str| {
             let e = Failed::new("fetch", text.as_bytes(), dir, Some(&remote));
-            (e.to_string(), e.broken)
+            (e.to_string(), e.fault)
         };
-        for (text, shown, broken) in [
+        for (text, shown, fault) in [
             (
                 "fatal: unable to access 'https://forge.example:3000/some/hgraph.git/': Could not \
                  resolve host: forge.example\n",
                 "unable to access '[address]': Could not resolve host: [address]",
-                false,
+                Fault::No,
             ),
             (
                 "remote: Unauthorized, a bad object\nfatal: Authentication failed for \
                  'https://forge.example:3000/some/hgraph.git/'\n",
                 "Authentication failed for '[address]'",
-                false,
+                Fault::No,
             ),
             (
                 "fatal: write error: No space left on device\nfatal: fetch-pack: invalid \
                  index-pack output\n",
                 "write error: No space left on device; fetch-pack: invalid index-pack output",
-                false,
+                Fault::No,
             ),
             (
                 "error: cannot lock ref 'refs/forge/main': Unable to create \
@@ -893,36 +937,49 @@ mod tests {
                  process seems to be running in this repository.\n",
                 "cannot lock ref 'refs/forge/main': Unable to create \
                  '[copy]/refs/forge/main.lock': File exists.",
-                true,
+                Fault::Yes,
             ),
             (
                 "error: fetching ref refs/forge/main failed: reference already exists\n",
                 "fetching ref refs/forge/main failed: reference already exists",
-                true,
+                Fault::Yes,
             ),
             (
                 "fatal: bad object refs/forge/main\nerror: \
                  https://forge.example:3000/some/hgraph.git did not send all necessary objects\n",
                 "bad object refs/forge/main; [address] did not send all necessary objects",
-                true,
+                Fault::Yes,
             ),
             (
                 "error: unable to create file x.lock: No space left on device\nerror: cannot \
                  lock ref 'refs/forge/main'\n",
                 "unable to create file x.lock: No space left on device; cannot lock ref \
                  'refs/forge/main'",
-                false,
+                Fault::No,
             ),
             (
                 "error: refs/forge/main does not point to a valid object!\n",
                 "refs/forge/main does not point to a valid object!",
-                true,
+                Fault::Yes,
             ),
-            ("it said not-a-real-one\n", "it said [redacted]", false),
+            // By these words alone it can be the remote that lacks something.
+            (
+                "error: https://forge.example:3000/some/hgraph.git did not send all necessary \
+                 objects\n",
+                "[address] did not send all necessary objects",
+                Fault::Maybe,
+            ),
+            (
+                "fatal: pack is corrupt (SHA1 mismatch)\nfatal: fetch-pack: invalid index-pack \
+                 output\n",
+                "pack is corrupt (SHA1 mismatch); fetch-pack: invalid index-pack output",
+                Fault::Maybe,
+            ),
+            ("it said not-a-real-one\n", "it said [redacted]", Fault::No),
         ] {
-            assert_eq!(said(text), (format!("git fetch failed: {shown}"), broken));
+            assert_eq!(said(text), (format!("git fetch failed: {shown}"), fault));
         }
-        assert_eq!(said(""), ("git fetch failed".into(), false));
+        assert_eq!(said(""), ("git fetch failed".into(), Fault::No));
         let long = said(&format!("fatal: {}", "a b ".repeat(500))).0;
         assert_eq!(long.len(), "git fetch failed: ".len() + MOST);
     }

@@ -30,6 +30,7 @@ use tokio::sync::Notify;
 use crate::{
     cut,
     figures::{Figures, Live},
+    heard,
     issue::{self, Issue},
     list::{Entry, List, Names, Next, Prepare},
     proof::Records,
@@ -207,21 +208,30 @@ impl Preparer {
             )
         }));
         let idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        checks.extend(idle.iter().map(|(repo, (what, ends))| {
-            Check::warn(format!("{IDLE}{repo}"), what.clone(), ends.clone())
-        }));
         let held_up = self.held_up.lock().unwrap_or_else(PoisonError::into_inner);
-        let other = held_up.iter().filter(|(repo, _)| !idle.contains_key(*repo));
-        checks.extend(other.map(|(repo, (since, why))| Check {
-            name: format!("{IDLE}{repo}"),
-            level: Level::Warn,
-            detail: format!(
+        let late = |repo: &String| {
+            let (since, why) = held_up.get(repo)?;
+            Some(format!(
                 "since {} no look at the release of {repo} came to its end: {why}. It is tried \
                  again and again",
                 utc_stamp(*since)
-            ),
-            // No command mends it: it is a right, a document, or the hub itself.
-            fix: None,
+            ))
+        };
+        // One check for each repository, with all that holds there.
+        checks.extend(idle.iter().map(|(repo, (what, ends))| {
+            let also = late(repo).map(|late| format!(". Also, {late}"));
+            let what = format!("{what}{}", also.unwrap_or_default());
+            Check::warn(format!("{IDLE}{repo}"), what, ends.clone())
+        }));
+        let other = held_up.keys().filter(|repo| !idle.contains_key(*repo));
+        checks.extend(other.filter_map(|repo| {
+            Some(Check {
+                name: format!("{IDLE}{repo}"),
+                level: Level::Warn,
+                detail: late(repo)?,
+                // No command mends it: it is a right, a document, or the hub itself.
+                fix: None,
+            })
         }));
         checks
     }
@@ -362,6 +372,7 @@ impl Preparer {
         }
         // The earlier run is over. What it left that cannot be read would stop this one too.
         waits::clear(self.hub.as_ref(), repo).await?;
+        heard::clear(self.hub.as_ref(), repo).await?;
         match &earlier {
             None => self.hub.doc_create(&key, doc).await?,
             Some(earlier) => self.hub.doc_update(&key, doc, earlier.revision).await?,
@@ -546,13 +557,29 @@ impl Preparer {
 
     /// One look at a repository. An error is one that its run cannot say.
     async fn pass(&self, r: &Entry, figures: &Figures) -> Result<Option<Time>> {
-        self.take_issues(r, figures).await?;
-        if !figures.serves(&r.repo) {
-            self.idles(&r.repo).await?;
-            self.prune_unserved(r).await;
-            return Ok(None);
+        // What the settings say of it holds whatever becomes of the rest.
+        let served = figures.serves(&r.repo);
+        match served {
+            true => self.set_idle(&r.repo, None),
+            false => self.idles(&r.repo).await?,
         }
-        self.set_idle(&r.repo, None);
+        // What was said of issues and cannot be read keeps nothing from its look. A run stops for
+        // it below; `health` says it also where there is none.
+        let unread = match self.take_issues(r, figures).await {
+            Err(e) if !e.is::<HubError>() => Some(e),
+            told => told.map(|_| None)?,
+        };
+        let next = match served {
+            true => self.served(r, figures).await?,
+            false => {
+                self.prune_unserved(r).await;
+                None
+            }
+        };
+        unread.map_or(Ok(next), Err)
+    }
+
+    async fn served(&self, r: &Entry, figures: &Figures) -> Result<Option<Time>> {
         let began = self.now();
         let went = match self.go_on(r, figures).await {
             Ok(next) => {
@@ -681,7 +708,11 @@ impl Preparer {
                 return Box::pin(self.publish(r, &mut held, figures)).await;
             }
             // Also what came while a step took its time: a blocker counts until the tag.
-            self.take_issues(r, figures).await?;
+            match self.take_issues(r, figures).await {
+                Ok(_) => {}
+                Err(e) if e.is::<HubError>() => return Err(e),
+                Err(e) => return self.failed(&mut held, "blockers", &e, figures).await,
+            }
             let (step, went) = if held.run.state == State::Preparing && !held.run.done("version") {
                 ("version", self.version(r, &mut held, figures).await)
             } else if held.run.state == State::Preparing && !held.run.done("needs") {
@@ -767,6 +798,18 @@ impl Preparer {
                         match publisher.can_check(r) {
                             Err(e) => (RECHECK, Err(Late(format!("{e:#}")).into())),
                             Ok(()) => {
+                                // The recheck took its time, and a blocker that was closed by
+                                // hand since is in no list any more. So what came meanwhile is
+                                // taken, and decided on, before the tag.
+                                match self.take_issues(r, figures).await {
+                                    Ok(false) => {}
+                                    Ok(true) => continue,
+                                    Err(e) if e.is::<HubError>() => return Err(e),
+                                    Err(e) => {
+                                        let step = "blockers";
+                                        return self.failed(&mut held, step, &e, figures).await;
+                                    }
+                                }
                                 match Box::pin(self.make_tag(r, &mut held, publisher)).await {
                                     Ok(()) => continue,
                                     Err(e) => (TAG, Err(e)),

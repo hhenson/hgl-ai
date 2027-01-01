@@ -391,8 +391,9 @@ start of a run takes away the rows of what is out, and the tick `release-prepare
 repository that `serves` does not name. One that cannot be read stays, and is logged.
 
 - **`doc.release.heard.REPO`** has what the forge said of an issue, until a look takes it. So the
-  event waits for no look, and neither does what comes after it. One that cannot be read has
-  nothing that counts: the forge's list still says which blockers are open.
+  event waits for no look, and neither does what comes after it. One that cannot be read
+  stays as it is and stops the run: a blocker that was closed since is in no list. The start of the
+  next run takes it away. `run-REPO` says it meanwhile, also without a run.
 - **`doc.release.tests.REPO`** has the runs of tests that the tester said have ended, by their
   build, of the newest 64 builds. A pass among them is judged without the other records. Where there
   is none, all records of runs are looked through, since a retry that has not ended has no event.
@@ -478,8 +479,9 @@ that GitHub's lacks, nothing is pushed, and an issue says so.
   `refs/forge/`, GitHub's `main` under `refs/github/`. GitHub's tags are asked of its API and
   are never in the copy. A command that writes to a copy has it alone.
   A fetch that fails says Git's own error, without the address and the credential. Only a copy that
-  Git says is locked or damaged is made anew, once the remote answers; after a full disk, a refusal
-  or a time-out it stays.
+  is locked or damaged is made anew, once the remote answers. Where Git's words also fit a remote
+  that lacks something, the copy's own objects are walked to tell. After a full disk, a refusal or a
+  time-out it stays.
 
 ### Settings
 
@@ -682,7 +684,7 @@ has a run.
 | What the run recorded as `stop` | Its own; or that a person has to put something right first |
 | The issue for the version is open | `hgl-ai release withdraw REPO` |
 | A needed release is not out | `hgl-ai release prepare` for that repository; `withdraw` where it never will be, once another is named and, with a version file, a new version has landed |
-| What the run waits for cannot be read | `hgl-ai release withdraw REPO` |
+| What the run waits for, or what the forge said of issues, cannot be read | `hgl-ai release withdraw REPO` |
 | A pin or a needed commit is not on GitHub | `hgl-ai release sync` for that repository; `withdraw` where the list does not send it there |
 | What is known of a landing cannot be read | `hgl-ai release withdraw REPO`; the reason has the two that follow it, `override review-renew REPO ROW --at REVISION` for each row and `prepare REPO` |
 | A proof was not run | `hgl-ai build again`, `hgl-ai test again` |

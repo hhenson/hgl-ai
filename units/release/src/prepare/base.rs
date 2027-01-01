@@ -275,14 +275,18 @@ impl Preparer {
         let prune = async {
             let hub = self.hub.as_ref();
             // A run that is open, or cannot be read, may still need them.
-            let over = self.run(repo).await?.is_none_or(|run| run.state.over());
+            let run = self.run(repo).await?;
+            let over = run.as_ref().is_none_or(|run| run.state.over());
             if !over || !reviews::any(hub, repo).await? {
                 return Ok(());
             }
             let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
             let held = Held::read(hub, repo).await?;
             let from = From::Tag(held.record.said.as_ref().map(|said| &said.stands));
-            let view = cut::view(forge, github, r, None, &[], from).await?;
+            // The tag of one that was abandoned can still be there, and nothing of it is out.
+            let abandoned = run.iter().flat_map(|run| &run.abandoned);
+            let abandoned: Vec<_> = abandoned.map(|a| a.version.clone()).collect();
+            let view = cut::view(forge, github, r, None, &abandoned, from).await?;
             self.prune_reviews(repo, &view).await;
             anyhow::Ok(())
         };

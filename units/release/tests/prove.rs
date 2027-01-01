@@ -4020,6 +4020,146 @@ async fn the_rows_of_a_repository_that_is_not_served_are_taken_away_too() {
     assert_eq!(rows().await, [format!("{ROWS}5")]);
 }
 
+/// The tag of a release that was abandoned can still be on GitHub. Nothing of it is out, so the
+/// rows since the release before it stay.
+#[tokio::test]
+async fn the_tag_of_an_abandoned_release_takes_no_row_away() {
+    let case = Case::new().await;
+    let rows = async || case.bench.unit().doc_keys(ROWS).await.unwrap();
+    case.prepare().await;
+    let at = case.bench.now();
+    let world = &case.bench.world;
+    world.publish("hgraph", "0.9.42", &case.first, at);
+    case.bench
+        .act("end-1", "hgraph", Act::Abandon("0.9.42"))
+        .await;
+    assert_eq!(case.bench.run("hgraph").await["state"], "abandoned");
+    let before = rows().await;
+    assert!(before.contains(&format!("{ROWS}3")), "{before:?}");
+    std::fs::write(case.bench.file(), "[release.prepare]\nserves = []\n").unwrap();
+    let unit = case.bench.preparer();
+    assert!(unit.start_due("tick-1").await.is_empty());
+    unit.advance_all().await;
+    assert_eq!(rows().await, before);
+}
+
+fn run_check(unit: &hgl_ai_release::prepare::Preparer) -> Option<hgl_ai_kit::Check> {
+    let mut checks = unit.checks().into_iter().filter(|c| c.name == "run-hgraph");
+    let check = checks.next();
+    assert!(checks.next().is_none());
+    check
+}
+
+/// What the forge said cannot be read, and nobody knows what is lost with it. It stays, also when
+/// more is said, and the run stops for it. The next run begins with the forge's list.
+#[tokio::test]
+async fn what_the_forge_said_and_cannot_be_read_stops_the_run() {
+    let case = Case::new().await;
+    case.prepare().await;
+    let hub = case.bench.unit();
+    let bad = json!({ "said": [{ "seq": 1, "kind": "issue-closed", "number": 7 }, { "seq": 2 }] });
+    hub.doc_create(HEARD, bad.clone()).await.unwrap();
+    let body = json!({ "kind": "issue-labelled", "number": 700, "names": ["release-blocker"] });
+    let unit = case.bench.preparer();
+    let error = unit.issue("hgraph", &case.told(body)).await.unwrap_err();
+    assert!(!error.is::<hgl_ai_kit::HubError>(), "{error}");
+    let kept = async || hub.doc_get(HEARD).await.unwrap().map(|doc| doc.value);
+    unit.advance_all().await;
+    assert_eq!(kept().await, Some(bad.clone()));
+    let stop = case.bench.run("hgraph").await["stop"].take();
+    assert_eq!(stop["command"], "hgl-ai release withdraw hgraph", "{stop}");
+    assert!(stop["reason"].as_str().unwrap().contains(HEARD), "{stop}");
+    end(&case, "ask-1").await;
+    // Also without a run.
+    unit.advance_all().await;
+    assert!(run_check(&unit).unwrap().detail.contains(HEARD));
+    assert_eq!(kept().await, Some(bad));
+    let next = case.bench.prepare("hgraph", "ask-2").await;
+    assert!(next["stop"].is_null(), "{next}");
+    assert_eq!(kept().await, None);
+    unit.advance_all().await;
+    assert!(run_check(&unit).is_none());
+}
+
+/// While the unit is replaced two processes take what the forge said. The slower one does not put
+/// an old closing over the opening that the other has taken since, wherever it was held.
+#[tokio::test]
+async fn an_old_closing_is_not_put_over_a_later_opening() {
+    let waits = "doc.release.waits.hgraph";
+    for point in [
+        format!("get:{HEARD}"),
+        "get:doc.release.issues.hgraph".to_owned(),
+        format!("get:{waits}"),
+        format!("put:{waits}"),
+    ] {
+        let case = blocked().await;
+        case.issue("issue-closed", 700, &[]).await;
+        let (slow, other) = (case.bench.preparer(), case.bench.preparer());
+        let gate = case.bench.bus.gate(&point);
+        let causes = async || {
+            let doc = case.bench.unit().doc_get(waits).await.unwrap().unwrap();
+            doc.value["causes"].clone()
+        };
+        let meanwhile = async {
+            gate.reached().await;
+            other.advance_all().await;
+            case.issue("issue-opened", 700, &[]).await;
+            other.advance_all().await;
+            let (causes, writes) = (causes().await, case.bench.bus.writes().len());
+            gate.open();
+            (causes, writes)
+        };
+        let (_, (before, writes)) = tokio::join!(slow.advance_all(), meanwhile);
+        assert_eq!(before[0]["issue"], 700, "{point}: {before}");
+        assert!(before[0].get("ended").is_none(), "{point}: {before}");
+        assert_eq!(causes().await, before, "{point}");
+        // Nor for a moment: the forge's list would mend it in the same look.
+        for write in &case.bench.bus.writes()[writes..] {
+            let causes = write.value["causes"].as_array().into_iter().flatten();
+            let mut ended = causes.filter(|cause| cause.get("ended").is_some());
+            assert!(ended.next().is_none(), "{point}: {}", write.value);
+        }
+    }
+}
+
+/// A repository that the settings do not name, and a hub that holds its looks up, are one check
+/// with both. Once it is named, only the other is left, though no look comes to its end.
+#[tokio::test]
+async fn a_held_up_look_and_a_missing_name_are_both_told() {
+    let case = Case::new().await;
+    case.prepare().await;
+    let unit = case.bench.preparer();
+    let named = std::fs::read_to_string(case.bench.file()).unwrap();
+    std::fs::write(case.bench.file(), "[release.prepare]\nserves = []\n").unwrap();
+    unit.advance_all().await;
+    let idle = run_check(&unit).unwrap();
+    assert!(idle.detail.contains("serves"), "{}", idle.detail);
+    let since = utc_stamp(case.bench.now());
+    // It is taken, and the hub goes away before it is off the list.
+    case.issue("issue-labelled", 701, &["bug"]).await;
+    let held_up = async || {
+        case.bench.bus.cut(HEARD, 0);
+        unit.advance_all().await;
+        let check = run_check(&unit).unwrap();
+        let detail = &check.detail;
+        assert!(
+            detail.contains("hub unreachable") && detail.contains(&since),
+            "{detail}"
+        );
+        check
+    };
+    let both = held_up().await;
+    assert!(both.detail.starts_with(&idle.detail), "{}", both.detail);
+    assert_eq!(both.fix, idle.fix);
+    std::fs::write(case.bench.file(), named).unwrap();
+    case.bench.clock.advance(Duration::minutes(1));
+    let late = held_up().await;
+    assert!(!late.detail.contains("serves"), "{}", late.detail);
+    assert_eq!(late.fix, None);
+    unit.advance_all().await;
+    assert!(run_check(&unit).is_none());
+}
+
 /// Send an event as the unit that has the right to.
 async fn publish(bench: &Bench, who: &str, id: &str, mut whole: Value) {
     let kind = whole["env"]["kind"].as_str().unwrap().to_owned();

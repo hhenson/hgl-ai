@@ -756,6 +756,36 @@ async fn a_p1_bug_between_proof_and_recheck_holds_the_release() {
     assert!(case.questions().is_empty());
 }
 
+/// The recheck before the tag takes its time. A blocker that appears and is closed by hand in it
+/// is in no list any more, and still moves the cut to the landing that came meanwhile.
+#[tokio::test]
+async fn a_blocker_that_came_and_went_during_the_last_recheck_keeps_the_tag_back() {
+    let case = Case::new(Some("none")).await;
+    case.prepare().await;
+    assert_eq!(case.all_pass().await["state"], "publishing");
+    let unit = case.bench.publisher();
+    // The recheck reads it after what the run waits for.
+    let gate = case.bench.bus.gate("get:doc.release.issues.hgraph");
+    let meanwhile = async {
+        gate.reached().await;
+        let newer = case.fix(4, Some(5)).await;
+        case.issue_event("issue-labelled", 700, None, &["release-blocker"])
+            .await;
+        case.issue_event("issue-closed", 700, None, &[]).await;
+        gate.open();
+        newer
+    };
+    let (_, newer) = tokio::join!(unit.advance_all(), meanwhile);
+    unit.advance_all().await;
+    let run = case.bench.run("hgraph").await;
+    assert_eq!(
+        (&run["state"], &run["commit"]),
+        (&json!("preparing"), &json!(newer))
+    );
+    let calls = case.bench.world.out("hgraph", |out| out.calls.clone());
+    assert!(calls.is_empty(), "{calls:?}");
+}
+
 /// Architect #157826 / #4524 point A: a `release-blocker` appears while `asked` (or while
 /// `publishing` before `tag`), something lands, and the blocker is closed by hand -> moves the
 /// cut to present `main`, proven from the start! Taking the label off instead leaves the cut.
