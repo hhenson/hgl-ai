@@ -43,6 +43,9 @@ and the same build id always means the same build.
 No contract tool runs the optional `reader-bad` examples. The tests of the
 unit that reads the field exercise them.
 
+Where two versions share a document's key, a reader of both refuses a `bad` example only
+if it is bad as each version.
+
 ## The schema
 
 JSON Schema 2020-12, in these words only: `type`, `properties`, `required`, `items`,
