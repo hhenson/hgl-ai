@@ -255,6 +255,13 @@ the command line.
    `systemctl --user stop hgl-v3-<component>.service`. In a Mac's seat home
    empty `queue-bridge`, and have the launchd job `org.hgl-ai.v3.bridge`
    stopped (`launchctl print system/org.hgl-ai.v3.bridge` says `not running`).
+   launchd can also keep `spawn scheduled` and start the job every 10 seconds with
+   an empty queue. That counts as stopped where two looks 11 seconds apart say so,
+   no process of the service is seen and no request comes or goes from the first to
+   the second, and root's start script is the bootstrap's own, which refuses
+   without a request. `install stopped bridge` says by this rule
+   whether it is, with exit code 0, and doctor shows `stopped; launchd still tries`.
+   The builder and the tester in the build home have the same rule.
    Settings alone may change while it runs, and
    those that it reads only at its start need a restart. The word may stay in
    the table. The contracts tree, the landing policy, the skills and

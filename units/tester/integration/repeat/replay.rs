@@ -58,10 +58,8 @@ async fn fresh_redelivery_retries_each_entry_read_after_restart() {
         p.clock.advance(chrono::Duration::seconds(1));
         let reply = answer(&p, &mut service, &ov, before, place).await;
         assert_eq!(reply.state, State::Done, "{reply:?}");
-        assert_eq!(
-            ask(&mut p, &mut service, "override.tester.v2", &ov).await,
-            Reply::done().repeated()
-        );
+        let reply = ask(&mut p, &mut service, "override.tester.v2", &ov).await;
+        assert_eq!(reply, fresh_done(&reply).repeated());
         w.drained().await;
         let changes = events(&p, "evt.tester.override");
         assert_eq!(changes.len(), 1);

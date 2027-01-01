@@ -20,7 +20,9 @@ pub(crate) const PREFIX: &str = "doc.tester.run.";
 const RUN_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
 
 /// Keep the outcome, the build's plan and the resources supplied or missing.
-const KEPT: [&str; 7] = [
+const KEPT: [&str; 9] = [
+    "carried_from",
+    "tests",
     "name",
     "status",
     "flaky",
@@ -93,6 +95,7 @@ fn fit_result(run: &mut Value) -> Result<()> {
     if !fit_rows(run)? {
         // A partial list cannot substantiate a verdict. Keep the evidence
         // local and report why the result could not be delivered.
+        run["compacted_failure"] = plan::resume::failed(run).into();
         run["steps"] = json!([]);
         run["status"] = "not-run".into();
         run["reason"] = "test result exceeds the hub message limit".into();
