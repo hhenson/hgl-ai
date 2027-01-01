@@ -49,6 +49,15 @@
         "type": "string",
         "pattern": "^[a-z][a-z0-9-]*$"
       }
+    },
+    "settings": {
+      "description": "Added (hgl-ai#8096): for a seat, the keys of its own settings table in the host file that `install stage` may set, such as `account`. Names only, never a value. Stage refuses a key that is not listed (hgl-ai#8025). Absent: none is declared, so stage refuses any, except `account` of `seat-agy`, which it takes by name as a fallback for a manifest without this list.",
+      "type": "array",
+      "items": {
+        "description": "One key, as its settings table spells it.",
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_]*$"
+      }
     }
   }
 }

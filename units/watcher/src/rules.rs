@@ -72,6 +72,12 @@ fn positive_u32<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32
     ))
 }
 
+fn optional_positive_u32<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error> {
+    positive_u32(deserializer).map(Some)
+}
+
 impl WatcherRules {
     pub(crate) fn with_placement_fallback(&mut self, fallback: &Placements) {
         let live = std::mem::take(&mut self.placements);
@@ -104,6 +110,7 @@ impl Rules {
             "queued_build",
             "shutdown_requeues",
             "turn_timeout",
+            "turns_at_limit_period",
             "ready_stalled",
             "operator_silent",
             "nightly",
@@ -145,6 +152,8 @@ impl Rules {
             queued_build: dur(&s.queued_build),
             shutdown_requeues: dur(&s.shutdown_requeues),
             turn_timeout: dur(&s.turn_timeout),
+            turns_at_limit: s.turns_at_limit,
+            turns_at_limit_period: dur(&s.turns_at_limit_period),
             ready_stalled: dur(&s.ready_stalled),
             operator_silent: dur(&s.operator_silent),
             nightly: dur(&s.nightly),
@@ -208,6 +217,9 @@ pub struct StallLimitsRaw {
     pub queued_build: Option<String>,
     pub shutdown_requeues: Option<String>,
     pub turn_timeout: Option<String>,
+    #[serde(default, deserialize_with = "optional_positive_u32")]
+    pub turns_at_limit: Option<u32>,
+    pub turns_at_limit_period: Option<String>,
     pub ready_stalled: Option<String>,
     pub operator_silent: Option<String>,
     pub nightly: Option<String>,
@@ -239,6 +251,8 @@ pub struct Limits {
     pub queued_build: Option<TimeDelta>,
     pub shutdown_requeues: Option<TimeDelta>,
     pub turn_timeout: Option<TimeDelta>,
+    pub turns_at_limit: Option<u32>,
+    pub turns_at_limit_period: Option<TimeDelta>,
     pub ready_stalled: Option<TimeDelta>,
     pub operator_silent: Option<TimeDelta>,
     pub nightly: Option<TimeDelta>,

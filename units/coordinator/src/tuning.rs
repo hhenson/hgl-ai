@@ -1,14 +1,15 @@
-//! The unit's figures: `[coordinator.tuning]` of the host file, each with a
-//! default and a range. The file is read again for each message and each
-//! health check, so a change needs no restart. A bad value keeps the last
-//! good one of its own key, and the health check names both. The landing file
-//! that it names is read again with it, as the lander does at each check.
+//! Host figures and the operating overlay from the rules document. A bad
+//! host value keeps the last good value of its key. A bad rules section
+//! keeps the last usable overlay. Health shows the effective values.
 use crate::{LandingSettings, Settings};
 use hgl_ai_kit::{
-    Check, command,
+    Check, Hub, command,
     settings::{self, ConfigError},
 };
+use serde::Deserialize;
+use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     io::ErrorKind,
     ops::RangeInclusive,
     path::PathBuf,
@@ -442,16 +443,108 @@ impl Tuning {
 pub struct Live {
     path: Option<PathBuf>,
     state: Mutex<InForce>,
+    rules_read: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
 struct InForce {
-    follow: std::collections::BTreeMap<String, crate::Follow>,
+    follow: BTreeMap<String, crate::Follow>,
+    rules: Overrides,
+    rules_error: Option<&'static str>,
     tuning: Tuning,
     bad: Vec<String>,
     /// The last that could be read whole.
     landing: Option<LandingSettings>,
     landing_unread: bool,
+}
+
+/// The optional operating fields of the existing rules record.
+#[derive(Default)]
+struct Overrides {
+    tuning: BTreeMap<&'static str, usize>,
+    bind_seconds: Option<u32>,
+    follow: BTreeMap<String, FollowOverride>,
+}
+
+#[derive(Deserialize)]
+struct FollowOverride {
+    enabled: Option<bool>,
+    interval_seconds: Option<u32>,
+}
+
+impl Overrides {
+    fn read(value: Option<&Value>) -> Result<Self, &'static str> {
+        let Some(value) = value else {
+            return Ok(Self::default());
+        };
+        const INVALID: &str = "invalid coordinator operating settings";
+        if !crate::schema::accepts_at("doc.rules.v2", "#/properties/coordinator", value) {
+            return Err(INVALID);
+        }
+
+        let mut tuning = BTreeMap::new();
+        for Key { name, range, .. } in &KEYS {
+            // Not-run overrides already use stall_limits. Contract rounds
+            // have no live rules key. Standalone command waits use local settings.
+            if matches!(
+                *name,
+                "contract_rounds"
+                    | "not_run_tries"
+                    | "not_run_wait_seconds"
+                    | "override_request_seconds"
+                    | "again_request_seconds"
+            ) {
+                continue;
+            }
+            if let Some(value) = value.get(*name) {
+                let number = value
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| range.contains(n))
+                    .ok_or(INVALID)?;
+                tuning.insert(*name, number);
+            }
+        }
+
+        let follow: BTreeMap<String, FollowOverride> = match value.get("follow") {
+            Some(value) => serde_json::from_value(value.clone()).map_err(|_| INVALID)?,
+            None => BTreeMap::new(),
+        };
+        if follow.keys().any(|repo| !hgl_ai_kit::hub::is_repo(repo)) {
+            return Err("invalid repository key in coordinator follow settings");
+        }
+        let bind_seconds = match value.get("bind_seconds") {
+            Some(value) => Some(serde_json::from_value(value.clone()).map_err(|_| INVALID)?),
+            None => None,
+        };
+        Ok(Self {
+            tuning,
+            bind_seconds,
+            follow,
+        })
+    }
+}
+
+impl InForce {
+    fn effective_tuning(&self) -> Tuning {
+        let mut tuning = self.tuning;
+        for Key { name, slot, .. } in &KEYS {
+            if let Some(value) = self.rules.tuning.get(name) {
+                *slot(&mut tuning) = *value;
+            }
+        }
+        tuning
+    }
+
+    fn effective_follow(&self) -> BTreeMap<String, crate::Follow> {
+        let mut follow = self.follow.clone();
+        for (repo, over) in &self.rules.follow {
+            let setting = follow.entry(repo.clone()).or_default();
+            setting.enabled = over.enabled.unwrap_or(setting.enabled);
+            setting.interval_seconds = over.interval_seconds.unwrap_or(setting.interval_seconds);
+        }
+        follow
+    }
 }
 
 impl Live {
@@ -468,12 +561,12 @@ impl Live {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn follow(&self) -> std::collections::BTreeMap<String, crate::Follow> {
-        self.state().follow.clone()
+    pub(crate) fn follow(&self) -> BTreeMap<String, crate::Follow> {
+        self.state().effective_follow()
     }
 
     pub fn get(&self) -> Tuning {
-        self.state().tuning
+        self.state().effective_tuning()
     }
 
     /// The landing settings in force. None: they were never read here.
@@ -514,17 +607,122 @@ impl Live {
         };
     }
 
+    /// Refresh file defaults and the overlay from the rules document. A failed
+    /// read or invalid section leaves the last usable overlay in force.
+    /// Other callers use that overlay while a lookup is in flight.
+    pub(crate) async fn refresh_from(&self, hub: &dyn Hub) {
+        self.refresh();
+        let Ok(_read) = self.rules_read.try_lock() else {
+            return;
+        };
+        self.read_rules(hub).await;
+    }
+
+    /// A rules notification must read after any lookup already in flight.
+    pub(crate) async fn rules_changed(&self, hub: &dyn Hub) {
+        self.refresh();
+        let _read = self.rules_read.lock().await;
+        self.read_rules(hub).await;
+    }
+
+    async fn read_rules(&self, hub: &dyn Hub) {
+        let read = match hub.doc_get(crate::dispatch::RULES).await {
+            Ok(Some(doc)) if !doc.value.is_object() => Err("invalid rules document"),
+            Ok(doc) => Overrides::read(doc.as_ref().and_then(|doc| doc.value.get("coordinator"))),
+            Err(_) => Err("could not read the rules document"),
+        };
+        let mut state = self.state();
+        state.rules_error = match read {
+            Ok(rules) => {
+                state.rules = rules;
+                None
+            }
+            Err(error) => Some(error),
+        };
+    }
+
+    pub(crate) fn bind_seconds(&self, local: u32) -> u32 {
+        self.state().rules.bind_seconds.unwrap_or(local)
+    }
+
+    pub(crate) fn check_rules(&self, local_bind_seconds: u32) -> Check {
+        let state = self.state();
+        let bind = state.rules.bind_seconds.unwrap_or(local_bind_seconds);
+        let follow = state
+            .effective_follow()
+            .into_iter()
+            .map(|(repo, follow)| {
+                format!(
+                    "{} enabled {} interval_seconds {}",
+                    crate::redact::line(&repo),
+                    follow.enabled,
+                    follow.interval_seconds
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let follow = if follow.is_empty() {
+            "no repositories"
+        } else {
+            &follow
+        };
+        let detail = format!("bind_seconds {bind}, follow {follow}");
+        match state.rules_error {
+            Some(error) => Check::warn(
+                "operating-rules",
+                format!("{error}; last usable settings in force: {detail}"),
+                "check the coordinator section of doc.rules.rules",
+            ),
+            None => Check::ok("operating-rules", detail),
+        }
+    }
+
     /// The values in force, and what the file asks for in vain.
     pub fn check(&self) -> Check {
         self.refresh();
         let state = self.state();
-        state.tuning.check(&state.bad)
+        state.effective_tuning().check(&state.bad)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_refresh_uses_the_overlay_until_the_read_finishes() {
+        use futures::FutureExt;
+        use hgl_ai_kit::hub::memory::MemoryHub;
+        use serde_json::json;
+
+        let (bus, _) = MemoryHub::scripted();
+        let key = crate::dispatch::RULES;
+        let writer = bus.connect("rules");
+        writer
+            .doc_create(key, json!({"coordinator": {"document_reads": 8}}))
+            .await
+            .unwrap();
+        let reader = bus.connect("coordinator");
+        let live = Live::default();
+        live.refresh_from(&reader).await;
+
+        let pending = live.rules_read.lock().await;
+        assert_eq!(live.refresh_from(&reader).now_or_never(), Some(()));
+        assert_eq!(live.get().document_reads, 8);
+        drop(pending);
+
+        let old = writer.doc_get(key).await.unwrap().unwrap();
+        writer
+            .doc_update(
+                key,
+                json!({"coordinator": {"document_reads": 4}}),
+                old.revision,
+            )
+            .await
+            .unwrap();
+        live.rules_changed(&reader).await;
+        assert_eq!(live.get().document_reads, 4);
+    }
 
     fn table(text: &str) -> toml::Value {
         toml::Value::Table(toml::from_str(text).unwrap())

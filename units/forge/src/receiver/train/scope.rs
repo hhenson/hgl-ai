@@ -21,6 +21,9 @@ const BOTH: [&str; 2] = ["linux-x86_64", "macos-arm64"];
 pub(super) struct RepositoryGate {
     pub platforms: Names,
     pub recipes_changed: bool,
+    /// For v9, one release run for each platform beside those it reuses.
+    /// Older marks may bind more than one.
+    pub one_run: bool,
     pub root: plan::Root,
 }
 
@@ -168,6 +171,7 @@ impl Gate {
             Some(RepositoryGate {
                 platforms: gate.repository_platforms()?,
                 recipes_changed: false,
+                one_run: tasks.group_of_one,
                 root,
             })
         };

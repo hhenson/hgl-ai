@@ -70,17 +70,141 @@ impl Rig {
         self.play(m).await;
     }
 
-    fn told(&self) -> Vec<String> {
+    async fn rules(&self, edit: impl FnOnce(&mut Value)) {
+        revise(&self.p, "rules", "doc.rules.rules", edit).await;
+    }
+
+    /// Whether the rules name a controller.
+    async fn controlled(&self, yes: bool) {
+        self.rules(|r| {
+            let seats = r["seat"].as_array_mut().unwrap();
+            let (from, to) = if yes {
+                ("nobody", "controller")
+            } else {
+                ("controller", "nobody")
+            };
+            let seat = seats.iter_mut().find(|s| s["role"] == from).unwrap();
+            seat["role"] = json!(to);
+        })
+        .await;
+    }
+
+    async fn rules_changed(&self) {
+        let doc = self.ctx.hub.doc_get("doc.rules.rules").await.unwrap();
+        let mut m = start_labels::rules_changed(doc.unwrap().revision.0);
+        inject(&self.p, &mut m);
+        assert_eq!(self.d.handle(&self.ctx, &m).await, Handled::Done);
+    }
+
+    fn sent(&self, kind: &str) -> Vec<Message> {
         let all = self.p.hub.stored().into_iter().map(|s| s.decode().unwrap());
-        all.filter(|m| m.body["rule"] == "main-failure")
-            .map(|m| {
-                assert_eq!(m.env.kind, "evt.coordinator.decision");
-                assert_eq!(m.body["action"], "escalate");
-                assert_eq!(m.body["state"], "applied");
-                m.body["reason"].as_str().unwrap().to_owned()
+        all.filter(|m| m.env.kind == kind).collect()
+    }
+
+    /// The texts of the notes. Each has its own decision, which went out before it.
+    fn told(&self) -> Vec<String> {
+        let mut decisions = self.sent("evt.coordinator.decision");
+        decisions.retain(|m| m.body["rule"] == "main-failure");
+        let notes = self.sent("note.main-failure");
+        assert_eq!(decisions.len(), notes.len());
+        let pairs = decisions.iter().zip(&notes);
+        pairs
+            .map(|(decision, note)| {
+                assert_eq!(decision.body["action"], "alert");
+                assert_eq!(note.env.id, format!("note-{}", decision.env.id));
+                let about = note.env.about.as_ref().unwrap();
+                assert_eq!(about.step.as_ref(), Some(&decision.env.id));
+                assert_eq!(note.body["text"], decision.body["reason"]);
+                note.body["text"].as_str().unwrap().to_owned()
             })
             .collect()
     }
+}
+
+/// The step `unit` ran `names` and maybe others, and `skipped` were left out.
+fn counted(mut m: Message, skipped: u64, names: &[&str]) -> Message {
+    let tests = &mut m.body["steps"][0]["tests"];
+    let failed = tests["failed"].as_u64().unwrap_or(0);
+    *tests = json!({"passed":names.len(),"failed":failed,"skipped":skipped,
+        "cases":{"names":names,"omitted":failed}});
+    m
+}
+
+const OF_TESTS: &str = "unit cli, linux-x86_64, test run 20261231-193000-bb0002.";
+
+fn title(head: u8, of: &str) -> String {
+    format!("[coord] Main failed: demo at {}, {of}\n", sha(head))
+}
+
+fn last(head: u8) -> String {
+    format!("Last known pass on {}.\n", sha(head))
+}
+
+/// The decision and the note of the contract's examples, from the outcomes that they name.
+#[tokio::test]
+async fn the_examples_of_the_contract_are_what_goes_out() {
+    let mut r = Rig::new().await;
+    let set = |mut m: Message, head: &str, fields: Value| {
+        for field in ["head", "main_head", "checkout_sha"] {
+            m.body[field] = json!(head);
+        }
+        for (field, value) in fields.as_object().unwrap() {
+            m.body[field] = value.clone();
+        }
+        m
+    };
+    let zero = |end: char| format!("{}{end}", "0".repeat(39));
+    let (one, two) = ("1".repeat(40), "2".repeat(40));
+    let mac = json!({"platform":"macos","arch":"aarch64","id":"20261231-195000-aa0012"});
+    let (input, line, tabs) = ("parse::empty_input", "parse::long_line", "parse::tabs");
+    // Of the tests, only `empty_input` is known to have passed on the first main.
+    let first = counted(passed(0), 1, &[input]);
+    let second = counted(failed(0, 2, &[input, line]), 0, &[tabs]);
+    let third = failed(0, 1, &[tabs]);
+    let play = [
+        ("first", set(first, &zero('a'), json!({}))),
+        ("first-build", set(built(0, true), &zero('b'), mac.clone())),
+        (
+            "demo-main-linux-tests-01",
+            set(second, &one, json!({"id":"20261231-200000-bb0011"})),
+        ),
+        ("demo-main-macos-build-01", set(built(0, false), &one, mac)),
+        (
+            "demo-main-linux-tests-02",
+            set(third, &two, json!({"id":"20261231-210000-bb0013"})),
+        ),
+    ];
+    for (id, mut m) in play {
+        m.env.id = id.into();
+        inject(&r.p, &mut m);
+        assert_eq!(r.d.handle(&r.ctx, &m).await, Handled::Done, "{id}");
+    }
+    assert_eq!(r.told().len(), 3);
+    for (n, name) in ["tests", "build", "test-in-failing-step"]
+        .iter()
+        .enumerate()
+    {
+        for (kind, path) in [
+            (
+                "evt.coordinator.decision",
+                format!("coordinator/evt.coordinator.decision.v2.examples/ok/main-failure-{name}"),
+            ),
+            (
+                "note.main-failure",
+                format!("roles/note.main-failure.v1.examples/ok/{name}"),
+            ),
+        ] {
+            let mut wanted = example(&format!("{path}.json"));
+            let sent = &r.sent(kind)[n];
+            let mut sent: Value = serde_json::from_slice(&sent.encode()).unwrap();
+            for v in [&mut wanted, &mut sent] {
+                v["env"].as_object_mut().unwrap().remove("time");
+                v["body"].as_object_mut().unwrap().remove("trigger");
+            }
+            assert_eq!(sent, wanted, "{path}");
+        }
+    }
+    assert_eq!(r.p.check_published(&UNIT), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -90,74 +214,91 @@ async fn a_build_failure_is_told_once_until_the_step_passes_again() {
     assert!(r.told().is_empty());
     r.play(built(2, false)).await;
     r.play(built(3, false)).await;
-    let place = "of demo, build of cli on linux-x86_64";
-    let passed = format!("step compile fails, last main that passed it: {}", sha(1));
-    assert_eq!(r.told(), [format!("main {} {place}: {passed}", sha(2))]);
+    let first = format!("- Step compile. {}", last(1));
+    assert_eq!(r.told().len(), 1);
+    assert!(r.told()[0].contains(&sha(2)) && r.told()[0].ends_with(&first));
 
     r.play(built(4, true)).await;
     r.play(built(5, false)).await;
     assert_eq!(r.told().len(), 2);
-    assert!(r.told()[1].contains(&sha(5)) && r.told()[1].ends_with(&sha(4)));
+    assert!(r.told()[1].contains(&sha(5)) && r.told()[1].ends_with(&last(4)));
 }
 
 #[tokio::test]
-async fn each_test_has_its_own_last_main_and_only_a_new_failure_is_told() {
+async fn only_a_new_failure_in_a_failing_step_is_told() {
     let r = Rig::new().await;
     r.play(passed(1)).await;
+    r.play(counted(passed(1), 0, &[])).await;
     r.play(failed(2, 1, &["a"])).await;
     r.play(failed(3, 1, &["a"])).await;
-    let place = "of demo, tests of cli on linux-x86_64";
     let first = format!(
-        "main {} {place}: step unit fails, last main that passed it: {}; failed: a; \
-         last main without these failures: {}",
-        sha(2),
-        sha(1),
-        sha(1)
+        "{}- Step unit. {}  - Test a. {}",
+        title(2, OF_TESTS),
+        last(1),
+        last(1)
     );
     assert_eq!(r.told(), [first]);
 
     r.play(failed(4, 2, &["a", "b"])).await;
     let second = format!(
-        "main {} {place}: step unit fails in more tests; failed: b; \
-         last main without these failures: {}",
-        sha(4),
-        sha(3)
+        "{}- Step unit. Failing since {}. {}  - Test b. {}",
+        title(4, OF_TESTS),
+        sha(2),
+        last(1),
+        last(1)
     );
     assert_eq!(r.told()[1..], [second]);
 
-    // `a` passes for one main while the step goes on failing.
+    // `a` is not named on main 5, which proves nothing. On main 6 it is known to pass.
     r.play(failed(5, 1, &["b"])).await;
+    r.play(failed(5, 2, &["a", "b"])).await;
     assert_eq!(r.told().len(), 2);
-    r.play(failed(6, 2, &["a", "b"])).await;
-    assert!(r.told()[2].contains("failed: a;") && r.told()[2].ends_with(&sha(5)));
+    r.play(counted(failed(6, 1, &["b"]), 0, &["a"])).await;
+    r.play(failed(7, 2, &["a", "b"])).await;
+    assert!(r.told()[2].ends_with(&format!("  - Test a. {}", last(6))));
+    assert!(!r.told()[2].contains("Test b"));
 }
 
 #[tokio::test]
-async fn a_list_that_lacks_failed_tests_proves_nothing_of_the_others() {
+async fn a_test_that_may_have_been_skipped_stays_unknown() {
     let r = Rig::new().await;
-    r.play(passed(1)).await;
-    r.play(failed(2, 3, &["a"])).await;
-    // `b` can have failed on main 2 as well.
-    r.play(failed(3, 2, &["a", "b"])).await;
+    r.play(counted(passed(1), 0, &[])).await;
+    r.play(failed(2, 1, &["a"])).await;
+    r.play(counted(passed(3), 1, &["b"])).await;
+    r.play(failed(4, 1, &["a"])).await;
+    let second = format!(
+        "{}- Step unit. {}  - Test a. {}",
+        title(4, OF_TESTS),
+        last(3),
+        last(1)
+    );
+    assert_eq!(r.told()[1..], [second]);
+    // Once all passed, `a` did.
+    r.play(counted(passed(5), 0, &[])).await;
+    r.play(failed(6, 1, &["a"])).await;
+    assert!(r.told()[2].ends_with(&format!("  - Test a. {}", last(5))));
+}
+
+#[tokio::test]
+async fn fewer_names_than_failures_prove_no_pass() {
+    let r = Rig::new().await;
+    r.play(failed(1, 1, &["a"])).await;
+    r.play(counted(failed(2, 2, &["b"]), 0, &["a"])).await;
+    r.play(failed(3, 1, &["a"])).await;
+    assert_eq!(r.told().len(), 2);
+    assert!(r.told()[1].contains("Test b. No earlier pass known."));
+}
+
+#[tokio::test]
+async fn a_failure_under_the_name_of_the_step_is_no_test() {
+    let r = Rig::new().await;
+    r.play(failed(1, 1, &["a"])).await;
+    r.play(failed(2, 0, &["unit"])).await;
     assert_eq!(r.told().len(), 1);
-    r.play(failed(4, 3, &["a", "b", "c"])).await;
-    assert!(r.told()[1].contains("failed: c;") && r.told()[1].ends_with(&sha(3)));
-}
-
-#[tokio::test]
-async fn a_failure_with_no_failed_step_is_told_too() {
-    let r = Rig::new().await;
-    let fails = |head| {
-        let mut m = built(head, false);
-        m.body["steps"] = json!([{"name":"compile","status":"pass"}]);
-        m
-    };
-    r.play(fails(1)).await;
-    r.play(fails(2)).await;
-    let [told] = &r.told()[..] else {
-        panic!("{:?}", r.told())
-    };
-    assert!(told.ends_with("the build fails, last main that passed it: none on record"));
+    r.play(passed(3)).await;
+    r.play(failed(4, 0, &["unit"])).await;
+    let second = format!("{}- Step unit. {}", title(4, OF_TESTS), last(3));
+    assert_eq!(r.told()[1..], [second]);
 }
 
 #[tokio::test]
@@ -170,8 +311,8 @@ async fn platforms_units_and_repositories_are_apart() {
         r.play(m).await;
     }
     assert_eq!(r.told().len(), 4);
-    assert!(r.told()[1].contains("cli on linux-arm64"));
-    assert!(r.told()[3].contains("of other, build"));
+    assert!(r.told()[1].contains("unit cli, linux-arm64, build "));
+    assert!(r.told()[3].contains("failed: other at "));
 }
 
 #[tokio::test]
@@ -213,37 +354,98 @@ async fn an_earlier_main_that_is_tested_later_changes_nothing() {
 }
 
 #[tokio::test]
-async fn a_failure_is_told_after_a_stop_before_or_after_its_record() {
+async fn an_outcome_counts_once_by_its_id() {
+    let r = Rig::new().await;
+    let mut first = r.play(built(1, false)).await;
+    r.play(built(2, true)).await;
+    inject(&r.p, &mut first);
+    assert_eq!(r.d.handle(&r.ctx, &first).await, Handled::Done);
+    r.play(built(3, true)).await;
+    assert_eq!(r.told().len(), 1);
+}
+
+#[tokio::test]
+async fn a_failure_is_told_once_after_a_stop_at_any_step() {
     let record = "doc.coordinator.main-results.demo.cli.linux-x86_5f64";
-    // The last stop is after the message and before its record is cleared.
-    for (point, after) in [(record, 0), ("evt.coordinator.decision", 0), (record, 1)] {
+    let (decision, note) = ("evt.coordinator.decision", "note.control.controller");
+    // The record is written with both pending, then once for each that is confirmed.
+    for (point, after) in [
+        (record, 0),
+        (decision, 0),
+        (record, 1),
+        (note, 0),
+        (record, 2),
+    ] {
         let r = Rig::new().await;
         r.p.hub.cut(point, after);
         let mut m = built(1, false);
         inject(&r.p, &mut m);
         let cut = r.d.handle(&r.ctx, &m).await;
-        assert!(matches!(cut, Handled::Stuck(_)), "{point} {cut:?}");
-        assert_eq!(r.told().len(), after);
+        assert!(matches!(cut, Handled::Stuck(_)), "{point} {after} {cut:?}");
         // A coordinator that has just started.
         let done = dispatch().handle(&r.ctx, &m).await;
         assert_eq!(done, Handled::Done);
         r.play(built(2, false)).await;
-        assert_eq!(r.told().len(), 1, "{point}");
+        assert_eq!(r.told().len(), 1, "{point} {after}");
+        for subject in [decision, note] {
+            let calls = r.p.hub.sent_calls();
+            let calls = calls.iter().filter(|(to, _)| *to == subject).count();
+            assert_eq!(calls, 1, "{point} {after} {subject}");
+        }
     }
 }
 
 #[tokio::test]
-async fn a_long_list_of_tests_is_counted_and_keeps_the_commits() {
+async fn what_still_fails_is_told_once_the_rules_name_a_controller() {
     let r = Rig::new().await;
-    r.play(passed(1)).await;
-    let names: Vec<_> = (0..200).map(|n| format!("suite::case_{n:03}")).collect();
+    r.controlled(false).await;
+    r.play(built(1, false)).await;
+    r.play(built(2, true)).await;
+    r.play(built(3, false)).await;
+    r.play(failed(3, 1, &["a"])).await;
+    r.play(failed(4, 2, &["a", "b"])).await;
+    r.rules_changed().await;
+    assert!(r.told().is_empty());
+    r.controlled(true).await;
+    for _ in 0..2 {
+        r.rules_changed().await;
+        let told = r.told();
+        // The failure on main 1 is over.
+        assert_eq!(told.len(), 3, "{told:?}");
+        assert!(told[0].contains(&sha(3)) && told[0].contains("Step compile"));
+        assert!(told[1].contains("Test a") && !told[1].contains("Test b"));
+        assert!(told[2].contains("Test b") && !told[2].contains("Test a"));
+    }
+}
+
+#[tokio::test]
+async fn a_long_list_is_cut_between_entries_and_counted() {
+    let r = Rig::new().await;
+    let names: Vec<_> = (0..300).map(|n| format!("suite::cäse_{n:03}")).collect();
     let names: Vec<_> = names.iter().map(String::as_str).collect();
-    r.play(failed(2, 200, &names)).await;
+    r.play(failed(2, 300, &names)).await;
     let [told] = &r.told()[..] else {
         panic!("{:?}", r.told())
     };
-    assert!(told.len() <= 1024 && told.contains("suite::case_000") && told.contains(" more; "));
-    assert!(told.contains(&sha(2)) && told.ends_with(&sha(1)));
+    assert!(told.chars().count() <= 8192);
+    let lines: Vec<_> = told.lines().collect();
+    let entries = &lines[1..lines.len() - 1];
+    assert!(
+        entries
+            .iter()
+            .all(|line| line.ends_with(" No earlier pass known."))
+    );
+    let left = format!("Left out: {} of 301 entries.", 301 - entries.len());
+    assert_eq!(*lines.last().unwrap(), left);
+    assert!(told.chars().count() > 8100);
+}
+
+#[tokio::test]
+async fn a_name_has_no_control_characters_in_the_text() {
+    let r = Rig::new().await;
+    r.play(failed(1, 1, &["a\n- Step\t\u{1b}[1m\u{202e}b"]))
+        .await;
+    assert!(r.told()[0].ends_with("  - Test a- Step[1mb. No earlier pass known.\n"));
 }
 
 #[tokio::test]

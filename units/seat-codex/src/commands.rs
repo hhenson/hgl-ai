@@ -392,7 +392,7 @@ fn str_of<'a>(req: &'a Value, k: &str) -> &'a str {
 fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
     let login = login_of(cfg, account, Some("no-login"))?;
     // The bridge calls this at its own interval, for a signed-out login too.
-    expire(cfg, &login);
+    expire(cfg, &login, chrono::Utc::now());
     let read_credentials =
         || auth::credentials(&login).map_err(|e| refuse(None, format!("reading auth.json: {e}")));
     let signed_out = || {
@@ -426,13 +426,15 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
 }
 
 /// Delete the transcripts of ended tasks whose time is up; nothing waits for it.
-fn expire(cfg: &Config, login: &Path) {
+fn expire(cfg: &Config, login: &Path, now: chrono::DateTime<chrono::Utc>) {
     let keep = &cfg.keep_transcripts;
-    let gone = keep.note().and_then(|()| match keep.time {
-        Some(time) => session::expire(login, time, chrono::Utc::now()),
-        None => Ok(()),
-    });
-    if let Err(e) = gone {
+    if let Some(why) = &keep.unsure {
+        tracing::warn!("no old transcript is deleted: {why}");
+        return;
+    }
+    if let Some(time) = keep.time
+        && let Err(e) = session::expire(login, time, now)
+    {
         tracing::warn!("deleting the old transcripts: {e}");
     }
 }
@@ -543,20 +545,21 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     if let Err(e) = auth::retry_pending(&login) {
         tracing::warn!("retrying pending binding credentials: {e}");
     }
-    expire(cfg, &login);
+    expire(cfg, &login, chrono::Utc::now());
     Ok(json!({ "dir": dir.to_string_lossy() }))
 }
 
 fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let b = binding_of(req)?;
     let login = login_of(cfg, str_of(req, "account"), Some("no-login"))?;
-    let kept = cfg.keep_transcripts.time != Some(std::time::Duration::ZERO);
+    let keep = &cfg.keep_transcripts;
+    let kept = keep.unsure.is_some() || keep.time != Some(std::time::Duration::ZERO);
     let forgotten = session::forget(&login, &b, kept, chrono::Utc::now())
         .map_err(|e| refuse(None, format!("forgetting: {e}")))?;
     if let Err(e) = auth::retry_pending(&login) {
         tracing::warn!("retrying pending binding credentials: {e}");
     }
-    expire(cfg, &login);
+    expire(cfg, &login, chrono::Utc::now());
     Ok(json!({ "forgotten": forgotten }))
 }
 
@@ -909,6 +912,7 @@ fn account_checks(
     // Inspect staging independently when the directory is owned and not group/other writable.
     if mode & 0o022 == 0 {
         ending_checks(dir_fd.as_fd(), account, uid, out);
+        sign_in_checks(dir_fd.as_fd(), account, out);
         pending_checks(dir_fd.as_fd(), account, out);
     }
 }
@@ -925,6 +929,23 @@ fn pending_checks(dir: BorrowedFd<'_>, account: &str, out: &mut Vec<Check>) {
         Err(e) => out.push(Check::warn(
             name,
             format!("cannot inspect .auth.pending and its lock: {e}"),
+            "check permissions on the account directory",
+        )),
+    }
+}
+
+fn sign_in_checks(dir: BorrowedFd<'_>, account: &str, out: &mut Vec<Check>) {
+    let name = format!("login {account} sign-in");
+    match login::abandoned_at(dir) {
+        Ok(0) => {}
+        Ok(n) => out.push(Check::warn(
+            name,
+            format!("interrupted sign-ins left {n} private .device-* in the account directory"),
+            format!("sign in again with seat-codex login for account {account}"),
+        )),
+        Err(e) => out.push(Check::warn(
+            name,
+            format!("cannot inspect .device-*: {e}"),
             "check permissions on the account directory",
         )),
     }
@@ -1112,6 +1133,43 @@ mod tests {
         assert_eq!(e.to_string(), "the login codex-b is not signed in");
     }
 
+    /// hgl-ai#7496: the next slip in the setting would fall back on an older time.
+    #[test]
+    fn a_time_for_transcripts_that_is_not_kept_deletes_none() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("logins");
+        let host = d.path().join("host.toml");
+        let text = format!(
+            "[seat-codex]\nlogins = \"{}\"\nkeep_transcripts = \"0d\"\n",
+            root.display()
+        );
+        std::fs::write(&host, text).unwrap();
+        let load = || Config::load(&host, &Ctx::default()).unwrap();
+        let login = cfg(d.path()).logins.create("codex-a").unwrap();
+        // No file can take this name.
+        let last = root.join(".keep_transcripts");
+        std::fs::create_dir(&last).unwrap();
+        let unkept = load();
+        let b = Binding::from_value(&worker()).unwrap();
+        let rollout = include_bytes!("../fixtures/codex-rollout.jsonl");
+        session::import(&login, &b, rollout, Level::Full, "m", "1", "m").unwrap();
+        let req = json!({"account": "codex-a", "binding": worker()});
+        assert_eq!(forget(&unkept, &req).unwrap(), json!({"forgotten": true}));
+        let ended = login.join("sessions/.ended");
+        let kept = ended.read_dir().unwrap().next().unwrap().unwrap().path();
+        let file = kept.read_dir().unwrap().next().unwrap().unwrap().path();
+        assert_eq!(std::fs::read(file).unwrap(), rollout);
+
+        let old = ended.join("worker.impl.demo.12.1.20261201T000000000Z");
+        std::fs::create_dir(&old).unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-02T00:00:00Z").unwrap();
+        expire(&unkept, &login, now.into());
+        assert!(old.exists());
+        std::fs::remove_dir(&last).unwrap();
+        expire(&load(), &login, now.into());
+        assert!(!old.exists());
+    }
+
     #[test]
     fn import_refuses_another_runtime_and_a_bundle_that_is_not_there() {
         let d = tempfile::tempdir().unwrap();
@@ -1286,6 +1344,17 @@ mod tests {
         let fix = ending.fix.as_deref().unwrap_or_default();
         assert!(fix.contains("forget"), "{ending:?}");
         assert!(fix.contains("sessions/.ending"), "{ending:?}");
+
+        // What a killed sign-in left warns, and the login stays good.
+        let staged = leftover.join(".device-aB3xY9");
+        std::fs::create_dir(&staged).unwrap();
+        let got = checks(Ok(cfg.clone()));
+        assert_eq!(level_of(&got, "login codex-ending"), CheckLevel::Ok);
+        assert_eq!(
+            level_of(&got, "login codex-ending sign-in"),
+            CheckLevel::Warn
+        );
+        assert!(staged.exists());
 
         // Symlinked account directory fails.
         let outside = d.path().join("outside-account");

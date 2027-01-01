@@ -1,36 +1,43 @@
 # Failures of a fixed main
 
 A full run tests one commit of `main` (`contracts/README.md`, "Full runs of a fixed main").
-The coordinator keeps what fails there and tells it once (#7984, `src/dispatch/main_results.rs`).
+The coordinator keeps what fails there and tells the controller once (#7984, `src/dispatch/main_results.rs`).
+What counts as a failure, as a pass and as unknown is in `contracts/README.md`, "The controller's note of a failure".
 
 It reads `evt.builder.built.v5` and `evt.tester.verdict.v3`.
 Each platform of a unit has a record, `doc.coordinator.main-results.<repo>.<unit>.<platform>-<arch>`, each part as a key token.
-It has the last main on which each step passed, and the tests that fail now.
+It has the last known pass and the open failure of each step and test, and the decisions with what of them is out.
 
 ## What is told
 
 - A step that begins to fail is told, and so is a test that begins to fail in a step that failed already.
-- A failure that goes on for later mains is not told again. Once it has passed, the next failure is a new one.
-- The words name the commit, the unit, the platform, the failed steps and tests, and the last main before each.
-- A build or a test run that failed with no failed step is told as a whole.
-- Each platform of a unit is told by itself, so one broken main can give several messages.
+- A failure that goes on for later mains is not told again. After a known pass, the next failure is a new one.
+- The text names the commit, the unit, the platform, the run, the failed steps and tests, and the last known pass of each.
+- Each platform of a unit is told by itself, and its build apart from its tests. So one broken main can give several notes.
 
-The message is an applied `escalate` of `evt.coordinator.decision` with the rule `main-failure`.
-It names no seat and no task, as the notice of a seat that fails again and again ([expected work](expected.md)).
-The default urgent rules forward it to the operator.
-The controller gets no note of it yet: `note.escalate.v1` is of a task, and a main run has none (#8024).
+The decision is an applied `alert` of `evt.coordinator.decision` with the rule `main-failure`.
+Its note, `note.main-failure.v1`, follows it to the one seat with the role `controller`.
+The default urgent rules also forward the decision to the operator.
 
-## The last main of a test
+While the rules name no single controller, nothing goes out.
+The next `evt.rules.changed` with one tells what still fails.
 
-A verdict names the tests that failed and not each one that passed.
-So the last main of a test is the last one on which its step ran and the test did not fail.
-A test that is new on the failed main has such a main too.
-Where a verdict counts more failed tests than it names, it proves nothing of the others:
-their last main stays, and a name that comes next is not told as new.
+## Once
+
+The record is saved with the decision and the note as pending, and each is confirmed when it is out.
+After a stop, the coordinator looks up what is pending by its id and sends only what is not there.
+Outcomes and decisions stay on record for 28 days. EVT keeps an event for 14.
+
+## The last known pass of a test
+
+A verdict names the tests that failed, and at most 8 of the others.
+So a test is known to have passed where its step passed with nothing skipped, or where the verdict names it.
+Otherwise it is unknown: its failure stays open and its last known pass stays.
 
 ## What changes nothing
 
 - Work that did not run or was stopped is no result of the main. A step that was skipped is none either.
-- A main that landed before the newest one judged, when it is tested later.
+- A failed run with no failed step. It has nothing that the note can name.
+- A main that landed before the newest one judged for that unit and platform, when it is tested later.
   The order is that of `evt.lander.landed`, in `doc.coordinator.main-order.<repo>` from the first main run on, for the last 1024 mains.
   A main that is not in it counts as older than each that is, and two such count in the order of their results.
