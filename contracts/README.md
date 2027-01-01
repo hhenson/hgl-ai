@@ -53,6 +53,18 @@ maps, and a map stays a map. `$schema` is at the top. Never `additionalPropertie
 false`: a reader ignores what it does not know. Require only what a reader cannot act
 without, so that a later fix is an addition.
 
+### Integers
+
+Where a schema says `integer`, a writer spells the number with digits alone, after a `-`
+if it is negative: `12`, never `12.0` or `1.2e1`. A reader refuses the other spellings
+as it refuses a wrong type, and does not round or convert them. Some readers take them
+in a few fields; no writer relies on that.
+
+JSON Schema 2020-12 goes by the value, and so does the kit's checker
+(`testing::schema`): it takes `12.0`. So a pass there does not show that a reader takes
+the message, and such a spelling is no `bad` example. A test of the refusal belongs to
+the reader's unit.
+
 ### Lists of values
 
 A list of values is closed unless it is written as open; nothing marks a closed one.
