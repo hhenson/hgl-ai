@@ -111,9 +111,9 @@ document shows its removal by the owner of the pull request's repository.
   history, or a memory that is not whole, sets tier 3 too.
 - Where the pull request's tier label is missing or too low, line 1 says so and the status
   has `minimum_tier`, for the coordinator. It is always of the `main` that the status names:
-  a later train member is judged again on that one. It is left out where the staged merge,
-  the settings or the risk document are no longer those judged, where EVT has news of the
-  change, and where one of these cannot be read.
+  a later train member, also one that joined, is judged again on that one for it. It is
+  left out where the staged merge, the settings or the risk document are no longer those
+  judged, where EVT has news of the change, and where one of these cannot be read.
 - A moved issue counts under every name that the document gives it: for a
   `risk-high` once seen, for owner questions and for its events.
 - Before each attempt the lander sends `req.forge.refresh-risk` under

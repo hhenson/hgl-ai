@@ -511,9 +511,9 @@ impl Lander {
                 }
             } else if let Some(member) = &judged.staged
                 && Some(&member.main) != judged.main.as_ref()
-                && let Some(reason) = judged.standing.main_wait()
+                && let Some(reason) = judged.standing.review_wait()
             {
-                // Only a real gap on published main should solicit a review or a tier.
+                // Only a real gap on published main should solicit a review.
                 // Line 9 explains why it could not join this prefix.
                 let wait = format!("waiting to join the train on {}: {reason}", member.main);
                 let prefix = lane.train.replace(Train::default());
@@ -536,6 +536,12 @@ impl Lander {
         if pinned_first && !removed.is_empty() {
             lane.train.as_mut().expect("preview").again = true;
             return Ok(());
+        }
+        for (ask, _, judged) in &mut statuses {
+            if judged.minimum_elsewhere() {
+                self.keep_lease(&lane.repo, r, s).await?;
+                self.minimum_on_main(lane, s, ask, judged).await;
+            }
         }
         let mut survivors;
         let asks = if removed.is_empty() {

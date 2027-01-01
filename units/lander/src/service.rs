@@ -506,6 +506,12 @@ impl Judged {
         Ok(body)
     }
 
+    /// The minimum tier is of another main than the one that the status names.
+    fn minimum_elsewhere(&self) -> bool {
+        let minimum = self.standing.minimum.as_ref();
+        minimum.is_some_and(|m| self.main.as_ref() != Some(&m.main))
+    }
+
     fn unproven(&mut self, ask: &LandAsk, place: (usize, usize), why: &str) -> Result<Value> {
         self.standing.replace(1, on(1, why));
         self.status(ask, place)

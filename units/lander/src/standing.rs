@@ -453,12 +453,6 @@ impl Standing {
         (row.status != Status::Holds).then_some(&row.record)
     }
 
-    /// What only a judgement on published `main` may ask for: a review or a higher tier.
-    pub(crate) fn main_wait(&self) -> Option<String> {
-        let tier = || self.minimum.as_ref().map(|m| m.below.to_string());
-        self.review_wait().map(str::to_owned).or_else(tier)
-    }
-
     pub fn end(&self) -> Option<(End, String)> {
         (1..=7).find_map(|n| {
             let row = self.row(n);
@@ -649,11 +643,6 @@ mod tests {
         // Of a later train member, or of a `main` that has moved.
         assert_eq!(on(&standing, Some(&staged.merge)), None);
         assert_eq!(on(&standing, None), None);
-        // With a review that holds, it alone asks for the judgement on published `main`.
-        standing.take(2, Ok(()));
-        assert_eq!(standing.review_wait(), None);
-        let wait = standing.main_wait();
-        assert_eq!(wait.as_deref(), Some("PR tier 2 below minimum 3"));
         Ok(())
     }
 

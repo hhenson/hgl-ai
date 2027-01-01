@@ -461,7 +461,15 @@ impl Lander {
         };
         let judged = match looked {
             Some(Ok((_, _, mut judged))) => {
-                Box::pin(self.confirm_minimum(&mut judged)).await;
+                // In what is left of the time. The judgement itself stands without it.
+                let confirmed = tokio::select! {
+                    biased;
+                    () = Box::pin(self.confirm_minimum(&mut judged)) => true,
+                    () = clock.until(until) => false,
+                };
+                if !confirmed {
+                    judged.standing.minimum = None;
+                }
                 Ok(judged.standing)
             }
             Some(Err(e)) => Err(format!("not judged: {e:#}")),

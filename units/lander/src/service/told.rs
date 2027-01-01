@@ -27,6 +27,27 @@ impl Lander {
         }
     }
 
+    /// A later train member is compared with the merge before it, whether it joins or not.
+    /// Take its minimum tier from a judgement on published `main`, and nothing else: the
+    /// train goes on with the one on its prefix. Without an answer there is no minimum.
+    pub(super) async fn minimum_on_main(
+        &self,
+        lane: &mut Lane,
+        s: &Settings,
+        ask: &LandAsk,
+        judged: &mut Judged,
+    ) {
+        let prefix = lane.train.replace(train::Train::default());
+        let alone = Box::pin(self.look(lane, s, ask, None)).await;
+        lane.train = prefix;
+        (judged.standing.minimum, judged.onward) = match alone {
+            Ok((_, _, alone)) if !lane.unread && alone.main == judged.main => {
+                (alone.standing.minimum, alone.onward)
+            }
+            _ => (None, None),
+        };
+    }
+
     /// The status, with a minimum tier only where it still stands.
     pub(super) async fn status_now(
         &self,
