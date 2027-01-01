@@ -48,7 +48,7 @@ fn classify(cmd: &str) -> Option<CompileKind> {
     }
 }
 
-fn compile_kind(step: &crate::Step, platform: Platform) -> Option<CompileKind> {
+pub(super) fn compile_kind(step: &crate::Step, platform: Platform) -> Option<CompileKind> {
     step.compile
         .or_else(|| classify(step.run_for(platform).unwrap_or_default()))
 }

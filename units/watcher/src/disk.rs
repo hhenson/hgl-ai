@@ -17,9 +17,6 @@ use crate::fleet_health::HostRecord;
 use crate::rules::Limits;
 use crate::stall::{Stall, limit_named};
 
-/// Trees named per report.
-pub const LARGEST: usize = 5;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiskLevel {

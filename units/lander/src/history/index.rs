@@ -48,6 +48,10 @@ impl<T: Clone> Lately<T> {
         }
     }
 
+    pub fn contains(&self, id: &str) -> bool {
+        self.all.iter().any(|(known, _)| known == id)
+    }
+
     pub fn get(&mut self, id: &str) -> Option<T> {
         let at = self.all.iter().position(|(known, _)| known == id)?;
         let found = self.all.remove(at)?;

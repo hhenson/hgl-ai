@@ -157,6 +157,11 @@ impl Router {
         }
     }
 
+    pub(crate) fn with_operating(mut self, operating: crate::operating::Live) -> Self {
+        self.resolver.probe.operating = operating;
+        self
+    }
+
     /// `ssh -G ALIAS`, parsed; `None` when it fails.
     pub async fn target(&self, alias: &str) -> Option<Target> {
         let mut c = tokio::process::Command::new(&self.program);

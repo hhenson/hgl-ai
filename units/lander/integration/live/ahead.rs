@@ -20,13 +20,10 @@ fn units() -> String {
 pub(super) struct Run {
     pub fleet: Fleet,
     pub hub: MemoryHub,
-    pub idle: Arc<tokio::sync::Notify>,
+    pub idle: Arc<Idle>,
     pub lander: Arc<Lander>,
     pub running: Running,
 }
-
-/// More waits than any of these tests has. None of them ends without this bound.
-const WAITS: usize = 50;
 
 impl Run {
     /// Run the landing loops until `done`, then drop them as a crash would.
@@ -79,13 +76,9 @@ fn figure(fleet: &Fleet, gates: u32) -> Result<()> {
     ))
 }
 
-async fn set_up(
-    rig: Rig,
-    work: Work,
-    gates: u32,
-) -> Result<(Fleet, MemoryHub, Arc<tokio::sync::Notify>)> {
+async fn set_up(rig: Rig, work: Work, gates: u32) -> Result<(Fleet, MemoryHub, Arc<Idle>)> {
     let clock = ScriptedClock::at_epoch();
-    let idle = Arc::new(tokio::sync::Notify::new());
+    let idle = Arc::new(Idle::default());
     let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
     let of = hub.clone();
     let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
@@ -104,16 +97,12 @@ pub(super) async fn asked(work: Work, files: [&str; 3], gates: u32) -> Result<Ru
 
 /// The same with as many files, for the first of which the pull request is there. Its
 /// facts of the kind `late` are not told.
-async fn asked_of(
-    set: (Fleet, MemoryHub, Arc<tokio::sync::Notify>),
-    files: &[&str],
-    late: &str,
-) -> Result<Run> {
+async fn asked_of(set: (Fleet, MemoryHub, Arc<Idle>), files: &[&str], late: &str) -> Result<Run> {
     Ok(split_asks(set, files, late, files.len(), None).await?.0)
 }
 
 async fn split_asks(
-    set: (Fleet, MemoryHub, Arc<tokio::sync::Notify>),
+    set: (Fleet, MemoryHub, Arc<Idle>),
     files: &[&str],
     late: &str,
     first: usize,
@@ -123,7 +112,7 @@ async fn split_asks(
 }
 
 async fn split_asks_with_parent(
-    (fleet, hub, idle): (Fleet, MemoryHub, Arc<tokio::sync::Notify>),
+    (fleet, hub, idle): (Fleet, MemoryHub, Arc<Idle>),
     files: &[&str],
     late: &str,
     first: usize,
@@ -2556,25 +2545,33 @@ mod train {
     }
 
     /// The renewal fails at the receipt, then after it, and goes on. It states
-    /// no landing again and does not take the ask under way as landed.
+    /// no landing again and keeps the readable ask waiting at a new revision.
     async fn receipt_repaired(run: &mut Run, members: &[Staged], at: u64) -> Result<()> {
         use super::super::queue_renew::{answered, done};
         let (key, expected) = receipt_of(members);
+        let h = run.fleet.hub("lander");
+        let raw = h.doc_get(KEY).await?.unwrap().value;
+        let request = format!("land-{}", members.last().unwrap().pr);
+        let mut waiting = raw["asks"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(waiting["request"], request);
+        assert!(raw["accepted"][&request].is_object());
+        assert_eq!(raw.get("dropping"), Some(&Value::Null));
+        waiting["revision"] = json!(waiting["revision"].as_u64().unwrap() + 1);
+        waiting.as_object_mut().unwrap().remove("under_way");
         let before = stated(&run.hub, LANDED);
         run.hub.cut(&key, 0);
         run.hub.cut(RENEWAL_PLAN, 0);
         let (reply, tries) = answered(&run.fleet, &mut run.running, at).await?;
         done(reply);
         assert_eq!(tries, 2);
-        let doc = run.fleet.hub("lander").doc_get(&key).await?.unwrap();
+        let doc = h.doc_get(&key).await?.unwrap();
         assert_eq!(doc.value, expected);
         let writes = run.hub.writes();
         assert_eq!(writes.iter().filter(|w| w.name == key).count(), 1);
         assert_eq!(stated(&run.hub, LANDED), before);
-        let refused = stated(&run.hub, REFUSED);
-        assert_eq!(refused.len(), 1);
-        let last = members.last().unwrap().pr;
-        assert_eq!(refused[0].body["request"], format!("land-{last}"));
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        let saved = h.doc_get(KEY).await?.unwrap().value;
+        assert!(saved["asks"].as_array().unwrap().contains(&waiting));
         Ok(())
     }
 

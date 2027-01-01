@@ -264,6 +264,7 @@ impl LocalTiming {
 /// A duration in whole seconds, read again at each use.
 pub(crate) struct Every {
     setting: LocalTiming,
+    least: u64,
     most: u64,
     pub(crate) secs: u64,
 }
@@ -272,9 +273,16 @@ impl Every {
     pub(crate) fn new(file: Option<PathBuf>, key: &'static str, default: u64, most: u64) -> Self {
         Self {
             setting: LocalTiming::new(file, key, default),
+            least: 1,
             most,
             secs: default,
         }
+    }
+
+    /// Refuses a shorter time than this, in whole seconds.
+    pub(crate) fn at_least(mut self, secs: u64) -> Self {
+        self.least = secs;
+        self
     }
 
     pub(crate) fn with_timing(mut self, timing: Timing) -> Self {
@@ -283,16 +291,16 @@ impl Every {
     }
 
     pub(crate) fn reread(&mut self) -> Option<String> {
-        let most = self.most;
+        let (least, most) = (self.least, self.most);
         let (secs, refusal) = self.setting.read(
             |value| {
                 value
                     .as_str()
                     .and_then(parse_duration)
                     .map(|d| d.as_secs())
-                    .filter(|s| (1..=most).contains(s))
+                    .filter(|s| (least..=most).contains(s))
             },
-            |key| format!("[kit] {key} is not a duration from 1s to {most}s"),
+            |key| format!("[kit] {key} is not a duration from {least}s to {most}s"),
         );
         self.secs = secs;
         refusal.map(|why| format!("{why}; in force: {secs}s"))

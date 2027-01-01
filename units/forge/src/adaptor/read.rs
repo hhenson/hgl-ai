@@ -23,6 +23,7 @@ impl Unit for Reader {
     async fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::Check> {
         let mut checks = super::ready::checks(&self.0, ctx.hub.as_ref()).await;
         checks.push(self.0.comparison.check());
+        checks.push(self.0.rules.check(&self.0.subscriptions));
         checks.push(self.0.rows.followed().check());
         checks.push(self.0.docs.risk.check());
         checks.push(self.0.docs.review.check());
