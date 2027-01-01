@@ -43,6 +43,7 @@ impl Settings {
         number(&self.beside_reads_per_second, name, BesideReads::new)
     }
 }
+
 fn number<T: Default>(
     given: &Option<Value>,
     name: &str,
