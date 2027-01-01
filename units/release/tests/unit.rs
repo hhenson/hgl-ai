@@ -17,7 +17,7 @@ use hgl_ai_release::{
     command::{self, Cmd},
     installed::Installed,
     list::{Cut, From, How, Next, Prepare, Rehearsal},
-    plan, status,
+    plan, published, status,
 };
 use serde_json::{Value, json};
 
@@ -581,6 +581,24 @@ fn the_words_of_the_command() {
     ] {
         assert!(parse(bad).unwrap_err().is::<Usage>(), "{bad}");
     }
+}
+
+// --- publication ----------------------------------------------------------------------
+
+/// The contract takes any value there, as the key is open in targets of other kinds.
+#[test]
+fn a_marketplace_plugin_of_number_zero_is_refused_before_the_tag() {
+    let path = "release/file.release.release.v1.examples/reader-bad/zero-marketplace-plugin.json";
+    let mut value: Value = serde_json::from_str(&CONTRACTS[path]).unwrap();
+    let can_check = |value: &Value| {
+        let list = list(&toml::to_string(value).unwrap());
+        published::can_check(&list.releases[0])
+    };
+    let why = can_check(&value).unwrap_err().to_string();
+    assert!(why.contains("`plugin` of ide"), "{why}");
+    // Nothing else in the example is refused.
+    value["release"][0]["target"][0]["plugin"] = json!(1);
+    can_check(&value).unwrap();
 }
 
 // --- status ---------------------------------------------------------------------------
