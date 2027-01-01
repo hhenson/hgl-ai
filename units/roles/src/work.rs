@@ -234,6 +234,8 @@ impl WorkRecord {
     pub fn activate(&mut self, next: Successor) {
         self.stamp = Some(next.stamp);
         self.active = Some((next.turn, next.start));
+        // Its order comes before the one of a Ready that waits.
+        self.ready_order = None;
     }
 
     /// Settle what became of a `prepared` whose answer never came. The bridge saved it where

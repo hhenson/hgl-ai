@@ -522,7 +522,7 @@ Where a Ready has a pass and the review limits cannot be checked, since the rule
 task's state or `main` could not be read, the turn ends `clean` with the reason in `why`
 (#7949). The journal keeps the reason and the author's words with the pass. The Ready goes
 out, with no model, when the same pass comes again, or the order that asked for it and no
-writer began since. Labels that the rules need and the task's state lacks count as not read.
+writer began since. Labels that the rules need for this task and its state lacks count as not read.
 Any other note goes to the model, which is told the reason: its Ready at that head needs no build. Such a
 turn begins without the newest `main`, unless it has a send-back. Once the limits are
 checked, a Ready that they refuse is `failed` as above, and no later turn sends it. The Ready

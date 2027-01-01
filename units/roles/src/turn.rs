@@ -570,7 +570,6 @@ impl Checkout {
             rec.successor = None;
             rec.activate(next.clone());
             rec.unsent = None;
-            rec.ready_order = None;
             if let Some(order) = j.order() {
                 rec.order = Some(order);
             }
@@ -599,7 +598,7 @@ impl Checkout {
         }
     }
     /// The review's limits by the rules as the bridge gives them now. `known`: labels that the
-    /// rules need have to be known, as they choose the reviewers.
+    /// rules need for this task have to be known, as they choose the reviewers.
     async fn limits_now(
         &self,
         env: &Env,
@@ -627,7 +626,14 @@ impl Checkout {
             .as_ref()
             .map_err(|why| anyhow::anyhow!("Cannot check review size for Ready: {why}"))?;
         ensure!(control.ended().is_none(), "ended before Ready");
-        let needed = crate::review::needs_review_labels(rules);
+        let mut task = crate::review::ReviewTask {
+            repo: j.repo(),
+            issue: j.issue(),
+            class: prompt::task_class(j, &self.meta),
+            author_family: &j.binding.family,
+            labels: None,
+        };
+        let needed = crate::review::needs_review_labels(rules, &task)?;
         let state = if needed {
             let token = hgl_ai_kit::hub::key_token(j.repo()).map_err(anyhow::Error::msg)?;
             let key = format!("doc.state.task.{token}.{}", j.issue());
@@ -638,24 +644,12 @@ impl Checkout {
         } else {
             Value::Null
         };
-        let labels = state["labels"].as_array().map(Vec::as_slice);
+        task.labels = state["labels"].as_array().map(Vec::as_slice);
         ensure!(
-            !(known && needed && labels.is_none()),
+            !(known && needed && task.labels.is_none()),
             "Cannot check review size for Ready: the labels of the task are not known yet"
         );
-        let class = prompt::task_class(j, &self.meta);
-        crate::review::ready_limits(
-            env,
-            rules,
-            &j.binding.host,
-            &crate::review::ReviewTask {
-                repo: j.repo(),
-                issue: j.issue(),
-                class,
-                author_family: &j.binding.family,
-                labels,
-            },
-        )
+        crate::review::ready_limits(env, rules, &j.binding.host, &task)
     }
 
     /// [`Self::pass_waits`] for a Ready that goes out with a pass. `limits` check any other,

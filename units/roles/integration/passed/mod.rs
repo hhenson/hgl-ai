@@ -358,6 +358,67 @@ fn a_pass_waits_where_the_labels_that_the_rules_need_are_not_known() {
     }
 }
 
+/// The first rule that surely applies decides, and a rule of another repository never does.
+#[test]
+fn a_task_without_labels_waits_for_none_that_cannot_choose_its_reviewers() {
+    for chars in [None, Some(10)] {
+        let p = passed();
+        if let Some(chars) = chars {
+            let limit = format!("[roles]\n[seat-codex]\nmax_prompt_chars = {chars}\n");
+            p.f.host_file(&limit);
+        }
+        let r = p.played(&p.pass, |bridge| {
+            assert!(prepared::serve(bridge, prepared::accept).is_some());
+            relay::Taken::next(bridge).answer(r#"{"ok":{"missing":true}}"#);
+            let path = json!([{"stage":[{"id":"review"}]}]);
+            let rules = json!({
+                "accounts":{"a":{"host":"host-a","runtime":"codex"}},
+                "mix":[{"role":"review","class":"complex","models":[{"accounts":["a"]}]}],
+                "review":{"rule":[
+                    {"when":{"repo":["other"],"risk":["sensitive"]},"path":path},
+                    {"when":{"repo":["demo"]},"path":path},
+                    {"when":{"risk":["sensitive"]},"path":path}]}
+            });
+            let read = relay::Taken::next(bridge);
+            assert_eq!(read.1["read"], json!({"doc":"doc.rules"}));
+            // The task's state is not asked for.
+            read.answer(&json!({"ok":{"revision":7,"value":rules}}).to_string());
+        });
+        if chars.is_some() {
+            refused_ready(&p.f, &r, "10 characters");
+            assert!(p.journal()["pass"].get("unsent").is_none());
+        } else {
+            assert_eq!(p.sent(&r)["headline"], "Sooner.");
+        }
+        assert_eq!(p.runs(), 1);
+    }
+}
+
+/// The bridge saved the writer of another order, and its answer was lost. The head is the same.
+#[test]
+fn a_writer_whose_answer_was_lost_took_the_place_of_the_order_too() {
+    let p = passed();
+    p.put_off();
+    let head = p.f.head();
+    let other = again(&sendback(), 3);
+    let (r, asked) = p.f.bound(&other, |_| None);
+    assert_eq!(r["outcome"], "prep-failed", "{r}");
+    assert_eq!(asked.expect("a request")["writes"], true);
+    assert_eq!(p.journal()["successor"]["turn"], other["turn_id"]);
+
+    p.f.model("true");
+    let mut first = again(&assign(), 4);
+    first["owed"] = json!({"turn":"evt-other","writer":other["turn_id"]});
+    let r = p.f.turn(&first);
+    assert_eq!(r["owed_end"]["pushed"], true, "{r}");
+    assert_eq!(
+        (r["owed_end"]["head"].as_str(), p.f.head()),
+        (Some(&*head), head.clone())
+    );
+    assert!(find(&r, "evt.roles.ready").is_none(), "{r}");
+    assert_eq!(p.runs(), 2);
+}
+
 #[test]
 fn the_ready_of_an_override_takes_the_place_of_one_that_waits() {
     let p = passed();
