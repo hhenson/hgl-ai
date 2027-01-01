@@ -305,7 +305,14 @@ impl SchedulerEngine {
         backend: &mut B,
         now: Secs,
     ) -> Result<StepSummary> {
-        let mut summary = StepSummary::default();
+        self.step_inner(backend, now, None).await
+    }
+
+    pub(crate) async fn refresh_if_due<B: SchedulerBackend>(
+        &mut self,
+        backend: &mut B,
+        now: Secs,
+    ) -> Result<()> {
         if self
             .last_refresh_at
             .is_some_and(|t| now - t >= i64::from(self.settings.lease_refresh_every))
@@ -316,6 +323,26 @@ impl SchedulerEngine {
             self.last_refresh_at = Some(now);
         }
 
+        Ok(())
+    }
+
+    pub(crate) async fn step_with_schedules<B: SchedulerBackend>(
+        &mut self,
+        backend: &mut B,
+        now: Secs,
+        schedules: ScheduleDefsSnapshot,
+    ) -> Result<StepSummary> {
+        self.step_inner(backend, now, Some(schedules)).await
+    }
+
+    async fn step_inner<B: SchedulerBackend>(
+        &mut self,
+        backend: &mut B,
+        now: Secs,
+        schedules: Option<ScheduleDefsSnapshot>,
+    ) -> Result<StepSummary> {
+        self.refresh_if_due(backend, now).await?;
+        let mut summary = StepSummary::default();
         let created = backend.timers_identity();
         let existing_list = backend.list_states().await?;
         let mut states: BTreeMap<TimerName, ScheduleState> = existing_list
@@ -345,7 +372,10 @@ impl SchedulerEngine {
         }
 
         // 2. Reconcile schedules from `doc.rules.rules`.
-        let rules_defs = backend.list_schedules().await?;
+        let rules_defs = match schedules {
+            Some(schedules) => schedules,
+            None => backend.list_schedules().await?,
+        };
         let mut desired: BTreeMap<TimerName, DesiredSchedule> = BTreeMap::new();
         for def in rules_defs.valid {
             let d = desired_from_def(&def);

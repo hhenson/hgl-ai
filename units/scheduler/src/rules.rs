@@ -43,7 +43,7 @@ impl Default for SchedulerSettings {
 impl SchedulerSettings {
     pub(crate) fn from_rules(doc: &Value) -> Result<Self, String> {
         let obj = doc.as_object().ok_or("doc.rules must be an object")?;
-        let settings: Self = match obj.get("scheduler") {
+        let mut settings: Self = match obj.get("scheduler") {
             Some(value) if value.is_object() => serde_json::from_value(value.clone())
                 .map_err(|e| format!("doc.rules.scheduler: {e}"))?,
             Some(_) => return Err("doc.rules.scheduler must be an object".into()),
@@ -64,11 +64,7 @@ impl SchedulerSettings {
         if settings.lease_refresh_every >= settings.lease_ttl {
             return Err("scheduler.lease_refresh_every must be less than lease_ttl".into());
         }
-        if settings.slot_cap > SLOT_CAP {
-            return Err(format!(
-                "scheduler.slot_cap exceeds the catch-up budget of {SLOT_CAP}"
-            ));
-        }
+        settings.slot_cap = settings.slot_cap.min(SLOT_CAP);
         if let Some(value) = doc
             .get("stall_limits")
             .and_then(|limits| limits.get("scheduler_stale"))
@@ -209,12 +205,17 @@ mod tests {
             }))
             .is_ok()
         );
+        let settings = SchedulerSettings::from_rules(&json!({
+            "scheduler": {"slot_cap": u32::MAX, "hb_every": 20}
+        }))
+        .unwrap();
+        assert_eq!(settings.slot_cap, SLOT_CAP);
+        assert_eq!(settings.hb_every, 20);
         for (doc, field) in [
             (
                 json!({"stall_limits": {"scheduler_stale": "30s"}}),
                 "hb_every",
             ),
-            (json!({"scheduler": {"slot_cap": SLOT_CAP + 1}}), "slot_cap"),
             (
                 json!({"scheduler": {"generator_poll": 0}}),
                 "generator_poll",

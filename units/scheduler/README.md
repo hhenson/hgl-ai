@@ -52,8 +52,8 @@ rejected settings. Invalid combinations keep the last usable settings.
 | `lease_ttl` | 60 s | Generator lease lifetime. A change ends the old lease and contends for a new one. |
 | `lease_refresh_every` | 10 s | Lease renewal interval. Must be below the lease lifetime. |
 | `trigger_max_age` | 300 s | Age limit for a new manual trigger at intake. |
-| `generator_poll` | 1 s | Standby retry interval alongside lease and rules watches. |
-| `slot_cap` | 100000 | Maximum slots counted per schedule during catch-up. May be lowered within the existing work budget. |
+| `generator_poll` | 1 s | Standby retry interval. An observed lease expiry wakes standby sooner. |
+| `slot_cap` | 100000 | Maximum slots counted per schedule during catch-up. Values above the 100000-slot work budget use that ceiling. |
 
 The hub still enforces the request envelope deadline and existing caller
 rights. Accepted trigger IDs keep their idempotent replies. Lease acquisition
