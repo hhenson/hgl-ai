@@ -118,6 +118,18 @@ impl<'a> Record<'a> {
         Ok(())
     }
 
+    /// Whether the forge took or showed this comment once, also where that is not saved yet.
+    pub async fn known(
+        hub: &'a dyn Hub,
+        accepted: &'a Accepted,
+        on: (&str, u64),
+        marker: &str,
+    ) -> Result<bool, String> {
+        let record = Self::read(hub, accepted, key(on, marker)).await?;
+        let waits = accepted.keys().contains(&record.key);
+        Ok(waits || record.sent.is_some_and(|sent| sent.answered))
+    }
+
     /// Of a comment that the forge does not show. None: it was written all the same, and
     /// somebody removed it. An error: it can still arrive. `read_at`: when the read of the
     /// forge began, as one that began too early does not show that it is missing.

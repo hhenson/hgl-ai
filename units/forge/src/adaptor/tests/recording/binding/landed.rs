@@ -619,30 +619,42 @@ async fn an_accepted_comment_whose_save_fails_is_not_sent_again_without_its_mark
         let key = crate::fact::digest(&("demo", 41, marker));
         let key = format!("doc.forge.comment.{key}");
         rig.bus.cut(&key, 1);
-        for _ in 1..failures {
+        if failures == 2 {
             rig.bus.cut(&key, 0);
         }
         rig.forge(|f| {
-            f.plain = 3;
+            // The first try closes #40 and #12. The first close of #41 is refused.
+            f.plain = 4;
             f.write_answers = vec![Some(403)];
         });
+        let settle = chrono::Duration::seconds(WriteFigures::default().settle_s.into());
+        // After each try: what is wrong, and whether the record says that the forge has it.
+        let tried = async |rig: &Rig, trouble: &str, saved: bool| {
+            assert!(rig.trouble().contains(trouble), "{}", rig.trouble());
+            let doc = rig.ingress.hub.doc_get(&key).await.unwrap().unwrap();
+            assert_eq!(doc.value["answered"] == true, saved, "{trouble}");
+            let posts = rig.written().into_iter();
+            let posts = posts.filter(|write| write == "POST issues/41/comments");
+            assert_eq!(posts.count(), 1, "{trouble}");
+        };
         rig.hear(event(Some(12))).await;
-        assert!(rig.trouble().contains("demo#40"), "{}", rig.trouble());
+        tried(&rig, "the hub did not save that", false).await;
         rig.forge(|f| f.extra_comments.get_mut(&41).unwrap()[0]["body"] = json!("Edited."));
-        let settle = WriteFigures::default().settle_s.into();
-        for _ in 0..4 {
-            rig.clock.advance(chrono::Duration::seconds(settle));
+        if failures == 2 {
+            rig.clock.advance(settle);
             rig.idle().await;
+            tried(&rig, "the hub could not be read or written", false).await;
         }
+        // The save succeeds, and the close is refused.
+        rig.clock.advance(settle);
+        rig.idle().await;
+        tried(&rig, "to close issue #41", true).await;
+        rig.clock.advance(settle);
+        rig.idle().await;
+        tried(&rig, QUIET, true).await;
         rig.restart().await;
-        let posts = rig.written().into_iter();
-        let posts = posts.filter(|write| write == "POST issues/41/comments");
-        assert_eq!(posts.count(), 1, "{failures}");
-        rig.forge(|f| {
-            assert_eq!(f.extra_comments[&41].as_array().unwrap().len(), 1);
-            assert_eq!(f.extra_issues[&41]["state"], "closed");
-        });
-        assert_eq!(rig.trouble(), QUIET);
+        tried(&rig, QUIET, true).await;
+        rig.forge(|f| assert_eq!(f.extra_issues[&41]["state"], "closed"));
     }
 }
 

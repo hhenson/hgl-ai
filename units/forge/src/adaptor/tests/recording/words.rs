@@ -770,17 +770,24 @@ async fn an_accepted_comment_whose_save_fails_is_not_sent_again_without_its_mark
     let mut rig = Rig::new();
     let marker = format!("<!-- forge-owner-{} -->", crate::fact::digest(&"e-1"));
     let key = crate::fact::digest(&("demo", 12, &marker));
-    rig.bus.cut(&format!("doc.forge.comment.{key}"), 1);
+    let key = format!("doc.forge.comment.{key}");
+    rig.bus.cut(&key, 1);
     rig.forge(|f| f.gone = 13);
     let moved = json!({"what":"corrected","issue":"demo#13","was_issue":"demo#12"});
     rig.decide("e-1", with(decision("dec-1"), moved)).await;
-    assert_eq!(rig.at(12).len(), 1);
+    let hub = rig.ingress.hub.clone();
+    let saved = async || hub.doc_get(&key).await.unwrap().unwrap().value["answered"] == true;
+    assert_eq!((rig.at(12).len(), saved().await), (1, false));
     rig.forge(|f| f.comments[0].2 = "Edited.".into());
+    // The next try saves it.
+    rig.later().await;
+    assert_eq!((rig.forge(|f| f.posts), saved().await), (1, true));
+    // And one after the time in which a lost one can arrive sends nothing either.
     let settle = WriteFigures::default().settle_s.into();
-    for _ in 0..3 {
-        rig.clock.advance(chrono::Duration::seconds(settle));
-        rig.idle().await;
-    }
+    rig.clock.advance(chrono::Duration::seconds(settle));
+    rig.idle().await;
+    assert_eq!(rig.forge(|f| f.posts), 1);
+    has(&rig.owed().unwrap(), &["event e-1"]);
     rig.forge(|f| f.gone = 0);
     rig.later().await;
     assert_eq!(rig.at(12), ["Edited."]);
@@ -1766,6 +1773,37 @@ async fn a_skip_does_not_forget_a_comment_whose_answer_was_lost() {
         &[&not_newest(12), "**Decision of the owner `dec-1`**"],
     );
     running.stop().await.unwrap();
+}
+
+/// The forge took the later one. The hub does not save that, or not that it is the newest.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_comment_without_its_marker_still_counts_for_an_older_one() {
+    for saved in [false, true] {
+        let (mut rig, running, _) = skipped(corrected()).await;
+        let marker = format!("<!-- forge-owner-{} -->", crate::fact::digest(&"later"));
+        let key = crate::fact::digest(&("demo", 12, marker));
+        let key = format!("doc.forge.comment.{key}");
+        let cut = if saved {
+            place_of("dec-1")
+        } else {
+            key.clone()
+        };
+        rig.bus.cut(&cut, 1);
+        rig.go();
+        rig.idle().await;
+        has(&rig.owed().unwrap(), &["event later"]);
+        let doc = rig.ingress.hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(doc.value["answered"] == true, saved);
+        assert_eq!(ask_for(&rig.bus, "skip", "later").await, "done");
+        rig.forge(|f| f.comments[0].2 = "Edited.".into());
+        let settle = WriteFigures::default().settle_s.into();
+        rig.clock.advance(chrono::Duration::seconds(settle));
+        assert_eq!(ask(&rig.bus, "unskip").await, "done", "{saved}");
+        let texts = rig.at(12);
+        assert_eq!(texts.len(), 2, "{saved}");
+        has(&texts[1], &[&not_newest(12)]);
+        running.stop().await.unwrap();
+    }
 }
 
 #[tokio::test(start_paused = true)]
