@@ -376,7 +376,7 @@ impl<'a> Event<'a> {
             "evt.bridge.seat" => {
                 b["binding"]["host"].is_null() || b["binding"]["host"] == b["host"]
             }
-            "evt.watcher.stall" if self.msg.env.v == 6 => valid_stall(b),
+            "evt.watcher.stall" if self.msg.env.v >= 6 => valid_stall(b),
             _ => true,
         }
     }
@@ -406,7 +406,8 @@ fn valid_tree(host: &str, tree: &Value) -> bool {
     }
     key == expected
 }
-// The reader checks of evt.watcher.stall.v6. The schema cannot make them.
+// The reader checks of evt.watcher.stall from v6 on. The schema cannot make them.
+// Each version takes the one before it whole, so a kind has the same checks in each.
 fn valid_stall(b: &Value) -> bool {
     match text(&b["kind"]) {
         "version_drift" => {
@@ -432,6 +433,23 @@ fn valid_stall(b: &Value) -> bool {
                 .map(|task| (text(&task["repo"]), task["issue"].as_u64()))
                 .collect();
             b["turns"].as_u64() >= b["limit"]["turns"].as_u64() && distinct.len() == tasks.len()
+        }
+        "train_held" => {
+            let number = |field: &str| u128::from(b[field].as_u64().unwrap_or(0));
+            let members = rows(&b["members"]);
+            let distinct: BTreeSet<_> = members.iter().map(Value::as_u64).collect();
+            let figure = number("figure");
+            distinct.len() == members.len()
+                && (figure == 0 || number("spent") + number("next") > figure)
+        }
+        "bucket_size" => {
+            let size = |v: &Value| u128::from(v.as_u64().unwrap_or(0));
+            let limit = &b["limit"];
+            let past = match text(&limit["name"]) {
+                "bucket_keys" => size(&b["keys"]) > size(&limit["keys"]),
+                _ => size(&b["bytes"]) > size(&limit["gb"]) * 1_000_000_000,
+            };
+            past && size(&b["messages"]) >= size(&b["keys"])
         }
         _ => true,
     }
