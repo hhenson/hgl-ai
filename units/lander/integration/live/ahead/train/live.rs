@@ -794,9 +794,8 @@ async fn a_negative_reply_cannot_hide_an_owned_build_on_a_main_move() -> Result<
     Ok(())
 }
 
-/// The second change is staged on the first. Its minimum tier is of the published `main`.
-#[tokio::test]
-async fn a_later_member_below_its_tier_is_told_the_minimum_on_published_main() -> Result<()> {
+/// Two changes, the second with a task that needs tier 3. Its label says 2.
+pub(super) async fn second_below_its_tier() -> Result<Run> {
     let (run, _) = repository(&["src/a", "src/b"], 2).await?;
     enable(&run, 2, 1)?;
     run.fleet.adaptor.on_result(|doc| {
@@ -806,15 +805,28 @@ async fn a_later_member_below_its_tier_is_told_the_minimum_on_published_main() -
     });
     let head = run.fleet.on("refs/pull/35/head").await?;
     run.fleet.adaptor.refresh(35, &head, None).await?;
-    let both = |hub: &MemoryHub| [34, 35].iter().all(|pr| !told(hub, *pr).is_empty());
-    until(&run.lander, &run.hub, both).await;
+    Ok(run)
+}
+
+/// Only the second is told a minimum tier, on the published `main`. Gives its line 9.
+pub(super) async fn second_told_its_minimum(run: &Run) -> Result<String> {
     let main = run.fleet.on(MAIN).await?;
     let last = told(&run.hub, 35).pop().unwrap();
     assert_eq!(last.body["main"], json!(main));
     assert_eq!(last.body["minimum_tier"], 3, "{}", last.body);
-    assert!(row(&last, 9).1.starts_with("waiting to join the train on "));
     let first = told(&run.hub, 34).pop().unwrap();
     assert!(first.body.get("minimum_tier").is_none());
+    Ok(row(&last, 9).1.to_owned())
+}
+
+/// The second change is staged on the first. Its minimum tier is of the published `main`.
+#[tokio::test]
+async fn a_later_member_below_its_tier_is_told_the_minimum_on_published_main() -> Result<()> {
+    let run = second_below_its_tier().await?;
+    let both = |hub: &MemoryHub| [34, 35].iter().all(|pr| !told(hub, *pr).is_empty());
+    until(&run.lander, &run.hub, both).await;
+    let batch = second_told_its_minimum(&run).await?;
+    assert!(batch.starts_with("waiting to join the train on "));
     run.running.stop().await?;
     Ok(())
 }

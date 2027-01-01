@@ -178,32 +178,16 @@ pub(super) async fn flow_needs(run: &Run, needs: &[&str]) -> Result<()> {
 #[tokio::test]
 async fn a_joined_member_below_its_tier_is_told_the_minimum_while_its_train_is_held() -> Result<()>
 {
-    let (run, _) = repository(&["src/a", "src/b"], 2).await?;
-    live::enable(&run, 2, 1)?;
+    let run = live::second_below_its_tier().await?;
     flow_needs(&run, &["pull-request", "tested"]).await?;
-    run.fleet.adaptor.on_result(|doc| {
-        if doc["pr"] == 35 {
-            doc["read"]["subjects"][1]["labels"]["names"] = json!(["risk:sensitive"]);
-        }
-    });
-    let head = run.fleet.on("refs/pull/35/head").await?;
-    run.fleet.adaptor.refresh(35, &head, None).await?;
-    let main = run.fleet.on(MAIN).await?;
-    let minimum = || {
-        let last = told(&run.hub, 35).pop().unwrap();
-        assert_eq!(last.body["main"], json!(main));
-        assert_eq!(last.body["minimum_tier"], 3, "{}", last.body);
-        let first = told(&run.hub, 34).pop().unwrap();
-        assert!(first.body.get("minimum_tier").is_none());
-        row(&last, 9).1.to_owned()
-    };
     assert!(!run.lander.exercise_train("demo").await?);
-    assert!(minimum().starts_with("train member 2 of 2 on "));
+    let batch = live::second_told_its_minimum(&run).await?;
+    assert!(batch.starts_with("train member 2 of 2 on "));
     let tip = live::saved_tip(&run).await?;
     assert_eq!(tip.pr, 35);
     pass_tip(&run, &tip).await?;
     run.lander.exercise_train("demo").await?;
-    minimum();
+    live::second_told_its_minimum(&run).await?;
     let held = |pr| {
         let last = told(&run.hub, pr).pop().unwrap();
         last.body
