@@ -5,11 +5,15 @@ It stands on `#health`, and in a line under "Builds and tests" on the first scre
 `src/mains.rs` finds it (hgl-ai#7985).
 
 - A full run is a batch: the `doc.builder.build.v5` records with one `batch`, each with the `doc.tester.run.v3` that it reserved.
-- A batch counts once each of its builds passed and so did the test run of each.
+- The `matrix` in the request of each build names every build that the batch should hold, by unit, platform and ID (hgl-ai#8012).
+  A batch counts once each of these has its record and passed, and so did the test run of each.
   A platform without an applicable test (`skipped`) holds nothing up, but a batch of such alone proves nothing.
 - A record that is not as its contract has it, a run that took another handoff than its build's, or a second commit in a batch keeps the batch from counting.
-- No record lists the platforms that a batch should have, and a refused request leaves none.
-  So the page names the units and platforms that the batch did hold.
+- A build of the `matrix` without a record, as after a refused request, is named as missing, and the batch is not complete.
+  A build that the `matrix` does not name stands in for none.
+  Where a record has no `matrix`, or two differ, nobody knows what the batch should hold, and it never counts.
+- A run that passed counts only with the steps of the plan that its build handed over: the same names in the same order, each planned one passed and each other one skipped for the plan's reason.
+- A failure counts at once, also in a batch that is not complete.
 - Each unit has its own latest commit, and only a test of that unit that passed moves it.
   So a later batch of one unit does not speak for the others. The first screen names every such commit with its units.
 - Which commit is newer is taken from what the records say, never from the order of the events: the lander can tell late of an older merge.
@@ -27,4 +31,5 @@ It stands on `#health`, and in a line under "Builds and tests" on the first scre
   The hub drops an event after its `max_age`. A console that starts after that finds the gap, and its counts are all "at least": no record says that a missing landing was not a later one.
   One that read the event before it was dropped sees no gap and can still show an exact count. So two consoles can show the same commit differently (hgl-ai#8064).
   Where no landing has a known order to the commit, the number is "not known".
-- A newest batch that did not pass is named beside it, with what failed.
+- A newest batch that did not pass is named beside it, with what failed and what is missing.
+  The end of an ID is a hash, so of batches whose newest builds are of one second none is known to be the last. Where one of them did not pass, all are named.
