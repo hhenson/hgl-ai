@@ -595,7 +595,8 @@ async fn takeover_during_successor_failure_and_release() -> Result<()> {
     let tip = j.ahead().rows[0].jobs[0].clone();
     j.release().await?;
     clock.set(tip.until);
-    assert!(!lander.ended_before_retry(&tip, &settings.figures).await?);
+    let left = lander.left_before_retry(&tip, &settings.figures).await?;
+    assert!(left == Left::Gate);
     let key = format!("doc.builder.build.{}", tip.build());
     let mut doc = builder.doc_get(&key).await?.unwrap();
     let mut admission =
@@ -1001,7 +1002,12 @@ async fn passed_front_waiting_for_review_restacks_a_moved_successor() -> Result<
 /// hgl-ai#8493: the host of the old compile never answers, and the clock stands still.
 #[tokio::test(start_paused = true)]
 async fn a_moved_head_is_compiled_while_the_old_host_is_silent() -> Result<()> {
-    for (status, handed) in [("running", false), ("pass", false), ("pass", true)] {
+    for (status, handed, tested) in [
+        ("running", false, false),
+        ("pass", false, false),
+        ("pass", true, false),
+        ("pass", true, true),
+    ] {
         let peer = Peer::open().await?;
         let (mut j, all) = staged_pair(&peer).await?;
         let builder = peer.memory.connect("builder.lab1");
@@ -1019,6 +1025,10 @@ async fn a_moved_head_is_compiled_while_the_old_host_is_silent() -> Result<()> {
         });
         let old = old.clone();
         j.save_ahead(&book).await?;
+        let run = "20261218-164510-a70107";
+        if tested {
+            end_run(&peer, &old, run, "running").await?;
+        }
         move_successor(&peer, &mut j, all).await?;
         peer.step(&mut j, true, &BTreeMap::new(), &[]).await?;
         assert_eq!(j.ahead().rows.len(), 1);
@@ -1033,7 +1043,89 @@ async fn a_moved_head_is_compiled_while_the_old_host_is_silent() -> Result<()> {
         peer.step(&mut j, true, &BTreeMap::new(), &[]).await?;
         assert_eq!(peer.sent("req.builder.run"), 3, "{status} {handed}");
         assert_ne!(j.ahead().rows[1].jobs[0].build(), old.build());
+        if tested {
+            asked_again_once_back(&peer, run).await?;
+        }
+        let all = peer.memory.stored().into_iter();
+        let all = all.filter_map(|m| m.decode().ok());
+        let cancels = all.filter(|m| m.env.kind == "req.tester.cancel").count();
+        assert_eq!(cancels, 2 * usize::from(tested));
     }
+    Ok(())
+}
+
+/// The tester loses the request to interrupt `run`, and gets another at its sign of life.
+async fn asked_again_once_back(peer: &Peer, run: &str) -> Result<()> {
+    let tester = peer.memory.connect("tester.test-a");
+    let mut requests = tester.requests("tester").await?;
+    let lost = requests.next().await.unwrap()?;
+    peer.clock.advance(seconds(31));
+    lost.ack().await?;
+    let back = async {
+        let sign = json!({"unit":"tester","host":"test-a"});
+        tester.doc_create("doc.tester.alive.test-a", sign).await?;
+        let again = requests.next().await.unwrap()?;
+        let m = again.message.clone().unwrap();
+        assert_eq!(m.env.kind, "req.tester.cancel");
+        assert_eq!(m.env.host.as_deref(), Some("test-a"));
+        assert_eq!(m.body["id"], run);
+        assert!(m.env.until.unwrap() > peer.clock.now());
+        again.ack().await?;
+        tester.answer(&m, Reply::accepted().body(&m.env.id)).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let lander = &peer.lander;
+    tokio::select! {
+        ended = lander.cancellations.redeliver(&lander.hub, Figures::default) => panic!("{ended:?}"),
+        done = back => done,
+    }
+}
+
+/// hgl-ai#8493: a compile that took too long gets a replacement at once. Its builder loses the
+/// request to give the pack back, and a later lander asks for it again.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_compile_is_asked_for_its_pack_until_it_is_given_back() -> Result<()> {
+    let peer = Peer::open().await?;
+    let (j, _) = staged_pair(&peer).await?;
+    let builder = peer.memory.connect("builder.lab1");
+    let old = j.ahead().rows[0].jobs[0].clone();
+    record_compile(&builder, &j.ahead().rows[0], false).await?;
+    let key = format!("doc.builder.build.{}", old.build());
+    let mut doc = builder.doc_get(&key).await?.unwrap();
+    doc.value["status"] = json!("running");
+    builder.doc_update(&key, doc.value, doc.revision).await?;
+    j.release().await?;
+    let late = peer.settings.compile_ahead["demo"].timeout_seconds;
+    peer.clock.advance(seconds(late));
+
+    let release = "req.builder.release-pack";
+    let mut j = peer.take("late").await?;
+    peer.step(&mut j, false, &BTreeMap::new(), &[]).await?;
+    assert_ne!(j.ahead().rows[0].jobs[0].build(), old.build());
+    assert_eq!(peer.sent("req.builder.run"), 3);
+    assert_eq!(j.ahead().retired.as_slice(), std::slice::from_ref(&old));
+    assert!(j.ahead().fences.is_empty());
+    j.release().await?;
+    // It is lost with the lander that sent it.
+    let lost = request_of(&builder, release).await?;
+
+    let settings = Live::open(peer._files[0].path())?;
+    let next = Lander::open(peer.lander.hub.clone(), Box::new(Hosts), settings).await?;
+    let mut j = peer.take("restarted").await?;
+    let mut figures = peer.settings.figures.clone();
+    figures.ask_seconds = 30;
+    next.clean_ahead(&mut j, &figures, false).await?;
+    assert_eq!(j.ahead().retired.as_slice(), std::slice::from_ref(&old));
+    let asked = request_of(&builder, release).await?;
+    assert_ne!(asked.env.id, lost.env.id);
+    assert_eq!(asked.body, lost.body);
+    assert_eq!(asked.body["build"], old.build());
+    let mut doc = builder.doc_get(&key).await?.unwrap();
+    doc.value["reservation_ended"] = json!({"reason":"release","at":"20261218T164530Z"});
+    builder.doc_update(&key, doc.value, doc.revision).await?;
+    next.clean_ahead(&mut j, &figures, false).await?;
+    assert!(j.ahead().retired.is_empty());
+    assert_eq!(j.ahead().rows.len(), 2);
     Ok(())
 }
 
@@ -1142,6 +1234,17 @@ async fn next_request(h: &dyn Hub, unit: &str) -> Result<Message> {
     Ok(m)
 }
 
+/// The next request of this kind to the builder, past those for a compile.
+async fn request_of(builder: &dyn Hub, kind: &str) -> Result<Message> {
+    loop {
+        let asked = next_request(builder, "builder").await?;
+        if asked.env.kind == kind {
+            return Ok(asked);
+        }
+        assert_ne!(asked.env.kind, "req.builder.gate");
+    }
+}
+
 /// hgl-ai#8493: the round goes on, and the reply of the builder wakes the next one.
 #[tokio::test(start_paused = true)]
 async fn a_pack_is_given_back_without_a_wait_for_its_builder() -> Result<()> {
@@ -1159,11 +1262,7 @@ async fn a_pack_is_given_back_without_a_wait_for_its_builder() -> Result<()> {
     assert_eq!(j.ahead().retired.as_slice(), std::slice::from_ref(&old));
 
     let release = "req.builder.release-pack";
-    let mut asked = next_request(&builder, "builder").await?;
-    while asked.env.kind != release {
-        assert_eq!(asked.env.kind, "req.builder.run");
-        asked = next_request(&builder, "builder").await?;
-    }
+    let asked = request_of(&builder, release).await?;
     assert_eq!(asked.body["build"], old.build());
     let key = format!("doc.builder.build.{}", old.build());
     let mut doc = builder.doc_get(&key).await?.unwrap();

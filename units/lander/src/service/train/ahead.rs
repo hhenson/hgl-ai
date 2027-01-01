@@ -107,16 +107,27 @@ impl Lander {
     }
 
     /// [Self::release_job] of a retired compile. One that `fences` a new stack gets its stop
-    /// also where its gate was handed over, so that the new one need not wait for the host.
+    /// also where its gate was handed over, so that the new one need not wait for the host. A
+    /// test of it that is under way is interrupted.
     async fn release_retired(&self, j: &Job, fences: bool, wait: chrono::Duration) -> Result<Left> {
         let left = self.release_job(j, wait).await?;
-        if left != Left::Gate || !fences {
+        if j.gate.is_none() || !fences {
             return Ok(left);
         }
         let base = j.body["base"].as_str().context("missing compile base")?;
         let reason = format!("ended: replaced by {base}");
-        cancel::mark(self.hub.as_ref(), j.build(), &reason).await?;
-        Ok(Left::Pack)
+        if left == Left::Gate {
+            // First, for a tester that takes it from now on.
+            cancel::mark(self.hub.as_ref(), j.build(), &reason).await?;
+        }
+        let of = |b: &Value| b["id"] == j.build() && b["asked"]["request"]["env"]["id"] == j.id;
+        self.cancellations
+            .stop(&self.hub, &reason, of, wait)
+            .await?;
+        Ok(match left {
+            Left::Gate => Left::Pack,
+            left => left,
+        })
     }
 
     async fn release_old(&self, book: &mut Book, fig: &Figures) {
@@ -159,16 +170,19 @@ impl Lander {
         j.save_ahead(&book).await
     }
 
-    // Release and admission share the builder lock. A deadline alone
-    // doesn't settle a handoff whose answer was lost.
-    async fn ended_before_retry(&self, job: &Job, fig: &Figures) -> Result<bool> {
+    /// What is left of a compile that gets a replacement, which has to wait for [Left::Gate]
+    /// alone. Release and admission share the builder lock. A deadline alone
+    /// doesn't settle a handoff whose answer was lost.
+    async fn left_before_retry(&self, job: &Job, fig: &Figures) -> Result<Left> {
         let left = self.release_job(job, seconds(fig.ask_seconds)).await?;
-        if left == Left::Gate {
-            return Ok(false);
+        if left == Left::Gate || job.gate.is_none() {
+            return Ok(left);
         }
-        if job.gate.is_none() {
-            return Ok(true);
-        }
+        let ended = self.handoff_ended(job).await?;
+        Ok(if ended { left } else { Left::Gate })
+    }
+
+    async fn handoff_ended(&self, job: &Job) -> Result<bool> {
         let key = format!("doc.builder.build.{}", job.build());
         let Some(doc) = self.hub.doc_get(&key).await? else {
             return Ok(true);
@@ -936,7 +950,7 @@ impl Lander {
                         };
                     } else {
                         settled &= cancel::is_stopped(self.hub.as_ref(), job.build()).await?
-                            || self.ended_before_retry(job, &s.figures).await?;
+                            || self.left_before_retry(job, &s.figures).await? != Left::Gate;
                     }
                 }
                 if settled {
@@ -962,7 +976,8 @@ impl Lander {
                 continue;
             }
             let job = &row.jobs[k];
-            if !self.ended_before_retry(job, &s.figures).await? {
+            let left = self.left_before_retry(job, &s.figures).await?;
+            if left == Left::Gate {
                 continue;
             }
             let (prefix, ask) = work_at(j, &members, gate, later, i)?;
@@ -979,7 +994,12 @@ impl Lander {
                 busy += 1;
             }
             row.waiting_slot = false;
-            row.jobs[k] = replacement;
+            let old = std::mem::replace(&mut row.jobs[k], replacement);
+            if left == Left::Pack {
+                // Its host may not have read the request. It is asked until it has, and holds
+                // no new stack.
+                book.retired.push(old);
+            }
             row.compiled = false;
             pending.push((i, k));
         }

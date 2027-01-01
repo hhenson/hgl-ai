@@ -492,7 +492,7 @@ impl Work {
 
     // Read each bucket once, then its changes. A gate failure concerns every
     // target, including builds whose replies were lost before a restart.
-    async fn stop(
+    pub(super) async fn stop(
         &self,
         h: &Arc<dyn Hub>,
         reason: &str,

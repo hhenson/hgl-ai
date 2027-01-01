@@ -32,8 +32,9 @@ its predicted tip as the comparison base. The journal keeps request ids,
 pack generations and pending releases across restarts. An append keeps
 the generation within a stack. Restacking stops the affected suffix and
 admits its replacement once each old compile has ended or has its saved
-stop. It waits for no host and no pack release. Settlement releases the
-landed packs.
+stop. It waits for no host and no pack release. The release of a pack
+whose compile was retried is kept and asked for again in the same way.
+Settlement releases the landed packs.
 A matching predicted tip keeps the waiting builds. A changed base requires
 fresh compiles.
 
