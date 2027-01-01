@@ -393,8 +393,15 @@ on one host each read their own. Only a program that uses `Contracts`, `Schemas`
 A service writes `doc.<unit>.alive.<host>` (`alive.v1`) as it starts and then every
 `alive_every`, from a task of its own, until it ends. It proves that the process runs and
 reaches the hub, not that its work goes on: that is `req.<unit>.health`. A reader takes it as
-silent once `at` is older than `silent_after` times `every_s`. `Alive` has 3 where a record
+silent once it is older than `silent_after` times `every_s`. `Alive` has 3 where a record
 does not state `silent_after`. `Alive::name(unit, host)` is its name.
+
+`Alive::sign(value, written, now)` is the one answer to whether a service is silent:
+`Sign::Alive`, `Sign::Silent { since }` or `Sign::Unreadable`, for a value that does not
+decode as `Alive`. It does not check the schema: an `at` that is no stamp, or a count of 0,
+still decodes. Take `written` and `now` from one clock: the document's `created` and a time
+of the hub. Whether there is a record, and whether it is of the unit and host asked for, the
+reader checks itself.
 
 ```toml
 [kit]
