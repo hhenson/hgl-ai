@@ -248,7 +248,7 @@ impl Unit for SchedulerUnit {
             Ok(state) => state,
             Err(e) => return Reply::refused(format!("reading schedule generation failed: {e}")),
         };
-        if (settings_changed || state.as_ref().is_none_or(|state| state.generation == 0))
+        if state.as_ref().is_none_or(|state| state.generation == 0)
             && let Some(active) = guard.as_mut()
         {
             match active
@@ -910,6 +910,49 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(state.seq, 1);
+    }
+
+    #[tokio::test]
+    async fn trigger_for_registered_schedule_queues_before_failing_engine_step() {
+        let (memory, clock, reader, _) = seeded_hub().await;
+        let ctx = Ctx {
+            unit: "scheduler".into(),
+            hub: Arc::new(memory.connect("scheduler")),
+        };
+        let active = Active::acquire(ctx.hub.clone(), "primary", SchedulerSettings::default())
+            .await
+            .unwrap();
+        let unit = SchedulerUnit {
+            shared: Shared::new("primary".into(), Some(active)),
+        };
+        step_active(&unit, &clock).await;
+
+        let rules = memory.connect("rules");
+        let mut doc = rules.doc_get(RULES_DOC).await.unwrap().unwrap();
+        doc.value["scheduler"] = json!({"hb_every": 20});
+        rules
+            .doc_update(RULES_DOC, doc.value, doc.revision)
+            .await
+            .unwrap();
+        clock.advance(Duration::seconds(crate::wire::LEASE_REFRESH_EVERY));
+        memory.cut(LEASE_DOC, 0);
+
+        let (env, body) = Draft::new(TRIGGER_KIND, json!({"schedule": "watch", "by": "operator"}))
+            .id("trigger-registered")
+            .stamp("operator", &clock);
+        let msg = Message {
+            env,
+            body,
+            place: hub::Place::new("REQ", 1),
+        };
+        assert_eq!(unit.request(&ctx, &msg).await.state, State::Accepted);
+        let name = TimerName::new("watch").unwrap();
+        assert!(
+            trigger_accepted(&reader, &name, "trigger-registered")
+                .await
+                .unwrap()
+        );
+        assert_eq!(schedule_get(&reader, &name).await.unwrap().unwrap().seq, 0);
     }
 
     #[tokio::test]
