@@ -879,8 +879,8 @@ impl NatsHub {
     }
 
     /// Limit the retained names of each key listing, including the listing on
-    /// a consumer fallback of `doc_list`. Exceeding the budget fails the read. Names that
-    /// come by direct reads are counted once all have come.
+    /// a consumer fallback of `doc_list`. Exceeding the budget fails the read. Split
+    /// direct reads also count the deleted names that the hub lists.
     pub fn with_key_listing_limit(mut self, bytes: usize) -> Self {
         self.key_listing_bytes = bytes;
         self
@@ -3283,31 +3283,37 @@ impl Hub for NatsHub {
             true => direct::Beyond::Split,
             false => direct::Beyond::Leave(bytes),
         };
-        let name = |name, _| Ok(name);
-        if let Some(keys) = self.direct(&query, beyond, name).await? {
-            return KeyListing::within(self.key_listing_bytes, keys);
+        let budget = self.key_listing_bytes;
+        match self.direct_names(&query, beyond, budget).await {
+            Ok(Some(keys)) => return Ok(keys),
+            Ok(None) => {}
+            Err(e) if refused || e == KeyListing::over() => return Err(e),
+            // The batch only saves a reader: one that fails is no failed listing.
+            Err(e) => tracing::warn!(%prefix, "listing documents from a reader: {e}"),
         }
         let denied = match self.consumer_keys(prefix, &query).await {
             Err(e @ HubError::Denied { .. }) => e,
             keys => return keys,
         };
         // An identity may have the direct reads of a bucket and no reader of it.
-        let split = self.direct(&query, direct::Beyond::Split, name).await?;
+        let split = self
+            .direct_names(&query, direct::Beyond::Split, budget)
+            .await?;
         let keys = split.ok_or(denied)?;
         if self.fallback.lock().unwrap().insert(readers.clone()) {
             tracing::warn!(subject = %readers, "listing documents with their values: no reader");
         }
-        KeyListing::within(self.key_listing_bytes, keys)
+        Ok(keys)
     }
 
     async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
         let query = direct::Prefix::new(prefix)?;
-        let decode = |name: String, reply| {
+        let decode = |name: &str, reply| {
             let m = StreamMessage::try_from(reply)
                 .map_err(|e| self.conn.failed("reading a document", e))?;
-            doc_of(&name, &m.payload, m.sequence, m.time)
+            doc_of(name, &m.payload, m.sequence, m.time)
         };
-        match self.direct(&query, direct::Beyond::Split, decode).await? {
+        match self.direct(&query, decode).await? {
             Some(docs) => Ok(docs),
             None => super::read_list(self, self.consumer_keys(prefix, &query).await?, reads).await,
         }
@@ -3451,13 +3457,11 @@ impl KeyListing {
     fn spend(bytes: usize, name: &String) -> Result<usize> {
         bytes
             .checked_sub(Self::charge(name.capacity()))
-            .ok_or_else(|| HubError::Invalid("document key listing exceeds memory limit".into()))
+            .ok_or_else(Self::over)
     }
 
-    /// The names of a direct read, where they keep to the budget of a reader's.
-    fn within(bytes: usize, names: Vec<String>) -> Result<Vec<String>> {
-        names.iter().try_fold(bytes, Self::spend)?;
-        Ok(names)
+    fn over() -> HubError {
+        HubError::Invalid("document key listing exceeds memory limit".into())
     }
 
     fn update(&mut self, name: String, put: bool) -> Result<()> {

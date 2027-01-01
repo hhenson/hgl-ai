@@ -636,6 +636,8 @@ async fn lossy(
 #[derive(Clone, Copy)]
 enum Fault {
     Drop,
+    /// Drop each delivery with the mark, not the first alone.
+    DropEach,
     End,
     CorruptGet,
     /// Answer the request after a batch that ends with the mark with 503.
@@ -706,7 +708,10 @@ async fn line(
                             to_client.write_all(&frame).await?;
                             continue;
                         }
-                        if has(&mark) && !seen.swap(true, Ordering::SeqCst) {
+                        if has(&mark)
+                            && (!seen.swap(true, Ordering::SeqCst)
+                                || matches!(fault, Fault::DropEach))
+                        {
                             if matches!(fault, Fault::CorruptGet) {
                                 // Leave the frame length intact so the next request can succeed.
                                 let body = frame.iter().position(|b| *b == b'{').unwrap();
@@ -917,6 +922,30 @@ async fn a_large_listing_whose_pull_ends_early_is_whole() {
     assert!(lost.load(Ordering::SeqCst));
 }
 
+/// Where no batch comes whole, a listing of names is the reader's (hgl-ai#8090).
+#[tokio::test]
+async fn a_listing_whose_batch_fails_each_time_comes_from_a_reader() {
+    let f = Nats::start().await;
+    let direct = f.connect("shelf").await;
+    let prefix = "doc.shelf.list.";
+    let keys = ["a", "b", "c"].map(|key| format!("{prefix}{key}"));
+    for key in &keys {
+        direct.doc_create(key, json!(1)).await.unwrap();
+    }
+    // Only a batch names the subject in a header.
+    let mark = "Nats-Subject: $KV.doc_shelf.list.c";
+    let (url, lost) = line(f.hub.url(), mark, None, Fault::DropEach).await;
+    let key = f.hub.credential("shelf");
+    let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    let batch = hub.doc_list(prefix, 4).await;
+    assert!(matches!(batch, Err(HubError::Invalid(_))), "{batch:?}");
+    assert!(lost.load(Ordering::SeqCst));
+    assert_eq!(hub.doc_keys(prefix).await.unwrap(), keys);
+    assert_eq!(hub.key_reads(), (3, 0));
+}
+
 /// A place past the first batch is read as headers. Both ways keep to the same budget.
 #[tokio::test]
 async fn a_large_listing_reads_headers_and_each_way_bounds_its_names() {
@@ -941,11 +970,23 @@ async fn a_large_listing_reads_headers_and_each_way_bounds_its_names() {
     assert_eq!(hub.doc_keys(prefix).await.unwrap(), keys);
     assert_eq!(hub.key_reads(), (keys.len() as u64, 0));
 
-    let limited = hub.with_key_listing_limit(1);
+    // Room for more names than the 4 MiB of the first batch bring, and not for all.
+    let name = format!("doc.{}.{}", "shelf", "list.000").capacity();
+    let limited = hub.with_key_listing_limit(280 * (name + 4 * size_of::<String>()));
     let over = limited.doc_keys(prefix).await;
     assert!(matches!(over, Err(HubError::Invalid(_))), "{over:?}");
+    let (read, bodies) = limited.key_reads();
+    assert_eq!(bodies, 0);
+    let all = keys.len() as u64;
+    assert!(
+        (all + 1..2 * all).contains(&read),
+        "the reader stops: {read}"
+    );
+    // Without room for one, the batch ends the listing.
+    let limited = limited.with_key_listing_limit(1);
     assert_eq!(limited.doc_keys(few).await, over);
-    assert_eq!(limited.key_reads(), (keys.len() as u64 + 1, 0));
+    assert_eq!(limited.doc_keys(prefix).await, over);
+    assert_eq!(limited.key_reads(), (read, 0));
     assert!(
         limited
             .doc_keys("doc.shelf.empty.")

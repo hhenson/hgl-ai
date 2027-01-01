@@ -98,8 +98,8 @@ the request on the same consumer.
 Each listing has a 256 MiB budget for retained names, counting each string's
 capacity and four string slots for the set and result. Set it in bytes with
 `NatsHub::with_key_listing_limit`. Exceeding it fails the listing, whichever way
-the names come. A consumer's names are counted as they come, those of direct
-reads once all have come.
+the names come, as soon as they are too many. Split reads (below) also count the
+deleted names that `STREAM.INFO` lists under the filter.
 
 On NATS 2.11 and later (ADR-31, multi-subject requests)
 `doc_list` asks once on `$JS.API.DIRECT.GET.KV_<bucket>` (imported as
@@ -115,9 +115,10 @@ An incomplete batch is retried from scratch or fails.
 
 `doc_keys` first asks for one batch, values included, and takes the names from a complete
 reply. Where the reply is partial it drops what came and starts over with a reader that
-gives headers only. A 413 past 1,024 subjects brings no value. The reader costs the hub a
-look through the bucket, which is why a small place does not use one. An identity that is
-refused the reader goes on with the split reads of `doc_list`, which bring each value.
+gives headers only. It does the same where the batch fails or gets no answer in 10 s. A 413
+past 1,024 subjects brings no value. The reader costs the hub a look through the bucket,
+which is why a small place does not use one. An identity that is refused the reader goes on
+with the split reads of `doc_list`, which bring each value.
 The kit keeps that refusal for the connection and for the filter of that reader alone.
 
 `[kit] names_bytes` limits that first batch. The server also sends the value that crosses
