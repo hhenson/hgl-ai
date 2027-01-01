@@ -15,6 +15,8 @@ recorded on it once, and its seat gets the answer as a note. Conversations too.
   `evt.deploy.rolled_back.v1` (what came of them).
 - Sends `req.forge.write.v2`, `req.rules.set.v1`, `req.builder.again.v2`, `req.tester.again.v1`,
   `req.bridge.run.v1`, `req.lander.land.v1` and `req.deploy.roll.v1`.
+- Looks up by its id the `note.wake.v1` that a message of the deputy answers. For that a row of
+  `contracts/owner/hub.toml` lets it read the notes.
 - Commands: the group `thread` (below).
 
 ## From an answer to its note
@@ -52,12 +54,13 @@ what is not finished.
   to which a question of it was passed (below). The deputy is known by
   its role, and its notes go to the name that the rules give it now. So a new name keeps the open
   threads; their record still shows the one that they were opened with.
-- **The deputy's answer to a wake opens a conversation** where its thread, a `c-` one, is not
-  there, and opens a closed one again (hgl-ai#5138). The bridge writes the `title`, the `issue` and
-  the `note` on that message. The title alone proves nothing, as an older bridge let a role write
-  one: the message must be the deputy's, from the bridge of its host, and `evt.bridge.note` must
-  have said that a turn of that seat took this `note.wake` of the notifier. Any other message to a
-  thread that is not there is refused. In an open thread the title is ignored.
+- **The deputy's answer to a wake opens a conversation** where the thread that the wake names, a
+  `c-` one, is not there, and opens that one again where it is closed (hgl-ai#5138). The title,
+  the issue and the task of the owner's replies are those of the notifier's `note.wake`, which the
+  unit reads by the `note` that the bridge writes on the message. The message must be the
+  deputy's, from the bridge of its host, in that thread, and its `title` and `issue` the wake's:
+  an older bridge let the role write those two. Any other message is an ordinary one, and is
+  refused where its thread is not there. So is that of a wake that the unit cannot read.
 - `note.answer` has the thread in `about.ask`, which ends the asker's wait. `note.said` does
   not, since it answers nothing.
 - The operator's request must say `relayed`, and a face's must not. The record, the event and
@@ -517,7 +520,6 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.change.<thread>.<change>` | A change that the record dropped |
 | `doc.owner.pending.<request>` | An input that is not finished, and for a decision what its event says and the last event's place before it |
 | `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, the proposal that passed it on, and the last event's place before the message's own event. An answer to unit release has one too, though no note |
-| `doc.owner.wake.<note>` | The seat whose turn took that wake of the notifier |
 | `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; what its cards are counted by; its last state once the record has dropped it |
 | `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, the last event's place before a decision's event, and what its events said so far. That of a tapped rule stays after its end until it is known whether it needed the tap, or that got no answer |
 | `doc.owner.gone.<thread>.<proposal>` | The end that a `close` gave to an act whose proposal is gone or cannot be read, so that it is not asked for anew |

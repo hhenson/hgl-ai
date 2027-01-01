@@ -6,31 +6,40 @@ use super::*;
 /// The thread of the wakes' subject.
 pub(super) const C: &str = "c-d775fe92";
 
-/// What the bridge says as the deputy's turn takes the wake `note`.
-pub(super) fn taken(note: &str) -> Value {
-    json!({ "note": note, "kind": "note.wake", "sender": "notifier",
-        "seat": { "kind": "control", "name": "deputy" }, "state": "ended",
-        "end": "turn", "turn": "20261218T000000Z-host-a-1" })
+/// The title of their event.
+pub(super) const TITLE: &str = "builder rolled back on host-a";
+
+/// The notifier's wake `id` about demo#12, in `thread`.
+fn wake(id: &str, thread: &str, title: &str) -> Draft {
+    let event = json!({ "kind": "evt.deploy.rolled_back", "id": "e-1", "title": title,
+        "link": "https://console.example/hosts" });
+    let about = About {
+        repo: Some("demo".into()),
+        issue: Some(12),
+        ask: Some(thread.into()),
+        ..About::default()
+    };
+    let note = Draft::new("note.wake", json!({ "event": event, "stage": "beside" }));
+    note.id(id).about(about)
 }
 
 /// The deputy's message of the turn that `note` started, with what the bridge writes on it.
 pub(super) fn message(note: &str) -> Value {
     json!({ "type": "message", "text": "It is back on the old build.", "note": note,
-        "title": "builder rolled back on host-a", "issue": "demo#12" })
+        "title": TITLE, "issue": "demo#12" })
 }
 
 impl Fleet {
-    /// The deputy's turn takes the wake `note`, and the unit has read it.
-    pub(super) async fn woken(&self, up: &mut Running, note: &str) {
-        self.took(up, note, taken(note)).await;
+    /// The notifier wakes the deputy.
+    pub(super) async fn wakes(&self, id: &str, thread: &str, title: &str) {
+        self.notes_by("notifier", "deputy", wake(id, thread, title))
+            .await;
     }
 
-    async fn took(&self, up: &mut Running, note: &str, body: Value) {
-        let id = format!("took-{note}");
-        let draft = Draft::new("evt.bridge.note", body).id(&id);
-        let bridge = self.bus.connect("bridge.host-a");
-        bridge.publish(draft).await.unwrap();
-        assert_eq!(handled(up, &id).await, Handled::Done);
+    async fn notes_by(&self, sender: &str, to: &str, note: Draft) {
+        let to = Seat::Control { name: to.into() };
+        let hub = self.bus.connect(sender);
+        hub.send_note_to(&to, note).await.unwrap();
     }
 
     async fn is_there(&self, thread: &str) -> bool {
@@ -63,27 +72,22 @@ async fn refused(up: &mut Running, id: &str) -> String {
 #[tokio::test]
 async fn two_wakes_of_a_subject_have_one_thread() {
     let (fleet, mut up) = fleet().await;
-    fleet.woken(&mut up, "wake-1").await;
+    fleet.wakes("wake-1", C, TITLE).await;
     fleet
         .deputy_says("deputy", C, "m-1", message("wake-1"))
         .await;
     assert_eq!(handled(&mut up, "m-1").await, Handled::Done);
     let t = fleet.thread(C).await;
     let fields = ["kind", "state", "seat", "title", "issue"].map(|field| t[field].clone());
-    let want = [
-        "conversation",
-        "open",
-        "deputy",
-        "builder rolled back on host-a",
-        "demo#12",
-    ];
+    let want = ["conversation", "open", "deputy", TITLE, "demo#12"];
     assert_eq!(fields, want.map(|want| json!(want)));
     assert_eq!(t["messages"][0]["sender"], "deputy");
     assert_eq!(t["messages"][0]["model"], "model-a");
 
-    fleet.woken(&mut up, "wake-2").await;
+    let title = "builder rolled back on host-b";
+    fleet.wakes("wake-2", C, title).await;
     let mut next = message("wake-2");
-    next["title"] = json!("builder rolled back on host-b");
+    next["title"] = json!(title);
     next["text"] = json!("And on host-b.");
     fleet.deputy_says("deputy", C, "m-2", next).await;
     assert_eq!(handled(&mut up, "m-2").await, Handled::Done);
@@ -94,7 +98,7 @@ async fn two_wakes_of_a_subject_have_one_thread() {
     assert_eq!(fleet.thread(C).await["title"], want[3]);
 
     fleet.said("r-1", say(C, "Roll it again.")).await;
-    let (_, env, body) = fleet.notes(1).await.remove(0);
+    let (_, env, body) = fleet.notes(3).await.remove(2);
     assert_eq!(
         (&env["kind"], &env["to"]),
         (&json!("note.said"), &json!("deputy"))
@@ -107,7 +111,7 @@ async fn two_wakes_of_a_subject_have_one_thread() {
 #[tokio::test]
 async fn a_message_that_comes_twice_opens_one_thread() {
     let (fleet, mut up) = fleet().await;
-    fleet.woken(&mut up, "wake-1").await;
+    fleet.wakes("wake-1", C, TITLE).await;
     fleet
         .deputy_says("deputy", C, "m-1", message("wake-1"))
         .await;
@@ -130,33 +134,36 @@ async fn a_message_that_comes_twice_opens_one_thread() {
 #[tokio::test]
 async fn nothing_else_opens_a_thread() {
     let (fleet, mut up) = fleet().await;
-    fleet.woken(&mut up, "wake-1").await;
-    // Not of the notifier, no wake, another seat's, or no turn's.
-    for (note, field, value) in [
-        ("other-1", "sender", json!("coordinator")),
-        ("other-2", "kind", json!("note.said")),
-        (
-            "other-3",
-            "seat",
-            json!({ "kind": "control", "name": "seat-ctl" }),
-        ),
-    ] {
-        let mut body = taken(note);
-        body[field] = value;
-        fleet.took(&mut up, note, body).await;
-    }
-    let mut waits = taken("other-4");
-    waits["state"] = json!("taken");
-    for field in ["end", "turn"] {
-        waits.as_object_mut().unwrap().remove(field);
-    }
-    fleet.took(&mut up, "other-4", waits).await;
-    for note in ["unknown", "other-1", "other-2", "other-3", "other-4"] {
+    fleet.wakes("wake-1", C, TITLE).await;
+    // Not of the notifier, no wake, another seat's, another thread's, or in none.
+    let of = |id| wake(id, C, TITLE);
+    fleet
+        .notes_by("bridge.host-a", "deputy", of("other-1"))
+        .await;
+    let mut said = of("other-2");
+    said.kind = "note.said".into();
+    fleet.notes_by("notifier", "deputy", said).await;
+    fleet.notes_by("notifier", "seat-ctl", of("other-3")).await;
+    fleet.wakes("other-4", "c-00000001", TITLE).await;
+    let nowhere = of("other-5").about(About::default());
+    fleet.notes_by("notifier", "deputy", nowhere).await;
+    let others = ["other-1", "other-2", "other-3", "other-4", "other-5"];
+    for note in others.into_iter().chain(["unknown"]) {
         let id = format!("m-{note}");
         fleet.deputy_says("deputy", C, &id, message(note)).await;
         assert!(refused(&mut up, &id).await.contains("no thread"), "{note}");
     }
-    for field in ["title", "note"] {
+    // What a role wrote under an older bridge, in the turn of a real wake.
+    for (id, field, value) in [
+        ("m-own-title", "title", json!("All is well")),
+        ("m-own-issue", "issue", json!("demo#13")),
+    ] {
+        let mut body = message("wake-1");
+        body[field] = value;
+        fleet.deputy_says("deputy", C, id, body).await;
+        assert!(refused(&mut up, id).await.contains("no thread"), "{id}");
+    }
+    for field in ["title", "issue", "note"] {
         let mut body = message("wake-1");
         body.as_object_mut().unwrap().remove(field);
         let id = format!("m-{field}");
@@ -199,7 +206,7 @@ async fn a_wake_adds_to_a_question() {
     let (fleet, mut up) = fleet().await;
     fleet.question(&mut up).await;
     fleet.said("r-1", accept(Q)).await;
-    fleet.woken(&mut up, "wake-1").await;
+    fleet.wakes("wake-1", Q, TITLE).await;
     fleet
         .deputy_says("deputy", Q, "m-1", message("wake-1"))
         .await;
@@ -227,7 +234,7 @@ async fn a_closed_thread_opens_again() {
         .await;
     assert_eq!(handled(&mut up, "m-1").await, Handled::Done);
     assert_eq!(fleet.thread(&c).await["state"], "closed");
-    fleet.woken(&mut up, "wake-1").await;
+    fleet.wakes("wake-1", &c, TITLE).await;
     fleet
         .deputy_says("deputy", &c, "m-2", message("wake-1"))
         .await;
@@ -237,4 +244,57 @@ async fn a_closed_thread_opens_again() {
         (&t["title"], &t["state"]),
         (&json!("The builder"), &json!("open"))
     );
+}
+
+/// In the turn of a wake for another thread a closed one stays closed, whatever the title.
+#[tokio::test]
+async fn a_wake_opens_no_other_closed_thread() {
+    let (fleet, mut up) = fleet().await;
+    let c = fleet.said("r-1", start("The builder")).await;
+    let close = json!({ "id": c, "type": "close", "user": "github:owner-login" });
+    fleet.said("r-2", close).await;
+    fleet.wakes("wake-1", C, TITLE).await;
+    fleet
+        .deputy_says("deputy", &c, "m-1", message("wake-1"))
+        .await;
+    assert_eq!(handled(&mut up, "m-1").await, Handled::Done);
+    assert_eq!(fleet.thread(&c).await["state"], "closed");
+}
+
+/// The thread and the owner's replies have the wake's task, whatever task the role names.
+#[tokio::test]
+async fn the_task_is_the_wakes() {
+    let (fleet, mut up) = fleet().await;
+    fleet.wakes("wake-1", C, TITLE).await;
+    let about = About {
+        repo: Some("other".into()),
+        issue: Some(99),
+        ask: Some(C.into()),
+        ..About::default()
+    };
+    let draft = Draft::new("evt.roles.question", message("wake-1"));
+    let draft = draft.id("m-1").about(about).from_seat("deputy", "deputy");
+    let bridge = fleet.bus.connect("bridge.host-a");
+    bridge.publish(draft).await.unwrap();
+    assert_eq!(handled(&mut up, "m-1").await, Handled::Done);
+    assert_eq!(fleet.thread(C).await["issue"], "demo#12");
+    fleet.said("r-1", say(C, "Roll it again.")).await;
+    let (_, env, _) = fleet.notes(2).await.remove(1);
+    assert_eq!(env["kind"], "note.said");
+    assert_eq!(env["about"]["repo"], "demo");
+    assert_eq!(env["about"]["issue"], 12);
+}
+
+/// A unit that may not read the wake opens nothing, and goes on with what comes next.
+#[tokio::test]
+async fn a_wake_that_cannot_be_read_holds_up_nothing() {
+    let (fleet, mut up) = fleet().await;
+    fleet.wakes("wake-1", C, TITLE).await;
+    let reads = ["evt.>", "doc.rules.>"].map(String::from);
+    fleet.bus.reads("owner", &reads);
+    fleet
+        .deputy_says("deputy", C, "m-1", message("wake-1"))
+        .await;
+    assert!(refused(&mut up, "m-1").await.contains("no thread"));
+    fleet.question(&mut up).await;
 }

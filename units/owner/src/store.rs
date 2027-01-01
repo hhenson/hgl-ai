@@ -33,7 +33,8 @@ use serde_json::{Value, json, to_value};
 
 use crate::{
     event::{
-        Ask, Body, Event, Opens, Refused, Sender, Signed, closed_note_text, fold, note_text, refuse,
+        Ask, Body, Event, Opens, Refused, Sender, Signed, closed_note_text, fold, note_text,
+        refuse, title_line,
     },
     gate,
     import::{answer_decision, mark_id},
@@ -42,7 +43,7 @@ use crate::{
     model::{
         self, Answer, Change, ChangeKind, Choice, Decision, DecisionRef, Fate, Leave, Left, Limits,
         OPERATOR, OWNER, Priority, Speaker, Thread, ThreadKind, ThreadState, Via, check_id,
-        conversation_id, derived, issue_ref, parse_issue,
+        conversation_id, derived, parse_issue,
     },
     release::{Cut, RELEASE, Release, YES},
     way::close,
@@ -69,8 +70,6 @@ pub(crate) const CHANGE: &str = "doc.owner.change.";
 const PENDING: &str = "doc.owner.pending.";
 /// `<note>`: whose words a note of the unit carries ([`Carried`]).
 pub(crate) const NOTE: &str = "doc.owner.note.";
-/// `<note>`: a wake of the notifier's that a turn took ([`Woken`]).
-const WAKE: &str = "doc.owner.wake.";
 /// Room in the hub's largest message for the envelope and the body's other fields.
 pub const ENVELOPE_ROOM: usize = 4096;
 
@@ -201,13 +200,6 @@ pub(crate) fn v2s(id: &str) -> Refused {
         "{id} is v2's until v2 is retired. Once v2 is gone, {} ends it",
         close(id)
     ))
-}
-
-/// A `note.wake` whose turn has begun, as its bridge said.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct Woken {
-    /// The seat whose turn it is.
-    seat: Seat,
 }
 
 pub(crate) async fn read<T: serde::de::DeserializeOwned>(
@@ -1343,11 +1335,14 @@ pub async fn find_projects(hub: &dyn Hub) -> Result<()> {
 
 // ---- The agents' words ----
 
-/// What lets the message `msg` open a conversation: the title and the issue that the bridge
-/// wrote on it. `None` unless the deputy says it in a turn that a wake of the notifier's
-/// started. The bridge alone names that note, and its `evt.bridge.note` came before the turn
-/// ran ([`ended`]). A title alone proves nothing: an older bridge let the role write one.
-async fn of_wake(hub: &dyn Hub, msg: &Message) -> Result<Option<Opens>> {
+/// What lets the message `msg` open its conversation, and the task of that one. `None` unless
+/// the deputy says it in the turn of a wake, in the thread that the wake names, with what the
+/// bridge writes on it: the wake's title and issue.
+///
+/// An older bridge let the role write those two, and any role chooses its thread and task. So
+/// what is used is the wake's own, read from the notifier's note. Of the message only the
+/// note's id is trusted, which every bridge writes itself.
+async fn of_wake(hub: &dyn Hub, msg: &Message) -> Result<Option<(Opens, Option<About>)>> {
     let field = |name: &str| msg.body[name].as_str();
     let (Some(title), Some(note)) = (field("title"), field("note")) else {
         return Ok(None);
@@ -1355,15 +1350,39 @@ async fn of_wake(hub: &dyn Hub, msg: &Message) -> Result<Option<Opens>> {
     let Some(rules) = hub.doc_get(RULES).await? else {
         return Ok(None);
     };
-    if gate::from_deputy(&rules.value, msg).is_err() {
+    let Ok(deputy) = gate::from_deputy(&rules.value, msg) else {
+        return Ok(None);
+    };
+    let wake = match hub.fetch(note).await {
+        Ok(Some(wake)) => wake,
+        Ok(None) => return Ok(None),
+        // The message is then an ordinary one, and holds up none behind it.
+        Err(e @ HubError::Denied { .. }) => {
+            tracing::warn!(note, "a wake cannot be read: {e}");
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let ask = |m: &Message| m.env.about.as_ref().and_then(|a| a.ask.clone());
+    let (env, own) = (&wake.env, ask(&wake));
+    if env.kind != "note.wake"
+        || env.sender != "notifier"
+        || env.to.as_deref() != Some(deputy.as_str())
+        || own.is_none()
+        || own != ask(msg)
+    {
         return Ok(None);
     }
-    let woken = read::<Woken>(hub, &format!("{WAKE}{note}")).await?;
-    let own = woken.is_some_and(|woken| msg.env.from_seat() == Some(woken.seat));
-    Ok(own.then(|| Opens {
-        title: title.to_owned(),
-        issue: field("issue").and_then(issue_ref),
-    }))
+    let about = task(env.about.as_ref());
+    let named = about
+        .as_ref()
+        .and_then(|a| Some((a.repo.as_ref()?, a.issue?)));
+    let opens = Opens {
+        title: title_line(wake.body["event"]["title"].as_str().unwrap_or_default()),
+        issue: named.map(|(repo, issue)| format!("{repo}#{issue}")),
+    };
+    let stamped = title_line(title) == opens.title && field("issue") == opens.issue.as_deref();
+    Ok(stamped.then_some((opens, about)))
 }
 
 /// Record an `evt.roles.question` or an `evt.release.question`, whose body its contract
@@ -1383,9 +1402,10 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
     };
     let mut body: Body =
         serde_json::from_value(msg.body.clone()).map_err(|e| refuse(e.to_string()))?;
+    let mut woken = None;
     if let Body::Message { model, opens, .. } = &mut body {
         model.clone_from(&env.model);
-        *opens = of_wake(hub, msg).await?;
+        (*opens, woken) = of_wake(hub, msg).await?.unzip();
     }
     let mut release = None;
     if let Body::Ask(ask) = &mut body
@@ -1407,23 +1427,15 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
         seq: Some(msg.place.seq),
         body,
     };
-    if let Body::Message { opens: Some(o), .. } = &ev.body
+    if let Some(task) = woken
         && thread_doc(hub, &ev.thread).await?.is_none()
     {
         fold(None, &ev, "")?;
-        let named = || {
-            let (repo, issue) = o.issue.as_deref().and_then(parse_issue)?;
-            Some(About {
-                repo: Some(repo),
-                issue: Some(issue),
-                ..About::default()
-            })
-        };
         let how = Opened {
             by: ev.id.clone(),
             seat: seat.clone(),
             deputy: true,
-            about: task(about).or_else(named),
+            about: task,
             ask: None,
             import: None,
             ended: false,
@@ -2268,17 +2280,9 @@ pub async fn deliver(
 
 /// Record what became of a note of this unit: `msg` is an `evt.bridge.note`, whose body its
 /// contract accepts. One of another unit's note, or of a move, changes nothing: a note that
-/// is moved has its end later. But of a wake it is kept that a turn took it, for the message
-/// that the deputy then sends ([`of_wake`]).
+/// is moved has its end later.
 pub async fn ended(hub: &dyn Hub, msg: &Message) -> Result<()> {
     let b = &msg.body;
-    if b["kind"] == "note.wake" && b["sender"] == "notifier" && b["end"] == "turn" {
-        let seat = serde_json::from_value(b["seat"].clone())
-            .map_err(|e| refuse(format!("its seat cannot be read: {e}")))?;
-        let note = b["note"].as_str().unwrap_or_default();
-        create(hub, &format!("{WAKE}{note}"), &Woken { seat }).await?;
-        return Ok(());
-    }
     let fate = match b["end"].as_str() {
         Some("turn") => {
             let seat: Seat = serde_json::from_value(b["seat"].clone())

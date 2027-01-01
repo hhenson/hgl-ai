@@ -76,6 +76,12 @@ impl Ask {
     }
 }
 
+/// `s` as a title: its words on one line, and no more of them than a title has.
+pub(crate) fn title_line(s: &str) -> String {
+    let words = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    words.chars().take(TITLE_MAX).collect()
+}
+
 fn check_title(title: &str) -> Result<(), String> {
     if title.trim().is_empty() || title.chars().count() > TITLE_MAX || title.contains('\n') {
         return Err(format!(

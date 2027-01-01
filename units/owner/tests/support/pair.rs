@@ -23,7 +23,6 @@ use super::{
 enum Comes {
     Question,
     SeatMessage,
-    Woken,
     WakeMessage,
     ReleaseQuestion,
     Answer,
@@ -173,7 +172,7 @@ impl Scene {
             Decide | Correct | Strike => {
                 gate.fleet.decides("r-2", decide(&c, "Weekly.")).await;
             }
-            WakeMessage => gate.fleet.woken(&mut gate.up, "wake-1").await,
+            WakeMessage => gate.fleet.wakes("wake-1", wake::C, wake::TITLE).await,
             TapTask | Decline => drop(gate.proposes(task("p-1")).await),
             TapRule => drop(gate.proposes(set("p-1", "tasks_in_hand", json!(8))).await),
             Landed | NotLanded => {
@@ -228,10 +227,6 @@ impl Scene {
         let (by, draft) = match comes {
             Question => asks(ask()),
             SeatMessage => asks(json!({ "type": "message", "text": "One more thing." })),
-            Woken => (
-                "bridge.host-a",
-                Draft::new("evt.bridge.note", wake::taken("wake-1")),
-            ),
             WakeMessage => {
                 let draft = Draft::new("evt.roles.question", wake::message("wake-1"));
                 let draft = draft.about(on(wake::C)).from_seat("deputy", "deputy");
@@ -662,7 +657,6 @@ macro_rules! once {
 once! {
     a_question_is_recorded_once: Question,
     a_seats_message_is_recorded_once: SeatMessage,
-    a_wake_is_kept_once: Woken,
     a_wakes_message_opens_one_thread: WakeMessage,
     a_release_is_asked_once: ReleaseQuestion,
     an_answer_goes_out_once: Answer,
