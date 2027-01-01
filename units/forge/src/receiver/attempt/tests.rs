@@ -360,7 +360,11 @@ fn unit_train_admission_is_opt_in_and_refuses_a_rules_downgrade() {
 
 #[test]
 fn scoped_marks_need_full_evidence_and_unambiguous_members() {
-    for id in ["landing-attempt.v6", "landing-attempt.v7"] {
+    for id in [
+        "landing-attempt.v6",
+        "landing-attempt.v7",
+        "landing-attempt.v9",
+    ] {
         for kind in ["ok", "bad", "reader-bad"] {
             for (name, body) in examples(id, kind) {
                 let mut named = None;
@@ -384,6 +388,73 @@ fn scoped_marks_need_full_evidence_and_unambiguous_members() {
                     assert!(mark.land.unwrap().evidence().is_some());
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn a_repository_group_of_one_has_its_own_version_and_admission() {
+    use crate::receiver::{Update, tests::config, train::Landing};
+    use std::path::Path;
+    let read = |body: &Value| Mark::read(&format!("lander mark\n\n{body}"), |_, v2| assert!(v2));
+    let (_, good) = examples("landing-attempt.v9", "ok").pop().unwrap();
+    let mark = read(&good).unwrap();
+    let mut tasks = mark.tasks.unwrap();
+    assert!(tasks.group_of_one);
+    let land = mark.land.unwrap();
+    assert!(matches!(land, Landing::Train(_)));
+    assert_eq!(land.inputs().len(), 1);
+
+    let main = Update {
+        name: "refs/heads/main".into(),
+        old: good["land"]["base"].as_str().unwrap().into(),
+        new: good["land"]["tip"].as_str().unwrap().into(),
+    };
+    let mut admit = |text: &str| {
+        let result = tasks.destination(Path::new("demo.git"), &config(text).unwrap(), &main, &land);
+        result.unwrap_err().to_string()
+    };
+    for closed in ["", "repository_train_repositories=['other']"] {
+        assert_eq!(
+            admit(closed),
+            "repository train admission is not enabled",
+            "{closed}"
+        );
+    }
+    // The next check needs the settings file, which this test has not.
+    assert_eq!(
+        admit("repository_train_repositories=['Demo']"),
+        "scoped landing requires local settings"
+    );
+
+    let (_, units) = examples("landing-attempt.v7", "ok")
+        .into_iter()
+        .find(|(name, _)| *name == "units.json")
+        .unwrap();
+    let (_, two) = examples("landing-attempt.v9", "reader-bad")
+        .into_iter()
+        .find(|(name, _)| *name == "two-members.json")
+        .unwrap();
+    for (key, value) in [
+        ("mode", json!("units")),
+        ("mode", json!("waiver")),
+        ("gate", units["land"]["gate"].clone()),
+        ("waiver", json!({})),
+        ("group_proof", json!("full")),
+        ("rules_rev", json!(31)),
+        ("pr", json!(12)),
+        ("issue", json!(7)),
+    ] {
+        let mut mixed = good.clone();
+        mixed["land"][key] = value;
+        assert!(read(&mixed).is_err(), "{key}");
+    }
+    // Each count has one version.
+    for (mut body, v, valid) in [(good, 7, false), (two, 7, true)] {
+        body["v"] = json!(v);
+        match read(&body) {
+            Ok(mark) => assert!(valid && !mark.tasks.unwrap().group_of_one),
+            Err(err) => assert!(!valid, "{err:#}"),
         }
     }
 }

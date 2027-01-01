@@ -250,7 +250,7 @@ mod tests {
             (PathBuf::from("later/../units/demo/later"), true),
         ] {
             symlink(&target, &link).unwrap();
-            let got = boundary.check_link(&link, &mut Ends::new());
+            let got = boundary.check_link(&link);
             assert_eq!(got.is_ok(), inside, "{target:?}: {got:?}");
             fs::remove_file(&link).unwrap();
         }

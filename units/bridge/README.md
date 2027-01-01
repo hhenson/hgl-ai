@@ -26,7 +26,7 @@ contracts in the program"), so an old and a new bridge on one host each read the
 own. It reads no contracts directory. The key `contracts`, which install still
 writes for an older bridge, is accepted and not read.
 
-At its start the bridge raises its own soft limit on open files to what the host allows (`src/nofile.rs`, hgl-ai#7576), since each turn that runs has pipes and connections, and each task with such a turn a lock file.
+At its start the bridge raises its own soft limit on open files to what the host allows (`src/nofile.rs`, by the kit's `nofile`; hgl-ai#7576), since each turn that runs has pipes and connections, and each task with such a turn a lock file.
 Its first line on standard error names the limit in force, and says so where the raise failed; the service goes on.
 On macOS that is the kernel's own ceiling where the soft limit is higher.
 Every program that the bridge starts keeps the limit that the bridge was given.
@@ -39,7 +39,7 @@ Such a turn leaves no start and no end on the hub, and a `deliver` that let its 
 For that a control seat's own turn states its start once its command runs.
 The first write is the decision, as `given_back` in the document's turn: a later try, the next bridge or a bind that finds it there carries it through.
 The seat waits again from that write on, and a note is open only once every seat waits again for what it answers, since a move of an open note ends such a wait.
-The health check `starts` warns while a turn waits so.
+The health check `starts` warns while a turn waits so, and names each limit that is reached: for `EMFILE` the bridge's own, with the number in force, for `ENFILE` the host's, for `EAGAIN` that on processes.
 Any other cause ends the turn as `failed`, with the reason in `error`.
 
 One bridge serves from a data directory: it holds `bridge.lock` there. One that
@@ -105,12 +105,11 @@ hgl-ai#8045):
 | Open lock files of a bridge | before | now |
 |---|---|---|
 | seats: `W` workers and `C` control seats, no turn | `W + C` | 1 |
-| trees: `T` tasks with a command that runs | `T` | `T` |
+| trees: `T` tasks with a turn in the tree | `T` | `T` |
 | trees: workers that wait | 0 | 0 |
 
 Turns of one task share its file, also where a test or debug worker has a tree of its own.
-A topic's turn that reads no tree has none. A `follow` command or a claim that is being freed
-also has the file of its task.
+[Open files of a worker](#open-files-of-a-worker) says who else has one, and how long.
 A bridge from before that knows a seat by `DATA/seats/NAME.lock` alone. So a bridge looks
 at that file before it takes a seat, and one that leaves takes it for each seat that it
 keeps, before it lets `bridge.lock` go. Where it cannot, it keeps `bridge.lock` until its
@@ -129,9 +128,9 @@ end.
 - A bind that starts a worker's next life waits until the clearing of the last is stated.
 - The listing of the trees also names a turn that the other bridge runs. To free a claim
   takes the lock that a role needs, so the tree of a task has a lock between the bridges,
-  `DATA/seats/HOST=REPO=ISSUE.lock`. A turn has it from its admission until its command
-  ends, and a claim is freed only under it (`claims.rs`). A turn that finds it taken is
-  not begun, and its note waits. A topic's close does not take it: one that ends busy runs
+  `DATA/seats/HOST=REPO=ISSUE.lock`. A turn has it from its admission until
+  its command has ended and its result is handled, and a claim is freed only under it
+  (`claims.rs`). A turn that finds it taken is not begun, and its note waits. A topic's close does not take it: one that ends busy runs
   again.
 - A request about a turn or a wait of such a seat goes to the host's own mailbox,
   `doc.bridge.run.HOST`. Both read it, and the one that has the lock answers.
@@ -139,6 +138,41 @@ end.
   from that, but never on a hold of newer rules than it has read. `stopped` is answered
   only while nobody holds `DATA/bridge.finishing`, the lock of a bridge that ends its
   last turns.
+
+### Open files of a worker
+
+- A worker that waits has no open file of its own: its seat lock is a byte of the one file that
+  all seats share. Everything here that acts for the seat shares that lock: also a recovery, a
+  retirement of the reader, a bind and an override. Once the bridge leaves, a seat that it
+  keeps has its own lock file too.
+- The seat lock stays while its inbox is open, a turn or a chore runs, a note is not settled,
+  a write may still land, or a check of the worker is under way (`Bound::loosen`). It goes
+  once none of these is left and nobody shares it: as the worker is cleared, moves or is let
+  go at the gentle stop, and also as a failed step sets the seat aside with nothing in hand.
+  A later beat then takes it again.
+- With no turn it still protects the inbox: this bridge takes the seat's notes and writes its
+  document at any moment. Without it a bridge that ends its last turns beside this one could
+  take the seat for a `ready` or a `seat renew`, and both would act for it. So a wait does
+  not let it go.
+- A turn admitted for a task's tree adds the lock of that tree, from its admission until its
+  result is handled and the result's messages are sent, also between the tries of a start. The
+  other turns there share it. A turn with no such tree has none. To free a claim takes the lock
+  too, alone and until that is done.
+- A turn whose command has started adds the socket of its endpoint and its request file, both
+  until its result is handled, and two pipes, which close with the command. It also adds the
+  connections to the endpoint: one whose request is being answered as the command ends stays
+  until that is done, before the result is handled. Between the tries of a start none of these
+  is open.
+- A result can add one temporary file, for the text of its closing message
+  (`role_service/output.rs`). There is none where the text is empty or over the limit, or where
+  the file cannot be made or written, as with no open file left. It closes once the turn's end
+  is written, and stays while that write is tried again.
+- A chore that runs a command, or a follow command, adds a pipe until the output is read or
+  given up, and its request file until the request returns, after the first cleanup at the
+  latest.
+- A follow command also has the lock of its tree alone, from before it starts until its result
+  is handled. Where the first cleanup fails, the lock stays through the retries until one
+  succeeds.
 
 ## The gentle stop
 
@@ -159,7 +193,7 @@ end.
 - No time limit of its own ends a turn that hangs: cap ends the model's run, and
   `bridge end turn` the rest. The request goes to the new bridge, which passes it on.
 - From the signal on no turn starts, also in a step that the seat loop is at.
-- A last turn keeps the lock of its tree until its command ends. No free is tried again;
+- A last turn keeps the lock of its tree until its result is handled. No free is tried again;
   one already under way may be interrupted when the bridge exits, and the next bridge
   retries each remaining claim from its recovery and first listing of the trees.
 - An outage of the hub is waited out through one late renewal while a turn runs, and not at all
@@ -335,8 +369,11 @@ drained seats do not stop it.
 - `hub_store` (#4021) is there only with a top-level `[hub_store]` in the host file,
   which install writes on the hub's host: `monitor`, `warn_percent` and
   `fail_percent`. The bridge has no defaults for these and reads them again at each
-  sample. A bad value keeps the last good ones; health's `load` says why, and shows
-  those in force. The figures are of `/varz` on the monitor port, as `doctor` reads
+  sample. Rules at `install.client.<host>.store_warn_percent` and
+  `store_fail_percent` overlay the local thresholds. The effective warning must
+  precede failure. An invalid pair keeps the last usable thresholds. Health's
+  `load` shows the effective thresholds and any fault. A complete local
+  `[hub_store]` still supplies the monitor address and fallback values. The figures are of `/varz` on the monitor port, as `doctor` reads
   them, and so is the level. Where the port gives none within `hub_store_wait_s`,
   `hub_store` is left out, the rest is written and health's `load` warns.
 - `now.volumes` (#4118) has the volumes that a top-level `[load]` in the host file names,
@@ -421,7 +458,24 @@ most `load_history_rows` times `load_history_every_s`), `load_history_rows` (288
 read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
-and why the file's are not taken.
+and any rejected settings.
+
+For a connected bridge, `doc.rules.rules` overlays these figures at
+`bridge.<field>.<host>`. Removing a value restores the current host file value
+or the default above. The bridge checks the combined values, including the
+history cadence and the configured volume count, before replacing its figures.
+`override_wait_s` is read locally by the operator command.
+`note_reader_idle_s` is local as well. Parked readers keep the inactivity
+threshold configured when they were opened.
+
+`bridge.note_readers_per_minute.<host>` overlays the sweep's file limit (50 by
+default). `bridge.repositories_at_once.<host>` limits concurrent repository
+checks (4). `bridge.max_in_flight.<host>` limits accepted concurrent note relay
+exchanges (8), and `bridge.ready_attempts.<host>` sets the Ready comparison
+retry limit (8). These limits apply to new work. `bridge status` uses
+`bridge.document_reads.<host>` for document reads (32) when its local bridge
+configuration identifies the host.
+
 A worker that is served here states what it does now at once when that changes, and
 again after `state_beats` beats without a change (hgl-ai#4679). No reader takes the
 repeat for a lease: a binding is in force by `doc.bridge.seat.<seat>`. A control seat
@@ -435,7 +489,12 @@ the key there to preserve a custom interval. Remove it from `[bridge.tuning]`
 before starting any release whose kit predates the nested key. If the rollback
 release also predates the `[bridge]` key, remove it from both tables.
 Topics do not publish their own state.
-Legacy tier rows use `models.<family>.<tier>` pins.
+Legacy tier rows use `models.<family>.<tier>` pins. Rules at
+`bridge.models.<host>.<family>.<tier>` can replace a configured pin with a
+model catalogued under that family in the rules. Removing the override restores
+the local pin. Explicit seat model pins take precedence. Login grants, adaptor
+paths, monitor addresses and the names and paths of sampled volumes come from
+local configuration.
 
 The host loop watches `doc.rules.rules` in order. A control seat consumes
 its own inbox, keeping each delivery until the command ends and the
@@ -810,7 +869,8 @@ reports a send failure after eight unsuccessful attempts.
   tree, and health (`claims`) names the tree and why. Where tree names another user the
   turn owes no free, and nothing is held for it.
 - `chores.rs`: forgetting a copy and clearing. A failure is tried again at the
-  next beat. Each forget has `usage_limit_s`. On expiry the bridge kills the
+  next beat, and the warning shows the adaptor's `error`, to 500 characters.
+  Each forget has `usage_limit_s`. On expiry the bridge kills the
   command group, reaps the child and keeps the copy pending. The adaptor
   is not run for a binding that no turn ran under.
 - `topics.rs`: a control seat's note that names a task runs in the topic's
@@ -960,7 +1020,8 @@ and writes no handoff.
   names another thread than that note's. It is staged and sent again as a message is.
 - **It may read,** beside what every role reads, `doc.usage.account.*`, `doc.usage.seat.*`,
   `doc.lander.queue.*`, `doc.deploy.host.*`, `doc.notifier.wakes`,
-  `doc.coordinator.accounts`, `doc.coordinator.blocked.*` and `doc.coordinator.triage.*`.
+  `doc.coordinator.accounts`, `doc.coordinator.blocked.*`, `doc.coordinator.triage.*` and
+  `doc.coordinator.waiting.*`.
   Every other document of these units is private: among them `doc.deploy.set`, which holds the
   pending requests, and `doc.notifier.item.*`, whose failures can quote the servers and
   addresses of the owner's channels. `doc.usage.cost.*`, `model.*` and `host.*` and
@@ -1234,6 +1295,10 @@ uncertain outcome leaves the draft for recovery.
   and `withdraw` name a question. A message leaves no ask open.
 - Into a `message` of a control seat, also in a topic, the bridge writes as `note` the id of
   the note that started the turn, where one alone did. It refuses a `note` that a role wrote.
+- Into a `message` of a turn that a `note.wake` started, it also writes `title` (the wake's, one
+  line, at most 200 characters) and `issue` (`repo#n`, where the wake names both), for unit
+  owner to open the thread by (#5138). It refuses a `title` or an `issue` that any role wrote into
+  a `message`.
 
 The bridge checks encoded size before saving a role event in `events`
 alongside the ask. Identical sends by the same role and sender in one

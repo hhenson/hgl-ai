@@ -26,6 +26,43 @@ fn status(seq: u64, main: &str) -> Message {
     m.body["main"] = json!(main);
     m
 }
+#[tokio::test]
+async fn a_lander_minimum_raises_the_candidate_after_the_landing_ask() {
+    let mut wrote = writer(3);
+    wrote.body["family"] = json!("gpt");
+    let (p, unit, ctx) = setup_unopened(14, true, Some(MAIN), Some(wrote)).await;
+    labels(&p, &ctx, 5, "demo", 12, "ordinary").await;
+    let _answering = p.answer_requests(&unit).await;
+    play(&ctx, &pr(6, "opened-with-files", HEAD, Some(12))).await;
+    play(&ctx, &pr(7, "read", HEAD, Some(12))).await;
+    play(&ctx, &ready(8, HEAD, Some(40))).await;
+    assert_eq!(one(&ctx).await.choice.unwrap().assessment.tier, 2);
+    assert_eq!(decisions(&p, "land").len(), 1);
+    assert!(asks(&p).is_empty());
+
+    let mut raised = status(9, MAIN);
+    raised.body["minimum_tier"] = json!(3);
+    raised.body["outcome"] = json!("not_ready");
+    play(&ctx, &raised).await;
+    let reviews = asks(&p);
+    assert_eq!(reviews.len(), 1, "{:?}", decisions(&p, "escalate"));
+    let target = reviews[0].env.about.as_ref().unwrap();
+    assert_eq!(target.pr, Some(40));
+    assert_eq!(target.head.as_deref(), Some(HEAD));
+    play(&ctx, &raised).await;
+    assert_eq!(asks(&p).len(), 1);
+
+    let told: Vec<_> = all(&p, "evt.coordinator.decision")
+        .into_iter()
+        .filter(|m| m.body["action"] == "candidate")
+        .map(|m| m.body["tier"].clone())
+        .collect();
+    assert_eq!(told, [2, 3]);
+    let assessment = one(&ctx).await.choice.unwrap().assessment;
+    assert_eq!(assessment.tier, 3);
+    assert!(assessment.review_receipt);
+}
+
 fn changed(seq: u64) -> Message {
     event("rules/evt.rules.changed.v1.examples/ok/set", seq)
 }

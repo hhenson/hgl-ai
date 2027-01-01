@@ -1,0 +1,60 @@
+{
+  "unit": "cli",
+  "version": "1.0.0",
+  "checks": [
+    {
+      "name": "event_traffic",
+      "level": "warn",
+      "detail": "retained EVT counts are incomplete"
+    }
+  ],
+  "events_per_minute": [
+    {
+      "minute": "2026-12-18T00:02:00+00:00",
+      "counts": {
+        "evt.builder.built": -1
+      }
+    },
+    {
+      "minute": "2026-12-18T00:03:00+00:00",
+      "counts": {}
+    },
+    {
+      "minute": "2026-12-18T00:04:00+00:00",
+      "counts": {}
+    },
+    {
+      "minute": "2026-12-18T00:05:00+00:00",
+      "counts": {}
+    },
+    {
+      "minute": "2026-12-18T00:06:00+00:00",
+      "counts": {}
+    },
+    {
+      "minute": "2026-12-18T00:07:00+00:00",
+      "counts": {}
+    },
+    {
+      "minute": "2026-12-18T00:08:00+00:00",
+      "counts": {}
+    },
+    {
+      "minute": "2026-12-18T00:09:00+00:00",
+      "counts": {}
+    },
+    {
+      "minute": "2026-12-18T00:10:00+00:00",
+      "counts": {
+        "evt.builder.progress": 1
+      }
+    },
+    {
+      "minute": "2026-12-18T00:11:00+00:00",
+      "counts": {
+        "evt.builder.progress": 2,
+        "evt.builder.built": 1
+      }
+    }
+  ]
+}

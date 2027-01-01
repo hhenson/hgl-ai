@@ -225,7 +225,7 @@ impl Held {
 ///
 /// A task's tree has a file of its own, by its key `HOST=REPO=ISSUE`, which is no seat's
 /// name: the turns there share it, and what frees a claim has it alone ([`alone`],
-/// hgl-ai#5032). It is open only while a command runs there.
+/// hgl-ai#5032). The README, "Open files of a worker", says how long each has it.
 #[derive(Default)]
 pub struct SeatLocks(Arc<Mutex<Held>>);
 
