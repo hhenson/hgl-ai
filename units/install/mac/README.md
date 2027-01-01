@@ -106,5 +106,6 @@ collision checks, `client/macos.rs` lock, rendering and redirected tests,
 doubles, and `system.rs` print-only planning. One staged script replaces
 Rust emission. Uses descriptor lockf and four queue-driven jobs. Omits
 UID allocation, account changes, agent migration, credential setup, live
-hub checks and A/B handover. Run `sh packaging/v3-macos/test.sh` on macOS
-with a private TMPDIR. Only fixtures change.
+hub checks and A/B handover. Run `sh units/install/mac/test.sh` on macOS
+with a private TMPDIR. Only fixtures change. The integration tier of `install`
+runs the same script on macOS.

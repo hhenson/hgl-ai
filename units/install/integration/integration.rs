@@ -6,6 +6,8 @@ mod forge;
 #[cfg(target_os = "linux")]
 #[path = "live/kept.rs"]
 mod kept;
+#[path = "live/mac_bootstrap.rs"]
+mod mac_bootstrap;
 #[path = "live/mac_host.rs"]
 mod mac_host;
 #[cfg(target_os = "linux")]
