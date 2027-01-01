@@ -256,9 +256,11 @@ impl Lander {
             let may_join = judged.standing.can_join()
                 && (reviews.before_gate.contains(&ask.request)
                     || judged.standing.review_wait().is_none());
-            if !waiting && (alone || may_join) {
-                reviews.release(&ask.request);
-            }
+            reviews.reconsider(
+                &ask.request,
+                root.risk_complete,
+                !waiting && (alone || may_join),
+            );
             // No gate starts a review timer here. Exclude a waiting root
             // immediately, together with every ask that could carry it.
             if waiting && reviews.hold_before_gate(&ask.request) {
@@ -283,7 +285,9 @@ impl Lander {
                 }
             }
             if reviews.excluded.contains_key(&ask.request) {
-                let why = if lane.flow_destination {
+                let why = if let Some(reason) = reviews.risk_reason(&ask.request) {
+                    reason
+                } else if lane.flow_destination {
                     "waiting for landing proofs on this change or a predecessor"
                 } else {
                     "waiting for review after the green train timed out"
