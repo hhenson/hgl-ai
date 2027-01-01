@@ -1433,6 +1433,12 @@ impl Work {
                         ("hold", text(&line["record"]))
                     } else if let Some(detail) = &conflict {
                         ("change", detail.as_str())
+                    } else if b["minimum_tier"].is_number() {
+                        let reason = rows(&b["lines"])
+                            .iter()
+                            .find(|line| line["item"] == 1)
+                            .map_or(text(&b["summary"]), |line| text(&line["record"]));
+                        ("change", reason)
                     } else if b["queue"]["place"].is_number() {
                         ("queue", text(&b["summary"]))
                     } else {
