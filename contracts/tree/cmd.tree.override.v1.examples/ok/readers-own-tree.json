@@ -1,0 +1,30 @@
+{
+  "args": [
+    "release",
+    "host-a=demo=12",
+    "--at",
+    "20261219T103000Z-host-a-review-demo-12-1-2",
+    "--reason",
+    "the bridge's restart cut the turn and its claim stayed",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "way": "release",
+    "key": "host-a=demo=12",
+    "at": "20261219T103000Z-host-a-review-demo-12-1-2",
+    "released_at": "20261225T001500Z",
+    "reason": "the bridge's restart cut the turn and its claim stayed",
+    "user": {
+      "kind": "turn",
+      "seat": {
+        "kind": "worker",
+        "role": "review",
+        "repo": "demo",
+        "issue": 12
+      },
+      "turn": "20261219T103000Z-host-a-review-demo-12-1-2"
+    },
+    "reader": "demo-12-read-1"
+  }
+}

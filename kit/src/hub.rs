@@ -1056,6 +1056,32 @@ impl Doc {
     }
 }
 
+/// One document of a bounded listing ([`Hub::doc_rows`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DocRow {
+    Doc(Doc),
+    /// The hub holds the document and its value cannot be read. The listing goes on.
+    Unread(UnreadDoc),
+}
+
+impl DocRow {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Doc(doc) => &doc.name,
+            Self::Unread(unread) => &unread.name,
+        }
+    }
+}
+
+/// A listed document whose value cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadDoc {
+    pub name: String,
+    /// `None` where the hub does not give it with the failure.
+    pub revision: Option<Revision>,
+    pub reason: String,
+}
+
 enum DocWrite {
     Create(Value),
     Update(Value, Revision),
@@ -1210,6 +1236,9 @@ pub struct NoteInbox {
 
 /// The revisions of one document as they are written, the current one first.
 pub type Revisions = BoxStream<'static, Result<Doc>>;
+
+/// Documents in name order ([`Hub::doc_rows`]). An error is the last item.
+pub type DocRows<'a> = BoxStream<'a, Result<DocRow>>;
 
 /// `BusError` of v2, without what stays with the units that use it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1605,7 +1634,9 @@ pub trait Hub: Send + Sync {
 
     /// The current value, if any, then subsequent writes and deletions. A deletion
     /// gives [Doc::is_deleted] (revision zero, value null) and the watch stays open.
-    /// A purge may discard unread revisions. A bucket that is deleted and made again
+    /// A purge may discard unread revisions. An administrator's sweep takes old deletions
+    /// too, so on NATS a watch that was not read to its end for six hours ends with an
+    /// error, before a sweep may take what it lacks: watch and read again. A bucket that is deleted and made again
     /// counts its revisions anew, so the watch then ends with an error, whatever they are:
     /// watch and read the document again. A NATS reconnect also ends the watch
     /// because restoring server files can reuse a revision.
@@ -1646,16 +1677,65 @@ pub trait Hub: Send + Sync {
     async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
         read_list(self, self.doc_keys(prefix).await?, reads).await
     }
+
+    /// [`Self::doc_list`] as a stream that retains at most `reads` documents (at least
+    /// one) beside the one it gives. The names are all held. Batch reads give one
+    /// snapshot of the prefix, else there are at most `reads` concurrent gets.
+    ///
+    /// A failed listing is the error of this call. A failure after it, such as a listed
+    /// key that is gone, is an `Err` and ends the stream: what came before is not the
+    /// whole listing. A document that cannot be read is a [`DocRow::Unread`] and ends
+    /// nothing. This default takes each [`HubError::Invalid`] of [`Self::doc_get`] for
+    /// one, so a hub around another passes this call on.
+    async fn doc_rows<'a>(&'a self, prefix: &str, reads: usize) -> Result<DocRows<'a>> {
+        let names = self.doc_keys(prefix).await?;
+        Ok(read_rows(names, reads, move |name| async move {
+            let got = self.doc_get(&name).await;
+            row_of(name, got)
+        }))
+    }
+}
+
+/// What a get of the listed document `name` gives a listing.
+fn row_of(name: String, got: Result<Option<Doc>>) -> Result<DocRow> {
+    match got {
+        Ok(Some(doc)) => Ok(DocRow::Doc(doc)),
+        Ok(None) => Err(moved(&name)),
+        Err(HubError::Invalid(reason)) => Ok(DocRow::Unread(UnreadDoc {
+            name,
+            revision: None,
+            reason,
+        })),
+        Err(e) => Err(e),
+    }
+}
+
+fn moved(name: &str) -> HubError {
+    HubError::Invalid(format!("{name} moved during listing"))
+}
+
+/// Get `names` in their order, at most `reads` ahead of the caller, to the first error.
+fn read_rows<'a, F>(
+    names: Vec<String>,
+    reads: usize,
+    get: impl FnMut(String) -> F + Send + 'a,
+) -> DocRows<'a>
+where
+    F: Future<Output = Result<DocRow>> + Send + 'a,
+{
+    use futures::{StreamExt, TryStreamExt};
+    let rows = futures::stream::iter(names).map(get).buffered(reads.max(1));
+    // An error drops the gets with the state, so the end after it waits for none.
+    futures::stream::try_unfold(rows, |mut rows| async move {
+        Ok(rows.try_next().await?.map(|row| (row, rows)))
+    })
+    .boxed()
 }
 
 async fn read_list<H: Hub + ?Sized>(hub: &H, names: Vec<String>, reads: usize) -> Result<Vec<Doc>> {
     use futures::{StreamExt, TryStreamExt};
     futures::stream::iter(names)
-        .map(|name| async move {
-            hub.doc_get(&name)
-                .await?
-                .ok_or_else(|| HubError::Invalid(format!("{name} moved during listing")))
-        })
+        .map(|name| async move { hub.doc_get(&name).await?.ok_or_else(|| moved(&name)) })
         .buffered(reads.max(1))
         .try_collect()
         .await
@@ -1696,6 +1776,13 @@ pub struct StreamState {
     /// The last sequence that the stream gave, of any subject and also of a record that
     /// it no longer holds; zero before the first.
     pub last: u64,
+    /// The keys of a bucket, or the subjects of [`EVENTS`], that the stream holds a record of.
+    /// A deleted document counts for as long as its deletion marker is there.
+    pub keys: u64,
+    /// The records that it holds: each revision kept, and each marker.
+    pub messages: u64,
+    /// What they take on the hub. The hub in memory counts names and values alone.
+    pub bytes: u64,
 }
 
 async fn individual_steps<H: Hub + ?Sized>(
@@ -1904,6 +1991,121 @@ pub fn covers(allowed: &str, wanted: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn doc(name: &str) -> Doc {
+        Doc {
+            name: name.into(),
+            value: Value::Null,
+            revision: Revision(1),
+            created: Time::UNIX_EPOCH,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bounded_listing_reads_no_further_ahead_than_asked() {
+        use futures::StreamExt;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let names: Vec<_> = (0..20).map(|i| format!("doc.docs.{i:02}")).collect();
+        for (reads, most) in [(0, 1), (1, 1), (3, 3)] {
+            let read = AtomicUsize::new(0);
+            let mut rows = read_rows(names.clone(), reads, |name| {
+                read.fetch_add(1, SeqCst);
+                async move { row_of(name.clone(), Ok(Some(doc(&name)))) }
+            });
+            assert_eq!(read.load(SeqCst), 0);
+            let mut given = Vec::new();
+            while let Some(row) = rows.next().await {
+                given.push(row.unwrap().name().to_owned());
+                let held = read.load(SeqCst) - given.len();
+                assert!(held <= most, "{held} held for {reads}");
+            }
+            assert_eq!(given, names);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bounded_listing_names_what_it_cannot_read_and_ends_at_a_failure() {
+        use futures::StreamExt;
+        let away = HubError::Unreachable {
+            url: "memory".into(),
+            reason: "gone".into(),
+        };
+        for (got, end) in [
+            (Ok(None), moved("doc.docs.c")),
+            (Err(away.clone()), away.clone()),
+        ] {
+            let names = ["a", "b", "c", "d"].map(|n| format!("doc.docs.{n}"));
+            let rows = read_rows(names.to_vec(), 4, |name| {
+                let got = match name.as_str() {
+                    "doc.docs.a" => Err(HubError::Invalid("not JSON".into())),
+                    "doc.docs.c" => got.clone(),
+                    _ => Ok(Some(doc(&name))),
+                };
+                async move { row_of(name, got) }
+            });
+            let unread = UnreadDoc {
+                name: "doc.docs.a".into(),
+                revision: None,
+                reason: "not JSON".into(),
+            };
+            assert_eq!(
+                rows.collect::<Vec<_>>().await,
+                [
+                    Ok(DocRow::Unread(unread)),
+                    Ok(DocRow::Doc(doc("doc.docs.b"))),
+                    Err(end),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bounded_listing_ends_at_a_failure_without_another_get() {
+        use futures::{FutureExt, StreamExt};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        // With two reads the second get is under way, and never ends.
+        for reads in [1, 2] {
+            let started = AtomicUsize::new(0);
+            let names = vec!["doc.docs.a".into(), "doc.docs.b".into()];
+            let mut rows = read_rows(names, reads, |name: String| {
+                started.fetch_add(1, SeqCst);
+                async move {
+                    if name == "doc.docs.b" {
+                        std::future::pending::<()>().await;
+                    }
+                    row_of(name, Ok(None))
+                }
+            });
+            let first = rows.next().now_or_never().unwrap();
+            assert_eq!(first, Some(Err(moved("doc.docs.a"))));
+            assert_eq!(rows.next().now_or_never(), Some(None));
+            assert_eq!(started.load(SeqCst), reads);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bounded_listing_shows_a_key_that_goes_and_a_refused_list() {
+        use futures::StreamExt;
+        let clock = Arc::new(crate::clock::ScriptedClock::at_epoch());
+        let hub = memory::MemoryHub::new(clock);
+        let docs = hub.connect("docs");
+        let mut at = Vec::new();
+        for name in ["doc.docs.b", "doc.docs.a", "doc.docs.c"] {
+            at.push(docs.doc_create(name, Value::Null).await.unwrap());
+        }
+        docs.doc_delete("doc.docs.b", at[0]).await.unwrap();
+        let rows = docs.doc_rows("doc.docs.", 1).await.unwrap();
+        // Listed, and deleted before it is read.
+        docs.doc_delete("doc.docs.c", at[2]).await.unwrap();
+        let rows: Vec<_> = rows.collect().await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].as_ref().unwrap().name(), "doc.docs.a");
+        assert_eq!(rows[1], Err(moved("doc.docs.c")));
+        hub.reads("reader", &["doc.other.>".into()]);
+        let refused = hub.connect("reader");
+        let refused = refused.doc_rows("doc.docs.", 1).await.map(drop);
+        assert!(matches!(refused, Err(HubError::Denied { .. })));
+    }
 
     #[test]
     fn only_events_take_a_saved_time() {

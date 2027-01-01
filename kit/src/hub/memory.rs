@@ -273,8 +273,15 @@ struct State {
     /// Positions in writes of each live value and each key's most recent purge.
     docs: BTreeMap<String, usize>,
     purged: HashMap<String, usize>,
+    /// Position in writes of the oldest record of a key that the bucket can still hold. Unlike
+    /// `purged` it keeps a deletion marker.
+    kept: HashMap<String, usize>,
     /// Watch log. A purge consumes a bucket sequence but leaves no live revision.
     writes: Vec<Write>,
+    /// The name and the value of each of them, in bytes.
+    sizes: Vec<u64>,
+    /// Stream → its bytes as a test sets them.
+    weights: HashMap<String, u64>,
     grants: Vec<(String, String)>,
     /// A request's filter, its senders, and the roles that may ask where it names them.
     only: Vec<(String, Vec<String>, Option<Vec<String>>)>,
@@ -304,6 +311,7 @@ struct State {
 /// update before it is written, and
 /// `wrote:<doc>`, after it is written and before it returns;
 /// `answer:<reply subject>`, a reply before it is stored;
+/// `stream:<stream>`, before a read of [`Hub::stream_state`];
 /// `newest:<prefix>`, before a held set ([`Hub::doc_hold`]) looks at the hub;
 /// `ack:<stream>/<seq>`, before the delivery is acknowledged;
 /// `nak:<stream>/<seq>`, before the delivery is returned;
@@ -325,6 +333,34 @@ impl Gate {
 }
 
 impl State {
+    /// The keys, records and bytes that `stream` holds, as [`StreamState`] has them.
+    fn held_by(&self, stream: &str) -> (u64, u64, u64) {
+        let mut keys: HashMap<&str, u64> = HashMap::new();
+        let (mut messages, mut bytes) = (0, 0);
+        let Some(unit) = stream.strip_prefix("KV_doc_") else {
+            for m in self.messages.iter().filter(|m| m.place.stream == stream) {
+                *keys.entry(&m.subject).or_default() += 1;
+                messages += 1;
+                bytes += (m.subject.len() + m.bytes.len()) as u64;
+            }
+            return (keys.len() as u64, messages, bytes);
+        };
+        let prefix = format!("doc.{unit}.");
+        for (i, w) in self.writes.iter().enumerate().rev() {
+            if !w.name.starts_with(&prefix) || self.kept.get(&w.name).is_some_and(|&from| i < from)
+            {
+                continue;
+            }
+            let revisions = keys.entry(&w.name).or_default();
+            if *revisions < super::nats::HISTORY as u64 {
+                *revisions += 1;
+                messages += 1;
+                bytes += self.sizes[i];
+            }
+        }
+        (keys.len() as u64, messages, bytes)
+    }
+
     // A late action on a delivery must not affect a replacement reader.
     fn current_reader(&self, consumer: &str, reader: Option<(&str, Time)>) -> bool {
         reader.is_none_or(|(stream, created)| {
@@ -734,6 +770,12 @@ impl MemoryHub {
         self.lock().cuts.push((name.to_owned(), after));
     }
 
+    /// From now on [`Hub::stream_state`] gives `stream` these bytes, whatever it holds: a
+    /// bucket of many gigabytes, for a test.
+    pub fn weigh(&self, stream: &str, bytes: u64) {
+        self.lock().weights.insert(stream.to_owned(), bytes);
+    }
+
     /// Hold the next call at `point` (see [`Gate`]) until the gate is opened.
     /// `publish:<subject>` pauses an event publish before storage.
     pub fn gate(&self, point: &str) -> Gate {
@@ -940,6 +982,7 @@ impl MemoryHub {
                 for w in state.writes.iter().filter(|w| w.name.starts_with(&prefix)) {
                     state.docs.remove(&w.name);
                     state.purged.insert(w.name.clone(), last);
+                    state.kept.insert(w.name.clone(), last + 1);
                 }
                 state.buckets.insert(unit.to_owned(), 0);
             } else {
@@ -1675,9 +1718,16 @@ impl MemoryClient {
                 DocWrite::Delete(_) => {
                     state.docs.remove(name);
                     state.purged.insert(name.to_owned(), at);
+                    state.kept.insert(name.to_owned(), at);
                     (Value::Null, Revision(0))
                 }
             };
+            // A marker has no value.
+            let size = match revision {
+                Revision(0) => 0,
+                _ => value.to_string().len(),
+            };
+            state.sizes.push((name.len() + size) as u64);
             state.writes.push(Write {
                 name: name.to_owned(),
                 value,
@@ -2329,6 +2379,7 @@ impl Hub for MemoryClient {
         if !self.row_allows(&[&format!("$JS.API.STREAM.INFO.{stream}")]) {
             self.check_read(of)?;
         }
+        self.hub.pass(&format!("stream:{stream}")).await;
         self.hub.take_cut(&format!("stream:{stream}"))?;
         let state = self.hub.lock();
         let last = match stream.strip_prefix("KV_doc_") {
@@ -2343,7 +2394,12 @@ impl Hub for MemoryClient {
             }
         };
         let created = state.remade.get(&stream).copied();
+        let (keys, messages, held) = state.held_by(&stream);
+        let bytes = state.weights.get(&stream).copied().unwrap_or(held);
         Ok(StreamState {
+            keys,
+            messages,
+            bytes,
             created: created.unwrap_or(self.hub.since),
             last: last.unwrap_or_default(),
             stream,
@@ -2442,15 +2498,17 @@ impl Hub for MemoryClient {
             return Err(bucket_made_again(name));
         }
         let start = state.purged.get(name).map_or(0, |i| i + 1);
+        let at = state.writes[start..]
+            .iter()
+            .position(|w| w.name == name && w.revision == keep);
         if keep != Revision(0)
-            && let Some(at) = state.writes[start..]
-                .iter()
-                .position(|w| w.name == name && w.revision == keep)
-            && let Some(last) = state.writes[start..start + at]
-                .iter()
-                .rposition(|w| w.name == name)
+            && let Some(at) = at.map(|at| start + at)
         {
-            state.purged.insert(name.to_owned(), start + last);
+            // A marker before it goes too.
+            state.kept.insert(name.to_owned(), at);
+            if let Some(last) = state.writes[start..at].iter().rposition(|w| w.name == name) {
+                state.purged.insert(name.to_owned(), start + last);
+            }
         }
         Ok(())
     }
@@ -3517,6 +3575,33 @@ mod tests {
         }
         assert!(docs.doc_get("doc.docs.a.b").await.unwrap().is_some());
         assert_eq!(docs.stream_state("doc.docs.>").await.unwrap(), before);
+    }
+
+    /// The hub on NATS refuses this purge, so it is not in the suite.
+    #[tokio::test]
+    async fn a_purge_takes_the_revisions_and_the_marker_before_it() {
+        let (hub, _) = MemoryHub::scripted();
+        let docs = hub.connect("docs");
+        let name = "doc.docs.a";
+        let held = async || {
+            let state = docs.stream_state(name).await.unwrap();
+            (state.created, (state.keys, state.messages, state.bytes))
+        };
+        // The name, and a value of one digit; a marker is the name alone.
+        let (name_len, whole) = (name.len() as u64, name.len() as u64 + 1);
+        let first = docs.doc_create(name, 1.into()).await.unwrap();
+        assert_eq!(held().await.1, (1, 1, whole));
+        docs.doc_delete(name, first).await.unwrap();
+        assert_eq!(held().await.1, (1, 1, name_len));
+        let again = docs.doc_create(name, 2.into()).await.unwrap();
+        let (created, figures) = held().await;
+        assert_eq!(figures, (1, 2, name_len + whole));
+        docs.doc_purge_before(name, again, created).await.unwrap();
+        assert_eq!(held().await.1, (1, 1, whole));
+        let last = docs.doc_update(name, 3.into(), again).await.unwrap();
+        assert_eq!(held().await.1, (1, 2, 2 * whole));
+        docs.doc_purge_before(name, last, created).await.unwrap();
+        assert_eq!(held().await.1, (1, 1, whole));
     }
 
     #[tokio::test]
