@@ -8,6 +8,7 @@ pub use crate::build::Trigger;
 /// A pull-request trigger alone does not distinguish a gate from a worktree run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Purpose {
+    Main,
     Ready,
     Gate,
     #[default]
@@ -17,6 +18,7 @@ pub enum Purpose {
 impl From<&str> for Purpose {
     fn from(value: &str) -> Self {
         match value {
+            "main" => Self::Main,
             "ready" => Self::Ready,
             "gate" => Self::Gate,
             _ => Self::Other,

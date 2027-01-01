@@ -1322,7 +1322,7 @@ impl Journal {
     pub(crate) async fn given_back(hub: &dyn Hub, repo: &str) {
         let watched = async {
             let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
-            // The document as it is now comes first, so no release is missed.
+            // The initial document also catches a lease that is already free.
             let mut writes = hub.doc_watch(&name).await?;
             while let Some(doc) = writes.next().await {
                 doc?;

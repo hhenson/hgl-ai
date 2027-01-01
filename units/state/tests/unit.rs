@@ -10069,16 +10069,10 @@ async fn a_question_that_ends_leaves_what_else_the_block_waits_for() {
     // Another task asked it, or the event names none.
     let [elsewhere, nowhere] = [answer_about(Some(99)), answer_about(None)];
     let close = owner_override("close", ask, "done");
-    // The asker withdrew it, and this task or another waits for it.
+    // The asker withdrew it. The coordinator says so of a task whose `waits_for` names
+    // the question: of another at any time, and of this one only after such a block.
     let [withdrawn, withdrawn_elsewhere] = [thread_over(ask, 12), thread_over(ask, 99)];
-    let ends = [
-        &answer,
-        &elsewhere,
-        &nowhere,
-        &close,
-        &withdrawn,
-        &withdrawn_elsewhere,
-    ];
+    let ends = [&answer, &elsewhere, &nowhere, &close, &withdrawn_elsewhere];
     let mut escalate = park();
     escalate["body"]["action"] = json!("escalate");
     escalate["body"]["rule"] = json!("worker-blocked");
@@ -10104,7 +10098,9 @@ async fn a_question_that_ends_leaves_what_else_the_block_waits_for() {
         (asked(json!([thread])), None),
         (blocked_on(json!([thread])), None),
     ] {
-        for end in ends {
+        let listed = said["body"]["waits_for"].as_array().unwrap();
+        let own = listed.contains(&thread).then_some(&withdrawn);
+        for end in ends.into_iter().chain(own) {
             let mut orders = vec![
                 vec![said.clone(), end.clone()],
                 vec![said.clone(), escalate.clone(), end.clone()],
@@ -10184,12 +10180,39 @@ async fn a_withdrawn_question_ends_a_wait_only_once_the_owner_unit_has_it_so() {
     other_rule["body"]["rule"] = json!("wait-over");
     for event in [
         withdraw.clone(),
-        thread_over("q-1234abcd", 12),
+        thread_over("q-1234abcd", 99),
         thread_over("q-0123abcde", 12),
-        thread_over("c-0123abcd", 12),
         other_rule,
     ] {
         let state = last_state(&[said.clone(), event]).await;
+        assert_eq!(state["for"], "owner", "{state}");
+    }
+    // An ID that the coordinator does not make.
+    let (event, task) = ("0123456789abcdef", "000000000000000c");
+    for rest in [
+        String::new(),
+        "-".into(),
+        format!("-{event}"),
+        format!("-{event}-"),
+        format!("-{event}-{}", &task[1..]),
+        format!("-{}-{task}", &event[1..]),
+        format!("-{event}-{task}0"),
+        format!("-{event}-{task}-0"),
+        format!("-{}-{task}", event.to_uppercase()),
+    ] {
+        let mut over = thread_over(ask, 12);
+        over["env"]["id"] = json!(format!("wait-thread-over-{ask}{rest}"));
+        let state = last_state(&[said.clone(), over]).await;
+        assert_eq!(state["for"], "owner", "{rest}: {state}");
+    }
+    // A conversation that is over can be opened again.
+    let talk = "c-0123abcd";
+    let talks = blocked_on(json!([{"thread":talk}, issue]));
+    for events in [
+        [talks.clone(), thread_over(talk, 12)],
+        [thread_over(talk, 99), talks],
+    ] {
+        let state = last_state(&events).await;
         assert_eq!(state["for"], "owner", "{state}");
     }
     let state = last_state(&[said, withdraw, thread_over(ask, 12)]).await;
@@ -10895,7 +10918,7 @@ async fn reader_stopped_stalls_are_recorded_and_replayed() {
             .unwrap();
         let part = ids["parts"][0].as_str().unwrap();
         let saved = get(&c, &format!("picture.{part}")).await;
-        let ids: Value = serde_json::from_str(saved["text"].as_str().unwrap()).unwrap();
+        let ids: Value = serde_json::from_str(&saved::text_of(&saved)).unwrap();
         assert_eq!(ids, json!([[1, entry["message"]["env"]["id"]]]), "{name}");
     }
 }

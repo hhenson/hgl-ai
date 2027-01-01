@@ -2357,15 +2357,18 @@ pub fn ended_ask<'a>(e: &Event<'a>) -> Option<&'a str> {
 }
 
 // The question of a `wait-thread-over` decision, which names it in its ID alone:
-// `wait-thread-over-<thread>-<event>-<task>`. No event of the owner unit says that
+// `wait-thread-over-<thread>-<event>-<task>`, the last two as 16 hex digits each. An
+// ID of any other shape is no evidence. No event of the owner unit says that
 // it accepted a withdrawal, and it can refuse the one that the asker sent. A
 // conversation can be opened again, so the end of one is not kept.
 fn over_question(id: &str) -> Option<&str> {
     let rest = id.strip_prefix(THREAD_OVER)?.strip_prefix('-')?;
     let (ask, more) = rest.split_at_checked("q-01234567".len())?;
-    let hex = ask.strip_prefix("q-")?;
-    let is_hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
-    (more.starts_with('-') && hex.bytes().all(is_hex)).then_some(ask)
+    let (event, task) = more.strip_prefix('-')?.split_once('-')?;
+    let is_hex = |s: &str, len: usize| {
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    (is_hex(ask.strip_prefix("q-")?, 8) && is_hex(event, 16) && is_hex(task, 16)).then_some(ask)
 }
 
 // What was refused, by rule, file and line (evt.roles.blocked.v1). The count

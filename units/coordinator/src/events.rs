@@ -613,6 +613,10 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                     // The row of `flow` it went by (hgl-ai#6694).
                     && b.get("rule").is_none_or(|row| {
                         crate::schema::accepts_at("evt.roles.ready.v1", "#/properties/rule", row)
+                    })
+                    // The run that made it (hgl-ai#7206).
+                    && b.get("tested").is_none_or(|run| {
+                        crate::schema::accepts_at("evt.roles.ready.v1", "#/properties/tested", run)
                     }),
                 "invalid Ready"
             );
@@ -1594,39 +1598,58 @@ mod tests {
     use super::*;
     use hgl_ai_kit::Place;
 
+    /// This good Ready is taken, and is refused with any of these values of the field.
+    /// Gives the good one back.
+    fn ready_refuses(good: &str, field: &str, bad: &[Value]) -> Value {
+        let good: Value = serde_json::from_str(good).unwrap();
+        assert!(matches!(ready_fact(&good), Ok(Fact::Ready(_))));
+        for value in bad {
+            let mut event = good.clone();
+            event["body"][field] = value.clone();
+            assert!(ready_fact(&event).is_err(), "accepted {field} {value}");
+        }
+        good
+    }
+
+    fn ready_fact(event: &Value) -> Result<Fact> {
+        let bytes = serde_json::to_vec(event).unwrap();
+        let message = Message::decode(&bytes, Place::new("EVT", 1)).unwrap();
+        fact(&message)
+    }
+
     #[test]
     fn ready_rule_is_checked_against_the_contract() {
-        let example: Value = serde_json::from_str(include_str!(
+        let good = include_str!(
             "../../../contracts/roles/evt.roles.ready.v1.examples/ok/rule-no-tests.json"
-        ))
-        .unwrap();
-        let decode = |event: &Value| {
-            let bytes = serde_json::to_vec(event).unwrap();
-            let message = Message::decode(&bytes, Place::new("EVT", 1)).unwrap();
-            fact(&message)
-        };
-
-        assert!(matches!(decode(&example), Ok(Fact::Ready(_))));
-        for (field, invalid) in [
-            ("id", json!("bad id")),
-            ("needs", json!([false])),
-            ("needs", json!(["tested-alone", "Bad"])),
-        ] {
-            let mut event = example.clone();
-            event["body"]["rule"][field] = invalid;
-            assert!(
-                decode(&event).is_err(),
-                "accepted {}",
-                event["body"]["rule"]
-            );
-        }
-
-        let mut event = example;
+        );
+        let bad = [
+            json!({"id":"bad id","rev":812,"needs":[]}),
+            json!({"id":"compiler","rev":812,"needs":[false]}),
+            json!({"id":"compiler","rev":812,"needs":["tested-alone","Bad"]}),
+        ];
+        let mut event = ready_refuses(good, "rule", &bad);
         event["body"]["rule"]["rev"] = json!(0);
         event["body"]["rule"]["needs"] = json!(["future-proof"]);
-        assert!(matches!(decode(&event), Ok(Fact::Ready(_))));
+        assert!(matches!(ready_fact(&event), Ok(Fact::Ready(_))));
         event["body"].as_object_mut().unwrap().remove("rule");
-        assert!(matches!(decode(&event), Ok(Fact::Ready(_))));
+        assert!(matches!(ready_fact(&event), Ok(Fact::Ready(_))));
+    }
+
+    #[test]
+    fn a_ready_with_a_malformed_tested_is_refused() {
+        let good = include_str!(
+            "../../../contracts/roles/evt.roles.ready.v1.examples/ok/names-its-run.json"
+        );
+        let (run, build) = ("20261219-085500-cd0012", "20261219-085000-4c2a19");
+        let bad = [
+            json!(null),
+            json!(run),
+            json!({"run":run}),
+            json!({"build":build}),
+            json!({"run":run,"build":null}),
+            json!({"run":"run-1","build":build}),
+        ];
+        ready_refuses(good, "tested", &bad);
     }
 
     fn assigned(at: At, mark: Option<String>) -> Step {

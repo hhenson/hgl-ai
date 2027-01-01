@@ -306,6 +306,22 @@
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$",
           "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        },
+        "says": {
+          "$ref": "../common/wait.v1.schema.json#/properties/says",
+          "description": "Added (hgl-ai#8270): the wait in one plain sentence, in the form of `wait.v1`'s `says`, folded from an event that states it. Absent: no event stated it."
+        },
+        "owed_by": {
+          "$ref": "../common/wait.v1.schema.json#/properties/owed_by",
+          "description": "Added (hgl-ai#8270): who must move next, in the form of `wait.v1`'s `owed_by`, folded from an event that states it. Absent: no event stated it, which does not say that nobody owes it."
+        },
+        "until": {
+          "$ref": "../common/wait.v1.schema.json#/properties/until",
+          "description": "Added (hgl-ai#8270): when the writer looks again or the alarm is due, UTC, in the form of `wait.v1`'s `until`, folded from an event that states it. Absent: no event stated it."
+        },
+        "way": {
+          "$ref": "../common/wait.v1.schema.json#/properties/way",
+          "description": "Added (hgl-ai#8270): the command that gets past the wait, in the form of `wait.v1`'s `way`, folded from an event that states it. Absent: no event stated it, so none is known."
         }
       },
       "required": [

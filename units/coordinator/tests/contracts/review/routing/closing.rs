@@ -108,8 +108,7 @@ fn sorted(seats: &[Value]) -> Vec<String> {
 }
 
 async fn ended(ctx: &Ctx) -> bool {
-    let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-    let row = &pool.unwrap().value["row"];
+    let row = row::saved(ctx).await;
     assert_eq!(row["task"], json!({"repo":"demo","issue":12}));
     row["work"]["ended"] == true
 }
@@ -177,9 +176,7 @@ impl Notes for Away {
 async fn a_cut_after_any_write_of_the_end_repeats_no_note() {
     let notes = own().len();
     // The end itself, its decision, then one record for each note.
-    let mut cuts: Vec<_> = (0..=notes + 1)
-        .map(|n| ("doc.coordinator.pool", n))
-        .collect();
+    let mut cuts: Vec<_> = (0..=notes + 1).map(|n| (POOL, n)).collect();
     cuts.push(("evt.coordinator.decision", 0));
     cuts.extend((0..notes).map(|n| ("note", n)));
     for (point, after) in cuts {
@@ -197,7 +194,7 @@ async fn a_cut_after_any_write_of_the_end_repeats_no_note() {
         // From the first save on, the task holds nothing.
         assert_eq!(
             ended(&ctx).await,
-            (point, after) != ("doc.coordinator.pool", 0),
+            (point, after) != (POOL, 0),
             "{point} {after}"
         );
         play(&ctx, &m).await;
@@ -247,9 +244,9 @@ async fn close_by_word(ctx: &Ctx, id: &str) -> hgl_ai_kit::way::WayOutcome {
 async fn the_operator_ends_a_task_whose_merge_has_no_record_once() {
     for cut in [
         None,
-        Some(("doc.coordinator.pool", 0)),
-        Some(("doc.coordinator.pool", 1)),
-        Some(("doc.coordinator.pool", 2)),
+        Some((POOL, 0)),
+        Some((POOL, 1)),
+        Some((POOL, 2)),
         Some(("evt.coordinator.decision", 0)),
         Some(("evt.coordinator.decision", 1)),
     ] {
@@ -532,7 +529,7 @@ async fn a_seat_bound_after_the_end_is_told_and_a_reopening_waits_for_it() {
         assert!(told(&p, "note.landed").contains(&key(&s)));
     }
     assert_eq!(told(&p, "note.landed").len(), 3);
-    p.hub.cut("doc.coordinator.pool", 0);
+    p.hub.cut(POOL, 0);
     let opened = issue(30, "issue-opened");
     assert!(matches!(
         service().handle(&ctx, &opened).await,
@@ -1035,8 +1032,8 @@ async fn an_ended_task_settles_its_open_bind_once_the_document_can_be_read() {
     let due = binds_due(&p, &ctx, 1).await.pop().unwrap();
     play(&ctx, &due).await;
     assert_eq!(all(&p, "req.bridge.bind").len(), 1);
-    let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-    let end = &pool.unwrap().value["row"]["closing"]["end"];
+    let row = row::saved(&ctx).await;
+    let end = &row["closing"]["end"];
     assert!(end["binds"].as_array().is_none_or(Vec::is_empty), "{end}");
     assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
 }

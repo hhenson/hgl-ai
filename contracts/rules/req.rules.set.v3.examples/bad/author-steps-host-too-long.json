@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "rs-author-steps-host-too-long",
+    "kind": "req.rules.set",
+    "v": 3,
+    "time": "20270101T150000Z",
+    "sender": "operator",
+    "until": "20270101T150500Z",
+    "reply": "_INBOX.operator.rs-author-steps-host-too-long"
+  },
+  "body": {
+    "key": "builder.author_steps.build-host-aaaaaaaaaaaaaaaaaaaaaa.demo.lib_rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+    "value": [
+      "test-programs"
+    ],
+    "reason": "a name past its limit",
+    "by": "operator"
+  }
+}

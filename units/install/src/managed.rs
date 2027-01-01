@@ -46,6 +46,13 @@ thread_local! {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// The blocks that the disk states for each file. Some filesystems state the real number
+    /// only a while after the write.
+    pub static BLOCKS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
 pub fn cut() -> Result<()> {
     let due = MEANWHILE.with_borrow_mut(|next| {
         let (left, act) = next.take()?;
@@ -255,11 +262,12 @@ impl Managed {
         Ok(())
     }
 
-    pub fn check_store(&self, root: &Path) -> Result<()> {
+    /// Returns what the message blocks of the hub's streams occupy on the disk, in bytes.
+    pub fn check_store(&self, root: &Path) -> Result<u64> {
         let parent = self.dir(root)?;
         let dir = match openat(&parent, "store", DIRECTORY, Mode::empty()) {
             Ok(fd) => File::from(fd),
-            Err(Errno::NOENT) => return Ok(()),
+            Err(Errno::NOENT) => return Ok(0),
             Err(e) => return Err(e.into()),
         };
         self.check(&root.join("store"), &dir)?;
@@ -273,15 +281,38 @@ impl Managed {
     }
 }
 
+const STREAMS: &str = "jetstream/HUB/streams";
+
+/// `STREAM/msgs/NUMBER.blk`, where the server keeps the messages of a stream.
+fn is_message_block(path: &Path) -> bool {
+    let Ok(stream) = path.strip_prefix(STREAMS) else {
+        return false;
+    };
+    let parts: Vec<_> = stream.iter().skip(1).collect();
+    let [msgs, file] = parts[..] else {
+        return false;
+    };
+    let number = file.to_str().and_then(|name| name.strip_suffix(".blk"));
+    msgs == "msgs" && number.is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+}
+
+/// What a file of `length` bytes takes of the disk. On a compressed filesystem, or with
+/// holes, that is less than its length. A block is 512 bytes here on every filesystem.
+fn occupied(length: u64, blocks: u64) -> u64 {
+    #[cfg(test)]
+    let blocks = BLOCKS.get().unwrap_or(blocks);
+    length.min(blocks.saturating_mul(512))
+}
+
 // JetStream creates missing directories. A regular file in their place
 // passes nats-server -t but prevents startup or stream recovery.
 fn requires_directory(path: &Path) -> bool {
-    for dir in ["jetstream", "jetstream/HUB", "jetstream/HUB/streams"] {
+    for dir in ["jetstream", "jetstream/HUB", STREAMS] {
         if path == Path::new(dir) {
             return true;
         }
     }
-    let Ok(stream) = path.strip_prefix("jetstream/HUB/streams") else {
+    let Ok(stream) = path.strip_prefix(STREAMS) else {
         return false;
     };
     let mut parts = stream.iter().skip(1);
@@ -302,10 +333,13 @@ pub(crate) fn check_snapshot(dir: &File) -> Result<()> {
         dir.metadata()?.dev(),
         Path::new(""),
         Access::READ_OK,
-    )
+    )?;
+    Ok(())
 }
 
-fn check_tree(dir: &File, uid: u32, device: u64, relative: &Path, access: Access) -> Result<()> {
+/// Returns what the message blocks in it occupy on the disk, in bytes.
+fn check_tree(dir: &File, uid: u32, device: u64, relative: &Path, access: Access) -> Result<u64> {
+    let mut used = 0;
     let m = dir.metadata()?;
     ensure!(
         relative.components().count() < 64
@@ -331,16 +365,67 @@ fn check_tree(dir: &File, uid: u32, device: u64, relative: &Path, access: Access
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => {
                 let child = File::from(openat(dir, name, DIRECTORY, Mode::empty())?);
-                check_tree(&child, uid, device, &path, access)?;
+                used += check_tree(&child, uid, device, &path, access)?;
             }
             FileType::RegularFile if stat.st_nlink == 1 => {
                 ensure!(
                     !requires_directory(&path),
                     "file in place of JetStream directory"
                 );
+                if is_message_block(&path) {
+                    used += occupied(stat.st_size as u64, stat.st_blocks as u64);
+                }
             }
             _ => anyhow::bail!("redirected or special store entry"),
         }
     }
-    Ok(())
+    Ok(used)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_dirs::private_dir;
+    use hgl_ai_kit::testing::hub_process::OwnedDir;
+
+    /// hgl-ai#8401
+    #[test]
+    fn the_store_uses_what_its_message_blocks_occupy_and_nothing_beside_them() -> Result<()> {
+        let dir = OwnedDir::new("store-use")?;
+        let home = dir.path().join("service");
+        let root = home.join("nats");
+        for path in [&home, &root] {
+            private_dir(path)?;
+        }
+        let managed = Managed::new(&home, home.metadata()?.uid());
+        assert_eq!(managed.check_store(&root)?, 0);
+        let mut at = root.join("store");
+        private_dir(&at)?;
+        for part in ["jetstream", "HUB", "streams", "EVT", "msgs"] {
+            at.push(part);
+            private_dir(&at)?;
+        }
+        let put = |path: PathBuf, bytes: u64| -> Result<()> {
+            let file = File::create(&path)?;
+            file.set_len(bytes)?;
+            file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+            Ok(())
+        };
+        // By the disk's own word: a file of holes alone is long and occupies nothing.
+        put(at.join("1.blk"), 64 << 20)?;
+        assert!(managed.check_store(&root)? < 1 << 20);
+
+        BLOCKS.set(Some(8));
+        for copy in ["store/copy.bak", "store/jetstream/1.blk"] {
+            put(root.join(copy), 9000)?;
+        }
+        for copy in ["1.blk.bak", "copy.blk", ".blk", "index.db"] {
+            put(at.join(copy), 9000)?;
+        }
+        assert_eq!(managed.check_store(&root)?, 4096);
+        // No more than its length either, where the disk keeps room ahead.
+        put(at.join("2.blk"), 500)?;
+        assert_eq!(managed.check_store(&root)?, 4596);
+        Ok(())
+    }
 }

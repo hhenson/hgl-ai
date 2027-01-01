@@ -14,15 +14,18 @@ pub struct RejectOnce {
     reads: Arc<Mutex<Vec<String>>>,
     removal: Mutex<Option<(String, Arc<Held>)>>,
     write: Mutex<Option<(String, Arc<Held>)>>,
+    text: Mutex<Option<(String, Arc<Held>)>>,
     read: Mutex<Option<(String, Arc<Held>)>>,
     answer: Mutex<Option<(String, Arc<Held>)>>,
+    consumer: Mutex<Option<(String, Arc<Held>)>>,
+    requests: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     always: Mutex<Option<String>>,
     part: Mutex<Option<(usize, bool)>>,
     /// The next write of this document is made, and its answer lost.
     unanswered: Mutex<Option<String>>,
 }
 
-/// A removal, a write or a read that is held until it is let go.
+/// A call that is held until it is let go.
 #[derive(Default)]
 pub struct Held {
     pub reached: tokio::sync::Notify,
@@ -36,13 +39,29 @@ impl RejectOnce {
             point: Mutex::default(),
             reads: Arc::default(),
             removal: Mutex::default(),
+            consumer: Mutex::default(),
+            requests: Mutex::default(),
             write: Mutex::default(),
+            text: Mutex::default(),
             read: Mutex::default(),
             answer: Mutex::default(),
             always: Mutex::default(),
             part: Mutex::default(),
             unanswered: Mutex::default(),
         })
+    }
+
+    /// Inject an error into the next request stream on signal.
+    pub fn fail_requests(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        *self.requests.lock().unwrap() = Some(receive);
+        send
+    }
+
+    pub fn hold_consumer(&self, durable: &str) -> Arc<Held> {
+        let held = Arc::<Held>::default();
+        *self.consumer.lock().unwrap() = Some((durable.into(), held.clone()));
+        held
     }
 
     /// Hold the next removal of the document `name`.
@@ -56,6 +75,13 @@ impl RejectOnce {
     pub fn hold_write(&self, name: &str) -> Arc<Held> {
         let held = Arc::<Held>::default();
         *self.write.lock().unwrap() = Some((name.into(), held.clone()));
+        held
+    }
+
+    /// As [`Self::hold_write`], for a slot `name` of a saved picture: the next text in it.
+    pub fn hold_text(&self, name: &str) -> Arc<Held> {
+        let held = Arc::<Held>::default();
+        *self.text.lock().unwrap() = Some((name.into(), held.clone()));
         held
     }
 
@@ -173,7 +199,15 @@ impl Hub for RejectOnce {
         Ok(answer)
     }
     async fn requests(&self, unit: &str) -> Result<Deliveries> {
-        self.hub.requests(unit).await
+        let requests = self.hub.requests(unit).await?;
+        let Some(signal) = self.requests.lock().unwrap().take() else {
+            return Ok(requests);
+        };
+        let failure = futures::stream::once(async move {
+            signal.await.unwrap();
+            Err(HubError::Invalid("lost request stream".into()))
+        });
+        Ok(futures::stream::select(requests, failure).boxed())
     }
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
         self.hub.pass(request, host).await
@@ -182,6 +216,7 @@ impl Hub for RejectOnce {
         self.hub.answer(request, body).await
     }
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
+        self.wait(&self.consumer, durable).await;
         let point = format!("consume:{durable}");
         self.check(&point)?;
         let deliveries = self.hub.consume(durable, filters).await?;
@@ -207,7 +242,11 @@ impl Hub for RejectOnce {
     }
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
         self.wait(&self.write, name).await;
-        let fails = self.fails(name);
+        let empties = value == serde_json::json!({});
+        if !empties {
+            self.wait(&self.text, name).await;
+        }
+        let fails = if empties { None } else { self.fails(name) };
         if fails != Some(false) {
             let made = self.hub.doc_create(name, value).await;
             self.wait(&self.answer, name).await;
@@ -221,7 +260,11 @@ impl Hub for RejectOnce {
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
         self.check(name)?;
         self.wait(&self.write, name).await;
-        let fails = self.fails(name);
+        let empties = value == serde_json::json!({});
+        if !empties {
+            self.wait(&self.text, name).await;
+        }
+        let fails = if empties { None } else { self.fails(name) };
         if fails == Some(false) {
             return Err(HubError::Invalid(format!("no answer for {name}")));
         }
