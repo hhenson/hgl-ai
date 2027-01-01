@@ -403,6 +403,11 @@ between progress reports for that phase. Both accept 1 to 4294967 seconds.
 These local bootstrap estimates are read before the hub connection. They do not change
 the worker’s deadlines.
 
+A launcher with a separate Windows job owner can call
+`windows::job::resolve_drain_interval` and pass its `seconds()` as a decimal
+argument. The owner parses a `DrainInterval` and calls `Job::finish_with_interval`.
+A standalone owner can call `Job::finish` to resolve timing in its own process.
+
 Finish cleanup before returning. Only success after a stop reports a clean exit.
 On worker error the dispatcher sends the redacted error chain to the Windows
 Application log under the service name before reporting `SERVICE_STOPPED`.

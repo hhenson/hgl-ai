@@ -272,6 +272,33 @@ mod tests {
         running.stop().await.unwrap();
     }
 
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_resolved_job_interval_is_used_in_a_separate_owner() {
+        let timing = Timing::default();
+        timing.apply(
+            "test-host",
+            Some(&json!({"kit": {"job_look_again": {"test-host": 5}}})),
+        );
+        let interval = crate::drain::resolve(None, timing);
+        assert_eq!(interval.seconds(), 5);
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "drain::tests::separate_owner_uses_the_passed_interval",
+                "--ignored",
+            ])
+            .env("HGL_AI_TEST_DRAIN_INTERVAL", interval.seconds().to_string())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+    }
+
     #[tokio::test]
     async fn a_running_service_follows_host_timing_rules() {
         let (memory, clock) = MemoryHub::scripted();
