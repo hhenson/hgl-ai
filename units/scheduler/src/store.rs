@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use chrono::Duration;
 use hgl_ai_kit::{
-    Clock, Hub, HubError, Lease, LeaseError, LockRecord, Revision, SendReceipt, fenced_write,
-    lock_acquire, lock_take_over,
+    Clock, Hub, HubError, Lease, LeaseError, LockRecord, Revision, SendReceipt, fenced_write, hub,
+    lock_acquire, lock_get, lock_take_over,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -88,6 +88,22 @@ impl std::fmt::Debug for TimerStore {
     }
 }
 
+/// A takeover can commit without returning the kit's new token. Keep a
+/// unique holder for this recovery so a retry can identify its own write.
+pub(crate) struct StoppedLease {
+    record: LockRecord,
+    attempt: Option<String>,
+}
+
+impl StoppedLease {
+    pub(crate) fn new(record: &LockRecord) -> Self {
+        Self {
+            record: record.clone(),
+            attempt: None,
+        }
+    }
+}
+
 impl TimerStore {
     /// Try once to acquire `doc.scheduler.lease`. Fails with `StoreError::Lease(LeaseError::Held)`
     /// when another scheduler currently holds it.
@@ -99,15 +115,26 @@ impl TimerStore {
     pub(crate) async fn acquire(
         hub: Arc<dyn Hub>,
         holder: &str,
-        stopped: &mut Option<LockRecord>,
+        stopped: &mut Option<StoppedLease>,
     ) -> Result<Self> {
         let ttl = Duration::seconds(LEASE_TTL);
-        let lease = match stopped.as_ref() {
-            Some(record) => lock_take_over(hub.clone(), LEASE_DOC, holder, ttl, record).await?,
+        let lease = match stopped.as_mut() {
+            Some(stopped) => {
+                if let Some(attempt) = &stopped.attempt
+                    && let Some(record) = lock_get(hub.as_ref(), LEASE_DOC).await?
+                    && record.holder == *attempt
+                {
+                    stopped.record = record;
+                }
+                let attempt = stopped
+                    .attempt
+                    .get_or_insert_with(|| format!("{holder}:{}", hub::new_id()));
+                lock_take_over(hub.clone(), LEASE_DOC, attempt, ttl, &stopped.record).await?
+            }
             None => lock_acquire(hub.clone(), LEASE_DOC, holder, ttl).await?,
         };
         // A failed read during setup must leave the new acquisition recoverable.
-        *stopped = Some(lease.record().clone());
+        *stopped = Some(StoppedLease::new(lease.record()));
         let stream = hub.stream_state(LEASE_DOC).await?;
         let timers_identity = time_to_nanos(stream.created);
         let has_vault_field = lease
@@ -766,7 +793,7 @@ mod tests {
             vec![state.clone()]
         );
 
-        let mut stopped = Some(store.lease_record().clone());
+        let mut stopped = Some(StoppedLease::new(store.lease_record()));
         let recovered = TimerStore::acquire(hub, "old", &mut stopped).await.unwrap();
         assert!(stopped.is_none());
         assert!(recovered.generation() > store.generation());

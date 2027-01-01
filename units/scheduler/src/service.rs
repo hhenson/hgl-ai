@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Check, Ctx, Hub, HubError, LockRecord, Message, Reply, Revisions, Running, Service, Time, Unit,
-    hub, redact, way,
+    Check, Ctx, Hub, HubError, Message, Reply, Revisions, Running, Service, Time, Unit, hub,
+    redact, way,
 };
 use tokio::sync::{Mutex, Notify, watch};
 
@@ -18,8 +18,8 @@ use crate::runner::{HubSchedulerBackend, SchedulerBackend, SchedulerEngine};
 use crate::schedule::Secs;
 use crate::schema;
 use crate::store::{
-    QueuedTrigger, StoreError, TimerStore, put_trigger, read_rules_schedules, schedule_get,
-    trigger_accepted,
+    QueuedTrigger, StoppedLease, StoreError, TimerStore, put_trigger, read_rules_schedules,
+    schedule_get, trigger_accepted,
 };
 use crate::wire::{
     LEASE_DOC, RULES_DOC, TRIGGER_DOC_PREFIX, TRIGGER_KIND, TriggerBody, TriggerRequest,
@@ -35,7 +35,7 @@ struct Active {
 #[derive(Default)]
 struct Generator {
     active: Option<Active>,
-    stopped: Option<LockRecord>,
+    stopped: Option<StoppedLease>,
     last_error: Option<String>,
 }
 
@@ -64,7 +64,7 @@ impl Generator {
                 self.last_error = Some(redact::escape(&redact::redact(&e.to_string())));
                 let store = active.backend.store();
                 if store.is_stopped() || e.is_lease_lost() {
-                    self.stopped = Some(store.lease_record().clone());
+                    self.stopped = Some(StoppedLease::new(store.lease_record()));
                     self.active = None;
                 }
                 Err(e)
@@ -263,13 +263,11 @@ pub async fn start_with(hub: Arc<dyn Hub>, instance: String) -> hub::Result<(Run
     let instance = normalize_instance(&instance);
     let mut generator = Generator::default();
     match generator.acquire(&hub, &instance).await {
-        Ok(()) => match generator.step(hub.clock().now().timestamp()).await {
-            Ok(()) => {}
-            Err(e) if generator.stopped.is_some() => {
+        Ok(()) => {
+            if let Err(e) = generator.step(hub.clock().now().timestamp()).await {
                 tracing::warn!(error = %e, "initial scheduler step failed");
             }
-            Err(e) => return Err(HubError::Invalid(e.to_string())),
-        },
+        }
         Err(e) if e.is_held() => {}
         Err(e) => return Err(HubError::Invalid(e.to_string())),
     }
@@ -497,9 +495,8 @@ mod tests {
         (memory, clock, reader, ticks)
     }
 
-    #[tokio::test]
-    async fn generator_recovers_after_unanswered_write_before_expiry() {
-        let (memory, _, reader, _) = seeded_hub().await;
+    async fn stopped_generator() -> (MemoryHub, ScriptedClock, Ctx, SchedulerUnit) {
+        let (memory, clock, _, _) = seeded_hub().await;
         let ctx = Ctx {
             unit: "scheduler".into(),
             hub: Arc::new(memory.connect("scheduler")),
@@ -510,6 +507,13 @@ mod tests {
         // Allow acquisition, then lose the first schedule write.
         memory.cut(LEASE_DOC, 1);
         drive_once(&ctx.hub, &unit.shared).await;
+        (memory, clock, ctx, unit)
+    }
+
+    #[tokio::test]
+    async fn generator_recovers_after_unanswered_write_before_expiry() {
+        let (memory, _, ctx, unit) = stopped_generator().await;
+        let reader = memory.connect("watcher");
         let failed = reader.doc_get(LEASE_DOC).await.unwrap().unwrap();
         let warning = unit.checks(&ctx).await;
         assert!(
@@ -525,6 +529,31 @@ mod tests {
         assert!(hb.lease > failed.revision.0);
         assert_eq!(hb.schedules, 2);
         assert!(unit.checks(&ctx).await.iter().all(|c| c.level == Level::Ok));
+    }
+
+    #[tokio::test]
+    async fn generator_recovers_when_takeover_commits_without_a_reply() {
+        let (memory, _, ctx, unit) = stopped_generator().await;
+        let gate = memory.gate(&format!("wrote:{LEASE_DOC}"));
+        tokio::select! {
+            _ = drive_once(&ctx.hub, &unit.shared) => panic!("unexpected takeover reply"),
+            () = gate.reached() => {}
+        }
+        let committed = ctx.hub.doc_get(LEASE_DOC).await.unwrap().unwrap();
+        drive_once(&ctx.hub, &unit.shared).await;
+        let hb = scheduler_hb(ctx.hub.as_ref()).await.unwrap().unwrap();
+        assert!(hb.lease > committed.revision.0);
+        assert!(unit.checks(&ctx).await.iter().all(|c| c.level == Level::Ok));
+    }
+
+    #[tokio::test]
+    async fn startup_survives_a_failed_first_heartbeat() {
+        let (memory, _, _, _) = seeded_hub().await;
+        let hub: Arc<dyn Hub> = Arc::new(memory.connect("scheduler"));
+        memory.cut(HB_DOC, 0);
+        let (running, driver) = start_with(hub, "primary".into()).await.unwrap();
+        running.stop().await.unwrap();
+        driver.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -551,15 +580,9 @@ mod tests {
 
     #[tokio::test]
     async fn standby_is_healthy_and_respects_another_acquisition() {
-        let (memory, clock, _, _) = seeded_hub().await;
-        let ctx = Ctx {
-            unit: "scheduler".into(),
-            hub: Arc::new(memory.connect("scheduler")),
-        };
-        let unit = SchedulerUnit {
-            shared: Shared::new("primary".into(), Generator::default()),
-        };
-        memory.cut(LEASE_DOC, 1);
+        let (memory, clock, ctx, unit) = stopped_generator().await;
+        // Leave a pending attempt whose write never reached the hub.
+        memory.cut(LEASE_DOC, 0);
         drive_once(&ctx.hub, &unit.shared).await;
         clock.advance(Duration::seconds(LEASE_TTL));
         // A restarted instance can have the same name but a different record.
