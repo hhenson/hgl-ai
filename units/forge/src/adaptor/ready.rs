@@ -288,7 +288,7 @@ impl Intent {
         let (block, marker) = generated.split_once("\n\n").unwrap_or_default();
         let block = closing.map_or_else(|| format!("{block}\n\n"), str::to_owned);
         let after = format!("\n\n{marker}");
-        match said.and_then(|said| self.part(said, &block, &after)) {
+        match said.and_then(|said| self.part(1, said, &block, &after)) {
             Some(part) => format!("{block}{part}{after}"),
             None => format!("{block}{marker}"),
         }

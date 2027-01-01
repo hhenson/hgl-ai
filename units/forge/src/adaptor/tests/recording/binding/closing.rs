@@ -216,12 +216,14 @@ fn says(ingress: &Ingress, id: &str, words: &str) -> Message {
     ready
 }
 
-/// The words as they stand above the marker of `body`, up to the marker's own id.
-fn part(body: &str, words: &str) -> String {
+/// The words of the part with that number, as they stand above the marker of `body`, up to the marker's own id.
+fn part(body: &str, number: u64, words: &str) -> String {
     let (_, marker) = body.rsplit_once("<!-- forge-task-").unwrap();
     let (marker, _) = marker.split_once(" -->").unwrap();
-    let digest = crate::fact::digest(&(marker, words));
-    format!("<!-- forge-ready {digest} -->\n{words}\n<!-- /forge-ready -->\n\n<!-- forge-task-")
+    let digest = crate::fact::digest(&(marker, number, words));
+    format!(
+        "<!-- forge-ready {number} {digest} -->\n{words}\n<!-- /forge-ready -->\n\n<!-- forge-task-"
+    )
 }
 
 fn description(state: &StdMutex<Forge>) -> String {
@@ -238,19 +240,19 @@ async fn a_later_ready_at_the_same_head_replaces_only_the_authors_words() {
     let first = says(&ingress, "first", "- #41 done.\n\nAlso settles #41");
     assert_eq!(apply(&ingress, &first).await, Handled::Done);
     let made = description(&state);
-    let words = part(&made, "- #41 done.");
+    let words = part(&made, 1, "- #41 done.");
     let head = format!("Closes #12\nAlso settles #41\n\n{words}");
     assert!(made.starts_with(&head), "{made}");
     assert!(state.lock().unwrap().written.is_empty());
 
     // Somebody writes around them, and changes the closing lines too.
     let marker = &made[made.find("<!-- forge-task-").unwrap()..];
-    let around = |words: &str| {
-        let words = part(&made, words);
+    let around = |number, words: &str| {
+        let words = part(&made, number, words);
         let words = words.strip_suffix("<!-- forge-task-").unwrap();
         format!("Closes #12, by hand\n\nAbove.\n\n{words}Between.\n\n{marker}\n\nBelow.")
     };
-    state.lock().unwrap().pulls.last_mut().unwrap()["body"] = json!(around("- #41 done."));
+    state.lock().unwrap().pulls.last_mut().unwrap()["body"] = json!(around(1, "- #41 done."));
     for (id, words) in [
         ("same", "- #41 done."),
         ("second", "- #41 left out."),
@@ -259,10 +261,10 @@ async fn a_later_ready_at_the_same_head_replaces_only_the_authors_words() {
         let ready = says(&ingress, id, words);
         assert_eq!(apply(&ingress, &ready).await, Handled::Done, "{id}");
         let shown = match id {
-            "same" => "- #41 done.",
-            _ => "- #41 left out.",
+            "same" => around(1, "- #41 done."),
+            _ => around(2, "- #41 left out."),
         };
-        assert_eq!(description(&state), around(shown), "{id}");
+        assert_eq!(description(&state), shown, "{id}");
         let writes = usize::from(id != "same");
         assert_eq!(state.lock().unwrap().written.len(), writes, "{id}");
     }
@@ -293,7 +295,7 @@ async fn words_whose_create_or_edit_has_no_answer_are_replaced_once_it_is_found(
         assert_eq!(matches!(answer, Handled::Stuck(_)), !lose_create);
         assert_eq!(apply(&ingress, &second).await, Handled::Done);
         let body = description(&state);
-        let words = part(&body, "Two.");
+        let words = part(&body, 2, "Two.");
         assert!(
             body.starts_with(&format!("Closes #12\n\n{words}")),
             "{body}"
@@ -335,10 +337,11 @@ async fn what_somebody_wrote_beside_a_broken_part_stays() {
         let above = format!("{above}\n").replace(&broken, "") + "\nBy hand.\n\n";
         state.lock().unwrap().pulls.last_mut().unwrap()["body"] =
             json!(format!("{above}<!-- forge-task-{marker}"));
-        for (id, words) in [("second", "Two."), ("third", "Three."), ("last", "Four.")] {
-            let ready = says(&ingress, id, words);
+        for (number, words) in [(1, "Two."), (2, "Three."), (3, "Four.")] {
+            let id = format!("later-{number}");
+            let ready = says(&ingress, &id, words);
             assert_eq!(apply(&ingress, &ready).await, Handled::Done);
-            let expected = format!("{above}{}{marker}", part(&body, words));
+            let expected = format!("{above}{}{marker}", part(&body, number, words));
             assert_eq!(description(&state), expected, "{broken}{id}");
         }
     }
