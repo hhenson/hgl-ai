@@ -283,6 +283,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(debug_assertions)]
     #[should_panic(expected = "recpie is not in the rules of units")]
     fn a_finding_of_an_unlisted_rule_is_a_fault() {
         Report::new("units").push(Finding::new("recpie", "units/a/recipe.toml", "x"));
