@@ -579,8 +579,8 @@ impl Lander {
             let formation = pinned_gate
                 .filter(|_| !lane.flow_destination)
                 .map_or(train::Formation::All, train::Formation::Pinned);
-            let form = self.form_train(lane, &r, &s, &asks, &refused_visits, formation);
-            let mut result = Box::pin(form).await;
+            let form = self.formation(lane, &r, &s, &asks, &refused_visits, formation);
+            let mut result = form.await;
             // Once the pinned gate has had its decision, waiting work can
             // receive its usual visit checks and train statuses.
             if result.is_ok()
@@ -615,7 +615,7 @@ impl Lander {
                 }
                 if result.is_ok() && asks.iter().any(|(ask, _)| !pinned.contains(&ask.pr)) {
                     lane.train.as_mut().expect("train").start_formation();
-                    let form = self.form_train(
+                    let form = self.formation(
                         lane,
                         &r,
                         &s,
@@ -623,7 +623,7 @@ impl Lander {
                         &refused_visits,
                         train::Formation::Later,
                     );
-                    result = Box::pin(form).await;
+                    result = form.await;
                 }
             }
             let alarm = lane.train.as_mut().and_then(|t| t.alarm.take());

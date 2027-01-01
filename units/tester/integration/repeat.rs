@@ -126,6 +126,15 @@ async fn answer(
     Reply::of(&reply.body).unwrap().1
 }
 
+/// What `reply` to a done `fresh` has to be. With hgl-ai#5058 the kit names what was set
+/// aside. Once that has landed, the next change here drops the empty reply (hgl-ai#7873).
+fn fresh_done(reply: &Reply) -> Reply {
+    match reply.value {
+        Some(_) => Reply::value(json!({"set_aside": ["reuse"]})),
+        None => Reply::done(),
+    }
+}
+
 #[tokio::test]
 async fn uncertain_fresh_reserves_the_id_until_the_leader_decides_the_replay() {
     let e = Examples::new();
@@ -421,7 +430,7 @@ async fn committed_fresh_survives_failed_creation_in_service_and_recovery() {
         let key = format!("doc.tester.run.{id}");
         p.hub.cut(&key, 0);
         let reply = ask(&mut p, &mut service, "override.tester.v2", &ov).await;
-        assert_eq!(reply, Reply::done());
+        assert_eq!(reply, fresh_done(&reply));
         let changes = events(&p, "evt.tester.override");
         assert_eq!(changes[1].body["after"]["id"], id);
         assert_eq!(

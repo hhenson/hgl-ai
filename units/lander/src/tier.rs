@@ -252,6 +252,27 @@ impl MemberPaths {
     }
 }
 
+pub(crate) fn check_target_refs(
+    t: Target<'_>,
+    mark: Option<&str>,
+    stage: Stage<'_>,
+    lookup: impl Fn(&str) -> Result<Option<String>>,
+) -> Result<()> {
+    let pull = pull_ref(t.pr);
+    let main = match stage {
+        Stage::Single => t.main,
+        Stage::Member { base, .. } => base,
+    };
+    let targets = [(MAIN, Some(main)), (&pull, Some(t.head)), (MARK, mark)];
+    for (name, expected) in targets {
+        ensure!(
+            expected.is_none() || lookup(name)?.as_deref() == expected,
+            "landing ref moved or missing: {name}"
+        );
+    }
+    Ok(())
+}
+
 impl Remotes {
     pub(crate) async fn verify_target(
         &self,
@@ -268,17 +289,7 @@ impl Remotes {
                 None,
             )
             .await?;
-        let main = match stage {
-            Stage::Single => t.main,
-            Stage::Member { base, .. } => base,
-        };
-        let targets = [(MAIN, Some(main)), (&pull, Some(t.head)), (MARK, mark)];
-        for (name, expected) in targets {
-            ensure!(
-                expected.is_none() || parse_ls_remote_head(&refs, name)?.as_deref() == expected,
-                "landing ref moved or missing: {name}"
-            );
-        }
+        check_target_refs(t, mark, stage, |name| parse_ls_remote_head(&refs, name))?;
         if let Stage::Member { merge, .. } = stage {
             return Ok(merge.to_owned());
         }

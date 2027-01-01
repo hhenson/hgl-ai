@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.tester.run.<id>: the record of one run, written only by the tester. From v2's `RunRecord`: `Summary` (`summary.v1`) flattened, filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`, with `completion`. Added beside it: `replaced`, `kept`, and the tester's fields of `evt.tester.verdict`. `kind` follows `asked` (a rehearsal and a custom request run as asked, release tests and a custom build's tests follow their event), and a rehearsal states no other run's work (no `reused`): redelivery of its request returns its own run. A restart uses `asked` and the applicable build plan, never the result rows: the selectors are the request body's (`build`, `steps`, `times`, 1 where absent, `purpose`, `worktree_trigger`, `set`) or the frozen plan's (`build`, `for`, `purpose`, `unit`, `worktree_trigger`, `steps`, `times`). The record restates the scope, and its reader checks what the schema cannot: its `build`, `purpose` (the request's, or where absent the build's), `unit`, `worktree_trigger` (`full` where absent), `times` (1 where absent) and `set` equal those of `asked`. Its `steps` and `tests` are results, not selectors: `steps` has a row for each test step that ran or was skipped, and none while queued. For named selectors there is a row named after each named step, run `times` (the runs are counted in `tests`). For release tests, the rows are the lines of `tests.toml` that the scope selects (those whose `on` names `nightly` for `nightly`); for a rehearsal, the steps of deploy's recipe. `tests.toml` whole, here and below, is what `file.tester.tests.v2` says in \"Which steps a run has\"; the row of a step that a Ready run leaves to the train is `skipped` with `trigger_skip` and `left_for`, and no other run has such a row. One exception (hgl-ai#3548): on a gate or Ready build of the unit `repository` with a `test_plan` or a kept gate handoff, the run has the plan's rows, one for one. A step that the plan leaves out is `skipped` with the plan's `selection` or `trigger_skip`, and its `left_for` where it has one, and a run in which every step is left out passes. For a kept repository gate, use `gate.request.body.plan` from `doc.builder.build.v4` on execution and recovery. Copy it to `test_plan` at claim and require an exact match on recovery. For ordinary planned repository runs the source remains the build's `test_plan`. A `set` is also checked: no unit named twice (one version per unit, page 3: one commit per unit); every unit with one build for each platform that any unit of the set has, the same platforms for all, and no platform twice; each build one of that unit, at that version, on that platform and processor, by its record (`doc.builder.build`: `unit`, `version`, `platform`, `arch`); and `deploy` one of the builds of the unit `deploy` in `units`. A custom run's `pass` or `fail` is a summary, not a verdict.",
+  "description": "doc.tester.run.<id>: the record of one run, written only by the tester. From v2's `RunRecord`: `Summary` (`summary.v1`) flattened, filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`, with `completion`. Added beside it: `replaced`, `kept`, and the tester's fields of `evt.tester.verdict`. `kind` follows `asked` (a rehearsal and a custom request run as asked, release tests and a custom build's tests follow their event), and a rehearsal states no other run's work (no `reused`): redelivery of its request returns its own run. A restart uses `asked` and the applicable build plan, never the result rows: the selectors are the request body's (`build`, `steps`, `times`, 1 where absent, `purpose`, `worktree_trigger`, `set`) or the frozen plan's (`build`, `for`, `purpose`, `unit`, `worktree_trigger`, `steps`, `times`). The record restates the scope, and its reader checks what the schema cannot: its `build`, `purpose` (the request's, or where absent the build's), `unit`, `worktree_trigger` (`full` where absent), `times` (1 where absent) and `set` equal those of `asked`. Its `steps` and `tests` are results, not selectors: `steps` has a row for each test step that ran or was skipped, and none while queued. For named selectors there is a row named after each named step, run `times` (the runs are counted in `tests`). For release tests, the rows are the lines of `tests.toml` that the scope selects (those whose `on` names `nightly` for `nightly`); for a rehearsal, the steps of deploy's recipe. `tests.toml` whole, here and below, is what `file.tester.tests.v2` says in \"Which steps a run has\"; the row of a step that a Ready run leaves to the train is `skipped` with `trigger_skip` and `left_for`, and no other run has such a row. For a ready_budget refusal, keep the entire frozen test_plan where present, omit tests and record only optional skipped rows in steps. No runnable step needs a result row. Otherwise (hgl-ai#3548), on a gate or Ready build of the unit `repository` with a `test_plan` or a kept gate handoff, the run has the plan's rows, one for one. A step that the plan leaves out is `skipped` with the plan's `selection` or `trigger_skip`, and its `left_for` where it has one, and a run in which every step is left out passes. For a kept repository gate, use `gate.request.body.plan` from `doc.builder.build.v4` on execution and recovery. Copy it to `test_plan` at claim and require an exact match on recovery. For ordinary planned repository runs the source remains the build's `test_plan`. A `set` is also checked: no unit named twice (one version per unit, page 3: one commit per unit); every unit with one build for each platform that any unit of the set has, the same platforms for all, and no platform twice; each build one of that unit, at that version, on that platform and processor, by its record (`doc.builder.build`: `unit`, `version`, `platform`, `arch`); and `deploy` one of the builds of the unit `deploy` in `units`. A custom run's `pass` or `fail` is a summary, not a verdict.",
   "$ref": "../builder/summary.v1.schema.json",
   "type": "object",
   "properties": {
@@ -26,7 +26,27 @@
     "ready_rebuild": {
       "type": "boolean",
       "const": true,
-      "description": "Added (hgl-ai#6509). For a placed Ready pass, testers ensure one durable automatic release run for the build, even when its host disappeared before claiming it. Only that host executes it. After peer_grace_seconds of absence by the tester takeover rule, a peer rechecks absence and atomically ends the pending run as not-run with this flag at its current revision. A completed result or newer claim wins against that write. Never set it for a cancelled, ended or replaced task or work. Keep the build, asked.event and original ask id. The flag is permanent. No later claim, result, test note or retry against those artifacts may count. The coordinator leaves this not-run to the builders, which reconcile the document even if its event is lost (doc.builder.build.v2 replaced.ready_run)."
+      "description": "Added (hgl-ai#6509). For a placed Ready pass, testers ensure one durable automatic release run for the build, even when its host disappeared before claiming it. Only that host executes it. Without ready_budget, after peer_grace_seconds of absence by the tester takeover rule, a peer rechecks absence and atomically ends the pending run as not-run with this flag at its current revision. With ready_budget (hgl-ai#7812), the placed tester makes that write on refusal without waiting for absence. A completed result or newer claim wins against either write. Never set it for a cancelled, ended or replaced task or work. Keep the build, asked.event and original ask id. The flag and its cause are permanent. No later claim, result, test note or retry against those artifacts may count. The coordinator leaves this not-run to the builders, which reconcile the document even if its event is lost (doc.builder.build.v2 replaced.ready_run)."
+    },
+    "ready_budget": {
+      "description": "Added (hgl-ai#7812). Before any step starts, the placed tester checks the frozen release plan. If the largest explicit memcap_gb among selected runnable steps exceeds the pool, report that step. Write this object with ready_rebuild and the not-run end in one revision. Give the step, both figures and the recipe line in reason. Readers reject the report without ready_rebuild true, status not-run, ended_at and reason, or with tests, any steps row other than skipped, a result, replacement or note owed. See contracts/README.md, Placed Ready recovery.",
+      "type": "object",
+      "properties": {
+        "tester": {
+          "description": "Host of the refusing tester. Must equal the run's host and builder and the placed build's host.",
+          "$ref": "../builder/summary.v1.schema.json#/properties/host"
+        },
+        "step": {"$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/name"},
+        "required_bytes": {
+          "description": "The largest explicit memcap_gb among selected runnable steps times 1073741824. Must exceed pool_bytes. Report the first step in plan order at that limit.",
+          "type": "integer", "minimum": 1, "maximum": 18446744073709551615
+        },
+        "pool_bytes": {
+          "description": "Total step pool in force at refusal, in bytes.",
+          "type": "integer", "minimum": 0, "maximum": 18446744073709551615
+        }
+      },
+      "required": ["tester", "step", "required_bytes", "pool_bytes"]
     },
     "note_owed": {
       "description": "Added (hgl-ai#7373): this run ended as `not-run` and the tester owes its asker note.test.v2. The tester writes it in the same write as that end, for no other end, and never takes it off, so it says nothing of whether the note is out. The bridge reads it: while this is the last attempt at the ask in force, a note.assign does not end the wait (doc.bridge.seat.v3 asks). Absent, as from a tester that does not send the note yet: none is owed. evt.tester.not_run does not carry it.",
@@ -161,7 +181,7 @@
       "pattern": "^[a-z0-9_-]{1,24}$"
     },
     "test_plan": {
-      "description": "The repository release plan frozen for this run. Required by readers for a kept repository gate. Omit for other units and from the verdict.",
+      "description": "The repository release plan frozen for this run. Required by readers for a kept repository gate and for a budget refusal on a Ready build with test_plan. Copy every plan entry even when steps is empty. Omit for other units and from the verdict.",
       "$ref": "../builder/doc.builder.build.v2.schema.json#/properties/test_plan"
     },
     "full": {
@@ -288,6 +308,7 @@
       "description": "A rehearsal is always asked (\"each request for one is run\"): its `asked` is a rehearsal's request, and it runs for that request alone (no `reused`).",
       "properties": {
         "kind": {"const": "rehearsal"},
+        "ready_budget": {"type": "null"},
         "notify": {"type": "null"}, "notify_parts": {"type": "null"},
         "purpose": {"type": "null"},
         "worktree_trigger": {"enum": ["full", null]},
@@ -301,6 +322,7 @@
       "oneOf": [{}, {"required": ["notify", "notify_parts"]}],
       "properties": {
         "kind": {"const": "custom"},
+        "ready_budget": {"type": "null"},
         "asked": {"properties": {"request": {"properties": {"body": {"properties": {"kind": {"const": "custom"}}}}}}, "required": ["request"]}
       }
     },
@@ -309,6 +331,7 @@
       "oneOf": [{}, {"required": ["notify", "notify_parts"]}],
       "properties": {
         "kind": {"const": "custom"},
+        "ready_budget": {"type": "null"},
         "asked": {"properties": {"event": {"properties": {"purpose": {"enum": ["iterate", "custom"]}}}}, "required": ["event"]}
       }
     },
@@ -316,6 +339,7 @@
       "description": "The night's run asked again by request (`req.tester.run` asks `release` only so): the record's scope is the night's.",
       "properties": {
         "kind": {"const": "release"},
+        "ready_budget": {"type": "null"},
         "purpose": {"const": "nightly"},
         "notify": {"type": "null"}, "notify_parts": {"type": "null"},
         "worktree_trigger": {"const": "nightly"},
@@ -327,6 +351,7 @@
       "description": "The night's run on the scheduler's tick: the night's scope.",
       "properties": {
         "kind": {"const": "release"},
+        "ready_budget": {"type": "null"},
         "purpose": {"const": "nightly"},
         "notify": {"type": "null"}, "notify_parts": {"type": "null"},
         "worktree_trigger": {"const": "nightly"},
@@ -350,6 +375,7 @@
       "description": "Release tests of a gate, release or artifact build, with no asking seat.",
       "properties": {
         "kind": {"const": "release"},
+        "ready_budget": {"type": "null"},
         "purpose": {"enum": ["gate", "release", "artifact"]},
         "steps": {"items": {"properties": {"left_for": {"type": "null"}}}},
         "notify": {"type": "null"}, "notify_parts": {"type": "null"},

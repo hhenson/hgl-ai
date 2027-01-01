@@ -89,6 +89,41 @@ struct Build {
     work: String,
 }
 
+/// A verdict that waits for its build.
+#[derive(Clone, Serialize, Deserialize)]
+struct Early {
+    message: Value,
+    place: Place,
+}
+
+/// What a Ready build was made from.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Source {
+    head: Value,
+    base_sha: Value,
+    tree: Value,
+}
+
+impl Source {
+    fn read(b: &Value) -> Self {
+        Self {
+            head: b["head"].clone(),
+            base_sha: b["base_sha"].clone(),
+            tree: b["tree"].clone(),
+        }
+    }
+
+    // The reader check of evt.tester.verdict.v2. A verdict of the head alone
+    // need not state the tree.
+    fn tested_by(&self, b: &Value) -> bool {
+        let mut tested = Self::read(b);
+        if tested.base_sha.is_null() && tested.tree.is_null() {
+            tested.tree = self.tree.clone();
+        }
+        *self == tested
+    }
+}
+
 fn retry_wait(e: &Event) -> Value {
     let b = e.b;
     let test = e.unit == "tester";
@@ -411,6 +446,13 @@ pub(super) struct Requests {
     // Judged Ready sources and the copies still missing their source.
     fresh: BTreeMap<String, String>,
     unresolved: BTreeSet<String>,
+    // The Ready builds seen for each ask, by ID.
+    #[serde(with = "saved::nested")]
+    sources: BTreeMap<Request, BTreeMap<String, Source>>,
+    // The verdicts that came before the build that they have to match, by the
+    // ID of that build. The end of the ask drops them.
+    #[serde(with = "saved::nested")]
+    early: BTreeMap<Request, BTreeMap<String, Vec<Early>>>,
     test_notes: BTreeMap<String, TestRun>,
     admissions: BTreeMap<String, TestAdmission>,
     // The workers that had a turn that an `assign` began.
@@ -443,7 +485,45 @@ fn replacement<'a>(e: &Event<'a>) -> Option<(&'a str, &'a str)> {
     }
 }
 
+/// The build that a verdict has to match before it is used.
+fn judged_build<'a>(e: &Event<'a>) -> Option<&'a str> {
+    let ready = e.kind == "evt.tester.verdict" && e.msg.env.v >= 2 && e.b["purpose"] == "ready";
+    ready.then(|| e.b["build"].as_str()).flatten()
+}
+
+fn ready_build<'a>(e: &Event<'a>) -> Option<(Request, &'a str)> {
+    if e.kind != "evt.builder.built" || e.b["purpose"] != "ready" {
+        return None;
+    }
+    Some((e.request.clone().ok()??, e.b["id"].as_str()?))
+}
+
 impl Requests {
+    fn source(&self, request: &Request, build: &str) -> Option<&Source> {
+        self.sources.get(request)?.get(build)
+    }
+
+    /// Keep what the Ready build `e` was made from, and give the verdicts that
+    /// came before it, in order. They take effect after it: only then does the
+    /// ask wait for their test.
+    pub fn seen(&mut self, e: &Event) -> Vec<Message> {
+        let Some((request, id)) = ready_build(e) else {
+            return Vec::new();
+        };
+        let mut now = Vec::new();
+        if let Some(builds) = self.early.get_mut(&request) {
+            now = builds.remove(id).unwrap_or_default();
+            if builds.is_empty() {
+                self.early.remove(&request);
+            }
+        }
+        let builds = self.sources.entry(request).or_default();
+        builds.entry(id.into()).or_insert_with(|| Source::read(e.b));
+        now.into_iter()
+            .filter_map(|v| Message::decode(&serde_json::to_vec(&v.message).ok()?, v.place).ok())
+            .collect()
+    }
+
     // Only an ask already judged needs evidence that the copy replaces
     // its work. An ordinary first answer can be used immediately.
     pub fn missing_source<'a>(&self, e: &Event<'a>) -> Option<&'a str> {
@@ -504,6 +584,14 @@ impl Requests {
         for pending in self.by_seat.remove(seat).unwrap_or_default() {
             self.attempts.entry(pending.request).or_default().over = true;
         }
+        // An ask can have a verdict that waits for its build, and no wait yet.
+        self.early.retain(|request, _| {
+            let ended = request.seat == seat;
+            if ended {
+                self.attempts.entry(request.clone()).or_default().over = true;
+            }
+            !ended
+        });
     }
 
     /// The turn `id` of `worker` started. The bridge admits an `assign` to a
@@ -663,6 +751,20 @@ impl Requests {
         }
         if self.attempts.get(&request).is_some_and(|a| a.over) {
             return false;
+        }
+        if let Some(build) = judged_build(e) {
+            match self.source(&request, build) {
+                Some(source) if source.tested_by(b) => {}
+                Some(_) => return false,
+                None => {
+                    let builds = self.early.entry(request).or_default();
+                    builds.entry(build.into()).or_default().push(Early {
+                        message: e.msg.to_json(),
+                        place: e.msg.place.clone(),
+                    });
+                    return false;
+                }
+            }
         }
         let waits = self.by_seat.entry(request.seat.clone()).or_default();
         let previous = waits.iter().position(|p| p.request == request);

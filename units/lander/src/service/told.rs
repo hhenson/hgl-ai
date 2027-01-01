@@ -8,6 +8,11 @@ pub(super) struct Report {
 }
 
 impl Report {
+    #[cfg(all(test, unix))]
+    pub(super) fn body(&self) -> &Value {
+        &self.body
+    }
+
     pub(super) fn new(body: Value, standing: &Standing) -> Self {
         let stale = if body["outcome"] == "not_ready" {
             standing.stale_evidence().map(str::to_owned)
@@ -54,9 +59,10 @@ impl Lander {
         s: &Settings,
         ask: &LandAsk,
         judged: &mut Judged,
+        survey: &crate::journal::Survey,
     ) {
         let prefix = lane.train.replace(train::Train::default());
-        let alone = Box::pin(self.look(lane, s, ask, None)).await;
+        let alone = self.look_ahead(lane, s, ask, None, survey).await;
         lane.train = prefix;
         (judged.standing.minimum, judged.onward) = match alone {
             Ok((_, _, alone)) if !lane.unread && alone.main == judged.main => {

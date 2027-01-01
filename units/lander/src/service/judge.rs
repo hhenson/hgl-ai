@@ -139,6 +139,21 @@ impl Lander {
         own: Own<'_>,
     ) -> Result<(String, Asked)> {
         let answer = remotes.ask(Some(about)).await?;
+        self.observe(seen, repo, about, told, own, answer, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn observe(
+        &self,
+        seen: &mut Option<Visits>,
+        repo: &str,
+        about: (u64, &[u64]),
+        told: u64,
+        own: Own<'_>,
+        answer: crate::attempt::Answer,
+        made: Option<Time>,
+    ) -> Result<(String, Asked)> {
         let source = answer.source.context("the receiver named no source")?;
         let known = self.visits(seen, repo).await?;
         // Use the receiver's live head, never an old push delivered again.
@@ -157,7 +172,14 @@ impl Lander {
                 .await?;
         }
         let after = match known
-            .note_head(about.0, &source.visit, told, &source.head, source.moved)
+            .note_observed(
+                about.0,
+                &source.visit,
+                told,
+                &source.head,
+                source.moved,
+                made,
+            )
             .await
         {
             Ok(after) => after,
@@ -167,7 +189,11 @@ impl Lander {
             }
         };
         let began = known.began(about.0).context("missing visit")?;
-        let moved = known.move_bound(about.0, known.evt().await?.created);
+        let made = match made {
+            Some(made) => made,
+            None => known.evt().await?.created,
+        };
+        let moved = known.move_bound(about.0, made);
         let asked = Asked {
             receiver: answer.receiver,
             trail: known.trail(about.0).to_vec(),
@@ -188,41 +214,87 @@ impl Lander {
         s: &Settings,
         ask: &LandAsk,
         path_failure: Option<(String, anyhow::Error)>,
+        survey: Option<&crate::journal::Survey>,
     ) -> Result<(Result<Asked, String>, View, Judged)> {
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         // The task and the closing issues, whose labels and state count. The
         // receiver always covers the pull request itself.
         let full = s.full(&ask.repo);
-        let (issues, own) = risk::issues(self.hub.as_ref(), &ask.repo, &full, ask.pr).await?;
+        let (issues, own) = match survey {
+            Some(scan) => risk::subjects(scan.risks[&ask.pr].as_ref(), &full, ask.pr),
+            None => risk::issues(self.hub.as_ref(), &ask.repo, &full, ask.pr).await?,
+        };
         let named: Vec<_> = own.into_iter().collect();
         let own = Own {
             train_tip: lane.train_tip.as_deref(),
             sent: &lane.sent,
         };
-        let asked = match self
-            .asked(
-                &mut lane.visits,
-                &lane.repo,
-                remotes,
-                (ask.pr, &named),
-                0,
-                own,
-            )
-            .await
-        {
+        let answer = match survey {
+            Some(scan) => match &scan.answers[&ask.pr] {
+                Ok(answer) => {
+                    let made = self.history.lock().await.made();
+                    self.observe(
+                        &mut lane.visits,
+                        &lane.repo,
+                        (ask.pr, &named),
+                        0,
+                        own,
+                        answer.clone(),
+                        Some(made),
+                    )
+                    .await
+                }
+                Err(why) => Err(anyhow::Error::msg(why.clone())),
+            },
+            None => {
+                self.asked(
+                    &mut lane.visits,
+                    &lane.repo,
+                    remotes,
+                    (ask.pr, &named),
+                    0,
+                    own,
+                )
+                .await
+            }
+        };
+        let asked = match answer {
             Ok((head, asked)) if head == ask.head => Ok(asked),
             Ok((head, _)) => Err(format!("the source branch is at {head}")),
             Err(e) => Err(format!("{e:#}")),
         };
         let timed = asked.as_ref().is_ok_and(|a| a.moved.is_some());
-        let (view, task) = self.read_change(lane, s, ask, issues, timed).await?;
+        let (view, task) = self
+            .read_change(
+                lane,
+                s,
+                ask,
+                issues,
+                timed,
+                survey.map(|scan| &scan.selected),
+            )
+            .await?;
         let said = asked.as_ref().map_err(String::as_str);
         // Leave stack space for dispatch in the same round.
         let mut judged =
-            Box::pin(self.judge(lane, s, ask, said, (&view, task), path_failure)).await?;
+            Box::pin(self.judge(lane, s, ask, said, (&view, task), path_failure, survey)).await?;
         judged.batch = Some(lane.batch);
         judged.onward = judged.standing.minimum.is_some().then(|| view.onward());
         Ok((asked, view, judged))
+    }
+
+    /// A look that forms a train, from what its survey read. It is large, so it is boxed here
+    /// and takes no room on the stack of the formation.
+    pub(super) async fn look_ahead(
+        &self,
+        lane: &mut Lane,
+        s: &Settings,
+        ask: &LandAsk,
+        path_failure: Option<(String, anyhow::Error)>,
+        survey: &crate::journal::Survey,
+    ) -> Result<(Result<Asked, String>, View, Judged)> {
+        let look = Box::pin(self.look(lane, s, ask, path_failure, Some(survey)));
+        crate::git::preview(look).await
     }
 
     pub(super) async fn read_change(
@@ -232,6 +304,7 @@ impl Lander {
         ask: &LandAsk,
         issues: risk::Issues,
         timed: bool,
+        selected: Option<&crate::history::Selection>,
     ) -> Result<(View, Option<u64>)> {
         let target = Target {
             repo: &ask.repo,
@@ -251,7 +324,9 @@ impl Lander {
         let (mut view, task, made) = {
             let mut history = self.history.lock().await;
             history.configure(&s.figures);
-            let view = history.view_past(target, issues, turns.as_ref()).await?;
+            let view = history
+                .view_past(target, issues, turns.as_ref(), selected)
+                .await?;
             (
                 view,
                 history.task_of(&ask.repo, ask.pr).await?,
@@ -261,8 +336,10 @@ impl Lander {
         if timed {
             view.restore_visit_times(self.hub.as_ref(), made).await?;
         }
-        let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
-        Box::pin(read).await?;
+        if selected.is_none() {
+            let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
+            Box::pin(read).await?;
+        }
         lane.unread |= !lane.mains.whole();
         Ok((view, task))
     }
@@ -361,7 +438,7 @@ impl Lander {
         ahead: &mut Ahead,
     ) -> Result<Next> {
         self.same_evt().await?;
-        let (asked, mut view, mut judged) = self.look(lane, s, ask, None).await?;
+        let (asked, mut view, mut judged) = self.look(lane, s, ask, None, None).await?;
         if let Some(why) = self.unsure(lane, ask, &judged).await? {
             judged = Judged {
                 batch: judged.batch,
@@ -635,6 +712,7 @@ impl Lander {
 
     /// Read git, the settings, the evidence and the gate. It writes only the
     /// staged merge on the second host.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn judge(
         &self,
         lane: &mut Lane,
@@ -643,10 +721,14 @@ impl Lander {
         asked: Result<&Asked, &str>,
         (view, task): (&View, Option<u64>),
         path_failure: Option<(String, anyhow::Error)>,
+        survey: Option<&crate::journal::Survey>,
     ) -> Result<Judged> {
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         let (ws, forge) = (&remotes.ws, &remotes.forge);
-        let main = ws.remote_ref(forge, MAIN).await;
+        let main = match survey {
+            Some(scan) => Ok(scan.refs.get(MAIN).cloned()),
+            None => ws.remote_ref(forge, MAIN).await,
+        };
         // What the record alone ends needs nothing of git: the pull ref of a
         // closed change can be gone, and its merge need not stage.
         if let Some(over) = over(ask, view, task) {
@@ -658,7 +740,13 @@ impl Lander {
             return Ok(j);
         }
         let main = main?.context("main is absent")?;
-        let head = ws.remote_ref(forge, &pull_ref(ask.pr)).await?;
+        let head = match survey {
+            Some(scan) if asked.is_ok() && scan.refs.get(&pull_ref(ask.pr)) == Some(&ask.head) => {
+                Some(ask.head.clone())
+            }
+            // A moved ref can end the request. Confirm it after the receiver answer.
+            _ => ws.remote_ref(forge, &pull_ref(ask.pr)).await?,
+        };
         let mut j = Judged {
             main: Some(main.clone()),
             ..Default::default()
@@ -853,6 +941,7 @@ impl Lander {
                 &staged,
                 lane.mark.as_deref(),
                 stage,
+                survey,
             )
             .await;
         if let Err(e) = clean {
