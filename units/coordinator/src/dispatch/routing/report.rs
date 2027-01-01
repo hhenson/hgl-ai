@@ -851,6 +851,10 @@ impl Handling<'_> {
                 Next::Tell => (),
             }
         }
+        if row.superseded_checkout(hub, &m.body, &worker).await? {
+            row.pass_over(&worker, at);
+            return Ok(());
+        }
         if let Halt::Failed { tries } = &mut halt {
             let again = Box::pin(self.turn_again(hub, row, m, &worker, at)).await?;
             let last = row.failures.get(&worker.role);
