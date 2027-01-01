@@ -46,6 +46,7 @@ use crate::{
 use programs::{Cmd, Programs};
 
 const TARGET: &str = "{target}";
+const WORKFLOWS: &str = ".github/workflows";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -109,10 +110,10 @@ impl Run {
         })
     }
 
-    /// A variable that is set and not empty.
+    /// A variable that is set and not empty, as it is: a start by hand gives some of them.
     fn word(&self, name: &str) -> Result<&str> {
         let word = self.env.get(std::ffi::OsStr::new(name));
-        let word = word.and_then(|word| word.to_str()).map(str::trim);
+        let word = word.and_then(|word| word.to_str());
         let word = word.filter(|word| !word.is_empty());
         word.with_context(|| format!("{name} is not set"))
     }
@@ -201,17 +202,32 @@ impl Run {
         })
     }
 
-    /// The file of this workflow from the root of the site: `OWNER/NAME/.github/workflows/FILE`.
-    fn workflow(&self) -> Result<&str> {
-        let whole = self.word("GITHUB_WORKFLOW_REF")?;
-        let path = whole.split('@').next().unwrap_or_default();
-        let (owner, repo) = self.slug()?;
-        let file = path.strip_prefix(&format!("{owner}/{repo}/.github/workflows/"));
-        ensure!(
-            file.is_some_and(|file| !file.is_empty() && !file.contains('/')),
-            "GITHUB_WORKFLOW_REF names no workflow of this repository"
-        );
-        Ok(path)
+    /// The file of the workflow that publishes: the one in the checkout with the name that the list
+    /// has. The workflow that runs this step may be another one, and is not asked.
+    fn workflow(&self) -> Result<String> {
+        let [name] = self.entry()?.how.workflows()[..] else {
+            bail!("the list has to name one workflow for this release");
+        };
+        let mut found = Vec::new();
+        let dir = fs::read_dir(self.root.join(WORKFLOWS));
+        for entry in dir.with_context(|| format!("the checkout has no {WORKFLOWS}"))? {
+            let file = entry?.file_name().into_string();
+            let file = file.ok().context("a workflow's file has no plain name")?;
+            if file.ends_with(".yml") || file.ends_with(".yaml") {
+                let text = fs::read_to_string(self.root.join(WORKFLOWS).join(&file))?;
+                let mut names = text.lines().filter_map(|line| line.strip_prefix("name:"));
+                if names.any(|own| own.trim().trim_matches(['"', '\'']) == name) {
+                    found.push(file);
+                }
+            }
+        }
+        match &mut found[..] {
+            [file] => Ok(std::mem::take(file)),
+            all => bail!(
+                "{} files of {WORKFLOWS} have the name {name}, not one",
+                all.len()
+            ),
+        }
     }
 
     fn public(&self) -> Result<Public> {
@@ -282,9 +298,9 @@ impl Run {
             start.from == format!("refs/tags/{tag}"),
             "the tag of the run is not the version {tag}"
         );
-        let path = self.workflow()?;
+        let file = self.workflow()?;
         let this = This {
-            file: path.rsplit('/').next().unwrap_or_default(),
+            file: &file,
             tag,
             commit: &start.commit,
             run: self.number("GITHUB_RUN_ID")?,
@@ -330,7 +346,11 @@ impl Run {
 
     fn verified(&self, files: &Files) -> Result<Manifest> {
         let (dist, from) = (self.dist()?, self.word("GITHUB_REF")?);
-        let signer = format!("{}/{}", self.word("GITHUB_SERVER_URL")?, self.workflow()?);
+        let (web, slug) = (
+            self.word("GITHUB_SERVER_URL")?,
+            self.word("GITHUB_REPOSITORY")?,
+        );
+        let signer = format!("{web}/{slug}/{WORKFLOWS}/{}", self.workflow()?);
         let (mut archives, mut beside) = (Manifest::new(), BTreeMap::new());
         for name in files.names() {
             let path = dist.join(&name);
@@ -420,8 +440,9 @@ impl Run {
         let client = self.client(self.public()?)?;
         let session = self.session(&client)?;
         let name = format!("tags/{tag}");
-        let at = session.at(&name).await?;
+        // The tag is read after the files, here and before the draft goes out: it can move meanwhile.
         let mut held = session.held(tag).await?;
+        let at = session.at(&name).await?;
         let (repo, slug) = (&self.entry()?.repo, self.word("GITHUB_REPOSITORY")?);
         if let Some(Held { release, .. }) = &held
             && !release.draft
@@ -447,8 +468,8 @@ impl Run {
                 }
                 Act::Publish => {
                     let draft = held.as_ref().context("the release has no page")?.id;
-                    let at = session.at(&name).await?;
                     let now = session.held(tag).await?;
+                    let at = session.at(&name).await?;
                     let now = now.context("GitHub does not show the release")?;
                     ensure!(now.id == draft, "GitHub shows another release of {tag}");
                     if assets::at_last(&verified, commit, at.as_deref(), &now.release)? {

@@ -5,7 +5,10 @@ use std::{collections::BTreeMap, fs, io, path::Path};
 use anyhow::{Context as _, Result, ensure};
 use sha2::{Digest as _, Sha256};
 
-use crate::assets::{Files, Manifest};
+use crate::{
+    assets::{Files, Manifest, is_checksum},
+    published,
+};
 
 /// The checksum of a file, which is read and not held.
 pub(super) fn sum(path: &Path) -> Result<String> {
@@ -52,17 +55,9 @@ pub(super) fn sums(dir: &Path, files: &Files) -> Result<BTreeMap<String, String>
         let side = format!("{archive}.sha256");
         let text = fs::read_to_string(dir.join(&side));
         let text = text.with_context(|| format!("no checksum of {archive}"))?;
-        let mut words = text.split_whitespace();
-        let sum = words.next().unwrap_or_default();
-        let plain = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
-        ensure!(
-            sum.len() == 64 && sum.bytes().all(plain),
-            "{side} holds no SHA-256"
-        );
-        // A `*` before the name marks a file that was read as binary.
-        let of = words.next().unwrap_or_default();
-        let of = of.strip_prefix('*').unwrap_or(of);
-        ensure!(of == archive, "{side} is of '{of}'");
+        let said = published::said(&text).filter(|(_, of)| *of == Some(archive.as_str()));
+        let (sum, _) = said.with_context(|| format!("{side} is not of {archive} alone"))?;
+        ensure!(is_checksum(sum), "{side} holds no SHA-256");
         sums.insert(target.clone(), sum.to_owned());
     }
     Ok(sums)

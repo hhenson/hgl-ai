@@ -115,11 +115,10 @@ impl Out<'_> {
                 return Ok(Err(anyhow!("the cut has no {template}")));
             };
             let sums = page.sums(&of.name, &self.version);
-            let rendered =
-                match formula::render(&held, page.web(), &page.slug, &self.version, &sums) {
-                    Ok(rendered) => rendered,
-                    Err(why) => return Ok(Err(why)),
-                };
+            let rendered = match formula::render(&held, &page.slug, &self.version, &sums) {
+                Ok(rendered) => rendered,
+                Err(why) => return Ok(Err(why)),
+            };
             let (is_it, most) = match is_plain {
                 true => (text == rendered, ""),
                 false => (

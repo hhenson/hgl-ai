@@ -10,7 +10,7 @@ use super::{Run, files};
 use crate::{
     formula,
     github::figures::{App, Public},
-    published::Page,
+    published::{self, Page},
     tap::{Pull, Tap, the_one},
 };
 
@@ -60,11 +60,8 @@ impl Run {
         let template = template.context("the release list names no template of the formula")?;
         let sums = files::sums(&self.dist()?, &self.files(version)?)?;
         let template = self.template(template)?;
-        let (web, slug) = (
-            self.word("GITHUB_SERVER_URL")?,
-            self.word("GITHUB_REPOSITORY")?,
-        );
-        let text = formula::render(&template, Some(web), slug, version, &sums)?;
+        let slug = self.word("GITHUB_REPOSITORY")?;
+        let text = formula::render(&template, slug, version, &sums)?;
         let to = self.root.join(out);
         if let Some(dir) = to.parent() {
             fs::create_dir_all(dir)?;
@@ -89,7 +86,15 @@ impl Run {
         let session = self.session(&client)?;
         self.has_tag(&session, version, commit).await?;
         let page = session.released(version).await?;
-        let page = page.with_context(|| format!("the release {version} is not published"))?;
+        let mut page = page.with_context(|| format!("the release {version} is not published"))?;
+        // A bottle that the list does not name vouches for no stanza.
+        let wanted = published::wanted(self.entry()?, version, |_| false)?;
+        let wanted = wanted.context("the release list has no release page")?;
+        page.files.retain(|file| {
+            let name = &file.asset.name;
+            let mut bottles = wanted.bottles.iter().chain(&wanted.optional);
+            !name.ends_with(".bottle.tar.gz") || bottles.any(|bottle| bottle == name)
+        });
         let mut rendered = Vec::new();
         for of in &tap.formulae {
             let name = &of.name;
@@ -97,7 +102,7 @@ impl Run {
             let template = template.with_context(|| format!("{name} has no template"))?;
             let template = self.template(template)?;
             let sums = page.sums(name, version);
-            let text = formula::render(&template, page.web(), &page.slug, version, &sums)?;
+            let text = formula::render(&template, &page.slug, version, &sums)?;
             rendered.push((name.as_str(), text));
         }
 

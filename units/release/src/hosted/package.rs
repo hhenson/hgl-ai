@@ -11,7 +11,8 @@
 //! ```
 
 use std::{
-    fs,
+    fs, io,
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
 };
 
@@ -82,6 +83,17 @@ fn platforms(manifest: &Path) -> Result<Vec<String>> {
     let unit: Unit = toml::from_str(&fs::read_to_string(manifest)?)?;
     ensure!(!unit.platforms.is_empty(), "it names none");
     Ok(unit.platforms)
+}
+
+/// A unit's manifest, also as a link that leads nowhere, which is then an error. `None`: there is
+/// none. What cannot be looked at could be a unit, so it is an error too.
+fn is_there(manifest: PathBuf) -> io::Result<Option<PathBuf>> {
+    use io::ErrorKind::{NotADirectory, NotFound};
+    match manifest.symlink_metadata() {
+        Ok(_) => Ok(Some(manifest)),
+        Err(why) if matches!(why.kind(), NotFound | NotADirectory) => Ok(None),
+        Err(why) => Err(why),
+    }
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
@@ -178,6 +190,8 @@ impl Run {
             let to = to.join("bin").join(name);
             // Two units build a program of one name, so each is taken before the next is built.
             fs::copy(program, &to)?;
+            let may = to.metadata()?.permissions().mode();
+            ensure!(may & 0o111 != 0, "{} is not executable", to.display());
             self.runs_alone(target, &to)?;
         }
         ensure!(
@@ -224,25 +238,34 @@ impl Run {
         }
         let version = self.front_version()?;
         if let Ok(asked) = self.word("VERSION") {
-            ensure!(asked == version, "units/cli is {version}, not {asked}");
+            ensure!(
+                asked == version,
+                "the checkout is at {version}, not {asked}"
+            );
         }
+        let files = self.files(&version)?;
+        let archive = files.archives.get(triple);
+        let archive = archive.with_context(|| format!("{triple} is no target of the list"))?;
+        let name = archive.strip_suffix(".tar.gz");
+        let name = name.with_context(|| format!("{archive} is no .tar.gz"))?;
         let commit = match self.word("HGL_AI_BUILD_COMMIT") {
             Ok(commit) => commit.to_owned(),
             Err(_) => self.program("git", &["rev-parse", "HEAD"])?.trim().into(),
         };
         ensure!(is_head(&commit), "the commit of the build is no commit");
 
-        let name = format!("hgl-ai-{version}-{triple}");
         let dist = self.root.join(self.word("DIST_DIR").unwrap_or("dist"));
         let work = Work(dist.join(format!("package-{}", new_id())));
-        let tree = work.0.join(&name);
+        let tree = work.0.join(name);
         fs::create_dir_all(&tree)?;
 
         let mut units: Vec<_> = fs::read_dir(self.root.join("units"))?
-            .map(|entry| Ok(entry?.path().join("unit.toml")))
-            .collect::<Result<_>>()?;
-        // Also a link that leads nowhere, which is then an error.
-        units.retain(|manifest| manifest.symlink_metadata().is_ok());
+            .filter_map(|entry| {
+                let found = entry.map(|entry| entry.path().join("unit.toml"));
+                found.and_then(is_there).transpose()
+            })
+            .collect::<io::Result<_>>()
+            .context("the units cannot be read")?;
         units.sort();
         for manifest in units {
             let unit = manifest.parent().and_then(Path::file_name);
@@ -267,38 +290,33 @@ impl Run {
             fs::copy(self.root.join(file), tree.join(file))?;
         }
 
-        let archive = format!("{name}.tar.gz");
-        let packed = work.0.join(&archive);
+        let packed = work.0.join(archive);
         // Without the `._*` files in which the tar of macOS keeps a file's attributes.
-        let tar = Cmd::new("tar", &["-czf", &archive, &name], &work.0);
+        let tar = Cmd::new("tar", &["-czf", archive, name], &work.0);
         self.programs.run(&tar.env("COPYFILE_DISABLE", Some("1")))?;
         let line = format!("{}  {archive}\n", sum(&packed)?);
         let unpacked = work.0.join("unpacked");
         fs::create_dir(&unpacked)?;
         let args = ["-xzf", text(&packed)?, "-C", text(&unpacked)?];
         self.program("tar", &args)?;
-        self.is_whole(&unpacked.join(&name).join("bin/hgl-ai"), &version, &commit)?;
+        self.is_whole(&unpacked.join(name).join("bin/hgl-ai"), &version, &commit)?;
 
-        fs::rename(&packed, dist.join(&archive))?;
+        fs::rename(&packed, dist.join(archive))?;
         fs::write(dist.join(format!("{archive}.sha256")), &line)?;
         Ok(Done::new(json!({ "archive": archive }), line))
     }
 
-    /// The version of the front is the release's.
+    /// The version in the checkout, which the front has, from the file that the list names first.
     fn front_version(&self) -> Result<String> {
-        #[derive(serde::Deserialize)]
-        struct Manifest {
-            package: Package,
-        }
-        #[derive(serde::Deserialize)]
-        struct Package {
-            version: String,
-        }
-        let text = fs::read_to_string(self.root.join("units/cli/Cargo.toml"));
-        let text = text.context("units/cli has no Cargo.toml")?;
-        let manifest: Manifest =
-            toml::from_str(&text).context("units/cli/Cargo.toml has no version")?;
-        Ok(manifest.package.version)
+        let how = &self.entry()?.how;
+        let files = how.files();
+        let file = files.first();
+        let file = file.context("the release list names no file with the version")?;
+        let text = fs::read_to_string(self.root.join(file));
+        how.read(
+            0,
+            &text.with_context(|| format!("the checkout has no {file}"))?,
+        )
     }
 }
 

@@ -85,7 +85,7 @@ fn checksum(text: &str) -> Option<&str> {
     is_checksum(first).then_some(first)
 }
 
-fn is_checksum(text: &str) -> bool {
+pub(crate) fn is_checksum(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| b"0123456789abcdef".contains(&b))
 }
 

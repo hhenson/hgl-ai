@@ -23,6 +23,10 @@ use hgl_ai_release::{
 };
 use serde_json::{Value, json};
 
+#[path = "reply.rs"]
+mod reply;
+use reply::answer;
+
 pub const API: &str = "https://api.example/v3";
 pub const WEB: &str = "https://pages.example";
 pub const OWNER: &str = "some";
@@ -203,18 +207,6 @@ pub fn design() -> Rights {
         ("pull_requests", "write"),
         ("workflows", "write"),
     ])
-}
-
-fn answer(status: u16, body: Value) -> Reply {
-    let body = match body {
-        Value::Null => String::new(),
-        body => body.to_string(),
-    };
-    Reply {
-        status,
-        body,
-        ..Reply::default()
-    }
 }
 
 fn refuse(status: u16, message: &str) -> Reply {

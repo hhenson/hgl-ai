@@ -28,7 +28,7 @@ async fn a_start_that_finds_no_file_left_holds_none() {
     files.truncate(files.len() - 2);
     let why = launch(&program, &job).await.err().unwrap();
     assert_eq!(why.step, "spawn", "{why}");
-    assert!(why.no_room(), "{why}");
+    assert_eq!(why.lack(), Some(outage::Lack::Files), "{why}");
     let free: Vec<_> = std::iter::from_fn(|| open().ok()).collect();
     assert_eq!(free.len(), 2);
 

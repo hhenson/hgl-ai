@@ -6,6 +6,7 @@ It keeps the hosted actions, the signing and the trial of the formula by Homebre
 
 Each step runs in the root of the checkout of the released commit.
 The names of the archives, their targets, the tap, its branch and the template come from `release.toml`.
+The version is read from the file that the list names first.
 An error is shown as `::error::` too, and the exit is then 1.
 
 | Step | What it does | In place of |
@@ -43,11 +44,6 @@ The built files are in `$RUNNER_TEMP/dist`.
   Otherwise `verify` refuses what it built.
 - **The token of the tap** never leaves `tap`, and counts only with just the rights that were asked for.
 - **The checksums of the tap's formula** are those that GitHub computed for the published archives.
-- **The targets** are those of the list, not of `RELEASE_TARGETS`.
-
-## The template
-
-`hgl-ai.rb.tmpl` is the template by which the unit checks the tap's formula.
-`packaging/hgl-ai.rb.tmpl` stays until the workflow uses these steps, since `ci/tap-formula.sh` renders it.
-Until then both have to give the same text, so a change is made in both.
-`{{web}}` is the site, which the other one has written out.
+- **The targets** are those of the list, not of `RELEASE_TARGETS`. `package` takes no other.
+- **The workflow** whose builds count is the one in the checkout with the name in the list, whichever one runs the step.
+  Two with that name are refused.

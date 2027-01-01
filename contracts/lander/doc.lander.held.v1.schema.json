@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "doc.lander.held.<repo>, v1 (hgl-ai#8013): the repository's train waits for a person, as its next step does not fit in figures.red_builds and no work is under way that could end the wait. The repository is one part of the key, in key-token.v1. There is no document while no train is held. The lander writes it by revision under its queue lease. While the train is held, a change of any value replaces the document and `since` stays. The lander deletes it once the train goes on, lands, is given up, or waits for another reason. A later hold has a new document with a later `since`. A train with work under way has none. Level: the task's.",
+  "properties": {
+    "repo": {
+      "$ref": "doc.lander.queue.v1.schema.json#/properties/repo"
+    },
+    "members": {
+      "type": "array",
+      "description": "The pull requests of the held train in landing order, each once (reader check). Never empty (oneOf).",
+      "oneOf": [
+        {
+          "const": [],
+          "description": "Refused: an empty list is both this branch and the next, so it matches two of the oneOf."
+        },
+        {
+          "type": "array",
+          "description": "A list with at least one item."
+        }
+      ],
+      "items": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "A pull request number."
+      }
+    },
+    "since": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When the lander first found this train held, in UTC. It stays over a restart of the lander and while only other values change."
+    },
+    "spent": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The extra builds already spent on the current main, as figures.red_builds counts them."
+    },
+    "next": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The extra builds that the next step takes. 0 only where `figure` is 0: then no member is sent back, and the train waits though nothing is to be built."
+    },
+    "figure": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "The figures.red_builds in force at this look. `spent` and `next` together are more than it, unless it is 0 (reader check)."
+    },
+    "command": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 500,
+      "pattern": "^hgl-ai [ -~]+$",
+      "description": "One command that lets the train go on, on one line, for a person to run. A word in capitals, such as TEXT, is for that person to fill in. A reader shows it whole and never runs it."
+    }
+  },
+  "required": [
+    "repo",
+    "members",
+    "since",
+    "spent",
+    "next",
+    "figure",
+    "command"
+  ]
+}

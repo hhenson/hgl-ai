@@ -5,6 +5,7 @@
 use std::{
     collections::BTreeMap,
     fs,
+    os::unix::fs::PermissionsExt as _,
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -29,8 +30,13 @@ use hgl_ai_release::{
 };
 use serde_json::{Value, json};
 
+#[path = "support/formula.rs"]
+mod formula;
 #[path = "support/key.rs"]
 mod key;
+#[path = "support/reply.rs"]
+mod reply;
+use reply::answer;
 
 const V: &str = "2026.11.1";
 const TAG: &str = "refs/tags/2026.11.1";
@@ -41,6 +47,8 @@ const API: &str = "https://api.example";
 const WEB: &str = "https://pages.example";
 const SLUG: &str = "some/hgl-ai";
 const TAP: &str = "homebrew-hgraph";
+/// Another workflow of the repository.
+const OTHER_FILE: &str = "other.yml";
 const BOTTLE: &str = "hgl-ai-2026.11.1.arm64_tahoe.bottle.tar.gz";
 const FORMULA: &str = "Formula/hgl-ai.rb";
 const TOKEN: &str = "ghs_0123456789abcdefghij";
@@ -88,6 +96,10 @@ struct State {
     /// Each request and each write.
     calls: Vec<String>,
     log: Vec<String>,
+    /// The tag moves once the files of the page were read this often.
+    moves_after: Option<usize>,
+    /// The unit whose program is built without the right to run it.
+    plain: &'static str,
     /// The files of the last archive.
     packed: Vec<String>,
     front_fails: bool,
@@ -95,18 +107,6 @@ struct State {
 
 #[derive(Clone)]
 struct Hub(Arc<Mutex<State>>, ScriptedClock);
-
-fn answer(status: u16, body: &Value) -> Reply {
-    let body = match body {
-        Value::Null => String::new(),
-        body => body.to_string(),
-    };
-    Reply {
-        status,
-        body,
-        ..Reply::default()
-    }
-}
 
 impl State {
     fn put(&mut self, name: &str, bytes: &[u8], state: &'static str) {
@@ -153,7 +153,13 @@ impl State {
                 _ => (404, json!({})),
             },
             ("GET", ["releases"]) => (200, json!(self.page().into_iter().collect::<Vec<_>>())),
-            ("GET", ["releases", "1", "assets"]) => (200, json!(self.shown())),
+            ("GET", ["releases", "1", "assets"]) => {
+                self.moves_after = self.moves_after.and_then(|n| n.checked_sub(1));
+                if self.moves_after == Some(0) {
+                    self.tag = OTHER.into();
+                }
+                (200, json!(self.shown()))
+            }
             ("POST", ["releases"]) => {
                 assert_eq!(body["target_commitish"], COMMIT);
                 assert_eq!(body["name"], format!("hgl-ai {V}"));
@@ -265,7 +271,7 @@ impl Transport for Hub {
         // The App's own statement, in three parts.
         if path == installation {
             assert_eq!(who.split('.').count(), 3);
-            return Ok(answer(200, &json!({ "id": 42 })));
+            return Ok(answer(200, json!({ "id": 42 })));
         }
         if path == ["app", "installations", "42", "access_tokens"] {
             assert_eq!(who.split('.').count(), 3);
@@ -276,7 +282,7 @@ impl Transport for Hub {
                 "token": state.token, "expires_at": self.1.now() + Duration::hours(1),
                 "permissions": rights, "repositories": [{ "full_name": format!("some/{TAP}") }],
             });
-            return Ok(answer(201, &given));
+            return Ok(answer(201, given));
         }
         if *method != Method::GET {
             state.log.push(call.clone());
@@ -294,7 +300,7 @@ impl Transport for Hub {
             _ => None,
         };
         let (status, body) = found.unwrap_or_else(|| panic!("unexpected: {call}"));
-        Ok(answer(status, &body))
+        Ok(answer(status, body))
     }
 
     async fn read(&self, get: Get<'_>) -> Result<Got> {
@@ -357,11 +363,13 @@ impl Programs for Hub {
                     panic!("{rest:?}")
                 };
                 state.calls.push("attestation".into());
-                // The bundle binds the checksum and the whole ref; its last word is the build.
+                // The bundle binds the checksum, the whole ref and the workflow.
                 let text = fs::read_to_string(cmd.dir.join(bundle))?;
                 let words: Vec<_> = text.split_whitespace().collect();
                 let sum = sha256_hex(&fs::read(cmd.dir.join(archive))?);
-                ensure!(words[0] == sum && words[1] == *from, "no such attestation");
+                let by = format!("{WEB}/{SLUG}/.github/workflows/{}@{from}", words[2]);
+                let is_it = words[0] == sum && words[1] == *from && by == **signer;
+                ensure!(is_it, "no such attestation");
                 json!([{ "verificationResult": {
                     "signature": { "certificate": {
                         "subjectAlternativeName": signer, "sourceRepositoryRef": from,
@@ -385,6 +393,8 @@ impl Programs for Hub {
                 let unit = args[7].split('/').nth(1).unwrap();
                 let program = cmd.dir.join(format!("built-{unit}"));
                 fs::write(&program, unit)?;
+                let may = if unit == state.plain { 0o644 } else { 0o755 };
+                fs::set_permissions(&program, fs::Permissions::from_mode(may))?;
                 let program = json!({ "reason": "compiler-artifact", "executable": program });
                 format!("{program}\n{}\n", json!({ "reason": "build-finished" }))
             }
@@ -428,9 +438,14 @@ impl World {
     fn new() -> Self {
         let dir = OwnedDir::new("release-hosted").unwrap();
         let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
-        fs::create_dir_all(at("units/release")).unwrap();
-        let template = include_str!("../hgl-ai.rb.tmpl");
-        fs::write(at("units/release/hgl-ai.rb.tmpl"), template).unwrap();
+        for dir in ["packaging", ".github/workflows"] {
+            fs::create_dir_all(at(dir)).unwrap();
+        }
+        fs::write(at("packaging/hgl-ai.rb.tmpl"), formula::template()).unwrap();
+        for (file, name) in [("release.yml", "Release"), (OTHER_FILE, "Other")] {
+            let text = format!("name: {name}\n\non:\n  push:\n    name: Release\n");
+            fs::write(at(".github/workflows/") + file, text).unwrap();
+        }
         let state = State {
             tag: COMMIT.into(),
             next: 100,
@@ -440,7 +455,6 @@ impl World {
         };
         let clock = ScriptedClock::at_epoch();
         let pem = fs::read_to_string(key::File::new(0o600).path()).unwrap();
-        let workflow = format!("{SLUG}/.github/workflows/release.yml@{TAG}");
         let (temp, output) = (at(""), at("output"));
         let env = [
             ("RUNNER_TEMP", &*temp),
@@ -452,7 +466,6 @@ impl World {
             ("GITHUB_EVENT_NAME", "push"),
             ("GITHUB_RUN_ID", "500"),
             ("GITHUB_RUN_ATTEMPT", "1"),
-            ("GITHUB_WORKFLOW_REF", &workflow),
             ("GH_TOKEN", "repo-token"),
             ("VERSION", V),
             ("RELEASE_COMMIT", COMMIT),
@@ -472,7 +485,7 @@ impl World {
             world.write(&name, &text);
             world.write(&format!("{name}.sha256"), &side);
         }
-        world.sign(TAG);
+        world.sign(TAG, "release.yml");
         world
     }
 
@@ -501,14 +514,14 @@ impl World {
         fs::read(self.at("dist").join(name)).unwrap()
     }
 
-    /// The bundle of each archive, for this ref.
-    fn sign(&self, from: &str) {
+    /// The bundle of each archive, for this ref and by this workflow.
+    fn sign(&self, from: &str, by: &str) {
         for on in [DARWIN, ARM, INTEL] {
             let name = archive(on);
             let sum = sha256_hex(&self.read(&name));
             self.write(
                 &format!("{name}.sigstore.json"),
-                &format!("{sum} {from} 401\n"),
+                &format!("{sum} {from} {by}\n"),
             );
         }
     }
@@ -659,7 +672,7 @@ const CREATE: &str = "POST /repos/some/hgl-ai/releases";
 async fn a_build_verifies_for_its_own_whole_ref_alone() {
     let mut w = World::new();
     w.set("GITHUB_REF", BRANCH);
-    w.sign(BRANCH);
+    w.sign(BRANCH, "release.yml");
     w.good(&Step::Verify).await;
     assert_eq!(w.calls(), 3);
     w.clear();
@@ -669,6 +682,26 @@ async fn a_build_verifies_for_its_own_whole_ref_alone() {
     let why = w.bad(&Step::Verify).await;
     assert!(why.contains("earlier run 401") && why.contains("delete that run's artifacts"));
     assert!(w.told().is_empty());
+}
+
+#[tokio::test]
+async fn a_build_of_another_workflow_at_the_ref_is_refused() {
+    let mut w = World::new();
+    w.sign(TAG, OTHER_FILE);
+    // Also where that workflow is the one that asks.
+    let own = format!("{SLUG}/.github/workflows/{OTHER_FILE}@{TAG}");
+    w.set("GITHUB_WORKFLOW_REF", &own);
+    let why = w.bad(&Step::Verify).await;
+    assert!(
+        why.contains("does not hold") && w.told().is_empty(),
+        "{why}"
+    );
+    w.sign(TAG, "release.yml");
+    // Which one of two with the name publishes is not known.
+    let file = w.at(".github/workflows").join(OTHER_FILE);
+    fs::write(file, "name: \"Release\"\n").unwrap();
+    let why = w.bad(&Step::Verify).await;
+    assert!(why.contains("2 files"), "{why}");
 }
 
 #[tokio::test]
@@ -773,6 +806,18 @@ async fn a_release_with_another_file_is_left_as_it_is() {
 }
 
 #[tokio::test]
+async fn a_tag_that_moves_while_the_files_are_read_publishes_nothing() {
+    let w = World::verified().await;
+    for (draft, after) in [(false, 1), (true, 1), (true, 2)] {
+        w.whole(draft, "present");
+        w.state(|s| (s.tag, s.moves_after) = (COMMIT.into(), Some(after)));
+        let why = w.bad(&Step::Publish).await;
+        assert!(why.contains("not at the verified commit"), "{why}");
+        assert!(w.log().is_empty(), "{draft} {after}");
+    }
+}
+
+#[tokio::test]
 async fn a_whole_release_is_not_built_again() {
     let w = World::new();
     w.whole(false, "present");
@@ -837,11 +882,14 @@ async fn a_tag_without_a_build_is_built_and_a_branch_asks_nothing() {
 async fn a_start_by_hand_on_a_tag_is_for_its_commit_alone() {
     let mut w = World::new();
     w.set("GITHUB_EVENT_NAME", "workflow_dispatch");
+    let padded = &format!("{COMMIT}\n");
     for (id, commit, why) in [
         ("intent-1", OTHER, "not at the intent's commit"),
         ("intent-1", "", "needs the whole commit"),
         ("intent-1", "0123456", "needs the whole commit"),
         ("", COMMIT, "needs the id of its intent"),
+        (" intent-1", COMMIT, "needs the id of its intent"),
+        ("intent-1", padded, "needs the whole commit"),
     ] {
         w.set("INTENT_ID", id);
         w.set("INTENT_COMMIT", commit);
@@ -850,6 +898,7 @@ async fn a_start_by_hand_on_a_tag_is_for_its_commit_alone() {
         assert!(w.calls() == 0 && w.told().is_empty());
     }
     w.set("INTENT_ID", "intent-1");
+    w.set("INTENT_COMMIT", COMMIT);
     assert_eq!(w.plan().await, build());
     // The next one, which was queued, takes what the first has built.
     w.built(500);
@@ -884,12 +933,13 @@ async fn the_formula_has_each_archive_with_the_checksum_that_names_it() {
     let held = String::from_utf8(w.read(&side)).unwrap();
     w.write(&side, &held.replace("  ", " *"));
     assert_eq!(rendered(&w).await, text);
-    w.write(&side, &held.replace(ARM, INTEL));
-    let why = w.bad(&formula_step()).await;
-    assert!(
-        why.contains(&format!("{side} is of '{}'", archive(INTEL))),
-        "{why}"
-    );
+    let more = format!("{} {}\n", held.trim_end(), archive(INTEL));
+    let unnamed = held.split(' ').next().unwrap();
+    for bad in [&held.replace(ARM, INTEL), &more, unnamed] {
+        w.write(&side, bad);
+        let why = w.bad(&formula_step()).await;
+        assert!(why.contains(&format!("{side} is not of")), "{why}");
+    }
     w.write(&side, &held);
     for version in [
         "latest",
@@ -990,6 +1040,12 @@ async fn the_pull_request_that_is_there_has_the_formula_or_it_with_a_published_b
         let why = w.bad(&Step::Tap).await;
         assert!(why.contains(HEAD) && why.contains("neither"), "{why}");
     }
+    // A bottle that is published and that the list does not name.
+    let other = |text: &str| text.replace("arm64_tahoe", "x86_64_linux");
+    w.state(|s| s.put(&other(BOTTLE), b"bottle", "uploaded"));
+    pulled(&w, false, &other(&stanza), &plain, "");
+    let why = w.bad(&Step::Tap).await;
+    assert!(why.contains(HEAD) && why.contains("neither"), "{why}");
     pulled(&w, true, &plain, &plain, &edited);
     let why = w.bad(&Step::Tap).await;
     assert!(why.contains(MERGED) && why.contains("neither"), "{why}");
@@ -1050,7 +1106,12 @@ impl World {
         let manifest = format!("[package]\nname = \"hgl-ai-cli\"\nversion = \"{V}\"\n");
         fs::write(self.at("units/cli/Cargo.toml"), manifest).unwrap();
         fs::create_dir_all(self.at("contracts/demo")).unwrap();
-        for file in ["contracts/demo/a.json", "LICENSE", "README.md"] {
+        for file in [
+            "contracts/demo/a.json",
+            "LICENSE",
+            "README.md",
+            "units/README.md",
+        ] {
             fs::write(self.at(file), "").unwrap();
         }
     }
@@ -1140,6 +1201,18 @@ async fn a_package_that_is_not_whole_leaves_no_archive() {
         why.contains("the platforms of units/tree/unit.toml"),
         "{why}"
     );
+    // What cannot be looked at could be a unit.
+    w.units(&[]);
+    std::os::unix::fs::symlink("ring", w.at("units/ring")).unwrap();
+    let why = w.bad(&package(DARWIN)).await;
+    assert!(why.contains("the units cannot be read"), "{why}");
+    w.units(&[("tree", "platforms = [\"macos-arm64\"]")]);
+    w.state(|s| s.plain = "tree");
+    let why = w.bad(&package(DARWIN)).await;
+    assert!(
+        why.contains("is not executable") && w.left_nothing(),
+        "{why}"
+    );
     w.units(&[]);
     w.state(|s| s.front_fails = true);
     let why = w.bad(&package(DARWIN)).await;
@@ -1151,7 +1224,7 @@ async fn a_package_that_is_not_whole_leaves_no_archive() {
         why.contains("CC_aarch64_unknown_linux_musl=musl-gcc"),
         "{why}"
     );
-    for target in ["x86_64-pc-windows-msvc", "riscv64-unknown-linux-gnu"] {
+    for target in ["x86_64-pc-windows-msvc", "x86_64-apple-darwin"] {
         w.bad(&package(target)).await;
     }
     w.set("VERSION", "2026.11.2");
