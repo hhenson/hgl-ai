@@ -8910,6 +8910,34 @@ fn park_for(cause: &str) -> Value {
     v
 }
 
+#[tokio::test]
+async fn a_park_with_for_that_names_a_seat_or_binds_is_refused() {
+    let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+    let mut binding =
+        example("evt.coordinator.decision.v2", "v3-assign-binds-a-worker")["body"]["binding"]
+            .take();
+    binding["worker"] = worker.clone();
+    for (field, value) in [
+        ("to", json!("controller")),
+        ("worker", worker),
+        ("binding", binding),
+        ("tier", json!(2)),
+        ("override", json!({"request":"ov-1"})),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut named = park_for("room");
+        named["body"][field] = value;
+        refuse(&p, &c, named.clone(), 1, field).await;
+        // The rest of the event is good: without `for` State takes it.
+        named["body"].as_object_mut().unwrap().remove("for");
+        apply(&p, &c, named, 1).await;
+    }
+    let (_, c) = context();
+    apply(&Projector::default(), &c, park_for("room"), 1).await;
+    assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "room");
+}
+
 fn admission(cause: &str) -> Value {
     let mut v = example("evt.coordinator.decision.v2", "paused");
     v["env"]["about"]["issue"] = json!(12);

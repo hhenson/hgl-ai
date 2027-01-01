@@ -295,6 +295,9 @@ still say that State sets this start aside. Correct both, then remove this note.
 An `evt.watcher.stall.v6` that breaks one of its contract's reader checks is
 refused. v2 and v4 have none and stay readable for replay.
 
+An `evt.coordinator.decision.v2` that is a `park` with `for` is refused where it
+names a seat in `to`, or has a `worker`, `binding`, `tier` or `override`.
+
 ## Start
 
 State saves its picture after each 1,000 events, and after a full read
