@@ -3,6 +3,67 @@
 use hgl_ai_kit::command::{Done, NotReady, WithValue};
 use serde_json::{Map, Value, json};
 
+/// The rules of `command`, which `--rule` may name; `None` for one that has no `--rule`.
+/// A report refuses in a debug build a finding of a rule that is not here.
+pub fn rules(command: &str) -> Option<&'static [&'static str]> {
+    Some(match command {
+        "change" => &[
+            "one-area",
+            "unit-name",
+            "test-sleeps",
+            "test-time",
+            "new-copy",
+            "release-workflow",
+        ],
+        "contracts" => &[
+            "not-json",
+            "no-example",
+            "field-removed",
+            "required-added",
+            "stricter",
+            "closed-list",
+            "open-list",
+            "level",
+            "example-changed",
+            "version-in-use",
+        ],
+        "units" => &[
+            "unit-toml",
+            "unknown-contract",
+            "unprovided",
+            "recipe",
+            "tests",
+            "release-list",
+            "lock-source",
+            "lock-lag",
+            "unit-read",
+            "release-workflow",
+            "script",
+            "service-setting",
+        ],
+        "literals" => &["deployment-literal"],
+        "layers" => &[
+            "layer-head",
+            "layer-form",
+            "layer-record",
+            "layer-line",
+            "layer-glossary",
+            "layer-cap",
+            "layer-near-cap",
+        ],
+        "skills" => &[
+            "skill-head",
+            "skill-size",
+            "skill-links",
+            "skill-commands",
+            "skill-plain",
+            "skill-keeper",
+            "skill-mirror",
+        ],
+        _ => return None,
+    })
+}
+
 /// One thing a rule refused.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Finding {
@@ -84,11 +145,19 @@ impl Report {
     }
 
     pub fn push(&mut self, finding: Finding) {
+        debug_assert!(
+            rules(&self.label).is_none_or(|rules| rules.contains(&finding.rule)),
+            "{} is not in the rules of {}",
+            finding.rule,
+            self.label
+        );
         self.findings.push(finding);
     }
 
     pub fn extend(&mut self, findings: impl IntoIterator<Item = Finding>) {
-        self.findings.extend(findings);
+        for finding in findings {
+            self.push(finding);
+        }
     }
 
     /// A field of the result beside the findings (`areas`, `compared`).
@@ -184,6 +253,39 @@ mod tests {
             .expect_err("a finding that is not advisory fails");
         let value = &error.downcast_ref::<WithValue>().unwrap().value;
         assert_eq!(value["rules"], json!(["recipe", "unprovided"]));
+    }
+
+    /// The README's table of commands names the rules that `--rule` takes, and no other.
+    #[test]
+    fn the_readme_lists_the_rules_of_each_command() {
+        let readme = include_str!("../README.md");
+        for command in [
+            "change",
+            "contracts",
+            "units",
+            "literals",
+            "layers",
+            "skills",
+        ] {
+            let row = readme
+                .lines()
+                .find_map(|line| line.strip_prefix(&format!("| `{command}` | ")))
+                .unwrap();
+            let named: Vec<_> = row
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .filter(|name| !name.contains('.'))
+                .collect();
+            assert_eq!(named, rules(command).unwrap(), "{command}");
+        }
+        assert_eq!(rules("settings"), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "recpie is not in the rules of units")]
+    fn a_finding_of_an_unlisted_rule_is_a_fault() {
+        Report::new("units").push(Finding::new("recpie", "units/a/recipe.toml", "x"));
     }
 
     /// One advisory finding and two that fail.
