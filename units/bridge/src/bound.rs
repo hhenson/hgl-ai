@@ -840,7 +840,7 @@ async fn sweep_reader(
 ) -> Result<()> {
     let host = bus.host()?;
     let name = seat::key(parts)?;
-    let Some(_lock) = lock::alone(data, &seat::lock(parts)?)? else {
+    let Some(_lock) = bus.bound.locks.sole(data, &seat::lock(parts)?)? else {
         return Ok(());
     };
     let key = seat::document(&name);

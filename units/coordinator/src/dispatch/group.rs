@@ -68,6 +68,13 @@ impl Wait {
             .is_some_and(|(events, _)| events.releases(self)))
     }
 
+    pub(super) fn why(&self, task: &Task) -> String {
+        format!(
+            "waits for {}#{}, which is in the landing group",
+            task.repo, self.member.pr
+        )
+    }
+
     pub(super) async fn park(
         &self,
         hub: &dyn Hub,
@@ -75,10 +82,7 @@ impl Wait {
         seconds: usize,
     ) -> Result<again::Later> {
         let id = format!("group-{}-{}", self.at.seq, crate::review::scope(task));
-        let why = format!(
-            "waits for {}#{}, which is in the landing group",
-            task.repo, self.member.pr
-        );
+        let why = self.why(task);
         crate::wake::once(hub, task, id, self.at.seq, "group-conflict", "park", why).await?;
         // Queue replacement need not publish an event.
         Ok(again::Later::Record(

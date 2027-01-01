@@ -26,7 +26,7 @@ contracts in the program"), so an old and a new bridge on one host each read the
 own. It reads no contracts directory. The key `contracts`, which install still
 writes for an older bridge, is accepted and not read.
 
-At its start the bridge raises its own soft limit on open files to what the host allows (`src/nofile.rs`, by the kit's `nofile`; hgl-ai#7576), since it holds a lock file for each worker in hand.
+At its start the bridge raises its own soft limit on open files to what the host allows (`src/nofile.rs`, by the kit's `nofile`; hgl-ai#7576), since each turn that runs has pipes and connections, and each task with such a turn a lock file.
 Its first line on standard error names the limit in force, and says so where the raise failed; the service goes on.
 On macOS that is the kernel's own ceiling where the soft limit is higher.
 Every program that the bridge starts keeps the limit that the bridge was given.
@@ -97,8 +97,24 @@ program, and the tests with the files that they read.
 ## Two bridges of one host
 
 Both have the identity `bridge.HOST`, so the hub does not tell them apart. The lock
-file of a seat does (hgl-ai#4953): `DATA/seats/NAME.lock`, for a topic its control
-seat's.
+of a seat does (hgl-ai#4953), for a topic its control seat's. A worker that waits for a
+build or a review keeps it, since its inbox stays open. So the locks of all seats are
+bytes of one file, `DATA/bridge.seats`, which a bridge opens once (`src/lock.rs`,
+hgl-ai#8045):
+
+| Open lock files of a bridge | before | now |
+|---|---|---|
+| seats: `W` workers and `C` control seats, no turn | `W + C` | 1 |
+| trees: `T` tasks with a turn in the tree, of `U` users | `T` | `2T + U` |
+| trees: workers that wait | 0 | 0 |
+
+Turns of one task share its files, also where a test or debug worker has a tree of its own.
+A user is one reader of the task, or all who write in it.
+[Open files of a worker](#open-files-of-a-worker) says who else has one, and how long.
+A bridge from before that knows a seat by `DATA/seats/NAME.lock` alone. So a bridge looks
+at that file before it takes a seat, and one that leaves takes it for each seat that it
+keeps, before it lets `bridge.lock` go. Where it cannot, it keeps `bridge.lock` until its
+end.
 
 - Without the lock a bridge only reads the seat: it opens no inbox, recovers no turn, and
   writes and publishes nothing for it. It tries again at each beat, and looks then for
@@ -135,20 +151,23 @@ seat's.
 
 ### Open files of a worker
 
-- A worker that waits has one open file, its seat lock. Everything here that acts for the seat
-  shares it: also a recovery, a retirement of the reader, a bind and an override.
+- A worker that waits has no open file of its own: its seat lock is a byte of the one file that
+  all seats share. Everything here that acts for the seat shares that lock: also a recovery, a
+  retirement of the reader, a bind and an override. Once the bridge leaves, a seat that it
+  keeps has its own lock file too.
 - The seat lock stays while its inbox is open, a turn or a chore runs, a note is not settled,
-  a write may still land, or a check of the worker is under way (`Bound::loosen`). It closes
+  a write may still land, or a check of the worker is under way (`Bound::loosen`). It goes
   once none of these is left and nobody shares it: as the worker is cleared, moves or is let
   go at the gentle stop, and also as a failed step sets the seat aside with nothing in hand.
   A later beat then takes it again.
 - With no turn it still protects the inbox: this bridge takes the seat's notes and writes its
   document at any moment. Without it a bridge that ends its last turns beside this one could
   take the seat for a `ready` or a `seat renew`, and both would act for it. So a wait does
-  not close it.
+  not let it go.
 - A turn admitted for a task's tree adds the lock of that tree, `.turns` and its user's, from its admission until its
   result is handled and the result's messages are sent, also between the tries of a start. The
-  other turns there share it. A turn with no such tree has none.
+  other turns there share it. A turn with no such tree has none. To free a claim shares the
+  tree's lock too, until that is done, and has its user's alone, and `.admits` where it needs that.
 - A turn whose command has started adds the socket of its endpoint and its request file, both
   until its result is handled, and two pipes, which close with the command. It also adds the
   connections to the endpoint: one whose request is being answered as the command ends stays
@@ -174,7 +193,8 @@ seat's.
 2. closes every inbox, returns the notes that no turn has, and ends its request service and
    its reports. A request that is under way has `[kit] stop_for`, and then goes back to the
    hub for the next bridge;
-3. lets go of each seat with no turn, and then of `bridge.lock`: the standby serves;
+3. lets go of each seat with no turn, takes the own lock file of each other one, and then
+   lets go of `bridge.lock`: the standby serves;
 4. keeps the lease and the lock of each seat with a turn. It answers the host's mailbox for
    these seats alone, follows their documents and serves the commands of their turns. It
    lets each go once the turn's end is published, and the next bridge takes it at its beat;

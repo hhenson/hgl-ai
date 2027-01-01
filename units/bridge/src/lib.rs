@@ -584,6 +584,24 @@ struct RunningTurn {
 }
 
 impl RunningTurn {
+    /// A turn of its own document, with no note.
+    #[cfg(test)]
+    fn played(id: &str, decision: mpsc::Sender<Value>) -> Self {
+        Self {
+            id: id.into(),
+            job: id.into(),
+            delivery: None,
+            more: Vec::new(),
+            topic: None,
+            claims: None,
+            login: Value::Null,
+            moved: false,
+            decision,
+            warning: Default::default(),
+            ending: false,
+        }
+    }
+
     fn deliveries(&self) -> impl Iterator<Item = &Delivery> {
         self.delivery.iter().chain(&self.more)
     }

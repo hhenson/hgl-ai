@@ -1151,13 +1151,14 @@ mod tests {
         let data = tempfile::tempdir()?;
         let locks = lock::SeatLocks::default();
         let tree = "host-a=demo=39";
-        let turn = locks.share(data.path(), tree)?.unwrap();
+        let admit = || locks.turn(data.path(), tree, "host-a=demo=39=write");
+        let turn = admit()?.unwrap();
         assert!(lock::alone(data.path(), tree)?.is_none());
         drop(turn);
         let follow = lock::alone(data.path(), tree)?.unwrap();
-        assert!(locks.share(data.path(), tree)?.is_none());
+        assert!(admit()?.is_none());
         drop(follow);
-        assert!(locks.share(data.path(), tree)?.is_some());
+        assert!(admit()?.is_some());
         Ok(())
     }
 

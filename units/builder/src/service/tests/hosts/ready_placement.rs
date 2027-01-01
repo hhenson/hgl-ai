@@ -37,8 +37,15 @@ pub(super) async fn offer(memory: &MemoryHub, host: &str, repos: Value, waiting:
     .await
     .unwrap();
     for (hub, unit, slots) in [(&b, "builder", 4), (&t, "tester", 6)] {
-        owner::replace(hub,&format!("doc.{unit}.resources.{host}"),
-            json!({"host":host,"owner":0,"in_force":{"figures":{"slots":slots}},"used":if waiting>0{slots}else{0},"waiting":waiting})).await.unwrap();
+        let name = format!("doc.{unit}.resources.{host}");
+        // What the rules have set there stays.
+        let set = hub
+            .doc_get(&name)
+            .await
+            .unwrap()
+            .map(|d| d.value["in_force"]["set"].clone());
+        owner::replace(hub,&name,
+            json!({"host":host,"owner":0,"in_force":{"figures":{"slots":slots},"set":set},"used":if waiting>0{slots}else{0},"waiting":waiting})).await.unwrap();
     }
 }
 
@@ -48,7 +55,7 @@ fn tester_sign(host: &str, at: String) -> Value {
 }
 
 /// What the builder of `host` tells of its recipes: each text by repository and unit.
-async fn installs(memory: &MemoryHub, host: &str, recipes: &Value) {
+pub(super) async fn installs(memory: &MemoryHub, host: &str, recipes: &Value) {
     let h = memory.connect(&format!("builder.{host}"));
     let mut listed = json!({});
     for (repo, units) in recipes.as_object().unwrap() {
@@ -82,14 +89,25 @@ fn hosts(m: &Message) -> Vec<&str> {
 }
 
 pub(super) async fn answer(memory: &MemoryHub, host: &str) -> Message {
+    answer_by(
+        memory,
+        |_| json!({"host":host,"reason":"room for both queues"}),
+    )
+    .await
+}
+
+/// Take the next question for a host and answer it with what `choose` makes of it.
+pub(super) async fn answer_by(
+    memory: &MemoryHub,
+    choose: impl FnOnce(&Message) -> Value,
+) -> Message {
     let coordinator = memory.connect("coordinator");
     let mut stream = coordinator.requests("coordinator").await.unwrap();
     let got = stream.next().await.unwrap().unwrap();
     let m = got.message.as_ref().unwrap().clone();
     assert_eq!(m.env.kind, "req.coordinator.ready-placement");
-    let choice = json!({"host":host,"reason":"room for both queues"});
     coordinator
-        .answer(&m, Reply::value(choice).body(&m.env.id))
+        .answer(&m, Reply::value(choose(&m)).body(&m.env.id))
         .await
         .unwrap();
     got.ack().await.unwrap();
@@ -112,10 +130,9 @@ pub(super) fn either() -> Message {
 
 /// The hosts of the pairs that `site` sees for `ask`.
 pub(super) async fn pairs(site: &Site, ask: &Message, wanted: For) -> Vec<String> {
-    let (h, b) = (site.h.as_ref(), &ask.body);
-    let found = site
-        .worker
-        .candidates(h, b, &Value::Null, wanted, None)
+    let (h, request) = (site.h.as_ref(), ask.to_json());
+    let found = (site.worker)
+        .candidates(h, &request, &Value::Null, wanted, None)
         .await;
     let mut hosts: Vec<_> = (found.unwrap().iter())
         .map(|pair| pair["host"].as_str().unwrap().to_owned())
@@ -125,11 +142,11 @@ pub(super) async fn pairs(site: &Site, ask: &Message, wanted: For) -> Vec<String
 }
 
 /// One look of `site` at the accepted request for the build `id`.
-async fn look(site: &Site, id: &str) -> Result<bool> {
+pub(super) async fn look(site: &Site, id: &str) -> Result<bool> {
     site.worker.place_accepted(&site.h, &key(id)).await
 }
 
-async fn accept(site: &Site, ask: &Message) -> Result<String> {
+pub(super) async fn accept(site: &Site, ask: &Message) -> Result<String> {
     let reply = site.worker.request(site.h.clone(), ask).await?;
     Ok(reply.value.unwrap()["id"].as_str().unwrap().to_owned())
 }

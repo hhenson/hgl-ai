@@ -111,9 +111,9 @@ at its end, and `thread show` reads it whole.
   refused, and no seat speaks in it.
 - **One thread is one version and one commit.** The same asked again changes nothing; another
   under the same id is refused, and so is any once the question is withdrawn or closed.
-- **Refused, as the contract leaves it to the reader:** an ask with no `known_bugs` and nothing
-  `missing`, one with `missing` and no `override` or the reverse, and a withdraw with `options`
-  or `release`.
+- **Refused, as the contract leaves it to the reader:** an ask with no `known_bugs` and no line
+  of `missing` that begins "The known open P1 bugs could not be read", one with
+  `missing` and no `override` or the reverse, and a withdraw with `options` or `release`.
 - **The limit:** the hub and this unit run in the hub's login, and a yes is not signed. A program
   in that login could forge one.
 

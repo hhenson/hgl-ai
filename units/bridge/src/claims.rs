@@ -1024,11 +1024,12 @@ mod tests {
         // Each registry stands for a bridge.
         let theirs = lock::SeatLocks::default();
         let data = t.dir.path().to_owned();
-        let running = theirs.share(&data, KEY).unwrap().expect("free");
+        let writes = of(KEY, &user(CUT)["seat"]);
+        let running = theirs.turn(&data, KEY, &writes).unwrap().expect("free");
         let role = File::create(data.join(format!("{KEY}.lock"))).unwrap();
-        let asked = data.clone();
+        let (asked, user) = (data.clone(), writes.clone());
         t.claims.tree = Some(ways::played(Arc::new(move |_| {
-            let admits = lock::SeatLocks::default().share(&asked, KEY).unwrap();
+            let admits = lock::SeatLocks::default().turn(&asked, KEY, &user).unwrap();
             assert!(admits.is_none(), "a turn is admitted meanwhile");
             freed(false)
         })));
@@ -1041,7 +1042,7 @@ mod tests {
         t.claims.again(&t.bus);
         t.step().await;
         assert_eq!(t.claims.held().count(), 0);
-        assert!(theirs.share(&data, KEY).unwrap().is_some());
+        assert!(theirs.turn(&data, KEY, &writes).unwrap().is_some());
     }
 
     #[cfg(target_os = "linux")]
@@ -1427,19 +1428,7 @@ mod tests {
         running.starts(FINAL).unwrap();
         let name = "worker.review-final.demo.12";
         let mut worker = bound::Bound::open(&bridge.bus, name, Value::Null, kit::Revision(0));
-        worker.running = Some(RunningTurn {
-            id: FINAL.into(),
-            job: FINAL.into(),
-            delivery: None,
-            more: Vec::new(),
-            topic: None,
-            claims: None,
-            login: Value::Null,
-            moved: false,
-            decision: mpsc::channel(1).0,
-            warning: Default::default(),
-            ending: false,
-        });
+        worker.running = Some(RunningTurn::played(FINAL, mpsc::channel(1).0));
         bridge.bound.insert(name.into(), worker);
         bridge.claims = std::mem::take(&mut t.claims);
         // The runs of both outlived their roles.

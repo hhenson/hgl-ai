@@ -75,6 +75,7 @@ echo confined
                 "cap" | "tree" | "checks" => format!("commands=['{unit}']\n"),
                 "builder" if role == unit => "commands=['build']\n".into(),
                 "tester" if role == unit => "commands=['test']\n".into(),
+                "forge" => "commands=['forge','issues']\n".into(),
                 _ => String::new(),
             };
             let platforms = "platforms=['linux-x86_64','linux-arm64','macos-arm64']";
@@ -495,6 +496,58 @@ echo confined
             assert!(!settings.program.contains_key(unit));
             assert!(!host.base.join("services/bin").join(unit).exists());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_seat_stages_the_issues_command_without_the_forge_service() -> Result<()> {
+        let seat = Fixture::new(SEAT_DIRS)?;
+        let layout = crate::hub::contracts()?;
+        let code = "#!/bin/sh\nprintf '%s\\n' \"$@\"\n";
+        let why = "without service settings or changes";
+        for more in [
+            "includes=['hgl-ai#3193']\n",
+            "[program.forge.settings]\nurl='https://example.invalid'\n",
+        ] {
+            seat.refused(&layout, &seat.table("forge", code, more)?, why)?;
+        }
+        let named = seat.table("forge.one", code, "")?;
+        seat.refused(&layout, &named, "need host-specific issuance")?;
+        let table = seat.table("forge", code, "")?;
+        let manifest = seat.home.dir.path().join("forge.toml");
+        let text = fs::read_to_string(&manifest)?;
+        put(&manifest, &text.replace(",'issues'", ""), 0o600)?;
+        seat.refused(&layout, &table, "missing command group")?;
+        put(&manifest, &text, 0o600)?;
+        assert!(!seat.home.path.join("host.toml").exists());
+
+        // With an adaptor, as a seat's first stage has it.
+        let adaptor = seat.table("seat-claude", "#!/bin/sh\nexit 0\n", "")?;
+        let tables = table + &adaptor;
+        seat.stage(&layout, &tables, false)?;
+        let state = seat.state()?;
+        seat.stage(&layout, &tables, false)?;
+        assert_eq!(seat.state()?, state);
+
+        let host = seat.home.open()?;
+        let settings = host.settings()?;
+        let groups = settings.command_groups(&host)?;
+        assert_eq!(groups.get("issues").map(String::as_str), Some("forge"));
+        let command = settings.staged_command(&host, "forge");
+        let command = command.context("missing CLI")?;
+        // The program itself, with no launcher before it.
+        assert_eq!(fs::read_to_string(&command)?, code);
+        assert!(settings.program.contains_key("seat-claude"));
+        assert!(!settings.program.contains_key("forge"));
+        for path in [
+            "bin/forge",
+            "services/bin/forge",
+            "services/forge.toml",
+            "credentials/forge.cred",
+        ] {
+            assert!(!host.base.join(path).exists(), "{path}");
+        }
+        assert!(!fs::read_to_string(&host.file)?.contains("forge.cred"));
         Ok(())
     }
 
