@@ -453,7 +453,7 @@ fn kind(key: &str) -> &str {
 }
 
 // The number of the part that `name` is of `key`, whose own document is the first.
-fn part_of(key: &str, name: &str) -> Option<u64> {
+pub(super) fn part_of(key: &str, name: &str) -> Option<u64> {
     match name.strip_prefix(key)? {
         "" => Some(1),
         rest => rest

@@ -28,6 +28,7 @@ struct Now {
     from: String,
     unsaved: Option<String>,
     rules_problem: Option<String>,
+    invalid_rules: bool,
     /// The place of the entry for which no picture is saved.
     unsettled: Option<u64>,
     /// The history is read beside the writer.
@@ -162,6 +163,9 @@ impl Reading {
     pub fn rules_problem(&self, problem: Option<String>) {
         self.now().rules_problem = problem;
     }
+    pub fn invalid_rules(&self, invalid: bool) {
+        self.now().invalid_rules = invalid;
+    }
     pub fn saved(&self, failed: Option<String>) {
         self.now().unsaved = failed;
     }
@@ -201,6 +205,13 @@ impl Reading {
                 "operating rules",
                 format!("keeping previous values: {why}"),
                 "check the state section of the rules and hub access",
+            ));
+        }
+        if now.invalid_rules {
+            checks.push(Check::warn(
+                "timeline retention",
+                "invalid rules document, timeline removal is suspended",
+                "correct the rules or use `hgl-ai rules revert N --reason TEXT`",
             ));
         }
         if let Some(why) = &now.unsaved {

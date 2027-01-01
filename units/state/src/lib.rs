@@ -18,6 +18,7 @@ mod saved;
 mod schema;
 mod tasks;
 mod thread;
+mod timeline;
 mod usual;
 
 use anyhow::{Context, Result, ensure};
@@ -745,6 +746,7 @@ struct Picture {
     far: bool,
     #[serde(skip)]
     work: BTreeMap<Task, Arc<tasks::Work>>,
+    timelines: timeline::Retention,
     note_tasks: BTreeMap<String, Task>,
     note_places: BTreeMap<u64, String>,
     inbox: BTreeMap<String, (TurnKey, tasks::NoteEvidence)>,
@@ -1225,6 +1227,9 @@ impl Picture {
                 schema::accepts(&format!("doc.state.{kind}.v{version}"), &doc),
                 "invalid {kind} projection"
             );
+            if kind == "timeline" && doc.get("part").is_none() {
+                self.timelines.fold(&key, &doc);
+            }
             self.publish(key, doc)
         }
         Ok(true)
@@ -1800,7 +1805,11 @@ async fn mend_other(
             }
             picture.dirty.insert(key);
         }
-        // The later events give the dirty ones.
+        // A later reopen and close can make an expired root dirty again.
+        // Record every stored part before skipping keys the later events give.
+        if kind == "timeline" {
+            keys.retain(|key| !picture.timelines.still_stored(key));
+        }
         keys.retain(|key| {
             !picture.dirty.contains(key)
                 && !days::past(key, hub.clock().now(), reading.policy.event_keep_days)
@@ -1924,7 +1933,14 @@ async fn newer_fold(hub: &dyn Hub, old: &Value, through: u64) -> Result<bool> {
 
 // v2 tasks::keep and coord::publish. Publish the timeline before its task,
 // and parts before their count. A restart repairs any interrupted prefix.
-async fn publish(hub: &dyn Hub, picture: &mut Picture, reading: &Reading) -> Result<()> {
+async fn publish(
+    hub: &dyn Hub,
+    picture: &mut Picture,
+    reading: &Reading,
+    delivering: Option<u64>,
+    cause: Option<&Message>,
+) -> Result<()> {
+    timeline::retain(hub, picture, reading, delivering, cause).await?;
     let mut keys: Vec<_> = picture.dirty.iter().collect();
     keys.sort_by_key(|k| {
         (
@@ -2069,6 +2085,8 @@ impl Projector {
         hub: &dyn Hub,
         picture: &mut Picture,
         reading: &Reading,
+        delivering: Option<u64>,
+        cause: Option<&Message>,
     ) -> Result<()> {
         picture.days.refresh(reading.policy, hub.clock().now());
         picture.publish_summaries(reading.policy)?;
@@ -2078,7 +2096,7 @@ impl Projector {
             } else {
                 Vec::new()
             };
-        publish(hub, picture, reading).await?;
+        publish(hub, picture, reading, delivering, cause).await?;
         for key in added {
             picture.docs.remove(&key);
         }
@@ -2090,7 +2108,7 @@ impl Projector {
         let reading = self.limits(hub, true).await;
         let reading = &reading;
         let mut picture = restore(hub, None, None, reading).await?;
-        Self::publish_picture(hub, &mut picture, reading).await?;
+        Self::publish_picture(hub, &mut picture, reading, None, None).await?;
         picture.resave |= picture.through > picture.saved_through;
         self.save(hub, &mut picture, reading).await;
         *slot = Some(picture);
@@ -2115,17 +2133,15 @@ impl Projector {
     }
 
     // Whether the event is folded onto the picture as it is, with no more read.
-    fn follows(slot: Option<&Picture>, msg: &Message) -> bool {
-        slot.is_some_and(|p| {
-            let event = Event::new(msg, String::new());
-            msg.place.seq > p.through
-                && p.pending_tail
-                    .as_ref()
-                    .is_none_or(|(seq, _)| *seq == msg.place.seq)
-                && disposition(msg).is_none()
-                && p.fleet.requests.late_source(&event).is_none()
-                && !p.table.needs_discovery(&event)
-        })
+    fn follows(p: &Picture, msg: &Message) -> bool {
+        let event = Event::new(msg, String::new());
+        msg.place.seq > p.through
+            && p.pending_tail
+                .as_ref()
+                .is_none_or(|(seq, _)| *seq == msg.place.seq)
+            && disposition(msg).is_none()
+            && p.fleet.requests.late_source(&event).is_none()
+            && !p.table.needs_discovery(&event)
     }
 
     /// Handle an event that needs more than one fold before the service takes
@@ -2138,7 +2154,22 @@ impl Projector {
         }
         // One that lost the writer is left to the kit. Ahead, this instance
         // would take a rebuild and put it off, which the other can do now.
-        if Self::follows(self.0.slot.lock().await.as_ref(), msg) {
+        let writer = {
+            let slot = self.0.slot.lock().await;
+            if let Some(p) = slot.as_ref().filter(|p| Self::follows(p, msg)) {
+                // Even an ordinary heartbeat can see extended retention.
+                // Decide under hold, using the same rules read as publication.
+                if !p.timelines.has_expired() {
+                    return;
+                }
+                Some(p.writer)
+            } else {
+                None
+            }
+        };
+        if let Some(writer) = writer
+            && !matches!(owns(hub, writer).await, Ok(true))
+        {
             return;
         }
         // The kit can have set it aside, and decides on it first.
@@ -2278,7 +2309,7 @@ impl Projector {
             None => created,
         };
         let next = match slot.take() {
-            Some(mut p) if appends(&p) && Self::follows(Some(&p), msg) => {
+            Some(mut p) if appends(&p) && Self::follows(&p, msg) => {
                 p.pending_tail = None;
                 ensure!(
                     p.fold(hub, &mut e, reading).await?,
@@ -2296,7 +2327,7 @@ impl Projector {
             Some(p) => p,
             None => restore(hub, Some(msg.place.seq), Some(msg), reading).await?,
         };
-        Self::publish_picture(hub, &mut picture, reading).await?;
+        Self::publish_picture(hub, &mut picture, reading, Some(msg.place.seq), Some(msg)).await?;
         let retry = picture.retry_after.take();
         // It changes what earlier events mean, in each fold.
         let unfit = retry.is_some() || disposition(msg).is_some();
@@ -2325,7 +2356,14 @@ impl Projector {
             if unfit {
                 rebuild::begin_epoch(hub, &reading.fold, &mut picture).await?;
             }
-            Self::publish_picture(hub, &mut picture, reading).await?;
+            Self::publish_picture(
+                hub,
+                &mut picture,
+                reading,
+                retry.map(|_| msg.place.seq),
+                Some(msg),
+            )
+            .await?;
             check_writer(hub, picture.writer).await?;
         }
         self.save(hub, &mut picture, reading).await;

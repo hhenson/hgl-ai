@@ -250,3 +250,22 @@ async fn a_fault_of_the_lander_is_tried_again_and_nobody_is_told() {
     assert!(answering.findings().is_empty());
     keeps_contracts(&mut p, &unit);
 }
+
+#[tokio::test]
+async fn repeated_late_lander_replies_keep_the_request_and_show_the_wait() {
+    let (mut p, unit, ctx, m) = issue_12().await;
+    let late = Reply::refused("late: received after its until");
+    p.fixtures = p.fixtures.reply("req.lander.land.v1", late);
+    let _answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    p.clock.advance(RETRY);
+    give(&ctx, &changed(50)).await;
+    let ids = tries(&p);
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1]);
+    let (level, detail) = health(&ctx).await;
+    assert_eq!(level, Level::Warn, "{detail}");
+    for word in ["demo#12", "300s", "late"] {
+        assert!(detail.contains(word), "{detail}");
+    }
+}
