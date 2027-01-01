@@ -3,7 +3,10 @@
 //! again as it was, and the rest is dropped and named in the document's `renewed`.
 use super::*;
 use crate::timeline::Line;
-use kit::hub::{is_host, is_id, key_token, nats::MAX_DOC_BYTES};
+use kit::hub::{
+    is_host, is_id, key_token,
+    nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES},
+};
 use std::collections::BTreeSet;
 
 /// The fields that are read row by row.
@@ -1044,7 +1047,9 @@ impl Ways {
                 if lock.is_none() {
                     return Ok(None);
                 }
-                return self.renewed(&doc, &seat, (row, kept.value), wrote).await;
+                return self
+                    .renewed(req, &doc, &seat, (row, kept.value), wrote)
+                    .await;
             }
             if seat::check(&self.bus, &name, Some(at), &doc.value).is_ok() {
                 return refused(format!(
@@ -1104,6 +1109,7 @@ impl Ways {
     /// ends that it has are out: with a void binding, or no lease, no bridge may state them.
     async fn renewed(
         &self,
+        req: &Message,
         doc: &Doc,
         seat: &Seat,
         (row, before): (&Value, Value),
@@ -1127,6 +1133,7 @@ impl Ways {
                 }
             }
         }
+        let copy = format!("{BEFORE}{}", req.env.id);
         let lost = list(row, "lost").iter().filter_map(Value::as_str);
         let mut lost: Vec<_> = lost.map(str::to_owned).collect();
         if lost.last().is_some_and(|last| last == REST) {
@@ -1134,14 +1141,31 @@ impl Ways {
             lost = ordered(fields(&before));
         }
         let lost: Vec<_> = lost.iter().map(String::as_str).collect();
-        // Both whole: the kit keeps in parts what the record has no room for.
-        let changed = Changed {
+        let mut changed = Changed {
             set_aside: lines(seat, &lost, &before),
             before: Some(before),
             after: Some(json!({ "renewed": row })),
             revision: wrote.map(|revision| revision.0),
             ..Default::default()
         };
+        // The record repeats the request, and has an envelope of its own.
+        let fits = |changed: &Changed| {
+            json!([changed, req.body]).to_string().len() + 2048 <= MAX_MESSAGE_BYTES
+        };
+        if !fits(&changed) {
+            changed.before = None;
+            changed.set_aside.push(format!(
+                "the old document is too large for this record: {copy} has it whole"
+            ));
+        }
+        if !fits(&changed) {
+            changed.after = None;
+            changed.set_aside.push(
+                "the names of what was dropped are too many for this record: `renewed` in the \
+                 seat's document has those that fit there, and the old document all"
+                    .into(),
+            );
+        }
         done(changed)
     }
 }
@@ -1899,7 +1923,9 @@ mod tests {
         let Some(WayOutcome::Done(changed)) = outcome else {
             panic!("{outcome:?}")
         };
-        assert!(changed.before.as_ref() == Some(&raw));
+        assert!(changed.before.is_none());
+        let said = changed.set_aside.last().unwrap();
+        assert!(said.contains("too large"), "{said}");
         assert_eq!(
             r.doc().await,
             json!({"seat":worker(),"repo":"demo","issue":12,"bindings":[],"voided":[1,2],
@@ -1940,10 +1966,7 @@ mod tests {
         };
         let tree = "the tree of demo#12 may hold work that was not pushed, on: one";
         assert!(changed.set_aside.iter().any(|line| line == tree));
-        assert!(changed.before.as_ref() == Some(&raw));
         let doc = r.doc().await;
-        let row = &doc["renewed"][0];
-        assert!(changed.after.as_ref() == Some(&json!({ "renewed": row })));
         assert!(recovery::seat_write_fits(&doc, Revision(u64::MAX)).unwrap());
         assert_eq!(doc["voided"].as_array().unwrap().len(), 10_000);
         assert_eq!(doc["bindings"], json!([]));
