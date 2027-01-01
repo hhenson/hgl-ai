@@ -233,6 +233,8 @@ async fn what_is_added_reaches_a_running_hub_and_every_connection_stays() -> Res
     // A larger store or another consumer limit, which `health` reads from the running hub.
     for more in [
         |p: &mut Profile| p.file_mib *= 2,
+        // Above 64 GiB, the earlier bound (hgl-ai#8401).
+        |p: &mut Profile| p.file_mib = 131_072,
         |p: &mut Profile| p.memory_mib *= 2,
         |p: &mut Profile| p.stream_consumers *= 2,
         |p: &mut Profile| p.stream_consumers -= 5000,
@@ -241,7 +243,7 @@ async fn what_is_added_reaches_a_running_hub_and_every_connection_stays() -> Res
         more(&mut live.manager.profile);
         live.run(Mode::Apply, &layout).await?;
     }
-    live.untouched(6).await?;
+    live.untouched(7).await?;
     let mut wrong = live.manager.monitored()?;
     wrong.stream_consumers += 1;
     assert!(crate::linux::health(&wrong, &live.paths).is_err());
@@ -255,11 +257,11 @@ async fn what_is_added_reaches_a_running_hub_and_every_connection_stays() -> Res
     row.senders = vec!["rules".into()];
     layout.requests.push(row);
     live.run(Mode::Apply, &layout).await?;
-    live.untouched(7).await?;
+    live.untouched(8).await?;
     live.connect("bridge.two").await?;
     live.run(Mode::Verify, &layout).await?;
     live.run(Mode::Apply, &layout).await?;
-    live.untouched(7).await?;
+    live.untouched(8).await?;
     Ok(())
 }
 
@@ -381,6 +383,31 @@ async fn nothing_is_taken_away_while_services_run() -> Result<()> {
     done?;
     assert!(matches!(answer?, hgl_ai_kit::Answer::Reply(_)));
     Ok(())
+}
+
+/// hgl-ai#8401
+#[tokio::test]
+async fn a_store_that_the_disk_cannot_hold_is_refused_before_anything_is_written() -> Result<()> {
+    let layout = hub::contracts()?;
+    let mut live = Live::start(layout.clone()).await?;
+    let files = live.files()?;
+    live.manager.free.set(Some(1000 << 20));
+    for p in [&mut live.p, &mut live.manager.profile] {
+        p.file_mib = 131_072;
+    }
+    for mode in [Mode::Prepare, Mode::Apply] {
+        let why = live.run(mode, &layout).await.unwrap_err().to_string();
+        assert!(why.contains("file_mib is 131072"), "{why}");
+        assert!(why.contains("1000 MiB are free"), "{why}");
+        assert!(live.files()? == files);
+    }
+    live.untouched(0).await?;
+    // The same change, once the disk has the room.
+    live.manager.free.set(Some(131_072 << 20));
+    live.run(Mode::Prepare, &layout).await?;
+    live.run(Mode::Apply, &layout).await?;
+    live.run(Mode::Verify, &layout).await?;
+    live.untouched(1).await
 }
 
 /// The hub keeps its name when it takes more. So the way back must not have the name that

@@ -533,6 +533,8 @@ struct FixtureManager {
     interrupt: std::cell::Cell<bool>,
     enabled: std::cell::Cell<bool>,
     credit: std::cell::Cell<u64>,
+    /// The bytes free on the store's disk, where a test states them.
+    free: std::cell::Cell<Option<u64>>,
     busy: std::cell::RefCell<Vec<String>>,
 }
 
@@ -548,6 +550,7 @@ impl FixtureManager {
             interrupt: Default::default(),
             enabled: Default::default(),
             credit: Default::default(),
+            free: Default::default(),
             busy: Default::default(),
         }
     }
@@ -630,7 +633,10 @@ impl Manager for FixtureManager {
     fn capacity(&self, paths: &Paths, _: u64, storage: u64) -> Result<()> {
         paths.managed.check_store(&paths.root)?;
         self.credit.set(storage);
-        Ok(())
+        match self.free.get() {
+            Some(free) => crate::linux::store_fits(&self.profile, storage, free),
+            None => Ok(()),
+        }
     }
     fn control(&self, args: &[&str]) -> Result<String> {
         match args {

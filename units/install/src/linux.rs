@@ -30,6 +30,22 @@ fn output(tool: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
 
+/// Refuse a `file_mib` that the store's disk cannot hold, by the bytes that the store uses
+/// and those that are free beside it. Nothing counts as used while the hub does not run.
+pub(crate) fn store_fits(profile: &Profile, used: u64, free: u64) -> Result<()> {
+    let most = used.saturating_add(free);
+    ensure!(
+        profile.file_bytes() <= most,
+        "file_mib is {} and may be at most {} on the store's disk: the store uses {} MiB now \
+         (counted only while the hub runs) and {} MiB are free",
+        profile.file_mib,
+        most >> 20,
+        used >> 20,
+        free >> 20
+    );
+    Ok(())
+}
+
 fn resources(
     profile: &Profile,
     memory: &str,
@@ -50,11 +66,10 @@ fn resources(
         .context("disk availability")?
         .parse::<u64>()?;
     ensure!(
-        available.saturating_mul(1024) >= profile.memory_bytes().saturating_sub(used_memory)
-            && free.saturating_mul(1024) >= profile.file_bytes().saturating_sub(used_disk),
-        "insufficient free memory or disk for profile"
+        available.saturating_mul(1024) >= profile.memory_bytes().saturating_sub(used_memory),
+        "insufficient free memory for memory_mib"
     );
-    Ok(())
+    store_fits(profile, used_disk, free.saturating_mul(1024))
 }
 
 fn system_binary(path: &Path) -> Result<()> {
@@ -558,19 +573,50 @@ LISTEN 0 64 127.0.0.1:18003 *:* users:((\"nats-server\",pid=72,fd=5))";
         p.memory_mib += 1;
         assert!(resources(&p, memory, disk, 0, 0).is_err());
         resources(&p, memory, disk, 1 << 20, 0).unwrap();
-        p.file_mib = 0;
-        assert!(p.validate().is_err());
-        p.memory_mib = 4096;
-        p.file_mib = 65536;
-        p.validate().unwrap();
-        p.memory_mib += 1;
-        assert!(p.validate().is_err());
-        p.memory_mib -= 1;
-        p.file_mib += 1;
-        assert!(p.validate().is_err());
         p = profile();
         p.home = "/srv/../elsewhere".into();
         assert!(p.validate().is_err());
+    }
+
+    /// hgl-ai#8401
+    #[test]
+    fn a_limit_out_of_range_is_named_with_its_value_and_range() {
+        let with = |memory_mib, file_mib| {
+            let mut p = profile();
+            (p.memory_mib, p.file_mib) = (memory_mib, file_mib);
+            p.validate().map_err(|e| e.to_string())
+        };
+        for (memory, file) in [(64, 64), (4096, 65536), (4096, 65537), (4096, 4_194_304)] {
+            with(memory, file).unwrap();
+        }
+        for file in [0, 63, 4_194_305] {
+            let why = format!("file_mib is {file} and must be 64 to 4194304");
+            assert_eq!(with(128, file), Err(why));
+        }
+        for memory in [63, 4097] {
+            let why = format!("memory_mib is {memory} and must be 64 to 4096");
+            assert_eq!(with(memory, 256), Err(why));
+        }
+    }
+
+    /// hgl-ai#8401
+    #[test]
+    fn a_store_larger_than_its_disk_is_refused_with_both_figures() {
+        let memory = "MemAvailable:  131072 kB";
+        // 3000 MiB are free, and the store uses 1000 MiB.
+        let disk = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                    fs 9000000 5928000 3072000 66% /srv";
+        let mut p = profile();
+        let used = 1000 << 20;
+        p.file_mib = 4000;
+        resources(&p, memory, disk, 0, used).unwrap();
+        p.file_mib += 1;
+        let why = resources(&p, memory, disk, 0, used).unwrap_err();
+        assert_eq!(
+            why.to_string(),
+            "file_mib is 4001 and may be at most 4000 on the store's disk: the store uses \
+             1000 MiB now (counted only while the hub runs) and 3000 MiB are free"
+        );
     }
 
     /// hgl-ai#2777
