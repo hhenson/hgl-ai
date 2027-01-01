@@ -100,6 +100,9 @@ impl Worker {
                 }
             }
             let live = here || self.seen(h, &host).await;
+            if known_budget && !live {
+                continue;
+            }
             let (slots, used) = if here {
                 let line = self.line.borrow();
                 (line.limit(), line.counts().0 as u64)
@@ -142,7 +145,7 @@ impl Worker {
         required: u64,
         excluded: Option<&str>,
     ) -> Vec<String> {
-        let order = self.ranked(h, r, required, excluded, false).await;
+        let order = self.ranked(h, r, required, excluded, required != 0).await;
         if order.is_empty() && (required != 0 || excluded.is_some()) {
             return self.ranked(h, r, 0, None, false).await;
         }
@@ -216,7 +219,11 @@ impl Worker {
                 }
                 let build = self.lane.build(h, field(&m.body, "build")?).await?;
                 let required = match plan::request_on_build(h, &self.lane.cfg.host, m, &build) {
-                    Ok(r) => self.lane.required_step_budget(h, &r, &build).await,
+                    Ok(r) => self
+                        .lane
+                        .required_step_budget(h, &r, &build)
+                        .await
+                        .unwrap_or_default(),
                     Err(_) => 0,
                 };
                 Ok(self
@@ -230,14 +237,19 @@ impl Worker {
                 if let Some(build) = self.repeat_build(h, &old).await? {
                     return Ok(installed(&build));
                 }
-                let excluded = budget_refusal(&old).then(|| old["host"].as_str()).flatten();
+                let excluded = budget_refusal(&old).and(old["host"].as_str());
                 let required = match old["build"].as_str() {
                     Some(id) => match self.lane.build(h, id).await {
-                        Ok(build) => self.lane.required_step_budget(h, &old, &build).await,
+                        Ok(build) => self
+                            .lane
+                            .required_step_budget(h, &old, &build)
+                            .await
+                            .unwrap_or_default(),
                         Err(_) => 0,
                     },
                     None => 0,
                 };
+                let required = required.max(budget_refusal(&old).unwrap_or(0));
                 if required == 0
                     && excluded.is_none()
                     && let Some(host) = installed(&old)
@@ -269,27 +281,33 @@ impl Worker {
         self.peers(h).get(host).is_some_and(|p| p.runs(v))
     }
 
-    /// Wait in the queued state until this host can start the run or a peer
-    /// with enough memory can take its claim.
+    pub(super) async fn retry_budget(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+    ) -> Result<(u64, Option<String>)> {
+        if let Some(old) = r["retry_of"].as_str()
+            && let Some(doc) = h.doc_get(&key(old)).await?
+            && let Some(bytes) = budget_refusal(&doc.value)
+        {
+            return Ok((bytes, doc.value["host"].as_str().map(str::to_owned)));
+        }
+        Ok((0, None))
+    }
+
+    /// Wait until this host can start the run or a peer can take it.
     pub(super) async fn wait_for_budget(
         &self,
         h: &dyn Hub,
         r: &Value,
         required: u64,
-        movable: bool,
+        excluded: Option<&str>,
+        placed: bool,
     ) -> Result<bool> {
         let id = field(r, "id")?;
-        let excluded = if movable && let Some(old) = r["retry_of"].as_str() {
-            h.doc_get(&key(old))
-                .await?
-                .filter(|doc| budget_refusal(&doc.value))
-                .and_then(|doc| doc.value["host"].as_str().map(str::to_owned))
-        } else {
-            None
-        };
         let here = self.lane.cfg.host.as_str();
         let fits = || {
-            excluded.as_deref() != Some(here)
+            excluded != Some(here)
                 && self
                     .lane
                     .step_budget()
@@ -313,8 +331,13 @@ impl Worker {
             Ok(true)
         })
         .await?;
-        let mut peers = if movable && !self.peers(h).is_empty() {
+        let mut peers = if !placed && !self.peers(h).is_empty() {
             Some(h.doc_watch_all(resources::IN_FORCE).await?)
+        } else {
+            None
+        };
+        let mut presence = if peers.is_some() {
+            Some(h.doc_watch_all("doc.tester.alive.").await?)
         } else {
             None
         };
@@ -324,7 +347,7 @@ impl Worker {
             }
             if peers.is_some()
                 && let Some(host) = self
-                    .ranked(h, r, required, excluded.as_deref(), true)
+                    .ranked(h, r, required, excluded, true)
                     .await
                     .into_iter()
                     .next()
@@ -352,6 +375,9 @@ impl Worker {
             }
             tokio::select! {
                 changed = local.changed() => changed?,
+                item = async { presence.as_mut().unwrap().next().await }, if presence.is_some() => {
+                    item.context("tester presence watch ended")??;
+                }
                 item = async { peers.as_mut().unwrap().next().await }, if peers.is_some() => {
                     item.context("tester resources watch ended")??;
                 }
@@ -378,17 +404,23 @@ impl Worker {
 }
 
 /// Older testers recorded a budget refusal in the step or run reason.
-fn budget_refusal(r: &Value) -> bool {
-    let budget = |reason: &Value| {
-        reason
-            .as_str()
-            .is_some_and(|s| s.contains("bytes, host step budget is "))
-    };
-    r["status"] == "not-run"
-        && (budget(&r["reason"])
-            || r["steps"]
+fn budget_refusal(r: &Value) -> Option<u64> {
+    if r["status"] != "not-run" {
+        return None;
+    }
+    std::iter::once(&r["reason"])
+        .chain(
+            r["steps"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .any(|step| budget(&step["reason"])))
+                .map(|s| &s["reason"]),
+        )
+        .filter_map(|reason| {
+            let (before, _) = reason
+                .as_str()?
+                .split_once(" bytes, host step budget is ")?;
+            before.rsplit_once("requests ")?.1.parse::<u64>().ok()
+        })
+        .max()
 }

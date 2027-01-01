@@ -17,6 +17,13 @@ fn report(budget: u64) -> Value {
     json!({"in_force":{"pool_bytes":budget,"figures":{"slots":1}},"used":0})
 }
 
+async fn presence(h: &dyn Hub) {
+    let name = format!("doc.tester.alive.{}", h.host().unwrap());
+    h.doc_create(&name, json!({"at":utc_stamp(h.clock().now()),"every_s":60}))
+        .await
+        .unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn named_memory_places_only_the_selected_steps_and_waits_for_a_fitting_host() {
     let mut two = Two::new();
@@ -49,7 +56,7 @@ async fn named_memory_places_only_the_selected_steps_and_waits_for_a_fitting_hos
          [[step]]\nname='unit'\nrun='suite'\nmemcap_gb=2\n\
          [[step]]\nname='other'\nrun='suite'\nmemcap_gb=3\n"
     );
-    let serve = async {
+    let mut serve = async || {
         let delivery = asks.next().await.unwrap().unwrap();
         let m = delivery.message.as_ref().unwrap();
         let value = json!({"size":recipe.len(),"mode":0o644,"data":STANDARD.encode(&recipe)});
@@ -65,19 +72,35 @@ async fn named_memory_places_only_the_selected_steps_and_waits_for_a_fitting_hos
     request["body"]["repo"] = b["repo"].clone();
     request["body"]["steps"] = json!(["unit"]);
     let request = message(&request);
+    two.p.clock.set(request.env.time);
+    presence(peer.as_ref()).await;
     let context = ctx(&h);
-    let (routed, ()) = tokio::join!(small.request_host(&context, &request), serve);
+    let (routed, ()) = tokio::join!(small.request_host(&context, &request), serve());
     assert_eq!(routed.unwrap().as_deref(), Some("test-b"));
 
+    let name = "doc.tester.alive.test-b";
+    let sign = peer.doc_get(name).await.unwrap().unwrap();
+    let expired = utc_stamp(peer.clock().now() - chrono::Duration::minutes(10));
+    let sign = peer
+        .doc_update(name, json!({"at":expired,"every_s":60}), sign.revision)
+        .await
+        .unwrap();
+    assert_eq!(
+        small.jobs.run_order(h.as_ref(), &b, 2 * GIB, None).await[0],
+        "test-a"
+    );
     let rev = peer.doc_update(&resource, report(GIB), rev).await.unwrap();
-    two.row(OLD, "test-a", &mac(), |r| r["status"] = "queued".into())
-        .await;
-    let row = get(h.as_ref(), OLD).await.unwrap();
-    let mut changes = h.doc_watch(&key(OLD)).await.unwrap();
-    changes.next().await.unwrap().unwrap();
-    let waiting = small
-        .jobs
-        .wait_for_budget(h.as_ref(), &row.value, 2 * GIB, true);
+    let reply = small.request(&context, &request).await;
+    let value = reply.value.expect("accepted run");
+    let id = value["id"].as_str().unwrap();
+    let mut changes = h.doc_watch(&key(id)).await.unwrap();
+    assert_eq!(
+        changes.next().await.unwrap().unwrap().value["status"],
+        "queued"
+    );
+    let cancel = Cancel::default();
+    let begun = AtomicBool::new(false);
+    let waiting = small.jobs.run_job(h.clone(), id, &cancel, &begun);
     let grow = async {
         let queued = changes.next().await.unwrap().unwrap();
         assert_eq!(queued.value["status"], "queued");
@@ -91,9 +114,17 @@ async fn named_memory_places_only_the_selected_steps_and_waits_for_a_fitting_hos
         peer.doc_update(&resource, report(2 * GIB), rev)
             .await
             .unwrap();
+        peer.doc_update(
+            name,
+            json!({"at":utc_stamp(peer.clock().now()),"every_s":60}),
+            sign,
+        )
+        .await
+        .unwrap();
     };
-    let (stays, ()) = tokio::join!(waiting, grow);
-    assert!(!stays.unwrap());
+    let (result, (), ()) = tokio::join!(waiting, grow, serve());
+    result.unwrap();
+    assert!(!begun.load(Ordering::Relaxed));
     let moved = changes.next().await.unwrap().unwrap();
     assert_eq!(moved.value["host"], "test-b");
     assert_eq!(moved.value["status"], "queued");
@@ -103,9 +134,23 @@ async fn named_memory_places_only_the_selected_steps_and_waits_for_a_fitting_hos
 #[tokio::test(start_paused = true)]
 async fn a_retry_passes_over_the_tester_that_refused_its_memory_budget() {
     let mut two = Two::new();
-    let (h, small) = tester(&mut two, "test-a", "test-b", 1);
+    let (h, small) = two.tester_with_resources(
+        "test-a",
+        mac(),
+        &[("test-b", mac()), ("test-c", mac())],
+        json!({"concurrency":1,"step_pool_gib":1,"step_reserve_gib":0}),
+    );
     let (peer, _) = tester(&mut two, "test-b", "test-a", 2);
-    peer.doc_create(&format!("{}test-b", resources::IN_FORCE), report(2 * GIB))
+    let (other, _) = tester(&mut two, "test-c", "test-a", 1);
+    presence(peer.as_ref()).await;
+    presence(other.as_ref()).await;
+    let mut busy = report(2 * GIB);
+    busy["used"] = 1.into();
+    peer.doc_create(&format!("{}test-b", resources::IN_FORCE), busy)
+        .await
+        .unwrap();
+    other
+        .doc_create(&format!("{}test-c", resources::IN_FORCE), report(GIB))
         .await
         .unwrap();
     two.row(OLD, "test-a", &mac(), |r| {
@@ -122,4 +167,29 @@ async fn a_retry_passes_over_the_tester_that_refused_its_memory_budget() {
         .await
         .unwrap();
     assert_eq!(host.as_deref(), Some("test-b"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_smaller_pool_prevents_the_queued_to_running_write() {
+    let mut two = Two::new();
+    let (h, tester) = tester(&mut two, "test-a", "test-b", 2);
+    two.row(OLD, "test-a", &mac(), |r| r["status"] = "queued".into())
+        .await;
+    let mut turn = tester.jobs.enter(OLD);
+    turn.acquire(&Cancel::default()).await.unwrap();
+    tester
+        .jobs
+        .lane
+        .set_step_figures(json!({"step_pool_gib":1}))
+        .unwrap();
+    let result = tester
+        .jobs
+        .begin(h.as_ref(), OLD, Some(&mut turn), 2 * GIB)
+        .await;
+    assert!(result.unwrap_err().is::<BudgetChanged>());
+    drop(turn);
+    assert_eq!(
+        get(h.as_ref(), OLD).await.unwrap().value["status"],
+        "queued"
+    );
 }

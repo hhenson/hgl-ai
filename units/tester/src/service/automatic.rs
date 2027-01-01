@@ -138,7 +138,11 @@ impl Worker {
             return Ok(());
         }
         let order = if !placed && h.host().is_some() {
-            let required = self.lane.required_step_budget(h, &r, b).await;
+            let required = self
+                .lane
+                .required_step_budget(h, &r, b)
+                .await
+                .unwrap_or_default();
             let order = self.run_order(h, &r, required, None).await;
             if !order.is_empty() && !order.contains(&self.lane.cfg.host) {
                 return Ok(());

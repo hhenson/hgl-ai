@@ -770,6 +770,10 @@ pub struct Worker {
     // fences the hub passed to an unskip handler as soon as it returns.
     serving: Arc<Mutex<Option<Bus>>>,
 }
+#[derive(Debug, thiserror::Error)]
+#[error("step budget changed before dispatch")]
+struct BudgetChanged;
+
 /// `r` ends with no result. Its rows are the last ones stated, and nothing runs now.
 fn not_run(r: &mut Value, reason: &str, cause: Option<&str>) {
     r["status"] = "not-run".into();
@@ -1441,7 +1445,7 @@ impl Worker {
             () = cancelled(cancel) => bail!("ended"),
             permit = self.ending.get(id.into()).acquire_owned() => drop(permit?),
         }
-        let mut d = tokio::select! {
+        let d = tokio::select! {
             biased;
             () = cancelled(cancel) => bail!("ended"),
             read = retry_unreachable(h.as_ref(), id, || get(h.as_ref(), id)) => read?,
@@ -1495,37 +1499,38 @@ impl Worker {
             "build leaves out other steps than its event says"
         );
         let ready = plan::placed_ready(r, &b);
-        let budget = async {
-            let required = self.lane.required_step_budget(h.as_ref(), r, &b).await;
-            self.wait_for_budget(
-                h.as_ref(),
-                r,
-                required,
-                !ready && !kept::handed(h.as_ref(), r).await?,
-            )
-            .await
+        let required = self.lane.required_step_budget(h.as_ref(), r, &b).await?;
+        // Moving a placed pack requires budget-aware builder recovery (hgl-ai#7794).
+        let (refused, excluded) = if ready {
+            (0, None)
+        } else {
+            self.retry_budget(h.as_ref(), r).await?
         };
-        let fits = tokio::select! {
-            biased;
-            () = cancelled(cancel) => bail!("ended"),
-            fits = budget => fits?,
+        let required = required.max(refused);
+        let excluded = excluded.as_deref();
+        let budget = || async {
+            tokio::select! {
+                biased;
+                () = cancelled(cancel) => bail!("ended"),
+                fits = self.wait_for_budget(h.as_ref(), r, required, excluded, ready) => fits,
+            }
         };
-        if !fits {
+        if !budget().await? {
             return Ok(());
         }
-        if r["kind"] == "release" && r["purpose"] != "nightly" {
+        let admitted = if r["kind"] == "release" && r["purpose"] != "nightly" {
             let name = crate::admit::identity(r, &b)?;
-            d = advance(h.as_ref(), id, self.claim(), |r| {
+            let admitted = advance(h.as_ref(), id, self.claim(), |r| {
                 r["fingerprint"] = name.clone().into();
             })
             .await?;
             if let Some((leader, how)) =
-                admission::admit(self, h.as_ref(), &d.value, &name, cancel).await?
+                admission::admit(self, h.as_ref(), &admitted.value, &name, cancel).await?
             {
-                replaced::check(h.as_ref(), &d.value, &b).await?;
+                replaced::check(h.as_ref(), &admitted.value, &b).await?;
                 // Only the answer starts it: until then it waited for the leader.
                 begun.store(true, Ordering::Relaxed);
-                let Some(d) = self.begin(h.as_ref(), id, None).await? else {
+                let Some(d) = self.begin(h.as_ref(), id, None, 0).await? else {
                     return Ok(());
                 };
                 let own: Summary = serde_json::from_value(d.value)?;
@@ -1533,21 +1538,34 @@ impl Worker {
                 self.finish_job(h, id, Ok(answer)).await;
                 return Ok(());
             }
-        }
-        let r = &d.value;
+            Some(admitted)
+        } else {
+            None
+        };
+        let r = &admitted.as_ref().unwrap_or(&d).value;
         let repo = r["repo"].as_str().unwrap_or_default();
-        let mut turn = self.enter_run(id, repo, crate::lane::landing(r));
         let follow = admission::follow_gate(self, h.as_ref(), id, r);
         line::beside(
             async {
-                self.wait_for_place(h.as_ref(), r, &b, &turn, cancel)
-                    .await?;
-                // The newer build can be known before its event has ended this run.
-                replaced::check(h.as_ref(), r, &b).await?;
-                ensure!(!cancel.is_cancelled(), "ended");
-                begun.store(true, Ordering::Relaxed);
-                let Some(d) = self.begin(h.as_ref(), id, Some(&mut turn)).await? else {
-                    return Ok(());
+                let (d, _turn) = loop {
+                    let mut turn = self.enter_run(id, repo, crate::lane::landing(r));
+                    self.wait_for_place(h.as_ref(), r, &b, &turn, cancel)
+                        .await?;
+                    replaced::check(h.as_ref(), r, &b).await?;
+                    ensure!(!cancel.is_cancelled(), "ended");
+                    begun.store(true, Ordering::Relaxed);
+                    match self.begin(h.as_ref(), id, Some(&mut turn), required).await {
+                        Ok(Some(d)) => break (d, turn),
+                        Ok(None) => return Ok(()),
+                        Err(e) if e.is::<BudgetChanged>() => {
+                            begun.store(false, Ordering::Relaxed);
+                            drop(turn);
+                            if !budget().await? {
+                                return Ok(());
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
                 };
                 let r = &d.value;
                 let lane = self.lane.clone();
@@ -1818,6 +1836,7 @@ impl Worker {
         h: &dyn Hub,
         id: &str,
         turn: Option<&mut line::Turn>,
+        required: u64,
     ) -> Result<Option<Doc>> {
         // The start is written at a revision that a closure from now on changes first.
         let row = get(h, id).await?.value;
@@ -1833,6 +1852,14 @@ impl Worker {
             ensure!(!waits || r["closed"] != true, "ended");
             started = waits && !*self.quiet.borrow();
             if started {
+                if self
+                    .lane
+                    .step_budget()
+                    .is_some_and(|bytes| bytes < required)
+                {
+                    started = false;
+                    return Err(BudgetChanged.into());
+                }
                 line::clear(r);
                 r["status"] = "running".into();
                 r["starting"] = true.into();

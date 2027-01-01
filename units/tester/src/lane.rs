@@ -605,6 +605,22 @@ fn check_listed(r: &Value, b: &Value, names: &[String], path: &Path, any_case: b
     Ok(driver::check_names(&recipe, platform, &opts)?)
 }
 
+fn selection_options(r: &Value, b: &Value, only: Option<Vec<String>>) -> Result<driver::Options> {
+    Ok(driver::Options {
+        arch: b["arch"].as_str().map(str::to_owned),
+        release: r["kind"] == "release",
+        ready: r["purpose"] == "ready",
+        train: r["purpose"] == "gate",
+        only,
+        plan: crate::plan::test_plan(r, b)
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?,
+        trigger: trigger(r)?,
+        ..Default::default()
+    })
+}
+
 pub(crate) fn trigger(r: &Value) -> Result<driver::Trigger> {
     let asked = r.get("worktree_trigger").cloned();
     Ok(asked
@@ -1118,44 +1134,33 @@ impl Lane {
         Ok(self.read_recipe(h, b).await?.0)
     }
     /// Explicit memory needed by the steps selected for this run.
-    pub(crate) async fn required_step_budget(&self, h: &dyn Hub, r: &Value, b: &Value) -> u64 {
-        // A missing recipe or invalid selection is diagnosed by preparation.
-        if !b["steps"].as_array().into_iter().flatten().any(|row| {
-            row["status"] == "pass"
-                && row["artifacts"]
-                    .as_array()
-                    .is_some_and(|paths| paths.iter().any(|p| p == TESTS))
-        }) {
-            return 0;
+    pub(crate) async fn required_step_budget(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        b: &Value,
+    ) -> Result<u64> {
+        let paths = inventory(b)?;
+        if !paths.contains(&TESTS) {
+            return Ok(0);
         }
-        async {
-            let recipe = self.recipe(h, b).await?;
-            let platform = field(b, "platform")?.parse()?;
-            let opts = driver::Options {
-                arch: b["arch"].as_str().map(str::to_owned),
-                release: r["kind"] == "release",
-                ready: r["purpose"] == "ready",
-                train: r["purpose"] == "gate",
-                only: crate::plan::selectors(r)?,
-                plan: crate::plan::test_plan(r, b)
-                    .cloned()
-                    .map(serde_json::from_value)
-                    .transpose()?,
-                trigger: trigger(r)?,
-                ..Default::default()
-            };
-            Ok::<_, anyhow::Error>(
-                driver::plan(&recipe, platform, &opts)?
-                    .rows
-                    .into_iter()
-                    .filter(|(step, row)| step.memcap_gb.is_some() && !row.is_skipped())
-                    .map(|(step, _)| step.memcap_bytes())
-                    .max()
-                    .unwrap_or(0),
-            )
+        let mut recipe = self.recipe(h, b).await?;
+        let only = crate::plan::selectors(r)?;
+        if let Some(names) = &only {
+            add_packed(&mut recipe, names, |file| {
+                paths.contains(&format!("artifacts/pack/tests/{file}").as_str())
+            })?;
         }
-        .await
-        .unwrap_or(0)
+        let opts = selection_options(r, b, only)?;
+        Ok(
+            driver::plan(&recipe, field(b, "platform")?.parse()?, &opts)?
+                .rows
+                .into_iter()
+                .filter(|(step, row)| step.memcap_gb.is_some() && !row.is_skipped())
+                .map(|(step, _)| step.memcap_bytes())
+                .max()
+                .unwrap_or(0),
+        )
     }
 
     /// The `recipe_rev` that a run of the build `b` will have.
@@ -1697,16 +1702,7 @@ impl Lane {
                 .map(|h| h.build().for_gate(landing(r))),
             serial_processors: self.admission.is_none().then_some(self.followed.processors),
             measured_as: peaks::scope(r),
-            release: r["kind"] == "release",
-            ready: r["purpose"] == "ready",
-            train: r["purpose"] == "gate",
             times,
-            only,
-            plan: crate::plan::test_plan(r, b)
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()?,
-            trigger: trigger(r)?,
             keep_going: r["kind"] == "release"
                 || r["asked"]["request"]["body"]["keep_going"] == true,
             after_failure,
@@ -1718,7 +1714,7 @@ impl Lane {
             run: field(r, "id")?.to_owned(),
             failed: figures.failed,
             log_dir: dir,
-            ..Default::default()
+            ..selection_options(r, b, only)?
         };
         crate::plan::check_pack(r, b, &recipe, digest(text.as_bytes()), &opts)?;
         #[cfg(unix)]

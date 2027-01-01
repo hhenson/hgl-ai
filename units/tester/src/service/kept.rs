@@ -70,7 +70,15 @@ impl Worker {
         self.lane.check_build(&d.name, b)?;
         let id = field(&b["gate"], "run")?;
         crate::build::check_build_id(id)?;
-        if let Some(existing) = self.existing_or_peer_claim(h, &key(id), b).await? {
+        let about = serde_json::from_value(b["gate"]["request"]["env"]["about"].clone())?;
+        let candidate = self.admitted_run(h, b, &about)?;
+        let required = self
+            .lane
+            .required_step_budget(h, &candidate, b)
+            .await
+            .unwrap_or_default();
+        let order = self.run_order(h, b, required, None).await;
+        if let Some(existing) = self.claim_in_order(h, &key(id), &order).await? {
             if self.owns(&existing.value)
                 && existing.value["status"] == "not-run"
                 && existing.value["published"] != true
@@ -93,6 +101,9 @@ impl Worker {
             }
             return Ok(());
         }
+        if required != 0 && !order.is_empty() && !order.contains(&self.lane.cfg.host) {
+            return Ok(());
+        }
         self.check_lineage(h, b).await?;
         let event_id = field(&b["gate"], "event")?;
         let event = retry_unreachable(h, id, || async {
@@ -107,8 +118,7 @@ impl Worker {
         let Some(event) = event else {
             // Create the terminal record in one write. Even a restart between
             // this claim and publication must never see runnable work.
-            let about = serde_json::from_value(b["gate"]["request"]["env"]["about"].clone())?;
-            let mut r = self.admitted_run(h, b, &about)?;
+            let mut r = candidate;
             not_run(&mut r, "compiled event is no longer available", None);
             r["ended_at"] = utc_stamp(h.clock().now()).into();
             Self::check_submission(&r)?;

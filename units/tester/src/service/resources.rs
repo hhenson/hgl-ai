@@ -1203,7 +1203,7 @@ mod tests {
             h.doc_create(&key(id), row.clone()).await.unwrap();
             let read = site.memory.gate(&format!("get:{}", key(id)));
             // A leader has answered. The follower enters begin without a place.
-            let begin = w.begin(h, id, None);
+            let begin = w.begin(h, id, None, 0);
             tokio::pin!(begin);
             tokio::select! {
                 () = read.reached() => {}
@@ -1435,7 +1435,7 @@ mod tests {
         turn.acquire(&Cancel::default()).await.unwrap();
         let gate = site.memory.gate(&format!("wrote:{}", key(id)));
         {
-            let begin = w.begin(cut.as_ref(), id, Some(&mut turn));
+            let begin = w.begin(cut.as_ref(), id, Some(&mut turn), 0);
             tokio::pin!(begin);
             tokio::select! {
                 _ = gate.reached() => {}
