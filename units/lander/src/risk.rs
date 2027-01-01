@@ -12,7 +12,7 @@ use crate::{
     tier::{LabelHistory, Labels, Seen, has_label},
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{About, Answer, Draft, Hub, Message, Reply, Revision, State, Time, hub};
+use hgl_ai_kit::{About, Answer, Doc, Draft, Hub, Message, Reply, Revision, State, Time, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -237,9 +237,8 @@ pub(crate) async fn labels(
     read: &Read<'_>,
     proof: Option<&Proof>,
 ) -> Result<(At, Labels)> {
-    let key = key(t.repo, t.pr)?;
-    let doc = hub.doc_get(&key).await?;
-    let doc = doc.context("the forge has no risk evidence for the pull request")?;
+    let doc = document(hub, t.repo, t.pr).await?;
+    let doc = doc.context(NONE)?;
     if let Some(proof) = proof {
         let refresh = &doc.value["read"]["refresh"];
         ensure!(
@@ -251,10 +250,26 @@ pub(crate) async fn labels(
             "the risk evidence is not of this refresh"
         );
     }
+    labels_of(doc, t, full, read)
+}
+
+pub(crate) const NONE: &str = "the forge has no risk evidence for the pull request";
+
+pub(crate) async fn document(hub: &dyn Hub, repo: &str, pr: u64) -> Result<Option<Doc>> {
+    Ok(hub.doc_get(&key(repo, pr)?).await?)
+}
+
+/// The labels by this one read of the document.
+pub(crate) fn labels_of(
+    doc: Doc,
+    t: Target<'_>,
+    full: &str,
+    read: &Read<'_>,
+) -> Result<(At, Labels)> {
     let labels = judge(&doc.value, t, full, read)?;
     let at = At {
         gap: gap(&doc.value),
-        key,
+        key: key(t.repo, t.pr)?,
         revision: doc.revision,
         issues: within(&doc.value["read"], full, t.pr).collect(),
         others: others(&doc.value["read"], full)?,

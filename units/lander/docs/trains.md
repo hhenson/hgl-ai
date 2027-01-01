@@ -62,12 +62,15 @@ a later look can ask about the open pull request.
 #### A member that changes (#7897)
 
 - **Before the group is saved** and its first build is asked for, the lander reads each
-  member once more: its head on the forge, whether it is open, and its hold labels. One that
-  changed is left out, and line 9 says why. Those behind it are judged again on the shorter
-  prefix, without a new question to the receiver, and the rest forms the group in the same
-  pass. That takes time too, so the group is read again until nothing changed. While Forge
-  reads the labels again, the last label event counts. If nobody is left, the next look
-  follows at once.
+  member once more: its head on the forge, whether it is open, and its hold labels. It reads
+  the events since the look from EVT itself, as its own index can be behind, and the risk
+  document of each. One that changed is left out, and line 9 says why. So is one whose labels
+  are not known just now, as while Forge reads them again. Under landing rules such a member
+  takes along all that depend on it, as in the look.
+- Those behind it are judged again on the shorter prefix, without a new question to the
+  receiver, and the rest forms the group in the same pass. That takes time too, so the group
+  is read again until nothing changed. If nobody is left, each is told why, and the next look
+  follows once the lander has the news.
 - **A new head, or a close, while the group builds** ends the group: it cannot land any
   more. Its builds and tests that still run are stopped, and the rest gets a new gate.
 - **A hold while the group builds** stops no build, as the label can go again. If it goes

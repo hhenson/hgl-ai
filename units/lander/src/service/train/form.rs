@@ -85,44 +85,11 @@ impl Lander {
         ordered.sort_by_key(|(ask, _)| places.get(&ask.request).copied().unwrap_or(usize::MAX));
         reviews.retain(|id| asks.iter().any(|(a, _)| a.request == id));
         let mut queued: Vec<_> = ordered.iter().map(|(ask, _)| ask).collect();
-        let expand = async |lane: &mut Lane,
-                            reviews: &mut crate::journal::ReviewWait,
-                            queued: &[&LandAsk]| {
-            let ws = &lane.remotes.as_ref().context("no Git remotes")?.ws;
-            let repo = &lane.repo;
-            let renew = async || self.keep_lease(repo, r, s).await;
-            let mut scan = review::Scan::new(&mut lane.review_ancestry, queued);
-            let failures = scan
-                .paths(&mut lane.merges, &renew, async |merge: &Merges| {
-                    use crate::evidence::carry;
-                    let (_, mut paths) = carry::comparison(ws, &merge.main, &merge.head).await?;
-                    paths.extend(carry::files(ws, &merge.main, &merge.tree, false).await?);
-                    Ok(paths)
-                })
-                .await?;
-            reviews
-                .extend(
-                    queued,
-                    &order,
-                    &lane.gates,
-                    &mut scan,
-                    renew,
-                    async |a, b, known| {
-                        if known {
-                            ws.known_ancestor(a, b).await
-                        } else {
-                            ws.is_ancestor(a, b).await
-                        }
-                    },
-                )
-                .await?;
-            Ok::<_, anyhow::Error>(failures)
-        };
         let mut path_failures = if reviews.excluded.is_empty() {
             lane.review_ancestry.clear();
             BTreeMap::new()
         } else {
-            expand(lane, &mut reviews, &queued).await?
+            Box::pin(self.extend_reviews(lane, r, s, &order, &mut reviews, &queued)).await?
         };
         let mut removed = BTreeSet::new();
         let mut finish = async |lane: &mut Lane,
@@ -263,7 +230,9 @@ impl Lander {
             // No gate starts a review timer here. Exclude a waiting root
             // immediately, together with every ask that could carry it.
             if waiting && reviews.hold_before_gate(&ask.request) {
-                path_failures = expand(lane, &mut reviews, &queued).await?;
+                path_failures =
+                    Box::pin(self.extend_reviews(lane, r, s, &order, &mut reviews, &queued))
+                        .await?;
                 // Admission order can differ from ancestry. Re-form before
                 // sending any work if the closure reaches an earlier member.
                 if ready
@@ -287,7 +256,7 @@ impl Lander {
                 let why = if let Some(reason) = reviews.risk_reason(&ask.request) {
                     reason
                 } else if lane.flow_destination {
-                    "waiting for landing proofs on this change or a predecessor"
+                    review::PREDECESSOR
                 } else {
                     "waiting for review after the green train timed out"
                 };
@@ -536,17 +505,32 @@ impl Lander {
                 .as_ref()
                 .is_none_or(|g| g.members[..] != ready[..candidates.len()]);
         if unsaved {
+            let grouped: Vec<_> = candidates.iter().map(|c| &c.ask.request).collect();
             let group = recheck::Group {
                 ready: &mut ready,
                 plans: &mut plans,
                 candidates: &mut candidates,
                 statuses: &mut statuses,
+                reviews: &mut reviews,
+                order: &order,
+                queued: &queued,
             };
-            if self.recheck_group(lane, r, s, group).await? {
+            if let Some(news) = self.recheck_group(lane, r, s, group).await? {
                 // These were planned on a tip that is gone.
                 following.clear();
                 if candidates.is_empty() {
-                    lane.train.as_mut().expect("preview").again = true;
+                    // The next look can say less: why each one left is told here.
+                    for (ask, place, judged) in &statuses {
+                        if grouped.contains(&&ask.request) {
+                            let body = judged.status(ask, *place)?;
+                            self.tell(ask, &body).await?;
+                            lane.told.insert(ask.request.clone(), body);
+                        }
+                    }
+                    // Where the intake is behind that news, it wakes the lane once it has it.
+                    // A look before that would find the same group.
+                    lane.train.as_mut().expect("preview").again =
+                        self.history.lock().await.through() >= news;
                     return Ok(());
                 }
             }

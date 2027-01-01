@@ -1,8 +1,15 @@
 //! A look over the queue can take minutes. Right before a group is saved, read the head, the
 //! hold and the open state of each member once more (#7897). One that changed is left out, and
-//! only those behind it are judged again, on the evidence of this read.
+//! only those behind it are judged again.
+//!
+//! The read is short: one question to the forge for all heads, what EVT has past the look,
+//! once for all, and the risk document of each. A member without news whose document has the
+//! revision of the look is as it was judged.
 use super::*;
-use crate::{journal::require_unheld, tier};
+use crate::{
+    journal::{ReviewWait, require_unheld},
+    tier,
+};
 
 /// The group that the look chose. `ready` goes on with the admissions behind it.
 pub(super) struct Group<'g, 'a> {
@@ -10,14 +17,31 @@ pub(super) struct Group<'g, 'a> {
     pub(super) plans: &'g mut Vec<Tip>,
     pub(super) candidates: &'g mut Vec<Candidate<'a>>,
     pub(super) statuses: &'g mut Vec<(&'a LandAsk, (usize, usize), Judged)>,
+    /// Who waits for the proofs of whom, as in the look.
+    pub(super) reviews: &'g mut ReviewWait,
+    pub(super) order: &'g [Admission],
+    pub(super) queued: &'g [&'a LandAsk],
+}
+
+/// What EVT has past the look, each place read once.
+#[derive(Default)]
+struct Tail {
+    through: Option<u64>,
+    events: Vec<Message>,
 }
 
 /// One member as the short read found it.
+#[derive(Default)]
 struct Reread {
-    view: View,
-    task: Option<u64>,
+    /// The view with its news, where there is any.
+    view: Option<View>,
     left: bool,
+    /// The risk document gives no labels now.
+    unknown: bool,
 }
+
+/// Why a member leaves, and the line that says so.
+type Why = (usize, anyhow::Error);
 
 impl Group<'_, '_> {
     fn judged(&mut self, ask: &LandAsk) -> Result<&mut Judged> {
@@ -28,8 +52,9 @@ impl Group<'_, '_> {
 }
 
 impl Lander {
-    /// `true`: the group is another one now, and can be empty. It is read again after each
-    /// change, as judging takes its time too. Each turn takes a member away, so this ends.
+    /// `None`: nothing changed. Else the group is another one now, and can be empty. The place
+    /// is that of the last news of a member that left, 0 without any. It is read again after
+    /// each change, as judging takes its time too. Each turn takes a member away, so this ends.
     /// The future is made here, as a debug build would keep room for it in the deep stack
     /// of the forming.
     #[inline(never)]
@@ -39,7 +64,7 @@ impl Lander {
         r: &'f Repo,
         s: &'f Settings,
         group: Group<'f, 'a>,
-    ) -> futures::future::LocalBoxFuture<'f, Result<bool>> {
+    ) -> futures::future::LocalBoxFuture<'f, Result<Option<u64>>> {
         Box::pin(self.recheck_all(lane, r, s, group))
     }
 
@@ -49,28 +74,46 @@ impl Lander {
         r: &Repo,
         s: &Settings,
         mut group: Group<'_, '_>,
-    ) -> Result<bool> {
-        let mut changed = false;
+    ) -> Result<Option<u64>> {
+        let mut changed = None;
+        let mut tail = Tail::default();
         loop {
             self.keep_lease(&lane.repo, r, s).await?;
-            let found = self.reread(lane, s, &mut group).await?;
-            ensure!(!lane.unread, "train waits for the remaining merge events");
-            let Some(first) = found.iter().position(|member| member.left) else {
+            let mut found = self.reread(lane, r, s, &mut group, &mut tail).await?;
+            if !found.iter().any(|member| member.left) {
                 return Ok(changed);
-            };
-            changed = true;
-            let behind = group.ready.split_off(group.candidates.len());
-            let tail = group.candidates.split_off(first);
+            }
+            let news = found.iter().filter(|member| member.left);
+            let news = news.filter_map(|m| m.view.as_ref()?.events.last());
+            let news = news.map(|m| m.place.seq).max();
+            changed = changed.max(Some(news.unwrap_or(0)));
+            let mut failures = self
+                .exclude_unknown(lane, r, s, &mut group, &mut found)
+                .await?;
+            let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
+            Box::pin(read).await?;
+            lane.unread |= !lane.mains.whole();
+            ensure!(!lane.unread, "train waits for the remaining merge events");
+
+            let first = found.iter().position(|member| member.left);
+            let first = first.expect("a member left");
+            let mut behind = group.ready.split_off(group.candidates.len());
+            behind.retain(|m| !group.reviews.excluded.contains_key(&m.request));
+            let members = group.candidates.split_off(first);
             group.ready.truncate(first);
             group.plans.truncate(first);
             lane.train.as_mut().expect("preview").cut(first);
             let mut out = Vec::new();
-            for (member, found) in tail.into_iter().zip(found.into_iter().skip(first)) {
+            for (mut member, found) in members.into_iter().zip(found.into_iter().skip(first)) {
                 let ask = member.ask;
                 self.keep_lease(&lane.repo, r, s).await?;
+                if let Some(view) = found.view {
+                    member.view = view;
+                }
+                let failure = failures.remove(&ask.request);
                 let stays = !found.left
                     && !self.carries(lane, &mut group, ask, &out).await?
-                    && self.readmit(lane, s, &mut group, member, found).await?;
+                    && self.readmit(lane, s, &mut group, member, failure).await?;
                 if !stays {
                     out.push(ask);
                 }
@@ -79,12 +122,34 @@ impl Lander {
         }
     }
 
-    /// One question to the forge for all heads. The rest is on the hub.
+    /// Read on to the end of EVT, without the index that the intake keeps: that can be behind.
+    async fn read_tail(
+        &self,
+        lane: &Lane,
+        r: &Repo,
+        s: &Settings,
+        group: &Group<'_, '_>,
+        tail: &mut Tail,
+    ) -> Result<()> {
+        let place = self.newest().await?;
+        let looked = group.candidates.iter().map(|c| c.view.through).min();
+        let from = tail.through.or(looked).unwrap_or(place);
+        ensure!(place >= from, "train event history moved back");
+        for seq in from + 1..=place {
+            self.keep_lease(&lane.repo, r, s).await?;
+            tail.events.push(self.attempt_event(seq).await?);
+        }
+        tail.through = Some(place);
+        Ok(())
+    }
+
     async fn reread(
         &self,
-        lane: &mut Lane,
+        lane: &Lane,
+        r: &Repo,
         s: &Settings,
         group: &mut Group<'_, '_>,
+        tail: &mut Tail,
     ) -> Result<Vec<Reread>> {
         let heads: BTreeMap<_, _> = {
             let remote = lane.remotes.as_ref().context("no Git remotes")?;
@@ -97,68 +162,102 @@ impl Lander {
             let found = remote.ws.remote_refs_of(&remote.forge, &names).await?;
             found.into_iter().collect()
         };
-        let members: Vec<_> = group
-            .candidates
-            .iter()
-            .map(|c| (c.ask, c.answered.moved.is_some()))
-            .collect();
+        self.read_tail(lane, r, s, group, tail).await?;
         let mut all = Vec::new();
-        for (ask, timed) in members {
-            let full = s.full(&ask.repo);
-            let (issues, _) = risk::issues(self.hub.as_ref(), &ask.repo, &full, ask.pr).await?;
-            let (view, task) = self.read_change(lane, s, ask, issues, timed).await?;
-            let judged = group.judged(ask)?;
-            let head = heads.get(&pull_ref(ask.pr)).map(String::as_str);
-            let why = match at_head(ask, head).err().or_else(|| over(ask, &view, task)) {
-                Some(why) => Some((1, why)),
-                None if judged.standing.heeds(7) => {
-                    self.held(ask, &full, &view).await.map(|why| (7, why))
-                }
-                None => None,
+        for i in 0..group.candidates.len() {
+            let ask = group.candidates[i].ask;
+            let standing = &group.judged(ask)?.standing;
+            let (risk_at, heeds) = (standing.risk_at, standing.heeds(7));
+            let looked = &group.candidates[i].view;
+            let mut found = Reread {
+                view: looked.with_news(&tail.events),
+                ..Default::default()
             };
-            let left = why.is_some();
+            let head = heads.get(&pull_ref(ask.pr)).map(String::as_str);
+            let mut why = at_head(ask, head).err().map(|e| (1, e));
+            if why.is_none()
+                && let Some(view) = &found.view
+            {
+                let pull =
+                    crate::history::task_through(&view.events, &ask.repo, ask.pr, view.through);
+                why = over(ask, view, pull.visit_task()).map(|e| (1, e));
+            }
+            if why.is_none() {
+                // No answer of the hub is no evidence: the look fails then.
+                let doc = risk::document(self.hub.as_ref(), &ask.repo, ask.pr).await?;
+                let same = doc.as_ref().is_some_and(|d| Some(d.revision) == risk_at);
+                if found.view.is_some() || !same {
+                    let view = found.view.as_ref().unwrap_or(looked);
+                    match current_labels(ask, &s.full(&ask.repo), view, doc) {
+                        Ok(labels) => why = self.held(ask, &labels).filter(|_| heeds),
+                        // Nothing shows that it is not held, as in the look.
+                        Err(e) => {
+                            let told = told_labels(&view.events, &ask.repo, ask.pr);
+                            let held = told.and_then(|labels| self.held(ask, &labels));
+                            why = held.filter(|_| heeds).or(Some((1, e)));
+                            found.unknown = true;
+                        }
+                    }
+                }
+            }
             if let Some((item, why)) = why {
                 tracing::info!(repo = %ask.repo, pr = ask.pr, %why, "left out of the train");
                 let line = format!("left out of the train that formed just now: {why}");
-                judged.standing.replace(item, why);
-                judged.standing.replace(9, on(9, line));
+                let standing = &mut group.judged(ask)?.standing;
+                standing.replace(item, why);
+                standing.replace(9, on(9, line));
+                found.left = true;
             }
-            all.push(Reread { view, task, left });
+            all.push(found);
         }
         Ok(all)
     }
 
-    /// Why a label holds it now. While the forge reads the risk again its document gives no
-    /// labels. Then the last event that names them counts, and without one nothing is new.
-    async fn held(&self, ask: &LandAsk, full: &str, view: &View) -> Option<anyhow::Error> {
+    fn held(&self, ask: &LandAsk, labels: &[String]) -> Option<Why> {
         let holds = self.settings.for_repo(&ask.repo).hold_labels;
-        if holds.is_empty() {
-            return None;
+        require_unheld(labels, &holds).err().map(|why| (7, why))
+    }
+
+    /// Under landing rules a change without readable risk evidence keeps out all that depend
+    /// on it: by the head, by a path or by an earlier gate. The same rule as in the look, so
+    /// that the next one finds the same group.
+    async fn exclude_unknown(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        group: &mut Group<'_, '_>,
+        found: &mut [Reread],
+    ) -> Result<BTreeMap<String, (String, anyhow::Error)>> {
+        if !lane.flow_destination || !found.iter().any(|member| member.unknown) {
+            return Ok(BTreeMap::new());
         }
-        let target = Target {
-            repo: &ask.repo,
-            issue: ask.task(),
-            pr: ask.pr,
-            head: &ask.head,
-            main: "",
-        };
-        let document = async {
-            let originals =
-                complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
-            let (seen, _) = tier::bound(target, &originals)?;
-            let read = risk::Read {
-                events: &view.events,
-                issues: &view.issues,
-                seen: &seen,
-            };
-            let (_, labels) = risk::labels(self.hub.as_ref(), target, full, &read, None).await?;
-            anyhow::Ok(labels.pr.current)
-        };
-        let labels = match document.await {
-            Ok(labels) => labels,
-            Err(_) => told_labels(&view.events, &ask.repo, ask.pr)?,
-        };
-        require_unheld(&labels, &holds).err()
+        for (c, member) in group.candidates.iter().zip(&*found) {
+            if member.unknown {
+                group.reviews.hold_before_gate(&c.ask.request);
+            }
+        }
+        let wait = &mut *group.reviews;
+        let failures = self
+            .extend_reviews(lane, r, s, group.order, wait, group.queued)
+            .await?;
+        // These have their reason already.
+        let mut told = BTreeSet::new();
+        for (c, member) in group.candidates.iter().zip(found) {
+            if member.left {
+                told.insert(c.ask.request.as_str());
+            }
+            member.left |= group.reviews.excluded.contains_key(&c.ask.request);
+        }
+        for (ask, _, judged) in &mut *group.statuses {
+            if group.ready.iter().any(|m| m.request == ask.request)
+                && group.reviews.excluded.contains_key(&ask.request)
+                && !told.contains(ask.request.as_str())
+            {
+                judged.standing.replace(9, on(9, review::PREDECESSOR));
+            }
+        }
+        Ok(failures)
     }
 
     /// Whether its head brings along one that is out. Under landing rules that one's own
@@ -192,11 +291,18 @@ impl Lander {
         s: &Settings,
         group: &mut Group<'_, 'a>,
         member: Candidate<'a>,
-        Reread { view, task, .. }: Reread,
+        path_failure: Option<(String, anyhow::Error)>,
     ) -> Result<bool> {
-        let Candidate { ask, answered, .. } = member;
+        let Candidate {
+            ask,
+            answered,
+            view,
+            ..
+        } = member;
+        let pull = crate::history::task_through(&view.events, &ask.repo, ask.pr, view.through);
+        let seen = (&view, pull.visit_task());
         let mut judged =
-            Box::pin(self.judge(lane, s, ask, Ok(&answered), (&view, task), None)).await?;
+            Box::pin(self.judge(lane, s, ask, Ok(&answered), seen, path_failure)).await?;
         judged.batch = Some(lane.batch);
         judged.standing.word = lane.words.get(&ask.request).cloned();
         let flow = judged.standing.flow.clone().filter(|f| f.mark.is_some());
@@ -244,6 +350,31 @@ impl Train {
         self.paths.truncate(first);
         self.member_paths.truncate(first);
     }
+}
+
+/// The labels of the pull request by this read of its risk document, if that is current.
+fn current_labels(
+    ask: &LandAsk,
+    full: &str,
+    view: &View,
+    doc: Option<hgl_ai_kit::Doc>,
+) -> Result<Vec<String>> {
+    let target = Target {
+        repo: &ask.repo,
+        issue: ask.task(),
+        pr: ask.pr,
+        head: &ask.head,
+        main: "",
+    };
+    let originals = complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
+    let (seen, _) = tier::bound(target, &originals)?;
+    let read = risk::Read {
+        events: &view.events,
+        issues: &view.issues,
+        seen: &seen,
+    };
+    let (_, labels) = risk::labels_of(doc.context(risk::NONE)?, target, full, &read)?;
+    Ok(labels.pr.current)
 }
 
 /// The labels in the last event of the forge that gives all of this pull request.

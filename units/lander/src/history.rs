@@ -1482,6 +1482,7 @@ async fn write(
 /// One change's facts and every other place read and passed. A missing place
 /// is in neither, so the judge refuses the history as incomplete, except where
 /// [History::view_past] proves that it holds nothing about the change.
+#[derive(Clone)]
 pub struct View {
     repo: String,
     issue: u64,
@@ -1537,15 +1538,36 @@ impl View {
                 .read_at(&Place::new(hub::EVENTS, seq))
                 .await?
                 .with_context(|| format!("unreadable EVT {seq}"))?;
-            if self.concerns(&m) {
-                news = true;
-                self.events.push(m);
-            } else {
-                self.passed.push(seq..=seq);
-            }
-            self.through = seq;
+            news |= self.add(&m);
         }
         Ok(news)
+    }
+
+    /// Take the event of the next place. `true`: it is about this change.
+    fn add(&mut self, m: &Message) -> bool {
+        let seq = m.place.seq;
+        let news = self.concerns(m);
+        if news {
+            self.events.push(m.clone());
+        } else {
+            self.passed.push(seq..=seq);
+        }
+        self.through = seq;
+        news
+    }
+
+    /// This view with what `tail` has past it, where any of that is about the change. `tail`
+    /// leaves out no place from the end of this view on.
+    pub(crate) fn with_news(&self, tail: &[Message]) -> Option<Self> {
+        let later = || tail.iter().filter(|m| m.place.seq > self.through);
+        if !later().any(|m| self.concerns(m)) {
+            return None;
+        }
+        let mut view = self.clone();
+        for m in later() {
+            view.add(m);
+        }
+        Some(view)
     }
 }
 

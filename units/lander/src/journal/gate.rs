@@ -604,6 +604,7 @@ impl Gate<'_> {
         let risk = risk::labels(hub, target, self.full_repo, &read, proof).await;
         let risk = st.take(1, risk);
         st.risk_complete = risk.as_ref().is_some_and(|(at, _)| at.complete());
+        st.risk_at = risk.as_ref().map(|(at, _)| at.revision);
         let holds = (self.hold_labels)();
 
         let names = risk.as_ref().map(|(_, labels)| &labels.issue.current[..]);
