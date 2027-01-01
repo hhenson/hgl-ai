@@ -8,7 +8,7 @@ const THREAD: &str = "doc.state.thread.demo.17";
 const TIMELINE: &str = "doc.state.timeline.demo.20";
 
 /// Two of these fill a part of the thread.
-fn comment(id: u64) -> Value {
+pub(super) fn comment(id: u64) -> Value {
     let mut v = example("evt.forge.comment.v1", "created-with-text");
     v["env"]["id"] = json!(format!("comment-{id}"));
     v["body"]["comment"] = json!(id);
@@ -17,7 +17,7 @@ fn comment(id: u64) -> Value {
 }
 
 /// One of these fills a part of the timeline, whose row copies the note's kind.
-fn dropped_note(n: u64) -> Value {
+pub(super) fn dropped_note(n: u64) -> Value {
     let mut v = example("evt.bridge.note.v1", "ended-drop-cleared");
     v["body"]["note"] = json!(format!("note-{n}"));
     v["body"]["kind"] = json!(format!("note.{}", "k".repeat(400_000)));

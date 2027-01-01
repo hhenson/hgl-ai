@@ -95,20 +95,20 @@ async fn weigh(lane: &Arc<Lane>) {
     }
 }
 
-/// Keep the weight of the steps' slice as the host file has it, also while long steps run
+/// Keep the weight of the steps' slice at the effective value, also while long steps run
 /// and nothing else reads the file. A failed try is made again.
 #[cfg(unix)]
 async fn follow_weight(lane: Arc<Lane>, h: Bus) {
     if !lane.has_slice() {
         return;
     }
-    let mut file = lane.step_figure_changes();
+    let mut weight = lane.cpu_weight_changes();
     loop {
         let wait = lane.figures().rules_retry_seconds;
         let clock = h.clock();
         let until = clock.now() + chrono::Duration::seconds(wait.into());
         tokio::select! {
-            Ok(()) = file.changed() => {}
+            Ok(()) = weight.changed() => {}
             () = clock.until(until) => {}
         }
         weigh(&lane).await;
@@ -445,7 +445,7 @@ impl Following {
             "slot_pid":std::process::id(), "running":line.running(),
             "running_short":line.running_short(),
             "draining":line.draining, "step_starts":line.starts,
-            "queue_stall_seconds":self.lane.cfg.queue_stall_seconds,
+            "queue_stall_seconds":self.good["figures"]["queue_stall_seconds"],
         });
         if line.waiting_can_use_free_place() {
             row["idle_since"] = self
@@ -2281,19 +2281,26 @@ mod tests {
         );
         assert_eq!(start["in_force"]["figures"]["after_failure_minutes"], 5);
 
+        assert_eq!(start["queue_stall_seconds"], 180);
+
         // Rules document overrides the host file for this host only.
         let good = site
             .set(json!({
                 "after_failure": {"test-a": "stop", "test-b": "go-on"},
                 "after_failure_minutes": {"test-a": 10},
+                "queue_stall_seconds": {"test-a": 20},
+                "step_poll_ms": {"test-a": 200},
             }))
             .await;
         let row = next().await;
+        assert_eq!(row["queue_stall_seconds"], 20);
+        assert_eq!(row["in_force"]["figures"]["step_poll_ms"], 200);
         assert_eq!(row["in_force"]["figures"]["after_failure"], "stop");
         assert_eq!(row["in_force"]["figures"]["after_failure_minutes"], 10);
         assert_eq!(
             row["in_force"]["set"],
-            json!({"after_failure": "stop", "after_failure_minutes": 10})
+            json!({"after_failure": "stop", "after_failure_minutes": 10,
+                "queue_stall_seconds": 20, "step_poll_ms": 200})
         );
         assert_eq!(row["in_force"]["rules_revision"], good);
         assert_eq!(row["refused"], Value::Null);
@@ -2313,6 +2320,7 @@ mod tests {
             .await;
         let refused = next().await;
         assert_eq!(refused["in_force"], row["in_force"]);
+        assert_eq!(refused["queue_stall_seconds"], 20);
         assert_eq!(refused["refused"]["rules_revision"], bad);
 
         // Host file change takes effect once rules clear the override.
@@ -2330,6 +2338,8 @@ mod tests {
         );
         site.set(json!({})).await;
         let reverted = next().await;
+        assert_eq!(reverted["queue_stall_seconds"], 180);
+        assert_eq!(reverted["in_force"]["figures"]["step_poll_ms"], 1000);
         assert_eq!(reverted["in_force"]["figures"]["after_failure"], "go-on");
         assert_eq!(reverted["in_force"]["figures"]["after_failure_minutes"], 3);
         assert_eq!(reverted["refused"], Value::Null);
