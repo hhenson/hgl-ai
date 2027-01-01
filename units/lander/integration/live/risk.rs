@@ -737,11 +737,12 @@ async fn a_silent_forge_is_waited_for_by_the_setting_and_asked_afresh() -> Resul
             "the forge did not refresh the risk in time",
             "the forge refused to refresh the risk: too large",
         ] {
+            // The end of the look, whose status has to say why.
             idle.notified().await;
-            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
-            assert!(!saved(&hub));
             let last = stated(&hub, STATUS).pop().unwrap();
             assert_eq!(row(&last, 1), ("missing", why));
+            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+            assert!(!saved(&hub));
             assert_eq!(readies(&hub), 0);
             fleet.clock.advance(service_seconds(RETRY));
         }
@@ -1011,7 +1012,7 @@ async fn a_label_first_shown_by_the_attempts_own_read_is_named() -> Result<()> {
     let act = async {
         tokio::select! {
             () = idle.notified() => {}
-            () = hub.until(landed) => {}
+            () = hub.until(landed) => panic!("landed"),
         }
         assert!(held_by(&hub, "freeze"));
         assert!(!saved(&hub));

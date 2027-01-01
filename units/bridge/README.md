@@ -571,12 +571,15 @@ without its group is one of these.
 - `turns` leaves out what is no end of the document's own seat and task: `left_out` in the record.
 - `seat renew` (`src/ways/renew.rs`, `override.bridge.v2`; the other ways go as v1) rewrites a
   seat's document that this bridge cannot read. Health's `seat-documents` states the command.
-  The raw document is kept first in `doc.bridge.before.<request>`, the record's `before`; one
-  too large for the record is only there, and the record says so. Then each part that the
-  contract and `seat::check` take alone stays as it was, and the document's `renewed` names
-  the others, as do the record's `set_aside` and the command. A field whose name the contract
-  does not take is `other_<digest>` there. Where the result still cannot be
-  read, or is too large, only the seat, its binding numbers and `renewed` are written.
+  The raw document is kept first in `doc.bridge.before.<request>`, the record's `before`,
+  which is in parts (`override-part.v1`) where the event has no room for it, as is `after`.
+  Then each part that the contract and `seat::check` take alone stays as it was, and the
+  document's `renewed` names the others. A field whose name the contract does not take is
+  `other_<digest>` there. Where the result still cannot be read, or is too large, only the
+  seat, its binding numbers and `renewed` are written. The record's `after` has the row of
+  `renewed` as it was written: its `lost` ends in `other` where not each name had room. The
+  record's `set_aside` has bounds too. The command gives the full list: for `other` it takes
+  the names from the raw document in `doc.bridge.before.<request>`.
   - `voided` gets each number that no kept binding has, up to the greatest that the raw
     document, `evt.coordinator.decision` or `evt.bridge.turn` shows. Each place after the last
     decision or start that the hub does not show can have had one more. Of what aged

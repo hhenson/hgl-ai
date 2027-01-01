@@ -49,6 +49,8 @@ mod gates;
 mod intake;
 mod judge;
 mod rounds;
+#[cfg(feature = "integration")]
+pub use rounds::RISK_RETRY;
 mod told;
 mod ways;
 #[allow(unused_imports)]
