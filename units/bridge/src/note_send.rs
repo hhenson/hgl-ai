@@ -423,9 +423,7 @@ impl Handler {
             // Each reservation can follow a conflict or a long PR scan.
             ways::check_grant(&self.bus, &doc.value["turn"]["waived"]).await?;
             // A `fresh` is a document's update, which the comparison of the tail misses.
-            if let Some(tested) = draft.body.get("tested") {
-                replies::still_tested(&self.bus, tested).await?;
-            }
+            replies::still_tested(&self.bus, &draft).await?;
             match self.bus.hub.publish(ready).await {
                 // Another event took the place. Check ownership again before
                 // reserving another, keeping the original message id.
@@ -1143,6 +1141,16 @@ fn refusal(error: &anyhow::Error) -> String {
             redact::cut(escaped.replace(r"\'", "'"), 1024)
         },
     )
+}
+
+/// What the end of a turn says of a message that did not go out, on one line, as its
+/// contract bounds it. Every error has a text here.
+pub(super) fn unsent(error: &anyhow::Error) -> String {
+    let typed = error
+        .downcast_ref::<requests::Unknown>()
+        .map(ToString::to_string)
+        .or_else(|| error.downcast_ref::<ways::Unfit>().map(ToString::to_string));
+    redact::cut(typed.unwrap_or_else(|| refusal(error)), 512)
 }
 
 async fn write_reply(
@@ -1972,6 +1980,7 @@ mod relay_tests {
         put_work(&p, BUILDS, &ready_build()).await;
         put_work(&p, RUNS, &release(LATER)).await;
         ready.body["tested"] = json!({"run":LATER,"build":FIRST});
+        ready.about.as_mut().unwrap().head = Some("1".repeat(40));
         (p, handler, ready)
     }
 
@@ -2135,6 +2144,139 @@ mod relay_tests {
         let error = handler.publish(ready, None).await.unwrap_err();
         assert!(error.to_string().contains("no longer counts"), "{error}");
         assert!(p.hub.stored().is_empty());
+    }
+
+    /// The records are all in force, and the run is no pass that makes this Ready.
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_needs_a_release_pass_of_its_own_head() {
+        let (p, handler, ready) = tested_relay().await;
+        let mut other = ready.clone();
+        other.about.as_mut().unwrap().head = Some("a".repeat(40));
+        let error = handler.publish(other.clone(), None).await.unwrap_err();
+        let of = format!(
+            "is of {}, and the Ready is of {}",
+            "1".repeat(40),
+            "a".repeat(40)
+        );
+        assert!(error.to_string().contains(&of), "{error}");
+        other.about.as_mut().unwrap().head = None;
+        let error = handler.publish(other, None).await.unwrap_err();
+        assert!(error.to_string().contains("names no head"), "{error}");
+        type Case = (&'static str, fn(&mut Value), &'static str);
+        let cases: [Case; 4] = [
+            (RUNS, |r| r["status"] = json!("fail"), "its status is fail"),
+            (RUNS, |r| r["tests"]["failed"] = json!(1), "no clean pass"),
+            (
+                RUNS,
+                |r| {
+                    // The release tests of another build, which no seat asked for.
+                    r["purpose"] = json!("artifact");
+                    r.as_object_mut().unwrap().remove("notify");
+                    let event = r["asked"]["event"].as_object_mut().unwrap();
+                    event.insert("purpose".into(), json!("artifact"));
+                    event.retain(|key, _| !matches!(key.as_str(), "notify" | "ask"));
+                },
+                "not the release run of a Ready build",
+            ),
+            (
+                BUILDS,
+                |b| {
+                    b["head"] = json!("2".repeat(40));
+                    b["asked"]["request"]["body"]["head"] = b["head"].clone();
+                },
+                "build 20261217-000000-aaaaaa is of 2222",
+            ),
+        ];
+        for (of, change, why) in cases {
+            let whole = if of == RUNS {
+                release(LATER)
+            } else {
+                ready_build()
+            };
+            put_work(&p, of, &changed(&whole, change)).await;
+            let error = handler.publish(ready.clone(), None).await.unwrap_err();
+            assert!(error.to_string().contains(why), "{why}: {error}");
+            put_work(&p, of, &whole).await;
+        }
+        assert!(p.hub.stored().is_empty());
+        handler.publish(ready, None).await.unwrap();
+    }
+
+    /// A second finished attempt that arrives before the Ready goes out, with the index
+    /// that a serving bridge keeps, and without.
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_beside_a_second_result_is_refused() {
+        for followed in [false, true] {
+            // A second result of its own, and a second reference to the same one.
+            for (status, reused) in [("pass", false), ("fail", false), ("pass", true)] {
+                let (p, handler, ready) = tested_relay().await;
+                let _index = followed.then(|| replies::follow(&handler.bus));
+                let key = seat::document(&handler.cfg.name);
+                let reserved = p.hub.gate(&format!("wrote:{key}"));
+                let send = handler.publish(ready, None);
+                tokio::pin!(send);
+                tokio::select! {
+                    result = &mut send => panic!("missed the reservation: {result:?}"),
+                    () = reserved.reached() => {}
+                }
+                let second = changed(&release(STRAY), |r| {
+                    r["status"] = json!(status);
+                    if reused {
+                        r["reused"] = json!({"from":LATER,"host":"tester-a","how":"pass"});
+                    }
+                });
+                put_work(&p, RUNS, &second).await;
+                reserved.open();
+                let case = format!("followed {followed}, {status}, reused {reused}");
+                let sent = send.await;
+                if reused {
+                    sent.expect(&case);
+                    continue;
+                }
+                let error = sent.expect_err(&case).to_string();
+                assert!(error.contains("no longer counts alone"), "{case}: {error}");
+                assert!(error.contains(LATER), "{case}: {error}");
+                assert!(p.hub.stored().is_empty(), "{case}");
+            }
+        }
+    }
+
+    /// The refusal of a Ready, whatever its type, is in the record of its turn.
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_a_turn_says_why_its_ready_was_refused() {
+        let (p, handler, ready) = tested_relay().await;
+        let run = changed(&release(LATER), |r| r["status"] = json!("fail"));
+        put_work(&p, RUNS, &run).await;
+        let message = json!({"kind":"evt.roles.ready","about":ready.about,"body":ready.body});
+        let job = bound_job(&handler.cfg, &handler.turn, "20261219T120000Z");
+        let result = json!({"outcome":"clean","messages":[message]});
+        let out = role_service::finish_result(&job, &handler, result).await;
+        let out = out.unwrap();
+        assert_eq!(out.outcome, "failed");
+        assert_eq!(out.ending, Some(json!({"kind":"crashed"})));
+        let why = format!("test run {LATER} is no clean pass: its status is fail");
+        assert_eq!(out.diagnostics["error"], why);
+        assert!(p.hub.stored().is_empty());
+    }
+
+    #[test]
+    fn every_error_of_a_message_has_one_bounded_line() {
+        let away = kit::HubError::Unreachable {
+            url: "nats://user:s3cret@hub.invalid".into(),
+            reason: "away".into(),
+        };
+        let io = std::io::Error::other("of a library");
+        let long = anyhow::anyhow!("two\nlines {}", "é".repeat(600));
+        for error in [
+            away.into(),
+            io.into(),
+            long,
+            requests::Unknown("one".into()).into(),
+        ] {
+            let why = unsent(&error);
+            assert!(!why.is_empty() && why.len() <= 512, "{why}");
+            assert!(!why.contains('\n') && !why.contains("s3cret"), "{why}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

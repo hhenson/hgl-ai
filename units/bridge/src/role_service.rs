@@ -425,16 +425,9 @@ pub(super) async fn finish_result(job: &Job, handler: &Handler, result: Value) -
             if closing.is_some() {
                 failed.result["unsent"] = json!(true);
             }
-            if let Some(unknown) = error.downcast_ref::<requests::Unknown>() {
-                failed
-                    .diagnostics
-                    .insert("error".into(), json!(unknown.to_string()));
-            }
-            if let Some(unfit) = error.downcast_ref::<ways::Unfit>() {
-                failed
-                    .diagnostics
-                    .insert("error".into(), json!(unfit.to_string()));
-            }
+            tracing::warn!("{}: {} is not sent: {error:#}", job.id, message["kind"]);
+            let why = note_send::unsent(&error);
+            failed.diagnostics.insert("error".into(), json!(why));
             out = failed;
             break;
         }
@@ -649,10 +642,12 @@ fn check_result(job: &Job, handler: &Handler, result: &Value) -> Result<()> {
     )
 }
 
-/// The result of a played command, whose other lines go where the endpoint takes them.
-async fn take_played(said: Vec<Value>, job: &Job, handler: &Handler) -> Result<Value> {
+/// The result of a played command, whose other lines go where the endpoint takes them. As
+/// with a real one, nothing may follow the result.
+pub(super) async fn take_played(said: Vec<Value>, job: &Job, handler: &Handler) -> Result<Value> {
     let mut result = None;
     for line in said {
+        ensure!(result.is_none(), "output after result");
         if line.get("prepared").is_some() {
             let reply = handler.prepared(&line).await;
             ensure!(reply.get("accepted").is_some(), "not prepared: {reply}");
