@@ -971,15 +971,22 @@ An operator's batch of the same commit is separate: neither stands for the other
 
 Each build is persisted as `doc.builder.build.v6`, which names the landing in
 `asked.event`. `doc.builder.build.v5` remains for the operator's request. Before acting on
-a v6 record, match its batch, repository, `head`, unit, platform pair and ID to the claim,
-and refuse one that is not there. `ask` is the landing's envelope ID in the record and in
-each outcome. Everything else above holds unchanged: the fixed checkout, the platform
-checks, the steps, the handoff, `evt.builder.built.v5`, `evt.builder.not_run.v2` and the
-tester's contracts. The landing's issue, pull request and task go into no build, event or
-run. The batch is no proof for a landing, a gate, a release or a roll.
+a v6 record, the builder matches its batch, repository, `head`, unit, platform pair and ID
+to the claim, and refuses one that is not there. The tester matches the event to the build
+record, as above, and reads no claim. `ask` is the landing's envelope ID in the record and
+in each outcome.
 
-Turn the setting on only once the tester and the other readers of main builds read v6
-beside v5. A reader tells them apart by `asked.event` and `asked.request`.
+For a run whose build record has `asked.event` the tester emits `evt.tester.run.v3` for
+lifecycle, with `by` `builder` at the start. `evt.tester.run.v2` remains for the operator's
+runs. Everything else above holds unchanged: the fixed checkout, the platform checks, the
+steps, the handoff, `evt.builder.built.v5`, `evt.builder.not_run.v2`, `doc.tester.run.v3`,
+`evt.tester.verdict.v3` and `evt.tester.not_run.v2`. The landing's issue, pull request and
+task go into no build, event or run. The batch is no proof for a landing, a gate, a
+release or a roll.
+
+Turn the setting on only once the tester and the other readers of main builds read
+`doc.builder.build.v6` beside v5, and the readers of main runs read `evt.tester.run.v3`
+beside v2. A reader tells the build records apart by `asked.event` and `asked.request`.
 
 ## Rights follow the names
 
