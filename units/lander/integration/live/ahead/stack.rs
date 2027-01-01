@@ -593,3 +593,73 @@ async fn a_saved_base_that_is_no_commit_holds_up_no_ask() -> Result<()> {
     }
     Ok(())
 }
+
+/// Recovery must use the individual merges even when the batch has the same tree.
+#[tokio::test]
+async fn a_confirmed_stack_retries_only_its_original_mirror_refs() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let run = begun(&SAME[..2], (6, 3), "").await?;
+    // The background risk loop also waits for RETRY. Drive the service by
+    // gate and landing events so its timer cannot advance the lease clock.
+    tokio::select! {
+        () = run.hub.until(|hub| gates(hub).len() == 2) => {}
+        ended = run.lander.work() => panic!("{ended:?}"),
+    }
+    let mirror = &run.fleet.rig._mirror;
+    let prefix = "refs/landing/34";
+    let tip = "refs/landing/35";
+    let first_merge = mirror.resolve_commit(prefix).await?;
+    let last_merge = mirror.resolve_commit(tip).await?;
+    let up = mirror.path().to_owned();
+    let down = up.with_extension("down");
+    let hook = run.fleet.rig.primary.path().join("hooks/post-receive");
+    let (from, to) = (up.display(), down.display());
+    let script = format!("#!/bin/sh\nif grep -q {MAIN}; then mv '{from}' '{to}'; fi\n");
+    std::fs::write(&hook, script)?;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+    end(&run, 35, Work::Pass).await?;
+    tokio::select! {
+        () = run.hub.until(|hub| landings(hub).len() == 2 || !stated(hub, REFUSED).is_empty()) => {}
+        ended = run.lander.work() => panic!("{ended:?}"),
+    }
+    assert_eq!(landings(&run.hub), [34, 35]);
+    let events = stated(&run.hub, LANDED);
+    assert_ne!(events[0].body["merge"]["merge_commit"], first_merge);
+    assert_ne!(events[1].body["merge"]["merge_commit"], last_merge);
+
+    // Finish settlement with the mirror still down.
+    let run = run.restarted().await?;
+    let error = run.lander.exercise_round("demo").await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("the second host lacks the last landing"),
+        "{error:#}"
+    );
+    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+    let owed = saved["unstage"].as_array().unwrap();
+    assert_eq!(owed.len(), 2);
+    assert!(owed.contains(&json!([34, first_merge])));
+    assert!(owed.contains(&json!([35, last_merge])));
+    std::fs::rename(&down, &up)?;
+    let newer = first(&run);
+    run.fleet
+        .rig
+        ._mirror
+        .run_checked(&["update-ref", tip, &newer, &last_merge], None, None)
+        .await?;
+
+    // Each settlement drains one pair, including a superseded one.
+    run.lander.exercise_round("demo").await?;
+    run.lander.exercise_round("demo").await?;
+    let remote = &run.fleet.rig.remote;
+    assert_eq!(remote.ws.remote_ref(&remote.mirror, prefix).await?, None);
+    assert_eq!(
+        remote.ws.remote_ref(&remote.mirror, tip).await?,
+        Some(newer)
+    );
+    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+    assert!(saved.get("unstage").is_none());
+    run.running.stop().await?;
+    Ok(())
+}
