@@ -6,8 +6,7 @@
 //! empty table.
 //!
 //! [`Process`] is a handle bound to one process, not to its pid: a pidfd on Linux, the
-//! pid version and unique id on macOS (signals go through an audit token). What it reads and the signals it sends
-//! reach that process only, never a later one that got the same pid.
+//! pid version and unique id on macOS, provided by the kit.
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -84,7 +83,26 @@ pub struct Identity {
 /// A handle on one process; see the module documentation.
 pub struct Process {
     pid: u32,
-    handle: imp::Handle,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    handle: Handle,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+enum Handle {
+    Native(hgl_ai_kit::session::Process),
+    #[cfg(test)]
+    Scripted(tests::Handle),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Handle {
+    fn native(&self) -> &hgl_ai_kit::session::Process {
+        match self {
+            Self::Native(handle) => handle,
+            #[cfg(test)]
+            Self::Scripted(_) => unreachable!("scripted handle only supports start-token reads"),
+        }
+    }
 }
 
 impl Process {
@@ -94,10 +112,26 @@ impl Process {
         if pid <= 1 || i32::try_from(pid).is_err() {
             return Err(io::Error::from_raw_os_error(libc::ESRCH));
         }
-        Ok(Process {
-            pid,
-            handle: imp::Handle::open(pid)?,
-        })
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let handle = hgl_ai_kit::session::Process::open(pid);
+            #[cfg(target_os = "macos")]
+            let handle = handle.map_err(|error| {
+                // libproc can miss a newly started process. The kit reports a failed
+                // BSD lookup or a changed generation as Other. Gate leaders retry ESRCH.
+                if error.kind() == io::ErrorKind::Other {
+                    io::Error::from_raw_os_error(libc::ESRCH)
+                } else {
+                    error
+                }
+            });
+            Ok(Process {
+                pid,
+                handle: Handle::Native(handle?),
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     pub fn pid(&self) -> u32 {
@@ -107,37 +141,48 @@ impl Process {
     /// The executable and arguments of this process. `ESRCH` when it exited or its pid
     /// moved to another process while they were read.
     pub fn identity(&self) -> io::Result<Identity> {
-        let id = imp::identity(self.pid)?;
-        self.handle.still(self.pid)?;
-        Ok(id)
+        self.checked_read(imp::identity(self.pid))
     }
 
     /// Send `sig` to this process. `ESRCH` when it is gone, even if its pid was reused.
     pub fn signal(&self, sig: libc::c_int) -> io::Result<()> {
-        self.handle.signal(sig)
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return self.handle.native().signal(sig);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = sig;
+            Err(io::ErrorKind::Unsupported.into())
+        }
     }
 
     /// The session this process is in. `ESRCH` when it exited or its pid moved to another
     /// process while it was read.
     pub fn session(&self) -> io::Result<u32> {
-        let p = libc::pid_t::try_from(self.pid)
-            .map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))?;
-        // SAFETY: getsid has no memory-safety preconditions.
-        let sid = unsafe { libc::getsid(p) };
-        if sid < 0 {
-            return Err(io::Error::last_os_error());
+        #[cfg(target_os = "macos")]
+        return self.handle.native().session();
+        #[cfg(target_os = "linux")]
+        {
+            // Keep the SID readable when the pinned process is owned by another user.
+            // SAFETY: open checked the PID and getsid has no memory-safety preconditions.
+            let sid = unsafe { libc::getsid(self.pid as libc::pid_t) };
+            self.checked_read(u32::try_from(sid).map_err(|_| io::Error::last_os_error()))
         }
-        self.handle.still(self.pid)?;
-        u32::try_from(sid).map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     /// A number fixed for this process's life that a later process with its pid does not
     /// share: its start time in clock ticks since boot (Linux), its unique id (macOS).
     /// `ESRCH` when it exited or its pid moved to another process while it was read.
     pub fn start_token(&self) -> io::Result<u64> {
-        let token = imp::start_token(self.pid)?;
-        self.handle.still(self.pid)?;
-        Ok(token)
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        let read = match &self.handle {
+            Handle::Scripted(handle) => Ok(handle.current()),
+            Handle::Native(_) => imp::start_token(self.pid),
+        };
+        #[cfg(not(all(test, any(target_os = "linux", target_os = "macos"))))]
+        let read = imp::start_token(self.pid);
+        self.checked_read(read)
     }
 
     /// Whether this process's environment, as it was at its exec, has `key=value`.
@@ -150,13 +195,94 @@ impl Process {
 
     /// Which of `values` the environment has for `key`, as [`Self::carries`] reads it.
     pub fn carried(&self, key: &str, values: &[&str]) -> io::Result<Option<usize>> {
-        let environ = imp::environ(self.pid)?;
-        self.handle.still(self.pid)?;
+        let environ = self.checked_read(imp::environ(self.pid))?;
         Ok(environ.iter().find_map(|e| {
             let value = e.as_encoded_bytes().strip_prefix(key.as_bytes())?;
             let value = value.strip_prefix(b"=")?;
             values.iter().position(|v| v.as_bytes() == value)
         }))
+    }
+
+    fn checked_read<T>(&self, read: io::Result<T>) -> io::Result<T> {
+        let value = read?;
+        match self.verify_identity() {
+            // A process that Linux refuses to signal through the pidfd still owns the PID.
+            #[cfg(target_os = "linux")]
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => {}
+            result => result?,
+        }
+        Ok(value)
+    }
+
+    fn verify_identity(&self) -> io::Result<()> {
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        if let Handle::Scripted(handle) = &self.handle {
+            return handle.verify();
+        }
+        #[cfg(target_os = "linux")]
+        return self.handle.native().signal(0);
+        #[cfg(target_os = "macos")]
+        return self.handle.native().session().map(|_| ());
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::Process;
+    use std::io;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(super) struct Handle {
+        current: AtomicU64,
+        pinned: u64,
+        denied: bool,
+    }
+
+    impl Handle {
+        pub(super) fn current(&self) -> u64 {
+            self.current.load(Ordering::Relaxed)
+        }
+
+        pub(super) fn verify(&self) -> io::Result<()> {
+            if self.current() != self.pinned {
+                Err(io::Error::from_raw_os_error(libc::ESRCH))
+            } else if self.denied {
+                Err(io::Error::from_raw_os_error(libc::EPERM))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn process(denied: bool) -> Process {
+        Process {
+            pid: 42,
+            handle: super::Handle::Scripted(Handle {
+                current: AtomicU64::new(100),
+                pinned: 100,
+                denied,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_start_token_from_a_reused_pid_is_discarded() {
+        let process = process(false);
+        assert_eq!(process.start_token().unwrap(), 100);
+        let super::Handle::Scripted(handle) = &process.handle else {
+            unreachable!();
+        };
+        handle.current.store(200, Ordering::Relaxed);
+        let error = process.start_token().unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_start_token_survives_a_signal_permission_denial() {
+        assert_eq!(process(true).start_token().unwrap(), 100);
     }
 }
 
@@ -165,7 +291,6 @@ mod imp {
     use super::{Identity, Proc};
     use std::ffi::OsString;
     use std::io;
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStringExt as _;
 
     /// Bound on `/proc/<pid>/cmdline`.
@@ -276,48 +401,6 @@ mod imp {
             .filter(|e| !e.is_empty())
             .map(|e| OsString::from_vec(e.to_vec()))
             .collect())
-    }
-
-    /// A pidfd.
-    pub struct Handle(OwnedFd);
-
-    impl Handle {
-        pub fn open(pid: u32) -> io::Result<Handle> {
-            // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor.
-            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: the descriptor is new and owned here.
-            Ok(Handle(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) }))
-        }
-
-        /// The process is still there (a zombie counts), so its pid was not reused. One
-        /// that this user may not signal is there too.
-        pub fn still(&self, _pid: u32) -> io::Result<()> {
-            match self.signal(0) {
-                Err(e) if e.raw_os_error() == Some(libc::EPERM) => Ok(()),
-                sent => sent,
-            }
-        }
-
-        pub fn signal(&self, sig: libc::c_int) -> io::Result<()> {
-            // SAFETY: pidfd_send_signal with a null siginfo only sends `sig`.
-            let r = unsafe {
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    self.0.as_raw_fd(),
-                    sig,
-                    std::ptr::null::<libc::siginfo_t>(),
-                    0,
-                )
-            };
-            if r == 0 {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
-            }
-        }
     }
 }
 
@@ -455,8 +538,27 @@ mod imp {
         Ok(procargs(p)?.1)
     }
 
+    // Read the persisted start token from libproc. The shared handle checks the
+    // generation after this PID-based read.
     pub fn start_token(pid: u32) -> io::Result<u64> {
-        Ok(generation(pid)?.1)
+        // PROC_PIDUNIQIDENTIFIERINFO from XNU's bsd/sys/proc_info.h.
+        const PROC_PIDUNIQIDENTIFIERINFO: c_int = 17;
+
+        #[repr(C)]
+        struct UniqIdentifierInfo {
+            uuid: [u8; 16],
+            uniqueid: u64,
+            puniqueid: u64,
+            idversion: i32,
+            orig_ppidversion: i32,
+            reserve2: u64,
+            reserve3: u64,
+        }
+
+        let pid = c_int::try_from(pid).map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))?;
+        let info: UniqIdentifierInfo = pidinfo(pid, PROC_PIDUNIQIDENTIFIERINFO, 0)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ESRCH))?;
+        Ok(info.uniqueid)
     }
 
     /// `KERN_PROCARGS2`: `argc`, the exec path, NUL padding, then `argc` NUL-terminated
@@ -526,82 +628,6 @@ mod imp {
             .collect();
         Ok((args, env))
     }
-
-    /// `audit_token_t`: `val[5]` is the pid, `val[7]` the pid version, which a reused pid
-    /// does not share.
-    #[repr(C)]
-    struct AuditToken {
-        val: [u32; 8],
-    }
-
-    /// `PROC_PIDUNIQIDENTIFIERINFO` and its `struct proc_uniqidentifierinfo`, from xnu's
-    /// `bsd/sys/proc_info.h` (not in the SDK headers). It answers inside a Seatbelt profile
-    /// for the caller's own children, where `task_name_for_pid` is refused.
-    const PROC_PIDUNIQIDENTIFIERINFO: c_int = 17;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct UniqIdentifierInfo {
-        uuid: [u8; 16],
-        uniqueid: u64,
-        puniqueid: u64,
-        idversion: i32,
-        orig_ppidversion: i32,
-        reserve2: u64,
-        reserve3: u64,
-    }
-
-    unsafe extern "C" {
-        /// libproc; returns 0 or an errno value. The kernel signals the process with the
-        /// token's pid only while that pid's version is the token's.
-        fn proc_signal_with_audittoken(token: *mut AuditToken, sig: c_int) -> c_int;
-    }
-
-    /// The pid version and the 64-bit unique id of the process at `pid` now.
-    fn generation(pid: u32) -> io::Result<(i32, u64)> {
-        let p = c_int::try_from(pid).map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))?;
-        let u: UniqIdentifierInfo = pidinfo(p, PROC_PIDUNIQIDENTIFIERINFO, 0)
-            .ok_or_else(|| io::Error::from_raw_os_error(libc::ESRCH))?;
-        Ok((u.idversion, u.uniqueid))
-    }
-
-    /// A process's pid version and unique id.
-    pub struct Handle {
-        pid: u32,
-        idversion: i32,
-        uniqueid: u64,
-    }
-
-    impl Handle {
-        pub fn open(pid: u32) -> io::Result<Handle> {
-            let (idversion, uniqueid) = generation(pid)?;
-            Ok(Handle {
-                pid,
-                idversion,
-                uniqueid,
-            })
-        }
-
-        /// The pid still belongs to this process.
-        pub fn still(&self, pid: u32) -> io::Result<()> {
-            if pid == self.pid && generation(pid)? == (self.idversion, self.uniqueid) {
-                Ok(())
-            } else {
-                Err(io::Error::from_raw_os_error(libc::ESRCH))
-            }
-        }
-
-        pub fn signal(&self, sig: c_int) -> io::Result<()> {
-            let mut t = AuditToken { val: [0; 8] };
-            t.val[5] = self.pid;
-            t.val[7] = self.idversion as u32;
-            // SAFETY: t is a plain token; the kernel checks its pid version.
-            match unsafe { proc_signal_with_audittoken(&mut t, sig) } {
-                0 => Ok(()),
-                e => Err(io::Error::from_raw_os_error(e)),
-            }
-        }
-    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -632,17 +658,5 @@ mod imp {
     }
     pub fn start_token(_pid: u32) -> io::Result<u64> {
         Err(none())
-    }
-    pub struct Handle;
-    impl Handle {
-        pub fn open(_pid: u32) -> io::Result<Handle> {
-            Err(none())
-        }
-        pub fn still(&self, _pid: u32) -> io::Result<()> {
-            Err(none())
-        }
-        pub fn signal(&self, _sig: libc::c_int) -> io::Result<()> {
-            Err(none())
-        }
     }
 }
