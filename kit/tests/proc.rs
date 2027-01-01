@@ -524,6 +524,57 @@ fn session_leader_with_another_group() {
     child.wait().unwrap();
 }
 
+/// TEMPORARY, for the measurement of hgl-ai#7928 and not to land: unrelated processes that
+/// start and end all the time while the sweep runs.
+struct Churn {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<u32>>,
+    since: std::time::Instant,
+}
+
+impl Churn {
+    fn start() -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let threads = (0..16)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut ended = 0;
+                    while !stop.load(Ordering::Relaxed) {
+                        if std::process::Command::new("true").status().is_ok() {
+                            ended += 1;
+                        }
+                    }
+                    ended
+                })
+            })
+            .collect();
+        Self {
+            stop,
+            threads,
+            since: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for Churn {
+    fn drop(&mut self) {
+        use std::io::Write;
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let ended: u32 = self.threads.drain(..).filter_map(|t| t.join().ok()).sum();
+        let mut load = [0f64; 3];
+        // SAFETY: load has room for the three samples.
+        unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
+        // Not eprintln, which the harness holds back where the test passes.
+        let _ = writeln!(
+            std::io::stderr(),
+            "churn: {ended} processes in {:?}, load {load:?}",
+            self.since.elapsed()
+        );
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn cleanup_and_cancellation_reach_another_group() {
@@ -535,6 +586,7 @@ async fn cleanup_and_cancellation_reach_another_group() {
         time::Duration,
     };
     let _alone = HELPER.write().await;
+    let _churn = Churn::start();
     enum Cleanup {
         Explicit,
         Cancel,
@@ -576,6 +628,7 @@ async fn cleanup_and_cancellation_reach_another_group() {
         let wait = Duration::from_secs(5);
         let grace = Duration::from_secs(1);
         let pin = || Session::pin(Process::open(child.id()).unwrap(), wait).unwrap();
+        let begun = std::time::Instant::now();
         match cleanup {
             Cleanup::Explicit => pin().cleanup(grace).unwrap(),
             Cleanup::Cancel => drop(pin()),
@@ -590,6 +643,10 @@ async fn cleanup_and_cancellation_reach_another_group() {
                 Session::cleanup_unreaped(child.id(), grace, wait).unwrap();
             }
         }
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("cleanup took {:?}\n", begun.elapsed()),
+        );
         assert!(!alive(worker), "{}", seen(worker));
         assert!(!alive(child.id() as i32));
         drop(input);
