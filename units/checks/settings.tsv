@@ -2029,6 +2029,7 @@ rules	ways.*.text	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#way
 rules	ways.*.thread	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#ways.*.thread
 rules	ways.MAX_CHARS	200	constant	no	move: operating limit #7612	rules/ways:MAX_CHARS
 rules	ways.MAX_WAYS	60	constant	no	move: operating limit #7612	rules/ways:MAX_WAYS
+scheduler	engine.SLOT_CAP	100_000	constant	no	move: operating limit #7626	scheduler/engine:SLOT_CAP
 scheduler	hub	required	service	no	hub: bootstrap address and credential	scheduler/main:Settings
 scheduler	hub.credential	scheduler.hub when both absent	service	file	hub: command connection	scheduler/main:OptionalHub
 scheduler	hub.url	scheduler.hub when both absent	service	file	hub: command connection	scheduler/main:OptionalHub
@@ -2058,10 +2059,15 @@ scheduler	schedules.*.spec.schedule.window.spans.*.days	required in selected bra
 scheduler	schedules.*.spec.schedule.window.spans.*.end	required in selected branch	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.window.spans.*.end
 scheduler	schedules.*.spec.schedule.window.spans.*.start	required in selected branch	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.window.spans.*.start
 scheduler	schedules.*.spec.schedule.window.tz	required in selected branch	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.window.tz
+scheduler	store.GENERATOR_POLL	Duration::seconds(1)	constant	no	move: operating limit #7626	scheduler/store:GENERATOR_POLL
 scheduler	wire.DEFAULT_GRACE	300	constant	no	rules: schedule grace fallback	scheduler/wire:DEFAULT_GRACE
 scheduler	wire.DEFAULT_NOT_AFTER	300	constant	no	rules: trigger expiry fallback	scheduler/wire:DEFAULT_NOT_AFTER
+scheduler	wire.HB_EVERY	30	constant	no	move: operating limit #7626	scheduler/wire:HB_EVERY
 scheduler	wire.HB_STALE	120	constant	no	move: operating limit #7626	scheduler/wire:HB_STALE
+scheduler	wire.LEASE_REFRESH_EVERY	10	constant	no	move: operating limit #7626	scheduler/wire:LEASE_REFRESH_EVERY
+scheduler	wire.LEASE_TTL	60	constant	no	move: operating limit #7626	scheduler/wire:LEASE_TTL
 scheduler	wire.MIN_PERIOD	10	constant	no	rights: input or resource ceiling	scheduler/wire:MIN_PERIOD
+scheduler	wire.TRIGGER_MAX_AGE	300	constant	no	move: operating limit #7626	scheduler/wire:TRIGGER_MAX_AGE
 seat-agy	account	none	service	file	rights: local account or filesystem access	seat-agy/agy/mod:Settings
 seat-agy	agy/login.MAX_LINES	200	constant	no	rights: input or resource ceiling	seat-agy/agy/login:MAX_LINES
 seat-agy	agy/login.MAX_OUTPUT	1 << 20	constant	no	rights: input or resource ceiling	seat-agy/agy/login:MAX_OUTPUT
