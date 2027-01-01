@@ -45,7 +45,6 @@ pub struct Waits {
     pub ready_ask: Duration,
     /// The longest expected wait on the host that holds the compiled files of an author's
     /// change, for which its next build still goes there.
-    /// setting: 300s | file | move: service policy #7614
     #[serde(with = "text")]
     pub warm_wait: Duration,
     /// Between two reads of this table.
