@@ -3398,7 +3398,8 @@ struct KeyListing {
     /// Keep the first names that there is room for, and do not fail on more.
     in_parts: bool,
     from: Option<String>,
-    /// The first name known to have no room. None at or after it is retained.
+    /// The first name known to have no room, or right after it where it was deleted. None at
+    /// or after this is retained.
     next: Option<String>,
     /// `next` is there and alone is over the budget, with nothing retained before it.
     too_large: bool,
@@ -3435,6 +3436,9 @@ impl KeyListing {
             if let Some(old) = self.names.take(&name) {
                 self.remaining += Self::charge(old.capacity());
             } else if self.next.as_ref() == Some(&name) {
+                // The next part begins after it, so that it is not asked for again. Written
+                // once more, it is in range and is judged anew.
+                self.next = Some(name + "\0");
                 self.too_large = false;
             }
         } else if self.in_range(&name) && !self.names.contains(&name) {
@@ -3556,10 +3560,23 @@ mod tests {
             assert_eq!(first.names, [a.clone(), b.clone()]);
             assert_eq!(first.next.as_ref(), Some(&z));
             assert!(matches!(read(Some(&z)).finish(), Err(HubError::Invalid(_))));
-            // It went before the end of the read.
+            // It went before the end of the read: the next part begins after it.
             let mut gone = read(Some(&z));
             gone.update(z.clone(), false).unwrap();
-            assert!(gone.finish().unwrap().names.is_empty());
+            let gone = gone.finish().unwrap();
+            assert!(gone.names.is_empty());
+            assert!(gone.next.unwrap() > z);
+            // It went and came back.
+            let mut back = read(Some(&z));
+            for put in [false, true, false, true] {
+                back.update(z.clone(), put).unwrap();
+            }
+            assert!(matches!(back.finish(), Err(HubError::Invalid(_))));
+            let mut back = read(None);
+            back.update(z.clone(), false).unwrap();
+            back.update(z.clone(), true).unwrap();
+            let back = back.finish().unwrap();
+            assert_eq!((back.names, back.next), (first.names, first.next));
         }
     }
 

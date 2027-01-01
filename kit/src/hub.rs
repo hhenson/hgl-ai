@@ -1578,12 +1578,14 @@ pub trait Hub: Send + Sync {
 
     /// One part of [`Self::doc_keys`], for a prefix with more names than a listing may
     /// hold: in order, those at or after `from`, as many as the hub's budget has room for.
-    /// Ask again from [`KeyPart::next`] until there is none. It fails only where the first
-    /// of them alone is over the budget.
+    /// Ask again from [`KeyPart::next`] until there is none.
     ///
     /// Each part is a listing of its own. A name that is there throughout is in exactly one
-    /// part, and one written or deleted between two parts may be in none. This default has
-    /// the limit of [`Self::doc_keys`], so a hub around another passes this call on.
+    /// part, and one written or deleted between two parts may be in none.
+    ///
+    /// A hub that lists in parts exceeds its budget only where the first name of a part alone
+    /// is over it. This default does not: it takes the whole of [`Self::doc_keys`], fails where
+    /// that does, and gives one part. So a hub around another passes this call on.
     async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<KeyPart> {
         let mut names = self.doc_keys(prefix).await?;
         names.retain(|name| from.is_none_or(|from| name.as_str() >= from));
@@ -1686,7 +1688,8 @@ fn check_reader(identity: &str, durable: &str, stream: &str) -> Result<()> {
 pub struct KeyPart {
     /// In order. It can be empty where more follow.
     pub names: Vec<String>,
-    /// Where the next part begins. None: this is the last.
+    /// Where the next part begins: always after `from`, and not always a name that is there.
+    /// None: this is the last.
     pub next: Option<String>,
 }
 
