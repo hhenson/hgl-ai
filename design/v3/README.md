@@ -54,7 +54,8 @@ The owner asked for this on 2026-12-18:
    with one job, its own build, its own version and its own artifact. Each fact has one
    writer.
 4. **Units meet only at contracts:** messages, documents and commands with a schema and
-   examples. Under every unit there are two layers, the contracts and a small kit.
+   examples. Code that two or more units need lives once, in a library that lists its
+   users. The kit is the library of every unit.
 5. **One change, one unit.** A feature is a contract change, then one change for each unit
    it affects, each gated alone on the platforms that unit runs on.
 6. **The language is Rust.** Every unit is written in it. The smaller units are expected
@@ -76,6 +77,9 @@ The owner asked for this on 2026-12-18:
    architect read the rest (hgl-ai#2417).
 9. [The chat with the system](9-chat.md). The role that answers the owner, the one gate for
    what it may do, search, and the order in which it is built.
+
+[Hosts, places and order](hosts.md) says which host takes work and what goes first
+(hgl-ai#8363).
 
 ## Against the owner's standing priorities
 

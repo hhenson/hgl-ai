@@ -1191,7 +1191,9 @@ impl Delivery {
         self.acker.ack().await
     }
 
-    /// Not done: it comes again after `delay`, on the hub's clock.
+    /// Relinquish the delivery and request redelivery after `delay`.
+    /// If JetStream loses the confirmation but answers a probe, this returns
+    /// success with a warning. Expiry may then determine the actual delay.
     pub async fn nak(&self, delay: Duration) -> Result<()> {
         self.acker.nak(delay).await
     }
