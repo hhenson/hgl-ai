@@ -9,6 +9,9 @@ pub struct Limits {
     pub hard: libc::rlim_t,
 }
 
+/// The soft limit that a service raises its own to as it starts ([`crate::Service::start`]).
+pub const SERVICE: libc::rlim_t = 65_536;
+
 /// Raise the soft limit from `given` to the highest that `set` takes, and give that. A
 /// limit that is too high is `EINVAL`, and leaves the last one that was taken.
 // new-copy: exception: hgl-ai#7637 migrates bridge's limit search in a separate change.
@@ -74,7 +77,13 @@ pub fn set(to: Limits) -> io::Result<()> {
 /// Call at startup, before any other code can change the process-wide limits.
 /// Returns the resulting soft limit if it increased.
 pub fn raise(given: Limits) -> io::Result<Option<libc::rlim_t>> {
-    climb(given, ceiling(), set)?;
+    raise_to(given, libc::RLIM_INFINITY)
+}
+
+/// As [`raise`], to `most` at the most. A soft limit that is higher already stays.
+pub fn raise_to(given: Limits, most: libc::rlim_t) -> io::Result<Option<libc::rlim_t>> {
+    let ceiling = ceiling().map_or(most, |ceiling| ceiling.min(most));
+    climb(given, Some(ceiling), set)?;
     let after = limits()?.soft;
     Ok((after > given.soft).then_some(after))
 }

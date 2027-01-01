@@ -80,6 +80,8 @@ pub struct CxxOrigin {
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    /// A kept gate's separate integration lint, charged to the named recipe row.
+    pub integration_lint: Option<crate::Step>,
     pub resources: BTreeMap<(String, String), String>,
     pub cxx_origin: Option<CxxOrigin>,
     pub sdk_authority: SdkAuthority,

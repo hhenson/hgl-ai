@@ -131,6 +131,19 @@ fn address(key: &str, value: Option<String>) -> Result<Option<String>> {
     Ok(Some(value.trim_end_matches('/').to_owned()))
 }
 
+impl Public {
+    /// Of a run of the hosted workflow, which GitHub tells where it is. It has no host file.
+    pub(crate) fn hosted(api: &str, web: &str, owner: &str) -> Result<Self> {
+        ensure!(is_repo(owner), "the owner is not the name of an account");
+        Ok(Self {
+            api_base: address("GITHUB_API_URL", Some(api.to_owned()))?,
+            web_base: address("GITHUB_SERVER_URL", Some(web.to_owned()))?,
+            owner: Some(owner.to_owned()),
+            ..Self::default()
+        })
+    }
+}
+
 impl Kept for Public {
     const NAME: &'static str = "public";
 

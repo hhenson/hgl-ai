@@ -33,6 +33,7 @@ use std::{
 
 mod asks;
 mod documents;
+mod ends;
 mod fold;
 mod group;
 mod journal;
@@ -65,8 +66,9 @@ mod step;
 mod triage;
 mod waiting;
 use closing::Lands;
+use ends::Look;
 pub(crate) use held::Questions;
-pub use reading::Kept;
+pub use reading::{Judged, Kept};
 pub(crate) use reading::{Reading, Text};
 pub use refill::Refiller;
 pub(crate) use routing::control;
@@ -833,7 +835,7 @@ impl Dispatch {
     /// The review inputs of every task. Routing fences the bind separately.
     pub async fn review_inputs(&self, hub: &dyn Hub) -> Result<Vec<crate::ReviewDecision>> {
         self.tuning.refresh_from(hub).await;
-        Handling::new(self).review_inputs(hub).await
+        Handling::new(self).review_inputs(hub, &Look::all()).await
     }
 
     /// Reserve a later ask before sending its note. No bridge bind is needed.
@@ -870,15 +872,19 @@ impl Dispatch {
             )
             .ways(&[&step::WAYS[..], &crate::place::WAYS].concat())
             // The kit's own ways come at v1 too, as they did before the step. Those of a
-            // standing role are of v3.
-            .override_versions(&[1, 2, 3])
+            // standing role are of v3. The designer's read is a v4 step.
+            .override_versions(&[1, 2, 3, 4])
             .start(self)
             .await
     }
 }
 
 impl Handling<'_> {
-    async fn review_inputs(&self, hub: &dyn Hub) -> Result<Vec<crate::ReviewDecision>> {
+    async fn review_inputs(
+        &self,
+        hub: &dyn Hub,
+        look: &Look,
+    ) -> Result<Vec<crate::ReviewDecision>> {
         let Some((rows, revision)) = self.reading.rows(hub).await? else {
             return Ok(Vec::new());
         };
@@ -891,6 +897,17 @@ impl Handling<'_> {
             if row.review.step.is_none() {
                 continue;
             }
+            // One that is due with nothing out has no order that says what it waits for.
+            let due = || {
+                row.routing.nothing_out() && {
+                    self.kept.judges(|j| j.planned += 1);
+                    let step = row.review.current(&row.task, &rules, &self.landing);
+                    step.is_some_and(|step| step.choice.is_ok())
+                }
+            };
+            if !look.covers(row) && !(look.waiting && due()) {
+                continue;
+            }
             let mut review = row.review.clone();
             review.writers.recover(hub, &row.task, None, reads).await?;
             open.push((&row.task, review));
@@ -898,6 +915,7 @@ impl Handling<'_> {
         unmoved(hub, revision).await?;
         let mut out = Vec::new();
         for (task, review) in open {
+            self.kept.judges(|j| j.planned += 1);
             if let Some(step) = review.current(task, &rules, &self.landing) {
                 out.push(step);
             }
@@ -980,29 +998,29 @@ impl Handling<'_> {
         )
     }
 
-    /// Route the reviews of a repository, or of all, but not `past`. One whose
-    /// bind had no answer waits for its next try, unless this event is its `own`.
+    /// Route the reviews that `look` covers, but not `past`. One whose bind had no
+    /// answer waits for its next try, unless this event is its `own`.
     async fn route_reviews(
         &self,
         hub: &dyn Hub,
         trigger: u64,
-        repo: Option<&str>,
+        look: Look,
         past: Option<&Task>,
         own: Option<&Task>,
     ) -> Result<()> {
-        let inputs = self.review_inputs(hub).await?;
+        let inputs = self.review_inputs(hub, &look).await?;
         let mut tasks: Vec<_> = inputs.into_iter().map(|input| input.task).collect();
         // A pushed pin can wait for the same account before it has any
         // review inputs. Offer it room before admitting a new task.
         if let Some((rows, _)) = self.reading.rows(hub).await? {
             for row in rows {
-                if row.review.step.is_none() && row.has_pin_correction() {
+                if row.review.step.is_none() && row.has_pin_correction() && look.covers(&row) {
                     tasks.push(row.task.clone());
                 }
             }
         }
         for task in &tasks {
-            if repo.is_some_and(|r| r != task.repo) || past == Some(task) {
+            if past == Some(task) {
                 continue;
             }
             // Read for each: a route before this one can take a while.
@@ -1198,6 +1216,16 @@ impl Unit for Dispatch {
             && let Err(e) = Box::pin(pass.note_unfolded(hub, m)).await
         {
             return Handled::Stuck(e.to_string());
+        }
+        // Also after an event that freed nothing: the last end can have been refused.
+        if !matches!(done, Handled::Stuck(_)) {
+            let given = pass.given.lock().unwrap().as_ref().map(|m| m.place.seq);
+            let at = given.unwrap_or(m.place.seq);
+            // A copy has the place of its original in the row and in each ID. What waits
+            // behind it is told from where it was delivered.
+            if let Err(e) = Box::pin(pass.look_for_ends(hub, m.place.seq, at)).await {
+                return Handled::Stuck(e.to_string());
+            }
         }
         done
     }

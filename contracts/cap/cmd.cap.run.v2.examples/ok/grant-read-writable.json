@@ -1,0 +1,17 @@
+{
+  "args": [
+    "8G",
+    "--profile",
+    "seat",
+    "--writable",
+    "/srv/logins/claude-b/sessions/impl-demo-12.2",
+    "--grant-read",
+    "/srv/logins/claude-b/sessions/impl-demo-12.2/key",
+    "--",
+    "seat-claude",
+    "run"
+  ],
+  "exit": 1,
+  "lines": [],
+  "error": "hgl-ai cap: a granted file is inside a writable one"
+}
