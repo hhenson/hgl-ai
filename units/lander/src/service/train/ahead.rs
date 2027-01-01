@@ -564,7 +564,7 @@ impl Lander {
                 row.jobs = self
                     .prepare_jobs(remote, &prefix, ask, &row.stack, cfg, None)
                     .await?;
-                if (charged && !later) || j.restacking(&ask.request) {
+                if charged && !later {
                     extra += row.jobs.len();
                 }
                 busy += 1;
@@ -687,6 +687,9 @@ impl Lander {
             {
                 if s.figures.red_builds == 0 {
                     train.stop("compile failed", "Check the failed build");
+                } else if spent + 1 > s.figures.red_builds as usize {
+                    train.refused = Some(failure.to_string());
+                    train.hold(gate, (spent, 1), s.figures.red_builds);
                 } else {
                     train.failed_compile = Some((i, failure));
                 }
@@ -864,6 +867,12 @@ impl Lander {
             if !failures.is_empty() {
                 if s.figures.red_builds == 0 {
                     train.stop("the kept gate failed", "check the failed run");
+                    return Ok(Progress::Waiting);
+                }
+                let more = gate.unprobed(charged);
+                if more > 0 && spent + more > s.figures.red_builds as usize {
+                    train.refused = Some(failures[0].to_string());
+                    train.hold(gate, (spent, more), s.figures.red_builds);
                     return Ok(Progress::Waiting);
                 }
                 if row.jobs.iter().any(|j| j.hold.is_some()) {

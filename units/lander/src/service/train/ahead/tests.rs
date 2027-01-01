@@ -637,6 +637,25 @@ async fn takeover_during_successor_failure_and_release() -> Result<()> {
         assert_eq!(count(), 5 + step);
         assert!(train.failed_compile.is_none());
     }
+
+    // The refusal and both repeats are three. At that figure the next failure sends nobody back.
+    let row = j.ahead().rows[1].clone();
+    events.insert(
+        row.jobs[0].build().to_owned(),
+        record_compile(&builder, &row, true).await?,
+    );
+    let mut figures = peer.settings.clone();
+    for most in [3, 4] {
+        figures.figures.red_builds = most;
+        let mut look = peer.look(&gate, &events, &[]);
+        (look.later, look.successor, look.settings) = (true, 1, &figures);
+        let mut train = Train::default();
+        let check = &mut review::Check::default();
+        Box::pin(lander.ahead(&mut j, look, &mut train, check)).await?;
+        let held = (most == 3).then(|| Held::new(3, 1, 3));
+        assert_eq!(train.failed_compile.is_some(), held.is_none());
+        assert_eq!(train.held, held);
+    }
     Ok(())
 }
 

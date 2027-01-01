@@ -627,8 +627,12 @@ impl Lander {
                 }
             }
             let alarm = lane.train.as_mut().and_then(|t| t.alarm.take());
+            let held = lane.train.as_mut().and_then(|t| t.held.take());
             let again = live && lane.train.take().is_some_and(|t| t.passed || t.again);
             result?;
+            if live && !again {
+                self.save_held(&lane.repo, &r, &s, held).await?;
+            }
             let trouble = match (alarm, behind) {
                 (Some(why), Some(behind)) => Some(beside(&why, &behind)),
                 (why, behind) => why.or(behind),

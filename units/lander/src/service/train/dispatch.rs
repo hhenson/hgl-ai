@@ -57,6 +57,33 @@ impl Lander {
         Ok(())
     }
 
+    /// Say once in the log what holds the train back, and keep it for `land status`.
+    pub(in super::super) async fn save_held(
+        &self,
+        repo: &str,
+        r: &Repo,
+        s: &Settings,
+        held: Option<Held>,
+    ) -> Result<()> {
+        let mut slot = r.slot.lock().await;
+        let journal = self.journal(&mut slot, repo, &s.figures).await?;
+        if journal.train_held() == held.as_ref() {
+            return Ok(());
+        }
+        journal.refresh().await?;
+        if let Some(held) = &held {
+            tracing::warn!(
+                repo,
+                spent = held.spent,
+                next = held.next,
+                figure = held.figure,
+                command = %held.command,
+                "figures.red_builds holds the train back: it waits for a person"
+            );
+        }
+        journal.save_train_held(held).await
+    }
+
     /// The gate of a train, or a probe of one. `figures.red_builds` bounds what a red one
     /// costs beyond its first gate. Past it the train waits for a person.
     #[allow(clippy::too_many_arguments)]
@@ -128,8 +155,9 @@ impl Lander {
         }
         if !waits.failures.is_empty() {
             // Then a person decides, also in a search that began before.
-            if most == 0 {
-                train.hold(active, (cost, 0), most);
+            let more = active.unprobed(charged);
+            if most == 0 || (more > 0 && cost + more > most as usize) {
+                train.hold(active, (cost, more), most);
                 return Ok(Progress::Waiting);
             }
             return Ok(Progress::Narrow(Probe {

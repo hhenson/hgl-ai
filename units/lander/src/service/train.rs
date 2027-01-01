@@ -2,7 +2,7 @@
 //! units of all members, and a decision of its own (`landing-attempt.v4`,
 //! or v7 where scoped marks are written).
 use super::*;
-use crate::journal::{Admission, Cost, MemberCheck, TrainGate, TrainJobs, TrainWork};
+use crate::journal::{Admission, Cost, Held, MemberCheck, TrainGate, TrainJobs, TrainWork};
 
 mod dispatch;
 mod form;
@@ -108,6 +108,8 @@ pub(super) struct Train {
     isolating: Option<String>,
     /// Why the train waits for a person, for the health check.
     pub(super) alarm: Option<String>,
+    /// The same where `figures.red_builds` is the reason, for the log and `land status`.
+    pub(super) held: Option<Held>,
     /// What the gate waits for, where that is more than running work.
     refused: Option<String>,
 }
