@@ -6,7 +6,7 @@ the open asks and `override` sends an operator's request.
 refused attempts. With `--json` (`cmd.lander.status.v1`) each row has
 `repo`, `members` in landing order and `refused_attempts`. Rows are sorted
 by repository. Individual gates have no row.
-A train that [`figures.red_builds`](docs/trains-red.md#a-red-train) holds back also has `held`: `spent`, `next`, `figure` and the `command` that goes on.
+A train that [`figures.red_builds`](docs/trains-red.md#a-red-train) holds back also says what was spent, what the next step takes and the command that goes on. The JSON lacks that until its contract has it (#8013).
 
 A forge without the receiver of #2962 gets no gate and no push. What can stall, and the way past it, is
 [below](#ways-out). See the limits too before live use.

@@ -29,7 +29,7 @@
 | `figures.trains` | 4 | concurrent shared gates across selected repositories. 0 holds fresh trains |
 | `figures.recipe_min_others` | 4 | minimum other ready changes that can pass a root recipe edit. Set `recipe_wait.<repo>.min_others` for one repository |
 | `figures.recipe_max_trains` | 2 | maximum trains that can land ahead of a root recipe edit. Set `recipe_wait.<repo>.max_trains` for one repository. 0 gives the edit its turn immediately |
-| `figures.red_builds` | 24 | extra builds, which are probes and repeats, that [a red train](trains-red.md#a-red-train) may cost on one `main`. What does not fit is not sent, and the train waits for a person. 0 sends no change back |
+| `figures.red_builds` | 24 | extra builds (probes, repeats, and one for each change that goes back without a probe) that [a red train](trains-red.md#a-red-train) may cost on one `main`. What does not fit is not sent, and the train waits for a person. 0 sends no change back |
 | `figures.train_recheck_seconds` | 180 | wait after a train lands for its remaining members to qualify on the new main. 0 forms the next gate immediately |
 | `figures.stack_ahead` | 0 | on how many changes ahead of it a gate [may stand](gate.md#a-gate-on-top-of-those-ahead). With 0 on none |
 | `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |

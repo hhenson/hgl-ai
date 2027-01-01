@@ -55,6 +55,7 @@ the same `main`, passed. For the first member that is its own build.
   A drop, a higher figure or a move of `main` goes on.
   With 0 no member goes back, also not from a search under way: a person drops the one at fault.
   The figure is read again right before a refusal and a send.
+  A count that an earlier lander saved stays, but not its mark on the gate of now: a rest that it held back for its size goes on.
 - **A train that the figure holds back says so at once**: a warning in the log, line 5 of each member, the health check `landing` and `hgl-ai land status`.
   Each has what was spent, what the next step takes and the command that raises the figure far enough for that step.
   The log has it once for each change of these, and `train_held` in the dispatch document keeps it.

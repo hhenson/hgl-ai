@@ -34,8 +34,9 @@ pub struct TrainStatus {
     pub repo: String,
     pub members: Vec<u64>,
     pub refused_attempts: u64,
-    /// Why it waits for a person under `figures.red_builds`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Why it waits for a person under `figures.red_builds`. Only the text has it until
+    /// `cmd.lander.status` describes it (#8013).
+    #[serde(skip)]
     pub held: Option<Held>,
 }
 
@@ -119,7 +120,9 @@ pub(crate) struct Red {
     pub builds: usize,
     /// The gate of now is a probe, or is of the same members again. So its first builds are
     /// extra too.
-    #[serde(default)]
+    /// An earlier lander saved `charged`, also for the first gate of what a refusal left. That
+    /// is not read, so a train that it holds back goes on.
+    #[serde(default, rename = "repeat")]
     pub charged: bool,
     /// The requests of the last gate and of those that wait beside it.
     #[serde(default)]

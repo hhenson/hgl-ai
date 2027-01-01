@@ -969,11 +969,14 @@ impl Kept {
         self.train_gate = Some(gate);
     }
 
-    /// Whether a build of the gate of now was asked for, also as a kept compile.
+    /// Whether the gate of now was asked for, also as the kept compile of its own tip. The
+    /// book can still have the rows of an earlier gate, and a lower row can be as old as that.
     fn begun(&self) -> bool {
-        let width = self.train_gate.as_ref().map_or(0, |g| g.members.len());
-        let mut rows = self.ahead.rows.iter().take(width);
-        !self.train_jobs.is_empty() || rows.any(|row| !row.jobs.is_empty())
+        let compiled = self.train_gate.as_ref().is_some_and(|gate| {
+            let tip = self.ahead.rows.get(gate.members.len() - 1);
+            tip.is_some_and(|row| !row.jobs.is_empty() && row.member.staged == *gate.tip())
+        });
+        !self.train_jobs.is_empty() || compiled
     }
 
     /// The extra builds before the gate of now, and whether all of its own are. Those of a

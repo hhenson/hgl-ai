@@ -924,6 +924,33 @@ fn the_first_gate_of_what_a_search_left_is_no_extra_work() -> Result<()> {
     };
     kept.replace_gate(Some(rest.clone()));
     assert_eq!(more(&kept), (1, 0));
+    // The book still has the compile of the gate before, whose prefix was another one.
+    let compile = crate::ahead::Job {
+        id: "compile-0".into(),
+        about: Default::default(),
+        body: json!({}),
+        until: Time::UNIX_EPOCH,
+        sent: Time::UNIX_EPOCH,
+        accepted: true,
+        declined: false,
+        refusal: None,
+        hold: None,
+        retry: None,
+        retry_run: None,
+        gate: None,
+    };
+    kept.ahead.rows = vec![crate::ahead::Position {
+        member: rest.members[0].clone(),
+        stack: "old".into(),
+        jobs: vec![compile],
+        compiled: true,
+        waiting_slot: false,
+    }];
+    let mut own = kept.clone();
+    own.replace_gate(Some(rest.clone()));
+    assert_eq!(more(&own), (1, 43));
+    rest.members[0].staged.merge = "6".repeat(40);
+    kept.train_gate = Some(rest.clone());
     rest.restart();
     kept.replace_gate(Some(rest.clone()));
     assert_eq!(more(&kept), (1, 0));
@@ -936,6 +963,32 @@ fn the_first_gate_of_what_a_search_left_is_no_extra_work() -> Result<()> {
         kept.replace_gate(Some(rest.clone()));
         assert_eq!(more(&kept), (1, 43));
     }
+    Ok(())
+}
+
+/// An earlier lander charged the first gate of what a refusal left, and held it back for good.
+#[test]
+fn a_rest_that_an_earlier_lander_held_back_goes_on() -> Result<()> {
+    let mut old = dispatch(false)?;
+    let gate = old.train_gate.clone().context("no gate")?;
+    old.attempt = None;
+    let back = old.queue.asks().last().context("no ask")?.clone();
+    old.queue.settle(&back, true)?;
+    let mut rest = gate.clone();
+    rest.members.pop();
+    old.train.truncate(1);
+    old.train_gate = Some(rest.clone());
+    let mut raw = old.value()?;
+    raw["train_red"] = json!({
+        "main": rest.members[0].staged.main, "builds": 3, "charged": true,
+        "members": [rest.members[0].request], "restack": [rest.members[0].request]
+    });
+    let mut kept = Journal::restore("demo", &raw)?;
+    assert_eq!(kept.spent(), (3, false));
+    // What this one saves as a repeat stays one.
+    kept.train_red.as_mut().context("no count")?.charged = true;
+    let kept = Journal::restore("demo", &kept.value()?)?;
+    assert_eq!(kept.spent(), (3, true));
     Ok(())
 }
 
