@@ -8,7 +8,7 @@ pub(crate) type Event = futures::future::BoxFuture<'static, ()>;
 /// value).
 pub(crate) type Call = fn(&str, &Value) -> bool;
 
-pub(super) struct Altered {
+pub(crate) struct Altered {
     pub hub: Arc<dyn hgl_ai_kit::Hub>,
     pub fail_revision: bool,
     pub interrupt_after: Option<u64>,
@@ -30,8 +30,6 @@ pub(super) struct Altered {
     pub reads: Arc<Mutex<(usize, usize)>>,
     // The same for reads of a document.
     pub gets: Arc<Mutex<(usize, usize)>>,
-    // The hub gives a prefix in one read, and not document by document.
-    pub batch: bool,
     // Told each time a reader of this document's watch has all there is and
     // waits for more.
     pub idle: Option<(&'static str, Arc<tokio::sync::Notify>)>,
@@ -53,7 +51,6 @@ impl Altered {
             kept: Mutex::new(None),
             reads: Default::default(),
             gets: Default::default(),
-            batch: false,
             idle: None,
             calls: Default::default(),
         }
@@ -83,14 +80,27 @@ impl Altered {
     }
 }
 
+/// A read in hand, until it is done or given up.
+struct Begun<'a>(&'a Mutex<(usize, usize)>);
+
+impl Drop for Begun<'_> {
+    fn drop(&mut self) {
+        // A failed assertion can have poisoned it, and a panic here would hide that one.
+        let mut reads = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        reads.0 -= 1;
+    }
+}
+
 /// Count a read, and let every one asked for beside it begin.
-async fn begin(reads: &Mutex<(usize, usize)>) {
+async fn begin(reads: &Mutex<(usize, usize)>) -> Begun<'_> {
     {
         let mut reads = reads.lock().unwrap();
         reads.0 += 1;
         reads.1 = reads.1.max(reads.0);
     }
+    let begun = Begun(reads);
     tokio::task::yield_now().await;
+    begun
 }
 
 /// The same unit, with this event during its first such call.
@@ -313,10 +323,8 @@ impl hgl_ai_kit::Hub for Altered {
         if place.stream == hgl_ai_kit::hub::EVENTS {
             self.meet("read_at", &json!(place.seq)).await;
         }
-        begin(&self.reads).await;
-        let read = self.hub.read_at(place).await;
-        self.reads.lock().unwrap().0 -= 1;
-        read
+        let _begun = begin(&self.reads).await;
+        self.hub.read_at(place).await
     }
     async fn events_tail(&self) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Place> {
         self.hub.events_tail().await
@@ -351,10 +359,8 @@ impl hgl_ai_kit::Hub for Altered {
             return Err(hgl_ai_kit::HubError::Invalid("document read failed".into()));
         }
         self.meet(name, &Value::Null).await;
-        begin(&self.gets).await;
-        let read = self.hub.doc_get(name).await;
-        self.gets.lock().unwrap().0 -= 1;
-        read
+        let _begun = begin(&self.gets).await;
+        self.hub.doc_get(name).await
     }
     async fn doc_get_at(
         &self,
@@ -432,25 +438,6 @@ impl hgl_ai_kit::Hub for Altered {
         self.call("doc_hold", prefix);
         self.meet(prefix, &Value::Null).await;
         self.hub.doc_hold(prefix).await
-    }
-    async fn doc_list(
-        &self,
-        prefix: &str,
-        reads: usize,
-    ) -> hgl_ai_kit::hub::Result<Vec<hgl_ai_kit::Doc>> {
-        use futures::{StreamExt, TryStreamExt};
-        self.call("doc_list", prefix);
-        if self.batch {
-            return self.hub.doc_list(prefix, reads).await;
-        }
-        futures::stream::iter(self.doc_keys(prefix).await?)
-            .map(|name| async move {
-                let doc = self.doc_get(&name).await?;
-                doc.ok_or_else(|| hgl_ai_kit::HubError::Invalid(format!("{name} moved")))
-            })
-            .buffered(reads)
-            .try_collect()
-            .await
     }
     async fn doc_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<Vec<String>> {
         self.call("doc_keys", prefix);

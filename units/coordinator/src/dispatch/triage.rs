@@ -29,8 +29,6 @@ const SETTLED: &str = "doc.coordinator.settled";
 /// document. The unit's own record too.
 const EARLY: &str = "doc.coordinator.early.";
 const PART: u64 = 1000;
-/// Documents to ask for at once where the hub cannot give a prefix in one read.
-const READS: usize = 16;
 const ROLE: &str = "triage";
 /// How each note's ID begins, so that no other note's end reads a document.
 const NOTE: &str = "triage-";
@@ -158,11 +156,15 @@ async fn settled(hub: &dyn Hub) -> Result<(BTreeSet<String>, Option<Revision>)> 
 
 /// List these repositories as settled. Their early openings go first, so that a
 /// redelivery ends what a restart cut.
-async fn settle(hub: &dyn Hub, repos: impl IntoIterator<Item = String>) -> Result<()> {
+async fn settle(
+    hub: &dyn Hub,
+    repos: impl IntoIterator<Item = String>,
+    reads: usize,
+) -> Result<()> {
     let (mut list, revision) = settled(hub).await?;
     let before = list.len();
     for repo in repos {
-        for doc in hub.doc_list(&early_prefix(&repo)?, READS).await? {
+        for doc in hub.doc_list(&early_prefix(&repo)?, reads).await? {
             hub.doc_delete(&doc.name, doc.revision).await?;
         }
         list.insert(repo);
@@ -263,9 +265,9 @@ impl Passes {
         })
     }
 
-    async fn all(hub: &dyn Hub) -> Result<Vec<(Self, Revision)>> {
+    async fn all(hub: &dyn Hub, reads: usize) -> Result<Vec<(Self, Revision)>> {
         let mut all = Vec::new();
-        for doc in hub.doc_list(DOCS, READS).await? {
+        for doc in hub.doc_list(DOCS, reads).await? {
             all.push((Self::decode(&doc.name, doc.value)?, doc.revision));
         }
         Ok(all)
@@ -397,7 +399,8 @@ impl Handling<'_> {
                 continue;
             }
             let mut new = BTreeSet::new();
-            for doc in hub.doc_list(&early_prefix(&repo)?, READS).await? {
+            let reads = self.reading.document_reads();
+            for doc in hub.doc_list(&early_prefix(&repo)?, reads).await? {
                 let kept: Early = serde_json::from_value(doc.value)?;
                 // Stamps of one form, as above.
                 let kept = kept.into_iter().filter(|(_, made)| *made >= at);
@@ -429,13 +432,13 @@ impl Handling<'_> {
                 .await?;
         }
         // Last, so that a redelivery finds what is not counted yet.
-        settle(hub, late.into_keys()).await
+        settle(hub, late.into_keys(), self.reading.document_reads()).await
     }
 
     /// Send each note that an earlier delivery of this event saved, unless it
     /// is out. The rules have no say in it: the pass has started.
     async fn send_owed(&self, hub: &dyn Hub, m: &Message) -> Result<()> {
-        for (passes, _) in Passes::all(hub).await? {
+        for (passes, _) in Passes::all(hub, self.reading.document_reads()).await? {
             if let Some(pass) = &passes.pass
                 && pass.ended.is_none()
                 && pass.place == m.place.seq
@@ -523,7 +526,7 @@ impl Handling<'_> {
 
     /// End the pass of each of these notes.
     async fn over(&self, hub: &dyn Hub, m: &Message, notes: &[&str], how: &str) -> Result<()> {
-        for (before, revision) in Passes::all(hub).await? {
+        for (before, revision) in Passes::all(hub, self.reading.document_reads()).await? {
             let mut passes = before.clone();
             let Some(pass) = &mut passes.pass else {
                 continue;
@@ -670,10 +673,13 @@ impl Handling<'_> {
 }
 
 /// Wake due retries through the normal EVT consumer, which owns pass writes.
-pub async fn watch_retries(hub: std::sync::Arc<dyn Hub>) -> std::convert::Infallible {
+pub async fn watch_retries(
+    hub: std::sync::Arc<dyn Hub>,
+    tuning: crate::Live,
+) -> std::convert::Infallible {
     let clock = hub.clock();
     loop {
-        if let Err(error) = follow_retries(hub.as_ref()).await {
+        if let Err(error) = follow_retries(hub.as_ref(), &tuning).await {
             let why = crate::redact::single_line(&format!("{error:#}"), 512);
             eprintln!("coordinator: triage retry watch failed: {why}");
         }
@@ -683,14 +689,15 @@ pub async fn watch_retries(hub: std::sync::Arc<dyn Hub>) -> std::convert::Infall
     }
 }
 
-async fn follow_retries(hub: &dyn Hub) -> Result<()> {
+async fn follow_retries(hub: &dyn Hub, tuning: &crate::Live) -> Result<()> {
     let mut changes = hub.doc_watch_all(DOCS).await?;
     let clock = hub.clock();
     let mut sent = BTreeSet::new();
     loop {
         let mut next: Option<hgl_ai_kit::clock::Time> = None;
         let mut current = BTreeSet::new();
-        for (passes, _) in Passes::all(hub).await? {
+        tuning.refresh();
+        for (passes, _) in Passes::all(hub, tuning.get().document_reads).await? {
             let Some(pass) = passes.pass.as_ref() else {
                 continue;
             };

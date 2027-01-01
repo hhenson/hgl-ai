@@ -14,14 +14,13 @@ use hgl_ai_kit::{
     EventStep, Hub, HubError, Message, Place, Seat,
     clock::utc_stamp,
     command::{self, Done},
-    hub::{Doc, EVENTS, is_repo},
+    hub::{EVENTS, is_repo},
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fmt::Write};
 
 const USAGE: &str = "usage: hgl-ai coordinator why REPO#N";
 const DECISION: &str = "evt.coordinator.decision";
-const BUILDS: &str = "doc.builder.build.";
 
 /// The task that the arguments ask about, or none where they start the
 /// service. Any other invocation fails, before a file or the hub is read. The
@@ -398,13 +397,31 @@ async fn ready_placements(
     reads: usize,
     beside: &mut Vec<String>,
 ) -> Vec<Value> {
-    let docs = match hub.doc_list(BUILDS, reads).await {
-        Ok(docs) => docs,
-        // One build that cannot be read fails the whole list. Name it, and show the others.
-        Err(_) => each_build(hub, reads, beside).await,
+    const BUILDS: &str = "doc.builder.build.";
+    // Not `doc_list`: it holds every record at once, and nothing bounds how many builds
+    // are kept. Here only the reads in flight and the rows that match are held.
+    let keys = match hub.doc_keys(BUILDS).await {
+        Ok(keys) => keys,
+        Err(e) => {
+            beside.push(line(&format!(
+                "cannot list Ready placements under {BUILDS}: {e}"
+            )));
+            return Vec::new();
+        }
     };
+    let mut builds = futures::stream::iter(keys)
+        .map(|key| async move { hub.doc_get(&key).await.map_err(|e| (key, e)) })
+        .buffered(reads);
     let mut rows = Vec::new();
-    for doc in docs {
+    while let Some(read) = builds.next().await {
+        let doc = match read {
+            Ok(Some(doc)) => doc,
+            Ok(None) => continue,
+            Err((key, e)) => {
+                beside.push(line(&format!("cannot read Ready placement {key}: {e}")));
+                continue;
+            }
+        };
         let b = &doc.value;
         let about = &b["asked"]["request"]["env"]["about"];
         if b["purpose"] != "ready"
@@ -423,32 +440,6 @@ async fn ready_placements(
         }
     }
     rows
-}
-
-/// The builds that can be read, each by itself, and a line for each that cannot.
-async fn each_build(hub: &dyn Hub, reads: usize, beside: &mut Vec<String>) -> Vec<Doc> {
-    let keys = match hub.doc_keys(BUILDS).await {
-        Ok(keys) => keys,
-        Err(e) => {
-            beside.push(line(&format!(
-                "cannot list Ready placements under {BUILDS}: {e}"
-            )));
-            return Vec::new();
-        }
-    };
-    let mut builds = futures::stream::iter(keys)
-        .map(|key| async move { hub.doc_get(&key).await.map_err(|e| (key, e)) })
-        .buffered(reads);
-    let mut docs = Vec::new();
-    while let Some(read) = builds.next().await {
-        match read {
-            Ok(doc) => docs.extend(doc),
-            Err((key, e)) => {
-                beside.push(line(&format!("cannot read Ready placement {key}: {e}")));
-            }
-        }
-    }
-    docs
 }
 
 /// The result, and a line for each decision that it could not show.
