@@ -357,20 +357,22 @@ async fn of_equal_limits_the_first_in_the_plan_counts() {
     let text = "repo='demo'\nunit='repository'
 [[step]]\nname='a'\nrun='true'\nmemcap_gb=32
 [[step]]\nname='b'\nrun='true'\nmemcap_gb=32\n";
-    for (plan, step, counts) in [
-        (["b", "a"], "b", true),
-        (["b", "a"], "a", false),
-        (["a", "b"], "a", true),
-        (["a", "b"], "b", false),
+    for (plan, run_plan, step, counts) in [
+        (["b", "a"], ["b", "a"], "b", true),
+        (["b", "a"], ["b", "a"], "a", false),
+        (["a", "b"], ["a", "b"], "a", true),
+        (["a", "b"], ["a", "b"], "b", false),
+        // The run has the plan of its build in another order, whichever step it names.
+        (["b", "a"], ["a", "b"], "b", false),
+        (["b", "a"], ["a", "b"], "a", false),
         // Not the steps of the recipe.
-        (["b", "b"], "b", false),
+        (["b", "b"], ["b", "b"], "b", false),
     ] {
         let f = Fenced::new(|old, run| {
             refused_here(old, run);
             planned(old, run);
-            for r in [old, &mut *run] {
-                r["test_plan"] = json!(plan.map(|name| json!({"name":name})));
-            }
+            old["test_plan"] = json!(plan.map(|name| json!({"name":name})));
+            run["test_plan"] = json!(run_plan.map(|name| json!({"name":name})));
             run["full"] = true.into();
             run["recipe_rev"] = crate::lane::digest(text.as_bytes()).into();
             run["ready_budget"]["step"] = step.into();
@@ -381,8 +383,9 @@ async fn of_equal_limits_the_first_in_the_plan_counts() {
             f.link().await;
             continue;
         }
-        assert!(f.rebuild(&f.run).await.unwrap(), "{plan:?} {step}");
-        assert_eq!(f.now(id(&f.old)).await, f.old, "{plan:?} {step}");
+        let what = format!("{plan:?} {run_plan:?} {step}");
+        assert!(f.rebuild(&f.run).await.unwrap(), "{what}");
+        assert_eq!(f.now(id(&f.old)).await, f.old, "{what}");
     }
 }
 

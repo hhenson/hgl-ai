@@ -1506,16 +1506,22 @@ fn standing(root: &std::path::Path, issue: u64) -> Value {
 }
 
 async fn left_doc(site: &Ended) -> Value {
+    let before = site.memory.writes().len();
     site.worker.look_at_left(site.h.as_ref()).await.unwrap();
     let name = format!("{}host-a", left::LEFT);
     let told = site.h.doc_get(&name).await.unwrap().unwrap().value;
     // As the contract player asks of each document that another unit can read.
     let unit: UnitToml = toml::from_str(include_str!("../../../unit.toml")).unwrap();
     assert_eq!(doc_contracts_of(&unit, &name), ["doc.builder.left.v1"]);
-    let errors = Contracts::built()
-        .unwrap()
-        .check_value("doc.builder.left.v1", &told);
-    assert!(errors.is_empty(), "{errors:?}");
+    // Each revision of this look: the list goes out before the sizes that are due.
+    let mut contracts = Contracts::built().unwrap();
+    let writes = site.memory.writes().split_off(before);
+    let revisions: Vec<_> = writes.iter().filter(|w| w.name == name).collect();
+    assert_eq!(revisions.last().unwrap().value, told);
+    for w in revisions {
+        let errors = contracts.check_value("doc.builder.left.v1", &w.value);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
     told
 }
 

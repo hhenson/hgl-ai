@@ -94,6 +94,8 @@ pub(super) fn is_sound(run: &Value, old: &Value) -> bool {
     run["ended_at"].is_string()
         && run["reason"].as_str().is_some_and(|s| !s.trim().is_empty())
         && run["note_owed"].is_null()
+        // In its order too, as that decides between equal limits.
+        && run["test_plan"] == old["test_plan"]
         && runs
         && tells_only_skips(run, planned)
         && [&run["host"], &run["builder"], &old["host"]]
