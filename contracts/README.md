@@ -43,8 +43,8 @@ A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply
 Contracts older than this rule may break 1, 2 and 4; their next change-over brings them
 in line. Of this rule `checks contracts` refuses one thing today, `version-in-use`: a
 deleted version that a `unit.toml` names or a schema refers to. It does not see a test
-that loads an id, so search `units/` and `kit/` for the id before deleting it. Review
-covers the rest.
+that loads an id, so search `units/`, `kit/` and `integration/` for the id before
+deleting it. Review covers the rest.
 
 ## Its files
 
