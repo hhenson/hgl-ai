@@ -13,7 +13,7 @@ report ("The report") and times the gates ("Gate speed").
 - Consumes `evt.coordinator.decision.v2`, `evt.coordinator.place.v1`, `evt.roles.question.v1`,
   `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, `evt.builder.fault.v1`,
   `evt.release.published.v1`, `evt.release.stopped.v1`, `evt.watcher.stall.v2`, `evt.watcher.stall.v4`,
-  `evt.watcher.stall.v6`, `evt.scheduler.tick.v1`, `evt.lander.landed.v1`, `evt.owner.answer.v1`, every
+  `evt.watcher.stall.v6`, `evt.watcher.stall.v8`, `evt.scheduler.tick.v1`, `evt.lander.landed.v1`, `evt.owner.answer.v1`, every
   `evt.<unit>.override` (`override-record.v1`), `doc.rules.v2`, `doc.owner.thread.v1`,
   `doc.state.{unit.v1,pr.v1,seat.v2,host.v1,task.v1,day.v1}`, `doc.builder.build.v2`
   and `doc.tester.run.v2`.
@@ -71,7 +71,14 @@ bounded so oversized unknown fields on an event cannot evict active deduplicatio
   `title_chars` go whole on a second line, which leaves room for the deputy's message. The rest is
   counted, and `hgl-ai notifier tasks ID`, named there, shows all. A link of more than 1000 bytes
   is left out.
-- **Reader checks.** What the v6 schema cannot say is checked here, and an event that breaks it
+- **Large buckets.** `bucket_size` (v8) is keyed by the unit and `limit.name`, so a bucket past
+  both limits is two stalls. It is pushed again after `doc.rules.stall_limits.bucket_alert_every`
+  (absent: one day), which neither doubles nor is cut to 7 days. The watcher reports it once in
+  each interval and no event says that it is over, so it counts as over when a whole further
+  interval has passed without a report.
+- **A held train.** `train_held` (in v8, from v7) is keyed by `repo`, `since`, `spent`, `next` and
+  `figure`. Its command follows the title whole, on a line of its own. No tick reminds of it.
+- **Reader checks.** What the schemas of v6 and v8 cannot say is checked here, and an event that breaks it
   is refused ([contracts](../../contracts/README.md)).
 - **Re-notification on ticks.** On each fresh `evt.scheduler.tick.v1` of schedule `watch` (not
   past `not_after`), each tracked stall is verified against its current `doc.state.*` document
@@ -83,7 +90,7 @@ bounded so oversized unknown fields on an event cannot evict active deduplicatio
   waits for a fresh `evt.watcher.stall` observation past the repeat wait rather than pushing
   from a pre-tick report.
 - **Resolution.** When `doc.state.*` shows a tracked stall has cleared (or, without a backing
-  state document, a full `watch` cycle passes with no report), every unsent reminder item
+  state document, a full `watch` cycle passes with no report, `bucket_size` aside), every unsent reminder item
   carrying that stall's key in `stall` is marked `dropped` before it is removed from
   `doc.notifier.stalls`. Pending unsent reminders also reconcile their title against live state
   on later ticks and at startup `restore` (and verify their own `stall.target` independently if

@@ -73,7 +73,7 @@ pub(crate) fn is_override(kind: &str) -> bool {
 /// The contract and major version of an event that the unit reads.
 pub(crate) fn contract(kind: &str, version: u32) -> Option<(String, u32)> {
     match kind {
-        STALL if matches!(version, 4 | 6) => Some((format!("{kind}.v{version}"), version)),
+        STALL if matches!(version, 4 | 6 | 8) => Some((format!("{kind}.v{version}"), version)),
         DECISION | STALL => Some((format!("{kind}.v2"), 2)),
         PLACE | QUESTION | ROLLED_BACK | REPORT | FAULT | RELEASE | STOPPED | TICK | LANDED
         | ANSWER => Some((format!("{kind}.v1"), 1)),
@@ -574,7 +574,7 @@ impl Notify {
                             Ok(still) => still,
                             Err(e) => return Handled::Stuck(e.to_string()),
                         };
-                    if !still || !entry.seen_in_cycle {
+                    if !still || entry.is_quiet(at) {
                         resolved.insert(k.clone());
                     }
                 }
