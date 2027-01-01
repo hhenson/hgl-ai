@@ -283,7 +283,7 @@ pub(super) struct Queue {
     kind: Kind,
     /// The full name of each configured repository.
     full: BTreeMap<String, String>,
-    figures: Source<Figures>,
+    pub(in crate::adaptor) figures: Source<Figures>,
     state: Mutex<State>,
     wake: Notify,
     #[cfg(test)]

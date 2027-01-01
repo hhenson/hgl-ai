@@ -188,7 +188,7 @@ struct Last {
 
 /// What is not settled. A start finds it in the documents again.
 pub(super) struct Landings {
-    figures: Source<Figures>,
+    pub(in crate::adaptor) figures: Source<Figures>,
     due: Due,
     /// A try and an unskip of one landing take turns, by its key.
     turns: ready::Turns,

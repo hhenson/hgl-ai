@@ -45,12 +45,20 @@ impl Batch {
         }
     }
 
-    pub(super) async fn for_repo(hub: &dyn Hub, repo: &str, s: &Settings) -> Result<(Self, bool)> {
+    pub(super) fn for_repo(
+        doc: Result<Option<hub::Doc>>,
+        repo: &str,
+        s: &Settings,
+    ) -> Result<(Self, bool)> {
         if !s.write_v5 {
-            return Ok((Self::read(hub, repo, s.figures.batch).await, false));
+            let limits = doc.and_then(|doc| match doc {
+                Some(doc) => Self::limits(&doc.value),
+                None => Ok(BTreeMap::new()),
+            });
+            return Ok((Self::configured(limits, repo, s.figures.batch), false));
         }
         // A pause and the destination protocol come from the same read.
-        let Some(doc) = hub.doc_get(PolicyDoc::RULES).await? else {
+        let Some(doc) = doc? else {
             return Ok((Self::Host(s.figures.batch), false));
         };
         let batch = Self::configured(Self::limits(&doc.value), repo, s.figures.batch);

@@ -307,6 +307,8 @@ pub(crate) async fn serve(
                     let lock = standby::lock(path).await?;
                     tracing::info!("builder.lock is free: taking work");
                     unit.starting();
+                    // The outgoing owner may have published a newer baseline while we waited.
+                    restore_waits(h.as_ref(), &host, &waits).await?;
                     clear_handover(h.as_ref(), &key).await?;
                     lock
                 }
@@ -356,7 +358,7 @@ pub(crate) async fn serve(
         resources = Some(worker.follow_resources(h.clone()).await);
         let requests = serve_requests(&worker, h.as_ref(), &mut running, start);
         tokio::pin!(requests);
-        let starting = worker.start(h.clone());
+        let starting = worker.start_with_restored_waits(h.clone());
         tokio::pin!(starting);
         let mut requests_ended = None;
         let ownership = loop {
