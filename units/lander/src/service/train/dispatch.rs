@@ -109,7 +109,7 @@ impl Lander {
             Proof::Passed(passes) => {
                 return Ok(Progress::Passed(Box::new(TrainWork {
                     gate: active.clone(),
-                    stack: false,
+                    stack: None,
                     passes,
                 })));
             }
