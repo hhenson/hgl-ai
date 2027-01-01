@@ -2,6 +2,16 @@
 # Build the program and the tests that the builder packs: each one that Cargo's messages
 # name here.
 set -eu
+# The build runs this entry point from the candidate tree even when its recipe is pinned to main.
+find web -type f \( -name '*.js' -o -name '*.mjs' \) -exec sh -c '
+    for file do
+        node --input-type=module --check < "$file" || {
+            printf "Syntax check failed for %s\n" "$file" >&2
+            exit 1
+        }
+    done
+' sh {} +
+
 work=$(mktemp -d "${HGL_AI_BUILD_DIR:?}/pack.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 # The program is the release build. The tests have Cargo's test profile, as the gate's
