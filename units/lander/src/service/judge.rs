@@ -265,7 +265,14 @@ impl Lander {
         };
         let timed = asked.as_ref().is_ok_and(|a| a.moved.is_some());
         let (view, task) = self
-            .read_change(lane, s, ask, issues, timed, survey.is_none())
+            .read_change(
+                lane,
+                s,
+                ask,
+                issues,
+                timed,
+                survey.map(|scan| &scan.selected),
+            )
             .await?;
         let said = asked.as_ref().map_err(String::as_str);
         // Leave stack space for dispatch in the same round.
@@ -282,7 +289,7 @@ impl Lander {
         ask: &LandAsk,
         issues: risk::Issues,
         timed: bool,
-        read_mains: bool,
+        selected: Option<&crate::history::Selection>,
     ) -> Result<(View, Option<u64>)> {
         let target = Target {
             repo: &ask.repo,
@@ -302,7 +309,9 @@ impl Lander {
         let (mut view, task, made) = {
             let mut history = self.history.lock().await;
             history.configure(&s.figures);
-            let view = history.view_past(target, issues, turns.as_ref()).await?;
+            let view = history
+                .view_past(target, issues, turns.as_ref(), selected)
+                .await?;
             (
                 view,
                 history.task_of(&ask.repo, ask.pr).await?,
@@ -312,7 +321,7 @@ impl Lander {
         if timed {
             view.restore_visit_times(self.hub.as_ref(), made).await?;
         }
-        if read_mains {
+        if selected.is_none() {
             let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
             Box::pin(read).await?;
         }

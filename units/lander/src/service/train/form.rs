@@ -185,7 +185,7 @@ impl Lander {
                     .filter(|(a, _)| {
                         !lane.main_wait.contains_key(&a.request) && !refused_visits.contains(&a.pr)
                     })
-                    .map(|(a, _)| a.pr);
+                    .map(|(a, _)| (a.pr, a.task()));
                 survey.read(self, lane, s, group).await?;
                 self.same_evt().await?;
             }

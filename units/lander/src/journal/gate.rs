@@ -40,6 +40,7 @@ use std::{
 /// with its own fresh proof and owner collection.
 #[derive(Default)]
 pub(crate) struct Survey {
+    pub selected: crate::history::Selection,
     pub refs: BTreeMap<String, String>,
     pub risks: BTreeMap<u64, Option<hgl_ai_kit::hub::Doc>>,
     pub answers: BTreeMap<u64, Result<crate::attempt::Answer, String>>,

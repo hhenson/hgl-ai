@@ -110,7 +110,9 @@ impl Lander {
             let (mut view, made) = {
                 let mut history = self.history.lock().await;
                 history.configure(&s.figures);
-                let view = history.view_past(target, Default::default(), None).await?;
+                let view = history
+                    .view_past(target, Default::default(), None, None)
+                    .await?;
                 (view, history.made())
             };
             let seen = self.visits(&mut lane.visits, &lane.repo).await?;

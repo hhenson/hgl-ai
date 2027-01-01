@@ -41,7 +41,7 @@ impl Survey {
         lander: &Lander,
         lane: &Lane,
         s: &Settings,
-        pulls: impl Iterator<Item = u64>,
+        pulls: impl Iterator<Item = (u64, u64)>,
     ) -> Result<()> {
         let remote = lane.remotes.as_ref().context("no Git remotes")?;
         let full = s.full(&lane.repo);
@@ -56,13 +56,25 @@ impl Survey {
                 .map_err(|e| format!("{e:#}"));
             Ok::<_, anyhow::Error>((pr, doc, answer))
         };
-        let pulls: BTreeSet<_> = pulls.filter(|pr| !self.answers.contains_key(pr)).collect();
+        let changes: Vec<_> = pulls.collect();
+        let pulls: BTreeSet<_> = changes
+            .iter()
+            .map(|&(pr, _)| pr)
+            .filter(|pr| !self.answers.contains_key(pr))
+            .collect();
         let replies = crate::git::preview(join_all(pulls.into_iter().map(read))).await;
         for reply in replies {
             let (pr, doc, answer) = reply?;
             self.risks.insert(pr, doc);
             self.answers.insert(pr, answer);
         }
+        let subjects = changes.into_iter().map(|(pr, issue)| {
+            let (issues, _) = risk::subjects(self.risks[&pr].as_ref(), &full, pr);
+            (pr, issue, issues)
+        });
+        let mut history = lander.history.lock().await;
+        history.configure(&s.figures);
+        self.selected = history.select_changes(&lane.repo, subjects).await?;
         Ok(())
     }
 }

@@ -97,7 +97,7 @@ impl Lander {
                 let (issues, _) =
                     risk::issues(self.hub.as_ref(), &ask.repo, &s.full(&ask.repo), ask.pr).await?;
                 // Merge conflict reporting does not judge visit-bound evidence.
-                let (mut view, task) = self.read_change(lane, s, ask, issues, false, true).await?;
+                let (mut view, task) = self.read_change(lane, s, ask, issues, false, None).await?;
                 ensure!(!lane.unread, "incomplete train history");
                 let mut judged = Judged {
                     batch: Some(lane.batch),
