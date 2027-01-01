@@ -2985,6 +2985,9 @@ impl Hub for NatsHub {
         let line = connects(&self.conn);
         let info = self.conn.stream_info(&stream).await?;
         let current = self.entry(&bucket, key, name).await?;
+        let absent = current
+            .as_ref()
+            .is_none_or(|entry| entry.operation != kv::Operation::Put);
         let start_sequence = match current {
             Some(e) if e.operation == kv::Operation::Put => e.revision,
             Some(e) => e.revision + 1,
@@ -2999,7 +3002,12 @@ impl Hub for NatsHub {
         reader.watched = Some((name.to_owned(), info.created, line));
         reader.last = Some(start_sequence - 1);
         reader.check_bucket().await?;
-        Ok(revisions(reader, unit, &bucket))
+        Ok(super::watch_initial_absence(
+            name,
+            self.clock.now(),
+            absent,
+            revisions(reader, unit, &bucket),
+        ))
     }
 
     async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {

@@ -1780,9 +1780,10 @@ impl MemoryClient {
             let made = state.remade.get(&stream).copied();
             (VecDeque::from(now), state.writes.len(), made)
         };
+        let absent = now.is_empty();
         let read = Arc::new((of, stream, what.to_owned()));
         let open = Some((self.hub.clone(), rx, now, from));
-        futures::stream::unfold(open, move |open| {
+        let changes = futures::stream::unfold(open, move |open| {
             let read = read.clone();
             async move {
                 let (of, stream, what) = &*read;
@@ -1823,7 +1824,8 @@ impl MemoryClient {
                 }
             }
         })
-        .boxed()
+        .boxed();
+        super::watch_initial_absence(what, self.hub.clock.now(), absent, changes)
     }
 
     /// The inbox `durable` on the note subjects `filters`, with the inactivity limit

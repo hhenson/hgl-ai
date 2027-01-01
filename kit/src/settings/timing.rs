@@ -67,25 +67,14 @@ impl Timing {
         }
         loop {
             let result = async {
-                let mut changes = hub.doc_watch(RULES).await?;
-                let mut current = hub.doc_get(RULES).await?;
-                self.apply(host, current.as_ref().map(|doc| &doc.value));
+                // The watch supplies the initial value or absence at its own
+                // opening position, then every retained change in order.
+                let mut changes = crate::hub::WATCH_ABSENCE
+                    .scope((), hub.doc_watch(RULES))
+                    .await?;
                 while let Some(change) = changes.next().await {
                     let doc = change?;
-                    current = if current.is_none() || doc.is_deleted() {
-                        // A deletion has no revision. Confirm it against the
-                        // head, also when the watch queued a put before our
-                        // first read found the key absent.
-                        hub.doc_get(RULES).await?
-                    } else if current
-                        .as_ref()
-                        .is_some_and(|head| doc.revision > head.revision)
-                    {
-                        Some(doc)
-                    } else {
-                        continue;
-                    };
-                    self.apply(host, current.as_ref().map(|doc| &doc.value));
+                    self.apply(host, (!doc.is_deleted()).then_some(&doc.value));
                 }
                 Ok::<(), HubError>(())
             }
@@ -253,10 +242,27 @@ mod tests {
         }));
 
         rules.doc_delete(RULES, rev).await.unwrap();
-        updates.changed().await.unwrap();
-        assert_eq!(timing.refusal(), None);
-        assert_eq!(LIMITS.map(|(key, ..)| timing.value(key)), [None; 6]);
+        let recreated = rules
+            .doc_create(
+                RULES,
+                json!({
+                    "kit": {"pull_for": {"test-host": 31}}
+                }),
+            )
+            .await
+            .unwrap();
+        updates
+            .wait_for(|state| state.values.is_empty() && state.refusal.is_some())
+            .await
+            .unwrap();
         assert_eq!(running.stop_seconds(), 20);
+        assert_eq!(LIMITS.map(|(key, ..)| timing.value(key)), [None; 6]);
+
+        rules.doc_delete(RULES, recreated).await.unwrap();
+        updates
+            .wait_for(|state| state.refusal.is_none())
+            .await
+            .unwrap();
         assert!(
             !health()
                 .await

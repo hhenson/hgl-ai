@@ -25,6 +25,33 @@ use sha2::Digest;
 
 use crate::clock::{Clock, Time, compact};
 
+tokio::task_local! {
+    // Opt in to an initial absence marker where the watch opens on a missing key.
+    // The scope passes through forwarding Hub implementations.
+    pub(crate) static WATCH_ABSENCE: ();
+}
+
+pub(crate) fn watch_initial_absence(
+    name: &str,
+    at: Time,
+    absent: bool,
+    changes: Revisions,
+) -> Revisions {
+    use futures::StreamExt;
+    if absent && WATCH_ABSENCE.try_with(|()| ()).is_ok() {
+        let marker = Doc {
+            name: name.to_owned(),
+            value: Value::Null,
+            revision: Revision(0),
+            created: at,
+        };
+        return futures::stream::once(async { Ok(marker) })
+            .chain(changes)
+            .boxed();
+    }
+    changes
+}
+
 pub mod cred;
 mod load;
 pub use load::one_minute_load;
