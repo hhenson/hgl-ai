@@ -397,7 +397,8 @@ pub fn doc_contract_of(unit: &UnitToml, name: &str) -> Option<String> {
 }
 
 /// The contracts of a document that `unit` wrote, as [`doc_contract_of`]: each major that
-/// the unit provides, in the order of its list. The document is to fit one of them.
+/// the unit provides of the longest stem that `name` is or falls under, in the order of its
+/// list. The document is to fit one of them; a contract of a shorter stem is none of them.
 pub fn doc_contracts_of(unit: &UnitToml, name: &str) -> Vec<String> {
     let own = format!("doc.{}.", unit.name);
     let Some(key) = name.strip_prefix(&own) else {
