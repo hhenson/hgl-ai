@@ -740,17 +740,28 @@ pub(crate) struct MemberCheck<'a> {
     pub through: u64,
 }
 
-/// Only the interval immediately following the common first read was checked.
-fn bind_turns(bounds: &mut [attempt::Bound], read: u64, through: u64) -> Result<()> {
-    let mut turns = bounds
-        .iter_mut()
-        .filter(|b| b.stream == hub::EVENTS && b.subject == "evt.bridge.turn");
-    let bound = turns.next().context("missing train turn bound")?;
+/// The tail checked every intervening event against every member. Strict
+/// marks need that read on every EVT subject. Scoped marks leave other
+/// subjects for the receiver to judge against its own scope.
+fn bind_tail(bounds: &mut [attempt::Bound], read: u64, through: u64, strict: bool) -> Result<()> {
+    let mut events = bounds.iter().filter(|b| b.stream == hub::EVENTS);
     ensure!(
-        turns.next().is_none() && bound.after == read && through > read,
-        "turn interval does not follow the train decision"
+        events
+            .clone()
+            .filter(|b| b.subject == "evt.bridge.turn")
+            .count()
+            == 1,
+        "missing or repeated train turn bound"
     );
-    bound.after = through;
+    ensure!(
+        through > read && events.all(|b| b.after == read),
+        "event interval does not follow the train decision"
+    );
+    for bound in bounds {
+        if bound.stream == hub::EVENTS && (strict || bound.subject == "evt.bridge.turn") {
+            bound.after = through;
+        }
+    }
     Ok(())
 }
 
@@ -1109,23 +1120,23 @@ impl Journal {
             );
         }
         self.refresh().await?;
-        // All members have now been judged again. The tail reader checked
-        // every intervening place against every member. Bind that common
-        // read for turns only, leaving the other observations untouched.
+        // All members have now been judged again.
         let (through, turns) = tail().await?;
         let message = if let Some(mut land) = single {
-            if turns {
+            if through > read {
                 let evidence = land.evidence.as_mut().context("missing single evidence")?;
-                bind_turns(&mut evidence.hub, read, through)?;
+                bind_tail(&mut evidence.hub, read, through, true)?;
             }
             Attempt::new(&record.primary, &record.nonce, Some(land)).message()?
         } else {
             let saved = record.train.as_mut().context("missing train")?;
-            if turns {
-                bind_turns(&mut saved.attempt.land.evidence.hub, read, through)?;
+            let strict = matches!(saved.attempt.v, 2 | 4);
+            let advance = if strict { through > read } else { turns };
+            if advance {
+                bind_tail(&mut saved.attempt.land.evidence.hub, read, through, strict)?;
             }
             let message = saved.attempt.message()?;
-            if turns {
+            if advance {
                 allowed()?;
                 self.save_mark(&record).await?;
             }
@@ -1177,7 +1188,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_contiguous_read_can_extend_the_turn_proof() -> Result<()> {
+    fn only_a_contiguous_read_can_extend_the_event_bounds() -> Result<()> {
         let bound = |subject: &str| attempt::Bound {
             stream: hub::EVENTS.into(),
             subject: subject.into(),
@@ -1187,11 +1198,15 @@ mod tests {
         let turns = bound("evt.bridge.turn");
         let receipt = bound("evt.roles.receipt");
         let mut proof = [turns.clone(), receipt.clone()];
-        assert!(bind_turns(&mut proof, 18, 217).is_err());
-        assert!(bind_turns(&mut proof, 17, 16).is_err());
-        assert!(bind_turns(&mut proof[1..], 17, 217).is_err());
-        assert!(bind_turns(&mut [turns.clone(), turns.clone()], 17, 217).is_err());
-        bind_turns(&mut proof, 17, 217)?;
+        assert!(bind_tail(&mut proof, 18, 217, true).is_err());
+        assert!(bind_tail(&mut proof, 17, 16, true).is_err());
+        assert!(bind_tail(&mut proof[1..], 17, 217, true).is_err());
+        assert!(bind_tail(&mut [turns.clone(), turns.clone()], 17, 217, true).is_err());
+        proof[1].after = 16;
+        assert!(bind_tail(&mut proof, 17, 217, true).is_err());
+        assert_eq!(proof[0], turns);
+        proof[1].after = 17;
+        bind_tail(&mut proof, 17, 217, false)?;
         assert_eq!(
             proof,
             [
@@ -1202,6 +1217,29 @@ mod tests {
                 receipt
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn strict_marks_advance_every_event_bound_but_keep_document_revisions() -> Result<()> {
+        let mut proof: Vec<_> = crate::history::kinds(true, true)
+            .map(|subject| attempt::Bound {
+                stream: hub::EVENTS.into(),
+                subject: subject.into(),
+                created: Time::UNIX_EPOCH,
+                after: 17,
+            })
+            .collect();
+        let document = attempt::Bound {
+            stream: "KV_doc_forge".into(),
+            subject: "$KV.doc_forge.risk.demo.1".into(),
+            created: Time::UNIX_EPOCH,
+            after: 12,
+        };
+        proof.push(document.clone());
+        bind_tail(&mut proof, 17, 18, true)?;
+        assert_eq!(proof.pop(), Some(document));
+        assert!(proof.iter().all(|b| b.after == 18));
         Ok(())
     }
 

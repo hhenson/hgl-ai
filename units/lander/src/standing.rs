@@ -245,7 +245,7 @@ pub struct Standing {
 /// Classify the original proof before a join-only failure moves to line 9.
 /// A gate wait may mention an older build while its replacement is running.
 fn stale_proof(item: usize, error: &anyhow::Error) -> bool {
-    if error.is::<crate::contract_read::Rejected>() {
+    if error.is::<crate::contract_read::Rejected>() || error.is::<crate::tier::Shortfall>() {
         return true;
     }
     if !matches!(item, 2 | 3) {

@@ -38,6 +38,24 @@ pub struct Assessment {
     pub bar: Option<Bar>,
 }
 
+/// A PR label can close this gap. Other errors may prevent the comparison itself.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Shortfall {
+    pub minimum: u8,
+    pub actual: Option<u8>,
+}
+
+impl std::fmt::Display for Shortfall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.actual {
+            Some(tier) => write!(f, "PR tier {tier} below minimum {}", self.minimum),
+            None => write!(f, "missing PR tier (minimum {})", self.minimum),
+        }
+    }
+}
+
+impl std::error::Error for Shortfall {}
+
 #[derive(Deserialize)]
 struct Tier {
     review_receipt: Option<bool>,
@@ -156,9 +174,10 @@ impl Gate {
             || touches(files, tier3_paths);
         let floor = if high { 3 } else { 2 };
         let minimum = floor.max(highest_tier(issue).unwrap_or(0));
-        let tier =
-            highest_tier(pr).with_context(|| format!("missing PR tier (minimum {minimum})"))?;
-        ensure!(tier >= minimum, "PR tier {tier} below minimum {minimum}");
+        let actual = highest_tier(pr);
+        let tier = actual
+            .filter(|tier| *tier >= minimum)
+            .ok_or(Shortfall { minimum, actual })?;
         let bar = (self.owner_bar
             && (self.bar == Bar::Owner
                 || self.signoff_paths.is_empty()

@@ -819,7 +819,11 @@ impl Gate<'_> {
                 if let Some(Err(e)) = other {
                     // A tier needed only to join cannot veto landing singly.
                     for item in 1..=3 {
-                        st.proof::<()>(item, Err(anyhow::anyhow!("{e}")));
+                        let error = match e.downcast_ref::<crate::tier::Shortfall>() {
+                            Some(gap) => anyhow::Error::new(*gap),
+                            None => anyhow::anyhow!("{e}"),
+                        };
+                        st.proof::<()>(item, Err(error));
                     }
                 } else {
                     st.proof(3, Ok(()));

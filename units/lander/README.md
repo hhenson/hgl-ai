@@ -87,7 +87,7 @@ One loop for each repository of the landing settings, beside the kit's service:
    announces the value it just committed and rereads the record afterward.
 
    See `take_over` in [builder](../builder/src/service/absent.rs) and
-   `finish` in [its service](../builder/src/service.rs), and `rescue_one` in
+   `finish` in [its service](../builder/src/service/result.rs), and `rescue_one` in
    [tester](../tester/src/service/rescue.rs) and `conclude` and `complete`
    in [its service](../tester/src/service.rs).
 
@@ -229,7 +229,7 @@ of another way, line 8 names none. `drop` stands for
 | --- | --- | --- |
 | Evidence is missing or fails: review, sign-off, findings, gate, risk, hold label, freeze, open question, closing keyword, hygiene, a change of two units, a loss | lines 1 to 7, or `evt.lander.refused` | supply it, or `merge` |
 | The settings have no fitting row for the change | line 1 or 5 | the owner sets the row, or `merge` |
-| The designer's read of a change is asked for at an older visit, as after a push of the same commit (#4305) | line 1, with both places | `merge` |
+| The designer's read of a change is asked for at an older visit, as after a push of the same commit (#4305) | line 1, with both places | [a fresh request and read](docs/review.md#the-designers-read), or `merge` |
 | Evidence of the change cannot be read | the health checks `evidence` and `landing` | `merge` |
 | The head moved, conflicts with `main` or is on it, or the pull request is closed | `evt.lander.refused` or the override's refusal | none: ask for the new head |
 | The head holds a commit that a merge left as `main`, and `main` lacks it (#4815) | line 1, with both commits | none needed where `main` was read too early; after a rewrite of `main`, a head without that commit, or `merge` |

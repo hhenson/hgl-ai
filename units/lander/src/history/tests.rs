@@ -729,6 +729,10 @@ async fn an_event_that_names_no_work_concerns_every_change_only_where_its_kind_c
     m.body = json!({"seat":{"kind":"control","name":"controller"}});
     assert!(is_fact(&m) && !is_news(&m));
     assert!(!concerns(&m, "demo", 7, 2) && !concerns(&m, "other", 1, 1));
+    m.env.kind = "evt.builder.built".into();
+    m.body = json!({"repo":"demo","purpose":"nightly","id":"build-1"});
+    assert!(concerns(&m, "demo", 7, 2));
+    assert!(!concerns(&m, "other", 7, 2));
 }
 
 #[tokio::test]

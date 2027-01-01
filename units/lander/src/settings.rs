@@ -85,7 +85,7 @@ pub struct Figures {
     pub retry_seconds: u32,
     /// The longest wait between two looks at an open ask.
     pub recheck_seconds: u32,
-    /// How long stale evidence may block a landing before health warns.
+    /// How long stale evidence or a tier shortfall may block a landing before health warns.
     pub not_ready_seconds: u32,
     /// How long a builder has to answer a gate request.
     pub ask_seconds: u32,

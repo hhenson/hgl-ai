@@ -414,15 +414,15 @@ async fn a_saved_train_checks_every_intervening_turn() -> Result<()> {
                 .unwrap();
             assert_eq!(turn["stream"], "EVT");
             assert!(turn["after"].as_u64().unwrap() >= last);
-            // Only turns go on to the last read. Whether a label after its
-            // bound passes is for the receiver, which no script here plays.
+            // The strict receiver checks every subject. The scoped receiver
+            // judges a later label against the members' risk records.
             let issues = bounds
                 .iter()
                 .find(|b| b["subject"] == "evt.forge.issue")
                 .unwrap();
-            assert!(issues["after"].as_u64().unwrap() < label);
             let land = &marks[0]["land"];
             if scoped {
+                assert!(issues["after"].as_u64().unwrap() < label);
                 assert_eq!(
                     (&marks[0]["v"], &land["mode"]),
                     (&json!(7), &json!("units"))
@@ -432,6 +432,8 @@ async fn a_saved_train_checks_every_intervening_turn() -> Result<()> {
                 let tasks: Vec<_> = members.map(|m| m["issue"].as_u64().unwrap()).collect();
                 assert_eq!(tasks, [12, 13, 14]);
             } else {
+                assert_eq!(issues["after"], turn["after"]);
+                assert!(issues["after"].as_u64().unwrap() >= label);
                 assert_eq!(marks[0]["v"], 4);
                 assert!(land.get("repo").is_none() && land.get("mode").is_none());
             }

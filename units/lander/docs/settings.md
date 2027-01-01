@@ -18,7 +18,7 @@
 | `figures.lease_seconds` | 120 | repository lease. A change takes a new lease at the next look |
 | `figures.lease_refreshes` | 3 | looks within one lease, at least 2 |
 | `figures.lease_retries` | 1 | new leases tried for one ask after a lost one |
-| `figures.not_ready_seconds` | 900 | seconds of unchanged stale evidence before the landing health check warns. Must be positive. The wait starts again after a restart or a change of reason. |
+| `figures.not_ready_seconds` | 900 | seconds of unchanged stale evidence or a missing or low PR tier before the landing health check warns. Must be positive. The wait starts again after a restart or a change of reason. |
 | `figures.recheck_seconds` | 60 | longest wait before another look, within the share above |
 | `figures.refusal_retry_seconds` | 3 | wait after a refused push, once fenced and settled |
 | `figures.retry_seconds` | 30 | wait after other errors |
