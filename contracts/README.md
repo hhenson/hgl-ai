@@ -1052,6 +1052,36 @@ may come at any time before step 4.
 
 To go back, stop the watcher's v7 first. The readers stay while the hub holds such an event.
 
+## The size of a bucket
+
+`evt.watcher.stall.v8` adds `bucket_size` (hgl-ai#8072) and takes v7 whole by reference,
+with its reader checks, so v7's schema stays as long as v8 does. The limits are rows of
+`stall_limits` in `doc.rules.v2`:
+
+| Row | Absent |
+| --- | --- |
+| `bucket_keys`: `all`, and `units` by name | 150,000 keys |
+| `bucket_gb`: `all`, and `units` by name | 10 GB, and 40 GB for `state` |
+| `bucket_alert_every` | one day |
+
+A unit's own entry goes first. `all` does not change the 40 GB of `state`: only its entry
+does. A bucket past both limits is two stalls, each with its own `limit` and end.
+
+The schema cannot say these, so the reader checks them too: the size that `limit` names is
+above its value, and there are at least as many messages as keys. The `reader-bad`
+examples show each.
+
+**Rollout.** In order:
+
+1. The watcher card (`design/v3/3-contracts.md`) lists the hub's state of each unit's
+   bucket under Reads and this stall under Guarantees, and its Never allows the defaults
+   of this table (hgl-ai#8130).
+2. State (hgl-ai#8101) and the notifier (hgl-ai#8100) read v8.
+3. The rules have an `urgent` row for `bucket_size` (hgl-ai#8131). Without it the alarm goes
+   to the digest alone.
+4. The watcher reports `bucket_size` (hgl-ai#8073). Until then it keeps the versions that
+   it has.
+
 ## Full runs of a fixed main
 
 The operator sends `req.builder.run.v4` once per recipe platform, with a common
