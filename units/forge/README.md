@@ -626,7 +626,7 @@ the task waits for a new Ready.
   back no try. A comment that the forge took or showed once is never sent again, also if
   somebody then removes it or its marker. Where the hub does not save that, the adaptor
   keeps it in mind and the next try saves it first. Only a stop before that loses it: then
-  a comment whose marker is gone can be sent a second time.
+  a comment whose marker is gone can be sent a second time, after the usual wait (#8339).
 - The forge's record of a close names the writer alone. So each operation that closes an
   issue, a landing or a `close_issue`, first claims it in `doc.forge.closes.*`, with its
   place in the issue's timeline. After a stop that shows whose close it was: a landing
