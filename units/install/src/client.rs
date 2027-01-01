@@ -240,30 +240,77 @@ impl Default for Limits {
         LIMITS
     }
 }
+async fn client_rules(
+    hub: &dyn hgl_ai_kit::Hub,
+    host: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let Some(doc) = hub.doc_get("doc.rules.rules").await? else {
+        return Ok(Default::default());
+    };
+    let mut row = doc.value;
+    for key in ["install", "client", host] {
+        let Some(value) = row
+            .as_object_mut()
+            .context("expected a rules object")?
+            .remove(key)
+        else {
+            return Ok(Default::default());
+        };
+        row = value;
+    }
+    match row {
+        serde_json::Value::Object(row) => Ok(row),
+        _ => anyhow::bail!("expected an install.client host object"),
+    }
+}
+
+fn rule_figure(
+    row: &serde_json::Map<String, serde_json::Value>,
+    host: &str,
+    key: &str,
+    fallback: u32,
+) -> Result<u32> {
+    match row.get(key) {
+        Some(value) => serde_json::from_value(value.clone())
+            .with_context(|| format!("invalid install.client.{host}.{key}")),
+        None => Ok(fallback),
+    }
+}
+
 impl Limits {
-    /// Refresh the figures used by connected installer commands. The host file
-    /// remains the fallback for omitted fields and for offline commands.
+    pub async fn connected_start_health(
+        self,
+        hub: &dyn hgl_ai_kit::Hub,
+        host: &str,
+    ) -> Result<u32> {
+        let row = client_rules(hub, host).await?;
+        let seconds = rule_figure(
+            &row,
+            host,
+            "start_health_seconds",
+            self.start_health_seconds,
+        )?;
+        ensure!(
+            START_HEALTH_SECONDS.contains(&seconds),
+            "install.client.{host}.start_health_seconds must be 1 to 3600"
+        );
+        Ok(seconds)
+    }
+
+    pub async fn connected_health(self, hub: &dyn hgl_ai_kit::Hub, host: &str) -> Result<u32> {
+        let row = client_rules(hub, host).await?;
+        let seconds = rule_figure(&row, host, "health_seconds", self.health_seconds)?;
+        ensure!(
+            seconds > 0,
+            "install.client.{host}.health_seconds must be at least 1"
+        );
+        Ok(seconds)
+    }
+
+    /// Effective figures for doctor, with the host file as the fallback.
     pub async fn connected(self, hub: &dyn hgl_ai_kit::Hub, host: &str) -> Result<Self> {
-        let Some(doc) = hub.doc_get("doc.rules.rules").await? else {
-            return Ok(self);
-        };
-        let mut row = &doc.value;
-        for key in ["install", "client", host] {
-            let Some(value) = row.as_object().context("expected a rules object")?.get(key) else {
-                return Ok(self);
-            };
-            row = value;
-        }
-        let row = row
-            .as_object()
-            .context("expected an install.client host object")?;
-        let figure = |key, fallback| -> Result<u32> {
-            match row.get(key) {
-                Some(value) => serde_json::from_value(value.clone())
-                    .with_context(|| format!("invalid install.client.{host}.{key}")),
-                None => Ok(fallback),
-            }
-        };
+        let row = client_rules(hub, host).await?;
+        let figure = |key, fallback| rule_figure(&row, host, key, fallback);
         let limits = Self {
             adaptor_seconds: figure("adaptor_seconds", self.adaptor_seconds)?,
             command_seconds: figure("command_seconds", self.command_seconds)?,
@@ -1856,6 +1903,17 @@ mod tests {
         assert_eq!(effective.store_warn_percent, 70);
         assert_eq!(effective.store_fail_percent, 90);
         assert_eq!(staged.connected(&operator, "other").await.unwrap(), staged);
+        assert_eq!(
+            staged
+                .connected_start_health(&operator, "here")
+                .await
+                .unwrap(),
+            120
+        );
+        assert_eq!(
+            staged.connected_health(&operator, "here").await.unwrap(),
+            40
+        );
 
         rev = writer
             .doc_update(key, rule(json!({"store_fail_percent": 95})), rev)
@@ -1881,6 +1939,33 @@ mod tests {
             rev = writer.doc_update(key, rule(bad), rev).await.unwrap();
             assert!(staged.connected(&operator, "here").await.is_err());
         }
+        // A sparse store override can conflict with the staged threshold.
+        assert_eq!(
+            staged
+                .connected_start_health(&operator, "here")
+                .await
+                .unwrap(),
+            90
+        );
+        assert_eq!(
+            staged.connected_health(&operator, "here").await.unwrap(),
+            25
+        );
+        rev = writer
+            .doc_update(
+                key,
+                rule(json!({"start_health_seconds": 3601, "health_seconds": 0})),
+                rev,
+            )
+            .await
+            .unwrap();
+        assert!(
+            staged
+                .connected_start_health(&operator, "here")
+                .await
+                .is_err()
+        );
+        assert!(staged.connected_health(&operator, "here").await.is_err());
         writer.doc_update(key, json!({}), rev).await.unwrap();
         assert_eq!(staged.connected(&operator, "here").await.unwrap(), staged);
     }

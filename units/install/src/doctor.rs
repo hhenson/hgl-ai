@@ -770,7 +770,7 @@ fn check_help(value: &Value, mut expected: BTreeMap<String, String>) -> bool {
 
 // CLI and cap currently have no health command. Exercise their supported
 // interfaces and identify the limited probe separately from health.v1.
-fn tool_check(host: &Host, s: &Settings, unit: &str, cmd: &Cmd) -> Check {
+fn tool_check(system: &dyn System, host: &Host, s: &Settings, unit: &str, cmd: &Cmd) -> Check {
     let time = s.limits.cap_time();
     let (name, args) = if unit == "cap" {
         (
@@ -782,8 +782,7 @@ fn tool_check(host: &Host, s: &Settings, unit: &str, cmd: &Cmd) -> Check {
     } else {
         ("cli", &["--json", "help"][..])
     };
-    let passed = host
-        .system()
+    let passed = system
         .run(&cmd.clone().args(args.iter().copied()))
         .is_ok_and(|o| {
             o.ok()
@@ -956,7 +955,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
             continue;
         };
         if matches!(unit.as_str(), "hgl-ai" | "cap") {
-            checks.push(tool_check(host, &s, unit, &cmd));
+            checks.push(tool_check(&system, host, &s, unit, &cmd));
             continue;
         }
         if unit.contains('.')

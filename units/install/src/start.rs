@@ -158,13 +158,13 @@ pub async fn run(
     }
     let layout = hub::contracts()?;
     let (js, client) = operator(host, &settings).await?;
-    let wait = match wait {
-        Some(wait) => wait,
-        None => {
-            let limits = settings.limits.connected(&client, &settings.host).await?;
-            wait_for(&limits, None)
-        }
-    };
+    let mut limits = settings.limits;
+    if wait.is_none() {
+        limits.start_health_seconds = limits
+            .connected_start_health(&client, &settings.host)
+            .await?;
+    }
+    let wait = wait_for(&limits, wait);
     let services = names
         .iter()
         .map(|name| Ok((*name, crate::pair::to_start(&host.home, name)?)))
