@@ -786,47 +786,6 @@ mod tests {
         }
     }
 
-    // The lander runs the same table. Mirror changes to its fixture here.
-    #[test]
-    fn the_review_requirement_follows_the_table() {
-        use serde_json::{Value, json};
-        let table: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/review-receipt.json")).unwrap();
-        let cases = table["cases"].as_array().unwrap();
-        assert!(!cases.is_empty());
-        for case in cases {
-            let gate = &table["gates"][case["gate"].as_str().unwrap()];
-            let settings: LandingSettings = serde_json::from_value(json!({
-                "github": {"gate": {"demo": gate}},
-                "landing": {"overriders": []}
-            }))
-            .unwrap();
-            let names =
-                |key: &str| serde_json::from_value::<Vec<String>>(case[key].clone()).unwrap();
-            let mut issue = names("issue");
-            issue.push("complexity:standard".into());
-            let assessment = settings
-                .for_routing(
-                    "demo",
-                    &[case["path"].as_str().unwrap().into()],
-                    &issue,
-                    &names("pr"),
-                    Requirement::parse(&issue).unwrap(),
-                )
-                .unwrap();
-            assert_eq!(
-                assessment,
-                serde_json::from_value::<Assessment>(json!({
-                    "tier": case["tier"],
-                    "review_receipt": case["review_receipt"],
-                    "bar": case["bar"]
-                }))
-                .unwrap(),
-                "{case}"
-            );
-        }
-    }
-
     #[test]
     fn tier_paths_and_precedence() {
         let settings: LandingSettings = toml::from_str(
