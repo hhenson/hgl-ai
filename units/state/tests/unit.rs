@@ -8183,6 +8183,37 @@ async fn a_held_landing_waits_on_the_hold_until_a_status_without_it() {
 }
 
 #[tokio::test]
+async fn a_queued_minimum_tier_waits_on_the_change_after_holds_and_conflicts() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut link = forge_pr_at("opened", &"a".repeat(40));
+    link["env"]["about"]["issue"] = json!(17);
+    apply(&p, &c, link, 1).await;
+
+    let summary = "PR tier 2 below minimum 3";
+    let record = "PR tier 2 below minimum 3. Set the tier 3 label.";
+    let tier = ("pull request", "missing", record);
+    let held = ("holds", "fails", HELD);
+    let clash = ("gate", "missing", "no build yet: it conflicts with #16");
+    for (seq, lines, minimum, on, detail) in [
+        (2, vec![tier], true, "change", record),
+        (3, vec![tier, held], true, "hold", HELD_DETAIL),
+        (4, vec![tier, clash], true, "change", "conflict #16"),
+        (5, vec![tier], false, "queue", summary),
+    ] {
+        let mut status = landing_status("not_ready", &lines);
+        status["body"]["summary"] = json!(summary);
+        if minimum {
+            status["body"]["minimum_tier"] = json!(3);
+        }
+        apply(&p, &c, status, seq).await;
+        let task = get(&c, "task.demo.17").await;
+        assert_eq!(task["open_waits"][0]["on"], on);
+        assert_eq!(task["open_waits"][0]["detail"], detail);
+    }
+}
+
+#[tokio::test]
 async fn a_held_landing_goes_before_the_queue_but_an_unjudged_hold_does_not() {
     let (_, c) = context();
     let p = Projector::default();
@@ -8942,6 +8973,34 @@ fn park_for(cause: &str) -> Value {
     let mut v = park();
     v["body"]["for"] = json!(cause);
     v
+}
+
+#[tokio::test]
+async fn a_park_with_for_that_names_a_seat_or_binds_is_refused() {
+    let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+    let mut binding =
+        example("evt.coordinator.decision.v2", "v3-assign-binds-a-worker")["body"]["binding"]
+            .take();
+    binding["worker"] = worker.clone();
+    for (field, value) in [
+        ("to", json!("controller")),
+        ("worker", worker),
+        ("binding", binding),
+        ("tier", json!(2)),
+        ("override", json!({"request":"ov-1"})),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut named = park_for("room");
+        named["body"][field] = value;
+        refuse(&p, &c, named.clone(), 1, field).await;
+        // The rest of the event is good: without `for` State takes it.
+        named["body"].as_object_mut().unwrap().remove("for");
+        apply(&p, &c, named, 1).await;
+    }
+    let (_, c) = context();
+    apply(&Projector::default(), &c, park_for("room"), 1).await;
+    assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "room");
 }
 
 fn admission(cause: &str) -> Value {

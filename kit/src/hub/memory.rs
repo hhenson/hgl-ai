@@ -71,12 +71,16 @@ fn is_cut(name: &str) -> bool {
         return match point {
             "ack" => of.split_once('/').is_some_and(|(stream, seq)| {
                 [EVENTS, NOTES, REQUESTS].contains(&stream)
-                    && seq.parse::<u64>().is_ok_and(|n| n.to_string() == seq)
+                    && seq
+                        .parse::<u64>()
+                        .is_ok_and(|n| n > 0 && n.to_string() == seq)
             }),
             "reader" => of.split_once('/').is_some_and(|(stream, consumer)| {
                 let parts = consumer.split_once('~');
                 parts.is_some_and(|(identity, durable)| {
-                    check_reader(&identity.replace('+', "."), durable, stream).is_ok()
+                    let identity = identity.replace('+', ".");
+                    check_reader(&identity, durable, stream).is_ok()
+                        && super::nats::consumer_name(&identity, durable) == consumer
                 })
             }),
             "stream" => {
@@ -92,7 +96,13 @@ fn is_cut(name: &str) -> bool {
         Some("note") => name
             .strip_prefix("note.")
             .is_some_and(|seat| is_seat(seat) || Seat::from_key(seat).is_ok()),
-        Some(kind @ ("evt" | "req" | "reply")) => check_name(kind, name).is_ok(),
+        Some(kind @ ("evt" | "req")) => check_name(kind, name).is_ok(),
+        // Named by the subject that its request is stored on, which [`MemoryHub::inject`]
+        // does not check: past the unit, any text.
+        Some("reply") => name
+            .strip_prefix("reply.")
+            .and_then(|of| of.split_once('.'))
+            .is_some_and(|(unit, _)| is_token(unit)),
         _ => false,
     }
 }
@@ -3033,31 +3043,77 @@ mod tests {
         assert_eq!(hub.stored().len(), 1);
     }
 
-    #[test]
-    fn a_cut_has_the_name_of_a_point_that_a_call_takes() {
-        let hub = MemoryHub::scripted().0;
-        for name in [
-            "evt.forge.pr",
-            "req.a.x",
-            "reply.a.x",
-            "doc.docs.a",
-            "doc.docs.a.b/c=d",
-            "note.desk",
-            "note.control.desk",
-            "note.worker.impl.demo.7",
-            "ack:EVT/1",
-            "ack:NOTE/12",
-            "ack:REQ/3",
-            "reader:EVT/state~state",
-            "reader:NOTE/pool+b~worker",
-            "stream:EVT",
-            "stream:KV_doc_rules",
-            "newest:doc.docs.",
-            "newest:doc.docs.a.",
-        ] {
+    /// Each name is taken by the call itself, once: the check lets through what the calls
+    /// form.
+    #[tokio::test]
+    async fn a_cut_has_the_name_of_a_point_that_a_call_takes() {
+        async fn cut_once<T: std::fmt::Debug>(
+            hub: &MemoryHub,
+            name: &str,
+            call: impl AsyncFn() -> Result<T>,
+        ) {
             hub.cut(name, 0);
-            let cut = hub.take_cut(name);
-            assert!(matches!(cut, Err(HubError::Unreachable { .. })), "{name}");
+            let cut = call().await;
+            let away = matches!(cut, Err(HubError::Unreachable { .. }));
+            assert!(away, "{name}: {cut:?}");
+            let next = call().await;
+            assert!(next.is_ok(), "{name}: {next:?}");
+        }
+        let (hub, _) = MemoryHub::scripted();
+        hub.grant("a", "note.>");
+        let a = hub.connect("a");
+        let filters = ["evt.a.x".into(), "note.desk".into()];
+        let mut inbox = a.consume("worker", &filters).await.unwrap();
+
+        let event = async || a.publish(Draft::new("evt.a.x", json!({})).id("e")).await;
+        cut_once(&hub, "evt.a.x", event).await;
+        let note = async || {
+            a.send_note("desk", Draft::new("note.note", json!({})))
+                .await
+        };
+        cut_once(&hub, "note.desk", note).await;
+        for _ in 0..2 {
+            let d = inbox.next().await.unwrap().unwrap();
+            let point = format!("ack:{}", d.place());
+            cut_once(&hub, &point, async || d.nak(Duration::ZERO).await).await;
+            let d = inbox.next().await.unwrap().unwrap();
+            assert_eq!(point, format!("ack:{}", d.place()));
+            cut_once(&hub, &point, async || d.ack().await).await;
+        }
+
+        let doc = "doc.a.b.c/d=e";
+        cut_once(&hub, doc, async || a.doc_create(doc, json!(1)).await).await;
+        let held = a.doc_hold("doc.a.b.").await.unwrap();
+        cut_once(&hub, "newest:doc.a.b.", async || held.newest().await).await;
+        for (name, of) in [("stream:EVT", "evt.a.x"), ("stream:KV_doc_a", doc)] {
+            cut_once(&hub, name, async || a.stream_state(of).await).await;
+        }
+        for (name, identity, stream) in [
+            ("reader:EVT/a~worker", "a", EVENTS),
+            ("reader:NOTE/pool+b~worker", "pool.b", NOTES),
+        ] {
+            let state = async || a.reader_state(identity, "worker", stream).await;
+            cut_once(&hub, name, state).await;
+        }
+
+        // A reply has the name of the subject that its request came on.
+        for (id, subject, name) in [
+            ("r1", "req.a.x.y", "reply.a.x.y"),
+            ("r2", "_req.a.host-a.to.x.y", "reply.a.x.y"),
+            ("r3", "req.a.x!", "reply.a.x!"),
+            ("r4", "_req.a.host-a", "reply.a."),
+        ] {
+            let wire = json!({
+                "env": {"kind": "req.a.x.y", "id": id, "sender": "op", "v": 1,
+                        "time": "20261217T010203Z", "reply": format!("_reply.a.op.{id}")},
+                "body": {}
+            });
+            let bytes = serde_json::to_vec(&wire).unwrap();
+            let place = hub.inject(subject, bytes.clone());
+            let request = Message::decode(&bytes, place).unwrap();
+            let answer = async || a.answer(&request, json!({"id": id, "ok": true})).await;
+            cut_once(&hub, name, answer).await;
+            assert_eq!(hub.replies().last().unwrap().1.env.kind, name);
         }
     }
 
@@ -3078,13 +3134,18 @@ mod tests {
             "note.Desk",
             "note.worker.impl.demo",
             "_INBOX.a.x",
+            "reply",
+            "reply.a",
+            "reply..x",
             "put:doc.docs.a",
             "ack:EVT",
             "ack:EVT/x",
+            "ack:EVT/0",
             "ack:EVT/01",
             "ack:EVENTS/1",
             "reader:REQ/state~state",
             "reader:EVT/state",
+            "reader:EVT/pool.b~worker",
             "stream:NOTE",
             "stream:doc_rules",
             "newest:doc.docs.a",

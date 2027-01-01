@@ -537,8 +537,9 @@ impl Worker {
             r["ready_main"] = pin;
             self.save_sure(h.as_ref(), &mut d).await?;
         }
-        let r = &d.value;
-        let prepared = self.prepare(h.as_ref(), r, &landed, cancel).await;
+        let prepared = self
+            .prepare_stated(h.as_ref(), &mut d, &landed, cancel)
+            .await?;
         self.note_opening(h.as_ref(), &mut d).await;
         let mut job = match prepared {
             Ok(job) => job,
@@ -736,12 +737,13 @@ impl Worker {
                 }
             };
             if released {
-                self.phase(h.as_ref(), &mut d, "prepare").await?;
-                let r = &d.value;
+                self.phase(h.as_ref(), &mut d, deadline::CHECKOUT).await?;
                 // The files of a program can have gone in the meantime. Then another one
                 // judges, and the inputs are no longer the same.
                 landed.retain(|program| self.lane.has_checks(program));
-                let prepared = self.prepare(h.as_ref(), r, &landed, cancel).await;
+                let prepared = self
+                    .prepare_stated(h.as_ref(), &mut d, &landed, cancel)
+                    .await?;
                 self.note_opening(h.as_ref(), &mut d).await;
                 let r = &d.value;
                 job = match prepared {
@@ -849,12 +851,57 @@ impl Worker {
             .collect()
     }
 
+    /// [`Self::prepare`], with each part that begins stated in the build's record. The outer
+    /// error is the hub's.
+    async fn prepare_stated(
+        &self,
+        h: &dyn Hub,
+        d: &mut Doc,
+        landed: &[crate::lane::Landed],
+        cancel: &Cancel,
+    ) -> Result<Result<Prepared>> {
+        let input = d.value.clone();
+        let id = field(&input, "id")?;
+        let (told, mut parts) = tokio::sync::mpsc::unbounded_channel();
+        let work = self.prepare_told(h, &input, landed, cancel, told);
+        tokio::pin!(work);
+        let mut row = Row::of(d);
+        let prepared = loop {
+            tokio::select! {
+                biased;
+                prepared = &mut work => break prepared,
+                Some(mut part) = parts.recv() => {
+                    // The hub can be slower than the parts.
+                    while let Ok(next) = parts.try_recv() {
+                        part = next;
+                    }
+                    self.state(h, &mut row, |r| deadline::progress(h, r, &part)).await;
+                }
+            }
+        };
+        self.settle_done(h, id, &mut row).await?;
+        Ok(prepared)
+    }
+
+    #[cfg(test)]
     pub(super) async fn prepare(
         &self,
         h: &dyn Hub,
         r: &Value,
         landed: &[crate::lane::Landed],
         cancel: &Cancel,
+    ) -> Result<Prepared> {
+        let (told, _) = tokio::sync::mpsc::unbounded_channel();
+        self.prepare_told(h, r, landed, cancel, told).await
+    }
+
+    async fn prepare_told(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        landed: &[crate::lane::Landed],
+        cancel: &Cancel,
+        told: tokio::sync::mpsc::UnboundedSender<String>,
     ) -> Result<Prepared> {
         let reader = self
             .reserved
@@ -866,12 +913,15 @@ impl Worker {
         let lane = self.lane.clone();
         let (input, landed, cancel) = (r.clone(), landed.to_vec(), cancel.clone());
         let writing = self.writing(r)?;
+        let tell = told.clone();
         let job = self
             .blocking(writing, move || {
-                lane.prepare_as(&input, &landed, &cancel, reader)
+                let told = |part: &str| drop(tell.send(part.into()));
+                lane.prepare_as(&input, &landed, &cancel, reader, &told)
             })
             .await??;
         if r["unit"] == "release" {
+            let _ = told.send("prepare: packages of the release".into());
             return self.prepare_packages(h, r, job).await;
         }
         Ok(job)
