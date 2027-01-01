@@ -20,8 +20,10 @@ pub trait Admin: Send + Sync + 'static {
     ) -> Result<String> {
         anyhow::bail!("main admission unavailable")
     }
-    fn life(&self, _key: &str) -> Result<Option<u64>> {
-        Ok(None)
+    /// The `life` and `opening` of the task's place `key` by tree's list, from whichever of its
+    /// trees still stand. Null where tree states none.
+    fn listed_place(&self, _key: &str) -> Result<Value> {
+        Ok(Value::Null)
     }
     fn remove_place(&self, key: &str, id: &str, life: Option<u64>) -> Result<Value>;
     /// [`Self::remove_place`], if the place is still in `opening` when tree has its lock.
@@ -37,13 +39,21 @@ impl Admin for Lane {
         anyhow::ensure!(pairs.contains(&pair), "pair outside main matrix");
         Ok(tip)
     }
-    fn life(&self, key: &str) -> Result<Option<u64>> {
+    fn listed_place(&self, key: &str) -> Result<Value> {
         let list = self.listed()?;
-        let rows = list.as_array().context("invalid tree list")?;
-        Ok(rows
-            .iter()
-            .find(|row| row["key"] == key)
-            .and_then(|row| row["life"].as_u64()))
+        let mut place = json!({"life":null,"opening":null});
+        for row in list.as_array().context("invalid tree list")? {
+            let rest = row["key"].as_str().and_then(|k| k.strip_prefix(key));
+            if !rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('=')) {
+                continue;
+            }
+            for k in ["life", "opening"] {
+                if !row[k].is_null() {
+                    place[k] = row[k].clone();
+                }
+            }
+        }
+        Ok(place)
     }
 
     fn remove_place(&self, key: &str, id: &str, life: Option<u64>) -> Result<Value> {
@@ -55,7 +65,8 @@ impl Admin for Lane {
         } else if key.split('=').count() == 3 {
             // No life to give tree for a retired or damaged place. A
             // checkout may have appeared while the plan was being saved.
-            ensure!(self.life(key)?.is_none(), "{key} now has a life, ask again");
+            let life = self.listed_place(key)?["life"].as_u64();
+            ensure!(life.is_none(), "{key} now has a life, ask again");
         }
         self.tree("remove", &args, None)
     }
@@ -254,13 +265,16 @@ impl Worker {
                     plan["target"] = self.salvage_target(h, repo, issue).await?;
                     // The last look before the removal. Tree judges under its own lock
                     // whether the place is still the one that was seen here.
-                    if let Some(row) = self.check_left(h, key, id).await? {
-                        plan["life"] = row["life"].clone();
-                        plan["opening"] = row["opening"].clone();
-                    } else {
-                        let admin = self.admin.clone();
-                        let place = key.to_owned();
-                        plan["life"] = self.on_checkout(move || admin.life(&place)).await?.into();
+                    let row = match self.check_left(h, key, id).await? {
+                        Some(row) => row,
+                        None => {
+                            let admin = self.admin.clone();
+                            let place = key.to_owned();
+                            self.on_checkout(move || admin.listed_place(&place)).await?
+                        }
+                    };
+                    for k in ["life", "opening"] {
+                        plan[k] = row[k].clone();
                     }
                 }
                 let revision = h

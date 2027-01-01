@@ -507,10 +507,14 @@ impl Handling<'_> {
             Err(why) => return Ok(Handled::Refused(why.into())),
         };
         let rules = matches!(fact, Fact::Rules);
+        if !names_main {
+            boxed(|| self.release_group(hub, m, &fact)).await?;
+        }
         if rules || names_main {
             let status = status::Status::of(&fact);
             if let Some(write) = &mut main {
                 write.save(hub).await?;
+                boxed(|| self.release_group(hub, m, &fact)).await?;
             }
             let mut began = false;
             let mut current = None;
@@ -982,6 +986,7 @@ impl Handling<'_> {
                 let now = row.review.visit();
                 row.refusals.dropped(&a, now.as_ref());
                 row.refusals.hear(&a, now.as_ref());
+                row.review.lander_tier(&a);
                 row.routing.answered(&a);
                 false
             }

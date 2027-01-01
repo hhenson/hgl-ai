@@ -7,7 +7,6 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::Arc,
 };
 
@@ -16,7 +15,7 @@ use hgl_ai_release::github::http::{Method, Reply};
 
 use super::{
     github::{GitHub, OWNER, Store},
-    web::{backend, git},
+    web::{asks, backend, git},
 };
 
 /// What a token, or its pair for Git, begins with.
@@ -27,14 +26,6 @@ pub fn marks_of_a_token() -> [String; 2] {
 }
 
 struct Bare(PathBuf);
-
-impl Bare {
-    fn has(&self, args: &[&str]) -> bool {
-        let mut command = Command::new("git");
-        command.current_dir(&self.0).args(args);
-        command.stderr(Stdio::null()).status().unwrap().success()
-    }
-}
 
 impl Store for Bare {
     fn refs(&self) -> BTreeMap<String, String> {
@@ -54,8 +45,13 @@ impl Store for Bare {
     }
 
     fn holds(&self, of: &str, commit: &str) -> Option<bool> {
-        self.has(&["cat-file", "-e", commit])
-            .then(|| self.has(&["merge-base", "--is-ancestor", commit, of]))
+        // `cat-file -e` dies of a name that it cannot resolve, as of a fault.
+        let known = |name: &str| {
+            let name = format!("{name}^{{commit}}");
+            asks(&self.0, &["rev-parse", "--verify", "--quiet", &name])
+        };
+        (known(of) && known(commit))
+            .then(|| asks(&self.0, &["merge-base", "--is-ancestor", commit, of]))
     }
 
     fn merge(&mut self, head: &str) -> String {
@@ -131,6 +127,11 @@ impl Pages {
 
     pub fn git(&self, args: &[&str]) -> String {
         git(&self.bare, args)
+    }
+
+    /// What the comparison of the API is made from.
+    pub fn holds(&self, of: &str, commit: &str) -> Option<bool> {
+        Bare(self.bare.clone()).holds(of, commit)
     }
 
     /// Let nobody move `main`.

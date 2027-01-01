@@ -801,15 +801,20 @@ impl Job {
             None => Some("the conflict that was sent back names no head".into()),
         }
     }
-    /// Whether the turn starts from the main of the moment (hgl-ai#3793): it begins or
-    /// repairs the work. In any other a Ready build or a review can be running at the head,
-    /// which a new one would lose. A conflict sent back names its own commit.
-    pub fn takes_main(&self) -> bool {
+    /// Whether the turn, with the branch at `head`, starts from the main of the moment
+    /// (hgl-ai#3793): it begins or repairs the work. In any other a Ready build or a review
+    /// can be running at the head, which a new one would lose. So it can where a send-back is
+    /// of a head that the branch has left, such as a Ready refused as `moved` (hgl-ai#7324).
+    /// A conflict sent back names its own commit.
+    pub fn takes_main(&self, head: &str) -> bool {
         self.items().iter().any(|i| {
             let ready = |m: &Value| m["purpose"] == "ready";
             match i.note["env"]["kind"].as_str() {
                 Some("note.assign") => true,
-                Some("note.sendback") => conflict(i).is_none(),
+                Some("note.sendback") => {
+                    let of = i.note["env"]["about"]["head"].as_str();
+                    conflict(i).is_none() && of.is_none_or(|of| of == head)
+                }
                 Some("note.build" | "note.test") => {
                     i.note["body"]["status"] == "fail" && i.matched.as_ref().is_some_and(ready)
                 }
@@ -1084,7 +1089,7 @@ mod tests {
     fn a_pin_updater_has_its_host_alone_and_takes_pins_alone() {
         let v = example("pin-worker");
         let j = Job::parse(&v).unwrap();
-        assert!(j.pins.len() == 1 && !j.takes_main() && j.pass().is_none());
+        assert!(j.pins.len() == 1 && !j.takes_main("") && j.pass().is_none());
         for key in crate::pin::REFUSED_BINDING {
             let mut bad = v.clone();
             bad["binding"][key] = json!("claude");
@@ -1163,7 +1168,8 @@ mod tests {
 
     #[test]
     fn only_a_turn_that_begins_or_repairs_the_work_takes_main() {
-        let takes = |v: &Value| Job::parse(v).unwrap().takes_main();
+        let head = "b".repeat(40);
+        let takes = |v: &Value| Job::parse(v).unwrap().takes_main(&head);
         assert!(takes(&example("assign")));
         assert!(!takes(&example("round-end-alone")));
         let mut failed = example("matched-build-failure");
@@ -1181,6 +1187,19 @@ mod tests {
         assert!(!takes(&note));
         note["notes"][0]["note"]["env"]["kind"] = "note.sendback".into();
         assert!(takes(&note));
+        note["notes"][0]["note"]["env"]["about"]["head"] = json!(head);
+        assert!(takes(&note));
+        // The branch has left the head that the note is of.
+        let mut left = note.clone();
+        left["notes"][0]["note"]["env"]["about"]["head"] = "c".repeat(40).into();
+        assert!(!takes(&left));
+        // Another note of the turn that is of the present head still takes it.
+        let mut both = left;
+        let mut second = note["notes"][0].clone();
+        second["seq"] = json!(second["seq"].as_u64().unwrap() + 1);
+        second["note"]["env"]["id"] = "note-0008-7c1e".into();
+        both["notes"].as_array_mut().unwrap().push(second);
+        assert!(takes(&both));
         note["notes"][0]["note"]["body"]["conflict"] = json!({"base":"a".repeat(40)});
         assert!(!takes(&note));
     }
