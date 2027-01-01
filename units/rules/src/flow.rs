@@ -82,6 +82,18 @@ pub fn check(doc: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The repository globs of every row with a land step. A row without a repository
+/// condition covers each one.
+pub fn land_globs(doc: &Value) -> Vec<&str> {
+    rows(&doc["flow"])
+        .filter(|row| row["steps"].get("land").is_some())
+        .flat_map(|row| match row["when"].get("repo") {
+            None => vec!["*"],
+            Some(patterns) => rows(patterns).map(text).collect(),
+        })
+        .collect()
+}
+
 /// Compare content by id so a move alone keeps the row's metadata.
 pub fn attribute(old: &Value, doc: &mut Value, event: &Value, base: u64, stamp: &str) {
     let Some(incoming) = doc.get_mut("flow").and_then(Value::as_array_mut) else {

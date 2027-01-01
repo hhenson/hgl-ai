@@ -190,6 +190,15 @@ in `hgl-ai deploy status --json` with the active `version` and `build` in
 `document.pins.UNIT` from `hgl-ai rules show --json` (`doc.rules.rules`).
 Resolve discrepancies and verify the pending orders clear. Corrected edits need fresh IDs.
 
+## A wider landing policy
+
+An edit or revert of `flow` after which rows with a `land` step cover more repositories
+is sent to the active lander first (`req.lander.check-rules.v1`), unless the document
+sets `lander.group_proof.REPO` to `full` for each repository that is new. A new fault, a
+check that could not be made or no answer within 60 seconds refuses the edit, and nothing
+is published. Faults from before the edit are warnings in its answer. Ask again under a new
+request ID. Until a lander answers this request (hgl-ai#7674), each such edit is refused.
+
 ## The deputy
 
 `deputy` is optional, and the first document has none: then there is no deputy.

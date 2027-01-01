@@ -3,7 +3,7 @@
 //! a restarted service) finishes the same plan before planning its own.
 //! No host-local lock, clock lease, or assumption of consecutive revisions.
 use crate::{
-    RULES, edit, flow, operating,
+    RULES, edit, flow, landing_check, operating,
     runbook::{key_revision, revision_key},
     schema, validate, waiver,
 };
@@ -41,6 +41,10 @@ struct Plan {
     // Older plans carry no authenticated evidence of who changed review.
     #[serde(default)]
     review_checked: bool,
+    // What the lander found wrong before this edit too. Only it can tell, so unlike
+    // the other warnings these cannot be worked out again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    landing_warnings: Vec<String>,
 }
 
 pub async fn cas(
@@ -325,6 +329,15 @@ async fn finish(
     // An expiry or a recovery has no asker to warn.
     if let Some(id) = event["request"].as_str() {
         result = answer("changed", revision, &plan.document, &event["keys"]);
+        if !plan.landing_warnings.is_empty() {
+            let mut warnings = plan.landing_warnings;
+            warnings.extend(
+                validate::rows(&result["warnings"])
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+            result["warnings"] = json!(warnings);
+        }
         once(
             h,
             &receipt(id),
@@ -658,11 +671,13 @@ pub(crate) async fn apply_with_waiver_readers(
                     keys.push(json!("waivers"));
                 }
             }
+            let mut landing_warnings = Vec::new();
             if matches!(input, Input::Initialize) && event.get("reverted_to").is_some() {
                 // Restoring committed state neither enrolls accounts nor activates rules.
                 validate::typed(&document)?;
             } else {
                 validate::document(h, &document, &old, &event).await?;
+                landing_warnings = landing_check::check(h, &document, &old).await?;
             }
             event["stamp"] = json!(stamp);
             Ok::<_, anyhow::Error>(Plan {
@@ -671,6 +686,7 @@ pub(crate) async fn apply_with_waiver_readers(
                 event,
                 fingerprint: fingerprint.clone(),
                 review_checked: true,
+                landing_warnings,
             })
         }
         .await;

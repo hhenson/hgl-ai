@@ -74,7 +74,11 @@ async fn each_row_of_setters_needs_the_tap() {
             fleet()["screen_rules"]["r1"].clone(),
         ),
         ("review", "review", review()),
-        ("flow", "flow", example!("flow-as-today.json", "flow")),
+        (
+            "flow",
+            "flow",
+            json!([{"id":"f","steps":{"ready":{"needs":[]}}}]),
+        ),
         ("lander", "lander.batch.hgl-ai", json!(5)),
         (
             "deputy",

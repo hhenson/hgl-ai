@@ -271,7 +271,7 @@ fn unguarded(doc: &Value, asked: impl Fn(&str) -> bool) -> BTreeSet<(&str, &str)
 }
 
 /// The most offers that one answer names.
-const MAX_WARNINGS: usize = 20;
+pub(crate) const MAX_WARNINGS: usize = 20;
 
 /// What the asker of a valid edit is told, by the keys that it names (hgl-ai#6627). An
 /// edit of the mix or of the usage policy is told of every offer without a guard, one of
