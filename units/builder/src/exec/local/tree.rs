@@ -144,6 +144,7 @@ impl Local {
         src: &Path,
         repo: &str,
         args: &[&str],
+        lines: Option<&str>,
     ) -> Result<std::process::Output> {
         let mut cmd = self.git_command(src, args);
         // Concurrent gate proofs need private indexes even for standalone trees.
@@ -178,10 +179,13 @@ impl Local {
             }
             cmd.env("GIT_INDEX_FILE", index);
         }
-        Ok(self
+        let mut launch = self
             .launcher
-            .start("git", &[&scratch], &[src, &linked.common])?
-            .capture(&cmd)?)
+            .start("git", &[&scratch], &[src, &linked.common])?;
+        if let Some(lines) = lines {
+            launch = launch.with_input(lines);
+        }
+        Ok(launch.capture(&cmd)?)
     }
 
     pub(super) fn fetch_tree_main(&self, src: &Path, repo: &str, cancel: &Cancel) -> Result<()> {

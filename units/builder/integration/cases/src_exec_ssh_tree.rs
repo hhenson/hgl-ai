@@ -90,6 +90,28 @@ fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tre
         slot: true,
     };
     ssh.prepare_tree(&ws.build, &ws.tmp).unwrap();
+    // One remote command reads many lines, and one asks for many changes (hgl-ai#8061).
+    let objects = format!("{commit}\n{empty}");
+    let read = ssh
+        .git_input(
+            &ws.src,
+            &["cat-file", "--batch-check=%(objecttype)"],
+            &objects,
+        )
+        .unwrap();
+    assert_eq!((read.ok, read.stdout.as_str()), (true, "commit\ntree\n"));
+    let change = |name: &str, path: &str| {
+        let file = format!("{}/{name}", ws.tmp);
+        fs::write(&file, json!({"base":{},"tree":{path:"after"}}).to_string()).unwrap();
+        file
+    };
+    let changes = [change("one.json", "kit/a"), change("two.json", "units/b/a")];
+    let asked = ssh.checks_each(&checks, &changes).unwrap();
+    assert_eq!(
+        asked.stdout,
+        "{\"areas\":[\"kit\"],\"findings\":[]}\n\u{0}0\u{0}\
+         {\"areas\":[\"units/b\"],\"findings\":[]}\n\u{0}0\u{0}"
+    );
     // What a step left in the Cargo home goes, and no link of it is followed.
     let (home, kept) = (dir.join("build/cargo-home"), remote.join("kept"));
     let renew = || {

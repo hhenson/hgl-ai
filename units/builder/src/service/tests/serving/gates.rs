@@ -1096,3 +1096,52 @@ async fn a_fenced_lender_leaves_without_waiting_for_a_writer() {
     assert!(!worker.lane.cfg.root.join("live").join(FIRST).exists());
     assert_eq!(site.script.tree.lock().unwrap().events.len(), 1);
 }
+
+/// hgl-ai#8061. It was 101 for each build with 12 members, and 297 with 40.
+#[tokio::test(start_paused = true)]
+async fn the_processes_of_a_preparation_do_not_grow_with_the_group() {
+    for members in [1, 12, 40] {
+        let site = train().await;
+        *site.script.train.lock().unwrap() = Train::Members(members);
+        let mut counts = Vec::new();
+        for (id, unit) in [(FIRST, "demo"), (SECOND, "demo"), (THIRD, "second")] {
+            if members == 1 && unit == "second" {
+                continue;
+            }
+            let mut r = gate(&site, id, unit);
+            r["head"] = RESTAGED_TIP.into();
+            r["asked"]["request"]["body"]["head"] = RESTAGED_TIP.into();
+            site.script.asked.lock().unwrap().clear();
+            let lane = &site.worker.lane;
+            let job = lane.prepare(&r, &[], &Cancel::default()).unwrap();
+            counts.push(site.script.asked.lock().unwrap().len());
+            assert!(lane.free(&job.tree_key, id).unwrap());
+        }
+        // The first one proves the group. A unit's recipe is read from Git once.
+        let expected = [22, 16, 17];
+        assert_eq!(counts, expected[..counts.len()], "{members} members");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_record_names_the_part_of_the_preparation() {
+    let site = train().await;
+    let mut updates = site.h.doc_watch(&key(FIRST)).await.unwrap();
+    let go = site
+        .hold_phase(&site.script.members, FIRST, submit(&site, FIRST, "demo"))
+        .await;
+    let mut phases = Vec::new();
+    while phases
+        .last()
+        .is_none_or(|last| last != "prepare: 2 members of the group")
+    {
+        let row = updates.next().await.unwrap().unwrap().value;
+        if let Some(phase) = row["phase"].as_str() {
+            phases.push(phase.to_owned());
+        }
+    }
+    assert_eq!(phases[0], "prepare: checkout");
+    drop(go);
+    assert_eq!(site.ended(FIRST).await["status"], "pass");
+    site.worker.drained().await;
+}

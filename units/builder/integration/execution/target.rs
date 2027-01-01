@@ -927,3 +927,124 @@ async fn an_activation_of_a_linux_first_unit_passes_on_mac_and_routes_ready_to_l
     let why = mac_prepare("ready", SECOND, &head);
     assert!(why.contains("has no step for macos-arm64"), "{why}");
 }
+
+impl Home {
+    /// A staged train on main: each member changes its files, and is merged as the next
+    /// one. The last one is the pull request that the gate names.
+    fn train(&self, members: &[&[(&str, &str)]]) -> Vec<String> {
+        let base = self.main();
+        let mut tip = base.clone();
+        let mut tips = Vec::new();
+        let routed = placement::gate().body["issue"].take();
+        for (i, files) in members.iter().enumerate() {
+            let files: Vec<_> = files
+                .iter()
+                .map(|(path, text)| (*path, Some(*text)))
+                .collect();
+            let head = self.change_at(&base, &files);
+            let pr = if i + 1 == members.len() {
+                routed.clone()
+            } else {
+                json!(1000 + i)
+            };
+            git(&self.origin, &["switch", "-qC", "train", &tip]);
+            let subject = format!("Batch: merge #{pr} at {head}");
+            git(
+                &self.origin,
+                &["merge", "-q", "--no-ff", "-m", &subject, &head],
+            );
+            tip = git(&self.origin, &["rev-parse", "HEAD"]);
+            git(&self.origin, &["switch", "-q", "main"]);
+            tips.push(tip.clone());
+        }
+        self.stage(&tip);
+        tips
+    }
+
+    /// Its gate has the tip itself.
+    fn stage(&self, tip: &str) {
+        let key = (self.main(), tip.to_owned());
+        self.merged.borrow_mut().insert(key, tip.to_owned());
+    }
+}
+
+/// hgl-ai#8061: one command answers for all members, by what Git really prints.
+#[tokio::test]
+async fn a_train_is_of_the_units_of_its_members() {
+    let home = Home::new().await;
+    let log = "units/demo/src/log";
+    home.land(&[(log, "a\n")]);
+    let tips = home.train(&[
+        &[("units/demo/src/lib.rs", "b\n")],
+        &[
+            ("units/next/src/lib.rs", "b\n"),
+            ("units/next/src/\"é\".rs", "b\n"),
+        ],
+        &[(log, "a\nb\n")],
+        // Only with these attributes is the next one clean.
+        &[(".gitattributes", "units/demo/src/log merge=union\n")],
+        &[(log, "a\nc\n")],
+        &[("units/next/Cargo.lock", "b\n")],
+    ]);
+    let tip = tips.last().unwrap();
+    for unit in ["demo", "next", "repository"] {
+        home.prepare("gate", unit, tip).unwrap();
+    }
+    let why = home.refused("gate", "kit", tip);
+    assert_eq!(
+        why,
+        "the change is one of demo, next, repository, not of kit"
+    );
+
+    // Another tree than that of the merge, first in the last member and then in an earlier one.
+    let forge = |parent: &str, at: &str, tree: &str| {
+        let head = git(&home.origin, &["rev-parse", &format!("{at}^2")]);
+        let subject = git(&home.origin, &["show", "-s", "--format=%s", at]);
+        let args = [
+            "commit-tree",
+            tree,
+            "-p",
+            parent,
+            "-p",
+            &head,
+            "-m",
+            &subject,
+        ];
+        git(&home.origin, &args)
+    };
+    let tree = |at: &str| git(&home.origin, &["rev-parse", &format!("{at}^{{tree}}")]);
+    let [.., before, last] = &tips[..] else {
+        unreachable!()
+    };
+    let other = home.change_at(last, &[("units/next/src/more.rs", Some("b\n"))]);
+    let wrong_last = forge(before, last, &tree(&other));
+    let other = home.change_at(before, &[("units/demo/src/more.rs", Some("b\n"))]);
+    let wrong_before = forge(&format!("{before}^"), before, &tree(&other));
+    let merged = [
+        "merge-tree",
+        "--write-tree",
+        &wrong_before,
+        &format!("{last}^2"),
+    ];
+    let after = forge(&wrong_before, last, &git(&home.origin, &merged));
+    for (i, tip) in [wrong_last, after].into_iter().enumerate() {
+        git(&home.origin, &["branch", &format!("wrong-{i}"), &tip]);
+        home.stage(&tip);
+        for unit in ["demo", "next"] {
+            assert_eq!(home.refused("gate", unit, &tip), "unproved train merge");
+        }
+    }
+}
+
+/// A member may not change another unit, whatever the other members are of.
+#[tokio::test]
+async fn a_train_with_a_member_of_two_units_is_refused() {
+    let home = Home::new().await;
+    let two = [
+        ("units/demo/src/lib.rs", "b\n"),
+        ("units/next/src/lib.rs", "b\n"),
+    ];
+    let tips = home.train(&[&two, &[("units/demo/Cargo.lock", "b\n")]]);
+    let why = home.refused("gate", "demo", tips.last().unwrap());
+    assert!(why.starts_with("checks change refuses the change"), "{why}");
+}

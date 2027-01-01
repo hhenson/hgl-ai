@@ -755,17 +755,33 @@ fn conflict_args<'a>(base: &'a str, head: &'a str) -> [&'a str; 8] {
     ]
 }
 
-fn with_merge_tree_args<T>(
-    start: &str,
-    head: &str,
-    attributes: Option<&str>,
-    run: impl FnOnce(&[&str]) -> T,
+fn merge_args<'a>(start: &'a str, head: &'a str) -> [&'a str; 6] {
+    [
+        "--no-replace-objects",
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        start,
+        head,
+    ]
+}
+
+fn with_merges_args<T>(
+    merges: &[(&str, &str)],
+    attributes: &str,
+    run: impl FnOnce(&[&str], &str) -> T,
 ) -> T {
-    let attr = attributes.map(|at| format!("--attr-source={at}"));
-    let mut args = vec!["--no-replace-objects"];
-    args.extend(attr.as_deref());
-    args.extend(["merge-tree", "--write-tree", "--no-messages", start, head]);
-    run(&args)
+    let attributes = format!("--attr-source={attributes}");
+    let lines: Vec<_> = merges.iter().map(|(a, b)| format!("{a} {b}")).collect();
+    let args = [
+        "--no-replace-objects",
+        &attributes,
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        "--stdin",
+    ];
+    run(&args, &lines.join("\n"))
 }
 
 /// The directories to grant for running `program`: where it is and where its link leads.
@@ -857,6 +873,10 @@ pub trait Executor: Send + Sync {
     }
     /// Run Git on this executor's host.
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError>;
+    /// [`Executor::git`] for a command that reads `lines`, so that one answers many questions.
+    fn git_input(&self, _cwd: &str, _args: &[&str], _lines: &str) -> Result<Out, HostError> {
+        Err(HostError::Failed("this executor gives Git no input".into()))
+    }
     /// [`Executor::git`] for a fetch, which writes only `cwd`. It has the limit
     /// `waits.fetch_main`, and a cancel ends it: no command of it writes there then.
     fn git_until(&self, cwd: &str, args: &[&str], _cancel: &Cancel) -> Result<Out, HostError> {
@@ -866,16 +886,29 @@ pub trait Executor: Send + Sync {
     fn index_tree(&self, src: &str, _repo: &str) -> Result<Out, HostError> {
         self.git(src, INDEX_TREE)
     }
-    /// Replay a checkout merge, using the first parent's attributes for a Batch member.
+    /// Replay a checkout merge.
     fn merge_tree(
         &self,
         src: &str,
         _repo: &str,
         start: &str,
         head: &str,
-        attributes: Option<&str>,
     ) -> Result<Out, HostError> {
-        with_merge_tree_args(start, head, attributes, |args| self.git(src, args))
+        self.git(src, &merge_args(start, head))
+    }
+    /// Replay these merges in one command, all with the attributes of the commit
+    /// `attributes`. Each clean one prints `1`, its tree and an empty field, each ended by
+    /// a NUL.
+    fn merge_trees(
+        &self,
+        src: &str,
+        _repo: &str,
+        merges: &[(&str, &str)],
+        attributes: &str,
+    ) -> Result<Out, HostError> {
+        with_merges_args(merges, attributes, |args, lines| {
+            self.git_input(src, args, lines)
+        })
     }
     /// Diagnose a refused merge without parsing Git's human-readable messages.
     fn conflict_paths(

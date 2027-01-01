@@ -23,6 +23,15 @@ and the merge select the same target. Any target of this union can build at
 the tip, even if a later member undoes the change. The work key includes both
 base and tip because the checks judge the chain. Ready still checks one change.
 
+The targets follow from the base, the tip, the final PR and the program of
+`checks` alone. The first gate of a tip on a host works them out, and the others
+take them (#8061). Those that come meanwhile wait for it, with their limit
+paused. They stay in memory, for the last 64 tips. A failure is not kept: the
+next gate tries for itself. One command answers each question for all members,
+so the number of commands does not grow with the group. Only the merges need one
+more for each member that changes a `.gitattributes` and is not the last.
+Each build still proves its own checkout.
+
 Everything else ends as not run with the cause `invalid-request`: another
 unit, a change that `checks change` refuses, one without a file, and an answer
 that names no areas. `iterate`, `custom`, `artifact` and `release` builds and

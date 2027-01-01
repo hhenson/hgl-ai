@@ -2973,6 +2973,17 @@ impl Executor for Ssh {
         self.exec_recorded("git", &roots, &self.dialect.git(cwd, args), GIT_TIMEOUT)
     }
 
+    fn git_input(&self, cwd: &str, args: &[&str], lines: &str) -> Result<Out, HostError> {
+        self.posix()?;
+        let roots = [cwd.to_owned()];
+        let script = format!(
+            "printf '%s\\n' {} | {}",
+            self.dialect.quote(lines),
+            self.dialect.git(cwd, args)
+        );
+        self.exec_recorded("git", &roots, &script, GIT_TIMEOUT)
+    }
+
     fn git_until(&self, cwd: &str, args: &[&str], cancel: &Cancel) -> Result<Out, HostError> {
         self.fetch_until(cwd, args, None, cancel)
     }
