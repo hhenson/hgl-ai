@@ -389,7 +389,8 @@ before an edit or deletion that is the first event of its comment and names no p
 request, and before the first event of a comment whose review is still to come, where
 the pull request has had several tasks (hgl-ai#8419), state keeps a copy of the picture
 in memory, for the last 8 of them. It shares the tasks and documents that do not change.
-The link then folds again from there: the events of that pull request, and whatever came between. The result is that of
+The copy for a comment goes once its task is settled. The link then folds again from
+there: the events of that pull request, and whatever came between. The result is that of
 a full fold, and the saved picture stays. If the picture was saved in between, it
 is saved again. With no copy, such as after a restart, the saved picture serves in
 the same way if it is from before those events.

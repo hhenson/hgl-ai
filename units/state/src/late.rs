@@ -76,7 +76,12 @@ impl Picture {
     pub(super) fn finds_owners(&self, msg: &Message) -> Owners {
         let mut e = Event::new(msg, String::new());
         self.find_comment_pr(&mut e);
-        self.table.finds_owners(&mut e)
+        self.table.finds_owners(&e)
+    }
+    /// The task of `comment` is no guess any more, so nothing needs its copy.
+    pub(super) fn drop_point(&mut self, ((repo, number), id): Comment) {
+        let link = Link::Comment(repo, number, id);
+        self.points.retain(|point| point.link != link);
     }
 
     pub(super) fn trim_points(&mut self, limit: usize) {

@@ -464,37 +464,30 @@ impl Table {
         (several && !another).then_some((key, id))
     }
     // The comments that `e` gives to another task than their earlier events
-    // have, and that task. `e` is as the fold has it, and nothing is folded.
-    pub fn finds_owners(&self, e: &mut Event) -> BTreeMap<Comment, Task> {
-        let Some(key) = e.pr() else {
-            return BTreeMap::new();
+    // have, and that task. `e` is as the fold has it, and is not folded yet.
+    pub fn finds_owners(&self, e: &Event) -> BTreeMap<Comment, Task> {
+        let found = || {
+            let key = e.pr()?;
+            let review = e.field("review").as_u64().or(e.parent)?;
+            let (ids, task) = match e.kind {
+                "evt.forge.review" => {
+                    let ids = self.pending_findings.get(&(key.clone(), review))?;
+                    (ids.clone(), self.review_owner(&key, review, e)?)
+                }
+                "evt.forge.comment" => {
+                    let task = self.review_tasks.get(&(key.clone(), review))?;
+                    (BTreeSet::from([e.b["comment"].as_u64()?]), task.clone())
+                }
+                _ => return None,
+            };
+            let comments = ids.into_iter().map(|id| (key.clone(), id));
+            let moved = comments.filter(|comment| {
+                let old = self.comment_tasks.get(comment).and_then(Option::as_ref);
+                old.is_some_and(|old| *old != task) && !self.foreseen.contains_key(comment)
+            });
+            Some(moved.map(|comment| (comment, task.clone())).collect())
         };
-        let owner = |id: u64| {
-            let comment = (key.clone(), id);
-            let task = self.comment_tasks.get(&comment)?.as_ref()?;
-            (!self.foreseen.contains_key(&comment)).then_some(task)
-        };
-        let can_move = match e.kind {
-            "evt.forge.review" => e
-                .field("review")
-                .as_u64()
-                .and_then(|review| self.pending_findings.get(&(key.clone(), review)))
-                .is_some_and(|ids| ids.iter().any(|&id| owner(id).is_some())),
-            "evt.forge.comment" => {
-                let review = e.field("review").as_u64().or(e.parent);
-                review
-                    .and_then(|review| self.review_tasks.get(&(key.clone(), review)))
-                    .zip(e.b["comment"].as_u64().and_then(owner))
-                    .is_some_and(|(new, old)| new != old)
-            }
-            _ => false,
-        };
-        if !can_move {
-            return BTreeMap::new();
-        }
-        // Only the fold itself tells the task of a review.
-        self.clone().fold(e, &mut BTreeMap::new());
-        self.found_owners(e)
+        found().unwrap_or_default()
     }
     // The same of an event that was folded.
     pub fn found_owners(&self, e: &Event) -> BTreeMap<Comment, Task> {
@@ -520,20 +513,39 @@ impl Table {
         let places: Option<Vec<_>> = comments.map(|c| self.guessed.get(c).copied()).collect();
         places?.into_iter().min()
     }
+    // The task of this head, or else of the PR, at this place. Without one, that
+    // of a later link of the head.
+    fn head_tasks(
+        &self,
+        key: &(String, u64),
+        head: Option<&((String, u64), String)>,
+    ) -> (Option<&Task>, Option<&Task>) {
+        let history = head
+            .and_then(|k| self.history.get(k))
+            .or_else(|| self.links.get(key));
+        let later = head
+            .filter(|_| history.is_none())
+            .and_then(|k| self.first_head_link.get(k));
+        (history, later)
+    }
+    fn owner(&self, key: &(String, u64), e: &Event) -> Option<Task> {
+        let head = e.head().map(|h| (key.clone(), h.to_owned()));
+        let (history, later) = self.head_tasks(key, head.as_ref());
+        let known = history.or(later).or_else(|| self.first_link.get(key));
+        e.task().or_else(|| known.cloned())
+    }
+    // The first event of a review decides.
+    fn review_owner(&self, key: &(String, u64), review: u64, e: &Event) -> Option<Task> {
+        let known = self.review_tasks.get(&(key.clone(), review));
+        known.cloned().or_else(|| self.owner(key, e))
+    }
     // A landing can relink even the same head. Keep the review's owner
     // and correct a comment's provisional task once its review is known.
     fn historical_task(&mut self, key: &(String, u64), e: &mut Event) -> Option<Task> {
         // Discovered links are lookahead for orphans only. They cannot
         // override a task already associated at this event's place.
         let head = e.head().map(|h| (key.clone(), h.to_owned()));
-        let history = head
-            .as_ref()
-            .and_then(|k| self.history.get(k))
-            .or_else(|| self.links.get(key));
-        let later = head
-            .as_ref()
-            .filter(|_| history.is_none())
-            .and_then(|k| self.first_head_link.get(k));
+        let (history, later) = self.head_tasks(key, head.as_ref());
         let moved = later
             .zip(self.first_link.get(key))
             .is_some_and(|(a, b)| a != b);
@@ -548,19 +560,12 @@ impl Table {
         {
             self.unresolved_heads.insert(head);
         }
-        let owner = || {
-            e.task()
-                .or_else(|| history.clone())
-                .or_else(|| self.first_link.get(key).cloned())
-        };
         match e.kind {
             "evt.forge.review" => {
-                let review = (key.clone(), e.field("review").as_u64()?);
-                let task = self
-                    .review_tasks
-                    .entry(review.clone())
-                    .or_insert(owner()?)
-                    .clone();
+                let id = e.field("review").as_u64()?;
+                let task = self.review_owner(key, id, e)?;
+                let review = (key.clone(), id);
+                self.review_tasks.insert(review.clone(), task.clone());
                 if let Some(ids) = self.pending_findings.remove(&review) {
                     for id in ids {
                         self.link_comment(key, id, &task, e);
@@ -571,9 +576,6 @@ impl Table {
             "evt.forge.comment" => {
                 let id = e.b["comment"].as_u64()?;
                 let comment = (key.clone(), id);
-                if let Some(comment) = self.first_guess(e) {
-                    self.guessed.insert(comment, e.msg.place.seq);
-                }
                 if e.parent.is_none() {
                     self.comment_reviews.remove(&comment);
                 }
@@ -584,11 +586,21 @@ impl Table {
                         return Some(task);
                     }
                     self.pending_findings.entry(review).or_default().insert(id);
+                } else if e.b["kind"] == "comment-created" {
+                    // It is of no review, so no review can move it.
+                    self.settle_guess(&comment, e);
                 }
                 if let Some(Some(task)) = self.comment_tasks.get(&comment) {
                     return Some(task.clone());
                 }
-                let task = self.foreseen.get(&comment).cloned().or_else(owner);
+                let foreseen = self.foreseen.get(&comment).cloned();
+                let task = foreseen.or_else(|| self.owner(key, e));
+                // With no task there is nothing that a review could move.
+                if task.is_some()
+                    && let Some(comment) = self.first_guess(e)
+                {
+                    self.guessed.insert(comment, e.msg.place.seq);
+                }
                 self.comment_tasks.insert(comment, task.clone());
                 task
             }
@@ -601,8 +613,13 @@ impl Table {
     pub fn comment_review(&self, key: &(String, u64), id: u64) -> Option<u64> {
         self.comment_reviews.get(&(key.clone(), id)).copied()
     }
+    fn settle_guess(&mut self, comment: &Comment, e: &mut Event) {
+        if self.guessed.remove(comment).is_some() {
+            e.settled_comments.push(comment.clone());
+        }
+    }
     fn link_comment(&mut self, key: &(String, u64), id: u64, task: &Task, e: &mut Event) {
-        self.guessed.remove(&(key.clone(), id));
+        self.settle_guess(&(key.clone(), id), e);
         if let Some(old) = self
             .comment_tasks
             .insert((key.clone(), id), Some(task.clone()))

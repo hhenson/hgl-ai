@@ -34,6 +34,29 @@ fn counted() -> (MemoryHub, Ctx, Arc<rejection::RejectOnce>) {
     (bus, c, hub)
 }
 
+/// Fold `events` live, and each time all of them in full. The one at `late` reads back to
+/// `first` and no further. From `same` on both give the same.
+async fn fold_both(name: &str, events: &[Value], first: u64, late: u64, same: u64) -> Ctx {
+    let (_, c, hub) = counted();
+    let (_, whole) = context();
+    let p = Projector::default();
+    for (event, seq) in events.iter().zip(1..) {
+        entries(&hub);
+        apply(&p, &c, event.clone(), seq).await;
+        if seq == late {
+            let read = entries(&hub);
+            assert!(read.contains(&first), "{name}: {read:?}");
+            assert!(read.iter().all(|&at| at >= first), "{name}: {read:?}");
+        }
+        // Each has no picture, saved or not, so it folds everything.
+        apply(&Projector::default(), &whole, event.clone(), seq).await;
+        if seq >= same {
+            assert_eq!(picture(&c).await, picture(&whole).await, "{name} {seq}");
+        }
+    }
+    c
+}
+
 #[tokio::test]
 async fn a_late_link_gives_what_a_full_fold_gives() {
     let review = || unlinked(REVIEW, "changes-with-text");
@@ -70,24 +93,7 @@ async fn a_late_link_gives_what_a_full_fold_gives() {
         events.push(ready_for(17, &head()));
         events.push(forge_pr_at("synchronized", &"c".repeat(40)));
 
-        let (_, c, hub) = counted();
-        let (_, whole) = context();
-        let p = Projector::default();
-        for (n, event) in events.into_iter().enumerate() {
-            let seq = n as u64 + 1;
-            entries(&hub);
-            apply(&p, &c, event.clone(), seq).await;
-            if seq == link {
-                let read = entries(&hub);
-                assert!(read.contains(&first), "{name}: {read:?}");
-                assert!(read.iter().all(|&at| at >= first), "{name}: {read:?}");
-            }
-            // Each has no picture, saved or not, so it folds everything.
-            apply(&Projector::default(), &whole, event, seq).await;
-            if seq >= link {
-                assert_eq!(picture(&c).await, picture(&whole).await, "{name} {seq}");
-            }
-        }
+        let c = fold_both(name, &events, first, link, link).await;
         let timeline = get(&c, "timeline.demo.17").await;
         let rows = timeline["rows"].as_array().unwrap();
         assert!(rows.iter().any(|r| r["place"] == first), "{name}");
@@ -309,10 +315,10 @@ async fn a_late_review_of_an_earlier_task_folds_again_from_its_first_comment() {
     edit["env"]["about"] = json!({"repo":"demo"});
     let reply = example("evt.forge.comment.v1", "reply");
     let finding = example("evt.forge.comment.v1", "finding");
-    for comments in [
-        [edit.clone(), reply.clone(), finding.clone()],
-        [reply.clone(), edit.clone(), finding.clone()],
-        [finding, edit, reply],
+    for (name, comments) in [
+        ("edit", [edit.clone(), reply.clone(), finding.clone()]),
+        ("reply", [reply.clone(), edit.clone(), finding.clone()]),
+        ("finding", [finding, edit, reply]),
     ] {
         let mut events = vec![
             filler(17),
@@ -327,20 +333,7 @@ async fn a_late_review_of_an_earlier_task_folds_again_from_its_first_comment() {
         events.push(example(REVIEW, "changes-with-text"));
         // What comes next finds the same picture.
         events.push(ready_for(12, &other));
-        let (_, c, hub) = counted();
-        let (_, whole) = context();
-        let p = Projector::default();
-        for (event, seq) in events.iter().zip(1..) {
-            entries(&hub);
-            apply(&p, &c, event.clone(), seq).await;
-            if seq == late {
-                let read = entries(&hub);
-                assert!(read.contains(&first), "{read:?}");
-                assert!(read.iter().all(|&at| at >= first), "{read:?}");
-            }
-            apply(&Projector::default(), &whole, event.clone(), seq).await;
-            assert_eq!(picture(&c).await, picture(&whole).await, "{seq}");
-        }
+        let live = fold_both(name, &events, first, late, 1).await;
         // Starts from a picture saved before all of them, and from one between.
         for saved in [first - 1, first + 1] {
             let (_, c) = context();
@@ -352,10 +345,14 @@ async fn a_late_review_of_an_earlier_task_folds_again_from_its_first_comment() {
                     apply(&Projector::default(), &c, event.clone(), seq).await;
                 }
             }
-            assert_eq!(picture(&c).await, picture(&whole).await, "saved at {saved}");
+            assert_eq!(
+                picture(&c).await,
+                picture(&live).await,
+                "{name}: saved at {saved}"
+            );
         }
         let places = async |issue: u64| -> Vec<u64> {
-            let timeline = get(&whole, &format!("timeline.demo.{issue}")).await;
+            let timeline = get(&live, &format!("timeline.demo.{issue}")).await;
             let rows = timeline["rows"].as_array().unwrap().iter();
             rows.map(|row| row["place"].as_u64().unwrap()).collect()
         };
@@ -363,5 +360,52 @@ async fn a_late_review_of_an_earlier_task_folds_again_from_its_first_comment() {
         let (old, new) = (places(17).await, places(12).await);
         assert!(of_review.iter().all(|at| old.contains(at)), "{old:?}");
         assert!(of_review.iter().all(|at| !new.contains(at)), "{new:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_comment_whose_task_is_settled_takes_no_copy_from_a_late_link() {
+    let other = "b".repeat(40);
+    let of = |name: &str, comment: u64| {
+        let mut v = example("evt.forge.comment.v1", name);
+        v["env"]["about"] = json!({"repo":"demo","pr":18});
+        v["body"]["number"] = json!(18);
+        v["body"]["comment"] = json!(comment);
+        v
+    };
+    // More than there are copies, each settled by its second event.
+    let plain = |n: u64| {
+        [
+            of("edited-reply", 600 + n),
+            of("created-with-text", 600 + n),
+        ]
+    };
+    let confirmed = |n: u64| {
+        let mut finding = of("finding", 600 + n);
+        let mut review = example(REVIEW, "changes-with-text");
+        finding["body"]["review"] = json!(700 + n);
+        review["body"]["review"] = json!(700 + n);
+        review["env"]["about"]["head"] = json!(other);
+        [finding, review]
+    };
+    for (name, comments) in [
+        ("plain", (0..9).flat_map(plain).collect::<Vec<_>>()),
+        ("confirmed", (0..9).flat_map(confirmed).collect()),
+    ] {
+        let mut waits = unlinked(REVIEW, "changes-with-text");
+        waits["env"]["about"]["pr"] = json!(20);
+        let mut link = opening();
+        link["env"]["about"]["pr"] = json!(20);
+        let mut events = vec![
+            ready_for(17, &head()),
+            forge_pr_at("synchronized", &other),
+            ready_for(12, &other),
+        ];
+        let first = events.len() as u64 + 1;
+        events.push(waits);
+        events.extend(comments);
+        events.push(link);
+        let late = events.len() as u64;
+        fold_both(name, &events, first, late, late).await;
     }
 }

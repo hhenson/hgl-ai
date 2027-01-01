@@ -152,6 +152,8 @@ struct Event<'a> {
     request: Result<Option<requests::Request>, ()>,
     confirmed_ready: Option<PendingReady>,
     moved_comments: Vec<(u64, Task, Task)>,
+    // Those whose task was a guess until this event.
+    settled_comments: Vec<Comment>,
     // The review of a comment whose edit names neither it nor the pull request.
     parent: Option<u64>,
     // Progress of a build that is in `Picture::ended_builds`.
@@ -174,6 +176,7 @@ impl<'a> Event<'a> {
             request: Ok(None),
             confirmed_ready: None,
             moved_comments: Vec::new(),
+            settled_comments: Vec::new(),
             parent: None,
             over: false,
             far: false,
@@ -1034,8 +1037,7 @@ impl Picture {
             return;
         };
         if e.b["kind"] == "comment-created" && self.guesses.remove(&(key.clone(), id)) {
-            let link = late::Link::Comment(key.0, key.1, id);
-            self.points.retain(|point| point.link != link);
+            self.drop_point((key, id));
         }
     }
     // The comment of an edit or a deletion that is the first event of it, and
@@ -1139,6 +1141,9 @@ impl Picture {
             )
         {
             tasks.insert(t);
+        }
+        for comment in std::mem::take(&mut e.settled_comments) {
+            self.drop_point(comment);
         }
         // Progress can identify a waiting task even if the result did
         // not name an issue. Reconcile those waits when an ownerless
