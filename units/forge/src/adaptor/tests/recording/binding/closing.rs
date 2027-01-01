@@ -248,25 +248,36 @@ async fn a_later_ready_at_the_same_head_replaces_only_the_authors_words() {
 
     // Somebody writes around them, and changes the closing lines too.
     let marker = &made[made.find("<!-- forge-task-").unwrap()..];
-    let around = |number, words: &str| {
+    let old = part(&made, 1, "- #41 done.");
+    let old = old.strip_suffix("<!-- forge-task-").unwrap();
+    let above = format!("Closes #12, by hand\n\nAbove.\n\n{old}Between.\n\n");
+    let edited = format!("{above}{marker}\n\nBelow.");
+    state.lock().unwrap().pulls.last_mut().unwrap()["body"] = json!(edited);
+    // The old part can be a copy now, so it stays. From then on the new one is known.
+    let added = |number, words: &str| {
         let words = part(&made, number, words);
         let words = words.strip_suffix("<!-- forge-task-").unwrap();
-        format!("Closes #12, by hand\n\nAbove.\n\n{words}Between.\n\n{marker}\n\nBelow.")
+        format!("{above}{words}{marker}\n\nBelow.")
     };
-    state.lock().unwrap().pulls.last_mut().unwrap()["body"] = json!(around(1, "- #41 done."));
     for (id, words) in [
         ("same", "- #41 done."),
         ("second", "- #41 left out."),
+        ("third", "- #41 again."),
         ("none", ""),
     ] {
         let ready = says(&ingress, id, words);
         assert_eq!(apply(&ingress, &ready).await, Handled::Done, "{id}");
         let shown = match id {
-            "same" => around(1, "- #41 done."),
-            _ => around(2, "- #41 left out."),
+            "same" => edited.clone(),
+            "second" => added(2, "- #41 left out."),
+            _ => added(3, "- #41 again."),
         };
         assert_eq!(description(&state), shown, "{id}");
-        let writes = usize::from(id != "same");
+        let writes = match id {
+            "same" => 0,
+            "second" => 1,
+            _ => 2,
+        };
         assert_eq!(state.lock().unwrap().written.len(), writes, "{id}");
     }
     assert_eq!(state.lock().unwrap().posts, 1);
@@ -403,13 +414,20 @@ async fn an_edit_that_was_not_sent_is_made_in_place_by_the_next_attempt() {
     let ingress = start(&bus, &state);
     let first = says(&ingress, "first", "One.");
     assert_eq!(apply(&ingress, &first).await, Handled::Done);
-    // Somebody writes before each read in turn, also the one right before the edit.
+    // Somebody changes the closing line before each read in turn, also the one right before
+    // the edit. That line is not of what stands around the words.
     let (mut nth, mut again) = (1, 0);
     loop {
         state.lock().unwrap().change = Some(("pulls/40", nth, |f| {
             let pull = f.pulls.last_mut().unwrap();
             let body = pull["body"].as_str().unwrap();
-            pull["body"] = json!(format!("{body}\n\nBy hand."));
+            let (verb, rest) = body.split_once(" #12\n\n").unwrap();
+            let verb = if verb == "Closes" {
+                "Part of"
+            } else {
+                "Closes"
+            };
+            pull["body"] = json!(format!("{verb} #12\n\n{rest}"));
         }));
         let ready = says(&ingress, &format!("try-{nth}"), &format!("Try {nth}."));
         if apply(&ingress, &ready).await != Handled::Done {

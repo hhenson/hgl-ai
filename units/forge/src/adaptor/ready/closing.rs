@@ -130,11 +130,17 @@ pub(super) fn below(body: &str, issue: u64) -> &str {
     let Some((block, rest)) = body.split_once("\n\n") else {
         return body;
     };
-    let (first, second) = block.split_once('\n').unwrap_or((block, ALSO_SETTLES));
+    let (first, second) = block.split_once('\n').unzip();
+    let first = first.unwrap_or(block);
     let own = ["Closes", "Part of", "Refs"]
         .iter()
         .any(|verb| first == format!("{verb} #{issue}"));
-    match own && second.starts_with(ALSO_SETTLES) && !second.contains('\n') {
+    // Any other words there are a person's.
+    let settles = second.is_none_or(|line| {
+        line.strip_prefix(ALSO_SETTLES)
+            .is_some_and(|all| all.split(", ").all(|one| issue_number(one).is_some()))
+    });
+    match own && settles {
         true => rest,
         false => body,
     }

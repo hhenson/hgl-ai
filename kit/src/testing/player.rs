@@ -12,12 +12,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::clock::{parse_stamp, utc_stamp};
+use crate::contract::built;
+use crate::contract::schema::Schemas;
 use crate::hub::memory::MemoryHub;
 use crate::hub::{
     Hub, Message, Place, Seat, check_name, host_subject, is_host, key_token, matches, unit_of,
 };
-use crate::testing::built;
-use crate::testing::schema::Schemas;
 use crate::way::Reply;
 use crate::{Clock, ScriptedClock, Time};
 
@@ -105,11 +105,7 @@ impl Contracts {
     /// Those that this program was built with, from the program: no directory is read. They
     /// have no roots and no examples, and [`Self::schema`] gives a path in the tree.
     pub fn built() -> Result<Self, String> {
-        let files = built::files().filter_map(|(path, _)| {
-            let id = path.strip_suffix(".schema.json")?.rsplit('/').next()?;
-            Some((id.to_owned(), PathBuf::from(path)))
-        });
-        let built = Self::of(files, &[], Schemas::built())?;
+        let built = Self::of(built::schemas(), &[], Schemas::built())?;
         if built.ids.is_empty() {
             return Err("this program was built with no contracts".into());
         }
@@ -121,19 +117,9 @@ impl Contracts {
         roots: &[PathBuf],
         schemas: Schemas,
     ) -> Result<Self, String> {
-        let mut ids = BTreeMap::new();
-        for (id, path) in files {
-            if let Some(first) = ids.insert(id.clone(), path.clone()) {
-                return Err(format!(
-                    "{id} is in {} and {}",
-                    first.display(),
-                    path.display()
-                ));
-            }
-        }
         Ok(Self {
             roots: roots.to_vec(),
-            ids,
+            ids: built::by_id(files)?,
             schemas,
         })
     }

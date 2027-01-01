@@ -209,8 +209,8 @@ What roles adds is left out: the first line, the paragraph on the model and the 
 Formatter diagnostics and merge remarks of roles that stand in the author's text or right below it are shown with it: the event does not tell them from a section of the author's.
 A later Ready replaces that part alone, also at the same head. The adaptor then reports no push.
 All else in the description stays. A Ready without such words changes nothing there, and neither does a pin updater's.
-The adaptor keeps the last number. A part is known as the last Ready's only while it has that number and its words have that digest, it stands outside fenced code and no copy of it, changed or not, stands anywhere in the description. So an example that a person wrote is never replaced.
-It is not known either once its words stand in the description more or less often than when it was written, or once the number of first or last lines there that are of no part of the adaptor's has changed: then it can be the copy. So an example that is new makes the next Ready add its words once, and one that was there before changes nothing. The adaptor's own closing lines do not count for the words.
+The adaptor keeps the last number and a digest of all that stood around its part. A part is replaced only while it has that number, its words have the digest in its first line, it stands outside fenced code, and the rest of the description is as it was when the part was written. So an example that a person wrote is never replaced.
+The adaptor's own closing lines and the kind of line end do not count for the rest. Any other edit of the description, also one far from the part, makes the next Ready with new words add them once and leave the old part: nothing tells it from a copy. An example that was there before changes nothing.
 If somebody changed the words or took out one of the two lines or both, what stands there is theirs. A part from before there was a digest is not known, nor one that an edit without an answer was to replace. The new words are then added above the marker, and the log says so.
 Without the marker the description is left alone. A marker in fenced code, also in a code block that was left open above it, counts as none: the words are left out, and the log says so. A Ready that changes the closing lines is then refused.
 Credentials and home paths are masked.
@@ -627,7 +627,9 @@ the task waits for a new Ready.
   is not sent again, also after a restart or by an `unskip`. If the time of the send was not
   saved, it counts from the next try. An answer that proves that nothing was written holds
   back no try. A comment that the forge took or showed once is never sent again, also if
-  somebody then removes it or its marker.
+  somebody then removes it or its marker. Where the hub does not save that, the adaptor
+  keeps it in mind and the next try saves it first. Only a stop before that loses it: then
+  a comment whose marker is gone can be sent a second time, after the usual wait (#8339).
 - The forge's record of a close names the writer alone. So each operation that closes an
   issue, a landing or a `close_issue`, first claims it in `doc.forge.closes.*`, with its
   place in the issue's timeline. After a stop that shows whose close it was: a landing

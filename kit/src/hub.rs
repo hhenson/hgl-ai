@@ -751,11 +751,29 @@ impl Message {
     /// Decode the bytes of one message at its place. An envelope that `envelope.v1`
     /// refuses is not read.
     pub fn decode(bytes: &[u8], place: Place) -> Result<Self, String> {
-        // An object: `Wire` takes both keys, no other, and each once.
-        if bytes.trim_ascii_start().first() != Some(&b'{') {
+        let object = bytes.trim_ascii_start().first() == Some(&b'{');
+        Self::from_wire(object, || serde_json::from_slice(bytes), place)
+    }
+
+    /// [`Message::decode`] for a message that is already JSON, such as one from an
+    /// archive. It takes the value and serializes nothing. Two checks of `decode` are of
+    /// its parser and not made here, so they are the caller's: a key given twice, which a
+    /// [`Value`] no longer shows, and the limit on nesting.
+    pub fn from_value(value: Value, place: Place) -> Result<Self, String> {
+        Self::from_wire(value.is_object(), || serde_json::from_value(value), place)
+    }
+
+    /// The checks of both forms. `Wire` takes both keys, no other, and each once, but
+    /// serde also reads it from an array of the two: only an object is a message.
+    fn from_wire(
+        object: bool,
+        read: impl FnOnce() -> serde_json::Result<Wire>,
+        place: Place,
+    ) -> Result<Self, String> {
+        if !object {
             return Err("a message is an object of `env` and `body`".into());
         }
-        let Wire { env, body } = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let Wire { env, body } = read().map_err(|e| e.to_string())?;
         env.check()?;
         Ok(Self { env, body, place })
     }
@@ -774,6 +792,51 @@ impl Message {
     }
 }
 
+/// The tail that a publish expects of the event stream, compared in the step that stores it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedTail {
+    pub(crate) seq: u64,
+    /// The id of the event there; `None`: any.
+    pub(crate) id: Option<String>,
+}
+
+/// How the id of each fence's marker starts. A reader of the stream sees the id, so
+/// [`Hub::publish`] takes none that starts so: a marker sent again into a stream made again
+/// would pass for the one of the fence.
+const FENCE_ID: &str = "_kit-fence-";
+
+/// A marker event at the tail of the event stream, in one lifetime of the stream
+/// ([`Hub::events_fence`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventsFence {
+    /// When the hub made the stream, as [`StreamState::created`] has it.
+    pub created: Time,
+    /// The sequence of the marker. Read up to it before the append that it guards.
+    pub seq: u64,
+    /// The marker's id, which the kit made for it alone.
+    id: String,
+}
+
+impl EventsFence {
+    /// The fence at the marker of `kind` that `sent` is the receipt of. The stream was made
+    /// at `before` and at `after` as read around the send: the marker is of that lifetime
+    /// only if they are the same.
+    pub(crate) fn at(kind: String, sent: SendReceipt, before: Time, after: Time) -> Result<Self> {
+        let seq = sent.place.seq;
+        if before != after {
+            return Err(HubError::Conflict {
+                key: kind,
+                expected: seq,
+            });
+        }
+        Ok(Self {
+            created: before,
+            seq,
+            id: sent.id,
+        })
+    }
+}
+
 /// What a sender gives; the kit stamps the rest of the envelope.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Draft {
@@ -784,8 +847,8 @@ pub struct Draft {
     pub id: Option<String>,
     /// Original occurrence time for a durable event. Other messages use the hub clock.
     pub event_time: Option<Time>,
-    /// Require this sequence at the tail of the event stream when appending.
-    pub expected_events_tail: Option<u64>,
+    /// What the tail of the event stream has to be when appending.
+    pub expected_events_tail: Option<ExpectedTail>,
     pub about: Option<About>,
     pub seat: Option<String>,
     pub seat_parts: Option<Seat>,
@@ -827,8 +890,42 @@ impl Draft {
         self
     }
 
+    /// What every hub refuses of an event that [`Hub::publish`] is given.
+    pub(crate) fn check_event(&self) -> Result<()> {
+        check_name("evt", &self.kind)?;
+        match &self.id {
+            Some(id) if id.starts_with(FENCE_ID) => Err(HubError::Invalid(format!(
+                "{id} is the id of a fence's marker, which is not sent again"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// This event as the marker of a fence. Only the hub that stores it holds the result:
+    /// given to a [`Hub::publish`], a wrapper could keep a copy and send it again.
+    pub(crate) fn into_marker(mut self) -> Result<Self> {
+        if self.id.is_some() {
+            return Err(HubError::Invalid("the kit gives a fence its id".into()));
+        }
+        self.check_event()?;
+        self.id = Some(format!("{FENCE_ID}{}", new_id()));
+        Ok(self)
+    }
+
+    /// Append only at this sequence. It does not tell the stream from one made again that
+    /// has reached the same sequence: [`Self::expected_events_fence`] does.
     pub fn expected_events_tail(mut self, seq: u64) -> Self {
-        self.expected_events_tail = Some(seq);
+        self.expected_events_tail = Some(ExpectedTail { seq, id: None });
+        self
+    }
+
+    /// Append only while the marker of `fence` is the last event, which it never is in a
+    /// stream made again ([`Hub::events_fence`]). Replaces [`Self::expected_events_tail`].
+    pub fn expected_events_fence(mut self, fence: &EventsFence) -> Self {
+        self.expected_events_tail = Some(ExpectedTail {
+            seq: fence.seq,
+            id: Some(fence.id.clone()),
+        });
         self
     }
 
@@ -1447,6 +1544,22 @@ pub trait Hub: Send + Sync {
     /// with [`Self::event_next`], which no later event moves.
     async fn events_tail(&self) -> Result<Place> {
         Err(HubError::Invalid("bounded reads are unsupported".into()))
+    }
+
+    /// Publish `marker` and give the fence at its place, for
+    /// [`Draft::expected_events_fence`]. The hub can compare the last event of the stream
+    /// in the step that stores an append, and not when the stream was made. So the fence
+    /// is an event that only this lifetime of the stream holds: the kit gives it an id of
+    /// its own, which [`Self::publish`] refuses from anyone who sends the event again. A
+    /// `marker` that has an id is [`HubError::Invalid`]. Its kind is one that the caller
+    /// may publish and has a contract for.
+    ///
+    /// Each call stores one event. [`HubError::Conflict`]: the stream was made again
+    /// meanwhile. Take another fence, as after a conflict of the append.
+    ///
+    /// A wrapper of another hub forwards the call. It cannot make a marker itself.
+    async fn events_fence(&self, _marker: Draft) -> Result<EventsFence> {
+        Err(HubError::Invalid("fenced appends are unsupported".into()))
     }
 
     /// The stream that holds what `of` names, asked of the hub at each call, in one
@@ -2233,6 +2346,82 @@ mod tests {
         three["also"] = Value::Null;
         let three = serde_json::to_vec(&three).unwrap();
         assert!(Message::decode(&three, Place::new(EVENTS, 4)).is_err());
+    }
+
+    /// Both ways to read a message take the same ones, but for the nesting, and give the
+    /// same message.
+    #[test]
+    fn a_message_from_a_value_is_the_one_from_its_bytes() {
+        use serde_json::json;
+        let read = |value: Value| {
+            let place = Place::new(EVENTS, 4).with_accepted_at(Time::UNIX_EPOCH);
+            let bytes = serde_json::to_vec(&value).unwrap();
+            let decoded = Message::decode(&bytes, place.clone());
+            let owned = Message::from_value(value.clone(), place.clone());
+            assert_eq!(owned.is_ok(), decoded.is_ok(), "{value}: {owned:?}");
+            if let (Ok(owned), Ok(decoded)) = (&owned, &decoded) {
+                assert_eq!(owned, decoded);
+                assert_eq!(owned.place, place);
+                assert_eq!(owned.accepted_at(), place.accepted_at);
+                assert_eq!(owned.to_json(), value);
+            }
+            owned
+        };
+        let env = json!({ "id": "a", "kind": "evt.x.y", "v": 1, "time": "20261218T000000Z",
+            "sender": "x", "about": { "repo": "r", "later": 1 }, "later": { "n": [1, null] } });
+        for body in [
+            json!({ "n": 1.5 }),
+            json!([1, { "a": null }]),
+            json!("s"),
+            Value::Null,
+        ] {
+            let m = read(json!({ "env": env, "body": body })).unwrap();
+            assert_eq!(m.body, body);
+            assert_eq!(m.env.extra["later"], env["later"]);
+            assert_eq!(m.env.about.unwrap().extra["later"], 1);
+        }
+        for value in [
+            json!([env, {}]),
+            json!([]),
+            json!("env"),
+            Value::Null,
+            json!({}),
+            json!({ "env": env }),
+            json!({ "body": {} }),
+            json!({ "env": env, "body": {}, "also": null }),
+            json!({ "env": [], "body": {} }),
+            json!({ "env": null, "body": {} }),
+        ] {
+            assert!(read(value.clone()).is_err(), "{value}");
+        }
+        // Refused by the types of the envelope, and by `Envelope::check`.
+        for (field, bad) in [
+            ("v", json!("1")),
+            ("time", json!("yesterday")),
+            ("reply", Value::Null),
+            ("about", json!(["r"])),
+            ("id", json!("")),
+            ("kind", json!("evt.x")),
+            ("v", json!(0)),
+            ("sender", json!("X")),
+            ("host", json!("host-a")),
+            ("about", json!({ "issue": 0 })),
+        ] {
+            let mut env = env.clone();
+            env[field] = bad;
+            assert!(read(json!({ "env": env, "body": {} })).is_err(), "{env}");
+        }
+        for field in ["id", "kind", "v", "time", "sender"] {
+            let mut env = env.clone();
+            env.as_object_mut().unwrap().remove(field);
+            assert!(read(json!({ "env": env, "body": {} })).is_err(), "{field}");
+        }
+        // The limit on nesting is of the parser of bytes alone.
+        let deep = (0..128).fold(Value::Null, |inner, _| Value::Array(vec![inner]));
+        let value = json!({ "env": env, "body": deep });
+        let place = Place::new(EVENTS, 4);
+        assert!(Message::decode(&serde_json::to_vec(&value).unwrap(), place.clone()).is_err());
+        assert_eq!(Message::from_value(value, place).unwrap().body, deep);
     }
 
     /// `envelope.v1`'s examples: each `ok` one is read, and no `bad` one.

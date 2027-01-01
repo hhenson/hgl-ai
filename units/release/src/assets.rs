@@ -13,7 +13,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use hgl_ai_kit::{adaptor::stamp::sha256_hex, hub::is_head};
 use serde::Deserialize;
 
-use crate::redact::line;
+use crate::{published, redact::line};
 
 /// The files of a release: each archive with its checksum and its attestation.
 #[derive(Clone, Debug)]
@@ -71,7 +71,7 @@ impl Release {
                 let out = out.and_then(|digest| digest.strip_prefix("sha256:"));
                 let side = sidecar(archive);
                 let said = uploaded(&side).and_then(|_| sidecars.get(&side));
-                let said = said.and_then(|text| checksum(text));
+                let said = said.and_then(|text| checksum(text, archive));
                 out.is_some()
                     && out == said
                     && uploaded(&bundle(archive)).is_some_and(|a| a.size > 0)
@@ -79,10 +79,9 @@ impl Release {
     }
 }
 
-/// The checksum that a sidecar names, whatever file it names beside it.
-fn checksum(text: &str) -> Option<&str> {
-    let first = text.split_whitespace().next()?;
-    is_checksum(first).then_some(first)
+/// The checksum that the sidecar of an archive gives for it, by its name.
+fn checksum<'a>(text: &'a str, archive: &str) -> Option<&'a str> {
+    published::sum_named(text, archive).filter(|sum| is_checksum(sum))
 }
 
 pub(crate) fn is_checksum(text: &str) -> bool {
@@ -212,10 +211,11 @@ pub fn verify(
         let own = own.with_context(|| format!("{archive} is missing or empty"))?;
         let (side, proof) = (sidecar(archive), bundle(archive));
         let said = there(&side)?;
-        let said_sum = std::str::from_utf8(said).ok().and_then(checksum);
+        let text = std::str::from_utf8(said).ok();
+        let said_sum = text.and_then(|text| checksum(text, archive));
         ensure!(
             said_sum == Some(own.as_str()),
-            "the checksum of {archive} is not the one in its file"
+            "{side} does not give the checksum of {archive}, by its name and alone"
         );
         let bundle_sum = sha256_hex(there(&proof)?);
         let its = attested.get(archive);
@@ -370,7 +370,12 @@ mod tests {
     }
 
     fn sidecars() -> BTreeMap<String, String> {
-        let text = |archive: &String| (sidecar(archive), format!("{}  other\n", sums()[archive]));
+        let text = |archive: &String| {
+            (
+                sidecar(archive),
+                format!("{}  {archive}\n", sums()[archive]),
+            )
+        };
         files().archives.values().map(text).collect()
     }
 

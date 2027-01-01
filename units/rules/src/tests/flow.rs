@@ -166,6 +166,94 @@ async fn group_conflict_is_set_and_cleared_per_repository_beside_batch() {
 }
 
 #[tokio::test]
+async fn each_lander_figure_is_set_within_its_limits_and_cleared() {
+    let (_, ctx) = fixture();
+    // Clearing what was never set adds no section.
+    ok(&ctx, &set("base", "tasks_in_hand", json!(2))).await;
+    let red = "lander.figures.red_builds";
+    let absent = ok(&ctx, &set("absent", red, Value::Null)).await;
+    assert_eq!(absent["state"], "unchanged");
+    assert!(current(&ctx).await.get("lander").is_none());
+
+    ok(&ctx, &set("batch", "lander.batch.demo", json!(5))).await;
+    let shape = &crate::schema::sections()["lander"]["properties"]["figures"]["properties"];
+    let fields = shape.as_object().unwrap();
+    assert!(fields.contains_key("red_builds"));
+    let mut expected = json!({});
+    for (field, limits) in fields {
+        let key = format!("lander.figures.{field}");
+        let low = limits["minimum"].as_i64().unwrap();
+        let high = limits["maximum"].as_i64().unwrap();
+        for n in [low, high] {
+            ok(&ctx, &set(&format!("{field}-{n}"), &key, json!(n))).await;
+            expected[field] = json!(n);
+            assert_eq!(current(&ctx).await["lander"]["figures"], expected, "{key}");
+        }
+        for (i, bad) in [json!(low - 1), json!(high + 1), json!("1"), json!(true)]
+            .into_iter()
+            .enumerate()
+        {
+            let m = set(&format!("{field}-bad-{i}"), &key, bad);
+            let reply = Rules.request(&ctx, &m).await;
+            assert_eq!(reply.state, State::Refused, "{key}");
+            let why = format!("{key} takes an integer from {low} to {high}");
+            let reason = reply.reason.unwrap();
+            assert!(reason.contains(&why), "{key}: {reason}");
+        }
+        assert_eq!(current(&ctx).await["lander"]["figures"], expected, "{key}");
+    }
+
+    for (id, value) in [("unknown", json!(1)), ("unknown-clear", Value::Null)] {
+        let m = set(id, "lander.figures.red_build", value);
+        let reply = Rules.request(&ctx, &m).await;
+        assert_eq!(reply.state, State::Refused);
+        let reason = reply.reason.unwrap();
+        assert!(
+            reason.contains("unknown field in lander.figures: red_build"),
+            "{reason}"
+        );
+    }
+    refuse(&ctx, &set("whole", "lander.figures", json!({}))).await;
+    refuse(&ctx, &controller(set("controller", red, json!(3)))).await;
+    ok(&ctx, &tapped(set("tapped", red, json!(3)))).await;
+    expected["red_builds"] = json!(3);
+
+    for field in fields.keys() {
+        let key = format!("lander.figures.{field}");
+        ok(&ctx, &set(&format!("{field}-clear"), &key, Value::Null)).await;
+        expected.as_object_mut().unwrap().remove(field);
+        assert_eq!(current(&ctx).await["lander"]["figures"], expected, "{key}");
+    }
+    assert_eq!(current(&ctx).await["lander"]["batch"], json!({"demo":5}));
+}
+
+#[tokio::test]
+async fn the_command_that_the_lander_prints_for_a_held_train_sets_the_figure() {
+    let held: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/lander/doc.lander.held.v1.examples/ok/hold.json"
+    ))
+    .unwrap();
+    let printed = held["command"].as_str().unwrap();
+    let args: Vec<_> = printed.split(' ').map(String::from).collect();
+    let (program, args) = args.split_first().unwrap();
+    assert_eq!(program, "hgl-ai");
+
+    let (bus, ctx) = fixture();
+    bus.only("req.rules.set", &["operator"]);
+    let service = start(Arc::new(bus.connect("rules"))).await.unwrap();
+    let done = command::run(&bus.connect("operator"), args, None)
+        .await
+        .unwrap();
+    assert_eq!(done.value["state"], "changed");
+    let enough = held["spent"].as_u64().unwrap() + held["next"].as_u64().unwrap();
+    assert_eq!(
+        current(&ctx).await["lander"],
+        json!({"figures":{"red_builds":enough}})
+    );
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_stored_group_conflict_of_no_repository_is_not_published_again() {
     let bad: Value = serde_json::from_str(include_str!(
         "../../../../contracts/rules/doc.rules.v2.examples/reader-bad/lander-group-conflict-invalid-repo.json"

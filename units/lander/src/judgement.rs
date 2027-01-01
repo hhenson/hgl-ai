@@ -91,6 +91,8 @@ pub struct Judgement {
     lines: [Line; ITEMS.len()],
     /// No override lands this head either.
     gone: bool,
+    /// The least tier that is enough on `main`, where the label is missing or below it.
+    minimum_tier: Option<u8>,
 }
 
 /// The worst of these lines.
@@ -121,6 +123,7 @@ impl Judgement {
         proofs: [Line; 7],
         batch: Line,
         gone: bool,
+        minimum_tier: Option<u8>,
     ) -> Self {
         let answer = answer(proofs.iter());
         let [a, b, c, d, e, f, g] = proofs;
@@ -131,6 +134,7 @@ impl Judgement {
             wrote,
             lines: [a, b, c, d, e, f, g, batch],
             gone,
+            minimum_tier,
         }
     }
 
@@ -234,6 +238,9 @@ impl Judgement {
             body["review"] = json!({"breaks_at":breaks_at});
         } else if let Some(wrote) = &self.wrote {
             body["review"] = json!({"wrote":wrote});
+        }
+        if let Some(tier) = self.minimum_tier {
+            body["minimum_tier"] = json!(tier);
         }
         body
     }

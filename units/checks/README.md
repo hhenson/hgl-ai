@@ -31,8 +31,9 @@ option is refused, as `--root` and `--base` are.
 readiness without reading a checkout: `git` runs `git --version` for `change`/`contracts`
 diffing, `one-area` validates the embedded `one-area.tsv` exception table, and `schemas`
 verifies the built-in contract schemas, embedded `protocol.tsv`, and schema comparator
-initialize cleanly. Exit 0 passes, 1 reports a failing check (with its `fix`), and 2
-(`Usage`) refuses extra arguments or `--request`.
+initialize cleanly. `version` is `0.1.0 (<12 digits of the commit>)` where the build was
+stamped (`HGL_AI_BUILD_COMMIT`), else the package version alone. Exit 0 passes, 1 reports a
+failing check (with its `fix`), and 2 (`Usage`) refuses extra arguments or `--request`.
 
 `closed-list` refuses, inside a major version, a new value in an `enum`, a new branch in a
 `oneOf`, and an `enum` or a `const` that goes: a reader with the old schema refuses the new
@@ -54,6 +55,9 @@ Against `--base`, dropping an existing `Level:` declaration is refused, and ever
 added task- or worker-state contract (across contract kinds, including schemas that carry
 task/worker state fields or `$ref` state targets, or a new major version of a contract that
 declared `Level:`) must carry a valid one.
+
+`unit-toml` holds each `unit.toml` to the schema of `file.unit.v1` that the program was built
+with, and its `name` to its directory. A new field of the schema needs no code here.
 
 `recipe` also enforces the page 5 platform and release-list rules when `recipe.toml` is
 valid (`design/v3/5-build-and-change.md`):

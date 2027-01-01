@@ -36,7 +36,7 @@ Every other page follows from these. Each is short enough to check by looking.
 | **V8. A unit deploys alone.** | Its version is rolled out and only it restarts. |
 | **V9. Fleet rules are data.** | What the owner adjusts lives in one rules document on the hub and changes by one command. No unit keeps a fleet rule in its code or in a host file. |
 | **V10. Every unit is operated the same way.** | One way to start, stop, see the health and the version of any unit. The owner and the operator use one command, `hgl-ai`, and one status table. |
-| **V11. A roll has release tests and an automatic way back.** | A version is rolled once it has passed its release tests. No test of the units together comes before it. A version that fails its health check is replaced by the one before, with no person in it. The way back does not catch two units that misunderstand each other while both look healthy. That shows in live work, and a person rolls back with one command. |
+| **V11. A roll has release tests and an automatic way back.** | A version is rolled once it has passed its release tests. No test of the units together comes before it. A version that fails its health check is replaced by the one before, with no person in it. [A table](4-workflows.md#what-a-landing-cannot-roll-out) lists what does not roll by itself. The way back does not catch two units that misunderstand each other while both look healthy. That shows in live work, and a person rolls back with one command. |
 | **V12. A unit that can stall work offers a way out.** | A unit that owns a record or a control which can hold work back offers one step past it: for one named item, by the operator under the owner's direction, on the record. All of them have one shape. |
 
 ## The system
@@ -629,10 +629,14 @@ A task is in one state at a time.
    host, by role and by class of task: the time and the cost of a task, its rounds of
    review, the findings. Those figures are what the model mix is set by, and what a
    trial of two models on one class of task is read from.
-8. **Seen in three places, from the same documents:** the console's task view, where a
-   click on a row opens the task's timeline; `hgl-ai status`, which prints the same
+8. **Seen in three places, each with its own renderer:** the console's task view, where a
+   click on a row opens the task's timeline; `hgl-ai status`, which prints the
    table, and `hgl-ai status TASK`, which prints the timeline; and the owner's status
    report, which carries the table.
+   All three read the rows that **state** writes.
+   Each chooses, orders and words what it shows in code of its own: the console in `units/console/web/model.js`, the command in `units/state/src/command.rs`, the report in `units/notifier/src/report.rs`.
+   So they can differ in what they show.
+   The console also derives: it orders the queue by its own copy of the command's rule, and judges from the age of the last sign of life whether a service or a machine is silent.
 9. **History is not the record.** What decides a matter is on the forge, as before. A
    timeline is kept while its task is open, and after that for as long as a row of the
    rules document says. The figures of **usage** are sums, and stay.

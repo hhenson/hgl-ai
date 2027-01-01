@@ -1,7 +1,7 @@
 //! What the lander and the forge's receiver say to each other (#2962):
 //! `landing-attempt.v1`, `landing-attempt.v2`, `landing-attempt.v4`, `landing-attempt.v5`,
-//! `landing-attempt.v6`, `landing-attempt.v7`, `receiver-question.v1`, `receiver-answer.v1`, `receiver-refusal.v1` and
-//! `receiver-refusal.v2`. A field that is not known here is ignored.
+//! `landing-attempt.v6`, `landing-attempt.v7`, `landing-attempt.v9`, `receiver-question.v1`,
+//! `receiver-answer.v1`, `receiver-refusal.v1` and `receiver-refusal.v2`. A field that is not known here is ignored.
 use crate::schema;
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::Time;
