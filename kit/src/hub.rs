@@ -1539,7 +1539,9 @@ pub trait Hub: Send + Sync {
 
     /// The current value, if any, then subsequent writes and deletions. A deletion
     /// gives [Doc::is_deleted] (revision zero, value null) and the watch stays open.
-    /// A purge may discard unread revisions. A bucket that is deleted and made again
+    /// A purge may discard unread revisions. An administrator's sweep takes old deletions
+    /// too, so on NATS a watch that was not read to its end for six hours ends with an
+    /// error, before a sweep may take what it lacks: watch and read again. A bucket that is deleted and made again
     /// counts its revisions anew, so the watch then ends with an error, whatever they are:
     /// watch and read the document again. A NATS reconnect also ends the watch
     /// because restoring server files can reuse a revision.

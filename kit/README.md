@@ -638,6 +638,48 @@ Only a settled consumer floor permits
 trimming before `past`. Only the coordinator's evidence part keys lose their
 `PURGE` markers, through the observed sequence (hgl-ai#7489).
 
+**A unit deletes, install sweeps.** `doc_delete` leaves a marker under its key, and a
+listing reads every marker. `BucketMaintenance::sweep` takes them away, in any unit's
+bucket: each key with a `DEL` or `PURGE` marker of an age that the caller gives, by its
+exact subject and up to that marker, so a later value stays. No key for each event for
+good: a unit that makes one for each event, request or try deletes it once it is done
+with, and the sweep does the rest. What nothing deletes, no sweep takes.
+
+No unit purges. A purge names a stream, a subject and a sequence, and not which bucket of
+that name it means, so it is safe only under the lock that keeps replacement out. The right
+to it is the right to empty the stream. Both stay with the administrator.
+
+A call reads at most `records` records, without their values, and ends at the first one
+younger than the age. Pass `Swept::next` to the next call, also where `end` is true: that
+call reads only what came since. Keep `records` small and pause between calls, as the
+services wait in the same line. `families` counts what was read by the first word of the
+key, live records too.
+
+A marker stays for twelve hours at least, whatever age the caller gives; a day is usual.
+A watch that was not read to its end for six hours ends with an error, as it does after a
+reconnect, and its unit watches and reads again. So it is given each deletion or knows that
+it may lack one. A held copy that missed a marker finds the key gone by the hub's count
+(`hub/nats/held.rs`), at any age.
+
+The sweep's lock is `MAINT_doc_<unit>` too, and says that it is a sweep's. A sweep never
+takes a lock of `acquire`, which a replacement, a restore, `reclaim` and older versions
+hold: that one is recovered by hand, as above. Of a sweep that was interrupted:
+
+| It stopped | The next sweep | Replacement |
+| --- | --- | --- |
+| before its purges | takes the lock over after `recover_after`, a minute at least, and releases it | can follow |
+| in its purges, or one had no answer | takes the lock over after that time, and each later one goes on at once. None releases it (`Swept::lock_kept`) | needs the lock recovered by hand |
+| as it released the lock | the same, and it makes a second stream `MAINT_doc_<unit>=guard` first | needs the lock and the guard recovered by hand |
+
+The hub carries out a purge or the deletion of a stream whenever it comes, so nobody else
+can tell that one which was sent is over. A deletion that comes late can take the lock of a
+later sweep. The guard is for that: `acquire` refuses while it is there. Older versions do
+not know it, so stop their tools before sweeps are turned on.
+
+By hand it is as above: stop the sweeps, exclude the holder, drain what is outstanding, then
+delete the lock and last the guard. Before `recover_after`, and where another holder has the
+lock, a call gives `Busy`.
+
 The one-call harness holds the unit to what its `unit.toml` consumes: it reads the events
 and documents named there, a note, and its own unit's names, and a read beyond that is
 refused and found, whatever the unit does with the refusal. It writes the `ok` examples
