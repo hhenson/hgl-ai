@@ -690,7 +690,9 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
         Some(bad) => Check::warn(
             "transcripts",
             format!("{time}: {bad}"),
-            format!("correct keep_transcripts in [{UNIT}] of the host file"),
+            format!(
+                "correct keep_transcripts in [{UNIT}] of the host file, or the logins root that it names"
+            ),
         ),
     });
     out.extend(login_checks(&cfg.logins.root));
@@ -1854,6 +1856,22 @@ mod tests {
                 "{check:?}"
             );
         }
+    }
+
+    /// Review of hgl-ai#7905: a good time that cannot be noted deletes nothing, and health
+    /// says so.
+    #[test]
+    fn a_time_that_an_unsafe_root_cannot_note_deletes_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let d = tempfile::tempdir().unwrap();
+        let logins = d.path().join("logins");
+        hgl_ai_kit::adaptor::login::private_dir(&logins).unwrap();
+        std::fs::set_permissions(&logins, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let check = retention_case(d.path(), "1d", Some("0d"), "20261201T000000000Z", false);
+        assert_eq!(check.level, hgl_ai_kit::way::Level::Warn);
+        assert!(check.detail.contains("expiry is skipped"), "{check:?}");
+        assert!(check.detail.contains("root is not safe"), "{check:?}");
     }
 
     fn retention_case(

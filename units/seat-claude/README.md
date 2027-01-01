@@ -88,8 +88,8 @@ links that a worker left among them are gone.
 - With a bad value the last good one stays in force (`<logins>/.keep_transcripts`), and
   `health` shows both. A command notes a new good value as it loads the host file, under the
   lock of the settings. Where it cannot, nothing is deleted. In a logins root that others
-  can write, or that is a link, none is read or noted: a good value is in force, and with a
-  bad one nothing is deleted.
+  can write, or that is a link, none is read or noted: nothing is deleted and `health` says
+  why, until the root is safe. The default alone holds there, where no time was noted.
 - An earlier version refuses the key and deletes none of these: before a roll back, take the
   key out of the host file and remove `sessions/.ended/`.
 

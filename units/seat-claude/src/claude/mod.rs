@@ -138,7 +138,7 @@ pub struct Kept {
     /// Why the value in force is not the one written.
     pub bad: Option<String>,
     /// Where the last good value is. Absent where the logins root is not safe: nothing is
-    /// read or noted there, and a bad setting deletes nothing.
+    /// read or noted there, and nothing is deleted by a setting that needs it.
     last_good: Option<PathBuf>,
 }
 
@@ -167,11 +167,21 @@ impl Kept {
                 }
             },
         };
-        Kept {
+        let mut kept = Kept {
             time,
             bad,
             last_good,
+        };
+        // An older value can be there, and would be in force after a slip once the root is
+        // safe again. The default with no file needs no note: a slip gives the same.
+        if kept.last_good.is_none() && kept.bad.is_none() {
+            let none = std::fs::symlink_metadata(logins.root.join(LAST_GOOD))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            if !none || time != Some(KEEP_TRANSCRIPTS) {
+                kept.not_noted(UNSAFE_ROOT);
+            }
         }
+        kept
     }
 
     /// The last good value in `file`, or none where there is no file.
@@ -680,7 +690,7 @@ mod tests {
     }
 
     /// The time noted by an earlier version holds. In a root that is not safe none is read
-    /// or noted: a good one is in force, and a bad one deletes nothing.
+    /// or noted, and neither a good one nor a bad one deletes anything.
     #[test]
     fn a_time_for_transcripts_is_noted_in_a_safe_root_alone() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -711,12 +721,26 @@ mod tests {
         }
 
         mode(&root, 0o775);
-        for (time, bad) in both("soon") {
-            let bad = bad.unwrap();
-            assert!(time.is_none() && bad.contains(UNSAFE_ROOT), "{bad}");
+        // The default is no exception while another time is noted.
+        for written in ["soon", "30d", "14d"] {
+            for (time, bad) in both(written) {
+                let bad = bad.unwrap();
+                assert!(time.is_none() && bad.contains(UNSAFE_ROOT), "{bad}");
+            }
         }
-        assert_eq!(both("30d"), [(Some(30), None), (Some(30), None)]);
         assert_eq!(std::fs::read_to_string(&last_good).unwrap(), "7776000s");
+        // Once the root is safe the good one is noted, and holds after a slip.
+        mode(&root, 0o700);
+        assert_eq!(both("30d")[1], (Some(30), None));
+        assert_eq!(both("soon")[1].0, Some(30));
+        std::fs::remove_file(&last_good).unwrap();
+        std::fs::remove_file(root.join(".hgl-settings.lock")).unwrap();
+
+        // With none noted the default needs no note; another time does.
+        mode(&root, 0o775);
+        assert_eq!(both("14d"), [(Some(14), None), (Some(14), None)]);
+        assert!(both("30d").iter().all(|(time, _)| time.is_none()));
+        assert!(!last_good.exists());
         assert!(!root.join(".hgl-settings.lock").exists());
     }
 
