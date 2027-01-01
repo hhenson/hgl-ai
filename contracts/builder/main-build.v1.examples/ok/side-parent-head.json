@@ -1,0 +1,19 @@
+{
+  "purpose": "main",
+  "batch": "main-20261231-13",
+  "repo": "demo",
+  "head": "5555555555555555555555555555555555555555",
+  "unit": "cli",
+  "platform": "linux",
+  "arch": "x86_64",
+  "id": "20261231-211300-aa0013",
+  "host": "build-a",
+  "ask": "ask-main-place-13",
+  "main_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "main_place": {
+    "line": "main-line-20261231-7c1e",
+    "main_head": 5242
+  },
+  "steps": [],
+  "status": "queued"
+}

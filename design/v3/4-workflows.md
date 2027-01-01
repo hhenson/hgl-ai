@@ -973,8 +973,8 @@ sequenceDiagram
   has the tests and the log of the one that was meant. The debugger may change code
   there. That host's builder compiles only what the debugger changed, and the tester
   runs the tests. The round end pushes to a probe branch of the task.
-- Apart from the implementor's checks in workflow 2, only a debugger runs a built
-  program in its turn, under the platform's debugger and **cap**.
+- Apart from the implementor's checks in workflow 2, only a debugger runs a program
+  built from a change in its turn, under the platform's debugger and **cap**.
 - Nothing it does reaches the task's tree or its branch. Its report names the cause and
   carries the change it proposes. The implementor decides and makes the fix, as `design/`
   has it.

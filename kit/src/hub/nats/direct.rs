@@ -163,8 +163,8 @@ impl NatsHub {
                 };
                 read.await
             } else {
-                let batch = conn.batch(&subject, std::slice::from_ref(&q.filter), 0, &mut take);
-                conn.guarded(&subject, batch).await
+                conn.batch(&subject, std::slice::from_ref(&q.filter), 0, &mut take)
+                    .await
             };
             match result {
                 Ok(true) => {
@@ -327,7 +327,7 @@ impl Conn {
             // STREAM.INFO pages use offsets. They must describe the same state.
             let request = json!({"subjects_filter": filter, "offset": names.len()});
             let page: Page = self
-                .guarded(info, async {
+                .retry(info, || async {
                     self.js
                         .request(api.clone(), &request)
                         .await
@@ -387,7 +387,7 @@ impl Conn {
             take(m)
         };
         let batch = self.batch(subject, names, at, &mut found);
-        if !self.guarded(subject, batch).await? || !missing.is_empty() {
+        if !batch.await? || !missing.is_empty() {
             return Err(incomplete());
         }
         Ok(())
@@ -400,6 +400,31 @@ impl Conn {
             return Err(incomplete());
         }
         Ok(())
+    }
+
+    async fn direct_page(&self, subject: &str, body: &str) -> Result<Vec<Reply>> {
+        let inbox = self.client.new_inbox();
+        let mut replies = self
+            .client
+            .subscribe(inbox.clone())
+            .await
+            .map_err(|e| self.failed("subscribing for a batch", e))?;
+        self.client
+            .publish_with_reply(subject.to_owned(), inbox, body.to_owned().into())
+            .await
+            .map_err(|e| self.failed("asking for a batch", e))?;
+        let mut page = Vec::new();
+        loop {
+            let m = tokio::time::timeout(SIGNAL_WAIT, replies.next())
+                .await
+                .map_err(|_| self.away(format!("no batch reply on {subject}")))?
+                .ok_or_else(incomplete)?;
+            let end = m.status.is_some();
+            page.push(m);
+            if end {
+                return Ok(page);
+            }
+        }
     }
 
     /// False if the initial wildcard needs more than a single reply batch.
@@ -415,22 +440,14 @@ impl Conn {
         loop {
             let body = json!({"multi_last": names, "batch": LIMIT, "max_bytes": BYTES,
                 "seq": seq, "up_to_seq": at});
-            let inbox = self.client.new_inbox();
-            let mut replies = self
-                .client
-                .subscribe(inbox.clone())
-                .await
-                .map_err(|e| self.failed("subscribing for a batch", e))?;
-            self.client
-                .publish_with_reply(subject.to_owned(), inbox, body.to_string().into())
-                .await
-                .map_err(|e| self.failed("asking for a batch", e))?;
+            // A retry discards the incomplete page. Deliver only replies
+            // from one request at the directory's original sequence.
+            let body = body.to_string();
+            let page = self
+                .retry_operation(subject, || self.direct_page(subject, &body))
+                .await?;
             let mut last = 0;
-            loop {
-                let m = tokio::time::timeout(SIGNAL_WAIT, replies.next())
-                    .await
-                    .map_err(|_| self.away(format!("no batch reply on {subject}")))?
-                    .ok_or_else(incomplete)?;
+            for m in page {
                 match m.status.map(|s| s.as_u16()) {
                     Some(413) if at == 0 && last == 0 => return Ok(false),
                     Some(404)

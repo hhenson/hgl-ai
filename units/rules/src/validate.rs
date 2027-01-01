@@ -8,7 +8,7 @@ use crate::{
     schedule::ScheduleDef,
     schema,
     screen::{ScreenMode, ScreenRule},
-    standing, store,
+    standing, store, turn_programs,
     usage_dispatch::Policy,
     ways,
 };
@@ -630,6 +630,7 @@ pub async fn document(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> R
     repositories(doc, old)?;
     no_new_fault("deputy", deputy_faults, doc, old)?;
     standing::check(doc, old)?;
+    turn_programs::check(doc, old)?;
     for (id, v) in map(&doc["screen_rules"]) {
         let rule: ScreenRule = serde_json::from_value(v.clone())?;
         let before: Option<ScreenRule> =
