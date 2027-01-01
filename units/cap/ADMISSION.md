@@ -20,8 +20,9 @@ plain lines on stderr. `[cap]` of the host file, read again at each check:
 | `slice_wait` | `"1s"` | how long the last processes may take before the cap's slice is left to them |
 
 With room for the cap, it checks again after 50 ms for each older cap still blocking it,
-at most `recheck`. If the total or available memory falls short, it waits for `recheck`
-or the next report, whichever comes first.
+at most `recheck`. If the total or available memory falls short, it waits for `recheck`.
+In either case an earlier report brings the check forward. For this adjustment the cap
+counts at least 50 ms until the report, even if it is already due.
 
 A cap that can never fit, a host that cannot be read and a signal during the wait end with
 status 125 and an error line; nothing ran (`cmd.cap.run.v2`).

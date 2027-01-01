@@ -272,6 +272,18 @@ enum Wait {
     Behind { first: Entry, ahead: u32 },
 }
 
+impl Wait {
+    /// The next cap in line checks soon enough to follow a short command.
+    /// Those further back check less often.
+    fn pause(&self, recheck: Duration) -> Duration {
+        match self {
+            Self::Busy => crate::POLL,
+            Self::Sum(_) | Self::Memory(_) => recheck,
+            Self::Behind { ahead, .. } => crate::POLL.saturating_mul(*ahead).min(recheck),
+        }
+    }
+}
+
 fn sum(running: &[Entry]) -> u64 {
     let sizes = running.iter().map(|e| e.bytes);
     sizes.fold(0, u64::saturating_add)
@@ -560,21 +572,14 @@ impl Host {
             if waiting.due(now, busy, settings.report_every) {
                 waiting.say(now, &self.explain(&entry, &why, now), &settings);
             }
-            let pause = if busy {
-                crate::POLL
-            } else {
+            let mut pause = why.pause(settings.recheck);
+            if !busy {
                 // A line that is due before the next check brings the check forward, so
                 // that it says what holds then. The clock is read again, as whoever reads
                 // the last line may have been slow.
                 let left = waiting.left((self.now)(), settings.report_every);
-                let recheck = match why {
-                    Wait::Behind { ahead, .. } => {
-                        settings.recheck.min(crate::POLL.saturating_mul(ahead))
-                    }
-                    _ => settings.recheck,
-                };
-                recheck.min(left.max(crate::POLL))
-            };
+                pause = pause.min(left.max(crate::POLL));
+            }
             self.rest(pause)?;
         }
     }
@@ -595,13 +600,11 @@ impl Host {
         if available < settings.needs(me.bytes) {
             return Ok(Err(Wait::Memory(available)));
         }
-        let mut ahead = 0;
-        if let Some(first) = waiting
+        let blockers = waiting
             .into_iter()
-            .filter(|w| w.before(&me) && w.age(now) < settings.block_for)
-            .inspect(|_| ahead += 1)
-            .min_by_key(|w| (w.since, w.pid, w.n))
-        {
+            .filter(|w| w.before(&me) && w.age(now) < settings.block_for);
+        if let Some(first) = blockers.clone().min_by_key(|w| (w.since, w.pid, w.n)) {
+            let ahead = u32::try_from(blockers.count()).unwrap_or(u32::MAX);
             return Ok(Err(Wait::Behind { first, ahead }));
         }
         self.hold(Entry {
@@ -1052,6 +1055,25 @@ mod tests {
     }
 
     #[test]
+    fn a_cap_looks_again_by_its_place_in_the_line() {
+        let recheck = Duration::from_secs(2);
+        let first = Entry {
+            running: false,
+            bytes: G,
+            pid: 1,
+            n: 0,
+            since: 0,
+        };
+        let behind = |ahead| Wait::Behind { first, ahead }.pause(recheck);
+        assert_eq!(behind(1), crate::POLL);
+        assert_eq!(behind(10), crate::POLL * 10);
+        assert_eq!(behind(1000), recheck);
+        assert_eq!(behind(u32::MAX), recheck);
+        assert_eq!(Wait::Memory(0).pause(recheck), recheck);
+        assert_eq!(Wait::Sum(Vec::new()).pause(recheck), recheck);
+    }
+
+    #[test]
     fn a_slow_reader_does_not_put_off_the_next_report() {
         let lab = Lab::new();
         let first = lab.never().admit(70 * G, silent).unwrap();
@@ -1395,7 +1417,14 @@ mod tests {
 
     #[test]
     fn a_cap_with_room_checks_again_after_50_ms_per_cap_ahead_up_to_recheck() {
-        for (ahead, expected_ms) in [(1, 50), (3, 150), (19, 950), (41, 2000)] {
+        for (ahead, report_ms, expected_ms) in [
+            (1, 60_000, 50),
+            (3, 60_000, 150),
+            (19, 60_000, 950),
+            (41, 60_000, 2000),
+            (19, 100, 100),
+            (19, 10, 50),
+        ] {
             let lab = Lab::new();
             let start = lab.now.get();
             let older = (1..=ahead)
@@ -1405,6 +1434,10 @@ mod tests {
             let host = lab.host(move |n| {
                 assert_eq!(n, 1);
                 older.borrow_mut().clear();
+            });
+            host.settings.set(Settings {
+                report_every: Duration::from_millis(report_ms),
+                ..SETTINGS
             });
             host.admit(G, |_| ()).unwrap();
             assert_eq!(lab.now.get() - start, expected_ms);
@@ -1427,7 +1460,7 @@ mod tests {
         let mut said = Vec::new();
         let _later = host.admit(G, |line| said.push(line)).unwrap();
         assert_eq!(lab.now.get() - start, 2000 + 4 * 50);
-        assert!(said[1].contains("waited 2s"), "{said:?}");
+        assert!(said[1].starts_with("the host has room"), "{said:?}");
     }
 
     #[test]
