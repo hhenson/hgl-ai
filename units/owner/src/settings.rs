@@ -536,9 +536,10 @@ mod tests {
         let live = Live::at(&path);
         let (bus, _) = MemoryHub::scripted();
         let hub = bus.connect("owner");
+        let rules = bus.connect("rules");
         assert_eq!(live.effective(&hub).await.find_rows, 25);
 
-        let revision = hub
+        let revision = rules
             .doc_create(
                 RULES,
                 json!({"owner": {
@@ -553,7 +554,7 @@ mod tests {
         assert_eq!(applied.waiting_kib, Tuning::default().waiting_kib);
         assert!(check.detail.contains("find_rows 100 (default 50)"));
 
-        let revision = hub
+        let revision = rules
             .doc_update(
                 RULES,
                 json!({"owner": {
@@ -568,7 +569,7 @@ mod tests {
         assert_eq!(check.level, hgl_ai_kit::Level::Warn);
         assert!(check.detail.contains("owner.find_rows"));
 
-        hub.doc_update(RULES, json!({}), revision).await.unwrap();
+        rules.doc_update(RULES, json!({}), revision).await.unwrap();
         let (restored, check) = live.check_effective(&hub).await;
         assert_eq!(
             restored,
