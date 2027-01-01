@@ -69,7 +69,7 @@ struct Entry {
 
 /// What is due, in memory. The scan at the start finds every open one again.
 pub(super) struct Pulls {
-    figures: Source<Figures>,
+    pub(in crate::adaptor) figures: Source<Figures>,
     entries: Mutex<BTreeMap<Target, Entry>>,
     wake: Notify,
     /// How often the worker had nothing to do.
