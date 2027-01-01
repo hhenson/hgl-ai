@@ -405,6 +405,7 @@ The unit records each override.
 | Merged but never recorded | `step TASK closed` once the issue is closed |
 | Missing forge fact or wrong task picture | Forge `read` or state `rebuild` |
 | Standing role must stay or its pin holds it back | `pin-seat SEAT --account ACCOUNT --model MODEL` or `release-seat SEAT --at REVISION` |
+| A wait to give or to end by hand | `wait TASK` with what it waits for, or `unwait TASK --at REVISION` (`override.coordinator.v5`, served with hgl-ai#8002) |
 | Unreadable seat | Bridge `seat renew` |
 | Event stops dispatch | `skip`, then `unskip` |
 
@@ -774,7 +775,7 @@ One unit for each vendor, one card.
 | `req.tester.again` | coordinator, by rule; deploy, for a run it waits for; a bridge for its controller role; the operator's command line |
 | `req.tester.log` | a bridge for its roles, the operator's command line |
 | `req.integration.run` | release, the operator's command line |
-| `req.forge.write` | a bridge for a worker (new issue in its task's repository), for a control seat proposing a layer change (new issue in the layer's repository, or a comment on an existing open layer task when the architect processes workers' lines), and for its triage role (new issue, comment, label or `close_issue` in the pass's repository); release; owner for the three writes above; integration (new issue with no labels); the operator's command line (dependencies and `close_issue` too) |
+| `req.forge.write` | a bridge for a worker (new issue in its task's repository), for a control seat proposing a layer change (new issue in the layer's repository, or a comment on an existing open layer task when the architect processes workers' lines), and for its triage role (new issue, comment, label or `close_issue` in the pass's repository); release; owner for the three writes above; integration (new issue with no labels); the coordinator (`remove_label` of `blocked` alone); the operator's command line (dependencies and `close_issue` too) |
 | `req.forge.refresh-risk` | coordinator and lander |
 | `req.forge.refresh-owner-review` | lander |
 | `req.forge.find` | a bridge for its roles, the operator's command line |

@@ -889,8 +889,14 @@ object with one key, its kind. One of each:
 - `waits_for` counts only in the `blocked` of a worker (`env.seat_parts.kind` is `worker`).
   From a control seat or its topic, as with a designer's edits or an architect's objection,
   it is passed over and makes no wait (reader check).
-- The operator can give a wait too, by a `req.coordinator.override` (hgl-ai#7240). Then
-  `said` names no event and no worker.
+- The operator can give a wait too, by `wait` of
+  [`override.coordinator.v5`](coordinator/override.coordinator.v5.schema.json), with the
+  same `waits_for`. Then `said` names no event and no worker. `unwait` ends a wait,
+  whoever gave it, at the revision that `why` shows in `waiting`. The coordinator serves
+  both with hgl-ai#8002.
+- The coordinator may ask `req.forge.write` for one thing, `remove_label` of `blocked`.
+  The hub's right is of the subject alone, so the forge adaptor checks it (hgl-ai#8014).
+  Until then it refuses, and the coordinator does not ask.
 - `since` is the time at which the hub took the event or that request, as a wait is a
   duration.
 - An issue is over when its change has landed, a pull request when it is merged. Closed
