@@ -2813,3 +2813,59 @@ async fn interrupted_publish_recognizes_its_write_after_restart() {
         assert_eq!(case.questions().len(), 1);
     }
 }
+
+#[tokio::test]
+async fn reopening_the_only_waived_step_preserves_the_interrupted_request() {
+    use hgl_ai_release::prepare::Waiver;
+    let case = Case::new(Some("none")).await;
+    case.prepare().await;
+    case.open_issue(792, "Holds the release", &["release-blocker"]);
+    let run = case.all_pass().await;
+    assert_eq!(step(&run, "blockers")["state"], "open");
+    let send = async || {
+        case.bench
+            .preparer()
+            .waive("allow", "hgraph", Waiver::Publish(&case.first))
+            .await
+    };
+    case.bench.bus.cut("doc.release.waiver.allow", 1);
+    assert!(send().await.is_err());
+    let asked = case.look().await;
+    assert_eq!(asked["state"], "asked", "{asked}");
+    let newer = case.fix(4, None).await;
+    case.remove_issue(792);
+    case.issue_event("issue-closed", 792, None, &[]).await;
+    let next = case.look().await;
+    assert_eq!(next["commit"], newer, "{next}");
+    assert!(next.get("override").is_none());
+    assert_eq!(send().await.unwrap().unwrap().set_aside, ["blockers"]);
+    assert_eq!(case.bench.run("hgraph").await, next);
+}
+
+#[tokio::test]
+async fn waived_blocker_notes_do_not_stall_or_alert_while_waiting_for_sync() {
+    use hgl_ai_release::prepare::Waiver;
+    let case = Case::new(Some("none")).await;
+    case.bench.world.lags("hgraph", true);
+    case.prepare().await;
+    case.bench.board.lock().unwrap().no_label = vec!["release-blocker".into()];
+    case.all_pass().await;
+    assert!(case.status().await.1.contains("stop at blockers"));
+    case.bench
+        .preparer()
+        .waive("allow", "hgraph", Waiver::Publish(&case.first))
+        .await
+        .unwrap()
+        .unwrap();
+    case.bench.pass(1);
+    let run = case.look().await;
+    assert_eq!(step(&run, "sync")["state"], "open");
+    let text = case.status().await.1;
+    assert!(!text.contains("stop at blockers"), "{text}");
+    assert!(
+        !case
+            .bench
+            .causes()
+            .contains(&"setting release-blocker".to_owned())
+    );
+}

@@ -995,7 +995,6 @@ impl Preparer {
             held.value["version"] = json!(version);
         }
         let at = utc_stamp(self.now());
-        super::waive::remember(self.hub.as_ref(), &held.run).await?;
         withdraw_in_doc(&mut held.value, &at, "a new cut is being prepared");
         held.value["state"] = json!("preparing");
         let run = held.value.as_object_mut().context("the run is no object")?;

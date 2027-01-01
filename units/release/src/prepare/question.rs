@@ -48,7 +48,7 @@ pub(super) const QUESTION: &str = "question";
 pub(super) const RECHECK: &str = "recheck";
 const QUESTION_KIND: &str = "evt.release.question";
 const QUESTION_CONTRACT: &str = "evt.release.question.v1";
-const ASIDE: &str = "Checks were set aside by override.";
+const ASIDE_PREFIX: &str = "Step set aside: ";
 const REHEARSAL_PREFIX: &str = "Rehearsal set aside: ";
 const UNREAD_BUGS: &str = "The known open P1 bugs could not be read.";
 const UNREAD_BLOCKERS: &str = "The open release-blockers could not be read.";
@@ -306,10 +306,12 @@ fn question_body(
     if let Some(bugs) = known_bugs {
         release["known_bugs"] = json!(bugs);
     }
-    if !missing.is_empty() {
-        release["missing"] = json!(missing);
-    }
+    ensure!(
+        run.override_id.is_none() == missing.is_empty(),
+        "the question's missing items and override disagree"
+    );
     if let Some(ov) = &run.override_id {
+        release["missing"] = json!(missing);
         release["override"] = json!(ov);
     }
     Ok(json!({
@@ -1041,10 +1043,15 @@ impl Preparer {
             .filter(|m| {
                 !matches!(
                     m.as_str(),
-                    "proof" | "reviews" | "blockers" | "rehearsal" | ASIDE
+                    "proof"
+                        | "reviews"
+                        | "blockers"
+                        | "rehearsal"
+                        | "Checks were set aside by override."
                 ) && m.as_str() != UNREAD_BUGS
                     && m.as_str() != UNREAD_BLOCKERS
                     && m.as_str() != UNSET_STATUS_BY
+                    && !m.starts_with(ASIDE_PREFIX)
                     && !m.starts_with(REHEARSAL_PREFIX)
                     && !m.starts_with(OPEN_BLOCKER_PREFIX)
                     && !m.starts_with(UNREVIEWED_PREFIX)
@@ -1312,7 +1319,15 @@ impl Preparer {
 
         // Even when the evidence recovered, the override still requires the owner's yes.
         if overridden && missing.is_empty() {
-            missing.push(ASIDE.into());
+            for step in &run.steps {
+                if step.state == StepState::SetAside && !step.name.starts_with("check-") {
+                    missing.push(format!("{ASIDE_PREFIX}{}", step.name));
+                }
+            }
+            // A recheck can have reopened the only waived step.
+            if missing.is_empty() {
+                missing.clone_from(&run.missing);
+            }
         }
         Ok(Recheck::Ready {
             proofs,

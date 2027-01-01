@@ -22,13 +22,13 @@ use super::{
     Held, Preparer,
     outcome::{Out, TAP},
     prove::{Looked, earlier},
-    question::{RECHECK, is_overridden, valid_yes},
+    question::{RECHECK, is_overridden, remove_step, valid_yes},
     rehearse::{Late, REHEARSAL},
     set_step,
 };
 use crate::{
     figures::{Approval, Figures},
-    list::Entry,
+    list::{Entry, Rehearsal},
     plan,
     redact::line,
     run::{Run, StepState},
@@ -37,6 +37,7 @@ use crate::{
 };
 
 pub(super) const TAG: &str = "tag";
+const VERIFY_TAG: &str = "verify-tag";
 const PAGE: &str = "github-release";
 const WORKFLOW: &str = "workflow";
 
@@ -116,13 +117,59 @@ impl Preparer {
         let Some(publisher) = self.publisher.as_deref() else {
             return Ok(None);
         };
+        // Only branch rehearsals can be waived. A new plan can require a dry run
+        // on the tag under the same step name.
+        if r.rehearsal == Rehearsal::Tag
+            && held
+                .run
+                .step(REHEARSAL)
+                .is_some_and(|s| s.state == StepState::SetAside)
+        {
+            remove_step(&mut held.value, REHEARSAL);
+            self.save(held).await?;
+        }
         let steps = plan::after(r).into_iter().map(|step| step.name);
         let steps: Vec<_> = steps.filter(|step| step != RECHECK).collect();
         loop {
             let Some(step) = steps.iter().find(|step| !held.run.done(step)) else {
                 return Ok(None);
             };
-            let went = self.publish_step(r, held, figures, publisher, step).await;
+            let (tag, cut) = match self.before_step(r, held, publisher, step).await {
+                Ok(target) => target,
+                Err(e) if e.is::<HubError>() => return Err(e),
+                Err(e) => {
+                    // A failure before a publication check is never eligible for settle.
+                    let name = if step.starts_with("check-") {
+                        VERIFY_TAG
+                    } else {
+                        step
+                    };
+                    return self.failed(held, name, &e, figures).await;
+                }
+            };
+            if held.run.step(VERIFY_TAG).is_some() {
+                remove_step(&mut held.value, VERIFY_TAG);
+                self.save(held).await?;
+            }
+            let went = match step.as_str() {
+                PAGE => self.page(r, held, publisher, &tag, &cut).await,
+                REHEARSAL | WORKFLOW => {
+                    self.workflows(r, held, figures, publisher, step, (&tag, &cut))
+                        .await
+                }
+                _ => {
+                    let out = Out {
+                        r,
+                        figures,
+                        publisher,
+                        step,
+                        version: held.run.version.clone().unwrap_or_default(),
+                        tag,
+                        cut,
+                    };
+                    self.outcome(&out, held).await
+                }
+            };
             match went {
                 Ok(Looked::On) => {}
                 Ok(Looked::Waits(next)) => return Ok(next),
@@ -132,14 +179,13 @@ impl Preparer {
         }
     }
 
-    async fn publish_step(
+    async fn before_step(
         &self,
         r: &Entry,
-        held: &mut Held,
-        figures: &Figures,
+        held: &Held,
         publisher: &dyn Publisher,
         step: &str,
-    ) -> Result<Looked> {
+    ) -> Result<(String, String)> {
         self.restart(held, step).await?;
         // Nothing goes on for a tag that somebody moved or took away.
         let (tag, cut) = target(r, &held.run)?;
@@ -153,25 +199,7 @@ impl Preparer {
             }
             None => bail!("GitHub shows no tag {tag}"),
         }
-        match step {
-            PAGE => self.page(r, held, publisher, &tag, &cut).await,
-            REHEARSAL | WORKFLOW => {
-                self.workflows(r, held, figures, publisher, step, (&tag, &cut))
-                    .await
-            }
-            _ => {
-                let out = Out {
-                    r,
-                    figures,
-                    publisher,
-                    step,
-                    version: held.run.version.clone().unwrap_or_default(),
-                    tag,
-                    cut,
-                };
-                self.outcome(&out, held).await
-            }
-        }
+        Ok((tag, cut))
     }
 
     /// A step that `again` opened has neither tries nor a limit: its workflows get both anew. This

@@ -817,8 +817,12 @@ async fn a_stop_has_its_reason_and_its_command() {
             settle.clone()
         ]
     );
-    // Where a person has to act first there is no command, and the status says so.
+    // An earlier version reported a moved tag under the check's name.
     let mut run = run;
+    let abandon = "hgl-ai release abandon hgraph 0.9.42";
+    run["stop"]["command"] = json!(abandon);
+    assert_eq!(stops(run.clone()).await, [stop("check-pypi", abandon)]);
+    // Where a person has to act first there is no command, and the status says so.
     run["stop"].as_object_mut().unwrap().remove("command");
     assert_eq!(
         stops(run.clone()).await,

@@ -1,7 +1,7 @@
 # Release
 
 Pieces R1 (hgl-ai#4348), R4 (hgl-ai#4351), R2 (hgl-ai#4349), R3 (hgl-ai#4350), R5
-(hgl-ai#4352), R6 (hgl-ai#4353), R7 (hgl-ai#4354), R8 (hgl-ai#4355), R9 (hgl-ai#4356) and R12
+(hgl-ai#4352), R6 (hgl-ai#4353), R7 (hgl-ai#4354), R8 (hgl-ai#4355), R9 (hgl-ai#4356), R10 (hgl-ai#4357) and R12
 (hgl-ai#4359) of the
 design on hgl-ai#4341: the release list, `status`, `plan`, `prepare`, which takes a release through its
 proofs, reviews, blockers, rehearsal, recheck, and where needed the question to the owner, the
@@ -20,7 +20,7 @@ starts or has run their failed jobs again, and the merge of the tap's pull reque
   `sync-REPO` (how its sync stands) and `intake-REPO` (how its intake stands),
   `evt.release.stopped.v1` (hgl-ai#4564), `evt.release.question.v1` (hgl-ai#4354),
   `evt.release.published.v1` (hgl-ai#4356), and
-  `override` v4 with `base`, `review-renew`, `skip` and `unskip`.
+  `override` v4 with `base`, `review-renew`, `publish`, `settle`, `skip` and `unskip`.
 - Consumes `evt.scheduler.tick.v1` (the schedules `release-prepare` and `github-sync`),
   `evt.lander.landed.v1`, `evt.release.published.v1`, `evt.roles.receipt.v2`,
   `evt.coordinator.decision.v2` (a review that it asked for, and the end of a task),
@@ -690,11 +690,11 @@ with `approval` set to `none`.
 
 `hgl-ai release override settle REPO STEP [--run ID] --reason REASON` sets aside only the
 current stopped `check-` step after the tag and required approval. Status supplies the run id.
-The override record and published event name the check. Both commands take `--id ID` for
+A stop at `verify-tag` means the tag could not be confirmed before the check. It cannot be
+set aside. The override record and published event name the check. Both commands take `--id ID` for
 retries. The unit keeps the original revision and steps in `doc.release.waiver.ID`.
 
-A run that
-cannot be read is named, the others are shown, and the command exits 1. With `--json`, `stops` of each row has `step`,
+A run that cannot be read is named, the others are shown, and the command exits 1. With `--json`, `stops` of each row has `step`,
 `reason` and `command`, `run` is the document, and `sync` has `level` and `detail`.
 
 A message that the service cannot get past holds every later one, of all repositories. It is

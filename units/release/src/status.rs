@@ -298,11 +298,12 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
             Some(Stall::new("proof", reason, command).alert(alert))
         }));
     }
-    for step in ["reviews", "blockers", "rehearsal"] {
-        if run
-            .step(step)
+    let waived = |step: &str| {
+        run.step(step)
             .is_some_and(|s| s.state == StepState::SetAside)
-        {
+    };
+    for step in ["reviews", "blockers", "rehearsal"] {
+        if waived(step) {
             continue;
         }
         let causes = waits.causes.iter().filter(|cause| cause.step == step);
@@ -339,7 +340,7 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
             out.push(Stall::new(step, what, publish.clone()));
         }
     }
-    let notes = waits.notes.iter();
+    let notes = waits.notes.iter().filter(|n| !waived(&n.step));
     out.extend(notes.map(|note| {
         let alert = note.stop.clone();
         let kept = note.kept;

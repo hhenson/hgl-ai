@@ -1114,6 +1114,16 @@ impl Preparer {
     /// Write the document over the revision that was read, and only as the contract has it.
     async fn save(&self, held: &mut Held) -> Result<()> {
         let run = Run::read(held.value.clone())?;
+        // A new cut, a reopened check or a changed plan can erase the last
+        // evidence of an override whose acknowledgement was interrupted.
+        if held.run.steps.iter().any(|old| {
+            old.state == StepState::SetAside
+                && run.step(&old.name).is_none_or(|new| {
+                    new.state != StepState::SetAside || new.override_id != old.override_id
+                })
+        }) {
+            waive::remember(self.hub.as_ref(), &held.run).await?;
+        }
         let key = run::key(&run.repo)?;
         let value = held.value.clone();
         held.revision = self.hub.doc_update(&key, value, held.revision).await?;

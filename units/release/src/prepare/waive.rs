@@ -61,9 +61,21 @@ impl Waiver<'_> {
                 {
                     return Err("the release needs its tag and the required approval first".into());
                 }
-                let next = plan::after(r)
-                    .into_iter()
-                    .find(|s| s.name != RECHECK && !run.done(&s.name));
+                // In an earlier run a moved tag could stop the current check with abandon.
+                if run
+                    .stop
+                    .as_ref()
+                    .and_then(|s| s.command.as_deref())
+                    .is_some_and(|cmd| cmd.starts_with("hgl-ai release abandon "))
+                {
+                    return Err("the release must be abandoned".into());
+                }
+                let next = plan::after(r).into_iter().find(|s| match s.name.as_str() {
+                    RECHECK => false,
+                    // A branch waiver cannot fulfill a newly required tag rehearsal.
+                    "rehearsal" => run.step(&s.name).is_none_or(|s| s.state != StepState::Done),
+                    _ => !run.done(&s.name),
+                });
                 if !step.starts_with("check-")
                     || next.is_none_or(|s| s.name != step)
                     || run.stop.as_ref().is_none_or(|s| s.step != step)
