@@ -1,0 +1,20 @@
+{
+  "id": "check-inherit",
+  "state": "done",
+  "value": {
+    "scope": [
+      "demo"
+    ],
+    "repositories": [
+      {
+        "repo": "demo",
+        "existing": [],
+        "introduced": [
+          "Inherited compile_ahead with full proof needs a test executable producer in the landed plan"
+        ],
+        "resolved": [],
+        "unavailable": []
+      }
+    ]
+  }
+}
