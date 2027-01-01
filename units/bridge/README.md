@@ -450,9 +450,16 @@ For a connected bridge, `doc.rules.rules` overlays these figures at
 `bridge.<field>.<host>`. Removing a value restores the current host file value
 or the default above. The bridge checks the combined values, including the
 history cadence and the configured volume count, before replacing its figures.
-`override_wait_s` is read locally by the operator command.
-`note_reader_idle_s` is local as well. Parked readers keep the inactivity
-threshold configured when they were opened.
+The operator command reads `override_wait_s` at each run, for the `host` of
+`[bridge]` in its own host file. Without one, or where the rules cannot be read,
+the file's wait holds. A note reader takes `note_reader_idle_s` when it is opened.
+Parked readers keep the one that they were opened with.
+
+`seat-claude` takes its renewal window from the host file. So a `claude` login is
+read at least as often as the file's `usage_every_s` says (or its `usage_min_s`,
+where that is more). Longer live values hold for other runtimes, and `settings`
+warns where a `claude` login is there. To read those less often, set the file's
+`usage_every_s` and `usage_every` of `[seat-claude]` together.
 
 `bridge.note_readers_per_minute.<host>` overlays the sweep's file limit (50 by
 default). `bridge.repositories_at_once.<host>` limits concurrent repository
@@ -522,7 +529,8 @@ while the bridge still starts ends it in the same way.
 sends a way, to any bridge; a tree's goes to the bridge of its host. `override` alone
 lists them. Without an answer in `override_wait_s` the outcome is not known: ask again
 with the `--id` that the command prints. The command reads that figure at each run from
-its own host's `[bridge.tuning]`. A bad table there gives the default, and the message says why.
+the live rules, or else from its own host's `[bridge.tuning]`. A bad table there gives
+the default, and the message says why.
 
 ```
 hgl-ai bridge override deliver NOTE --at REVISION|none --reason TEXT [--thread ID] [--id ID]
@@ -855,8 +863,10 @@ reports a send failure after eight unsuccessful attempts.
   unreadable environment keeps the claim unless the process ended, predates the run
   (by its matching boot and start snapshot), or access was denied for another account.
   The claim lock of roles is held while tree is asked.
-  A reader's turn has locks of its own, in the directory of roles' locks and with the same endings:
-  `HOST=REPO=ISSUE=read-ROLE` for a reviewer, and `HOST=REPO=ISSUE=read-topic-NAME` for a topic.
+  A reader's turn has locks of its own, in the directory of roles' locks and with the same endings
+  (`.lock`, `.run.lock`, `.run.groups`, `.run.RUNID.slice`), as agreed for roles (#8157) and the bridge (#8167):
+  `HOST=REPO=ISSUE=read-ROLE` for a reviewer, and `HOST=REPO=ISSUE=read-topic-NAME` for a topic that reads the tree.
+  Every other turn has the task's locks.
   These are the ends that tree gives the readers' trees.
   A reader has them also where it gets the task's tree.
   Before it asks for the tree, roles writes the turn's ID alone into the reader's claim lock (`.lock`), in place of what is there.
