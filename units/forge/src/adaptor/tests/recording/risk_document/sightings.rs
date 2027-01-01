@@ -516,7 +516,15 @@ async fn an_earlier_omission(from: Option<u64>) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_removal_seen_by_a_reference_before_its_read_failed_is_never_new_again() {
+async fn a_removal_seen_by_a_reference_is_never_new_again() {
+    for (shared, fails) in [(true, true), (false, true), (false, false)] {
+        a_removal_seen_by_a_reference(shared, fails).await;
+    }
+}
+
+/// `shared`: the read by the new name shows the other records meanwhile. If not,
+/// it shows none. `fails`: the read by the old name fails after it showed the removal.
+async fn a_removal_seen_by_a_reference(shared: bool, fails: bool) {
     let to = ("owner/tools".to_owned(), 5);
     let mut world = World::new();
     // The task has moved, and the pull request names it where it was.
@@ -526,23 +534,29 @@ async fn a_removal_seen_by_a_reference_before_its_read_failed_is_never_new_again
     old.moved = Some(to.clone());
     old.timeline.extend(rows(28).chain([removed()]));
     assert_eq!(old.timeline.len(), 30);
+    let whole = [closes(212)]
+        .into_iter()
+        .chain(rows(28))
+        .collect::<Vec<_>>();
     let tools = Item {
-        timeline: [closes(212)].into_iter().chain(rows(28)).collect(),
+        timeline: if shared { whole.clone() } else { vec![] },
         ..Item::default()
     };
     world.items.insert(to.clone(), tools);
-    world.down = vec!["issues/12/timeline?limit=30&page=2"];
+    if fails {
+        world.down = vec!["issues/12/timeline?limit=30&page=2"];
+    }
     let rig = Rig::unbound(world).await;
     bind(&rig.bus, 40, 12).await;
     let rig = rig.restarted().await;
-    // The read by the old name fails after it showed the removal, and the one by
-    // the new name does not show it.
+    // Only the read by the old name shows the removal.
     asked(&rig, "partial").await;
     rig.world(|w| {
         w.down.clear();
         w.edit("", DATE);
         let tools = w.items.get_mut(&to).unwrap();
         tools.labels = vec!["tier-2".into()];
+        tools.timeline = whole;
         tools.timeline.push(removed());
         w.at("owner/tools/issues/5/labels", 2, |w| {
             let tools = w.items.get_mut(&("owner/tools".to_owned(), 5)).unwrap();

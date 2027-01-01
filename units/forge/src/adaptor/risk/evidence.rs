@@ -160,6 +160,8 @@ struct Glimpse {
     ids: BTreeSet<u64>,
     /// The records of labels.
     labels: Vec<Value>,
+    /// The closing lookup read all of it, with no doubt.
+    whole: bool,
 }
 
 impl Glimpse {
@@ -180,8 +182,10 @@ impl Glimpse {
 
     /// Whether it has a record of a label that the earlier one did not have.
     fn adds_to(&self, earlier: &Self) -> bool {
-        let had = |row: &Value| earlier.labels.iter().any(|old| old["id"] == row["id"]);
-        !self.labels.iter().all(had)
+        // Not `earlier.ids`: the read that proves the visit adds to those.
+        let id = |row: &Value| row["id"].as_u64();
+        let had = earlier.labels.iter().map(id).collect::<BTreeSet<_>>();
+        !self.labels.iter().all(|row| had.contains(&id(row)))
     }
 }
 
@@ -697,7 +701,7 @@ async fn subject(
     }
     let mut ids = BTreeSet::new();
     let read = timeline(repo, &api, &mut ids).await;
-    let mut elsewhere = false;
+    let mut elsewhere = Vec::new();
     for (named, glimpse) in showed {
         // A reference that leads here can have led elsewhere a moment before.
         // Then the two timelines have no record in common.
@@ -708,7 +712,14 @@ async fn subject(
         };
         let other = |rows: &[Value]| named != who && !rows.iter().any(has);
         if read.as_ref().is_ok_and(|read| other(&read.rows)) {
-            elsewhere |= !glimpse.ids.is_empty();
+            // Or this read does not show what they have in common. Ids only rise over
+            // all timelines, so as a bound they hide no later record of this one. A
+            // whole read of another timeline gives no order here, so its bound waits.
+            if glimpse.whole {
+                elsewhere.push(glimpse);
+            } else {
+                glimpse.reach(who, memory);
+            }
         } else {
             glimpse.tell(owner, who, memory);
         }
@@ -729,14 +740,13 @@ async fn subject(
         .flatten()
         .map(|name| name.to_ascii_lowercase())
         .collect::<BTreeSet<_>>();
-    // A passed-over `null` can be a later addition of the label. And what was read
-    // elsewhere can have been this timeline, so nothing says what was seen of it.
-    let unsure = elsewhere || read.as_ref().is_ok_and(|read| read.gaps);
+    // A passed-over `null` can be a later addition of the label.
+    let gaps = read.as_ref().is_ok_and(|read| read.gaps);
     // Every answer of this read came after the first names.
     let most = ids.last().copied().unwrap_or(0);
     let last = reach(&read).map(|last| {
         let last = last.max(most);
-        if let (Ok(before), Ok(_), None, false) = (&before, &now, wrong, unsure) {
+        if let (Ok(before), Ok(_), None, false) = (&before, &now, wrong, gaps) {
             for label in before {
                 let lower = label.to_ascii_lowercase();
                 if let Some(t) = history.get(&lower)
@@ -752,6 +762,9 @@ async fn subject(
     // Even a doubtful or partial read proves an ID was already visible. It cannot
     // place sightings, but the next read must not treat that ID as new.
     memory.reach(who, most);
+    for glimpse in elsewhere {
+        glimpse.reach(who, memory);
+    }
     remember(&history, who, memory);
     for name in now.iter().flatten() {
         memory.see(who, name);
@@ -871,6 +884,7 @@ async fn recorded(
     if let Some(why) = read.doubt {
         return Err(resp("issue timeline", why));
     }
+    glimpse.whole = true;
     let last = recorded_action(&read.rows, &repo.full(&repo.repo), number)?;
     Ok(last == Some(true))
 }
