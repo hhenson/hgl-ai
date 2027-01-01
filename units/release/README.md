@@ -315,7 +315,7 @@ asks nothing more. The recheck is made again right before the tag.
 | Step | What is done |
 | --- | --- |
 | `tag` | The tag is put on the cut, also where `main` went on since |
-| `rehearsal` | With `rehearsal = "tag"`: each workflow is started on the tag by hand (`workflow_dispatch`), without inputs, and has to pass. It has to publish nothing so, which the unit does not check |
+| `rehearsal` | With `rehearsal = "tag"`: each workflow is started on the tag by hand (`workflow_dispatch`), without inputs, and has to pass. It has to publish nothing so, which the unit does not check. A rehearsal on the branch does not count for it, passed or set aside |
 | `github-release` | With `github_release`: the release page, with the note. Its title is the tag |
 | `workflow` | Each workflow that the tag starts, or with `github_release` the page, ends well |
 
