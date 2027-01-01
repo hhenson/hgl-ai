@@ -128,8 +128,8 @@ impl Session {
         })
     }
 
-    /// TERM once per process, then repeatedly KILL after grace. Two complete
-    /// empty scans verify exit. The budgets exclude a final verification.
+    /// TERM once per process, then repeatedly KILL after grace. An empty scan
+    /// and an empty check of what started since verify exit. The budgets exclude a final verification.
     pub fn cleanup(mut self, grace: Duration) -> io::Result<()> {
         self.finish(grace)
     }
@@ -217,6 +217,37 @@ struct Entry {
     before: Option<u128>,
 }
 
+impl Entry {
+    fn unidentified(pid: u32) -> Self {
+        Self {
+            pid,
+            identity: None,
+            zombie: false,
+            #[cfg(any(target_os = "macos", test))]
+            before: None,
+        }
+    }
+}
+
+/// What one pass of the census inspects.
+struct Listing<'a> {
+    // Taken before the first inspection, so an entry can fork and exit unseen.
+    snapshot: Vec<Entry>,
+    // Every PID that the system may have assigned since before the first pass,
+    // in the order of assignment. Each one is produced only after the one
+    // before it was inspected, and the end proves that none is left.
+    walk: Option<Box<dyn Iterator<Item = io::Result<Entry>> + 'a>>,
+}
+
+impl From<Vec<Entry>> for Listing<'_> {
+    fn from(snapshot: Vec<Entry>) -> Self {
+        Self {
+            snapshot,
+            walk: None,
+        }
+    }
+}
+
 enum Seen<P> {
     // Outside now. It may have called setsid since enumeration.
     Outside,
@@ -302,10 +333,10 @@ fn member(
     )
 }
 
-fn census<P>(
+fn census<'a, P, L: Into<Listing<'a>>>(
     sid: u32,
     known: &mut HashSet<u32>,
-    mut list: impl FnMut() -> io::Result<Vec<Entry>>,
+    mut list: impl FnMut() -> io::Result<L>,
     mut bind: impl FnMut(Entry, bool) -> io::Result<Seen<P>>,
     held: impl FnOnce() -> io::Result<()>,
     mut send: impl FnMut(P) -> io::Result<()>,
@@ -317,8 +348,15 @@ fn census<P>(
     // session. Both facts cover the next listing only for the same identity.
     let mut settled = HashMap::new();
     for verifying in [false, true] {
-        let mut ids = list()?;
-        if !ids.iter().any(|entry| entry.pid == sid) {
+        let Listing {
+            snapshot: mut ids,
+            walk,
+        } = list()?.into();
+        // In a walk, an exit or a setsid hides nobody. A child forked before
+        // it has a later PID, so its own inspection is still to come. A member
+        // alive at the end was thus seen alive, or has an ancestor that was.
+        let ordered = walk.is_some();
+        if !ordered && !ids.iter().any(|entry| entry.pid == sid) {
             return Err(io::Error::other("session leader missing from process list"));
         }
         // Also check members omitted by the listing. Never trust a cached PID.
@@ -326,14 +364,16 @@ fn census<P>(
             known.remove(&entry.pid);
         }
         let listed = ids.len();
-        ids.extend(known.drain().map(|pid| Entry {
-            pid,
-            identity: None,
-            zombie: false,
-            #[cfg(any(target_os = "macos", test))]
-            before: None,
-        }));
-        for (index, entry) in ids.into_iter().enumerate() {
+        ids.extend(known.drain().map(Entry::unidentified));
+        let ids = ids.into_iter().map(Ok).chain(walk.into_iter().flatten());
+        for (index, entry) in ids.enumerate() {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    gap = Some(e);
+                    break;
+                }
+            };
             let Entry { pid, identity, .. } = entry;
             if verifying && identity.is_some() && settled.get(&pid) == identity.as_ref() {
                 continue;
@@ -353,6 +393,7 @@ fn census<P>(
                     }
                 }
                 Ok(Seen::Inherited) => {}
+                Ok(Seen::Outside | Seen::Missing | Seen::NewlyDead) if ordered => {}
                 Ok(Seen::Outside) => {
                     gap = Some(io::Error::other(if identity.is_none() {
                         "outside process identity unavailable during verification"
