@@ -54,7 +54,8 @@ pub struct Tuning {
     pub find_slow_ms: u32,
     /// The lines of `hgl-ai thread since` at most.
     pub since_lines: u32,
-    /// Seconds until the lines of the day are followed again, where the hub ended that.
+    /// Seconds until the lines of the day are followed again, where the hub ended that, and until the
+    /// first read of the threads goes on, where the hub gave no answer.
     pub days_again_seconds: u32,
     /// Seconds for which the unit waits for the reply to an act's request, and until it asks
     /// again.

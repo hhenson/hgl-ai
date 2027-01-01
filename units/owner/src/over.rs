@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hgl_ai_kit::{
-    Answer, Clock, Deliveries, Doc, Draft, EventStep, Held, Hub, Message, Place, Revision,
+    Answer, Clock, Deliveries, Doc, Draft, Held, HeldKeys, Hub, Message, Place, Revision,
     Revisions, Seat, SendReceipt, Time, hub::Result,
 };
 use serde_json::Value;
@@ -23,6 +23,11 @@ pub trait Layer: Send + Sync {
 
     /// After it; `done`, the hub took it.
     fn after(&self, _write: usize, _name: &str, _done: bool) {}
+
+    /// The names of the documents under `prefix`.
+    async fn keys(&self, prefix: &str) -> Result<Vec<String>> {
+        self.hub().doc_keys(prefix).await
+    }
 
     /// What the unit is given.
     fn given(&self, all: Deliveries) -> Deliveries {
@@ -109,19 +114,6 @@ impl<L: Layer> Hub for Over<L> {
         self.hub().fetch(id).await
     }
 
-    async fn events_tail(&self) -> Result<Place> {
-        self.hub().events_tail().await
-    }
-
-    async fn event_next(
-        &self,
-        filters: &[String],
-        after: &Place,
-        through: &Place,
-    ) -> Result<EventStep> {
-        self.hub().event_next(filters, after, through).await
-    }
-
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.hub().settled(identity, durable, place).await
     }
@@ -162,7 +154,11 @@ impl<L: Layer> Hub for Over<L> {
         self.hub().doc_hold(prefix).await
     }
 
+    async fn doc_hold_keys(&self, prefix: &str) -> Result<HeldKeys> {
+        self.hub().doc_hold_keys(prefix).await
+    }
+
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        self.hub().doc_keys(prefix).await
+        self.0.keys(prefix).await
     }
 }
