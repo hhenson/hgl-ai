@@ -10,7 +10,7 @@ pub(super) async fn lists(p: &Player, request: &str) {
     queue(p, Some(&ask)).await;
 }
 async fn land(ctx: &Ctx) -> Value {
-    standing(ctx).await["routing"]["land"].clone()
+    row::saved(ctx).await["routing"]["land"].clone()
 }
 fn told(p: &Player) -> Vec<String> {
     let said = decisions(p, "escalate").into_iter();
@@ -194,12 +194,12 @@ async fn a_signoff_that_only_the_lander_misses_is_asked_for_once_more() {
         assert!(text.contains("EVT 47"), "{text}");
         // The earlier signoff again is no new one.
         give(&ctx, &arch(45, HEAD)).await;
-        assert!(!standing(&ctx).await["routing"]["signoff"].is_null());
+        assert!(!row::saved(&ctx).await["routing"]["signoff"].is_null());
         let mut fresh = arch(49, HEAD);
         fresh.env.id = "signed-again".into();
         fresh.body["evidence"] = json!("Read again at this head.");
         give(&ctx, &fresh).await;
-        assert!(standing(&ctx).await["routing"]["signoff"].is_null());
+        assert!(row::saved(&ctx).await["routing"]["signoff"].is_null());
         assert_eq!(told(&p).len(), 0);
         let next = said(50, if counts { "holds" } else { "missing" });
         for m in [&next, &changed(51), &next] {

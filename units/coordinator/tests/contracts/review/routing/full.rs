@@ -499,12 +499,12 @@ async fn a_takeover_of_an_unconfirmed_head_starts_once_when_its_account_is_back(
 #[tokio::test]
 async fn a_restart_at_any_write_loses_no_wait_and_asks_once() {
     for (at_end, point, after) in [
-        (false, "doc.coordinator.pool", 0),
-        (false, "doc.coordinator.pool", 1),
+        (false, POOL, 0),
+        (false, POOL, 1),
         (false, "evt.coordinator.decision", 0),
         (false, "evt.coordinator.decision", 1),
-        (true, "doc.coordinator.pool", 0),
-        (true, "doc.coordinator.pool", 1),
+        (true, POOL, 0),
+        (true, POOL, 1),
         (true, "evt.coordinator.decision", 0),
         (true, "review-inbox", 0),
         (true, "review-inbox-ack", 0),
@@ -900,9 +900,9 @@ async fn a_competing_repository_can_narrow_its_claim_during_a_pick() {
         let old = doc.revision;
         let point: altered::Call = if saved {
             |name, value| {
-                name == "doc.coordinator.pool"
-                    && value["row"]["task"]["repo"] == "other"
-                    && value["row"]["routing"]["review"]["bind"] == true
+                name == POOL
+                    && row::within(value)["task"]["repo"] == "other"
+                    && row::within(value)["routing"]["review"]["bind"] == true
             }
         } else {
             |name, revision| name == "doc.rules.rules" && revision.is_number()

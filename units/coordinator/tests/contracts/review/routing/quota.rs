@@ -268,8 +268,8 @@ async fn a_review_that_was_answered_is_not_asked_again() {
 async fn a_cut_at_the_end_of_a_spent_review_asks_the_next_account_once() {
     for (point, after) in [
         (WAITS, 0),
-        ("doc.coordinator.pool", 0),
-        ("doc.coordinator.pool", 1),
+        (POOL, 0),
+        (POOL, 1),
         ("evt.coordinator.decision", 0),
         ("review-inbox", 0),
         ("review-inbox-ack", 0),
@@ -592,7 +592,7 @@ async fn a_refused_bind_leaves_the_implementor_listed_for_the_reset() {
         let answering = p.answer_requests(&unit).await;
         let end = author_ran_out(&p);
         if let Some(after) = cut {
-            p.hub.cut("doc.coordinator.pool", after);
+            p.hub.cut(POOL, after);
         }
         let first = service().handle(&ctx, &end).await;
         if first == Handled::Done {
@@ -678,8 +678,8 @@ async fn legacy_request(p: &Player, ctx: &Ctx) -> Message {
     let original = author_ran_out(p);
     assert_eq!(original.place.seq, 60);
     play(ctx, &original).await;
-    revise(p, "coordinator", "doc.coordinator.pool", |d| {
-        let spent = &mut d["row"]["spent"];
+    row::edit(p, |row| {
+        let spent = &mut row["spent"];
         spent.as_object_mut().unwrap().remove("tried_in");
         spent["request"].as_object_mut().unwrap().remove("at_in");
     })

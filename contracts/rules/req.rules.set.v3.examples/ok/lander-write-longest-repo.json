@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "rs-lander-write",
+    "kind": "req.rules.set",
+    "v": 3,
+    "time": "20261218T170000Z",
+    "sender": "operator",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.operator.rs-lander-write"
+  },
+  "body": {
+    "key": "lander.write_version_five.demo.lib_rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+    "value": true,
+    "reason": "enable authorized writes",
+    "by": "operator"
+  }
+}

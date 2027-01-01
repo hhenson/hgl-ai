@@ -11,16 +11,20 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use futures::StreamExt;
 use hgl_ai_kit::{
-    EventStep, Hub, HubError, Message, Place, Seat,
+    Doc, DocRow, EventStep, Hub, HubError, Message, Place, Seat, UnreadDoc,
     clock::utc_stamp,
     command::{self, Done},
     hub::{EVENTS, is_repo},
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fmt::Write};
+use std::{
+    collections::BTreeMap,
+    fmt::{Display, Write},
+};
 
 const USAGE: &str = "usage: hgl-ai coordinator why REPO#N";
 const DECISION: &str = "evt.coordinator.decision";
+const BUILDS: &str = "doc.builder.build.";
 
 /// The task that the arguments ask about, or none where they start the
 /// service. Any other invocation fails, before a file or the hub is read. The
@@ -389,6 +393,24 @@ async fn blocked(hub: &dyn Hub, task: &Task) -> Result<Value> {
     Ok(value)
 }
 
+/// The row of a build record that is a Ready placement of this task.
+fn placement(doc: &Doc, task: &Task) -> Option<Value> {
+    let b = &doc.value;
+    let about = &b["asked"]["request"]["env"]["about"];
+    if b["purpose"] != "ready"
+        || b["repo"] != task.repo
+        || about["repo"] != task.repo
+        || about["issue"] != task.issue
+        || b.get("ready_placement").is_none()
+        || !crate::schema::accepts_at("summary.v1", "#/properties/id", &b["id"])
+        || doc.name.strip_prefix(BUILDS) != b["id"].as_str()
+    {
+        return None;
+    }
+    let row = json!({"build":b["id"], "host":b["host"], "reason":b["ready_placement"]});
+    crate::schema::accepts("ready-placement-answer.v1", &row).then_some(row)
+}
+
 /// Read the builder's applied choices, including a later takeover. The host
 /// and reason must come from one revision. A recommendation may never run.
 async fn ready_placements(
@@ -397,11 +419,13 @@ async fn ready_placements(
     reads: usize,
     beside: &mut Vec<String>,
 ) -> Vec<Value> {
-    const BUILDS: &str = "doc.builder.build.";
-    // Not `doc_list`: it holds every record at once, and nothing bounds how many builds
-    // are kept. Here only the reads in flight and the rows that match are held.
-    let keys = match hub.doc_keys(BUILDS).await {
-        Ok(keys) => keys,
+    let unread =
+        |name: &str, why: &dyn Display| line(&format!("cannot read Ready placement {name}: {why}"));
+    // Not `doc_list`: it holds the body of every record at once, and nothing bounds how
+    // many builds are kept. Here at most `reads` bodies are read ahead, in batches where
+    // the hub has them. The names of all builds are held either way.
+    let mut builds = match hub.doc_rows(BUILDS, reads).await {
+        Ok(builds) => builds,
         Err(e) => {
             beside.push(line(&format!(
                 "cannot list Ready placements under {BUILDS}: {e}"
@@ -409,34 +433,45 @@ async fn ready_placements(
             return Vec::new();
         }
     };
-    let mut builds = futures::stream::iter(keys)
-        .map(|key| async move { hub.doc_get(&key).await.map_err(|e| (key, e)) })
-        .buffered(reads);
     let mut rows = Vec::new();
-    while let Some(read) = builds.next().await {
-        let doc = match read {
-            Ok(Some(doc)) => doc,
-            Ok(None) => continue,
-            Err((key, e)) => {
-                beside.push(line(&format!("cannot read Ready placement {key}: {e}")));
-                continue;
+    let mut unreads = Vec::new();
+    let ended = loop {
+        match builds.next().await {
+            None => {
+                beside.append(&mut unreads);
+                return rows;
             }
-        };
-        let b = &doc.value;
-        let about = &b["asked"]["request"]["env"]["about"];
-        if b["purpose"] != "ready"
-            || b["repo"] != task.repo
-            || about["repo"] != task.repo
-            || about["issue"] != task.issue
-            || b.get("ready_placement").is_none()
-            || !crate::schema::accepts_at("summary.v1", "#/properties/id", &b["id"])
-            || doc.name.strip_prefix(BUILDS) != b["id"].as_str()
-        {
-            continue;
+            Some(Ok(DocRow::Doc(doc))) => rows.extend(placement(&doc, task)),
+            Some(Ok(DocRow::Unread(UnreadDoc { name, reason, .. }))) => {
+                unreads.push(unread(&name, &reason));
+            }
+            // It ends the stream and does not say which build it is of.
+            Some(Err(e)) => break e,
         }
-        let row = json!({"build":b["id"], "host":b["host"], "reason":b["ready_placement"]});
-        if crate::schema::accepts("ready-placement-answer.v1", &row) {
-            rows.push(row);
+    };
+    drop(builds);
+
+    // Each build by itself, so that an error of one is named and hides none of the
+    // others. From the beginning, in place of what was read: the bucket can have been
+    // made again, and what it held before says nothing of what it holds now.
+    let keys = match hub.doc_keys(BUILDS).await {
+        Ok(keys) => keys,
+        Err(e) => {
+            beside.append(&mut unreads);
+            beside.push(line(&format!(
+                "Ready placements under {BUILDS} are incomplete: {ended}; listing them again: {e}"
+            )));
+            return rows;
+        }
+    };
+    rows.clear();
+    let mut builds = futures::stream::iter(keys)
+        .map(|key| async move { (hub.doc_get(&key).await, key) })
+        .buffered(reads);
+    while let Some((read, key)) = builds.next().await {
+        match read {
+            Ok(doc) => rows.extend(doc.and_then(|doc| placement(&doc, task))),
+            Err(e) => beside.push(unread(&key, &e)),
         }
     }
     rows

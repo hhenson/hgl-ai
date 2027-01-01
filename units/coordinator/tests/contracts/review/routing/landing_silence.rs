@@ -108,7 +108,7 @@ async fn an_ask_that_the_lander_took_late_needs_no_other_try() {
     said.env.about.as_mut().unwrap().pr = Some(34);
     said.body["pr"] = json!(34);
     give(&ctx, &said).await;
-    let land = standing(&ctx).await["routing"]["land"].clone();
+    let land = row::saved(&ctx).await["routing"]["land"].clone();
     assert_eq!(land["state"], "Queued");
     assert_eq!(listed(&ctx).await["asks"], json!([]));
     assert_eq!(asked(&p).len(), 1);
@@ -217,7 +217,7 @@ async fn a_fault_of_the_lander_is_tried_again_and_nobody_is_told() {
     p.fixtures = p.fixtures.reply("req.lander.land.v1", fault());
     let answering = p.answer_requests(&unit).await;
     give(&ctx, &m).await;
-    let land = standing(&ctx).await["routing"]["land"].clone();
+    let land = row::saved(&ctx).await["routing"]["land"].clone();
     assert_eq!(land["state"], "Asking");
     // One is no news: a push that is under way refuses an ask as well.
     assert_eq!(health(&ctx).await.0, Level::Ok);
@@ -232,7 +232,7 @@ async fn a_fault_of_the_lander_is_tried_again_and_nobody_is_told() {
     let answering = p.answer_requests(&unit).await;
     p.clock.advance(RETRY);
     give(&ctx, &watched(&p, &ctx, 2).await[1]).await;
-    let land = standing(&ctx).await["routing"]["land"].clone();
+    let land = row::saved(&ctx).await["routing"]["land"].clone();
     assert_eq!(land["state"], "Queued");
     // The lander keeps its answer to an id, so each try has its own.
     let mut ids = tries(&p);
@@ -241,7 +241,7 @@ async fn a_fault_of_the_lander_is_tried_again_and_nobody_is_told() {
     ids.dedup();
     assert_eq!(ids.len(), 3);
     // The row keeps one entry for all of them.
-    let known = standing(&ctx).await["refusals"]["asked"].clone();
+    let known = row::saved(&ctx).await["refusals"]["asked"].clone();
     assert_eq!(known.as_object().unwrap().len(), 1, "{known}");
     assert_eq!(decisions(&p, "land").len(), 1);
     assert!(decisions(&p, "escalate").is_empty());
