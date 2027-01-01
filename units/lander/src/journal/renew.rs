@@ -1495,7 +1495,7 @@ impl Sorter<'_> {
                 None
             })
             .unwrap_or_default();
-        kept.train_red = part(raw, "train_red").unwrap_or_else(|e| {
+        kept.train_red = Red::saved(raw, &kept.train_jobs, &kept.ahead).unwrap_or_else(|e| {
             dropped.push(format!("train_red: {e:#}. The count begins anew"));
             None
         });

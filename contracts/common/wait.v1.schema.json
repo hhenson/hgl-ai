@@ -113,8 +113,95 @@
           "description": "A unit, also the writer itself."
         },
         "seat": {
-          "$ref": "../bridge/seat-parts.v1.schema.json",
-          "description": "A seat, by its parts."
+          "type": "object",
+          "description": "A seat, by its parts: `seat-parts.v1`, whole. Kept inline so a reader of common/ alone can check them.",
+          "properties": {
+            "kind": {
+              "enum": [
+                "worker",
+                "control",
+                "topic"
+              ],
+              "description": "A worker (bound to a task), a control seat, or a control seat's topic."
+            },
+            "role": {
+              "type": "string",
+              "pattern": "^(impl|review|debug|test|pin|review-[a-z][a-z0-9-]{0,30})$",
+              "description": "A worker's role, one token: `impl`, `review`, `debug`, `test`, `pin` (the pin updater), or `review-<stage>` for a stage that the rules document names (`review-final`)."
+            },
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "A control seat's own name, a row of the rules document: the controller, triage, the architect, the designer. The form of a control seat's name in doc.rules and of the envelope's `to`."
+            },
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "The task's repository (v2 check_repo)."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The task's number."
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "oneOf": [
+            {
+              "properties": {
+                "kind": {
+                  "const": "worker"
+                },
+                "name": {
+                  "maxLength": 0
+                }
+              },
+              "required": [
+                "role",
+                "repo",
+                "issue"
+              ],
+              "description": "A worker: no `name`."
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "control"
+                },
+                "role": {
+                  "maxLength": 0
+                },
+                "repo": {
+                  "maxLength": 0
+                },
+                "issue": {
+                  "maximum": 0
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "description": "A control seat: its name alone."
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "topic"
+                },
+                "role": {
+                  "maxLength": 0
+                }
+              },
+              "required": [
+                "name",
+                "repo",
+                "issue"
+              ],
+              "description": "A control seat's topic: the seat's name and the task."
+            }
+          ]
         },
         "owner": {
           "type": "object",

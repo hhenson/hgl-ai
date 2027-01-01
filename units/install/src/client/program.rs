@@ -73,14 +73,11 @@ impl Host {
 
     /// Put the reviewed `program` into each of `places`, which hold a staged one or its
     /// launcher. Other launchers and the settings stay.
-    pub fn adopt_program(
-        &mut self,
-        places: &[PathBuf],
-        program: &Path,
-        sha256: &str,
-    ) -> Result<()> {
-        self.put_programs(places, sha256, |bundle, place| {
-            bundle.adopted(place, program, sha256)
+    pub fn adopt_program(&mut self, places: &[PathBuf], program: Vec<u8>) -> Result<()> {
+        let sha256 = digest(&program);
+        let program: std::rc::Rc<[u8]> = program.into();
+        self.put_programs(places, &sha256, |bundle, place| {
+            bundle.adopted(place, program.clone())
         })
     }
 
@@ -156,9 +153,15 @@ impl Host {
         }
         let ready = bundle.check(self, &mut settings)?;
         self.preflight(&settings)?;
-        self.announce(prior, &ready)?;
-        ready.publish(self)?;
-        self.save(&settings)
+        let put = self
+            .announce(prior, &ready)
+            .and_then(|()| ready.publish(self))
+            .and_then(|()| self.save(&settings));
+        if put.is_err() {
+            // The saved record names what is open, so that the caller can put other files there.
+            self.tables = toml::from_str(self.previous.as_deref().unwrap_or_default())?;
+        }
+        put
     }
 }
 
