@@ -14,6 +14,7 @@ pub mod apple;
 pub mod clock;
 pub mod command;
 pub mod command_path;
+pub mod compile_command;
 #[cfg(any(windows, test))]
 mod drain;
 pub mod failure_log;
