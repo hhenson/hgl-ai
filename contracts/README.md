@@ -188,6 +188,12 @@ bytes and total pool in force at refusal. Write the report, flag and
 event and ask. A lost revision requires a fresh check. A result, newer
 claim, cancellation, closure or replacement defeats the write.
 
+This refusal is an exception to the result-row rule in
+`file.tester.tests.v2`. For a planned repository Ready, copy the
+complete build `test_plan`, including runnable and skipped entries.
+The run may have empty `steps` or only the plan's skipped rows.
+The runnable entries have no results.
+
 Builder checks the run against the placed pass, including the event,
 original ask, recipient, head, test plan, task life and absence of a
 result or cancellation. For a budget report require `ready_rebuild: true`,
@@ -195,9 +201,14 @@ result or cancellation. For a budget report require `ready_rebuild: true`,
 or a row in `steps` for any step that ran. Only skipped rows may appear.
 Reject a replacement, reused result or note owed on the run. Require
 the refusing tester to match the run host, builder and placed host.
-The recorded limit must exceed the pool. Reject invalid evidence before linking
-or starting a successor. The report stays fixed across restarts and
-later pool changes.
+The recorded limit must exceed the pool. Before linking a successor,
+read the placed build's packed `tests.toml` and verify its digest
+against the run's `recipe_rev`. Apply the frozen plan and the same
+selection and tie rule as Tester. Require both `ready_budget.step`
+and `required_bytes` to match the recomputed step and limit. Reject
+mismatches. If the exact recipe is unavailable, wait for verification
+before linking or starting work. The report stays fixed across
+restarts and later pool changes.
 
 Use `replaced.ready_run` and the single winning `replaced.by` under the
 original ask for either cause. For a budget refusal, filter the ordinary
@@ -209,16 +220,16 @@ the candidate tester to be live by its `alive.v1`. Read the current
 null `in_force` or null pool cannot qualify. Ignore the age of the row
 and of `in_force.since`. If the pair stops qualifying, choose again.
 When none fits, keep the same obligation pending. Recheck the fence,
-source and task before starting. Rebuild locally with the same request and a backlink.
-Only the live successor can answer the ask.
+source and task before starting. Rebuild locally with the same request
+and a backlink. Only the live successor can answer the ask.
 
 In `doc.tester.run.v2.examples/ok/ready-fenced-after-budget.json`,
 host-b refuses 32 GiB on 24 GiB. Another eligible host with exactly
 32 GiB qualifies. If its pool drops to 24 GiB before acceptance, wait
-for a qualifying pair. With both 32 and 48 GiB steps selected, report
-48 GiB so the rebuild can serve both. The `reader-bad` examples cover
-the flag, terminal status, prior execution, host agreement and the
-comparison of the two figures.
+for a qualifying pair. In `ok/ready-budget-repository.json` the plan
+selects `unit` at 32 GiB and `integration` at 48 GiB. Report 48 GiB
+so the rebuild can serve both. Reject the 32 GiB report in
+`reader-bad/ready-budget-smaller-step.json` against that same recipe.
 
 Deploy all readers before enabling Tester to write `ready_budget`.
 Every Builder that can select, accept or recover the work must enforce
