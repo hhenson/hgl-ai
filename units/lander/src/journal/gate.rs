@@ -817,14 +817,7 @@ impl Gate<'_> {
                     st.proof(7, crate::tier::owner_questions(&file, target.repo, labels));
                 }
                 if let Some(Err(e)) = other {
-                    // A tier needed only to join cannot veto landing singly.
-                    for item in 1..=3 {
-                        let error = match e.downcast_ref::<crate::tier::Shortfall>() {
-                            Some(gap) => anyhow::Error::new(*gap),
-                            None => anyhow::anyhow!("{e}"),
-                        };
-                        st.proof::<()>(item, Err(error));
-                    }
+                    unmet_tier(&mut st, &e);
                 } else {
                     st.proof(3, Ok(()));
                 }
@@ -1190,6 +1183,17 @@ impl Gate<'_> {
             bases.push(work.base.clone());
         }
         Ok((targets, passes, bases))
+    }
+}
+
+/// A tier needed only to join cannot veto landing singly.
+pub(crate) fn unmet_tier(st: &mut Standing, e: &anyhow::Error) {
+    for item in 1..=3 {
+        let error = match e.downcast_ref::<crate::tier::Shortfall>() {
+            Some(gap) => anyhow::Error::new(*gap),
+            None => anyhow::anyhow!("{e}"),
+        };
+        st.proof::<()>(item, Err(error));
     }
 }
 
