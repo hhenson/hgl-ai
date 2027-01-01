@@ -330,7 +330,7 @@ impl SchedulerEngine {
         &mut self,
         backend: &mut B,
         now: Secs,
-        schedules: ScheduleDefsSnapshot,
+        schedules: Result<ScheduleDefsSnapshot>,
     ) -> Result<StepSummary> {
         self.step_inner(backend, now, Some(schedules)).await
     }
@@ -339,7 +339,7 @@ impl SchedulerEngine {
         &mut self,
         backend: &mut B,
         now: Secs,
-        schedules: Option<ScheduleDefsSnapshot>,
+        schedules: Option<Result<ScheduleDefsSnapshot>>,
     ) -> Result<StepSummary> {
         self.refresh_if_due(backend, now).await?;
         let mut summary = StepSummary::default();
@@ -373,7 +373,7 @@ impl SchedulerEngine {
 
         // 2. Reconcile schedules from `doc.rules.rules`.
         let rules_defs = match schedules {
-            Some(schedules) => schedules,
+            Some(schedules) => schedules?,
             None => backend.list_schedules().await?,
         };
         let mut desired: BTreeMap<TimerName, DesiredSchedule> = BTreeMap::new();
@@ -818,7 +818,15 @@ mod tests {
         {
             let mut b4 = hub.backend();
             let mut e4 = SchedulerEngine::new("host-1:4");
-            e4.step(&mut b4, 310).await.unwrap();
+            let error = e4
+                .step_with_schedules(
+                    &mut b4,
+                    310,
+                    Err(StoreError::Invalid("rules unavailable".into())),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "rules unavailable");
             assert_eq!(hub.events().len(), 1, "no duplicate tick after restart");
             assert_eq!(hub.state("watch").unwrap().pending_tick, None);
             assert_eq!(hub.state("watch").unwrap().next, Some(600));
