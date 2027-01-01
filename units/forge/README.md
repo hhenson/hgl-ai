@@ -51,6 +51,8 @@ the local value, or the built-in default if the file omits it. Removing
 `forge.events` restores the startup subscriptions. Invalid updates leave the
 last usable overrides in force. Health reports the reason under `forge-rules`
 and shows the current event selection and figures in the respective checks.
+The `issues` check includes the effective `hits`, `visibility_looks` and
+`public_cache_s` (how long the cached public status can be used).
 
 `hgl-ai forge override` reads `forge.overrides.answer_wait_s` at invocation and
 falls back to its local wait if the override is absent or unreadable. The HTTP
@@ -62,6 +64,8 @@ Webhook signature verification, served repositories, writer identities and
 scopes, and independent receiver settings are controlled by the installation.
 The search directory and decision console URL are local settings. Rules can shorten
 the lifetime of cached public visibility within the host file’s limit.
+A lower valid local limit applies at the next search, including while an older
+rules snapshot is retained.
 
 ## Ways out
 

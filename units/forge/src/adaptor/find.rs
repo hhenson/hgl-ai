@@ -63,9 +63,10 @@ struct Seen {
 
 impl Seen {
     fn public(&self, now: Time, figures: &Figures) -> bool {
-        let looks = i64::from(figures.visibility_looks);
-        let secs = looks.saturating_mul(i64::from(figures.visibility_s));
-        let holds = chrono::Duration::try_seconds(secs).unwrap_or(chrono::Duration::MAX);
+        let holds = i64::try_from(figures.public_for_s())
+            .ok()
+            .and_then(chrono::Duration::try_seconds)
+            .unwrap_or(chrono::Duration::MAX);
         self.private == Some(false) && self.at.is_some_and(|at| now - at < holds)
     }
 }

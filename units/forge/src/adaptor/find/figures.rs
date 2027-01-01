@@ -95,6 +95,17 @@ impl Figures {
         Ok(self)
     }
 
+    pub(in crate::adaptor) fn public_for_s(&self) -> u64 {
+        u64::from(self.visibility_s) * u64::from(self.visibility_looks)
+    }
+
+    pub(in crate::adaptor) fn limit_visibility(&mut self, local: &Self) {
+        if self.public_for_s() > local.public_for_s() {
+            self.visibility_s = local.visibility_s;
+            self.visibility_looks = local.visibility_looks;
+        }
+    }
+
     /// `dir`, else `hgl-ai/forge/issues` of `$XDG_STATE_HOME` or of `.local/state` at home.
     pub(in crate::adaptor) fn place(&self) -> Option<PathBuf> {
         let absolute = |path: PathBuf| path.is_absolute().then_some(path);
@@ -113,12 +124,16 @@ impl std::fmt::Display for Figures {
             pace_ms,
             every_s,
             visibility_s,
+            visibility_looks,
+            hits,
             retry_s,
             ..
         } = self;
         write!(
             f,
-            "pace_ms {pace_ms}, every_s {every_s}, visibility_s {visibility_s}, retry_s {retry_s}"
+            "pace_ms {pace_ms}, every_s {every_s}, visibility_s {visibility_s}, \
+             visibility_looks {visibility_looks}, public_cache_s {}, hits {hits}, retry_s {retry_s}",
+            self.public_for_s()
         )
     }
 }

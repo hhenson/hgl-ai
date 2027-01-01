@@ -45,7 +45,10 @@ macro_rules! patched {
 
 /// Check just this unit's section. Other services validate their own effective settings.
 fn forge(document: &Value) -> crate::Result<Option<&Value>> {
-    let section = document.get("forge");
+    let fields = document
+        .as_object()
+        .ok_or_else(|| invalid("doc.rules.rules must be an object"))?;
+    let section = fields.get("forge");
     if let Some(section) = section
         && !crate::schema::accepts("doc.rules.v2", &serde_json::json!({"forge": section}))
     {
@@ -68,9 +71,9 @@ pub(crate) fn command_wait(
 }
 
 impl Figures {
-    fn read(document: &Value, local: &Settings, timeout_s: u32) -> Result<Self> {
+    fn read(document: Option<&Value>, local: &Settings, timeout_s: u32) -> Result<Self> {
         let empty = Value::Null;
-        let forge = forge(document)?.unwrap_or(&empty);
+        let forge = document.map(forge).transpose()?.flatten().unwrap_or(&empty);
         let events = forge
             .get("events")
             .map(|value| -> Result<_> {
@@ -127,12 +130,9 @@ impl Figures {
             slow_ms,
             answer_wait_s,
         );
-        let public_for = |figures: &FindFigures| {
-            u64::from(figures.visibility_s) * u64::from(figures.visibility_looks)
-        };
         if find
             .as_ref()
-            .is_some_and(|figures| public_for(figures) > public_for(&local.find))
+            .is_some_and(|figures| figures.public_for_s() > local.find.public_for_s())
         {
             return Err(invalid(
                 "forge.find visibility exceeds the local public-cache lifetime",
@@ -233,8 +233,7 @@ impl Rules {
             } else {
                 initial
             };
-            let empty = Value::Null;
-            let document = doc.as_ref().map_or(&empty, |doc| &doc.value);
+            let document = doc.as_ref().map(|doc| &doc.value);
             Figures::read(document, base, timeout_s).map_err(|err| err.to_string())
         };
         self.update(read.await);
@@ -260,9 +259,8 @@ mod tests {
     use hgl_ai_kit::hub::memory::MemoryHub;
     use serde_json::json;
 
-    #[tokio::test(start_paused = true)]
-    async fn overrides_change_reject_and_restore_the_local_values() {
-        let local: Settings = serde_json::from_value(json!({
+    fn host_settings() -> Value {
+        json!({
             "hub": {"url":"nats://hub.example", "credential":"forge.creds"},
             "url":"http://127.0.0.1/hooks",
             "events":["issues"],
@@ -271,8 +269,12 @@ mod tests {
             "owner":"owner", "repositories":["demo"], "main_branch":"main",
             "review_bot":"bot",
             "decided":{"quoted":100, "most_quoted":120, "console_url":"https://console.example"}
-        }))
-        .unwrap();
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overrides_change_reject_and_restore_the_local_values() {
+        let local: Settings = serde_json::from_value(host_settings()).unwrap();
         let (bus, _) = MemoryHub::scripted();
         let hub = bus.connect(ROLE);
         let writer = bus.connect("rules");
@@ -341,6 +343,21 @@ mod tests {
                 .contains("public-cache lifetime")
         );
 
+        for malformed in [Value::Null, json!([]), json!(12)] {
+            revision = writer
+                .doc_update(RECORD, malformed, revision)
+                .await
+                .unwrap();
+            rules.refresh(&hub, &local, None, 30).await;
+            assert_eq!(decided.now().0.quoted, 115);
+            assert!(
+                rules
+                    .check(&local.events)
+                    .detail
+                    .contains("must be an object")
+            );
+        }
+
         writer
             .doc_update(RECORD, json!({}), revision)
             .await
@@ -349,6 +366,51 @@ mod tests {
         assert_eq!(decided.now().0.quoted, 100);
         assert_eq!(rules.get(|f| &f.events), None);
         assert!(rules.last.read().unwrap().1.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lowering_the_local_ceiling_bounds_a_retained_search_override() {
+        let mut host = host_settings();
+        let local: Settings = serde_json::from_value(host.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let write_host = |host: &Value| {
+            std::fs::write(&file, toml::to_string(&json!({"forge":host})).unwrap()).unwrap();
+        };
+        write_host(&host);
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect(ROLE);
+        bus.connect("rules")
+            .doc_create(
+                RECORD,
+                json!({"forge":{"find":{"visibility_looks":2,"hits":8}}}),
+            )
+            .await
+            .unwrap();
+        let rules = Arc::new(Rules::default());
+        let mut find = figures::Source::new(local.find.clone(), Some(file.clone()), |cfg| {
+            cfg.find.clone().valid()
+        });
+        find.follow(&rules, |f| &f.find);
+        find.limit_by_local(FindFigures::limit_visibility);
+
+        rules.refresh(&hub, &local, Some(&file), 30).await;
+        assert_eq!(find.now().0.public_for_s(), 120);
+        host["find"] = json!({"visibility_looks":1});
+        write_host(&host);
+        assert_eq!(find.now().0.public_for_s(), 60);
+
+        rules.refresh(&hub, &local, Some(&file), 30).await;
+        let effective = find.now().0;
+        assert_eq!(effective.public_for_s(), 60);
+        assert_eq!(effective.hits, 8);
+        assert!(effective.to_string().contains("public_cache_s 60, hits 8"));
+        assert!(
+            rules
+                .check(&local.events)
+                .detail
+                .contains("public-cache lifetime")
+        );
     }
 
     #[test]

@@ -376,6 +376,10 @@ impl Receiver {
         ingress.writes.figures.follow(&rules, |f| &f.write);
         ingress.receipts.figures.follow(&rules, |f| &f.receipt);
         ingress.find.figures.follow(&rules, |f| &f.find);
+        ingress
+            .find
+            .figures
+            .limit_by_local(FindFigures::limit_visibility);
         ingress.standby.follow(&rules, |f| &f.standby);
         Ok(Self {
             address,
