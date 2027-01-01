@@ -355,23 +355,23 @@ impl<'a> Held<'a> {
 
     /// Whether what the binding holds is of a login before. A doubt is an error. The note names
     /// the sign-in that was to end: while the login still has that, nothing took its place.
-    fn is_void(&self, own: Option<&Own>, binding: &Path) -> io::Result<bool> {
+    fn is_void(&self, now: Option<&str>, binding: &Path) -> io::Result<bool> {
         let note = self.void_note(binding);
         if is_gone(&note) {
             return Ok(false);
         }
         let ended = auth::read(&note)
             .ok_or_else(|| io::Error::other("the note of a void binding cannot be read"))?;
-        Ok(!is_of(own, &ended))
+        Ok(!is_of(now, &ended))
     }
 
     /// Once `ended` is not the login's sign-in any more, nothing that the binding holds
     /// counts. `None`: from now on. No run begins there either way.
-    fn make_void(&self, ended: Option<&Own>, binding: &Path) -> io::Result<()> {
+    fn make_void(&self, ended: Option<&str>, binding: &Path) -> io::Result<()> {
         private_dir(&self.login.join(VOID))?;
         // One that is void already has nothing of this sign-in, and stays so.
         if ended.is_none() || !self.is_void(ended, binding)? {
-            let id = ended.and_then(|own| own.sign_in.id()).unwrap_or_default();
+            let id = ended.unwrap_or_default();
             replace(&self.void_note(binding), id.as_bytes())?;
         }
         // The note decides. What a turn does to its own directory holds up no sign-in.
@@ -382,17 +382,32 @@ impl<'a> Held<'a> {
     }
 
     /// The same for all: the login becomes another, and no copy of before may come back.
-    fn make_all_void(&self, ended: Option<&Own>) -> io::Result<()> {
+    fn make_all_void(&self, ended: Option<&str>) -> io::Result<()> {
         self.bindings()?
             .iter()
             .try_for_each(|dir| self.make_void(ended, dir))
+    }
+
+    /// The sign-in that a new one is to end. Where the native login cannot be read now it is
+    /// the one that the login was bound with: it can be read again later. Before a login is
+    /// bound no binding gets what renews it, so then there is nothing to lose.
+    fn ending(&self) -> Option<String> {
+        match self.own() {
+            Ok(own) => own.and_then(|own| own.sign_in.id()),
+            Err(e) => {
+                tracing::warn!("the login before this one: {e}");
+                self.record().and_then(|(_, id)| id)
+            }
+        }
     }
 
     /// A sign-in that was to end this one was stopped before it took its place. Its notes go
     /// before this one is renewed, or they would count from then on.
     fn undo_void(&self, own: &Own) -> io::Result<()> {
         for entry in entries(&self.login.join(VOID))? {
-            if auth::read(&entry.path()).is_some_and(|ended| is_of(Some(own), &ended)) {
+            if auth::read(&entry.path())
+                .is_some_and(|ended| is_of(own.sign_in.id().as_deref(), &ended))
+            {
                 remove(&entry.path())?;
             }
         }
@@ -417,7 +432,7 @@ impl<'a> Held<'a> {
 
     /// The copies in a binding that count: its own, and the one that an exchange took out.
     fn copies_in(&self, own: &Own, binding: &Path) -> io::Result<Vec<SignIn>> {
-        match self.is_void(Some(own), binding)? {
+        match self.is_void(own.sign_in.id().as_deref(), binding)? {
             true => Ok(Vec::new()),
             false => read_copies(binding, &own.file),
         }
@@ -622,7 +637,7 @@ impl<'a> Held<'a> {
     /// Exchange the credential of a binding that a CLI may be using. `Unsupported`: it has no
     /// whole copy of this login, or its file system cannot. `true`: what came out is an offer.
     fn exchange(&self, vendor: &impl Vendor, own: &Own, dir: &Path) -> io::Result<bool> {
-        if self.is_void(Some(own), dir)? || !self.can_exchange(vendor, own, dir) {
+        if self.is_void(own.sign_in.id().as_deref(), dir)? || !self.can_exchange(vendor, own, dir) {
             return Err(io::ErrorKind::Unsupported.into());
         }
         session::exchange_credential(dir, &own.file, &self.given(own))?;
@@ -639,7 +654,9 @@ impl<'a> Held<'a> {
         match session::hold_path(dir) {
             Ok(Some(held)) => return self.place_in(own, &held),
             Ok(None) => {}
-            Err(_) if self.is_void(Some(own), dir)? => self.lend(vendor, own, dir)?,
+            Err(_) if self.is_void(own.sign_in.id().as_deref(), dir)? => {
+                self.lend(vendor, own, dir)?
+            }
             Err(e) => tracing::debug!("a binding's login waits: {e}"),
         }
         Ok(false)
@@ -793,9 +810,8 @@ fn staged_in(home: &Path, own: &Own) -> Option<SignIn> {
         .filter(|_| source == own.sign_in.id())
 }
 
-/// Whether `id` names the sign-in that the login has now.
-fn is_of(own: Option<&Own>, id: &[u8]) -> bool {
-    let now = own.and_then(|own| own.sign_in.id());
+/// Whether `id` names `now`, the sign-in that the login has.
+fn is_of(now: Option<&str>, id: &[u8]) -> bool {
     now.is_some_and(|now| now.as_bytes() == id)
 }
 
@@ -803,7 +819,7 @@ fn is_of(own: Option<&Own>, id: &[u8]) -> bool {
 fn is_left_of(own: &Own, entry: &std::fs::DirEntry) -> bool {
     let name = entry.file_name();
     let of = name.to_str().and_then(|name| name.split('.').next());
-    of.is_some_and(|of| is_of(Some(own), of.as_bytes()))
+    of.is_some_and(|of| is_of(own.sign_in.id().as_deref(), of.as_bytes()))
 }
 
 fn is_gone(path: &Path) -> bool {
@@ -951,7 +967,7 @@ async fn signed_in_by(
     // What a binding offers is of the old sign-in, also by the same account. That is noted
     // first and has to succeed, and counts from the moment that the new one is the login's:
     // a command stopped before loses no offer, and one stopped after brings none back.
-    held.make_all_void(held.own().ok().flatten().as_ref())?;
+    held.make_all_void(held.ending().as_deref())?;
     let native = held.native();
     let credentials = native.join(auth::CREDENTIALS_DIR);
     private_dir(&credentials)?;
@@ -1162,7 +1178,8 @@ mod tests {
 
         fn is_void(&self, binding: &Path) -> bool {
             let held = Held::lock(&self.cfg, &self.login).unwrap();
-            let void = held.is_void(held.own().unwrap().as_ref(), binding).unwrap();
+            let now = held.own().unwrap().and_then(|own| own.sign_in.id());
+            let void = held.is_void(now.as_deref(), binding).unwrap();
             assert!(!(void && session::is_ready(binding)));
             void
         }
@@ -1591,7 +1608,7 @@ mod tests {
     #[tokio::test]
     async fn a_sign_in_stopped_before_its_end_loses_no_offer() {
         use std::os::unix::fs::PermissionsExt as _;
-        for stopped in ["note 1", "note 2", "native"] {
+        for stopped in ["note 1", "note 2", "native", "unreadable"] {
             let host = Host::new(&sign_in("a-1", NOW + LIFE));
             let vendor = Fake::default();
             host.settle(&vendor, NOW).await;
@@ -1605,6 +1622,12 @@ mod tests {
                 let mode = std::fs::Permissions::from_mode(mode);
                 std::fs::set_permissions(&native, mode).unwrap();
             };
+            // For a time the native login cannot be read, and is there again later.
+            let file = native.join(FILE);
+            let old = std::fs::read(&file).unwrap();
+            if stopped == "unreadable" {
+                std::fs::write(&file, "{\"cut").unwrap();
+            }
             let blocked = match stopped {
                 "note 1" => Some(note(&one)),
                 "note 2" => Some(note(&two)),
@@ -1622,6 +1645,7 @@ mod tests {
             if done.is_ok() {
                 continue; // The superuser can write there.
             }
+            std::fs::write(&file, old).unwrap();
             assert_eq!(host.refresh(), "a-1", "{stopped}");
             host.settle(&vendor, NOW).await;
             assert_eq!(host.refresh(), "a-101", "{stopped}");
@@ -1646,7 +1670,7 @@ mod tests {
         assert!(done.unwrap() && host.is_void(&one));
         host.write(&one, &sign_in("a-2", NOW + 2 * LIFE));
         let held = Held::lock(&host.cfg, &host.login).unwrap();
-        held.make_all_void(held.own().unwrap().as_ref()).unwrap();
+        held.make_all_void(held.ending().as_deref()).unwrap();
         drop(held);
         host.settle(&vendor, NOW).await;
         assert!(host.is_void(&one));
