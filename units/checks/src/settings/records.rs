@@ -618,10 +618,15 @@ impl Records {
                     .unwrap_or_else(|| spelling(id, container.rename_all.as_deref(), false));
                 for key in std::iter::once(name).chain(info.aliases) {
                     let path = join(prefix, &key);
-                    let default = info
-                        .default
-                        .as_deref()
-                        .or(container.default.as_ref().map(|_| "type default"));
+                    let default = info.default.as_deref().or_else(|| {
+                        container.default.as_deref().map(|factory| {
+                            if factory.is_empty() {
+                                "type default"
+                            } else {
+                                factory
+                            }
+                        })
+                    });
                     actual.add(reader, path.clone(), Setting::field(field, default));
                     paths.push(path);
                 }

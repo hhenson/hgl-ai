@@ -193,6 +193,15 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Dis
     Ok(actual)
 }
 
+fn valid_reason(reason: &str) -> bool {
+    reason.split_once(':').is_some_and(|(kind, why)| {
+        matches!(
+            kind,
+            "move" | "rights" | "keys" | "hub" | "receiver" | "retired" | "rules"
+        ) && !why.trim().is_empty()
+    })
+}
+
 fn parse_row(line: &str) -> Result<(Key, bool), &'static str> {
     let columns: Vec<_> = line.split('\t').map(str::trim).collect();
     let [unit, name, _, source, live, reason, reader] = columns.as_slice() else {
@@ -203,12 +212,7 @@ fn parse_row(line: &str) -> Result<(Key, bool), &'static str> {
         || columns.contains(&"")
         || !matches!(*source, "service" | "rules" | "repository" | "constant")
         || !(matches!(*live, "yes" | "no") || (*live == "file" && service))
-        || !reason.split_once(':').is_some_and(|(kind, why)| {
-            matches!(
-                kind,
-                "move" | "rights" | "keys" | "hub" | "receiver" | "retired" | "rules"
-            ) && !why.trim().is_empty()
-        })
+        || !valid_reason(reason)
     {
         return Err("give the unit, setting, default, source, live status, reason and reader");
     }
@@ -258,40 +262,74 @@ struct Inventory {
     output: Vec<String>,
 }
 
+// Resolve each declaration independently before reducing a shared path to one row.
+fn service_row(
+    key: &Key,
+    declarations: &[metadata::Setting],
+    common: Option<&str>,
+    legacy: Option<&str>,
+) -> Result<String, &'static str> {
+    let (reader, name) = key;
+    let mut lines = BTreeSet::new();
+    for setting in declarations {
+        let line = if let Some(note) = common.or(setting.note.as_deref()) {
+            let line = setting.row(reader, name, note);
+            if !matches!(parse_row(&line), Ok((parsed, true)) if &parsed == key) {
+                return Err("needs a valid setting reason and metadata");
+            }
+            line
+        } else {
+            legacy.ok_or("needs a setting reason")?.to_owned()
+        };
+        lines.insert(line);
+    }
+    let first = lines
+        .pop_first()
+        .expect("at least one declaration per path");
+    if lines.is_empty() {
+        return Ok(first);
+    }
+    // Only the default column admits "varies". Other differences need an
+    // explicit path note so the inventory never picks one platform's policy.
+    let mut columns: Vec<_> = first.split('\t').collect();
+    columns[2] = "varies";
+    for line in lines {
+        let mut other: Vec<_> = line.split('\t').collect();
+        other[2] = "varies";
+        if columns != other {
+            return Err("has conflicting metadata, give a common module setting note");
+        }
+    }
+    Ok(columns.join("\t"))
+}
+
 fn generate(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Vec<String>> {
     let mut rows = Inventory::default();
     for path in paths.iter().filter(|p| sidecar(p, "settings.tsv")) {
         inventory(path, &head.read(path)?.unwrap_or_default(), &mut rows, out);
     }
     let actual = discover(head, paths, out)?;
-    for (key, setting) in actual.fields {
+    for (key, declarations) in actual.fields {
         let (reader, name) = &key;
         let legacy = rows.service.remove(&key);
-        if let Some(note) = actual.notes.get(&key).or(setting.note.as_ref()) {
-            let line = setting.row(reader, name, note);
-            if !matches!(parse_row(&line), Ok((parsed, true)) if parsed == key) {
-                out.push(Finding::new(
-                    RULE,
-                    LIST,
-                    format!("{reader} field {name} needs a valid setting reason and metadata"),
-                ));
-            } else if legacy.is_none() && rows.seen.contains(&key) {
-                out.push(Finding::new(
-                    RULE,
-                    LIST,
-                    format!("duplicate setting for {reader} field {name}"),
-                ));
-            } else {
-                rows.output.push(line);
-            }
-        } else if let Some(line) = legacy {
-            rows.output.push(line);
-        } else {
-            out.push(Finding::new(
+        let result = service_row(
+            &key,
+            &declarations,
+            actual.notes.get(&key).map(String::as_str),
+            legacy.as_deref(),
+        );
+        match result {
+            Err(why) => out.push(Finding::new(
                 RULE,
                 LIST,
-                format!("{reader} field {name} needs a setting reason"),
-            ));
+                format!("{reader} field {name} {why}"),
+            )),
+            Ok(_) if legacy.is_none() && rows.seen.contains(&key) => out.push(Finding::new(
+                RULE,
+                LIST,
+                format!("duplicate setting for {reader} field {name}"),
+            )),
+            Ok(line) => rows.output.push(line),
         }
     }
     for (reader, name) in rows.service.into_keys() {

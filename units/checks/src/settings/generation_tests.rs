@@ -132,3 +132,96 @@ fn module_notes_cover_calls_and_distinguish_shared_paths() {
         ]
     );
 }
+
+fn settings_tree(source: &str) -> Mem {
+    Mem::new([
+        ("units/demo/service-readers.tsv", "demo/main:Settings\t-"),
+        ("units/demo/src/main.rs", source),
+    ])
+}
+
+#[test]
+fn platform_declarations_check_each_reason_and_merge_effective_values() {
+    let unix = "#[cfg(unix)] struct Settings {\n/// setting: 4 | no | move: quota\nlimit: u32 }";
+    let windows =
+        "#[cfg(windows)] struct Settings {\n/// setting: 9 | file | move: quota\nlimit: u32 }";
+    for source in [format!("{unix}\n{windows}"), format!("{windows}\n{unix}")] {
+        for (case, expected) in [
+            (source.clone(), "has conflicting metadata"),
+            (
+                source.replace("/// setting: 9 | file | move: quota", ""),
+                "needs a setting reason",
+            ),
+            (
+                source.replace("9 | file | move: quota", "move:"),
+                "needs a valid setting reason",
+            ),
+        ] {
+            let head = settings_tree(&case);
+            let mut out = Report::new("units");
+            check(&head, &head.paths().unwrap(), &mut out).unwrap();
+            assert_eq!(out.findings().len(), 1);
+            assert!(
+                out.findings()[0]
+                    .message
+                    .contains(&format!("demo/main:Settings field limit {expected}"))
+            );
+            assert!(!out.findings()[0].advisory);
+        }
+        assert_eq!(
+            generated(settings_tree(&source.replace("9 | file", "9 | no"))),
+            ["demo\tlimit\tvaries\tservice\tno\tmove: quota\tdemo/main:Settings"]
+        );
+        let common =
+            format!("//! setting Settings limit: varies | file | move: platform quota\n{source}");
+        assert_eq!(
+            generated(settings_tree(&common)),
+            ["demo\tlimit\tvaries\tservice\tfile\tmove: platform quota\tdemo/main:Settings"]
+        );
+    }
+}
+
+#[test]
+fn field_defaults_precede_the_container_factory() {
+    let source = r#"
+        #[serde(default = "make_settings")]
+        struct Settings {
+            /// setting: move: quota
+            a: u32,
+            /// setting: move: quota
+            #[serde(default = "make_limit")]
+            b: u32,
+            /// setting: move: quota
+            #[serde(default)]
+            c: u32,
+        }
+    "#;
+    assert_eq!(
+        generated(settings_tree(source)),
+        [
+            "demo\ta\tmake_settings\tservice\tno\tmove: quota\tdemo/main:Settings",
+            "demo\tb\tmake_limit\tservice\tno\tmove: quota\tdemo/main:Settings",
+            "demo\tc\t0\tservice\tno\tmove: quota\tdemo/main:Settings",
+        ]
+    );
+    let bare = source.replace("default = \"make_settings\"", "default");
+    assert_eq!(
+        generated(settings_tree(&bare))[0],
+        "demo\ta\ttype default\tservice\tno\tmove: quota\tdemo/main:Settings"
+    );
+}
+
+#[test]
+fn reasons_keep_pipes_after_each_supported_prefix() {
+    for prefix in ["", "required | no | ", "demo | required | no | "] {
+        let source = format!(
+            "struct Settings {{\n/// setting: {prefix}move: read | write | execute mask\nmode: u32 }}"
+        );
+        assert_eq!(
+            generated(settings_tree(&source)),
+            [
+                "demo\tmode\trequired\tservice\tno\tmove: read | write | execute mask\tdemo/main:Settings"
+            ]
+        );
+    }
+}

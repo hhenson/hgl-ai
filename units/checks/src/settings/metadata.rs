@@ -8,7 +8,7 @@ pub(super) type Key = (String, String);
 
 #[derive(Default)]
 pub(super) struct Discovered {
-    pub fields: BTreeMap<Key, Setting>,
+    pub fields: BTreeMap<Key, Vec<Setting>>,
     pub notes: BTreeMap<Key, String>,
 }
 
@@ -38,15 +38,8 @@ impl Discovered {
     pub fn add(&mut self, reader: &str, name: String, setting: Setting) {
         self.fields
             .entry((reader.into(), name))
-            .and_modify(|old| {
-                if old.note.is_none() {
-                    old.note.clone_from(&setting.note);
-                }
-                if old.default != setting.default {
-                    old.default = "varies".into();
-                }
-            })
-            .or_insert(setting);
+            .or_default()
+            .push(setting);
     }
 }
 
@@ -101,12 +94,22 @@ impl Setting {
 
     pub fn row(&self, reader: &str, name: &str, note: &str) -> String {
         let owner = reader.split_once('/').unwrap().0;
-        let parts: Vec<_> = note.split('|').map(str::trim).collect();
-        let (unit, default, live, reason) = match parts.as_slice() {
-            [reason] => (owner, "-", "-", *reason),
-            [default, live, reason] => (owner, *default, *live, *reason),
-            [unit, default, live, reason] => (*unit, *default, *live, *reason),
-            _ => (owner, "-", "-", ""),
+        // Only the optional prefix is delimited. The explanation is free text.
+        let mut parts = note.splitn(3, '|').map(str::trim);
+        let (unit, default, live, reason) = if super::valid_reason(note) {
+            (owner, "-", "-", note)
+        } else if let (Some(first), Some(second), Some(rest)) =
+            (parts.next(), parts.next(), parts.next())
+        {
+            if super::valid_reason(rest) {
+                (owner, first, second, rest)
+            } else if let Some((live, reason)) = rest.split_once('|') {
+                (first, second, live.trim(), reason.trim())
+            } else {
+                (owner, first, second, rest)
+            }
+        } else {
+            (owner, "-", "-", "")
         };
         let default = if default == "-" {
             &self.default

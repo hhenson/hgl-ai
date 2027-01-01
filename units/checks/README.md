@@ -201,11 +201,13 @@ struct Figures {
 Use the same doc line on a constant, enum for its tag, or variant for its
 content key. A reason alone uses the inferred values. Serde fields start
 as `required` or `none` for options. Serde defaults use the named function,
-a known type default or `type default`. Fields start with live status `no`.
+a known type default or `type default`. Field defaults take precedence over
+the container's default function. Fields start with live status `no`.
 Named descriptors and `Every` and `Count` constructors use `file` and their
 default argument where available. Supply runtime fallbacks and refresh
 behavior as `default | live | reason`. Use `-` to retain an inferred value.
-For a shared kit reader, optionally prepend `unit |`.
+For a shared kit reader, optionally prepend `unit |`. A reason can contain
+pipes, as in `move: read | write mask`.
 
 For calls or a specific use of a shared declaration, put the reader suffix
 and full setting path in the module documentation. These take precedence
@@ -216,6 +218,10 @@ over declaration notes. For example,
 //! setting get host: required | no | rights: destination
 //! setting Limits backup.max: 9 | file | move: backup limit
 ```
+
+Each platform declaration needs a reason. If only the defaults differ for
+one reader and path, the inventory shows `varies`. For different refresh
+behavior, units or reasons, give a common module note covering all platforms.
 
 The [shared file](settings.tsv), unit `settings.tsv` files and
 `kit/settings.tsv` supply fallback service metadata during migration.
