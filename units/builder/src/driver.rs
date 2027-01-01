@@ -123,6 +123,8 @@ pub struct Options {
     /// A trial: the room in GiB for the repository's Rust seeds. Zero clears their store.
     /// `None`: this build neither takes nor saves one.
     pub rust_seed_gib: Option<u32>,
+    /// What [`crate::lane::Lane::seed_rust`] began for this build.
+    pub rust_seed: Option<std::sync::Arc<crate::exec::RustSeed>>,
     /// What the artifacts of each step may take.
     pub artifact_limit: crate::exec::ArtifactLimit,
     /// How long their copy is tried again after a fault of the host.
@@ -153,7 +155,7 @@ impl Options {
         self.admission.as_ref().is_some_and(|a| a.profiling())
     }
 
-    fn cxx_bypass(&self) -> Option<&'static str> {
+    pub(crate) fn cxx_bypass(&self) -> Option<&'static str> {
         if matches!(self.trigger, Trigger::Nightly | Trigger::ReleaseTag) {
             Some("nightly or release build")
         } else if self
@@ -320,7 +322,7 @@ pub(crate) struct Candidates {
 }
 
 pub(crate) struct RustCandidate {
-    seed: crate::exec::RustSeed,
+    seed: std::sync::Arc<crate::exec::RustSeed>,
     tree: String,
 }
 
@@ -1274,14 +1276,8 @@ fn drive_inner<const WIDTH: usize>(
     };
     let bypass = opts.cxx_bypass();
     let origin = opts.cxx_origin.as_ref();
-    let rust_seed = opts
-        .rust_seed_gib
-        .filter(|_| meta.builder_job && runs_a_step && bypass.is_none() && !cancel.is_cancelled())
-        .and_then(|gib| {
-            let url = origin.and_then(|o| o.url.as_deref());
-            exec.rust_seed(ws, &recipe.repo, url, gib, cancel)
-        });
-    if let Some(note) = rust_seed.as_ref().and_then(|seed| seed.note.as_deref()) {
+    let rust_seed = opts.rust_seed.as_ref();
+    if let Some(note) = rust_seed.and_then(|seed| seed.note.as_deref()) {
         add_slot_reason(&mut s, note);
     }
     let has_cxx_steps = recipe.steps.iter().any(|s| s.cxx_cache.is_some());
@@ -1354,7 +1350,7 @@ fn drive_inner<const WIDTH: usize>(
         && !driven.unreachable
     {
         let pending = RustCandidate {
-            seed,
+            seed: seed.clone(),
             tree: tree.clone(),
         };
         match &mut deferred {

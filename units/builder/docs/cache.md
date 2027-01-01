@@ -93,7 +93,7 @@ A cold, `artifact` or `release` build and a reader of a shared gate take no part
 A script that sets it in its own command still wins.
 Cargo takes the crates of the workspace for other ones with it, so the first build after a switch compiles them all again, and the outputs of before stay until the place goes.
 Third-party packages are not affected.
-It costs disk in each place of a task and in each Cargo group: `build status` says `incremental state N MiB` after each build.
+It costs disk in each place of a task and in each Cargo group: `build status` says `incremental state N MiB` after each build of a local lane. A builder with a remote executor does not measure it: look there with `du`.
 For this unit's own tests, with debug information, the state took 976 MiB beside 1,157 MiB of other output.
 
 **`rust_seed_gib`** is the room for the repository's seeds; 0 clears their store at the next build.
@@ -102,10 +102,12 @@ The first build of a place takes the newest one whose tree is on `main`, by the 
 The store is `<work_root>/.builder/rust-store-<digest>`, and no step can read it.
 
 - **The whole folder, not Cargo's output alone.** The output of a build script can name files elsewhere in it, such as a native cache, and a crate that Cargo takes for built would not make them again. `cargo-home`, `ccache`, unpacked sources, cold builds and the state of incremental compiling stay out.
-- **Source times.** A new checkout has new times, for which Cargo compiles every crate of the workspace again. So each tracked file with the same blob and mode, and each directory with the same tracked names, gets the time that it had in the saved build. One that a step wrote there does not, and counts as changed. With a Git that cannot list submodules, nor do their files.
+- **Source times.** A new checkout has new times, for which Cargo compiles every crate of the workspace again. So each tracked file with the same blob and mode, and each directory with the same tracked names, gets the time that it had in the saved build. Every other one gets the time of now, also in a checkout that is used again, so nothing that differs is older than the seed's output. One that a step wrote in the saved build counts as changed. A changed symbolic link, a tracked name that is not UTF-8 or a Git that cannot list the submodules declines the seed. The times change before a gate lends its checkout to another build.
 - **Copy-on-write only.** A file system that does not clone files keeps no seed, and the status says so: `Rust seed not saved`. ZFS needs `zfs_bclone_enabled=1`, and XFS `reflink=1`. ext4 has no clones.
 - **Linux with private mounts only.** Cargo's fingerprints hold paths, which are the same in each job only there.
-- **Room.** The sizes of the files count, which is more than the clones take. A seed pins the blocks that its task has written over or removed. The oldest candidate goes first, so leave room for the seed and for the candidates that wait to land.
+- **Fresh folders only.** A build folder that holds anything of an earlier build takes no seed. One that cannot be moved in whole is taken out again.
+- **Same roots only.** A seed is for the builder root and generation that made it, as a warm place is.
+- **Room.** The sizes of the files, 4 KiB at least for each file, directory and link, and the list of sources count, which is more than the clones take. A seed pins the blocks that its task has written over or removed. The oldest candidate goes first and the seed of `main` last, so leave room for the seed and for the candidates that wait to land.
 - **Trust.** A seeded build trusts what a warm place trusts: the outputs of an earlier build, and Cargo's look at times.
 
 The trials do not add up: a seed has the output of the mode of its build. After `cargo_incremental` is switched, seeds of before save the third-party packages alone.

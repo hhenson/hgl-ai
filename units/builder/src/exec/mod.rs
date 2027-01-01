@@ -1001,7 +1001,8 @@ pub trait Executor: Send + Sync {
     ) -> Option<CxxStore> {
         None
     }
-    /// The trial of a seed for Rust output. Only a native builder lane has it.
+    /// The trial of a seed for Rust output. Only a native builder lane has it. It changes the
+    /// times of the sources. An error: the build folder is not fit for a build.
     fn rust_seed(
         &self,
         _ws: &Workspace,
@@ -1009,8 +1010,8 @@ pub trait Executor: Send + Sync {
         _url: Option<&str>,
         _gib: u32,
         _cancel: &Cancel,
-    ) -> Option<RustSeed> {
-        None
+    ) -> Result<Option<RustSeed>, HostError> {
+        Ok(None)
     }
     /// The bytes that incremental compiling keeps for this build, where they can be seen.
     fn incremental_bytes(&self, _ws: &Workspace) -> Option<u64> {

@@ -1,6 +1,24 @@
 use super::*;
 
 impl Lane {
+    /// Begin the trial of a Rust seed. It changes the times of the sources, so it comes before
+    /// [`Lane::share_gate`] lets another build read them.
+    pub(crate) fn seed_rust(&self, job: &mut Prepared, cancel: &Cancel) -> Result<()> {
+        let Some(gib) = job.opts.rust_seed_gib else {
+            return Ok(());
+        };
+        if cancel.is_cancelled() || job.opts.cxx_bypass().is_some() {
+            return Ok(());
+        }
+        let url = job.opts.cxx_origin.as_ref().and_then(|o| o.url.as_deref());
+        let seed = self
+            .exec
+            .rust_seed(&job.ws, &job.recipe.repo, url, gib, cancel)
+            .map_err(|e| anyhow::anyhow!(e.into_reason()))?;
+        job.opts.rust_seed = seed.map(Arc::new);
+        Ok(())
+    }
+
     pub fn execute_job(
         &self,
         job: &Prepared,

@@ -1,11 +1,13 @@
 //! A trial (hgl-ai#8244): the first build of a task's place starts from the build folder of
 //! the last passing main. A build takes a clone and owns it, so no step reads the store.
 use std::collections::BTreeMap;
-use std::ffi::CStr;
+use std::ffi::{CStr, OsStr};
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt as _;
 use std::time::{Instant, SystemTime};
 
 use super::*;
-use crate::exec::Executor as _;
+use crate::exec::{BuildRoots, Executor as _};
 
 /// The sources as the saved build had them, beside its `cache`.
 const SOURCES: &str = "sources";
@@ -22,6 +24,14 @@ pub struct RustSeed {
     store: CxxStore,
     sources: BTreeMap<String, Source>,
     pub(crate) note: Option<String>,
+}
+
+impl std::fmt::Debug for RustSeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RustSeed")
+            .field("note", &self.note)
+            .finish()
+    }
 }
 
 /// A tracked file, or a directory of them. `id` is Git's mode and blob, or the digest of a
@@ -65,7 +75,8 @@ fn share(from: &File, to: &File) -> io::Result<()> {
 
 impl Local {
     /// Begin a build with this trial: `gib` is the room of the repository's store, and zero
-    /// clears it. `None` where the build takes no part.
+    /// clears it. `None` where the build takes no part. No other build may read the sources
+    /// yet, as their times change here. An error: a part of a seed is left in the folder.
     pub(in crate::exec::local) fn begin_rust_seed(
         &self,
         ws: &Workspace,
@@ -73,35 +84,38 @@ impl Local {
         url: Option<&str>,
         gib: u32,
         cancel: &Cancel,
-    ) -> Option<RustSeed> {
-        // Another build can read the sources of a shared checkout, whose times change here.
-        let job = Path::new(ws.job.as_deref()?);
-        if Path::new(&ws.build) != job.join("build") {
-            return None;
+    ) -> io::Result<Option<RustSeed>> {
+        // A reader of a shared checkout has its own folder, and never changes the sources.
+        let Some(job) = ws.job.as_deref().map(Path::new) else {
+            return Ok(None);
+        };
+        let build = Path::new(&ws.build);
+        if build != job.join("build") {
+            return Ok(None);
         }
-        let work = tree::work_root(Path::new(&ws.src))?;
-        let store = CxxStore::for_rust(&work, repo, u64::from(gib) << 30);
+        let Some(work) = tree::work_root(Path::new(&ws.src)) else {
+            return Ok(None);
+        };
+        let roots = self.build_roots();
+        let store = CxxStore::for_rust(&work, repo, roots.as_ref(), u64::from(gib) << 30);
         if gib == 0 {
             if let Err(error) = store.clear() {
                 tracing::warn!(%error, repo, "did not clear the store of Rust seeds");
             }
-            return None;
+            return Ok(None);
         }
         let mut seed = RustSeed {
             store,
             sources: BTreeMap::new(),
             note: None,
         };
-        let first = !OUTPUTS
-            .iter()
-            .any(|name| Path::new(&ws.build).join(name).symlink_metadata().is_ok());
+        let first = is_fresh(build)?;
         let begun = (|| {
             if !self.private_mounts(ws)? {
                 // Cargo's fingerprints hold the paths of the packages.
                 return Err(io::Error::other("this host has no private job mounts"));
             }
             let mut sources = self.tracked_sources(ws)?;
-            let src = Path::new(&ws.src);
             let mut note = None;
             if first {
                 let url = url.ok_or_else(|| io::Error::other("no Git URL of the repository"))?;
@@ -110,17 +124,20 @@ impl Local {
                     None => "no Rust seed: none of a landed main yet".into(),
                 });
             }
-            measure(src, &mut sources);
+            measure(Path::new(&ws.src), &mut sources);
             Ok((sources, note))
         })();
         match begun {
             Ok((sources, note)) => (seed.sources, seed.note) = (sources, note),
             Err(error) => {
+                if first && !is_fresh(build)? {
+                    return Err(error);
+                }
                 tracing::warn!(%error, repo, "building without a Rust seed");
                 seed.note = Some(format!("no Rust seed: {error}"));
             }
         }
-        Some(seed)
+        Ok(Some(seed))
     }
 
     #[cfg(target_os = "linux")]
@@ -135,17 +152,25 @@ impl Local {
 
     /// The index of the checkout, before a step can change it.
     fn tracked_sources(&self, ws: &Workspace) -> io::Result<BTreeMap<String, Source>> {
-        let list = |args: &[&str]| self.git(&ws.src, args).ok().filter(|out| out.ok);
-        // An older Git lists no submodules this way. Their files then count as changed.
-        let out = list(&["ls-files", "--stage", "-z", "--recurse-submodules"])
-            .or_else(|| list(&["ls-files", "--stage", "-z"]))
-            .ok_or_else(|| io::Error::other("Git did not list the checkout"))?;
-        Ok(listed(&out.stdout))
+        // Without the submodules an old file of one would pass for an unchanged one.
+        let args = ["ls-files", "--stage", "-z", "--recurse-submodules"];
+        let out = self.git(&ws.src, &args).ok().filter(|out| out.ok);
+        let out = out.ok_or_else(|| io::Error::other("Git did not list the checkout"))?;
+        let sources = listed(&out.stdout)?;
+        for (path, _) in sources.iter().filter(|(_, s)| s.id.starts_with("160000 ")) {
+            if fs::read_dir(Path::new(&ws.src).join(path))?
+                .next()
+                .is_some()
+            {
+                return Err(io::Error::other(format!("Git did not list {path}")));
+            }
+        }
+        Ok(sources)
     }
 }
 
 /// The files of `git ls-files --stage -z` and the directories that hold them.
-fn listed(text: &str) -> BTreeMap<String, Source> {
+fn listed(text: &str) -> io::Result<BTreeMap<String, Source>> {
     let source = |id| Source {
         id,
         size: 0,
@@ -157,9 +182,9 @@ fn listed(text: &str) -> BTreeMap<String, Source> {
         let Some((id, path)) = row.split_once('\t') else {
             continue;
         };
-        // A name that is not UTF-8 came changed.
+        // A name that is not UTF-8 came changed, so its file cannot be found.
         if path.contains('\u{fffd}') {
-            continue;
+            return Err(io::Error::other("a tracked name is not UTF-8"));
         }
         all.insert(path.to_owned(), source(id.to_owned()));
         let mut below = path;
@@ -177,7 +202,13 @@ fn listed(text: &str) -> BTreeMap<String, Source> {
         let id = hex::encode(Sha256::digest(names.join("\0")));
         all.insert(dir.to_owned(), source(id));
     }
-    all
+    Ok(all)
+}
+
+/// Whether nothing of a build is in the folder yet.
+fn is_fresh(build: &Path) -> io::Result<bool> {
+    let entries = at::list(&at::open_pinned(build)?)?;
+    Ok(entries.iter().all(|(name, _)| left_out(name)))
 }
 
 /// Note the size and the time of each source. One that cannot be read is left out.
@@ -199,9 +230,10 @@ fn stat(src: &Path, path: &str) -> Option<(u64, SystemTime)> {
 }
 
 impl Seed {
-    /// Clone this seed into the empty build folder, and give each source that is the same as
-    /// then the time that it had then: Cargo and Ninja compare times. The answer says what
-    /// was taken.
+    /// Clone this seed into the fresh build folder. Each source that is the same as then gets
+    /// the time that it had then, and each other one the time of now: Cargo and Ninja compare
+    /// times, and a checkout that is used again can hold an old change. The answer says what
+    /// was taken. After an error the folder is as it was, or not fresh.
     fn fill(
         &self,
         ws: &Workspace,
@@ -213,42 +245,43 @@ impl Seed {
         let entry = self.path.parent().unwrap_or(&self.path);
         let saved = io::BufReader::new(File::open(entry.join(SOURCES))?.take(INDEX_LIMIT));
         let saved: BTreeMap<String, Source> = serde_json::from_reader(saved)?;
+        let (same, changed): (Vec<_>, Vec<_>) = sources
+            .iter()
+            .partition(|(path, now)| saved.get(*path).is_some_and(|then| then.id == now.id));
+        // Cargo looks at the time of the file that a link leads to.
+        if let Some((path, _)) = changed.iter().find(|(_, s)| s.id.starts_with("120000 ")) {
+            return Err(io::Error::other(format!("the link {path} changed")));
+        }
         let build = Path::new(&ws.build);
         let incoming = build.join(INCOMING);
-        let mut moved = Vec::new();
-        let filled = (|| {
-            fs::create_dir(&incoming)?;
-            let mut tree = CloneTree::new(copy, u64::MAX, cancel);
-            tree.clone_into(&File::open(&self.path)?, &File::open(&incoming)?, 0)?;
-            for from in fs::read_dir(&incoming)? {
-                let from = from?;
-                let to = build.join(from.file_name());
-                if to.symlink_metadata().is_err() {
-                    fs::rename(from.path(), &to)?;
-                    moved.push(to);
-                }
-            }
-            Ok::<_, io::Error>(tree.bytes)
-        })();
-        // A part of a seed is no folder of a passing build.
-        if filled.is_err() {
-            for path in &moved {
-                discard(path)?;
-            }
-        }
         if incoming.symlink_metadata().is_ok() {
             discard(&incoming)?;
         }
-        let bytes = filled?;
-        let src = Path::new(&ws.src);
-        let mut same = 0;
-        for (path, now) in sources {
-            if let Some(then) = saved.get(path).filter(|then| then.id == now.id)
-                && set_modified(&src.join(path), then.modified).is_ok()
-            {
-                same += 1;
+        let filled = (|| {
+            fs::create_dir(&incoming)?;
+            let from = at::open_pinned(&self.path)?;
+            let to = File::from(at::open_pinned(&incoming)?);
+            let mut tree = CloneTree::new(copy, u64::MAX, cancel);
+            tree.clone_into(&from, &to, 0)?;
+            let src = Path::new(&ws.src);
+            let now = SystemTime::now();
+            for (path, _) in &changed {
+                set_modified(&src.join(path), now)?;
             }
+            install(ws, &incoming)?;
+            Ok::<_, io::Error>(tree.bytes)
+        })();
+        if let Err(error) = discard(&incoming) {
+            tracing::warn!(%error, "did not clear the way of a Rust seed");
         }
+        let bytes = filled?;
+        // One that keeps its time is compiled again, and no more.
+        let same = same
+            .iter()
+            .filter(|(path, _)| {
+                set_modified(&Path::new(&ws.src).join(path), saved[*path].modified).is_ok()
+            })
+            .count();
         let note = format!(
             "Rust seed of main {}: {} MiB, {same} of {} sources the same, {} ms",
             &self.commit[..12],
@@ -261,23 +294,68 @@ impl Seed {
     }
 }
 
-/// The time of a symbolic link stays: nothing opens one here.
+/// Move what is in `incoming` into the build folder, all of it or nothing.
+fn install(ws: &Workspace, incoming: &Path) -> io::Result<()> {
+    let build = Path::new(&ws.build);
+    let names: Vec<_> = at::list(&at::open_pinned(incoming)?)?
+        .into_iter()
+        .map(|(name, _)| OsStr::from_bytes(name.to_bytes()).to_owned())
+        .collect();
+    let here = at::open_pinned(build)?;
+    if let Some(name) = names.iter().find(|name| at::exists(&here, Path::new(name))) {
+        return Err(io::Error::other(format!(
+            "the build folder has {} already",
+            name.display()
+        )));
+    }
+    // A builder that ends in between leaves a folder that the next build takes for stale.
+    if let Some(job) = &ws.job {
+        BuildRoots::forget(Path::new(job))?;
+    }
+    for (moved, name) in names.iter().enumerate() {
+        if let Err(error) = fs::rename(incoming.join(name), build.join(name)) {
+            for name in &names[..moved] {
+                if let Err(error) = discard(&build.join(name)) {
+                    tracing::warn!(%error, "a part of a Rust seed stays");
+                }
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// Of the entry itself: no link is followed.
 fn set_modified(path: &Path, modified: SystemTime) -> io::Result<()> {
-    File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?
-        .set_modified(modified)
+    use rustix::fs::{CWD, Timespec, Timestamps, UTIME_OMIT, utimensat};
+    let since = modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    let times = Timestamps {
+        last_access: Timespec {
+            tv_sec: 0,
+            tv_nsec: UTIME_OMIT,
+        },
+        last_modification: Timespec {
+            tv_sec: since.as_secs() as _,
+            tv_nsec: since.subsec_nanos() as _,
+        },
+    };
+    Ok(utimensat(CWD, path, &times, AtFlags::SYMLINK_NOFOLLOW)?)
 }
 
 impl CxxStore {
-    /// Each repository has its own store, as each has its own room.
-    fn for_rust(work: &Path, repo: &str, limit: u64) -> Self {
+    /// Each repository has its own store, as each has its own room. An output can name the
+    /// builder's own directories, so a seed is only for the same ones.
+    fn for_rust(work: &Path, repo: &str, roots: Option<&BuildRoots>, limit: u64) -> Self {
         let name = hex::encode(&Sha256::digest(repo)[..8]);
         Self {
             root: work.join(".builder").join(format!("rust-store-{name}")),
             beside: true,
-            repo: repo.into(),
+            repo: match roots {
+                Some(roots) => format!("{repo} {} {}", roots.root, roots.generation),
+                None => repo.into(),
+            },
             limit,
             seed: None,
         }
@@ -297,7 +375,7 @@ impl RustSeed {
     /// Save a clone of the passing build's folder as a candidate. `Some` says why there is
     /// none. The steps of the build have ended.
     pub(crate) fn publish(
-        self,
+        &self,
         ws: &Workspace,
         tree: &str,
         cancel: &Cancel,
@@ -306,7 +384,7 @@ impl RustSeed {
     }
 
     fn publish_with(
-        mut self,
+        &self,
         ws: &Workspace,
         tree: &str,
         copy: CloneFile,
@@ -319,11 +397,25 @@ impl RustSeed {
         let started = Instant::now();
         let src = Path::new(&ws.src);
         // One that a step wrote has another time, and counts as changed for the next build.
-        self.sources
-            .retain(|path, was| stat(src, path) == Some((was.size, was.modified)));
+        let sources: BTreeMap<_, _> = self
+            .sources
+            .iter()
+            .filter(|(path, was)| stat(src, path) == Some((was.size, was.modified)))
+            .collect();
+        let sources = serde_json::to_vec(&sources)?;
+        if sources.len() as u64 > INDEX_LIMIT {
+            return Err(io::Error::other("too many sources"));
+        }
         let store = &self.store;
-        let (path, id, _held) = {
-            let index = store.index()?;
+        let (path, id, held) = {
+            let mut index = store.index()?;
+            if index.records.iter().any(|r| r.repo != store.repo) {
+                // Of roots that are gone. The next look removes what no build reads.
+                index.records.retain(|r| r.repo == store.repo);
+                store.save(&mut index.records)?;
+                drop(index);
+                index = store.index()?;
+            }
             if index.records.iter().any(|r| r.tree == tree) {
                 return Ok(None);
             }
@@ -341,26 +433,28 @@ impl RustSeed {
             let cache = path.join("cache");
             fs::create_dir(&cache)?;
             let mut clone = CloneTree::new(copy, store.limit, cancel);
-            clone.clone_into(&File::open(&ws.build)?, &File::open(&cache)?, 0)?;
-            let sources = serde_json::to_vec(&self.sources)?;
-            if sources.len() as u64 > INDEX_LIMIT {
-                return Err(io::Error::other("too many sources"));
-            }
-            fs::write(path.join(SOURCES), sources)?;
+            clone.charge(sources.len() as u64)?;
+            let to = File::from(at::open_pinned(&cache)?);
+            clone.clone_into(&at::open_pinned(Path::new(&ws.build))?, &to, 0)?;
+            fs::write(path.join(SOURCES), &sources)?;
             fs::set_permissions(&cache, fs::Permissions::from_mode(0o500))?;
             let mut index = store.index()?;
             index.records.push(Record {
                 id: id.clone(),
                 repo: store.repo.clone(),
                 tree: tree.into(),
-                bytes: clone.bytes.max(1),
+                bytes: clone.bytes,
                 main: None,
             });
+            // The lock of the store protects it now. With the hold, a store with room for one
+            // would give up the seed of main for a candidate that may never land.
+            drop(held);
             store.save(&mut index.records)?;
-            Ok(clone.bytes)
+            let kept = index.records.iter().any(|r| r.id == id);
+            Ok((clone.bytes, kept))
         })();
         match saved {
-            Ok(bytes) => {
+            Ok((bytes, true)) => {
                 tracing::info!(
                     repo = %store.repo,
                     %tree,
@@ -370,6 +464,7 @@ impl RustSeed {
                 );
                 Ok(None)
             }
+            Ok((_, false)) => Ok(Some("no room beside the seed of main")),
             Err(error) => {
                 discard_unindexed(&path);
                 Err(error)
@@ -378,13 +473,16 @@ impl RustSeed {
     }
 }
 
+const ENTRY: u64 = 4096;
+
 struct CloneTree<'a> {
     copy: CloneFile,
     limit: u64,
-    /// The sizes of the files, which is more than their clones take.
+    /// The sizes of the files, which is more than their clones take, and [`ENTRY`] at least
+    /// for everything that has an inode.
     bytes: u64,
-    /// The files with more than one name, by inode, so that they count once.
-    linked: HashSet<u64>,
+    /// The files with more than one name, so that their blocks count once.
+    linked: HashSet<(u64, u64)>,
     cancel: &'a Cancel,
 }
 
@@ -399,51 +497,48 @@ impl<'a> CloneTree<'a> {
         }
     }
 
-    /// Steps wrote `from`. Walk it by descriptor, follow no link and open no special file.
-    /// The modes and times stay, as Cargo and Ninja compare them.
-    fn clone_into(&mut self, from: &File, to: &File, depth: usize) -> io::Result<()> {
+    fn charge(&mut self, bytes: u64) -> io::Result<()> {
+        self.bytes = self.bytes.saturating_add(bytes.max(ENTRY));
+        if self.bytes > self.limit {
+            return Err(io::Error::other(format!(
+                "the build folder exceeds the room of {} GiB",
+                self.limit >> 30
+            )));
+        }
+        Ok(())
+    }
+
+    /// Steps wrote `from`, so it is walked by descriptor and no link is followed. The modes
+    /// and times stay, as Cargo and Ninja compare them.
+    fn clone_into(&mut self, from: &OwnedFd, to: &File, depth: usize) -> io::Result<()> {
         if depth > DEPTH {
             return Err(io::Error::other("the build folder is too deep"));
         }
         let profile = is_profile(from);
-        for entry in Dir::read_from(from)? {
+        for (name, kind) in at::list(from)? {
             if self.cancel.is_cancelled() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            let entry = entry?;
-            let name = entry.file_name();
-            if name == c"." || name == c".." || (depth == 0 && left_out(name)) {
-                continue;
-            }
+            let name = name.as_c_str();
             // The state of incremental compiling would be most of the store.
-            if profile && name == c"incremental" {
+            if (depth == 0 && left_out(name)) || (profile && name == c"incremental") {
                 continue;
             }
-            let stat = statat(from, name, AtFlags::SYMLINK_NOFOLLOW)?;
-            let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-            match FileType::from_raw_mode(stat.st_mode) {
+            match kind {
                 FileType::Directory => {
-                    let child = openat(from, name, flags | OFlags::DIRECTORY, Mode::empty())?;
-                    let child = File::from(child);
+                    self.charge(0)?;
+                    let child = at::open_dir(from, plain(name))?;
                     let output = new_directory(to, name)?;
                     self.clone_into(&child, &output, depth + 1)?;
-                    finish(&child.metadata()?, &output)?;
+                    finish(&File::from(child).metadata()?, &output)?;
                 }
                 FileType::RegularFile => {
-                    let file = File::from(openat(from, name, flags, Mode::empty())?);
+                    let file = at::open_file(from, name).ok_or_else(|| {
+                        io::Error::other(format!("cannot read {}", plain(name).display()))
+                    })?;
                     let meta = file.metadata()?;
-                    if !meta.is_file() {
-                        return Err(io::Error::other("a file changed during the clone"));
-                    }
-                    if meta.nlink() == 1 || self.linked.insert(meta.ino()) {
-                        self.bytes = self.bytes.saturating_add(meta.len().max(4096));
-                    }
-                    if self.bytes > self.limit {
-                        return Err(io::Error::other(format!(
-                            "the build folder exceeds the room of {} GiB",
-                            self.limit >> 30
-                        )));
-                    }
+                    let again = meta.nlink() > 1 && !self.linked.insert((meta.dev(), meta.ino()));
+                    self.charge(if again { 0 } else { meta.len() })?;
                     let new = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
                     let output = File::from(openat(to, name, new, Mode::RUSR | Mode::WUSR)?);
                     if meta.len() > 0 {
@@ -452,6 +547,7 @@ impl<'a> CloneTree<'a> {
                     finish(&meta, &output)?;
                 }
                 FileType::Symlink => {
+                    self.charge(0)?;
                     let target = rustix::fs::readlinkat(from, name, Vec::new())?;
                     rustix::fs::symlinkat(&target, to, name)?;
                 }
@@ -463,6 +559,10 @@ impl<'a> CloneTree<'a> {
     }
 }
 
+fn plain(name: &CStr) -> &Path {
+    Path::new(OsStr::from_bytes(name.to_bytes()))
+}
+
 fn left_out(name: &CStr) -> bool {
     // A cold build of the task has its folder here, by its ID.
     name.to_str().is_ok_and(|name| {
@@ -471,10 +571,10 @@ fn left_out(name: &CStr) -> bool {
 }
 
 /// Whether Cargo keeps the output of one profile here, by its lock.
-fn is_profile(dir: &File) -> bool {
-    [c".cargo-lock", c".cargo-build-lock"]
+fn is_profile(dir: &OwnedFd) -> bool {
+    [".cargo-lock", ".cargo-build-lock"]
         .iter()
-        .any(|lock| statat(dir, *lock, AtFlags::SYMLINK_NOFOLLOW).is_ok())
+        .any(|lock| at::exists(dir, Path::new(lock)))
 }
 
 fn finish(from: &fs::Metadata, to: &File) -> io::Result<()> {
@@ -483,34 +583,68 @@ fn finish(from: &fs::Metadata, to: &File) -> io::Result<()> {
 }
 
 /// What the state of incremental compiling takes on disk in the Cargo outputs of `build`.
-pub(in crate::exec::local) fn incremental_bytes(build: &Path) -> u64 {
-    fn walk(dir: &Path, counts: bool, depth: usize) -> u64 {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return 0;
-        };
-        let profile = !counts && File::open(dir).is_ok_and(|dir| is_profile(&dir));
+/// Steps wrote them: no link is followed, and a file with more names counts once.
+pub(in crate::exec::local) fn incremental_bytes(build: &Path) -> io::Result<u64> {
+    incremental_sum(build, |stat| stat.st_blocks as u64 * 512)
+}
+
+fn incremental_sum(build: &Path, size: fn(&rustix::fs::Stat) -> u64) -> io::Result<u64> {
+    fn walk(
+        dir: &OwnedFd,
+        size: fn(&rustix::fs::Stat) -> u64,
+        counts: bool,
+        depth: usize,
+        seen: &mut HashSet<(u64, u64)>,
+    ) -> io::Result<u64> {
+        if depth > DEPTH {
+            return Err(io::Error::other("the build folder is too deep"));
+        }
+        let profile = !counts && is_profile(dir);
         let mut bytes = 0;
-        for entry in entries.flatten() {
-            // Of the entry itself: no link is followed.
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            let state = counts || (profile && entry.file_name() == "incremental");
+        for (name, kind) in at::list(dir)? {
+            let name = name.as_c_str();
+            let state = counts || (profile && name == c"incremental");
             if state {
-                bytes += meta.blocks() * 512;
+                let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                if stat.st_nlink == 1
+                    || kind == FileType::Directory
+                    || seen.insert((stat.st_dev as u64, stat.st_ino as u64))
+                {
+                    bytes += size(&stat);
+                }
             }
             // `groups/NAME/intermediates/TRIPLE/PROFILE` is the deepest profile.
             let below = state || (!profile && depth < 5);
-            if meta.is_dir() && below && depth < DEPTH {
-                bytes += walk(&entry.path(), state, depth + 1);
+            if kind == FileType::Directory && below {
+                bytes += walk(
+                    &at::open_dir(dir, plain(name))?,
+                    size,
+                    state,
+                    depth + 1,
+                    seen,
+                )?;
             }
         }
-        bytes
+        Ok(bytes)
     }
-    OUTPUTS
-        .iter()
-        .map(|name| walk(&build.join(name), false, 1))
-        .sum()
+    let build = at::open_pinned(build)?;
+    let mut seen = HashSet::new();
+    let mut bytes = 0;
+    for (name, kind) in at::list(&build)? {
+        let output = OUTPUTS
+            .iter()
+            .any(|output| name.to_bytes() == output.as_bytes());
+        if output && kind == FileType::Directory {
+            bytes += walk(
+                &at::open_dir(&build, plain(&name))?,
+                size,
+                false,
+                1,
+                &mut seen,
+            )?;
+        }
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]

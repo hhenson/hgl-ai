@@ -28,11 +28,34 @@ fn index(rows: &[(&str, &str)]) -> BTreeMap<String, Source> {
         .iter()
         .map(|(path, blob)| format!("100644 {blob} 0\t{path}\0"))
         .collect();
-    listed(&text)
+    listed(&text).unwrap()
+}
+
+fn roots(generation: u64) -> BuildRoots {
+    BuildRoots {
+        root: "root".into(),
+        generation,
+    }
 }
 
 fn store(work: &Path) -> CxxStore {
-    CxxStore::for_rust(work, "demo", 1 << 30)
+    CxxStore::for_rust(work, "demo", Some(&roots(1)), 1 << 30)
+}
+
+/// A task's place whose build saved `tree`, with one source and one output.
+fn saved(work: &Path, tree: &str) -> Workspace {
+    let ws = tree_workspace(work, "demo#1");
+    write(&Path::new(&ws.src).join("a.rs"), "a", at(1_000));
+    write(&Path::new(&ws.build).join("target/one"), "1", at(2_000));
+    let seed = begun(work, &ws, &[("a.rs", "1")]);
+    let cancel = Cancel::default();
+    assert_eq!(seed.publish_with(&ws, tree, copy, &cancel).unwrap(), None);
+    ws
+}
+
+fn landed(work: &Path, tree: &str) -> Option<Seed> {
+    let history = format!("{} {tree}", "b".repeat(40));
+    store(work).select(&history).unwrap()
 }
 
 /// A build's hold on the trial, with the sources as they are now.
@@ -148,8 +171,145 @@ fn a_first_build_begins_with_the_folder_and_the_source_times_of_main() {
 
     // Cargo takes only what is the same as then for older than its output.
     assert_eq!(modified(&src.join("a/same.rs")), at(1_000));
-    assert_eq!(modified(&src.join("a/changed.rs")), at(9_000));
-    assert_eq!(modified(&src.join("b/written.rs")), at(9_000));
+    for name in ["a/changed.rs", "b/written.rs"] {
+        assert!(modified(&src.join(name)) > at(9_000), "{name}");
+    }
+}
+
+/// hgl-ai#8279: a task's checkout from before the seed had a change older than the output of
+/// main, so Cargo took main's program for the task's.
+#[test]
+fn an_old_change_in_a_checkout_that_is_used_again_is_newer_than_the_seed() {
+    let disk = tempfile::tempdir().unwrap();
+    let work = disk.path().canonicalize().unwrap();
+    let tree = "a".repeat(40);
+    saved(&work, &tree);
+    let seed = landed(&work, &tree).unwrap();
+    // Its cold build is there. The place was reset and has no other output.
+    let ws = tree_workspace(&work, "demo#2");
+    let (src, build) = (Path::new(&ws.src), Path::new(&ws.build));
+    write(&build.join(ID).join("target/one"), "cold", at(500));
+    write(&src.join("a.rs"), "changed", at(500));
+    write(&src.join("sub/new.rs"), "new", at(500));
+    for dir in ["", "sub"] {
+        set_modified(&src.join(dir), at(500)).unwrap();
+    }
+    assert!(is_fresh(build).unwrap());
+    let sources = index(&[("a.rs", "2"), ("sub/new.rs", "3")]);
+    seed.fill(&ws, &sources, copy, &Cancel::default()).unwrap();
+    let output = modified(&build.join("target/one"));
+    assert_eq!(output, at(2_000));
+    for path in ["", "a.rs", "sub", "sub/new.rs"] {
+        assert!(modified(&src.join(path)) > output, "{path}");
+    }
+
+    // Cargo asks for the time of what a link leads to.
+    let linked = listed("120000 9 0\ta.rs\0").unwrap();
+    let other = tree_workspace(&work, "demo#3");
+    let error = seed.fill(&other, &linked, copy, &Cancel::default());
+    assert_eq!(error.unwrap_err().to_string(), "the link a.rs changed");
+    assert!(listed("100644 1 0\tb\u{fffd}\0").is_err());
+}
+
+#[test]
+fn a_seed_goes_into_a_fresh_folder_whole_or_not_at_all() {
+    let disk = tempfile::tempdir().unwrap();
+    let work = disk.path().canonicalize().unwrap();
+    let ws = tree_workspace(&work, "demo#1");
+    let (build, job) = (Path::new(&ws.build), ws.job.as_ref().unwrap());
+    let roots = || BuildRoots::read(Path::new(job)).unwrap();
+    self::roots(1).record(Path::new(job)).unwrap();
+    assert!(is_fresh(build).unwrap());
+    let incoming = build.join(INCOMING);
+    for name in ["native-cache/lib.a", "target/one", "zone/two"] {
+        write(&incoming.join(name), "main", at(1));
+    }
+    // A step that runs no Cargo left this.
+    fs::create_dir(build.join("native-cache")).unwrap();
+    assert!(!is_fresh(build).unwrap());
+    let error = install(&ws, &incoming).unwrap_err();
+    assert!(error.to_string().contains("native-cache"), "{error}");
+    assert_eq!(names(build), [INCOMING, "ccache", "native-cache"]);
+    assert_eq!(names(&incoming), ["native-cache", "target", "zone"]);
+    assert_eq!(roots(), Some(self::roots(1)));
+
+    // SAFETY: geteuid has no preconditions.
+    if cfg!(target_os = "linux") && unsafe { libc::geteuid() } != 0 {
+        // Linux moves a directory to another one only with the right to write it.
+        fs::remove_dir(build.join("native-cache")).unwrap();
+        let zone = incoming.join("zone");
+        fs::set_permissions(&zone, fs::Permissions::from_mode(0o500)).unwrap();
+        install(&ws, &incoming).unwrap_err();
+        assert_eq!(names(build), [INCOMING, "ccache"]);
+        assert!(is_fresh(build).unwrap());
+        // If the builder had ended in between, the next build would clear the folder.
+        assert_eq!(roots(), None);
+        fs::set_permissions(&zone, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+#[test]
+fn a_seed_of_other_builder_roots_is_not_taken_and_goes() {
+    let disk = tempfile::tempdir().unwrap();
+    let work = disk.path().canonicalize().unwrap();
+    let tree = "a".repeat(40);
+    let ws = saved(&work, &tree);
+    assert!(landed(&work, &tree).is_some());
+    let next = || CxxStore::for_rust(&work, "demo", Some(&roots(2)), 1 << 30);
+    let history = format!("{} {tree}", "b".repeat(40));
+    assert!(next().select(&history).unwrap().is_none());
+    // The same tree is saved anew for these roots.
+    let mut seed = begun(&work, &ws, &[("a.rs", "1")]);
+    seed.store = next();
+    let cancel = Cancel::default();
+    assert_eq!(seed.publish_with(&ws, &tree, copy, &cancel).unwrap(), None);
+    assert!(next().select(&history).unwrap().is_some());
+    assert!(landed(&work, &tree).is_none());
+    assert_eq!(entries(&work), 1);
+}
+
+#[test]
+fn a_candidate_does_not_take_the_room_of_the_seed_of_main() {
+    let disk = tempfile::tempdir().unwrap();
+    let work = disk.path().canonicalize().unwrap();
+    let (main, other) = ("a".repeat(40), "c".repeat(40));
+    let ws = saved(&work, &main);
+    drop(landed(&work, &main).unwrap());
+    let mut seed = begun(&work, &ws, &[("a.rs", "1")]);
+    let one = seed.store.index().unwrap().records[0].bytes;
+    // The list of sources, a directory and a file.
+    assert_eq!(one, 3 * ENTRY);
+    seed.store.limit = one;
+    let cancel = Cancel::default();
+    let why = seed.publish_with(&ws, &other, copy, &cancel).unwrap();
+    assert_eq!(why, Some("no room beside the seed of main"));
+    assert!(landed(&work, &main).is_some());
+    assert_eq!(entries(&work), 1);
+}
+
+#[test]
+fn a_build_without_output_pays_for_its_list_of_sources() {
+    let disk = tempfile::tempdir().unwrap();
+    let work = disk.path().canonicalize().unwrap();
+    let ws = tree_workspace(&work, "demo#1");
+    let names: Vec<_> = (0..200).map(|i| format!("source-{i}.rs")).collect();
+    for name in &names {
+        write(&Path::new(&ws.src).join(name), "a", at(1_000));
+    }
+    let rows: Vec<_> = names.iter().map(|name| (name.as_str(), "1")).collect();
+    let cancel = Cancel::default();
+    let publish = |limit, tree: &str| {
+        let mut seed = begun(&work, &ws, &rows);
+        seed.store.limit = limit;
+        seed.publish_with(&ws, &tree.repeat(40), copy, &cancel)
+    };
+    let error = publish(2 * ENTRY, "a").unwrap_err();
+    assert!(error.to_string().contains("exceeds the room"), "{error}");
+    assert_eq!(publish(1 << 30, "a").unwrap(), None);
+    let entry = store(&work).index().unwrap().records[0].id.clone();
+    let list = fs::metadata(store(&work).entry(&entry).join(SOURCES));
+    let bytes = store(&work).index().unwrap().records[0].bytes;
+    assert_eq!(bytes, list.unwrap().len());
 }
 
 #[test]
@@ -223,7 +383,7 @@ fn a_store_that_is_switched_off_is_cleared_and_others_stay() {
     let cancel = Cancel::default();
     let local = Local::new(lane.path().into(), Default::default(), Default::default());
     let ws = tree_workspace(&work, "demo#1");
-    let off = |repo: &str| local.begin_rust_seed(&ws, repo, None, 0, &cancel);
+    let off = |repo: &str| local.begin_rust_seed(&ws, repo, None, 0, &cancel).unwrap();
     assert!(off("demo").is_none());
     assert!(!work.join(".builder").exists());
     write(&Path::new(&ws.src).join("a.rs"), "a", at(1_000));
@@ -242,6 +402,7 @@ fn a_store_that_is_switched_off_is_cleared_and_others_stay() {
     assert!(
         local
             .begin_rust_seed(&reader, "demo", None, 1, &cancel)
+            .unwrap()
             .is_none()
     );
 }
@@ -265,10 +426,10 @@ fn a_directory_is_the_same_while_its_tracked_names_are() {
 fn the_state_of_incremental_compiling_is_counted_in_each_group() {
     let dir = tempfile::tempdir().unwrap();
     let build = dir.path();
-    assert_eq!(incremental_bytes(build), 0);
+    assert_eq!(incremental_bytes(build).unwrap(), 0);
     write(&build.join("intermediates/debug/build/out"), "x", at(1));
     write(&build.join("intermediates/debug/.cargo-lock"), "", at(1));
-    assert_eq!(incremental_bytes(build), 0);
+    assert_eq!(incremental_bytes(build).unwrap(), 0);
     let mut before = 0;
     for root in [
         "intermediates/debug",
@@ -278,8 +439,28 @@ fn the_state_of_incremental_compiling_is_counted_in_each_group() {
         let state = build.join(root).join("incremental/crate/state");
         write(&state, &"x".repeat(1 << 16), at(1));
         File::open(&state).unwrap().sync_all().unwrap();
-        let now = incremental_bytes(build);
+        let now = incremental_bytes(build).unwrap();
         assert!(now > before, "{root}");
         before = now;
     }
+
+    // Two sessions share a file. Only the directory of the second one adds to it. A file
+    // system can settle the blocks late, so this counts entries.
+    let count = || incremental_sum(build, |_| 1).unwrap();
+    assert_eq!(count(), 6);
+    let state = build.join("intermediates/debug/incremental");
+    fs::create_dir(state.join("again")).unwrap();
+    fs::hard_link(state.join("crate/state"), state.join("again/state")).unwrap();
+    assert_eq!(count(), 7);
+
+    // A step can leave a link in place of an output.
+    let outside = tempfile::tempdir().unwrap();
+    write(&outside.path().join("debug/.cargo-lock"), "", at(1));
+    write(
+        &outside.path().join("debug/incremental/state"),
+        "state",
+        at(1),
+    );
+    std::os::unix::fs::symlink(outside.path(), build.join("target")).unwrap();
+    assert_eq!(count(), 7);
 }
