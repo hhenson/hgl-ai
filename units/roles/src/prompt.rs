@@ -278,7 +278,10 @@ fn skills(
         "Ask for debugging\n{}Ask the owner\n{}{hub}{record}Replies\n{}",
         include_str!("../skills/debug.md"),
         include_str!("../skills/ask.md"),
-        groups.named(include_str!("../skills/replies.md"))
+        groups.named(concat!(
+            include_str!("../skills/replies.md"),
+            include_str!("../skills/waits.md")
+        ))
     );
 }
 
@@ -429,6 +432,8 @@ pub fn review(
         s,
         "Send one JSON receipt with `hgl-ai note send --kind receipt --body-file -` on stdin. Set verdict to clean or findings, give evidence and state limitations. The bridge publishes it and the forge posts it.\n{receipt}"
     );
+    s.push_str("Send a blocked note in place of the receipt only where the review itself has to wait for something else. A fault in the change is a finding.\n");
+    s.push_str(include_str!("../skills/waits.md"));
     s.push_str(&crate::open::told(j, limits));
     if relay {
         let groups = j.installed();
