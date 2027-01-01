@@ -132,11 +132,13 @@ impl Lander {
         let mut slot = r.slot.lock().await;
         ensure!(slot.fenced, "lost train fence");
         let journal = self.journal(&mut slot, repo, &s.figures).await?;
-        let through = Cell::new(last);
-        let tail = async || {
+        let through = AtomicU64::new(last);
+        let tail = || async {
             let _ = self.settings.refresh_rules(self.hub.as_ref()).await;
-            let (place, turns) = self.train_tail(candidates, through.get()).await?;
-            through.set(place);
+            let (place, turns) = self
+                .train_tail(candidates, through.load(Ordering::Relaxed))
+                .await?;
+            through.store(place, Ordering::Relaxed);
             Ok((place, turns))
         };
         *r.heard.lock().expect("heard") = Some(Vec::new());

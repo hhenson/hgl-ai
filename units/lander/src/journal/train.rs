@@ -859,13 +859,13 @@ impl Journal {
     }
 
     /// Use the same lease, receiver questions and recovery as singles.
-    pub(crate) async fn dispatch_train(
+    pub(crate) async fn dispatch_train<F: Future<Output = Result<(u64, bool)>>>(
         &mut self,
         remote: &Remotes,
         mark: String,
         work: TrainWork,
         checks: &[MemberCheck<'_>],
-        tail: impl AsyncFn() -> Result<(u64, bool)>,
+        tail: impl Fn() -> F,
         allowed: impl Fn() -> Result<()>,
     ) -> Result<()> {
         self.sent = Sent::No;
@@ -944,7 +944,7 @@ impl Journal {
                     &check.proof,
                     Some((base, &work)),
                     &owners,
-                    async || Ok(check.through),
+                    std::future::ready(Ok(check.through)),
                 )
                 .await?;
             ensure!(
@@ -1116,7 +1116,7 @@ impl Journal {
                     &check.proof,
                     Some((base, &work)),
                     &owners,
-                    async || Ok(check.through),
+                    std::future::ready(Ok(check.through)),
                 )
                 .await?;
             ensure!(&current == decision, "train decision changed");

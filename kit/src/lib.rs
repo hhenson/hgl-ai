@@ -16,13 +16,13 @@ pub mod apple;
 pub mod clock;
 pub mod command;
 pub mod command_path;
+pub mod contract;
 pub mod contract_check;
 #[cfg(any(windows, test))]
 mod drain;
 pub mod failure_log;
 #[cfg(unix)]
 pub mod files;
-pub mod gate_order;
 mod glob;
 pub mod hub;
 pub mod kept_gate;
@@ -33,6 +33,7 @@ pub mod login_file;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod nofile;
 pub mod powershell;
+pub mod rank;
 pub mod ready;
 pub mod redact;
 #[cfg(any(feature = "schedule", test))]
@@ -43,6 +44,7 @@ pub mod session;
 pub mod settings;
 #[cfg(target_os = "linux")]
 pub mod slice_record;
+pub mod standby;
 pub mod sys;
 pub mod testing;
 pub mod tiers;
@@ -52,6 +54,7 @@ pub mod way;
 pub mod windows;
 
 pub use clock::{Clock, ScriptedClock, Time, UtcClock};
+pub use contract::{Contract, Refused};
 pub use glob::glob;
 pub use hub::HeldKeys;
 pub use hub::{

@@ -2,7 +2,7 @@
 //! preparation and the steps of a run.
 use super::*;
 use crate::examples::{Examples, example, message};
-use crate::{live, lock::FileLock};
+use crate::{driver::admission::Host as Pool, live, lock::FileLock};
 use futures::channel::mpsc::UnboundedSender;
 use hgl_ai_kit::{Revisions, testing::player::Player};
 use tokio::sync::{Notify, mpsc};
@@ -25,6 +25,7 @@ struct Slot {
     stop: UnboundedSender<()>,
     begun: mpsc::UnboundedReceiver<String>,
     go: Arc<Notify>,
+    pool: Option<Arc<Pool>>,
     served: tokio::task::JoinHandle<Result<()>>,
 }
 
@@ -75,8 +76,13 @@ impl Site {
                 Ok(serde_json::from_value(summary)?)
             })
         });
-        let lane = self.lane();
+        let mut lane = self.lane();
         *lane.play.lock().unwrap() = Some(play);
+        // The free memory of this machine decides nothing here.
+        if let Some(pool) = &mut lane.admission {
+            *pool = Pool::scripted(&self.dir.path().join("ledger"));
+        }
+        let pool = lane.admission.clone();
         let cfg = json!({"host":HOST,"root":self.dir.path()});
         let cfg = serde_json::from_value(cfg).unwrap();
         let served = crate::cli::serve_lane(self.h.clone(), cfg, stops, |_| Ok(lane));
@@ -85,6 +91,7 @@ impl Site {
             stop,
             begun,
             go,
+            pool,
             served,
         }
     }
@@ -240,6 +247,34 @@ async fn a_new_tester_starts_a_run_while_the_old_one_finishes_its_own() {
     new.end().await;
     assert_eq!(site.sent("evt.tester.verdict"), 3);
     assert_eq!(site.sent("evt.tester.not_run"), 0);
+}
+
+/// hgl-ai#8360: the last release of a tester that gave the work up is written part way, and
+/// it reserves nothing more.
+#[tokio::test(start_paused = true)]
+async fn a_tester_that_handed_over_repairs_its_torn_pool_record() {
+    let Roll {
+        site: _site,
+        old,
+        new,
+        ..
+    } = Roll::begun().await;
+    let (torn, peer) = (old.pool.clone().unwrap(), new.pool.clone().unwrap());
+    let last = torn.hold(70).unwrap();
+    torn.fail_writes(true);
+    drop(last);
+    assert!(peer.hold(1).is_none(), "the record is no byte count");
+
+    torn.fail_writes(false);
+    torn.repaired.notified().await;
+    assert!(!old.served.is_finished(), "its run goes on");
+    assert!(peer.hold(100).is_some());
+
+    for slot in [old, new] {
+        slot.stop();
+        slot.go.notify_one();
+        slot.end().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
