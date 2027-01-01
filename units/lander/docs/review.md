@@ -117,10 +117,10 @@ document shows its removal by the owner of the pull request's repository.
 
 - A moved issue counts under every name that the document gives it: for a
   `risk-high` once seen, for owner questions and for its events.
-- Before each attempt the lander sends one `req.forge.refresh-risk` under
+- Before each attempt the lander sends `req.forge.refresh-risk` under
   its lease, with a new ID. It takes other requests and events while it waits, and a `drop`
   then ends the attempt before it begins. Both checks of the attempt need the document of that
-  answer, at that revision, for this head and this stay at it. Its revision is
+  final answer, at that revision, for this head and this stay at it. Its revision is
   the last thing read from the hub before the push. A retry or a restart
   before the push asks again. Recovery after a push does not.
 - An event about the change that is delivered after the last read of the EVT
@@ -131,7 +131,16 @@ document shows its removal by the owner of the pull request's repository.
   unknown labels leave line 1 `missing`, and the ask waits. So does an event
   after the document's `through` that makes the forge read again. A comment or
   a review on the pull request is one: its text can name a closing issue.
-- An unknown history keeps the floor at tier 3. It holds up nothing else.
+- An unknown history keeps the floor at tier 3. For a train member with
+  incomplete history the lander asks again. Each request has its own
+  `risk_seconds` window within the lease. Two reads with the same gap
+  keep the member and its dependants queued while the rest get a new gate.
+  Line 9 names the PR and remembered labels, including those of unknown order.
+  The lander revisits held roots in rotation, even without an event.
+  It waits `retry_seconds` after each attempt before trying the next root.
+  If a retry cannot determine the visit, the next request still names the
+  stay saved with the hold. A complete read clears the risk hold. Dispatch
+  still asks for fresh evidence.
 - A label in the document's own memory (`seen`) is not cleared, also not by
   the owner's removal, which can be older than the sighting. Where the memory
   is not whole, any label may have been seen: only a removal by the owner with

@@ -29,6 +29,7 @@ impl SeatRt {
                 tracing::warn!("{} is held: {unread}", unread.name);
                 // What is sent again is sent from a document that can be read.
                 self.replays = requests::Replays::new();
+                self.keeper = None;
                 self.held = Some(unread);
                 Ok(())
             }
@@ -39,7 +40,7 @@ impl SeatRt {
     /// Look at the document of a held seat again. It is served on where the document
     /// can be read, has this host's lease, and has no turn but the one that runs here.
     /// False: it is to be taken anew, as at a start.
-    async fn look_again(&mut self, bus: &Bus) -> Result<bool> {
+    pub(super) async fn look_again(&mut self, bus: &Bus) -> Result<bool> {
         if self.held.is_none() {
             return Ok(true);
         }
@@ -68,10 +69,14 @@ impl SeatRt {
             return Ok(false);
         }
         let mut doc = self.doc.lock().await;
-        doc.revision = live.revision;
-        doc.value = live.value;
-        doc.writing = None;
+        // A readable repair can already have expired. On a lost comparison
+        // stay held and inspect the new owner's document next beat.
+        let Some(confirmed) = live.claim(bus, live.value.clone()).await? else {
+            return Ok(true);
+        };
+        *doc = live;
         drop(doc);
+        self.keep(bus, confirmed).await?;
         self.renewed = gone;
         self.held = None;
         Ok(true)

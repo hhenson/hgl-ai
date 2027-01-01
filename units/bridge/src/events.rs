@@ -242,10 +242,8 @@ impl Event {
             .doc_get(&doc.name)
             .await
             .map_err(|_| self.unknown())?;
-        if !live.is_some_and(|live| {
-            Some(live.revision) == doc.revision
-                && bus.hub.clock().now() - live.created < activity::GAP
-        }) {
+        let live = live.ok_or_else(|| self.unknown())?;
+        if !doc.current(&live).await || bus.hub.clock().now() - live.created >= activity::GAP {
             return Err(self.unknown().into());
         }
         let latest_replay = publication.lock().await;
