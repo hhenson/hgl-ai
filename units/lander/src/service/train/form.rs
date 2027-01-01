@@ -179,6 +179,15 @@ impl Lander {
             .filter(|row| selected(row))
             .map(|(a, _)| a.pr);
         let mut survey = crate::journal::Survey::start(self, lane, pulls).await?;
+        let evidence = ordered
+            .iter()
+            .copied()
+            .filter(|row| selected(row))
+            .filter(|(a, _)| {
+                !lane.main_wait.contains_key(&a.request) && !refused_visits.contains(&a.pr)
+            })
+            .map(|(a, _)| (a.pr, a.task(), risk::Issues::new()));
+        Box::pin(survey.select(self, s, &lane.repo, evidence)).await?;
         let width = s.figures.train_reads as usize;
         for (index, &entry) in ordered.iter().enumerate() {
             let (ask, place) = entry;

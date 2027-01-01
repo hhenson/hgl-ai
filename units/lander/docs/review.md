@@ -139,6 +139,12 @@ document shows its removal by the owner of the pull request's repository.
   unknown labels leave line 1 `missing`, and the ask waits. So does an event
   after the document's `through` that makes the forge read again. A comment or
   a review on the pull request is one: its text can name a closing issue.
+- A PR tier below the minimum, or none where the minimum is 3, leaves line 1 `missing`.
+  The line first names the label that is enough. Then it names each fact that raised the
+  minimum and what ends it (#7264): a path of `tier3_paths`, `tier-3` on the
+  task, and `risk:sensitive` now or earlier, `risk-high` or an unknown or uncleared label
+  history on the task, the pull request or a closing issue. Facts that do not fit the line are counted.
+  A path is masked first, then escaped into ASCII, and a long one keeps both ends.
 - An unknown history keeps the floor at tier 3. For a train member with
   incomplete history the lander asks again. Each request has its own
   `risk_seconds` window within the lease. Two reads with the same gap

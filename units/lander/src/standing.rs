@@ -669,6 +669,7 @@ mod tests {
             below: BelowMinimum {
                 tier: Some(2),
                 minimum: 3,
+                causes: Vec::new(),
             },
             main: staged.main.clone(),
             risk: At::with_closing_issue(),

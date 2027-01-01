@@ -1195,6 +1195,43 @@ fn forget_keeps_the_transcript_for_the_time_that_is_set() {
     assert!(list().is_empty());
 }
 
+/// #7900: a binding can have more conversations than a process may have files open.
+#[test]
+fn forget_keeps_more_conversations_than_it_can_open_at_once() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1);
+    let conversations = dir.join(NATIVE).join("conversations");
+    for n in 0..100 {
+        fs::write(conversations.join(format!("C{n}.pb")), "said").unwrap();
+    }
+    let req = h.root.join("limited.json");
+    let binding = json!({"account":"agy-a","binding":binding(1)});
+    fs::write(&req, binding.to_string()).unwrap();
+    let out = Command::new("/bin/sh")
+        .args(["-c", "ulimit -n 32 && exec \"$0\" \"$@\""])
+        .arg(binary())
+        .args(["forget", "--json", "--request"])
+        .arg(&req)
+        .arg("--host-file")
+        .arg(&h.host_file)
+        .current_dir(&h.root)
+        .env_clear()
+        .env("HOME", &h.root)
+        .env("PATH", "/usr/bin:/bin")
+        .envs(ENV)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!dir.exists());
+    let ended = dir.parent().unwrap().join(".ended");
+    let kept: Vec<_> = fs::read_dir(ended).unwrap().collect();
+    assert_eq!(kept.len(), 1);
+    let kept = kept[0].as_ref().unwrap().path();
+    assert_eq!(fs::read_dir(kept).unwrap().count(), 100);
+}
+
 /// #4655: forget works after the native login is removed, and so what it kept has to go
 /// then too.
 #[test]

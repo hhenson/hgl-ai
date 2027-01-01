@@ -84,7 +84,7 @@ fn plain(doc: &Value) -> Result<Labels> {
 
 fn any_high(labels: &Labels) -> bool {
     let all = [&labels.issue, &labels.pr].into_iter();
-    all.chain(&labels.closing).any(|s| s.high)
+    all.chain(&labels.closing).any(|s| s.high.is_some())
 }
 
 /// Every example of the contract, by what this reader makes of it.
@@ -153,7 +153,7 @@ fn each_contract_example_is_read_or_gives_no_credit() {
 fn landing_uses_explicit_and_linked_issues_without_pr_fallback() {
     let doc = example("second-closing-issue-high");
     let labels = plain(&doc).unwrap();
-    assert!(any_high(&labels) && !labels.issue.high && !labels.pr.high);
+    assert!(any_high(&labels) && labels.issue.high.is_none() && labels.pr.high.is_none());
     assert!(labels.subjects.contains(&("demo".into(), 41)));
     // The task counts by itself, also where the change closes nothing.
     let mut alone = example("closes-nothing");
@@ -163,7 +163,7 @@ fn landing_uses_explicit_and_linked_issues_without_pr_fallback() {
             s["transitions"]["latest"] = json!([]);
         }
     }
-    assert!(plain(&alone).unwrap().issue.high);
+    assert!(plain(&alone).unwrap().issue.high.is_some());
     // The pull request's own number is never its task.
     alone["read"]["task"] = Value::Null;
     alone["read"]["complete"] = json!(false);
@@ -207,22 +207,30 @@ fn a_closing_issue_that_was_sensitive_once_still_counts() {
     }
     let sensitive = |doc: &Value| {
         let labels = plain(doc).unwrap();
-        assert!(!any_high(&labels) && !labels.issue.sensitive && !labels.pr.sensitive);
-        labels.closing[0].sensitive
+        assert!(!any_high(&labels) && labels.issue.sensitive.is_none());
+        assert!(labels.pr.sensitive.is_none());
+        labels.closing[0].sensitive.clone()
     };
-    assert!(!sensitive(&base));
+    let said = |when: &str| {
+        let on = "closing issue #41, which no removal clears";
+        Some(format!("risk:sensitive {when} {on}"))
+    };
+    assert_eq!(sensitive(&base), None);
+    let mut on = base.clone();
+    on["read"]["subjects"][2]["labels"]["names"] = json!(["Risk:Sensitive"]);
+    assert_eq!(sensitive(&on), said("on"));
     // Nobody takes it back, the owner neither.
     for owner in [true, false] {
         let mut doc = base.clone();
         doc["read"]["subjects"][2]["transitions"]["latest"] = json!([{
             "label":"Risk:Sensitive","action":"removed","id":9,
             "at":"2026-12-21T12:00:00Z","actor":{"id":8,"login":"who","owner":owner}}]);
-        assert!(sensitive(&doc), "{owner}");
+        assert_eq!(sensitive(&doc), said("earlier on"), "{owner}");
     }
     let mut kept = base.clone();
     let row = json!({"full_repo":"acme/demo","number":41,"label":"risk:sensitive"});
     kept["seen"] = json!({"labels":[row],"whole":true});
-    assert!(sensitive(&kept));
+    assert_eq!(sensitive(&kept), said("earlier on"));
     // An event showed it, and the document has no trace.
     let issues = all_issues();
     let seen = Seen {
@@ -237,7 +245,19 @@ fn a_closing_issue_that_was_sensitive_once_still_counts() {
         seen: &seen,
     };
     let labels = judge(&base, target(), "acme/demo", &now).unwrap();
-    assert!(labels.closing[0].sensitive && !labels.issue.sensitive);
+    assert_eq!(labels.closing[0].sensitive, said("earlier on"));
+    assert!(labels.issue.sensitive.is_none());
+    // The memory left out a row of any label.
+    let mut cut = base.clone();
+    cut["seen"] = json!({"labels":[],"whole":false});
+    let labels = plain(&cut).unwrap();
+    assert_eq!(labels.closing[0].sensitive, said("possible earlier on"));
+    // An unknown history is one cause, not two.
+    let mut unread = base.clone();
+    unread["read"]["complete"] = json!(false);
+    unread["read"]["subjects"][2]["transitions"] = json!({"state":"unknown","reason":"cut"});
+    let labels = plain(&unread).unwrap();
+    assert!(labels.closing[0].high.is_some() && labels.closing[0].sensitive.is_none());
 }
 
 /// v2: only_the_owner_can_clear_risk_high_on_a_pr_or_issue.
@@ -307,11 +327,11 @@ fn an_empty_history_does_not_clear_a_remembered_label() {
     assert!(!any_high(&plain(&doc).unwrap()));
     doc["seen"] = json!({"labels":[],"whole":false});
     let labels = plain(&doc).unwrap();
-    assert!(labels.pr.high && labels.issue.high);
+    assert!(labels.pr.high.is_some() && labels.issue.high.is_some());
     // The owner's removal on record can be older than what did not fit, and
     // than a sighting that states no record. Other labels hold nothing back.
     let base = example("asked-for-a-landing");
-    assert!(!plain(&base).unwrap().closing[0].high);
+    assert!(plain(&base).unwrap().closing[0].high.is_none());
     let row = |label: &str| json!({"full_repo":"acme/demo","number":41,"label":label});
     for (seen, high) in [
         (json!({"labels":[],"whole":false}), true),
@@ -321,7 +341,7 @@ fn an_empty_history_does_not_clear_a_remembered_label() {
         let mut doc = base.clone();
         doc["seen"] = seen;
         let labels = plain(&doc).unwrap();
-        assert_eq!(labels.closing[0].high, high, "{}", doc["seen"]);
+        assert_eq!(labels.closing[0].high.is_some(), high, "{}", doc["seen"]);
     }
     // What did not fit has an order: a removal from there on is later. No
     // empty history clears anything then.
@@ -330,8 +350,8 @@ fn an_empty_history_does_not_clear_a_remembered_label() {
         let mut doc = since.clone();
         edit(&mut doc);
         let labels = plain(&doc).unwrap();
-        assert!(labels.pr.high && labels.issue.high);
-        labels.closing[0].high
+        assert!(labels.pr.high.is_some() && labels.issue.high.is_some());
+        labels.closing[0].high.is_some()
     };
     assert!(!from(&|_| {}));
     assert!(!from(&|d| d["seen"]["from"] = json!(344)));
@@ -343,7 +363,153 @@ fn an_empty_history_does_not_clear_a_remembered_label() {
         "linked-issue-high-by-a-webhook-after-a-restart",
         "seen-label-did-not-fit-after-a-restart",
     ] {
-        assert!(plain(&example(name)).unwrap().closing[0].high, "{name}");
+        assert!(
+            plain(&example(name)).unwrap().closing[0].high.is_some(),
+            "{name}"
+        );
+    }
+}
+
+/// hgl-ai#7264: why risk-high counts on each subject, and what ends it.
+#[test]
+fn a_risk_that_counts_names_its_subject_and_its_end() {
+    let mut base = example("asked-for-a-landing");
+    for s in base["read"]["subjects"].as_array_mut().unwrap() {
+        s["labels"]["names"] = json!([]);
+        s["transitions"]["latest"] = json!([]);
+    }
+    let said = |number: u64, seen: bool, edit: &dyn Fn(&mut Value, usize)| {
+        let mut doc = base.clone();
+        let subjects = doc["read"]["subjects"].as_array().unwrap();
+        let at = subjects.iter().position(|s| s["number"] == number);
+        edit(&mut doc, at.unwrap());
+        let seen = seen.then_some(("demo", number));
+        let labels = judged(&doc, Stay::Opened, seen.as_slice(), &[]).unwrap();
+        assert_eq!(labels.task, "#12");
+        match number {
+            40 => labels.pr.high,
+            12 => labels.issue.high,
+            _ => labels.closing[0].high.clone(),
+        }
+    };
+    let on = |doc: &mut Value, at: usize| {
+        doc["read"]["subjects"][at]["labels"]["names"] = json!(["Risk-High"]);
+    };
+    let unread = |doc: &mut Value, at: usize| {
+        doc["read"]["complete"] = json!(false);
+        let unknown = json!({"state":"unknown","reason":"cut"});
+        doc["read"]["subjects"][at]["transitions"] = unknown;
+    };
+    let lost = |doc: &mut Value, _: usize| doc["seen"] = json!({"labels":[],"whole":false});
+    for (number, name) in [(40, "PR #40"), (12, "task #12"), (41, "closing issue #41")] {
+        let is = |seen, edit: &dyn Fn(&mut Value, usize), why: String| {
+            assert_eq!(said(number, seen, edit), Some(why));
+        };
+        assert_eq!(said(number, false, &|_, _| {}), None);
+        let why = format!("risk-high on {name}, until the owner removes it");
+        is(false, &on, why);
+        let earlier = format!("risk-high seen or possible earlier on {name}");
+        let why = format!("{earlier}, until the owner adds it and removes it again");
+        is(true, &|_, _| {}, why);
+        is(false, &lost, format!("{earlier}, which no removal clears"));
+        let unknown = format!("unknown label history of {name}");
+        let read = "the forge reads the history whole";
+        let why =
+            format!("{unknown}, until {read} with no risk-high that the owner did not remove");
+        is(false, &unread, why);
+        let recorded = "a removal of risk-high by the owner is on record";
+        is(
+            true,
+            &unread,
+            format!("{unknown}, until {recorded} and {read}"),
+        );
+        // The conditions add up.
+        let remembers = |doc: &mut Value, _: usize| {
+            let row = json!({"full_repo":"acme/demo","number":number,"label":"risk-high"});
+            doc["seen"] = json!({"labels":[row],"whole":true});
+        };
+        let cut = |doc: &mut Value, _: usize| {
+            doc["seen"] = json!({"labels":[],"whole":false,"from":345});
+        };
+        let both = |doc: &mut Value, at: usize| {
+            remembers(doc, at);
+            doc["seen"]["whole"] = json!(false);
+            doc["seen"]["from"] = json!(345);
+        };
+        let owner = "the owner removes it";
+        let again = "the owner adds it and removes it again";
+        let later = "(record 345 or later)";
+        let accounts = "a read accounts for the risk-high that it remembers";
+        let present = format!("risk-high on {name}");
+        type Edit<'a> = &'a dyn Fn(&mut Value, usize);
+        let cases: [(bool, bool, Edit, String); 9] = [
+            (
+                true,
+                false,
+                &cut,
+                format!("{present}, until {owner} {later}"),
+            ),
+            (
+                true,
+                true,
+                &|_, _| {},
+                format!("{present}, until {owner} and {read}"),
+            ),
+            (
+                true,
+                true,
+                &cut,
+                format!("{present}, until {owner} {later} and {read}"),
+            ),
+            (
+                true,
+                true,
+                &remembers,
+                format!("{present}, until {owner} and {read} and {accounts}"),
+            ),
+            (
+                true,
+                true,
+                &both,
+                format!("{present}, until {owner} {later} and {read} and {accounts}"),
+            ),
+            (
+                true,
+                true,
+                &lost,
+                format!("{present}, which no removal clears"),
+            ),
+            (
+                false,
+                false,
+                &cut,
+                format!("{earlier}, until {again} {later}"),
+            ),
+            (
+                false,
+                false,
+                &remembers,
+                format!("{earlier}, until {again} and {accounts}"),
+            ),
+            (
+                false,
+                true,
+                &both,
+                format!("{unknown}, until {recorded} {later} and {read} and {accounts}"),
+            ),
+        ];
+        for (there, unknown, memory, why) in cases {
+            let edit = |doc: &mut Value, at: usize| {
+                if there {
+                    on(doc, at);
+                }
+                if unknown {
+                    unread(doc, at);
+                }
+                memory(doc, at);
+            };
+            is(false, &edit, why);
+        }
     }
 }
 

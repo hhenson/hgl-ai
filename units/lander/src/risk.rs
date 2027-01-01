@@ -499,20 +499,33 @@ pub(crate) fn judge(doc: &Value, t: Target<'_>, full: &str, now: &Read<'_>) -> R
                 .map(own_events)
                 .any(|name| seen.contains(&name))
         };
-        let mut labels = subject(s, remembered(HIGH), shown(&now.seen.high), left_out)?;
-        // A memory that is not whole can have left out any label, and then no
-        // history without this one proves that it never was there.
-        labels.sensitive = has_label(&labels.current, SENSITIVE)
-            || row(s, SENSITIVE).is_some()
-            || remembered(SENSITIVE)
-            || shown(&now.seen.sensitive)
-            || !known(&s["transitions"])
-            || left_out.is_some();
+        let what = match id {
+            id if *id == own => "PR",
+            id if *id == task => "task",
+            _ => "closing issue",
+        };
+        let name = format!("{what} {}", closing::name(full, &id.0, id.1));
+        let high = shown(&now.seen.high);
+        let mut labels = subject(s, &name, remembered(HIGH), high, left_out)?;
+        let on = has_label(&labels.current, SENSITIVE);
+        let once =
+            row(s, SENSITIVE).is_some() || remembered(SENSITIVE) || shown(&now.seen.sensitive);
+        // A memory that is not whole can have left out any label. An unknown
+        // history can hide one too: `high` always counts that, with what ends it.
+        labels.sensitive = (on || once || left_out.is_some()).then(|| {
+            let when = match (on, once) {
+                (true, _) => "on",
+                (false, true) => "earlier on",
+                (false, false) => "possible earlier on",
+            };
+            format!("{SENSITIVE} {when} {name}, which no removal clears")
+        });
         found.insert(id.clone(), labels);
     }
     let pr = found[&own].clone();
     let issue = found[&task].clone();
     Ok(Labels {
+        task: closing::name(full, &task.0, task.1),
         issue,
         pr,
         closing: found
@@ -570,9 +583,10 @@ fn row<'a>(s: &'a Value, label: &str) -> Option<&'a Value> {
 /// history does not clear it. An unknown history clears nothing either.
 /// Unknown labels can also hide an owner question. `left_out`: the memory is
 /// not whole, so any label may have been seen, and only a removal with at
-/// least this id is later. With no id, none is.
+/// least this id is later. With no id, none is. `name` is for the reason.
 fn subject(
     s: &Value,
+    name: &str,
     remembered: bool,
     seen: bool,
     left_out: Option<Option<u64>>,
@@ -605,7 +619,43 @@ fn subject(
             Some(r) => r["action"] == "removed" && r["actor"]["owner"] == true && later(r),
             None => !seen && left_out.is_none(),
         };
-    let high = has_label(&current, HIGH) || !cleared;
+    let on = has_label(&current, HIGH);
+    let high = (on || !cleared).then(|| {
+        let whole = known(&s["transitions"]);
+        let fact = match (on, whole) {
+            (true, _) => format!("{HIGH} on {name}"),
+            (false, true) => format!("{HIGH} seen or possible earlier on {name}"),
+            (false, false) => format!("unknown label history of {name}"),
+        };
+        if left_out == Some(None) {
+            return format!("{fact}, which no removal clears");
+        }
+        // Each condition of `cleared` that is still to be met.
+        let mut ends = Vec::new();
+        let removal = on || whole || remembered || seen || left_out.is_some();
+        if removal {
+            let by = match (on, whole) {
+                (true, _) => "the owner removes it",
+                (false, true) => "the owner adds it and removes it again",
+                (false, false) => "a removal of risk-high by the owner is on record",
+            };
+            let from = left_out
+                .flatten()
+                .map(|id| format!(" (record {id} or later)"));
+            ends.push(format!("{by}{}", from.unwrap_or_default()));
+        }
+        if !whole {
+            let only = match removal {
+                true => "",
+                false => " with no risk-high that the owner did not remove",
+            };
+            ends.push(format!("the forge reads the history whole{only}"));
+        }
+        if remembered {
+            ends.push("a read accounts for the risk-high that it remembers".into());
+        }
+        format!("{fact}, until {}", ends.join(" and "))
+    });
     Ok(LabelHistory {
         current,
         high,

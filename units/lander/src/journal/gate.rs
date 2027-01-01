@@ -747,7 +747,7 @@ impl Gate<'_> {
             if let Err(e) = &assessed
                 && text == settings
             {
-                below = e.downcast_ref::<crate::tier::BelowMinimum>().copied();
+                below = e.downcast_ref::<crate::tier::BelowMinimum>().cloned();
             }
             anyhow::Ok((assessed?, text, questions))
         });

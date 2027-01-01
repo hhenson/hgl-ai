@@ -213,8 +213,8 @@ See first that the forge's address leads to the right repository and not to a co
 is the document's, and `ID` the identity that the forge's receiver has now.
 
 - **Kept.** The old document whole, without its lease, as `doc.lander.renewal.<repo>.<request>`.
-  The override's record has it as `before`, unless the record then passes the 1 MiB of an event: then
-  `set_aside` says so. The kit has no `before_parts` yet. Then the mark
+  The override's record has it as `before`, or names its parts in `before_parts` where the event
+  has no room for it (`override-part.v1`). Then the mark
   moves, so no push of an earlier attempt can land. The mark names
   `ID`, so a forge with another receiver does not take it.
 - **Decided once.** What is to be done is saved before any of it, as `<that name>.plan`, with the

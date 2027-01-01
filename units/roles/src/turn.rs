@@ -243,7 +243,7 @@ impl Checkout {
                 Merged::No(why) => Some(prompt::Merge::Failed(base.to_owned(), why)),
                 _ => None,
             }
-        } else if j.takes_main() && self.trees.merging(&self.dir)?.is_none() {
+        } else if self.trees.merging(&self.dir)?.is_none() && j.takes_main(&self.trees.head()?) {
             let why = self.take_main(env, MergeFor::Start).await?;
             why.map(prompt::Merge::Without)
         } else {
@@ -500,7 +500,9 @@ impl Checkout {
         self.journal(|rec| {
             rec.successor = None;
             rec.activate(next.clone());
-            rec.unsent = None;
+            if let Some(unsent) = rec.unsent.take() {
+                rec.untold = Some(unsent.said.headline);
+            }
             if let Some(order) = j.order() {
                 rec.order = Some(order);
             }
@@ -528,6 +530,15 @@ impl Checkout {
             }
         }
     }
+
+    /// Keep the Ready for the turn that brings this turn's order again. [`Self::unsent`] sends
+    /// it for an order that comes alone, so no other request can keep one.
+    fn keep_unsent(&self, j: &Job, build: Choice, said: note_send::Said) -> Result<()> {
+        let order = j.order().filter(|_| j.items().len() == 1);
+        let order = order.context("the request of this turn cannot send it later")?;
+        self.journal(|rec| rec.unsent = Some(Unsent { order, build, said }))
+    }
+
     async fn review_limits(
         &self,
         env: &Env,
@@ -539,9 +550,7 @@ impl Checkout {
         let Some(bridge) = control.bridge.clone() else {
             return Ok(crate::review::ReviewLimits::default());
         };
-        let rules = rules
-            .as_ref()
-            .map_err(|why| anyhow::anyhow!("Cannot check review size for Ready: {why}"))?;
+        let rules = rules.as_ref().map_err(|why| RulesUnread(why.clone()))?;
         ensure!(control.ended().is_none(), "ended before Ready");
         let state = if crate::review::needs_review_labels(rules) {
             let token = hgl_ai_kit::hub::key_token(j.repo()).map_err(anyhow::Error::msg)?;
@@ -617,6 +626,7 @@ impl Checkout {
     ) -> Result<Value> {
         let (warnings, text, pr) = self.journal(|rec| {
             rec.unsent = None;
+            rec.untold = None;
             let mut text = said.text;
             let warnings = rec.format_errors(head).map(str::to_owned);
             if let Some(errors) = &warnings {
@@ -984,6 +994,23 @@ pub(crate) fn fail(j: &Job, result: &mut Value, why: &str, ending: Option<Value>
     if !j.taskless() {
         result["failure"]["task"] = j.task();
     }
+}
+
+/// The bridge gave no rules, so the limits of a review are not known. It says nothing of the
+/// work, so the Ready is kept and not refused (hgl-ai#7933).
+#[derive(Debug, thiserror::Error)]
+#[error("Cannot check review size for Ready: {0}")]
+struct RulesUnread(String);
+
+/// Why the Ready has to wait, where the rules were not read.
+fn rules_unread<T>(limits: &Result<T>) -> Option<String> {
+    let unread = limits.as_ref().err()?.downcast_ref::<RulesUnread>()?;
+    Some(unread.to_string())
+}
+
+/// The turn ends clean, and `why` says that its Ready is kept and not sent.
+fn ready_unsent(result: &mut Value, why: &str) {
+    result["why"] = json!(single_line(why, 512));
 }
 
 /// The work is pushed at `head`, and its Ready was refused or could not be asked for. It
@@ -1552,6 +1579,8 @@ async fn run_held(
         debug: None,
         out: Default::default(),
     };
+    let unsent = kept.unsent.as_ref().map(|u| &u.said.headline);
+    let untold = unsent.or(kept.untold.as_ref());
     let mut run = Run::default();
     let limits = Limits::read(env);
     // From here every way out is through the round end.
@@ -1570,6 +1599,7 @@ async fn run_held(
                 refresh: refresh.as_deref(),
                 formatted: kept.formatted.as_deref(),
                 format_errors: kept.format_errors(&start),
+                unsent: untold.map(String::as_str),
                 passed: kept.passed(&start),
                 elsewhere: &elsewhere,
                 build: kept.build.as_ref(),
@@ -1598,6 +1628,12 @@ async fn run_held(
         })
     {
         tracing::warn!("the next turn shows the formatter notice again: {e}");
+    }
+    if run.prompt_delivered
+        && untold.is_some()
+        && let Err(e) = ck.journal(|rec| rec.untold = None)
+    {
+        tracing::warn!("the next turn is told of the unsent Ready again: {e}");
     }
     // No early return from launch can bypass the writer's round end. It
     // commits only once every process of the run is gone (PROTO-28 step 3).
@@ -1658,6 +1694,7 @@ async fn run_held(
     if let Some(Unmade::Refused(hits)) = &unmade {
         events.messages.push(hits.event(&j.turn_id));
     }
+    let mut unsent = None;
     // Ready needs a round end that is paid and a run without a fault.
     let ready = match events.ready {
         Some(_) if run.error.is_some() || run.quota || control.ended().is_some() => None,
@@ -1674,17 +1711,30 @@ async fn run_held(
         Some((choice, said)) if end["refusal"].is_null() => {
             let check = ck.check_ready(j, head, &choice, &said.text);
             let checked = control.step(check).await;
-            let checked = match checked {
-                Ok(ready) => crate::review::check_review_size(&ck.trees, head, limit, control)
+            let mut limit = limit;
+            // The run took its time, so a short gap of the rules can be over.
+            if checked.is_ok() && rules_unread(&limit).is_some() {
+                let rules = crate::lines::rules(control)
                     .await
-                    .map(|()| ready)
-                    .map_err(|e| e.to_string()),
-                Err(why) => Err(why),
-            };
-            Some(checked.and_then(|ready| {
-                ck.send_ready(j, head, ready, said)
-                    .map_err(|e| e.to_string())
-            }))
+                    .map_err(|e| e.to_string());
+                limit = ck.review_limits(env, j, &rules, control).await;
+            }
+            match (checked, rules_unread(&limit)) {
+                (Err(why), _) => Some(Err(why)),
+                (Ok(_), Some(why)) => match ck.keep_unsent(j, choice, said) {
+                    Ok(()) => {
+                        unsent = Some(why);
+                        None
+                    }
+                    Err(e) => Some(Err(format!("{why}. The Ready is not kept: {e}"))),
+                },
+                (Ok(ready), None) => {
+                    let sized =
+                        crate::review::check_review_size(&ck.trees, head, limit, control).await;
+                    let sent = sized.and_then(|()| ck.send_ready(j, head, ready, said));
+                    Some(sent.map_err(|e| e.to_string()))
+                }
+            }
         }
         _ => None,
     };
@@ -1711,7 +1761,11 @@ async fn run_held(
         match ready {
             Some(Err(why)) => refuse_ready(j, &mut result, head, &why),
             Some(Ok(message)) => events.messages.push(message),
-            None => {}
+            None => {
+                if let Some(why) = &unsent {
+                    ready_unsent(&mut result, why);
+                }
+            }
         }
         match trial.transpose() {
             Err(why) => {
@@ -1755,9 +1809,10 @@ async fn unsent_turn(
     if let Some(checkpoint) = checkpoint {
         prepared["checkpoint"] = checkpoint;
     }
-    // Until this turn may act, the journal keeps the Ready. It is dropped before its build is
-    // asked for, so one that is stated as refused below is never sent by a later turn. Where it
-    // cannot be dropped nothing is asked for, and the same order can send it later.
+    // Until this turn may act, has the rules and was not ended, the journal keeps the Ready. It
+    // is dropped before its build is asked for, so one that is stated as refused below is never
+    // sent by a later turn. Where it cannot be dropped nothing is asked for, and the same order
+    // can send it later.
     let dropped = match work::WithoutUnsent::stage(&ck.dir) {
         Ok(dropped) => dropped,
         Err(e) => return Ok(ck.held_back(j, result, draft, &start, &e.to_string(), control)),
@@ -1767,18 +1822,25 @@ async fn unsent_turn(
         let why = refused.unwrap_or_default();
         return Ok(ck.held_back(j, result, draft, &start, &why, control));
     }
-    if let Err(e) = dropped.commit() {
-        return Ok(ck.held_back(j, result, draft, &start, &e.to_string(), control));
-    }
-    let end = json!({"head":start,"branch":"task","pushed":true,"commits":[]});
-    draft.round_end(&end, true);
     let rules = crate::lines::rules(control)
         .await
         .map_err(|e| e.to_string());
     let limits = ck.review_limits(env, j, &rules, control).await;
+    let unread = rules_unread(&limits);
     let checked = crate::review::check_review_size(&ck.trees, &start, limits, control).await;
+    control.heard().await;
+    if unread.is_none()
+        && control.ended().is_none()
+        && let Err(e) = dropped.commit()
+    {
+        return Ok(ck.held_back(j, result, draft, &start, &e.to_string(), control));
+    }
+    let end = json!({"head":start,"branch":"task","pushed":true,"commits":[]});
+    draft.round_end(&end, true);
     if let Some((why, ending)) = control.ended() {
         fail(j, &mut result, &why, Some(ending));
+    } else if let Some(why) = unread {
+        ready_unsent(&mut result, &why);
     } else {
         match checked.and_then(|()| ck.send_ready(j, &start, ready, unsent.said)) {
             Ok(message) => result["messages"] = json!([message]),

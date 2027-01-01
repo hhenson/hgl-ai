@@ -7,7 +7,10 @@
 //! A row that cannot be read whole is no evidence of anything: the operator replaces it
 //! ([`renew()`], hgl-ai#5029).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use anyhow::{Context as _, Result};
 use hgl_ai_kit::{
@@ -286,13 +289,13 @@ pub fn name_of(key: &str) -> &str {
 struct Found {
     key: String,
     /// As it is to begin, where there is none.
-    row: Row,
+    row: Arc<Row>,
     /// `None`: there is none yet.
     revision: Option<Revision>,
 }
 
 impl Found {
-    fn new(key: String, saved: Option<(Row, Revision)>) -> Self {
+    fn new(key: String, saved: Option<Saved>) -> Self {
         let (row, revision) = saved.unzip();
         Self {
             key,
@@ -305,18 +308,19 @@ impl Found {
 /// Keep the original PR row, including receipts from before the landing. Historical
 /// subjects can repeat its number. Give each additional merge a row of its own, even
 /// after the first row is pruned.
-async fn select(hub: &dyn Hub, repo: &str, pr: Option<u64>, commit: &str) -> Result<Found> {
+async fn select(rows: &Rows<'_>, pr: Option<u64>, commit: &str) -> Result<Found> {
+    let repo = rows.repo;
     let Some(pr) = pr else {
         let name = key(repo, commit)?;
-        let saved = read(hub, &name).await?;
+        let saved = rows.read(&name).await?;
         return Ok(Found::new(name, saved));
     };
     let primary = key(repo, pr)?;
     let separate = format!("{primary}.{commit}");
-    if let Some(saved) = read(hub, &separate).await? {
+    if let Some(saved) = rows.read(&separate).await? {
         return Ok(Found::new(separate, Some(saved)));
     }
-    let saved = read(hub, &primary).await?;
+    let saved = rows.read(&primary).await?;
     if let Some((row, _)) = &saved
         && row.commit().is_some_and(|other| other != commit)
     {
@@ -327,7 +331,7 @@ async fn select(hub: &dyn Hub, repo: &str, pr: Option<u64>, commit: &str) -> Res
         };
         return Ok(Found {
             key: separate,
-            row,
+            row: Arc::new(row),
             revision: None,
         });
     }
@@ -340,19 +344,97 @@ async fn read(hub: &dyn Hub, key: &str) -> Result<Option<(Row, Revision)>> {
     };
     match serde_json::from_value(doc.value) {
         Ok(row) => Ok(Some((row, doc.revision))),
-        Err(e) => {
-            tracing::warn!(%key, why = %line(&e.to_string()), "it is no row");
-            let rows = vec![(key.to_owned(), doc.revision)];
-            Err(Unread { rows }.into())
+        Err(e) => Err(no_row(key, doc.revision, &e.to_string())),
+    }
+}
+
+type Saved = (Arc<Row>, Revision);
+
+/// A row of the held copy, or why it is none.
+type Kept = Result<Arc<Row>, String>;
+
+/// The rows of one repository, as one pass over its landings reads them.
+pub struct Rows<'a> {
+    hub: &'a dyn Hub,
+    repo: &'a str,
+    /// All of them, by their keys. `None`: each is asked of the hub.
+    copy: Option<BTreeMap<String, (Kept, Revision)>>,
+}
+
+impl<'a> Rows<'a> {
+    /// Each row as the hub has it when it is read: for who writes one.
+    pub fn direct(hub: &'a dyn Hub, repo: &'a str) -> Self {
+        let copy = None;
+        Self { hub, repo, copy }
+    }
+
+    async fn read(&self, key: &str) -> Result<Option<Saved>> {
+        let Some(copy) = &self.copy else {
+            let saved = read(self.hub, key).await?;
+            return Ok(saved.map(|(row, revision)| (Arc::new(row), revision)));
+        };
+        match copy.get(key) {
+            None => Ok(None),
+            Some((Ok(row), revision)) => Ok(Some((row.clone(), *revision))),
+            Some((Err(why), revision)) => Err(no_row(key, *revision, why)),
         }
     }
 }
 
+/// The held copies of the rows, by repository. The first read of one reads every row at once, and
+/// each later one only what was written since.
+#[derive(Default)]
+pub struct Copies(Mutex<BTreeMap<String, Arc<hgl_ai_kit::Held>>>);
+
+impl Copies {
+    /// The rows with all that the hub has now. A copy is whole or none: where one document of the
+    /// repository cannot be given, as one that is no JSON, each row is read by itself, so that it
+    /// holds up its own landing alone.
+    pub async fn rows<'a>(&self, hub: &'a dyn Hub, repo: &'a str) -> Result<Rows<'a>> {
+        let prefix = prefix(repo)?;
+        let held = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = held().get(repo).cloned();
+        let docs = async {
+            let copy = match known {
+                Some(copy) => copy,
+                None => {
+                    let copy = Arc::new(hub.doc_hold(&prefix).await?);
+                    held().insert(repo.to_owned(), copy.clone());
+                    copy
+                }
+            };
+            copy.newest().await
+        };
+        let docs = match docs.await {
+            Ok(docs) => docs,
+            Err(HubError::Invalid(why)) => {
+                tracing::warn!(%repo, why = %line(&why), "each row of a landing is read by itself");
+                return Ok(Rows::direct(hub, repo));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let mut copy = BTreeMap::new();
+        for (key, doc) in docs.iter() {
+            let row = Row::deserialize(&doc.value).map(Arc::new);
+            let row = row.map_err(|e| e.to_string());
+            copy.insert(key.clone(), (row, doc.revision));
+        }
+        let copy = Some(copy);
+        Ok(Rows { hub, repo, copy })
+    }
+}
+
+fn no_row(key: &str, revision: Revision, why: &str) -> anyhow::Error {
+    tracing::warn!(%key, why = %line(why), "it is no row");
+    let rows = vec![(key.to_owned(), revision)];
+    Unread { rows }.into()
+}
+
 /// Those of the rows of these landings that cannot be read.
-pub async fn unread(hub: &dyn Hub, repo: &str, landings: &[(Option<u64>, &str)]) -> Result<Unread> {
+pub async fn unread(rows: &Rows<'_>, landings: &[(Option<u64>, &str)]) -> Result<Unread> {
     let mut all = Unread::default();
     for (pr, commit) in landings {
-        if let Err(e) = select(hub, repo, *pr, commit).await {
+        if let Err(e) = select(rows, *pr, commit).await {
             all.join(e.downcast()?);
         }
     }
@@ -373,15 +455,15 @@ async fn claim<T>(
             key,
             row: old,
             revision,
-        } = select(hub, repo, pr, commit).await?;
-        let mut row = old.clone();
+        } = select(&Rows::direct(hub, repo), pr, commit).await?;
+        let mut row = Row::clone(&old);
         if row.commit().is_some_and(|other| other != commit) {
             anyhow::bail!("{key} belongs to another landing");
         }
         let result = with(&mut row);
         let saved = match revision {
             None => hub.doc_create(&key, json!(row)).await,
-            Some(_) if old == row => return Ok(result),
+            Some(_) if *old == row => return Ok(result),
             Some(rev) => hub.doc_update(&key, json!(row), rev).await,
         };
         match saved {
@@ -468,11 +550,8 @@ pub async fn asked(
     (commit, head): (&str, Option<&String>),
     issue: u64,
 ) -> Result<()> {
-    let Found {
-        key,
-        mut row,
-        revision,
-    } = select(hub, repo, pr, commit).await?;
+    let Found { key, row, revision } = select(&Rows::direct(hub, repo), pr, commit).await?;
+    let mut row = Arc::unwrap_or_clone(row);
     let revision = revision.context("the landing has no filing")?;
     anyhow::ensure!(row.commit() == Some(commit), "another landing owns {key}");
     let of = asked_key(repo, issue)?;
@@ -663,13 +742,12 @@ fn words(pr: u64, head: &str, body: &Value, most: usize) -> String {
 
 /// The review of a landing of the pull request. One without a pull request can have none.
 pub async fn review(
-    hub: &dyn Hub,
-    repo: &str,
+    rows: &Rows<'_>,
     pr: Option<u64>,
     landing: &Landing,
     revoked: &Revoked,
 ) -> Result<Reviewed> {
-    let row = select(hub, repo, pr, &landing.commit).await?.row;
+    let row = select(rows, pr, &landing.commit).await?.row;
     let landed = row.landed.as_ref();
     Ok(Reviewed {
         review: match pr {
@@ -685,17 +763,11 @@ pub async fn review(
 
 /// Whether one of the landings mended what a review found: by the lander's word it closed
 /// the issue of that review, after the receipt at the place `found`.
-pub async fn mended(
-    hub: &dyn Hub,
-    repo: &str,
-    changes: &[Change],
-    issue: u64,
-    found: u64,
-) -> Result<bool> {
+pub async fn mended(rows: &Rows<'_>, changes: &[Change], issue: u64, found: u64) -> Result<bool> {
     for change in changes {
         let Some(pr) = change.pr else { continue };
-        let row = select(hub, repo, Some(pr), &change.commit).await?.row;
-        let landed = row.landed;
+        let row = select(rows, Some(pr), &change.commit).await?.row;
+        let landed = row.landed.as_ref();
         if landed
             .is_some_and(|l| l.commit == change.commit && l.issue == Some(issue) && l.seq > found)
         {
@@ -707,15 +779,10 @@ pub async fn mended(
 
 /// Whether each of the landings that passed by a receipt still does. A bridge can have been
 /// revoked since. One that landed on its review does not come to this.
-pub async fn stand(
-    hub: &dyn Hub,
-    repo: &str,
-    changes: &[Change],
-    revoked: &Revoked,
-) -> Result<bool> {
+pub async fn stand(rows: &Rows<'_>, changes: &[Change], revoked: &Revoked) -> Result<bool> {
     for change in changes {
         let Some(pr) = change.pr else { continue };
-        let row = select(hub, repo, Some(pr), &change.commit).await?.row;
+        let row = select(rows, Some(pr), &change.commit).await?.row;
         let Some(asked) = row.asked.as_ref().filter(|a| a.commit == change.commit) else {
             // One that was replaced has no review until its new issue has one.
             if row.renewed.is_some() {
@@ -725,7 +792,7 @@ pub async fn stand(
         };
         let stands = match row.review(&change.commit, asked.head.as_ref(), revoked) {
             Review::Clean => true,
-            Review::Findings(_, at) => mended(hub, repo, changes, asked.issue, at).await?,
+            Review::Findings(_, at) => mended(rows, changes, asked.issue, at).await?,
             Review::Missing(_) | Review::Never => false,
         };
         if !stands {
@@ -746,23 +813,22 @@ pub enum Closed {
     Unheard,
 }
 
-pub async fn closed(
-    hub: &dyn Hub,
-    repo: &str,
-    pr: Option<u64>,
-    commit: &str,
-    issue: u64,
-) -> Result<Closed> {
+pub async fn closed(rows: &Rows<'_>, pr: Option<u64>, commit: &str, issue: u64) -> Result<Closed> {
     let Some(pr) = pr else {
         return Ok(Closed::Unknown);
     };
-    let landed = select(hub, repo, Some(pr), commit).await?.row.landed;
-    Ok(match landed.filter(|l| l.commit == commit) {
+    let row = select(rows, Some(pr), commit).await?.row;
+    Ok(match row.landed.as_ref().filter(|l| l.commit == commit) {
         None => Closed::Unheard,
         Some(l) if l.issue == Some(issue) => Closed::Yes,
         Some(l) if l.ours => Closed::No,
         Some(_) => Closed::Unknown,
     })
+}
+
+/// Whether the repository has a row at all.
+pub async fn any(hub: &dyn Hub, repo: &str) -> Result<bool> {
+    Ok(!hub.doc_keys(&prefix(repo)?).await?.is_empty())
 }
 
 /// Take away the rows that no later release needs: of the landings that are `out`, and of
