@@ -63,6 +63,14 @@ pub(in crate::receiver::train) fn verify(
             crate::receiver::flow::verify(&source, tasks, bounds, &risks, dir, cfg, &mut schemas)
                 .await?;
         }
+        if let Some(proof) = &tasks.compile {
+            let Landing::Train(train) = land else {
+                anyhow::bail!("expected compile train")
+            };
+            return proof
+                .verify(&source, cfg, &tasks.repo, train, &mut schemas)
+                .await;
+        }
         // Unit mode already verifies every event and record in verify_all.
         let Some(gate) = repository else {
             return Ok(());

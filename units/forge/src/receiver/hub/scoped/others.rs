@@ -162,9 +162,11 @@ impl Tasks {
         };
         let gate = |text: &str| {
             let is = |b: &Bound, prefix: &str| b.subject.strip_prefix(prefix) == Some(text);
-            bounds
-                .iter()
-                .any(|b| is(b, "$KV.doc_builder.build.") || is(b, "$KV.doc_tester.run."))
+            bounds.iter().any(|b| {
+                is(b, "$KV.doc_builder.build.")
+                    || is(b, "$KV.doc_builder.compile.")
+                    || is(b, "$KV.doc_tester.run.")
+            })
         };
         if !published(m)
             || !names.numbers.iter().all(|n| clear(n))

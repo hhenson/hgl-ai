@@ -38,6 +38,8 @@ pub fn scoped_events() -> &'static [String] {
 pub(in crate::receiver) struct Tasks {
     pub history: std::path::PathBuf,
     pub flow: Option<Value>,
+    #[serde(default)]
+    pub compile: Option<crate::receiver::train::Compile>,
     pub repo: String,
     numbers: BTreeSet<u64>,
     /// The heads and merges of the members and the tree under the gate. The
@@ -87,6 +89,7 @@ impl Tasks {
         Ok(Self {
             history: Default::default(),
             flow: None,
+            compile: None,
             repo: repo.into(),
             numbers,
             commits,
@@ -141,6 +144,9 @@ impl Tasks {
                 subjects.contains(format!("$KV.doc_forge.risk.{token}.{pr}").as_str()),
                 "missing member risk"
             );
+        }
+        if let Some(proof) = &self.compile {
+            return proof.check(bounds);
         }
         for prefix in ["$KV.doc_builder.build.", "$KV.doc_tester.run."] {
             ensure!(

@@ -9,6 +9,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) mod compile;
 mod reviewed;
 #[cfg(test)]
 pub(super) mod tests;
@@ -35,6 +36,9 @@ struct Release {
 struct Step {
     name: String,
     run: Value,
+    compile: Option<String>,
+    #[serde(default)]
+    needs: Vec<String>,
     #[serde(default)]
     cwd: String,
     platforms: Option<Vec<String>>,
@@ -136,7 +140,7 @@ fn revision(text: &str) -> u64 {
 #[derive(Default)]
 pub(super) struct Root {
     tests: Option<(Recipe, u64)>,
-    nightly: Option<bool>,
+    pub(super) nightly: Option<bool>,
     stacked: bool,
 }
 
@@ -323,7 +327,16 @@ impl Plans {
                 );
             }
             if reviewed {
-                reviewed::check(src, train, gate, unit, &dir, [&build, &tests])?;
+                reviewed::check(
+                    src,
+                    train,
+                    gate.iter()
+                        .filter(|p| p.unit == unit)
+                        .map(|p| p.platform.as_str()),
+                    unit,
+                    &dir,
+                    &[&build, &tests],
+                )?;
             }
             plans.insert(
                 unit.to_owned(),

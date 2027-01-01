@@ -72,6 +72,11 @@ pub struct Config {
     /// The repositories where a rules landing requires a v4 proof.
     #[serde(default)]
     unit_train_repositories: Vec<String>,
+    /// Protected lander defaults for compile trains. Live rules take precedence.
+    #[serde(default)]
+    train_repositories: Vec<String>,
+    #[serde(default)]
+    group_proof: std::collections::BTreeMap<String, String>,
     /// The repository for which Builder injects the gate judge.
     judge_repository: Option<String>,
     /// Per-read ceilings for unit train inputs, in bytes.
@@ -139,6 +144,22 @@ impl Config {
             wait(figure)?;
         }
         let mut named = std::collections::BTreeSet::new();
+        for name in &cfg.train_repositories {
+            ensure!(
+                hgl_ai_kit::hub::is_repo(name) && named.insert(name.to_ascii_lowercase()),
+                "invalid or repeated train repository"
+            );
+        }
+        named.clear();
+        for (name, proof) in &cfg.group_proof {
+            ensure!(
+                hgl_ai_kit::hub::is_repo(name)
+                    && named.insert(name.to_ascii_lowercase())
+                    && matches!(proof.as_str(), "compile" | "full"),
+                "invalid group proof default"
+            );
+        }
+        named.clear();
         ensure!(
             cfg.unit_train_repositories
                 .iter()

@@ -360,7 +360,11 @@ fn unit_train_admission_is_opt_in_and_refuses_a_rules_downgrade() {
 
 #[test]
 fn scoped_marks_need_full_evidence_and_unambiguous_members() {
-    for id in ["landing-attempt.v6", "landing-attempt.v7"] {
+    for id in [
+        "landing-attempt.v6",
+        "landing-attempt.v7",
+        "landing-attempt.v8",
+    ] {
         for kind in ["ok", "bad", "reader-bad"] {
             for (name, body) in examples(id, kind) {
                 let mut named = None;

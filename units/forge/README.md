@@ -1177,6 +1177,12 @@ and `[receiver.hub]` for the proof. With a nonempty list, set
 Builder runs its judge, even if that repository is outside the list.
 Only its builds require the four generated checks and reserve `checks-` names.
 
+A v8 compile train uses the same unit mode list. Mirror the lander's
+protected defaults in `[receiver].train_repositories` and
+`[receiver.group_proof]`. An absent entry defaults to no train and
+`full` respectively. The bound live rules override each default.
+Keep v8 writers disabled until the shared command list (#7987) is in place.
+
 In Git's `prepared` phase `main` and the mark are locked. The hook then takes
 the write lock of Forgejo's SQLite database through `sqlite3`, resolves each PR's
 real source repository and branch from it, and prepares one verify-only Git

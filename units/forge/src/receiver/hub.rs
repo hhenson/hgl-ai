@@ -349,6 +349,9 @@ impl Reader {
         let bytes = payload(reply, flow::RULES, rev)?;
         super::unique::check(&bytes)?;
         let rules = serde_json::from_slice(&bytes)?;
+        if let Some(proof) = tasks.and_then(|t| t.compile.as_ref()) {
+            ensure!(proof.rules_rev == rev, "compile rules changed");
+        }
         if let Some(land) = tasks.and_then(|t| t.flow.as_ref()) {
             flow::final_rules(land, &rules, rev)
         } else {
