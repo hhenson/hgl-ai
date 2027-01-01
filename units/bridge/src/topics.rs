@@ -902,7 +902,7 @@ impl SeatRt {
         // As a worker's admission: a wait on the tree that is written after
         // the look at the trees is seen here.
         let admission = match reads {
-            Some(_) => trees.admission(&seat::task(&topic), &mine),
+            Some(_) => trees.admission(&topic, &mine),
             None => Default::default(),
         };
         let Some(held) = admission.hold(bus).await else {

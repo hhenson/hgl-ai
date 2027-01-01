@@ -160,6 +160,10 @@ impl User {
     pub fn review(&self) -> bool {
         matches!(self, Self::Turn{seat:Actor::Worker{role,..},..} if role=="review"||role.starts_with("review-"))
     }
+    /// Whether both are turns of one seat: its role or name, and the task that it is of.
+    pub fn same_seat(&self, other: &Self) -> bool {
+        matches!((self, other), (Self::Turn { seat, .. }, Self::Turn { seat: its, .. }) if seat == its)
+    }
     /// The end of the name of the tree that this turn reads in, where it has one of its own
     /// (hgl-ai#8146). None: no reader.
     fn reads_in(&self) -> Option<String> {

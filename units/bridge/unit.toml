@@ -18,7 +18,8 @@ provides = [
 # recognize answers and task closures by envelope.
 consumes = [
   "doc.coordinator.follow.v1", "cmd.roles.follow.v1", "cmd.roles.follow-check.v1", "doc.state.task.v3",
-  "note.build.v1", "note.test.v1", "note.answer.v1", "note.report.v1", "note.report.v2", "note.report.v3",
+  "note.build.v1", "note.build.v2", "note.test.v1", "note.test.v2", "note.answer.v1",
+  "note.report.v1", "note.report.v2", "note.report.v3",
   "note.closed.v1", "note.landed.v1", "note.moved.v1",
   # The title of a wake, for each message of the turn that it starts (hgl-ai#5138).
   "note.wake.v1",

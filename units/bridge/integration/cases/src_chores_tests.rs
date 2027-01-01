@@ -120,7 +120,7 @@ async fn a_follow_deadline_releases_the_nested_groups_claim() {
                 successor.opts.data_dir = dir.path().into();
                 let task = json!({"repo":"demo","issue":40});
                 let tree = seat::task_tree(&task, &successor.opts.host).unwrap();
-                let admission = successor.trees().await.admission(&task, &[]);
+                let admission = successor.trees().await.admission(&seat::author(&task), &[]);
                 let lock = Arc::new(lock::alone(dir.path(), &tree).unwrap().unwrap());
                 let sessions = Sessions::default();
                 let active = sessions.register().unwrap();

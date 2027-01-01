@@ -317,11 +317,11 @@ async fn refused_step(cut: Cut) {
     let binds = || bind_requests(&p);
     match cut {
         Cut::None => (),
-        Cut::OperatorSave => p.hub.cut("doc.coordinator.pool", 0),
+        Cut::OperatorSave => p.hub.cut(POOL, 0),
         Cut::OperatorWake => p.hub.cut("evt.coordinator.decision", 0),
         Cut::Successive => {
             // Stop with ov-1 saved, before its wake or the kit's record.
-            let saved = p.hub.gate("wrote:doc.coordinator.pool");
+            let saved = p.hub.gate(row::SAVED);
             tokio::select! {
                 _ = saved.reached() => (),
                 _ = take(&ctx, &ask) => panic!("the first request finished"),
@@ -332,7 +332,7 @@ async fn refused_step(cut: Cut) {
             p.clock.advance(RETRY);
             let timer = watched(&p, &ctx, 1).await.remove(0);
             let point = if matches!(cut, Cut::TimerSave) {
-                "doc.coordinator.pool"
+                POOL
             } else {
                 "evt.coordinator.decision"
             };
@@ -349,7 +349,7 @@ async fn refused_step(cut: Cut) {
     let ready = if matches!(cut, Cut::OperatorWake) {
         // Resume ov-1 itself. From the moment its refusal is saved, the
         // bridge would accept a fresh bind, including on the internal retry.
-        let saved = p.hub.gate("wrote:doc.coordinator.pool");
+        let saved = p.hub.gate(row::SAVED);
         let (result, ready) = tokio::join!(take(&ctx, &ask), async {
             saved.reached().await;
             drop(answering);
@@ -416,7 +416,7 @@ async fn listed_steps(ctx: &Ctx) -> Value {
 async fn a_timer_left_before_the_step_was_saved_can_still_be_retired() {
     let (p, _, ctx, _) = behind().await;
     let first = request("ov-1", 2385, assign());
-    let saving = p.hub.gate("put:doc.coordinator.pool");
+    let saving = p.hub.gate(row::SAVING);
     tokio::select! {
         _ = saving.reached() => (),
         _ = take(&ctx, &first) => panic!("step completed before the save"),
@@ -435,7 +435,7 @@ async fn a_stale_refusal_cannot_cancel_the_next_steps_only_retry() {
     // list write itself so that cleanup has to retry a conflicting write.
     for (point, replay) in [
         ("get:doc.coordinator.override.ov-1", true),
-        ("wrote:doc.coordinator.pool", false),
+        (row::SAVED, false),
         ("put:doc.coordinator.steps", false),
     ] {
         let (p, unit, ctx, folded) = behind().await;
@@ -512,7 +512,7 @@ async fn second_timer(p: &Player, unit: &UnitToml, ctx: &Ctx, first: Message) {
         assert_eq!(retry.body["step"], next["step"]);
         // The fixture also sees manually answered requests. Only let it
         // accept binds once the timer's refusal has been saved.
-        let saved = p.hub.gate("wrote:doc.coordinator.pool");
+        let saved = p.hub.gate(row::SAVED);
         refuse(p, &retry).await;
         saved.reached().await;
         let ready = p.answer_requests(unit).await;
@@ -594,13 +594,8 @@ async fn an_overlapping_delivery_cannot_bind_after_a_recorded_refusal_was_pruned
             .unwrap();
         let next = request("ov-2", 2385, assign());
         assert_eq!(refusal(take(&ctx, &next).await), "tree in use");
-        let pool = ctx
-            .hub
-            .doc_get("doc.coordinator.pool")
-            .await
-            .unwrap()
-            .unwrap();
-        let saved = &pool.value["row"]["refused_binds"];
+        let row = row::saved(&ctx).await;
+        let saved = &row["refused_binds"];
         assert!(saved.get("ov-1").is_none());
         assert_eq!(saved["ov-2"], "tree in use");
         assert_eq!(bind_requests(&p).len(), 5);
@@ -662,9 +657,9 @@ async fn the_kit_records_a_last_try_refusal_even_when_the_wake_fails() {
 async fn a_cut_at_the_label_or_at_the_wake_loses_no_wait_and_assigns_once() {
     let mut cuts = [0, 0];
     for (i, points) in [
-        &["doc.coordinator.pool", "doc.coordinator.waits"][..],
+        &[POOL, "doc.coordinator.waits"][..],
         &[
-            "doc.coordinator.pool",
+            POOL,
             "doc.coordinator.waits",
             "evt.coordinator.decision",
             IMPL_INBOX,

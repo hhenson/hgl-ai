@@ -48,7 +48,7 @@ impl Lander {
         );
         // An earlier lander named no place, so there only another visit counts.
         if let Some(through) = v["through"].as_u64() {
-            let made = self.history.lock().await.made();
+            let made = self.evidence.read().made();
             // In an EVT that was made since then every place is later.
             let after = if v["made"] == json!(made) { through } else { 0 };
             if asked_anew(ask, &view.events, after)? {

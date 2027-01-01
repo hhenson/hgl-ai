@@ -147,7 +147,8 @@ pub fn serve(
 
 /// The same for a connection that closes with no request: only where `ended` says so has the
 /// role ended. It can also be the [`Wake`] of another test, whose listener is gone and whose
-/// port this listener got (hgl-ai#6134). `records` has the builder's records by their names.
+/// port this listener got (hgl-ai#6134). `records` has the builder's and the tester's records
+/// by their names.
 fn serve_until(
     listener: &TcpListener,
     records: Option<&Path>,
@@ -168,7 +169,10 @@ fn serve_until(
         assert_eq!(request["token"], TOKEN);
         let answer = match request["read"]["doc"].as_str() {
             Some("doc.rules") => json!({"ok":{"revision":7,"value":{"context":{}}}}),
-            Some(name) if name.starts_with("doc.builder.build.") => {
+            Some(name)
+                if name.starts_with("doc.builder.build.")
+                    || name.starts_with("doc.tester.run.") =>
+            {
                 match records
                     .map(|dir| dir.join(name))
                     .filter(|file| file.exists())

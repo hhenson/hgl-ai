@@ -126,13 +126,9 @@ async fn answer(
     Reply::of(&reply.body).unwrap().1
 }
 
-/// What `reply` to a done `fresh` has to be. With hgl-ai#5058 the kit names what was set
-/// aside. Once that has landed, the next change here drops the empty reply (hgl-ai#7873).
-fn fresh_done(reply: &Reply) -> Reply {
-    match reply.value {
-        Some(_) => Reply::value(json!({"set_aside": ["reuse"]})),
-        None => Reply::done(),
-    }
+/// The reply to a done `fresh`: it names what was set aside (hgl-ai#5058).
+fn fresh_done() -> Reply {
+    Reply::value(json!({"set_aside": ["reuse"]}))
 }
 
 #[tokio::test]
@@ -200,14 +196,11 @@ async fn uncertain_fresh_reserves_the_id_until_the_leader_decides_the_replay() {
             p.clock.advance(chrono::Duration::seconds(1));
         }
         let reply = answer(&p, &mut service, &ov, before, place).await;
-        assert_eq!(
-            reply.state,
-            if committed {
-                State::Done
-            } else {
-                State::Refused
-            }
-        );
+        if committed {
+            assert_eq!(reply, fresh_done());
+        } else {
+            assert_eq!(reply.state, State::Refused, "{reply:?}");
+        }
         assert_eq!(
             ask(&mut p, &mut service, "override.tester.v2", &ov).await,
             reply.repeated()
@@ -430,7 +423,7 @@ async fn committed_fresh_survives_failed_creation_in_service_and_recovery() {
         let key = format!("doc.tester.run.{id}");
         p.hub.cut(&key, 0);
         let reply = ask(&mut p, &mut service, "override.tester.v2", &ov).await;
-        assert_eq!(reply, fresh_done(&reply));
+        assert_eq!(reply, fresh_done());
         let changes = events(&p, "evt.tester.override");
         assert_eq!(changes[1].body["after"]["id"], id);
         assert_eq!(
