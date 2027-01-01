@@ -80,6 +80,25 @@ struct Pending {
     wait: Value,
     custom: bool,
     place: u64,
+    // When the work of its last report started, as its producer has it.
+    started: String,
+}
+
+impl Pending {
+    fn stopped(&self) -> bool {
+        self.wait["result"] == "not-run"
+    }
+
+    /// Whether the work that `e` reports is known to be from after this stop.
+    fn precedes(&self, e: &Event) -> bool {
+        let shown = &self.wait[if e.unit == "tester" {
+            "run_id"
+        } else {
+            "build_id"
+        }];
+        (e.b["retry_of"].is_string() && e.b["retry_of"] == *shown)
+            || text(&e.b["started_at"]) > self.started.as_str()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -391,11 +410,6 @@ impl Attempts {
 }
 
 impl Attempts {
-    /// The custom test `run` of this build did not run, or has a retry.
-    fn stopped(&self, run: &str) -> bool {
-        self.retried.contains_key(run) || self.stops.iter().any(|wait| wait["run_id"] == run)
-    }
-
     // A custom test has no verdict in force to weigh: the newest stop stands,
     // unless a retry took its place.
     fn custom(&mut self, e: &Event) -> Change {
@@ -422,6 +436,16 @@ struct TestRun {
     task: Option<Task>,
     ask: Option<String>,
     build: Option<String>,
+    // Of its start.
+    place: u64,
+}
+
+/// A build or test note that a turn of `seat` admitted.
+#[derive(Clone, Serialize, Deserialize)]
+struct Answered {
+    seat: String,
+    task: Option<Task>,
+    ask: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -460,6 +484,8 @@ pub(super) struct Requests {
     early: BTreeMap<Request, BTreeMap<String, Vec<Early>>>,
     test_notes: BTreeMap<String, TestRun>,
     admissions: BTreeMap<String, TestAdmission>,
+    // By the ID of the note, which names the attempt. Its report can come later.
+    answered: BTreeMap<String, Answered>,
     // The workers that had a turn that an `assign` began.
     assigned: BTreeMap<String, Assigned>,
 }
@@ -676,13 +702,20 @@ impl Requests {
         } else if matches!(text(&b["kind"]), "named" | "custom") {
             // Tester publishes note.test with this stable envelope ID.
             // The ended event has counts but no build or asker.
+            let id = format!("test-{}", text(&b["run"]));
+            // A second delivery is no later start.
+            let place = self
+                .test_notes
+                .get(&id)
+                .map_or(e.msg.place.seq, |run| run.place);
             self.test_notes.insert(
-                format!("test-{}", text(&b["run"])),
+                id,
                 TestRun {
                     seat,
                     task: e.task(),
                     ask: e.about["ask"].as_str().map(str::to_owned),
                     build: b["build"].as_str().map(str::to_owned),
+                    place,
                 },
             );
         }
@@ -699,15 +732,23 @@ impl Requests {
             "test" => "run_id",
             _ => return false,
         };
-        let id = text(&note["id"]).strip_prefix(kind);
-        let Some(work) = id.and_then(|id| id.strip_prefix('-')) else {
+        let id = text(&note["id"]);
+        let Some(work) = id.strip_prefix(kind).and_then(|id| id.strip_prefix('-')) else {
             return false;
         };
+        let answered = self.answered.entry(id.into()).or_insert_with(|| Answered {
+            seat: seat.into(),
+            task: task.cloned(),
+            ask: None,
+        });
+        if let Some(ask) = note["ask"].as_str() {
+            answered.ask = Some(ask.into());
+        }
         let Some(waits) = self.by_seat.get_mut(seat) else {
             return false;
         };
         let found = waits.iter().position(|p| {
-            p.wait["result"] == "not-run"
+            p.stopped()
                 && p.wait["on"] == kind
                 && p.wait[key] == work
                 && (kind == "build" || p.custom)
@@ -715,6 +756,21 @@ impl Requests {
                 && (note["ask"].is_null() || note["ask"] == p.request.ask)
         });
         found.map(|i| waits.remove(i)).is_some()
+    }
+
+    /// Whether the author already has the note on the stopped work `e`.
+    fn answered(&self, request: &Request, e: &Event) -> bool {
+        let kind = match e.kind {
+            "evt.builder.not_run" => "build",
+            "evt.tester.not_run" if e.b["kind"] == "custom" => "test",
+            _ => return false,
+        };
+        let id = format!("{kind}-{}", text(&e.b["id"]));
+        self.answered.get(&id).is_some_and(|a| {
+            a.seat == request.seat
+                && a.task == request.task
+                && a.ask.as_ref().is_none_or(|ask| *ask == request.ask)
+        })
     }
 
     pub fn admit(&mut self, seat: &str, e: &Event) {
@@ -770,11 +826,10 @@ impl Requests {
             if requester != seat && attempts.build.is_none() {
                 continue;
             }
-            // The note of an earlier stop leaves the attempt that stands.
-            if id
-                .strip_prefix("test-")
-                .is_some_and(|run| attempts.stopped(run))
-            {
+            // The note of a stop names its run, and `end_stop` took it. A
+            // custom test that passed has no verdict, so the note of a retry
+            // has to end the wait too. Its start proves that it is the later.
+            if waits[i].stopped() && run.is_none_or(|run| run.place < waits[i].place) {
                 continue;
             }
             if run.map_or_else(
@@ -809,6 +864,7 @@ impl Requests {
                 }
             }
         }
+        let answered = self.answered(&request, e);
         let waits = self.by_seat.entry(request.seat.clone()).or_default();
         let previous = waits.iter().position(|p| p.request == request);
         if self
@@ -818,11 +874,18 @@ impl Requests {
         {
             return false;
         }
+        // The note came first and ended the ask. A stop that is not known to
+        // be older than this work still stands.
+        if answered && previous.is_some_and(|i| waits[i].stopped() && !waits[i].precedes(e)) {
+            return false;
+        }
         let attempts = self.attempts.entry(request.clone()).or_default();
         attempts.record(e);
         let test = e.unit == "tester";
         let handoff = !test && b["status"] == "pass" && b["test"].is_object();
-        let change = if test && b["kind"] == "release" {
+        let change = if answered {
+            Change::Settle
+        } else if test && b["kind"] == "release" {
             let shown = previous.map_or(&Value::Null, |i| &waits[i].wait["run_id"]);
             attempts.release.record(e, &attempts.retried, shown)
         } else if test {
@@ -854,6 +917,7 @@ impl Requests {
             request,
             wait,
             place: e.msg.place.seq,
+            started: text(&b["started_at"]).into(),
             custom: if test {
                 b["kind"] == "custom"
             } else {

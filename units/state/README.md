@@ -310,7 +310,10 @@ the same task, ask and build, and a delivery sent by `tester` or
 The admitted note of an author's own build or planned test that did not run
 ends the wait of that attempt (hgl-ai#8306). Its ID, `build-<id>` or
 `test-<run>`, has to name the attempt that the wait shows. So a replay, or the
-note of an earlier attempt or ask, leaves a newer wait.
+note of an earlier attempt or ask, leaves a newer wait. The note of another run
+ends the wait of a stopped custom test only where that run is known to have
+started after the stop: one that passed has no verdict, only its note. A report
+that comes after the admission of its note starts no wait.
 A helper's done does not deliver the report to its requester. A topic
 can answer a legacy control ask when the report's bridge delivery proves
 the original inbox and the admission identifies that exact ask.

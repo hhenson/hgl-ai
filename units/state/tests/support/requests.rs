@@ -1990,3 +1990,89 @@ async fn the_note_of_earlier_stopped_work_leaves_the_newer_wait() {
         }
     }
 }
+
+async fn play(events: &[&Value]) -> Ctx {
+    let (_, c) = context();
+    let p = Projector::default();
+    for (seq, v) in (1..).zip(events) {
+        apply(&p, &c, (*v).clone(), seq).await;
+    }
+    assert_replays(&c, events[events.len() - 1], events.len() as u64).await;
+    c
+}
+
+async fn assert_no_wait(c: &Ctx, case: &str) {
+    for doc in AUTHOR {
+        assert!(get(c, doc).await.get("waits").is_none(), "{case} {doc}");
+    }
+}
+
+#[tokio::test]
+async fn a_report_after_the_admission_of_its_note_starts_no_wait() {
+    for on in ["build", "test"] {
+        let stop = &author_stop(on, STOPPED[0], "one");
+        let seat = &seat(stop);
+        for ask in [Some("one"), None] {
+            let [start, end] = &stop_turn(on, STOPPED[0], ask);
+            for events in [
+                vec![seat, start, stop, end],
+                vec![seat, start, end, stop],
+                vec![seat, start, end, stop, stop],
+            ] {
+                assert_no_wait(&play(&events).await, on).await;
+            }
+        }
+        // The note of another ask says nothing of this one.
+        let [start, end] = &stop_turn(on, STOPPED[0], Some("other"));
+        let c = play(&[seat, start, end, stop]).await;
+        assert_eq!(get(&c, AUTHOR[0]).await["waits"]["ask"], "one");
+    }
+}
+
+#[tokio::test]
+async fn a_late_report_with_its_note_admitted_ends_only_an_older_stop() {
+    for on in ["build", "test"] {
+        let key = if on == "test" { "run_id" } else { "build_id" };
+        let mut old = author_stop(on, STOPPED[0], "one");
+        let mut new = author_stop(on, STOPPED[1], "one");
+        old["body"]["started_at"] = json!("20261220T100000Z");
+        new["body"]["started_at"] = json!("20261220T100100Z");
+        let seat = &seat(&old);
+        for (shown, late, ends) in [(&new, &old, false), (&old, &new, true)] {
+            let work = late["body"]["id"].as_str().unwrap();
+            let [start, end] = &stop_turn(on, work, Some("one"));
+            // No report of `late` and no start of it is known at the admission.
+            let before = play(&[seat, shown, start, end]).await;
+            let c = play(&[seat, shown, start, end, late]).await;
+            for (c, ends) in [(before, false), (c, ends)] {
+                if ends {
+                    assert_no_wait(&c, on).await;
+                } else {
+                    let waits = &get(&c, AUTHOR[0]).await["waits"];
+                    assert_eq!(waits[key], shown["body"]["id"], "{on}");
+                    assert_eq!(get(&c, AUTHOR[1]).await["state"]["for"], on);
+                }
+            }
+        }
+    }
+}
+
+// A custom test that passed has no verdict: its note alone ends the wait.
+#[tokio::test]
+async fn the_note_of_a_retry_ends_the_wait_of_a_stopped_custom_test() {
+    let stop = &author_stop("test", STOPPED[0], "one");
+    let seat = &seat(stop);
+    let mut run = example("evt.tester.run.v1", "custom-started");
+    run["env"]["about"] = stop["env"]["about"].clone();
+    run["body"]["run"] = json!(STOPPED[1]);
+    run["body"]["task"] = json!({"repo":"demo","issue":12});
+    run["body"]["asker"] = stop["body"]["notify_parts"].clone();
+    run["body"]["build"] = stop["body"]["build"].clone();
+    let run = &run;
+    let [start, end] = &stop_turn("test", STOPPED[1], Some("one"));
+    let c = play(&[seat, stop, run, start, end]).await;
+    assert_no_wait(&c, "later").await;
+    // One that started before the stop is not its retry.
+    let c = play(&[seat, run, stop, start, end]).await;
+    assert_eq!(get(&c, AUTHOR[0]).await["waits"]["run_id"], STOPPED[0]);
+}
