@@ -1058,6 +1058,51 @@ async fn reader_checks_reject_contradictions_before_indexing_and_ignore_addition
     );
 }
 
+/// The coordinator's decision on a failure of main has a repository and a head, and no task.
+#[tokio::test]
+async fn a_failure_of_main_is_taken_and_changes_no_task() {
+    let failures = [
+        "main-failure-tests",
+        "main-failure-build",
+        "main-failure-test-in-failing-step",
+    ]
+    .map(|name| example("evt.coordinator.decision.v2", name));
+    let (_, empty) = context();
+    let (_, c) = context();
+    let p = Projector::default();
+    // A task whose pull request is at the head that failed is not the failure's either.
+    // The third failure is of another head than the first two.
+    let head = |n: usize| failures[n]["env"]["about"]["head"].as_str().unwrap();
+    assert_eq!(head(0), head(1));
+    assert_ne!(head(0), head(2));
+    for (issue, number, head, seq) in [(17, 18, head(0), 1), (12, 40, head(2), 3)] {
+        let mut ready = ready_for(issue, head);
+        ready["env"]["about"]["pr"] = json!(number);
+        let mut read = forge_pr_at("read", head);
+        read["env"]["about"]["pr"] = json!(number);
+        apply(&p, &c, ready, seq).await;
+        apply(&p, &c, read, seq + 1).await;
+        let task = json!({"repo":"demo","issue":issue});
+        let pr = get(&c, &format!("pr.demo.{number}")).await;
+        assert_eq!((&pr["task"], &pr["head"]), (&task, &json!(head)));
+        let pr = &get(&c, &format!("task.demo.{issue}")).await["pr"];
+        assert_eq!((&pr["number"], &pr["head"]), (&json!(number), &json!(head)));
+    }
+    let before = picture(&c).await;
+
+    let alone = Projector::default();
+    for (seq, failure) in (5..).zip(&failures) {
+        // Under its own id, which is longer than others.
+        let wire = serde_json::to_vec(failure).unwrap();
+        let m = Message::decode(&wire, Place::new("EVT", seq)).unwrap();
+        let id = &m.env.id;
+        assert_eq!(p.handle(&c, &m).await, Handled::Done, "{id}");
+        assert_eq!(picture(&c).await, before, "{id}");
+        assert_eq!(alone.handle(&empty, &m).await, Handled::Done, "{id}");
+        assert_eq!(picture(&empty).await, BTreeMap::new(), "{id}");
+    }
+}
+
 fn decision(kind: &str, seq: u64) -> Value {
     let mut v = example("evt.coordinator.decision.v2", "assign");
     v["env"]["about"] = json!({"repo":"demo","issue":12});
