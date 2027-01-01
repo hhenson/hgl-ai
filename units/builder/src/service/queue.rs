@@ -62,6 +62,29 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn main_waits_behind_later_ready_and_gate() {
+        let places = Places::new(1);
+        let main = places
+            .build(
+                1,
+                &json!({"id":"main","repo":"demo","purpose":"main","unit":"repository"}),
+            )
+            .unwrap();
+        let ready = places
+            .build(
+                2,
+                &json!({"id":"ready","repo":"demo","purpose":"ready","issue":1}),
+            )
+            .unwrap();
+        let gate = places.build(3, &gate("demo", 2)).unwrap();
+        assert!(main.take().is_none());
+        drop(gate.take().unwrap());
+        assert!(main.take().is_none());
+        drop(ready.take().unwrap());
+        assert!(main.take().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn gates_keep_arrival_order_within_one_repo_and_pass_ordinary_builds() {
         let places = Places::new(2);
         let ordinary = json!({"id":"ordinary", "repo":"b", "purpose":"ready", "issue":1});

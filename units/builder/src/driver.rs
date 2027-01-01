@@ -967,6 +967,24 @@ fn drive_inner<const WIDTH: usize>(
     }
     let platform = exec.platform();
     let plan = match recipe.plan(platform, opts.only.as_deref()) {
+        Ok(p)
+            if p.is_empty()
+                && resources
+                    .as_ref()
+                    .is_some_and(|r| r.job.main_plan.is_some()) =>
+        {
+            // The checkout is verified. The caller still has to pack the test inputs.
+            s.total_steps = Some(0);
+            s.status = if cancel.is_cancelled() {
+                BuildStatus::Stopped
+            } else {
+                BuildStatus::Pass
+            };
+            return Driven {
+                summary: s,
+                unreachable: false,
+            };
+        }
         Ok(p) if p.is_empty() => {
             return Driven {
                 summary: not_run(

@@ -412,6 +412,7 @@ impl Worker {
         let Some((mut d, end_asked)) = self.take_queued(h.as_ref(), id, cancel).await? else {
             return Ok(());
         };
+        fixed::check_record(&d.value)?;
         // Its submission stopped before it could look.
         if !ids::keeps(h.as_ref(), &d.value).await? {
             return ids::withdraw(h.as_ref(), &d.value).await;
@@ -607,6 +608,9 @@ impl Worker {
         }
         if let Some(plan) = &job.gate_plan {
             r["gate_plan"] = plan.clone();
+        }
+        if let Some(plan) = &job.main_plan {
+            r["main_plan"] = plan.clone();
         }
         r["planned"] = json!(job.recipe.steps.iter().map(|s| &s.name).collect::<Vec<_>>());
         let name = job.identity.key();

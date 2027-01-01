@@ -118,6 +118,7 @@ impl Worker {
         }
         // The successor's claim may still be to come, so the revision alone does not do.
         ensure!(!self.fenced.is_cancelled(), "successor took over");
+        fixed::finish(&mut d.value);
         self.store_result(h, &mut d).await?;
         // The row has ended now, whether or not its result can be published.
         self.keep(h, &d.value).await;
@@ -216,6 +217,7 @@ impl Worker {
 }
 
 pub(super) async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
+    fixed::check_record(r)?;
     if r["published"] == true {
         return Ok(());
     }
@@ -338,7 +340,9 @@ async fn send_result(h: &dyn Hub, r: &Value, lane: &Arc<Lane>, id: &str) -> Resu
     };
     // v1 of a result has no parts and no plan. A reader of v1 would take the result for
     // unasked, or a step that the plan left out for one that ran.
-    let v = if judged(r) && r["compile_only"].is_object() {
+    let v = if r["purpose"] == "main" {
+        if judged(r) { 5 } else { 2 }
+    } else if judged(r) && r["compile_only"].is_object() {
         3
     } else if judged(r) && r["purpose"] == "ready" && r["base_sha"].is_string() {
         4

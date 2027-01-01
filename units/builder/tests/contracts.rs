@@ -12,20 +12,42 @@ async fn service() {
     let e = examples::Examples::new();
     // Play every request against its own fixture. The kept gate and its
     // release share an ID, an addressed host and a 24-hour time window.
-    for (stack, gate) in [(false, false), (true, false), (true, true)] {
+    for (stack, gate, main) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
         let roots = e.roots();
         let root = tempfile::tempdir().unwrap();
         let path = root.path().to_path_buf();
         let manifest = path.join("unit.toml");
         let mut unit: toml::Table = include_str!("../unit.toml").parse().unwrap();
-        // Split only the request examples. Both services subscribe to the
-        // same events and the player grants read access from `consumes`.
+        // Landing events write artifact records. Play them with the legacy
+        // requests, separately from the operator-only main records.
+        if main {
+            unit.get_mut("consumes")
+                .unwrap()
+                .as_array_mut()
+                .unwrap()
+                .retain(|v| v.as_str() != Some("evt.lander.landed.v1"));
+        }
         unit.get_mut("provides")
             .unwrap()
             .as_array_mut()
             .unwrap()
             .retain(|v| {
                 let id = v.as_str().unwrap();
+                // The player selects a single schema per document prefix.
+                if id.starts_with("doc.builder.build.") {
+                    return main == (id == "doc.builder.build.v5");
+                }
+                if id == "req.builder.run.v4" {
+                    return main;
+                }
+                if main && (id.starts_with("req.") || id.starts_with("override.")) {
+                    return false;
+                }
                 if id.starts_with("req.") || id.starts_with("override.") {
                     if id == "req.builder.gate.v1" {
                         return gate;
@@ -58,12 +80,14 @@ async fn service() {
                     let name = format!("doc.builder.build.{}", row["id"].as_str().unwrap());
                     hub.doc_create(&name, row).await.unwrap();
                 }
-                let worker = if stack {
+                let worker = if main { state::fixed(hub.as_ref(),&path).await } else if stack {
                     state::stack(hub.as_ref(), &path, &contracts).await
                 } else {
                     state::seed(hub.as_ref(), &path, &contracts).await
                 };
-                Builder::service(hub)
+                let service=Builder::service(hub);
+                let service=if main {service.consume(&["evt.coordinator.decision","evt.forge.issue","evt.forge.pr"])} else {service};
+                service
                     .start(Builder::new(contracts, worker))
                     .await
             },

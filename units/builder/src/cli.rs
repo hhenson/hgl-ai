@@ -112,6 +112,14 @@ impl Command for Build {
                     Ok(settings::load_from(&ctx.host_file()?, "hub")?)
                 })
                 .await?;
+                if cmd == "run" && args.windows(2).any(|p| p == ["--purpose", "main"]) {
+                    ensure!(
+                        ctx.request.is_none() && hub.identity() == "operator",
+                        "main requires the operator"
+                    );
+                    let cfg: Settings = settings::load_from(&ctx.host_file()?, "builder")?;
+                    return fixed_main(hub.as_ref(), cfg, args).await;
+                }
                 return client(hub.as_ref(), cmd, args, ctx.request.clone()).await;
             }
             let path = ctx.host_file()?;
@@ -156,6 +164,7 @@ pub(crate) fn end(runtime: tokio::runtime::Runtime, left: &AtomicBool) {
 const HELP: &str = "\
 hgl-ai build COMMAND
 run --request FILE                     ask for a build
+run --purpose main --repo REPO --head SHA [--unit UNIT]
 run --purpose iterate --repo REPO --issue N --head SHA --unit UNIT --steps A,B
                                        TEST only the named build steps
 again BUILD                            ask again for a build that did not run
@@ -820,9 +829,11 @@ impl Filter {
                 "--purpose" => {
                     if !matches!(
                         value.as_str(),
-                        "iterate" | "ready" | "gate" | "custom" | "release" | "artifact"
+                        "iterate" | "ready" | "gate" | "custom" | "release" | "artifact" | "main"
                     ) {
-                        return Err(bad("iterate, ready, gate, custom, release or artifact"));
+                        return Err(bad(
+                            "iterate, ready, gate, custom, release, artifact or main",
+                        ));
                     }
                     once(&mut filter.purpose, flag, value.clone())?;
                 }
@@ -1814,3 +1825,93 @@ use times::{Part, Split};
 
 #[cfg(test)]
 mod tests;
+
+async fn fixed_main(h: &dyn Hub, cfg: Settings, args: &[String]) -> Result<Done> {
+    let mut options = BTreeMap::new();
+    for pair in args.chunks(2) {
+        ensure!(
+            pair.len() == 2
+                && matches!(
+                    pair[0].as_str(),
+                    "--purpose" | "--repo" | "--head" | "--unit"
+                )
+                && options.insert(pair[0].as_str(), pair[1].as_str()).is_none(),
+            "invalid main option {}",
+            pair[0]
+        );
+    }
+    ensure!(
+        options.get("--purpose") == Some(&"main"),
+        "expected --purpose main"
+    );
+    let repo = *options.get("--repo").context("missing --repo")?;
+    let only = options.get("--unit").copied();
+    let head = *options.get("--head").context("missing --head")?;
+    check_repo(repo)?;
+    crate::check_head(head)?;
+    let targets = if let Some(unit) =
+        only.filter(|u| *u == crate::unit::REPOSITORY || crate::unit::is_area(u))
+    {
+        cfg.main_pairs(repo, unit)?
+            .into_iter()
+            .map(|(os, arch)| (unit.into(), os.into(), arch.into()))
+            .collect()
+    } else {
+        let lane = Lane::for_shell(cfg).await?;
+        let input = (repo.to_owned(), head.to_owned(), only.map(str::to_owned));
+        tokio::task::spawn_blocking(move || lane.fixed_main(&input.0, &input.1, input.2.as_deref()))
+            .await??
+            .1
+    };
+    send_main(h, repo, head, targets, only.is_none()).await
+}
+
+async fn send_main(
+    h: &dyn Hub,
+    repo: &str,
+    head: &str,
+    targets: crate::request::MainTargets,
+    full: bool,
+) -> Result<Done> {
+    let batch = new_build_id();
+    let mut ids = BTreeSet::new();
+    let matrix: Vec<_> = targets
+        .into_iter()
+        .map(|(unit, platform, arch)| {
+            let id = new_build_id();
+            ensure!(ids.insert(id.clone()), "duplicate main build ID");
+            Ok(json!({"unit":unit,"platform":platform,"arch":arch,"id":id}))
+        })
+        .collect::<Result<_>>()?;
+    let mut builds = Vec::new();
+    let mut errors = Vec::new();
+    for entry in &matrix {
+        let id = entry["id"].as_str().unwrap();
+        let mut body = entry.clone();
+        body["purpose"] = "main".into();
+        body["batch"] = batch.clone().into();
+        body["repo"] = repo.into();
+        body["head"] = head.into();
+        builds.push(body.clone());
+        if full {
+            body["matrix"] = json!(matrix);
+        }
+        match ask(h, Draft::new("req.builder.run", body).v(4)).await {
+            Ok(Ok(reply))
+                if reply.state == State::Accepted
+                    && reply.value.as_ref().is_some_and(|v| v["id"] == id) => {}
+            Ok(Ok(reply)) => errors.push(format!(
+                "{id}: {}",
+                reply.reason.unwrap_or_else(|| "unexpected reply".into())
+            )),
+            Ok(Err(ask)) => errors.push(format!("{id}: no answer to {ask}")),
+            Err(e) => errors.push(format!("{id}: {e}")),
+        }
+    }
+    ensure!(
+        errors.is_empty(),
+        "main batch {batch} {builds:?}: {}",
+        errors.join(", ")
+    );
+    display(json!({"batch":batch,"builds":builds}))
+}

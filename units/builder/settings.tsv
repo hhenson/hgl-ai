@@ -49,4 +49,7 @@ builder	builder.waits.*.rules_retry	30s	rules	yes	rules: doc.rules.v2	doc.rules.
 builder	builder.waits.*.standby_return	2s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.standby_return
 builder	builder.waits.*.step_output	5s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.step_output
 builder	builder.waits.*.transfer_idle	300s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.transfer_idle
+builder	main_platforms	empty	service	no	rights: repositories and platforms allowed for fixed main builds	builder/lane:Settings
+builder	main_platforms.*.platforms	empty	service	no	rights: default platforms admitted for this repository	builder/lane/fixed:MainPlatforms
+builder	main_platforms.*.units	empty	service	no	rights: platform allowlist replacing the repository default per unit	builder/lane/fixed:MainPlatforms
 builder	waits.warm_wait	300s	service	file	move: service policy #7614	builder/waits:Waits
