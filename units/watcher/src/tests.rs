@@ -1,52 +1,77 @@
 //! Unit tests for `units/watcher/` (no wall clock, no real processes, no sleeps).
 //!
 //! Carries the v2 logic tests from `fleet_health`, `fleet_priority`, `coord/fleet_health`,
-//! `coord/idle`, `coord/repo_idle`, `coord/operator`, `disk_watch`, `host_disk`,
-//! `timer/engine`, `install/doctor`, and `buildwatch`, plus every v3 stall kind and the
-//! unit's own proof (stalls on tick, none with limits raised).
+//! `coord/idle`, `disk_watch`, `host_disk` and `timer/engine`, plus every v3 stall kind and
+//! the unit's own proof (stalls on tick, none with limits raised).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::checks::idle::IdleSnapshot;
+use crate::checks::{
+    FirstSeen, check_forge_aside, check_not_run_wait, check_ready_stalled,
+    check_restart_and_reboot, check_scheduler_stale, check_schedules_missed, check_unread_inbox,
+    check_workers_scoped, next_slot_after,
+};
+use crate::disk::{
+    self, DiskLevel, HostDisk, HostTree, host_disks, human_bytes, largest, level, over_budget,
+};
+use crate::fleet_health::priority_join::{
+    EndedInfo, SequencePriority, Shared as PriorityShared, TaskRecords, TreeInfo, join,
+};
+use crate::fleet_health::{
+    BridgeInstance, BuildStatus, BuilderRecord, BuilderRestarts, EvidenceGap, Finding,
+    HealthLimits, HostRecord, OutgoingBuilder, Power, PriorityAssignment, RestartWindow,
+    SeatActivity, SeatHeld, SeatRecord, SeatTurn, ShutdownRequeue, Snapshot, Summary, TaskKey,
+    assigned_idle_incident, check_builder, evaluate,
+};
+use crate::ledger::{self, LEDGER_KEY, Ledger};
+use crate::rules::{FleetRules, Hold, Holds, Limits, Rules, ScheduleKind};
+use crate::stall::Stall;
+use crate::{Placements, command as cmd, schema, service};
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
 use hgl_ai_kit::clock::{ScriptedClock, parse_stamp, utc_stamp};
 use hgl_ai_kit::hub::Place;
 use hgl_ai_kit::hub::memory::MemoryHub;
 use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
-use hgl_ai_kit::{Clock, Draft, Hub, command};
-use hgl_ai_watcher::checks::buildwatch::{BuildCandidate, NotRunCause, candidate};
-use hgl_ai_watcher::checks::idle::{IdleSnapshot, RepoCursor};
-use hgl_ai_watcher::checks::operator::{LandAsk, OperatorInbox, Seen};
-use hgl_ai_watcher::checks::scheduler_logic::{
-    Hb, ScheduleState, SchedulerCheck, build_hb, scheduler_check_at,
-};
-use hgl_ai_watcher::checks::{
-    FirstSeen, check_forge_aside, check_not_run_wait, check_ready_stalled,
-    check_restart_and_reboot, check_scheduler_stale, check_schedules_missed, check_unread_inbox,
-    check_v3_workers, next_slot_after,
-};
-use hgl_ai_watcher::disk::{
-    self, AlertState, DiskLevel, HostDisk, HostTree, host_disks, human_bytes, largest, level,
-    over_budget,
-};
-use hgl_ai_watcher::fleet_health::priority_join::{
-    EndedInfo, SequencePriority, Shared as PriorityShared, TaskRecords, TreeInfo, join,
-};
-use hgl_ai_watcher::fleet_health::{
-    BridgeInstance, BuildStatus, BuilderRecord, BuilderRestarts, EvidenceGap, Finding,
-    HealthLimits, HostRecord, NightlyProblem, OutgoingBuilder, Platform, Power, PriorityAssignment,
-    RestartWindow, SeatActivity, SeatHeld, SeatRecord, SeatTurn, ShutdownRequeue, Snapshot,
-    Summary, TaskKey, assigned_idle_incident, check_builder, evaluate,
-};
-use hgl_ai_watcher::ledger::{self, LEDGER_KEY, Ledger};
-use hgl_ai_watcher::rules::{FleetRules, Hold, Holds, Limits, Rules, ScheduleKind};
-use hgl_ai_watcher::{command as cmd, schema, service};
+use hgl_ai_kit::{Check, Clock, Draft, Hub, HubError, Revision, command};
 use serde_json::{Value, json};
 
 fn t(stamp: &str) -> DateTime<Utc> {
     parse_stamp(stamp).unwrap()
+}
+
+/// Publish `stalls` as a round that sees every incident.
+async fn publish_stalls(
+    hub: &dyn Hub,
+    ledger: &mut Ledger,
+    revision: Revision,
+    stalls: &[Stall],
+    now: DateTime<Utc>,
+    force_save: bool,
+) -> Result<usize, HubError> {
+    ledger::publish_scoped(hub, ledger, revision, stalls, now, force_save, |_| true).await
+}
+
+fn reconcile(ledger: &mut Ledger, stalls: &[Stall], now: DateTime<Utc>) -> bool {
+    ledger.reconcile_scoped(stalls, now, |_| true)
+}
+
+fn check_v3_workers(
+    tasks: &[Value],
+    seats: &[Value],
+    rules: &Rules,
+    limits: &Limits,
+    now: DateTime<Utc>,
+    first_seen: &mut FirstSeen,
+) -> Vec<Stall> {
+    check_workers_scoped(tasks, seats, rules, limits, now, first_seen, |_| true)
+}
+
+async fn health_checks(hub: &dyn Hub) -> Vec<Check> {
+    service::health_checks_with_placements(hub, Some(&Placements::new())).await
 }
 
 fn default_health_limits() -> HealthLimits {
@@ -57,7 +82,6 @@ fn default_health_limits() -> HealthLimits {
         queue_limit: Some(TimeDelta::minutes(15)),
         turn_timeout: Some(Duration::from_secs(7200)),
         priority_idle: Some(TimeDelta::minutes(30)),
-        nightly: Some(TimeDelta::days(1)),
     }
 }
 
@@ -394,21 +418,6 @@ fn builder_drains_restart_window_restarts_requeues_and_builds() {
             &f.to_stall(&limits, now).body
         ));
     }
-
-    // Nightly finding converts cleanly to evt.watcher.stall.v2.
-    let nightly = Finding::Nightly {
-        repo: "demo".into(),
-        due: 1_766_016_000,
-        platform: Platform::Macos,
-        head: None,
-        build_id: None,
-        problem: NightlyProblem::MissingStart,
-        refusal: None,
-    };
-    assert!(schema::accepts(
-        "evt.watcher.stall.v2",
-        &nightly.to_stall(&limits, now).body
-    ));
 }
 
 // --- v2 priority idle + fleet_priority::join tests ---
@@ -692,18 +701,6 @@ fn disk_levels_alert_state_largest_and_over_budget() {
     assert_eq!(level(199, 200), Some(DiskLevel::Critical));
     assert_eq!(level(0, 0), None);
 
-    let hour = Duration::from_secs(3600);
-    let mut st = AlertState::default();
-    assert!(!st.due(None, 0, hour));
-    assert!(st.due(Some(DiskLevel::Low), 0, hour));
-    st.delivered(Some(DiskLevel::Low), 100);
-    assert!(!st.due(Some(DiskLevel::Low), 3699, hour));
-    assert!(st.due(Some(DiskLevel::Low), 3700, hour));
-    assert!(st.due(Some(DiskLevel::Critical), 101, hour));
-    st.delivered(Some(DiskLevel::Critical), 101);
-    assert!(st.due(Some(DiskLevel::Low), 102, hour));
-    assert!(st.due(None, 102, hour));
-
     let now = t("20261130T120000Z");
     let mk = |host: &str, free: u64, min: Option<u64>, at: &str, measured: bool| HostRecord {
         host: host.into(),
@@ -773,10 +770,10 @@ fn disk_levels_alert_state_largest_and_over_budget() {
     assert_eq!(human_bytes(60_000_000_000), "60.0 GB");
 }
 
-// --- v2 coord/idle + coord/repo_idle + coord/operator + buildwatch + timer/doctor tests ---
+// --- v2 coord/idle + timer tests ---
 
 #[test]
-fn idle_snapshot_and_repo_cursor_behavior() {
+fn idle_snapshot_behavior() {
     let start = t("20260401T080000Z");
     let mut host = bridge_rec("host-a", "h.1", start, &["w1", "w2"]);
     let mut snap = IdleSnapshot::default();
@@ -820,116 +817,10 @@ fn idle_snapshot_and_repo_cursor_behavior() {
         &excl_w1,
     );
     assert!(!snap.seats.contains_key("w1"));
-
-    // RepoCursor resets on inactive observation or gap.
-    let mut cursor = RepoCursor::default();
-    let gap = TimeDelta::seconds(120);
-    assert!(cursor.observe(start, true, gap, 1));
-    assert!(cursor.observe(start + TimeDelta::minutes(1), false, gap, 2));
-    assert!(cursor.active.is_none());
-    assert!(!cursor.observe(start, true, gap, 1));
-    assert!(cursor.observe(start + TimeDelta::minutes(2), true, gap, 3));
-    assert!(cursor.observe(start + TimeDelta::minutes(5), true, gap, 4));
-    assert_eq!(cursor.active.unwrap().since, start + TimeDelta::minutes(5));
 }
 
 #[test]
-fn operator_inbox_tracks_silent_asks_and_resolution() {
-    let start = t("20261206T000000Z");
-    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let ask = |seq: u64| LandAsk {
-        seq,
-        repo: "alpha".into(),
-        pr: 7,
-        head: head.into(),
-        asked_at: "20261206T000000Z".into(),
-    };
-    let silent = TimeDelta::minutes(20);
-    let at = OperatorInbox::observe(
-        "s1".into(),
-        vec![ask(10)],
-        start + TimeDelta::seconds(1200),
-        (9, None),
-        |_| Seen::Current,
-        None,
-    );
-    assert_eq!(at.due(silent).count(), 0);
-    let mut over = OperatorInbox::observe(
-        "s1".into(),
-        vec![ask(10)],
-        start + TimeDelta::seconds(1201),
-        (9, None),
-        |_| Seen::Unknown,
-        Some(&at),
-    );
-    assert_eq!(
-        over.due(silent).map(|a| a.seq).collect::<Vec<_>>(),
-        vec![10]
-    );
-    over.resolve(10);
-    let after = OperatorInbox::observe(
-        "s1".into(),
-        vec![ask(10)],
-        start + TimeDelta::seconds(1800),
-        (9, None),
-        |_| Seen::Unknown,
-        Some(&over),
-    );
-    assert!(after.open.is_empty());
-    let mut alerted = OperatorInbox::observe(
-        "s1".into(),
-        vec![ask(11)],
-        start + TimeDelta::seconds(1800),
-        (9, None),
-        |_| Seen::Current,
-        None,
-    );
-    alerted.mark_alerted(11);
-    assert_eq!(alerted.due(silent).count(), 0);
-}
-
-#[test]
-fn scheduler_logic_and_buildwatch_candidate() {
-    let st = ScheduleState {
-        name: "watch".into(),
-        next: Some(300),
-    };
-    assert!(!st.is_overdue(200));
-    assert!(st.is_overdue(305));
-    let hb = build_hb("host-1:7", 3, 200, std::slice::from_ref(&st));
-    assert_eq!(
-        scheduler_check_at(None, &[], 1000, 120),
-        SchedulerCheck::Missing { schedules: 0 }
-    );
-    assert_eq!(
-        scheduler_check_at(Some(&hb), std::slice::from_ref(&st), 250, 120),
-        SchedulerCheck::Ok {
-            instance: "host-1:7".into(),
-            lease: 3,
-            armed: 1,
-        }
-    );
-    assert_eq!(
-        scheduler_check_at(
-            Some(&Hb {
-                at: 305,
-                ..hb.clone()
-            }),
-            std::slice::from_ref(&st),
-            310,
-            120
-        ),
-        SchedulerCheck::Overdue {
-            instance: "host-1:7".into(),
-            overdue: vec!["watch".into()],
-        }
-    );
-    assert!(matches!(
-        scheduler_check_at(Some(&hb), &[st], 200 + 121, 120),
-        SchedulerCheck::Stale { age: 121, .. }
-    ));
-
-    // next_slot_after for Every and At.
+fn next_slot_of_every_and_at() {
     assert_eq!(
         next_slot_after(
             &ScheduleKind::Every {
@@ -945,34 +836,6 @@ fn scheduler_logic_and_buildwatch_candidate() {
         Some(500)
     );
     assert_eq!(next_slot_after(&ScheduleKind::At { at: 500 }, 500), None);
-
-    // buildwatch candidate filter.
-    let repos = vec!["alpha".into()];
-    let good = BuildCandidate {
-        id: "20261218-120000-abcdef".into(),
-        repo: "alpha".into(),
-        status: BuildStatus::Fail,
-        not_run_cause: None,
-        dirty: false,
-    };
-    assert!(candidate(&repos, "20261218-120000-abcdef", &good));
-    assert!(!candidate(
-        &repos,
-        "20261218-120000-abcdef",
-        &BuildCandidate {
-            status: BuildStatus::NotRun,
-            not_run_cause: Some(NotRunCause::InvalidRequest),
-            ..good.clone()
-        }
-    ));
-    assert!(!candidate(
-        &repos,
-        "20261218-120000-abcdef",
-        &BuildCandidate {
-            dirty: true,
-            ..good
-        }
-    ));
 }
 
 // --- v3 stall kinds + ledger + end-to-end service on MemoryHub ---
@@ -1043,7 +906,6 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
         json!({
             "repo": "demo", "number": 10, "head": head, "draft": false,
             "waits": { "on": "review", "since": "20261220T110000Z" },
-            "unread_ready": { "head": head, "at": "20261220T110000Z" },
             "folded": { "place": 1, "id": "e1" }
         }),
         json!({
@@ -1318,8 +1180,7 @@ fn review_stall_uses_its_own_wait_and_waits_for_the_gate() {
     let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
     let pr = json!({
         "repo": "demo", "number": 5, "head": head,
-        "waits": { "on": "review", "since": "20261220T110000Z", "queue": { "place": 1 } },
-        "unread_ready": { "head": head, "at": "20261220T105000Z" }
+        "waits": { "on": "review", "since": "20261220T110000Z", "queue": { "place": 1 } }
     });
     let mut task = json!({
         "repo": "demo", "issue": 42, "pr": { "number": 5, "head": head },
@@ -1361,11 +1222,11 @@ fn review_stall_uses_its_own_wait_and_waits_for_the_gate() {
     );
     assert!(schema::accepts("evt.watcher.stall.v2", &stalls[0].body));
 
-    task.as_object_mut().unwrap().remove("open_waits");
-    let legacy = check(&task, "20261220T113000Z");
-    assert_eq!(legacy.len(), 1);
-    assert_eq!(legacy[0].body["since"], "20261220T110000Z");
-    assert_eq!(legacy[0].body["limit"], stalls[0].body["limit"]);
+    // Without an open task the pull request's own wait is all there is.
+    let alone = check(&Value::Null, "20261220T113000Z");
+    assert_eq!(alone.len(), 1);
+    assert_eq!(alone[0].body["since"], "20261220T110000Z");
+    assert_eq!(alone[0].body["limit"], stalls[0].body["limit"]);
 }
 
 #[tokio::test]
@@ -1424,7 +1285,7 @@ async fn landing_wait_is_reported_at_the_live_limit() {
 }
 
 /// The stalls of a pull request whose gate waits for the build work `ids`.
-fn gate_stalls(ids: &[&str], now: DateTime<Utc>) -> Vec<hgl_ai_watcher::stall::Stall> {
+fn gate_stalls(ids: &[&str], now: DateTime<Utc>) -> Vec<Stall> {
     let platforms: Vec<Value> = ids
         .iter()
         .map(|id| {
@@ -1467,7 +1328,7 @@ async fn gate_not_run_wait_reopens_on_new_work_id_and_deduplicates_replays() {
     let (mut l, rev) = ledger::load(&hub).await.unwrap();
     let s1 = gate_stalls(&["20261220-110000-aaaaaa"], clock.now());
     assert_eq!(
-        ledger::publish_stalls(&hub, &mut l, rev, &s1, clock.now(), false)
+        publish_stalls(&hub, &mut l, rev, &s1, clock.now(), false)
             .await
             .unwrap(),
         1
@@ -1480,7 +1341,7 @@ async fn gate_not_run_wait_reopens_on_new_work_id_and_deduplicates_replays() {
     clock.advance(TimeDelta::minutes(5));
     let (mut l, rev) = ledger::load(&hub).await.unwrap();
     assert_eq!(
-        ledger::publish_stalls(&hub, &mut l, rev, &s1, clock.now(), false)
+        publish_stalls(&hub, &mut l, rev, &s1, clock.now(), false)
             .await
             .unwrap(),
         0
@@ -1494,7 +1355,7 @@ async fn gate_not_run_wait_reopens_on_new_work_id_and_deduplicates_replays() {
         clock.now(),
     );
     assert_eq!(
-        ledger::publish_stalls(&hub, &mut l, rev, &s3, clock.now(), false)
+        publish_stalls(&hub, &mut l, rev, &s3, clock.now(), false)
             .await
             .unwrap(),
         1
@@ -1508,7 +1369,7 @@ async fn gate_not_run_wait_reopens_on_new_work_id_and_deduplicates_replays() {
     let (mut l, rev) = ledger::load(&hub).await.unwrap();
     let s4 = gate_stalls(&["20261220-111000-bbbbbb"], clock.now());
     assert_eq!(
-        ledger::publish_stalls(&hub, &mut l, rev, &s4, clock.now(), false)
+        publish_stalls(&hub, &mut l, rev, &s4, clock.now(), false)
             .await
             .unwrap(),
         0
@@ -1518,7 +1379,7 @@ async fn gate_not_run_wait_reopens_on_new_work_id_and_deduplicates_replays() {
     clock.advance(TimeDelta::minutes(5));
     let (mut l, rev) = ledger::load(&hub).await.unwrap();
     assert_eq!(
-        ledger::publish_stalls(&hub, &mut l, rev, &[], clock.now(), false)
+        publish_stalls(&hub, &mut l, rev, &[], clock.now(), false)
             .await
             .unwrap(),
         0
@@ -1866,7 +1727,7 @@ async fn an_unchanged_tick_after_a_restart_is_silent_and_a_bad_picture_clears_no
     scheduler.publish(tick(3)).await.unwrap();
     handled(&mut running, "tick-3").await;
     assert!(
-        service::health_checks(watcher_hub.as_ref())
+        health_checks(watcher_hub.as_ref())
             .await
             .iter()
             .any(|c| c.line().contains("doc.state.pr.demo.6"))
@@ -2172,7 +2033,7 @@ async fn a_deadline_that_one_instance_leaves_half_done_gives_one_event() {
 }
 
 /// The disk stall of a host with `free` GB of the 200 it has to keep.
-fn disk_stall(free: u64, now: DateTime<Utc>) -> hgl_ai_watcher::stall::Stall {
+fn disk_stall(free: u64, now: DateTime<Utc>) -> Stall {
     let host = json!({
         "host": "host-a", "work_root_free_gb": free, "min_free_gb": 200,
         "free_measured": true, "updated_at": utc_stamp(now)
@@ -2183,13 +2044,10 @@ fn disk_stall(free: u64, now: DateTime<Utc>) -> hgl_ai_watcher::stall::Stall {
 }
 
 /// The round on `stall` that fails where the test has cut the hub, and the ledger after it.
-async fn failed_round(
-    hub: &dyn Hub,
-    stall: &hgl_ai_watcher::stall::Stall,
-) -> (Ledger, hgl_ai_kit::Revision) {
+async fn failed_round(hub: &dyn Hub, stall: &Stall) -> (Ledger, hgl_ai_kit::Revision) {
     let (mut l, rev) = ledger::load(hub).await.unwrap();
     let one = std::slice::from_ref(stall);
-    ledger::publish_stalls(hub, &mut l, rev, one, hub.clock().now(), false)
+    publish_stalls(hub, &mut l, rev, one, hub.clock().now(), false)
         .await
         .unwrap_err();
     let (l, rev) = ledger::load(hub).await.unwrap();
@@ -2236,7 +2094,7 @@ async fn an_unconfirmed_event_keeps_its_id_and_body_when_the_condition_changes()
 
         clock.advance(TimeDelta::minutes(5));
         let one = std::slice::from_ref(&new);
-        ledger::publish_stalls(&hub, &mut l, rev, one, clock.now(), false)
+        publish_stalls(&hub, &mut l, rev, one, clock.now(), false)
             .await
             .unwrap();
         // The hub had the first already, so its second sending stored nothing.
@@ -2267,7 +2125,7 @@ async fn an_event_that_was_not_sent_outlives_its_condition() {
     let owed = l.outbox[0].event_id.clone();
 
     for expected in [1, 0] {
-        let sent = ledger::publish_stalls(&hub, &mut l, rev, &[], clock.now(), false).await;
+        let sent = publish_stalls(&hub, &mut l, rev, &[], clock.now(), false).await;
         assert_eq!(sent.unwrap(), expected);
         (l, rev) = ledger::load(&hub).await.unwrap();
         assert!(l.active.is_empty() && l.outbox.is_empty());
@@ -2306,7 +2164,7 @@ async fn an_unconfirmed_event_from_before_the_outbox_keeps_its_id_while_unchange
 
         let stall = disk_stall(free, clock.now());
         let one = std::slice::from_ref(&stall);
-        let sent = ledger::publish_stalls(&hub, &mut l, rev, one, clock.now(), false).await;
+        let sent = publish_stalls(&hub, &mut l, rev, one, clock.now(), false).await;
         assert_eq!(sent.unwrap(), 1);
         let events = published(&mem);
         assert_eq!(events[0].0 == old, same);
@@ -2316,7 +2174,7 @@ async fn an_unconfirmed_event_from_before_the_outbox_keeps_its_id_while_unchange
 
 /// A ledger that is larger than a document, with the disk stalls of three hosts, which are
 /// due again at once.
-fn oversized(hub: &dyn Hub) -> (Ledger, Vec<hgl_ai_watcher::stall::Stall>) {
+fn oversized(hub: &dyn Hub) -> (Ledger, Vec<Stall>) {
     let now = hub.clock().now();
     let mut l = Ledger::default();
     l.first_seen
@@ -2342,7 +2200,7 @@ async fn a_large_round_that_fails_outlives_its_conditions() {
         mem.cut("evt.watcher.stall", 0);
     }
     let none = hgl_ai_kit::Revision(0);
-    ledger::publish_stalls(&hub, &mut l, none, &stalls, clock.now(), false)
+    publish_stalls(&hub, &mut l, none, &stalls, clock.now(), false)
         .await
         .unwrap_err();
     assert!(published(&mem).is_empty());
@@ -2350,7 +2208,7 @@ async fn a_large_round_that_fails_outlives_its_conditions() {
     let owed: Vec<_> = l.outbox.iter().map(|p| p.event_id.clone()).collect();
     assert_eq!(owed.len(), 3);
 
-    let sent = ledger::publish_stalls(&hub, &mut l, rev, &[], clock.now(), false).await;
+    let sent = publish_stalls(&hub, &mut l, rev, &[], clock.now(), false).await;
     assert_eq!(sent.unwrap(), 3);
     let ids: Vec<_> = published(&mem).into_iter().map(|(id, _)| id).collect();
     assert_eq!(ids, owed);
@@ -2377,7 +2235,7 @@ async fn a_zero_repeat_reports_each_incident_once_a_round() {
     let (mut l, stalls) = oversized(&hub);
     let mut rev = hgl_ai_kit::Revision(0);
     for round in 1..=2 {
-        let sent = ledger::publish_stalls(&hub, &mut l, rev, &stalls, clock.now(), false).await;
+        let sent = publish_stalls(&hub, &mut l, rev, &stalls, clock.now(), false).await;
         assert_eq!(sent.unwrap(), 3);
         assert_eq!(published(&mem).len(), 3 * round);
         (l, rev) = ledger::load(&hub).await.unwrap();
@@ -2466,7 +2324,7 @@ async fn an_older_program_refuses_a_ledger_in_parts() {
     let (mem, clock) = MemoryHub::scripted();
     let hub = mem.connect("watcher");
     let (mut l, stalls) = oversized(&hub);
-    l.reconcile(&stalls, clock.now());
+    reconcile(&mut l, &stalls, clock.now());
     let none = hgl_ai_kit::Revision(0);
     let rev = ledger::save(&hub, &l, none).await.unwrap();
     let root = hub.doc_get(LEDGER_KEY).await.unwrap().unwrap().value;
@@ -2491,7 +2349,7 @@ async fn an_invalid_stall_is_never_owed() {
     other.key = "disk:host-b".into();
     other.body["host"] = json!("host-b");
     let (mut l, rev) = ledger::load(&hub).await.unwrap();
-    ledger::publish_stalls(
+    publish_stalls(
         &hub,
         &mut l,
         rev,
@@ -2507,7 +2365,7 @@ async fn an_invalid_stall_is_never_owed() {
     bad.body["level"] = json!("none such");
     let (mut l, rev) = ledger::load(&hub).await.unwrap();
     let before = l.active[&low.key].clone();
-    ledger::publish_stalls(&hub, &mut l, rev, &[bad, other], clock.now(), false)
+    publish_stalls(&hub, &mut l, rev, &[bad, other], clock.now(), false)
         .await
         .unwrap_err();
     let (saved, _) = ledger::load(&hub).await.unwrap();
@@ -2532,7 +2390,7 @@ async fn incomplete_reader_check_preserves_other_stalls() {
         .await
         .unwrap();
 
-    let checks = service::health_checks(&hub).await;
+    let checks = health_checks(&hub).await;
     assert!(
         checks
             .iter()
@@ -2854,7 +2712,7 @@ fn a_tree_row_is_read_by_the_value_of_its_numbers() {
 async fn health_checks_are_of_the_rules_and_the_ledger() {
     let (mem, clock) = MemoryHub::scripted();
     let hub = mem.connect("watcher");
-    let checks = service::health_checks(&hub).await;
+    let checks = health_checks(&hub).await;
     let lines: Vec<String> = checks.iter().map(hgl_ai_kit::Check::line).collect();
     assert_eq!(lines.len(), 2);
     assert!(lines[0].contains("rules"), "{lines:?}");
@@ -2863,13 +2721,13 @@ async fn health_checks_are_of_the_rules_and_the_ledger() {
 
     mem.cut("evt.watcher.stall", 0);
     let (_, rev) = failed_round(&hub, &disk_stall(300, clock.now())).await;
-    let owed = service::health_checks(&hub).await[1].line();
+    let owed = health_checks(&hub).await[1].line();
     assert!(owed.contains(", 1 owed event(s)"), "{owed}");
 
     hub.doc_update(LEDGER_KEY, json!({ "active": "broken" }), rev)
         .await
         .unwrap();
-    let broken = service::health_checks(&hub).await[1].line();
+    let broken = health_checks(&hub).await[1].line();
     assert!(broken.starts_with("warn"), "{broken}");
     assert!(!broken.contains("owed"), "{broken}");
 }
@@ -2935,7 +2793,7 @@ async fn ledger_suppresses_repeats_and_reissues_after_clearing() {
     // Healthy tick writes no ledger.
     let (mut l, rev) = ledger::load(&hub).await.unwrap();
     assert_eq!(
-        ledger::publish_stalls(&hub, &mut l, rev, &[], clock.now(), false)
+        publish_stalls(&hub, &mut l, rev, &[], clock.now(), false)
             .await
             .unwrap(),
         0
@@ -2951,7 +2809,7 @@ async fn ledger_suppresses_repeats_and_reissues_after_clearing() {
     let one = std::slice::from_ref(&stall);
     let (mut l, rev) = ledger::load(&hub).await.unwrap();
     assert_eq!(
-        ledger::publish_stalls(&hub, &mut l, rev, one, clock.now(), false)
+        publish_stalls(&hub, &mut l, rev, one, clock.now(), false)
             .await
             .unwrap(),
         1
@@ -2959,14 +2817,14 @@ async fn ledger_suppresses_repeats_and_reissues_after_clearing() {
     let first_id = l.active[&stall.key].event_id.clone();
     let (mut l, rev) = ledger::load(&hub).await.unwrap();
     assert_eq!(
-        ledger::publish_stalls(&hub, &mut l, rev, one, clock.now(), false)
+        publish_stalls(&hub, &mut l, rev, one, clock.now(), false)
             .await
             .unwrap(),
         0
     );
     let (mut l, rev) = ledger::load(&hub).await.unwrap();
     assert_eq!(
-        ledger::publish_stalls(&hub, &mut l, rev, &[], clock.now(), false)
+        publish_stalls(&hub, &mut l, rev, &[], clock.now(), false)
             .await
             .unwrap(),
         0
@@ -2974,7 +2832,7 @@ async fn ledger_suppresses_repeats_and_reissues_after_clearing() {
     assert!(l.active.is_empty());
     let (mut l, rev) = ledger::load(&hub).await.unwrap();
     assert_eq!(
-        ledger::publish_stalls(&hub, &mut l, rev, one, clock.now(), false)
+        publish_stalls(&hub, &mut l, rev, one, clock.now(), false)
             .await
             .unwrap(),
         1
@@ -2987,7 +2845,7 @@ async fn ledger_suppresses_repeats_and_reissues_after_clearing() {
 fn ledger_reconcile_handles_disk_level_changes_and_repeat_cadence() {
     let mut ledger = Ledger::default();
     let t0 = t("20261220T120000Z");
-    let low = hgl_ai_watcher::stall::Stall {
+    let low = Stall {
         key: "disk:host-a".into(),
         gate_ids: Vec::new(),
         repeat_every: Some(TimeDelta::hours(1)),
@@ -2996,17 +2854,25 @@ fn ledger_reconcile_handles_disk_level_changes_and_repeat_cadence() {
         body: json!({ "kind": "disk", "host": "host-a", "level": "low" }),
         summary: "low".into(),
     };
-    assert!(ledger.reconcile(std::slice::from_ref(&low), t0));
+    assert!(reconcile(&mut ledger, std::slice::from_ref(&low), t0));
     let id1 = ledger.active["disk:host-a"].event_id.clone();
     ledger.active.get_mut("disk:host-a").unwrap().notified = true;
     ledger.active.get_mut("disk:host-a").unwrap().notified_at = Some(utc_stamp(t0));
 
     // Before 1h: stays notified.
-    assert!(!ledger.reconcile(std::slice::from_ref(&low), t0 + TimeDelta::minutes(59)));
+    assert!(!reconcile(
+        &mut ledger,
+        std::slice::from_ref(&low),
+        t0 + TimeDelta::minutes(59)
+    ));
     assert!(ledger.active["disk:host-a"].notified);
 
     // At 1h: re-arms for repeat.
-    assert!(ledger.reconcile(std::slice::from_ref(&low), t0 + TimeDelta::hours(1)));
+    assert!(reconcile(
+        &mut ledger,
+        std::slice::from_ref(&low),
+        t0 + TimeDelta::hours(1)
+    ));
     assert!(!ledger.active["disk:host-a"].notified);
     assert_ne!(ledger.active["disk:host-a"].event_id, id1);
     ledger.active.get_mut("disk:host-a").unwrap().notified = true;
@@ -3016,7 +2882,7 @@ fn ledger_reconcile_handles_disk_level_changes_and_repeat_cadence() {
     // Level escalates to critical: re-arms immediately even 1 minute later.
     let mut crit = low;
     crit.level_tag = Some("critical".into());
-    assert!(ledger.reconcile(&[crit], t0 + TimeDelta::minutes(61)));
+    assert!(reconcile(&mut ledger, &[crit], t0 + TimeDelta::minutes(61)));
     assert!(!ledger.active["disk:host-a"].notified);
 }
 
@@ -3073,7 +2939,7 @@ async fn live_ticks_follow_hosts_through_changes_read_failure_and_bucket_replace
     assert!(first.iter().all(|(k, v)| active.get(k) == Some(v)));
     let watcher = pair.mem.connect("watcher");
     assert!(
-        service::health_checks(&watcher)
+        health_checks(&watcher)
             .await
             .iter()
             .any(|c| c.line().contains(task))
@@ -3089,7 +2955,7 @@ async fn live_ticks_follow_hosts_through_changes_read_failure_and_bucket_replace
         .await
         .unwrap();
     assert!(
-        !service::health_checks(&watcher)
+        !health_checks(&watcher)
             .await
             .iter()
             .any(|c| c.line().contains(task))
@@ -3206,7 +3072,7 @@ async fn unknown_task_cannot_clear_or_reopen_a_linked_review() {
     running.stop().await.unwrap();
 }
 
-#[path = "support/inputs.rs"]
+#[path = "../tests/support/inputs.rs"]
 mod inputs;
 
 fn state_example(path: &str) -> Value {
@@ -3284,7 +3150,7 @@ impl Pair {
         let place = self.send_turn("original", "host-a", 1, 2, "time").await;
         let status = running.wait(|s| s.stuck.is_some()).await;
         assert_eq!(status.stuck.unwrap().0, "original");
-        hgl_ai_watcher::way::parse(&["skip", "original", "--reason", "repair"])
+        crate::way::parse(&["skip", "original", "--reason", "repair"])
             .unwrap()
             .send(&self.mem.connect("operator"))
             .await
@@ -3410,7 +3276,7 @@ async fn unskip_restores_the_original_time_without_losing_the_newer_copy() {
     let id = "20261219T083000Z-host-a-impl-demo-12-1-1";
     let before = serde_json::to_value(pair.ledger().await).unwrap();
     assert_eq!(before["ends"][id]["at"], json!(pair.clock.now()));
-    hgl_ai_watcher::way::parse(&["unskip", "original", "--reason", "repaired"])
+    crate::way::parse(&["unskip", "original", "--reason", "repaired"])
         .unwrap()
         .send(&operator)
         .await
@@ -3466,7 +3332,7 @@ async fn unskip_cannot_count_a_later_end_or_rewind_a_crossing() {
             .wait(|s| s.stuck.as_ref().is_some_and(|(name, _)| name == id))
             .await;
         assert!(status.stuck.is_some());
-        hgl_ai_watcher::way::parse(&["skip", id, "--reason", "repair"])
+        crate::way::parse(&["skip", id, "--reason", "repair"])
             .unwrap()
             .send(&operator)
             .await
@@ -3475,7 +3341,7 @@ async fn unskip_cannot_count_a_later_end_or_rewind_a_crossing() {
     pair.clock.advance(TimeDelta::minutes(10));
     pair.turn(&mut running, "later", "host-a", 3, 3, "time")
         .await;
-    hgl_ai_watcher::way::parse(&["unskip", "old", "--reason", "repaired"])
+    crate::way::parse(&["unskip", "old", "--reason", "repaired"])
         .unwrap()
         .send(&operator)
         .await
@@ -3485,7 +3351,7 @@ async fn unskip_cannot_count_a_later_end_or_rewind_a_crossing() {
         .await;
     let events = published(&pair.mem);
     assert_eq!(events.len(), 1);
-    hgl_ai_watcher::way::parse(&["unskip", "older", "--reason", "repaired"])
+    crate::way::parse(&["unskip", "older", "--reason", "repaired"])
         .unwrap()
         .send(&operator)
         .await
