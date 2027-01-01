@@ -127,6 +127,7 @@ pub async fn run(f: &dyn Fixture) {
     Box::pin(states_a_stream(f)).await;
     Box::pin(a_marker_sent_again_is_no_fence(f)).await;
     stamps_the_envelope(f).await;
+    Box::pin(recovers_a_durable_event_at_its_first_time(f)).await;
     publishes_once_for_an_id(f).await;
     Box::pin(publishes_at_the_expected_events_tail(f)).await;
     Box::pin(publishes_at_an_events_fence(f)).await;
@@ -320,6 +321,39 @@ pub async fn stamps_the_envelope(f: &dyn Fixture) {
     assert_eq!(m.body, json!({ "n": 1 }));
     assert_eq!(m.place, p.place);
     got.ack().await.unwrap();
+}
+
+async fn recovers_a_durable_event_at_its_first_time(f: &dyn Fixture) {
+    let hub = f.connect("fetch").await;
+    let fired = f.clock().now();
+    let body = json!({
+        "schedule": "watch",
+        "seq": 1,
+        "manual": true,
+        "due": utc_stamp(fired),
+        "not_after": utc_stamp(fired + TimeDelta::seconds(300))
+    });
+    let draft = Draft::new("evt.fetch.tick", body.clone())
+        .id("tick-watch-1-g1-1")
+        .event_time(fired);
+    f.clock().advance(TimeDelta::seconds(5));
+    let first = hub.publish(draft.clone()).await.unwrap();
+    assert!(!first.duplicate);
+    f.clock().advance(TimeDelta::seconds(5));
+    let retry = hub.publish(draft).await.unwrap();
+    assert!(retry.duplicate);
+    assert_eq!(retry.place, first.place);
+
+    let stored = hub.read_at(&retry.place).await.unwrap().unwrap();
+    assert_eq!(stored.env.id, "tick-watch-1-g1-1");
+    assert_eq!(stored.env.sender, "fetch");
+    assert_eq!(stored.env.time, fired);
+    assert_eq!(stored.body, body);
+    assert_eq!(stored.body["due"], utc_stamp(stored.env.time));
+    assert_eq!(
+        stored.body["not_after"],
+        utc_stamp(stored.env.time + TimeDelta::seconds(300))
+    );
 }
 
 pub async fn publishes_once_for_an_id(f: &dyn Fixture) {

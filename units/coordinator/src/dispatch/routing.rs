@@ -88,6 +88,8 @@ const LATE: &str = "late: received after its until";
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Routing {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) group: Option<Box<group::Wait>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pin: Option<Box<pin::Block>>,
     review: Option<Order>,
     // A landing problem can need attention while a reviewer is still due.
@@ -1301,6 +1303,12 @@ impl Handling<'_> {
             return Ok(ControlFlow::Break(None));
         }
         let newer = newer.as_deref();
+        j.row.member_turn = rules_doc.value["lander"]["group_conflict"][&task.repo] == "turn";
+        let group = boxed(|| group::current(hub, &j.row, newer)).await?;
+        if j.row.routing.group != group {
+            j.row.routing.group = group.clone();
+            rev = j.save(hub, Some(rev)).await?;
+        }
         if sendback.is_some()
             && ready_at.is_some()
             && boxed(|| j.row.conflicts_anew(hub, known)).await?
@@ -1758,6 +1766,7 @@ impl Handling<'_> {
         let ask = candidate.as_ref().zip(evidence).map(|(c, (newest, join))| {
             let ready = ready_at.unwrap_or_default();
             Ask {
+                group: group.as_deref(),
                 change: c,
                 join,
                 ready,

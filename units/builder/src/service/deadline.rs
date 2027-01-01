@@ -113,6 +113,9 @@ pub(super) fn usual(ms: Option<u64>) {
     });
 }
 
+/// The first part of the preparation.
+pub(super) const CHECKOUT: &str = "prepare: checkout";
+
 pub(super) fn progress(h: &dyn Hub, r: &mut Value, phase: &str) {
     r["phase"] = phase.into();
     r["progress_at"] = utc_stamp(h.clock().now()).into();

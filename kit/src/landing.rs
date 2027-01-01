@@ -1,6 +1,8 @@
 //! Shared landing evidence. Readers decode and deduplicate events and
 //! decide which evidence to keep for each visit.
+mod cancel;
 mod visit;
+pub use cancel::cancellation;
 pub use visit::{Change, Transition, Visit};
 
 use serde_json::Value;

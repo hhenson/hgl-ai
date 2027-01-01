@@ -47,6 +47,7 @@ impl Row {
             landed_answers: BTreeMap::new(),
             held: false,
             forge_conflicts: false,
+            member_turn: false,
             saved: None,
         }
     }

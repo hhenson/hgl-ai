@@ -4,6 +4,7 @@ pub mod digest;
 pub mod gate_speed;
 pub mod item;
 pub mod notify;
+pub mod place;
 pub mod program;
 pub mod redact;
 pub mod release;

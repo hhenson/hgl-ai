@@ -264,6 +264,36 @@ async fn a_wake_starts_a_turn_of_the_deputy_alone() {
     w.check();
 }
 
+/// The thread of a wake need not be there. Its message has what unit owner opens it with, and
+/// the turn after it, on the owner's words, has none of that.
+#[tokio::test(start_paused = true)]
+async fn a_message_of_a_wakes_turn_has_the_wakes_title_and_issue() {
+    let mut w = chat(chat_rules()).await;
+    let mut answer = quiet();
+    answer["messages"] = json!([message("Look.")]);
+    w.roles.answers(answer);
+    let running = w.start().await;
+    let about = kit::About {
+        ask: Some(CHAT.into()),
+        ..demo()
+    };
+    let note = Draft::new("note.wake", wake()).id("wake").about(about);
+    let hub = w.h.p.connect("notifier");
+    let woken = hub.send_note("deputy", note).await.unwrap().place;
+    w.h.ack(&woken).await;
+    let said = w.said("said", CHAT, None).await;
+    w.h.ack(&said).await;
+    let sent = w.h.events("evt.roles.question");
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].body["note"], "wake");
+    assert_eq!(sent[0].body["title"], wake()["event"]["title"]);
+    assert_eq!(sent[0].body["issue"], "demo#12");
+    assert_eq!(sent[1].body["note"], "said");
+    assert!(sent[1].body.get("title").is_none() && sent[1].body.get("issue").is_none());
+    running.stop().await.unwrap();
+    w.check();
+}
+
 /// A `deliver` that waits on a wake is answered before that goes, and one that is over already
 /// is not stated again.
 #[tokio::test(start_paused = true)]
