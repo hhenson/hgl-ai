@@ -20,11 +20,6 @@ async fn give(ctx: &Ctx, m: &Message) {
     assert_eq!(dispatch().handle(ctx, m).await, Handled::Done);
 }
 
-async fn row(ctx: &Ctx) -> Value {
-    let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-    pool.unwrap().value["row"].clone()
-}
-
 /// The labels of the task at this place. Without a complexity it cannot start.
 fn labelled(m: &Message, seq: u64, id: &str, complete: bool) -> Message {
     let mut m = m.clone();
@@ -39,10 +34,7 @@ fn labelled(m: &Message, seq: u64, id: &str, complete: bool) -> Message {
 
 /// What an earlier version did not save of the row.
 async fn older(p: &Player, edit: impl FnOnce(&mut Value)) {
-    revise(p, "coordinator", "doc.coordinator.pool", |pool| {
-        edit(&mut pool["row"]);
-    })
-    .await;
+    row::edit(p, edit).await;
 }
 
 fn drop_key(v: &mut Value, key: &str) {
@@ -72,7 +64,7 @@ async fn a_label_of_a_later_evt_is_in_force_from_any_place() {
         }
         // One of the same EVT that comes late changes nothing.
         give(&ctx, &labelled(&m, place - 1, "labels-3", false)).await;
-        let row = row(&ctx).await;
+        let row = row::saved(&ctx).await;
         assert_eq!(row["work"]["labels_at"], place);
         assert_eq!(row["work"]["class"], "complex");
         assert!(answering.findings().is_empty());
@@ -193,7 +185,7 @@ async fn a_refused_offer_that_a_running_process_keeps_holds_back_none_of_todays(
         // A late label saves the row, and tells nothing of the offer.
         let late = labelled(&waits, 59, "labels-late", true);
         assert_eq!(d.handle(&ctx, &late).await, Handled::Done);
-        let kept = row(&ctx).await["unassigned"].clone();
+        let kept = row::saved(&ctx).await["unassigned"].clone();
         assert_eq!((&kept["at"], &kept["at_in"]), (&json!(60), &Value::Null));
 
         remake(&p);
@@ -278,12 +270,7 @@ async fn one_task_is_assigned_once_at_one_place_of_each_evt() {
         assert_eq!(decided[0].env.id, step);
         keys.push(step);
 
-        let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-        let revision = pool.unwrap().revision;
-        let own = p.connect("coordinator");
-        own.doc_delete("doc.coordinator.pool", revision)
-            .await
-            .unwrap();
+        row::delete_pool(&p).await;
         remake(&p);
     }
     assert_eq!(sent(&p, "req.bridge.bind").len(), 4);

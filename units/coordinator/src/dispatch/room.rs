@@ -7,7 +7,20 @@ pub(super) struct Room {
     places: Snapshot,
     accounts: Accounts,
     full: bool,
-    spent: bool,
+    spent: BTreeSet<allowance::Offered>,
+    /// The word of each refusal, and whether the repository is full, by all of a task that
+    /// a pick goes by. Tasks that are alike there get one pick while the room stands.
+    refused: BTreeMap<String, (Option<For>, bool)>,
+}
+
+/// Whether a hold or a wait names this very task, so that no other is like it.
+fn named_alone(places: &Snapshot, rules: &Rules, task: &Task) -> bool {
+    let issue = |of: &Value| of["issue"].as_u64() == Some(task.issue);
+    let holds = &rules.dispatch_hold.holds;
+    places.waiting_offers.contains_key(task)
+        || holds
+            .iter()
+            .any(|hold| issue(&hold["covers"]["task"]) || issue(&hold["covers"]["seat"]))
 }
 
 impl Handling<'_> {
@@ -28,39 +41,41 @@ impl Handling<'_> {
             .rules
             .tasks_in_hand
             .is_some_and(|n| places.in_hand().len() >= n);
-        let spent = !accounts
+        let spent = accounts
             .rules
-            .spent(&accounts.usage, &accounts.signed_out, accounts.now)
-            .is_empty();
+            .spent(&accounts.usage, &accounts.signed_out, accounts.now);
         Ok(Some(Box::new(Room {
             places,
             accounts,
             full,
             spent,
+            refused: BTreeMap::new(),
         })))
     }
 
-    /// Some(full) if neither the word nor the usage watch would change.
+    /// Some(full) if neither the word nor the usage watch would change. With
+    /// `renews`, one that waits for an allowance is tried in any case: its wake can be
+    /// out, and only a new try asks for the next.
     pub(super) async fn still_waiting(
         &self,
         hub: &dyn Hub,
         doc: &Doc,
         task: &Task,
-        trigger: u64,
+        (trigger, renews): (u64, bool),
         room: &mut Option<Box<Room>>,
     ) -> Result<Option<bool>> {
         let row = self.reading.row(hub, task).await?;
         let Some(class) = row.work.class else {
             return Ok(None);
         };
-        if !matches!(row.parked, Some(For::Room | For::Pause))
+        if row.parked.is_none()
             || row.pending.is_some()
             || row.begun()
             || row.work.ended
             || row.awaits.is_some()
             || row.renewal.is_some()
             || row.deferred.is_some()
-            || row.short.is_some()
+            || (renews && row.short.is_some())
             || !row.refused_offers.is_empty()
             || row.closing.replayed == trigger
             || row.routing.landed.is_some()
@@ -108,19 +123,44 @@ impl Handling<'_> {
         {
             return Ok(None);
         }
-        s.tasks.insert(task.clone(), row.work.clone());
-        if let Some(labels) = tasks.labels(task, row.labelled()) {
-            s.labels.insert(task.clone(), labels);
-        }
-        let pool = room.accounts.pool(s);
-        let choice = pool.recommend(&task.worker("impl"), class, Request::Bind, None);
-        s.tasks.remove(task);
-        s.labels.remove(task);
-        let Err(why) = choice else { return Ok(None) };
-        let repo_full = why.cause == Some(crate::Cause::RepoFull);
-        if why.word() != row.parked
+        let labels = tasks.labels(task, row.labelled());
+        let alike = (!named_alone(s, &room.accounts.rules, task))
+            .then(|| {
+                let w = &row.work;
+                let own = (class, w.risk, &w.writers, &w.asks, &w.prior);
+                serde_json::to_string(&(&task.repo, own, &labels))
+            })
+            .transpose()?;
+        let known = alike.as_ref().and_then(|alike| room.refused.get(alike));
+        let (word, repo_full) = match known {
+            Some(known) => *known,
+            None => {
+                self.kept.judges(|j| j.picked += 1);
+                s.tasks.insert(task.clone(), row.work.clone());
+                if let Some(labels) = labels {
+                    s.labels.insert(task.clone(), labels);
+                }
+                let pool = room.accounts.pool(s);
+                let choice = pool.recommend(&task.worker("impl"), class, Request::Bind, None);
+                s.tasks.remove(task);
+                s.labels.remove(task);
+                let Err(why) = choice else { return Ok(None) };
+                let found = (why.word(), why.cause == Some(crate::Cause::RepoFull));
+                if let Some(alike) = alike {
+                    room.refused.insert(alike, found);
+                }
+                found
+            }
+        };
+        // Without a place no allowance helps, as in `recommend`.
+        let none = BTreeSet::new();
+        if word != row.parked
             || repo_full != row.repo_full
-            || (!room.full && !repo_full && room.spent)
+            || !row.short_of(if room.full || repo_full {
+                &none
+            } else {
+                &room.spent
+            })
         {
             return Ok(None);
         }
@@ -317,7 +357,7 @@ impl Handling<'_> {
             }
         }
         // A host that answers again can take what was refused for it.
-        self.route_reviews(hub, trigger, None, Some(task), None)
+        self.route_reviews(hub, trigger, Look::all(), Some(task), None)
             .await?;
         Box::pin(self.fill_room(hub, trigger, false)).await
     }
@@ -340,7 +380,8 @@ impl Handling<'_> {
         };
         let starts = all.iter().any(|r| room(r) || landed(r));
         if reviews {
-            self.route_reviews(hub, trigger, None, None, None).await?;
+            self.route_reviews(hub, trigger, Look::all(), None, None)
+                .await?;
         }
         if starts {
             Box::pin(self.fill_room(hub, trigger, false)).await?;
@@ -605,6 +646,7 @@ impl Handling<'_> {
         Result<crate::Recommendation, Refusal>,
         Option<crate::events::OfferRevision>,
     )> {
+        self.kept.judges(|j| j.picked += 1);
         let doc = hub.doc_get(RULES).await?.context("no rules document")?;
         let rules = serde_json::from_value::<Rules>(doc.value)?;
         self.reading
@@ -914,11 +956,15 @@ impl Handling<'_> {
             self.park(hub, &mut j, rev).await?;
         }
         let mut room = None;
+        // An end or other rules bring no allowance back.
+        let renews = causes && event.is_none_or(|m| m.env.kind != "evt.rules.changed");
         for (.., task) in waiting {
             if refused.is_none()
                 && let Some(at_limit) =
-                    boxed(|| self.still_waiting(hub, &doc, &task, trigger, &mut room)).await?
+                    boxed(|| self.still_waiting(hub, &doc, &task, (trigger, renews), &mut room))
+                        .await?
             {
+                tried(&*self.reading.row(hub, &task).await?);
                 full |= at_limit;
                 if at_limit && !causes {
                     break;
