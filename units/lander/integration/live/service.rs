@@ -252,9 +252,14 @@ impl Fleet {
 
     /// Its clock tells when a loop waits to try again after an error.
     pub async fn watched(work: Work) -> Result<(Self, MemoryHub, Arc<Idle>)> {
+        Self::watched_for(work, RETRY).await
+    }
+
+    /// Its clock tells when a loop waits for just this many seconds.
+    pub async fn watched_for(work: Work, wait: u32) -> Result<(Self, MemoryHub, Arc<Idle>)> {
         let clock = ScriptedClock::at_epoch();
         let idle = Arc::new(Idle::default());
-        let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
+        let hub = memory(Watched(clock.clone(), seconds(wait), idle.clone()));
         let of = hub.clone();
         let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
         let fleet = Self::new(connect, clock, work).await?;
@@ -3486,7 +3491,7 @@ async fn a_new_lease_length_acts_on_the_running_lander_and_is_shown() -> Result<
     Ok(())
 }
 
-async fn health(fleet: &Fleet) -> Result<String> {
+pub(super) async fn health(fleet: &Fleet) -> Result<String> {
     let health = Draft::new("req.lander.health", json!({}));
     let until = fleet.clock.now() + seconds(300);
     let answer = fleet.hub("operator").request(health, until).await?;

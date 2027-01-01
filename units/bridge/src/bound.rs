@@ -759,11 +759,10 @@ const RETIRE_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
 pub(super) async fn sweep_readers(
     bus: &Bus,
     data: &std::path::Path,
-    file: Option<&std::path::Path>,
+    shown: &tuning::Shown,
     mut stop: tokio::sync::watch::Receiver<()>,
 ) {
     let clock = bus.hub.clock();
-    let mut limit = tuning::Sweep::default().per_minute;
     loop {
         yield_to_renewals(bus, &stop).await;
         let listed = tokio::select! {
@@ -775,16 +774,8 @@ pub(super) async fn sweep_readers(
             Ok(readers) => {
                 let mut readers = readers.into_iter().peekable();
                 while readers.peek().is_some() {
-                    if let Some(file) = file {
-                        match kit::settings::load_from::<tuning::Sweep>(file, "bridge_note_readers")
-                        {
-                            Ok(settings) => limit = settings.per_minute,
-                            Err(error) => {
-                                tracing::warn!(%error, "keeping the note reader sweep limit")
-                            }
-                        }
-                    }
-                    sweep_batch(bus, data, readers.by_ref().take(limit.get()), &stop).await;
+                    let limit = shown.limits().note_readers_per_minute;
+                    sweep_batch(bus, data, readers.by_ref().take(limit), &stop).await;
                     if readers.peek().is_some() {
                         tokio::select! {
                             biased;
@@ -3828,8 +3819,8 @@ mod tests {
     async fn the_sweep_spreads_readers_across_minutes_and_reloads_the_limit() {
         let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("host.toml");
-        std::fs::write(&file, "[bridge_note_readers]\nper_minute = 1\n").unwrap();
+        let shown = tuning::Shown::default();
+        shown.set_sweep_for_test(1);
         let clock = p.clock.clone();
         let bus = Bus {
             hub: p.connect(&p.identity("bridge")),
@@ -3845,13 +3836,13 @@ mod tests {
             drop(bus.hub.note_inbox(&durable(&name), &parts).await.unwrap());
         }
         let (_stop, stopped) = tokio::sync::watch::channel(());
-        let sweep = sweep_readers(&bus, dir.path(), Some(&file), stopped);
+        let sweep = sweep_readers(&bus, dir.path(), &shown, stopped);
         tokio::pin!(sweep);
         assert!(futures::poll!(&mut sweep).is_pending());
         clock.advance(chrono::Duration::seconds(59));
         assert!(futures::poll!(&mut sweep).is_pending());
         assert_eq!(bus.hub.note_readers().await.unwrap().len(), 2);
-        std::fs::write(&file, "[bridge_note_readers]\nper_minute = 2\n").unwrap();
+        shown.set_sweep_for_test(2);
         clock.advance(chrono::Duration::seconds(1));
         assert!(futures::poll!(&mut sweep).is_pending());
         clock.advance(chrono::Duration::from_std(RETIRE_AFTER).unwrap());
@@ -4018,6 +4009,43 @@ mod tests {
         release.send(()).unwrap();
         bridge.beat_bound(beat + tuning::beat()).await;
         assert!(bridge.bound[name].serves(&bridge.opts.host));
+        Ok(())
+    }
+
+    /// A reader that was open before the live limit came keeps the one that it has.
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_has_the_live_limit_of_when_it_was_opened() -> Result<()> {
+        let (mut bridge, p) = service::tests::maintenance().await;
+        let dir = tempfile::tempdir()?;
+        bridge.opts.data_dir = dir.path().into();
+        let host = bridge.opts.host.clone();
+        let hub = bridge.bus.hub.clone();
+        let (old, new) = ("worker.pin.demo.12", "worker.pin.demo.13");
+        for (name, issue) in [(old, 12), (new, 13)] {
+            let doc = json!({"seat":seat::parts(name)?,"repo":"demo","issue":issue,
+                "bindings":[{"number":1,"host":host,"proven":true,"step":"dec-pin"}]});
+            hub.doc_create(&seat::document(name), doc).await?;
+            bridge.beat_bound(hub.clock().now() + tuning::beat()).await;
+            assert!(bridge.bound[name].inbox.is_some(), "{name}");
+            let value = json!({"bridge":{"note_reader_idle_s":{&host:28 * 86_400}}});
+            let (name, revision, created) = (RULES.into(), Revision(issue), hub.clock().now());
+            let rules = Doc {
+                name,
+                value,
+                revision,
+                created,
+            };
+            bridge.reload(rules).await?;
+        }
+        // Nothing pulls from either any more.
+        bridge.bound.clear();
+        for (days, left) in [(13, vec![old, new]), (2, vec![new]), (14, vec![])] {
+            p.clock.advance(chrono::Duration::days(days));
+            let readers = hub.note_readers().await?;
+            let readers: std::collections::BTreeSet<_> =
+                readers.into_iter().map(|(name, _)| name).collect();
+            assert_eq!(readers, left.into_iter().map(durable).collect());
+        }
         Ok(())
     }
 

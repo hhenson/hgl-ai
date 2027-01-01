@@ -52,7 +52,7 @@ pub(super) fn dropped(ask: &LandAsk, after: Value) -> Changed {
 pub(super) fn renewed(done: Renewed) -> Changed {
     Changed {
         set_aside: done.set_aside,
-        before: done.before,
+        before: Some(done.before),
         ..Default::default()
     }
 }
@@ -233,8 +233,6 @@ impl Lander {
                 by: id,
                 at,
                 receiver,
-                sender: &req.env.sender,
-                over: ov,
                 remotes: &remotes,
                 file: &file,
                 history: &self.evidence,

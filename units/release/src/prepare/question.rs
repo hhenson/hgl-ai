@@ -3,7 +3,7 @@
 //!
 //! Once every preparation step holds, the unit checks again that the cut is on `main`, the
 //! proofs and reviews are still in force, no P1 bug or `release-blocker` is open (or appeared
-//! since), and the version is free. With `approval` `none` and nothing missing, the run moves
+//! since), and the version is free. With `approval` `none` and nothing missing or waived, the run moves
 //! to `publishing` with `approval` `none` written before anything else is done. With `owner`,
 //! or with something missing under `override publish`, the unit stores the question with its
 //! version and commit before publishing `evt.release.question`, and takes a `yes` only from
@@ -50,6 +50,7 @@ const QUESTION_KIND: &str = "evt.release.question";
 const QUESTION_CONTRACT: &str = "evt.release.question.v1";
 const UNREAD_BUGS: &str = "The known open P1 bugs could not be read.";
 const UNREAD_BLOCKERS: &str = "The open release-blockers could not be read.";
+const WAIVED_BLOCKERS: &str = "Blockers were set aside by override.";
 const OPEN_BLOCKER_PREFIX: &str = "Open release-blocker: ";
 const UNREVIEWED_PREFIX: &str = "Unreviewed landing: ";
 const UNREAD_STATUSES_PREFIX: &str = "The commit statuses of the cut are not known: ";
@@ -321,9 +322,11 @@ fn question_body(
         release["known_bugs"] = json!(bugs);
     }
     if !missing.is_empty() {
+        let ov = run
+            .override_id
+            .as_ref()
+            .context("missing items require an override")?;
         release["missing"] = json!(missing);
-    }
-    if let Some(ov) = &run.override_id {
         release["override"] = json!(ov);
     }
     Ok(json!({
@@ -1058,6 +1061,7 @@ impl Preparer {
             .filter(|m| {
                 m.as_str() != UNREAD_BUGS
                     && m.as_str() != UNREAD_BLOCKERS
+                    && m.as_str() != WAIVED_BLOCKERS
                     && m.as_str() != UNSET_STATUS_BY
                     && !m.starts_with(OPEN_BLOCKER_PREFIX)
                     && !m.starts_with(UNREVIEWED_PREFIX)
@@ -1070,6 +1074,11 @@ impl Preparer {
 
         if overridden {
             if !check_step("proof") {
+                if proof_waiver_missing.is_empty()
+                    && proofs.iter().all(|p| p.state == ProofState::Passed)
+                {
+                    add_missing(&mut missing, "Proofs were set aside by override.".into());
+                }
                 for note in proof_waiver_missing {
                     add_missing(&mut missing, note);
                 }
@@ -1086,10 +1095,6 @@ impl Preparer {
                             ),
                         );
                     }
-                }
-                if proofs.is_empty() && !missing.iter().any(|m| m.to_lowercase().contains("proof"))
-                {
-                    add_missing(&mut missing, "Proofs were set aside by override.".into());
                 }
             }
             if !check_step("reviews") {
@@ -1315,6 +1320,10 @@ impl Preparer {
                     reason: "a blocker was closed by hand after a newer landing".into(),
                 });
             }
+            // A closed blocker can leave the waiver as the only reason to ask.
+            if missing.is_empty() {
+                missing.push(WAIVED_BLOCKERS.into());
+            }
             known_bugs
         };
 
@@ -1350,20 +1359,27 @@ impl Preparer {
             Some(_) => return Ok(()),
             None => self.list.releases.iter().map(|r| r.repo.clone()).collect(),
         };
-        let _busy = self.busy.lock().await;
         let hub = self.hub.as_ref();
+        // Most answers are to no question of a release, and end no look.
+        let waits = |run: &Run| {
+            run.state == State::Asked
+                && run.answer.is_none()
+                && matches!(&run.question, Some(q) if q.id == thread && q.withdrawn.is_none())
+        };
         for repo in repos {
+            let doc = run::of(hub, &repo).await?;
+            if !doc.is_some_and(|doc| doc.run.as_ref().is_ok_and(waits)) {
+                continue;
+            }
+            let _turn = self.take(&repo).await;
             let Some(doc) = run::of(hub, &repo).await? else {
                 continue;
             };
             let Ok(run) = doc.run else { continue };
-            if run.state != State::Asked || run.answer.is_some() {
+            // By now.
+            let Some(q) = run.question.as_ref().filter(|_| waits(&run)) else {
                 continue;
-            }
-            let Some(q) = &run.question else { continue };
-            if q.id != thread || q.withdrawn.is_some() {
-                continue;
-            }
+            };
             if run.version.as_deref() != Some(q.version.as_str())
                 || run.commit.as_deref() != Some(q.commit.as_str())
             {

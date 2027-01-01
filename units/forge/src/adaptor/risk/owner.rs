@@ -29,7 +29,8 @@ pub(super) async fn read(
         Ok(None) => return Seen::Closed,
         Err(why) => return Seen::Unreadable(why),
     };
-    let Ok(visit) = evidence::visit(hub, repo, number, &pull, &first).await else {
+    let Ok(visit) = evidence::visit(hub, repo, number, &pull, &first, &mut BTreeSet::new()).await
+    else {
         return Seen::Unreadable(HUB);
     };
     let owner = Owner::read(repo).await;

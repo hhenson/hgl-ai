@@ -90,6 +90,7 @@ impl Handling<'_> {
             });
         }
         revision = journal.save(hub, Some(revision)).await?;
+        self.state_wait(hub, journal, &mut revision).await?;
         Ok((outcome, revision))
     }
 
@@ -438,6 +439,8 @@ impl Handling<'_> {
         if m.env.kind == "evt.scheduler.tick" {
             boxed(|| expected::observe(hub, m)).await?;
             boxed(|| self.remind_controller(hub)).await?;
+            // Whatever a wait has missed is found here.
+            boxed(|| self.wake_waiting(hub, None, m.place.seq)).await?;
         }
         boxed(|| self.triage(hub, m)).await?;
         boxed(|| self.refill(hub, m)).await?;
@@ -568,6 +571,10 @@ impl Handling<'_> {
             if let Some(write) = main {
                 write.reviewed(hub).await?;
             }
+            // Work in hand goes on before a new task starts.
+            if let Some(task) = task.as_ref().filter(|_| landed) {
+                boxed(|| self.wake_waiting(hub, Some(task), m.place.seq)).await?;
+            }
             // An end makes room, and so can other rules.
             if rules || landed || began {
                 boxed(|| self.offer_room(hub, m.place.seq, rules, rules.then_some(m))).await?;
@@ -612,6 +619,9 @@ impl Handling<'_> {
             return Ok(result);
         }
         boxed(|| self.route(hub, &task, m.place.seq)).await?;
+        if ended || opened {
+            boxed(|| self.wake_waiting(hub, Some(&task), m.place.seq)).await?;
+        }
         // An end without a landing frees the same accounts as one with it. The
         // row of a new lifetime no longer has the end of the one before. A
         // helper's finished ask frees its place on an account.
@@ -986,6 +996,7 @@ impl Handling<'_> {
                 let now = row.review.visit();
                 row.refusals.dropped(&a, now.as_ref());
                 row.refusals.hear(&a, now.as_ref());
+                row.review.lander_tier(&a);
                 row.routing.answered(&a);
                 false
             }
@@ -1184,6 +1195,9 @@ impl Handling<'_> {
             // the stack of a test's thread.
             match self.boxed_handle_fact(hub, &m, fact).await {
                 Ok(Handled::Done) => {
+                    if let Err(e) = boxed(|| self.wake_for_pull(hub, &m)).await {
+                        return Handled::Stuck(e.to_string());
+                    }
                     let left = match Box::pin(left_free(hub, &self.reading, &m)).await {
                         Ok(left) => left,
                         Err(e) => return Handled::Stuck(e.to_string()),

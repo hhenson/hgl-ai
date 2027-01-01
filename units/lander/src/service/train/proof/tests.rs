@@ -933,9 +933,11 @@ async fn an_exhausted_train_reports_the_hold_without_sending() -> Result<()> {
     assert!(
         why.contains("1 extra builds on main")
             && why.contains("next step takes 1 more")
-            && why.contains("figures.red_builds is 1"),
+            && why.contains("figures.red_builds is 1")
+            && why.contains("hgl-ai rules set lander.figures.red_builds 2 --reason TEXT"),
         "{why}"
     );
+    assert_eq!(train.held, Some(Held::new(1, 1, 1)));
     Ok(())
 }
 

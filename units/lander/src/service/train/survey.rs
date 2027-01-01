@@ -46,7 +46,7 @@ impl Survey {
     ) -> Result<()> {
         let known = std::mem::take(&mut self.selected);
         let mut history = lander.evidence.read();
-        self.selected = history.select_changes(known, repo, changes).await?;
+        self.selected = history.select_changes(known, repo, changes).await;
         Ok(())
     }
 

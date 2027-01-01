@@ -43,6 +43,8 @@ pub(crate) struct History {
     landings: Landings,
     issue_labels: Option<Vec<String>>,
     issue_risk_high: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lander_floor: Option<(u64, String, At)>,
     #[serde(default)]
     pub issue_state: IssueState,
     pub writers: Writers,
@@ -298,6 +300,21 @@ impl History {
         }
     }
 
+    pub fn lander_tier(&mut self, answer: &crate::lander::Answer) {
+        if answer.minimum_tier == Some(3)
+            && let Some(visit) = self.visit()
+            && visit.pr == answer.pr
+            && Some(&visit.head) == answer.head.as_ref()
+            && answer.at().newer(&visit.after)
+            && self
+                .lander_floor
+                .as_ref()
+                .is_none_or(|(_, _, at)| answer.at().newer(at))
+        {
+            self.lander_floor = Some((visit.pr, visit.head, answer.at()));
+        }
+    }
+
     /// The issue's newest labels.
     pub fn labels(&self) -> &[String] {
         self.issue_labels.as_deref().unwrap_or_default()
@@ -481,6 +498,13 @@ impl History {
             let known = known.find(|p| p.number == n);
             self.former.insert(n, Pull::former(n, known));
         }
+    }
+
+    /// Whether this PR of the task has merged, and whether it is closed without.
+    pub fn pull_now(&self, pr: u64) -> Option<(bool, bool)> {
+        let mut all = self.pulls().chain(self.former.values());
+        let pull = all.find(|p| p.number == pr)?;
+        Some((pull.merged.is_some(), pull.gone()))
     }
 
     pub fn knows(&self, pr: u64) -> bool {
@@ -900,7 +924,12 @@ impl History {
     ) -> Result<(Requirement, Assessment), &'static str> {
         let labels = self.issue_labels.as_ref().ok_or("missing issue labels")?;
         let class = Requirement::parse(labels).ok_or("missing or ambiguous complexity and risk")?;
-        let pr_labels = pull.labels(current).ok_or("missing PR labels")?;
+        let mut pr_labels = pull.labels(current).ok_or("missing PR labels")?;
+        if self.lander_floor.as_ref().is_some_and(|(pr, head, at)| {
+            *pr == pull.number && current.head == Some(head) && at.newer(&current.evidence_after)
+        }) {
+            pr_labels.push("tier-3".into());
+        }
         let assessment = settings.for_routing(&task.repo, files, labels, &pr_labels, class)?;
         Ok((class, assessment))
     }

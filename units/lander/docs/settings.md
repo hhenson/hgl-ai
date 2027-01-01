@@ -18,7 +18,7 @@
 | `figures.lease_seconds` | 120 | repository lease. A change takes a new lease at the next look |
 | `figures.lease_refreshes` | 3 | looks within one lease, at least 2 |
 | `figures.lease_retries` | 1 | new leases tried for one ask after a lost one |
-| `figures.not_ready_seconds` | 900 | seconds of unchanged stale evidence before the landing health check warns. Must be positive. The wait starts again after a restart or a change of reason. |
+| `figures.not_ready_seconds` | 900 | seconds of unchanged stale evidence or a missing or low PR tier before the landing health check warns. Must be positive. The wait starts again after a restart or a change of reason. |
 | `figures.recheck_seconds` | 60 | longest wait before another look, within the share above |
 | `figures.refusal_retry_seconds` | 3 | wait after a refused push, once fenced and settled |
 | `figures.retry_seconds` | 30 | wait after other errors |
@@ -31,7 +31,7 @@
 | `figures.trains` | 4 | concurrent shared gates across selected repositories. 0 holds fresh trains |
 | `figures.recipe_min_others` | 4 | minimum other ready changes that can pass a root recipe edit. Set `recipe_wait.<repo>.min_others` for one repository |
 | `figures.recipe_max_trains` | 2 | maximum trains that can land ahead of a root recipe edit. Set `recipe_wait.<repo>.max_trains` for one repository. 0 gives the edit its turn immediately |
-| `figures.red_builds` | 24 | extra builds that [a red train](trains-red.md#a-red-train) may cost on one `main`. What does not fit is not sent, and the train waits for a person. 0 sends no change back |
+| `figures.red_builds` | 24 | extra builds (probes, repeats, and one for each change that goes back without a probe) that [a red train](trains-red.md#a-red-train) may cost on one `main`. What does not fit is not sent, and the train waits for a person. 0 sends no change back |
 | `figures.train_recheck_seconds` | 180 | wait after a train lands for its remaining members to qualify on the new main. 0 forms the next gate immediately |
 | `figures.stack_ahead` | 0 | on how many changes ahead of it a gate [may stand](gate.md#a-gate-on-top-of-those-ahead). With 0 on none |
 | `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |
@@ -54,7 +54,7 @@
 | `figures.decision_recovery_tries` | 3 | attempts per writer decision upgrade, including the first, at least 1 |
 | `figures.evidence_head_pages` | 16 | pages named inline in `doc.lander.evidence` before they move into the index, at least 1 |
 | `figures.evidence_batch` | 1 | maximum consecutive EVT places saved per delivery, at least 1. Larger values read ahead up to the next page boundary. Each delivery still gets its own acknowledgement after publication. |
-| `figures.evidence_page_cache` | 32 | completed evidence pages kept in memory. Concurrent readers share a pending read even at zero. |
+| `figures.evidence_page_cache` | 32 | completed evidence pages kept in memory. Concurrent readers share a pending read even at zero. For unnumbered facts, each repository also keeps the newest 8 MiB of JSON text (about 70 MiB in memory). Each selection reads older facts again. |
 | `figures.evidence_index_rows` | 256 | rows or child references per `doc.lander.evidence.index.<id>` document, 2 to 2048 |
 | `figures.evidence_index_cache` | 64 | read evidence index documents kept in memory |
 | `figures.evidence_missing_ranges` | 4096 | missing ranges kept when rebuilding `doc.lander.evidence` before merging the oldest, at least 1. With `evidence_head_pages` they fit in half a hub document |

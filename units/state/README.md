@@ -166,6 +166,23 @@ once it escalates. While the issue has the label `blocked`, it is the text of th
 `evt.roles.blocked`, also after that wait has ended with nothing else to wait for.
 A Ready that is newer than the note ends that. A later park keeps its own reason.
 
+A worker's `evt.roles.blocked` that names issues in `waits_for` makes the task wait for
+`change`, with each as `repo#number` in `state.detail`, also under the label `blocked`
+(hgl-ai#8003). The wait is for the `owner` where the event has an `ask` or the list names
+a `thread` or an `operator`, since the owner then has something to do, and where the list
+names no issue. An entry of an unknown kind is shown as `other`. With one, the detail of
+an owner's wait lists every entry too, a thread by its ID and an operator's action as
+`operator`. Where the names do not fit in the 200 bytes, the detail has as many whole
+ones as do, the shortest first, and then `and N more`. A list that fails a reader check,
+or from a seat that is no worker, does not count. An `escalate` of the event makes it a
+wait for the owner, with the escalation's reason or, under the label, the note's text.
+The answer or the close of a question takes that question off the list. The task then
+waits for what is left, so for `change` where that is issues. Where nothing is left it
+waits no longer for that event, also under the label `blocked`, and where the event or
+its `escalate` comes after the question ended. An event that starts no wait leaves an
+earlier one as it is, with the text of its own event under the label. An `escalate` of an
+earlier event than the one waited for changes nothing.
+
 `evt.roles.blocked` with `commit_refused` makes the task wait for `change`, with
 the rule, file and line in `state.detail` (hgl-ai#4243). Of several it gives the
 count first, then as many as fit in the 200 bytes of the detail. The end of that turn
@@ -307,37 +324,50 @@ still say that State sets this start aside. Correct both, then remove this note.
 An `evt.watcher.stall.v6` that breaks one of its contract's reader checks is
 refused. v2 and v4 have none and stay readable for replay.
 
+An `evt.coordinator.decision.v2` that is a `park` with `for` is refused where it
+names a seat in `to`, or has a `worker`, `binding`, `tier` or `override`.
+
 ## Start
 
 State saves its picture after each 1,000 events, and after a full read
 (hgl-ai#4400). A start takes the saved picture and folds the index entries after
 it. It lists the names of all entries, without their values, to see that none
-before was added. `doc.state.picture.head.<fold>` names the parts, which are under
-`doc.state.picture.<digest>`. They are private, and a copy: without them only
-time is lost. The saved picture is far smaller than the index, but it grows with
+before was added. `doc.state.picture.head.<fold>` names the parts and the digest of each.
+They are in numbered slots, `doc.state.picture.<fold>.<n>`. They are private, and a
+copy: without them only time is lost. The saved picture is far smaller than the index, but it grows with
 the history too: it keeps the ID and place of every event, and what is known of
 each note. A start loads all of it, and the names of all entries.
 
-Each fold has its own saved picture (hgl-ai#7282). The fold is the digest of what
+Each fold has its own saved picture (hgl-ai#7282). The fold is 16 digits of the digest of what
 decides how a build folds: its fold sources, the schemas and the kit's `hub`,
 `hub/seat`, `clock` and `way`. A build reads and writes the picture of its own fold
 alone. A save keeps that one and, of the others, the one that reaches furthest, and
 removes the rest. So a way back to the build before resumes that build's picture and
-folds what came since. A fold that has no picture reads everything. A part that both
-pictures name stays until neither does. A `skip`, an `unskip`, an event given again by
-one, and a `rebuild` end the pictures of every fold: each begins an `epoch` in the
+folds what came since. A fold that has no picture reads everything. A `skip`, an
+`unskip`, an event given again by one, and a `rebuild` end the pictures of every fold: each begins an `epoch` in the
 writer's document, `doc.state.event.writer`, and a picture holds only in the epoch in
 which it was saved. A build that knows no epoch drops it, which ends them too.
 
-For a list of the stored parts the hub looks through its whole store (hgl-ai#7517). So
-the writer lists them before the first save after it claims, and then keeps the names
-itself. It claims at a start, and again for a full read while it runs. It also lists
-at the first save after it finds that another build tried to save beside it, whether
-that was completed or not: such a save ends with a write of `doc.state.picture.mark`,
-which the writer writes too before each list. A part that another wrote after the list
-stays until the next list. After a write with no answer the writer reads whether the
-part is its own: a part has as `after` the revision of the writer's write before it, and
-there must be no other revision of the part since.
+A save writes only the parts that changed, each into a slot that the last head does not
+name (hgl-ai#8060). So the last whole picture can be read until the next head is written,
+and the slots are used again: their number is at most that of two pictures of each kept
+fold, whatever the number of saves. Only a fold that is dropped has its slots removed.
+From an hour later on a save looks at them again, until it finds none, for what a save of
+that fold still wrote: such a save looks each minute whether its head still stands.
+`doc.state.picture.folds` says which folds have slots, and how many, so no save lists the
+parts: for a list the hub looks through its whole store.
+
+Builds before hgl-ai#8060 named a part by its digest. After one of them was the writer, one
+save lists what is there, a day after the claim that followed. Such a build looks at
+nothing while it writes its parts, so the list waits until its process has surely ended.
+The names go into `doc.state.picture.left.<n>`, 10,000 in each. The saves after that remove
+what is named there, but for what the kept picture of such a build names: that goes with
+the picture. A removal that is cut short goes on with no new list. There is another list
+only where the list itself was cut short, or another writer or a save beside this one wrote
+during it, or a `left` document is lost. A writer tells that such a build came in between by
+`parts` in the writer's document, which that build drops. The day then begins again,
+and until the new list nothing that an earlier one named is removed. Such a
+build keeps a picture with slots as one of another fold.
 
 Two folds can write a document otherwise. So the picture also has a digest of each
 document as its fold left it. Where another build wrote last, a start compares every
@@ -468,11 +498,10 @@ can make the saved head exceed the hub document limit.
 A build whose fold has no picture can read the history while another state goes on
 writing (hgl-ai#7283). `Projector::read_beside` does one round: it folds what the index
 has, and the next round adds what came since. It does not claim the writer, and the
-only documents that it writes are those of its own fold's saved picture, and
-`doc.state.picture.mark`. So the writer only lists the stored parts again, and its
-picture stays for a way back. Parts that are left over while both save go with the
-writer's first save after the one beside it has ended. Where that was cut short, they
-can stay until the next save beside the writer, or the writer's next claim. No command calls it yet: that is
+only documents that it writes are those of its own fold's saved picture, and its row in
+`doc.state.picture.folds`. So the writer's picture stays for a way back, and its saves
+list nothing. Where the writer drops the picture as it is being saved, that save fails,
+and the slots left over go with a save of the writer from an hour later on. No command calls it yet: that is
 the pair of hgl-ai#7284.
 
 - It reads at most `beside_reads_per_second` entries of the index a second, from 1 to
@@ -492,8 +521,8 @@ the pair of hgl-ai#7284.
   One that an `unskip` gave again holds them back until the record of the `unskip` comes.
   A start does not use a saved picture that leaves out such an event.
 - Where the writer has the same fold, the round saves nothing: the writer does.
-- A round that is cut short while it saves leaves no picture of its fold. The next one
-  reads everything, and the writer loses nothing.
+- A round that is cut short while it saves leaves the picture that it saved before, if
+  any. The next start goes on from that, and the writer loses nothing.
 
 ## Recovery and limits
 
@@ -622,6 +651,7 @@ heartbeat no longer lists the tree. The v1 rows cannot hold a worker's parts, so
 `trees` here and in the task document leave it out. The v1
 `trees` field keeps main trees even when idle. Tasks and copies need
 a seat or builder. Missing task `review` flags default to `false`.
+The setting `host_version` has State write v2 instead: [the document of a host](docs/hosts.md).
 Legacy note fields require a string seat. Worker bindings remain structured.
 
 Run `sh ci/v3-gate.sh --hub state` on Linux. The default tests use a

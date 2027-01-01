@@ -87,7 +87,7 @@ pub struct Figures {
     pub recheck_seconds: u32,
     /// Independent pull reads in flight during train formation.
     pub train_reads: u32,
-    /// How long stale evidence may block a landing before health warns.
+    /// How long stale evidence or a tier shortfall may block a landing before health warns.
     pub not_ready_seconds: u32,
     /// How long a builder has to answer a gate request.
     pub ask_seconds: u32,

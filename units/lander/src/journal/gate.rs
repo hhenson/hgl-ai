@@ -237,7 +237,7 @@ fn require_unfrozen(rules: &PolicyDoc, repo: &str, now: hgl_ai_kit::Time) -> Res
 /// v2's `holds_status`, by the labels of the document that gives the tier. Its
 /// revision is read again last before the push, so a label put on until then
 /// stops it.
-fn require_unheld(pr: &[String], holds: &[String]) -> Result<()> {
+pub(crate) fn require_unheld(pr: &[String], holds: &[String]) -> Result<()> {
     ensure!(
         !holds.is_empty() && holds.iter().all(|label| !label.trim().is_empty()),
         "no-hold requires nonempty hold_labels"
@@ -630,6 +630,7 @@ impl Gate<'_> {
         };
         let risk = st.take(1, risk);
         st.risk_complete = risk.as_ref().is_some_and(|(at, _)| at.complete());
+        st.risk_at = risk.as_ref().map(|(at, _)| at.revision);
         let holds = (self.hold_labels)();
 
         let names = risk.as_ref().map(|(_, labels)| &labels.issue.current[..]);
@@ -850,10 +851,7 @@ impl Gate<'_> {
                     st.proof(7, crate::tier::owner_questions(&file, target.repo, labels));
                 }
                 if let Some(Err(e)) = other {
-                    // A tier needed only to join cannot veto landing singly.
-                    for item in 1..=3 {
-                        st.proof::<()>(item, Err(anyhow::anyhow!("{e}")));
-                    }
+                    unmet_tier(&mut st, &e);
                 } else {
                     st.proof(3, Ok(()));
                 }
@@ -1226,6 +1224,17 @@ impl Gate<'_> {
             bases.push(work.base.clone());
         }
         Ok((targets, passes, bases))
+    }
+}
+
+/// A tier needed only to join cannot veto landing singly.
+pub(crate) fn unmet_tier(st: &mut Standing, e: &anyhow::Error) {
+    for item in 1..=3 {
+        let error = match e.downcast_ref::<crate::tier::Shortfall>() {
+            Some(gap) => anyhow::Error::new(gap.clone()),
+            None => anyhow::anyhow!("{e}"),
+        };
+        st.proof::<()>(item, Err(error));
     }
 }
 
