@@ -1602,19 +1602,19 @@ mod tests {
     /// Gives the good one back.
     fn ready_refuses(good: &str, field: &str, bad: &[Value]) -> Value {
         let good: Value = serde_json::from_str(good).unwrap();
-        assert!(takes_ready(&good));
+        assert!(matches!(ready_fact(&good), Ok(Fact::Ready(_))));
         for value in bad {
             let mut event = good.clone();
             event["body"][field] = value.clone();
-            assert!(!takes_ready(&event), "accepted {field} {value}");
+            assert!(ready_fact(&event).is_err(), "accepted {field} {value}");
         }
         good
     }
 
-    fn takes_ready(event: &Value) -> bool {
+    fn ready_fact(event: &Value) -> Result<Fact> {
         let bytes = serde_json::to_vec(event).unwrap();
         let message = Message::decode(&bytes, Place::new("EVT", 1)).unwrap();
-        matches!(fact(&message), Ok(Fact::Ready(_)))
+        fact(&message)
     }
 
     #[test]
@@ -1630,9 +1630,9 @@ mod tests {
         let mut event = ready_refuses(good, "rule", &bad);
         event["body"]["rule"]["rev"] = json!(0);
         event["body"]["rule"]["needs"] = json!(["future-proof"]);
-        assert!(takes_ready(&event));
+        assert!(matches!(ready_fact(&event), Ok(Fact::Ready(_))));
         event["body"].as_object_mut().unwrap().remove("rule");
-        assert!(takes_ready(&event));
+        assert!(matches!(ready_fact(&event), Ok(Fact::Ready(_))));
     }
 
     #[test]
