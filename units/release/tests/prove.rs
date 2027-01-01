@@ -3946,13 +3946,25 @@ const TESTS: &str = "doc.release.tests.hgraph";
 const VERDICT: &str = "tester/evt.tester.verdict.v1.examples/ok/gate-pass.json";
 const NOT_RUN: &str = "tester/evt.tester.not_run.v1.examples/ok/no-tester.json";
 
-/// The tester says by `event`, an example, that the run of the release build has ended, and the
-/// service keeps it. No look is made meanwhile.
+/// The tester says by `event`, an example with the identity of the recorded run, that the run of
+/// the release build has ended, and the service keeps it. No look is made meanwhile.
 async fn named(case: &Case, event: &str, build: &str, run: &str) {
+    let key = format!("doc.tester.run.{run}");
+    let record = case.bench.unit().doc_get(&key).await.unwrap();
+    let record = record.unwrap().value;
+    assert_eq!(record["build"], build);
     let mut whole = example(event);
-    let body = &mut whole["body"];
-    (body["repo"], body["build"], body["id"]) = (json!("hgraph"), json!(build), json!(run));
-    (body["purpose"], body["unit"]) = (json!("release"), json!("repository"));
+    let body = whole["body"].as_object_mut().unwrap();
+    for key in [
+        "id", "repo", "build", "head", "base_sha", "tree", "host", "platform", "arch", "purpose",
+        "unit", "status",
+    ] {
+        if let Some(said) = body.get_mut(key) {
+            *said = record[key].clone();
+        }
+    }
+    // A release is of no pull request.
+    whole["env"]["about"] = json!({ "repo": record["repo"], "head": record["head"] });
     let settings = std::fs::read_to_string(case.bench.file()).unwrap();
     std::fs::write(case.bench.file(), "[release.prepare]\nserves = []\n").unwrap();
     deliver(case, vec![("tester.test-a", whole)]).await;

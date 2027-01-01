@@ -977,9 +977,17 @@ async fn issues_that_are_edited_without_an_end_do_not_hold_the_look() {
 async fn issues_that_are_edited_while_they_are_taken_off_do_not_hold_the_look() {
     let case = before_the_tag().await;
     let unit = case.bench.publisher();
+    let edited = RefCell::new(Vec::new());
     let edit = async || {
         case.issue_event("issue-labelled", 701, None, &["chore"])
             .await;
+        edited.borrow_mut().push(case.seq.get());
+    };
+    let queued = async || {
+        let heard = case.bench.unit().doc_get(HEARD).await.unwrap().unwrap();
+        let said = heard.value["said"].as_array().unwrap().clone();
+        let seqs = said.iter().map(|said| said["seq"].as_u64().unwrap());
+        seqs.collect::<Vec<_>>()
     };
     edit().await;
     let point = format!("put:{HEARD}");
@@ -1000,11 +1008,13 @@ async fn issues_that_are_edited_while_they_are_taken_off_do_not_hold_the_look() 
     };
     assert_eq!(next, case.bench.now() + Duration::minutes(1));
     assert!(case.calls().is_empty(), "{:?}", case.calls());
+    // The first, and the one before each try.
+    assert_eq!(edited.borrow().len(), 4);
+    assert_eq!(queued().await, *edited.borrow());
     last.borrow().open();
     unit.advance_all().await;
     assert!(case.calls()[0].starts_with("tag "), "{:?}", case.calls());
-    let heard = case.bench.unit().doc_get(HEARD).await.unwrap().unwrap();
-    assert_eq!(heard.value["said"], json!([]));
+    assert!(queued().await.is_empty());
 }
 
 /// Architect #157826 / #4524 point A: a `release-blocker` appears while `asked` (or while
