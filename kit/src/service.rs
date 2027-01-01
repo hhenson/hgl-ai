@@ -539,7 +539,7 @@ impl Service {
                     ended = until_stopped(&gate, work, sent(stopped)) => ended,
                 }
             };
-            // A standby may open its consumer on the first pull, after start returns.
+            // A standby opens its consumer on a pull of the runner.
             let ended = returns.of(former.of(work)).await;
             // The readers are dropped, and the process may end once this task has. Each
             // return bounds its own waits.
@@ -1745,6 +1745,9 @@ impl<U: Unit> Runner<U> {
         // Its `until` is a whole second, as the envelope carries it and its sender waits
         // to it: late once the clock is there, where the sender's wait ends.
         let late = expired || m.env.until.is_some_and(|t| t <= self.ctx.hub.clock().now());
+        // A standby asks its unit for nothing but its checks. Decided once, for what health
+        // says and for how it is answered: it may be opened while the unit is asked.
+        let waits = self.standby.clone().filter(|s| !s.is_open());
         // The kit's own by their exact subject and major version.
         // An override is read at each version the unit provides; health at the kit's own.
         let reads: &[u32] = match name {
@@ -1778,7 +1781,7 @@ impl<U: Unit> Runner<U> {
             },
             "health" if late => Reply::refused(LATE),
             "health" => {
-                let checks = self.checks().await;
+                let checks = self.checks(waits.as_ref()).await;
                 Reply::value(self.up.health(&self.ctx.unit, &checks))
             }
             // Asked again it changes nothing, so nothing is kept of it.
@@ -1795,14 +1798,12 @@ impl<U: Unit> Runner<U> {
         .with_reason();
         let mut answered = true;
         if m.env.reply.is_some() {
-            // A standby asks its unit for nothing but its checks.
-            let waits = self.standby.as_ref().is_some_and(|s| !s.is_open());
             let sent = match waits {
-                true => {
+                Some(_) => {
                     let body = reply.body(&m.env.id);
                     self.ctx.hub.answer(&m, body).await.map(|()| true)
                 }
-                false => self.unit.answer_or_later(&self.ctx, &m, reply).await,
+                None => self.unit.answer_or_later(&self.ctx, &m, reply).await,
             };
             match sent {
                 Ok(true) => {}
@@ -1882,7 +1883,8 @@ impl<U: Unit> Runner<U> {
         }
     }
 
-    async fn checks(&self) -> Vec<Check> {
+    /// `waits`: this service, where it is a standby that is not open yet.
+    async fn checks(&self, waits: Option<&standby::Standby>) -> Vec<Check> {
         let stuck = self.stuck.as_ref();
         let stuck = stuck.map(|s| (s.message.env.id.clone(), s.why.clone()));
         let messages = match (&stuck, self.former.until().await) {
@@ -1902,7 +1904,7 @@ impl<U: Unit> Runner<U> {
             _ => messages_check(&self.ctx.unit, stuck),
         };
         let mut checks = vec![messages];
-        checks.extend(self.standby.iter().flat_map(standby::Standby::checks));
+        checks.extend(waits.iter().flat_map(|s| s.checks()));
         checks.extend(self.unit.checks(&self.ctx).await);
         checks.extend(self.alive.check());
         checks.extend(self.not_ready.as_ref().and_then(ready::Trouble::check));

@@ -66,11 +66,8 @@ impl Standby {
         (Duration::from_secs(after.n), refused)
     }
 
-    /// What health says of it. Nothing once it is open.
+    /// What health says of it until it is open.
     pub(super) fn checks(&self) -> Vec<Check> {
-        if self.is_open() {
-            return Vec::new();
-        }
         let mut checks = vec![Check::ok("standby", "takes no work yet")];
         let fix = "mend [kit] return_after_s of the host file";
         let refused = self.after().1;
@@ -318,7 +315,7 @@ mod tests {
         let mut events = standby.messages(none);
         assert!(futures::poll!(events.next()).is_pending());
         open.send_replace(true);
-        assert!(standby.checks().is_empty());
+        assert!(standby.is_open());
         open.send_replace(false);
         assert!(events.next().await.is_none());
     }
@@ -343,6 +340,42 @@ mod tests {
         open.send_replace(true);
         bench.ask("req.worker.health", "after");
         running.wait(|s| s.deferred == ["after"]).await;
+        running.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn health_begun_as_a_standby_is_answered_as_one() {
+        #[derive(Clone, Default)]
+        struct Slow {
+            began: Arc<tokio::sync::Notify>,
+            go: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl Unit for Slow {
+            async fn checks(&self, _: &Ctx) -> Vec<Check> {
+                self.began.notify_one();
+                self.go.notified().await;
+                Vec::new()
+            }
+            async fn answer_or_later(&self, _: &Ctx, _: &Message, _: Reply) -> Result<bool> {
+                Ok(false)
+            }
+        }
+
+        let bench = Bench::new();
+        let open = watch::Sender::new(false);
+        let unit = Slow::default();
+        let service = bench.service(&open, EVENT);
+        let mut running = service.start(unit.clone()).await.unwrap();
+        let place = bench.ask("req.worker.health", "health");
+        unit.began.notified().await;
+        open.send_replace(true);
+        unit.go.notify_one();
+        let done = |s: &crate::Status| s.settled.contains(&place) || !s.deferred.is_empty();
+        let status = running.wait(done).await;
+        assert!(status.deferred.is_empty());
+        assert_eq!(bench.reply("health")["checks"][1]["name"], "standby");
         running.stop().await.unwrap();
     }
 
@@ -388,7 +421,5 @@ mod tests {
         bench.write("[kit]\n");
         assert_eq!(standby.after(), (Duration::from_secs(DEFAULT), None));
         assert_eq!(standby.checks().len(), 1);
-        open.send_replace(true);
-        assert!(standby.checks().is_empty());
     }
 }

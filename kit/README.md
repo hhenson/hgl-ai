@@ -475,8 +475,8 @@ pull_for = "2s"   # how long the hub keeps one pull: the default; from 1s to 30s
 `Service::standby(open)` starts a standby. Until `open` is true it publishes `up`, answers
 health with the check `standby` and the unit's own, gives every other request back to the
 hub, and opens no consumer of events. Then it takes work as any service, and stays open
-whatever `open` says later. Open it once
-`standby::post` says that this process has the post.
+whatever `open` says later. Open it once `standby::post` says that this process has the post.
+Where `open` is true already as it starts, it is no standby but an ordinary service.
 
 ```toml
 [kit]
@@ -485,8 +485,9 @@ return_after_s = 2   # when the hub gives a returned request again: the default;
 
 - The table is read again at each return, so a change needs no restart. A bad value keeps the
   last good one, and health has the warning `return_after_s`.
-- The running service opens the events' consumer once `open` is true, and not `start`. Where
-  that fails, the service ends with the error: `Running::join` and the stops return it.
+- The running service of a standby opens the events' consumer, once `open` is true. Where that
+  fails, the service ends with the error: `Running::join` and the stops return it. Where
+  `open` was true as it started, `start` opens the consumer and returns the error.
 - The unit is asked for its checks meanwhile, and for nothing else.
 
 ## Stopped by SIGTERM
