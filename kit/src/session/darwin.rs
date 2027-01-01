@@ -177,7 +177,12 @@ pub(super) fn lists<'a>(host: impl Host + 'a) -> impl FnMut() -> io::Result<List
 // The sighting predates proc_listallpids. The single record is read
 // after getsid, so a match covers both operations, even outside Seatbelt.
 pub(super) fn unchanged(entry: Entry, after: &[u8]) -> bool {
-    row_birth(entry.pid, after).is_some_and(|(id, _)| Some(id) == entry.before)
+    same_birth(entry, row_birth(entry.pid, after))
+}
+
+// Two missing births are no match.
+fn same_birth(entry: Entry, after: Option<(u128, bool)>) -> bool {
+    after.is_some_and(|(id, _)| Some(id) == entry.before)
 }
 
 #[cfg(test)]
@@ -352,6 +357,21 @@ mod tests {
             let p = self.now().find(|p| p.pid == pid)?;
             Some((p.start, p.end <= at))
         }
+
+        // As `member` does for a process of session 2: getsid is one read, and the birth
+        // after it another.
+        fn inspect(&self, entry: Entry, verifying: bool) -> Seen<()> {
+            if entry.zombie {
+                return dead(entry);
+            }
+            match self.find(entry.pid) {
+                None => Seen::Missing,
+                Some((_, true)) => Seen::NewlyDead,
+                Some(_) => outside(entry.pid, 2, || {
+                    verifying && same_birth(entry, Host::birth(&self, entry.pid))
+                }),
+            }
+        }
     }
 
     impl Host for &Fake {
@@ -410,18 +430,7 @@ mod tests {
                 7,
                 &mut HashSet::new(),
                 lists(fake),
-                |entry, verifying| {
-                    if entry.zombie {
-                        return Ok(dead(entry));
-                    }
-                    Ok(match fake.find(entry.pid) {
-                        None => Seen::<()>::Missing,
-                        Some((_, true)) => Seen::NewlyDead,
-                        Some(_) => outside(entry.pid, 2, || {
-                            verifying && fake.birth(entry.pid).map(|b| b.0) == entry.before
-                        }),
-                    })
-                },
+                |entry, verifying| Ok(fake.inspect(entry, verifying)),
                 || Ok(()),
                 |_| panic!("no live member"),
             );
@@ -452,6 +461,32 @@ mod tests {
         assert!(!covered(life(9, 14, 15, EVER)));
         assert!(second(life(9, 13, EVER, EVER)).before.is_some());
         assert!(second(life(9, 14, EVER, EVER)).before.is_none());
+    }
+
+    #[test]
+    fn an_outsider_needs_a_birth_on_both_sides_of_the_list() {
+        for (start, reaped, inherited) in [
+            (13, EVER, true),
+            // Sighted at 14, listed at 15 and read at 16. getsid is 17, and the birth after
+            // it fails at 18.
+            (13, 18, false),
+            // Not sighted, so each comes one read earlier. The birth is there, or fails.
+            (14, EVER, false),
+            (14, 17, false),
+        ] {
+            let others = [life(7, 1, 2, EVER), life(8, 1, EVER, EVER)];
+            let nine = life(9, start, reaped, reaped);
+            let fake = Fake::new(others.into_iter().chain([nine]).collect(), false);
+            let mut lists = lists(&fake);
+            assert_eq!(lists().unwrap().0.count(), 2);
+            let entry = lists().unwrap().0.next().unwrap().unwrap();
+            assert_eq!((entry.pid, entry.before.is_some()), (9, start == 13));
+            match fake.inspect(entry, true) {
+                Seen::Inherited => assert!(inherited),
+                Seen::Outside => assert!(!inherited),
+                _ => panic!("getsid found 9 alive"),
+            }
+        }
     }
 
     #[test]
