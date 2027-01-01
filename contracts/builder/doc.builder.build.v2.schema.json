@@ -10,6 +10,12 @@
       "minLength": 1,
       "maxLength": 512
     },
+    "author_placement": {
+      "description": "Added (hgl-ai#8137). Why the builder placed this author's `iterate` build on the recorded host by available room. The tester prefers that host for the build's named tests, so that they use local artifacts. If that tester goes away, the usual takeover by a peer of the same platform applies. It is no Ready evidence: it never stands in for ready_placement, and neither doc.tester.run.v2 ready_rebuild nor replaced.ready_run applies. Absent on other purposes and on an `iterate` build that was not placed by room. The schema does not check the purpose.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
     "note_owed": {
       "description": "Added (hgl-ai#7373): this build ended as `not-run` and the builder owes its asker note.build.v2. The builder writes it in the same write as that end, for no other end, and never takes it off, so it says nothing of whether the note is out. The bridge reads it: while this is the last attempt at the ask in force, a note.assign does not end the wait (doc.bridge.seat.v3 asks). Absent, as from a builder that does not send the note yet: none is owed. evt.builder.not_run does not carry it.",
       "const": true
