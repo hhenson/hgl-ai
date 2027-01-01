@@ -454,9 +454,38 @@ async fn a_part_that_a_dropped_picture_got_later_is_removed() {
         clock.advance(an_hour());
         apply(&first, &old, issue(103), 3).await;
         assert_eq!(slots_of_new(&old).await, [""; 0], "{before} {epoch}");
+        // It was there, so it is looked for once more.
+        assert!(get(&old, FOLDS).await["gone"]["new"].is_i64());
+        clock.advance(an_hour());
+        apply(&first, &old, issue(105), 5).await;
         assert!(get(&old, FOLDS).await["slots"]["new"].is_null());
         saved_folds(&old).await;
     }
+}
+
+// A first save with many slots to make goes on for longer than the writer looks for them.
+#[tokio::test]
+async fn a_long_save_of_a_dropped_picture_ends_before_it_is_forgotten() {
+    let (bus, old, clock) = timed();
+    let (new, counted) = standby(&bus);
+    let (first, second) = (of("old"), of("new"));
+    apply(&first, &old, issue(101), 1).await;
+    let answer = counted.hold_answer("doc.state.picture.new.1");
+    let mut beside = Box::pin(round(&second, &new));
+    tokio::select! {
+        _ = &mut beside => panic!("it wrote no part"),
+        () = answer.reached.notified() => {}
+    }
+    for seq in 2..=3 {
+        apply(&first, &old, issue(100 + seq), seq).await;
+        assert_eq!(slots_of_new(&old).await, [""; 0]);
+        clock.advance(an_hour());
+    }
+    assert!(get(&old, FOLDS).await["slots"]["new"].is_null());
+    answer.open.notify_one();
+    assert_eq!(beside.await.saved, None);
+    assert_eq!(slots_of_new(&old).await, [""; 0]);
+    assert_eq!(saved_folds(&old).await, ["old"]);
 }
 
 // The whole save beside the writer comes as that one has read how many slots there are.

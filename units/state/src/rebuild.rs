@@ -666,7 +666,7 @@ pub(super) async fn claim_writer(hub: &dyn Hub, fold: Option<&saved::Fold>) -> R
     }
     // Before the claim too, for the same reason.
     if fold.is_some() && writer.value["parts"] != IN_SLOTS {
-        saved::list_next(hub).await?;
+        saved::list_later(hub).await?;
     }
     // Preparations only read the fold. Share this generation so two
     // redeliveries cannot continually invalidate each other's replay.
@@ -737,7 +737,7 @@ pub(super) async fn claim_writer(hub: &dyn Hub, fold: Option<&saved::Fold>) -> R
 }
 
 /// In the writer's document as `parts`: no build has written since that names a part of
-/// a saved picture by its digest. So what is there is written down (`saved::list_next`).
+/// a saved picture by its digest. So what is there is written down (`saved::list_later`).
 const IN_SLOTS: &str = "slots";
 
 /// What [`claim_writer`] gives.

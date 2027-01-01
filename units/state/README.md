@@ -324,19 +324,22 @@ which it was saved. A build that knows no epoch drops it, which ends them too.
 A save writes only the parts that changed, each into a slot that the last head does not
 name (hgl-ai#8060). So the last whole picture can be read until the next head is written,
 and the slots are used again: their number is at most that of two pictures of each kept
-fold, whatever the number of saves. Only a fold that is dropped has its slots removed. An
-hour later the first save looks at them once more, for what a program that was replaced
-still wrote.
+fold, whatever the number of saves. Only a fold that is dropped has its slots removed.
+From an hour later on a save looks at them again, until it finds none, for what a save of
+that fold still wrote: such a save looks each minute whether its head still stands.
 `doc.state.picture.folds` says which folds have slots, and how many, so no save lists the
 parts: for a list the hub looks through its whole store.
 
-Builds before hgl-ai#8060 named a part by its digest. The first save after one of them was
-the writer lists what is there and removes those parts, but for those that the kept
-picture of such a build names. If that is cut short, the next save lists again. There is
-one more list for the rest, once no such picture is kept and an hour has passed: for the
-parts of that picture, and for what such a build still wrote as it was replaced. A writer
-tells that such a build came in between by `parts` in the writer's document, which that
-build drops. Such a build keeps a picture with slots as one of another fold.
+Builds before hgl-ai#8060 named a part by its digest. After one of them was the writer, one
+save lists what is there, a day after the claim that followed. Such a build looks at
+nothing while it writes its parts, so the list waits until its process has surely ended.
+The names go into `doc.state.picture.left.<n>`, 10,000 in each. The saves after that remove
+what is named there, but for what the kept picture of such a build names: that goes with
+the picture. A removal that is cut short goes on with no new list. There is another list
+only where the list itself was cut short, or another writer or a save beside this one wrote
+during it, or a `left` document is lost. A writer tells that such a build came in between by
+`parts` in the writer's document, which that build drops. The day then begins again. Such a
+build keeps a picture with slots as one of another fold.
 
 Two folds can write a document otherwise. So the picture also has a digest of each
 document as its fold left it. Where another build wrote last, a start compares every
@@ -470,7 +473,7 @@ has, and the next round adds what came since. It does not claim the writer, and 
 only documents that it writes are those of its own fold's saved picture, and its row in
 `doc.state.picture.folds`. So the writer's picture stays for a way back, and its saves
 list nothing. Where the writer drops the picture as it is being saved, that save fails,
-and the slots left over go with the writer's first save an hour later. No command calls it yet: that is
+and the slots left over go with a save of the writer from an hour later on. No command calls it yet: that is
 the pair of hgl-ai#7284.
 
 - It reads at most `beside_reads_per_second` entries of the index a second, from 1 to

@@ -11,8 +11,8 @@
 //! again and not removed, so their number does not grow with the saves.
 //!
 //! `doc.state.picture.folds` says which folds have slots, and how many. So nothing
-//! is listed, but after a build that named a part by its digest: for the first save
-//! then, and once more when that build can no longer write.
+//! is listed, but once after a build that named a part by its digest, when that build
+//! can no longer write.
 use super::*;
 use hgl_ai_kit::Revision;
 use sha2::{Digest, Sha256};
@@ -21,9 +21,18 @@ use std::collections::BTreeMap;
 const HEADS: &str = "doc.state.picture.head.";
 const PARTS: &str = "doc.state.picture.";
 const FOLDS: &str = "doc.state.picture.folds";
-/// In seconds, far longer than a write can be under way. What a program that was
-/// replaced still wrote is looked for after this.
+/// Documents that name what earlier builds left: [`Names`].
+const LEFT: &str = "doc.state.picture.left.";
+/// A document has room for as many names, each a digest.
+const NAMES: usize = 10_000;
+/// In seconds. What a save of a dropped fold still wrote is looked for after this. Such a
+/// save looks at its head each [`CHECK`], and no answer is waited for as long as the rest.
 const LATE: i64 = 60 * 60;
+const CHECK: i64 = 60;
+/// In seconds, from the claim that follows an earlier build's to the one list. Such a
+/// build looks at nothing while it writes its parts. But its process has ended by then:
+/// it is stopped before the next one starts, and killed if it does not end.
+const SETTLED: i64 = 24 * 60 * 60;
 // As a string in JSON a part can take twice its size, below the hub's limit.
 const PART_BYTES: usize = 500 * 1024;
 /// The issues whose tasks are saved together. Work is mostly on issues with
@@ -91,28 +100,30 @@ struct Folds {
     /// When the head and the slots of a fold were removed. It stays in `slots` until it
     /// is looked at again, [`LATE`] after that.
     gone: BTreeMap<String, i64>,
-    old: Option<Old>,
+    /// An earlier build wrote here, and from this time on a save lists what there is.
+    list_from: Option<i64>,
+    /// What that list found in no slot, and is not all removed yet.
+    left: Option<Left>,
 }
 
-/// An earlier build wrote here, so there can be parts that are in no slot. Their names
-/// are not kept: there can be too many for a document.
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Old {
-    /// The next save removes them, but for those that the kept picture names.
-    Now,
-    /// That was done. The rest goes from this time on, once no such picture is kept:
-    /// what that one named, and what such a build still wrote after the list.
-    Rest(i64),
+/// The documents of one list.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Left {
+    /// The writer that made it, as in each of its documents.
+    by: u64,
+    documents: u64,
 }
 
-/// The folds that a list gave, each with its slots as in [`Folds`], and the keys after
-/// [`PARTS`] of what is in no slot.
-type Listed = (BTreeMap<String, u64>, BTreeSet<String>);
+/// Keys after [`PARTS`]. One that is done stays, with no names: so a writer that was
+/// replaced cannot make it again.
+#[derive(Serialize, Deserialize)]
+struct Names {
+    by: u64,
+    names: BTreeSet<String>,
+}
 
 impl Folds {
-    /// What is known. If nothing is, all is listed, and `listed` has it.
-    async fn read(hub: &dyn Hub, listed: &mut Option<Listed>) -> Result<(Self, Revision)> {
+    async fn read(hub: &dyn Hub) -> Result<(Self, Revision)> {
         loop {
             let mut at = None;
             if let Some(doc) = hub.doc_get(FOLDS).await? {
@@ -121,11 +132,12 @@ impl Folds {
                 }
                 at = Some(doc.revision);
             }
-            let (slots, _) = listed.insert(list(hub).await?);
+            // An earlier build removes it, as it knows no such key.
             let folds = Self {
-                slots: slots.clone(),
+                slots: BTreeMap::new(),
                 gone: BTreeMap::new(),
-                old: Some(Old::Now),
+                list_from: Some(hub.clock().now().timestamp() + SETTLED),
+                left: None,
             };
             if let Some(at) = folds.write(hub, at).await? {
                 return Ok((folds, at));
@@ -141,43 +153,21 @@ impl Folds {
     }
 }
 
-/// The hub looks through its whole store for this.
-async fn list(hub: &dyn Hub) -> Result<Listed> {
-    let (mut slots, mut old) = (BTreeMap::new(), BTreeSet::new());
-    for key in hub.doc_keys(PARTS).await? {
-        if key == FOLDS {
-            continue;
-        }
-        let name = key.strip_prefix(PARTS).unwrap_or(&key);
-        let slot = || {
-            let (fold, n) = name.rsplit_once('.')?;
-            Some((fold, n.parse::<u64>().ok()? + 1))
-        };
-        let head = key.strip_prefix(HEADS).map(|fold| (fold, 0));
-        if let Some((fold, n)) = head.or_else(slot) {
-            let most = slots.entry(fold.to_owned()).or_default();
-            *most = n.max(*most);
-        } else {
-            old.insert(name.to_owned());
+/// An earlier build wrote here, and knows no [`FOLDS`].
+pub(super) async fn list_later(hub: &dyn Hub) -> Result<()> {
+    loop {
+        let (mut folds, at) = Folds::read(hub).await?;
+        folds.list_from = Some(hub.clock().now().timestamp() + SETTLED);
+        if folds.write(hub, Some(at)).await?.is_some() {
+            return Ok(());
         }
     }
-    Ok((slots, old))
-}
-
-/// An earlier build wrote here, and knows no [`FOLDS`]. The next save lists what is there.
-pub(super) async fn list_next(hub: &dyn Hub) -> Result<()> {
-    rewrite(hub, FOLDS, |folds| *folds = json!({})).await
 }
 
 /// Have `fold` in [`FOLDS`] with at least `slots`, and not as gone.
-async fn register(
-    hub: &dyn Hub,
-    fold: &Fold,
-    slots: u64,
-    listed: &mut Option<Listed>,
-) -> Result<()> {
+async fn register(hub: &dyn Hub, fold: &Fold, slots: u64) -> Result<()> {
     loop {
-        let (mut folds, at) = Folds::read(hub, listed).await?;
+        let (mut folds, at) = Folds::read(hub).await?;
         let known = folds.slots.get(&fold.0).is_some_and(|&n| n >= slots);
         if known && !folds.gone.contains_key(&fold.0) {
             return Ok(());
@@ -350,13 +340,12 @@ async fn load(hub: &dyn Hub, head: &Head, reading: &Reading) -> Result<Option<Pi
 /// Write `picture`, whose documents and index entries are all written. Of the
 /// other folds' pictures, the one that reaches furthest stays.
 pub(super) async fn save(hub: &dyn Hub, picture: &Picture, reading: &Reading) -> Result<()> {
-    let mut listed = None;
-    write(hub, picture, false, reading, &mut listed).await?;
+    write(hub, picture, false, reading).await?;
     // A writer of another fold can have taken over and left this head alone.
     if !owns(hub, picture.writer).await? {
         return discard(hub, &reading.fold).await;
     }
-    match reclaim(hub, picture, &reading.fold, listed).await {
+    match reclaim(hub, picture, &reading.fold).await {
         // Another writer took over and uses it. The next save removes the rest.
         Err(e) if is_conflict(&e) => Ok(()),
         done => done,
@@ -378,7 +367,7 @@ pub(super) async fn save_beside(
     if !is_beside(hub, picture, reading).await? {
         return Ok(false);
     }
-    match write(hub, picture, true, reading, &mut None).await {
+    match write(hub, picture, true, reading).await {
         Err(e) if is_conflict(&e) => Ok(false),
         done => done,
     }
@@ -390,13 +379,7 @@ fn is_conflict(e: &anyhow::Error) -> bool {
 
 /// Write the changed parts of `picture`, and then its head. False: it is saved `beside`
 /// the writer, and that one has the same fold now, or began an epoch.
-async fn write(
-    hub: &dyn Hub,
-    picture: &Picture,
-    beside: bool,
-    reading: &Reading,
-    listed: &mut Option<Listed>,
-) -> Result<bool> {
+async fn write(hub: &dyn Hub, picture: &Picture, beside: bool, reading: &Reading) -> Result<bool> {
     let fold = &reading.fold;
     // Read before the check of the writer. If one that takes over later discards it, or
     // makes it, the write below fails.
@@ -417,7 +400,7 @@ async fn write(
         slots,
     } = place(fold, &texts, &last);
     // Before the head, so that what is cut short here is found.
-    register(hub, fold, slots, listed).await?;
+    register(hub, fold, slots).await?;
     // As it was, and still of use. A save of this fold that began before can no longer
     // write its head.
     let revision = match old {
@@ -502,7 +485,8 @@ fn place<'a>(fold: &Fold, texts: &'a SectionTexts, last: &BTreeMap<String, Strin
 /// it knew, and the revision of each was read before the check of the head. The program
 /// after it writes the head first and reads the revisions then. So one of the two writes
 /// of a slot fails: the old program then stops here, and the new one writes again. The
-/// same holds against a removal (`retire`).
+/// same holds against a removal (`retire`), but for a slot that was not there. So the head
+/// is looked at again each [`CHECK`], and a removal looks again after [`LATE`].
 async fn put_parts(
     hub: &dyn Hub,
     changed: &[(String, &str)],
@@ -515,11 +499,18 @@ async fn put_parts(
         there.push(revision_of(hub, &format!("{PARTS}{slot}")).await?);
     }
     check_head(hub, own, Some(revision)).await?;
+    let now = || hub.clock().now().timestamp();
+    let mut checked = now();
     for (n, ((slot, piece), mut at)) in changed.iter().zip(there).enumerate() {
         reading
             .step("parts of the picture saved", n, changed.len())
             .await;
         let key = format!("{PARTS}{slot}");
+        if now() >= checked + CHECK {
+            // Before the look: that can take long too.
+            checked = now();
+            check_head(hub, own, Some(revision)).await?;
+        }
         while write_at(hub, &key, json!({"text":piece}), at)
             .await?
             .is_none()
@@ -565,13 +556,8 @@ async fn write_at(
 /// left that this one does not name. The revisions are read before the check of the
 /// writer. So one that takes over later and uses a head or a part has changed its
 /// revision, and the removal fails.
-async fn reclaim(
-    hub: &dyn Hub,
-    picture: &Picture,
-    own: &Fold,
-    mut listed: Option<Listed>,
-) -> Result<()> {
-    let (folds, _) = Folds::read(hub, &mut listed).await?;
+async fn reclaim(hub: &dyn Hub, picture: &Picture, own: &Fold) -> Result<()> {
+    let (folds, at) = Folds::read(hub).await?;
     let now = hub.clock().now().timestamp();
     let mut others = Vec::new();
     for fold in folds.slots.keys().filter(|fold| **fold != own.0) {
@@ -591,34 +577,32 @@ async fn reclaim(
         let gone = folds.gone.get(&fold.0);
         at.is_some() || gone.is_none_or(|gone| now >= gone + LATE)
     });
-    let due = match folds.old {
-        None => false,
-        Some(Old::Now) => true,
-        // A picture with no digests is an earlier build's.
-        Some(Old::Rest(from)) => {
-            now >= from && kept.as_ref().is_none_or(|head| !head.digests.is_empty())
-        }
-    };
-    if others.is_empty() && !due {
+    let due = folds.list_from.is_some_and(|from| now >= from);
+    if others.is_empty() && !due && folds.left.is_none() {
         return Ok(());
     }
     if !owns(hub, picture.writer).await? {
         return Ok(());
     }
+    if due {
+        // What it finds goes with the next save.
+        return list(hub, picture, folds, at).await;
+    }
     // A head goes before its parts, so that none is left without them.
     for (_, at, fold, _) in &others {
         retire(hub, fold, *at, now).await?;
     }
-    if due {
+    if let Some(left) = folds.left {
         let named = kept.into_iter().flat_map(|head| head.sections);
         let named = named.flat_map(|section| section.parts).collect();
-        sweep(hub, picture, &named, listed, now).await?;
+        sweep(hub, picture, &named, &left).await?;
     }
     Ok(())
 }
 
 /// Remove the head of `fold`, which is at `at`, and then its slots. Where it was gone for
-/// long enough, this was the last look, and nothing knows the fold any more.
+/// long enough and nothing is there, this was the last look, and nothing knows the fold
+/// any more.
 async fn retire(hub: &dyn Hub, fold: &Fold, at: Option<Revision>, now: i64) -> Result<()> {
     let head = fold.head();
     if let Some(at) = at {
@@ -626,7 +610,7 @@ async fn retire(hub: &dyn Hub, fold: &Fold, at: Option<Revision>, now: i64) -> R
     }
     loop {
         // After the head: a save that ended before that can have added slots.
-        let (mut folds, known) = Folds::read(hub, &mut None).await?;
+        let (mut folds, known) = Folds::read(hub).await?;
         let slots = folds.slots.get(&fold.0).copied().unwrap_or(0);
         let mut there = Vec::new();
         for n in 0..slots {
@@ -637,12 +621,13 @@ async fn retire(hub: &dyn Hub, fold: &Fold, at: Option<Revision>, now: i64) -> R
         }
         // One that saves this fold again makes the head first.
         check_head(hub, &head, None).await?;
+        let none = there.is_empty();
         for (key, at) in there {
             hub.doc_delete(&key, at).await?;
         }
         // One that was replaced can still make the head, or a slot that was not there.
         let gone = folds.gone.get(&fold.0);
-        if at.is_none() && gone.is_some_and(|gone| now >= gone + LATE) {
+        if at.is_none() && none && gone.is_some_and(|gone| now >= gone + LATE) {
             folds.slots.remove(&fold.0);
             folds.gone.remove(&fold.0);
         } else {
@@ -654,41 +639,104 @@ async fn retire(hub: &dyn Hub, fold: &Fold, at: Option<Revision>, now: i64) -> R
     }
 }
 
-/// Remove what is in no slot and not `named`.
+/// Write down what there is, in `folds` as it is at `at` and in [`Names`]. The hub looks
+/// through its whole store for this, so it is not made again for a removal that is cut
+/// short. Of two writers the one that began later stops the other, at one of the
+/// documents or at [`FOLDS`].
+async fn list(hub: &dyn Hub, picture: &Picture, mut folds: Folds, at: Revision) -> Result<()> {
+    let mut names = Vec::new();
+    for key in hub.doc_keys(PARTS).await? {
+        if key == FOLDS || key.starts_with(LEFT) {
+            continue;
+        }
+        if let Some(fold) = key.strip_prefix(HEADS) {
+            folds.raise(fold, 0);
+            continue;
+        }
+        let name = key.strip_prefix(PARTS).unwrap_or(&key);
+        let slot = name.rsplit_once('.');
+        match slot.and_then(|(fold, n)| Some((fold, n.parse::<u64>().ok()?))) {
+            Some((fold, n)) => folds.raise(fold, n + 1),
+            None => names.push(name.to_owned()),
+        }
+    }
+    let by = picture.writer;
+    let mut documents = 0;
+    for names in names.chunks(NAMES) {
+        let key = format!("{LEFT}{documents}");
+        let there = revision_of(hub, &key).await?;
+        check_writer(hub, by).await?;
+        let names = names.iter().cloned().collect();
+        let value = serde_json::to_value(Names { by, names })?;
+        if write_at(hub, &key, value, there).await?.is_none() {
+            return Ok(());
+        }
+        documents += 1;
+    }
+    folds.list_from = None;
+    folds.left = (documents > 0).then_some(Left { by, documents });
+    // Where another write came first, the next save lists again.
+    folds.write(hub, Some(at)).await.map(drop)
+}
+
+/// Remove what `left` names, but what is `named`. The names that are done are taken out
+/// of each document, and `left` once all are.
 async fn sweep(
     hub: &dyn Hub,
     picture: &Picture,
     named: &BTreeSet<String>,
-    listed: Option<Listed>,
-    now: i64,
+    left: &Left,
 ) -> Result<()> {
-    let (slots, old) = match listed {
-        Some(listed) => listed,
-        None => list(hub).await?,
-    };
-    let mut there = Vec::new();
-    for name in old.difference(named) {
-        let key = format!("{PARTS}{name}");
-        if let Some(at) = revision_of(hub, &key).await? {
-            there.push((key, at));
-        }
-    }
-    if !owns(hub, picture.writer).await? {
-        return Ok(());
-    }
-    for (key, at) in there {
-        hub.doc_delete(&key, at).await?;
-    }
-    loop {
-        let (mut folds, at) = Folds::read(hub, &mut None).await?;
-        // An earlier build can have made a head after the first list.
-        for (fold, slots) in &slots {
-            folds.raise(fold, *slots);
-        }
-        folds.old = match folds.old {
-            Some(Old::Now) => Some(Old::Rest(now + LATE)),
-            _ => None,
+    let mut done = true;
+    for n in 0..left.documents {
+        let key = format!("{LEFT}{n}");
+        let doc = hub.doc_get(&key).await?;
+        let known = doc.and_then(|doc| {
+            let names: Names = serde_json::from_value(doc.value).ok()?;
+            (names.by == left.by).then_some((names.names, doc.revision))
+        });
+        let Some((names, at)) = known else {
+            // It is lost, or another writer's list was under way as this one ended.
+            let now = hub.clock().now().timestamp();
+            return end_list(hub, left, Some(now)).await;
         };
+        let (stay, go): (BTreeSet<_>, BTreeSet<_>) =
+            names.into_iter().partition(|name| named.contains(name));
+        done &= stay.is_empty();
+        if go.is_empty() {
+            continue;
+        }
+        let mut there = Vec::new();
+        for name in go {
+            let key = format!("{PARTS}{name}");
+            if let Some(at) = revision_of(hub, &key).await? {
+                there.push((key, at));
+            }
+        }
+        check_writer(hub, picture.writer).await?;
+        for (key, at) in there {
+            hub.doc_delete(&key, at).await?;
+        }
+        let (by, names) = (left.by, stay);
+        let value = serde_json::to_value(Names { by, names })?;
+        hub.doc_update(&key, value, at).await?;
+    }
+    if done {
+        end_list(hub, left, None).await?;
+    }
+    Ok(())
+}
+
+/// Take `left` out of [`FOLDS`], and list again from `again` on. Another list stays as it
+/// is: another writer can have made it since.
+async fn end_list(hub: &dyn Hub, left: &Left, again: Option<i64>) -> Result<()> {
+    loop {
+        let (mut folds, at) = Folds::read(hub).await?;
+        if folds.left.as_ref() != Some(left) {
+            return Ok(());
+        }
+        folds.left = None;
+        folds.list_from = folds.list_from.or(again);
         if folds.write(hub, Some(at)).await?.is_some() {
             return Ok(());
         }

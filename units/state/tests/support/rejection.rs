@@ -15,6 +15,7 @@ pub struct RejectOnce {
     removal: Mutex<Option<(String, Arc<Held>)>>,
     write: Mutex<Option<(String, Arc<Held>)>>,
     read: Mutex<Option<(String, Arc<Held>)>>,
+    answer: Mutex<Option<(String, Arc<Held>)>>,
     always: Mutex<Option<String>>,
     part: Mutex<Option<(usize, bool)>>,
     /// The next write of this document is made, and its answer lost.
@@ -37,6 +38,7 @@ impl RejectOnce {
             removal: Mutex::default(),
             write: Mutex::default(),
             read: Mutex::default(),
+            answer: Mutex::default(),
             always: Mutex::default(),
             part: Mutex::default(),
             unanswered: Mutex::default(),
@@ -61,6 +63,13 @@ impl RejectOnce {
     pub fn hold_read(&self, name: &str) -> Arc<Held> {
         let held = Arc::<Held>::default();
         *self.read.lock().unwrap() = Some((name.into(), held.clone()));
+        held
+    }
+
+    /// Hold the answer to the making of the document `name`, which is there by then.
+    pub fn hold_answer(&self, name: &str) -> Arc<Held> {
+        let held = Arc::<Held>::default();
+        *self.answer.lock().unwrap() = Some((name.into(), held.clone()));
         held
     }
 
@@ -201,6 +210,7 @@ impl Hub for RejectOnce {
         let fails = self.fails(name);
         if fails != Some(false) {
             let made = self.hub.doc_create(name, value).await;
+            self.wait(&self.answer, name).await;
             let lost = self.unanswered.lock().unwrap().take_if(|of| of == name);
             if fails.is_none() && lost.is_none() {
                 return made;
