@@ -32,7 +32,7 @@ use crate::hub::{
 use crate::settings;
 use crate::way::{
     self, Alive, Aside, Changed, Check, Claim, InParts, LATE, NO_REASON, Outcome, Override, Part,
-    Record, Reply, SKIP, Side, Taken, UNSKIP, Up, WayOutcome, short_refusal, short_way,
+    Record, Reply, SKIP, Side, Sign, Taken, UNSKIP, Up, WayOutcome, short_refusal, short_way,
 };
 
 pub(crate) mod alive;
@@ -1604,13 +1604,10 @@ impl<U: Unit> Runner<U> {
         let Some(last) = sign(host).await? else {
             return away("no sign of life".into());
         };
-        // Not `alive.v1`: a document of the unit's own.
-        let Ok(alive) = serde_json::from_value::<Alive>(last.value) else {
-            return Ok(None);
-        };
-        match alive.holds_until(last.created) {
-            Some(end) if end < now => away(format!("last seen {}", utc_stamp(last.created))),
-            _ => Ok(None),
+        match Alive::sign(&last.value, last.created, now) {
+            Sign::Silent { since } => away(format!("last seen {}", utc_stamp(since))),
+            // Unreadable: a document of the unit's own.
+            Sign::Alive | Sign::Unreadable => Ok(None),
         }
     }
 

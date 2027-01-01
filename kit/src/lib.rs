@@ -60,6 +60,6 @@ pub use lease::{
 };
 pub use service::{Ctx, Handled, Running, Service, Status, Unit};
 pub use way::{
-    Alive, Aside, Changed, Check, Claim, Item, Level, Override, Record, Reply, State, Taken, Up,
-    WayOutcome,
+    Alive, Aside, Changed, Check, Claim, Item, Level, Override, Record, Reply, Sign, State, Taken,
+    Up, WayOutcome,
 };
