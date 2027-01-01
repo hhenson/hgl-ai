@@ -466,6 +466,17 @@ async fn closed_blocker_still_requires_approval_for_the_waived_step() {
     assert_eq!(run["missing"], release["missing"]);
     assert_eq!(case.look().await["state"], "asked");
     assert_eq!(case.questions().len(), 1);
+
+    case.open_issue(702, "Startup failure", &["release-blocker"]);
+    let run = case.look().await;
+    let qs = case.questions();
+    let release = &qs.last().unwrap().2["release"];
+    assert_eq!(release["override"], override_id);
+    assert_eq!(
+        release["missing"],
+        json!(["Open release-blocker: hgraph#702 (Startup failure)"])
+    );
+    assert_eq!(run["missing"], release["missing"]);
 }
 
 /// Row 4: `override publish` with something missing -> one question naming each missing thing,
@@ -2737,6 +2748,20 @@ async fn waived_proof_passing_clears_historical_override_failure_wording() {
         missing.contains(&"The proof on linux-x86_64 is failed."),
         "{missing:?}"
     );
+
+    // Once Linux passes too, the waiver alone still requires the owner's yes.
+    let run = case.all_pass().await;
+    assert_eq!(run["state"], "asked");
+    assert_eq!(row(&run, "linux-x86_64")["state"], "passed");
+    assert_ne!(run["question"]["id"], qid2);
+    let qs = case.questions();
+    let release = &qs.last().unwrap().2["release"];
+    assert_eq!(release["override"], override_id);
+    assert_eq!(
+        release["missing"],
+        json!(["Proofs were set aside by override."])
+    );
+    assert_eq!(run["missing"], release["missing"]);
 }
 
 /// Under a `blockers` waiver while `release-blocker` is refused and `bug` is readable, an

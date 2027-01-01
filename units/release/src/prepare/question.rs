@@ -50,6 +50,7 @@ const QUESTION_KIND: &str = "evt.release.question";
 const QUESTION_CONTRACT: &str = "evt.release.question.v1";
 const UNREAD_BUGS: &str = "The known open P1 bugs could not be read.";
 const UNREAD_BLOCKERS: &str = "The open release-blockers could not be read.";
+const WAIVED_BLOCKERS: &str = "Blockers were set aside by override.";
 const OPEN_BLOCKER_PREFIX: &str = "Open release-blocker: ";
 const UNREVIEWED_PREFIX: &str = "Unreviewed landing: ";
 const UNREAD_STATUSES_PREFIX: &str = "The commit statuses of the cut are not known: ";
@@ -1058,6 +1059,7 @@ impl Preparer {
             .filter(|m| {
                 m.as_str() != UNREAD_BUGS
                     && m.as_str() != UNREAD_BLOCKERS
+                    && m.as_str() != WAIVED_BLOCKERS
                     && m.as_str() != UNSET_STATUS_BY
                     && !m.starts_with(OPEN_BLOCKER_PREFIX)
                     && !m.starts_with(UNREVIEWED_PREFIX)
@@ -1070,6 +1072,11 @@ impl Preparer {
 
         if overridden {
             if !check_step("proof") {
+                if proof_waiver_missing.is_empty()
+                    && proofs.iter().all(|p| p.state == ProofState::Passed)
+                {
+                    add_missing(&mut missing, "Proofs were set aside by override.".into());
+                }
                 for note in proof_waiver_missing {
                     add_missing(&mut missing, note);
                 }
@@ -1086,10 +1093,6 @@ impl Preparer {
                             ),
                         );
                     }
-                }
-                if proofs.is_empty() && !missing.iter().any(|m| m.to_lowercase().contains("proof"))
-                {
-                    add_missing(&mut missing, "Proofs were set aside by override.".into());
                 }
             }
             if !check_step("reviews") {
@@ -1316,7 +1319,7 @@ impl Preparer {
             }
             // A closed blocker can leave the waiver as the only reason to ask.
             if missing.is_empty() {
-                missing.push("Blockers were set aside by override.".into());
+                missing.push(WAIVED_BLOCKERS.into());
             }
             known_bugs
         };
