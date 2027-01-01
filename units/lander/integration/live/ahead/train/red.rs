@@ -1145,8 +1145,19 @@ async fn a_drop_of_a_decided_refusal_keeps_its_visit_out() -> Result<()> {
     let reply = play.run.fleet.ask("operator", ask).await?;
     assert_eq!(reply.state, Said::Accepted, "{reply:?}");
     let play = play.lands(&[34, 36]).await?;
+    // The new ask is judged by itself, and can still wait when the others have landed.
+    play.run
+        .until(|hub| !stated(hub, REFUSED).is_empty())
+        .await?;
+    idle(&play.run).await;
     let back = play.back();
     assert_eq!(back.iter().map(|(pr, _)| *pr).collect::<Vec<_>>(), [35]);
+    let kept = play.run.fleet.hub("lander").doc_get(aside).await?.unwrap();
+    let why = kept.value["why"].as_str().unwrap();
+    assert!(back[0].1.contains(why), "{} {why}", back[0].1);
+    let again = stated(&play.run.hub, REFUSED).pop().unwrap().body;
+    assert_eq!(again["request"], "land-35-again");
+    assert_eq!(play.run.fleet.asks().await?, json!([]));
     let asked = play.asked().await?;
     let probes = [
         row_of(&["next"], &[34, 35]),
