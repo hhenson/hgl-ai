@@ -101,7 +101,11 @@ their own repository, and so does what comes after them:
 
 - **An event of an issue** (hgl-ai#7487). They come often, and a look that each one ended would not
   come to its end.
-- **A command once the forge has the tag.** The release is out, and the look first writes that down.
+- **A command from the push of the tag to the forge on,** or from where a look finds it there, to
+  the end of that look. The tag says that the release is out, so no command ends the run before that
+  is written down. The wait has the push itself, also one that hangs or is refused, the reads after
+  it, and where the tag was there already the files and the tap once more: each up to its own limit
+  (`fetch_wait`, `file_wait`).
 
 ### Past a stop
 

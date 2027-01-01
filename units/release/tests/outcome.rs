@@ -293,6 +293,7 @@ async fn a_release_that_is_out_is_not_abandoned_in_the_middle_of_a_look() {
             act: Act::Abandon(V),
         };
         let operator = async {
+            let mut run_write = None;
             if at == "tag" {
                 // The fetch after the push.
                 fetches.came().await;
@@ -301,13 +302,28 @@ async fn a_release_that_is_out_is_not_abandoned_in_the_middle_of_a_look() {
                     fetches.came().await;
                 }
             } else {
+                // The event is out, and the run does not say so yet.
                 fetches.stay_open();
                 event.reached().await;
+                let written = case
+                    .bench
+                    .bus
+                    .gate(&format!("put:doc.release.run.{COMPILER}"));
+                event.open();
+                written.reached().await;
+                assert_eq!(case.events().len(), 1);
+                assert_eq!(case.bench.run(COMPILER).await["state"], "publishing");
+                run_write = Some(written);
             }
             let mut ends = Box::pin(unit.act(&asked));
             assert!(ends.as_mut().now_or_never().is_none());
-            fetches.stay_open();
-            event.open();
+            match run_write {
+                Some(written) => written.open(),
+                None => {
+                    fetches.stay_open();
+                    event.open();
+                }
+            }
             ends.await.unwrap()
         };
         let (_, went) = tokio::join!(unit.advance_all(), operator);
