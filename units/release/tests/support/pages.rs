@@ -45,7 +45,12 @@ impl Store for Bare {
     }
 
     fn holds(&self, of: &str, commit: &str) -> Option<bool> {
-        asks(&self.0, &["cat-file", "-e", commit])
+        // `cat-file -e` dies of a name that it cannot resolve, as of a fault.
+        let known = |name: &str| {
+            let name = format!("{name}^{{commit}}");
+            asks(&self.0, &["rev-parse", "--verify", "--quiet", &name])
+        };
+        (known(of) && known(commit))
             .then(|| asks(&self.0, &["merge-base", "--is-ancestor", commit, of]))
     }
 
@@ -122,6 +127,11 @@ impl Pages {
 
     pub fn git(&self, args: &[&str]) -> String {
         git(&self.bare, args)
+    }
+
+    /// What the comparison of the API is made from.
+    pub fn holds(&self, of: &str, commit: &str) -> Option<bool> {
+        Bare(self.bare.clone()).holds(of, commit)
     }
 
     /// Let nobody move `main`.

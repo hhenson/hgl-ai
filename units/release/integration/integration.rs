@@ -663,6 +663,22 @@ async fn real_git_moves_the_taps_main_on_the_forge_forward_only() {
     assert!(refused.contains("does not follow GitHub"), "{refused}");
 }
 
+/// A name or a commit that is not there is an answer, and no fault of Git.
+#[test]
+fn the_scripted_github_knows_what_it_does_not_have() {
+    let dir = OwnedDir::new("release-holds").unwrap();
+    let hub = pages::Pages::start(dir.path(), "a-scratch");
+    let first = hub.git(&["rev-parse", "main"]);
+    let tree = hub.git(&["rev-parse", "main^{tree}"]);
+    let next = hub.git(&["commit-tree", &tree, "-p", &first, "-m", "Next"]);
+    assert_eq!(hub.holds(&next, &first), Some(true));
+    assert_eq!(hub.holds(&first, &next), Some(false));
+    for unknown in ["nowhere", &"9".repeat(40)] {
+        assert_eq!(hub.holds("main", unknown), None);
+        assert_eq!(hub.holds(unknown, &first), None);
+    }
+}
+
 /// The whole proof by the real program, over HTTP and real Git, on a GitHub on the loopback
 /// address: the App's key signs, each token is used by the API and by Git, and none stays.
 #[test]
