@@ -62,13 +62,19 @@ impl Lane {
         };
         // The tester reads the packed tests.toml, from a step that passed. Where the plan
         // left out the recipe's own `pack`, the packing below is that row.
-        if job.main_plan.is_some() && summary.status == BuildStatus::Pass {
-            // A skipped recipe command does not suppress the tester archive.
+        if summary.status == BuildStatus::Pass
+            && job
+                .main_plan
+                .as_ref()
+                .is_some_and(|plan| plan["archive"].is_string())
+        {
+            // Only a planned skip has a separate archive. Keep dependency skips
+            // so the archive cannot stand in for an applicable recipe command.
             summary
                 .steps
                 .retain(|s| s.name != "pack" || s.status != crate::build::StepStatus::Skipped);
         }
-        if job.whole.is_some() && summary.status == BuildStatus::Pass {
+        if job.main_plan.is_none() && job.whole.is_some() && summary.status == BuildStatus::Pass {
             summary.steps.retain(|s| {
                 s.name != "pack"
                     || s.status != crate::build::StepStatus::Skipped

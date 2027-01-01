@@ -1017,6 +1017,13 @@ impl Worker {
                 None,
             )
             .await?;
+        // A forwarded main retry carries a transport host. Admission has
+        // already restored the operator's original destination in the record.
+        let unaddressed = if m.body["purpose"] == "main" {
+            r["asked"]["request"]["env"]["host"].is_null()
+        } else {
+            m.env.host.is_none()
+        };
         match (local, global) {
             (Placement::MissingInputs(_), Placement::MissingInputs(_)) => {
                 not_run(h, r, MISSING_INPUT, None)
@@ -1024,12 +1031,8 @@ impl Worker {
             (Placement::InvalidSteps(_, reason), Placement::InvalidSteps(..)) => {
                 not_run(h, r, &reason, Some("invalid-request"))
             }
-            (_, Placement::Unsupported) if m.env.host.is_none() => {
-                self.end_unsupported(h, r).await?
-            }
-            (_, Placement::Away(builder, reason)) if m.env.host.is_none() => {
-                away(h, r, &builder, &reason)
-            }
+            (_, Placement::Unsupported) if unaddressed => self.end_unsupported(h, r).await?,
+            (_, Placement::Away(builder, reason)) if unaddressed => away(h, r, &builder, &reason),
             _ => bail!(NOT_ELIGIBLE),
         }
         Ok(())

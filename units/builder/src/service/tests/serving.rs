@@ -3962,7 +3962,7 @@ async fn the_lane_passes_the_checks_proof_base_only_to_proof_compile() {
     }
 }
 
-async fn main_fixture(recipe: &str) -> Value {
+async fn run_fixed_main(recipe: &str) -> (Site, Value, Value, String) {
     use crate::unit::HOME;
     let site = Site::new(recipe).await;
     let unit = "demo";
@@ -3991,6 +3991,35 @@ async fn main_fixture(recipe: &str) -> Value {
         .unwrap();
     let result = site.ended(FIRST).await;
     site.worker.drained().await;
+    (site, row, result, original)
+}
+
+#[tokio::test(start_paused = true)]
+async fn fixed_main_archive_cannot_replace_a_dependency_blocked_pack() {
+    let (_, _, result, _) = run_fixed_main(
+        r#"
+[[step]]
+name="prepare"
+on=["nightly"]
+run="true"
+[[step]]
+name="pack"
+on=["main"]
+needs=["step:prepare"]
+run="true"
+"#,
+    )
+    .await;
+    assert_eq!(result["status"], "fail", "{result}");
+    assert!(result.get("handoff").is_none());
+    let pack = &result["steps"][1];
+    assert_eq!(pack["name"], "pack");
+    assert_eq!(pack["status"], "skipped");
+    assert_eq!(pack["reason"], "needs step prepare, which did not pass");
+}
+
+async fn main_fixture(recipe: &str) -> Value {
+    let (site, mut row, result, original) = run_fixed_main(recipe).await;
     assert_eq!(result["status"], "pass", "{result}");
     assert_eq!(result["checkout_sha"], HEAD);
     assert_eq!(

@@ -301,19 +301,24 @@ mod tests {
             .clone()
             .unwrap();
         assert_eq!(passed.env.host.as_deref(), Some("host-a"));
-        let mut forwarded = queued();
-        forwarded["asked"]["request"] = passed.to_json();
-        worker
-            .admit_main(h.as_ref(), &passed, &mut forwarded)
+        // The only builder retired while verification was in flight.
+        h.doc_create("doc.builder.control.host-a", json!({"state":"retired"}))
             .await
             .unwrap();
+        worker.request(h.clone(), &passed).await.unwrap();
+        let forwarded = get(h.as_ref(), field(&m.body, "id").unwrap())
+            .await
+            .unwrap()
+            .value;
         assert_eq!(forwarded["asked"], r["asked"]);
+        assert_eq!(forwarded["status"], "not-run");
+        assert_eq!(forwarded["not_run_cause"], "no-builder");
+        assert!(memory.stored().iter().any(|event| {
+            event.subject == "evt.builder.not_run" && event.decode().unwrap().env.v == 2
+        }));
         assert_eq!(h.doc_get(&claim).await.unwrap().unwrap().value, r["asked"]);
         assert!(worker.verifying.lock().unwrap().is_empty());
 
-        h.doc_create(&key(field(&m.body, "id").unwrap()), forwarded)
-            .await
-            .unwrap();
         worker.admit_main(h.as_ref(), &m, &mut r).await.unwrap();
         // The same host on the public subject is part of the caller's request.
         let mut addressed = m.clone();
