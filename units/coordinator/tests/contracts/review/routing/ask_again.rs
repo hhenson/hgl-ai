@@ -243,8 +243,8 @@ async fn a_restart_at_any_write_asks_once() {
         for (point, after, saved) in [
             ("doc.coordinator.steps", 0, false),
             ("doc.coordinator.steps", 1, true),
-            ("doc.coordinator.pool", 0, false),
-            ("doc.coordinator.pool", 1, true),
+            (POOL, 0, false),
+            (POOL, 1, true),
             ("note", 0, true),
             ("note", 1, true),
             ("evt.coordinator.decision", 0, true),

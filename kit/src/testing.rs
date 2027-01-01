@@ -2,7 +2,6 @@
 
 pub mod admission;
 pub mod artifact;
-mod built;
 pub mod command_player;
 pub mod contract;
 pub mod contract_fixtures;
@@ -15,4 +14,5 @@ pub mod hub_suite;
 pub mod layout;
 pub mod player;
 pub mod relay;
-pub mod schema;
+/// The schema check, which running code has as [`crate::contract::schema`].
+pub use crate::contract::schema;

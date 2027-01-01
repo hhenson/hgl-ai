@@ -835,6 +835,7 @@ impl Launch {
             });
         }
         let mut cpu = None;
+        let mut held_back = false;
         let started = Instant::now();
         let result = (|| -> io::Result<()> {
             // A private descriptor for cap only. The trusted redirect above
@@ -875,11 +876,12 @@ impl Launch {
                 && ready == packed::THERE
                 && rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK).is_ok()
             {
-                self.start_command(child.id(), leader, &mut input, cancel)
-                    .unwrap_or_else(|e| {
-                        r.error = Some(e.to_string());
-                        None
-                    })
+                let started = self.start_command(child.id(), leader, &mut input, cancel);
+                held_back = matches!(started, Ok(None));
+                started.unwrap_or_else(|e| {
+                    r.error = Some(e.to_string());
+                    None
+                })
             } else {
                 None
             };
@@ -963,6 +965,13 @@ impl Launch {
             if complete && let Some((held, _)) = self.recorded.take() {
                 held.remove()?;
             }
+            // Cap ended in order, and its command only saw its input end.
+            if complete && held_back {
+                r = StepRun {
+                    held_back,
+                    ..StepRun::default()
+                };
+            }
             Ok(())
         })();
         r.wall = started.elapsed();
@@ -994,7 +1003,9 @@ impl Launch {
             if let Some(before) = self.before_permit.take() {
                 before(child);
             }
-            if cancel.is_cancelled() {
+            // This can wait for the hub, so it comes before cap. Cap can wait for memory in
+            // its turn, so the launch inside it looks again.
+            if !cancel.goes_on() {
                 return Ok(None);
             }
             // A concurrent fork can briefly hold a dead gate's read end.

@@ -592,7 +592,7 @@ sequenceDiagram
     Bu->>D: evt.builder.built (artifact of the unit at its version)
     Bu->>Te: evt.builder.built (the same, with the release tests to follow)
     Te-->>D: evt.tester.verdict (the artifact, at the landed commit)
-    opt unit is rolled by deploy (not install or integration)
+    opt unit is rolled by deploy (not install, integration, console or release)
         D->>I: runs install rights (the files of each version in use)
         I-->>D: the hub has the rights that this version needs
         D->>H: req.deploy.roll (unit, version)
@@ -626,12 +626,10 @@ sequenceDiagram
   platforms of that unit's gate, and each artifact is built on each of them. By the rules
   a landing touches one unit. One by an override can touch more: each is proven so, and
   they are rolled one at a time.
-- Deploy rolls what runs: services and commands, but for **install** and **integration**,
-  which a person renews as root (`install integration FILE` for **integration**,
-  [install's card](3-contracts.md#install)). A change to **contracts** or the **kit**
-  has nothing to roll. It reaches a host inside the next unit built with it. So a newer
-  kit reaches a unit by a landing of that unit: one line in its directory names the kit's
-  commit. For an urgent fix the operator orders those landings.
+- Deploy rolls what runs: services and commands, but for **install**, **integration**,
+  **console** and **release**, which a person renews. A change to **contracts** or the **kit**
+  has nothing to roll. It reaches a host inside the next unit built with it, so by a landing of that unit.
+  [What a landing cannot roll out](#what-a-landing-cannot-roll-out) lists each such step.
 - A version that stops providing a contract is rolled only when no installed version of
   another unit, and none kept for roll-back, still consumes it. So a pin or a kept version
   holds a retirement back.
@@ -663,6 +661,25 @@ sequenceDiagram
   Otherwise one landed line could give an agent the operator's ways or the owner's word.
   Example: a landing lets the bridge send `req.rules.set`. The new bridge waits,
   `hgl-ai deploy status` names the right, and all other units roll.
+
+### What a landing cannot roll out
+
+Each step here needs a person after the landing, or before the next one can pass.
+The last column says what is missing, and decides nothing.
+
+| Step | Who does it today | Why | What would make it automatic |
+| --- | --- | --- | --- |
+| **A newer `install`** | The operator stages the reviewed build in the service login of each host. Root runs a reviewed copy for the steps that are root's. | It gives the rights on the hub, and its own list says which ones deploy may have given. A landed line could widen that list. | The list kept by root, apart from the program, so that a new version cannot widen it. |
+| **The `integration` unit** | Nobody yet: the tree has its contracts and no unit. The [install card](3-contracts.md#install) plans `install integration FILE`, as root. Until then `ci/v3-nightly.sh` runs the tier. | Its login has more rights than the tester's sandbox. | A helper of root's for that login, which takes only a proven order of deploy. |
+| **`console` and `release`** | Root, with `install console FILE` and `install release FILE`. | Each has a login of its own, with keys that no agent may reach. A helper that the hub's login may use would end that. | An agent of deploy in that login, which takes deploy's signed order and nothing else from the hub's login. |
+| **A fix in the kit or the contracts** | An author, with a landing of each unit that needs it. For an urgent fix the operator orders them. | A landing of the kit or the contracts names no unit, so nothing is rolled. A unit's version is the commit that last changed the unit. | A version that counts the kit and the contracts too, and a landing that names each unit built with them. |
+| **A right beyond the unit's own** | A person, with `install apply`. The unit waits, and the others roll. | One landed line could else give an agent the operator's ways or the owner's word. | Nothing should, for those. A harmless request can join install's own list, by a newer `install`. |
+| **One more unit on a host** | Root makes its place: `install pairs FILE` on Linux, the script of `install mac-pairs` on a Mac. Then the operator stages the agent with the unit in its list and restarts it, on Linux after `install pair UNIT`. A new identity needs `install apply` first. Install refuses `slack` and `seat-kimi`: they are not in its list of units that deploy can roll. | The place, its helper and the sudo rule are root's, so that a new program cannot write what it is put back to. | One step of root's that makes the places of all units of the host's platform, and an agent that takes up a unit once its place is there. |
+| **What stands around a program:** its settings, its service definition, the host's own copy of `unit.toml`, deploy's helpers of root | The operator, with `install stage` and `install pair UNIT`. Root, for the helpers and for the definitions on a Mac. | A roll replaces the program alone. Deploy itself needs no staged `unit.toml` or `release.toml`: it takes both from the version's build record. The host's copy is another one: the front finds a unit's commands by it, and a roll leaves it as it was staged. | The host's copy renewed from the build record, and service definitions carried in the artifact. The settings and the helpers stay a person's. |
+| **A version whose build record has no `files`,** from before builders kept them | The operator, with its reviewed manifests under `[manifests.<commit>]` in `install stage`. | Deploy judges a version by its `unit.toml` and `release.toml`, and a record without `files` does not have them. | Nothing is missing: each newer record has them. |
+| **A broken `recipe.toml` on `main`,** of a unit or of the root | The operator lands the repair at its exact head, with the reason: `hgl-ai land override merge PR HEAD --reason TEXT` ([the operator's override](#5-landing)). A broken `tests.toml` needs none: the change's own is used. | A gate builds by the recipe of `main`, so that a change cannot choose its own proof. That holds for the repair too. | A gate that proves a new recipe before it lands, or one that builds a repair by the last recipe that worked. |
+| **A skill staged by digest** | The operator, with `[skills.<name>]` in `install stage`: a path and a SHA-256. | The host takes only the text that was reviewed. Skills in the program of **roles** roll with it, and its skill index reads `main`. | The same way for these: in the program of **roles**, or read from `main`. |
+| **The first start on Windows, and each roll there** | An administrator runs `hgl-ai-deploy-windows roll`. On a new host the administrator first lays out the pair of services by hand ([the setup](../../units/deploy/docs/windows.md#the-setup-of-a-pair)). No live roll has been tried yet (hgl-ai#6347). | No `unit.toml` lists Windows, and no order of deploy reaches a host there. | Windows among the platforms of the units, a builder and a tester for it, and an agent there that calls the command. |
 
 ### A roll with work under way
 
@@ -698,7 +715,7 @@ sequenceDiagram
   unit with no standby it is restarted there. One case differs. Both processes start from
   one file, so an old one that crashed in that time was started again as the new version.
   Its `up` says so, and it is restarted on the version that was put back.
-- **The roll does not wait for the old process to end.** On linux192 v2's old bridge
+- **The roll does not wait for the old process to end.** On `host-1` v2's old bridge
   needed 2.5 to 111 minutes to end. If the roll waited for that, no other unit could roll
   in that time. Only the next roll of the same unit waits, and it then takes the newest
   landing.
@@ -1355,8 +1372,8 @@ sequenceDiagram
 - **Other pivots are usage's.** The same events, counted by model, account, host, role
   and class of task, give the time and the cost of a task for each. The model mix is set
   by them, by workflow 8.
-- The same documents serve the console's task view, `hgl-ai status` and the owner's
-  status report. So the three never differ.
+- The console's task view, `hgl-ai status` and the owner's status report read the same
+  documents. Each has its own renderer, so they can differ in what they show.
 - A timeline is history and no record. It is kept for as long after its task as the
   rules document says.
 

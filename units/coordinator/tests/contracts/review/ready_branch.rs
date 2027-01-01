@@ -21,7 +21,7 @@ fn malformed() -> [Value; 3] {
 
 /// The task's row with its revision, and how much EVT and the inboxes hold.
 async fn written(p: &Player, ctx: &Ctx) -> (String, usize) {
-    let doc = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+    let doc = row::find_pool(ctx).await;
     let doc = doc.map(|d| (d.revision, d.value));
     (format!("{doc:?}"), p.hub.stored().len())
 }

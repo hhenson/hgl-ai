@@ -723,7 +723,9 @@ async fn the_page_is_told_up_to_which_commit_main_is_tested() {
     let page = Page::new();
     let (builder, tester) = (page.hub.connect("builder"), page.hub.connect("tester"));
     let lander = page.hub.connect("lander");
-    let build = example("builder/doc.builder.build.v5.examples/ok/passed.json");
+    let mut build = example("builder/doc.builder.build.v5.examples/ok/passed.json");
+    build["asked"]["request"]["body"]["matrix"] =
+        json!([{ "unit": "cli", "platform": "linux", "arch": "x86_64", "id": build["id"] }]);
     let run = example("tester/doc.tester.run.v3.examples/ok/passed.json");
     let waiting = example("tester/doc.tester.run.v3.examples/ok/main.json");
     let id = |doc: &Value| doc["id"].as_str().unwrap().to_owned();
@@ -760,7 +762,7 @@ async fn the_page_is_told_up_to_which_commit_main_is_tested() {
         // A test run of main that waits is shown as any other, and none is refused.
         assert_eq!(all["status"]["refused"], json!([]));
         assert_eq!(all["docs"][&tests]["purpose"], "main");
-        let running = json!({ "head": head, "state": "running", "of": [] });
+        let running = json!([{ "head": head, "state": "running", "of": [], "missing": [] }]);
         let going = json!([{ "repo": "demo", "tested": [], "others": [], "newest": running }]);
         assert_eq!(all["main_tests"], going);
 

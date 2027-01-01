@@ -1248,11 +1248,11 @@ async fn next_round(verified: bool) {
 #[tokio::test]
 async fn restart_after_each_write_recovers_one_review_and_signoff() {
     for (point, after) in [
-        ("doc.coordinator.pool", 0),
-        ("doc.coordinator.pool", 1),
-        ("doc.coordinator.pool", 2),
-        ("doc.coordinator.pool", 3),
-        ("doc.coordinator.pool", 4),
+        (POOL, 0),
+        (POOL, 1),
+        (POOL, 2),
+        (POOL, 3),
+        (POOL, 4),
         ("evt.coordinator.decision", 0),
         ("evt.coordinator.decision", 1),
         ("evt.coordinator.decision", 2),
@@ -1567,7 +1567,11 @@ async fn five_moves_for_sixty_waiting_changes() {
     for (index, m) in backlog.iter().enumerate() {
         assert_eq!(d.handle(&counting, m).await, Handled::Done);
         let calls = std::mem::take(&mut *calls.lock().unwrap());
-        assert!(!calls.iter().any(|c| c == "doc_keys doc.coordinator.task."));
+        assert!(
+            !calls
+                .iter()
+                .any(|c| *c == format!("doc_keys {}", row::ARCHIVES))
+        );
         match index {
             0..240 => assert_eq!(main_reads(&calls), 1),
             240 => assert_eq!(main_reads(&calls), 61),
@@ -1587,21 +1591,11 @@ async fn five_moves_for_sixty_waiting_changes() {
     assert_eq!(main.value["at"], backlog.last().unwrap().place.seq);
     assert_eq!(main.value["main"], format!("{:040x}", 5));
     assert!(main.value.get("reviews_due").is_none());
-    let pool = ctx
-        .hub
-        .doc_get("doc.coordinator.pool")
-        .await
-        .unwrap()
-        .unwrap();
+    let pool = row::pool(&ctx).await;
     for (n, m) in backlog[240..].iter().enumerate() {
-        let issue = 100 + n;
-        let key = format!("doc.coordinator.task.demo.{issue}");
-        let doc = if pool.value["row"]["task"]["issue"] == issue {
-            &pool
-        } else {
-            &ctx.hub.doc_get(&key).await.unwrap().unwrap()
-        };
-        let heard = &doc.value["row"]["refusals"]["heard"];
+        let issue = 100 + n as u64;
+        let row = row::of_at(&ctx, &pool, "demo", issue).await;
+        let heard = &row["refusals"]["heard"];
         assert_eq!(heard[format!("land-{n}")]["seq"], m.place.seq);
     }
 

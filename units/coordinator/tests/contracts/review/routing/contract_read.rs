@@ -147,7 +147,7 @@ async fn fold_live_keeps_initial_limits_across_refresh() {
         let host = file.clone();
         let loading = during(
             &ctx,
-            |key, value| key == "doc.coordinator.pool" && value.is_null(),
+            |key, value| key == POOL && value.is_null(),
             Box::pin(async move {
                 host.set("round_evidence_bytes = 64\nescalation_bytes = 64");
                 live.tuning.refresh();
@@ -157,8 +157,7 @@ async fn fold_live_keeps_initial_limits_across_refresh() {
         assert_eq!(d.tuning.get().round_evidence_bytes, 64);
         assert_eq!(d.handle(&ctx, next).await, Handled::Done);
 
-        let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-        let row = &pool.unwrap().value["row"];
+        let row = row::saved(&ctx).await;
         let evidence = &row["proofs"]["seen"][review.env.id.as_str()]["evidence"];
         let objection = &row["routing"]["read"]["objection"]["text"];
         let lengths = (
@@ -826,8 +825,8 @@ async fn an_objection_of_an_older_row_is_judged_by_its_event() {
             false => word(&note, 41, true),
         };
         give(&ctx, &word).await;
-        revise(&p, "coordinator", "doc.coordinator.pool", |pool| {
-            let kept = &mut pool["row"]["routing"]["read"]["objection"];
+        row::edit(&p, |row| {
+            let kept = &mut row["routing"]["read"]["objection"];
             assert_eq!(kept["id"], json!(word.env.id), "{name}");
             kept["text"] = json!(line);
             kept.as_object_mut().unwrap().remove("unread").unwrap();
@@ -1345,7 +1344,7 @@ async fn an_unserved_area_alert_is_withdrawn_if_join_becomes_blocked_before_deli
             &ctx,
             &reads(),
             &receipt(&asks(&p)[0], 41, NEON, "clean"),
-            |_, value| value["row"]["routing"]["review"]["intent"]["rule"] == "area-unserved",
+            |_, value| row::within(value)["routing"]["review"]["intent"]["rule"] == "area-unserved",
             |r| {
                 if waived {
                     r.as_object_mut().unwrap().remove("waivers");
@@ -1544,10 +1543,10 @@ impl Notes for LoseAck {
 #[tokio::test]
 async fn restart_after_each_write_keeps_one_request() {
     for (point, after) in [
-        ("doc.coordinator.pool", 0),
-        ("doc.coordinator.pool", 1),
-        ("doc.coordinator.pool", 2),
-        ("doc.coordinator.pool", 3),
+        (POOL, 0),
+        (POOL, 1),
+        (POOL, 2),
+        (POOL, 3),
         ("evt.coordinator.decision", 0),
         ("evt.coordinator.decision", 1),
         ("evt.coordinator.decision", 2),
