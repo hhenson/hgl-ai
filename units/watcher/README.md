@@ -4,8 +4,8 @@ The v3 watcher unit (`hgl-ai#2399`, card **watcher** in `design/v3/3-contracts.m
 for what is stuck and publishes `evt.watcher.stall`. It never acts on a stall and keeps
 no limit in its code.
 
-- **Provides:** `evt.watcher.stall.v2` and `evt.watcher.stall.v4`.
-- **Consumes:** `evt.scheduler.tick.v1`, `doc.scheduler.heartbeat.v1`, `doc.rules.v2`,
+- **Provides:** `evt.watcher.stall.v2`, `evt.watcher.stall.v4` and `evt.watcher.stall.v6`.
+- **Consumes:** `evt.bridge.turn.v2` and `.v3`, `evt.scheduler.tick.v1`, `doc.scheduler.heartbeat.v1`, `doc.rules.v2`,
   `doc.state.task.v1`, `doc.state.pr.v1`, `doc.state.seat.v2`, `doc.state.host.v1`,
   `doc.state.host.v2`, `doc.state.unit.v1`, `doc.deploy.host.v1`.
 - **Commands:** `hgl-ai watcher serve`, `hgl-ai watcher check [--json]`,
@@ -103,9 +103,32 @@ gives one event. An instance whose write is overtaken starts its round again at 
 ledger as it is then, and is not stuck. What one leaves owed the other sends, under the same
 id.
 
-Both need a program that knows the outbox (below). The
-restart at once needs a program with hgl-ai#7298 on both. An older one that is overtaken is
-stuck on its tick, or does not watch the heartbeat, for 30 seconds, and then goes on.
+Both instances must support the same ledger and outbox. For the transition to or
+from stall v6, stop every running watcher and confirm each has exited before
+starting the other version. A pre-v6 instance can discard turn history, clear
+an active crossing or send an owed v6 report as v2. Before going back, drain the
+outbox as below. Keep the existing durable and ledger on upgrade.
+
+## Turns at the time limit
+
+Set `stall_limits.turns_at_limit` and `stall_limits.turns_at_limit_period` in
+`doc.rules.v2`. Both are required for reporting. A zero period disables it.
+On each time-limited end the watcher counts distinct turns on that host, including
+the end exactly one period earlier. It reports `turns_at_limit` at the threshold
+and again only after the count falls below it before a new end.
+
+The ledger keeps the turn id and the hub's first acceptance time even while
+reporting is off. A replay of a recorded turn adds no end. The watcher can forget
+an id once the period has passed and the hub has dropped the event.
+The period still protects ids while the threshold is absent. An older end
+given by `unskip` can contribute to a later window but cannot change a crossing
+already decided for its host.
+
+On upgrade the watcher reads retained turns in hub order before the first
+delivered tick or qualifying end. This includes turns passed before a tick
+that was still outstanding. It seeds the ledger once without reporting past
+crossings. The scan excludes deliveries set aside by `skip`. The delivery
+itself is handled normally on the same durable.
 
 ## The ledger
 
@@ -190,5 +213,5 @@ The first unit follows the owner's December 26 scope in #2399, comment 179949.
   records. Worker lifecycle, dispatch, PR acknowledgements, reboot transitions, missed
   slots and disk/idle observations need the source evidence or parity tests described
   there.
-- #6292 tracks queued tests beside free places. `evt.watcher.stall.v2` has no kind for it,
-  and `doc.tester.resources.v1` does not name `idle_since`.
+- #6292 tracks queued tests beside free places. The v6 rollout in `contracts/README.md`
+  requires the watcher to consume `doc.state.host.v2` and `doc.tester.resources.v1` first.
