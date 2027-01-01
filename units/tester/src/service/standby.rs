@@ -1,12 +1,12 @@
 //! A tester that starts beside the one it replaces (hgl-ai#4091). The kit has
-//! it up and healthy, and until it has `tester.lock` it is given no work.
+//! it up and healthy, and until it has the lock on the work it is given none.
 use super::{Bus, Worker};
 use crate::lane::Lane;
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use hgl_ai_kit::{
     Answer, Clock, Deliveries, Doc, Draft, Held, Hub, Message, Place, Revision, Revisions, Seat,
-    SendReceipt, Time, hub::Result,
+    SendReceipt, StreamState, Time, hub::Result,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -107,6 +107,9 @@ impl Hub for Standby {
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.hub.settled(identity, durable, place).await
     }
+    async fn stream_state(&self, of: &str) -> Result<StreamState> {
+        self.hub.stream_state(of).await
+    }
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
         self.hub.doc_get(name).await
     }
@@ -122,6 +125,9 @@ impl Hub for Standby {
     async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
         self.hub.doc_delete(name, revision).await
     }
+    async fn doc_purge_before(&self, name: &str, keep: Revision, created: Time) -> Result<()> {
+        self.hub.doc_purge_before(name, keep, created).await
+    }
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
         self.hub.doc_watch(name).await
     }
@@ -133,5 +139,56 @@ impl Hub for Standby {
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::{hub::memory::MemoryHub, testing::hub_suite::start_wrapped_recovery};
+    use serde_json::json;
+
+    #[tokio::test(start_paused = true)]
+    async fn standby_trims_recovered_history_after_ack() {
+        let (memory, clock) = MemoryHub::scripted();
+        memory.unit("aside", "aside", false);
+        let hub = Arc::new(memory.connect("aside"));
+        let root = tempfile::tempdir().unwrap();
+        let settings = json!({"host":"test-a","root":root.path()});
+        let worker = Worker::new(Lane::new(serde_json::from_value(settings).unwrap()).unwrap());
+        let (standby, open) = worker.standby(hub.clone()).unwrap();
+        open.send(true).unwrap();
+
+        let (mut service, place, stuck) =
+            start_wrapped_recovery(hub.as_ref(), standby, &clock).await;
+        let name = &stuck.name;
+        let ack = memory.gate(&format!("ack:{place}"));
+        clock.advance(chrono::Duration::seconds(30));
+        ack.reached().await;
+
+        let past = hub.doc_get(name).await.unwrap().unwrap();
+        assert_eq!(past.value["hold"], "past");
+        assert_eq!(
+            hub.doc_get_at(name, stuck.revision).await.unwrap(),
+            Some(stuck.clone())
+        );
+        let mut value = past.value.clone();
+        value["newer"] = json!({"message": "keep the whole document"});
+        let revision = hub.doc_update(name, value, past.revision).await.unwrap();
+        let newer = hub.doc_get(name).await.unwrap().unwrap();
+        assert_eq!(newer.revision, revision);
+
+        ack.open();
+        service
+            .wait(|s| s.handled.iter().any(|(handled, _, _)| handled == &place))
+            .await;
+
+        assert_eq!(hub.doc_get_at(name, stuck.revision).await.unwrap(), None);
+        assert_eq!(
+            hub.doc_get_at(name, past.revision).await.unwrap(),
+            Some(past)
+        );
+        assert_eq!(hub.doc_get(name).await.unwrap(), Some(newer));
+        service.stop().await.unwrap();
     }
 }

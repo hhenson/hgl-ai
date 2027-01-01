@@ -1346,16 +1346,20 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
         model.clone_from(&env.model);
     }
     let mut release = None;
-    if let Body::Ask(ask) = &mut body
-        && env.kind == RELEASE_QUESTION
-    {
-        let asked = Release::of(&msg.body, ask)?;
-        // Its parts come first: the record cuts a long text at its end.
-        ask.context = match ask.context.trim() {
-            "" => asked.text(),
-            given => format!("{}\n\n{given}", asked.text()),
-        };
-        release = Some(asked.cut);
+    if env.kind == RELEASE_QUESTION {
+        match &mut body {
+            Body::Ask(ask) => {
+                let asked = Release::of(&msg.body, ask)?;
+                // Its parts come first: the record cuts a long text at its end.
+                ask.context = match ask.context.trim() {
+                    "" => asked.text(),
+                    given => format!("{}\n\n{given}", asked.text()),
+                };
+                release = Some(asked.cut);
+            }
+            Body::Withdraw { .. } => Release::check_withdraw(&msg.body)?,
+            _ => {}
+        }
     }
     let ev = Event {
         thread,
