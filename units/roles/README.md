@@ -742,21 +742,21 @@ which only the bridge knows.
 
 A staged exchange of roles leaves the turns that run alone (hgl-ai#8575). The process that
 serves a turn goes on with the program it was started from, and the commands in the turn come
-from that program too. At its start roles opens its own file. For the run it copies that file
-into a directory of the turn in `TMPDIR`, beside an `hgl-ai` that starts the copy for the
-groups of this unit and the installed `hgl-ai` for all others. The directory is first on the
-run's `PATH`, and the run can read it and not write it. It goes when the run ends. A role
+from that program too. Before all else roles opens its own file. macOS has that by its path
+alone: where another program took the place since the start, roles starts that one in its
+stead. For the run it copies the file into a directory of the turn in `TMPDIR`, which the run
+can read and not write, and names the copy in `HGL_AI_ROLES_CLIENT`. `hgl-ai` starts that for
+the groups of this unit (units/cli/README.md). The directory goes when the run ends. A role
 that is killed leaves it, as it does its other temporary files. The next turn has the new
 program.
 
-The turn has the staged client where the copy cannot be made or started, as with a `TMPDIR`
-mounted `noexec`, and where a shell of the run sets a `PATH` of its own. A command of a later
-program then reaches the earlier one. The endpoint takes a request with members that it does
-not know if those that it needs are there, and leaves the others out of account. `act` alone
-is refused then: an act is done as it was said, or not at all.
+Where the copy cannot be made or started, as with a `TMPDIR` mounted `noexec`, or `hgl-ai` is
+from before this, the turn has the staged client. A command of a later program then reaches
+the earlier one. The endpoint takes a request with members that it does not know if those that
+it needs are there, and leaves the others out of account.
 
-A turn that began with a program from before this is not helped: exchange that one while no
-turn runs.
+So stage the `cli` with this first. A turn that began with a roles from before this is not
+helped: exchange that one while no turn runs.
 
 ## Proposing an issue
 

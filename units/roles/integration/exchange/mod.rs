@@ -9,12 +9,32 @@ printf "{\"token\":\"%s\",\"draft\":{\"sort\":\"ready\"}}\n" "$HGL_AI_NOTE_TOKEN
 head -n 1 <&3
 exit 1'"#;
 
+/// Copied by a child: a fork of another test can hold a file open that this process writes,
+/// and Linux starts no such file.
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to.parent().unwrap()).unwrap();
+    let done = Command::new("cp").arg(from).arg(to).status().unwrap();
+    assert!(done.success());
+}
+
 #[test]
 fn a_turn_hands_in_after_the_staged_program_was_exchanged() {
     let f = Fixture::new();
-    let staged = f.root.join("bin/roles");
-    fs::remove_file(&staged).unwrap();
-    fs::copy(program(), &staged).unwrap();
+    // An install of the real front and of roles, which the fixture's `hgl-ai` hands over to.
+    let install = f.root.join("install");
+    let staged = install.join("units/roles/bin/hgl-ai-roles");
+    copy(&built("cli", "hgl-ai"), &install.join("bin/hgl-ai"));
+    copy(&program(), &staged);
+    fs::write(
+        install.join("units/roles/unit.toml"),
+        include_str!("../../unit.toml"),
+    )
+    .unwrap();
+    let front = f.root.join("bin/hgl-ai");
+    let text = fs::read_to_string(&front).unwrap();
+    let real = text.replace(r#"exec roles "$@""#, r#"exec install/bin/hgl-ai "$@""#);
+    assert_ne!(real, text);
+    fs::write(&front, real).unwrap();
     script(&f.root.join("later"), LATER);
     script(
         &f.root.join("bin/seat-claude"),
@@ -22,11 +42,11 @@ fn a_turn_hands_in_after_the_staged_program_was_exchanged() {
 if [ "$1" = where ]; then exec location/program "$@"; fi
 cat >prompt
 echo change >>"$9/file"
-mv later bin/roles
-if bin/roles direct >refused; then exit 1; fi
-command -v hgl-ai >client
-hgl-ai --json note send --kind ready --headline Sooner. --body done >ack
-hgl-ai help --json >front
+staged=install/units/roles/bin/hgl-ai-roles
+mv later $staged
+if $staged direct >refused; then exit 1; fi
+echo "$HGL_AI_ROLES_CLIENT" >client
+hgl-ai note send --kind ready --headline Sooner. --body done --json >ack
 exec run/program "$@""#,
     );
     let req = assign();
@@ -52,8 +72,6 @@ exec run/program "$@""#,
     assert_eq!(read(f.root.join("ack"))["deferred"], true);
     let build = find(&r, "req.builder.run").unwrap();
     assert_eq!(build["body"]["purpose"], "ready");
-    // Another group is the installed front's.
-    assert!(read(f.root.join("front"))["groups"].is_array());
 
     // The run could read the client, and nothing of it is left.
     let client = fs::read_to_string(f.root.join("client")).unwrap();

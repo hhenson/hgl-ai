@@ -3,7 +3,7 @@
 use crate::{
     Env,
     child::Stop,
-    client::Client,
+    client::{CLIENT_ENV, Client},
     endpoint::{ENDPOINT_ENV, Endpoint, TOKEN_ENV},
     issue::{LAYERS_ENV, REPO_ENV, TURN_ENV},
     job::Job,
@@ -710,7 +710,7 @@ pub async fn launch(
         .stderr(Stdio::piped())
         .process_group(0);
     if let Some(client) = &client {
-        cmd.env("PATH", client.path());
+        cmd.env(CLIENT_ENV, client.program());
     }
     if j.writes() {
         cmd.env("HGL_AI_NOTE_ROUTES_READY", "1");

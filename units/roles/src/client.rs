@@ -1,64 +1,104 @@
 //! The client of a turn (hgl-ai#8575). The role that serves a turn goes on with the program it
 //! was started from. So the commands in the turn come from a copy of that one, and not from
-//! the staged place, where a later program can stand by then.
+//! the staged place, where a later program can stand by then. `hgl-ai` starts it
+//! (units/cli/src/worker_client.rs).
 use crate::Env;
-use anyhow::{Context, Result};
-use hgl_ai_kit::sys::shell_quote;
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs::File,
-    io::{Seek, Write},
+    io::{self, Seek},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
 use tempfile::TempDir;
 
-/// The groups of this unit, as its `unit.toml` has them.
-const GROUPS: [&str; 6] = ["roles", "note", "ask", "act", "issue", "record"];
-const FRONT: &str = "hgl-ai";
-const PROGRAM: &str = "hgl-ai-roles";
+/// Names the copy to `hgl-ai` in the turn.
+pub const CLIENT_ENV: &str = "HGL_AI_ROLES_CLIENT";
 
 static SERVING: OnceLock<File> = OnceLock::new();
 
 /// Keep the file of this process open, for the turn that it may serve. The program calls this
-/// at its start, since on macOS the file is found by its path. Without it, as in a test that is
-/// not the program, a turn has the staged client.
+/// before all else. Without it, as in a test that is not the program, a turn has the staged
+/// client.
 pub fn hold() {
-    #[cfg(target_os = "linux")]
-    let path = std::io::Result::Ok(PathBuf::from("/proc/self/exe"));
-    #[cfg(not(target_os = "linux"))]
-    let path = std::env::current_exe();
-    match path.and_then(File::open) {
+    match serving() {
         Ok(file) => drop(SERVING.set(file)),
-        Err(e) => tracing::warn!("the file of this program cannot be read: {e}"),
+        Err(e) => tracing::warn!("the file of this program cannot be kept: {e}"),
     }
 }
 
-/// A directory with the `hgl-ai` of one turn. It is gone when this is dropped.
+#[cfg(target_os = "linux")]
+fn serving() -> io::Result<File> {
+    File::open("/proc/self/exe")
+}
+
+/// macOS has the file by its path alone, and another can stand there since the start. Then
+/// this process becomes that one, before it has done anything: what serves the turn and what
+/// the turn starts are one program.
+#[cfg(not(target_os = "linux"))]
+fn serving() -> io::Result<File> {
+    use std::os::unix::process::CommandExt as _;
+    /// Set for the second start, which makes no third.
+    const AGAIN: &str = "HGL_AI_ROLES_AGAIN";
+    let path = std::env::current_exe()?;
+    let file = File::open(&path)?;
+    if begins_with(&file, image())? {
+        return Ok(file);
+    }
+    if std::env::var_os(AGAIN).is_some() {
+        return Err(io::Error::other("it is not the one at its path"));
+    }
+    Err(std::process::Command::new(path)
+        .args(std::env::args_os().skip(1))
+        .env(AGAIN, "1")
+        .exec())
+}
+
+/// The Mach-O header of this process with its load commands, as its file begins. The linker's
+/// UUID of the program is among them.
+#[cfg(not(target_os = "linux"))]
+fn image() -> &'static [u8] {
+    unsafe extern "C" {
+        fn _dyld_get_image_header(index: u32) -> *const u8;
+    }
+    /// `mach_header_64`, with `sizeofcmds` as its sixth word.
+    const HEADER: usize = 32;
+    // SAFETY: image 0 is the program itself. It stays mapped, and begins with its header and
+    // the load commands, of the length that the header gives.
+    unsafe {
+        let start = _dyld_get_image_header(0);
+        let commands = start.cast::<u32>().add(5).read();
+        std::slice::from_raw_parts(start, HEADER + commands as usize)
+    }
+}
+
+#[cfg(any(test, not(target_os = "linux")))]
+fn begins_with(file: &File, bytes: &[u8]) -> io::Result<bool> {
+    use std::os::unix::fs::FileExt as _;
+    let mut read = vec![0; bytes.len()];
+    match file.read_exact_at(&mut read, 0) {
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        done => done.map(|()| read == bytes),
+    }
+}
+
+/// The program for the commands of one turn, in a directory of its own. It is gone when this
+/// is dropped.
 pub struct Client {
     _keep: TempDir,
     dir: PathBuf,
-    path: OsString,
 }
 
 impl Client {
     /// None where it cannot be made: the turn then has the staged client.
     pub fn of(env: &Env) -> Option<Self> {
         Self::make(env, SERVING.get()?)
-            .inspect_err(|e| tracing::warn!("the turn gets the staged client: {e:#}"))
+            .inspect_err(|e| tracing::warn!("the turn gets the staged client: {e}"))
             .ok()
     }
 
-    fn make(env: &Env, mut serving: &File) -> Result<Self> {
-        let path = env
-            .get(OsStr::new("PATH"))
-            .context("missing command path")?;
-        let front = std::env::split_paths(path)
-            .map(|dir| dir.join(FRONT))
-            .find(|file| executable(file))
-            .context("no hgl-ai on the command path")?;
-        let front = std::path::absolute(front)?;
+    fn make(env: &Env, mut serving: &File) -> io::Result<Self> {
         let parent = env
             .get(OsStr::new("TMPDIR"))
             .map_or_else(std::env::temp_dir, PathBuf::from)
@@ -68,17 +108,12 @@ impl Client {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(parent)?;
         let dir = keep.path().to_owned();
-        let program = dir.join(PROGRAM);
+        let client = Self { _keep: keep, dir };
+        let mut options = File::options();
+        options.write(true).create_new(true).mode(0o500);
         serving.rewind()?;
-        std::io::copy(&mut serving, &mut create(&program)?)?;
-        create(&dir.join(FRONT))?.write_all(script(&program, &front)?.as_bytes())?;
-        let dirs = std::iter::once(dir.clone()).chain(std::env::split_paths(path));
-        let path = std::env::join_paths(dirs)?;
-        Ok(Self {
-            _keep: keep,
-            dir,
-            path,
-        })
+        io::copy(&mut serving, &mut options.open(client.program())?)?;
+        Ok(client)
     }
 
     /// What the run has to be able to read.
@@ -86,44 +121,10 @@ impl Client {
         &self.dir
     }
 
-    /// The command path of the run.
-    pub fn path(&self) -> &OsStr {
-        &self.path
+    /// The value of [`CLIENT_ENV`].
+    pub fn program(&self) -> PathBuf {
+        self.dir.join("hgl-ai-roles")
     }
-}
-
-fn executable(file: &Path) -> bool {
-    file.metadata()
-        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
-
-fn create(path: &Path) -> std::io::Result<File> {
-    let mut options = File::options();
-    options.write(true).create_new(true).mode(0o500).open(path)
-}
-
-/// `hgl-ai` for the turn: `program` for the groups of this unit, and else the installed front.
-/// It skips the flags that the front takes before a group, and `help`, which it hands on.
-fn script(program: &Path, front: &Path) -> Result<String> {
-    let word = |path: &Path| anyhow::Ok(shell_quote(path.to_str().context("a path of no text")?));
-    Ok(format!(
-        r#"#!/bin/sh
-value=
-for word in "$@"; do
-    if [ -n "$value" ]; then value=; continue; fi
-    case $word in
-    --config) value=1 ;;
-    --config=* | --json | help) ;;
-    {groups}) exec {program} "$@" ;;
-    *) break ;;
-    esac
-done
-exec {front} "$@"
-"#,
-        groups = GROUPS.join(" | "),
-        program = word(program)?,
-        front = word(front)?,
-    ))
 }
 
 #[cfg(test)]
@@ -132,42 +133,44 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn the_groups_are_those_of_the_unit() {
-        let unit: toml::Value = toml::from_str(include_str!("../unit.toml")).unwrap();
-        let groups = unit["commands"].as_array().unwrap();
-        let groups: Vec<_> = groups.iter().map(|g| g.as_str().unwrap()).collect();
-        assert_eq!(groups, GROUPS);
-    }
-
-    #[test]
     fn a_turn_has_the_program_that_serves_it_after_an_exchange() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let (bin, staged) = (root.join("bin"), root.join("staged"));
-        fs::create_dir(&bin).unwrap();
+        let staged = root.join("staged");
         fs::write(&staged, "old").unwrap();
         let serving = File::open(&staged).unwrap();
         fs::write(root.join("new"), "new").unwrap();
         fs::rename(root.join("new"), &staged).unwrap();
-        let env: Env = [
-            ("PATH".into(), bin.clone().into()),
-            ("TMPDIR".into(), root.clone().into()),
-        ]
-        .into();
-        // Without a front there is nothing to hand the other groups to.
-        assert!(Client::make(&env, &serving).is_err());
-        drop(create(&bin.join(FRONT)).unwrap());
-
+        let env: Env = [("TMPDIR".into(), root.into())].into();
         for _ in 0..2 {
             let client = Client::make(&env, &serving).unwrap();
-            let program = client.dir().join(PROGRAM);
+            let program = client.program();
             assert_eq!(fs::read(&program).unwrap(), b"old");
-            assert!(executable(&program) && executable(&client.dir().join(FRONT)));
-            let dirs: Vec<_> = std::env::split_paths(client.path()).collect();
-            assert_eq!(dirs, [client.dir(), &bin]);
-            let dir = client.dir().to_owned();
+            assert_eq!(
+                program.metadata().unwrap().permissions().mode() & 0o777,
+                0o500
+            );
+            assert!(program.starts_with(client.dir()));
             drop(client);
-            assert!(!dir.exists());
+            assert!(!program.parent().unwrap().exists());
         }
+    }
+
+    #[test]
+    fn a_file_is_known_by_how_it_begins() {
+        let mut file = tempfile::tempfile().unwrap();
+        io::Write::write_all(&mut file, b"header and more").unwrap();
+        assert!(begins_with(&file, b"header").unwrap());
+        assert!(!begins_with(&file, b"Header").unwrap());
+        assert!(!begins_with(&file, b"header and more than that").unwrap());
+    }
+
+    /// The program that was at the path at the start, and another that took its place.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_kept_file_is_that_of_the_running_program() {
+        let own = File::open(std::env::current_exe().unwrap()).unwrap();
+        assert!(begins_with(&own, image()).unwrap());
+        assert!(!begins_with(&File::open("/bin/sh").unwrap(), image()).unwrap());
     }
 }
