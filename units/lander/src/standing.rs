@@ -228,6 +228,7 @@ struct Row {
 
 #[derive(Default)]
 pub struct Standing {
+    pub(crate) risk_complete: bool,
     pub(crate) flow: Option<crate::flow::Flow>,
     join_failed: bool,
     rows: BTreeMap<usize, Row>,
