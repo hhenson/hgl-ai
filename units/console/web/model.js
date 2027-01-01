@@ -1217,6 +1217,7 @@ const PURPOSES = {
   release: "for a release",
   artifact: "to install",
   nightly: "for the night",
+  main: "of a fixed main",
 };
 const STATUS = { queued: "In the queue", paused: "Paused", running: "Runs" };
 
@@ -1256,6 +1257,40 @@ export function firstTests(rows, now, days = FIRST_TEST_DAYS) {
     ...share(of),
     undated: all.length - of.length,
     platforms: by(of, "platform").map(([platform, on]) => ({ platform, ...share(on) })),
+  }));
+}
+
+const MAINS = { failed: "failed", "not-run": "gave no whole result", running: "is being tested", "no-tests": "had no test to run" };
+
+/** Each unit that ran, with its platforms: "cli on linux-x86_64". */
+const ranOn = (ran) => {
+  const group = (rows) => rows.reduce((all, [key, value]) => all.set(key, [...(all.get(key) ?? []), value]), new Map());
+  const units = group(ran.map((r) => [r.unit, r.platform]));
+  const on = group([...units].map(([unit, platforms]) => [platforms.sort(text).join(", "), unit]));
+  return [...on].map(([platforms, of]) => `${of.join(", ")} on ${platforms}`);
+};
+
+/**
+ * Up to which commit the main of each repository is tested in full, and how many landings ago
+ * that was. `rows` are as the console found them; `null`: it has not read all builds yet.
+ */
+export function mainTests(rows) {
+  return (rows ?? []).map(({ repo, tested, newest }) => ({
+    repo,
+    tested: tested.map(({ head, later, more, ran }) => ({
+      head,
+      commit: head.slice(0, 12),
+      later: later === null ? "landings since not known"
+        : more ? `at least ${some(later, "landing")} ago`
+          : later ? `${some(later, "landing")} ago` : "no landing since",
+      ran: ranOn(ran),
+    })),
+    newest: newest ? {
+      mark: newest.state === "failed" ? "bad" : newest.state === "running" ? "work" : "warn",
+      head: newest.head,
+      says: `${newest.head ? newest.head.slice(0, 12) : "A run of several commits"} ${MAINS[newest.state] ?? newest.state}`,
+      of: ranOn(newest.of),
+    } : null,
   }));
 }
 

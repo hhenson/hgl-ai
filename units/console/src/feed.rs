@@ -1,6 +1,7 @@
 //! What the page shows: the documents as the hub has them, followed live. The feed holds
 //! each document as its unit wrote it, with secrets masked and malformed usual-duration rows
-//! skipped. It derives which test run was the first of a task ([`crate::first`]).
+//! skipped. It derives which test run was the first of a task ([`crate::first`]), and up to
+//! which commit each main is tested ([`crate::mains`]).
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -22,6 +23,7 @@ use tokio::sync::watch;
 
 use crate::{
     first::{self, First, Tests},
+    mains::{self, LANDED, Landings, Mains},
     schema,
     settings::{Limits, Live, RULES, Settings},
 };
@@ -147,6 +149,7 @@ const SOURCES: [Source; 19] = [
             "queue_position",
             "test_plan",
         ],
+        // One of a fixed main has a version of its own, as its run has (`Source::contract_of`).
     ),
     live(
         first::RUN,
@@ -233,6 +236,11 @@ impl Source {
         }
     }
 
+    /// The contract that `value`, a document of this source, has to be as.
+    pub fn contract_of(&self, value: &Value) -> &'static str {
+        mains::contract(self.of, value).unwrap_or(self.contract)
+    }
+
     /// The document as the page has it. `Ok(None)`: it is no longer there.
     fn read(&self, mut value: Value) -> Result<Option<Value>, String> {
         if value.is_null() || value["withdrawn"] == true {
@@ -243,15 +251,16 @@ impl Source {
         if self.until_ended && value["status"].as_str().is_some_and(|s| !live.contains(&s)) {
             return Ok(None);
         }
-        if !validate(self.contract, &mut value) {
-            return Err(format!("not {}", self.contract));
+        let contract = self.contract_of(&value);
+        if !validate(contract, &mut value) {
+            return Err(format!("not {contract}"));
         }
         let mut value = match self.fields {
             [] => value,
             fields => pick(&value, fields),
         };
         leave_out(&mut value, self.without);
-        mask_doc(self.contract, &mut value);
+        mask_doc(contract, &mut value);
         Ok((value != json!({})).then_some(value))
     }
 }
@@ -341,7 +350,11 @@ pub fn mask_key(key: &str) -> String {
 fn mask_doc(contract: &str, value: &mut Value) {
     match contract {
         "doc.rules.v2" => mask_repo_lists(value),
-        "doc.state.task.v1" | "doc.builder.build.v2" | "doc.tester.run.v2" => {
+        "doc.state.task.v1"
+        | "doc.builder.build.v2"
+        | "doc.builder.build.v5"
+        | "doc.tester.run.v2"
+        | "doc.tester.run.v3" => {
             if let Some(Value::String(repo)) = value.get_mut("repo") {
                 *repo = mask_key(repo);
             }
@@ -473,6 +486,13 @@ struct State {
     /// The first tests, once every build and run is read: before, a later one can look first.
     firsts: Option<Vec<First>>,
     firsts_at: u64,
+    mains: Mains,
+    /// `None`: not read yet.
+    landings: Option<Landings>,
+    /// What the page is told of each main, once every build and run is read: before, one that
+    /// failed can be missing.
+    tested: Option<Vec<Value>>,
+    tested_at: u64,
 }
 
 impl State {
@@ -512,10 +532,28 @@ impl State {
         self.trim();
     }
 
+    /// Whether every build and every run is read.
+    fn all_runs(&self) -> bool {
+        let read = |of: &str| self.sources.get(of) == Some(&None);
+        read(first::BUILD) && read(first::RUN)
+    }
+
+    /// Find again up to where each main is tested. Whether that changes it.
+    fn find_tested(&mut self, at: u64) -> bool {
+        if !self.all_runs() {
+            return false;
+        }
+        let tested = Some(self.mains.rows(self.landings.as_ref()));
+        let changed = self.tested != tested;
+        if changed {
+            (self.tested, self.tested_at) = (tested, at);
+        }
+        changed
+    }
+
     /// Find the first tests again. Whether that changes them.
     fn find_firsts(&mut self, at: u64) -> bool {
-        let read = |of: &str| self.sources.get(of) == Some(&None);
-        if !(read(first::BUILD) && read(first::RUN)) {
+        if !self.all_runs() {
             return false;
         }
         let firsts = Some(self.tests.firsts());
@@ -535,7 +573,7 @@ pub struct Feed {
 impl Default for Feed {
     fn default() -> Self {
         let sources = (sources().map(|s| s.of))
-            .chain([PROBE])
+            .chain([PROBE, LANDED])
             .map(|of| (of, Some("not read yet".to_owned())));
         let state = State {
             at: 1,
@@ -640,6 +678,15 @@ impl Feed {
                 });
             update["first_tests"] = rows.collect();
         }
+        if let Some(tested) = state.tested.as_ref().filter(|_| state.tested_at > from) {
+            let mut rows = tested.clone();
+            for row in &mut rows {
+                if let Some(Value::String(repo)) = row.get_mut("repo") {
+                    *repo = mask_key(repo);
+                }
+            }
+            update["main_tests"] = rows.into();
+        }
         let old = now - chrono::Duration::hours(state.shown.tuning.landed_hours.into());
         let docs: Map<String, Value> = if from == 0 {
             state
@@ -679,6 +726,11 @@ impl Feed {
     }
 
     fn put(&self, source: &Source, doc: Doc, live: &Live) {
+        let main = |state: &mut State| {
+            let accepts = |contract: &str| schema::accepts(contract, &doc.value);
+            state.mains.put(&doc.name, &doc.value, accepts)
+        };
+        self.change(|state, at| main(state) && state.find_tested(at));
         // Also of one that is over, which `read` leaves unlooked at.
         let accepted = |value: &Value| schema::accepts(source.contract, value);
         let fact = first::read(&doc.name, &doc.value, accepted);
@@ -735,7 +787,8 @@ impl Feed {
             if changed {
                 state.status_at = at;
             }
-            state.find_firsts(at) || changed
+            let firsts = state.find_firsts(at);
+            state.find_tested(at) || firsts || changed
         });
     }
 
@@ -775,6 +828,7 @@ impl Feed {
         // Gone while no watch was open, as from a bucket that was made again.
         self.change(|state, at| {
             state.tests.keep(source.of, &unread);
+            state.mains.keep(source.of, &unread);
             let gone: Vec<_> = state
                 .docs
                 .keys()
@@ -799,6 +853,32 @@ impl Feed {
             }
         }
         Ok(())
+    }
+
+    /// Read each landing that the lander tells of, and at each check those since.
+    pub async fn follow_landings(&self, hub: &dyn Hub, live: &Live) {
+        let mut landings = Landings::default();
+        loop {
+            let read = landings.read(hub).await;
+            let why = (read.as_ref().err()).map(|e| single_line(&e.to_string(), 300));
+            if let Some(why) = &why {
+                tracing::warn!(source = LANDED, "{why}");
+            }
+            self.change(|state, at| {
+                let changed = state.sources.get(LANDED) != Some(&why);
+                if changed {
+                    state.sources.insert(LANDED, why);
+                    state.status_at = at;
+                }
+                // What a failed read has so far is no count.
+                let new = read.is_ok() && state.landings.as_ref() != Some(&landings);
+                if new {
+                    state.landings = Some(landings.clone());
+                }
+                (new && state.find_tested(at)) || changed
+            });
+            tokio::time::sleep(live.now().tuning.hub_check()).await;
+        }
     }
 
     /// Ask the hub at each check whether it is there: a watch waits out a lost hub and
@@ -1058,6 +1138,7 @@ pub async fn run(feed: Arc<Feed>, hub: Arc<dyn Hub>, live: Arc<Live>) {
     let sources = (sources.iter()).map(|s| feed.follow(hub.as_ref(), &live, s));
     tokio::join!(
         futures::future::join_all(sources),
+        feed.follow_landings(hub.as_ref(), &live),
         feed.check_hub(hub.as_ref(), &live)
     );
 }

@@ -379,6 +379,24 @@ test("a test run's count is of the steps that it runs", () => {
   assert.equal(done([night], 1), "");
 });
 
+test("main is tested up to a commit, so many landings ago", () => {
+  const head = "0123456789abcdef".padEnd(40, "0");
+  const ran = [["cli", "macos-arm64"], ["cli", "linux-x86_64"], ["kit", "linux-x86_64"], ["rules", "linux-x86_64"]].map(([unit, platform]) => ({ unit, platform }));
+  const says = (later, more = false) => model.mainTests([{ repo: "demo", tested: [{ head, later, more, ran }] }])[0].tested[0];
+  assert.equal(says(3).commit, "0123456789ab");
+  assert.deepEqual(says(3).ran, ["cli on linux-x86_64, macos-arm64", "kit, rules on linux-x86_64"]);
+  assert.deepEqual([0, 1, 3].map((n) => says(n).later), ["no landing since", "1 landing ago", "3 landings ago"]);
+  // None known to be later is no proof that none was.
+  assert.equal(says(0, true).later, "at least 0 landings ago");
+  assert.equal(says(null).later, "landings since not known");
+
+  const newest = (state, at = head) => model.mainTests([{ repo: "demo", tested: [], newest: { head: at, state, of: ran.slice(0, 1) } }])[0].newest;
+  assert.deepEqual(newest("failed"), { mark: "bad", head, says: "0123456789ab failed", of: ["cli on macos-arm64"] });
+  assert.equal(newest("running").mark, "work");
+  assert.equal(newest("not-run", null).says, "A run of several commits gave no whole result");
+  assert.deepEqual(model.mainTests(null), []);
+});
+
 test("first tests that failed are counted by repository, platform and time", () => {
   const first = (repo, at, failed, platform = "linux-x86_64") => ({ repo, platform, at, failed });
   const rows = model.firstTests([
