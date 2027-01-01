@@ -67,7 +67,7 @@ fn groups(installed: io::Result<Installed>) -> Check {
 }
 
 const MINUTES: i64 = 10;
-const MAX_PLACES: u64 = 4096;
+const MAX_READS: usize = 4096;
 
 #[derive(Serialize)]
 struct Minute {
@@ -76,54 +76,81 @@ struct Minute {
 }
 
 struct Traffic {
+    first: i64,
     minutes: Vec<Minute>,
     incomplete: bool,
 }
 
-async fn count_events(hub: &dyn Hub) -> hgl_ai_kit::hub::Result<Traffic> {
-    let current = hub.clock().now().timestamp().div_euclid(60);
-    let first = current - MINUTES + 1;
-    let mut traffic = Traffic {
-        minutes: (first..=current)
-            .map(|minute| Minute {
-                minute: Time::from_timestamp(minute * 60, 0)
-                    .expect("UTC minute in range")
-                    .to_rfc3339(),
-                counts: BTreeMap::new(),
-            })
-            .collect(),
-        incomplete: false,
-    };
-    let tail = hub.events_tail().await?;
-    let filters = ["evt.>".into()];
-    // Use a bounded suffix so a large backlog still samples the newest writes.
-    // Every retained record in the suffix is dated independently.
-    let mut after = Place::new(EVENTS, tail.seq.saturating_sub(MAX_PLACES));
-    traffic.incomplete = after.seq != 0;
-    while after != tail {
-        let step = hub.event_next(&filters, &after, &tail).await?;
-        let Some(place) = step.place() else {
-            traffic.incomplete = true;
-            return Ok(traffic);
-        };
-        after = place.clone();
-        match step {
-            EventStep::Event(event) => match event.accepted_at() {
-                Some(at) => {
-                    let minute = at.timestamp().div_euclid(60);
-                    if (first..=current).contains(&minute) {
-                        *traffic.minutes[(minute - first) as usize]
-                            .counts
-                            .entry(event.env.kind)
-                            .or_default() += 1;
-                    }
-                }
-                None => traffic.incomplete = true,
-            },
-            _ => traffic.incomplete = true,
+impl Traffic {
+    fn new(now: Time) -> Self {
+        let first = now.timestamp().div_euclid(60) - MINUTES + 1;
+        Self {
+            first,
+            minutes: (first..first + MINUTES)
+                .map(|minute| Minute {
+                    minute: Time::from_timestamp(minute * 60, 0)
+                        .expect("UTC minute in range")
+                        .to_rfc3339(),
+                    counts: BTreeMap::new(),
+                })
+                .collect(),
+            incomplete: false,
         }
     }
-    Ok(traffic)
+
+    fn record(&mut self, step: EventStep) {
+        let EventStep::Event(event) = step else {
+            self.incomplete = true;
+            return;
+        };
+        let Some(at) = event.accepted_at() else {
+            self.incomplete = true;
+            return;
+        };
+        let minute = at.timestamp().div_euclid(60);
+        if (self.first..self.first + MINUTES).contains(&minute) {
+            *self.minutes[(minute - self.first) as usize]
+                .counts
+                .entry(event.env.kind)
+                .or_default() += 1;
+        }
+    }
+}
+
+async fn count_events(hub: &dyn Hub, traffic: &mut Traffic) -> hgl_ai_kit::hub::Result<()> {
+    let mut through = hub.events_tail().await?;
+    let filters = ["evt.>".into()];
+    let mut remaining = MAX_READS;
+    let mut width = 1_u64;
+    // Visit disjoint ranges from the tail toward the start. Grow ranges across
+    // sparse history, but keep dense ranges small so recent writes arrive first.
+    while through.seq > 0 {
+        let start = through.seq.saturating_sub(width);
+        let mut after = Place::new(EVENTS, start);
+        let mut has_records = false;
+        while after != through {
+            if remaining == 0 {
+                traffic.incomplete = true;
+                return Ok(());
+            }
+            remaining -= 1;
+            let step = hub.event_next(&filters, &after, &through).await?;
+            let Some(place) = step.place() else {
+                traffic.incomplete = true;
+                return Ok(());
+            };
+            after = place.clone();
+            has_records |= !matches!(step, EventStep::Gap { .. });
+            traffic.record(step);
+        }
+        through.seq = start;
+        width = if has_records {
+            16
+        } else {
+            width.saturating_mul(2)
+        };
+    }
+    Ok(())
 }
 
 fn read_regular_file(path: &Path) -> io::Result<String> {
@@ -180,14 +207,21 @@ fn event_traffic() -> Result<Option<Traffic>, &'static str> {
         .build()
         .map_err(|_| "cannot start the hub client")?;
     runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let hub = NatsHub::connect_with(&cfg.url, &credential, Arc::new(UtcClock)).await?;
-            count_events(&hub).await
-        })
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let hub = tokio::time::timeout_at(
+            deadline,
+            NatsHub::connect_with(&cfg.url, &credential, Arc::new(UtcClock)),
+        )
         .await
         .map_err(|_| "EVT count timed out")?
-        .map(Some)
-        .map_err(|_| "cannot read EVT from the configured hub")
+        .map_err(|_| "cannot read EVT from the configured hub")?;
+        let mut traffic = Traffic::new(hub.clock().now());
+        match tokio::time::timeout_at(deadline, count_events(&hub, &mut traffic)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err("cannot read EVT from the configured hub"),
+            Err(_) => traffic.incomplete = true,
+        }
+        Ok(Some(traffic))
     })
 }
 
@@ -267,6 +301,12 @@ mod tests {
     use super::*;
     use serde_json::Value;
 
+    async fn scan(hub: &dyn Hub) -> Traffic {
+        let mut traffic = Traffic::new(hub.clock().now());
+        count_events(hub, &mut traffic).await.unwrap();
+        traffic
+    }
+
     #[test]
     fn counts_retained_events_by_utc_minute_and_warns_on_a_gap() {
         use hgl_ai_kit::{Draft, hub::memory::MemoryHub};
@@ -290,11 +330,11 @@ mod tests {
                     clock.set(at.parse().unwrap());
                     hub.publish(Draft::new(kind, json!({}))).await.unwrap();
                 }
-                assert!(!count_events(&hub).await.unwrap().incomplete);
+                assert!(!scan(&hub).await.incomplete);
                 memory.remove(&Place::new(EVENTS, 1));
-                assert!(count_events(&hub).await.unwrap().incomplete);
+                assert!(scan(&hub).await.incomplete);
                 memory.remove(&Place::new(EVENTS, 4));
-                let traffic = count_events(&hub).await.unwrap();
+                let traffic = scan(&hub).await;
                 let reply = render(Ok(Installed::default()), None, true, Ok(Some(traffic)));
                 assert_eq!(reply.code, EXIT_OK);
                 let report: Value = serde_json::from_str(&reply.stdout).unwrap();
@@ -313,7 +353,7 @@ mod tests {
                 for seq in 2..=8 {
                     memory.remove(&Place::new(EVENTS, seq));
                 }
-                let traffic = count_events(&hub).await.unwrap();
+                let traffic = scan(&hub).await;
                 assert!(traffic.incomplete);
                 assert!(
                     traffic
@@ -321,6 +361,31 @@ mod tests {
                         .iter()
                         .all(|minute| minute.counts.is_empty())
                 );
+            });
+    }
+
+    #[test]
+    fn counts_both_ends_of_a_gap_larger_than_the_read_budget() {
+        use hgl_ai_kit::{Draft, hub::memory::MemoryHub};
+
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (memory, clock) = MemoryHub::scripted();
+                clock.set("2026-12-18T00:11:00Z".parse().unwrap());
+                let hub = memory.connect("builder");
+                let kind = "evt.builder.progress";
+                hub.publish(Draft::new(kind, json!({}))).await.unwrap();
+                for _ in 0..MAX_READS + 1 {
+                    let place = memory.inject(kind, Vec::new());
+                    memory.remove(&place);
+                }
+                hub.publish(Draft::new(kind, json!({}))).await.unwrap();
+
+                let traffic = scan(&hub).await;
+                assert!(traffic.incomplete);
+                assert_eq!(traffic.minutes.last().unwrap().counts[kind], 2);
             });
     }
 
