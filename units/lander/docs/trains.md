@@ -166,7 +166,7 @@ member's risk and records one decision under the lease. It judges each
 member again and checks the revisions behind the shared build and tests.
 For two or more members, one v2 mark binds the earliest bound per hub
 subject and each member's Forge answer. A single push advances the mark
-and moves main from the published base to the tip. One member uses v1.
+and moves main from the published base to the tip. One member uses v1, or v9 where [`write_v9_repositories`](flow-landings.md#scoped-landing-marks) names the repository.
 With units it is a v4 mark, also for one member, and names the build and
 the verdict of each unit and platform of the gate. Each member proves its
 own targets by that shared gate.
