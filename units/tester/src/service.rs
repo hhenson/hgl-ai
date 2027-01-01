@@ -441,6 +441,8 @@ impl Unit for Tester {
             if e.is::<cancel::Later>() {
                 let mut later = self.jobs.later.lock().unwrap();
                 later.insert(m.env.id.clone());
+                // Nobody gets this one, so the log does not call it a refusal either.
+                return Reply::refused(e.to_string());
             }
             Reply::refused(self.jobs.told(m, &e))
         })
