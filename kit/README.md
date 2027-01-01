@@ -8,6 +8,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 
 | Module | |
 | --- | --- |
+| `acl` | macOS only. `has_extended` says whether an open file has an extended ACL, or gives the error of the lookup. |
 | `admission` | Tester and builder queue markers during pool handover. `snapshot_held` also asks whether a legacy PID holds its ledger itself. |
 | `adaptor::forgotten` | Unix forgotten marks. Hold the adaptor lock through recovery, import and tag publication or rollback. |
 | `hub` | The trait, the envelope, a message with its place, a revision. |
@@ -15,7 +16,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
 | `hub::relay` | The hub of a command in a control seat's turn: its bridge's relay. |
 | `contract` | `read`: a record by its contract, the schema check and then the type. `Contract` is such a type, and `Refused` names paths and rules and holds nothing of the record: no value, and `*` for a map's key. Also `Message::read`, `Doc::read` and `Draft::of`. `contract::schema` is the schema check, also under `testing::schema`. |
-| `landing` | Replay pull request visits and format individual landing exceptions for status and PR comments. |
+| `landing` | Replay pull request visits and format individual landing exceptions for status and PR comments. `cancellation` reads and checks the lander's saved stop of one build. |
 | `ready` | Match platform alternatives and check the asking seat and notification target of a Ready build. |
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
@@ -28,6 +29,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
 | `redact` | The masking rule: credentials and home paths, in a text, a byte range or a diff; `credentials`, without the home paths; the escape and the cut of one line. |
+| `schedule` (feature `schedule`) | Decode and check `doc.rules.v2` schedule rows, cron fields and windows. Use `ScheduleDef::check_for_key` with the map key and effective minimum period. |
 | `windows` | Windows only. Pinned directories and file locks. `job` assigns a waiting worker to a private Job Object with a tree-wide commit limit and drains it before reuse. |
 | `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied. |
 
@@ -41,7 +43,12 @@ the operator by the common `hub.toml`'s.
 
 `Message::accepted_at()` returns the hub's original storage time for a request
 or reply. A retained retry keeps that record's time and place. Use `place.seq`
-for stream order. The sender's clock remains in `env.time`.
+for stream order. The sender's clock supplies `env.time` by default.
+
+For a durable event, persist the id, firing time and body together. On every
+attempt publish `Draft::new(kind, body).id(id).event_time(fired)`. The hub
+still measures the duplicate window from storage. Requests, replies and notes
+use the clock at sending.
 
 `Hub::event_next(filters, &after, &through)` reads the events up to a fixed place with
 no consumer and no acknowledgement. Take `through` once from `Hub::events_tail()`, begin
