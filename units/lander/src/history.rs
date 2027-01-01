@@ -660,7 +660,6 @@ pub struct History {
     data: Snapshot,
     readers: published::Readers,
     health: Option<tokio::sync::watch::Sender<EvidenceHealth>>,
-    head_revision: Revision,
     figures: Figures,
     verify_index: bool,
     recovery: decisions::Recovery,
@@ -677,18 +676,20 @@ pub struct History {
 #[derive(Clone)]
 struct SharedFacts {
     root: Ref,
-    through: u64,
+    head_revision: Revision,
     facts: Page,
 }
 
 type PendingPages = BTreeMap<String, std::sync::Weak<tokio::sync::OnceCell<Page>>>;
 
-/// The read side has no append buffer, recovery state or write revision.
+/// The read side has no append buffer or recovery state.
 #[derive(Clone)]
 pub struct Snapshot {
     pin: Arc<()>,
     hub: Arc<dyn Hub>,
     head: Head,
+    /// Orders publications even when an index migration leaves EVT through unchanged.
+    head_revision: Revision,
     index: Index,
     recent: Arc<BTreeMap<u64, (String, Arc<Message>)>>,
     lookup: Arc<RecentLookup>,
@@ -1039,6 +1040,7 @@ impl History {
                 #[cfg(test)]
                 page_reads: 0,
                 head,
+                head_revision: saved.revision,
                 lookup: Arc::new(lookup),
                 recent: Arc::new(recent),
                 read: Lately::new(figures.evidence_page_cache),
@@ -1051,7 +1053,6 @@ impl History {
             health: None,
             verify_index: false,
             recovery: Default::default(),
-            head_revision: saved.revision,
             page_revision,
             page,
             mended: None,
@@ -1176,14 +1177,14 @@ impl Snapshot {
                 let facts = facts.iter().map(|m| (m.place.seq, m.clone())).collect();
                 let entry = SharedFacts {
                     root: root.clone(),
-                    through: self.head.through,
+                    head_revision: self.head_revision,
                     facts: Arc::new(facts),
                 };
                 // A newer snapshot may have finished while this one read its pages.
                 let mut shared = self.shared.lock().expect("shared facts");
                 if shared
                     .get(key)
-                    .is_none_or(|old| old.root != *root && old.through <= entry.through)
+                    .is_none_or(|old| old.root != *root && old.head_revision < entry.head_revision)
                 {
                     let replaced = shared.insert(key.clone(), entry);
                     drop(shared);

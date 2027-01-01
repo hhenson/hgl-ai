@@ -2185,9 +2185,7 @@ async fn whole_through_stops_before_a_missing_range_and_is_none_after_a_remake()
     assert_eq!(h.whole_through(), Some((made, 0)));
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_control_turn_stays_archived_without_a_page_read_for_a_judgement() -> Result<()> {
-    let (hub, _) = MemoryHub::scripted();
+async fn legacy_control(hub: &MemoryHub) -> Result<(History, Figures, Value)> {
     let figures = Figures {
         page_bytes: 1,
         evidence_head_pages: 1,
@@ -2202,25 +2200,50 @@ async fn a_control_turn_stays_archived_without_a_page_read_for_a_judgement() -> 
         .place;
     let control = bridge.read_at(&place).await?.unwrap();
     assert!(h.take(&control, &figures).await?);
-    h.take(&event(&hub, "evt.forge.comment", 1).await, &figures)
+    h.take(&event(hub, "evt.forge.comment", 1).await, &figures)
         .await?;
     assert_eq!(h.head.indexed, 1);
     assert_eq!(seen(&mut h, 1).await.0, [2]);
     assert_eq!(h.read.len(), 0);
 
-    // Reopen with the former wildcard mapping, then with its migration saved.
+    // Restore the former wildcard mapping.
     let mut legacy = h.head.clone();
     legacy.archived = false;
     let archive = fact_key("archive", 1);
     let page = h.index.get(legacy.root.as_ref(), &archive).await?.unwrap();
-    let changes = Changes::from([
-        (archive.clone(), None),
-        (fact_key("*#*", 1), Some(page.clone())),
-    ]);
+    let changes = Changes::from([(archive, None), (fact_key("*#*", 1), Some(page.clone()))]);
     let (root, old) = h.index.update(legacy.root.as_ref(), changes).await?;
     legacy.root = root;
     h.save_head(legacy).await?;
     h.index.forget(old).await;
+    Ok((h, figures, page))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_reader_cannot_replace_the_migrated_root_at_the_same_evt_position() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let (mut history, _, _) = legacy_control(&hub).await?;
+    let published = history.publish();
+    let mut old = published.read();
+    history.archive_controls().await?;
+    let mut current = published.read();
+    assert_eq!(old.through(), current.through());
+    assert_ne!(old.head.root, current.head.root);
+
+    let key = subject(None, None);
+    let keys = BTreeSet::from([key.clone()]);
+    assert!(current.find(&keys).await?.is_empty());
+    assert!(old.find(&keys).await?.contains_key(&1));
+    let shared = current.shared.lock().unwrap();
+    assert_eq!(Some(&shared[&key].root), current.head.root.as_ref());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_control_turn_stays_archived_without_a_page_read_for_a_judgement() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let (mut h, figures, page) = legacy_control(&hub).await?;
+    let archive = fact_key("archive", 1);
     let mut standby = History::saved(Arc::new(hub.connect("lander")), &figures).await?;
     assert!(load(&hub).await.head.archived);
     // One reader cached the retired node and loses the head write.
@@ -2597,7 +2620,10 @@ async fn what_every_change_needs_is_read_once_also_after_a_new_index_and_a_reloa
     assert_eq!(view.events.len(), 3);
     assert_eq!(old.page_reads, 0);
     let key = subject(Some("demo"), None);
-    assert_eq!(history.shared.lock().unwrap()[&key].through, 4);
+    assert_eq!(
+        Some(&history.shared.lock().unwrap()[&key].root),
+        history.head.root.as_ref()
+    );
 
     hub.remove(&Place::new(hub::EVENTS, 1));
     let made = history.made();
