@@ -166,6 +166,23 @@ once it escalates. While the issue has the label `blocked`, it is the text of th
 `evt.roles.blocked`, also after that wait has ended with nothing else to wait for.
 A Ready that is newer than the note ends that. A later park keeps its own reason.
 
+A worker's `evt.roles.blocked` that names issues in `waits_for` makes the task wait for
+`change`, with each as `repo#number` in `state.detail`, also under the label `blocked`
+(hgl-ai#8003). The wait is for the `owner` where the event has an `ask` or the list names
+a `thread` or an `operator`, since the owner then has something to do, and where the list
+names no issue. An entry of an unknown kind is shown as `other`. With one, the detail of
+an owner's wait lists every entry too, a thread by its ID and an operator's action as
+`operator`. Where the names do not fit in the 200 bytes, the detail has as many whole
+ones as do, the shortest first, and then `and N more`. A list that fails a reader check,
+or from a seat that is no worker, does not count. An `escalate` of the event makes it a
+wait for the owner, with the escalation's reason or, under the label, the note's text.
+The answer or the close of a question takes that question off the list. The task then
+waits for what is left, so for `change` where that is issues. Where nothing is left it
+waits no longer for that event, also under the label `blocked`, and where the event or
+its `escalate` comes after the question ended. An event that starts no wait leaves an
+earlier one as it is, with the text of its own event under the label. An `escalate` of an
+earlier event than the one waited for changes nothing.
+
 `evt.roles.blocked` with `commit_refused` makes the task wait for `change`, with
 the rule, file and line in `state.detail` (hgl-ai#4243). Of several it gives the
 count first, then as many as fit in the 200 bytes of the detail. The end of that turn
