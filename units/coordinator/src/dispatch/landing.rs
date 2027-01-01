@@ -1477,7 +1477,11 @@ impl Handling<'_> {
                 if faults > 0 {
                     put(hub, j, &land, rev).await?;
                 }
-                Ok(Asked::Later(Later::Record(due())))
+                Ok(Asked::Later(Later::Waiting(
+                    due(),
+                    land.request.clone(),
+                    "late lander reply",
+                )))
             }
             // The fault is the lander's own, and it did not take the ask. It
             // keeps this answer to the id, so the next try has another (#3407).
