@@ -53,7 +53,9 @@ bind does not end it.
 A seat with `seat_failure_threshold` failed or preparation-failed turns in a
 row raises one operator notice (default 3). The notice names the count, first
 failure time and latest reason. A clean turn ends the series and reports
-recovery if it was announced. Account allowance ends leave the series alone.
+recovery if it was announced. Account allowance ends leave the series alone, and
+so does a review that could not be prepared for a [superseded
+head](not-run.md#a-turn-that-failed).
 The threshold is in `[coordinator.tuning]`. The notices use the `escalate` action
 of `evt.coordinator.decision`, which the default urgent rules forward to the operator.
 

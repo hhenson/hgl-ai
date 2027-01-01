@@ -203,12 +203,13 @@ async fn archived(
     reads: usize,
     open: Option<&BTreeSet<Task>>,
 ) -> Result<Vec<Arc<Row>>> {
-    let keys = match open {
-        Some(tasks) => tasks.iter().map(Row::key).collect(),
-        None => hub.doc_keys("doc.coordinator.task.").await?,
+    let docs = match open {
+        // The prefix also holds every task that ended, so only these are read.
+        Some(tasks) => documents(hub, tasks.iter().map(Row::key).collect(), reads).await?,
+        None => hub.doc_list("doc.coordinator.task.", reads).await?,
     };
     let mut rows = Vec::new();
-    for doc in documents(hub, keys, reads).await? {
+    for doc in docs {
         let archive: Archive = crate::evidence::decode(hub, doc.value).await?;
         ensure!(
             Row::key(&archive.row.task) == doc.name,
@@ -710,7 +711,9 @@ impl Reading {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_kit::hub::Result as HubResult;
     use hgl_ai_kit::hub::memory::{MemoryClient, MemoryHub};
+    use hgl_ai_kit::{Draft, SendReceipt};
     use serde_json::json;
 
     const KEY_7: &str = "doc.bridge.seat.worker.impl.demo.7";
@@ -857,6 +860,101 @@ mod tests {
         j.save(&own, rev).await.unwrap();
         assert_eq!(issues().await, [8, 9]);
         assert!(reading.row(&own, &task(7)).await.unwrap().work.ended);
+    }
+
+    /// A hub with batch reads, which allows nothing but a list.
+    struct Batch {
+        hub: MemoryClient,
+        lists: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Hub for Batch {
+        fn identity(&self) -> &str {
+            self.hub.identity()
+        }
+        fn host(&self) -> Option<&str> {
+            self.hub.host()
+        }
+        fn clock(&self) -> Arc<dyn hgl_ai_kit::Clock> {
+            self.hub.clock()
+        }
+        async fn doc_list(&self, prefix: &str, reads: usize) -> HubResult<Vec<Doc>> {
+            lock(&self.lists).push(prefix.to_owned());
+            self.hub.doc_list(prefix, reads).await
+        }
+        async fn publish(&self, _: Draft) -> HubResult<SendReceipt> {
+            unreachable!()
+        }
+        async fn send_note(&self, _: &str, _: Draft) -> HubResult<SendReceipt> {
+            unreachable!()
+        }
+        async fn send_note_to(&self, _: &hgl_ai_kit::Seat, _: Draft) -> HubResult<SendReceipt> {
+            unreachable!()
+        }
+        async fn request(&self, _: Draft, _: hgl_ai_kit::Time) -> HubResult<Answer> {
+            unreachable!()
+        }
+        async fn requests(&self, _: &str) -> HubResult<hgl_ai_kit::Deliveries> {
+            unreachable!()
+        }
+        async fn pass(&self, _: &Message, _: &str) -> HubResult<SendReceipt> {
+            unreachable!()
+        }
+        async fn answer(&self, _: &Message, _: Value) -> HubResult<()> {
+            unreachable!()
+        }
+        async fn consume(&self, _: &str, _: &[String]) -> HubResult<hgl_ai_kit::Deliveries> {
+            unreachable!()
+        }
+        async fn fetch(&self, _: &str) -> HubResult<Option<Message>> {
+            unreachable!()
+        }
+        async fn settled(&self, _: &str, _: &str, _: &hgl_ai_kit::Place) -> HubResult<bool> {
+            unreachable!()
+        }
+        async fn doc_get(&self, _: &str) -> HubResult<Option<Doc>> {
+            unreachable!()
+        }
+        async fn doc_get_at(&self, _: &str, _: Revision) -> HubResult<Option<Doc>> {
+            unreachable!()
+        }
+        async fn doc_create(&self, _: &str, _: Value) -> HubResult<Revision> {
+            unreachable!()
+        }
+        async fn doc_update(&self, _: &str, _: Value, _: Revision) -> HubResult<Revision> {
+            unreachable!()
+        }
+        async fn doc_watch(&self, _: &str) -> HubResult<hgl_ai_kit::Revisions> {
+            unreachable!()
+        }
+        async fn doc_keys(&self, _: &str) -> HubResult<Vec<String>> {
+            unreachable!()
+        }
+    }
+
+    /// A listing for a legacy pool gives every row, or none if one is not as its key says.
+    /// It is one list, with no document read apart.
+    #[tokio::test]
+    async fn a_listing_with_a_row_under_another_key_is_refused() {
+        let (_hub, _, [_, own], _) = read().await;
+        let batch = Batch {
+            hub: own.clone(),
+            lists: Mutex::default(),
+        };
+        let archive = async |at: u64, of: u64| {
+            let doc = json!({"revision":1,"row":Row::new(&task(of))});
+            own.doc_create(&Row::key(&task(at)), doc).await.unwrap();
+        };
+        archive(8, 8).await;
+        archive(9, 9).await;
+        let rows = archived(&batch, 2, None).await.unwrap();
+        let issues: Vec<_> = rows.iter().map(|r| r.task.issue).collect();
+        assert_eq!(issues, [8, 9]);
+        archive(10, 11).await;
+        let refused = archived(&batch, 2, None).await.err().unwrap();
+        assert_eq!(refused.to_string(), "wrong archived task");
+        assert_eq!(*lock(&batch.lists), ["doc.coordinator.task."; 2]);
     }
 
     #[tokio::test]

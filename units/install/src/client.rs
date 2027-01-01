@@ -1103,8 +1103,9 @@ impl Host {
             self.managed.write(&journal, &intent, before.as_deref())?;
             self.managed
                 .write(&self.file, &text, self.previous.as_deref())?;
-            self.managed.write(&journal, &next, Some(&intent))?;
+            // Before the journal, as the caller can save again after an error.
             self.previous = Some(text);
+            self.managed.write(&journal, &next, Some(&intent))?;
         } else if before.as_ref().is_some_and(|v| v.contains('\n')) {
             self.managed
                 .write(&journal, &host_digest(Some(&text)), before.as_deref())?;
@@ -1549,7 +1550,7 @@ impl Host {
                 !unit.job.is_empty() && unit.platforms.iter().any(|p| p == platform()),
                 "unsupported program"
             );
-            if self.role == Role::Hub {
+            if matches!(self.role, Role::Hub | Role::Seat) {
                 program::keeps_place(self, &settings, name, &input.sha256)?;
             }
             if input.seat_command(self.role, role, name)? {
@@ -1804,8 +1805,12 @@ impl Host {
         // program than its journal has: the unit is `broken` then, and holds every roll.
         for (unit, binary) in &rolled {
             // A Mac's agent is staged with its units before root makes their places. Until then
-            // it can roll none of them.
-            if self.role == Role::Seat && !mac::handed_over(self, unit)? {
+            // it can roll none of them. A command is the login's own until its launchers are
+            // there, and `keeps_place` has looked at those.
+            if self.role == Role::Seat
+                && (!mac::handed_over(self, unit)?
+                    || crate::pair::COMMANDS.contains(&unit.as_str()))
+            {
                 continue;
             }
             ensure!(

@@ -6,6 +6,7 @@ the open asks and `override` sends an operator's request.
 refused attempts. With `--json` (`cmd.lander.status.v1`) each row has
 `repo`, `members` in landing order and `refused_attempts`. Rows are sorted
 by repository. Individual gates have no row.
+A train that [`figures.red_builds`](docs/trains-red.md#a-red-train) holds back also says what was spent, what the next step takes and the command that goes on. The JSON lacks that until its contract has it (#8013).
 
 A forge without the receiver of #2962 gets no gate and no push. What can stall, and the way past it, is
 [below](#ways-out). See the limits too before live use.
@@ -243,7 +244,7 @@ of another way, line 8 names none. `drop` stands for
 | [A red train](docs/trains-red.md#a-red-train) sent the change back, and it is asked for again at the same head | `evt.lander.refused`, with the step | a new Ready or push, or `merge` |
 | Two requested risk reads show the same missing history | line 9 of the member and its dependants | A complete read clears the hold. They stay queued while the rest get a new gate. |
 | A request of a shared train is itself at fault, or its evidence disagrees | line 5 of each member, and the health check `landing` | once its cause is gone, `drop` of a member: the rest gets a new gate |
-| [A red train](docs/trains-red.md#a-red-train) needs more than `figures.red_builds` | line 5 of each member, and the health check `landing` | `drop` of the member at fault, or a higher figure |
+| [A red train](docs/trains-red.md#a-red-train) needs more than `figures.red_builds` | the log, line 5 of each member, the health check `landing` and `hgl-ai land status`, with the command | `drop` of the member at fault, or a higher figure |
 | The builder did not take a gate request | the health check `landing` | it is sent again by itself, or `merge` |
 | The forge gives no new mark | line 1, and the health check `landing` | the receiver's `renew` (`units/forge/README.md`) |
 | The forge, its receiver or the second host cannot be reached | the health check `landing` | none here: `merge` needs them too |
