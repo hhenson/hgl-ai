@@ -2197,19 +2197,25 @@ mod tests {
             biased;
             changed = observed_rate.changed() => {
                 changed.unwrap();
-                std::task::Poll::Pending
+                None
             }
-            change = &mut pending => std::task::Poll::Ready(change),
+            change = &mut pending => Some(change),
         };
         // The blocking reader can notify either observer first.
         assert_eq!(*observed_rate.borrow(), 12);
-        let delivered = match delivered {
-            std::task::Poll::Pending => futures::poll!(&mut pending),
-            ready => ready,
-        };
-        let std::task::Poll::Ready(Some(change)) = delivered else {
-            panic!("the updated rate should release pending progress");
-        };
+        // A watch shows a new version before it wakes its waiters, so one poll is not enough.
+        let change = match delivered {
+            Some(change) => change,
+            None => pending.await,
+        }
+        .unwrap();
+        let released = Instant::now();
+        // In paused time, the timer of the old rate, 4 a minute, releases it only then.
+        let old_due = last + Duration::from_secs(15);
+        assert!(
+            released < old_due,
+            "the updated rate should release pending progress"
+        );
         assert_eq!((change.passed, change.failed, change.left), (3, 1, 2));
         w.shutdown().await;
     }
