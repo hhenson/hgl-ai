@@ -38,6 +38,8 @@ mod follow_check;
 mod layers;
 #[path = "lines/mod.rs"]
 mod lines;
+#[path = "main_failure/mod.rs"]
+mod main_failure;
 #[path = "main_moved/mod.rs"]
 mod main_moved;
 #[path = "overridden/mod.rs"]
