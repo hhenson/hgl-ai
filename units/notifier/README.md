@@ -1,8 +1,8 @@
 # Notifier
 
-Part of hgl-ai#2400: what is urgent, and each release that is out, goes to the owner
-**at once**, by push or email, and is tried again until a channel takes it. Only a row of `wakes`
-at the stage `instead` lets one wait, for some minutes ("An event that waits"). Urgent stalls are
+Part of hgl-ai#2400: what is urgent, each release that is out, and each move, wait and end
+of a wait of a standing role goes to the owner **at once**, by push or email, and is tried again until a channel
+takes it. Only a row of `wakes` at the stage `instead` lets one wait, for some minutes ("An event that waits"). Urgent stalls are
 pushed at once and re-pushed on later `watch` ticks while they stay active ("Stalls"). The rest
 arrives in the scheduled digest on `evt.scheduler.tick` ("The digest"). It also keeps the owner's
 report ("The report") and times the gates ("Gate speed").
@@ -10,7 +10,7 @@ report ("The report") and times the gates ("Gate speed").
 - Provides `doc.notifier.item.v1` (`doc.notifier.item.<event id>`), `doc.notifier.report.v1`,
   `doc.notifier.wakes.v1`, `note.wake.v1`, the kit's `health`, and
   `override` with `skip` and `unskip`.
-- Consumes `evt.coordinator.decision.v2`, `evt.roles.question.v1`,
+- Consumes `evt.coordinator.decision.v2`, `evt.coordinator.place.v1`, `evt.roles.question.v1`,
   `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, `evt.builder.fault.v1`,
   `evt.release.published.v1`, `evt.release.stopped.v1`, `evt.watcher.stall.v2`, `evt.watcher.stall.v4`,
   `evt.watcher.stall.v6`, `evt.scheduler.tick.v1`, `evt.lander.landed.v1`, `evt.owner.answer.v1`, every
@@ -23,9 +23,9 @@ report ("The report") and times the gates ("Gate speed").
 
 ## What is sent
 
-Each release is sent ("A release", below). For every other event a row of `urgent` in the
-rules decides, and nothing in this unit. An event that matches no
-row sends nothing. The rows are read again for each event. The first rules document has
+Each release is sent ("A release", below), and each move, wait and end of a wait of a
+standing role ("A standing role"). For every other event a row of `urgent` in the rules decides,
+and nothing in this unit. An event that matches no row sends nothing. The rows are read again for each event. The first rules document has
 these rows for v3, among v2's ([rules](../rules/README.md), "Urgent events"):
 
 ```json
@@ -116,6 +116,20 @@ each are shown and the rest counted.
 The text and its link have at most 4000 bytes together, since an ntfy server takes 4096
 unless it is set otherwise. Where they would have more, the parts are cut shorter, down to
 100 characters; then fewer headlines are shown, and last fewer of the rest.
+
+### A standing role
+
+`evt.coordinator.place` needs no row either (hgl-ai#7268): each event is one line, sent once, with
+the reason last. Its link is the console.
+
+| `state` | The line says | Priority |
+| --- | --- | --- |
+| `moved` | The place that it left and the one that it goes to | normal |
+| `waits` | The place that has room first and when, or that the time is unknown; then where it is | high |
+| `room` | Where it serves again | normal |
+
+A place is its account, model and host. The places and the time are never cut. The reason has what
+they leave of `title_chars`, and at least 100 characters, so a line can be longer than that setting.
 
 ### The digest
 

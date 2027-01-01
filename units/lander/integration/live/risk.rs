@@ -31,6 +31,13 @@ async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
     let same: Reshape = |_| {};
     let keep: Rewrite = |_| {};
     let r = Rig::new().await?;
+    let below = |cause| {
+        format!("PR tier 2 below minimum 3: add tier-3 to the PR, or clear each cause: {cause}")
+    };
+    let on_the_pr = below("risk-high on PR #34, until the owner removes it");
+    let unread = below(
+        "unknown label history of task #12, until the forge reads the history whole with no risk-high that the owner did not remove",
+    );
     let cases: [(&str, Reshape, Rewrite); 14] = [
         (
             "the forge refused to refresh the risk: too large",
@@ -68,10 +75,10 @@ async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
             doc["read"]["complete"] = json!(false);
             doc["read"]["closing"] = json!({"state":"unknown","reason":"cut"});
         }),
-        ("PR tier 2 below minimum 3", same, |doc| {
+        (&on_the_pr, same, |doc| {
             doc["read"]["subjects"][0]["labels"]["names"] = json!(["tier-2", "risk-high"])
         }),
-        ("PR tier 2 below minimum 3", same, |doc| {
+        (&unread, same, |doc| {
             doc["read"]["complete"] = json!(false);
             doc["read"]["subjects"][1]["transitions"] = json!({"state":"unknown","reason":"cut"});
         }),

@@ -357,6 +357,7 @@ impl<'a> Event<'a> {
                 .iter()
                 .all(|tree| valid_tree(text(&b["host"]), tree)),
             "evt.bridge.turn" => valid_turn(b),
+            "evt.coordinator.decision" => valid_decision(b),
             "evt.bridge.seat" => {
                 b["binding"]["host"].is_null() || b["binding"]["host"] == b["host"]
             }
@@ -419,6 +420,16 @@ fn valid_stall(b: &Value) -> bool {
         }
         _ => true,
     }
+}
+// The reader check of a park that states what the task waits for. It names no
+// seat and binds nothing. The schema does not make the check.
+fn valid_decision(b: &Value) -> bool {
+    b["action"] != "park"
+        || b.get("for").is_none()
+        || b["to"].is_null()
+            && ["worker", "binding", "tier", "override"]
+                .iter()
+                .all(|field| b.get(field).is_none())
 }
 fn valid_turn(b: &Value) -> bool {
     let notes = rows(&b["notes"]);
@@ -961,12 +972,48 @@ impl Picture {
             self.docs.insert(key, Arc::new(v));
         }
     }
+    // An edit or deletion can leave out the pull request that an earlier event
+    // of the comment named. It is then no event of an issue with that number.
+    fn find_comment_pr(&self, e: &mut Event) {
+        if e.kind != "evt.forge.comment" || !e.about["pr"].is_null() {
+            return;
+        }
+        if let (Some(repo), Some(number), Some(id)) = (
+            e.about["repo"].as_str(),
+            e.b["number"].as_u64(),
+            e.b["comment"].as_u64(),
+        ) && self.table.has_comment(&(repo.into(), number), id)
+        {
+            if e.about["issue"] == number {
+                remove(&mut e.about, &["issue"]);
+            }
+            e.about["pr"] = json!(number);
+        }
+    }
+    // An edit without the pull request can also come before the event that names
+    // it. Its piece is then in the thread of an issue with that number.
+    fn take_comment(&self, task: &Task, e: &mut Event) {
+        if e.kind == "evt.forge.comment"
+            && let (Some((repo, issue)), Some(id)) = (e.pr(), e.b["comment"].as_u64())
+        {
+            let from = Task { repo, issue };
+            if from != *task
+                && self
+                    .threads
+                    .get(&from)
+                    .is_some_and(|thread| thread.comments.contains_key(&id))
+            {
+                e.moved_comments.push((id, from, task.clone()));
+            }
+        }
+    }
     // False means earlier evidence invalidated an indexed NOTE event.
     async fn fold(&mut self, hub: &dyn Hub, e: &mut Event<'_>, reading: &Reading) -> Result<bool> {
         if self.ids.contains_key(&e.msg.env.id) {
             self.through = e.msg.place.seq;
             return Ok(true);
         }
+        self.find_comment_pr(e);
         self.keep_point(e, reading.policy.points);
         self.through = e.msg.place.seq;
         self.ids.insert(e.msg.env.id.clone(), self.through);
@@ -1043,6 +1090,7 @@ impl Picture {
                 "evt.coordinator.decision" | "evt.bridge.note" | "evt.bridge.turn"
             )
         {
+            self.take_comment(&t, e);
             tasks.insert(t);
         }
         // Progress can identify a waiting task even if the result did

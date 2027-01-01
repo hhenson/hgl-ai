@@ -23,11 +23,17 @@ const GATE: &str = ".gate";
 /// prove nothing, as does the line without a sequence. Older readers take the line for a
 /// job directory name, which no cleanup finds.
 pub const RELEASED_FIRST: &str = "# released before ack";
+/// Before what a tester needs to have in common with the one that has the run
+/// (`Lane::beside`). Older readers skip the line.
+const BESIDE: &str = "# beside ";
+/// Nothing of the run executes any more. Only its result may still have to be sent.
+const ENDED: &str = "# ended";
 
 pub struct Live {
     dir: PathBuf,
     /// This process's runs and the job directories each uses.
     own: Mutex<BTreeMap<String, Vec<String>>>,
+    beside: String,
 }
 
 /// One run of this process, registered until dropped.
@@ -51,6 +57,8 @@ pub struct Others {
     /// they acknowledge its job ([`RELEASED_FIRST`]): only those prove the job is still
     /// handed out, while the stream keeps it.
     pub released_first: Vec<u64>,
+    /// Run id to what the process that has it states after [`BESIDE`].
+    pub beside: BTreeMap<String, String>,
     /// Delivery guards for subscribers count toward inbox credit, never slots.
     subscribers: BTreeSet<String>,
 }
@@ -78,14 +86,23 @@ impl Others {
 impl Live {
     /// The registry of the lane whose logs are in `logs`.
     pub fn new(logs: &Path) -> Arc<Live> {
+        Self::stating(logs, String::new())
+    }
+
+    /// The same. Each run of this process states `beside` in its file.
+    pub fn stating(logs: &Path, beside: String) -> Arc<Live> {
         Arc::new(Live {
             dir: logs.with_extension("live"),
             own: Mutex::default(),
+            beside,
         })
     }
 
     fn content(&self, dirs: &[String], seq: u64) -> Vec<u8> {
         let mut s = format!("pid {}\n{RELEASED_FIRST} {seq}\n", std::process::id());
+        if !self.beside.is_empty() {
+            s.push_str(&format!("{BESIDE}{}\n", self.beside));
+        }
         for d in dirs {
             s.push_str(d);
             s.push('\n');
@@ -141,6 +158,11 @@ impl Live {
             dirs: Vec::new(),
             seq,
         })
+    }
+
+    /// What each run of this process states of it.
+    pub fn stated(&self) -> &str {
+        &self.beside
     }
 
     /// Exclude [`Self::add_dir`] while the caller cleans job directories.
@@ -227,6 +249,8 @@ impl Live {
                             if let Ok(seq) = seq.trim().parse() {
                                 out.released_first.push(seq);
                             }
+                        } else if let Some(beside) = line.strip_prefix(BESIDE) {
+                            out.beside.insert(id.clone(), beside.to_owned());
                         } else if line == "# subscriber" {
                             out.subscribers.insert(id.clone());
                         } else if !line.starts_with('#') {
@@ -238,6 +262,12 @@ impl Live {
             }
         }
         Ok(out)
+    }
+
+    /// Whether the process that has the run `id` states that nothing of it executes.
+    pub fn has_ended(&self, id: &str) -> bool {
+        std::fs::read_to_string(self.dir.join(id))
+            .is_ok_and(|text| text.lines().any(|line| line == ENDED))
     }
 
     /// Hold off a registration while checking or updating the hub record of this run.
@@ -256,6 +286,11 @@ pub(crate) fn try_run_lock(dir: &Path, id: &str) -> io::Result<Option<FileLock>>
 }
 
 impl Run {
+    /// State that nothing of this run executes any more.
+    pub fn note_ended(&self) -> io::Result<()> {
+        self.lock.append(format!("{ENDED}\n").as_bytes())
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }

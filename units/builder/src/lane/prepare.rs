@@ -186,7 +186,7 @@ impl Lane {
         programs: &[Landed],
         cancel: &Cancel,
     ) -> Result<Prepared> {
-        self.prepare_as(record, programs, cancel, false)
+        self.prepare_as(record, programs, cancel, false, &|_| ())
     }
 
     pub(crate) fn prepare_as(
@@ -195,6 +195,7 @@ impl Lane {
         programs: &[Landed],
         cancel: &Cancel,
         reader: bool,
+        told: Told<'_>,
     ) -> Result<Prepared> {
         let packed = Value::Null;
         let b = request::asked_body(&record["asked"]);
@@ -218,6 +219,7 @@ impl Lane {
                 taken => taken?,
             }
         };
+        told("prepare: input");
         let mut meta = Meta {
             slot: Some(slot),
             slot_reason,
@@ -270,10 +272,18 @@ impl Lane {
             .transpose()?;
         let train = if let Some(judge) = judge.as_ref().filter(|_| proof) {
             let tip = (purpose == "gate" && sha == head).then_some((head, meta.issue));
-            self.check_target(&ws, (unit, purpose), main, &tree, judge, tip)?
+            self.check_target(
+                &ws,
+                (unit, purpose),
+                (main, &tree),
+                judge,
+                tip,
+                (cancel, told),
+            )?
         } else {
             false
         };
+        told("prepare: recipe");
         let version = self.version(&ws.src, &crate::unit::dir(unit))?;
         let files = (purpose == "artifact")
             .then(|| self.landed_files(&ws.src, unit, head))
@@ -359,9 +369,11 @@ impl Lane {
                 "the recipe is not the one that the former builder of this build used"
             );
         }
-        if proof {
+        if proof && !pins.is_empty() {
+            told("prepare: pinned repositories");
             self.pins_landed(&ws, &pins, cancel)?;
         }
+        told("prepare: plan");
         let eligible = matches!(purpose, "artifact" | "release" | "gate" | "ready");
         let current_recipe = eligible
             && pins.is_empty()
@@ -438,22 +450,19 @@ impl Lane {
                 compile::invalid("compile step omitted")
             );
         }
+        // One `ls-tree` reads the kit for the key and finds the marker of integration tests.
+        let marker = (proof && unit != crate::unit::REPOSITORY && b["steps"].is_null())
+            .then(|| crate::unit::path(package, "integration.toml"));
+        let mut list = vec!["ls-tree", "HEAD", "--", "kit"];
+        list.extend(marker.as_deref());
+        let listed = self.git(&ws.src, &list)?;
+        let (kit, marked): (Vec<_>, Vec<_>) =
+            listed.lines().partition(|line| line.ends_with("\tkit"));
         let mut integration_lint = None;
-        if proof
-            && unit != crate::unit::REPOSITORY
-            && b["steps"].is_null()
-            && !recipe.steps.is_empty()
-        {
-            let path = crate::unit::path(package, "integration.toml");
-            let entry = self.git(
-                &ws.src,
-                &["--literal-pathspecs", "ls-tree", "HEAD", "--", &path],
-            )?;
-            if !entry.is_empty() {
-                integration_lint = compile::add_integration_lint(&mut recipe, platform, b)?;
-                if let Some(lint) = &mut integration_lint {
-                    lint.cwd = crate::unit::dir(package);
-                }
+        if !marked.is_empty() && !recipe.steps.is_empty() {
+            integration_lint = compile::add_integration_lint(&mut recipe, platform, b)?;
+            if let Some(lint) = &mut integration_lint {
+                lint.cwd = crate::unit::dir(package);
             }
         }
         let without = record["without"].as_str();
@@ -477,7 +486,7 @@ impl Lane {
         // merges of independent changes to the kit.
         let mut inputs = json!({"tree":tree,"left_out":left_out,"recipe":recipe_rev,
             "checks":judge.as_ref().map(|j| &j.identity),
-            "kit":self.git(&ws.src,&["ls-tree","HEAD","--","kit"])?});
+            "kit":kit.concat()});
         if let Some(lint) = &integration_lint {
             inputs["integration_lint"] = json!(lint);
         }
