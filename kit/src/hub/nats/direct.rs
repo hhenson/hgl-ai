@@ -157,16 +157,21 @@ struct Directory {
 
 impl Conn {
     async fn directory(&self, q: &Prefix<'_>, info: &str) -> Result<Directory> {
-        self.filtered_directory(&q.stream, &q.filter, info).await
+        self.filtered_directory(&q.stream, &q.filter, info)
+            .await?
+            .ok_or_else(incomplete)
     }
 
     pub(super) async fn subject_names(
         &self,
         stream: &str,
         filter: &str,
-    ) -> Result<BTreeSet<String>> {
+    ) -> Result<Option<BTreeSet<String>>> {
         let info = format!("{API_PREFIX}.STREAM.INFO.{stream}");
-        Ok(self.filtered_directory(stream, filter, &info).await?.names)
+        Ok(self
+            .filtered_directory(stream, filter, &info)
+            .await?
+            .map(|d| d.names))
     }
 
     async fn filtered_directory(
@@ -174,7 +179,7 @@ impl Conn {
         stream: &str,
         filter: &str,
         info: &str,
-    ) -> Result<Directory> {
+    ) -> Result<Option<Directory>> {
         let api = format!("STREAM.INFO.{stream}");
         let line = connects(self);
         let mut cut = None;
@@ -192,20 +197,20 @@ impl Conn {
                 .await?;
             let now = (page.created, page.state.last_seq, page.total);
             if line != connects(self) || cut.replace(now).is_some_and(|was| was != now) {
-                return Err(incomplete());
+                return Ok(None);
             }
             let before = names.len();
             names.extend(page.state.subjects.into_keys());
             if names.len() == page.total && page.state.last_seq != 0 {
-                return Ok(Directory {
+                return Ok(Some(Directory {
                     created: page.created,
                     line,
                     at: page.state.last_seq,
                     names,
-                });
+                }));
             }
             if names.len() <= before || names.len() > page.total {
-                return Err(incomplete());
+                return Ok(None);
             }
         }
     }

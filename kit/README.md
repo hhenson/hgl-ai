@@ -123,9 +123,11 @@ what the wake was published for, where a plain watch can still be behind it.
   after the read, in one life of the bucket: the same creation time, on the same connection.
   The hub gives a bucket that it restores a new creation time, and must stop for files that are
   put back in its store. Never swap those under a server that runs.
-- After reconnecting, a settled copy resumes at its last revision if the bucket has the
+- After reconnecting, a completed copy resumes at its last revision if the bucket has the
   same creation time, its tail has not moved back and that revision still has its timestamp.
-  Otherwise it fills again, as it does on detecting a purge. On the same connection a later
+  After a read with concurrent writes or gaps in stored history, it also checks the subject
+  list. It fills again if the pages disagree, a known key is gone or replay misses a listed key.
+  On the same connection a later
   revision or deletion marker for the same key can also replace a missing last revision.
 - Not seen: one revision taken out by hand with an older one of its key kept, where something
   else was written to the bucket during the call before or since. No unit may do it. The next
