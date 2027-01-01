@@ -122,22 +122,34 @@ impl Seen {
         } else if is_program(program, "cargo") {
             self.cargo = true;
         } else {
-            self.unknown(&without_versions(program, arguments), depth)?;
+            let packages = takes_packages(program, arguments);
+            self.unknown(&without_versions(arguments, packages), packages, depth)?;
         }
         Ok(())
     }
 
     /// The program can be a wrapper that the list does not have. A listed script in its
-    /// arguments counts, a whole Cargo or test command, and a shell with options. Another
-    /// single word is data. Nothing shows where its command starts or ends: a shell's name
+    /// arguments counts, a whole Cargo or test command, and a shell with options. The name
+    /// of a program that runs tests without arguments can be a command, as in `watch pytest`,
+    /// or data, so it is unreadable unless it is one of the `packages`. Nothing shows where its command starts or ends: a shell's name
     /// can be a value, as in `--entrypoint bash -e A=b`. So each word is looked at, also
     /// after the text of a shell.
-    fn unknown(&mut self, arguments: &[String], depth: usize) -> Result<(), Unreadable> {
+    fn unknown(
+        &mut self,
+        arguments: &[String],
+        mut packages: bool,
+        depth: usize,
+    ) -> Result<(), Unreadable> {
         self.quoted(arguments)?;
         self.found |= arguments.iter().any(|word| word.contains(FOUND));
+        let mut lone = false;
         for (at, word) in arguments.iter().enumerate() {
             let rest = &arguments[at + 1..];
             self.script |= is_script(word);
+            // Also as in `--entrypoint=pytest`.
+            let value = word.split_once('=').filter(|_| word.starts_with('-'));
+            lone |= !packages && is_lone(value.map_or(word, |(_, value)| value));
+            packages |= takes_packages(word, rest);
             let shell = rows("shell")
                 .filter_map(|row| row.split_once(' '))
                 .find(|(sort, name)| {
@@ -169,6 +181,10 @@ impl Seen {
                 let action = |row: &str| row.split(' ').next() == Some(&next);
                 self.cargo |= rows("cargo").any(action);
             }
+        }
+        // A test run that is certain is the better reason.
+        if lone && !self.tests {
+            return Err(Unreadable);
         }
         Ok(())
     }
@@ -339,7 +355,7 @@ impl Seen {
         let option = option.map(|at| first + at);
         let mut others = arguments.iter().enumerate();
         if others.any(|(at, word)| Some(at + 1) != option && can_split(word)) {
-            self.unknown(&scan, depth)?;
+            self.unknown(&scan, false, depth)?;
         }
         Ok(())
     }
@@ -709,13 +725,30 @@ fn program_name(word: &str) -> &str {
 }
 
 fn is_program(word: &str, program: &str) -> bool {
-    let is = |word: &str| folds(program_name(word)).eq(program.chars());
+    let is = |word: &str| {
+        let name = program_name(word);
+        folds(name).eq(program.chars()) || has_version(name, program)
+    };
     // `$CARGO` and `${CARGO:-cargo}` are Cargo.
     is(word)
         || word.contains('\\') && is(&unescaped(word))
         || program == "cargo"
             && word.starts_with('$')
             && word.to_ascii_lowercase().contains(program)
+}
+
+/// Whether the name is that of the program and a version, as in `python3.14` or `python3-dbg`.
+fn has_version(name: &str, program: &str) -> bool {
+    let (Some(start), Some(version)) = (name.get(..program.len()), name.get(program.len()..))
+    else {
+        return false;
+    };
+    version.starts_with(|c: char| c.is_ascii_digit())
+        && start.eq_ignore_ascii_case(program)
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        && in_set("versions", program)
 }
 
 /// Whether the program is Cargo or can run tests.
@@ -749,17 +782,24 @@ fn is_data(program: &str, arguments: &[String]) -> bool {
     })
 }
 
-/// The arguments with a plain word for each version of a package, where a `packages` row has
-/// the command. Each word keeps its place, so no two others become neighbours.
-/// Another program can give `pytest>7` to a shell.
-fn without_versions(program: &str, arguments: &[String]) -> Vec<String> {
-    let plain: Vec<_> = arguments.iter().map(|word| unescaped(word)).collect();
-    let packages = rows("packages").any(|row| {
-        let mut row = row.split(' ');
-        let named = row.next().is_some_and(|name| is_program(program, name));
-        let action: Vec<_> = row.collect();
-        named && after_action(program, &plain, &action, Sight::Certain).is_some()
-    });
+/// Whether a `packages` row has the command.
+fn takes_packages(program: &str, arguments: &[String]) -> bool {
+    let mut rows = rows("packages")
+        .map(|row| row.split(' '))
+        .filter_map(|mut row| {
+            let named = row.next().is_some_and(|name| is_program(program, name));
+            named.then(|| row.collect::<Vec<_>>())
+        });
+    rows.any(|action| {
+        let plain: Vec<_> = arguments.iter().map(|word| unescaped(word)).collect();
+        after_action(program, &plain, &action, Sight::Certain).is_some()
+    })
+}
+
+/// The arguments with a plain word for each version, where they are `packages`. Each word
+/// keeps its place, so no two others become neighbours. Another program can give `pytest>7`
+/// to a shell.
+fn without_versions(arguments: &[String], packages: bool) -> Vec<String> {
     let is_version = |word: &str| {
         word.starts_with(|c: char| c.is_ascii_alphanumeric())
             && word.contains(['<', '>', '='])
@@ -850,17 +890,17 @@ fn runs_tests(program: &str, arguments: &[String], expanded: bool) -> bool {
             let (Some(flag), Some(name)) = (row.next(), row.next()) else {
                 return false;
             };
-            // An expansion can be the `--` too.
-            let mut options = arguments
-                .iter()
+            // An expansion can be the `--` too. The value of an option is no flag, as in
+            // `go test -run -c`.
+            let mut options = targets(name, &arguments)
                 .take_while(|word| *word != "--" && !(expanded && is_expanded(word)));
             is_program(program, name)
                 && after_action(program, &arguments, &row.collect::<Vec<_>>(), sight).is_some()
-                && !options.any(|word| word == flag)
+                && (flag == "-" || !options.any(|word| word == flag))
         })
 }
 
-/// The arguments that are no value of an option. After `--` each one is a target.
+/// The arguments that are no value of an option. After `--` each one is an operand.
 fn targets<'a>(program: &str, arguments: &'a [String]) -> impl Iterator<Item = &'a String> {
     let values = options_of("values", program);
     let (mut value, mut options) = (false, true);

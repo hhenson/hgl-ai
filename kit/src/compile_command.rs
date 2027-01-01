@@ -21,7 +21,8 @@ use std::{collections::HashMap, sync::LazyLock};
 /// | `cargo ACTION KIND` | `cargo ACTION` with flags of `cargo-flags` alone. |
 /// | `script KIND PATH` | `sh PATH` in the unit's directory, its content pinned. |
 /// | `pin PATH UNIT SHA256` | Reviewed content of a script, for one unit or for `*`. |
-/// | `tests FLAG PROGRAM WORDS` | Runs tests, unless it has FLAG. `-` is no flag. |
+/// | `tests FLAG PROGRAM WORDS` | Runs tests, unless it has FLAG. With `-` it always does. A program without WORDS makes another command unreadable that has its name as an argument. |
+/// | `versions PROGRAMS` | Their names can go on with a version, as in `python3.14`. |
 /// | `target PROGRAM WORD` | Runs tests where any argument is WORD. |
 /// | `keywords WORDS` | Shell words before a command. |
 /// | `shell SORT PROGRAM` | Runs a file, or a text in its arguments. An `alias` is refused. |
@@ -35,7 +36,7 @@ use std::{collections::HashMap, sync::LazyLock};
 /// | `stop PROGRAM OPTIONS` | Options after which the rest is a text or a file. |
 /// | `exec PROGRAM WORDS` | Runs the command from each of these words to `;`, or to `+` after `{}`. |
 /// | `launch PROGRAM WORDS` | Unreadable: it runs a program that the text does not show, such as that of a package. |
-/// | `packages PROGRAM WORDS` | Its arguments can be versions of packages, as in `pytest>=7,<8`. |
+/// | `packages PROGRAM WORDS` | Its arguments are packages, also with a version, as in `pytest>=7,<8`. |
 /// | `data PROGRAM WORDS` | Its arguments are never a command. |
 /// | `holds PROGRAM STARTS` | An argument with such a start can hold a command, so it makes the `data` row unreadable. A letter is a short option, also among others. |
 /// | `unclear PROGRAMS` | Unreadable, unless a `data` row has the command. |
@@ -43,7 +44,7 @@ use std::{collections::HashMap, sync::LazyLock};
 /// A `pin` is the SHA-256 of the file's exact bytes. Add the new one before the script
 /// changes, and remove the old one once no published base has it.
 pub const LIST: &str = "\
-rules 16
+rules 17
 command check cargo fmt --check
 command check cargo fmt --all -- --check
 command check cargo fmt --check && rustfmt --edition 2024 --check src/lib.rs
@@ -80,6 +81,15 @@ tests - python -m unittest
 tests - python -m pytest
 tests - python3 -m unittest
 tests - python3 -m pytest
+tests - pythonw -m unittest
+tests - pythonw -m pytest
+tests - py -m unittest
+tests - py -m pytest
+tests - pypy -m unittest
+tests - pypy -m pytest
+tests - coverage run -m unittest
+tests - coverage run -m pytest
+versions python pip pypy coverage
 tests - npm test
 tests - npm t
 tests - npm tst
@@ -188,11 +198,13 @@ values cargo --config -C -Z --color --explain
 flags cargo --locked --offline --frozen -v -vv --verbose -q --quiet -V --version -h --help --list
 values cross --config -C -Z --color --explain
 flags cross --locked --offline --frozen -v -vv --verbose -q --quiet -V --version -h --help --list
-values go -C
+values go -C -run --run -bench --bench -benchtime -count -covermode -coverpkg -coverprofile -cpu -exec --exec -fuzz -fuzztime -gcflags -ldflags -list --list -o -outputdir -p -parallel -shuffle -skip --skip -tags --tags -timeout --timeout -vet
 values python -W -X
 flags python -m -c -b -d -i -q -s -u -v -x -B -E -I -O -P -S
 values python3 -W -X
 flags python3 -m -c -b -d -i -q -s -u -v -x -B -E -I -O -P -S
+flags pip -q --quiet -v --verbose --disable-pip-version-check --isolated
+flags apt-get -y --yes -q -qq
 values npm -C --prefix -w --workspace --loglevel --registry --cache --userconfig --globalconfig --scope --omit --include --tag --otp --node-options
 flags npm -s --silent -q --quiet -d -g --global -y --yes -f --force --json -l --long --verbose --if-present --ignore-scripts --workspaces -ws --include-workspace-root --offline --prefer-offline --foreground-scripts
 values pnpm -C --dir -F --filter --loglevel --reporter
@@ -230,8 +242,18 @@ packages python -m pip install
 packages python3 -m pip install
 packages uv add
 packages uv pip install
+packages npm install
+packages npm i
+packages npm add
+packages pnpm install
+packages pnpm add
+packages yarn add
+packages brew install
+packages apt-get install
 data command -v
 data command -V
+data which
+data type
 data cmake -E echo
 data echo
 data printf

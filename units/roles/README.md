@@ -468,7 +468,7 @@ that head shows the record, so a send-back for missing evidence can be answered.
 It is as it was at the pass: a run that was replaced since is still in it.
 
 Beside that text the journal keeps the pass itself (`pass`, #8155): the head, the run,
-the build, its platform and the result as the Ready shows it. A Ready that a pass made
+the build, its unit and platform, and the result as the Ready shows it. A Ready that a pass made
 names the run and the build in `tested` (#7206). An override, a pin updater's Ready and
 one that a rule sent without a pass have no `tested`. Nothing is read from the text, so
 a journal from before the field has no pass.
@@ -477,7 +477,17 @@ A later Ready at that head goes out at once with its new words and that pass, an
 for no build (#8135). All checks of a Ready are made again. The newest `main` is not
 merged before it, as that would make another head. A Ready asks for a build as before at
 a new head, where `--platform` names one that the run was not on, and where a later Ready
-build of that head failed.
+build of that head failed. So it does where `--unit` names another unit than the run's, or
+the run's is not known (#8336): the builder then refuses a wrong one.
+
+A run or a build that was replaced since, by `fresh` or by the tester's fence, is no proof
+at the coordinator. So the role reads `doc.tester.run.<id>` and `doc.builder.build.<id>` of
+the kept pass, and of the work that they reuse, as the turn begins, before the round end of
+a Ready, and last before the Ready goes out (#8336). Where one is replaced the pass leaves
+the journal: a Ready then asks for a build, and one that waited with that pass goes to the
+model. Where a record cannot be read, the Ready waits as it does for the rules below. One
+that is gone says nothing. A turn without a bridge reads none. A build whose source was
+replaced for another ask alone counts at the coordinator and not here: that costs a build.
 
 The tester gives no row for a step that is not for the OS of its run. So the result of
 a Ready's tests ends with a line such as `Not run here: check-lists-pins, linux.`
@@ -806,7 +816,16 @@ routes no ask to a debugger or a test writer yet, so such an ask would wait for
 nobody. A worker that
 lacks only a log names it with `note send --kind blocked --build BUILD` or `--run RUN`: the
 log comes back in the turn through its relay, as untrusted text of at most 64 KiB, and no
-note is sent (#6412). The builder and the tester refuse one of another task. The text is
+note is sent (#6412). The builder and the tester refuse one of another task.
+
+An implementor or a reviewer that waits for something else names it with `note send --kind
+blocked --waits-for WHAT`, at most 8 times (#8336). WHAT is `REPO#N`, the ID of a thread with
+the owner, or `operator:TEXT`. They go out as `waits_for` of `evt.roles.blocked.v1`, and
+`units/coordinator/docs/waits.md` says when the worker is started again. The task itself is
+refused, and so is the option from any other role. A reviewer may send a blocked note with
+this option alone, in place of its receipt.
+
+The text of these instructions is
 in `skills/`, compiled into the program: no home is read or written, and
 v2's skill is not needed. Where the branch has changed one unit since
 `main`, or changes only the kit or contracts, the prompt gives a command

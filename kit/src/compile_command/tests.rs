@@ -65,8 +65,8 @@ fn each_row_can_be_read() {
             "holds" => {
                 words.len() >= 3 && rows("data").any(|row| row.split(' ').next() == Some(words[1]))
             }
-            "keywords" | "data" | "packages" | "launch" | "assigns" | "assigns-among"
-            | "unclear" => words.len() >= 2,
+            "keywords" | "data" | "versions" | "packages" | "launch" | "assigns"
+            | "assigns-among" | "unclear" => words.len() >= 2,
             _ => false,
         };
         assert!(good, "{row}");
@@ -327,6 +327,26 @@ const TEST_RUNS: &[&str] = &[
     "make -j 8 all test",
     "go test ./...",
     "ctest --output-on-failure",
+    "pytest --junitxml -",
+    "pytest -",
+    "python3 -m pytest --junitxml -",
+    "npm test -",
+    "ctest -O -",
+    "go test -run -c ./...",
+    "/usr/bin/python3.14 -m unittest",
+    "python3.11 -m pytest",
+    "python3.13t -Bm unittest",
+    "python2.7 -munittest",
+    "Python3.14.exe -m unittest",
+    "python3-dbg -m unittest",
+    "timeout 5 python3.14 -W error -m unittest",
+    "other-wrapper python3.14 -m unittest",
+    "watch 'python3.14 -m unittest'",
+    "py -3.14 -m unittest",
+    "pypy3.10 -m pytest",
+    "python3 -m coverage run -m unittest",
+    "watch cargo test",
+    "watch -x cargo test",
 ];
 
 /// These also build, so an unmarked step is no test step to leave out.
@@ -381,6 +401,16 @@ fn a_mark_classifies_what_the_list_does_not() {
         "echo 'then cargo test' && cargo build",
         "pip install pytest",
         "pip install bash zsh",
+        "pip -q install pytest",
+        "pip3.12 install 'pytest>=7'",
+        "python3.14 -m pip install 'pytest>=7' jest",
+        "other-wrapper pip install pytest",
+        "apt-get -y install mocha",
+        "which pytest",
+        "python3.14 gen.py",
+        "python3.14 -m venv test",
+        "watch -n 5 cargo build",
+        "go test -run x -c ./...",
         "other-wrapper lock sh -c 'cargo build'",
         "flock lock sh -c 'echo \"$@\"' _ bash -x",
         "flock lock sh -c 'echo \"$@\"' _ cargo test",
@@ -670,6 +700,20 @@ fn a_text_that_cannot_be_read_is_refused() {
         "cmd /C start pytest",
         "cmd /C \"car^go test\"",
         "npm --unknown value run-script test",
+        // The name can be a command of the program.
+        "watch pytest",
+        "watch -x pytest",
+        "watch -n 5 -- /usr/bin/pytest",
+        "watch PyTest.exe",
+        "watch py\\test",
+        "watch ctest --output-on-failure",
+        "watch -x python3.14 $args",
+        "other-wrapper pytest",
+        "other-wrapper --entrypoint=pytest image",
+        "make pytest",
+        "python3 /usr/bin/pytest",
+        "x=-exec; find . $x pytest \\;",
+        "python3.14 $args",
         "npm run --unknown value test",
         "pnpm $x pytest",
         "pnpm exec pytest",

@@ -114,6 +114,11 @@ judgement is due. `turn` sends it to its author at once. The coordinator reads i
 look. Like `lander.batch.REPO`, the owner and the operator may set it, and null removes
 that repository's override alone.
 
+Set `lander.figures.FIELD` to an integer within the limits of `doc.rules.v2`, such as
+`lander.figures.red_builds`, the key in the command that the lander prints for a held
+train. It applies to the whole service. The owner and the operator may set it, and null
+removes that figure alone. An unknown field is refused by name.
+
 The key of a `builder` figure is a host name (`build-1`, not `build_1`).
 Edits and reverts may not add or change another key. A stored one can be
 removed and blocks no other edit.

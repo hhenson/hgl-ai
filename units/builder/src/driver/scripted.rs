@@ -235,12 +235,8 @@ impl Build {
         Self { tmp, recipe, opts }
     }
 
-    fn run<const WIDTH: usize>(
-        &self,
-        exec: &impl Executor,
-        cancel: &Cancel,
-        mut progress: impl FnMut(&Summary),
-    ) -> Driven {
+    /// The place of this build, and what the builder says of it.
+    fn job(&self) -> (Workspace, Meta) {
         let path = self.tmp.path().display().to_string();
         let builder_job = matches!(self.opts.sdk_authority, super::SdkAuthority::Current);
         let ws = Workspace {
@@ -252,19 +248,35 @@ impl Build {
             base_sha: None,
             slot: false,
         };
-        drive_at_width::<WIDTH>(
-            exec,
-            &ws,
-            &self.recipe,
-            &Meta {
-                builder_job,
-                head: self.opts.gate.then(|| "a".repeat(40)),
-                ..Default::default()
-            },
-            &self.opts,
-            cancel,
-            &mut progress,
-        )
+        let meta = Meta {
+            builder_job,
+            head: self.opts.gate.then(|| "a".repeat(40)),
+            ..Default::default()
+        };
+        (ws, meta)
+    }
+
+    fn run<const WIDTH: usize>(
+        &self,
+        exec: &impl Executor,
+        cancel: &Cancel,
+        mut progress: impl FnMut(&Summary),
+    ) -> Driven {
+        let (ws, meta) = self.job();
+        let (recipe, opts) = (&self.recipe, &self.opts);
+        drive_at_width::<WIDTH>(exec, &ws, recipe, &meta, opts, cancel, &mut progress)
+    }
+
+    /// Up to `pack`, with what waits for it.
+    fn run_for_pack(
+        &self,
+        exec: &impl Executor,
+        ws: &Workspace,
+        meta: &Meta,
+    ) -> (Driven, super::Candidates) {
+        let (recipe, opts) = (&self.recipe, &self.opts);
+        let cancel = Cancel::default();
+        super::drive_for_pack(exec, ws, recipe, meta, opts, None, &cancel, &mut |_| {})
     }
 }
 
@@ -825,22 +837,8 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
             url: Some(deferred_lane.path().display().to_string()),
             active: true,
         });
-        let path = b.tmp.path().display().to_string();
         let cache = b.tmp.path().join("ccache");
-        let ws = Workspace {
-            src: path.clone(),
-            build: path.clone(),
-            job: Some(path.clone()),
-            tmp: path,
-            clone: None,
-            base_sha: None,
-            slot: false,
-        };
-        let meta = Meta {
-            builder_job: true,
-            head: Some("a".repeat(40)),
-            ..Default::default()
-        };
+        let (ws, meta) = b.job();
         let stats_body = clean_stats.clone();
         let ex = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
             if step.name != "post-check" {
@@ -852,18 +850,9 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
             pass()
         });
         let cancel = Cancel::default();
-        let (driven, pending) = super::drive_for_pack(
-            &ex,
-            &ws,
-            &b.recipe,
-            &meta,
-            &b.opts,
-            None,
-            &cancel,
-            &mut |_| {},
-        );
+        let (driven, pending) = b.run_for_pack(&ex, &ws, &meta);
         assert_eq!(driven.summary.status, BuildStatus::Pass);
-        let pending = pending.expect("deferred candidate");
+        let pending = pending.cxx.expect("deferred candidate");
         // Not indexed before packing finishes.
         assert!(cache.exists());
         assert!(
@@ -900,6 +889,30 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
     crate::exec::CxxStore::new(lane.path(), "demo", 0)
         .select(&history_after)
         .unwrap();
+}
+
+/// hgl-ai#8279: a Ready whose steps are all left out saved a folder that it had not built.
+#[test]
+fn only_a_build_that_runs_a_step_has_a_rust_candidate() {
+    for runs in [true, false] {
+        let mut b = Build::new(&[("check", &[])]);
+        b.opts.gate = true;
+        b.opts.sdk_authority = super::SdkAuthority::Current;
+        b.opts.cxx_origin = Some(super::CxxOrigin {
+            url: None,
+            active: true,
+        });
+        b.opts.rust_seed = Some(std::sync::Arc::new(crate::exec::RustSeed::idle()));
+        if !runs {
+            b.opts.left_out.insert("check".into());
+        }
+        let (ws, meta) = b.job();
+        let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+        let (driven, pending) = b.run_for_pack(&ex, &ws, &meta);
+        assert_eq!(driven.summary.status, BuildStatus::Pass);
+        assert!(driven.summary.tree.is_some());
+        assert_eq!(pending.rust.is_some(), runs);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -2548,6 +2561,27 @@ fn an_sdk_installation_shows_its_wait_until_it_starts_or_ends() {
             StepStatus::Pass
         };
         assert_eq!(statuses(&result.summary), [end]);
+    }
+}
+
+/// hgl-ai#8244: the recipe of a repository can switch it off for all steps.
+#[test]
+fn the_trial_of_incremental_compiling_is_above_the_recipe() {
+    for on in [false, true] {
+        let mut build = Build::new(&[("compile", &[])]);
+        build.opts.incremental = on;
+        let off = ("CARGO_INCREMENTAL".to_owned(), "0".to_owned());
+        build.recipe.env.extend([off]);
+        let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            let set: Vec<_> = (step.env.iter())
+                .filter(|(k, _)| k == "CARGO_INCREMENTAL")
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(set, [if on { "1" } else { "0" }]);
+            pass()
+        });
+        let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+        assert_eq!(summary.status, BuildStatus::Pass);
     }
 }
 

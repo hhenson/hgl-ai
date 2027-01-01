@@ -13,7 +13,9 @@ A forge without the receiver of #2962 gets no gate and no push. What can stall, 
 
 ## Service
 
-One loop for each repository of the landing settings, beside the kit's service:
+Each repository has its own Tokio task. Up to `figures.repository_rounds`
+rounds run together. Waiting for news uses no place. When EVT is replaced,
+the service cancels and joins the tasks before returning.
 
 1. **Ask.** `req.lander.land` names repository, PR, head and task. It is saved
    under the repository's lease before the reply. A repeat changes nothing.
@@ -183,14 +185,17 @@ written index nodes. An uncertain write keeps the nodes the head may name.
 also limits startup index checks when the writer keeps replacing the root.
 After either limit the standby can serve. Health reads the last committed
 snapshot during recovery and warns under `writer_decisions` until the marker
-and recovered facts are saved together. The EVT watch and each new landing
-view retry the upgrade.
+and recovered facts are saved together. The EVT watch retries the upgrade.
 New landings wait for the marker.
 
 To upgrade an existing head while the service runs, use
 `hgl-ai-lander upgrade-decisions --host-file FILE` with the lander's credentials.
 It uses the same bounded recovery and exits with an error if still pending.
 Running it again on a marked head leaves the head unchanged.
+
+One writer publishes a snapshot of the head and recent facts. Readers share
+page and index caches and release the cache locks before hub reads. The
+writer retires old index paths after their readers finish.
 
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
 at its EVT place before the event is acknowledged. No fact is

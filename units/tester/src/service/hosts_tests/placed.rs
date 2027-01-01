@@ -1148,3 +1148,49 @@ async fn fresh_queues_the_successor_when_the_write_lands_after_readback() {
         "queued"
     );
 }
+
+/// `override end` reached the run in a roll, and then the whole host went away.
+#[tokio::test(start_paused = true)]
+async fn an_ended_ready_asks_for_no_rebuild_when_its_host_goes_away() {
+    for during in [false, true] {
+        let mut two = Two::new();
+        let (a, peer) = two.tester("host-a", mac(), &[("host-b", mac())]);
+        let (b, owner) = two.tester("host-b", mac(), &[("host-a", mac())]);
+        let (m, id) = placed(&two).await;
+        peer.jobs.handle(a.as_ref(), &m).await.unwrap();
+        let begun = |r: &mut Value| {
+            r["status"] = "running".into();
+            Ok(true)
+        };
+        let row = amend(b.as_ref(), &id, begun).await.unwrap().value;
+        let end = owner.jobs.cancel_beside(b.as_ref(), &row);
+        let name = key(&id);
+        let expire = || two.p.clock.advance(chrono::Duration::seconds(300));
+        if during {
+            expire();
+            // The fence has read the run, and its write comes after the end.
+            let gate = two.p.hub.gate(&format!("put:{name}"));
+            let (fence, ()) = tokio::join!(peer.jobs.rescue_one(a.as_ref(), &name), async {
+                gate.reached().await;
+                end.await.unwrap();
+                gate.open();
+            });
+            fence.unwrap();
+            assert_eq!(
+                get(a.as_ref(), &id).await.unwrap().value["status"],
+                "running"
+            );
+        } else {
+            end.await.unwrap();
+        }
+        expire();
+        peer.jobs.rescue_one(a.as_ref(), &name).await.unwrap();
+        let row = get(a.as_ref(), &id).await.unwrap().value;
+        assert_eq!(row["status"], "not-run", "{row}");
+        assert_eq!(row["not_run_cause"], "ended");
+        assert!(row["ready_rebuild"].is_null());
+        assert_eq!(row["published"], true);
+        let asked = format!("doc.tester.end.{id}");
+        assert!(a.doc_get(&asked).await.unwrap().is_none());
+    }
+}

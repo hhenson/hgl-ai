@@ -36,13 +36,13 @@ use crate::clock::{Clock, ScriptedClock, Time, whole_second_up};
 use crate::hub::held::{HeldCopy, Source};
 use crate::hub::nats::{ACK_WAIT, bucket, check_doc, check_under};
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
-    Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
-    Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
-    check_durable, check_event_filters, check_inbox_filters, check_limit, check_message_stream,
-    check_name, check_reader, control_inbox_filters, covers, event_step, expiring_control_filters,
-    expiring_note_filters, first_after, gap_before, is_host, is_seat, is_token, matches,
-    needs_host, reply_kind, stream_and_subject, unit_of,
+    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, EventsFence,
+    ExpectedTail, HOST_PREFIX, Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox,
+    NoteTarget, Place, ReplyTarget, Result, Revision, Revisions, Seat, SendReceipt, StreamState,
+    binding, bucket_made_again, check_durable, check_event_filters, check_inbox_filters,
+    check_limit, check_message_stream, check_name, check_reader, control_inbox_filters, covers,
+    event_step, expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host,
+    is_seat, is_token, matches, needs_host, reply_kind, stream_and_subject, unit_of,
 };
 use crate::testing::layout::DUPLICATE_WINDOW;
 use crate::way::is_late;
@@ -441,6 +441,21 @@ impl State {
     fn known(&self, key: &(&'static str, String), now: Time) -> Option<(Place, u64)> {
         let (place, order, at) = self.once.get(key)?;
         (now < *at + DUPLICATE_WINDOW).then(|| (place.clone(), *order))
+    }
+
+    /// By the sequence and the id alone, as JetStream has it: it does not compare when the
+    /// stream was made.
+    fn ends_at(&self, expected: &ExpectedTail) -> bool {
+        let seq = self.places.get(EVENTS).copied().unwrap_or_default();
+        let last = || {
+            let mut held = self.messages.iter().rev();
+            held.find(|m| m.place.stream == EVENTS && m.place.seq == seq)
+        };
+        seq == expected.seq
+            && expected
+                .id
+                .as_ref()
+                .is_none_or(|id| last().is_some_and(|m| m.decode().is_ok_and(|m| m.env.id == *id)))
     }
 
     /// Of an event or a note.
@@ -1585,7 +1600,7 @@ impl MemoryClient {
         subject: &str,
         stream: &'static str,
         msg: &mut Message,
-        expected_events_tail: Option<u64>,
+        expected_events_tail: Option<ExpectedTail>,
     ) -> Result<SendReceipt> {
         let id = msg.env.id.clone();
         // What it stores is what a reader reads: an envelope that `envelope.v1` refuses is
@@ -1662,11 +1677,11 @@ impl MemoryClient {
                 },
                 None => {
                     if let Some(expected) = expected_events_tail
-                        && state.places.get(EVENTS).copied().unwrap_or_default() != expected
+                        && !state.ends_at(&expected)
                     {
                         return Err(HubError::Conflict {
                             key: subject.to_owned(),
-                            expected,
+                            expected: expected.seq,
                         });
                     }
                     let stored =
@@ -1698,6 +1713,19 @@ impl MemoryClient {
         }
         self.hub.take_cut(&subject)?;
         self.put_once(&subject, NOTES, &mut msg, None)
+    }
+
+    /// Store an event that [`Hub::publish`] takes, or the marker of a fence.
+    async fn put_event(&self, mut event: Draft) -> Result<SendReceipt> {
+        let subject = event.kind.clone();
+        if !self.hub.lock().may_write(&self.identity, &subject) {
+            return Err(State::denied(&self.identity, &subject));
+        }
+        self.hub.take_cut(&subject)?;
+        let expected = event.expected_events_tail.take();
+        let mut msg = self.message(event);
+        self.hub.pass(&format!("publish:{subject}")).await;
+        self.put_once(&subject, EVENTS, &mut msg, expected)
     }
 
     fn message(&self, draft: Draft) -> Message {
@@ -2062,16 +2090,8 @@ impl Hub for MemoryClient {
     }
 
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
-        check_name("evt", &event.kind)?;
-        let subject = event.kind.clone();
-        if !self.hub.lock().may_write(&self.identity, &subject) {
-            return Err(State::denied(&self.identity, &subject));
-        }
-        self.hub.take_cut(&subject)?;
-        let expected = event.expected_events_tail;
-        let mut msg = self.message(event);
-        self.hub.pass(&format!("publish:{subject}")).await;
-        self.put_once(&subject, EVENTS, &mut msg, expected)
+        event.check_event()?;
+        self.put_event(event).await
     }
 
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
@@ -2390,6 +2410,15 @@ impl Hub for MemoryClient {
     async fn events_tail(&self) -> Result<Place> {
         let seq = self.hub.lock().places.get(EVENTS).copied();
         Ok(Place::new(EVENTS, seq.unwrap_or_default()))
+    }
+
+    async fn events_fence(&self, marker: Draft) -> Result<EventsFence> {
+        let marker = marker.into_marker()?;
+        let kind = marker.kind.clone();
+        let before = self.stream_state(&kind).await?.created;
+        let sent = self.put_event(marker).await?;
+        let after = self.stream_state(&kind).await?.created;
+        EventsFence::at(kind, sent, before, after)
     }
 
     /// Where units are declared, a bucket that is of none of them and was never written
@@ -3658,6 +3687,72 @@ mod tests {
             (hub.events(&new), hub.progress_count(&new)),
             (vec![Ev::Ack], 1)
         );
+    }
+
+    /// hgl-ai#7651: a publish held while the stream is made again, gets the same events from
+    /// another sender and comes to the same sequence, and released once their ids are
+    /// forgotten. The sequence alone admits it as a second copy, and so would the id of a
+    /// last event that is sent again (`tail-1`). The fence refuses it.
+    #[tokio::test]
+    async fn a_fence_refuses_a_late_append_to_a_stream_made_again() {
+        let said = |id: &str| Draft::new("evt.feed.said", json!({})).id(id);
+        for fenced in [false, true] {
+            let (hub, clock) = MemoryHub::scripted();
+            let feed = hub.connect("feed");
+            let (late, seq) = if fenced {
+                feed.publish(said("tail-1")).await.unwrap();
+                let marker = Draft::new("evt.feed.fence", json!({}));
+                let fence = feed.events_fence(marker).await.unwrap();
+                (said("sent-1").expected_events_fence(&fence), fence.seq)
+            } else {
+                feed.publish(said("first-1")).await.unwrap();
+                let seq = feed.publish(said("tail-1")).await.unwrap().place.seq;
+                (said("sent-1").expected_events_tail(seq), seq)
+            };
+
+            let gate = hub.gate("publish:evt.feed.said");
+            let replace = async {
+                gate.reached().await;
+                hub.remake_stream(EVENTS);
+                feed.publish(said("sent-1")).await.unwrap();
+                let tail = feed.publish(said("tail-1")).await.unwrap().place;
+                assert_eq!(tail.seq, seq);
+                clock.advance(chrono::TimeDelta::from_std(DUPLICATE_WINDOW).unwrap());
+                gate.open();
+            };
+            let (late, ()) = tokio::join!(feed.publish(late), replace);
+            let end = feed.events_tail().await.unwrap().seq;
+            if fenced {
+                let refused = HubError::Conflict {
+                    key: "evt.feed.said".into(),
+                    expected: seq,
+                };
+                assert_eq!((late.unwrap_err(), end), (refused, seq));
+            } else {
+                assert_eq!((late.unwrap().duplicate, end), (false, seq + 1));
+            }
+        }
+    }
+
+    /// The marker is in one of the two streams, and it is not known in which.
+    #[tokio::test]
+    async fn a_stream_made_again_while_a_fence_is_taken_gives_none() {
+        let (hub, _) = MemoryHub::scripted();
+        let feed = hub.connect("feed");
+        let marker = || Draft::new("evt.feed.fence", json!({}));
+        let gate = hub.gate("publish:evt.feed.fence");
+        let replace = async {
+            gate.reached().await;
+            hub.remake_stream(EVENTS);
+            gate.open();
+        };
+        let (fence, ()) = tokio::join!(feed.events_fence(marker()), replace);
+        let refused = HubError::Conflict {
+            key: "evt.feed.fence".into(),
+            expected: 1,
+        };
+        assert_eq!(fence.unwrap_err(), refused);
+        assert_eq!(feed.events_fence(marker()).await.unwrap().seq, 2);
     }
 
     #[tokio::test]

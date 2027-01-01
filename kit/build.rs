@@ -1,6 +1,6 @@
 //! Lists the files that the kit's tests read, for the test programs alone: from a pack they
 //! refuse any others (`src/testing/data.rs`). And puts the contracts that a program reads
-//! as it runs, the schemas and each `hub.toml`, into it (`src/testing/built.rs`). Unit test
+//! as it runs, the schemas and each `hub.toml`, into it (`src/contract/built.rs`). Unit test
 //! binaries can also link the full fixture set through `src/testing/contract_fixtures.rs`.
 
 use std::fmt::Write as _;

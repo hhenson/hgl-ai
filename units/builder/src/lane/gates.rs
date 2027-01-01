@@ -113,6 +113,12 @@ impl Gates {
 pub(crate) struct Returned;
 
 impl Lane {
+    #[cfg(test)]
+    pub(crate) fn lends(&self) -> bool {
+        let gates = self.gates.0.lock().unwrap();
+        gates.values().any(|c| c.offer.is_some())
+    }
+
     /// Either the reader's release or the owner's result can finish first.
     pub(crate) fn returned_owner(&self, id: &str) -> Option<String> {
         self.returned
