@@ -876,6 +876,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
                 .iter()
                 .map(|app| crate::console::closed(&system, app, &s.user)),
         );
+        checks.extend(crate::sweep::checks(host));
         if let Some(command) = s.staged_command(host, crate::release::NAME) {
             checks.push(crate::release::command(&system, &apart, &command));
         }

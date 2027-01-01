@@ -17,13 +17,16 @@ use crate::{
     hub::{self, Keys, Missing},
     managed::Managed,
     rights::{self, Left, Record},
+    sweep,
 };
 
 pub const HUB: &str = "nats";
 const SERVICE: &str = "hgl-v3-nats.service";
 
 pub fn services() -> impl Iterator<Item = &'static str> {
-    std::iter::once(HUB).chain(hub::APPLICATIONS.iter().copied())
+    [HUB, sweep::ROLE]
+        .into_iter()
+        .chain(hub::APPLICATIONS.iter().copied())
 }
 
 pub struct Paths {
@@ -89,7 +92,7 @@ fn regular(path: &Path, uid: u32) -> Result<bool> {
     Ok(true)
 }
 
-// systemd --user owns startup. Only the hub is enabled by this installer.
+// systemd --user owns startup. Only the hub and its sweep are enabled by this installer.
 fn service(role: &str, server: &Path, monitor: std::net::SocketAddrV4) -> String {
     if role == HUB {
         unit_text(
@@ -101,9 +104,30 @@ fn service(role: &str, server: &Path, monitor: std::net::SocketAddrV4) -> String
                 server.display()
             ),
         )
+    } else if role == sweep::ROLE {
+        sweep_unit()
     } else {
         application(role)
     }
+}
+
+/// It starts and stops with the hub: a stop waits for the call under way, whose purges would
+/// else stay unanswered. The program is staged later than the first apply, and the service
+/// ends by itself once another version has its place, so it is started again after any end.
+fn sweep_unit() -> String {
+    let text = unit_text(
+        sweep::ROLE,
+        format!("After={SERVICE}\nPartOf={SERVICE}\n"),
+        "ExecStart=%h/.local/share/hgl-v3/bin/install install sweep\n".into(),
+    );
+    text.replace(
+        "Restart=on-failure\nRestartSec=10\n",
+        "Restart=always\nRestartSec=60\n",
+    )
+    .replace(
+        "WantedBy=default.target\n",
+        &format!("WantedBy=default.target {SERVICE}\n"),
+    )
 }
 
 /// Leave rules and deploy running until the last tick, whichever slot runs.
@@ -408,7 +432,7 @@ pub fn agents(managed: &Managed, root: &Path, conf: &str) -> Result<Vec<String>>
 
 type Names = std::collections::BTreeSet<String>;
 
-fn with_buckets(layout: &Layout) -> impl Iterator<Item = &String> {
+pub fn with_buckets(layout: &Layout) -> impl Iterator<Item = &String> {
     let units = layout.units.iter().filter(|u| u.identity.is_some());
     units.map(|u| &u.unit)
 }
@@ -454,6 +478,8 @@ struct Plan {
     journal: Option<String>,
     /// The record of rights here, and the one that goes with `conf`.
     rights: Option<(Option<String>, String)>,
+    /// The settings of the sweep here, and those that the profile puts in their place.
+    sweep: Option<(Option<String>, String)>,
 }
 
 /// What an instance is bound to for good, in the order of its record. Another address,
@@ -611,6 +637,9 @@ fn profile_with(
         remove_hosts: vec![],
         deploy_agents: agents(&managed, &root, &text)?,
         remove_deploy_agents: vec![],
+        sweep: Some(sweep::Settings::of(
+            managed.read(&root.join(sweep::FILE))?.as_deref(),
+        )?),
     };
     Ok((hub::checked_name(&text)?, profile))
 }
@@ -997,6 +1026,10 @@ impl Plan {
             managed.destination(&wants)?;
         }
         for role in services() {
+            // Only apply gives a hub the sweep, and its lack keeps no right back.
+            if takes && role == sweep::ROLE {
+                continue;
+            }
             let unit = paths.unit(role);
             let file = unit.file_name().unwrap();
             let link = wants.join(file);
@@ -1020,6 +1053,13 @@ impl Plan {
                 files.push((unit, wanted));
             }
         }
+        let old_sweep = managed.read(&root.join(sweep::FILE))?;
+        let sweep = match &p.sweep {
+            Some(wanted) if *wanted != sweep::Settings::of(old_sweep.as_deref())? => {
+                Some((old_sweep, toml::to_string(wanted)?))
+            }
+            _ => None,
+        };
         Ok(Self {
             initializing,
             occupied,
@@ -1037,6 +1077,7 @@ impl Plan {
             old,
             journal,
             rights: None,
+            sweep,
         })
     }
 
@@ -1184,6 +1225,9 @@ impl Plan {
         {
             managed.write(&root.join(rights::FILE), new, old.as_deref())?;
         }
+        if let Some((old, new)) = &self.sweep {
+            managed.write(&root.join(sweep::FILE), new, old.as_deref())?;
+        }
         if self.config_changed {
             let intent = self.intent(running)?;
             managed.write(&root.join("generation"), &intent, self.journal.as_deref())?;
@@ -1292,7 +1336,7 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
 
 fn lock(paths: &Paths) -> Result<crate::files::DirectoryLock> {
     let root = paths.managed.dir(&paths.root)?;
-    crate::files::DirectoryLock::acquire(root).context("another installer owns the hub")
+    crate::files::DirectoryLock::after_shared(root).context("another installer owns the hub")
 }
 
 /// `rights` is the record of rights that `layout` comes from, after the text of the one here.
@@ -1359,6 +1403,9 @@ async fn carry_out(
             "new identity {unit}: gets its own key and an empty bucket, existing keys and data stay"
         );
     }
+    if plan.sweep.is_some() {
+        report!("the sweep of deletion markers gets other settings, from its next bucket on");
+    }
     for intent in &plan.revoking {
         report!(
             "the deploy agent of {} loses its key, every other key stays",
@@ -1395,6 +1442,7 @@ async fn carry_out(
             && plan.dirs.is_empty()
             && !plan.config_changed
             && current
+            && plan.sweep.is_none()
             && plan.adding.is_empty();
         let why = plan.needs_a_stop(paths, before.as_deref(), &name);
         ensure!(
@@ -1424,6 +1472,7 @@ async fn carry_out(
                 && plan.dirs.is_empty()
                 && !plan.config_changed
                 && !plan.rights_changed()
+                && plan.sweep.is_none()
                 && current
                 && host
                     .control(&["is-enabled", SERVICE])
@@ -1475,6 +1524,7 @@ async fn carry_out(
                     && !plan.config_changed
                     && current
                     && !plan.initializing
+                    && plan.sweep.is_none()
                     && plan.adding.is_empty(),
                 "service drift"
             );
@@ -1609,6 +1659,11 @@ async fn carry_out(
             lock.sync_all()?;
         }
     }
+    if mode == Mode::Apply {
+        // Its program can still be missing, so nothing waits for it. It waits for our lock.
+        host.control(&["enable", sweep::SERVICE])?;
+        host.control(&["start", "--no-block", sweep::SERVICE])?;
+    }
     if mode == Mode::Switch {
         ensure!(
             per_host_workers(&layout),
@@ -1632,6 +1687,26 @@ async fn carry_out(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sweep_ends_with_the_hub_and_starts_again_after_any_end() {
+        let text = service(
+            sweep::ROLE,
+            Path::new("/unused"),
+            "127.0.0.1:1".parse().unwrap(),
+        );
+        for line in [
+            "After=hgl-v3-nats.service",
+            "PartOf=hgl-v3-nats.service",
+            "ExecStart=%h/.local/share/hgl-v3/bin/install install sweep",
+            "Restart=always",
+            "RestartSec=60",
+            "WantedBy=default.target hgl-v3-nats.service",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}: {text}");
+        }
+        assert_eq!(text.matches("Restart=").count(), 1);
+    }
 
     #[test]
     fn only_a_journal_that_ends_with_the_name_once_says_that_the_file_was_read() {
@@ -1690,6 +1765,7 @@ mod tests {
             remove_hosts: vec![],
             deploy_agents: vec![],
             remove_deploy_agents: vec![],
+            sweep: Some(Default::default()),
         };
         let binding = format!(
             "# hgl-v3 {} {} {} {} {} {} {} {}\n",

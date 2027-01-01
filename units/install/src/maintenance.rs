@@ -56,13 +56,14 @@ pub async fn manual(home: &Path, unit: &str) -> Result<()> {
     lock.finish().await
 }
 
-struct Pass<'a> {
+pub struct Pass<'a> {
     unit: &'a str,
     history: History,
-    cursor: Option<Cursor>,
+    /// None before a pass begins and once it has come to its end.
+    pub cursor: Option<Cursor>,
 }
 
-fn passes<'a>(units: &[&'a str]) -> Result<Vec<Pass<'a>>> {
+pub fn passes<'a>(units: &[&'a str]) -> Result<Vec<Pass<'a>>> {
     ensure!(
         !units.is_empty(),
         "name the units with coordinated replacement"
@@ -88,7 +89,7 @@ fn passes<'a>(units: &[&'a str]) -> Result<Vec<Pass<'a>>> {
 }
 
 impl Pass<'_> {
-    async fn page(&mut self, js: &Context, limit: NonZeroUsize) -> Result<u64> {
+    pub async fn page(&mut self, js: &Context, limit: NonZeroUsize) -> Result<u64> {
         let lock = BucketMaintenance::acquire(js, self.unit).await?;
         let history = if matches!(self.history, History::Evidence) {
             History::Evidence

@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub(super) fn directory(path: &Path, create: bool) -> Result<File> {
     if create {
@@ -100,6 +101,28 @@ impl DirectoryLock {
     pub fn acquire(file: File) -> Result<Self> {
         file.try_lock()?;
         Ok(Self(file))
+    }
+
+    /// As [`acquire`](Self::acquire), but let those that share it finish first: the sweep has
+    /// the hub's directory for one call at a time, all day long.
+    pub fn after_shared(file: File) -> Result<Self> {
+        const LIMIT: Duration = Duration::from_secs(30);
+        // Less than the sweep leaves between two calls.
+        const EVERY: Duration = Duration::from_millis(10);
+        let end = Instant::now() + LIMIT;
+        loop {
+            let busy = match file.try_lock() {
+                Ok(()) => return Ok(Self(file)),
+                Err(e) => e,
+            };
+            // Who has it alone is another installer.
+            if file.try_lock_shared().is_err() || Instant::now() >= end {
+                let _ = file.unlock();
+                return Err(busy.into());
+            }
+            file.unlock()?;
+            std::thread::sleep(EVERY);
+        }
     }
 
     /// Beside others that only read. [`DirectoryLock::acquire`] is refused meanwhile.
