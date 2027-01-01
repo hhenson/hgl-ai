@@ -243,61 +243,25 @@ fn outputs(test: &Step, env: &[(String, String)]) -> Vec<(String, String)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Makes {
     No,
-    /// Only if it makes several programs of one name, which the recipe does not tell.
-    Unproven,
     Maybe,
     /// The step names it.
     Surely,
 }
 
-/// A program that Cargo made, where the pack has it (`pack.rs`): `tests/NAME` with the test
-/// harness, else `bin/NAME`.
-struct Packed<'a> {
-    dir: &'a str,
-    name: &'a str,
-    /// Of `tests/NAME.KIND`, which is there beside another `tests/NAME`.
-    kind: &'a str,
-    /// It is not the first of its name.
-    more: bool,
+/// The directory and the target of a program that Cargo made, where the pack has the first
+/// of its name (`pack.rs`): `tests/NAME` with the test harness, else `bin/NAME`. Another one,
+/// as `tests/NAME.KIND` or below `variants/`, is there only if Cargo makes several of one
+/// name. No recipe tells that, so no step is known to make it.
+fn target(program: &str) -> Option<(&str, &str)> {
+    let (dir, name) = program.split_once('/')?;
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"_-".contains(&b);
+    let there = matches!(dir, "tests" | "bin") && !name.is_empty() && name.bytes().all(plain);
+    there.then_some((dir, name))
 }
 
-impl<'a> Packed<'a> {
-    fn of(program: &'a str) -> Option<Self> {
-        let (variant, path) = match program.strip_prefix("variants/") {
-            Some(rest) => {
-                let (index, path) = rest.split_once('/')?;
-                index.parse::<usize>().ok().filter(|index| *index > 0)?;
-                (true, path)
-            }
-            None => (false, program),
-        };
-        let (dir, file) = path.split_once('/')?;
-        let (name, kind) = file.split_once('.').unwrap_or((file, ""));
-        let there = match dir {
-            // The program of an integration test comes first, and a variant tells its kind.
-            "tests" => {
-                kind != "exe"
-                    && if variant {
-                        !kind.is_empty()
-                    } else {
-                        kind != "test"
-                    }
-            }
-            "bin" => !file.contains('.'),
-            _ => false,
-        };
-        there.then_some(Self {
-            dir,
-            name,
-            kind,
-            more: variant || !kind.is_empty(),
-        })
-    }
-}
-
-/// What a Cargo command, given as its words, puts of `program` in the pack. That takes the
-/// programs that Cargo reports as JSON.
-fn cargo_makes(words: &[String], program: &Packed) -> Makes {
+/// What a Cargo command, given as its words, puts of the program `dir/name` in the pack.
+/// That takes the programs that Cargo reports as JSON.
+fn cargo_makes(words: &[String], (dir, name): (&str, &str)) -> Makes {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let words = match words.as_slice() {
         ["cd", _] => return Makes::No,
@@ -327,9 +291,6 @@ fn cargo_makes(words: &[String], program: &Packed) -> Makes {
         return Makes::No;
     }
     let has = |flags: &[&str]| words.iter().any(|word| flags.contains(word));
-    let Packed {
-        dir, name, kind, ..
-    } = *program;
     let [tests, bins, benches, examples] = ["--test", "--bin", "--bench", "--example"].map(values);
     let is = |names: &[&str]| names.iter().any(|pattern| wildcard(pattern, name));
     let chosen = !(tests.is_empty() && bins.is_empty() && benches.is_empty())
@@ -338,11 +299,11 @@ fn cargo_makes(words: &[String], program: &Packed) -> Makes {
         || has(&["--lib", "--bins", "--doc"]);
     let maybe = match dir {
         "tests" => {
-            if tests.contains(&name) && matches!(kind, "" | "test") {
+            if tests.contains(&name) {
                 return Makes::Surely;
             }
             has(&["--tests", "--all-targets", "--benches"])
-                || is(&tests) && matches!(kind, "" | "test")
+                || is(&tests)
                 || is(&benches)
                 || test && (!chosen || has(&["--lib", "--bins", "--examples"]))
                 || test && (is(&bins) || is(&examples))
@@ -405,20 +366,16 @@ fn makes(step: &Step, program: &str, platform: Platform) -> Makes {
     {
         return Makes::No;
     }
-    let Some(program) = Packed::of(program) else {
+    let Some(program) = target(program) else {
         return Makes::No;
     };
     let run = step.run_for(platform).unwrap_or_default().trim();
     let words = shlex::split(run).filter(|_| !run.contains(['\n', ';', '|']));
-    let makes = words.map_or(Makes::Maybe, |words| {
+    words.map_or(Makes::Maybe, |words| {
         let commands = words.split(|word| word == "&&");
-        let makes = commands.map(|words| cargo_makes(words, &program));
+        let makes = commands.map(|words| cargo_makes(words, program));
         makes.max().unwrap_or(Makes::No)
-    });
-    match program.more {
-        true => makes.min(Makes::Unproven),
-        false => makes,
-    }
+    })
 }
 
 impl Named {
@@ -532,26 +489,12 @@ impl Named {
         };
         // A list of steps without `manual` can be all of them, and so no choice.
         let chosen = |step: &&Step| self.steps.contains(&step.name);
-        let unclear = |makers: &[&Step]| {
-            let names: Vec<_> = makers.iter().map(|step| step.name.as_str()).collect();
-            invalid(format!(
-                "the test {test} runs {path}, and the recipe does not say which step makes it: \
-                 one of {}. Name that step too",
-                names.join(", ")
-            ))
-        };
         let mut makers = of(Makes::Surely);
         if unpacked {
             // The archive can hold the program, or data beside it.
             makers.retain(|step| !(site.omitted)(step) && (on_main(step) || self.runs(step, only)));
         } else if makers.is_empty() {
             makers = of(Makes::Maybe);
-            if makers.is_empty() {
-                makers = of(Makes::Unproven);
-                if !makers.is_empty() && !makers.iter().any(chosen) {
-                    return unclear(&makers);
-                }
-            }
         }
         if makers.is_empty() && !unpacked {
             return invalid(format!(
@@ -563,7 +506,12 @@ impl Named {
             if makers.iter().any(chosen) {
                 makers.retain(chosen);
             } else if makers.iter().any(|step| !self.runs(step, only)) {
-                return unclear(&makers);
+                let names: Vec<_> = makers.iter().map(|step| step.name.as_str()).collect();
+                return invalid(format!(
+                    "the test {test} runs {path}, and the recipe does not say which step makes \
+                     it: one of {}. Name that step too",
+                    names.join(", ")
+                ));
             }
         }
         Ok(makers)
@@ -975,18 +923,16 @@ artifacts = ["mac.txt"]
             ("test --no-run", "tests/unit", Makes::Maybe),
             ("test --test unit", "tests/unit", Makes::Surely),
             ("+nightly test --test=unit", "tests/unit", Makes::Surely),
-            (
-                "test --test unit",
-                "variants/1/tests/unit.test",
-                Makes::Unproven,
-            ),
-            ("test --test unit", "variants/0/tests/unit.test", Makes::No),
-            ("test --test unit", "variants/1/tests/unit", Makes::No),
+            ("test --test unit", "variants/1/tests/unit.test", Makes::No),
+            ("test --no-run", "variants/1/tests/unit.test", Makes::No),
+            ("test --no-run", "tests/subdir/unit", Makes::No),
+            ("test --no-run", "tests/a b", Makes::No),
+            ("test --no-run", "tests/", Makes::No),
             ("test --test unit", "tests/unit.test", Makes::No),
             ("test --test unit", "tests/unit.exe", Makes::No),
-            ("build --bins", "variants/1/bin/unit", Makes::Unproven),
+            ("build --bins", "variants/1/bin/unit", Makes::No),
             ("test --test unit", "tests/unit.lib", Makes::No),
-            ("test --lib", "tests/unit.lib", Makes::Unproven),
+            ("test --lib", "tests/unit.lib", Makes::No),
             ("build --test other", "tests/unit", Makes::No),
             ("build --test other", "bin/unit", Makes::Maybe),
             ("build --tests", "tests/unit", Makes::Maybe),
@@ -1005,23 +951,21 @@ artifacts = ["mac.txt"]
         let chain = "cd a && cargo fmt --check && cargo build --message-format json --test unit";
         assert_eq!(on(chain, "tests/unit"), Makes::Surely);
         assert_eq!(on("sh pack.sh", "tests/unit"), Makes::Maybe);
-        assert_eq!(
-            on("sh pack.sh", "variants/1/tests/unit.test"),
-            Makes::Unproven
-        );
+        assert_eq!(on("sh pack.sh", "variants/1/tests/unit.test"), Makes::No);
         assert_eq!(on("sh pack.sh", "helpers/unit"), Makes::No);
 
-        // The author can vouch for a variant.
-        let b = tested(&["t0"]);
-        let variant = tests(&["variants/1/tests/unit.test"]);
-        let why = choose(&b, Some(&variant)).unwrap_err();
-        assert!(
-            why.contains("one of cargo-tests. Name that step too"),
-            "{why}"
-        );
+        // The word of the author is no evidence of a second program of the name.
         let mut named = manual(&["cargo-tests"]);
-        named["test"] = b["test"].clone();
-        assert!(choose(&named, Some(&variant)).unwrap().0.is_empty());
+        named["test"] = tested(&["t0"])["test"].clone();
+        for run in ["variants/1/tests/unit.test", "tests/subdir/unit"] {
+            for b in [&named, &tested(&["t0"])] {
+                let why = choose(b, Some(&tests(&[run]))).unwrap_err();
+                assert!(
+                    why.contains(&format!("the test t0 runs {run}, and no step")),
+                    "{why}"
+                );
+            }
+        }
 
         let second = format!(
             "{BUILD}[[step]]\nname = 'other'\nparser = 'cargo'\n\
@@ -1062,6 +1006,11 @@ artifacts = ["mac.txt"]
             assert_eq!(windows(name).unwrap().0, ["pack"]);
             assert!(choose_in(&build, &tested(&[name]), Some(&plan)).is_err());
         }
+        let nested = build.replace("/out/unit'", "/tests/sub/a.b'");
+        let inner = tests(&["tests/sub/a.b"]);
+        let (added, ..) =
+            choose_on(Platform::Windows, &nested, &tested(&["t0"]), Some(&inner)).unwrap();
+        assert_eq!(added, ["pack"]);
         for name in ["tool", "t1"] {
             assert!(windows(name).unwrap().0.is_empty());
         }

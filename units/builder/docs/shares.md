@@ -58,8 +58,8 @@ Such a build also runs the steps that its tests need, whatever their `on`, if th
 It is refused before a step runs, and the reason names the test, the file and the step, where:
 
 - a step that `manual` names, or that has to be added, does not run on main. One that the change runs anyway can serve a test, unless `steps` leaves it out;
-- no step is known to make a file or a program, or its `artifacts` do not surely name it. That a command before it could write it is not known;
-- several steps could make a program and not all of them run, or it is another program of the same name, such as `variants/1/tests/unit.test`. Name its step in `steps` with `manual`: a list without that is no choice;
+- no step is known to make a file or a program, or its `artifacts` do not surely name it. That a command before it could write it is not known, nor that Cargo makes a second program of one name, such as `variants/1/tests/unit.test`;
+- several steps could make a program and not all of them run. Name one in `steps` with `manual`: a list without that is no choice;
 - the step is left out by a decision, or a named one is for another platform.
 
 A `needs` entry of another platform is none here, as in any build.
