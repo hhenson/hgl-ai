@@ -76,7 +76,10 @@ struct State {
     published: Option<String>,
     /// When the listing that measured the sizes of that event began.
     sizes: Option<String>,
+    /// What is wrong with the event or the listing for it.
     wrong: Option<String>,
+    /// And with the listing that only says who has the trees.
+    users: Option<String>,
 }
 
 /// For health.
@@ -104,21 +107,40 @@ impl Shown {
         state.wrong = wrong;
     }
 
+    fn users(&self, wrong: Option<String>) {
+        let mut state = self.0.lock().unwrap();
+        if let Some(why) = wrong
+            .as_ref()
+            .filter(|why| state.users.as_ref() != Some(why))
+        {
+            tracing::warn!("who has the trees of this host: {why}");
+        }
+        state.users = wrong;
+    }
+
     fn check(&self) -> Check {
         let state = self.0.lock().unwrap();
         let mut published = state.published.clone().unwrap_or("nothing yet".into());
         if let Some(sizes) = &state.sizes {
             published += &format!(", with the sizes of {sizes}");
         }
-        match &state.wrong {
-            None => Check::ok("host", format!("last published: {published}")),
-            Some(why) => Check::warn(
-                "host",
-                format!("{why}; last published: {published}"),
-                "run `hgl-ai tree list --local --no-size --json` as the bridge's user, and check \
-                 [tree] work_root in the host file",
-            ),
+        let users = state.users.as_ref().map(|why| {
+            let why = format!("who has the trees is not known: {why}");
+            (why, "hgl-ai tree list --local --no-size --json")
+        });
+        let sizes = state.wrong.as_ref();
+        let sizes = sizes.map(|why| (why.clone(), "hgl-ai tree list --local --json"));
+        let (mut wrong, commands): (Vec<_>, Vec<_>) = users.into_iter().chain(sizes).unzip();
+        wrong.push(format!("last published: {published}"));
+        let detail = wrong.join("; ");
+        if commands.is_empty() {
+            return Check::ok("host", detail);
         }
+        let commands = commands.join("` and `");
+        let fix = format!(
+            "run `{commands}` as the bridge's user, and check [tree] work_root in the host file"
+        );
+        Check::warn("host", detail, fix)
     }
 }
 
@@ -216,12 +238,15 @@ impl Reporter {
             self.work_root()?;
             self.list(&NO_SIZE).await
         };
-        let listed = self.timed(every, listed).await;
-        if self.waits() {
-            self.shown.set(None, listed.as_ref().err().cloned());
-        }
-        if let Ok(rows) = listed {
-            self.tell(&rows);
+        // The listing with the sizes can tell it meanwhile.
+        let wrong = |why| {
+            if self.waits() {
+                self.shown.users(Some(why));
+            }
+        };
+        match self.timed(every, listed, wrong).await {
+            Ok(rows) => self.tell(&rows),
+            Err(why) => wrong(why),
         }
     }
 
@@ -233,6 +258,7 @@ impl Reporter {
     fn tell(&self, rows: &[Value]) {
         if let Some(first) = self.first.lock().unwrap().take() {
             let _ = first.send(users(rows));
+            self.shown.users(None);
         }
     }
 
@@ -284,7 +310,8 @@ impl Reporter {
 
     async fn read(&self, every: chrono::Duration) -> Result<Report, String> {
         let read = self.bus.hub.clock().now();
-        let body = self.timed(every, self.look()).await?;
+        let wrong = |why| self.shown.wrong(why);
+        let body = self.timed(every, self.look(), wrong).await?;
         Ok(Report {
             id: new_id(),
             read,
@@ -293,7 +320,12 @@ impl Reporter {
     }
 
     /// Health says so of a listing that takes longer than the time between two.
-    async fn timed<T>(&self, every: chrono::Duration, listing: impl Future<Output = T>) -> T {
+    async fn timed<T>(
+        &self,
+        every: chrono::Duration,
+        listing: impl Future<Output = T>,
+        wrong: impl Fn(String),
+    ) -> T {
         let clock = self.bus.hub.clock();
         let began = clock.now();
         tokio::pin!(listing);
@@ -301,7 +333,7 @@ impl Reporter {
             biased;
             listed = &mut listing => listed,
             () = clock.until(began + every) => {
-                self.shown.wrong(format!("tree list runs since {}", utc_stamp(began)));
+                wrong(format!("tree list runs since {}", utc_stamp(began)));
                 listing.await
             }
         }

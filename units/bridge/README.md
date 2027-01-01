@@ -433,6 +433,12 @@ which walks no tree, and again at each beat of 30 s until a listing was good (#8
 The listing with the sizes starts after the first answer, and runs beside any retry. It
 takes minutes on a host with many trees.
 
+Even the quick listing waits for each place that another command of tree has. So until a
+listing has told, a turn that is to start has its own tree alone asked for: a `tree free`
+in the name of a turn that never was frees nothing, and its `in-use` names who is there.
+A turn there that runs no more is freed as one from the listing. Where tree does not say,
+the turn starts all the same.
+
 - `trees` is `hgl-ai tree list --local --json`, by the front on the PATH as `roles`
   calls it, without the paths and what the event has no field for.
 - `work_root_free_gb` is what a user who is not root can still fill, in whole
@@ -444,7 +450,7 @@ takes minutes on a host with many trees.
   listing until it is `host_every_s` old. One that the contract or the hub refuses
   waits for `host_every_s`.
 - A listing has no limit. Health's `host` warns once it takes longer than
-  `host_every_s`, and otherwise shows the last failure, when the hub last took
+  `host_every_s`, of each of the two listings by itself and with its command, and otherwise shows the last failure, when the hub last took
   an event, and when the listing that measured its sizes began.
 - Not stated: `memcap_gb`, `min_free_gb` (`doc.rules` has it), `bridge`
   (`evt.bridge.up`), power and accounts.

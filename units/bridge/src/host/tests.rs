@@ -485,3 +485,31 @@ async fn health_names_a_listing_without_sizes_that_does_not_end() {
     t.shows("ok", "nothing yet");
     assert!(!t.asked.is_empty(), "no listing with the sizes");
 }
+
+/// Each listing has a fault of its own, and the way to look at it.
+#[tokio::test(start_paused = true)]
+async fn a_good_answer_on_the_users_hides_no_listing_of_the_sizes_that_does_not_end() {
+    let mut t = T::of(true);
+    t.answer_quick(2, Value::Null).await;
+    let since = utc_stamp(t.p.clock.now());
+    let sizes = t.asked.try_recv().expect("the listing with the sizes");
+    // The second try, which takes longer than the first listing with the sizes may.
+    t.advance(30);
+    settle().await;
+    t.advance(570);
+    settle().await;
+    let both = [
+        "who has the trees is not known: tree list failed with exit 2".to_owned(),
+        format!("; tree list runs since {since}; last published: nothing yet"),
+        "`hgl-ai tree list --local --no-size --json` and `hgl-ai tree list --local --json`".into(),
+    ];
+    both.iter().for_each(|what| t.shows("warn", what));
+    t.answer_quick(0, unsized_listing()).await;
+    t.shows("warn", &format!("tree list runs since {since}"));
+    t.shows("warn", "run `hgl-ai tree list --local --json` as");
+    assert!(!t.room.check().line().contains("who has the trees"));
+    let result = listing();
+    let _ = sizes.send(Ok(Said { exit: 0, result }));
+    settle().await;
+    t.shows("ok", "last published");
+}
