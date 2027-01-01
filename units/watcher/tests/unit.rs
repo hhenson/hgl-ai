@@ -1916,6 +1916,7 @@ impl Pair {
             until: tokio::sync::watch::Sender::default(),
         });
         let mem = MemoryHub::new(waits.clone());
+        mem.unit("bridge", "bridge", true);
         let rules = mem
             .connect("rules")
             .doc_create(
@@ -3024,11 +3025,188 @@ fn state_example(path: &str) -> Value {
 }
 
 impl Pair {
+    async fn turn_limits(&self, limits: Value) {
+        let rules = self.mem.connect("rules");
+        let doc = rules.doc_get("doc.rules.rules").await.unwrap().unwrap();
+        rules
+            .doc_update(&doc.name, json!({"stall_limits": limits}), doc.revision)
+            .await
+            .unwrap();
+    }
+
+    async fn turn(
+        &self,
+        running: &mut hgl_ai_kit::Running,
+        event: &str,
+        host: &str,
+        number: u32,
+        version: u32,
+        limit: &str,
+    ) {
+        let mut body =
+            state_example("bridge/evt.bridge.turn.v3.examples/ok/ended.json")["body"].clone();
+        body["id"] = json!(format!("20261219T083000Z-{host}-impl-demo-12-1-{number}"));
+        body["host"] = json!(host);
+        body["ending"] = json!({"kind":"limit","limit":limit});
+        if version == 3 {
+            body["phase"] = json!("failed");
+            body["outcome"] = json!("failed");
+        }
+        if number == 3 {
+            body.as_object_mut().unwrap().remove("task");
+        } else if number == 5 {
+            body["task"]["issue"] = json!(15);
+        }
+        let draft = Draft::new("evt.bridge.turn", body).v(version).id(event);
+        self.mem
+            .connect("bridge.host-a")
+            .publish(draft)
+            .await
+            .unwrap();
+        handled(running, event).await;
+    }
+
     async fn checked_tick(&self, running: &mut hgl_ai_kit::Running, id: &str) -> Ledger {
         self.tick(id, "watch").await;
         handled(running, id).await;
         self.ledger().await
     }
+}
+
+#[tokio::test]
+async fn time_limits_cross_per_host_at_the_hub_time_and_rearm_between_ticks() {
+    let pair = Pair::new().await;
+    pair.turn_limits(json!({"turns_at_limit": 3, "turns_at_limit_period":"1m"}))
+        .await;
+    let mut running = pair.start().await;
+    pair.turn(&mut running, "a1", "host-a", 1, 2, "time").await;
+    running.stop().await.unwrap();
+    // Recreate the durable so the already acknowledged event is delivered again.
+    pair.mem.remove_reader("watcher", "watcher", "EVT");
+    let mut running = pair.start().await;
+    handled(&mut running, "a1").await;
+    pair.turn(&mut running, "b1", "host-b", 1, 3, "time").await;
+    pair.turn(&mut running, "memory", "host-a", 9, 3, "memory")
+        .await;
+    pair.turn(&mut running, "a2", "host-a", 2, 3, "time").await;
+    assert!(published(&pair.mem).is_empty());
+    pair.clock.advance(TimeDelta::minutes(1));
+    pair.turn(&mut running, "a3", "host-a", 3, 3, "time").await;
+    let events = published(&pair.mem);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].1,
+        json!({
+            "kind":"turns_at_limit", "host":"host-a", "turns":3,
+            "tasks":[{"repo":"demo","issue":12}],
+            "turn":"20261219T083000Z-host-a-impl-demo-12-1-3", "since":"20261220T120100Z",
+            "limit":{"name":"turns_at_limit","turns":3,"seconds":60}
+        })
+    );
+    let stored = pair
+        .mem
+        .stored()
+        .into_iter()
+        .find(|m| m.subject == "evt.watcher.stall")
+        .unwrap();
+    assert_eq!(stored.decode().unwrap().env.v, 6);
+    pair.checked_tick(&mut running, "tick").await;
+    pair.turn(&mut running, "a4", "host-a", 4, 2, "time").await;
+    assert_eq!(published(&pair.mem), events);
+    pair.clock.advance(TimeDelta::seconds(1));
+    pair.turn(&mut running, "b2", "host-b", 2, 2, "time").await;
+    pair.turn(&mut running, "b3", "host-b", 3, 3, "time").await;
+    assert_eq!(published(&pair.mem), events);
+    pair.turn(&mut running, "a5", "host-a", 5, 3, "time").await;
+    pair.turn(&mut running, "b4", "host-b", 4, 2, "time").await;
+    let events = published(&pair.mem);
+    assert_eq!(events.len(), 3);
+    assert_eq!(
+        events[1].1["turn"],
+        "20261219T083000Z-host-a-impl-demo-12-1-5"
+    );
+    assert_eq!(events[2].1["host"], "host-b");
+    assert_eq!(
+        events[1].1["tasks"],
+        json!([
+            {"repo":"demo","issue":12}, {"repo":"demo","issue":15}
+        ])
+    );
+    pair.clock.advance(TimeDelta::minutes(2));
+    for n in 1..=3 {
+        pair.turn(&mut running, &format!("again-{n}"), "host-a", n, 3, "time")
+            .await;
+    }
+    assert_eq!(published(&pair.mem), events);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn disabled_checks_record_ids_and_old_replays_stay_silent_after_restart() {
+    let pair = Pair::new().await;
+    let mut running = pair.start().await;
+    for (n, limits) in [
+        json!({"turns_at_limit":1}),
+        json!({"turns_at_limit_period":"1m"}),
+        json!({"turns_at_limit":1,"turns_at_limit_period":"0s"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        pair.turn_limits(limits).await;
+        pair.turn(
+            &mut running,
+            &format!("off-{n}"),
+            "host-a",
+            n as u32,
+            2,
+            "time",
+        )
+        .await;
+    }
+    assert!(published(&pair.mem).is_empty());
+    running.stop().await.unwrap();
+    pair.clock.advance(TimeDelta::hours(2));
+    pair.turn_limits(json!({"turns_at_limit":1,"turns_at_limit_period":"1m"}))
+        .await;
+    let mut running = pair.start().await;
+    for n in 0..3 {
+        pair.turn(&mut running, &format!("replay-{n}"), "host-a", n, 3, "time")
+            .await;
+    }
+    assert!(published(&pair.mem).is_empty());
+    pair.turn(&mut running, "new", "host-a", 4, 2, "time").await;
+    assert_eq!(pair.kinds(), ["turns_at_limit"]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_dropped_end_stays_on_record_through_the_period() {
+    let pair = Pair::new().await;
+    pair.turn_limits(json!({"turns_at_limit": 2.0, "turns_at_limit_period":"1m"}))
+        .await;
+    let mut running = pair.start().await;
+    pair.turn(&mut running, "first", "host-a", 1, 2, "time")
+        .await;
+    let first = pair
+        .mem
+        .stored()
+        .into_iter()
+        .find(|m| m.subject == "evt.bridge.turn")
+        .unwrap();
+    pair.mem.remove(&first.place);
+    pair.clock.advance(TimeDelta::minutes(1));
+    pair.turn(&mut running, "second", "host-a", 2, 3, "time")
+        .await;
+    assert_eq!(pair.kinds(), ["turns_at_limit"]);
+    pair.clock.advance(TimeDelta::seconds(1));
+    pair.turn(&mut running, "third", "host-a", 3, 3, "time")
+        .await;
+    assert_eq!(pair.kinds(), ["turns_at_limit", "turns_at_limit"]);
+    let (ledger, _) = ledger::load(&pair.mem.connect("watcher")).await.unwrap();
+    let ends = serde_json::to_value(ledger).unwrap();
+    assert_eq!(ends["ends"].as_object().unwrap().len(), 2);
+    running.stop().await.unwrap();
 }
 
 #[tokio::test]
