@@ -208,6 +208,27 @@ fn a_readers_tree_that_cannot_be_reset_is_made_again() {
     }
 }
 
+/// The reader has its tree, and asks again after a push replaced the commit.
+#[test]
+fn a_refused_request_leaves_what_the_reader_has_in_its_tree() {
+    let f = Fixture::new();
+    f.topic();
+    f.free(KEY, turn("impl"));
+    let read = dir(&f.ok(&["make"], review("review", &f.head)));
+    fs::write(read.join("src/scratch"), "mine").unwrap();
+    fs::write(read.join("src/topic"), "edited").unwrap();
+    f.rebase_topic();
+    f.err(&["make"], review("review", &f.head), "not-clean");
+    assert_eq!(f.head(&read), f.head);
+    assert!(read.join("user.json").is_file());
+    let text = |name: &str| fs::read_to_string(read.join("src").join(name)).unwrap();
+    assert_eq!(
+        (text("scratch"), text("topic")),
+        ("mine".into(), "edited".into())
+    );
+    assert_eq!(f.free(KEY, turn("review")), true);
+}
+
 /// The bridge asks for each turn that a stop may have cut, until one is named (claims.rs).
 #[test]
 fn a_free_by_another_turn_of_the_seat_names_the_reader() {

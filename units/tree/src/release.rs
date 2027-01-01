@@ -144,7 +144,7 @@ impl Trees {
             }
             Ok(None) => {
                 let mut why = format!("nobody has {key}");
-                if let Some(last) = p.last_release() {
+                if let Some(last) = p.last_release(at) {
                     let claim = match User::read(&last["user"]) {
                         Ok(user) => format!("the claim of {}", user.named()),
                         Err(_) => "a claim that could not be read".into(),
@@ -416,16 +416,24 @@ impl Place {
             && real_dir(dir).is_ok()
     }
 
-    /// The last release of this tree. It only explains, so one that cannot be read is
-    /// passed over.
-    fn last_release(&self) -> Option<Value> {
+    /// The release of this tree that ended the claim `at`, or else its last one. It only
+    /// explains, so one that cannot be read is passed over.
+    fn last_release(&self, at: &str) -> Option<Value> {
         let found = self.releases().ok()?;
-        let mut done = found.iter().rev().filter(|(_, pending)| !pending);
-        done.find_map(|(number, _)| {
-            let text = read_record(&self.release_path(*number, false)).ok()?;
-            let record: Value = serde_json::from_str(&text).ok()?;
-            self.is_recorded(&record).then_some(record)
-        })
+        let done = found.iter().rev().filter(|(_, pending)| !pending);
+        let mut last = None;
+        for (number, _) in done {
+            let text = read_record(&self.release_path(*number, false)).ok();
+            let record = text.and_then(|text| serde_json::from_str::<Value>(&text).ok());
+            let Some(record) = record.filter(|record| self.is_recorded(record)) else {
+                continue;
+            };
+            if record["at"] == at {
+                return Some(record);
+            }
+            last.get_or_insert(record);
+        }
+        last
     }
 }
 

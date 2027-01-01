@@ -168,6 +168,22 @@ mod integration {
         assert_eq!(f.read("2.json"), record);
         assert_eq!(read(), own);
 
+        // A later turn of the reviewer was released too: each retry tells of its own.
+        const LATER: &str = "20261219T123000Z-later";
+        let first = f.release(KEY, NEXT).unwrap();
+        let mut ask = ask.clone();
+        ask["user"]["turn"] = json!(LATER);
+        f.trees.take(&ask, false).unwrap();
+        assert_eq!(code(f.release(KEY, NEXT)).0, "in-use");
+        f.release(KEY, LATER).unwrap();
+        let (why, told) = code(f.release(KEY, NEXT));
+        assert_eq!(why, "not-held");
+        let when = first["released_at"].as_str().unwrap();
+        assert!(told.contains(NEXT) && told.contains(when), "{told}");
+        assert!(!told.contains(LATER), "{told}");
+        assert!(code(f.release(KEY, LATER)).1.contains(LATER));
+
+        assert_eq!(read(), own);
         std::fs::write(own.join("user.json"), "{").unwrap();
         let done = f.release(KEY, UNREADABLE).unwrap();
         assert_eq!(done["reader"], "demo-12-read-review");

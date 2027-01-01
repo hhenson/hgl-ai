@@ -358,7 +358,7 @@ impl Trees {
                     }
                 }
             } else {
-                self.checkout(p, task, &ask, reused)?
+                self.checkout(p, task, &ask, reused)?.0
             };
             result["file"] = json!(file);
             result["opening"] = p.keep_opening()?.into();
@@ -405,20 +405,13 @@ impl Trees {
                 let _guard = self.lock_clone(&own.repo)?;
                 self.verify_checkout(&own.dir, &own.repo).is_ok()
             };
-            if reused {
-                let ready = self.ready_submodules(own, false).and_then(|()| {
-                    let _guard = self.lock_clone(&own.repo)?;
-                    self.reset_scratch(&own.dir.join("src"))
-                });
-                match ready {
-                    // Its user can be at work in it.
-                    Err(why) if claimed => return Err(why),
-                    Err(why) => {
-                        tracing::warn!(dir = %own.dir.display(), "a reader's tree is made anew: {why}");
-                        reused = false;
-                    }
-                    Ok(()) => {}
+            if reused && let Err(why) = self.ready_submodules(own, false) {
+                // Its user can be at work in it.
+                if claimed {
+                    return Err(why);
                 }
+                tracing::warn!(dir = %own.dir.display(), "a reader's tree is made anew: {why}");
+                reused = false;
             }
             // What a stop or a fault left there is made anew: it is nobody's work.
             if !reused {
@@ -426,7 +419,7 @@ impl Trees {
                 self.remove_dir(&own.dir)?;
             }
         }
-        let file = self.checkout(own, task, ask, reused)?;
+        let (file, reused) = self.checkout(own, task, ask, reused)?;
         let mut result = json!({"key":own.key,"dir":own.dir,"reused":reused,"file":file,
             "opening":p.keep_opening()?});
         let saved = p.earlier_saved()?;
@@ -955,7 +948,14 @@ impl Trees {
         Ok(None)
     }
 
-    fn checkout(&self, p: &Place, task: &TaskKey, ask: &Ask, reused: bool) -> Result<TaskFile> {
+    /// The task's record, and whether the tree that stood there was used again.
+    fn checkout(
+        &self,
+        p: &Place,
+        task: &TaskKey,
+        ask: &Ask,
+        mut reused: bool,
+    ) -> Result<(TaskFile, bool)> {
         let _guard = self.lock_clone(&task.repo)?;
         let clone = self.ensure_clone(&task.repo)?;
         let (head, base) = if let Some(m) = &ask.merge {
@@ -1006,16 +1006,27 @@ impl Trees {
                 }
                 p.keep_head(&current)?;
                 self.fill_locked(p, Fill::Copy)?;
-                return Ok(f);
+                return Ok((f, true));
             }
             if p.scratch() {
                 self.verify_checkout(dir, &task.repo)?;
-                self.reset_scratch(&dir.join("src"))?;
-                self.vacating(&dir.join("src"), &[base, head], Fill::Gate, || Ok(()))?;
+                // The commit is proved by now: a refused `make` leaves what its user has there.
+                let src = dir.join("src");
+                let ready = self
+                    .reset_scratch(&src)
+                    .and_then(|()| self.vacating(&src, &[base, head], Fill::Gate, || Ok(())));
+                if let Err(why) = ready {
+                    if p.suffix != Some(crate::place::READ) || p.owner()?.is_some() {
+                        return Err(why);
+                    }
+                    tracing::warn!(dir = %dir.display(), "a reader's tree is made anew: {why}");
+                    self.remove_dir(dir)?;
+                    reused = false;
+                }
             } else {
                 self.safe_to_move(dir, &f, &tips)?;
             }
-            Some(f)
+            reused.then_some(f)
         } else {
             None
         };
@@ -1112,7 +1123,7 @@ impl Trees {
             // submodules in place, outside the cleanup of a failed prepare.
             self.checkout_is_clean(&dir.join("src"), head)?;
         }
-        Ok(file)
+        Ok((file, reused))
     }
 
     fn main_tree(&self, p: &Place, at: Option<&str>, reused: bool) -> Result<()> {
