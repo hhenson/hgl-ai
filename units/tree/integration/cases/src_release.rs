@@ -118,9 +118,82 @@ mod integration {
             assert_eq!(code(f.release(KEY, at)).0, "in-use");
         }
         let second = f.release(KEY, NEXT).unwrap();
+        // Nobody has it: the answer names the last release, whichever was asked for.
+        let (why, told) = code(f.release(KEY, LOST));
+        assert_eq!(why, "not-held");
+        let when = second["released_at"].as_str().unwrap();
+        assert!(told.contains(NEXT) && told.contains(when), "{told}");
+        assert!(!told.contains(LOST), "{told}");
         assert_eq!((f.read("1.json"), f.read("2.json")), (done, second));
         // The records hold no removal.
         std::fs::remove_file(tree.join("src/draft")).unwrap();
+        f.trees.remove_place(KEY, false).unwrap();
+    }
+
+    /// A reader has the key of the task's tree, and a claim of its own (hgl-ai#8146).
+    #[test]
+    fn a_readers_claim_is_released_without_the_writers() {
+        let f = Fixture::new();
+        let tree = f.make(LOST);
+        let head = f.git.run(&f.seed, ["rev-parse", "main"]).unwrap();
+        let mut user = turn(NEXT);
+        user["seat"]["role"] = json!("review");
+        let ask = json!({"task":{"repo":"demo","issue":12},"user":user,"at":head.trim()});
+        let read = || {
+            let made = f.trees.take(&ask, false).unwrap();
+            PathBuf::from(made["dir"].as_str().unwrap())
+        };
+        let own = read();
+        let done = f.release(KEY, NEXT).unwrap();
+        assert_eq!((&done["user"], &done["key"]), (&user, &json!(KEY)));
+        assert_eq!(done["reader"], "demo-12-read-review");
+        assert!(!own.join("user.json").exists() && tree.join("user.json").is_file());
+        // After a lost answer it tells of the reader's release, and not of the writer.
+        let (why, told) = code(f.release(KEY, NEXT));
+        assert_eq!(why, "not-held");
+        let when = done["released_at"].as_str().unwrap();
+        assert!(told.contains(NEXT) && told.contains(when), "{told}");
+        assert!(!told.contains(LOST), "{told}");
+
+        // A stop left the record of the next one pending. Only the reader's tree settles it.
+        assert_eq!(read(), own);
+        let mut record = of_user(KEY, NEXT, user.clone());
+        record["reader"] = json!("demo-12-read-review");
+        std::fs::write(f.record("2.pending"), record.to_string()).unwrap();
+        f.free(LOST);
+        assert!(f.record("2.pending").exists());
+        assert!(f.trees.remove_place(KEY, false).is_err());
+        assert!(!f.record("2.pending").exists() && own.join("user.json").is_file());
+
+        // One that ended the claim before it stopped is finished by the retry.
+        std::fs::write(f.record("2.pending"), record.to_string()).unwrap();
+        std::fs::remove_file(own.join("user.json")).unwrap();
+        let (why, told) = code(f.release(KEY, NEXT));
+        assert!(why == "not-held" && told.contains(NEXT), "{told}");
+        assert!(!f.record("2.pending").exists());
+        assert_eq!(f.read("2.json"), record);
+        assert_eq!(read(), own);
+
+        // A later turn of the reviewer was released too: a retry tells of its own, and of the last.
+        const LATER: &str = "20261219T123000Z-later";
+        let first = f.release(KEY, NEXT).unwrap();
+        let mut ask = ask.clone();
+        ask["user"]["turn"] = json!(LATER);
+        f.trees.take(&ask, false).unwrap();
+        assert_eq!(code(f.release(KEY, NEXT)).0, "in-use");
+        f.release(KEY, LATER).unwrap();
+        let (why, told) = code(f.release(KEY, NEXT));
+        assert_eq!(why, "not-held");
+        let when = first["released_at"].as_str().unwrap();
+        assert!(told.contains(NEXT) && told.contains(when), "{told}");
+        assert!(told.find(NEXT) < told.find(LATER), "{told}");
+        let (_, told) = code(f.release(KEY, LATER));
+        assert!(told.contains(LATER) && !told.contains(NEXT), "{told}");
+
+        assert_eq!(read(), own);
+        std::fs::write(own.join("user.json"), "{").unwrap();
+        let done = f.release(KEY, UNREADABLE).unwrap();
+        assert_eq!(done["reader"], "demo-12-read-review");
         f.trees.remove_place(KEY, false).unwrap();
     }
 

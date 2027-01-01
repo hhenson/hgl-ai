@@ -485,10 +485,20 @@ mod integration {
         let cmd = Cmd::new("sh")
             .args(["-c", script, "sh"])
             .args([&told, &ready].map(|path| path.to_str().unwrap()));
+        let mut told_us = false;
         let at_work = async {
-            event.read_u8().await.unwrap();
+            // test-sleeps: exception: a hang guard. The event is the condition.
+            let event = tokio::time::timeout(Duration::from_secs(60), event.read_u8());
+            told_us = matches!(event.await, Ok(Ok(_)));
         };
-        assert_eq!(run_until(&cmd, at_work).await.unwrap(), Output::expired());
+        // Also where the guard ends the wait: the runner then ends the shell, and its trap
+        // the child.
+        let output = run_until(&cmd, at_work).await.unwrap();
+        assert!(
+            told_us,
+            "the shell did not say that it is at work: {output:?}"
+        );
+        assert_eq!(output, Output::expired());
         assert_eq!(std::fs::read_to_string(told).unwrap(), "143\n");
     }
 

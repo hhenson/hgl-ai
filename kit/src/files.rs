@@ -7,7 +7,7 @@ use std::io::{self, ErrorKind, Read as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Error, Result};
 
@@ -19,6 +19,9 @@ fn other(s: &str) -> Error {
 /// `create` makes it where it is not there, but not its parents. Links among its parents are
 /// followed, so the caller has to trust the path that leads to it.
 pub fn directory(path: &Path, create: bool) -> Result<File> {
+    // Without the `/` or `/.` at its end, with which the system follows a link there, also
+    // under O_NOFOLLOW.
+    let path = &path.components().collect::<PathBuf>();
     // new-copy: exception: hgl-ai#8214 deletes install's copy.
     if create {
         match fs::DirBuilder::new().mode(0o700).create(path) {
@@ -197,6 +200,13 @@ mod tests {
             assert!(directory(&root.path().join(name), true).is_err(), "{name}");
             assert!(child_dir(&parent, name, true).is_err(), "{name}");
         }
+        // With these ends the system itself would follow the link.
+        for end in ["link/", "link//", "link/.", "link/./"] {
+            assert!(directory(&root.path().join(end), false).is_err(), "{end}");
+            assert!(directory(&root.path().join(end), true).is_err(), "{end}");
+        }
+        directory(&root.path().join("new/"), false).unwrap();
+        directory(&root.path().join("slash/"), true).unwrap();
         // What the link leads to is good until here.
         child_dir(&parent, "new", false).unwrap();
         mode(&path, 0o750);

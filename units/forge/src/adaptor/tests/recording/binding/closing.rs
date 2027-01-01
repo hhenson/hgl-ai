@@ -52,12 +52,21 @@ async fn ready_updates_the_generated_closing_block() {
         second.env.id = "closing-ready".into();
         second.body["text"] = json!(text);
         assert_eq!(apply(&ingress, &second).await, Handled::Done, "{text}");
-        let expected_body = format!("{expected}\n\n{rest}");
         let state = state.lock().unwrap();
+        let said = text.starts_with("Ready.\n\n") || text.starts_with("<!--");
+        let mut expected_body = format!("{expected}\n\n{rest}");
+        if said {
+            // The words have tests of their own. Here they stand right above the marker.
+            let body = state.pulls.last().unwrap()["body"].as_str().unwrap();
+            let (_, part) = body.split_once("<!-- forge-ready -->").unwrap();
+            let (part, _) = part.split_once("<!-- /forge-ready -->").unwrap();
+            let part = format!("<!-- forge-ready -->{part}<!-- /forge-ready -->\n\n");
+            expected_body = expected_body.replace("<!-- forge-task", &(part + "<!-- forge-task"));
+        }
         assert_eq!(state.pulls.last().unwrap()["body"], expected_body);
         assert_eq!(
             state.written.contains(&"PATCH pulls/40".into()),
-            expected != "Closes #12"
+            said || expected != "Closes #12"
         );
     }
 }
@@ -196,4 +205,166 @@ async fn an_edit_by_somebody_before_any_read_is_kept() {
     }
     // At least the first read, the one before the write and the one after it.
     assert!(nth > 3, "{nth}");
+}
+
+fn says(ingress: &Ingress, id: &str, words: &str) -> Message {
+    let mut ready = ready_note(ingress);
+    ready.env.id = id.into();
+    ready.body["text"] = json!(format!(
+        "[claude] Ready for task demo#12 at {HEAD}\n\n{words}"
+    ));
+    ready
+}
+
+fn part(words: &str) -> String {
+    format!("<!-- forge-ready -->\n{words}\n<!-- /forge-ready -->\n\n<!-- forge-task-")
+}
+
+fn description(state: &StdMutex<Forge>) -> String {
+    let state = state.lock().unwrap();
+    let pull = state.pulls.iter().find(|p| p["number"] == 40).unwrap();
+    pull["body"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_ready_at_the_same_head_replaces_only_the_authors_words() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    let first = says(&ingress, "first", "- #41 done.\n\nAlso settles #41");
+    assert_eq!(apply(&ingress, &first).await, Handled::Done);
+    let made = description(&state);
+    let words = part("- #41 done.");
+    let head = format!("Closes #12\nAlso settles #41\n\n{words}");
+    assert!(made.starts_with(&head), "{made}");
+    assert!(state.lock().unwrap().written.is_empty());
+
+    // Somebody writes around them, and changes the closing lines too.
+    let marker = &made[made.find("<!-- forge-task-").unwrap()..];
+    let around = |words: &str| {
+        let words = part(words);
+        let words = words.strip_suffix("<!-- forge-task-").unwrap();
+        format!("Closes #12, by hand\n\nAbove.\n\n{words}Between.\n\n{marker}\n\nBelow.")
+    };
+    state.lock().unwrap().pulls.last_mut().unwrap()["body"] = json!(around("- #41 done."));
+    for (id, words) in [
+        ("same", "- #41 done."),
+        ("second", "- #41 left out."),
+        ("none", ""),
+    ] {
+        let ready = says(&ingress, id, words);
+        assert_eq!(apply(&ingress, &ready).await, Handled::Done, "{id}");
+        let shown = match id {
+            "same" => "- #41 done.",
+            _ => "- #41 left out.",
+        };
+        assert_eq!(description(&state), around(shown), "{id}");
+        let writes = usize::from(id != "same");
+        assert_eq!(state.lock().unwrap().written.len(), writes, "{id}");
+    }
+    assert_eq!(state.lock().unwrap().posts, 1);
+    // The head has not moved, so no event says that it has.
+    let stored = bus.stored();
+    let mut events = stored.iter().map(|s| s.decode().unwrap());
+    assert!(!events.any(|m| m.body["kind"] == "pull-request-synchronized"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn words_whose_create_or_edit_has_no_answer_are_replaced_once_it_is_found() {
+    for lose_create in [true, false] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            lose_reply: lose_create,
+            ..Default::default()
+        }));
+        let ingress = start(&bus, &state);
+        let first = says(&ingress, "first", "One.");
+        let answer = apply(&ingress, &first).await;
+        assert_eq!(matches!(answer, Handled::Stuck(_)), lose_create);
+        if !lose_create {
+            state.lock().unwrap().write_answers = vec![None];
+        }
+        let second = says(&ingress, "second", "Two.");
+        let answer = apply(&ingress, &second).await;
+        assert_eq!(matches!(answer, Handled::Stuck(_)), !lose_create);
+        assert_eq!(apply(&ingress, &second).await, Handled::Done);
+        let body = description(&state);
+        let words = part("Two.");
+        assert!(
+            body.starts_with(&format!("Closes #12\n\n{words}")),
+            "{body}"
+        );
+        let state = state.lock().unwrap();
+        assert_eq!(state.posts, 1);
+        assert_eq!(state.written, ["PATCH pulls/40"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_description_without_the_marker_takes_no_words_and_holds_no_ready() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    assert_eq!(apply(&ingress, &ready_note(&ingress)).await, Handled::Done);
+    state.lock().unwrap().pulls.last_mut().unwrap()["body"] = json!("All new.");
+    let ready = says(&ingress, "words", "One.");
+    assert_eq!(apply(&ingress, &ready).await, Handled::Done);
+    assert_eq!(description(&state), "All new.");
+    assert!(state.lock().unwrap().written.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_somebody_wrote_beside_a_broken_part_stays() {
+    for broken in ["<!-- forge-ready -->\n", "<!-- /forge-ready -->\n"] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge::default()));
+        let ingress = start(&bus, &state);
+        let first = says(&ingress, "first", "One.");
+        assert_eq!(apply(&ingress, &first).await, Handled::Done);
+        let body = description(&state);
+        let (above, marker) = body.split_once("\n\n<!-- forge-task-").unwrap();
+        let above = format!("{above}\n").replace(broken, "") + "\nBy hand.\n\n";
+        state.lock().unwrap().pulls.last_mut().unwrap()["body"] =
+            json!(format!("{above}<!-- forge-task-{marker}"));
+        for (id, words) in [("second", "Two."), ("third", "Three."), ("last", "Four.")] {
+            let ready = says(&ingress, id, words);
+            assert_eq!(apply(&ingress, &ready).await, Handled::Done);
+            let expected = format!("{above}{}{marker}", part(words));
+            assert_eq!(description(&state), expected, "{broken}{id}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pin_updaters_ready_leaves_the_authors_words() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    let mut ready = says(&ingress, "pins", "Merge loss check\ncheck incomplete: one.");
+    let seat = json!(ready.env.seat_parts).to_string();
+    let seat = seat.replace("\"impl\"", "\"pin\"");
+    ready.env.seat_parts = serde_json::from_str(&seat).unwrap();
+    ready.env.role = Some("pin-updater".into());
+    let work = ready::slot_for_test(&ingress, &ready).await;
+    assert_eq!(work["worker"], "pin");
+    assert!(work.get("said").is_none(), "{work}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_description_stays_and_its_ready_goes_on() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    assert_eq!(apply(&ingress, &ready_note(&ingress)).await, Handled::Done);
+    let full = format!("{}\n\n{}", description(&state), "x".repeat(60_000));
+    state.lock().unwrap().pulls.last_mut().unwrap()["body"] = json!(full);
+    let ready = says(&ingress, "words", "One.");
+    assert_eq!(apply(&ingress, &ready).await, Handled::Done);
+    assert_eq!(description(&state), full);
+    assert!(state.lock().unwrap().written.is_empty());
+    // Its closing lines are written all the same.
+    let ready = says(&ingress, "closes", "One.\n\nAlso settles #41");
+    assert_eq!(apply(&ingress, &ready).await, Handled::Done);
+    let closes = full.replacen("Closes #12\n", "Closes #12\nAlso settles #41\n", 1);
+    assert_eq!(description(&state), closes);
 }
