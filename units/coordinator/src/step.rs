@@ -25,8 +25,8 @@ pub const USAGE: &str = "usage: hgl-ai coordinator override step REPO#N assign -
     | hgl-ai coordinator override pin-seat SEAT --account ACCOUNT --model MODEL --reason TEXT \
     [--thread ID] [--id ID] [--wait SECONDS] \
     | hgl-ai coordinator override release-seat SEAT --at REVISION --reason TEXT \
-    [--thread ID] [--id ID] [--wait SECONDS]; without --wait it is override_request_seconds of [coordinator.tuning], \
-    300 by default";
+    [--thread ID] [--id ID] [--wait SECONDS]; without --wait it is override_request_seconds of the \
+    live coordinator rules, else of [coordinator.tuning] in the host file, else 300";
 
 /// A step to ask for, and the seconds to wait for its answer, if `--wait` gave
 /// them.
@@ -264,7 +264,8 @@ fn with_options(
     })
 }
 
-/// Send the step and wait for its answer. The hub takes it from the
+/// Send the step and wait for its answer: as `--wait` says, else the live rules,
+/// else the host's figures. The hub takes it from the
 /// operator's identity alone.
 pub async fn send(hub: &dyn Hub, mut asked: Asked, tuning: &Tuning) -> Result<Done> {
     if let Some(task) = &asked.change {
@@ -284,9 +285,10 @@ pub async fn send(hub: &dyn Hub, mut asked: Asked, tuning: &Tuning) -> Result<Do
             "the task's pull request in state is not valid"
         );
     }
-    let wait = asked
-        .wait
-        .map_or(tuning.override_request_seconds as i64, i64::from);
+    let wait = match asked.wait {
+        Some(wait) => i64::from(wait),
+        None => tuning.for_command(hub).await.override_request_seconds as i64,
+    };
     let until = hub.clock().now() + chrono::Duration::seconds(wait);
     let mut reply = match hub.request(asked.request, until).await? {
         Answer::Reply(m) => m.body,

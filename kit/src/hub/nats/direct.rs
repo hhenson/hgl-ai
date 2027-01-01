@@ -591,18 +591,13 @@ mod tests {
                 .denials
                 .record(&format!("Permissions Violation for Publish to \"{info}\""))
         };
+        let q = Prefix::new("doc.state.row.").unwrap();
         deny();
-        assert_eq!(
-            hub.doc_keys("doc.state.row.").await.unwrap().len(),
-            LIMIT + 1
-        );
+        assert_eq!(hub.direct(&q, |name, _| Ok(name)).await.unwrap(), None);
         assert!(!hub.conn.denials.take(&info));
         assert!(hub.fallback.lock().unwrap().contains(&info));
         deny();
-        assert_eq!(
-            hub.doc_keys("doc.state.row.").await.unwrap().len(),
-            LIMIT + 1
-        );
+        assert_eq!(hub.direct(&q, |name, _| Ok(name)).await.unwrap(), None);
         // A second listing must never have attempted INFO.
         assert!(hub.conn.denials.take(&info));
         let q = Prefix::new("doc.state.none.").unwrap();
@@ -727,7 +722,10 @@ mod tests {
         assert_eq!(rows[0].value, Value::Null);
         assert_eq!(rows[1].value, json!(3));
         assert_eq!(rows.last().unwrap().value, json!(LIMIT));
-        assert_eq!(hub.doc_keys("doc.state.rows.102").await.unwrap().len(), 5);
+        assert_eq!(
+            hub.doc_list("doc.state.rows.102", 4).await.unwrap().len(),
+            5
+        );
 
         let large = json!("x".repeat(BYTES / 8));
         for i in 0..9 {
@@ -763,10 +761,6 @@ mod tests {
         );
 
         store.put("bad.x", "invalid".into()).await.unwrap();
-        assert_eq!(
-            hub.doc_keys("doc.state.bad.").await.unwrap(),
-            ["doc.state.bad.x"]
-        );
         assert!(matches!(
             hub.doc_list("doc.state.bad.", 4).await,
             Err(HubError::Invalid(_))
