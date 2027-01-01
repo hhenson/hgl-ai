@@ -2,6 +2,7 @@
 //! Only the link on the original build allocates a successor. A lost
 //! reply or a restart between the writes resumes that same obligation.
 use super::accepted::Other;
+use super::budget::{self, Budget};
 use super::routing::ready::{For, pinned};
 use super::*;
 
@@ -33,6 +34,15 @@ fn fence_of(r: &Value) -> Option<&str> {
     link["ready_run"]
         .as_str()
         .filter(|_| link["override"].is_null())
+}
+
+/// The run whose fence the linked pass `old` names, where there is one.
+pub(super) async fn fence(h: &dyn Hub, old: &Value) -> Result<Option<Value>> {
+    let Some(id) = fence_of(old) else {
+        return Ok(None);
+    };
+    let run = h.doc_get(&format!("{RUNS}{id}")).await?;
+    Ok(run.map(|d| d.value))
 }
 
 /// The rebuild that the link of the fenced pass `r` names.
@@ -135,6 +145,7 @@ fn matches_pass(run: &Value, old: &Value) -> Result<bool> {
         .iter()
         .all(|k| run[k].is_null())
         && same_plan(run, old)
+        && budget::is_sound(run, old)
         && [old, b].iter().all(|r| {
             r["test"]["steps"].is_null() && once(&r["test"]["times"]) && run["for"] == r["for"]
         })
@@ -227,6 +238,12 @@ fn best<'a>(rows: impl Iterator<Item = &'a Value>) -> Other {
     best
 }
 
+/// Whether the record `d` is still as it was read.
+async fn is_at(h: &dyn Hub, d: &Doc) -> Result<bool> {
+    let now = h.doc_get(&d.name).await?;
+    Ok(now.is_some_and(|now| now.revision == d.revision))
+}
+
 /// What a fence means for its pass now.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Fence {
@@ -251,16 +268,13 @@ impl Worker {
 
     /// Whether `next` is the rebuild of the linked pass `old`, by the link and by the fence.
     async fn proves(&self, h: &dyn Hub, old: &Value, next: &Value) -> Result<bool> {
-        let Some(fence) = fence_of(old) else {
+        let Some(run) = fence(h, old).await? else {
             return Ok(false);
         };
-        let Some(run) = h.doc_get(&format!("{RUNS}{fence}")).await? else {
-            return Ok(false);
-        };
-        let run = run.value;
         Ok(is_successor(next, old)?
-            && run["id"] == *fence
+            && run["id"] == old["replaced"]["ready_run"]
             && matches_pass(&run, old)?
+            && !Budget::of(&run)?.is_some_and(|b| b.refused_by_host_of(next))
             && self.first_start(h, &run).await?)
     }
 
@@ -298,7 +312,9 @@ impl Worker {
             }
             next = d.value;
         }
-        self.proves(h, &old, &next).await
+        // The retry can be elsewhere than the rebuild.
+        let budget = self.budget_for(h, r).await?;
+        Ok(!budget.is_some_and(|b| b.refused_by_host_of(r)) && self.proves(h, &old, &next).await?)
     }
 
     /// Whether each attempt before the fenced `run` was at the same start and gave no result.
@@ -420,7 +436,19 @@ impl Worker {
             Fence::Waits => return Ok(false),
             Fence::Over => return Ok(true),
         }
+        let budget = Budget::of(run)?;
         if old["replaced"]["ready_run"].is_null() {
+            if budget.is_some() {
+                if !self.bears_out(hub, run, old).await? {
+                    return Ok(true);
+                }
+                // The read took its time. The link is for the revision of the pass.
+                if !is_at(hub, &fence).await?
+                    || self.fenced_pass(hub, run, old).await? != Fence::Stands
+                {
+                    return Ok(false);
+                }
+            }
             let by = reserve(hub, old, run).await?;
             old["replaced"] = json!({"by":by,"ready_run":run["id"]});
             old.as_object_mut().unwrap().remove("freshening");
@@ -435,7 +463,10 @@ impl Worker {
         }
         let by = field(&old["replaced"], "by")?;
         if let Some(next) = ids::held_build(hub, by, &holder(old)).await? {
-            ensure!(is_successor(&next, old)?, "invalid Ready successor");
+            ensure!(
+                is_successor(&next, old)? && !budget.is_some_and(|b| b.refused_by_host_of(&next)),
+                UNPROVEN
+            );
             if next["host"] == self.lane.cfg.host
                 && next["status"] == "queued"
                 && self.takes_over(hub).await?
@@ -449,23 +480,26 @@ impl Worker {
         }
         let request = &old["asked"]["request"];
         let choice = self
-            .choose_ready(hub, request, &Value::Null, For::Recovery)
+            .choose_ready(hub, request, &Value::Null, For::Recovery, budget.as_ref())
             .await?;
         if choice["host"] != self.lane.cfg.host {
             return Ok(false);
         }
-        self.verify_ready(hub, &request["body"], &Value::Null, For::Recovery)
-            .await?;
+        self.verify_ready(
+            hub,
+            &request["body"],
+            &Value::Null,
+            For::Recovery,
+            budget.as_ref(),
+        )
+        .await?;
         // All of it again: the choice took its time.
         let current = get(hub, id).await?.value;
         if current["replaced"] != old["replaced"]
             || current["asked"] != old["asked"]
             || work(&current) != work(old)
             || self.fenced_pass(hub, run, &current).await? != Fence::Stands
-            || !hub
-                .doc_get(name)
-                .await?
-                .is_some_and(|r| r.revision == fence.revision)
+            || !is_at(hub, &fence).await?
         {
             return Ok(false);
         }
