@@ -151,6 +151,8 @@ struct Event<'a> {
     moved_comments: Vec<(u64, Task, Task)>,
     // Progress of a build that is in `Picture::ended_builds`.
     over: bool,
+    // `Picture::far`: the task that it changes is rendered later.
+    far: bool,
 }
 impl<'a> Event<'a> {
     fn new(m: &'a Message, at: String) -> Self {
@@ -168,6 +170,7 @@ impl<'a> Event<'a> {
             confirmed_ready: None,
             moved_comments: Vec::new(),
             over: false,
+            far: false,
         };
         if pipeline::is_result(event.kind) {
             event.request = requests::Request::read(&event);
@@ -1216,6 +1219,25 @@ impl Picture {
         if !e.admitted.is_empty() && self.fleet.current(e) {
             self.reserve_notes(e);
         }
+        self.publish_changes(changes)?;
+        Ok(true)
+    }
+    // A full read folds the events that are far from its end with no document of a
+    // task or a timeline: each has all before it, and only the last one counts.
+    async fn render(&mut self, reading: &Reading) -> Result<()> {
+        let due = self.work.iter().filter(|(_, work)| work.is_due());
+        let due: Vec<_> = due.map(|(t, _)| t.clone()).collect();
+        for (n, t) in due.iter().enumerate() {
+            reading.step("tasks rendered", n, due.len()).await;
+            let mut changes = BTreeMap::new();
+            if let Some(work) = self.work.get_mut(t) {
+                Arc::make_mut(work).render(t, &mut changes);
+            }
+            self.publish_changes(changes)?;
+        }
+        Ok(())
+    }
+    fn publish_changes(&mut self, changes: BTreeMap<String, Value>) -> Result<()> {
         for (key, doc) in changes {
             let kind = key.split('.').nth(2).context("invalid projection key")?;
             let version = if matches!(kind, "seat" | "thread") {
@@ -1232,7 +1254,7 @@ impl Picture {
             }
             self.publish(key, doc)
         }
-        Ok(true)
+        Ok(())
     }
     // After a live event, and once at the end of a replay.
     fn publish_summaries(&mut self, policy: Policy) -> Result<()> {
@@ -1623,10 +1645,15 @@ async fn replay(
         let mut rediscover = false;
         for (n, (at, msg, applied, _)) in history.iter_mut().enumerate() {
             reading.step("events folded", n, total).await;
-            picture.far = total - n > reading.policy.near;
+            let far = total - n > reading.policy.near;
+            if picture.far && !far {
+                picture.render(reading).await?;
+            }
+            picture.far = far;
             picture.entries += 1;
             if *applied {
                 let mut event = Event::new(msg, at.clone());
+                event.far = far;
                 if !picture.fold(hub, &mut event, reading).await? {
                     *applied = false;
                     rediscover |= event.pr().is_some() && event.task().is_some();
@@ -2469,4 +2496,47 @@ pub async fn start_with(
 fn start_error(e: anyhow::Error) -> HubError {
     e.downcast::<HubError>()
         .unwrap_or_else(|e| HubError::Invalid(e.to_string()))
+}
+
+#[tokio::test]
+async fn a_full_read_renders_a_task_once() {
+    let (bus, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let hub: Arc<dyn Hub> = Arc::new(bus.connect("state"));
+    bus.connect("rules")
+        .doc_create("doc.rules.rules", json!({"state":{"near":1}}))
+        .await
+        .unwrap();
+    let ctx = Ctx {
+        unit: "state".into(),
+        hub: hub.clone(),
+    };
+    let task = |issue| Task {
+        repo: "demo".into(),
+        issue,
+    };
+    let event = |seq: u64, issue: u64| {
+        let mut v: Value = serde_json::from_str(include_str!(
+            "../../../contracts/forge/evt.forge.issue.v1.examples/ok/opened.json"
+        ))
+        .unwrap();
+        v["env"]["id"] = json!(format!("event-{seq}"));
+        v["env"]["about"] = json!({"repo":"demo","issue":issue});
+        v["body"]["number"] = json!(issue);
+        let wire = serde_json::to_vec(&v).unwrap();
+        Message::decode(&wire, Place::new(EVENTS, seq)).unwrap()
+    };
+    let renders = async |p: &Projector| {
+        let slot = p.0.slot.lock().await;
+        slot.as_ref().unwrap().work[&task(1)].renders
+    };
+    let live = Projector::default();
+    for seq in 1..=20 {
+        assert_eq!(live.handle(&ctx, &event(seq, 1)).await, Handled::Done);
+    }
+    // The last event is near the end, and of another task.
+    assert_eq!(live.handle(&ctx, &event(21, 2)).await, Handled::Done);
+    assert_eq!(renders(&live).await, 20);
+    let whole = Projector::saving_as("another", 1_000);
+    whole.load(hub.as_ref()).await.unwrap();
+    assert_eq!(renders(&whole).await, 1);
 }
