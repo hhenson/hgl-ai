@@ -1,8 +1,5 @@
 use super::*;
-use crate::receiver::train::{
-    plan::tests::{KEPT_BUILD, KEPT_TESTS, kept, kept_rev},
-    scope::RepositoryGate,
-};
+use crate::receiver::train::plan::tests::{KEPT_BUILD, KEPT_TESTS, kept, kept_rev};
 
 fn example(repository: bool) -> Example {
     let mut e = Example::gate();
@@ -135,6 +132,7 @@ async fn cited_with_recipes(e: &Example, base: &str, candidate: &str) -> Result<
     let gate = RepositoryGate {
         platforms: ["linux-x86_64".to_string()].into(),
         recipes_changed: false,
+        one_run: false,
         root,
     };
     let proof = Proof::new(
@@ -321,4 +319,12 @@ async fn a_kept_restatement_cannot_supply_the_pack_index_for_its_maker() {
         );
         assert!(cited(&e).await.is_err());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_scoped_repository_group_cannot_use_a_kept_build() {
+    let e = example(true);
+    check(&e).await.unwrap();
+    let err = e.group_of_one().await.unwrap_err().to_string();
+    assert_eq!(err, "missing kept gate events");
 }

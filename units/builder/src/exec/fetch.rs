@@ -733,7 +733,7 @@ fn stage_of(src: &Path) -> Result<Stage, String> {
 /// [`run`], [`prepare_shared`] and the source staging name them: `fetch-cargo`, `fetch-cargo-N`,
 /// `fetch-npm-N` (each also with `-offline`), `fetch-cargo-repair`, `fetch-cargo-skipped`,
 /// `fetch-prepare`, and
-/// a source's `fetch-download-NAME` and `fetch-extract-NAME`, then `.log` (hgl-ai#611:
+/// a source's `fetch-download-NAME`, `fetch-list-NAME` and `fetch-extract-NAME`, then `.log` (hgl-ai#611:
 /// `build log` reads them).
 pub(crate) fn is_fetch_log(name: &str) -> bool {
     if let Some(pair) = name
@@ -755,6 +755,7 @@ pub(crate) fn is_fetch_log(name: &str) -> bool {
     }
     if let Some(source) = stem
         .strip_prefix("download-")
+        .or_else(|| stem.strip_prefix("list-"))
         .or_else(|| stem.strip_prefix("extract-"))
     {
         return !source.is_empty()

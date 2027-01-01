@@ -18,7 +18,9 @@ and the next one makes it good.
   stated before the first step. It is absent where there is none. Until the
   recipe is known the limit uses passes across recipes, or 15 minutes without
   history. `phase` and `progress_at` track preparation and step transitions
-  through cleanup. After a minute `build status` shows `no progress for N min`.
+  through cleanup. While a build prepares, `phase` names the part, as in
+  `prepare: checkout`, `prepare: 12 members of the group` and `prepare: plan`.
+  After a minute `build status` shows `no progress for N min`.
   Host beats and repeated admission readings do not count as progress.
 - **Ended:** `total_steps` counts all rows, those left out too, as the lander
   and deploy check. A build that a restart stopped states no total, and its

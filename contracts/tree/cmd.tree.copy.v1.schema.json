@@ -226,7 +226,7 @@
         "purpose",
         "user"
       ],
-      "description": "v2 Create::Review, the variant a copy is; `user`, `purpose` and `from_build` are added. The reviewer's copy is gone (#2445): a reviewer takes its turn in the task's one tree."
+      "description": "v2 Create::Review, the variant a copy is; `user`, `purpose` and `from_build` are added. The reviewer's copy is gone (#2445): a reviewer takes its turn in the task's one tree or, added by hgl-ai#8146, in a tree of its own that make gives (cmd.tree.make `at`)."
     },
     "exit": {
       "type": "integer",

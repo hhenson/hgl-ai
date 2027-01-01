@@ -36,6 +36,7 @@ use crate::way::{
 };
 
 pub(crate) mod alive;
+mod bucket;
 mod open_files;
 mod ready;
 #[cfg(any(windows, test))]
@@ -44,6 +45,7 @@ mod stopping;
 
 pub(crate) use ready::omit_socket;
 pub use ready::{take_socket, tell_ready};
+pub use stopping::asked;
 
 /// Deploy builds supply the full commit. Cargo tracks this input without consulting Git.
 pub const BUILD_COMMIT: Option<&str> = {
@@ -227,6 +229,8 @@ pub struct Status {
     /// The ids of deliveries returned for retry. A reply can be deferred by
     /// [`Unit::answer_or_later`], and an override can wait for its claim or way.
     pub deferred: Vec<String>,
+    /// How many reads of the bucket's size for `health` have ended, answered or failed.
+    pub bucket_reads: u64,
 }
 
 impl Status {
@@ -443,6 +447,7 @@ impl Service {
         let now = clock.now();
         let file = self.host_file.clone();
         let stop_for = stopping::StopFor::new(file.clone());
+        let bucket = bucket::Bucket::new(&self.unit, hub.clone(), file.clone(), status.clone());
         let ready = self.notify.map(|to| ready::Ready::new(to, file, now));
         let not_ready = ready.as_ref().map(|r| r.trouble.clone());
         let beats = alive::start(&self.unit, &up, hub, self.host_file, trouble.clone());
@@ -472,6 +477,7 @@ impl Service {
             former: former.clone(),
             stop_for: stop_for.clone(),
             open_files,
+            bucket: Arc::new(std::sync::Mutex::new(bucket)),
         };
         let task = tokio::spawn(async move {
             // A dropped sender is no stop.
@@ -662,7 +668,7 @@ impl Running {
     /// [`stop_in_time_unless`](Self::stop_in_time_unless). It may call this once the service
     /// has ended ([`wait`](Self::wait)): the signal then stays as the program has it.
     pub async fn join(self) -> Result<()> {
-        self.join_or(stopping::asked()).await
+        self.join_or(asked()).await
     }
 
     async fn join_or(mut self, asked: impl Future<Output = ()>) -> Result<()> {
@@ -823,6 +829,8 @@ struct Runner<U> {
     former: Former,
     stop_for: stopping::StopFor,
     open_files: open_files::OpenFiles,
+    /// A reader has it too and asks for none.
+    bucket: Arc<std::sync::Mutex<bucket::Bucket>>,
 }
 
 /// The service manager is still to be told that the unit is ready.
@@ -1085,6 +1093,7 @@ impl<U: Unit> Runner<U> {
                 former: self.former.clone(),
                 stop_for: self.stop_for.clone(),
                 open_files: self.open_files.clone(),
+                bucket: self.bucket.clone(),
             };
             if let Some(hub) = d.instance.take() {
                 reader.ctx.hub = hub;
@@ -1870,6 +1879,9 @@ impl<U: Unit> Runner<U> {
         checks.extend(self.not_ready.as_ref().and_then(ready::Trouble::check));
         checks.extend(self.stop_for.check());
         checks.extend(self.open_files.check());
+        let mut bucket = (self.bucket.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        checks.push(bucket.check());
+        drop(bucket);
         checks
     }
 
@@ -2937,6 +2949,10 @@ impl Hub for Fence {
 
     async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
         self.hub.doc_list(prefix, reads).await
+    }
+
+    async fn doc_rows<'a>(&'a self, prefix: &str, reads: usize) -> Result<crate::DocRows<'a>> {
+        self.hub.doc_rows(prefix, reads).await
     }
 }
 

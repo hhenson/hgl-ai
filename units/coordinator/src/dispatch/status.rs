@@ -22,6 +22,7 @@ pub(super) struct Status {
     key: (String, u64),
     at: At,
     denial: bool,
+    retier: bool,
 }
 
 impl Status {
@@ -35,6 +36,7 @@ impl Status {
             at: a.at(),
             denial: !matches!(review, Review::Holds | Review::Unjudged)
                 || *signoff == Signoff::Missing,
+            retier: a.minimum_tier == Some(3),
         })
     }
 }
@@ -49,13 +51,13 @@ impl Handling<'_> {
         row: Option<&Row>,
         write: &routing::MainWrite,
     ) -> Result<bool> {
-        if row.is_some_and(|r| r.refusals.later_status(status.key.1, status.at)) {
+        if !status.retier && row.is_some_and(|r| r.refusals.later_status(status.key.1, status.at)) {
             return Ok(false);
         }
         let trigger = status.at.seq;
         let task = row.map(|r| &r.task);
         let ahead = self.tuning.get().history_reads;
-        let denial = status.denial;
+        let act_now = status.denial || status.retier;
         let later = self
             .kept
             .statuses
@@ -63,9 +65,9 @@ impl Handling<'_> {
             .await
             .later(hub, status, task, ahead)
             .await?;
-        // A later check can stop before judging the review or signoff.
-        // Act on a denial for this task even then, without a repository pass.
-        if later && !denial {
+        // A later check can stop before judging the tier, review or signoff.
+        // Act on this task's new requirements even then.
+        if later && !act_now {
             return Ok(false);
         }
         if !later && write.reviews_due() {

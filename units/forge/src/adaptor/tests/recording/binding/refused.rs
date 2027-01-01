@@ -30,18 +30,25 @@ async fn a_stop_between_the_event_and_the_settlement_gives_one_event() {
     const SAVED: &str = "doc.forge.refused.first";
     // Each write of a refusal that can fail, and none. The last to fail leaves an
     // event of which nothing here says that the hub has it.
-    for (name, after, stored) in [(SAVED, 0, 0), (EVENT, 0, 0), (SAVED, 1, 1), ("none", 0, 1)] {
+    for (cut, stored) in [
+        (Some((SAVED, 0)), 0),
+        (Some((EVENT, 0)), 0),
+        (Some((SAVED, 1)), 1),
+        (None, 1),
+    ] {
         let (bus, _) = MemoryHub::scripted();
         let state = unlabelled();
         let ingress = start(&bus, &state);
         let msg = ready(&ingress, "first", 12, BRANCH, "host-a");
-        bus.cut(name, after);
+        if let Some((name, after)) = cut {
+            bus.cut(name, after);
+        }
         let outcome = ready::handle(&ingress, ingress.hub.as_ref(), &msg).await;
-        let case = format!("{name} {after}: {outcome:?}");
+        let case = format!("{cut:?}: {outcome:?}");
         // The Ready is tried again until the hub has taken all of it.
         assert_eq!(
             matches!(outcome, Handled::Stuck(_)),
-            name != "none",
+            cut.is_some(),
             "{case}"
         );
         assert_eq!(events(&bus).len(), stored, "{case}");
