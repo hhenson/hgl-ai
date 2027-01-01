@@ -41,6 +41,21 @@ pub struct Main {
     pub met: Mutex<Vec<Fault>>,
 }
 
+/// The check that `script` runs with the program of the build, where it does nothing else:
+/// one plain command, to which the comparison can add its options.
+fn guard(script: &str) -> Option<&str> {
+    let args = script
+        .trim()
+        .strip_prefix("\"$")?
+        .strip_prefix(CHECKS_ENV)?
+        .strip_prefix("\" ")?;
+    let plain = |c: char| c.is_ascii_alphanumeric() || " ._/=-".contains(c);
+    if !args.chars().all(plain) {
+        return None;
+    }
+    args.split_ascii_whitespace().next()
+}
+
 /// What a finding is known by. Its line and the commit move while the fault stays.
 pub(crate) fn key(finding: &Value) -> String {
     let parts = ["rule", "file", "message"].map(|k| &finding[k]);
@@ -145,11 +160,14 @@ impl StepContext<'_> {
         exit: Option<i32>,
         cancel: &Cancel,
     ) -> Compared {
-        // Main has no change that `checks-change` could judge.
+        let reserved = crate::lane::reserved_check(step);
+        let guard = guard(&spec.script);
+        // Main has no change that `change` could judge.
         let Some(main) = self.opts.main.as_ref().filter(|_| {
             exit == Some(FOUND)
-                && crate::lane::reserved_check(step)
+                && (reserved || guard.is_some())
                 && step.name != "checks-change"
+                && guard != Some("change")
                 && !cancel.is_cancelled()
                 && !spec.time.is_zero()
         }) else {
@@ -157,7 +175,7 @@ impl StepContext<'_> {
         };
         let mut both = spec.clone();
         both.name.push_str("@main");
-        both.script = main.script(&spec.script);
+        both.script = main.script(spec.script.trim());
         let log = self.opts.log_dir.join(format!("{}.log", both.name));
         let run = self.exec.run_step(self.ws, &both, &log, cancel);
         if run.unreachable {
@@ -176,8 +194,16 @@ impl StepContext<'_> {
             return Compared::Fails;
         };
         tracing::warn!(step = %step.name, %why, "a check finds a fault of main");
-        let step = step.name.clone();
-        main.met.lock().unwrap().push(Fault { step, findings });
+        // The built-in check of the same build tells what a step of the recipe repeats.
+        let repeats = !reserved
+            && guard.is_some_and(|check| {
+                let name = format!("checks-{check}");
+                self.recipe.steps.iter().any(|s| s.name == name)
+            });
+        if !repeats {
+            let step = step.name.clone();
+            main.met.lock().unwrap().push(Fault { step, findings });
+        }
         Compared::Excused(crate::redact::single_line(&why, 400))
     }
 }

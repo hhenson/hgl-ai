@@ -221,6 +221,35 @@ async fn two_generations_share_compilation_and_neither_starts_tests() {
     }
 }
 
+/// hgl-ai#8424: a step of the recipe has the checks program without a built-in check.
+#[tokio::test(start_paused = true)]
+async fn a_quick_recipe_step_alone_has_the_checks_program() {
+    use crate::driver::known::CHECKS_ENV;
+
+    let recipe = include_str!("../../../../../../recipe.toml");
+    let steps = &recipe[recipe.find("[[step]]").unwrap()..];
+    let site = compile_site(crate::unit::REPOSITORY, steps, "compile").await;
+    let compile = site.script.run.lock().unwrap().clone().unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let saw = seen.clone();
+    site.run(move |ws, step, log, cancel| {
+        if step.name == "layers" {
+            let program = step.env.iter().find(|(name, _)| name == CHECKS_ENV);
+            let path = program.map(|(_, path)| path.clone());
+            saw.lock().unwrap().push(path);
+        }
+        compile(ws, step, log, cancel)
+    });
+    let row = kept_compile(&site, FIRST, crate::unit::REPOSITORY, |body| {
+        body["compile_only"]["quick_steps"] = json!(["layers"]);
+    })
+    .await;
+    assert_eq!(row["proof"], "compiled", "{row}");
+    assert_eq!(row["planned"], json!(["layers", "compile"]));
+    let checks = site.worker.lane.cfg.checks.display().to_string();
+    assert_eq!(*seen.lock().unwrap(), [Some(checks)]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn kept_compile_uses_the_activated_roles_and_preserves_gate_selection() {
     use crate::unit::{HOME, REPOSITORY};

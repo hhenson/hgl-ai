@@ -1464,6 +1464,63 @@ fn an_excused_step_runs_no_command_for_its_alert_alone() {
     assert_eq!(main.met.lock().unwrap()[0].findings, [found]);
 }
 
+/// hgl-ai#8424: a step of the recipe that only runs the program of main is compared as a
+/// built-in check is. Where that one is in the build too, it tells the fault.
+#[test]
+fn a_recipe_step_of_the_checks_program_is_compared_with_main() {
+    let found = serde_json::json!({"rule":"r","file":"f","message":"m"});
+    let report = |at: &str| format!("at {at}\n{}\n", serde_json::json!({"findings":[found]}));
+    let literals = "\"$HGL_AI_CHECKS\" literals";
+    let layers = "\"$HGL_AI_CHECKS\" layers --root . AGENTS.md";
+    let chained = "\"$HGL_AI_CHECKS\" literals; exit 3";
+    let change = "\"$HGL_AI_CHECKS\" change";
+    let (pass, fail) = (StepStatus::Pass, StepStatus::Fail);
+    for (steps, changed, status, told) in [
+        (&[("layers", layers)][..], "other", pass, &["layers"][..]),
+        (&[("layers", layers)], "f", fail, &[]),
+        (
+            &[("checks-literals", literals), ("literals", literals)],
+            "other",
+            pass,
+            &["checks-literals"],
+        ),
+        (&[("literals", chained)], "other", fail, &[]),
+        (&[("change", change)], "other", fail, &[]),
+        (&[("literals", "literals")], "other", fail, &[]),
+    ] {
+        let mut text = "repo = 'fixture'\n".to_owned();
+        for (name, run) in steps {
+            text.push_str(&format!("[[step]]\nname = '{name}'\nrun = '{run}'\n"));
+        }
+        let mut build = Build::from_recipe(Recipe::parse(&text).unwrap());
+        let main = std::sync::Arc::new(super::known::Main {
+            commit: "older".into(),
+            changed: [changed.to_owned()].into(),
+            ..Default::default()
+        });
+        build.opts.main = Some(main.clone());
+        build.opts.keep_going = true;
+        let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+            let compared = step.name.strip_suffix("@main");
+            if let Some(of) = compared {
+                let (_, run) = steps.iter().find(|(name, _)| *name == of).unwrap();
+                let of_main = format!("{run} --root \"$main\" --json");
+                assert!(step.script.contains(&of_main), "{}", step.script);
+            }
+            std::fs::write(log, report("tree") + &report("older")).unwrap();
+            StepRun {
+                exit: Some(if compared.is_some() { 0 } else { 3 }),
+                ..Default::default()
+            }
+        });
+        let driven = build.run::<1>(&exec, &Cancel::default(), |_| {});
+        assert_eq!(statuses(&driven.summary), vec![status; steps.len()]);
+        let met = main.met.lock().unwrap();
+        let met: Vec<_> = met.iter().map(|fault| fault.step.as_str()).collect();
+        assert_eq!(met, told, "{steps:?}");
+    }
+}
+
 /// A first run that judged nothing, or whose comparison did not finish, leaves the findings
 /// of the retry to be compared. One that found a fault of the change is compared once.
 #[test]

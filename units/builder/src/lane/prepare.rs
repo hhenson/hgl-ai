@@ -595,10 +595,8 @@ impl Lane {
             env.push(("HGL_AI_ARTIFACTS".into(), path));
         }
         let mut known = None;
-        if let Some(judge) = judge.filter(|_| {
-            !compiling
-                || generated_checks("gate").any(|c| compile::requested(b, &format!("checks-{c}")))
-        }) {
+        // Also without a built-in check: a step of the recipe can run the program (hgl-ai#8424).
+        if let Some(judge) = judge {
             env.push((driver::known::CHECKS_ENV.into(), judge.path.clone()));
             if compiling {
                 compile::add_quick_checks(&mut recipe, b, main)?;

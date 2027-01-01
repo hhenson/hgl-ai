@@ -63,6 +63,7 @@ entry after the repair has landed: it only names that version. The builder never
 a program by itself, since it cannot tell a fault of the program from one of the change.
 
 A step runs the program as `$HGL_AI_CHECKS`, which no recipe can set, and cannot write it.
+Each build of `hgl-ai` has it, also a compile-only gate without a built-in check (#8424).
 
 **A fault of main:** when `checks-contracts`, `checks-units` or `checks-literals` finds
 something, the builder runs the same program on the commit that the change starts from. If
@@ -77,12 +78,15 @@ landed, and a new rule that an older file breaks must not hold it up. The alert 
 it. Any other finding fails the step as before, and so does a program that could not judge.
 If the first run judged nothing or its comparison did not finish, the findings of the retry
 are compared in the same way. The retry and each comparison share the time of one attempt.
+The same holds for a step of the recipe whose whole command is `"$HGL_AI_CHECKS" CHECK ...`
+with plain arguments, except the check `change` (#8424). A step that does more is not compared.
 
 **One alert:** the builder sends `evt.builder.fault` for such a fault, once.
 
 - A fault is known by its repository, its step and the finding's rule, file and message, and
   not by its line, the commit, the build or the program. `doc.builder.fault.<repo>.<step>`
   holds what was told, so that holds for every build, builder and start.
+- A step of the recipe that repeats a built-in check of the same build tells nothing.
 - The message is redacted and cut at 16 KiB before its key is made. So two findings with the
   same rule and file whose messages differ only after that count as one.
 - An event names only the findings that were not told before. A fault that no build met for
