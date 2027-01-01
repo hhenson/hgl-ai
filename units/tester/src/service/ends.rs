@@ -8,7 +8,7 @@
 //! The fence of a task orders a closure, a new opening and an end with the save of a result,
 //! for all testers of the host. It can be held while the hub is slow, so the start of a step
 //! has a lock of its own, `.launch`, which nobody holds for long. Under it an end leaves
-//! `.end-RUN`, before it is answered, and a step starts only where that is not there.
+//! `.end-RUN`, before it writes to the hub, and a step starts only where that is not there.
 use super::*;
 use crate::lock::FileLock;
 use sha2::{Digest, Sha256};
@@ -97,13 +97,20 @@ pub(super) async fn clear_left(h: &dyn Hub) -> Result<()> {
     Ok(())
 }
 
-/// Tell the tester that has the run `id`, whose record says that it is to end.
+/// Tell the tester that has the run `id`, if its record still says that it is to end. That
+/// one can finish while this writes, and then nobody else removes the document.
 async fn wake(h: &dyn Hub, id: &str, by: &str) -> Result<()> {
-    let ask = json!({"id":id,"by":by});
-    match h.doc_create(&format!("{ENDS}{id}"), ask).await {
-        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
-        Err(e) => Err(e.into()),
+    if pending(&get(h, id).await?.value) {
+        let ask = json!({"id":id,"by":by});
+        match h.doc_create(&format!("{ENDS}{id}"), ask).await {
+            Ok(_) | Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+        if pending(&get(h, id).await?.value) {
+            return Ok(());
+        }
     }
+    clear(h, id).await
 }
 
 /// How the steps of a run ask whether they may start.
@@ -147,24 +154,35 @@ impl Worker {
         self.fence(&fenced_by(r)).await
     }
 
-    /// Ask the tester that has the run `id` to end it. The caller holds its fence. A run
-    /// that has its result keeps it.
-    async fn ask_end(&self, h: &dyn Hub, id: &str, by: &str) -> Result<()> {
+    /// Ask the tester that has the run `id` to end it, where `closed` as its task is over.
+    /// The caller holds its fence. A run that has its result keeps it.
+    async fn ask_end(&self, h: &dyn Hub, id: &str, by: &str, closed: bool) -> Result<()> {
+        let r = get(h, id).await?.value;
+        if !self.owns(&r) {
+            return Ok(());
+        }
+        // First, so that no step starts once the end is on the hub, whatever stops this
+        // tester in between. Where it fails nothing has ended, and the caller is told.
+        if pending(&r) {
+            let stopped = self.stop_launches(id).await;
+            stopped.context("cannot keep the steps of this run from starting")?;
+        }
         let d = amend(h, id, |r| {
-            let owed = pending(r) && self.owns(r) && !asked(r);
-            if owed {
+            let close = closed && self.owns(r) && r["closed"] != true;
+            if close {
+                r["closed"] = true.into();
+            }
+            let end = pending(r) && self.owns(r) && !asked(r);
+            if end {
                 r[ENDING] = by.into();
             }
-            Ok(owed)
+            Ok(close || end)
         })
         .await?;
         if !pending(&d.value) || !self.owns(&d.value) {
             return Ok(());
         }
-        // From here on the run ends, whatever fails below.
-        if let Err(e) = self.stop_launches(id).await {
-            tracing::warn!(%id, %e, "a step of this run can still start before it ends");
-        }
+        // From here on the run ends, also if nobody is woken yet.
         if let Err(e) = wake(h, id, by).await {
             tracing::warn!(%id, %e, "the other tester hears of this end later");
             self.wake_later(id.into(), by.into());
@@ -186,10 +204,7 @@ impl Worker {
                 let _ = stop.wait_for(|s| *s).await;
             };
             retry_on_clock(clock, start, &id, stopped, || async {
-                if pending(&get(h.as_ref(), &id).await?.value) {
-                    wake(h.as_ref(), &id, &by).await?;
-                }
-                Ok(Some(()))
+                wake(h.as_ref(), &id, &by).await.map(Some)
             })
             .await;
         });
@@ -232,7 +247,7 @@ impl Worker {
         let id = field(r, "id")?;
         retry_unreachable(h, id, || async {
             let _fence = self.fence_run(r).await?;
-            self.ask_end(h, id, "cancel").await
+            self.ask_end(h, id, "cancel", false).await
         })
         .await
     }
@@ -240,11 +255,7 @@ impl Worker {
     /// The task of the run `id`, which an earlier tester has, is over. The caller holds
     /// the fence of the task. The mark holds also once the task is open again.
     pub(super) async fn close_beside(&self, h: &dyn Hub, id: &str) -> Result<()> {
-        if self.owns(&get(h, id).await?.value) {
-            publish::mark(h, id, "closed").await?;
-            self.ask_end(h, id, "closed").await?;
-        }
-        Ok(())
+        self.ask_end(h, id, "closed", true).await
     }
 
     /// `override end`, by the request `m`, of a run that an earlier tester has. True: that
@@ -262,7 +273,7 @@ impl Worker {
             // What it was before this request, for the answer that comes later.
             override_before(h, &m.env.id, &r).await?;
             let _fence = self.fence_run(&r).await?;
-            self.ask_end(h, id, &m.env.id).await?;
+            self.ask_end(h, id, &m.env.id, false).await?;
             Ok(pending(&get(h, id).await?.value))
         })
         .await

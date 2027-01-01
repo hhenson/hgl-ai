@@ -837,11 +837,15 @@ impl Ends {
             By::Closure => self.close().await,
         }
     }
-    async fn close(&self) {
+    fn closure(&self) -> Message {
         let mut close = example(&self.site.p, "evt.coordinator.decision.v2", "assign.json");
         close["env"]["about"] = self.task();
         close["body"]["action"] = "closed".into();
-        self.new.handle(self.h(), &message(&close)).await.unwrap();
+        message(&close)
+    }
+    async fn close(&self) {
+        let m = self.closure();
+        self.new.handle(self.h(), &m).await.unwrap();
     }
     async fn asked(&self) -> bool {
         let name = format!("doc.tester.end.{RUN}");
@@ -1020,10 +1024,7 @@ async fn a_closure_that_was_cut_short_still_ends_the_run() {
     let ends = Ends::handed_over().await;
     let t = ends.task();
     ends.site.p.hub.cut(&closing::closed(&t), 0);
-    let mut close = example(&ends.site.p, "evt.coordinator.decision.v2", "assign.json");
-    close["env"]["about"] = t.clone();
-    close["body"]["action"] = "closed".into();
-    let close = message(&close);
+    let close = ends.closure();
     ends.new.handle(ends.h(), &close).await.unwrap_err();
     assert_eq!(ends.run().await["closed"], true);
     assert!(!closing::is_closed(ends.h(), &t).await.unwrap());
@@ -1188,6 +1189,85 @@ async fn an_end_whose_wake_fails_is_accepted_and_still_stops_the_run() {
             ends.stop().await;
         }
     }
+}
+
+/// The step has looked at the hub before, and nobody has woken its tester.
+#[tokio::test(start_paused = true)]
+async fn no_step_starts_from_before_the_end_is_on_the_hub() {
+    for by in ALL {
+        let mut ends = Ends::handed_over().await;
+        ends.site.p.hub.cut(&format!("doc.tester.end.{RUN}"), 0);
+        let mark = ends.site.p.hub.gate(&format!("put:{}", key(RUN)));
+        tokio::join!(ends.tell(by), async {
+            mark.reached().await;
+            // A tester that dies here leaves this, and the end is given again.
+            let run = ends.run().await;
+            assert!(run["ending"].is_null() && run["closed"].is_null());
+            assert!(ends.old.hold_launch(RUN).unwrap().is_none(), "{by:?}");
+            mark.open();
+        });
+        assert!(ends.old.hold_launch(RUN).unwrap().is_none());
+        assert!(!ends.cancel.is_cancelled());
+        ends.pass().await;
+        ends.is_over(by).await;
+        ends.stop().await;
+    }
+}
+
+/// As on a full disk: the end is refused, and nothing of it is on the hub.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_cannot_stop_the_steps_changes_nothing() {
+    for by in ALL {
+        let mut ends = Ends::handed_over().await;
+        let before = ends.run().await;
+        let file = ends.old.lane.live.dir().join(format!(".end-{RUN}"));
+        // A file cannot be made through this link, and it does not count as one.
+        std::os::unix::fs::symlink("missing/file", &file).unwrap();
+        match by {
+            By::Cancel => {
+                let refused = ends.new.cancel_beside(ends.h(), &before).await;
+                refused.unwrap_err();
+            }
+            By::End => assert!(matches!(ends.way().await, Some(WayOutcome::Refused(_)))),
+            By::Closure => {
+                let m = ends.closure();
+                ends.new.handle(ends.h(), &m).await.unwrap_err();
+                let t = ends.task();
+                assert!(!closing::is_closed(ends.h(), &t).await.unwrap());
+            }
+        }
+        assert_eq!(ends.run().await, before, "{by:?}");
+        assert!(!ends.asked().await);
+        assert!(ends.old.hold_launch(RUN).unwrap().is_some());
+
+        std::fs::remove_file(&file).unwrap();
+        ends.tell(by).await;
+        assert!(ends.old.hold_launch(RUN).unwrap().is_none());
+        cancelled(&ends.cancel).await;
+        ends.pass().await;
+        ends.is_over(by).await;
+        ends.stop().await;
+    }
+}
+
+/// The old tester finishes the run while the wake is being written again.
+#[tokio::test(start_paused = true)]
+async fn a_late_wake_leaves_no_document_of_a_run_that_is_over() {
+    let mut ends = Ends::handed_over().await;
+    let name = format!("doc.tester.end.{RUN}");
+    ends.site.p.hub.cut(&name, 0);
+    ends.tell(By::Cancel).await;
+    let wake = ends.site.p.hub.gate(&format!("create:{name}"));
+    let mut docs = ends.site.watch(&name).await;
+    ends.site.p.clock.advance(chrono::Duration::seconds(1));
+    wake.reached().await;
+    ends.pass().await;
+    ends.is_over(By::Cancel).await;
+    wake.open();
+    // It was written, and removed again. The watch can show the last change alone.
+    while !docs.next().await.unwrap().unwrap().is_deleted() {}
+    assert!(!ends.asked().await);
+    ends.stop().await;
 }
 
 /// The lander sends a cancel once, so a mark that the hub did not take is tried again.
