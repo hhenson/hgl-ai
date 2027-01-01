@@ -64,7 +64,7 @@
       ]
     },
     "builds": {
-      "description": "Each recipe platform of each opted-in unit at head, once, each with a build id of its own. Never empty, no unit, platform and arch twice together, and no id twice (reader checks). Two units can share a platform and arch.",
+      "description": "Each recipe platform of each opted-in unit at head, once, each with a build id of its own. Each doc.builder.build of the batch repeats it whole as asked.event.body.matrix, and it is the size of the batch for every reader. Never empty, no unit, platform and arch twice together, and no id twice (reader checks). Two units can share a platform and arch.",
       "type": "array",
       "items": {
         "type": "object",

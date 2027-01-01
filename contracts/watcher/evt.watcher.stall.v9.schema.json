@@ -1,0 +1,6 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.watcher.stall: one thing past its limit. Version 9 (hgl-ai#8448) has each kind of the versions before it, by the shared stall-kinds.v1, and refers to none of them. Level: the task's.",
+  "type": "object",
+  "$ref": "stall-kinds.v1.schema.json"
+}

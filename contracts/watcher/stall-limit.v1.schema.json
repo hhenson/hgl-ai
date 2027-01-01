@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "The limit that a stall passed: its row and, where it is a time, its value. A part of evt.watcher.stall.",
+  "properties": {
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,31}$",
+      "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+    },
+    "seconds": {
+      "type": "integer",
+      "minimum": 1
+    }
+  },
+  "required": [
+    "name"
+  ]
+}

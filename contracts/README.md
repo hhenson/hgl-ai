@@ -29,7 +29,8 @@ A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply
 
 1. A unit writes one version of each event and document, and accepts at most two of a
    request, command or override. No version is chosen by content.
-2. A new version stands alone: no `$ref` to another version of its own id.
+2. A new version stands alone: no `$ref` to another version of its own id. What versions
+   share is a contract of its own, such as `stall-kinds.v1`.
 3. A change-over is four landings, each alone:
    1. Contracts add `v<N+1>`, with its own examples.
    2. Every reader takes `v<N>` and `v<N+1>`.
@@ -994,7 +995,8 @@ boot, or one without that evidence, is no running version.
    notifier runs: without it the check is off.
 
 Until then the watcher keeps v2 and v4, and both stay for the readers and the stored
-events that have them.
+events that have them. What of this is not done when v9 comes is done with v9: see
+[one version of the stall](#one-version-of-the-stall).
 
 ## A train held by the red build limit
 
@@ -1005,7 +1007,7 @@ for a person (hgl-ai#8013). Three contracts show it:
 | --- | --- |
 | `doc.lander.held.v1`, key `doc.lander.held.<repo>` | the watcher, and the notifier before it reminds |
 | `held` in a row of `cmd.lander.status.v1` | a person who runs `hgl-ai land status` |
-| `train_held` of `evt.watcher.stall.v7` | state and the notifier |
+| `train_held` of `evt.watcher.stall.v9` | state and the notifier |
 
 **The document** is there only while the train is held.
 
@@ -1028,9 +1030,8 @@ has another `since`, `spent`, `next` or `figure`: the later report takes its pla
 of `members` or `command` alone is not reported, so a reminder takes both from the document
 as it is then. The `--at` of a drop command can change so.
 
-v7 takes v6 whole by reference, so v6's schema stays as long as v7 does. Its reader checks
-are v6's and, for `train_held` as for the document: each member once, and `spent` and `next`
-together more than `figure` unless that is 0. The `reader-bad` examples show each.
+The reader checks of `train_held` are the document's: each member once, and `spent` and
+`next` together more than `figure` unless that is 0. The `reader-bad` examples show each.
 
 The examples follow one train of `demo`. `hold` needs 43 builds more with 20 of 24 spent.
 In `figure-raised-too-little` the figure is 40, so the document is replaced and a second
@@ -1042,21 +1043,21 @@ may come at any time before step 4.
 
 1. The cards (`design/v3/3-contracts.md`) name `doc.lander.held`: the lander's under Owns,
    the watcher's and the notifier's under Reads (hgl-ai#8019).
-2. State and the notifier read v7, with its reader checks. A notifier without it reads a v7
+2. State and the notifier read v9, with its reader checks. A notifier without it reads a v9
    as v2 and refuses it. Before a reminder of a `train_held` the notifier reads
    `doc.lander.held.v1`, to see whether the stall is over.
 3. A row of `urgent` in `doc.rules` names `train_held`. Without it the stall goes to the
    digest alone, with no reminder. Before step 4 the row matches nothing and does no harm.
 4. Once all of this and the lander's write are in place everywhere, the watcher consumes the
-   document and publishes `train_held` as v7. Its other kinds keep their versions.
+   document and publishes `train_held`.
 
-To go back, stop the watcher's v7 first. The readers stay while the hub holds such an event.
+To go back, stop the watcher's `train_held` first. The readers stay while the hub holds such
+an event.
 
 ## The size of a bucket
 
-`evt.watcher.stall.v8` adds `bucket_size` (hgl-ai#8072) and takes v7 whole by reference,
-with its reader checks, so v7's schema stays as long as v8 does. The limits are rows of
-`stall_limits` in `doc.rules.v2`:
+`bucket_size` of `evt.watcher.stall.v9` (hgl-ai#8072) tells of a unit's bucket past a limit.
+The limits are rows of `stall_limits` in `doc.rules.v2`:
 
 | Row | Absent |
 | --- | --- |
@@ -1076,11 +1077,23 @@ examples show each.
 1. The watcher card (`design/v3/3-contracts.md`) lists the hub's state of each unit's
    bucket under Reads and this stall under Guarantees, and its Never allows the defaults
    of this table (hgl-ai#8130).
-2. State (hgl-ai#8101) and the notifier (hgl-ai#8100) read v8.
+2. State (hgl-ai#8101) and the notifier (hgl-ai#8100) read v9.
 3. The rules have an `urgent` row for `bucket_size` (hgl-ai#8131). Without it the alarm goes
    to the digest alone.
-4. The watcher reports `bucket_size` (hgl-ai#8073). Until then it keeps the versions that
-   it has.
+4. The watcher reports `bucket_size` (hgl-ai#8073).
+
+## One version of the stall
+
+`evt.watcher.stall.v9` has every kind of v6, `train_held` and `bucket_size`, each with its
+reader checks above (hgl-ai#8448). Its kinds are in `stall-kinds.v1` and their limit in
+`stall-limit.v1`, so v9 refers to no older stall. It replaces v7 and v8, which no unit named.
+The next version is `stall-kinds.v1` with the new kind beside it.
+
+1. State and the notifier read v9 beside v2, v4 and v6.
+2. With its first `train_held` or `bucket_size` the watcher writes v9 for every kind, and
+   v2, v4 and v6 no more.
+3. State and the notifier drop v2, v4 and v6 once the hub holds none, and the next change of
+   the contracts deletes them.
 
 ## Full runs of a fixed main
 
@@ -1106,10 +1119,12 @@ set and refuses a `matrix` that misses a pair, has one that is not in the set, n
 a pair or an ID twice, or gives this request's pair another ID. A caller that wants
 less than a full run leaves `matrix` out. Such a request stays valid.
 
-The builder keeps the request, so each `doc.builder.build.v5` of the batch has the
-list in `asked.request.body.matrix`. Events do not repeat it: their reader takes it
+The builder keeps the request, so each build record of the batch has the list in
+`asked.request.body.matrix`, and that of a batch that a landing started in
+`asked.event.body.matrix`. Events do not repeat it: their reader takes it
 from the build record, by the build's ID. A refused request leaves no record, and
-the records of the other pairs still name it. Readers hold a batch to these rules:
+the records of the other pairs still name it. This list is the size of the batch for
+every reader, and nothing else is. Readers hold a batch to these rules:
 
 - It is complete only when each row of `matrix` has its build record, by ID, with a
   terminal build state and, where that has a handoff, a terminal test outcome. The
@@ -1121,11 +1136,16 @@ the records of the other pairs still name it. Readers hold a batch to these rule
 - A failure that a record holds counts at once, also in an incomplete batch.
 - Where a record of the batch has no `matrix`, or two records differ in it, the
   coverage is unknown. Unknown is never complete.
+- A batch speaks for the units in its `matrix` and for no other. A complete one covers
+  each of them in full, since the builder puts every recipe platform of a unit in the
+  list or refuses. It covers the repository only where the operator asked for it: that list
+  has every unit. A landing's list has the units that were opted in, and no record says
+  whether those are all. So its pass is told by unit, never as one of the repository.
 
 For example, `cli` on `linux-x86_64` passes its build and tests, and its request for
 `linux-arm64` is refused. The one record names both, so the batch is incomplete.
-The list says what to expect and permits nothing. An automatic start, whatever
-authorizes it (hgl-ai#7994), states the same list under the same rules.
+The list says what to expect and permits nothing. For a landing the claim permits
+([below](#automatic-main-runs-after-a-landing)), and the list is the claim's.
 
 The builder requires the hub-authenticated `operator` identity, and verifies that
 the requested head is the tip or an ancestor of the configured primary's
@@ -1161,7 +1181,8 @@ skip. Dependency skips or unfinished applicable work cannot count as a pass.
 A skipped test verdict requires no applicable steps. Main work carries no merge,
 gate, compile-only reservation, reuse claim or release authority.
 
-The builder persists `doc.builder.build.v5`, publishes `evt.builder.built.v5`
+The builder persists `doc.builder.build.v5`, or v7 after
+[the change-over](#one-version-for-both-starts), publishes `evt.builder.built.v5`
 after pass or fail and uses `evt.builder.not_run.v2` for work that cannot run
 or is stopped. On pass it reserves one tester run ID, records the full test
 plan, and keeps the matching artifact pack available through the test run.
@@ -1176,7 +1197,8 @@ keeps the complete `summary.v1` resource rows, including missing resources, and
 may omit the inventory only if there are no rows. Fetch the pinned artifacts
 by build ID and verify their digests under `file.tester.tests.v3`.
 The test record `doc.tester.run.v3` retains the verified passing event. The
-tester emits `evt.tester.run.v2` for lifecycle and `evt.tester.verdict.v3`
+tester emits `evt.tester.run.v2`, or v4 after the change-over, for lifecycle and
+`evt.tester.verdict.v3`
 after pass, fail or a plan with no applicable tests, and `evt.tester.not_run.v2`
 when tests cannot run or are stopped. A plan with no applicable tests ends as
 `skipped` with its reason and any recipe skip rows. The platform's outcome
@@ -1250,9 +1272,11 @@ checks no more. Else, before it claims, it checks that:
 
 It then creates `doc.builder.main-batch.v1` under the repository and `head`, only if it
 is absent, with the landing whole, its place, and for each build an ID that no other row
-has. That one write is the claim, before any build record, event or work. It is never
-changed. Before the write and on each read the builder refuses a claim that has the same
-unit, platform and arch twice, or an ID twice. Two units can share a platform pair.
+has. `builds` is every recipe platform of each listed unit, and no other unit: for example,
+with `cli` opted in and `forge` not, the platforms of `cli`. That one write is the claim,
+before any build record, event or work. It is never changed. Before the write and on each
+read the builder refuses a claim that has the same unit, platform and arch twice, or an ID
+twice. Two units can share a platform pair.
 
 | Landing | Result |
 | --- | --- |
@@ -1271,24 +1295,43 @@ A claimed batch runs to its end at its `head`, also when main moves or the setti
 When to claim, and so how landings close together become one batch, is hgl-ai#7982's.
 An operator's batch of the same commit is separate: neither stands for the other.
 
-Each build is persisted as `doc.builder.build.v6`, which names the landing in
-`asked.event`. `doc.builder.build.v5` remains for the operator's request. Before acting on
-a v6 record, the builder matches its batch, repository, `head`, unit, platform pair and ID
-to the claim, and refuses one that is not there. The tester matches the event to the build
-record, as above, and reads no claim. `ask` is the landing's envelope ID in the record and
-in each outcome.
+Each build is persisted as `doc.builder.build.v7`, which names the landing in
+`asked.event`. Its `asked.event.body.matrix` is the claim's `builds`, whole and the same in
+each record of the batch. Before acting on such a record, the builder matches its batch,
+repository, `head`, unit, platform pair, ID and `matrix` to the claim, and refuses one that
+differs. The tester matches the event to the build record, as above, and reads no claim.
+`ask` is the landing's envelope ID in the record and in each outcome.
 
-For a run whose build record has `asked.event` the tester emits `evt.tester.run.v3` for
-lifecycle, with `by` `builder` at the start. `evt.tester.run.v2` remains for the operator's
-runs. Everything else above holds unchanged: the fixed checkout, the platform checks, the
+The tester emits `evt.tester.run.v4` for lifecycle, with `by` `builder` at the start.
+Everything else above holds unchanged: the fixed checkout, the platform checks, the
 steps, the handoff, `evt.builder.built.v5`, `evt.builder.not_run.v2`, `doc.tester.run.v3`,
 `evt.tester.verdict.v3` and `evt.tester.not_run.v2`. The landing's issue, pull request and
 task go into no build, event or run. The batch is no proof for a landing, a gate, a
 release or a roll.
 
-Turn the setting on only once the tester and the other readers of main builds read
-`doc.builder.build.v6` beside v5, and the readers of main runs read `evt.tester.run.v3`
-beside v2. A reader tells the build records apart by `asked.event` and `asked.request`.
+### One version for both starts
+
+`doc.builder.build.v7` and `evt.tester.run.v4` hold a main run whoever started it
+(hgl-ai#8448). A writer never chooses a version by who asked: it writes the old one for
+every main run, and after its step below the new one for every main run.
+
+| | Operator | Landing |
+| --- | --- | --- |
+| `doc.builder.build.v7` | `asked.request` | `asked.event` |
+| `by` of `evt.tester.run.v4` at the start | `operator` | `builder` |
+
+1. Every reader of main builds takes `doc.builder.build.v7` beside v5: the builder, the
+   tester and the console. Every reader of main runs takes `evt.tester.run.v4` beside v2;
+   today no unit reads v2. A reader tells the two starts apart by `asked`, not by the version.
+2. The builder writes v7 and the tester v4, each for the operator's runs too. An open v5
+   record is finished as v5.
+3. Only then may `builder.main_after_landing` be turned on. Before it no version that is
+   written can hold such a build.
+4. Each reader drops v5 and v2 once the hub holds none, and the next change of the contracts
+   deletes them.
+
+They replace build v6 and run v3, which held a landing's runs alone and which no unit named.
+Builds and runs that are not of main keep their own versions.
 
 ### The controller's note of a failure
 

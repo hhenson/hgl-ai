@@ -1,0 +1,12 @@
+{
+  "kind": "bucket_size",
+  "unit": "forge",
+  "keys": 283566,
+  "messages": 301244,
+  "bytes": 2147483648,
+  "since": "20270101T080000Z",
+  "limit": {
+    "name": "bucket_keys",
+    "keys": 150000
+  }
+}
