@@ -15,7 +15,7 @@ mod native;
 mod tests;
 
 use crate::image::Image;
-use crate::pair::{self, Found, Health, Look, Mark, Needs, Refused, Seen, Service, Step};
+use crate::pair::{self, Found, Health, Look, Mark, Needs, Plan, Refused, Seen, Service, Step};
 use crate::slots::{Selection, Slot};
 use anyhow::{Context as _, Result, bail, ensure};
 use evidence::{Evidence, HubEvidence, Said};
@@ -312,14 +312,15 @@ impl<'a> Pair<'a> {
         Duration::from_secs(self.config.healthy_seconds)
     }
 
-    /// Both slots, the journal and health, as they are now.
-    async fn seen(&self) -> Result<Seen> {
+    /// Both slots and the journal, as they are now. Of health only what the service manager
+    /// knows: the hub is not asked.
+    fn found(&self) -> Result<(Seen, [Status; 2])> {
         let status = [self.status(Slot::A)?, self.status(Slot::B)?];
         ensure!(
             status[0].account.eq_ignore_ascii_case(&status[1].account),
             "the two services have different accounts"
         );
-        let mut found = [Slot::A, Slot::B].map(|slot| {
+        let [a, b] = [Slot::A, Slot::B].map(|slot| {
             let (status, program) = (&status[at(slot)], self.files.whole(slot)?);
             let (release, mark) = match program {
                 Some(program) => (Some(program.release), program.mark),
@@ -340,19 +341,23 @@ impl<'a> Pair<'a> {
                 },
             })
         });
-        for slot in [Slot::A, Slot::B] {
-            if let Ok(found) = &mut found[at(slot)]
-                && found.service == Service::Runs
-            {
-                found.health = self.health(slot, &status[at(slot)]).await?;
-            }
-        }
-        let [a, b] = found;
-        Ok(Seen {
+        let seen = Seen {
             a: a?,
             b: b?,
             journal: self.files.journal()?,
-        })
+        };
+        Ok((seen, status))
+    }
+
+    /// The same with the health of each slot that runs.
+    async fn seen(&self) -> Result<Seen> {
+        let (mut seen, status) = self.found()?;
+        for (slot, found) in [(Slot::A, &mut seen.a), (Slot::B, &mut seen.b)] {
+            if found.service == Service::Runs {
+                found.health = self.health(slot, &status[at(slot)]).await?;
+            }
+        }
+        Ok(seen)
     }
 
     /// Of a slot that runs.
@@ -431,7 +436,33 @@ impl<'a> Pair<'a> {
         Ok(same && self.told_apart(slot, process)?)
     }
 
-    async fn run(&mut self, steps: &[Step]) -> Result<()> {
+    async fn run(&mut self, plan: &Plan) -> Result<()> {
+        self.steps(&plan.steps).await?;
+        if let Some(slot) = plan.asks {
+            let rest = self.ask(slot).await?;
+            self.steps(&rest).await?;
+        }
+        Ok(())
+    }
+
+    /// Find out the health of the slot and hand it to the core: the steps that are left. If it
+    /// is not healthy, what the core has to say of that is done before this fails.
+    async fn ask(&mut self, slot: Slot) -> Result<Vec<Step>> {
+        let most = self.config.healthy_seconds;
+        tell(&format!(
+            "{}: healthy within {most} s?",
+            self.config.service(slot)
+        ));
+        let healthy = self.healthy(slot).await;
+        if healthy.as_ref().is_err_and(|e| e.is::<Unhealthy>()) {
+            let steps = pair::bad(&self.found()?.0, slot);
+            self.steps(&steps).await?;
+        }
+        healthy?;
+        Ok(pair::good(&self.found()?.0, slot)?)
+    }
+
+    async fn steps(&mut self, steps: &[Step]) -> Result<()> {
         for step in steps {
             tell(&self.line(step));
             self.step(step).await?;
@@ -456,10 +487,6 @@ impl<'a> Pair<'a> {
             Step::Boots(slot, true) => format!("{}: starts at boot", name(slot)),
             Step::Boots(slot, false) => format!("{}: does not start at boot", name(slot)),
             Step::Start(slot) => format!("{}: start", name(slot)),
-            Step::Healthy(slot) | Step::Confirm(slot) => {
-                let most = self.config.healthy_seconds;
-                format!("{}: healthy within {most} s?", name(slot))
-            }
             Step::Stop(slot) => format!("{}: told to stop, finishes its work", name(slot)),
             Step::Ended(slot) => format!(
                 "{}: wait until its work is done, however long that takes",
@@ -501,16 +528,6 @@ impl<'a> Pair<'a> {
             Step::Boots(slot, true) => self.set_startup(*slot, Startup::Boot)?,
             Step::Boots(slot, false) => self.set_startup(*slot, Startup::Never)?,
             Step::Start(slot) => self.start(*slot).await?,
-            Step::Healthy(slot) => self.healthy(*slot).await?,
-            Step::Confirm(slot) => {
-                let healthy = self.healthy(*slot).await;
-                if healthy.as_ref().is_err_and(|e| e.is::<Unhealthy>()) {
-                    let failed = Step::Journal(Selection::Failed(*slot));
-                    tell(&self.line(&failed));
-                    self.failed(*slot)?;
-                }
-                healthy?;
-            }
             Step::Stop(slot) => self.stop(*slot).await?,
             Step::Ended(slot) => self.until_stopped(*slot, None).await?,
             Step::End(slot) => self.end(*slot).await?,
@@ -576,7 +593,7 @@ impl<'a> Pair<'a> {
         if status.startup == Startup::Never {
             self.set_startup(slot, Startup::Demand)?;
         }
-        // The check that follows each start fails by it, and does what a failure needs.
+        // Health is asked for after each start, and is bad by it.
         self.refused[at(slot)] = match self.manager.start(self.config.service(slot))? {
             Started::Yes => None,
             Started::Refused(why) => Some(why),
@@ -753,15 +770,15 @@ impl<'a> Pair<'a> {
         for _ in 0..6 {
             self.settle_fence()?;
             self.before = Some(self.evidence.tail().await?);
-            let steps = match pair::mend(&self.seen().await?) {
+            let plan = match pair::mend(&self.seen().await?) {
                 // Only a roll helps, and `look` says so.
                 Err(Refused::NoProgram(_)) => return Ok(()),
-                steps => steps?,
+                plan => plan?,
             };
-            if steps.is_empty() {
+            if plan.is_empty() {
                 return Ok(());
             }
-            match self.run(&steps).await {
+            match self.run(&plan).await {
                 Err(e) if e.is::<Unhealthy>() && failed < 2 => {
                     tell(&format!("{e:#}"));
                     failed += 1;
@@ -772,9 +789,9 @@ impl<'a> Pair<'a> {
         bail!("the pair does not settle: `look` says how it is now")
     }
 
-    /// Do the steps of a `roll` or a `back`. If one fails, the pair is mended at once.
-    async fn go(&mut self, steps: &[Step]) -> Result<()> {
-        let Err(why) = self.run(steps).await else {
+    /// Do a `roll` or a `back`. If it fails, the pair is mended at once.
+    async fn go(&mut self, plan: &Plan) -> Result<()> {
+        let Err(why) = self.run(plan).await else {
             return Ok(());
         };
         if hub_away(&why) {
@@ -793,8 +810,8 @@ impl<'a> Pair<'a> {
         ensure!(known, "SHA256 is 64 hexadecimal digits");
         Image::parse(release).context("the release is COMMIT.BUILD")?;
         self.before = Some(self.evidence.tail().await?);
-        let steps = pair::roll(&self.seen().await?, release)?;
-        let put = steps.iter().find_map(|step| match step {
+        let plan = pair::roll(&self.seen().await?, release)?;
+        let put = plan.steps.iter().find_map(|step| match step {
             Step::Put(slot, _) => Some(*slot),
             _ => None,
         });
@@ -808,13 +825,13 @@ impl<'a> Pair<'a> {
             let same = has.is_some_and(|has| has.digest == digest);
             ensure!(same, "the idle slot has {release} with another SHA-256");
         }
-        self.go(&steps).await
+        self.go(&plan).await
     }
 
     async fn back(&mut self) -> Result<()> {
         self.before = Some(self.evidence.tail().await?);
-        let steps = pair::back(&self.seen().await?)?;
-        self.go(&steps).await
+        let plan = pair::back(&self.seen().await?)?;
+        self.go(&plan).await
     }
 
     async fn look(&self) -> Result<(Seen, Look)> {

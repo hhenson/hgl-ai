@@ -5,8 +5,10 @@
 //! Windows does not let anybody replace the program of a running process, so each slot has
 //! a program of its own. Which slot is in charge is the journal's word (`slots.rs`).
 //!
-//! A command is a list of steps. Its caller does one after the other and stops at the first
-//! that fails. Wherever it stopped, `mend` of what is found then gives the steps that are left.
+//! A command is a plan: steps, and at most one slot whose health decides how it goes on.
+//! Nothing here waits for health. The caller does the steps one after the other, finds out
+//! the health and hands it in: `good` and `bad` give the steps that follow. It stops at the
+//! first step that fails. Wherever it stopped, `mend` of what is found then gives the rest.
 use crate::slots::{Selection, Slot};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,6 +74,33 @@ impl Seen {
     }
 }
 
+/// What a command does now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub steps: Vec<Step>,
+    /// After the steps this slot runs, and the command goes on once its health is known:
+    /// with `good` or with `bad`. None: the steps are all.
+    pub asks: Option<Slot>,
+}
+
+impl Plan {
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty() && self.asks.is_none()
+    }
+
+    /// Go on with `next`. Only a plan that asks for nothing yet can.
+    fn then(&mut self, next: Plan) {
+        self.steps.extend(next.steps);
+        self.asks = next.asks;
+    }
+}
+
+impl From<Vec<Step>> for Plan {
+    fn from(steps: Vec<Step>) -> Self {
+        Self { steps, asks: None }
+    }
+}
+
 /// Each is done whole or not at all, and is on the disk before the next.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -89,11 +118,6 @@ pub enum Step {
     /// Whether Windows starts it at boot.
     Boots(Slot, bool),
     Start(Slot),
-    /// Wait until it is healthy. This fails once health is `Bad`.
-    Healthy(Slot),
-    /// The same for a slot that the other one can still stand in for. Once health is `Bad`, the journal
-    /// says `Failed` for it before this fails, so that the failure outlasts a restart.
-    Confirm(Slot),
     /// Tell it to stop, and do not wait for its end.
     Stop(Slot),
     /// Wait until it has ended by itself.
@@ -154,7 +178,7 @@ pub fn look(seen: &Seen) -> Look {
         (Err(Refused::NoProgram(_)), _) => Needs::Roll,
         (Err(why), _) => Needs::Hand(why),
         (Ok(_), None) => Needs::Hand(Refused::Journal),
-        (Ok(steps), Some(_)) if !steps.is_empty() => Needs::Mend,
+        (Ok(plan), Some(_)) if !plan.is_empty() => Needs::Mend,
         (Ok(_), Some(slot)) => match seen.at(slot).health {
             Health::Good => Needs::Nothing,
             Health::Unknown => Needs::Time,
@@ -173,7 +197,7 @@ pub fn look(seen: &Seen) -> Look {
 
 /// Bring `release` into the idle slot, and that slot in charge once it is healthy. The slot
 /// in charge can be down or unhealthy: a new version can be the way out.
-pub fn roll(seen: &Seen, release: &str) -> Result<Vec<Step>, Refused> {
+pub fn roll(seen: &Seen, release: &str) -> Result<Plan, Refused> {
     let now = at_rest(seen)?;
     if seen.at(now).release.as_deref() == Some(release) {
         return Err(Refused::Same(release.into()));
@@ -188,27 +212,59 @@ pub fn roll(seen: &Seen, release: &str) -> Result<Vec<Step>, Refused> {
     if !has {
         steps.push(Step::Put(new, release.into()));
     }
-    steps.extend([Step::Start(new), Step::Healthy(new)]);
-    steps.extend(take_over(seen, new, has));
-    Ok(steps)
+    steps.push(Step::Start(new));
+    Ok(Plan {
+        steps,
+        asks: Some(new),
+    })
 }
 
 /// Bring the version before back in charge. If its old process still works, that one is left
 /// alone: the slot in charge is ended and starts again with the version before.
-pub fn back(seen: &Seen) -> Result<Vec<Step>, Refused> {
+pub fn back(seen: &Seen) -> Result<Plan, Refused> {
     let (now, release) = way_back(seen)?;
     if seen.at(now.other()).service != Service::Stopping {
         return roll(seen, release);
     }
     // The mark comes first: by it `mend` goes on with this.
-    let mut steps = vec![Step::Mark(now, Mark::Rejected)];
-    steps.extend(replace(seen, now));
-    Ok(steps)
+    let mut plan = replace(seen, now);
+    plan.steps.insert(0, Step::Mark(now, Mark::Rejected));
+    Ok(plan)
 }
 
-/// End what was cut off: no step if nothing was. A new slot that was not proved goes, and one
-/// that was healthy takes over, unless it is unhealthy by now.
-pub fn mend(seen: &Seen) -> Result<Vec<Step>, Refused> {
+/// The slot that a plan asked for is healthy: the rest of that command. `seen` is the pair
+/// after the steps of the plan.
+pub fn good(seen: &Seen, slot: Slot) -> Result<Vec<Step>, Refused> {
+    match seen.journal {
+        None | Some(Selection::Legacy) => Err(Refused::Journal),
+        Some(Selection::Starting(new) | Selection::Switching(new)) if new == slot => {
+            Ok(take_over(seen, slot))
+        }
+        Some(Selection::Active(now)) if now == slot => Ok(serve(seen, slot)),
+        Some(_) => Err(Refused::Mend),
+    }
+}
+
+/// The slot that a plan asked for is not healthy, and the command has failed. These steps come
+/// at once, and `mend` does the rest. Where the other slot can still stand in, the journal says
+/// that this one failed, so that the failure outlasts a restart. `seen` is as for `good`.
+pub fn bad(seen: &Seen, slot: Slot) -> Vec<Step> {
+    let stands_in = match seen.journal {
+        Some(Selection::Switching(new)) => new == slot,
+        // Each plan that leaves the other slot as the way out has it start at boot.
+        Some(Selection::Active(now)) => now == slot && seen.at(slot.other()).boots,
+        // `mend` takes back a new slot that was not healthy yet in any case.
+        _ => false,
+    };
+    match stands_in {
+        true => vec![Step::Journal(Selection::Failed(slot))],
+        false => vec![],
+    }
+}
+
+/// End what was cut off: an empty plan if nothing was. A new slot that was not proved goes, and
+/// one that was healthy takes over, unless it is unhealthy by now.
+pub fn mend(seen: &Seen) -> Result<Plan, Refused> {
     let (new, switching) = match seen.journal {
         None | Some(Selection::Legacy) => return Err(Refused::Journal),
         Some(Selection::Active(slot)) => return settle(seen, slot),
@@ -219,14 +275,15 @@ pub fn mend(seen: &Seen) -> Result<Vec<Step>, Refused> {
     if !switching || found.release.is_none() || found.health == Health::Bad {
         return Ok(take_back(seen, new));
     }
-    let (old, mut steps) = (new.other(), vec![]);
-    // Only after a change by hand. If the check fails, a boot has to start the old slot.
+    let (old, mut plan) = (new.other(), up(found, new));
+    // Only after a change by hand. If the new slot is not healthy, a boot has to start the old one.
     if !seen.at(old).boots && seen.at(old).release.is_some() {
-        steps.push(Step::Boots(old, true));
+        plan.steps.insert(0, Step::Boots(old, true));
     }
-    steps.extend(up(found, new, Step::Confirm(new)));
-    steps.extend(take_over(seen, new, found.mark == Mark::Proved));
-    Ok(steps)
+    if plan.asks.is_none() {
+        plan.steps.extend(take_over(seen, new));
+    }
+    Ok(plan)
 }
 
 /// The slot in charge, where nothing is left to mend but its own start, and the other slot is
@@ -272,7 +329,7 @@ fn way_back(seen: &Seen) -> Result<(Slot, &str), Refused> {
 /// until the switch is over. So a boot at any moment starts a slot that may serve, and
 /// `take_back` needs one write of the journal to change which one. The mark of the new slot
 /// comes last: a version that fails in the switch is none to go back to.
-fn take_over(seen: &Seen, new: Slot, proved: bool) -> Vec<Step> {
+fn take_over(seen: &Seen, new: Slot) -> Vec<Step> {
     let old = new.other();
     let old_found = seen.at(old);
     let mut steps = vec![];
@@ -293,7 +350,7 @@ fn take_over(seen: &Seen, new: Slot, proved: bool) -> Vec<Step> {
     if old_found.boots || old_found.release.is_some() {
         steps.push(Step::Boots(old, false));
     }
-    if !proved {
+    if seen.at(new).mark != Mark::Proved {
         steps.push(Step::Mark(new, Mark::Proved));
     }
     steps
@@ -302,7 +359,7 @@ fn take_over(seen: &Seen, new: Slot, proved: bool) -> Vec<Step> {
 /// The new slot goes, and the old one is in charge, also of a pair that had no program: it has
 /// none again. The new program goes too, unless it was proved. Once the journal says `fail`,
 /// neither a repeat of this nor a boot starts the new slot.
-fn take_back(seen: &Seen, new: Slot) -> Vec<Step> {
+fn take_back(seen: &Seen, new: Slot) -> Plan {
     let old = new.other();
     let (old_found, found) = (seen.at(old), seen.at(new));
     let empty = old_found.release.is_none();
@@ -327,15 +384,16 @@ fn take_back(seen: &Seen, new: Slot) -> Vec<Step> {
     }
     // Before the start: if the old version does not start either, a roll is possible again.
     steps.push(Step::Journal(Selection::Active(old)));
+    let mut plan = Plan::from(steps);
     if !empty && old_found.service != Service::Runs {
-        steps.extend(up(old_found, old, Step::Healthy(old)));
+        plan.then(up(old_found, old));
     }
-    steps
+    plan
 }
 
 /// The journal is settled. The slots can differ from it, as after a crash or a `back` that was
 /// cut off.
-fn settle(seen: &Seen, slot: Slot) -> Result<Vec<Step>, Refused> {
+fn settle(seen: &Seen, slot: Slot) -> Result<Plan, Refused> {
     let found = seen.at(slot);
     let replaced = replaced(seen, slot);
     if found.release.is_none() && !replaced {
@@ -343,7 +401,7 @@ fn settle(seen: &Seen, slot: Slot) -> Result<Vec<Step>, Refused> {
         let steps = retire(seen, slot.other());
         return match steps.is_empty() {
             true => Err(Refused::NoProgram(slot)),
-            false => Ok(steps),
+            false => Ok(steps.into()),
         };
     }
     if replaced {
@@ -359,36 +417,38 @@ fn settle(seen: &Seen, slot: Slot) -> Result<Vec<Step>, Refused> {
         steps.push(Step::Boots(slot, true));
     }
     steps.extend(retire(seen, slot.other()));
+    let mut plan = Plan::from(steps);
     let unproved = found.mark != Mark::Proved;
     if found.service != Service::Runs || (unproved && found.health != Health::Bad) {
-        steps.extend(up(found, slot, Step::Healthy(slot)));
-        if unproved {
-            steps.push(Step::Mark(slot, Mark::Proved));
+        plan.then(up(found, slot));
+        if unproved && plan.asks.is_none() {
+            plan.steps.push(Step::Mark(slot, Mark::Proved));
         }
     }
-    Ok(steps)
+    Ok(plan)
 }
 
 /// The other slot serves, or would after a boot, as in a `replace` that was cut off. It does so
 /// until the slot in charge is proved, and is in charge itself if that one fails.
-fn relieve(seen: &Seen, slot: Slot) -> Vec<Step> {
-    let (found, other) = (seen.at(slot), slot.other());
-    let mut steps = up(found, slot, Step::Confirm(slot));
-    let boots = seen.at(other).boots;
-    // Once the check has failed, a boot has to start the other slot.
-    if !boots && !steps.is_empty() {
-        steps.insert(0, Step::Boots(other, true));
+fn relieve(seen: &Seen, slot: Slot) -> Plan {
+    let (mut plan, other) = (up(seen.at(slot), slot), slot.other());
+    if plan.asks.is_none() {
+        return serve(seen, slot).into();
     }
-    let boots = boots || !steps.is_empty();
+    // Once the slot is found not healthy, a boot has to start the other one.
+    if !seen.at(other).boots {
+        plan.steps.insert(0, Step::Boots(other, true));
+    }
+    plan
+}
+
+/// The slot in charge is healthy, so it serves alone and is proved.
+fn serve(seen: &Seen, slot: Slot) -> Vec<Step> {
+    let (found, mut steps) = (seen.at(slot), vec![]);
     if !found.boots {
         steps.push(Step::Boots(slot, true));
     }
-    if boots {
-        steps.push(Step::Boots(other, false));
-    }
-    if seen.at(other).service == Service::Runs {
-        steps.push(Step::Stop(other));
-    }
+    steps.extend(retire(seen, slot.other()));
     if found.mark != Mark::Proved {
         steps.push(Step::Mark(slot, Mark::Proved));
     }
@@ -398,7 +458,7 @@ fn relieve(seen: &Seen, slot: Slot) -> Vec<Step> {
 /// The slot in charge goes on with the program of the other one. Until it has that, nothing
 /// may start it, neither a boot nor Windows after a crash. So a boot starts the other slot,
 /// which has the right program already, until this one is proved.
-fn replace(seen: &Seen, slot: Slot) -> Vec<Step> {
+fn replace(seen: &Seen, slot: Slot) -> Plan {
     let (other, mut steps) = (slot.other(), vec![]);
     if !seen.at(other).boots {
         steps.push(Step::Boots(other, true));
@@ -411,15 +471,11 @@ fn replace(seen: &Seen, slot: Slot) -> Vec<Step> {
         Step::End(slot),
         Step::Copy(slot),
         Step::Start(slot),
-        Step::Confirm(slot),
-        Step::Boots(slot, true),
-        Step::Boots(other, false),
     ]);
-    if seen.at(other).service == Service::Runs {
-        steps.push(Step::Stop(other));
+    Plan {
+        steps,
+        asks: Some(slot),
     }
-    steps.push(Step::Mark(slot, Mark::Proved));
-    steps
 }
 
 fn retire(seen: &Seen, slot: Slot) -> Vec<Step> {
@@ -433,19 +489,19 @@ fn retire(seen: &Seen, slot: Slot) -> Vec<Step> {
     steps
 }
 
-/// Until the slot runs and is healthy, by `check`. Windows starts no service that is still stopping.
-fn up(found: &Found, slot: Slot, check: Step) -> Vec<Step> {
+/// Until the slot runs, and its health unless that is good already. Windows starts no service
+/// that is still stopping.
+fn up(found: &Found, slot: Slot) -> Plan {
     let mut steps = vec![];
     if found.service == Service::Stopping {
         steps.push(Step::Ended(slot));
     }
     if found.service != Service::Runs {
         steps.push(Step::Start(slot));
-    } else if found.health == Health::Good {
-        return steps;
     }
-    steps.push(check);
-    steps
+    let known = steps.is_empty() && found.health == Health::Good;
+    let asks = (!known).then_some(slot);
+    Plan { steps, asks }
 }
 
 // By its path, as the program of Windows takes this file by its own.

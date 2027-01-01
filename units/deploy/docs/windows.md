@@ -31,8 +31,9 @@ The journal says which slot is in charge, by the rules of `src/slots.rs`, which 
 | `back` | Does the same with the version before, which the other slot still has. |
 | `mend` | Ends what was cut off. |
 
-Each is a function of the two slots, the journal and health, and gives a list of steps.
-The command does them in order and stops at the first that fails.
+Each is a function of the two slots, the journal and health, and gives a list of steps. None of them waits for health.
+Where health decides how it goes on, the list ends and names the slot. The command finds out the health of that slot and hands it in, as `good` or `bad`, and gets the steps that follow.
+It does the steps in order and stops at the first that fails.
 If a step of a `roll` or a `back` fails, the command mends the pair at once and ends with exit 1.
 So a version that does not get healthy goes by itself. In a `roll` the old process serves all that time.
 Only if the hub is away or does not answer it leaves the pair as it is: nobody can tell then what is healthy. That is looked at before a silent or ended version counts as failed. Run `mend` once the hub is back.
@@ -52,7 +53,7 @@ Only where the slot in charge is unhealthy, a `roll` may follow at once.
 - A `mend` that is cut off is repeated.
 - A restart of the host at any moment starts a slot that may serve, if one of the two had a program before the `roll`.
 - On an empty pair, with no program in either slot, nothing served before the `roll`. A restart starts nothing until the new version is healthy and set to start at boot. A `mend` before the journal says `switch` leaves the pair empty: `roll` again.
-- Where the new version has to go, `mend` writes `fail` first, but for the one step below. If the version fails in the check that `mend` itself makes after `switch`, that check writes it. From then on neither a restart of the host nor another `mend` starts that version, and one that was proved stays proved.
+- Where the new version has to go, `mend` writes `fail` first, but for the one step below. If the version is not healthy when `mend` itself asks after `switch`, the command writes it at once. From then on neither a restart of the host nor another `mend` starts that version, and one that was proved stays proved.
 - One step comes before that word where the old slot has a program but does not start at boot, whether the journal says `start` or `switch`: `mend` first turns its start at boot on. After a restart between the two, the new version still starts if it was already set to start at boot.
 - A failure that no `mend` has written down yet is not known after a restart. If the journal says `switch`, the new version then starts and is checked once more.
 - The old slot keeps its start at boot until the switch is over. So that one word is enough to let it serve again.
