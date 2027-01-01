@@ -4,14 +4,16 @@ use super::*;
 #[tokio::test]
 async fn a_restart_can_leave_unchanged_turns_behind() {
     const OLDER_MAIN: &str = "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695";
-    for (case, turns, expected) in [
+    for (case, carried, turns, expected) in [
         (
             "one unchanged turn",
+            false,
             &[(OLDER_MAIN, Some(OLDER_MAIN)), (MAIN, Some(HEAD))][..],
             Ok(()),
         ),
         (
             "two unchanged turns",
+            false,
             &[
                 (OLDER_MAIN, Some(OLDER_MAIN)),
                 (NEXT, Some(NEXT)),
@@ -21,16 +23,31 @@ async fn a_restart_can_leave_unchanged_turns_behind() {
         ),
         (
             "unchanged turn in the middle",
+            false,
             &[(MAIN, Some(NEXT)), (NEXT, Some(NEXT)), (NEXT, Some(HEAD))],
             Ok(()),
         ),
         (
             "disconnected change",
+            false,
+            &[(OLDER_MAIN, Some(NEXT)), (MAIN, Some(HEAD))],
+            Err(format!("gap in writer chain to {HEAD}: {NEXT}")),
+        ),
+        (
+            "unchanged carried turn",
+            true,
+            &[(OLDER_MAIN, Some(OLDER_MAIN)), (MAIN, Some(HEAD))],
+            Ok(()),
+        ),
+        (
+            "disconnected carried change",
+            true,
             &[(OLDER_MAIN, Some(NEXT)), (MAIN, Some(HEAD))],
             Err(format!("gap in writer chain to {HEAD}: {NEXT}")),
         ),
         (
             "missing end",
+            false,
             &[(OLDER_MAIN, None), (MAIN, Some(HEAD))],
             Err("missing writer end".into()),
         ),
@@ -46,6 +63,10 @@ async fn a_restart_can_leave_unchanged_turns_behind() {
             started.body["start_head"] = json!(start);
             started.body["model"] = json!("model-a");
             started.body["family"] = json!("gpt");
+            if carried && index == 0 {
+                started.body["carried"] = json!(start);
+                started.body["wrote"] = json!(["previous"]);
+            }
             play(&ctx, &started).await;
             if let Some(end) = end {
                 let mut ended = writer(place + 1);
@@ -62,7 +83,11 @@ async fn a_restart_can_leave_unchanged_turns_behind() {
 
         let choice = one(&ctx).await.choice;
         if let Ok(candidate) = &choice {
-            assert_eq!(candidate.writers, ["gpt".into()].into(), "{case}");
+            let mut writers = std::collections::BTreeSet::from(["gpt".into()]);
+            if carried {
+                writers.insert("previous".into());
+            }
+            assert_eq!(candidate.writers, writers, "{case}");
         }
         assert_eq!(choice.map(|_| ()), expected, "{case}");
         assert_eq!(asks(&p).len(), usize::from(expected.is_ok()), "{case}");
