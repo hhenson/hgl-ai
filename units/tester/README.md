@@ -340,7 +340,7 @@ past their preparation. It keeps the file of each such run, `logs.live/<run>` be
   old one queued for a withheld result, or ends it if the gate's run is closed. While it
   cannot read what was left, no test starts, no step that waits for its permit gets it, `health` says so, and it looks again
   each second. Where a command that was left may still run, the same holds until the host is
-  restarted. The other runs stay queued;
+  restarted. The other runs stay queued, but a release without a step to run settles;
 - cannot stop them yet (hgl-ai#7289). `override end` of such a run is refused. A stop by
   the lander or the end of its task ends it as not run, but only when its steps have ended,
   and its output is removed after that, by the next start where this tester has ended;
@@ -626,8 +626,9 @@ On ordinary takeover the run keeps its ID, original ask, retry links and start n
 The new owner runs interrupted tests from the beginning. A former owner's late
 result cannot replace the current attempt. Each attempt has its own progress IDs
 and logs. A former owner that missed task closure drains its old job and removes
-that run's output on reconnect or restart, even if the task has reopened. The same goes
-for its output of a gate retry whose gate run is closed, marked itself or not.
+that run's output on reconnect or restart, even if the task has reopened. Its
+output of a gate retry whose gate run is closed goes on restart, or once an earlier
+tester lets the retry go, marked itself or not.
 Cleanup retries separately for each run so other claims can still transfer.
 
 A nightly plan keeps its saved selection. Older claims and selections too large
@@ -785,29 +786,41 @@ existing work finish before filling a smaller limit. A free slot takes work
 regardless of processor use. Among eligible hosts with free slots, prefer
 the lowest one-minute load. Missing readings do not block work.
 
-When every ordinary slot is taken, a short run need not wait behind long ones
-(hgl-ai#6528). A host has `short_slots` extra slots (default 1) for waiting runs
-that usually take at most `short_minutes` there (default 6). A gate run goes first,
-then the oldest. An ordinary slot still goes to the first run in the line.
+A release that selects nothing settles without a slot after the tester verifies
+the packed recipe with the usual artifact retries. A Ready without an explicit
+plan checks for train-only steps after reuse lookup, while its queue entry leaves
+places available to other runs. Runnable work carries the verified recipe into
+pack preparation while the builder record still matches. Landing-group runs take eligible places before
+Ready, author and nightly runs. Within the gate queue,
+repositories with fewer active gate runs go first, then the oldest run.
 
-- The usual time is the median of this host's passes of the same tests, as for
-  `usual_ms`: by the same `tests.toml`, which is read from the builder for this. It is
-  looked up once, when the run begins to wait.
-- A run without such a pass counts as long, so the first run after a change of its
-  `tests.toml` does. So does one whose `tests.toml` the builder does not give.
-- Until a run's time is looked up, no run behind it takes an extra slot. The whole
-  lookup, in the hub's records and at the builder, has `artifact_wait_seconds` (default
-  300). After that the run counts as long and those behind it go on.
-- Steps in an extra slot reserve memory like all others. Processors are not counted.
-- `short_slots` 0 turns this off. A run that is in an extra slot by then finishes there.
+`short_slots` (default 1) adds places beside `slots` for runs that usually
+take at most `short_minutes` (default 6). The ordinary place count is independent
+of the short lane. The former single extra place could serve only one run at
+a time, and a recipe edit removed its earlier duration evidence.
 
-For the operator: when short tests wait behind long ones, look at
-`hgl-ai test resources HOST`, then raise `short_slots` or `short_minutes`, not `slots`.
-`EXTRA SLOTS` shows the extra slots taken and set, `EXTRA MIN` the limit in minutes, and
-the last column the runs in them. In JSON those are `running_short`. `USED` and `used`
-count the ordinary slots alone, and `running` has the runs of both. Until
-`doc.rules.v2` has the two figures, `rules set` refuses them. Set them in
-`[tester.resources]` of the host file, which is also read without a restart. After that:
+- Admission uses the median time of matching passes on this host. If there is
+  no pass for the current recipe revision, the tester checks available earlier
+  packs concurrently for the same selected steps and recipe-wide execution
+  settings. A silent pack does not discard times already verified.
+- A run without matching history or a readable recipe counts as long.
+- A higher-priority estimate can hold an extra place until the lookup ends
+  or reaches `artifact_wait_seconds` (default 300).
+- When a landing-group run has waited `short_wait_seconds` and all places
+  are full, its status records the runs occupying the extra places once.
+  The wait origin and warning survive tester restart and handover.
+  Set this in `[tester.resources]`. It reloads live and defaults to 180 seconds.
+  Set it to 0 to disable the status update. The maximum is 86400 seconds.
+- Places count runs. Steps use the same memory admission in either lane.
+  Processors are not counted.
+- Set `short_slots` to 0 to disable the extra places. Admitted runs keep their
+  places until they finish.
+
+`hgl-ai test resources HOST` shows ordinary capacity in `SLOTS` and its
+occupancy in `USED`. `SHORT SLOTS` shows occupied and configured extra places.
+`SHORT MIN` shows the duration threshold. In JSON, `running_short` lists the
+runs in extra places and `running` lists all admitted runs.
+Set the figures in `[tester.resources]` or update the short lane in live rules:
 
     hgl-ai rules set tester.short_slots.HOST 2 --reason TEXT
     hgl-ai rules set tester.short_minutes.HOST 10 --reason TEXT
@@ -896,8 +909,8 @@ status` shows them as `reserved` and `peak`, the latter with the limit.
 | `step_reserve_gib` | 24 on Linux (at most a quarter of memory), an eighth of memory on macOS | 0 to 65536 | Memory that the host keeps outside the pool. |
 | `step_backfill_seconds` | 120 | 0 to 4294967295 | Backfill window for legacy requests. |
 | `slots` | `concurrency` (at least 1) | 1 to 4294967295 | Runs at a time. |
-| `short_slots` | 1 | 0 to 1024 | Extra runs at a time, for short runs alone, when every one of `slots` is taken. 0: none. |
-| `short_minutes` | 6 | 0 to 1440 | Longest usual time, in minutes, of a run that may take an extra slot. |
+| `short_slots` | 1 | 0 to 1024 | Extra places for short runs when all ordinary places are taken. |
+| `short_minutes` | 6 | 0 to 1440 | Longest usual time, in minutes, of a run that may take an extra place. |
 | `step_jobs` | 8 | 1 to 1024 | Default CPUs per step. |
 | `step_count_percent` | 100 | 1 to 100 | Percentage of the measured reservation. Estimates for extra jobs stay whole. |
 | `step_small_mib` | 1024 | 0 to 1048576 | A measured peak at or below this many MiB before margin and scaling skips the memory wait. The grant still counts. Zero disables this. |

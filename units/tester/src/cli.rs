@@ -2313,8 +2313,8 @@ mod flakes_and_resources {
             "in_force":{"figures":{"slots":2,"short_slots":1,"short_minutes":6,"step_jobs":8},
             "pool_bytes":null},"refused":null,"unknown":[]});
         h.doc_create(&format!("{IN_FORCE}test-c"), c).await.unwrap();
-        let extra = ask(&h, "resources", &["test-c"]).await;
-        let line = format!("test-c 2 2 3 1/1 6 8 - - - - ok; in extra slots: {id}");
-        assert_eq!(cells(&extra.text), [line]);
+        let reserved = ask(&h, "resources", &["test-c"]).await;
+        let line = format!("test-c 2 2 3 1/1 6 8 - - - - ok; in extra short slots: {id}");
+        assert_eq!(cells(&reserved.text), [line]);
     }
 }

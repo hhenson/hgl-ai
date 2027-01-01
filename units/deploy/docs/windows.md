@@ -125,6 +125,12 @@ The two services have the same account, settings and root of the worker (#6347).
 
 A service with another program, an account that differs or a shared process is refused.
 
+The pair command uses local waits. Each invocation opens the hub for its own
+work and has no saved effective rules values to reuse after a refusal.
+`healthy_seconds` bounds ordinary service stop and the wait for a healthy
+start. The command polls once per second and uses 60 seconds for the wait
+after a kill, file replacement retries, and the diagnostic hub tail probe.
+
 ## Build and test on Windows
 
 Windows is no platform of this unit, so its gate does not build the program there.

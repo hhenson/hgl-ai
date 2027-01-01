@@ -295,3 +295,86 @@ async fn a_legacy_journal_requires_lookup_before_reserving_a_place() {
         assert_eq!(bus.stored().len(), 1);
     }
 }
+
+#[tokio::test]
+async fn a_single_attempt_can_settle_an_earlier_outcome_and_make_an_edit() {
+    let (_, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let base = ok(&ctx, &set("budget", "rules.attempts", json!(1))).await;
+    let journal = h.doc_get(JOURNAL).await.unwrap().unwrap();
+    h.doc_update(
+        JOURNAL,
+        json!({"outcome":{
+            "base":base["revision"],"id":"earlier",
+            "receipt":{"fingerprint":"earlier","result":base}
+        }}),
+        journal.revision,
+    )
+    .await
+    .unwrap();
+    let request = set("next", "tasks_in_hand", json!(2));
+    store::apply(h, store::Input::Request(&request))
+        .await
+        .unwrap();
+    assert!(
+        h.doc_get(&store::receipt("earlier"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(current(&ctx).await["tasks_in_hand"], 2);
+}
+
+#[tokio::test]
+async fn later_journal_claims_spend_the_budget_and_durable_replies_replay() {
+    let (bus, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let budget = set("budget", "rules.attempts", json!(1));
+    let base = ok(&ctx, &budget).await;
+    let claim = |id: &str| {
+        json!({"outcome":{
+            "base":base["revision"],"id":id,
+            "receipt":{"fingerprint":id,"result":base}
+        }})
+    };
+    let journal = h.doc_get(JOURNAL).await.unwrap().unwrap();
+    h.doc_update(JOURNAL, claim("earlier"), journal.revision)
+        .await
+        .unwrap();
+
+    let request = set("next", "tasks_in_hand", json!(2));
+    let mut caller = Box::pin(store::apply(h, store::Input::Request(&request)));
+    let point = format!("wrote:{JOURNAL}");
+    let first = bus.gate(&point);
+    tokio::select! {
+        () = first.reached() => {}
+        _ = &mut caller => panic!("caller ended before settling the earlier claim"),
+    }
+    let journal = h.doc_get(JOURNAL).await.unwrap().unwrap();
+    h.doc_update(JOURNAL, claim("later"), journal.revision)
+        .await
+        .unwrap();
+
+    let second = bus.gate(&point);
+    first.open();
+    tokio::select! {
+        () = second.reached() => {}
+        _ = &mut caller => panic!("caller ended before spending its attempt on the later claim"),
+    }
+    let journal = h.doc_get(JOURNAL).await.unwrap().unwrap();
+    let pending = h
+        .doc_update(JOURNAL, claim("newest"), journal.revision)
+        .await
+        .unwrap();
+    second.open();
+    assert_eq!(
+        caller.await.unwrap_err().to_string(),
+        "rules kept changing, retry"
+    );
+
+    let replay = store::apply(h, store::Input::Request(&budget))
+        .await
+        .unwrap();
+    assert!(replay.repeated);
+    assert_eq!(h.doc_get(JOURNAL).await.unwrap().unwrap().revision, pending);
+}

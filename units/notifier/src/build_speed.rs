@@ -16,7 +16,7 @@ use serde_json::Value;
 const BUILDS: &str = "doc.builder.build.";
 const RUNS: &str = "doc.tester.run.";
 const PLATFORMS: [&str; 2] = ["linux", "macos"];
-const TARGET_MS: u64 = 15 * 60 * 1_000;
+
 /// A gate asked longer than this before both hours is not looked for.
 const LOOKBACK: Duration = Duration::days(1);
 /// How long after it was asked a gate without a result is waited for. One that a builder or
@@ -189,6 +189,7 @@ struct Stats {
 #[derive(Debug)]
 pub struct Report {
     windows: Windows,
+    target_ms: u32,
     coverage: Coverage,
     /// `None`: not known, as the records are not complete.
     freeze_lift: Option<bool>,
@@ -253,6 +254,23 @@ pub async fn read(
     now: Time,
     repos: &[String],
 ) -> hub::Result<Report> {
+    read_with_target(
+        hub,
+        windows,
+        now,
+        repos,
+        crate::settings::Tuning::default().target_ms,
+    )
+    .await
+}
+
+pub(crate) async fn read_with_target(
+    hub: &dyn Hub,
+    windows: Windows,
+    now: Time,
+    repos: &[String],
+    target_ms: u32,
+) -> hub::Result<Report> {
     let mut coverage = Coverage::default();
     let from = windows.previous_start - LOOKBACK;
     let builds = records(hub, BUILDS, (from, windows.end), repos, &mut coverage).await?;
@@ -286,7 +304,7 @@ pub async fn read(
             }
         }
     }
-    Ok(aggregate(windows, repos, &samples, coverage))
+    Ok(aggregate(windows, repos, &samples, coverage, target_ms))
 }
 
 fn summarize(samples: &[&Sample]) -> Stats {
@@ -303,7 +321,13 @@ fn summarize(samples: &[&Sample]) -> Stats {
     }
 }
 
-fn aggregate(windows: Windows, repos: &[String], samples: &[Sample], coverage: Coverage) -> Report {
+fn aggregate(
+    windows: Windows,
+    repos: &[String],
+    samples: &[Sample],
+    coverage: Coverage,
+    target_ms: u32,
+) -> Report {
     let mut rows: Vec<Row> = Vec::new();
     for repo in repos {
         if rows.iter().any(|row| row.repo.eq_ignore_ascii_case(repo)) {
@@ -323,10 +347,15 @@ fn aggregate(windows: Windows, repos: &[String], samples: &[Sample], coverage: C
             });
         }
     }
-    let fast = |row: &Row| row.current.median_ms.is_some_and(|m| m < TARGET_MS as f64);
+    let fast = |row: &Row| {
+        row.current
+            .median_ms
+            .is_some_and(|m| m < f64::from(target_ms))
+    };
     let lift = !rows.is_empty() && rows.iter().take(PLATFORMS.len()).all(fast);
     Report {
         windows,
+        target_ms,
         freeze_lift: coverage.complete().then_some(lift),
         coverage,
         rows,
@@ -345,8 +374,13 @@ impl Report {
 
     pub fn markdown(&self) -> String {
         let w = &self.windows;
+        let target = if self.target_ms.is_multiple_of(60_000) {
+            format!("{} min", self.target_ms / 60_000)
+        } else {
+            format!("{} ms", self.target_ms)
+        };
         let mut body = format!(
-            "{}–{} UTC, compared with {}–{} UTC. Target <15 min.\n\n\
+            "{}–{} UTC, compared with {}–{} UTC. Target <{target}.\n\n\
              | Repository | Platform | Runs | Median | p90 | Hosts | Previous runs | Previous median | Previous p90 | Previous hosts |\n\
              | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- |\n",
             utc_stamp(w.start),
@@ -358,12 +392,13 @@ impl Report {
             ms.map_or_else(
                 || "—".into(),
                 |ms| {
-                    let comparison = if ms < TARGET_MS as f64 {
-                        ""
+                    let minutes = ms / 60_000.;
+                    if ms < f64::from(self.target_ms) {
+                        format!("{minutes:.2} min")
                     } else {
-                        " (≥15)"
-                    };
-                    format!("{:.2} min{comparison}", ms / 60_000.)
+                        let limit = target.strip_suffix(" min").unwrap_or(&target);
+                        format!("{minutes:.2} min (≥{limit})")
+                    }
                 },
             )
         };
@@ -418,6 +453,7 @@ mod tests {
     use hgl_ai_kit::clock::parse_stamp;
     use serde_json::json;
 
+    const TARGET_MS: u32 = 900_000;
     const RELEASE_REPO: &str = "release-target";
     const OTHER_REPO: &str = "automation";
 
@@ -471,7 +507,9 @@ mod tests {
             record(9, "other", "linux", "fail", "20261215T075900Z", 1),
             record(10, RELEASE_REPO, "macos", "not-run", "20261215T075900Z", 60),
         ]);
-        let of = |samples: &[Sample]| aggregate(windows, &repos(), samples, Coverage::default());
+        let of = |samples: &[Sample]| {
+            aggregate(windows, &repos(), samples, Coverage::default(), TARGET_MS)
+        };
         let report = of(&runs);
         let linux = &report.rows[0];
         assert_eq!(linux.repo, RELEASE_REPO);
@@ -486,17 +524,21 @@ mod tests {
         assert_eq!(report.rows[3].current.count, 1);
         assert!(report.freeze_lift());
         assert!(report.markdown().contains("16.00 min (≥15)"));
+        let stricter = aggregate(windows, &repos(), &runs, Coverage::default(), 800_000);
+        assert!(!stricter.freeze_lift());
+        assert!(stricter.markdown().contains("Target <800000 ms."));
+
         // Linux alone, and macOS at the target itself.
         assert!(!of(&runs[..4]).freeze_lift());
         let mut at_target = runs[4].clone();
-        at_target.wall_ms = TARGET_MS;
+        at_target.wall_ms = TARGET_MS.into();
         assert!(!of(&[runs[0].clone(), at_target]).freeze_lift());
         // What is not known to be complete lifts nothing.
         let doubt = Coverage {
             pending: 1,
             ..Coverage::default()
         };
-        let partial = aggregate(windows, &repos(), &runs, doubt);
+        let partial = aggregate(windows, &repos(), &runs, doubt, TARGET_MS);
         assert!(!partial.freeze_lift());
         assert!(partial.markdown().contains("Coverage partial."));
     }
@@ -506,7 +548,7 @@ mod tests {
     fn a_release_for_the_automation_repo_reports_it_once() {
         let twice = [OTHER_REPO.to_owned(), OTHER_REPO.to_owned()];
         let windows = Windows::hour(at("20261215T080000Z"));
-        let report = aggregate(windows, &twice, &[], Coverage::default());
+        let report = aggregate(windows, &twice, &[], Coverage::default(), TARGET_MS);
         assert_eq!(report.rows.len(), PLATFORMS.len());
         assert!(!report.freeze_lift());
     }
