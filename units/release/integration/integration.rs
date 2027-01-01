@@ -336,6 +336,8 @@ async fn the_forge_is_read_by_git_and_by_its_api() {
         !error.contains("127.0.0.1") && !error.contains("not-it"),
         "{error}"
     );
+    assert!(error.contains("git fetch failed: "), "{error}");
+    assert!(error.contains("Authentication failed") || error.contains("could not read Username"));
     assert_eq!(forge.line("hgraph", &third).await.unwrap().len(), 3);
 
     // A merge names the head that landed, which is its second parent. Another landing has none.
@@ -485,6 +487,50 @@ async fn v2_a_push_moves_a_ref_only_from_where_it_was_seen() {
     copy.push(&remote, tag, &next, None).await.unwrap();
     assert!(copy.push(&remote, tag, &seen, None).await.is_err());
     assert_eq!(git(&["rev-parse", tag]), next);
+}
+
+/// Git says the same of a copy and of a remote that lacks something. A good copy stays, and a
+/// damaged one is made anew.
+#[tokio::test]
+async fn only_a_copy_that_is_damaged_itself_is_made_anew() {
+    let dir = OwnedDir::new("release-copy").unwrap();
+    let web = Web::start(dir.path());
+    let repo = web.repository("some", "lib");
+    let first = repo.commit(&[("FILE", "first")], "first");
+    web.publish(&repo);
+    let origin = dir.path().join("served/some/lib.git");
+    let remote = Remote {
+        url: origin.to_str().unwrap().into(),
+        authorization: None,
+        main: "main".into(),
+    };
+    let copies = dir.path().join("copies");
+    let copy = Shelf::new(copies.clone()).copy("lib", Duration::minutes(1));
+    copy.fetch(&remote).await.unwrap();
+    let mark = copies.join("lib.git/mark");
+    fs::write(&mark, "").unwrap();
+
+    // The remote takes the last commit for one without a parent, and does not send that.
+    repo.commit(&[("FILE", "second")], "second");
+    let third = repo.commit(&[("FILE", "third")], "third");
+    web.publish(&repo);
+    fs::create_dir_all(origin.join("info")).unwrap();
+    let grafts = origin.join("info/grafts");
+    fs::write(&grafts, format!("{third}\n")).unwrap();
+    let error = copy.fetch(&remote).await.unwrap_err().to_string();
+    assert!(error.contains("did not send all necessary"), "{error}");
+    assert!(mark.exists());
+    assert_eq!(copy.line(&first).await.unwrap().len(), 1);
+    fs::remove_file(&grafts).unwrap();
+    assert_eq!(copy.fetch(&remote).await.unwrap().main, third);
+    assert!(mark.exists());
+
+    for file in ["packed-refs", "config", "HEAD", "shallow"] {
+        fs::write(&mark, "").unwrap();
+        fs::write(copies.join("lib.git").join(file), "[no such thing\n").unwrap();
+        assert_eq!(copy.fetch(&remote).await.unwrap().main, third, "{file}");
+        assert!(!mark.exists(), "{file}");
+    }
 }
 
 /// A forge, a GitHub and the unit's sync of `repo` between them, by real Git over HTTP.
