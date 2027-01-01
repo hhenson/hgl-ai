@@ -183,10 +183,24 @@ pub enum End {
     Deadline,
 }
 
+/// Wait for worker exit (false), cancellation or service exit (true).
+/// The owner's stdin must come from [`service_input`].
+pub fn wait_for_end(worker: &Child, stop: &OwnedHandle) -> Result<bool> {
+    match wait_for_worker(worker, stop, None)? {
+        End::Worker => Ok(false),
+        End::Stopped => Ok(true),
+        End::Deadline => Err(io::Error::other("unexpected deadline on an unbounded wait").into()),
+    }
+}
+
 /// Wait until the worker exits, cancellation or service exit stops it, or
 /// the deadline expires. Finish the job before using the workspace again.
 /// The owner's stdin must come from [`service_input`].
-pub fn wait_for_end(worker: &Child, stop: &OwnedHandle, deadline: Instant) -> Result<End> {
+pub fn wait_for_end_until(worker: &Child, stop: &OwnedHandle, deadline: Instant) -> Result<End> {
+    wait_for_worker(worker, stop, Some(deadline))
+}
+
+fn wait_for_worker(worker: &Child, stop: &OwnedHandle, deadline: Option<Instant>) -> Result<End> {
     let service = io::stdin();
     let handles = [
         worker.as_raw_handle(),
@@ -194,7 +208,7 @@ pub fn wait_for_end(worker: &Child, stop: &OwnedHandle, deadline: Instant) -> Re
         service.as_raw_handle(),
     ];
     wait(
-        || deadline.saturating_duration_since(Instant::now()),
+        || deadline.map(|end| end.saturating_duration_since(Instant::now())),
         |millis| {
             // SAFETY: all three handles stay open during the wait.
             unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, millis) }
@@ -202,19 +216,22 @@ pub fn wait_for_end(worker: &Child, stop: &OwnedHandle, deadline: Instant) -> Re
     )
 }
 
-fn wait(mut remaining: impl FnMut() -> Duration, mut block: impl FnMut(u32) -> u32) -> Result<End> {
+fn wait(
+    mut remaining: impl FnMut() -> Option<Duration>,
+    mut block: impl FnMut(u32) -> u32,
+) -> Result<End> {
     loop {
         // Round up and reserve INFINITE. Even at expiry, check the handles
         // once in order so a completed worker wins a tie with either stop.
-        let left = remaining();
-        let millis = left
-            .as_nanos()
-            .div_ceil(1_000_000)
-            .min(u128::from(INFINITE - 1));
-        match block(millis as u32) {
+        let millis = remaining().map_or(INFINITE, |left| {
+            left.as_nanos()
+                .div_ceil(1_000_000)
+                .min(u128::from(INFINITE - 1)) as u32
+        });
+        match block(millis) {
             WAIT_OBJECT_0 => return Ok(End::Worker),
             n if n == WAIT_OBJECT_0 + 1 || n == WAIT_OBJECT_0 + 2 => return Ok(End::Stopped),
-            WAIT_TIMEOUT if remaining().is_zero() => return Ok(End::Deadline),
+            WAIT_TIMEOUT if remaining() == Some(Duration::ZERO) => return Ok(End::Deadline),
             WAIT_TIMEOUT => continue,
             _ => return Err(io::Error::last_os_error().into()),
         }
@@ -226,10 +243,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_unbounded_wait_keeps_the_original_signals() {
+        for (signal, expected) in [
+            (WAIT_OBJECT_0, End::Worker),
+            (WAIT_OBJECT_0 + 1, End::Stopped),
+            (WAIT_OBJECT_0 + 2, End::Stopped),
+        ] {
+            let end = wait(
+                || None,
+                |millis| {
+                    assert_eq!(millis, INFINITE);
+                    signal
+                },
+            )
+            .unwrap();
+            assert_eq!(end, expected);
+        }
+    }
+
+    #[test]
     fn a_hung_worker_gets_a_finite_wait() {
         let mut clock = [Duration::from_micros(1500), Duration::ZERO].into_iter();
         let end = wait(
-            || clock.next().unwrap(),
+            || Some(clock.next().unwrap()),
             |millis| {
                 assert_eq!(millis, 2);
                 WAIT_TIMEOUT
@@ -246,7 +282,7 @@ mod tests {
         let mut clock = [long, near, near, Duration::ZERO].into_iter();
         let mut waits = [INFINITE - 1, 1].into_iter();
         let end = wait(
-            || clock.next().unwrap(),
+            || Some(clock.next().unwrap()),
             |millis| {
                 assert_eq!(Some(millis), waits.next());
                 WAIT_TIMEOUT
@@ -265,7 +301,7 @@ mod tests {
             (WAIT_TIMEOUT, End::Deadline),
         ] {
             let end = wait(
-                || Duration::ZERO,
+                || Some(Duration::ZERO),
                 |millis| {
                     assert_eq!(millis, 0);
                     signal
