@@ -22,14 +22,15 @@ It stands on `#health`, and in a line under "Builds and tests" on the first scre
   Two tips that builders saw have no order by that, since the times in a request are by the sender's clock.
 - Where that does not settle which of two commits is newer, both are shown and the page says so.
   Of each unit that is at most three, first those with a known place and then the last tested. The others are named in a fold on `#health`, each with the units that it was left out for, also where it has a row for another unit. The first screen has their number for each unit.
-  A tested commit has no place by the landings once the events that name it are gone before the console read them (hgl-ai#8050).
+  A tested commit has no place by the landings once the events that name it are gone (hgl-ai#8050).
 - Landings are the `evt.lander.landed` events. At its start the console reads those that the hub still has, and then only the new ones, at each `hub_check_seconds`.
-  It keeps what it read until it starts again or the stream is made again.
+  At each check it also lets go of those whose events the hub has dropped from the start of the stream (hgl-ai#8064).
+  So events that expire change the counts of a running console as those of a new one, and what it keeps is bounded by the hub's `max_age`.
   One landing is a repository, a pull request and a merge: several can share a merge.
 - The count is of those known to come after the commit. It is "at least" so many where another can have: one whose order is open, a later commit that no landing told of made, or an event that cannot be read.
   A push without a pull request, or a merge by hand without `previous_main`, leaves the order to older landings open.
-  The hub drops an event after its `max_age`. A console that starts after that finds the gap, and its counts are all "at least": no record says that a missing landing was not a later one.
-  One that read the event before it was dropped sees no gap and can still show an exact count. So two consoles can show the same commit differently (hgl-ai#8064).
+  The hub drops an event after its `max_age`. From then on the counts are all "at least": no record says that a missing landing was not a later one.
+  An event that somebody deletes from the middle of the stream is found missing by each console that has not yet read past its place. One that has keeps what it read, so the two can count differently until the start of the stream has passed that place.
   Where no landing has a known order to the commit, the number is "not known".
 - A newest batch that did not pass is named beside it, with what failed and what is missing.
   The end of an ID is a hash, so of batches whose newest builds are of one second none is known to be the last. Where one of them did not pass, all are named.

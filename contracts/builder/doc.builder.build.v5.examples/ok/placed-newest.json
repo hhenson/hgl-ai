@@ -1,0 +1,43 @@
+{
+  "purpose": "main",
+  "batch": "main-20261231-11",
+  "repo": "demo",
+  "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "unit": "cli",
+  "platform": "linux",
+  "arch": "x86_64",
+  "id": "20261231-211100-aa0011",
+  "host": "build-a",
+  "ask": "ask-main-place-11",
+  "main_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "main_place": {
+    "line": "main-line-20261231-7c1e",
+    "head": 5242,
+    "main_head": 5242
+  },
+  "steps": [],
+  "status": "queued",
+  "asked": {
+    "request": {
+      "env": {
+        "kind": "req.builder.run",
+        "v": 4,
+        "sender": "operator",
+        "id": "ask-main-place-11",
+        "time": "20261231T211100Z",
+        "reply": "_INBOX.operator.ask-main-place-11",
+        "until": "20261231T211600Z"
+      },
+      "body": {
+        "purpose": "main",
+        "batch": "main-20261231-11",
+        "repo": "demo",
+        "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "unit": "cli",
+        "platform": "linux",
+        "arch": "x86_64",
+        "id": "20261231-211100-aa0011"
+      }
+    }
+  }
+}

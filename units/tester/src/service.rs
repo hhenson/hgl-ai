@@ -397,6 +397,7 @@ impl Unit for Tester {
             ));
         } else {
             checks.extend(lane.scratch_check());
+            checks.extend(lane.memory_check());
         }
         checks.extend(cap_check(lane));
         checks
