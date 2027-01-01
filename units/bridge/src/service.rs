@@ -941,6 +941,33 @@ impl Bridge {
         self.reconcile_with(None, &mut RulesCheck::default()).await
     }
 
+    // A keeper never suspends this read. Bound the wait from its own
+    // start, even when the local beat is already due. Only an inline
+    // write interrupts polling and requires a new observation afterward.
+    async fn confirm_restart(
+        &mut self,
+        bus: &Bus,
+        leases: &bound::Leases,
+        revision: u64,
+    ) -> Result<bool> {
+        let clock = bus.hub.clock();
+        let until = if self.has_inline_renewal() {
+            tokio::select! {
+                biased;
+                () = clock.until(leases.due()) => self.renew_due(Some(leases)).await?,
+                result = dispatch::current(bus, revision) => return result,
+            }
+            leases.expiry() - tuning::beat()
+        } else {
+            bound::Leases::cutoff(clock.now())
+        };
+        tokio::select! {
+            biased;
+            () = clock.until(until) => Ok(false),
+            result = dispatch::current(bus, revision) => result,
+        }
+    }
+
     pub(super) async fn reconcile_with(
         &mut self,
         leases: Option<&bound::Leases>,
@@ -1005,27 +1032,12 @@ impl Bridge {
         }
         // The watch may still be behind a clear that followed a parked
         // reply. A stopped decision, unlike a turn, has no later rollback.
-        // Poll the final read continuously. Reserve a beat for the next write.
         if current
             && restarting
             && let Some(leases) = leases
             && (carried || Some(leases.expiry()) != before)
         {
-            let due = leases.due();
-            current = tokio::select! {
-                biased;
-                () = clock.until(due) => {
-                    // Drop the interrupted read and check again after the write.
-                    self.renew_due(Some(leases)).await?;
-                    let until = leases.expiry() - tuning::beat();
-                    tokio::select! {
-                        biased;
-                        () = clock.until(until) => false,
-                        result = dispatch::current(&bus, revision) => result?,
-                    }
-                },
-                result = dispatch::current(&bus, revision) => result?,
-            };
+            current = self.confirm_restart(&bus, leases, revision).await?;
         }
         // Invalid rules block new decisions, never replay of a durable one.
         self.drain(current).await?;
@@ -1580,6 +1592,102 @@ pub(super) mod tests {
         }
     }
 
+    async fn park_restart_read(
+        bridge: &mut Bridge,
+        player: &kit::testing::player::Player,
+        writer: &dyn Hub,
+    ) -> (Revision, bound::Leases, RulesCheck) {
+        let holds = json!([{"id":7,"host":bridge.opts.host,"restart":true,"reason":"restart"}]);
+        let first = writer
+            .doc_create(RULES, json!({"dispatch_hold":{"holds":holds}}))
+            .await
+            .unwrap();
+        bridge.state.revision = first.0;
+        bridge.state.holds = serde_json::from_value(holds).unwrap();
+        bridge.remember_holds().await.unwrap();
+        let beat = player.clock.now() + tuning::beat();
+        let leases = bound::Leases::new(beat, bound::Leases::cutoff(beat));
+        let mut check = RulesCheck::default();
+        let gate = player.hub.gate(&format!("get:{RULES}"));
+        {
+            let pass = bridge.reconcile_with(Some(&leases), &mut check);
+            tokio::pin!(pass);
+            tokio::select! {
+                () = gate.reached() => {},
+                _ = &mut pass => panic!("missed rules read"),
+            }
+            player.clock.set(beat);
+            pass.await.unwrap();
+        }
+        assert!(!bridge.state.stopped);
+        player.clock.advance(chrono::Duration::seconds(1));
+        gate.open();
+        (first, leases, check)
+    }
+
+    pub(crate) async fn install_keeper(bridge: &mut Bridge) {
+        let link = outage::Link::new(bridge.bus.hub.clone(), Default::default());
+        link.serves();
+        bridge.bus.link = Some(link);
+        let desk = control(bridge, "desk").await;
+        assert!(desk.keeper.is_some());
+        bridge.seats.insert("desk".into(), desk);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_restart_confirmation_yields_without_authorizing_a_stop() {
+        let (mut bridge, p) = maintenance().await;
+        let now = p.clock.now();
+        let leases = bound::Leases::new(now, bound::Leases::cutoff(now));
+        let gate = p.hub.gate(&format!("get:{RULES}"));
+        let bus = bridge.bus.waiting();
+        let confirmation = bridge.confirm_restart(&bus, &leases, 1);
+        tokio::pin!(confirmation);
+        tokio::select! {
+            () = gate.reached() => {},
+            _ = &mut confirmation => panic!("missed restart confirmation"),
+        }
+        p.clock.set(bound::Leases::cutoff(now));
+        assert!(!confirmation.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_keeper_renews_while_the_final_restart_read_crosses_a_beat() {
+        let (mut bridge, p) = maintenance().await;
+        let dir = tempfile::tempdir().unwrap();
+        bridge.opts.data_dir = dir.path().into();
+        install_keeper(&mut bridge).await;
+        let writer = p.connect("rules");
+        let (_, _, mut check) = park_restart_read(&mut bridge, &p, &*writer).await;
+        let due = p.clock.now() + tuning::beat();
+        let leases = bound::Leases::new(due, bound::Leases::cutoff(due));
+        let read = p.hub.gate(&format!("get:{RULES}"));
+        {
+            let pass = bridge.reconcile_with(Some(&leases), &mut check);
+            tokio::pin!(pass);
+            tokio::select! {
+                () = read.reached() => {},
+                _ = &mut pass => panic!("missing fresh check of the carried reply"),
+            }
+            let renewal = p.hub.gate(&format!("put:{}", seat::document("desk")));
+            let repeated = p.hub.gate(&format!("get:{RULES}"));
+            p.clock.set(due);
+            renewal.reached().await;
+            assert!(futures::poll!(&mut pass).is_pending());
+            renewal.open();
+            p.clock.advance(chrono::Duration::seconds(1));
+            read.open();
+            tokio::select! {
+                biased;
+                () = repeated.reached() => panic!("keeper interrupted the final read"),
+                result = &mut pass => result.unwrap(),
+            }
+        }
+        assert!(bridge.state.stopped);
+        assert_eq!(bridge.drain.rows[&7]["body"]["outcome"], "stopped");
+        assert_eq!(bridge.drain.rows[&7]["published"], true);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_carried_rules_reply_cannot_stop_after_a_clear_before_the_watch() {
         for during in [false, true] {
@@ -1587,29 +1695,7 @@ pub(super) mod tests {
             let dir = tempfile::tempdir().unwrap();
             bridge.opts.data_dir = dir.path().into();
             let writer = p.connect("rules");
-            let holds = json!([{"id":7,"host":bridge.opts.host,"restart":true,"reason":"restart"}]);
-            let first = writer
-                .doc_create(RULES, json!({"dispatch_hold":{"holds":holds}}))
-                .await
-                .unwrap();
-            bridge.state.revision = first.0;
-            bridge.state.holds = serde_json::from_value(holds).unwrap();
-            bridge.remember_holds().await.unwrap();
-            let beat = p.clock.now() + tuning::beat();
-            let leases = bound::Leases::new(beat, bound::Leases::cutoff(beat));
-            let mut check = RulesCheck::default();
-            let gate = p.hub.gate(&format!("get:{RULES}"));
-            {
-                let pass = bridge.reconcile_with(Some(&leases), &mut check);
-                tokio::pin!(pass);
-                tokio::select! {
-                    () = gate.reached() => {},
-                    _ = &mut pass => panic!("missed rules read"),
-                }
-                p.clock.set(beat);
-                pass.await.unwrap();
-            }
-            gate.open();
+            let (first, leases, mut check) = park_restart_read(&mut bridge, &p, &*writer).await;
             let cleared = if during {
                 let desk = control(&bridge, "desk").await;
                 bridge.seats.insert("desk".into(), desk);

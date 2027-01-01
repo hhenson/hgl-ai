@@ -2621,7 +2621,7 @@ impl Bridge {
     ) -> Result<Time> {
         self.beat_seats(bus).await?;
         let now = bus.hub.clock().now();
-        if self.controls_to_renew().is_empty() {
+        if !self.has_inline_renewal() {
             let next = now + tuning::beat();
             leases.renewed(next);
             return Ok(self.worker_deadline(next, leases.expiry()));
@@ -2698,7 +2698,7 @@ impl Bridge {
         {
             self.state.worker_until = Some(self.worker_window(start, finished, leases.expiry()));
         }
-        if leases.is_some() && self.state.proof_turn && self.controls_to_renew().is_empty() {
+        if leases.is_some() && self.state.proof_turn && !self.has_inline_renewal() {
             // A slow rules read can consume the entire maintenance window.
             // Independent keepers leave the dedicated proof pass a full beat.
             let next = self.bus.hub.clock().now() + tuning::beat();
@@ -3012,10 +3012,18 @@ impl Bridge {
 
     // Served desks renew independently. Only desks without a keeper
     // need an inline write while a worker holds their record.
-    fn controls_to_renew(&self) -> Vec<(String, Document)> {
+    fn inline_controls(&self) -> impl Iterator<Item = (&String, &SeatRt)> {
         self.seats
             .iter()
             .filter(|(_, s)| s.held.is_none() && s.keeper.is_none())
+    }
+
+    pub(super) fn has_inline_renewal(&self) -> bool {
+        self.inline_controls().next().is_some()
+    }
+
+    fn controls_to_renew(&self) -> Vec<(String, Document)> {
+        self.inline_controls()
             .map(|(n, s)| (n.clone(), s.doc.clone()))
             .collect()
     }
@@ -3347,12 +3355,7 @@ mod tests {
         let (mut bridge, p) = service::tests::maintenance().await;
         let dir = tempfile::tempdir().unwrap();
         bridge.opts.data_dir = dir.path().into();
-        let link = outage::Link::new(bridge.bus.hub.clone(), Default::default());
-        link.serves();
-        bridge.bus.link = Some(link);
-        let desk = service::tests::control(&bridge, "desk").await;
-        assert!(desk.keeper.is_some());
-        bridge.seats.insert("desk".into(), desk);
+        service::tests::install_keeper(&mut bridge).await;
         let gate = p.hub.gate(&format!("put:{}", seat::document("desk")));
         p.clock.advance(tuning::beat());
         gate.reached().await;
@@ -3365,6 +3368,26 @@ mod tests {
         bridge.judge_after_renewal(Some(&leases)).await.unwrap();
         assert!(bridge.state.worker_until.unwrap() > beat);
         gate.open();
+    }
+
+    fn pending_build_closure(bridge: &mut Bridge, name: &str) {
+        let seen = json!({"seat":seat::parts(name).unwrap(),
+            "bindings":[{"number":1,"host":bridge.opts.host}],
+            "asks":[{"kind":"build","id":"ask"}]});
+        let mut worker = Bound::open(&bridge.bus, name, seen, Revision(1));
+        let (env, body) = Draft::new("note.closed", json!({}))
+            .about(kit::About {
+                repo: Some("demo".into()),
+                issue: Some(1),
+                ..Default::default()
+            })
+            .stamp("coordinator", &*bridge.bus.hub.clock());
+        worker.pending.push_back(Delivery::detached(Message {
+            env,
+            body,
+            place: kit::Place::new("notes", 1),
+        }));
+        bridge.bound.insert(name.into(), worker);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3398,27 +3421,7 @@ mod tests {
             }
             if !proofs {
                 assert!(!bridge.state.discovering && !bridge.astray.contains(name));
-                let mut worker = Bound::open(
-                    &bridge.bus,
-                    name,
-                    json!({"seat":seat::parts(name).unwrap(),
-                    "bindings":[{"number":1,"host":bridge.opts.host}],
-                    "asks":[{"kind":"build","id":"ask"}]}),
-                    Revision(1),
-                );
-                let (env, body) = Draft::new("note.closed", json!({}))
-                    .about(kit::About {
-                        repo: Some("demo".into()),
-                        issue: Some(1),
-                        ..Default::default()
-                    })
-                    .stamp("coordinator", &p.clock);
-                worker.pending.push_back(Delivery::detached(Message {
-                    env,
-                    body,
-                    place: kit::Place::new("notes", 1),
-                }));
-                bridge.bound.insert(name.into(), worker);
+                pending_build_closure(&mut bridge, name);
                 bridge.state.proof_after = Some(name.into());
             }
         }
@@ -3435,23 +3438,7 @@ mod tests {
         let desk = service::tests::control(&bridge, "desk").await;
         bridge.seats.insert("desk".into(), desk);
         let name = "worker.impl.demo.1";
-        let seen = json!({"seat":seat::parts(name).unwrap(),
-            "bindings":[{"number":1,"host":bridge.opts.host}],
-            "asks":[{"kind":"build","id":"ask"}]});
-        let mut worker = Bound::open(&bridge.bus, name, seen, Revision(1));
-        let (env, body) = Draft::new("note.closed", json!({}))
-            .about(kit::About {
-                repo: Some("demo".into()),
-                issue: Some(1),
-                ..Default::default()
-            })
-            .stamp("coordinator", &p.clock);
-        worker.pending.push_back(Delivery::detached(Message {
-            env,
-            body,
-            place: kit::Place::new("notes", 1),
-        }));
-        bridge.bound.insert(name.into(), worker);
+        pending_build_closure(&mut bridge, name);
         bridge.state.proof_turn = true;
         bridge.state.proof_after = Some(name.into());
         // The previous renewal just took 29 seconds of a beat.
