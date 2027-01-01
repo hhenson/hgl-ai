@@ -252,6 +252,12 @@ fn a_session_is_noted_once_until_it_is_forgotten() {
 }
 
 #[test]
+fn the_manifest_names_the_wake_that_is_read() {
+    let unit = kit::testing::player::UnitToml::load("unit.toml".as_ref()).unwrap();
+    assert!(unit.consumes.contains(&format!("{WAKE}.v1")));
+}
+
+#[test]
 fn a_wake_gives_one_short_line_and_its_issue() {
     let wake = |title: &str, about: Value| {
         let mut msg = said(json!({"event":{"title":title}}));

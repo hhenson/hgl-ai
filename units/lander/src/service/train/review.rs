@@ -30,6 +30,69 @@ impl Check {
     }
 }
 
+/// Of each request, the `main` of its merge and why its paths could not be listed.
+pub(super) type PathFailures = BTreeMap<String, (String, anyhow::Error)>;
+
+pub(super) const PREDECESSOR: &str = "waiting for landing proofs on this change or a predecessor";
+
+impl Lander {
+    /// Keep out each queued ask that depends on one that is out. Gives the asks whose paths
+    /// could not be listed. The future is made here, out of the deep stack of the forming.
+    #[inline(never)]
+    pub(super) fn extend_reviews<'f>(
+        &'f self,
+        lane: &'f mut Lane,
+        r: &'f Repo,
+        s: &'f Settings,
+        order: &'f [Admission],
+        reviews: &'f mut ReviewWait,
+        queued: &'f [&'f LandAsk],
+    ) -> futures::future::LocalBoxFuture<'f, Result<PathFailures>> {
+        let work = self.extended(lane, r, s, order, reviews, queued);
+        Box::pin(crate::git::preview(work))
+    }
+
+    async fn extended(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        order: &[Admission],
+        reviews: &mut ReviewWait,
+        queued: &[&LandAsk],
+    ) -> Result<PathFailures> {
+        let ws = &lane.remotes.as_ref().context("no Git remotes")?.ws;
+        let repo = &lane.repo;
+        let renew = async || self.keep_lease(repo, r, s).await;
+        let mut scan = Scan::new(&mut lane.review_ancestry, queued);
+        let failures = scan
+            .paths(&mut lane.merges, &renew, async |merge: &Merges| {
+                use crate::evidence::carry;
+                let (_, mut paths) = carry::comparison(ws, &merge.main, &merge.head).await?;
+                paths.extend(carry::files(ws, &merge.main, &merge.tree, false).await?);
+                Ok(paths)
+            })
+            .await?;
+        reviews
+            .extend(
+                queued,
+                order,
+                &lane.gates,
+                &mut scan,
+                renew,
+                async |a, b, known| {
+                    if known {
+                        ws.known_ancestor(a, b).await
+                    } else {
+                        ws.is_ancestor(a, b).await
+                    }
+                },
+            )
+            .await?;
+        Ok(failures)
+    }
+}
+
 /// Paths belong to a particular merge on published main. Ancestry depends
 /// only on the two commits and can survive a change of main.
 pub(super) struct Scan<'a> {

@@ -172,8 +172,8 @@ pub(super) fn rebuilt(lines: &[String]) -> Check {
 }
 
 impl Lane {
-    /// A repeat of the same evidence cannot cure a rejected request or
-    /// receipt. Ordinary waits for a turn, gate or train have no deadline here.
+    /// A rejected request, stale receipt or tier shortfall needs a change.
+    /// Ordinary waits for a turn, gate or train have no deadline here.
     pub(super) fn stale_evidence(&mut self, now: Time, limit: u32) -> BTreeMap<String, String> {
         let mut alarms = BTreeMap::new();
         if !self.served {
@@ -256,6 +256,45 @@ mod tests {
         assert!(lane.stale_evidence(at(200), 30).is_empty());
         lane.told.clear();
         assert!(lane.stale_evidence(at(300), 30).is_empty());
+        assert!(lane.stale.is_empty());
+    }
+
+    #[test]
+    fn a_tier_shortfall_uses_the_current_limit_until_the_label_is_raised() {
+        let mut lane = serving();
+        let gap = |actual| {
+            let error = crate::tier::Shortfall {
+                minimum: 3,
+                actual,
+                causes: vec!["tier-3 on task #7, until it is removed".into()],
+            };
+            report(12, 1, error.into())
+        };
+        lane.told.insert("ask".into(), gap(Some(2)));
+        assert!(lane.stale_evidence(at(0), 30).is_empty());
+        assert!(lane.stale_evidence(at(29), 30).is_empty());
+        let warnings = lane.stale_evidence(at(31), 30);
+        assert_eq!(
+            warnings["demo#12"],
+            "not_ready for at least 30s: PR tier 2 below minimum 3: add tier-3 to the PR, \
+             or clear each cause: tier-3 on task #7, until it is removed"
+        );
+        assert!(lane.stale_evidence(at(32), 60).is_empty());
+        assert!(lane.stale_evidence(at(60), 60).contains_key("demo#12"));
+
+        lane.told.insert("ask".into(), gap(None));
+        assert!(lane.stale_evidence(at(61), 30).is_empty());
+        assert!(lane.stale_evidence(at(70), 30).is_empty());
+        let warnings = lane.stale_evidence(at(71), 10);
+        assert!(warnings["demo#12"].contains("missing PR tier (minimum 3)"));
+
+        lane.told.insert("ask".into(), gap(Some(2)));
+        assert!(lane.stale_evidence(at(72), 30).is_empty());
+        // The raised label passes the tier check. Only the build is pending.
+        lane.told
+            .insert("ask".into(), report(12, 5, on(5, "waiting for the gate")));
+        assert!(lane.stale_evidence(at(80), 30).is_empty());
+        assert!(lane.stale_evidence(at(110), 30).is_empty());
         assert!(lane.stale.is_empty());
     }
 

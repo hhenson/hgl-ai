@@ -695,7 +695,7 @@ fn fleet_priority_join_rules() {
 // --- v2 disk_watch + host_disk tests ---
 
 #[test]
-fn disk_levels_alert_state_largest_and_over_budget() {
+fn disk_levels_newest_host_reading_largest_and_over_budget() {
     assert_eq!(level(500, 200), None);
     assert_eq!(level(399, 200), Some(DiskLevel::Low));
     assert_eq!(level(199, 200), Some(DiskLevel::Critical));
