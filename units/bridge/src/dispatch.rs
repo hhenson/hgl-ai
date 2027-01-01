@@ -1219,6 +1219,7 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            played_command: None,
         };
         let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
         let old = p.connect("bridge.first");

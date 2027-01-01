@@ -272,6 +272,7 @@ struct ProgramsInner {
     roles: PathBuf,
     /// By runtime, for each that a login of this user is of.
     adaptors: BTreeMap<String, PathBuf>,
+    played: Option<PlayedCommand>,
 }
 
 impl ProgramsInner {
@@ -290,6 +291,7 @@ impl ProgramsInner {
         Self {
             roles: opts.roles.clone(),
             adaptors: runtimes.map(|r| (r.clone(), adaptor(r))).collect(),
+            played: opts.played_command.clone(),
         }
     }
 
@@ -339,11 +341,14 @@ impl Programs {
     }
 
     pub async fn formatter(&self) -> Option<Check> {
-        if self.has_own_logins() {
-            Some(super::formatter::check().await)
-        } else {
-            None
+        if !self.has_own_logins() {
+            return None;
         }
+        let played = self.0.lock().unwrap().played.clone();
+        Some(match played {
+            Some(played) => super::formatter::check_played(&played),
+            None => super::formatter::check().await,
+        })
     }
 }
 

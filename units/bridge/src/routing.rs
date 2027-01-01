@@ -426,6 +426,7 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            played_command: None,
         };
         let running = Bridge::start(owner.clone(), opts, p.clock.now(), None)
             .await

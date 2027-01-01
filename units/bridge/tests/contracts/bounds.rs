@@ -141,6 +141,7 @@ async fn a_lowered_number_of_receipts_holds_from_the_next_ended_wait() {
     set(4);
     let mut read = Options::load_from(&file).unwrap();
     read.tree = opts.tree.clone();
+    read.played_command = opts.played_command.clone();
     let hub = h.p.connect(&h.p.identity("bridge"));
     let mut running = Bridge::start(hub, read, h.p.clock.now(), None)
         .await
