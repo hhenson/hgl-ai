@@ -352,14 +352,13 @@ const REASON: usize = 500;
 /// bounded. `failure` alone where it gave none, as after a usage error.
 fn refusal(failure: &str, stdout: &[u8]) -> String {
     let value: Value = serde_json::from_slice(stdout).unwrap_or_default();
-    let why: String = value["error"]
+    // Line separators are white space, and other controls become it.
+    let why = value["error"]
         .as_str()
         .unwrap_or_default()
-        .trim()
-        .chars()
-        .take(REASON)
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
+        .replace(char::is_control, " ");
+    let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    let why: String = why.chars().take(REASON).collect();
     if why.is_empty() {
         failure.into()
     } else {
@@ -657,8 +656,8 @@ mod deadline_tests {
             format!("{failure}: {why}")
         );
         assert_eq!(
-            said(json!({"error":"one\ntwo\u{1b}[31m\n"})),
-            format!("{failure}: one two [31m")
+            said(json!({"error":"one\ntwo\u{1b}[31m\u{2028}three\u{2029}"})),
+            format!("{failure}: one two [31m three")
         );
         assert_eq!(
             said(json!({"error":"é".repeat(REASON + 1)})),
@@ -668,6 +667,8 @@ mod deadline_tests {
             json!({}),
             json!({"error":7}),
             json!({"error":" "}),
+            json!({"error":"\0"}),
+            json!({"error":"\u{2028}\u{1b}\n"}),
             json!([]),
         ] {
             assert_eq!(said(none), failure);
