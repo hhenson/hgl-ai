@@ -60,9 +60,9 @@ use crate::hub::cred::Credential;
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
     Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
-    Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
-    check_durable, check_event_filters, check_inbox_filters, check_kv_key, check_limit,
-    check_message_stream, check_name, control_inbox_filters, covers, event_step,
+    Result, Revision, Revisions, Seat, SendReceipt, StreamState, ack_wait, binding,
+    bucket_made_again, check_durable, check_event_filters, check_inbox_filters, check_kv_key,
+    check_limit, check_message_stream, check_name, control_inbox_filters, covers, event_step,
     expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host, is_sender,
     is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
 };
@@ -83,7 +83,9 @@ pub const REPLIES: &str = "REPLY";
 pub const REPLY_PREFIX: &str = "_reply";
 /// Revisions kept for each key of a unit's bucket (v2's `STATE_HISTORY`).
 pub const HISTORY: i64 = 5;
-/// A delivery not acknowledged in this time comes again (v2's `INBOX_ACK_WAIT`).
+/// The most that a delivery neither acknowledged nor extended takes to come again (v2's
+/// `INBOX_ACK_WAIT`): the default of `[kit] ack_wait`, which the readers of a service have,
+/// and the wait of every other reader.
 pub const ACK_WAIT: Duration = Duration::from_secs(300);
 /// No cap on the deliveries that a durable has given and not had settled: one held, or put
 /// off for a while, keeps its slot, so under a cap enough of them stop what comes after. For
@@ -163,7 +165,7 @@ fn request_config(unit: &str, name: String, filter: String) -> Result<pull::Conf
         description: Some(format!("the requests of {unit}")),
         filter_subject: filter,
         ack_policy: AckPolicy::Explicit,
-        ack_wait: ACK_WAIT,
+        ack_wait: ack_wait::here(),
         max_deliver: -1,
         // A way that answers not yet is put off: it must not hold up the requests after
         // it, one of which may be what it waits for (hgl-ai#4669).
@@ -983,7 +985,7 @@ impl NatsHub {
             // Serial by default so the ack floor confirms each settlement, a term too.
             max_ack_pending: 1,
             ack_policy: AckPolicy::Explicit,
-            ack_wait: ACK_WAIT,
+            ack_wait: ack_wait::here(),
             max_deliver: -1,
             filter_subjects,
             ..Default::default()
@@ -1011,6 +1013,9 @@ impl NatsHub {
         // Any finite cap could hide the answer behind that many held notes.
         // Reader still pulls just one message on demand, including on reopen.
         config.max_ack_pending = UNCAPPED;
+        // Its notes are held by the seat, which counts on this wait, and no service extends
+        // them. An inbox that has another one is refused (`bind_inbox`).
+        config.ack_wait = ACK_WAIT;
         config.inactive_threshold = idle;
         let reader = self.reader(NOTES, config).await?;
         let info = reader.consumer.cached_info();
@@ -1682,7 +1687,7 @@ impl PullFor {
 /// A pull that the hub has not answered.
 ///
 /// One of a durable whose reader stops is not ended: it is heard to its end, and what the
-/// hub gave it goes back. To unsubscribe loses that message until [`ACK_WAIT`] is over. The
+/// hub gave it goes back. To unsubscribe loses that message until its ack wait is over. The
 /// hub gives it to an inbox that is gone, and across accounts it is not told: one on its
 /// way, one picked meanwhile, or the next one of all, for a pull whose inbox went before
 /// the hub had taken it in.
@@ -1733,8 +1738,7 @@ impl Pulling {
         if let Some(reply) = given
             && let Err(e) = self.conn.nak(reply).await
         {
-            let wait = ACK_WAIT.as_secs();
-            tracing::warn!("a message not read may come again only after {wait}s: {e}");
+            tracing::warn!("a message not read may come again only after its ack wait: {e}");
         }
     }
 }
@@ -2489,7 +2493,7 @@ fn doc_of(name: &str, bytes: &[u8], revision: u64, created: time::OffsetDateTime
 }
 
 /// `doc.<unit>.<key>`: the unit a token, and the key a bucket key, `a/b=c` too.
-pub(super) fn check_doc(name: &str) -> Result<(&str, &str)> {
+pub(crate) fn check_doc(name: &str) -> Result<(&str, &str)> {
     let invalid = || HubError::Invalid(format!("{name:?} is not a doc.<unit>.<key>"));
     let rest = name.strip_prefix("doc.").ok_or_else(invalid)?;
     let (unit, key) = rest.split_once('.').ok_or_else(invalid)?;

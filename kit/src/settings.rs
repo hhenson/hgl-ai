@@ -224,6 +224,7 @@ pub(crate) struct Every {
     key: &'static str,
     /// In seconds, where the file does not say.
     default: u64,
+    least: u64,
     most: u64,
     /// In force.
     pub(crate) secs: u64,
@@ -235,9 +236,16 @@ impl Every {
             file,
             key,
             default,
+            least: 1,
             most,
             secs: default,
         }
+    }
+
+    /// Accept `least` seconds and more, in place of 1.
+    pub(crate) fn least(mut self, least: u64) -> Self {
+        self.least = least;
+        self
     }
 
     /// Why the file's value is not in force. It names the key and never the value.
@@ -257,10 +265,10 @@ impl Every {
         };
         let secs = value.as_str().and_then(parse_duration);
         secs.map(|d| d.as_secs())
-            .filter(|s| (1..=self.most).contains(s))
+            .filter(|s| (self.least..=self.most).contains(s))
             .ok_or_else(|| {
-                let (key, most) = (self.key, self.most);
-                format!("[kit] {key} is not a duration from 1s to {most}s")
+                let (key, least, most) = (self.key, self.least, self.most);
+                format!("[kit] {key} is not a duration from {least}s to {most}s")
             })
     }
 }

@@ -25,6 +25,7 @@ use sha2::Digest;
 
 use crate::clock::{Clock, Time, compact};
 
+pub(crate) mod ack_wait;
 pub mod cred;
 mod load;
 pub use load::one_minute_load;
@@ -775,7 +776,7 @@ impl Message {
 }
 
 /// What a sender gives; the kit stamps the rest of the envelope.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Draft {
     pub kind: String,
     pub v: u32,

@@ -23,6 +23,7 @@ use serde_json::Value;
 use tokio::sync::{oneshot, watch};
 
 use crate::clock::{Clock, UtcClock, utc_stamp, whole_second_up};
+use crate::hub::ack_wait;
 use crate::hub::predecessor::Former;
 use crate::hub::returns::Returns;
 use crate::hub::{
@@ -36,6 +37,7 @@ use crate::way::{
 };
 
 pub(crate) mod alive;
+mod keep;
 mod ready;
 #[cfg(any(windows, test))]
 pub mod scm;
@@ -260,7 +262,7 @@ pub struct Service {
     boot_id: Option<String>,
     host: Option<String>,
     started: Option<crate::Time>,
-    retry: chrono::Duration,
+    retry: Option<chrono::Duration>,
     history: usize,
     host_file: Option<PathBuf>,
     notify: Option<ready::Target>,
@@ -282,7 +284,7 @@ impl Service {
             boot_id: None,
             host: way::host(),
             started: None,
-            retry: chrono::Duration::seconds(30),
+            retry: None,
             history: 1024,
             host_file: settings::process_path().ok(),
             notify: ready::target(),
@@ -359,9 +361,9 @@ impl Service {
     }
 
     /// How long a stuck message, a deferred reply, or an override left waiting takes
-    /// before it is tried again, on the hub's clock.
+    /// before it is tried again, on the hub's clock, in place of `[kit] retry`.
     pub fn retry(mut self, every: chrono::Duration) -> Self {
-        self.retry = every;
+        self.retry = Some(every);
         self
     }
 
@@ -391,10 +393,12 @@ impl Service {
             unit: self.unit.clone(),
             hub: self.hub.clone(),
         };
+        let waits = keep::Waits::read(self.host_file.clone());
         let requests = match self.addressed_only {
-            true => self.hub.addressed_requests(&self.unit).await?,
-            false => self.hub.requests(&self.unit).await?,
+            true => self.hub.addressed_requests(&self.unit),
+            false => self.hub.requests(&self.unit),
         };
+        let requests = ack_wait::of(waits.ack_wait, requests).await?;
         let former = Former::default();
         let messages = match self.filters.is_empty() {
             true => futures::stream::pending().boxed(),
@@ -404,7 +408,7 @@ impl Service {
                     &self.filters,
                     self.start_back.as_ref(),
                 );
-                former.of(opened).await?
+                ack_wait::of(waits.ack_wait, former.of(opened)).await?
             }
         };
         let boot_id = self.boot_id.clone();
@@ -460,7 +464,7 @@ impl Service {
             ways: self.ways,
             read_only: self.read_only,
             overrides: self.overrides,
-            retry: self.retry,
+            retry: self.retry.unwrap_or(waits.retry),
             history: self.history.max(1),
             stuck: None,
             status,
@@ -510,7 +514,8 @@ impl Service {
                 }
             };
             // A standby may open its consumer on the first pull, after start returns.
-            let ended = returns.of(former.of(work)).await;
+            let work = ack_wait::of(waits.ack_wait, former.of(work));
+            let ended = returns.of(work).await;
             // The readers are dropped, and the process may end once this task has. Each
             // return bounds its own waits.
             returns.done().await;
@@ -1171,12 +1176,18 @@ impl<U: Unit> Runner<U> {
     /// delivery goes by it: one past is acknowledged, one set aside is terminated, and one
     /// stuck is taken to try, so that no `skip` takes it meanwhile.
     async fn handle(&mut self, d: Delivery, m: Message) -> Result<()> {
+        let clock = self.ctx.hub.clock();
         let (at, handled) = match self.begin(&m).await? {
-            Begin::Hand(at) => (at, self.unit.handle(&self.ctx, &m).await),
-            Begin::Retry(revision, held) => match self.try_again(&m, revision, held).await {
-                Some(result) => result,
-                None => return self.lost(d).await,
-            },
+            Begin::Hand(at) => {
+                let work = self.unit.handle(&self.ctx, &m);
+                (at, keep::kept(&*clock, &d, work).await)
+            }
+            Begin::Retry(revision, held) => {
+                match keep::kept(&*clock, &d, self.try_again(&m, revision, held)).await {
+                    Some(result) => result,
+                    None => return self.lost(d).await,
+                }
+            }
             settled => {
                 let handled = match settled {
                     Begin::Term(aside) => {
@@ -1656,6 +1667,7 @@ impl<U: Unit> Runner<U> {
                 return d.ack().await;
             }
         };
+        let clock = self.ctx.hub.clock();
         let id = m.env.id.clone();
         let own = format!("req.{}.", self.ctx.unit);
         let name = m.env.kind.strip_prefix(&own).unwrap_or_default();
@@ -1672,7 +1684,7 @@ impl<U: Unit> Runner<U> {
             && m.env.host.is_none()
             && let Some(here) = here
         {
-            match self.route(&m, here, read_only).await? {
+            match keep::kept(&*clock, &d, self.route(&m, here, read_only)).await? {
                 To::Here => {}
                 To::Refused(why) => unrouted = Some(why),
                 To::Host { host, .. } if !is_host(&host) => {
@@ -1734,7 +1746,7 @@ impl<U: Unit> Runner<U> {
                     .collect::<Vec<_>>()
                     .join(", ")
             )),
-            "override" => match self.override_(&m, late).await? {
+            "override" => match keep::kept(&*clock, &d, self.override_(&m, late)).await? {
                 Some(reply) => reply,
                 None => {
                     tracing::info!(unit = %self.ctx.unit, %id, "not yet: asked again");
@@ -1745,7 +1757,7 @@ impl<U: Unit> Runner<U> {
             },
             "health" if late => Reply::refused(LATE),
             "health" => {
-                let checks = self.checks().await;
+                let checks = keep::kept(&*clock, &d, self.checks()).await;
                 Reply::value(self.up.health(&self.ctx.unit, &checks))
             }
             // Asked again it changes nothing, so nothing is kept of it.
@@ -1753,16 +1765,17 @@ impl<U: Unit> Runner<U> {
                 .unit
                 .late_request(&m)
                 .unwrap_or_else(|| Reply::refused(LATE)),
-            _ if read_only => self.unit.request(&self.ctx, &m).await,
+            _ if read_only => keep::kept(&*clock, &d, self.unit.request(&self.ctx, &m)).await,
             _ => match self.refusal(&m, late).await? {
                 Some(why) => Reply::refused(why),
-                None => self.unit.request(&self.ctx, &m).await,
+                None => keep::kept(&*clock, &d, self.unit.request(&self.ctx, &m)).await,
             },
         }
         .with_reason();
         let mut answered = true;
         if m.env.reply.is_some() {
-            match self.unit.answer_or_later(&self.ctx, &m, reply).await {
+            let answer = self.unit.answer_or_later(&self.ctx, &m, reply);
+            match keep::kept(&*clock, &d, answer).await {
                 Ok(true) => {}
                 Ok(false) => {
                     self.note(|s| s.deferred.push(id));

@@ -1,2 +1,4 @@
 # unit	name	default	source	live	reason	reader
+kit	ack_wait	300s	service	no	hub: redelivery after a kill	kit/service/keep:Every
 kit	create_for	60s	service	file	hub: reader creation deadline	kit/hub/nats:Every
+kit	retry	30s	service	no	hub: redelivery of a message put off	kit/service/keep:Every

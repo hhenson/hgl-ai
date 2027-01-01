@@ -14,6 +14,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `hub::memory` | The hub with no process and no real time, for the unit tier; rights from `hub.toml`. |
 | `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
 | `hub::relay` | The hub of a command in a control seat's turn: its bridge's relay. |
+| `journal` | The lane of a unit's work, `doc.<unit>.lane.<key>`: state and effects in one write, each effect once. |
 | `landing` | Replay pull request visits and format individual landing exceptions for status and PR comments. |
 | `ready` | Match platform alternatives and check the asking seat and notification target of a Ready build. |
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
@@ -452,7 +453,7 @@ The pauses grow from 0.5–1 second to 1–2 and 2–4 seconds.
 
 A reader of requests, events or notes that stops does not end its last pull. It hears it
 to its end and gives back what came, so that the next process of the unit has it at once
-and not after `ACK_WAIT` (300 s). A service says that it has stopped once that is done, so
+and not after `ack_wait` (below). A service says that it has stopped once that is done, so
 a stop takes up to `pull_for` longer.
 
 ```toml
@@ -467,14 +468,54 @@ pull_for = "2s"   # how long the hub keeps one pull: the default; from 1s to 30s
 - A service waits for the readers that its own task holds, through a hub that a unit puts
   around the kit's too. A reader in another task, as a bridge's inboxes, gives back in the
   background: keep the runtime for it.
-- A process that is killed gives nothing back.
+- A process that is killed gives nothing back: its message comes again after `ack_wait`.
+
+## A message that is worked on, or put off
+
+```toml
+[kit]
+ack_wait = "300s"   # the default and the most; from 90s
+retry = "30s"       # the default and the most; from 1s
+```
+
+- While the unit's code runs on a message or a request, the service extends its delivery
+  every 30 s, however long that takes. So `ack_wait` is how long the hub waits for a process
+  that was killed, and no limit of a handler.
+- `retry`: how long a stuck message, a deferred reply or an override left waiting takes
+  before it is tried again. `Service::retry` takes its place.
+- Both are read as the service starts. A bad value gives a line in the log and the default.
+- The hosts of a unit share the consumer of its requests: the last one to open it sets its
+  wait.
+- A reader that a unit opens without a service, and each note inbox, keep `ACK_WAIT`
+  (300 s): nothing extends their deliveries for them.
+
+## The journal
+
+`journal::Lane` is one line of a unit's work, as a task, in one document. `commit` writes the
+state and what is to go out in one put-if-revision, then sends it. Each send has its id from
+that write, so after a stop it is the same one that is sent again.
+
+- The order of an owner: `open` each of `lanes` at the start; `take` a message, then
+  acknowledge it; for each `cause` its step, then `done`; `wait` for answers, wakes and
+  changes.
+- A step that did not reach `done` is given again. It sees the state that its commits left,
+  and does by it only what is left.
+- After an error drop the lane and open it again: the write may have been made.
+- One process owns a lane. Where another one moved it on, the first has `HubError::Conflict`
+  and sends nothing.
+- Within the hub's duplicate window an unsent effect is sent again under its id. Past it the
+  lane asks by the id first, which needs the read of what it sent: a unit that writes notes
+  and reads none is refused.
+- `take` knows a message given again by its place, so it is for a serial durable. A message
+  from before the last one taken, as from an `unskip`, is not appended.
+- A closed lane's document stays until the hub has the acknowledgement of its messages.
 
 ## Stopped by SIGTERM
 
 `Running::join` takes SIGTERM as `stop` (hgl-ai#4869): the running message or request is
 finished, no other starts, and `join` returns `Ok`. One that is not done within `stop_for`
 is ended where it is, and the hub has it back at once, so the next process gets it without
-`ACK_WAIT`.
+`ack_wait`.
 
 ```toml
 [kit]
