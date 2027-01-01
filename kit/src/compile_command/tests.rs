@@ -173,6 +173,12 @@ const TEST_RUNS: &[&str] = &[
     "other-wrapper pwsh -NoProfile -c 'cargo test'",
     "trap 'cargo test' EXIT",
     "trap -- 'cargo test' EXIT",
+    "trap -- '-cleanup || cargo test' EXIT",
+    "trap -- '-p; cargo test' EXIT",
+    "find . -exec sh -c 'true' \\; -exec cargo test \\;",
+    "find . -exec sh -c 'true' _ {} + -exec sh -c 'cargo test' \\;",
+    "other-wrapper --entrypoint bash -e A=b image cargo test",
+    "other-wrapper --entrypoint bash -e A=b image sh -c 'cargo test'",
     "C:\\bin\\cargo.exe test",
     "$out = cargo test",
     "python3 -m unittest",
@@ -253,8 +259,13 @@ fn a_mark_classifies_what_the_list_does_not() {
         "pip install pytest",
         "pip install bash zsh",
         "other-wrapper lock sh -c 'cargo build'",
+        "other-wrapper lock sh -c 'echo \"$@\"' _ bash -x",
+        "other-wrapper lock sh -c 'echo \"$@\"' _ cargo test",
+        "other-wrapper lock sh -c 'echo \"$@\"' _ sh pack.sh",
         "trap 'rm -rf out' EXIT; cargo build",
         "trap - EXIT; cargo build",
+        "trap -- - EXIT; cargo build",
+        "trap -p EXIT; cargo build",
         "trap; alias; cargo build",
         "$p = @(cargo test --lib --no-run |\n  ForEach-Object { $_ | ConvertFrom-Json })",
         "go test -c ./...",
@@ -318,6 +329,7 @@ fn a_text_that_cannot_be_read_is_refused() {
         "echo cargo test | xargs other-wrapper",
         "echo cargo test | other-wrapper sh -s",
         "other-wrapper sh -c '\"$@\"' _ cargo test",
+        "trap '-cleanup; cargo test' EXIT",
         // An alias can stand for any part of a command.
         "alias t='cargo test'\nt",
         "alias c=cargo\nc test",
@@ -474,6 +486,7 @@ fn a_listed_script_in_another_form_is_refused() {
         "other-wrapper sh pack.sh",
         "other-wrapper sh -c 'sh pack.sh'",
         "trap 'sh pack.sh' EXIT",
+        "trap -- '-cleanup || sh pack.sh' EXIT",
         "other-wrapper sh < pack.sh",
         "pwsh -File pack.sh",
         "x=$(sh pack.sh)",
@@ -483,6 +496,7 @@ fn a_listed_script_in_another_form_is_refused() {
         assert_eq!(kind(step(run)), Err(refused()), "{run}");
         for mark in MARKS {
             assert_eq!(kind(marked(run, mark)), Err(refused()), "{run}");
+            assert_eq!(marked(run, mark).prerequisite(), Err(refused()), "{run}");
         }
     }
     assert_eq!(kind(step("cp pack.sh out")), Ok(None));

@@ -106,10 +106,10 @@ impl Seen {
     /// The program can be a wrapper that the list does not have. A listed script in its
     /// arguments counts, a whole Cargo or test command, and a shell with options. Another
     /// single word is data.
-    fn unknown(&mut self, arguments: &[String], depth: usize) -> Result<(), Unreadable> {
-        for (at, word) in arguments.iter().enumerate() {
+    fn unknown(&mut self, mut arguments: &[String], depth: usize) -> Result<(), Unreadable> {
+        while let [word, rest @ ..] = arguments {
+            arguments = rest;
             self.script |= is_script(word);
-            let rest = &arguments[at + 1..];
             let shell = rows("shell")
                 .filter_map(|row| row.split_once(' '))
                 .find(|(sort, name)| matches!(*sort, "sh" | "pwsh") && is_program(word, name));
@@ -120,6 +120,17 @@ impl Seen {
             {
                 let depth = depth.checked_sub(1).ok_or(Unreadable)?;
                 self.shell(sort, rest, depth)?;
+                // What follows the text of a shell is data for it, up to the end of an
+                // `-exec` of `find`. Without a text the shell's name can be a value of the
+                // unknown program, as in `--entrypoint bash -e A=b`, so the rest is read.
+                let options = Options::read(sort, rest)?;
+                let stop = options.stop.iter().map(|(name, _)| name);
+                let mut names = options.seen.iter().chain(stop);
+                if names.any(|name| matches!(&name[..], "-c" | "-command")) {
+                    let end = rest.iter().position(|word| matches!(&word[..], ";" | "+"));
+                    arguments = &rest[end.unwrap_or(rest.len())..];
+                    continue;
+                }
             }
             if rest.is_empty() || !is_runner(word) {
                 continue;
@@ -182,10 +193,17 @@ impl Seen {
     fn shell(&mut self, sort: &str, arguments: &[String], depth: usize) -> Result<(), Unreadable> {
         match sort {
             "eval" => self.text(&arguments.join(" "), depth),
-            // It runs the text later. `-` and `-p` have none.
-            "trap" => match arguments.iter().find(|word| *word != "--") {
-                Some(text) if !text.starts_with('-') => self.text(text, depth),
-                _ => Ok(()),
+            // It runs the text later. `-` resets, and the options only print. After `--` a
+            // text can start with a dash.
+            "trap" => match arguments {
+                [] => Ok(()),
+                [word, ..] if matches!(&word[..], "-" | "-p" | "-l" | "-P") => Ok(()),
+                [end, rest @ ..] if end == "--" => match rest {
+                    [text, ..] if text != "-" => self.text(text, depth),
+                    _ => Ok(()),
+                },
+                [word, ..] if unescaped(word).starts_with('-') => Err(Unreadable),
+                [text, ..] => self.text(text, depth),
             },
             // An alias can stand for any part of a later command.
             "alias" if arguments.iter().any(|word| word.contains('=')) => Err(Unreadable),
