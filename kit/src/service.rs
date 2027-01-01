@@ -2931,6 +2931,10 @@ impl Hub for Fence {
     async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
         self.hub.doc_list(prefix, reads).await
     }
+
+    async fn doc_rows<'a>(&'a self, prefix: &str, reads: usize) -> Result<crate::DocRows<'a>> {
+        self.hub.doc_rows(prefix, reads).await
+    }
 }
 
 /// The same JSON text, as a request is bound to: `0.0` and `-0.0` are equal values.

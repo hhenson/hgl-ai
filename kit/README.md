@@ -98,6 +98,19 @@ refused subject and uses a consumer. A refusal of `STREAM.INFO` affects
 only split reads. On fallback `reads` bounds concurrent gets. A key lost
 between listing and reading fails the call.
 
+`Hub::doc_rows(prefix, reads)` gives the same documents as a stream and retains at most
+`reads` of them, and all the names. On batches it lists the subjects once and reads pages of
+`reads` names (at most 1,024) at that sequence, each with a batch and one `STREAM.INFO`.
+Where the batch or `STREAM.INFO` is refused, `reads` bounds concurrent gets.
+
+- A value that is not JSON is a `DocRow::Unread` with its name and revision. The rest comes.
+- A failed listing fails the call. A later failure is an `Err`, the last item: what came
+  before is not the whole listing.
+- The bucket keeps 5 revisions of a key. Where a slow caller lets a listed one go before its
+  page is read, the stream ends with an error. List again.
+- A hub around another passes `doc_rows` on. The default cannot tell a value that is not JSON
+  from another `Invalid` of `doc_get`, and gives each as `Unread` without a revision.
+
 `Hub::doc_watch` gives the revisions of one bucket. Where the bucket is deleted and made
 again, or put back from an older copy, its revisions start again, so the watch ends with
 an error and never goes on in the new one: open another and read the document again. Only
@@ -272,7 +285,7 @@ that limit. Expiry gives `Unreachable`. Requests keep their own deadlines.
 
 | Through the relay | |
 | --- | --- |
-| `doc_get`, `doc_get_at`, `doc_keys`, `doc_list` | As on the hub, but `Doc::created` is the Unix epoch: the relay does not give it. |
+| `doc_get`, `doc_get_at`, `doc_keys`, `doc_list`, `doc_rows` | As on the hub, but `Doc::created` is the Unix epoch: the relay does not give it. |
 | `request` | The bridge gives the id and the version and stamps the seat; the draft's own are not sent. So a draft with an earlier id asks for the first time, and a command's `--id` has no use in a turn. Of the reply only the body is the unit's. |
 | No answer to a request | `NoAnswer` with the bridge's id. Where the relay closes or the wait ends with no line, it is an error: the request may have been sent and its id is not known, so look before it is repeated. |
 | A request to one host, and any other call | Refused, with nothing sent. |

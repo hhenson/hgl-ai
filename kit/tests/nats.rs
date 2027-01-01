@@ -1890,6 +1890,10 @@ async fn a_unit_reads_what_its_unit_toml_consumes() {
             reader.doc_list(prefix, 64).await.unwrap(),
             [reader.doc_get(name).await.unwrap().unwrap()]
         );
+        let rows = reader.doc_rows(prefix, 64).await.unwrap();
+        let rows: Vec<_> = rows.map(|row| row.unwrap()).collect().await;
+        let now = reader.doc_get(name).await.unwrap().unwrap();
+        assert_eq!(rows, [hgl_ai_kit::DocRow::Doc(now)]);
         let held = reader.doc_hold(prefix).await.unwrap();
         for value in [2, 3] {
             let docs = held.newest().await.unwrap();
@@ -1962,6 +1966,7 @@ async fn a_unit_is_denied_what_its_unit_toml_does_not_consume() {
     ] {
         refused(reader.doc_keys(prefix).await);
         refused(reader.doc_list(prefix, 64).await);
+        refused(reader.doc_rows(prefix, 64).await.map(drop));
         if prefix.ends_with('.') {
             let held = reader.doc_hold(prefix).await.unwrap();
             refused(held.newest().await);
