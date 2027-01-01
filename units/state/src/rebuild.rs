@@ -553,7 +553,7 @@ async fn attempt_parts(
     key: &str,
     name: &str,
     failure: Option<&anyhow::Error>,
-    policy: Policy,
+    reading: &Reading,
 ) -> Result<Repair> {
     let journal = match read_journal(hub, name, key).await? {
         Journal::Known(repair, _) if !repair.pending() => return Ok(*repair),
@@ -576,8 +576,7 @@ async fn attempt_parts(
         writer: writer.0,
         ..Default::default()
     };
-    let mut quiet = Reading::default();
-    quiet.policy = policy;
+    let quiet = reading.quiet();
     quiet.whole(&format!("a rebuild of {key} was asked for"), Some(req));
     replay(hub, &mut picture, None, None, false, &quiet).await?;
     let stored = stored_parts(hub, key).await?;
@@ -778,9 +777,9 @@ pub(super) async fn run(
     hub: &dyn Hub,
     req: &Message,
     ov: &Override,
-    policy: Policy,
+    reading: &Reading,
 ) -> Result<Changed> {
-    let attempts = policy.attempts;
+    let attempts = reading.policy.attempts;
     let key = ov.item.id.as_deref().context("missing rebuild key")?;
     let name = journal(&req.env.id);
     // The kit treats every returned refusal as permanent. A failed write
@@ -792,9 +791,9 @@ pub(super) async fn run(
     loop {
         let why = failure.as_ref();
         let attempted = if in_parts(key) {
-            attempt_parts(hub, req, ov, key, &name, why, policy).await
+            attempt_parts(hub, req, ov, key, &name, why, reading).await
         } else {
-            attempt(hub, req, ov, key, &name, why, policy).await
+            attempt(hub, req, ov, key, &name, why, reading).await
         };
         // Each answer has its copy before the kit can have it, also a refusal and
         // one found on a retry.
@@ -834,7 +833,7 @@ async fn attempt(
     key: &str,
     name: &str,
     failure: Option<&anyhow::Error>,
-    policy: Policy,
+    reading: &Reading,
 ) -> Result<Repair> {
     // The kit binds this id to the full request. Only a terminal answer
     // is safe to use without first taking over any in-flight target CAS.
@@ -878,8 +877,7 @@ async fn attempt(
     let mut picture = Picture::default();
     // The kit answers no health while a request of it runs, so only the log
     // tells of this one.
-    let mut quiet = Reading::default();
-    quiet.policy = policy;
+    let quiet = reading.quiet();
     quiet.whole(&format!("a rebuild of {key} was asked for"), Some(req));
     replay(hub, &mut picture, None, None, false, &quiet).await?;
     // A competing delivery could have finished after our first read.
@@ -888,9 +886,10 @@ async fn attempt(
         Journal::Known(repair, at) => (*repair, at),
         Journal::Unreadable(at) => return spend(hub, name, key, at).await,
         Journal::Missing => {
-            let candidate = Repair::prepare(hub, req, ov, key, &picture, policy.event_keep_days)
-                .await
-                .unwrap_or_else(|e| Repair::refused(key, &e));
+            let candidate =
+                Repair::prepare(hub, req, ov, key, &picture, reading.policy.event_keep_days)
+                    .await
+                    .unwrap_or_else(|e| Repair::refused(key, &e));
             if !owns(hub, writer.0).await? {
                 return Err(HubError::Conflict {
                     key: WRITER.into(),

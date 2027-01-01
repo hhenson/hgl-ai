@@ -1268,13 +1268,11 @@ impl Picture {
             }
         }
     }
-    // Have the next `publish` compare every usual document with the stored one,
-    // which can be of another `usual_durations`. Gives the keys that `docs` had
-    // not, for the caller to take out again.
-    fn compare_usual(&mut self, policy: Policy) -> Vec<String> {
-        self.usual_limits = Some((policy.shown, policy.usual_bytes));
+    // Have the next `publish` compare `docs` with the stored ones. Gives the keys
+    // that `self.docs` had not, for the caller to take out again.
+    fn stage(&mut self, docs: Vec<(String, Value)>) -> Vec<String> {
         let mut added = Vec::new();
-        for (key, doc) in self.usual.all(policy.shown, policy.usual_bytes) {
+        for (key, doc) in docs {
             self.dirty.insert(key.clone());
             if self.docs.insert(key.clone(), Arc::new(doc)).is_none() {
                 added.push(key);
@@ -1282,20 +1280,21 @@ impl Picture {
         }
         added
     }
-    // The same for the hosts, which the hub can have in another `host_version`.
-    // `stored` does not tell: it is as old as the saved picture. So a host that
-    // sends no more heartbeats is written again too.
+    // The stored ones can be of another `usual_durations`.
+    fn compare_usual(&mut self, policy: Policy) -> Vec<String> {
+        self.usual_limits = Some((policy.shown, policy.usual_bytes));
+        let docs = self.usual.all(policy.shown, policy.usual_bytes);
+        self.stage(docs.into_iter().collect())
+    }
+    // The stored ones can be of another `host_version`. `stored` does not tell: it
+    // is as old as the saved picture. So a host that sends no more heartbeats is
+    // written again too.
     fn compare_hosts(&mut self, version: HostVersion) -> Vec<String> {
         self.hosts_compared = true;
-        let mut added = Vec::new();
-        for (key, host) in self.fleet.hosts() {
-            let doc = version.document(host.clone());
-            self.dirty.insert(key.clone());
-            if self.docs.insert(key.clone(), Arc::new(doc)).is_none() {
-                added.push(key);
-            }
-        }
-        added
+        let hosts = self.fleet.hosts();
+        let docs = hosts.map(|(key, host)| (key, version.document(host.clone())));
+        let docs = docs.collect();
+        self.stage(docs)
     }
 }
 
@@ -2411,7 +2410,7 @@ impl Projector {
         let mut guard = self.0.slot.lock().await;
         *guard = None;
         let reading = self.limits(hub, true).await;
-        rebuild::run(hub, req, ov, reading.policy).await
+        rebuild::run(hub, req, ov, &reading).await
     }
 }
 #[async_trait::async_trait]

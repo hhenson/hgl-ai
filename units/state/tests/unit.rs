@@ -716,6 +716,49 @@ async fn status_hosts_reads_both_versions() {
     }
 }
 
+#[tokio::test]
+async fn status_hosts_refuses_a_v2_tree_whose_key_names_another() {
+    let good = example("doc.state.host.v2", "from-bridge-host");
+    for (row, field, value) in [
+        (0, "key", json!("host-b=demo=12")),
+        (0, "task", json!({"repo":"demo","issue":13})),
+        (1, "task", json!({"repo":"other","issue":40})),
+        (3, "repo", json!("other")),
+    ] {
+        let (_, c) = context();
+        let mut host = good.clone();
+        host["trees"][row][field] = value;
+        store(&c, "host.host-a", host).await;
+        let args = ["status".into(), "hosts".into()];
+        let done = command::run(c.hub.as_ref(), &args).await.unwrap();
+        assert_eq!(done.value["unreadable"], 1, "{row} {field}");
+        assert_eq!(done.value["hosts"], json!([]), "{row} {field}");
+    }
+}
+
+#[tokio::test]
+async fn a_rebuild_keeps_the_version_of_a_host() {
+    for version in [HostVersion::V1, HostVersion::V2] {
+        let (_, c) = context();
+        let p = Projector::stating_hosts(version);
+        apply(&p, &c, example("evt.bridge.host.v1", "host"), 1).await;
+        let key = "doc.state.host.host-a";
+        let good = c.hub.doc_get(key).await.unwrap().unwrap();
+        let bad = json!({"corrupt":true});
+        c.hub.doc_update(key, bad, good.revision).await.unwrap();
+        let mut ask = example("override.state.v1", "rebuild");
+        ask["body"]["item"]["id"] = json!(key);
+        let ask = msg(ask, 2);
+        let ov = serde_json::from_value(ask.body.clone()).unwrap();
+        let done = p.way(&c, &ask, &ov).await;
+        assert!(
+            matches!(done, hgl_ai_kit::WayOutcome::Done(_)),
+            "{version:?}"
+        );
+        assert_eq!(get(&c, "host.host-a").await, good.value, "{version:?}");
+    }
+}
+
 fn test_tree_turn(phase: &str) -> Value {
     let mut turn = example("evt.bridge.turn.v2", phase);
     let env = turn["env"].as_object_mut().unwrap();

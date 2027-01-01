@@ -87,6 +87,14 @@ impl Reading {
             ..Self::default()
         }
     }
+    /// The same settings for the read of a rebuild, which health does not show.
+    pub fn quiet(&self) -> Self {
+        Self {
+            policy: self.policy,
+            hosts: self.hosts,
+            ..Self::default()
+        }
+    }
     pub fn of(fold: Fold) -> Self {
         Self {
             fold,
