@@ -280,6 +280,8 @@ struct State {
     writes: Vec<Write>,
     /// The name and the value of each of them, in bytes.
     sizes: Vec<u64>,
+    /// Stream → its bytes as a test sets them.
+    weights: HashMap<String, u64>,
     grants: Vec<(String, String)>,
     /// A request's filter, its senders, and the roles that may ask where it names them.
     only: Vec<(String, Vec<String>, Option<Vec<String>>)>,
@@ -751,6 +753,12 @@ impl MemoryHub {
     /// `newest:<prefix>` one of a held set, as `newest:doc.state.task.`.
     pub fn cut(&self, name: &str, after: usize) {
         self.lock().cuts.push((name.to_owned(), after));
+    }
+
+    /// From now on [`Hub::stream_state`] gives `stream` these bytes, whatever it holds: a
+    /// bucket of many gigabytes, for a test.
+    pub fn weigh(&self, stream: &str, bytes: u64) {
+        self.lock().weights.insert(stream.to_owned(), bytes);
     }
 
     /// Hold the next call at `point` (see [`Gate`]) until the gate is opened.
@@ -1686,9 +1694,12 @@ impl MemoryClient {
                     (Value::Null, Revision(0))
                 }
             };
-            state
-                .sizes
-                .push((name.len() + value.to_string().len()) as u64);
+            // A marker has no value.
+            let size = match revision {
+                Revision(0) => 0,
+                _ => value.to_string().len(),
+            };
+            state.sizes.push((name.len() + size) as u64);
             state.writes.push(Write {
                 name: name.to_owned(),
                 value,
@@ -2354,7 +2365,8 @@ impl Hub for MemoryClient {
             }
         };
         let created = state.remade.get(&stream).copied();
-        let (keys, messages, bytes) = state.held_by(&stream);
+        let (keys, messages, held) = state.held_by(&stream);
+        let bytes = state.weights.get(&stream).copied().unwrap_or(held);
         Ok(StreamState {
             keys,
             messages,
@@ -3478,19 +3490,23 @@ mod tests {
         let name = "doc.docs.a";
         let held = async || {
             let state = docs.stream_state(name).await.unwrap();
-            (state.created, (state.keys, state.messages))
+            (state.created, (state.keys, state.messages, state.bytes))
         };
+        // The name, and a value of one digit; a marker is the name alone.
+        let (name_len, whole) = (name.len() as u64, name.len() as u64 + 1);
         let first = docs.doc_create(name, 1.into()).await.unwrap();
+        assert_eq!(held().await.1, (1, 1, whole));
         docs.doc_delete(name, first).await.unwrap();
+        assert_eq!(held().await.1, (1, 1, name_len));
         let again = docs.doc_create(name, 2.into()).await.unwrap();
         let (created, figures) = held().await;
-        assert_eq!(figures, (1, 2));
+        assert_eq!(figures, (1, 2, name_len + whole));
         docs.doc_purge_before(name, again, created).await.unwrap();
-        assert_eq!(held().await.1, (1, 1));
+        assert_eq!(held().await.1, (1, 1, whole));
         let last = docs.doc_update(name, 3.into(), again).await.unwrap();
-        assert_eq!(held().await.1, (1, 2));
+        assert_eq!(held().await.1, (1, 2, 2 * whole));
         docs.doc_purge_before(name, last, created).await.unwrap();
-        assert_eq!(held().await.1, (1, 1));
+        assert_eq!(held().await.1, (1, 1, whole));
     }
 
     #[tokio::test]

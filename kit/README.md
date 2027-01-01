@@ -394,8 +394,10 @@ bucket_gb = 10         # the default; from 1 to 100000
 
 - The hub is asked when health is, at most once in ten minutes, and not while an earlier
   question waits. The row says when the figures were read.
-- The health that asks waits 2 s for the answer. Without one the row warns that the hub does
-  not say, with the last figures where there are any, and the rest of the health is given.
+- No health waits for the answer. It gives the figures of the last one, and the next health
+  has the new ones. A question that waits for 2 s or fails gives a warning that the hub does
+  not say, with the last figures where there are any.
+- In a test `Status::bucket_reads` counts the answers, and `MemoryHub::weigh` sets the bytes.
 - The limits are read again at each health, so a change needs no restart. A bad value keeps
   the last good one, and the row warns of it.
 

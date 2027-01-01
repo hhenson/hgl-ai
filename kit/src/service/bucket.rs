@@ -2,21 +2,22 @@
 //! limits of `[kit]` and where the hub does not say, and never fails.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use tokio::task::JoinSet;
-use tokio::time::{Instant, timeout};
+use tokio::sync::watch;
+use tokio::time::Instant;
 
+use super::Status;
 use crate::clock::{Time, utc_stamp};
-use crate::hub::{self, Hub, Result, StreamState};
+use crate::hub::{self, Hub, StreamState};
 use crate::settings::Count;
 use crate::way::Check;
 
 /// The least time from one read to the next, also where the first one failed.
 const EVERY: Duration = Duration::from_secs(600);
 
-/// How long the health that begins a read waits for it. A later one only looks.
+/// A read that waits longer is one that the hub does not answer.
 const WAIT: Duration = Duration::from_secs(2);
 
 const GB: u64 = 1_000_000_000;
@@ -31,14 +32,29 @@ pub(super) struct Bucket {
     of: String,
     stream: String,
     limits: Limits,
-    /// When the last read began.
-    asked: Option<Instant>,
-    /// The read that waits: one at most. It ends with this.
-    reading: JoinSet<Result<StreamState>>,
+    /// The last read: when it began, and its task, which ends with this.
+    read: Option<(Instant, tokio::task::AbortHandle)>,
+    seen: Arc<Mutex<Seen>>,
+    status: watch::Sender<Status>,
+}
+
+/// What the reads brought.
+#[derive(Default)]
+struct Seen {
+    /// One waits.
+    reading: bool,
     /// The last answer, and when it came.
     last: Option<(StreamState, Time)>,
-    /// Why there is no newer one.
+    /// Why the last read that ended brought none.
     missing: Option<String>,
+}
+
+impl Drop for Bucket {
+    fn drop(&mut self) {
+        if let Some((_, task)) = &self.read {
+            task.abort();
+        }
+    }
 }
 
 struct Limits {
@@ -81,29 +97,45 @@ impl Limits {
 }
 
 impl Bucket {
-    pub(super) fn new(unit: &str, hub: Arc<dyn Hub>, file: Option<PathBuf>) -> Self {
+    pub(super) fn new(
+        unit: &str,
+        hub: Arc<dyn Hub>,
+        file: Option<PathBuf>,
+        status: watch::Sender<Status>,
+    ) -> Self {
         Self {
             hub,
             of: format!("doc.{unit}.>"),
             stream: format!("KV_{}", hub::nats::bucket(unit)),
             limits: Limits::new(file),
-            asked: None,
-            reading: JoinSet::new(),
-            last: None,
-            missing: None,
+            read: None,
+            seen: Arc::default(),
+            status,
         }
     }
 
-    pub(super) async fn check(&mut self) -> Check {
+    /// The row by what is known now. It waits for no read: a deploy gives a health as little
+    /// as a second.
+    pub(super) fn check(&mut self) -> Check {
         let refused = self.limits.reread();
-        self.read().await;
+        self.begin();
+        let seen = lock(&self.seen);
+        let late = seen.reading
+            && self
+                .read
+                .as_ref()
+                .is_some_and(|(at, _)| at.elapsed() >= WAIT);
+        let missing = match late {
+            true => Some("no answer yet"),
+            false => seen.missing.as_deref(),
+        };
         let (mut parts, mut fixes) = (Vec::new(), Vec::new());
-        if let Some(why) = &self.missing {
+        if let Some(why) = missing {
             parts.push(format!("the hub does not say what it holds: {why}"));
             fixes
                 .push("see that the hub answers: it is asked again 10 minutes after the last time");
         }
-        if let Some((state, at)) = &self.last {
+        if let Some((state, at)) = &seen.last {
             let (text, above) = self.limits.figures(state);
             parts.push(format!("{text}, read {}", utc_stamp(*at)));
             if !above.is_empty() {
@@ -111,6 +143,8 @@ impl Bucket {
                 fixes
                     .push("summarise and archive its history, or raise the limit in the host file");
             }
+        } else if missing.is_none() {
+            parts.push("the hub is asked now: the next health has the figures".into());
         }
         if !refused.is_empty() {
             parts.extend(refused);
@@ -123,28 +157,41 @@ impl Bucket {
         }
     }
 
-    /// Take the answer that came, or ask where it is time to.
-    async fn read(&mut self) {
-        let mut done = self.reading.try_join_next();
-        let due = self.asked.is_none_or(|at| at.elapsed() >= EVERY);
-        if done.is_none() && self.reading.is_empty() && due {
-            self.asked = Some(Instant::now());
-            let (hub, of) = (self.hub.clone(), self.of.clone());
-            self.reading
-                .spawn(async move { hub.stream_state(&of).await });
-            done = timeout(WAIT, self.reading.join_next()).await.ok().flatten();
-        }
-        match done {
-            Some(Ok(Ok(state))) => {
-                self.last = Some((state, self.hub.clock().now()));
-                self.missing = None;
+    /// Ask the hub where it is time to and no read waits.
+    fn begin(&mut self) {
+        let mut seen = lock(&self.seen);
+        if let Some((at, task)) = &self.read {
+            if seen.reading && task.is_finished() {
+                seen.reading = false;
+                seen.missing = Some("the read stopped".into());
             }
-            Some(Ok(Err(e))) => self.missing = Some(e.to_string()),
-            Some(Err(e)) => self.missing = Some(format!("the read stopped: {e}")),
-            None if !self.reading.is_empty() => self.missing = Some("no answer yet".into()),
-            None => {}
+            if seen.reading || at.elapsed() < EVERY {
+                return;
+            }
         }
+        seen.reading = true;
+        drop(seen);
+        let (hub, of) = (self.hub.clone(), self.of.clone());
+        let (seen, status) = (self.seen.clone(), self.status.clone());
+        let task = tokio::spawn(async move {
+            let answer = hub.stream_state(&of).await;
+            let at = hub.clock().now();
+            {
+                let mut seen = lock(&seen);
+                seen.reading = false;
+                match answer {
+                    Ok(state) => (seen.last, seen.missing) = (Some((state, at)), None),
+                    Err(e) => seen.missing = Some(e.to_string()),
+                }
+            }
+            status.send_modify(|s| s.bucket_reads += 1);
+        });
+        self.read = Some((Instant::now(), task.abort_handle()));
     }
+}
+
+fn lock(seen: &Mutex<Seen>) -> MutexGuard<'_, Seen> {
+    seen.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
