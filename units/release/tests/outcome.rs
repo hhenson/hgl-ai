@@ -22,6 +22,9 @@ use hgl_ai_release::{
 };
 use serde_json::{Value, json};
 
+#[path = "support/formula.rs"]
+mod rendered;
+use rendered::{TARGETS, template};
 #[path = "support/inputs.rs"]
 mod inputs;
 #[path = "support/world.rs"]
@@ -32,23 +35,6 @@ const COMPILER: &str = "hgl-compiler";
 const OWN: &str = "hgl-ai";
 const TAP: &str = "homebrew-hgraph";
 const V: &str = "2026.12.11";
-const TARGETS: [&str; 3] = [
-    "aarch64-apple-darwin",
-    "aarch64-unknown-linux-musl",
-    "x86_64-unknown-linux-musl",
-];
-
-/// The template of the formula of hgl-ai.
-fn template() -> String {
-    let mut text = "class HglAi < Formula\n".to_owned();
-    for on in TARGETS {
-        let base = "https://pages.example/{{repo}}/releases/download/{{version}}";
-        text += &format!("  url \"{base}/hgl-ai-{{{{version}}}}-{on}.tar.gz\"\n");
-        text += &format!("  sha256 \"{{{{sha256:{on}}}}}\"\n");
-    }
-    text + "  license \"MIT\"\n\nend\n"
-}
-
 /// A release whose tag is on GitHub, whose workflows passed and whose files are all there, with
 /// the open pull request 7 of the tap at `head`, which is right and has passed its check.
 struct Case {

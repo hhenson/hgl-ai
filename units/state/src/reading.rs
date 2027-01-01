@@ -228,8 +228,8 @@ impl Reading {
             checks.push(Check::warn(
                 "saved picture",
                 format!("not saved, so the next start reads more: {why}"),
-                "mend what the hub refuses, or raise `state.picture_bytes` for a picture that is too \
-                 large; it is tried again as events come",
+                "do what the message asks, or mend what the hub refuses; it is tried again as \
+                 events come",
             ));
         }
         if let Some(place) = now.unsettled {

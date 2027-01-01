@@ -11,8 +11,10 @@
 //! only the last head names are emptied. So between two saves a fold has one picture in
 //! the hub, and during one at most two.
 //!
-//! The hub keeps the last revisions of a key, but a removal takes them all. So a slot is
-//! only written where nothing is, and never written over: a part has one revision.
+//! The hub keeps the last revisions of a key, but a removal takes them all. So no text is
+//! written over: it is removed, and the empty slot has [`vacant`] in its place. A save knows
+//! each free slot by its revision. One that follows a save that did not end gives all of
+//! them new revisions first, so that the other one can write in none of them any more.
 //!
 //! A point (`late::Point`) is saved as what differs from the next later one, and the last
 //! point from the picture: what they share is there once, as in memory.
@@ -84,6 +86,9 @@ struct Head {
     /// Another fold can have written documents since: `compare_next`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     compare: bool,
+    /// A save began after this one, and has not ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    saving: bool,
     /// Of the text in each slot that `sections` name. An earlier build has none: there
     /// the name of a part is its digest.
     #[serde(default)]
@@ -177,19 +182,20 @@ pub(super) async fn list_later(hub: &dyn Hub) -> Result<()> {
     }
 }
 
-/// Have `fold` in [`FOLDS`] with at least `slots`, and not as gone. Gives how many it has.
+/// Have `fold` in [`FOLDS`] with at least `slots`, and not as gone. Gives how many it had.
 async fn register(hub: &dyn Hub, fold: &Fold, slots: u64) -> Result<u64> {
     loop {
         let (mut folds, at) = Folds::read(hub).await?;
-        let known = folds.slots.get(&fold.0).copied().filter(|&n| n >= slots);
-        if let Some(known) = known.filter(|_| !folds.gone.contains_key(&fold.0)) {
-            return Ok(known);
+        let had = folds.slots.get(&fold.0).copied();
+        let known = had.is_some_and(|n| n >= slots);
+        let had = had.unwrap_or(0);
+        if known && !folds.gone.contains_key(&fold.0) {
+            return Ok(had);
         }
         folds.raise(&fold.0, slots);
         folds.gone.remove(&fold.0);
-        let all = folds.slots[&fold.0];
         if folds.write(hub, Some(at)).await?.is_some() {
-            return Ok(all);
+            return Ok(had);
         }
     }
 }
@@ -429,25 +435,30 @@ async fn write(hub: &dyn Hub, picture: &Picture, beside: bool, reading: &Reading
     let head = placed.head(picture, beside)?;
     let Placed { changed, slots, .. } = &placed;
     // Before the head, so that what is cut short here is found.
-    let slots = register(hub, fold, *slots).await?;
-    // As it was, and still of use. A save of this fold that began before can no longer
-    // write its head.
+    let had = register(hub, fold, *slots).await?;
+    // Another save may still write. It had its slots registered before it wrote the head
+    // that was read here, so `had` has them all.
+    let open = last.as_ref().is_none_or(|head| head.saving);
+    // Still of use. A save of this fold that began before can no longer write its head.
     let revision = match old {
-        Some(doc) => hub.doc_update(&own, doc.value, doc.revision).await?,
+        Some(mut doc) => {
+            doc.value["saving"] = json!(true);
+            hub.doc_update(&own, doc.value, doc.revision).await?
+        }
         None => {
             let mut head = Value::Null;
             discarded(&mut head);
             hub.doc_create(&own, head).await?
         }
     };
-    // What saves that were cut short left, or a discarded head named. Before the new parts,
-    // so that there is never more than the last picture and this one.
+    // Also what saves that were cut short left, or a discarded head named. Before the new
+    // parts, so that there is never more than the last picture and this one.
     let reads = reading.policy.index_reads;
     let named = last.map(|head| head.digests).unwrap_or_default();
-    let stray = (0..slots).map(|n| fold.slot(n));
-    let stray = stray.filter(|slot| !named.contains_key(slot)).collect();
-    empty(hub, stray, &own, Some(revision), reads).await?;
-    put_parts(hub, changed, &own, revision, reading).await?;
+    let free = (0..had).map(|n| fold.slot(n));
+    let free = free.filter(|slot| !named.contains_key(slot)).collect();
+    let free = vacate(hub, free, &own, revision, open, reads).await?;
+    put_parts(hub, changed, &free, &own, revision, reading).await?;
     if beside && !is_beside(hub, picture, reading).await? {
         return Ok(false);
     }
@@ -466,7 +477,7 @@ async fn write(hub: &dyn Hub, picture: &Picture, beside: bool, reading: &Reading
     tracing::info!(bytes, wrote, points, "saved the picture");
     let freed = named.into_keys();
     let freed = freed.filter(|slot| !placed.digests.contains_key(slot));
-    match empty(hub, freed.collect(), &own, Some(revision), reads).await {
+    match vacate(hub, freed.collect(), &own, revision, false, reads).await {
         // The picture is saved. The next save empties what stays.
         Err(e) if !is_conflict(&e) => {
             tracing::warn!(error = %e, "old parts of the saved picture stay for now");
@@ -476,35 +487,58 @@ async fn write(hub: &dyn Hub, picture: &Picture, beside: bool, reading: &Reading
     Ok(true)
 }
 
-/// Remove what is in `slots`, while the head `own` is at `expected`. True: nothing was there.
-/// Each is removed at a revision read before the look at the head. So where another
-/// program came after it, which writes the head first, and uses a slot, the removal fails.
-async fn empty(
+/// What an empty slot has. A write into it has to know its revision.
+fn vacant() -> Value {
+    json!({})
+}
+
+/// The key of each of `slots`, and what is there: its revision, and whether it is empty. The
+/// revisions are read before the look at the head, which has to be at `expected`. So
+/// where another program came after this one, which writes the head first, and then uses a
+/// slot, a change of the slot at the revision given here fails.
+async fn look(
     hub: &dyn Hub,
     slots: Vec<String>,
     own: &str,
     expected: Option<Revision>,
     reads: usize,
-) -> Result<bool> {
+) -> Result<Vec<(String, Option<(Revision, bool)>)>> {
     use futures::{StreamExt, TryStreamExt, stream};
 
-    let found: Vec<_> = stream::iter(slots.into_iter().map(|slot| async move {
-        let key = format!("{PARTS}{slot}");
-        let at = revision_of(hub, &key).await?;
-        Ok::<_, anyhow::Error>((key, at))
+    let found = stream::iter(slots.into_iter().map(|slot| async move {
+        let doc = hub.doc_get(&format!("{PARTS}{slot}")).await?;
+        let found = doc.map(|doc| (doc.revision, doc.value == vacant()));
+        Ok::<_, anyhow::Error>((slot, found))
     }))
     .buffered(reads)
     .try_collect()
     .await?;
     check_head(hub, own, expected).await?;
-    let mut none = true;
-    for (key, at) in found {
-        if let Some(at) = at {
-            none = false;
-            hub.doc_delete(&key, at).await?;
-        }
+    Ok(found)
+}
+
+/// Empty `slots`, and give the revision of each, while the head `own` is at `revision`. With
+/// `anew` an empty one gets a new revision too, and no write that began before succeeds.
+async fn vacate(
+    hub: &dyn Hub,
+    slots: Vec<String>,
+    own: &str,
+    revision: Revision,
+    anew: bool,
+    reads: usize,
+) -> Result<BTreeMap<String, Revision>> {
+    let mut free = BTreeMap::new();
+    for (slot, found) in look(hub, slots, own, Some(revision), reads).await? {
+        let at = match found {
+            Some((at, true)) if !anew => at,
+            found => {
+                let (key, at) = (format!("{PARTS}{slot}"), found.map(|(at, _)| at));
+                put_anew(hub, &key, vacant(), at, own, revision).await?
+            }
+        };
+        free.insert(slot, at);
     }
-    Ok(none)
+    Ok(free)
 }
 
 /// The parts of `picture`, and how many of its oldest points are left out so that it fits
@@ -531,11 +565,17 @@ async fn fit(
         if bytes <= limit && head <= HEAD_BYTES {
             return Ok((packed, left_out));
         }
-        ensure!(
-            left_out < picture.points.len(),
-            "the picture is too large to be saved, also without its points: {bytes} bytes of \
-             at most {limit} (state.picture_bytes), and a head of {head} of at most {HEAD_BYTES}"
-        );
+        if left_out == picture.points.len() {
+            ensure!(
+                head <= HEAD_BYTES,
+                "the picture has too many parts for one head, also without its points: {head} \
+                 bytes of at most {HEAD_BYTES}; no setting changes that, so report it"
+            );
+            anyhow::bail!(
+                "the picture is too large, also without its points: {bytes} bytes of at most \
+                 {limit}; raise `state.picture_bytes`"
+            );
+        }
         packed.leave_out(left_out);
     }
     unreachable!("there are not so many points")
@@ -608,6 +648,9 @@ impl Packed {
         self.sections.retain(|(name, _)| {
             point_of(name) != Some(n) && name != "docs" && !name.ends_with("/docs")
         });
+        let parts = self.sections.iter().flat_map(|(_, parts)| parts);
+        let named: BTreeSet<_> = parts.collect();
+        self.new.retain(|digest, _| named.contains(digest));
     }
 }
 fn point_of(section: &str) -> Option<usize> {
@@ -633,6 +676,7 @@ impl Placed<'_> {
             entries: picture.entries,
             // The documents in the hub are then the writer's.
             compare: beside,
+            saving: false,
             digests: self.digests.clone(),
             sizes: self.sizes.clone(),
             sections: self.sections.clone(),
@@ -675,18 +719,17 @@ fn place<'a>(fold: &Fold, packed: &'a Packed, held: &Held) -> Placed<'a> {
     placed
 }
 
-/// Write each of `changed` into its slot, while the head `own` is at `revision`. The slots
-/// were emptied.
+/// Write each of `changed` into its slot, while the head `own` is at `revision`. `free` has
+/// the revision of each slot that was there before and is empty.
 ///
-/// A program that was replaced can still be in here. It writes only where nothing is, or
-/// what it found there before a look at the head. The program after it writes the head
-/// first, so the old one cannot take anything from it. What the old one still puts into an
-/// empty slot, the new one removes: as it writes there, or with its next save. A removal of
-/// the fold (`retire`) finds such a text only later. So the head is looked at again each
-/// [`CHECK`], and a removal looks again after [`LATE`].
+/// A program that was replaced can still be in here. The one after it gave each free slot
+/// another revision, and none is without a document. So the old one cannot write, looks at the
+/// head and stops. Only a removal of the fold (`retire`) leaves slots without one. So the head
+/// is looked at again each [`CHECK`], and a removal looks again after [`LATE`].
 async fn put_parts(
     hub: &dyn Hub,
     changed: &[(String, &str)],
+    free: &BTreeMap<String, Revision>,
     own: &str,
     revision: Revision,
     reading: &Reading,
@@ -697,31 +740,56 @@ async fn put_parts(
         reading
             .step("parts of the picture saved", n, changed.len())
             .await;
-        let key = format!("{PARTS}{slot}");
+        let (key, value) = (format!("{PARTS}{slot}"), json!({"zstd":data}));
         if now() >= checked + CHECK {
             // Before the look: that can take long too.
             checked = now();
             check_head(hub, own, Some(revision)).await?;
         }
         let mut at = None;
-        while !put_anew(hub, &key, json!({"zstd":data}), at).await? {
+        if let Some(&known) = free.get(slot) {
+            // Over [`vacant`] in one step, so that the slot is never without a document.
+            if write_at(hub, &key, value.clone(), Some(known))
+                .await?
+                .is_some()
+            {
+                continue;
+            }
             at = revision_of(hub, &key).await?;
             check_head(hub, own, Some(revision)).await?;
         }
+        put_anew(hub, &key, value, at, own, revision).await?;
     }
     Ok(())
 }
 
-/// Write `value` with no revision before it, where the document is still at `at`. False:
-/// another write came first.
-async fn put_anew(hub: &dyn Hub, key: &str, value: Value, at: Option<Revision>) -> Result<bool> {
-    if let Some(at) = at {
-        match hub.doc_delete(key, at).await {
-            Err(HubError::Conflict { .. }) => return Ok(false),
-            removed => removed?,
+/// Write `value` with no revision before it, where the document was at `at`, while the head
+/// `own` is at `revision`.
+async fn put_anew(
+    hub: &dyn Hub,
+    key: &str,
+    value: Value,
+    mut at: Option<Revision>,
+    own: &str,
+    revision: Revision,
+) -> Result<Revision> {
+    loop {
+        let removed = match at {
+            Some(at) => hub.doc_delete(key, at).await,
+            None => Ok(()),
+        };
+        match removed {
+            Err(HubError::Conflict { .. }) => {}
+            removed => {
+                removed?;
+                if let Some(written) = write_at(hub, key, value.clone(), None).await? {
+                    return Ok(written);
+                }
+            }
         }
+        at = revision_of(hub, key).await?;
+        check_head(hub, own, Some(revision)).await?;
     }
-    Ok(write_at(hub, key, value, None).await?.is_some())
 }
 
 async fn revision_of(hub: &dyn Hub, key: &str) -> Result<Option<Revision>> {
@@ -823,7 +891,13 @@ async fn retire(
         let slots = folds.slots.get(&fold.0).copied().unwrap_or(0);
         let slots = (0..slots).map(|n| fold.slot(n)).collect();
         // One that saves this fold again makes the head first.
-        let none = empty(hub, slots, &head, None, reads).await?;
+        let mut none = true;
+        for (slot, found) in look(hub, slots, &head, None, reads).await? {
+            if let Some((at, _)) = found {
+                none = false;
+                hub.doc_delete(&format!("{PARTS}{slot}"), at).await?;
+            }
+        }
         // One that was replaced can still make the head, or a slot that was not there.
         let gone = folds.gone.get(&fold.0);
         if at.is_none() && none && gone.is_some_and(|gone| now >= gone + LATE) {
@@ -1448,7 +1522,67 @@ mod tests {
             .await
             .err()
             .unwrap();
-        assert!(why.to_string().contains("too large to be saved"), "{why}");
+        assert!(
+            why.to_string().contains("raise `state.picture_bytes`"),
+            "{why}"
+        );
+    }
+
+    #[tokio::test]
+    async fn what_is_left_out_is_not_kept_in_memory() {
+        let doc = |n: u64| {
+            let text: String = (0..3_000).map(|k| digest(&format!("{n} {k}"))).collect();
+            (format!("doc.state.task.{n}"), Arc::new(json!(text)))
+        };
+        // Each point lacks the documents from its place on. Where the oldest goes, so does
+        // the first key, and the cuts of the text after it move.
+        let points = (1..=5).map(|place| late::Point {
+            link: late::Link::Build(place.to_string()),
+            place,
+            picture: Picture {
+                docs: (6 - place..=9).map(doc).collect(),
+                ..Picture::default()
+            },
+        });
+        let picture = Picture {
+            docs: (0..=9).map(doc).collect(),
+            points: points.rev().collect(),
+            ..Picture::default()
+        };
+        let (held, fold) = (Held::default(), Fold("a".into()));
+        let mut packed = Packed::default();
+        let reading = Reading::default();
+        let texts = split(&picture).unwrap();
+        packed.add(texts, &held, &reading).await.unwrap();
+        for left_out in 0..=5 {
+            let docs = split_docs(&picture, left_out).unwrap();
+            packed.add(docs, &held, &reading).await.unwrap();
+            let kept: usize = packed.new.values().map(String::len).sum();
+            assert_eq!(
+                kept as u64,
+                place(&fold, &packed, &held).bytes(),
+                "{left_out}"
+            );
+            packed.leave_out(left_out);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_head_that_is_too_large_is_told_from_a_picture_that_is() {
+        let task = |n| Task {
+            repo: "demo".into(),
+            issue: n * GROUP,
+        };
+        let thread = || Arc::new(thread::Thread::default());
+        let picture = Picture {
+            threads: (0..8_000).map(|n| (task(n), thread())).collect(),
+            ..Picture::default()
+        };
+        let (held, fold) = (Held::default(), Fold("0123456789abcdef".into()));
+        let why = fit(&picture, &fold, &held, false, &Reading::default()).await;
+        let why = why.err().unwrap().to_string();
+        assert!(why.contains("no setting changes that"), "{why}");
+        assert!(!why.contains("picture_bytes"), "{why}");
     }
 
     #[test]

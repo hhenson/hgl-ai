@@ -1130,7 +1130,7 @@ async fn a_thousand_saves_leave_no_more_keys_than_two() {
     assert!(keys <= after_two, "{keys} and {after_two}");
 }
 
-/// The revisions of saved parts that the hub still has, and their bytes.
+/// The revisions of saved texts that the hub still has, and their bytes.
 async fn kept(bus: &MemoryHub, c: &Ctx) -> (usize, usize) {
     let mut by_key: BTreeMap<String, Vec<hgl_ai_kit::Revision>> = BTreeMap::new();
     for write in bus.writes() {
@@ -1148,8 +1148,13 @@ async fn kept(bus: &MemoryHub, c: &Ctx) -> (usize, usize) {
             .take(hgl_ai_kit::hub::nats::HISTORY as usize)
         {
             if let Some(doc) = c.hub.doc_get_at(&key, at).await.unwrap() {
+                // An empty slot has a document with no text.
+                let Some(text) = doc.value["zstd"].as_str() else {
+                    assert_eq!(doc.value, json!({}));
+                    continue;
+                };
                 revisions += 1;
-                bytes += doc.value["zstd"].as_str().unwrap().len();
+                bytes += text.len();
             }
         }
     }
@@ -1211,10 +1216,17 @@ async fn a_smaller_save_leaves_nothing_of_a_larger_one_that_was_cut_short() {
     assert!(kept(&bus, &c).await.0 > named(&c, "a").await.0 + 10);
     assert_whole(&c, "a").await;
 
-    // The tail is gone before a new part is written.
+    // The tail is gone before a new part is written. The last slot is emptied last.
     let next = Projector::saving_as("a", 1);
-    let write = counted.hold_write(&format!("{PARTS}a.{first}"));
+    let last = slots(&c, "a").await - 1;
+    let emptied = counted.hold_write(&format!("{PARTS}a.{last}"));
     let mut save = Box::pin(apply(&next, &held, edit(14), 14));
+    tokio::select! {
+        () = &mut save => panic!("it wrote no part"),
+        () = emptied.reached.notified() => {}
+    }
+    let write = counted.hold_write(&format!("{PARTS}a.{first}"));
+    emptied.open.notify_one();
     tokio::select! {
         () = &mut save => panic!("it wrote no part"),
         () = write.reached.notified() => {}
@@ -1223,6 +1235,99 @@ async fn a_smaller_save_leaves_nothing_of_a_larger_one_that_was_cut_short() {
     write.open.notify_one();
     save.await;
     assert_eq!(kept(&bus, &c).await, named(&c, "a").await);
+}
+
+/// The slots of fold `a` that its head does not name, also ones that are not there yet.
+async fn free_slots(c: &Ctx) -> Vec<u64> {
+    let digests = get(c, "picture.head.a").await["digests"].clone();
+    let most = slots(c, "a").await + 100;
+    (0..most)
+        .filter(|n| digests.get(format!("a.{n}")).is_none())
+        .collect()
+}
+
+// The one before goes on once the next one has emptied the slots, and while that one writes.
+#[tokio::test]
+async fn a_save_that_was_overtaken_adds_nothing_to_the_next() {
+    // Its free slots are new, or were used before and are empty.
+    for used in [false, true] {
+        let (bus, c) = context();
+        let hubs = [(); 2].map(|()| rejection::RejectOnce::new(c.hub.clone()));
+        let [old, new] = [0, 1].map(|n| Ctx {
+            unit: "state".into(),
+            hub: hubs[n].clone(),
+        });
+        // Each issue has parts of its own.
+        let of = |seq: u64| {
+            let mut event = edit(seq);
+            event["body"]["number"] = json!((seq % 11 + 2) * 50);
+            event
+        };
+        let many = Projector::saving_as("a", 11);
+        let mut seq = 0;
+        for _ in 0..if used { 22 } else { 0 } {
+            seq += 1;
+            apply(&many, &c, of(seq), seq).await;
+        }
+        drop(many);
+        seq += 1;
+        apply(&Projector::saving_as("a", 1), &c, edit(seq), seq).await;
+        let (_, before) = named(&c, "a").await;
+        let free = free_slots(&c).await;
+        let slot = |n: u64| format!("{PARTS}a.{n}");
+        let there = c.hub.doc_get(&slot(free[12])).await.unwrap();
+        assert_eq!(there.map(|doc| doc.value), used.then(|| json!({})));
+
+        // Many small parts, of which five are written.
+        let many = Projector::saving_as("a", 11);
+        for _ in 0..10 {
+            seq += 1;
+            apply(&many, &old, of(seq), seq).await;
+        }
+        let held = hubs[0].hold_write(&slot(free[5]));
+        seq += 1;
+        let mut old_save = Box::pin(apply(&many, &old, of(seq), seq));
+        tokio::select! {
+            () = &mut old_save => panic!("it wrote too few parts"),
+            () = held.reached.notified() => {}
+        }
+
+        // Fewer parts, and a larger one among them.
+        seq += 1;
+        let mut large = edit(seq);
+        let text: String = (0..2_000).map(|n| sha256(&n.to_string())).collect();
+        large["body"]["body"] = json!(text);
+        let registered = slots(&c, "a").await;
+        let last = free.iter().rfind(|&&n| n < registered).unwrap();
+        let emptied = hubs[1].hold_write(&slot(*last));
+        let next = Projector::saving_as("a", 1);
+        let mut new_save = Box::pin(apply(&next, &new, large, seq));
+        tokio::select! {
+            () = &mut new_save => panic!("it emptied nothing"),
+            () = emptied.reached.notified() => {}
+        }
+        // Held at its second part.
+        let second = hubs[1].hold_write(&slot(free[1]));
+        emptied.open.notify_one();
+        tokio::select! {
+            () = &mut new_save => panic!("it wrote no second part"),
+            () = second.reached.notified() => {}
+        }
+        let staged = kept(&bus, &c).await;
+        held.open.notify_one();
+        old_save.await;
+        assert_eq!(kept(&bus, &c).await, staged, "{used}");
+        second.open.notify_one();
+        new_save.await;
+        let now = named(&c, "a").await;
+        assert_eq!(get(&c, "picture.head.a").await["through"], seq);
+        assert!(
+            staged.1 <= before + now.1,
+            "{staged:?}, {before} and {now:?}"
+        );
+        assert_eq!(kept(&bus, &c).await, now, "{used}");
+        assert_eq!(saved_folds(&c).await, ["a"]);
+    }
 }
 
 #[tokio::test]

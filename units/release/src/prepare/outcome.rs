@@ -114,7 +114,7 @@ impl Out<'_> {
             let Some(held) = held.into_iter().next().flatten() else {
                 return Ok(Err(anyhow!("the cut has no {template}")));
             };
-            let sums = self.sums(&of.name, page);
+            let sums = page.sums(&of.name, &self.version);
             let rendered = match formula::render(&held, &page.slug, &self.version, &sums) {
                 Ok(rendered) => rendered,
                 Err(why) => return Ok(Err(why)),
@@ -134,17 +134,6 @@ impl Out<'_> {
             is_bottled |= text != rendered;
         }
         Ok(Ok(is_bottled))
-    }
-
-    /// The checksum of each archive of a formula, by its target.
-    fn sums(&self, formula: &str, page: &Page) -> BTreeMap<String, String> {
-        let before = format!("{formula}-{}-", self.version);
-        let names = page.files.iter().map(|file| file.asset.name.as_str());
-        let of = names.filter_map(|name| {
-            let target = name.strip_prefix(&before)?.strip_suffix(".tar.gz")?;
-            Some((target.to_owned(), page.digest(name)?.to_owned()))
-        });
-        of.collect()
     }
 }
 
