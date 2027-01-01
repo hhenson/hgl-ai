@@ -73,14 +73,8 @@ pub fn check(doc: &Value) -> Result<()> {
     if let Some(lander) = doc.get("lander") {
         ensure!(
             schema::section("lander", lander),
-            "invalid lander settings, expected batch from 0 to 64 and group_conflict wait or turn"
+            "lander.batch must map repositories to integers from 0 to 64"
         );
-        for (repo, _) in map(&lander["group_conflict"]) {
-            ensure!(
-                hub::is_repo(repo),
-                "invalid repository in lander.group_conflict"
-            );
-        }
         for (repo, _) in map(&lander["batch"]) {
             ensure!(hub::is_repo(repo), "invalid repository in lander.batch");
         }

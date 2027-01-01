@@ -1,8 +1,0 @@
-{
-  "lander": {
-    "group_conflict": {
-      "demo": "wait",
-      "other": "turn"
-    }
-  }
-}

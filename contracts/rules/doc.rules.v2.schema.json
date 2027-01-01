@@ -3889,11 +3889,6 @@
           "description": "Minutes by repository to wait for missing review once the stack is green. Default 20. On expiry the change and its dependants leave the stack.",
           "additionalProperties": {"type": "integer", "minimum": 0}
         },
-        "group_conflict": {
-          "type": "object",
-          "description": "By repository, how the coordinator handles a conflict with a landing group member alone. Default wait for the member to leave or land. turn sends it to the author immediately.",
-          "additionalProperties": {"enum": ["wait", "turn"]}
-        },
         "batch": {
           "type": "object",
           "description": "The most members in a new train of the repository, `figures.batch` of the lander's file. It is read when a train is formed; one under way keeps its members. 0 holds the repository's new trains and gates, as in the file. Absent: the file's figure, and 16 without it.",

@@ -186,24 +186,3 @@ async fn a_repository_outside_the_configured_flow_keeps_the_default_proofs() {
         );
     }
 }
-
-#[tokio::test]
-async fn group_conflict_is_live_per_repository() {
-    let (_, ctx) = fixture();
-    let key = "lander.group_conflict.compiler";
-    refuse(&ctx, &set("bad-mode", key, json!("ignore"))).await;
-    refuse(
-        &ctx,
-        &set("bad-name", "lander.group_conflict.bad/repo", json!("wait")),
-    )
-    .await;
-    for mode in ["turn", "wait"] {
-        ok(&ctx, &set(mode, key, json!(mode))).await;
-        assert_eq!(
-            current(&ctx).await["lander"]["group_conflict"]["compiler"],
-            mode
-        );
-    }
-    ok(&ctx, &set("clear", key, Value::Null)).await;
-    assert!(current(&ctx).await["lander"]["group_conflict"]["compiler"].is_null());
-}

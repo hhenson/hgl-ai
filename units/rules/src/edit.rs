@@ -344,12 +344,9 @@ fn write(
     );
     if section == "lander" {
         let repo = sub
-            .and_then(|s| {
-                s.strip_prefix("batch.")
-                    .or_else(|| s.strip_prefix("group_conflict."))
-            })
-            .context("use lander.batch.REPO or lander.group_conflict.REPO")?;
-        ensure!(hub::is_repo(repo), "invalid repository in lander");
+            .and_then(|s| s.strip_prefix("batch."))
+            .context("use lander.batch.REPO")?;
+        ensure!(hub::is_repo(repo), "invalid repository in lander.batch");
     }
     let Some(sub) = sub else {
         // With no hold to clear, the section stays as it is, also in form.
