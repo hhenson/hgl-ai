@@ -1291,6 +1291,7 @@ mod train {
         assert_eq!(refusals.len(), 3);
         for (event, pr) in refusals.iter().zip([34, 36, 38]) {
             assert_eq!(event.body["kind"], "CONFLICT");
+            assert!(event.body.get("blocking_member").is_none());
             assert_eq!(event.body["main"], main);
             assert_eq!(
                 event.body["line"],
