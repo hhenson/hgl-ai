@@ -325,13 +325,17 @@ impl ForgejoForge {
     /// than a page, and is taken as whole. Forgejo 15 does not cut page zero, and to ask
     /// for the next page of every short timeline would double the reads of nearly all.
     async fn timeline_opt(&self, issue: &str) -> Result<Option<Vec<Value>>> {
-        self.timeline_seen(issue, &mut 0).await
+        self.timeline_seen(issue, &mut BTreeSet::new()).await
     }
 
-    /// As [`Self::timeline_opt`]. `most` rises to the greatest id that an answer had,
-    /// also where the read then fails.
-    async fn timeline_seen(&self, issue: &str, most: &mut u64) -> Result<Option<Vec<Value>>> {
-        self.timeline_part(issue, "", most).await
+    /// As [`Self::timeline_opt`]. `seen` gets each id that an answer had, also where
+    /// the read then fails.
+    async fn timeline_seen(
+        &self,
+        issue: &str,
+        seen: &mut BTreeSet<u64>,
+    ) -> Result<Option<Vec<Value>>> {
+        self.timeline_part(issue, "", seen).await
     }
 
     /// The records of [`Self::timeline`] that were made or changed from `since` on, and up to
@@ -347,7 +351,9 @@ impl ForgejoForge {
         if let Some(before) = before {
             filter = format!("{filter}&before={before}");
         }
-        let rows = self.timeline_part(issue, &filter, &mut 0).await?;
+        let rows = self
+            .timeline_part(issue, &filter, &mut BTreeSet::new())
+            .await?;
         rows.ok_or_else(|| not_found(TIMELINE))
     }
 
@@ -355,11 +361,10 @@ impl ForgejoForge {
         &self,
         issue: &str,
         filter: &str,
-        most: &mut u64,
+        seen: &mut BTreeSet<u64>,
     ) -> Result<Option<Vec<Value>>> {
         let mut note = |rows: &[Value]| {
-            let ids = rows.iter().filter_map(|row| row["id"].as_u64());
-            *most = ids.fold(*most, u64::max);
+            seen.extend(rows.iter().filter_map(|row| row["id"].as_u64()));
         };
         let whole = format!("{issue}/timeline?page=0{filter}");
         let Some(rows) = self.timeline_rows(&whole).await? else {

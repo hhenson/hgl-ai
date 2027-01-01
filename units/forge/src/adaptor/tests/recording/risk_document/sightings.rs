@@ -343,7 +343,17 @@ async fn only_a_new_removal_between_name_reads_accounts_for_the_sighting() {
 
 #[tokio::test(start_paused = true)]
 async fn the_pr_retry_keeps_the_order_when_its_timeline_changed() {
+    for lost in [false, true] {
+        the_pr_retry_keeps_the_order(lost).await;
+    }
+}
+
+/// `lost`: the hub writes what the discarded attempt saw, and no answer comes.
+async fn the_pr_retry_keeps_the_order(lost: bool) {
     let rig = Rig::new().await;
+    let hub = Arc::new(FailReads::new(Arc::new(rig.bus.connect(ROLE))));
+    let rig = rig.restarted_on(hub.clone()).await;
+    rig.current().await;
     rig.idle().await;
     // A webhook recorded the label before the attempt took its revision.
     let mut doc = rig.doc().await.unwrap();
@@ -374,7 +384,17 @@ async fn the_pr_retry_keeps_the_order_when_its_timeline_changed() {
             })
         });
     });
-    let doc = asked(&rig, "switch").await;
+    if lost {
+        // The first is the `refreshing` of the attempt.
+        let answers = [(DOC.into(), false), (DOC.into(), true)];
+        hub.answers.lock().unwrap().extend(answers);
+    }
+    let (doc, ()) = tokio::join!(asked(&rig, "switch"), async {
+        if lost {
+            hub.failed.notified().await;
+            rig.clock.advance(chrono::Duration::seconds(1));
+        }
+    });
     assert_eq!(doc["read"]["complete"], true);
     assert_eq!(
         subject(&doc["read"], HERE, 40)["labels"]["names"],
@@ -426,20 +446,28 @@ async fn an_owner_removal_seen_in_a_doubtful_or_partial_read_is_never_new_again(
 
 #[tokio::test(start_paused = true)]
 async fn a_null_row_in_the_timeline_of_the_removal_leaves_the_ordinary_order() {
-    for null in [false, true] {
+    // `late`: only the read that confirms the `null` row shows the removal.
+    for (null, late) in [(false, false), (true, false), (true, true)] {
         let rig = Rig::new().await;
         rig.idle().await;
         rig.world(|w| {
             w.edit("", DATE);
             w.item(12).labels = vec!["tier-2".into()];
-            w.at("issues/12/timeline?page=0", 1, move |w| {
-                let item = w.item(12);
-                item.labels.clear();
-                item.timeline
-                    .push(event(243259, false, "tier-2", DATE, owner()));
-                // It can be the record of a later addition.
-                item.timeline.extend(null.then_some(Value::Null));
-            });
+            if late {
+                w.item(12).timeline.push(Value::Null);
+            }
+            w.at(
+                "issues/12/timeline?page=0",
+                if late { 2 } else { 1 },
+                move |w| {
+                    let item = w.item(12);
+                    item.labels.clear();
+                    item.timeline
+                        .push(event(243259, false, "tier-2", DATE, owner()));
+                    // It can be the record of a later addition.
+                    item.timeline.extend((null && !late).then_some(Value::Null));
+                },
+            );
         });
         let doc = asked(&rig, "changed").await;
         assert_eq!(state(&doc, 12), "unknown");
@@ -452,12 +480,22 @@ async fn a_null_row_in_the_timeline_of_the_removal_leaves_the_ordinary_order() {
 
 #[tokio::test(start_paused = true)]
 async fn an_earlier_omission_does_not_hide_the_retained_unexplained_label() {
+    // The last two doubt the removal by the owner also for any other label.
+    for from in [Some(242), Some(243260), None] {
+        an_earlier_omission(from).await;
+    }
+}
+
+async fn an_earlier_omission(from: Option<u64>) {
     let rig = Rig::new().await;
     rig.idle().await;
     let mut doc = rig.doc().await.unwrap();
-    doc.value["seen"] = json!({"whole":false,"from":242,"labels":[
+    doc.value["seen"] = json!({"whole":false,"labels":[
         {"full_repo":HERE,"number":41,"label":"tier-2","from":243260}
     ]});
+    if let Some(from) = from {
+        doc.value["seen"]["from"] = json!(from);
+    }
     rig.bus
         .connect(ROLE)
         .doc_update(DOC, doc.value, doc.revision)
@@ -475,4 +513,76 @@ async fn an_earlier_omission_does_not_hide_the_retained_unexplained_label() {
         assert_eq!(doc["seen"]["whole"], false);
         assert!(risk::missing_label(&doc).unwrap().contains("tier-2"));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_seen_by_a_reference_before_its_read_failed_is_never_new_again() {
+    let to = ("owner/tools".to_owned(), 5);
+    let mut world = World::new();
+    // The task has moved, and the pull request names it where it was.
+    let rows = |n: u64| (0..n).map(|i| json!({"id":300 + i,"type":"comment"}));
+    let removed = || event(243259, false, "tier-2", DATE, owner());
+    let old = world.item(12);
+    old.moved = Some(to.clone());
+    old.timeline.extend(rows(28).chain([removed()]));
+    assert_eq!(old.timeline.len(), 30);
+    let tools = Item {
+        timeline: [closes(212)].into_iter().chain(rows(28)).collect(),
+        ..Item::default()
+    };
+    world.items.insert(to.clone(), tools);
+    world.down = vec!["issues/12/timeline?limit=30&page=2"];
+    let rig = Rig::unbound(world).await;
+    bind(&rig.bus, 40, 12).await;
+    let rig = rig.restarted().await;
+    // The read by the old name fails after it showed the removal, and the one by
+    // the new name does not show it.
+    asked(&rig, "partial").await;
+    rig.world(|w| {
+        w.down.clear();
+        w.edit("", DATE);
+        let tools = w.items.get_mut(&to).unwrap();
+        tools.labels = vec!["tier-2".into()];
+        tools.timeline.push(removed());
+        w.at("owner/tools/issues/5/labels", 2, |w| {
+            let tools = w.items.get_mut(&("owner/tools".to_owned(), 5)).unwrap();
+            tools.labels.clear();
+        });
+    });
+    for id in ["changed", "stable"] {
+        let doc = asked(&rig, id).await;
+        let history = &subject(&doc["read"], "owner/tools", 5)["transitions"];
+        assert_eq!(history["state"], "unknown");
+        assert_eq!(seen(&doc), [(5, "tier-2".into(), Some(243260))]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_look_at_the_pr_says_how_far_its_timeline_was_read() {
+    let comment = |w: &mut World| {
+        let comment = json!({"id":5000,"type":"comment"});
+        w.item(40).timeline.push(comment);
+    };
+    let last = json!([{"full_repo":HERE,"number":40,"last":5000}]);
+    // Only the last look shows it, and the result stands.
+    let rig = Rig::new().await;
+    rig.idle().await;
+    rig.world(|w| w.at("pulls/40", 2, comment));
+    let doc = asked(&rig, "last").await;
+    assert_eq!(doc["read"]["complete"], true);
+    assert_eq!(reached(&doc), last);
+
+    // The first look shows it, and then the hub does not say which visit it is.
+    let rig = Rig::new().await;
+    let hub = Arc::new(FailReads::new(Arc::new(rig.bus.connect(ROLE))));
+    let rig = rig.restarted_on(hub.clone()).await;
+    rig.current().await;
+    rig.idle().await;
+    rig.world(comment);
+    let visit = ("alpha", None::<u64>, Some(40_u64), "open");
+    let visit = format!("doc.forge.last.{}", crate::fact::digest(&visit));
+    hub.reads.lock().unwrap().push_back(visit);
+    rig.ingress.docs.risk.read_asked("alpha", 40, "first");
+    let doc = rig.when(|v| v["state"] == "refreshing" && reached(v) == last);
+    doc.await;
 }

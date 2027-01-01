@@ -918,7 +918,8 @@ partial reads, discarded attempts and restarts:
 - If a label disappears between the two reads of names and the intervening
   whole history shows a removal newer than any record previously read there,
   its ID gives `from`. Records of doubtful and partial reads count as read. A
-  `null` row in that history rules this out. The changed read stays unknown. The
+  `null` row in that history rules this out, and so does an earlier read through
+  a reference that has no record in common with it. The changed read stays unknown. The
   next stable read can account for the sighting with that removal. An attempt
   that is discarded since the PR changed does this only for a row that it found
   in `seen`, and only if nothing else wrote the document since.

@@ -63,7 +63,19 @@ struct Push {
 }
 
 async fn timeline(repo: &ForgejoForge, api: &str, pr: u64) -> Result<Value, StatusCode> {
-    let rows = repo.timeline(&format!("{api}/issues/{pr}")).await;
+    timeline_seen(repo, api, pr, &mut BTreeSet::new()).await
+}
+
+// `seen` gets each id that an answer had, also where the read fails.
+async fn timeline_seen(
+    repo: &ForgejoForge,
+    api: &str,
+    pr: u64,
+    seen: &mut BTreeSet<u64>,
+) -> Result<Value, StatusCode> {
+    let issue = format!("{api}/issues/{pr}");
+    let rows = repo.timeline_seen(&issue, seen).await;
+    let rows = rows.and_then(|rows| rows.ok_or_else(|| crate::not_found(crate::TIMELINE)));
     rows.map(Value::Array).map_err(super::read::provider_error)
 }
 
@@ -163,6 +175,7 @@ pub(super) async fn observe(
             anchor: origin.anchor.clone(),
             ..Progress::default()
         },
+        &mut BTreeSet::new(),
     )
     .await
     .map(|rows| rows.exact)
@@ -335,12 +348,19 @@ pub(super) async fn visible_push(
     pull: &Value,
     progress: &Progress,
 ) -> Option<u64> {
-    pushes(repo, pr, pull, Source::Snapshot, progress)
-        .await
-        .ok()?
-        .exact
-        .pop()
-        .map(|(id, _)| id)
+    pushes(
+        repo,
+        pr,
+        pull,
+        Source::Snapshot,
+        progress,
+        &mut BTreeSet::new(),
+    )
+    .await
+    .ok()?
+    .exact
+    .pop()
+    .map(|(id, _)| id)
 }
 
 // Ready and the hook resolving a gap need the same ordering evidence.
@@ -353,6 +373,20 @@ pub(super) async fn current_position(
     moved: bool,
     signed: Option<u64>,
 ) -> Result<Position, Unplaced> {
+    let seen = &mut BTreeSet::new();
+    current_position_seen(repo, pr, pull, progress, moved, signed, seen).await
+}
+
+/// As [`current_position`]. `seen` gets each id that the timeline showed.
+pub(super) async fn current_position_seen(
+    repo: &ForgejoForge,
+    pr: u64,
+    pull: &Value,
+    progress: &Progress,
+    moved: bool,
+    signed: Option<u64>,
+    seen: &mut BTreeSet<u64>,
+) -> Result<Position, Unplaced> {
     let mut rows = pushes(
         repo,
         pr,
@@ -363,6 +397,7 @@ pub(super) async fn current_position(
             preserve_visits: false,
         },
         progress,
+        seen,
     )
     .await?;
     // Both histories can still lack a return, so only a signed push ends this.
@@ -391,7 +426,8 @@ pub(super) async fn background_anchor(
         signed: None,
         preserve_visits: moved || observed || progress.has_gap() || progress.needs_sync,
     };
-    Ok(pushes(repo, pr, pull, source, progress).await?.anchor)
+    let rows = pushes(repo, pr, pull, source, progress, &mut BTreeSet::new()).await?;
+    Ok(rows.anchor)
 }
 
 async fn pushes(
@@ -400,13 +436,14 @@ async fn pushes(
     pull: &Value,
     source: Source,
     progress: &Progress,
+    seen: &mut BTreeSet<u64>,
 ) -> Result<PushRows, Unplaced> {
     let revision = date(&pull["updated_at"]).ok_or(BAD)?;
     let head = sha(&pull["head"]["sha"]).ok_or(BAD)?;
     let opener = actor(&pull["user"]).ok_or(BAD)?;
     let api = repo.repo_api(&repo.repo).map_err(|_| UPSTREAM)?;
     // Forgejo writes the push row before notifying the synchronized hook.
-    let timeline = timeline(repo, &api, pr).await?;
+    let timeline = timeline_seen(repo, &api, pr, seen).await?;
 
     let mut ids = BTreeSet::new();
     let mut exact = Vec::new();

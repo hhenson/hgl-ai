@@ -42,8 +42,10 @@ pub(crate) fn watched(doc: &Value) -> impl Iterator<Item = Target> {
     known.map(|issue| (issue.full_repo, issue.number))
 }
 
-/// The lander's refusal states this as it is, beside the labels.
-const UNACCOUNTED: &str = "the history does not account for this subject's first label in seen. \
+/// The lander's refusal states this as it is, beside the labels in an order of
+/// its own. So it says where the one label is found.
+pub(crate) const UNACCOUNTED: &str = "the history does not account for a label that was seen here, the first \
+    of this subject in seen.labels of doc.forge.risk. \
     The owner has to add and remove that label again on the forge";
 
 /// The writer puts the unexplained label first among its subject's rows.
@@ -276,6 +278,7 @@ impl Fence<'_> {
                 sighting,
                 Some(self.cause),
                 None,
+                &mut None,
             )
             .await?;
         }
@@ -1118,6 +1121,7 @@ async fn attempt(ingress: &Ingress, queue: &Queue, target: &Target, taken: &mut 
     if sighting.is_empty() {
         return outcome;
     }
+    let mut sent = None;
     while let Err(e) = keep(
         hub,
         queue.kind,
@@ -1125,6 +1129,7 @@ async fn attempt(ingress: &Ingress, queue: &Queue, target: &Target, taken: &mut 
         &sighting,
         None,
         Some(begun.revision),
+        &mut sent,
     )
     .await
     {
@@ -1210,7 +1215,8 @@ async fn result(
 
 // Write what was seen into the document, which is then not current. With a cause
 // this is a new `refreshing`, also where the document is one already, so that an
-// attempt that runs cannot commit.
+// attempt that runs cannot commit. `sent` is what was written at `began`: a
+// document that is the same has it, though the answer was lost.
 async fn keep(
     hub: &dyn Hub,
     kind: Kind,
@@ -1218,6 +1224,7 @@ async fn keep(
     sighting: &Sighting,
     cause: Option<Cause>,
     began: Option<Revision>,
+    sent: &mut Option<Value>,
 ) -> Result<(), HubError> {
     let name = kind.name(target)?;
     loop {
@@ -1227,6 +1234,9 @@ async fn keep(
             (None, Some(_)) => json!({"repo":target.0,"pr":target.1}),
             (None, None) => return Ok(()),
         };
+        if sent.as_ref() == Some(&value) {
+            return Ok(());
+        }
         if cause.is_some() || value["state"] != "refreshing" {
             let causes = BTreeSet::from([cause.unwrap_or(Cause::Event)]);
             value["refreshing"] = refresh(hub, &causes).await?;
@@ -1236,6 +1246,9 @@ async fn keep(
         // same label without an order since the attempt began.
         let unchanged = doc.as_ref().is_some_and(|d| Some(d.revision) == began);
         sighting.write(&mut value, unchanged);
+        if unchanged {
+            *sent = Some(value.clone());
+        }
         let written = match doc {
             Some(doc) if doc.value == value => return Ok(()),
             Some(doc) => hub.doc_update(&name, value, doc.revision).await,

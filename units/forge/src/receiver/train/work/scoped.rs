@@ -188,8 +188,7 @@ mod tests {
             "read":{"complete":false,"full_repo":"acme/demo","head":"head",
                 "subjects":[{"full_repo":"acme/demo","number":7587,
                     "transitions":{"state":"unknown","reason":
-                        "the history does not account for this subject's first label in seen. \
-                         The owner has to add and remove that label again on the forge"}}]},
+                        crate::adaptor::UNACCOUNTED}}]},
             "seen":{"whole":true,"labels":[{"full_repo":"acme/demo","number":7587,
                 "label":"tier-2","from":243260}]}});
         let reason = risk(&doc, "acme/demo", 7587, 12, "head")

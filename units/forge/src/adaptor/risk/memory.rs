@@ -427,17 +427,15 @@ impl Memory {
             .map(str::to_ascii_lowercase)
             .collect::<BTreeSet<String>>();
         let mut latest = BTreeMap::new();
+        let mut doubted = false;
         for t in list(&subject["transitions"]["latest"]) {
             let (Some(label), Some(id)) = (t["label"].as_str(), t["id"].as_u64()) else {
                 return Err(UNKNOWN);
             };
             // What was left out can be any label.
             let owners = t["action"] == "removed" && t["actor"]["owner"] == true;
-            if let Whole::No(from) = self.whole
-                && owners
-                && from.is_none_or(|from| id < from)
-            {
-                return Err(UNKNOWN);
+            if let Whole::No(from) = self.whole {
+                doubted |= owners && from.is_none_or(|from| id < from);
             }
             latest.insert(label.to_ascii_lowercase(), id);
         }
@@ -453,6 +451,10 @@ impl Memory {
                 self.missing = Some(key.clone());
                 return Err(super::UNACCOUNTED);
             }
+            return Err(UNKNOWN);
+        }
+        // After the rows that are there: those can be named.
+        if doubted {
             return Err(UNKNOWN);
         }
         Ok(())
@@ -574,12 +576,9 @@ impl Sighting {
             all.reached(who, *last);
         }
         for (key, row) in &self.rows.of {
-            let old = all.of.get(key).and_then(|old| old.from);
             all.merge(key.clone(), row.clone());
-            // A row that has the id already has it from this same write, whose
-            // answer was lost: no record before the attempt had that id.
-            if let Some(id) = self.removed.get(key)
-                && (unchanged || old == Some(*id))
+            if unchanged
+                && let Some(id) = self.removed.get(key)
                 && let Some(row) = all.of.get_mut(key)
             {
                 row.from = Some(*id);
@@ -627,10 +626,6 @@ mod tests {
         let retry = removed(&began, &who).unread(true);
         retry.write(&mut doc, true);
         assert_eq!(from(&doc), Some(243259));
-        // The answer was lost, so the same write is made at a newer revision.
-        let written = doc.clone();
-        retry.write(&mut doc, false);
-        assert_eq!(doc, written);
         // It ended for another reason.
         let mut doc = began.clone();
         removed(&began, &who).unread(false).write(&mut doc, true);
@@ -640,11 +635,14 @@ mod tests {
         let retry = removed(&doc, &who).unread(true);
         retry.write(&mut doc, true);
         assert_eq!(from(&doc), Some(243260));
-        // At a newer revision an ordered row gets the ordinary order.
-        let mut doc = json!({"seen":{"whole":true,"labels":[
-            {"full_repo":"owner/demo","number":40,"label":"tier-2","from":7}]}});
-        let retry = removed(&doc, &who).unread(true);
-        retry.write(&mut doc, false);
-        assert_eq!(from(&doc), Some(243260));
+        // At a newer revision an ordered row gets the ordinary order, also one
+        // whose order is the id of the removal by chance.
+        for old in [7, 243259] {
+            let mut doc = json!({"seen":{"whole":true,"labels":[
+                {"full_repo":"owner/demo","number":40,"label":"tier-2","from":old}]}});
+            let retry = removed(&doc, &who).unread(true);
+            retry.write(&mut doc, false);
+            assert_eq!(from(&doc), Some(243260));
+        }
     }
 }
