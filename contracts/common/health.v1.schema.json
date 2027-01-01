@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "health.v1: a unit's health. It is the `value` of the reply to `req.<unit>.health`, and the JSON result of a command unit's `<command> health`. The kit serves it. Each check is v2's doctor `Check` and `Level` (crates/install/src/doctor.rs); `version`, `unit`, `id` and `running_commit` are added.",
+  "description": "health.v1: a unit's health. It is the `value` of the reply to `req.<unit>.health`, and the JSON result of a command unit's `<command> health`. The kit serves it. Each check is v2's doctor `Check` and `Level` (crates/install/src/doctor.rs); `version`, `unit`, `id`, `running_commit` and `standby` are added.",
   "type": "object",
   "required": [
     "version",
@@ -27,6 +27,10 @@
       "description": "The full commit of a stamped build, as in `up.v1`.",
       "type": "string",
       "pattern": "^[0-9a-f]{40}$"
+    },
+    "standby": {
+      "description": "Whether the process that answers stands by for a hand-over. `true`: it waits for another process of its unit to hand over, and has not taken over that one's work. This is no fault, and the checks still say whether it is healthy. `false`: it does not wait for one: it has taken over, or there was nothing to take over. A process that says `true` says `false` once it has taken over. Absent: the answer does not say, as from a version older than this field or a unit that does not set it. So absence proves no takeover, and a reader that waits for one does not count it as `false`. It compares `id` too, since during a roll either process can answer. No reader takes this from the `detail` of a check where the field is there.",
+      "type": "boolean"
     },
     "events_per_minute": {
       "description": "Ten consecutive UTC minutes, oldest first, ending with the current minute. The CLI counts retained EVT records by hub acceptance time. Partial counts always come with a check event_traffic of level warn. Without that warning an empty minute is a complete count of zero. The CLI supplies the length and order.",
