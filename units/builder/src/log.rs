@@ -1,15 +1,16 @@
-use crate::build::Summary;
+use crate::build::{StepStatus, Summary};
+use crate::lane::LogLocation;
 use crate::parse::xml;
-use crate::redact::{redact_range, sensitive_ranges};
-use std::borrow::Cow;
+use crate::pieces::{byte_range, masked, readable};
+use hgl_ai_kit::failure_log::{self, CheckoutPaths};
+use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Component, Path};
 
-pub const MAX: u64 = 64 << 10;
+pub use crate::pieces::MAX;
 // Redaction needs the complete source, including the start of a multiline match.
-const MAX_REDACTION_LINE: u64 = 4 << 20;
-pub(crate) const MAX_STATUS: u64 = 4 << 20;
+const MAX_REDACTION_LINE: u64 = crate::pieces::stream::WINDOW as u64;
 pub fn read(
     dir: &Path,
     summary: &Summary,
@@ -17,7 +18,7 @@ pub fn read(
     bytes: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let dir = open_dir(dir).map_err(|e| e.to_string())?;
-    read_in(&dir, summary, step, bytes, false)
+    read_in(&dir, summary, step, bytes, false, None)
 }
 
 /// Read a local excerpt for a shared transcript. The original files stay intact.
@@ -28,7 +29,7 @@ pub fn read_redacted(
     bytes: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let dir = open_dir(dir).map_err(|e| e.to_string())?;
-    read_in(&dir, summary, step, bytes, true)
+    read_in(&dir, summary, step, bytes, true, None)
 }
 
 /// Read a run under a trusted local root, without following symlinks in the run path.
@@ -51,6 +52,11 @@ pub(crate) fn saved_redacted(
     step: Option<&str>,
     bytes: Option<&str>,
 ) -> Result<Vec<u8>, String> {
+    let (dir, summary) = open_saved(dir, id, host)?;
+    read_in(&dir, &summary, step, bytes, true, None)
+}
+
+fn open_saved(dir: &Path, id: &str, host: &str) -> Result<(std::fs::File, Summary), String> {
     let parent = dir.parent().ok_or("no log parent")?;
     let root = open_dir(parent).map_err(|e| e.to_string())?;
     let dir = open_file(&root, Path::new(id)).map_err(|e| e.to_string())?;
@@ -58,8 +64,28 @@ pub(crate) fn saved_redacted(
         .map_err(|e| e.to_string())?
         .filter(|s| s.id == id && s.host == host)
         .ok_or("log unavailable")?;
-    read_in(&dir, &summary, step, bytes, true)
+    Ok((dir, summary))
 }
+
+/// Enrich a failed note from this builder's retained step logs.
+pub(crate) fn attach_failure(location: &LogLocation, id: &str, host: &str, body: &mut Value) {
+    let Ok((dir, summary)) = open_saved(&location.dir, id, host) else {
+        return;
+    };
+    let checkout = location.checkout.as_deref();
+    let paths = checkout.and_then(CheckoutPaths::new);
+    failure_log::attach(body, checkout, |step| {
+        if !summary
+            .steps
+            .iter()
+            .any(|row| row.name == step && row.status == StepStatus::Fail && row.log.is_some())
+        {
+            return None;
+        }
+        read_in(&dir, &summary, Some(step), None, true, paths.as_ref()).ok()
+    });
+}
+
 fn read_saved(
     dir: &std::fs::File,
     id: &str,
@@ -71,7 +97,7 @@ fn read_saved(
         .ok()
         .flatten()
         .filter(|s| s.id == id && s.host == host)?;
-    Some(read_in(dir, &s, step, bytes, false))
+    Some(read_in(dir, &s, step, bytes, false, None))
 }
 
 /// The refusal of a step without a log. A worker has no `status` to find the names.
@@ -100,6 +126,7 @@ fn read_in(
     step: Option<&str>,
     bytes: Option<&str>,
     redact: bool,
+    checkout: Option<&CheckoutPaths<'_>>,
 ) -> Result<Vec<u8>, String> {
     let step = match step {
         Some(s) => s,
@@ -171,9 +198,9 @@ fn read_in(
         return Err("log is not a regular file".into());
     }
     let len = metadata.len();
-    let range = byte_range(bytes, len)?;
+    let range = byte_range(bytes, len, MAX)?;
     if redact {
-        return redacted_reader(f.take(len), range).map_err(|e| e.to_string());
+        return redacted_reader(f.take(len), range, checkout).map_err(|e| e.to_string());
     }
     f.seek(SeekFrom::Start(range.start))
         .map_err(|e| e.to_string())?;
@@ -187,12 +214,16 @@ fn read_in(
 // Snapshot length bounds a live read. A private-key block can start far
 // before the requested bytes. Track it while streaming complete lines.
 // A line too large to inspect safely is masked, even across buffers.
-fn redacted_reader(input: impl Read, range: Range<u64>) -> io::Result<Vec<u8>> {
+fn redacted_reader(
+    input: impl Read,
+    range: Range<u64>,
+    checkout: Option<&CheckoutPaths<'_>>,
+) -> io::Result<Vec<u8>> {
     let mut reader = BufReader::new(input);
     let mut offset = 0u64;
     let mut output = Vec::new();
     let mut line = Vec::new();
-    let mut private = false;
+    let mut keys = crate::pieces::stream::Keys::default();
     let mut long = false;
     while offset < range.end && output.len() < MAX as usize {
         line.clear();
@@ -207,41 +238,29 @@ fn redacted_reader(input: impl Read, range: Range<u64>) -> io::Result<Vec<u8>> {
         let stop = (range.end.min(end) - offset) as usize;
         let continued = n as u64 == MAX_REDACTION_LINE && !line.ends_with(b"\n");
         // Preserve byte offsets when a compiler emits a non-UTF-8 diagnostic.
-        let mut at = 0;
-        while let Err(e) = std::str::from_utf8(&line[at..]) {
-            at += e.valid_up_to();
-            let count = e.error_len().unwrap_or(line.len() - at);
-            line[at..at + count].fill(b'?');
-            at += count;
-        }
-        let text = std::str::from_utf8(&line).unwrap();
-        let decoded = xml::unescape(text);
-        let upper = decoded.to_ascii_uppercase();
-        let began = upper.rfind("-----BEGIN ");
-        let ended = upper.rfind("-----END ");
-        let was_private = private;
-        // A marker can span the cut of an overlong line. In doubt,
-        // keep masking until the closing marker is visible.
-        if continued {
-            private = true;
-        }
-        if began.is_some() || ended.is_some() {
-            if began > ended && upper[began.unwrap()..].contains("PRIVATE KEY-----") {
-                private = true;
-            } else if ended > began && upper[ended.unwrap()..].contains("PRIVATE KEY-----") {
-                private = false;
-            }
-        }
+        let text = readable(&mut line);
+        // Withholding the current line does not imply a key spans the next one.
+        let was_private = keys.open();
+        keys.advance(text);
         if start < stop {
             if long || continued || was_private {
                 if !output.ends_with(b"[redacted]") {
                     output.extend_from_slice(b"[redacted]");
                 }
-                if !private && line[stop - 1] == b'\n' {
+                if !keys.open() && text.as_bytes()[stop - 1] == b'\n' {
                     output.push(b'\n');
                 }
+            } else if start == 0
+                && stop == n
+                && let Some(relative) = checkout.and_then(|paths| paths.repository_line(text))
+                && {
+                    let decoded = xml::unescape(text);
+                    crate::redact::credentials(&decoded) == decoded
+                }
+            {
+                output.extend(masked(&relative).excerpt(0..relative.len()));
             } else {
-                output.extend(redacted_excerpt(text, start..stop));
+                output.extend(masked(text).excerpt(start..stop));
             }
         }
         long = continued;
@@ -250,31 +269,6 @@ fn redacted_reader(input: impl Read, range: Range<u64>) -> io::Result<Vec<u8>> {
     output.truncate(MAX as usize);
     Ok(output)
 }
-fn redacted_excerpt(source: &str, range: Range<usize>) -> Vec<u8> {
-    // XML reports can be artifacts or can appear inside a step's log.
-    let Cow::Owned(decoded) = xml::unescape(source) else {
-        return redact_range(source, range, std::iter::empty());
-    };
-    let mut original_offset = xml::original_offsets(source);
-    let end = range.end;
-    let decoded_masks = sensitive_ranges(&decoded)
-        .map(|m| original_offset(m.start)..original_offset(m.end))
-        .take_while(|m| m.start < end);
-    redact_range(source, range, decoded_masks)
-}
-
-fn byte_range(bytes: Option<&str>, len: u64) -> Result<Range<u64>, String> {
-    let (start, end) = if let Some(r) = bytes {
-        let (a, b) = r.split_once('-').ok_or("--bytes START-END")?;
-        let a: u64 = a.parse().map_err(|_| "--bytes START-END")?;
-        let b: u64 = b.parse().map_err(|_| "--bytes START-END")?;
-        (a.min(len), b.min(len).max(a.min(len)))
-    } else {
-        (len.saturating_sub(MAX), len)
-    };
-    Ok(start..end.min(start.saturating_add(MAX)))
-}
-
 fn is_dependency_log(name: &str) -> bool {
     let log_name =
         |name| crate::exec::fetch::is_fetch_log(name) || crate::exec::toolchain::is_log(name);
@@ -305,22 +299,14 @@ fn optional_file(file: io::Result<std::fs::File>) -> io::Result<Option<std::fs::
 }
 
 fn read_status(dir: &std::fs::File) -> io::Result<Option<Summary>> {
-    let Some(file) = optional_file(open_file(dir, Path::new(crate::store::STATUS_FILE)))? else {
+    let Some(mut file) = optional_file(open_file(dir, Path::new(crate::store::STATUS_FILE)))?
+    else {
         return Ok(None);
     };
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > MAX_STATUS {
-        return Ok(None);
-    }
-    let mut data = Vec::new();
-    file.take(MAX_STATUS + 1).read_to_end(&mut data)?;
-    if data.len() as u64 > MAX_STATUS {
-        return Ok(None);
-    }
-    Ok(serde_json::from_slice(&data).ok())
+    crate::pieces::read_status(&mut file)
 }
 
-fn open_dir(dir: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_dir(dir: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .read(true)
@@ -330,7 +316,7 @@ fn open_dir(dir: &Path) -> std::io::Result<std::fs::File> {
 
 // Resolve each component under a held directory descriptor; never follow a symlink,
 // even if a build replaces one while a request is being served.
-fn open_file(dir: &std::fs::File, path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_file(dir: &std::fs::File, path: &Path) -> std::io::Result<std::fs::File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
@@ -362,21 +348,29 @@ fn open_file(dir: &std::fs::File, path: &Path) -> std::io::Result<std::fs::File>
     Ok(current)
 }
 
-/// req.builder.artifact uses the same no-follow walk and byte bound as
-/// req.builder.log. Only the final declared inventory can be fetched.
+/// Both forms of req.builder.artifact walk from the configured builder root.
+/// Only the final declared inventory can be fetched.
 pub fn artifact(
     root: &Path,
     s: &Summary,
     step: &str,
     bytes: Option<&str>,
+    local: bool,
+    large: bool,
+    #[cfg(test)] before_read: Option<Box<dyn FnOnce() + Send>>,
 ) -> anyhow::Result<serde_json::Value> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::MetadataExt;
     anyhow::ensure!(
         s.status == crate::build::BuildStatus::Pass
-            && s.steps
+            && (s
+                .steps
                 .iter()
-                .any(|row| row.artifacts.iter().any(|a| a == step)),
+                .any(|row| row.artifacts.iter().any(|a| a == step))
+                || s.resources.iter().any(|row| match &row.result {
+                    crate::build::ResourceResult::Made { artifact, .. }
+                    | crate::build::ResourceResult::Taken { artifact, .. } => artifact == step,
+                    crate::build::ResourceResult::Missing => false,
+                })),
         "no such artifact"
     );
     let path = step
@@ -386,21 +380,86 @@ pub fn artifact(
         path.split('/').all(|s| !matches!(s, "" | "." | "..")),
         "invalid artifact"
     );
-    let mut file = open_file(&open_dir(root)?, Path::new(path))?;
+    crate::build::check_build_id(&s.id)?;
+    let relative = Path::new("artifacts").join(&s.id).join(path);
+    // A trailing slash would make O_NOFOLLOW miss the root's final name.
+    let dir = open_dir(root.components().as_path())?;
+    let file = open_file(&dir, &relative)?;
     let meta = file.metadata()?;
     anyhow::ensure!(meta.is_file(), "not a file");
-    let range = byte_range(bytes, meta.len()).map_err(anyhow::Error::msg)?;
-    file.seek(SeekFrom::Start(range.start))?;
-    let mut data = Vec::new();
-    file.take(range.end - range.start).read_to_end(&mut data)?;
-    Ok(
-        serde_json::json!({"data":STANDARD.encode(data),"size":meta.len(),"mode":meta.permissions().mode()&0o777}),
-    )
+    let mode = meta.mode() & 0o777;
+    // At 756 KiB, base64 leaves 16 KiB in a 1 MiB message for the envelope and reply fields.
+    let limit = if large { 756 << 10 } else { MAX };
+    // Clamping to an empty file would turn every offset into zero.
+    if local
+        && let Some(bytes) = bytes
+        && let (0, _) = crate::pieces::requested_range(bytes).map_err(anyhow::Error::msg)?
+        && let Some(path) = root.join(relative).to_str()
+        && offer_matches(Path::new(path), &meta)
+    {
+        return Ok(serde_json::json!({
+            "path":path,"size":meta.len(),"mode":mode,"dev":meta.dev(),"ino":meta.ino()
+        }));
+    }
+    #[cfg(test)]
+    if let Some(before_read) = before_read {
+        before_read();
+    }
+    crate::pieces::reply(file, bytes, Some(mode), limit)
 }
+
+// The tester must be able to open the exact absolute name without links,
+// including above the configured root. If the name changed, keep serving
+// pieces from the descriptor we already hold.
+fn offer_matches(path: &Path, expected: &std::fs::Metadata) -> bool {
+    use rustix::fs::{Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return false;
+    }
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    #[cfg(target_os = "linux")]
+    let fd = rustix::fs::openat2(
+        rustix::fs::CWD,
+        path,
+        flags,
+        Mode::empty(),
+        rustix::fs::ResolveFlags::NO_SYMLINKS,
+    );
+    #[cfg(target_os = "macos")]
+    let fd = rustix::fs::open(path, flags | OFlags::NOFOLLOW_ANY, Mode::empty());
+    fd.is_ok_and(|fd| {
+        std::fs::File::from(fd)
+            .metadata()
+            .is_ok_and(|m| m.dev() == expected.dev() && m.ino() == expected.ino())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::build::{StepStatus, StepSummary};
+
+    #[test]
+    fn long_lines_hide_only_the_line_and_any_key_they_open() {
+        for (marker, hidden) in [
+            ("", false),
+            ("-----BEGIN PRIVATE KEY-----", true),
+            ("-----BEGIN&#32;PRIVATE KEY-----", true),
+        ] {
+            let pad = "x".repeat(MAX_REDACTION_LINE as usize - 12);
+            let log = format!(
+                "{pad}{marker}more ordinary text\nbody\n-----END PRIVATE KEY-----\nerror\n"
+            );
+            let tail =
+                redacted_reader(log.as_bytes(), pad.len() as u64..log.len() as u64, None).unwrap();
+            let tail = String::from_utf8(tail).unwrap();
+            assert_eq!(tail.contains("body"), !hidden);
+            assert!(tail.ends_with("error\n"));
+            assert!(!tail.contains("ordinary"));
+        }
+    }
 
     fn summary() -> Summary {
         serde_json::from_value(serde_json::json!({
@@ -408,6 +467,52 @@ mod tests {
             "executor": "local", "status": "pass", "started_at": "now", "log_dir": "", "steps": []
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_resource_is_served_only_from_the_build_that_lists_it() {
+        use crate::build::{ResourceResult, ResourceRow};
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = summary();
+        s.id = "20261201-090000-abcdef".into();
+        let name = "artifacts/@resource/lib/plain.tar";
+        let path = dir
+            .path()
+            .join("artifacts")
+            .join(&s.id)
+            .join("@resource/lib");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("plain.tar"), b"abc").unwrap();
+        let get = |s: &Summary| artifact(dir.path(), s, name, None, false, false, None);
+        let mut row = ResourceRow {
+            name: "lib".into(),
+            mode: "plain".into(),
+            key: "a".repeat(64),
+            result: ResourceResult::Missing,
+        };
+        s.resources.push(row.clone());
+        assert!(get(&s).is_err());
+        for result in [
+            ResourceResult::Made {
+                artifact: name.into(),
+                digest: "b".repeat(64),
+            },
+            ResourceResult::Taken {
+                artifact: name.into(),
+                digest: "b".repeat(64),
+            },
+        ] {
+            row.result = result;
+            s.resources[0] = row.clone();
+            let json = serde_json::to_value(&s).unwrap();
+            assert_eq!(json["resources"][0]["artifact"], name);
+            assert_eq!(
+                get(&serde_json::from_value(json).unwrap()).unwrap()["data"],
+                "YWJj"
+            );
+        }
+        s.id = "20261201-090000-000000".into();
+        assert!(get(&s).is_err());
     }
 
     #[test]
@@ -587,7 +692,10 @@ mod tests {
             "rustup-install.log.bak",
             "fetch-git-compiler/fetch-cargo.log",
             "fetch-git-compiler/rustup-install.log",
+            "@fetch-tool_1-release-fast.log",
             "fetch-git-compiler/secret",
+            "@fetch-tool-.log",
+            "@fetch-tool!-plain.log",
         ] {
             std::fs::write(dir.path().join(name), name).unwrap();
         }
@@ -604,6 +712,7 @@ mod tests {
             "rustup-install.log",
             "fetch-git-compiler/fetch-cargo.log",
             "fetch-git-compiler/rustup-install.log",
+            "@fetch-tool_1-release-fast.log",
         ] {
             assert_eq!(
                 read(dir.path(), &s, Some(name), None).unwrap(),
@@ -618,8 +727,11 @@ mod tests {
             "rustup-install.log.bak",
             "../rustup-install.log",
             "../fetch-cargo.log",
+            "@fetch-tool-../secret.log",
             "x/fetch-cargo.log",
             "fetch-git-compiler/secret",
+            "@fetch-tool-.log",
+            "@fetch-tool!-plain.log",
             "fetch-git-compiler/../rustup-install.log",
         ] {
             assert!(read(dir.path(), &s, Some(name), None).is_err(), "{name}");
@@ -643,7 +755,7 @@ mod tests {
         std::os::unix::fs::symlink(&other, &status).unwrap();
         assert!(read_status(&fd).is_err());
         std::fs::remove_file(&status).unwrap();
-        std::fs::write(&status, vec![b' '; MAX_STATUS as usize + 1]).unwrap();
+        std::fs::write(&status, vec![b' '; crate::pieces::MAX_STATUS as usize + 1]).unwrap();
         assert!(read_status(&fd).unwrap().is_none());
         std::fs::write(&status, serde_json::to_vec(&summary()).unwrap()).unwrap();
         assert!(read_status(&fd).unwrap().is_some());

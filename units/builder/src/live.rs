@@ -245,6 +245,11 @@ impl Live {
         }
     }
 
+    /// Whether this process holds the build `id`.
+    pub(crate) fn holds(&self, id: &str) -> bool {
+        self.own().builds.contains_key(id)
+    }
+
     /// Let the file of the build `id` go as the system does for a process that is killed.
     #[cfg(test)]
     pub(crate) fn lose(&self, id: &str) {

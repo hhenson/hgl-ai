@@ -2,7 +2,9 @@
 //! issue that asks for it (hgl-ai#4351; the design on hgl-ai#4341, section 3); then the
 //! proofs, the reviews and the blockers ([`prove`], hgl-ai#4352), and the rehearsal on GitHub
 //! ([`rehearse`], hgl-ai#4353). It publishes nothing. It writes the unit's documents, asks for
-//! builds, files issues for what is missing, and makes the branch of the rehearsal.
+//! builds, files issues for what is missing, and makes the branch of the rehearsal. Once the
+//! recheck let the run out ([`question`]), [`publish`] tags and publishes (hgl-ai#4355), and
+//! [`outcome`] checks what came out and ends the run (hgl-ai#4356).
 //!
 //! Each step first reads what is there and does only what is missing, and the document is
 //! written by its revision. So a run that was stopped anywhere goes on from its document,
@@ -32,10 +34,10 @@ use crate::{
     list::{Entry, List, Names, Next, Prepare},
     proof::Records,
     redact::line,
-    reviews,
+    reviews::{self, Unread},
     revoked::{Revoked, Rules},
     run::{self, Need, Run, State, StepState},
-    sources::{Forge, Github, Wrong, wrong},
+    sources::{Forge, Github, Publisher, Wrong, wrong},
     status::{self, Alert},
     stops::{self, Of, Stop, When},
     sync::Syncer,
@@ -43,15 +45,19 @@ use crate::{
 };
 
 mod base;
+mod outcome;
 mod past;
 mod prove;
+mod publish;
 mod question;
 mod rehearse;
+mod renew;
 
 pub use base::{Stands, Word};
 pub use past::{Act, Asked};
 pub use prove::waits_of;
 use prove::{Looked, STEPS};
+use publish::TAG;
 use question::{Decided, RECHECK, remove_step, withdraw_in_doc};
 pub use rehearse::steps as on_github;
 use rehearse::{Late, SYNC};
@@ -93,6 +99,8 @@ pub struct Preparer {
     figures: Arc<Live>,
     forge: Arc<dyn Forge>,
     github: Arc<dyn Github>,
+    /// `None`: a run that may go out waits before its tag.
+    publisher: Option<Arc<dyn Publisher>>,
     rules: Rules,
     /// The sync beside it, which brings what a run needs on GitHub.
     syncer: Option<Arc<Syncer>>,
@@ -128,6 +136,7 @@ impl Preparer {
             figures,
             forge,
             github,
+            publisher: None,
             rules,
             syncer: None,
             busy: tokio::sync::Mutex::default(),
@@ -144,6 +153,12 @@ impl Preparer {
     pub fn beside(self, syncer: Arc<Syncer>) -> Self {
         let syncer = Some(syncer);
         Self { syncer, ..self }
+    }
+
+    /// Tag and publish by this. Without it nothing here can.
+    pub fn publishing(self, publisher: Arc<dyn Publisher>) -> Self {
+        let publisher = Some(publisher);
+        Self { publisher, ..self }
     }
 
     fn now(&self) -> Time {
@@ -327,11 +342,9 @@ impl Preparer {
             Some(earlier) => self.hub.doc_update(&key, doc, earlier.revision).await?,
         };
         tracing::info!(%repo, %id, %version, "a release is prepared");
-        let out = view.released().iter().map(|l| l.commit.as_str()).collect();
-        let before = self.now() - figures.keep_receipts;
-        // What is left over holds nothing up, and the next run takes it away.
-        if let Err(e) = reviews::prune(self.hub.as_ref(), repo, &out, before).await {
-            tracing::warn!(%repo, why = %line(&format!("{e:#}")), "old rows are left");
+        // A first release has no base to pin and only ages out old receipts.
+        if view.last.is_none() {
+            self.prune_reviews(repo, &view).await;
         }
         self.wake();
         Ok(Started::Yes)
@@ -590,9 +603,6 @@ impl Preparer {
         if held.run.state.over() || held.run.stop.is_some() {
             return Ok(None);
         }
-        if held.run.state == State::Publishing && held.run.done("tag") {
-            return Ok(None);
-        }
         if !self.figures.taken() {
             return Ok(None);
         }
@@ -617,8 +627,8 @@ impl Preparer {
             if held.run.state.over() || held.run.stop.is_some() {
                 return Ok(None);
             }
-            if held.run.state == State::Publishing && held.run.done("tag") {
-                return Ok(None);
+            if held.run.state == State::Publishing && held.run.done(TAG) {
+                return Box::pin(self.publish(r, &mut held, figures)).await;
             }
             let (step, went) = if held.run.state == State::Preparing && !held.run.done("version") {
                 ("version", self.version(r, &mut held, figures).await)
@@ -689,7 +699,29 @@ impl Preparer {
             } else {
                 let mut step = RECHECK;
                 match self.decide(r, &mut held, &mut step).await {
-                    Ok(Decided::Done) => return Ok(None),
+                    Ok(Decided::Done) => {
+                        if held.run.state != State::Publishing || !self.figures.taken() {
+                            return Ok(None);
+                        }
+                        // It was there.
+                        if held.run.done(TAG) {
+                            continue;
+                        }
+                        let Some(publisher) = self.publisher.as_deref() else {
+                            return Ok(None);
+                        };
+                        // What is out cannot be taken back, so all that follows has to be
+                        // possible first.
+                        match publisher.can_check(r) {
+                            Err(e) => (RECHECK, Err(Late(format!("{e:#}")).into())),
+                            Ok(()) => {
+                                match Box::pin(self.make_tag(r, &mut held, publisher)).await {
+                                    Ok(()) => continue,
+                                    Err(e) => (TAG, Err(e)),
+                                }
+                            }
+                        }
+                    }
                     Ok(Decided::Reopened) => {
                         if again {
                             return Ok(Some(self.now() + figures.retry_every));
@@ -994,7 +1026,8 @@ impl Preparer {
     }
 
     /// The step could not be done. It is tried again until its limit; then, and at once
-    /// where trying again mends nothing, the run stops with the reason.
+    /// where trying again mends nothing, the run stops with the reason. A row of a landing that
+    /// cannot be read is of the reviews, whichever look met it.
     async fn failed(
         &self,
         held: &mut Held,
@@ -1003,6 +1036,8 @@ impl Preparer {
         figures: &Figures,
     ) -> Result<Option<Time>> {
         let (now, repo) = (self.now(), held.run.repo.clone());
+        let unread = error.downcast_ref::<Unread>();
+        let name = if unread.is_some() { "reviews" } else { name };
         // Never overwrite an explicit `set_aside` waiver with a transient retry/stop; track
         // retries on `recheck` instead.
         let name = match held
@@ -1019,9 +1054,12 @@ impl Preparer {
         let until = step.filter(|s| s.tries.is_some());
         let until = until.and_then(|s| parse_stamp(s.until.as_deref()?));
         let until = until.unwrap_or_else(|| whole_second_up(now + figures.retry_for));
-        let mut reason = line(&format!("{error:#}"));
+        let mut reason = match unread {
+            Some(unread) => self.past_unread(held, unread).await?,
+            None => line(&format!("{error:#}")),
+        };
         let at = utc_stamp(now);
-        let command = match error.is::<Wrong>() {
+        let command = match unread.is_some() || error.is::<Wrong>() {
             true => {
                 let entry = self.list.release(&repo).filter(|_| name == "needs");
                 if let Some(then) = entry.and_then(cut::moves) {

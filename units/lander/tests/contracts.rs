@@ -96,6 +96,19 @@ fn withdrawal_matches_the_original_request_even_after_a_retry() {
 }
 
 #[test]
+fn several_train_members_are_public_but_only_one_push_can_be_recovered() {
+    let q = queue();
+    let mut public = q.document();
+    public["asks"][1]["under_way"] = json!(true);
+    let members = read_document("hgl-ai", &public).unwrap();
+    assert_eq!(members.iter().filter(|a| a.under_way).count(), 2);
+
+    let mut private = json!(q);
+    private["asks"][1]["under_way"] = json!(true);
+    assert!(Queue::restore("hgl-ai", &private).is_err());
+}
+
+#[test]
 fn one_attempt_at_a_time_and_a_lost_response_freezes_the_queue() {
     let mut q = queue();
     let mut m = request();
@@ -1838,5 +1851,50 @@ async fn the_newest_of_doubled_fences_counts() -> anyhow::Result<()> {
         let more = ask(seq, &format!("ask-{seq}"), 50 + seq, "a");
         journal.enqueue(&more, intake()).await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn status_matches_the_saved_gates_in_landing_order() -> anyhow::Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let h = hub.connect("lander");
+    let member = |pr: u64, main: &str, tip: &str| {
+        json!({
+            "request": format!("land-{pr}"), "visit": "first", "after": 1, "overlaps": [],
+            "staged": {"pr": pr, "main": main.repeat(40), "merge": tip.repeat(40),
+                       "head": "d".repeat(40), "tree": "e".repeat(40)}
+        })
+    };
+    let mut alpha = json!({
+        "train_gate": {"members": [member(42, "a", "b"), member(17, "b", "c")],
+                       "platforms": ["linux-x86_64"]},
+        "train_refusals": 2
+    });
+    let beta = json!({
+        "train_gate": {"members": [member(31, "a", "b")], "platforms": ["linux-x86_64"]}
+    });
+    h.doc_create("doc.lander.dispatch.gamma", json!({"gates": [{}]}))
+        .await?;
+    h.doc_create("doc.lander.dispatch.beta", beta).await?;
+    let key = "doc.lander.dispatch.alpha";
+    let rev = h.doc_create(key, alpha.clone()).await?;
+    for example in [
+        include_str!(
+            "../../../contracts/lander/cmd.lander.status.v1.examples/ok/gates-by-repository.json"
+        ),
+        include_str!(
+            "../../../contracts/lander/cmd.lander.status.v1.examples/ok/one-repository.json"
+        ),
+        include_str!(
+            "../../../contracts/lander/cmd.lander.status.v1.examples/ok/no-running-gate.json"
+        ),
+    ] {
+        let run: Value = serde_json::from_str(example)?;
+        let rows = Journal::train_status(&h, run["args"][1].as_str()).await?;
+        assert_eq!(json!(rows), run["result"]);
+    }
+    alpha["train_gate"]["members"][1]["staged"]["pr"] = json!(42);
+    h.doc_update(key, alpha, rev).await?;
+    assert!(Journal::train_status(&h, Some("alpha")).await.is_err());
     Ok(())
 }

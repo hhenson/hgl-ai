@@ -952,3 +952,263 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
     assert!(answering.findings().is_empty());
     running.stop().await.unwrap();
 }
+
+/// The first task's worker, with the note that no turn has taken yet.
+async fn unread() -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, m) = setup().await;
+    {
+        let answering = p.answer_requests(&unit).await;
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+        assert!(answering.findings().is_empty());
+    }
+    written(&p).await;
+    // The example holds claude-b, and codex-b alone gives the last review. Without
+    // the hold claude-b has room.
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["dispatch_hold"]["holds"] = json!([]);
+    })
+    .await;
+    let note = sent(&p, "note.assign").pop().unwrap();
+    (p, unit, ctx, note)
+}
+
+/// The bridge writes the last bind, as in [`written`], after the one before.
+async fn rebound(p: &Player) {
+    let mut binding = sent(p, "req.bridge.bind").pop().unwrap().body;
+    binding.as_object_mut().unwrap().remove("worker");
+    revise(p, "bridge.host-a", IMPL_DOC, |d| {
+        d["bindings"].as_array_mut().unwrap().push(binding);
+    })
+    .await;
+}
+
+/// This account's window is full, and ends so many minutes from now.
+pub(super) async fn full_for(p: &Player, ctx: &Ctx, login: &str, minutes: i64) {
+    let end = ctx.hub.clock().now() + chrono::Duration::minutes(minutes);
+    let end = hgl_ai_kit::clock::utc_stamp(end);
+    for key in ctx.hub.doc_keys("doc.usage.account.").await.unwrap() {
+        let doc = ctx.hub.doc_get(&key).await.unwrap().unwrap();
+        if doc.value["login"] == login {
+            let spent = json!([{"scope":"all","window":"5h","used_pct":100,"resets_at":end}]);
+            return revise(p, "usage", &key, |r| r["buckets"] = spent).await;
+        }
+    }
+    panic!("no reading of {login}");
+}
+
+/// The bridge says that the allowance of this implementor's account is spent.
+pub(super) fn limited(seq: u64, repo: &str, issue: u64, account: &str) -> Message {
+    let mut e = example("bridge/evt.bridge.seat.v1.examples/ok/idle.json");
+    e["env"]["id"] = json!(format!("limited-{seq}"));
+    e["body"]["seat"]["repo"] = json!(repo);
+    e["body"]["seat"]["issue"] = json!(issue);
+    e["body"]["task"] = json!({"repo":repo,"issue":issue});
+    e["body"]["account"] = json!(account);
+    e["body"]["state"] = json!("limited");
+    Message::decode(&serde_json::to_vec(&e).unwrap(), Place::new("EVT", seq)).unwrap()
+}
+
+#[tokio::test]
+async fn a_note_that_waits_goes_with_the_worker_to_the_named_account() {
+    for over in [false, true] {
+        let (mut p, unit, ctx, note) = unread().await;
+        let old = sent(&p, "req.bridge.bind").pop().unwrap().body;
+        let answering = p.answer_requests(&unit).await;
+        // Without an account it is still in the way.
+        let why = refusal(take(&ctx, &request("ov-1", 2385, assign())).await);
+        assert!(why.contains(&note.env.id), "{why}");
+
+        let mut value = json!({"step":"assign","account":"codex-b"});
+        if over {
+            value["over"] = json!(true);
+        }
+        let ask = request("ov-2", 2385, value);
+        for _ in 0..2 {
+            set_aside(take(&ctx, &ask).await);
+            let binds = sent(&p, "req.bridge.bind");
+            assert_eq!(binds.len(), 2);
+            assert_eq!(binds[1].body["number"], 2);
+            assert_eq!(binds[1].body["account"], "codex-b");
+            // The bridge there gives the same note.
+            assert_eq!(sent(&p, "note.assign").len(), 1);
+        }
+        let decision = sent(&p, "evt.coordinator.decision").pop().unwrap();
+        assert_eq!(decision.body["rule"], "override");
+        assert_eq!(decision.body["supersedes"], old["step"]);
+        let why = decision.body["reason"].as_str().unwrap();
+        assert!(why.contains(&note.env.id) && why.contains(WHY), "{why}");
+
+        // It is the worker's last note still.
+        rebound(&p).await;
+        let why = refusal(take(&ctx, &request("ov-3", 2385, assign())).await);
+        assert!(why.contains(&note.env.id), "{why}");
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_worker_whose_note_would_wait_long_goes_to_an_account_with_room() {
+    let (mut p, unit, ctx, note) = unread().await;
+    let old = sent(&p, "req.bridge.bind").pop().unwrap().body;
+    assert_eq!(old["account"], "claude-a");
+    let answering = p.answer_requests(&unit).await;
+    let says = async |seq| {
+        let m = limited(seq, "hgl-ai", 2385, "claude-a");
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+        sent(&p, "req.bridge.bind").len()
+    };
+    // The setting is half an hour.
+    full_for(&p, &ctx, "claude-a", 30).await;
+    assert_eq!(says(50).await, 1);
+    full_for(&p, &ctx, "claude-a", 31).await;
+    for _ in 0..2 {
+        assert_eq!(says(51).await, 2);
+    }
+    let bind = sent(&p, "req.bridge.bind").pop().unwrap().body;
+    assert_eq!(bind["number"], 2);
+    assert_eq!(bind["account"], "claude-b");
+    let decision = sent(&p, "evt.coordinator.decision").pop().unwrap();
+    assert_eq!(decision.env.id, bind["step"]);
+    assert_eq!(decision.body["rule"], "account-wait");
+    assert_eq!(decision.body["action"], "assign");
+    assert_eq!(decision.body["supersedes"], old["step"]);
+    let why = decision.body["reason"].as_str().unwrap();
+    assert!(why.contains(&note.env.id), "{why}");
+    assert!(why.contains("waits for claude-a"), "{why}");
+    // The same note, and no other.
+    assert_eq!(sent(&p, "note.assign").len(), 1);
+    // A late statement of the first account changes nothing.
+    rebound(&p).await;
+    assert_eq!(says(52).await, 2);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_worker_stays_with_nothing_to_do_or_in_a_turn_or_with_no_room_elsewhere() {
+    for case in ["idle", "turn", "full"] {
+        let (p, unit, ctx, note) = unread().await;
+        let answering = p.answer_requests(&unit).await;
+        full_for(&p, &ctx, "claude-a", 480).await;
+        match case {
+            "idle" => over(&p, &note).await,
+            "turn" => {
+                revise(&p, "bridge.host-a", IMPL_DOC, |d| {
+                    d["turn"] = json!({"id":TURN});
+                })
+                .await;
+            }
+            _ => {
+                for login in ["claude-b", "codex-b"] {
+                    full_for(&p, &ctx, login, 480).await;
+                }
+            }
+        }
+        let decided = sent(&p, "evt.coordinator.decision").len();
+        let m = limited(50, "hgl-ai", 2385, "claude-a");
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done, "{case}");
+        assert_eq!(sent(&p, "req.bridge.bind").len(), 1, "{case}");
+        let now = sent(&p, "evt.coordinator.decision").len();
+        assert_eq!(now, decided, "{case}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// The worker keeps its binding, and the next statement tries again.
+#[tokio::test]
+async fn a_refused_move_is_on_record_and_tried_again() {
+    let (mut p, unit, ctx, _) = unread().await;
+    full_for(&p, &ctx, "claude-a", 480).await;
+    let refused = Reply::refused("tree in use");
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", refused);
+    let answering = p.answer_requests(&unit).await;
+    for (seq, binds) in [(50, 2), (51, 3)] {
+        let m = limited(seq, "hgl-ai", 2385, "claude-a");
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+        assert_eq!(sent(&p, "req.bridge.bind").len(), binds);
+        let last = sent(&p, "evt.coordinator.decision").pop().unwrap();
+        assert_eq!(last.body["action"], "park");
+        assert_eq!(last.body["reason"], "bind refused: tree in use");
+    }
+    assert_eq!(sent(&p, "note.assign").len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_move_that_got_no_answer_is_tried_again_at_its_time() {
+    let (mut p, unit, ctx, _) = unread().await;
+    full_for(&p, &ctx, "claude-a", 480).await;
+    for seq in [50, 51] {
+        let m = limited(seq, "hgl-ai", 2385, "claude-a");
+        let done = with_silence(dispatch(), &p, &ctx, &m, "host-a").await;
+        assert_eq!(done, Handled::Done);
+        assert_eq!(sent(&p, "req.bridge.bind").len(), 2);
+    }
+    p.clock.advance(RETRY);
+    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(dispatch().handle(&ctx, &due).await, Handled::Done);
+    let binds = sent(&p, "req.bridge.bind");
+    assert_eq!(binds.len(), 3);
+    assert_eq!(binds[2].body, binds[1].body);
+    let mut moved = sent(&p, "evt.coordinator.decision");
+    moved.retain(|m| m.body["rule"] == "account-wait");
+    assert_eq!(moved.len(), 1);
+    assert_eq!(sent(&p, "note.assign").len(), 1);
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_failed_assignment_note_on_the_timer_is_not_an_unanswered_bind() {
+    use hgl_ai_kit::Level;
+    let (p, unit, ctx) = unanswered().await;
+    let answering = p.answer_requests(&unit).await;
+    struct DeliveryFailure;
+    #[async_trait::async_trait]
+    impl Notes for DeliveryFailure {
+        async fn send(
+            &self,
+            _: &dyn Hub,
+            _: &hgl_ai_kit::Seat,
+            note: Draft,
+        ) -> anyhow::Result<u64> {
+            assert_eq!(note.kind, "note.assign");
+            let padding = "x".repeat(hgl_ai_coordinator::Tuning::default().step_reason_bytes);
+            anyhow::bail!("note delivery failed token=sekrit-0123456789\n{padding}")
+        }
+    }
+    let mut d = dispatch();
+    d.notes = Arc::new(DeliveryFailure);
+    p.clock.advance(RETRY);
+    let first = watched(&p, &ctx, 1).await.remove(0);
+    assert_eq!(d.handle(&ctx, &first).await, Handled::Done);
+    let (level, detail) = open_steps(&ctx).await;
+    let steps = ctx
+        .hub
+        .doc_get("doc.coordinator.steps")
+        .await
+        .unwrap()
+        .unwrap();
+    p.clock.advance(RETRY);
+    let second = watched(&p, &ctx, 2).await.remove(1);
+    assert_eq!(dispatch().handle(&ctx, &second).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385, 66]);
+    assert_eq!(open_steps(&ctx).await.0, Level::Ok);
+    assert!(answering.findings().is_empty());
+    assert_eq!(level, Level::Warn);
+    assert_eq!(steps.value["asks"][0]["unanswered"], false, "{detail}");
+    let reason = steps.value["asks"][0]["reason"].as_str().unwrap();
+    assert!(reason.len() <= hgl_ai_coordinator::Tuning::default().step_reason_bytes);
+    assert!(!reason.contains("sekrit") && !reason.contains('\n'));
+    assert!(
+        detail.contains("hgl-ai#66") && detail.contains("note"),
+        "{detail}"
+    );
+    assert!(
+        !detail.contains("sekrit") && !detail.contains("no answer"),
+        "{detail}"
+    );
+}

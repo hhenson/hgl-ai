@@ -1,0 +1,5 @@
+{
+  "stall_limits": {
+    "silent_turn_minutes": "15m"
+  }
+}

@@ -6,6 +6,7 @@
 //! every error.
 
 use std::ffi::OsString;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -17,9 +18,9 @@ use serde::de::DeserializeOwned;
 pub const HOST_FILE_ENV: &str = "HGL_AI_HOST_FILE";
 
 /// A settings error names the path, the kind of fault and, for the file's syntax, the line
-/// and column. It carries no text of the file, which can hold a secret. The `toml` error in
-/// `source` is not printed: neither `Display` nor [`std::error::Error::source`] reaches it.
-/// For a unit's own table the key at fault may be named, never its value.
+/// and column. Discard the parser's error, which can hold the whole file. For a unit's
+/// own table the key at fault may be named, never its value.
+#[derive(Debug)]
 pub enum ConfigError {
     Read {
         path: PathBuf,
@@ -27,14 +28,13 @@ pub enum ConfigError {
     },
     Parse {
         path: PathBuf,
-        source: Box<toml::de::Error>,
+        fault: &'static str,
         /// Line and column, from 1; none where the parser gave no position.
         at: Option<(usize, usize)>,
     },
     Table {
         unit: String,
         path: PathBuf,
-        source: Box<toml::de::Error>,
         /// The kind of fault, with the key where it is known.
         fault: String,
     },
@@ -42,53 +42,20 @@ pub enum ConfigError {
     NoHome,
 }
 
-/// Debug is what `unwrap` and a returned error print: it leaves out `source` as well.
-impl std::fmt::Debug for ConfigError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Read { path, source } => f
-                .debug_struct("Read")
-                .field("path", path)
-                .field("source", source)
-                .finish(),
-            Self::Parse { path, at, .. } => f
-                .debug_struct("Parse")
-                .field("path", path)
-                .field("at", at)
-                .finish_non_exhaustive(),
-            Self::Table {
-                unit, path, fault, ..
-            } => f
-                .debug_struct("Table")
-                .field("unit", unit)
-                .field("path", path)
-                .field("fault", fault)
-                .finish_non_exhaustive(),
-            Self::Invalid(why) => f.debug_tuple("Invalid").field(why).finish(),
-            Self::NoHome => f.write_str("NoHome"),
-        }
-    }
-}
-
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Read { path, source } => write!(f, "reading {}: {source}", path.display()),
-            Self::Parse { path, source, at } => {
-                write!(
-                    f,
-                    "parsing {}: {}",
-                    path.display(),
-                    parse_kind(source.message())
-                )?;
+            Self::Parse { path, fault, at } => {
+                write!(f, "parsing {}: {fault}", path.display())?;
                 match at {
                     Some((line, column)) => write!(f, " at line {line}, column {column}"),
                     None => Ok(()),
                 }
             }
-            Self::Table {
-                unit, path, fault, ..
-            } => write!(f, "[{unit}] of {}: {fault}", path.display()),
+            Self::Table { unit, path, fault } => {
+                write!(f, "[{unit}] of {}: {fault}", path.display())
+            }
             Self::Invalid(why) => write!(f, "invalid settings: {why}"),
             Self::NoHome => f.write_str("no home directory"),
         }
@@ -99,7 +66,6 @@ impl std::error::Error for ConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Read { source, .. } => Some(source),
-            // The parser's own text quotes the file.
             _ => None,
         }
     }
@@ -144,7 +110,7 @@ fn plain(key: &str, most: usize, dots: bool) -> Option<&str> {
 /// The fault of a unit's own table, in words of ours. The `toml` error's text can hold the
 /// value, so the only things taken from it are a key, in the plain form that serde quotes
 /// it, and the path that it ends with (``in `a.b` ``).
-fn table_fault(error: &toml::de::Error) -> String {
+pub(crate) fn table_fault(error: &toml::de::Error) -> String {
     let message = error.message();
     let quoted = |after: &str| {
         let key = message.strip_prefix(after)?.strip_prefix('`')?;
@@ -228,7 +194,7 @@ pub fn parse_at<T: DeserializeOwned>(text: &str, path: &Path, unit: &str) -> Res
     let mut table: toml::Table = toml::from_str(text).map_err(|source| ConfigError::Parse {
         path: path.into(),
         at: source.span().map(|s| position(text, s.start)),
-        source: Box::new(source),
+        fault: parse_kind(source.message()),
     })?;
     let own = match table.remove(unit) {
         Some(toml::Value::Table(t)) => t,
@@ -245,7 +211,6 @@ pub fn parse_at<T: DeserializeOwned>(text: &str, path: &Path, unit: &str) -> Res
             unit: unit.to_owned(),
             path: path.into(),
             fault: table_fault(&source),
-            source: Box::new(source),
         })
 }
 
@@ -286,26 +251,8 @@ impl Every {
         }
     }
 
-    /// Other keys of the table are not refused: units with newer kits read the same file.
     fn read(&self) -> std::result::Result<u64, String> {
-        let Some(file) = &self.file else {
-            return Ok(self.default);
-        };
-        let table: toml::Table = match load_from(file, TABLE) {
-            Ok(table) => table,
-            Err(ConfigError::Read { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                return Ok(self.default);
-            }
-            // The errors' own texts quote the file.
-            Err(ConfigError::Read { source, .. }) => {
-                return Err(format!("the host file cannot be read: {}", source.kind()));
-            }
-            Err(ConfigError::Parse { .. }) => return Err("the host file is not TOML".into()),
-            Err(_) => return Err("[kit] of the host file is not a table".into()),
-        };
-        let Some(value) = table.get(self.key) else {
+        let Some(value) = kit_value(self.file.as_deref(), self.key)? else {
             return Ok(self.default);
         };
         let secs = value.as_str().and_then(parse_duration);
@@ -315,6 +262,77 @@ impl Every {
                 let (key, most) = (self.key, self.most);
                 format!("[kit] {key} is not a duration from 1s to {most}s")
             })
+    }
+}
+
+/// A whole number of `[kit]` of the host file, such as `silent_after`, read again at each
+/// use. A bad value keeps the last good one.
+pub(crate) struct Count {
+    file: Option<PathBuf>,
+    key: &'static str,
+    /// Where the file does not say.
+    default: u64,
+    range: RangeInclusive<u64>,
+    /// In force.
+    pub(crate) n: u64,
+}
+
+impl Count {
+    pub(crate) fn new(
+        file: Option<PathBuf>,
+        key: &'static str,
+        default: u64,
+        range: RangeInclusive<u64>,
+    ) -> Self {
+        Self {
+            file,
+            key,
+            default,
+            range,
+            n: default,
+        }
+    }
+
+    /// Why the file's value is not in force. It names the key and never the value.
+    pub(crate) fn reread(&mut self) -> Option<String> {
+        match self.read() {
+            Ok(n) => {
+                self.n = n;
+                None
+            }
+            Err(why) => Some(format!("{why}; in force: {}", self.n)),
+        }
+    }
+
+    fn read(&self) -> std::result::Result<u64, String> {
+        let Some(value) = kit_value(self.file.as_deref(), self.key)? else {
+            return Ok(self.default);
+        };
+        let n = value.as_integer().and_then(|n| u64::try_from(n).ok());
+        n.filter(|n| self.range.contains(n)).ok_or_else(|| {
+            let (key, least, most) = (self.key, self.range.start(), self.range.end());
+            format!("[kit] {key} is not a whole number from {least} to {most}")
+        })
+    }
+}
+
+/// The value of `key` in `[kit]` of the host file. `None`: the file does not say. Other
+/// keys of the table are not refused: units with newer kits read the same file.
+fn kit_value(file: Option<&Path>, key: &str) -> std::result::Result<Option<toml::Value>, String> {
+    let Some(file) = file else {
+        return Ok(None);
+    };
+    match load_from::<toml::Table>(file, TABLE) {
+        Ok(mut table) => Ok(table.remove(key)),
+        Err(ConfigError::Read { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Ok(None)
+        }
+        // The errors' own texts quote the file.
+        Err(ConfigError::Read { source, .. }) => {
+            Err(format!("the host file cannot be read: {}", source.kind()))
+        }
+        Err(ConfigError::Parse { .. }) => Err("the host file is not TOML".into()),
+        Err(_) => Err("[kit] of the host file is not a table".into()),
     }
 }
 
@@ -429,11 +447,15 @@ anything = ["is", "not", "read"]
             let e = parse_at::<Sample>(text, Path::new("h.toml"), "sample").unwrap_err();
             let shown = everything(&e);
             assert!(!shown.contains("SECRETMARK"), "{text:?}: {shown}");
-            let ConfigError::Parse { at, .. } = &e else {
+            let ConfigError::Parse { path: _, fault, at } = &e else {
                 panic!("{e:?}")
             };
             let (line, column) = at.expect("a position");
-            assert!(e.to_string().starts_with("parsing h.toml: "), "{e}");
+            assert!(
+                e.to_string()
+                    .starts_with(&format!("parsing h.toml: {fault}")),
+                "{e}"
+            );
             assert!(
                 e.to_string()
                     .ends_with(&format!("at line {line}, column {column}")),
@@ -451,6 +473,12 @@ anything = ["is", "not", "read"]
     fn a_fault_of_its_own_table_names_the_key_and_never_the_value() {
         let broken = |text: &str| {
             let e = parse_at::<Sample>(text, Path::new("h.toml"), "sample").unwrap_err();
+            let ConfigError::Table { unit, path, fault } = &e else {
+                panic!("{e:?}")
+            };
+            assert_eq!(unit, "sample");
+            assert_eq!(path, Path::new("h.toml"));
+            assert!(!fault.is_empty());
             assert!(!everything(&e).contains("SECRETMARK"), "{text:?}: {e:?}");
             e.to_string()
         };
@@ -504,9 +532,10 @@ anything = ["is", "not", "read"]
             p(&[("HOME", "/h")]),
             Path::new("/h/.config/hgl-ai/host.toml")
         );
+        const CONFIG: &str = if cfg!(windows) { "C:/x" } else { "/x" };
         assert_eq!(
-            p(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "/x")]),
-            Path::new("/x/hgl-ai/host.toml")
+            p(&[("HOME", "/h"), ("XDG_CONFIG_HOME", CONFIG)]),
+            Path::new(CONFIG).join("hgl-ai/host.toml")
         );
         assert_eq!(
             p(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "rel")]),

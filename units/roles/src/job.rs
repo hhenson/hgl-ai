@@ -36,10 +36,19 @@ pub struct Item {
 
 #[derive(Deserialize)]
 pub struct Owed {
+    /// The id of the end that owes it, which is no turn's.
     pub turn: String,
+    /// The turn that owes it, as the bridge recorded it. An older bridge names none.
+    #[serde(default, deserialize_with = "named")]
+    pub writer: Option<String>,
     pub refusal: Option<String>,
     /// The head that was committed for the turn, once one was.
     pub committed: Option<String>,
+}
+
+/// A field that is there names something: null is not the same as absent.
+fn named<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 /// The operator's way past a release test or a check that is itself at fault.
@@ -82,6 +91,20 @@ pub struct Job {
     /// The layers that its session starts from.
     #[serde(skip)]
     pub base: std::cell::OnceCell<crate::base::Base>,
+    /// The rules' `roles`, as the turn read them for its base. Null where it could not.
+    #[serde(skip)]
+    pub figures: std::cell::OnceCell<Value>,
+    /// Whether a builder has places for an author's builds of the repository, as the same read
+    /// of the rules has it. Not set where that failed.
+    #[serde(skip)]
+    pub places: std::cell::OnceCell<bool>,
+    /// Whether the author has Cargo directories, by the first look of the turn: its prompt, its
+    /// sandbox and `run-build` have to agree.
+    #[serde(skip)]
+    cargo: std::cell::OnceCell<bool>,
+    /// The groups of the installed `hgl-ai`, as the turn read them for its prompt.
+    #[serde(skip)]
+    pub groups: std::cell::OnceCell<crate::groups::Groups>,
     /// The versions of the base layers that the session has. A new session reads them at
     /// these, and without one at `main`'s.
     #[serde(default)]
@@ -99,6 +122,8 @@ pub struct Job {
     /// The turn makes the Ready at its head, and nothing else (hgl-ai#4378).
     #[serde(rename = "override")]
     pub ready: Option<Override>,
+    /// The bridge-selected Ready rule at the start of this turn.
+    pub flow: Option<Value>,
     pub thread: Option<Value>,
     pub history: Option<Vec<Value>>,
     pub handoff: Option<Value>,
@@ -151,6 +176,9 @@ pub fn check_handoff(h: &Value) -> Result<()> {
                     .iter()
                     .all(|i| i.as_str().is_some_and(|s| crate::check_head(s).is_ok()))))
             && role.get("owed").is_none_or(Value::is_boolean)
+            && ["branch", "host"].iter().all(|k| role
+                .get(*k)
+                .is_none_or(|v| v.as_str().is_some_and(|s| !s.is_empty())))
             && h["record"].get("model").is_none_or(|m| {
                 m["turn"].as_str().is_some_and(turn_id)
                     && ["done", "next", "open", "found"].iter().all(|k| {
@@ -167,7 +195,32 @@ pub fn check_handoff(h: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Whether `row` is a row of the rules' `flow`, as `evt.roles.ready.v1` has it in `rule`.
+fn flow(row: &Value) -> bool {
+    let text = |v: &Value, pattern: &str| v.as_str().is_some_and(|s| matches(s, pattern));
+    text(&row["id"], r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+        && row["rev"].is_u64()
+        && row["needs"]
+            .as_array()
+            .is_some_and(|all| all.iter().all(|n| text(n, r"^[a-z][a-z0-9-]{0,63}$")))
+}
+
 impl Job {
+    /// What the turn read of the installed `hgl-ai`. Before that nothing counts as missing.
+    pub fn installed(&self) -> &crate::groups::Groups {
+        self.groups.get_or_init(Default::default)
+    }
+    pub fn build_places(&self) -> Option<bool> {
+        self.places.get().copied()
+    }
+    /// The one answer of the turn, by the rules that it read at its start and then by the host
+    /// file. The first look comes after that read.
+    pub fn author_cargo(&self, limits: &crate::limits::Limits) -> bool {
+        *self.cargo.get_or_init(|| {
+            let figures = self.figures.get().unwrap_or(&Value::Null);
+            limits.author_cargo_on(figures, &self.binding.host, self.repo())
+        })
+    }
     pub fn parse(v: &Value) -> Result<Self> {
         let mut j: Self = serde_json::from_value(v.clone()).context("invalid worker request")?;
         let reviewer = j.role == "reviewer";
@@ -217,6 +270,27 @@ impl Job {
                     && j.issue() > 0,
             "expected the worker's own task tree"
         );
+        if let Some(head) = j.target.get("resume_head") {
+            ensure!(
+                matches!(j.role.as_str(), "implementor" | "pin-updater"),
+                "resume_head requires an implementor or pin-updater task tree"
+            );
+            ensure!(
+                j.owed.is_none(),
+                "resume_head cannot be used while a round end is owed"
+            );
+            ensure!(
+                j.create
+                    .as_ref()
+                    .is_none_or(|create| create["kind"] == "implement"),
+                "resume_head requires implement creation"
+            );
+            ensure!(
+                head.as_str()
+                    .is_some_and(|head| crate::check_head(head).is_ok()),
+                "resume_head must be a full commit id"
+            );
+        }
         let runs = if pins {
             crate::pin::host_alone(&v["binding"])
         } else {
@@ -250,6 +324,8 @@ impl Job {
                 .is_none_or(|l| l.as_u64().is_some_and(|n| n > 0)),
             "invalid life"
         );
+        // Only checked: a Ready still waits for its own tests, whatever the row leaves out.
+        ensure!(v.get("flow").is_none_or(flow), "invalid flow");
         if let Some(o) = &j.ready {
             ensure!(
                 j.role == "implementor" && j.notes.is_none() && j.owed.is_none(),
@@ -267,6 +343,10 @@ impl Job {
         if let Some(owed) = &j.owed {
             ensure!(
                 id(&owed.turn)
+                    && owed
+                        .writer
+                        .as_ref()
+                        .is_none_or(|w| turn_id(w) && *w != owed.turn && *w != j.turn_id)
                     && owed.refusal.as_deref() != Some("")
                     && owed
                         .committed
@@ -661,12 +741,20 @@ impl Job {
                 && i.note["body"].get("sendback_class").is_none()
         })
     }
+    pub fn ready_on_push(&self) -> bool {
+        self.role == "implementor"
+            && self.flow.as_ref().is_some_and(|rule| {
+                rule["needs"]
+                    .as_array()
+                    .is_some_and(|needs| !needs.iter().any(|need| need == "tested-alone"))
+            })
+    }
+
     /// The matched release pass of a Ready build.
-    pub fn pass(&self) -> Option<&Value> {
+    pub fn pass(&self) -> Option<&Item> {
         self.items()
             .iter()
             .find(|i| crate::replies::ready(&i.note, i.matched.as_ref()))
-            .map(|i| &i.note)
     }
     /// The newest assign or send-back of the turn, by its kind and body: the coordinator
     /// sends the request of a failed turn again with both unchanged, under another id.
@@ -695,8 +783,11 @@ impl Job {
     pub fn stale_conflict(&self, head: &str) -> Option<String> {
         let env = &self.sent_back()?.note["env"];
         let about = &env["about"];
-        if env["sender"] != "coordinator" {
-            return Some("the conflict that was sent back is not from the coordinator".into());
+        let sender = env["sender"].as_str().unwrap_or_default();
+        if sender != "coordinator" && !matches(sender, r"^bridge\.[a-z0-9][a-z0-9-]{0,31}$") {
+            return Some(
+                "the conflict that was sent back is not from the coordinator or a bridge".into(),
+            );
         }
         if about["repo"] != self.repo() || about["issue"] != self.issue() {
             return Some("the conflict that was sent back does not name this task".into());
@@ -732,8 +823,30 @@ impl Job {
         if let Some(life) = self.life {
             ask["life"] = life.into();
         }
+        if let Some(turn) = self.recovers() {
+            ask["recover"] = json!({"turn":turn});
+        }
         ask
     }
+    /// The dead turn whose claim on the task's tree this turn may take over: only the writer
+    /// that the bridge names, and never the end's id.
+    pub fn recovers(&self) -> Option<&str> {
+        self.owed.as_ref()?.writer.as_deref()
+    }
+    pub fn resume_head(&self) -> Option<&str> {
+        self.target["resume_head"].as_str()
+    }
+
+    /// The task's branch, where the last round end was on another host. Tree has no record
+    /// of it here, or an older one. On the same host tree's own is newer: an operator can
+    /// have set it since.
+    fn moved_branch(&self) -> Option<&str> {
+        let role = &self.handoff.as_ref()?["record"]["role"];
+        (role["host"].as_str()? != self.binding.host)
+            .then(|| role["branch"].as_str())
+            .flatten()
+    }
+
     fn place(&self) -> Value {
         let user = json!({"kind":"turn","seat":self.seat,"turn":self.turn_id});
         if let Some(review) = &self.review {
@@ -741,7 +854,7 @@ impl Job {
         }
         // An implementor takes the existing tree, even with an unpaid push. "at"
         // would ask for a clean review checkout and make recovery impossible.
-        let create = self.create.clone().unwrap_or_else(|| {
+        let mut create = self.create.clone().unwrap_or_else(|| {
             let mut d = json!({"seq":self.items().first().map_or(0,|i|i.seq)});
             if let Some(stream) = self.notes_stream {
                 d["stream_created"] = json!(stream);
@@ -761,6 +874,15 @@ impl Job {
                 .unwrap_or_default();
             json!({"kind":"implement","title":title,"delivery":d})
         });
+        if let Some(head) = self.resume_head() {
+            create["head"] = json!(head);
+        }
+        if create["kind"] == "implement"
+            && create.get("branch").is_none()
+            && let Some(branch) = self.moved_branch()
+        {
+            create["branch"] = json!(branch);
+        }
         json!({"kind":"task","task":self.task(),"user":user,"create":create})
     }
 }
@@ -779,12 +901,115 @@ pub fn contract(path: &str) -> Value {
 
 #[cfg(test)]
 pub fn example(name: &str) -> Value {
-    contract(&format!("roles/cmd.roles.turn.v2.examples/ok/{name}.json"))["request"].take()
+    contract(&format!("roles/cmd.roles.turn.v3.examples/ok/{name}.json"))["request"].take()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_writers_without_debt_can_request_a_resume_head() {
+        for name in ["reassigned-implementor", "reassigned-pin-updater"] {
+            let mut request = example(name);
+            let make = Job::parse(&request).unwrap().make();
+            assert_eq!(make["create"]["head"], request["target"]["resume_head"]);
+            assert_eq!(make["create"]["kind"], "implement");
+            request["owed"] = json!({"turn":"evt-0111-7c1e"});
+            let Err(error) = Job::parse(&request) else {
+                panic!("accepted a resume head with debt");
+            };
+            assert_eq!(
+                error.to_string(),
+                "resume_head cannot be used while a round end is owed"
+            );
+        }
+
+        let mut request = example("reassigned-implementor");
+        request["create"]["kind"] = json!("pull-request");
+        assert!(Job::parse(&request).is_err());
+        request["create"]["kind"] = json!("implement");
+        request["target"]["resume_head"] = json!("0e9d8c7");
+        assert!(Job::parse(&request).is_err());
+
+        let mut request = example("reassigned-pin-updater");
+        request.as_object_mut().unwrap().remove("notes_stream");
+        let make = Job::parse(&request).unwrap().make();
+        assert_eq!(
+            make["create"]["delivery"],
+            json!({"seq": request["notes"][0]["seq"]})
+        );
+    }
+
+    #[test]
+    fn a_moved_task_asks_for_the_branch_that_its_last_round_end_was_on() {
+        let mut owing = example("round-end-alone");
+        owing["handoff"] = json!({"revision":1,"record":{"role":{
+            "turn":"20261219T083000Z-host-a-impl-demo-12-1-1","head":"a".repeat(40)}}});
+        let mut resumed = example("reassigned-implementor");
+        resumed["handoff"] = owing["handoff"].clone();
+        for mut v in [owing, resumed] {
+            let here = v["binding"]["host"].clone();
+            // A record from before this names neither.
+            let make = Job::parse(&v).unwrap().make();
+            assert!(make["create"].get("branch").is_none(), "{make}");
+            for (host, branch) in [(json!("elsewhere"), Some("topic")), (here, None)] {
+                v["handoff"]["record"]["role"]["branch"] = json!("topic");
+                v["handoff"]["record"]["role"]["host"] = host;
+                let make = Job::parse(&v).unwrap().make();
+                assert_eq!(make["create"]["branch"].as_str(), branch, "{make}");
+            }
+            // A branch that the request itself names is the one asked for.
+            let mut named = v.clone();
+            named["handoff"]["record"]["role"]["host"] = json!("elsewhere");
+            named["create"] = json!({"kind":"implement","title":"Fix","branch":"given",
+                "delivery":{"seq":1,"stream_created":1}});
+            let make = Job::parse(&named).unwrap().make();
+            assert_eq!(make["create"]["branch"], "given");
+            for field in ["branch", "host"] {
+                let mut bad = v.clone();
+                bad["handoff"]["record"]["role"][field] = json!("");
+                assert!(Job::parse(&bad).is_err(), "{field}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_writer_that_the_bridge_names_is_recovered_from_tree() {
+        let v = example("recovery-lost-handoff");
+        let writer = v["owed"]["writer"].clone();
+        let mut alone = v.clone();
+        alone.as_object_mut().unwrap().remove("notes");
+        for v in [&v, &alone] {
+            let make = Job::parse(v).unwrap().make();
+            assert_eq!(make["recover"], json!({"turn":writer}));
+            assert_eq!(make["user"]["turn"], v["turn_id"]);
+            assert_eq!(make["create"]["kind"], "implement");
+        }
+        // An older bridge names no writer, and the end is none.
+        let mut older = v.clone();
+        older["owed"].as_object_mut().unwrap().remove("writer");
+        let make = Job::parse(&older).unwrap().make();
+        assert!(make.get("recover").is_none(), "{make}");
+        let none = Job::parse(&example("assign")).unwrap().make();
+        assert!(none.get("recover").is_none(), "{none}");
+
+        for writer in [
+            v["owed"]["turn"].clone(),
+            v["turn_id"].clone(),
+            json!(""),
+            Value::Null,
+        ] {
+            let mut bad = v.clone();
+            bad["owed"]["writer"] = writer.clone();
+            assert!(Job::parse(&bad).is_err(), "{writer}");
+        }
+        // Also an end whose id has the form of a turn's.
+        let mut same = v;
+        same["owed"]["turn"] = writer;
+        assert!(Job::parse(&same).is_err());
+    }
+
     #[test]
     fn a_worker_needs_its_number_and_model_and_a_new_session_needs_its_thread() {
         let v = example("assign");
@@ -899,7 +1124,7 @@ mod tests {
     }
 
     #[test]
-    fn a_conflict_is_the_coordinators_and_of_this_task_at_the_head() {
+    fn only_the_coordinator_or_a_bridge_can_send_a_conflict_at_this_head() {
         let mut v = example("assign");
         v["notes"][0]["note"] = contract("roles/note.sendback.v1.examples/ok/conflict.json");
         let about = v["notes"][0]["note"]["env"]["about"].clone();
@@ -909,10 +1134,13 @@ mod tests {
         v["target"]["issue"] = about["issue"].clone();
         let head = about["head"].as_str().unwrap();
         let stale = |v: &Value, head: &str| Job::parse(v).unwrap().stale_conflict(head);
-        assert_eq!(stale(&v, head), None);
-        let moved = "b".repeat(40);
-        let why = stale(&v, &moved).unwrap();
-        assert!(why.contains(head) && why.contains(&moved), "{why}");
+        for sender in ["coordinator", "bridge.host-a"] {
+            v["notes"][0]["note"]["env"]["sender"] = json!(sender);
+            assert_eq!(stale(&v, head), None);
+            let moved = "b".repeat(40);
+            let why = stale(&v, &moved).unwrap();
+            assert!(why.contains(head) && why.contains(&moved), "{why}");
+        }
         for (path, part) in [
             ("/sender", "not from the coordinator"),
             ("/about/repo", "does not name this task"),
@@ -924,7 +1152,7 @@ mod tests {
             let (parent, key) = path.rsplit_once('/').unwrap();
             let of = env.pointer_mut(parent).unwrap().as_object_mut().unwrap();
             if key == "sender" {
-                of.insert(key.into(), json!("bridge.host-a"));
+                of.insert(key.into(), json!("bridge.host-a.extra"));
             } else {
                 of.remove(key);
             }

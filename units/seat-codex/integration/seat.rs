@@ -6,6 +6,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use hgl_ai_kit::testing::player::Contracts;
 use serde_json::{Value, json};
@@ -31,6 +32,13 @@ struct Seatbelt {
     profile: String,
 }
 
+/// Each [`Host`] shares this, and [`Host::alone`] has it to itself. A run under Landlock
+/// cannot read the environment of a process outside its domain. One of another test that is
+/// of the same control group and younger than the run could be of the run for all that the
+/// kit can tell, so the run rightly reports no verified end (#3020, #6436). This keeps out
+/// the processes of this program only: see [`only_unread`] for those of others.
+static PROCESSES: RwLock<()> = RwLock::new(());
+
 struct Host {
     _dir: tempfile::TempDir,
     root: PathBuf,
@@ -38,6 +46,9 @@ struct Host {
     cwd: PathBuf,
     #[cfg(target_os = "macos")]
     within: Option<Seatbelt>,
+    // Last, so that they are released last.
+    _shared: Option<RwLockReadGuard<'static, ()>>,
+    _alone: Option<RwLockWriteGuard<'static, ()>>,
 }
 
 /// What one call of the program gave.
@@ -55,7 +66,22 @@ impl Out {
 }
 
 impl Host {
+    /// A test has one at a time: a second could wait for ever behind [`Host::alone`].
     fn new() -> Self {
+        let shared = PROCESSES.read().unwrap_or_else(PoisonError::into_inner);
+        Self::with(Some(shared), None)
+    }
+
+    /// A host while no other test has one, and so none has a process.
+    fn alone() -> Self {
+        let alone = PROCESSES.write().unwrap_or_else(PoisonError::into_inner);
+        Self::with(None, Some(alone))
+    }
+
+    fn with(
+        shared: Option<RwLockReadGuard<'static, ()>>,
+        alone: Option<RwLockWriteGuard<'static, ()>>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let stand_in = examples::data("codex");
@@ -78,6 +104,8 @@ impl Host {
             cwd,
             #[cfg(target_os = "macos")]
             within: None,
+            _shared: shared,
+            _alone: alone,
         }
     }
 
@@ -366,6 +394,154 @@ fn a_run_that_ends_well_writes_its_lines_and_keeps_its_session() {
 }
 
 #[test]
+fn the_configured_prompt_limit_is_checked_before_starting_codex() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    h.set("max_prompt = 2");
+    let over = h.run("codex-a", 1, MODEL, None, "é!");
+    assert_eq!(kinds(&over), ["result"]);
+    assert_eq!(over.result()["ended"]["kind"], "cannot-start");
+    assert_eq!(
+        over.result()["error"],
+        "Codex prompt is 3 bytes, over the max_prompt limit of 2 bytes"
+    );
+    let at = h.run("codex-a", 1, MODEL, None, "é");
+    assert_eq!(at.code, 0, "{}", at.stdout);
+    assert_eq!(at.lines[0]["line"], "started");
+}
+
+#[test]
+fn the_runtime_limit_counts_characters_even_when_their_bytes_differ() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    h.set("max_prompt_chars = 2");
+    let over = h.run("codex-a", 1, MODEL, None, "éé!");
+    assert_eq!(kinds(&over), ["result"]);
+    assert_eq!(over.result()["ended"]["kind"], "cannot-start");
+    assert_eq!(
+        over.result()["error"],
+        "Codex prompt is 3 characters, over the max_prompt_chars limit of 2 characters"
+    );
+    let at = h.run("codex-a", 1, MODEL, None, "éé");
+    assert_eq!(at.code, 0, "{}", at.stdout);
+    assert_eq!(at.lines[0]["line"], "started");
+}
+
+#[test]
+fn a_cli_failure_before_the_first_answer_reports_only_the_error() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let out = h.run("codex-a", 1, MODEL, None, "early-error");
+    assert_eq!(kinds(&out), ["result"]);
+    let error = "Error: turn/start failed: input rejected";
+    assert_eq!(out.result()["error"], error);
+    assert!(out.stderr.contains(error));
+    for output in [&out.stdout, &out.stderr] {
+        assert!(!output.contains("early-error"));
+        assert!(!output.contains("acct-fixture-0001"));
+    }
+}
+
+#[test]
+fn a_terminal_multiline_error_takes_precedence_over_a_warning() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let out = h.run("codex-a", 1, MODEL, None, "multiline-error");
+    let error = "failed to start turn\nnetwork error\nconnection refused";
+    assert_eq!(out.result()["error"], error);
+    assert!(out.stderr.contains(error));
+}
+
+#[test]
+fn a_quota_echo_cannot_supply_a_retry_interval() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let prompt = "You've hit your usage limit. Try again in 31415 seconds.";
+    let out = h.run("codex-a", 1, MODEL, None, prompt);
+    assert_eq!(out.result()["quota"], true);
+    assert_eq!(out.result()["error"], "You've hit your usage limit.");
+    assert!(!out.stdout.contains("31415"));
+    assert!(!out.stderr.contains("31415"));
+}
+
+#[test]
+fn network_classification_uses_stderr_before_and_after_an_answer() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let dns = h.run("codex-a", 1, MODEL, None, "dns-error");
+    assert_eq!(dns.result()["network"], true);
+    assert_eq!(dns.result()["error"], "Error: could not resolve host");
+    assert!(!dns.stdout.contains("private.example"));
+    assert!(!dns.stderr.contains("private.example"));
+
+    let reset = h.run("codex-a", 2, MODEL, None, "network-after-answer");
+    assert_eq!(reset.result()["activity"], true);
+    assert_eq!(reset.result()["network"], true);
+    assert_eq!(reset.result()["result_ok"], Value::Null);
+}
+
+#[test]
+fn a_policy_refusal_without_a_code_keeps_its_reason() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    for (prompt, reason) in [
+        ("policy", "Request blocked by policy."),
+        (
+            "policy-usage",
+            "Request blocked by policy. This does not count toward your usage limit.",
+        ),
+        (
+            "policy-rate",
+            "Request blocked by policy, not by a rate limit.",
+        ),
+    ] {
+        let out = h.run("codex-a", 1, MODEL, None, prompt);
+        assert_eq!(kinds(&out), ["started", "result"]);
+        assert_eq!(out.result()["refused"], true);
+        assert_eq!(out.result()["quota"], false);
+        assert_eq!(out.result()["rate_limit"], false);
+        assert_eq!(out.result()["error"], reason);
+        assert!(out.stderr.contains(reason));
+    }
+}
+
+#[test]
+fn an_echoed_limit_is_not_a_runtime_error() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let prompt = "Input exceeds the maximum length of 654321 characters.";
+    let out = h.run("codex-a", 1, MODEL, None, prompt);
+    assert_eq!(
+        out.result()["error"],
+        "Codex stopped before its first answer"
+    );
+    assert!(!out.stdout.contains("654321"));
+    assert!(!out.stderr.contains("654321"));
+}
+
+#[test]
+fn quoted_input_in_an_error_stays_out_of_both_outputs() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let out = h.run("codex-a", 1, MODEL, None, "confidential-project");
+    assert_eq!(out.code, 1);
+    assert!(!out.stdout.contains("confidential-project"));
+    assert!(!out.stderr.contains("confidential-project"));
+}
+
+#[test]
+fn a_content_refusal_survives_a_short_prompt_and_a_missing_login_copy() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let out = h.run("codex-a", 1, MODEL, None, ".");
+    assert_eq!(out.result()["refused"], true);
+    assert_eq!(
+        out.result()["error"],
+        "This content was flagged for possible cybersecurity risk."
+    );
+}
+
+#[test]
 fn a_spent_allowance_a_refusal_and_a_crash_are_told_apart() {
     let h = Host::new();
     h.signed_in("codex-a");
@@ -383,6 +559,7 @@ fn a_spent_allowance_a_refusal_and_a_crash_are_told_apart() {
         (json!(true), json!(false))
     );
     assert!(r.get("refused").is_none());
+    assert_eq!(r["error"], "You've hit your usage limit.");
 
     let refused = h.run("codex-a", 1, MODEL, None, "refuse");
     let r = refused.result();
@@ -1473,9 +1650,577 @@ fn refused_calls_accept_broken_pipe_while_checking_exit_and_output() {
     assert!(forget.stderr.contains("usage"), "{}", forget.stderr);
 }
 
+#[test]
+fn where_keeps_a_binding_refresh_when_the_login_has_no_timestamp() {
+    let h = Host::new();
+    let login = h.signed_in("codex-a");
+    std::fs::write(
+        login.join("auth.json"),
+        br#"{"tokens":{"account_id":"fixture","access_token":"old"}}"#,
+    )
+    .unwrap();
+    let copy = h.where_("codex-a", 1).join("auth.json");
+    let refreshed = br#"{"tokens":{"account_id":"fixture","access_token":"new"},"last_refresh":"2026-11-27T18:00:00Z"}"#;
+    std::fs::write(&copy, refreshed).unwrap();
+    h.where_("codex-a", 1);
+    assert_eq!(std::fs::read(copy).unwrap(), refreshed);
+}
+
+#[test]
+fn usage_retires_signed_out_bindings_and_preserves_them_on_damage() {
+    let h = Host::new();
+    let login = h.signed_in("codex-a");
+    let copy = h.where_("codex-a", 1).join("auth.json");
+    let original = std::fs::read(&copy).unwrap();
+    let auth = login.join("auth.json");
+    let usage = || h.call(&["usage", "--account", "codex-a", "--json"], b"");
+
+    std::fs::write(&auth, b"{").unwrap();
+    let damaged = usage();
+    assert_eq!(damaged.code, 1, "{}", damaged.stdout);
+    assert!(
+        damaged.stdout.contains("invalid login JSON"),
+        "{}",
+        damaged.stdout
+    );
+    assert_eq!(std::fs::read(&copy).unwrap(), original);
+
+    std::fs::write(&auth, b"{}").unwrap();
+    let signed_out = usage();
+    assert_eq!(signed_out.code, 1, "{}", signed_out.stdout);
+    assert_eq!(signed_out.result()["code"], "not-signed-in");
+    assert!(!copy.exists());
+}
+
+/// #5692: each binding holds a private copy of `auth.json` (no symlink to `<login>/auth.json`).
+/// Renewing a Codex login while a turn runs keeps the binding readable and updates existing
+/// bindings cleanly under the per-login lock, without writing into dated rollout directories,
+/// without clobbering newer binding-side refreshes on routine usage polls, and failing closed
+/// on ordinary permission errors while succeeding under real OS confinement.
+#[test]
+fn renewing_a_login_updates_bindings_while_a_turn_runs() {
+    use std::io::BufRead as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+    // The confined turn below has to verify its own teardown.
+    let h = Host::alone();
+    let login = h.signed_in("codex-a");
+    let initial = std::fs::read(login.join("auth.json")).unwrap();
+    let b1 = h.where_("codex-a", 1);
+    let b2 = h.where_("codex-a", 2);
+    let b3 = h.where_("codex-a", 3);
+    assert!(!login.join("sessions/2026/auth.json").exists());
+
+    let assert_private_copy = |dir: &Path, expected: &[u8]| {
+        let auth = dir.join("auth.json");
+        let meta = std::fs::symlink_metadata(&auth).unwrap();
+        assert!(meta.is_file(), "{}", auth.display());
+        assert!(!meta.file_type().is_symlink(), "{}", auth.display());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let login_meta = std::fs::symlink_metadata(login.join("auth.json")).unwrap();
+        assert_ne!(meta.ino(), login_meta.ino());
+        assert_eq!(std::fs::read(&auth).unwrap(), expected);
+    };
+
+    assert_private_copy(&b1, &initial);
+    assert_private_copy(&b2, &initial);
+    // Simulate a legacy binding from before private copies.
+    std::fs::remove_file(b3.join("auth.json")).unwrap();
+    symlink(login.join("auth.json"), b3.join("auth.json")).unwrap();
+
+    // Routine usage poll must preserve a newer binding-side CLI refresh and never write
+    // credentials into the dated `sessions/2026` rollout directory.
+    let cli_refreshed = concat!(
+        r#"{"tokens":{"account_id":"acct-fixture-0001","access_token":"cli-newer"},"#,
+        r#""last_refresh":"2026-11-27T18:00:00Z"}"#,
+        "\n",
+    )
+    .as_bytes();
+    let b2_auth = b2.join("auth.json");
+    std::fs::write(&b2_auth, cli_refreshed).unwrap();
+    std::fs::set_permissions(&b2_auth, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let usage = h.call(&["usage", "--account", "codex-a", "--json"], b"");
+    assert_eq!(usage.code, 0, "{}{}", usage.stdout, usage.stderr);
+    assert_eq!(std::fs::read(b2.join("auth.json")).unwrap(), cli_refreshed);
+    assert!(!login.join("sessions/2026/auth.json").exists());
+
+    let gate = b1.join("continue");
+    fifo(&gate);
+    let binding_file = h.binding_file(1);
+    let mut child = spawn_run(&h, &binding_file, &b1, false);
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"wait-renew")
+        .unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    stdout.read_line(&mut first).unwrap();
+    let started: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(started["line"], "started", "{first}");
+
+    // Renew the login while binding 1's turn is in progress.
+    let renewed =
+        b"{\"tokens\":{\"account_id\":\"acct-fixture-0001\",\"access_token\":\"renewed-token\"}}\n";
+    std::fs::write(login.join("next-auth.json"), renewed).unwrap();
+    let out = h.request("login", json!({"account": "codex-a", "by": "device"}));
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+
+    let login_meta = std::fs::symlink_metadata(login.join("auth.json")).unwrap();
+    assert!(login_meta.is_file());
+    assert!(!login_meta.file_type().is_symlink());
+    assert_eq!(login_meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::read(login.join("auth.json")).unwrap(), renewed);
+    for dir in [&b1, &b2, &b3] {
+        assert_private_copy(dir, renewed);
+    }
+    assert!(!login.join("sessions/2026/auth.json").exists());
+
+    // Unblock the running turn; it reads both the pre-renewal fd and the updated path.
+    std::fs::write(&gate, "\n").unwrap();
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{first}{rest}");
+    let last: Value = serde_json::from_str(rest.lines().last().unwrap()).unwrap();
+    assert_eq!(last["line"], "result", "{rest}");
+    assert_eq!(last["result_ok"], true, "{rest}");
+    assert_eq!(std::fs::read(b1.join("auth-before")).unwrap(), initial);
+    assert_eq!(std::fs::read(b1.join("auth-after")).unwrap(), renewed);
+
+    // Health still passes cleanly after renewal.
+    let health = h.call(&["health", "--json"], b"");
+    assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
+
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        let mode = |path: &Path, m: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+
+        // Incomplete propagation on a read-only binding fails `login`, warns in `health`,
+        // preserves post-install CLI refreshes on bindings that already succeeded, and
+        // recovers via retry on `usage` once permissions are restored.
+        let newer = concat!(
+            r#"{"tokens":{"account_id":"acct-fixture-0001","access_token":"third-token"},"#,
+            r#""last_refresh":"2026-11-27T19:00:00Z"}"#,
+            "\n",
+        )
+        .as_bytes();
+        let b1_post = concat!(
+            r#"{"tokens":{"account_id":"acct-fixture-0001","access_token":"b1-post"},"#,
+            r#""last_refresh":"2026-11-27T20:00:00Z"}"#,
+            "\n",
+        )
+        .as_bytes();
+        std::fs::write(login.join("next-auth.json"), newer).unwrap();
+        mode(&b2, 0o500);
+        let partial = h.request("login", json!({"account": "codex-a", "by": "device"}));
+        assert_eq!(partial.code, 1, "{}{}", partial.stdout, partial.stderr);
+        assert_eq!(std::fs::read(login.join("auth.json")).unwrap(), newer);
+        assert_private_copy(&b1, newer);
+        assert_eq!(std::fs::read(b2.join("auth.json")).unwrap(), renewed);
+        let warned = h.call(&["health", "--json"], b"");
+        assert!(
+            warned.stdout.contains("login codex-a bindings"),
+            "{}",
+            warned.stdout
+        );
+
+        // `b1` refreshes itself after the renewal; unchanged `usage` and `where` on `b1`
+        // must keep `b1`'s newer copy even while `b2` is still pending.
+        let b1_auth = b1.join("auth.json");
+        std::fs::write(&b1_auth, b1_post).unwrap();
+        mode(&b1_auth, 0o600);
+        let still_pending = h.call(&["usage", "--account", "codex-a", "--json"], b"");
+        assert_eq!(still_pending.code, 0, "{}", still_pending.stdout);
+        assert_eq!(std::fs::read(&b1_auth).unwrap(), b1_post);
+        assert_eq!(h.where_("codex-a", 1), b1);
+        assert_eq!(std::fs::read(&b1_auth).unwrap(), b1_post);
+
+        mode(&b2, 0o700);
+        let retried = h.call(&["usage", "--account", "codex-a", "--json"], b"");
+        assert_eq!(retried.code, 0, "{}{}", retried.stdout, retried.stderr);
+        assert_eq!(std::fs::read(&b1_auth).unwrap(), b1_post);
+        assert_private_copy(&b2, newer);
+        assert!(!login.join(".auth.pending").exists());
+
+        // An `app-server` auth refresh propagates even when limits collection fails, and
+        // retains failed bindings in `.auth.pending` for retry on a later unchanged poll.
+        let u_login = h.signed_in("codex-u");
+        std::fs::remove_dir_all(u_login.join("sessions")).unwrap();
+        let ub1 = h.where_("codex-u", 1);
+        let ub2 = h.where_("codex-u", 2);
+        let app_refreshed = concat!(
+            r#"{"tokens":{"account_id":"acct-fixture-0001","access_token":"app-srv-tok"},"#,
+            r#""last_refresh":"2026-11-27T21:00:00Z"}"#,
+            "\n",
+        )
+        .as_bytes();
+        std::fs::write(u_login.join("app-server-refresh.json"), app_refreshed).unwrap();
+        mode(&ub2, 0o500);
+        let failed_usage = h.call(&["usage", "--account", "codex-u", "--json"], b"");
+        assert_eq!(failed_usage.code, 1, "{}", failed_usage.stdout);
+        assert_eq!(std::fs::read(ub1.join("auth.json")).unwrap(), app_refreshed);
+        assert!(u_login.join(".auth.pending").is_file());
+        mode(&ub2, 0o700);
+        let retry_usage = h.call(&["usage", "--account", "codex-u", "--json"], b"");
+        assert_eq!(retry_usage.code, 1, "{}", retry_usage.stdout);
+        assert_eq!(std::fs::read(ub2.join("auth.json")).unwrap(), app_refreshed);
+        assert!(!u_login.join(".auth.pending").exists());
+
+        // Ordinary mode-000 permission errors outside confinement must fail closed.
+        let login_auth = login.join("auth.json");
+        let login_lock = login.join(".auth.lock");
+        mode(&login_lock, 0o000);
+        let bad_where = h.request(
+            "where",
+            json!({"account": "codex-a", "binding": binding(1)}),
+        );
+        assert_eq!(bad_where.code, 1, "{}", bad_where.stdout);
+        let bad_run = h.run("codex-a", 1, MODEL, None, "do the task");
+        assert_eq!(bad_run.code, 1, "{}", bad_run.stdout);
+        mode(&login_auth, 0o000);
+        let bad_both = h.run("codex-a", 1, MODEL, None, "do the task");
+        mode(&login_auth, 0o600);
+        mode(&login_lock, 0o600);
+        assert_eq!(bad_both.code, 1, "{}", bad_both.stdout);
+    }
+
+    // Under real Linux Landlock confinement (granting `<binding>` and denying `<login>`),
+    // renewing the login while a turn runs succeeds and the confined turn reads the update.
+    #[cfg(target_os = "linux")]
+    if landlock_supported() {
+        let before_ll = std::fs::read(b1.join("auth.json")).unwrap();
+        let after_ll = concat!(
+            r#"{"tokens":{"account_id":"acct-fixture-0001","access_token":"landlock-renewed"}}"#,
+            "\n",
+        )
+        .as_bytes();
+        // From here on, what the run leaves without a parent becomes a child of this process.
+        // Dropped before `h`, also when an assertion fails: later tests find it as it was.
+        let _reaper = Subreaper::set();
+        let mut confined = spawn_run(&h, &binding_file, &b1, true);
+        confined
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"wait-renew")
+            .unwrap();
+        let mut out = std::io::BufReader::new(confined.stdout.take().unwrap());
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        let started: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(started["line"], "started", "{line}");
+
+        std::fs::write(login.join("next-auth.json"), after_ll).unwrap();
+        let renewed = h.request("login", json!({"account": "codex-a", "by": "device"}));
+        assert_eq!(renewed.code, 0, "{}{}", renewed.stdout, renewed.stderr);
+
+        std::fs::write(&gate, "\n").unwrap();
+        let mut rest = String::new();
+        std::io::Read::read_to_string(&mut out, &mut rest).unwrap();
+        let status = confined.wait().unwrap();
+        let last: Value = serde_json::from_str(rest.lines().last().unwrap()).unwrap();
+        assert_eq!(last["line"], "result", "{rest}");
+        assert_eq!(
+            last["ended"],
+            json!({"kind": "exited", "status": 0}),
+            "{rest}"
+        );
+        // Whatever the run says of its teardown, the kernel says whether a process of it is
+        // left. No other test has a child here ([`Host::alone`]).
+        let cleanup = unverified_cleanup(&h);
+        assert_no_child_left(&format!("{line}{rest}{cleanup}"));
+        // So what the run could not read was not of it. That is the one refusal which is
+        // right here: other programs have processes in this control group.
+        if !status.success() && only_unread(&cleanup) {
+            eprintln!("the run could not read processes of other programs: {cleanup}");
+            assert_eq!(last["result_ok"], false, "{rest}");
+            assert_eq!(
+                last["error"], "a process of the run may still be running",
+                "{rest}"
+            );
+        } else {
+            assert!(status.success(), "{line}{rest}{cleanup}");
+            assert_eq!(last["result_ok"], true, "{rest}");
+        }
+        assert_eq!(std::fs::read(b1.join("auth-before")).unwrap(), before_ll);
+        assert_eq!(std::fs::read(b1.join("auth-after")).unwrap(), after_ll);
+    }
+}
+
+/// Where [`spawn_run`] keeps the program's log.
+const RUN_LOG: &str = "run-stderr";
+
+/// The log's lines on a cleanup that was not verified: the processes that were left, and
+/// those that could not be read. Nothing else of the log is shown.
+#[cfg(target_os = "linux")]
+fn unverified_cleanup(h: &Host) -> String {
+    let log = std::fs::read(h.root.join(RUN_LOG)).unwrap();
+    String::from_utf8_lossy(&log)
+        .lines()
+        .filter(|l| l.contains("could not verify run cleanup"))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// While this lives, an orphan among the descendants of this process becomes its child, also
+/// one in a session of its own, instead of the child of a process further up. The setting is
+/// the whole process's, so its drop puts back what was there.
+#[cfg(target_os = "linux")]
+struct Subreaper {
+    before: libc::c_int,
+}
+
+#[cfg(target_os = "linux")]
+impl Subreaper {
+    fn set() -> Self {
+        let mut before: libc::c_int = 0;
+        let to = (&raw mut before) as libc::c_ulong;
+        let got = Self::call(libc::PR_GET_CHILD_SUBREAPER, to);
+        assert_eq!(got, 0, "{}", std::io::Error::last_os_error());
+        assert_eq!(Self::put(1), 0, "{}", std::io::Error::last_os_error());
+        Self { before }
+    }
+
+    fn put(value: libc::c_int) -> libc::c_int {
+        Self::call(
+            libc::PR_SET_CHILD_SUBREAPER,
+            libc::c_ulong::from(value != 0),
+        )
+    }
+
+    /// prctl(2) is variadic, and a C library may read all four arguments, each as wide as a
+    /// register: so all four are given, in that width.
+    fn call(option: libc::c_int, value: libc::c_ulong) -> libc::c_int {
+        const NONE: libc::c_ulong = 0;
+        // SAFETY: called for two options only. PR_SET_CHILD_SUBREAPER sets a flag of this
+        // process, and PR_GET_CHILD_SUBREAPER writes one int to `value`, the address of one
+        // that outlives the call.
+        unsafe { libc::prctl(option, value, NONE, NONE, NONE) }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Subreaper {
+    fn drop(&mut self) {
+        // No assertion: this can run while a test unwinds.
+        if Self::put(self.before) != 0 {
+            let why = std::io::Error::last_os_error();
+            eprintln!("putting back the child subreaper setting: {why}");
+        }
+    }
+}
+
+/// Collect the children that have ended, and fail unless the kernel then says that this
+/// process has none (`ECHILD`). Under [`Subreaper`], once a run's own process was waited
+/// for, each process that it left is a child of this one or below such a child. So this
+/// proves the run's end by no scan, no environment and no time.
+#[cfg(target_os = "linux")]
+fn assert_no_child_left(what: &str) {
+    loop {
+        // SAFETY: a null status is allowed; the call collects only children that ended.
+        let pid = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG | libc::__WALL) };
+        if pid > 0 {
+            continue;
+        }
+        let why = std::io::Error::last_os_error();
+        assert_ne!(pid, 0, "a process of the run is left: {what}");
+        assert_eq!(why.raw_os_error(), Some(libc::ECHILD), "{why}: {what}");
+        return;
+    }
+}
+
+/// Whether `cleanup` ([`unverified_cleanup`]) names no survivor, only processes that the run
+/// could not read. Test programs of other units run beside this one (`ci/v3-gate.sh`), and
+/// no lock of this program keeps theirs out of the control group.
+#[cfg(target_os = "linux")]
+fn only_unread(cleanup: &str) -> bool {
+    cleanup.contains("left=[] unread=[") && !cleanup.contains("unread=[]")
+}
+
+fn spawn_run(
+    h: &Host,
+    binding_file: &Path,
+    binding_dir: &Path,
+    confine_landlock: bool,
+) -> std::process::Child {
+    let mut cmd = Command::new(binary());
+    cmd.args([
+        "run",
+        "--account",
+        "codex-a",
+        "--serves",
+        "impl-demo#12",
+        "--binding",
+        binding_file.to_str().unwrap(),
+        "--cwd",
+        h.cwd.to_str().unwrap(),
+        "--model",
+        MODEL,
+        "--host-file",
+        h.host_file.to_str().unwrap(),
+    ])
+    .current_dir(&h.root)
+    .env_clear()
+    .env("PATH", "/usr/bin:/bin")
+    .env("HOME", &h.root)
+    .envs(ENV)
+    // The log is read by its text: no colours.
+    .env("NO_COLOR", "1")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(std::fs::File::create(h.root.join(RUN_LOG)).unwrap());
+    #[cfg(target_os = "linux")]
+    let _ruleset = if confine_landlock {
+        Some(apply_landlock(&mut cmd, h, binding_file, binding_dir))
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = (binding_dir, confine_landlock);
+    cmd.spawn().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn landlock_supported() -> bool {
+    const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+    // SAFETY: NULL attr with size 0 queries the supported Landlock ABI version.
+    unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<u8>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION as libc::c_uint,
+        ) >= 1
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_landlock(
+    cmd: &mut Command,
+    h: &Host,
+    binding_file: &Path,
+    binding_dir: &Path,
+) -> std::os::fd::OwnedFd {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::process::CommandExt as _;
+
+    #[repr(C)]
+    struct RulesetAttr {
+        handled_access_fs: u64,
+    }
+    #[repr(C, packed)]
+    struct PathBeneathAttr {
+        allowed_access: u64,
+        parent_fd: i32,
+    }
+    const RULE_PATH_BENEATH: u32 = 1;
+    const EXEC: u64 = 1 << 0;
+    const WRITE_FILE: u64 = 1 << 1;
+    const READ_FILE: u64 = 1 << 2;
+    const READ_DIR: u64 = 1 << 3;
+    const ALL_V1: u64 = (1 << 13) - 1;
+    const READ: u64 = EXEC | READ_FILE | READ_DIR;
+
+    let attr = RulesetAttr {
+        handled_access_fs: ALL_V1,
+    };
+    // SAFETY: attr is initialized and matches Linux ABI v1 landlock_ruleset_attr.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            &attr,
+            std::mem::size_of::<RulesetAttr>(),
+            0,
+        )
+    };
+    assert!(
+        fd >= 0,
+        "landlock_create_ruleset: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: fd is a fresh descriptor returned by landlock_create_ruleset.
+    let ruleset = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+
+    let grant = |path: &Path, access: u64| {
+        let file = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(path)
+            .unwrap();
+        let rights = if file.metadata().unwrap().is_dir() {
+            access
+        } else {
+            access & (EXEC | WRITE_FILE | READ_FILE)
+        };
+        let rule = PathBeneathAttr {
+            allowed_access: rights,
+            parent_fd: file.as_raw_fd(),
+        };
+        // SAFETY: ruleset and file stay live during the syscall.
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_add_rule,
+                ruleset.as_raw_fd(),
+                RULE_PATH_BENEATH,
+                &rule,
+                0,
+            )
+        };
+        assert_eq!(
+            r,
+            0,
+            "landlock_add_rule({}): {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    };
+
+    for sys in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/proc"] {
+        let p = Path::new(sys);
+        if p.is_dir() {
+            grant(p, READ);
+        }
+    }
+    for dev in ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"] {
+        let p = Path::new(dev);
+        if p.exists() {
+            grant(p, READ_FILE | WRITE_FILE);
+        }
+    }
+    let bin = binary().canonicalize().unwrap();
+    let cli = examples::data("codex").canonicalize().unwrap();
+    grant(&bin, READ);
+    grant(&cli, READ);
+    grant(&h.host_file, READ);
+    grant(binding_file, READ);
+    grant(&h.cwd, ALL_V1);
+    grant(binding_dir, ALL_V1);
+
+    let raw = ruleset.as_raw_fd();
+    // SAFETY: raw syscalls only in child before exec; ruleset outlives spawn().
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::syscall(libc::SYS_landlock_restrict_self, raw, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::close(raw);
+            Ok(())
+        });
+    }
+    ruleset
+}
+
 /// hgl-ai#6055: after a first binding of a login was forgotten, `sessions/.forgotten` and
 /// `sessions/.ended` exist and cap's Seatbelt profile denies them. A turn for a second
-/// binding still starts and resumes with grants only for the login file and its own directory.
+/// binding still starts and resumes using the credentials in its own directory.
 #[cfg(target_os = "macos")]
 #[test]
 fn seatbelt_allows_a_second_binding_after_a_first_was_forgotten() {
@@ -1515,7 +2260,6 @@ fn seatbelt_allows_a_second_binding_after_a_first_was_forgotten() {
             ("LOGINS".into(), h.root.join("logins")),
             ("LOGIN".into(), login.clone()),
             ("SESSIONS".into(), login.join("sessions")),
-            ("AUTH".into(), login.join("auth.json")),
             ("BINDING".into(), dir2.clone()),
         ],
         profile: concat!(
@@ -1526,7 +2270,6 @@ fn seatbelt_allows_a_second_binding_after_a_first_was_forgotten() {
             "  (literal (param \"LOGINS\"))\n",
             "  (literal (param \"LOGIN\"))\n",
             "  (literal (param \"SESSIONS\")))\n",
-            "(allow file-read* (literal (param \"AUTH\")))\n",
             "(allow file-read* file-write* (subpath (param \"BINDING\")))\n",
         )
         .into(),

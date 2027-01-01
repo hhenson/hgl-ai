@@ -1,0 +1,27 @@
+{
+  "env": {
+    "id": "kill-child-bad-9",
+    "kind": "req.bridge.override",
+    "v": 4,
+    "time": "20261226T052700Z",
+    "sender": "operator",
+    "host": "host-a",
+    "until": "20261226T053200Z",
+    "reply": "_INBOX.operator.kill-child-bad-9"
+  },
+  "body": {
+    "way": "kill-child",
+    "item": {
+      "host": "host-a",
+      "seat": {
+        "kind": "control",
+        "name": "controller"
+      },
+      "turn": "20261226T051100Z-host-a-controller-1-1",
+      "pid": 4215,
+      "start": 987654321
+    },
+    "reason": "cannot pass a value",
+    "value": "SIGKILL"
+  }
+}

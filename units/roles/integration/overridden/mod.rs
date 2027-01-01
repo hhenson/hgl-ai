@@ -9,7 +9,7 @@ impl Fixture {
     /// for this fixture's task.
     fn overrides(&self) -> Value {
         let mut j =
-            contract("roles/cmd.roles.turn.v2.examples/ok/ready-override.json")["request"].take();
+            contract("roles/cmd.roles.turn.v3.examples/ok/ready-override.json")["request"].take();
         for part in ["seat", "target", "override"] {
             j[part]["issue"] = json!(12);
         }
@@ -73,6 +73,30 @@ fn an_override_makes_the_ready_of_its_head_without_a_model() {
         assert!(!text.contains("passed on build"), "{text}");
         assert_eq!(f.run.runs().len(), 1);
     }
+}
+
+#[test]
+fn an_override_rechecks_the_review_limits() {
+    let f = worked(true);
+    f.pull(&f.head());
+    f.host_file("[roles]\n[seat-codex]\nmax_prompt_chars = 10\n");
+    let result = f.while_held_with(
+        &f.overrides(),
+        &prepared::ARGS,
+        |bridge| {
+            assert!(prepared::serve(bridge, accept).is_some());
+            review_rules(bridge, "host-a");
+        },
+        |_| panic!("a model ran"),
+    );
+    assert!(find(&result, "evt.roles.ready").is_none(), "{result}");
+    refused_ready(&f, &result, "10 characters");
+    names(
+        &result,
+        "The review diff is",
+        &["10 characters", "Split the change"],
+    );
+    assert_eq!(f.run.runs().len(), 1);
 }
 
 #[test]

@@ -474,3 +474,158 @@ async fn version_3_has_the_older_writes_and_the_older_ones_have_no_close() {
     assert_eq!(Some(again), posted.value);
     assert_eq!(rig.writes(), BOTH[..1]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_close_that_waits_for_a_landings_does_not_take_it_for_its_own() {
+    let rig = Rig::new();
+    let hub = rig.ingress.hub.as_ref();
+    let repo = rig.ingress.repos.values().next().unwrap();
+    let closes = &rig.ingress.landings.closes;
+    // A landing has its turn, and the issue is open.
+    let landing = closes.turn(hub, repo, 12, 120).await;
+    assert_eq!(landing.claim(WRITER, "landing", None).await, Ok(true));
+    let mut asked = rig.begin(rig.v3("a", &close("k")));
+    let reads = rig.board(|b| b.reads.len());
+    assert!(poll(&mut asked).is_none());
+    // Not the state, and no timeline from before the landing's close.
+    let read = rig.board(|b| b.reads[reads..].to_vec());
+    assert!(!read.iter().any(|r| r.starts_with("issues/12")), "{read:?}");
+    assert_eq!(rig.writes(), Vec::<String>::new());
+    // The landing closes it and has no answer, and somebody opens it again.
+    rig.board(|b| {
+        b.record(12, json!({"type":"close"}));
+        b.record(12, json!({"type":"reopen"}));
+    });
+    landing.ended("landing", false).await;
+    drop(landing);
+    assert!(is_closed(&rig.end(asked)));
+    assert_eq!(rig.writes(), BOTH);
+    assert!(rig.waited() >= 120, "{}", rig.waited());
+    let landing = closes.turn(hub, repo, 12, 120).await;
+    assert_eq!(landing.claim(WRITER, "landing", None).await, Ok(false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_landing_does_not_confirm_a_lost_close() {
+    enum Case {
+        Reopened,
+        StillClosed,
+        ClosedByKeyFirst,
+        RetryRefused,
+    }
+    use Case::*;
+    for case in [Reopened, StillClosed, ClosedByKeyFirst, RetryRefused] {
+        let own = matches!(case, ClosedByKeyFirst);
+        let reopen = !matches!(case, StillClosed);
+        let rig = Rig::new();
+        let patch = if own { Fault::Done } else { Fault::Lost };
+        rig.board(|b| b.faults.extend([Fault::Fine, patch]));
+        let mut asked = rig.begin(rig.v3("a", &close("k")));
+        assert!(poll(&mut asked).is_none());
+        assert_eq!(rig.writes(), BOTH);
+        if own {
+            assert_eq!(rig.state(), "closed");
+            rig.board(|b| b.record(12, json!({"type":"reopen"})));
+            rig.set_state("open");
+        }
+        assert_eq!(rig.state(), "open");
+        rig.clock.advance(chrono::Duration::seconds(120));
+
+        let hub = rig.ingress.hub.as_ref();
+        let repo = rig.ingress.repos.values().next().unwrap();
+        let landing = rig.ingress.landings.closes.turn(hub, repo, 12, 120).await;
+        assert_eq!(landing.claim(WRITER, "landing", None).await, Ok(true));
+        rig.board(|b| {
+            b.record(12, json!({"type":"close"}));
+            if reopen {
+                b.record(12, json!({"type":"reopen"}));
+            }
+        });
+        if !reopen {
+            rig.set_state("closed");
+        }
+        landing.ended("landing", true).await;
+        drop(landing);
+
+        if matches!(case, RetryRefused) {
+            rig.board(|b| b.faults.push_back(Fault::Status(412)));
+            assert_eq!(rig.end(asked).state, State::Refused);
+            assert!(rig.closed("b", &close("k")));
+            assert_eq!(rig.writes(), [BOTH[0], BOTH[1], BOTH[1], BOTH[1]]);
+            assert_eq!(rig.state(), "closed");
+            continue;
+        }
+        assert_eq!(is_closed(&rig.end(asked)), reopen);
+        assert_eq!(rig.board(|b| b.comments[&12].len()), 1);
+        if reopen && !own {
+            assert_eq!(rig.writes(), [BOTH[0], BOTH[1], BOTH[1]]);
+        } else {
+            assert_eq!(rig.writes(), BOTH);
+        }
+        assert_eq!(rig.state(), if own { "open" } else { "closed" });
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_that_was_only_accepted_can_still_arrive() {
+    let rig = Rig::new();
+    rig.board(|b| b.faults.extend([Fault::Fine, Fault::Status(202)]));
+    let mut asked = rig.begin(rig.v3("a", &close("k")));
+    assert!(poll(&mut asked).is_none());
+    assert_eq!(rig.writes(), BOTH);
+    // No landing closes the issue meanwhile.
+    let hub = rig.ingress.hub.as_ref();
+    let repo = rig.ingress.repos.values().next().unwrap();
+    let landing = rig.ingress.landings.closes.turn(hub, repo, 12, 120).await;
+    let claimed = landing.claim(WRITER, "landing", None).await;
+    assert!(claimed.unwrap_err().contains("can still arrive"));
+    drop(landing);
+    // It is never sent again, and is found once it is done.
+    rig.clock.advance(chrono::Duration::seconds(200));
+    assert!(poll(&mut asked).is_none());
+    rig.board(|b| b.record(12, json!({"type":"close"})));
+    rig.set_state("closed");
+    assert!(is_closed(&rig.end(asked)));
+    assert_eq!(rig.writes(), BOTH);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_post_that_was_only_accepted_is_never_sent_again() {
+    for (body, path) in [
+        (new_issue("k", &[]), "POST issues"),
+        (comment("k", 12), "POST issues/12/comments"),
+        (close("k"), "POST issues/12/comments"),
+    ] {
+        let rig = Rig::new();
+        rig.board(|b| b.faults.push_back(Fault::Status(202)));
+        let msg = match body["op"].as_str() {
+            Some("close_issue") => rig.v3("a", &body),
+            _ => rig.message("a", "bridge.host-a", &body),
+        };
+        let reply = rig.end(rig.begin(msg));
+        assert_eq!(reply.state, State::Refused, "{path}: {reply:?}");
+        assert!(rig.waited() > 120, "{path}");
+        assert_eq!(rig.writes(), [path]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn expiry_while_saving_a_close_releases_the_claim_without_a_patch() {
+    let rig = Rig::new();
+    let body = close("k");
+    rig.board(|b| b.faults.extend([Fault::Fine, Fault::Status(412)]));
+    assert!(rig.not_closed("a", &body).contains("waits on an open one"));
+    let key = format!("doc.forge.write.{}", crate::fact::digest("k"));
+    let saving = rig.bus.gate(&format!("wrote:{key}"));
+    let mut msg = rig.v3("b", &body);
+    msg.env.until = Some(rig.clock.now() + chrono::Duration::seconds(1));
+    let mut asked = rig.begin(msg);
+    assert!(poll(&mut asked).is_none());
+    saving.reached().await;
+    rig.clock.advance(chrono::Duration::seconds(1));
+    saving.open();
+    assert_eq!(poll(&mut asked).unwrap().state, State::Refused);
+    assert_eq!(rig.writes(), BOTH);
+    assert!(rig.closed("c", &body));
+    assert_eq!(rig.writes(), [BOTH[0], BOTH[1], BOTH[1]]);
+}

@@ -1,11 +1,12 @@
 //! v2 RoleService::turn at the roles command boundary.
+mod output;
+
 use super::*;
 use crate::note_send::{ENDPOINT_ENV, Endpoint, Handler, TOKEN_ENV};
 use sha2::{Digest, Sha256};
 use std::process::Stdio;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::Command,
+    io::{AsyncWriteExt, BufReader},
     sync::watch,
 };
 
@@ -24,6 +25,8 @@ pub(super) struct Job {
     pub read: Option<kit::About>,
     /// The lock of the task's tree, for as long as the command runs.
     pub tree: Option<Arc<SeatLock>>,
+    /// For the turn to be given back, where its command never runs.
+    pub undo: give_back::Undo,
 }
 
 impl Job {
@@ -44,9 +47,13 @@ pub(super) struct TurnOut {
     pub ending: Option<Value>,
     pub model_ran: bool,
     pub diagnostics: serde_json::Map<String, Value>,
-    /// The command's result, whole. Null where it gave none.
+    pub(super) last_message: Option<tokio::sync::Mutex<tokio::fs::File>>,
+    /// The command result, with display text kept separately. Null where it gave none.
     pub result: Value,
     pub said: note_send::Said,
+    /// The bridge stopped before the command ran: the turn has no end, and is given back by
+    /// this ([`give_back`]).
+    pub unstarted: Option<give_back::Undo>,
 }
 
 impl TurnOut {
@@ -57,7 +64,9 @@ impl TurnOut {
             model_ran: false,
             diagnostics: Default::default(),
             result: Value::Null,
+            last_message: None,
             said: Default::default(),
+            unstarted: None,
         }
     }
 
@@ -66,10 +75,30 @@ impl TurnOut {
     pub fn crashed(error: &anyhow::Error) -> Self {
         let mut out = Self::failed("crashed");
         if let Some(why) = error.downcast_ref::<NotStarted>() {
-            let why: String = why.to_string().chars().take(512).collect();
-            out.diagnostics.insert("error".into(), json!(why));
+            out.diagnostics.insert("error".into(), why.stated());
         }
         out
+    }
+
+    /// The end of a turn that ended before its command ran. At a stop that is no end of its
+    /// work: the next bridge has it again.
+    fn ended_first(why: &EndedFirst, undo: give_back::Undo) -> Self {
+        match why {
+            EndedFirst::Asked(reason) => {
+                let mut out = Self::failed("controller-ended");
+                out.ending = Some(json!({"kind":"controller-ended","reason":reason}));
+                out
+            }
+            EndedFirst::Stop => Self::unstarted(undo),
+        }
+    }
+
+    /// The bridge stopped before the command of the turn ran.
+    pub fn unstarted(undo: give_back::Undo) -> Self {
+        Self {
+            unstarted: Some(undo),
+            ..Self::failed("restart")
+        }
     }
 }
 
@@ -84,6 +113,19 @@ struct NotStarted {
 impl NotStarted {
     fn new(step: &'static str, error: std::io::Error) -> Self {
         Self { step, error }
+    }
+
+    /// What the turn's end says of it.
+    fn stated(&self) -> Value {
+        json!(self.to_string().chars().take(512).collect::<String>())
+    }
+
+    /// Whether the host had no open file or process left.
+    fn no_room(&self) -> bool {
+        matches!(
+            os_error_code(&self.error),
+            Some(libc::EMFILE | libc::ENFILE | libc::EAGAIN)
+        )
     }
 }
 
@@ -128,24 +170,187 @@ impl std::fmt::Display for NotStarted {
 
 impl std::error::Error for NotStarted {}
 
+/// Why a turn that waited for its command to start runs none.
+#[derive(Debug, PartialEq)]
+enum EndedFirst {
+    /// A person or the controller ended it, for this reason.
+    Asked(String),
+    /// The bridge was told to stop.
+    Stop,
+}
+
+impl std::fmt::Display for EndedFirst {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Asked(reason) => write!(f, "ended before its command ran: {reason}"),
+            Self::Stop => f.write_str("the bridge stops before its command ran"),
+        }
+    }
+}
+
+impl std::error::Error for EndedFirst {}
+
+/// Seconds between two tries of a start that found no open file or process left.
+const START_AGAIN_S: i64 = 10;
+
+/// The tries to start a turn's command. Where the host has no open file or process left,
+/// that is no fault of the task (hgl-ai#7576): the turn keeps its notes and its place, and
+/// the whole start is made again until it works, the turn is ended or the bridge stops.
+struct Starts {
+    clock: Arc<dyn kit::Clock>,
+    link: Option<outage::Link>,
+    id: String,
+    control: mpsc::Receiver<Value>,
+    /// What came for the command before it ran.
+    early: Vec<Value>,
+    waits: Option<outage::NoRoom>,
+}
+
+impl Starts {
+    fn new(bus: &Bus, id: &str, control: mpsc::Receiver<Value>) -> Self {
+        Self {
+            clock: bus.hub.clock(),
+            link: bus.link.clone(),
+            id: id.into(),
+            control,
+            early: Vec::new(),
+            waits: None,
+        }
+    }
+
+    /// Return when the start, which failed for `why`, is to be made again. The error is that
+    /// it is not. The caller holds nothing of the failed start meanwhile.
+    async fn again(&mut self, why: NotStarted) -> Result<()> {
+        if !why.no_room() {
+            return Err(why.into());
+        }
+        if self.waits.is_none() {
+            tracing::warn!("{} is tried again every {START_AGAIN_S} s: {why}", self.id);
+            self.waits = self.link.as_ref().map(outage::Link::no_room);
+        }
+        let link = self.link.clone();
+        let stopped = async {
+            match &link {
+                Some(link) => link.stopped().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(stopped);
+        let next = self.clock.now() + chrono::Duration::seconds(START_AGAIN_S);
+        loop {
+            tokio::select! {
+                biased;
+                Some(line) = self.control.recv() => {
+                    if line["decision"]["action"] == "end" {
+                        let reason = line["reason"].as_str().filter(|r| !r.is_empty());
+                        let reason = reason.unwrap_or("no reason given").into();
+                        return Err(EndedFirst::Asked(reason).into());
+                    }
+                    self.early.push(line);
+                }
+                () = &mut stopped => return Err(EndedFirst::Stop.into()),
+                () = self.clock.until(next) => return Ok(()),
+            }
+        }
+    }
+}
+
+/// A turn's command that runs, with what it needs until it ends.
+struct Launched {
+    endpoint: Endpoint,
+    child: tokio::process::Child,
+    _request: tempfile::NamedTempFile,
+}
+
+/// Start the command of a turn, whole. A start that fails lets go of all that it opened:
+/// the turns that wait would else hold the files that each of them needs.
+async fn launch(program: &accounts::Program, job: &Job) -> Result<Launched, NotStarted> {
+    let endpoint = Endpoint::bind()
+        .await
+        .map_err(|e| NotStarted::new("endpoint", e))?;
+    let request = tempfile::NamedTempFile::new().map_err(|e| NotStarted::new("request file", e))?;
+    serde_json::to_writer(request.as_file(), &job.request)
+        .map_err(|e| NotStarted::new("write request", e.into()))?;
+    let child = program
+        .command(&["turn", "--request"])
+        .arg(request.path())
+        .args(job.flags())
+        .env(ENDPOINT_ENV, endpoint.address())
+        .env(TOKEN_ENV, endpoint.token())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| NotStarted::new("spawn", e))?;
+    Ok(Launched {
+        endpoint,
+        child,
+        _request: request,
+    })
+}
+
 pub(super) async fn turn(
-    program: PathBuf,
+    program: accounts::Program,
     job: Job,
     handler: Handler,
     rx: mpsc::Receiver<Value>,
 ) -> Result<TurnOut> {
-    let endpoint = Endpoint::bind()
-        .await
-        .map_err(|e| NotStarted::new("endpoint", e))?;
+    let ended = run_turn(program, &job, handler, rx).await;
+    if let Err(error) = &ended
+        && let Some(why) = error.downcast_ref()
+    {
+        return Ok(TurnOut::ended_first(why, job.undo));
+    }
+    ended
+}
+
+async fn run_turn(
+    program: accounts::Program,
+    job: &Job,
+    handler: Handler,
+    rx: mpsc::Receiver<Value>,
+) -> Result<TurnOut> {
+    let mut starts = Starts::new(&handler.bus, &job.id, rx);
+    let launched = loop {
+        match launch(&program, job).await {
+            Ok(launched) => break launched,
+            Err(why) => {
+                if let Err(error) = starts.again(why).await {
+                    // Only a turn that is given back has no end, and so no start.
+                    if error.downcast_ref() != Some(&EndedFirst::Stop) {
+                        state_start(job, &handler).await?;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    };
+    let Launched {
+        endpoint,
+        child,
+        _request,
+    } = launched;
+    state_start(job, &handler).await?;
     let (stop, stopped) = watch::channel(false);
     let run = async {
-        let result = run_command(program, &job, &endpoint, &handler, rx).await;
+        let result = run_command(child, job, &handler, starts).await;
         stop.send_replace(true);
         result
     };
     let (result, ()) = tokio::join!(run, endpoint.serve(stopped, &handler));
-    let result = result?;
-    finish_result(&job, &handler, result).await
+    let (result, last_message) = result?;
+    let mut out = finish_result(job, &handler, result).await?;
+    out.last_message = last_message.map(tokio::sync::Mutex::new);
+    Ok(out)
+}
+
+/// State the start of a control seat's own turn. That of another waits until it is prepared.
+async fn state_start(job: &Job, handler: &Handler) -> Result<()> {
+    match &handler.starts {
+        Some(bus) => job.publish(bus).await,
+        None => Ok(()),
+    }
 }
 
 /// Apply the command's result and deliver its messages through `handler`.
@@ -172,7 +377,7 @@ pub(super) async fn finish_result(job: &Job, handler: &Handler, result: Value) -
                 Sha256::digest(format!("{note}\0{i}").as_bytes())
             )
         });
-        if let Err(error) = handler.send_as(message, stable).await {
+        if let Err(error) = handler.send_result(message, stable).await {
             if error.is::<note_send::NoAccount>() {
                 continue;
             }
@@ -180,6 +385,12 @@ pub(super) async fn finish_result(job: &Job, handler: &Handler, result: Value) -
             failed.model_ran = out.model_ran;
             // The round end and the session stand, whatever became of the message.
             failed.result = std::mem::take(&mut out.result);
+            // So does a refused Ready: its work is pushed, and no build was asked for.
+            for key in ["summary", "ready_refused"] {
+                if let Some(value) = out.diagnostics.remove(key) {
+                    failed.diagnostics.insert(key.into(), value);
+                }
+            }
             // A close whose notes did not all go runs again; the task is
             // not over meanwhile.
             if closing.is_some() {
@@ -255,6 +466,16 @@ pub(super) async fn take(job: &Job, handler: &Handler, result: &Value) -> Result
 }
 
 impl Job {
+    /// An older roles refuses a flag it does not know, and so cannot run a bound turn that
+    /// it would not prepare.
+    fn flags(&self) -> &'static [&'static str] {
+        if self.turn["binding"].is_u64() {
+            &["--json", "--prepared-v1"]
+        } else {
+            &["--json"]
+        }
+    }
+
     fn outcome(&self, bus: &Bus, result: &Value) -> Result<TurnOut> {
         // Only the bridge stamps identity, admission, outcome and timing.
         let mut diagnostics = serde_json::Map::new();
@@ -271,7 +492,9 @@ impl Job {
                 diagnostics.insert(key.into(), value.clone());
             }
         }
-        for key in ["progress", "note"] {
+        // `ready_refused` goes on as roles states it: whether it fits the end is for the
+        // reader to check (evt.bridge.turn.v3).
+        for key in ["progress", "note", "ready_refused"] {
             if let Some(value) = result["failure"].get(key) {
                 diagnostics.insert(key.into(), value.clone());
             }
@@ -299,7 +522,9 @@ impl Job {
                 .into(),
             model_ran: result.get("run").is_some(),
             result: result.clone(),
+            last_message: None,
             said: Default::default(),
+            unstarted: None,
             ending: result.get("failure").map(|f| f["ending"].clone()),
         };
         ensure!(
@@ -338,66 +563,57 @@ async fn write_control(
 }
 
 async fn run_command(
-    program: PathBuf,
+    mut child: tokio::process::Child,
     job: &Job,
-    endpoint: &Endpoint,
     handler: &Handler,
-    mut control: mpsc::Receiver<Value>,
-) -> Result<Value> {
-    // An older roles refuses a flag it does not know, and so cannot run a
-    // bound turn that it would not prepare.
-    let flags: &[&str] = if job.turn["binding"].is_u64() {
-        &["--json", "--prepared-v1"]
-    } else {
-        &["--json"]
-    };
-    let file = tempfile::NamedTempFile::new().map_err(|e| NotStarted::new("request file", e))?;
-    serde_json::to_writer(file.as_file(), &job.request)
-        .map_err(|e| NotStarted::new("write request", e.into()))?;
-    let mut child = Command::new(program)
-        .args(["turn", "--request"])
-        .arg(file.path())
-        .args(flags)
-        .env(ENDPOINT_ENV, endpoint.address())
-        .env(TOKEN_ENV, endpoint.token())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| NotStarted::new("spawn", e))?;
+    starts: Starts,
+) -> Result<(Value, Option<tokio::fs::File>)> {
+    let Starts {
+        mut control,
+        early,
+        waits,
+        ..
+    } = starts;
+    drop(waits);
     let mut input = child.stdin.take().unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap().take(4 * 1024 * 1024 + 1));
-    let mut line = Vec::new();
+    for line in &early {
+        write_control(&mut input, line).await?;
+    }
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut decoder = output::Output::default();
     let mut result = None;
     loop {
-        tokio::select! {
-            Some(reply)=control.recv() => {
-                write_control(&mut input, &reply).await?;
+        let frame = {
+            // Sending control replies must not cancel a pending spool write.
+            let read = decoder.read(&mut output, result.is_some());
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    Some(reply) = control.recv() => {
+                        write_control(&mut input, &reply).await?;
+                    }
+                    frame = &mut read => break frame?,
+                }
             }
-            read=output.read_until(b'\n',&mut line) => {
-                if read?==0 {break}
-                ensure!(result.is_none(),"output after result");
-                let value:Value=serde_json::from_slice(&line)?;
-                line.clear();
-                if let Some(warning)=value.get("warning") {
-                    handler.warning(warning).await?;
-                } else {result=Some(value);}
-            }
+        };
+        let Some((value, last_message)) = frame else {
+            break;
+        };
+        if let Some(warning) = value.get("warning") {
+            handler.warning(warning).await?;
+        } else {
+            result = Some((value, last_message));
         }
     }
     drop(input);
-    ensure!(
-        output.get_ref().limit() > 0 && child.wait().await?.success(),
-        "roles turn failed"
-    );
-    let result = result.context("no result")?;
-    let args = [&["--request", "turn.json"], flags].concat();
+    ensure!(child.wait().await?.success(), "roles turn failed");
+    let (result, last_message) = result.context("no result")?;
+    let args = [&["--request", "turn.json"], job.flags()].concat();
     handler.bus.check(
         "cmd.roles.turn.v3",
         &json!({"args":args,"request":job.request,"exit":0,"result":result}),
     )?;
-    Ok(result)
+    Ok((result, last_message))
 }
 
 #[cfg(test)]
@@ -406,16 +622,7 @@ mod tests {
 
     #[test]
     fn a_command_failure_requires_its_own_turn_and_a_valid_ending() {
-        let paths = [PathBuf::from("../../contracts")];
-        let p = kit::testing::player::Player::new(&paths).unwrap();
-        let bus = Bus {
-            hub: p.connect(&p.identity("bridge")),
-            contracts: Arc::new(Mutex::new(p.contracts)),
-            publications: Default::default(),
-            bound: Default::default(),
-            senders: Default::default(),
-            link: None,
-        };
+        let bus = Bus::test_bus();
         let cfg = SeatConfig {
             name: "desk".into(),
             role: "designer".into(),
@@ -489,16 +696,7 @@ mod tests {
 
     #[test]
     fn a_refused_ending_is_checked_and_carries_its_message() {
-        let paths = [PathBuf::from("../../contracts")];
-        let p = kit::testing::player::Player::new(&paths).unwrap();
-        let bus = Bus {
-            hub: p.connect(&p.identity("bridge")),
-            contracts: Arc::new(Mutex::new(p.contracts)),
-            publications: Default::default(),
-            bound: Default::default(),
-            senders: Default::default(),
-            link: None,
-        };
+        let bus = Bus::test_bus();
         let cfg = SeatConfig {
             name: "desk".into(),
             role: "designer".into(),
@@ -610,4 +808,97 @@ mod tests {
         assert!(text.contains("permission denied"), "{text}");
         assert!(!text.contains(&secret), "{text}");
     }
+
+    fn not_started(code: i32) -> NotStarted {
+        NotStarted::new("spawn", std::io::Error::from_raw_os_error(code))
+    }
+
+    /// hgl-ai#7576: a start that finds no file or process left waits, in whatever seat, and
+    /// health says so meanwhile.
+    #[tokio::test]
+    async fn a_start_without_a_file_or_process_left_is_tried_again() {
+        let mut bus = Bus::test_bus();
+        let link = outage::Link::new(bus.hub.clone(), Default::default());
+        bus.link = Some(link.clone());
+        let clock = kit::ScriptedClock::at_epoch();
+        let (_control, rx) = mpsc::channel(4);
+        let mut starts = Starts::new(&bus, "turn-1", rx);
+        starts.clock = Arc::new(clock.clone());
+        assert!(link.room_check().is_none());
+        for code in [libc::EMFILE, libc::ENFILE, libc::EAGAIN] {
+            let mut again = std::pin::pin!(starts.again(not_started(code)));
+            assert!(futures::poll!(&mut again).is_pending(), "{code}");
+            let line = link.room_check().unwrap().line();
+            assert!(
+                line.starts_with("warn") && line.contains("1 turn"),
+                "{line}"
+            );
+            clock.advance(chrono::Duration::seconds(START_AGAIN_S));
+            again.await.unwrap();
+        }
+        // Another cause ends the turn, with the reason.
+        let error = starts.again(not_started(libc::ENOENT)).await.unwrap_err();
+        let out = TurnOut::crashed(&error);
+        assert!(
+            out.diagnostics["error"]
+                .as_str()
+                .unwrap()
+                .contains("os error 2")
+        );
+        drop(starts);
+        assert!(link.room_check().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_waits_to_start_ends_when_asked_and_at_a_stop() {
+        let mut bus = Bus::test_bus();
+        let link = outage::Link::new(bus.hub.clone(), Default::default());
+        bus.link = Some(link.clone());
+        let (control, rx) = mpsc::channel(4);
+        let mut starts = Starts::new(&bus, "turn-1", rx);
+        starts.clock = Arc::new(kit::ScriptedClock::at_epoch());
+        let go_on = json!({"decision":{"action":"go-on","after_secs":60},"reason":"wait"});
+        let end = json!({"decision":{"action":"end"},"reason":"the seat moved"});
+        control.send(go_on.clone()).await.unwrap();
+        control.send(end).await.unwrap();
+        let asked = starts.again(not_started(libc::EMFILE)).await.unwrap_err();
+        // What is not an end is for the command, once it runs.
+        assert_eq!(starts.early, [go_on]);
+
+        // The stop comes during the wait, and holds for one that begins after it.
+        let stop = {
+            let mut again = std::pin::pin!(starts.again(not_started(libc::EMFILE)));
+            assert!(futures::poll!(&mut again).is_pending());
+            link.stop();
+            again.await.unwrap_err()
+        };
+        assert_eq!(stop.downcast_ref(), Some(&EndedFirst::Stop));
+        let later = starts.again(not_started(libc::EAGAIN)).await.unwrap_err();
+        assert_eq!(later.downcast_ref(), Some(&EndedFirst::Stop));
+
+        let turn = json!({"started_at":"20261231T183000Z",
+            "start":{"phase":"started","id":"20261231T183000Z-host-a-review-1","host":"host-a",
+                "seat":{"kind":"worker","role":"review","repo":"demo","issue":12},
+                "task":{"repo":"demo","issue":12},"binding":1,"family":null,"can_write":false,
+                "started_at":"20261231T183000Z","notes":[{"id":"note-1","seq":1}]}});
+        let undo = || give_back::Undo {
+            asks: vec![json!({"id":"ask-a"})],
+            ..Default::default()
+        };
+        // Only a stop gives the turn back.
+        let out = TurnOut::ended_first(stop.downcast_ref().unwrap(), undo());
+        assert_eq!(out.unstarted, Some(undo()));
+        {
+            let out = TurnOut::ended_first(asked.downcast_ref().unwrap(), undo());
+            assert!(out.unstarted.is_none());
+            let end = out.end_event(&turn, bus.hub.clock().now()).unwrap();
+            bus.check("evt.bridge.turn.v3", &end).unwrap();
+            let ending = json!({"kind":"controller-ended","reason":"the seat moved"});
+            assert_eq!(end["ending"], ending);
+            // No reason that a reader could count as the same one again.
+            assert!(end.get("error").is_none());
+        }
+    }
+
+    crate::integration_items!("src_role_service_tests.rs");
 }

@@ -3,11 +3,14 @@
 use async_trait::async_trait;
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Revision, Revisions,
-    Seat, SendReceipt, StreamState, Time, hub::Result,
+    Answer, Clock, Deliveries, Doc, Draft, Held, Hub, HubError, Message, Place, Revision,
+    Revisions, Seat, SendReceipt, StreamState, Time, hub::Result,
 };
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 use tokio::sync::{Notify, oneshot};
 
 pub(crate) struct Cut {
@@ -19,15 +22,24 @@ pub(crate) struct Cut {
     watch_setup: Mutex<Option<oneshot::Receiver<()>>>,
     pub setup_pending: Notify,
     full_list: Mutex<Option<String>>,
+    pub holds: AtomicUsize,
+    pub document_calls: AtomicUsize,
     delayed: Mutex<Option<(String, oneshot::Sender<Value>)>>,
     readback: Mutex<Option<String>>,
+    lose_update: Mutex<Option<String>>,
+    pub late_update: Mutex<Option<String>>,
+    pending_update: Mutex<Option<(String, Value, Revision)>>,
+    pub reads: AtomicUsize,
+    pub offline: Mutex<Option<String>>,
     pub empty_read: Notify,
+    pub stop_on_hold: Mutex<Option<(String, Arc<Notify>)>>,
     denied_watches: Mutex<Option<String>>,
     pub watch_denied: Notify,
     unreadable: Mutex<Option<(String, usize)>>,
     pub read_failed: Notify,
     pub create_failed: Notify,
     pub publish_failed: Notify,
+    published: Mutex<Vec<String>>,
     stalled: Mutex<Option<String>>,
     pub publish_stalled: Notify,
     competing: Mutex<Option<(String, usize, Change)>>,
@@ -49,15 +61,24 @@ impl Cut {
             watch_setup: Mutex::default(),
             setup_pending: Notify::new(),
             full_list: Mutex::default(),
+            holds: AtomicUsize::new(0),
+            document_calls: AtomicUsize::new(0),
             delayed: Mutex::default(),
             readback: Mutex::default(),
+            lose_update: Mutex::default(),
+            late_update: Mutex::default(),
+            pending_update: Mutex::default(),
+            reads: AtomicUsize::default(),
+            offline: Mutex::default(),
             empty_read: Notify::new(),
+            stop_on_hold: Mutex::default(),
             denied_watches: Mutex::default(),
             watch_denied: Notify::new(),
             unreadable: Mutex::default(),
             read_failed: Notify::new(),
             create_failed: Notify::new(),
             publish_failed: Notify::new(),
+            published: Mutex::default(),
             stalled: Mutex::default(),
             publish_stalled: Notify::new(),
             competing: Mutex::default(),
@@ -82,6 +103,10 @@ impl Cut {
         *self.writer.lock().unwrap() = Some((by, name.into()));
     }
 
+    pub fn lose_update_and_readback(&self, name: &str) {
+        *self.lose_update.lock().unwrap() = Some(name.into());
+    }
+
     pub fn fail_next_read(&self, name: &str) {
         self.fail_read_after(name, 0);
     }
@@ -92,17 +117,16 @@ impl Cut {
         tx
     }
 
-    #[cfg(feature = "integration")]
     pub fn deny_watches(&self, prefix: &str) {
         *self.denied_watches.lock().unwrap() = Some(prefix.into());
     }
 
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn commit_during_watch(&self, name: &str) {
         *self.watch_gap.lock().unwrap() = Some(name.into());
     }
 
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn hold_watch_setup(&self) -> oneshot::Sender<()> {
         let (tx, rx) = oneshot::channel();
         *self.watch_setup.lock().unwrap() = Some(rx);
@@ -113,7 +137,7 @@ impl Cut {
         *self.full_list.lock().unwrap() = Some(prefix.into());
     }
 
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn delay_create(&self, name: &str) -> oneshot::Receiver<Value> {
         let (tx, rx) = oneshot::channel();
         *self.delayed.lock().unwrap() = Some((name.into(), tx));
@@ -136,9 +160,17 @@ impl Cut {
     }
 
     /// From now on no event of `kind` gets an answer.
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn stall_publish(&self, kind: &str) {
         *self.stalled.lock().unwrap() = Some(kind.into());
+    }
+
+    /// Every attempt to publish an event of `kind`: also one that failed, is still held
+    /// or repeats an event that the hub has.
+    #[cfg(all(unix, feature = "integration"))]
+    pub fn attempts(&self, kind: &str) -> usize {
+        let published = self.published.lock().unwrap();
+        published.iter().filter(|k| *k == kind).count()
     }
 
     pub fn fail_read_after(&self, name: &str, skip: usize) {
@@ -156,6 +188,17 @@ fn lost() -> HubError {
 #[async_trait]
 impl Hub for Cut {
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
+        self.document_calls.fetch_add(1, Ordering::SeqCst);
+        if self
+            .late_update
+            .lock()
+            .unwrap()
+            .take_if(|k| k == name)
+            .is_some()
+        {
+            *self.pending_update.lock().unwrap() = Some((name.into(), value, revision));
+            return Err(lost());
+        }
         let rival = self.competing.lock().unwrap().take_if(|(key, skip, _)| {
             let due = key == name && *skip == 0;
             if key == name && !due {
@@ -173,7 +216,8 @@ impl Hub for Cut {
         }
         let replacing = value["replaced"]["override"].is_string();
         let result = self.hub.doc_update(name, value, revision).await;
-        if replacing {
+        let lost_update = self.lose_update.lock().unwrap().take_if(|key| key == name);
+        if replacing || lost_update.is_some() {
             self.fail_next_read(name);
             return Err(lost());
         }
@@ -181,6 +225,8 @@ impl Hub for Cut {
     }
 
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+        self.document_calls.fetch_add(1, Ordering::SeqCst);
+        self.reads.fetch_add(1, Ordering::SeqCst);
         if self
             .unreadable
             .lock()
@@ -200,7 +246,18 @@ impl Hub for Cut {
             self.read_failed.notify_one();
             return Err(lost());
         }
+        if self.offline.lock().unwrap().as_deref() == Some(name) {
+            return Err(lost());
+        }
         let doc = self.hub.doc_get(name).await?;
+        let pending = self
+            .pending_update
+            .lock()
+            .unwrap()
+            .take_if(|(k, _, _)| k == name);
+        if let Some((_, value, revision)) = pending {
+            self.hub.doc_update(name, value, revision).await?;
+        }
         if doc.is_none()
             && self
                 .readback
@@ -224,6 +281,7 @@ impl Hub for Cut {
         self.hub.clock()
     }
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
+        self.published.lock().unwrap().push(event.kind.clone());
         if self.stalled.lock().unwrap().as_ref() == Some(&event.kind) {
             self.publish_stalled.notify_one();
             std::future::pending::<()>().await;
@@ -262,6 +320,7 @@ impl Hub for Cut {
         self.hub.settled(identity, durable, place).await
     }
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
+        self.document_calls.fetch_add(1, Ordering::SeqCst);
         let writer = self.writer.lock().unwrap().clone();
         if let Some((by, other)) = writer {
             match by.doc_get(&other).await? {
@@ -279,6 +338,7 @@ impl Hub for Cut {
         self.hub.stream_state(of).await
     }
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
+        self.document_calls.fetch_add(1, Ordering::SeqCst);
         if let Some((_, tx)) = self.delayed.lock().unwrap().take_if(|(k, _)| k == name) {
             *self.readback.lock().unwrap() = Some(name.into());
             tx.send(value).unwrap();
@@ -304,6 +364,7 @@ impl Hub for Cut {
         Ok(revision)
     }
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
+        self.document_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(given) = self.given_watch.lock().unwrap().take() {
             return Ok(given);
         }
@@ -334,7 +395,33 @@ impl Hub for Cut {
         }
         Ok(rows)
     }
+    async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
+        self.document_calls.fetch_add(1, Ordering::SeqCst);
+        self.hub.doc_delete(name, revision).await
+    }
+    async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
+        self.document_calls.fetch_add(1, Ordering::SeqCst);
+        if self.denied_watches.lock().unwrap().as_deref() == Some(prefix) {
+            return Err(HubError::Invalid("consumer limit reached".into()));
+        }
+        self.hub.doc_watch_all(prefix).await
+    }
+    async fn doc_hold(&self, prefix: &str) -> Result<Held> {
+        self.document_calls.fetch_add(1, Ordering::SeqCst);
+        self.holds.fetch_add(1, Ordering::SeqCst);
+        let held = self.hub.doc_hold(prefix).await?;
+        if let Some((_, stop)) = self
+            .stop_on_hold
+            .lock()
+            .unwrap()
+            .take_if(|(name, _)| name == prefix)
+        {
+            stop.notify_one();
+        }
+        Ok(held)
+    }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        self.document_calls.fetch_add(1, Ordering::SeqCst);
         if self
             .full_list
             .lock()

@@ -54,6 +54,17 @@ fn a_checkout_of_clean_units_passes() {
 }
 
 #[test]
+fn untracked_release_workflow_is_ignored_until_added() {
+    let repo = repo();
+    let path = ".github/workflows/release.yml";
+    repo.write(path, "concurrency: [");
+    let check = || repo.check("units", &["--rule", "release-workflow"]);
+    assert_output(check(), 0, &[]);
+    repo.git(&["add", "--", path]);
+    assert_output(check(), 3, &["cannot read workflow"]);
+}
+
+#[test]
 fn an_empty_root_is_rejected_even_from_a_subdirectory() {
     let repo = repo();
     repo.write("units/cap/README.md", "a unit without a manifest");
@@ -138,17 +149,142 @@ fn each_finding_names_the_rule_and_the_file_of_a_checkout() {
     drop((stdout, stderr));
 }
 
-/// v2's `every_recipe_here_validates` (`crates/build/tests/recipes.rs`): the recipes of
-/// this repository are read as `file.builder.recipe.v1`, by the copy of `Recipe`. They are
-/// embedded (`build.rs`): a tester has no checkout.
+/// The recipe of the unit `repository` is read as `file.builder.recipe.v1`, by the copy of
+/// `Recipe`; `units` reads those of the units. It is embedded: a tester has no checkout.
 #[test]
-fn every_recipe_here_validates() {
-    let recipes: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/recipes.rs"));
-    for (name, bytes) in recipes {
-        let text = std::str::from_utf8(bytes).unwrap();
-        Recipe::parse(text).unwrap_or_else(|e| panic!("recipes/{name}: {e}"));
+fn the_root_recipe_validates() {
+    Recipe::parse(include_str!("../../../recipe.toml")).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_the_prototypes_or_to_a_directory_of_the_farm_is_refused() {
+    let repo = repo();
+    repo.write("scratch-prototypes/README.md", "prototypes");
+    repo.write("ci/real/run", "true");
+    std::fs::create_dir_all(repo.root().join("docs")).unwrap();
+    let link = |to: &str, at: &str| std::os::unix::fs::symlink(to, repo.root().join(at)).unwrap();
+    link("real/run", "ci/file");
+    link("../ci/real", "docs/directory");
+    // A link out of the tree is not followed: neither the directory nor the file there is read.
+    let outside = Fixture::new();
+    let host = outside.write("host/run", "sh scratch-prototypes/a.sh");
+    link(host.to_str().unwrap(), "ci/host-file");
+    link(host.parent().unwrap().to_str().unwrap(), "ci/host");
+    repo.commit();
+    let check = || repo.check("units", &["--rule", "script"]);
+    assert_output(check(), 0, &[]);
+    link("../scratch-prototypes", "docs/prototypes");
+    link("real", "ci/directory");
+    repo.commit();
+    assert_output(
+        check(),
+        3,
+        &[
+            "ci/directory: script: a link to a directory",
+            "docs/prototypes: script: a link to scratch-prototypes/",
+        ],
+    );
+}
+
+/// Each link here is refused alone: by where it ends, also through other links.
+#[cfg(unix)]
+#[test]
+fn a_link_of_the_farm_is_judged_by_where_it_ends() {
+    for (links, want) in [
+        (&[("ci/root", "..")][..], "ci/root: script: a link to a dir"),
+        (
+            &[(".github/workflows/root", "../..")],
+            ".github/workflows/root: script: a link to a dir",
+        ),
+        (
+            &[
+                ("docs/directory", "../ci/real"),
+                ("ci/chain", "../docs/directory"),
+            ],
+            "ci/chain: script: a link to a dir",
+        ),
+        (
+            &[("docs/ci", "../ci"), ("ci/chain", "../docs/ci/real")],
+            "ci/chain: script: a link to a dir",
+        ),
+        (
+            &[("ci/helper", "../docs/helper")],
+            "ci/helper: script: what the farm runs may not name scratch-prototypes/: docs/helper:2",
+        ),
+        (
+            &[("docs/again", "helper"), ("ci/helper", "../docs/again")],
+            "ci/helper: script: what the farm runs may not name scratch-prototypes/: docs/helper:2",
+        ),
+        (
+            &[
+                ("docs/up", ".."),
+                ("ci/p", "../docs/up/Scratch-Prototypes/a"),
+            ],
+            "ci/p: script: a link to scratch-prototypes/",
+        ),
+    ] {
+        let repo = repo();
+        repo.write("scratch-prototypes/README.md", "prototypes");
+        repo.write("ci/real/run", "true");
+        repo.write("docs/helper", "true\nsh scratch-prototypes/a.sh\n");
+        repo.write(".github/workflows/ci.yml", "");
+        for (at, to) in links {
+            std::os::unix::fs::symlink(to, repo.root().join(at)).unwrap();
+        }
+        repo.commit();
+        let (stdout, stderr) =
+            assert_output(repo.check("units", &["--rule", "script"]), 3, &[want]);
+        assert_eq!(
+            (stdout + &stderr).matches(": script: ").count(),
+            1,
+            "{links:?}"
+        );
     }
-    assert!(recipes.len() >= 3, "{} recipes", recipes.len());
+    // A loop and a link to what is not there run nothing.
+    let repo = repo();
+    repo.write("ci/run", "true");
+    for (at, to) in [("ci/a", "b"), ("ci/b", "a"), ("ci/c", "gone/../run")] {
+        std::os::unix::fs::symlink(to, repo.root().join(at)).unwrap();
+    }
+    repo.commit();
+    assert_output(repo.check("units", &["--rule", "script"]), 0, &[]);
+}
+
+#[test]
+fn the_marker_of_the_prototypes_is_a_tracked_file() {
+    let repo = repo();
+    let marker = "scratch-prototypes/README.md";
+    let check = || repo.check("units", &["--rule", "script"]);
+    let refused = ["scratch-prototypes/README.md: script: document"];
+    repo.write("scratch-prototypes/a.py", "");
+    repo.commit();
+    repo.write(marker, "prototypes");
+    assert_output(check(), 3, &refused);
+    repo.git(&["add", marker]);
+    assert_output(check(), 0, &[]);
+    repo.git(&["rm", "-qf", marker]);
+    repo.write(&format!("{marker}/note.txt"), "");
+    repo.commit();
+    assert_output(check(), 3, &refused);
+}
+
+/// What git tracks decides whether v2's root lock is there, and each lock with it.
+#[test]
+fn a_lock_counts_as_git_tracks_it() {
+    let repo = repo();
+    let at = "units/tree/Cargo.lock";
+    let check = || repo.check("units", &["--rule", "lock-source"]);
+    repo.write(at, &lock().replace("1.0.200", "1.0.201"));
+    repo.commit();
+    std::fs::remove_file(repo.root().join("Cargo.lock")).unwrap();
+    assert_output(check(), 3, &["Cargo.lock: lock-source: tracked by git"]);
+    repo.git(&["rm", "-q", "--cached", "Cargo.lock"]);
+    assert_output(check(), 0, &[]);
+    repo.write("Cargo.lock", &lock());
+    assert_output(check(), 0, &[]);
+    repo.git(&["rm", "-q", "--cached", at]);
+    assert_output(check(), 3, &["units/tree/Cargo.lock: lock-source: missing"]);
 }
 
 #[test]

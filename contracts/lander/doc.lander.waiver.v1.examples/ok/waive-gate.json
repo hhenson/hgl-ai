@@ -1,0 +1,103 @@
+{
+  "request": "ov-20261227-001",
+  "by": "operator",
+  "reason": "the linux builder is away; build 20261227-050000-ab12cd ran by hand on this tree, and its record cannot be read",
+  "thread": "q-1a2b3c4d",
+  "attempt": 1,
+  "item": {
+    "repo": "demo",
+    "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "tip": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "tree": "ffffffffffffffffffffffffffffffffffffffff",
+    "members": [
+      {
+        "pr": 12,
+        "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "visit": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      {
+        "pr": 14,
+        "head": "dddddddddddddddddddddddddddddddddddddddd",
+        "visit": "3333333333333333333333333333333333333333333333333333333333333333"
+      }
+    ],
+    "plan": {
+      "settings": "5555555555555555555555555555555555555555555555555555555555555555",
+      "targets": [
+        {
+          "unit": "repository",
+          "platforms": [
+            "linux-x86_64",
+            "macos-arm64"
+          ],
+          "full": false
+        }
+      ]
+    },
+    "gate": [
+      {
+        "unit": "repository",
+        "platform": "linux-x86_64",
+        "lacks": "build"
+      },
+      {
+        "unit": "repository",
+        "platform": "macos-arm64",
+        "lacks": "tests",
+        "build": "20261222-120000-ab0001"
+      }
+    ]
+  },
+  "members": [
+    {
+      "pr": 12,
+      "merge": "cccccccccccccccccccccccccccccccccccccccc",
+      "review": {
+        "revision": 31,
+        "rule": "ordinary",
+        "path": "one",
+        "stages": [
+          {
+            "stage": "final",
+            "seq": 4051,
+            "seat": {
+              "kind": "worker",
+              "role": "review",
+              "repo": "demo",
+              "issue": 7
+            },
+            "family": "gemini",
+            "model": "gemini-4-carbon",
+            "proof": "bridge",
+            "carry": "exact"
+          }
+        ]
+      }
+    },
+    {
+      "pr": 14,
+      "merge": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "review": {
+        "revision": 31,
+        "rule": "ordinary",
+        "path": "one",
+        "stages": [
+          {
+            "stage": "final",
+            "seq": 4063,
+            "seat": {
+              "kind": "worker",
+              "role": "review",
+              "repo": "demo",
+              "issue": 14
+            },
+            "family": "gemini",
+            "model": "gemini-4-carbon",
+            "proof": "bridge",
+            "carry": "exact"
+          }
+        ]
+      }
+    }
+  ]
+}

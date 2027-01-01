@@ -259,7 +259,7 @@ fn clang() {
 
 #[test]
 fn msvc() {
-    let (p, _) = run(ParserKind::Msvc, "msvc.txt");
+    let (p, log) = run(ParserKind::Msvc, "msvc.txt");
     let e: Vec<_> = p
         .errors
         .iter()
@@ -276,6 +276,13 @@ fn msvc() {
             ),
             (Some("main.obj"), None, None, Some("LNK2019")),
             (None, None, None, Some("LNK1120")),
+            (Some(r"C:\out\a.obj"), None, None, Some("LNK2019")),
+            (
+                Some(r"C:\Program Files (x86)\sdk\a.h"),
+                Some(7),
+                Some(3),
+                Some("C2065")
+            ),
         ]
     );
     assert_eq!(p.errors[0].message, "'widht': undeclared identifier");
@@ -284,7 +291,24 @@ fn msvc() {
         "the project suffix is cut"
     );
     let kinds: Vec<_> = p.warnings.iter().map(|w| w.kind()).collect();
-    assert_eq!(kinds, ["C4101", "C4996", "D9002"]);
+    assert_eq!(kinds, ["C4101", "C4996", "D9002", "C4996", "C4996"]);
+    let evidence = |f: &hgl_ai_tester::parse::Found| at(&log, f.start, f.end);
+    assert_eq!(
+        evidence(&p.errors[3]),
+        r"C:\out\a.obj : error LNK2019: unresolved external symbol f"
+    );
+    assert_eq!(
+        evidence(&p.errors[4]),
+        r"C:\Program Files (x86)\sdk\a.h(7,3): error C2065: undeclared identifier"
+    );
+    for (warning, message) in p.warnings[3..].iter().zip(["use [old]", "use [new]"]) {
+        assert_eq!(warning.message, message);
+        assert_eq!(warning.count, 2);
+        assert_eq!(
+            evidence(warning),
+            format!("a.cpp(3): warning C4996: {message}")
+        );
+    }
 }
 
 #[test]
@@ -1539,6 +1563,88 @@ fn same_named_cases_in_different_xml_suites_keep_both_byte_ranges() {
                 assert_eq!(at(xml.as_bytes(), test.start, test.end), snippet);
             }
         }
+    }
+}
+
+/// pytest prints the arguments of a failed test. The report itself is another file.
+#[test]
+fn printed_objects_in_a_log_are_not_a_broken_report() {
+    let failure = |object: &str| {
+        format!(
+            "=================== FAILURES ===================\n\
+             ____ test_wiring[dmap-session] ____\n\n\
+             run = {object}, in_session = True\n\n\
+             >       assert places == expected\n\
+             E       ValueError: not enough values to unpack (expected 2, got 0)\n\n\
+             FAILED tests/test_wiring.py::test_wiring[dmap-session]\n"
+        )
+    };
+    let read = |log: &str| {
+        parse(
+            ParserKind::Junit,
+            log.as_bytes(),
+            None,
+            &Reports { files: vec![] },
+        )
+    };
+    let passed = r#"<testsuite><testcase name="ok"/></testsuite>"#;
+    let cut = r#"<testsuite><testcase name="ok"/><testcase name="cut">"#;
+    for object in [
+        "<function _distribute_a_graph at 0x000001A36CCEE840>",
+        "<function test.<locals>.<lambda> at 0x7f00>",
+        "<tests.Graph object at 0x7f00>",
+        "<bound method Graph.distribute of <tests.Graph object at 0x7f00>>",
+        "<built-in function len>",
+        "<module 'sys' (built-in)>",
+        "<Perm.R|W: 3>",
+        "<Color.NONE: None>",
+        r#"<Token.QUOTE: "'">"#,
+        "<class 'int'>",
+        "<class 'test.<locals>.Graph'>",
+        "<module 'graphs' from 'tests/graphs.py'>",
+        "<Color.RED: 1>",
+        "<Color.RED: 'red'>",
+    ] {
+        let log = failure(object);
+        let p = read(&log);
+        assert!(!p.incomplete_xml && p.tests.is_empty(), "{log}");
+        let p = read(&format!("{log}{passed}\n"));
+        assert!(!p.incomplete_xml && p.tests.len() == 1, "{log}");
+        // What follows it on the line or below is still read.
+        for broken in [cut, "<testcase name=\"cut\">", "<wrapper>", "</testsuite>"] {
+            for log in [format!("{log}{broken}\n"), format!("{object} {broken}\n")] {
+                assert!(read(&log).incomplete_xml, "{log}");
+            }
+        }
+    }
+    // A tag, a part of a report or a line that ends too early is still not text.
+    for object in [
+        "<wrapper>",
+        "<wrapper open>",
+        "<wrapper size=\"1\">",
+        "<wrapper size=1 at 0x7f00>",
+        "<testcase at 0x7f00>",
+        "<failure 'int'>",
+        "</wrapper at 0x7f00>",
+        "<function f at 0x7f00",
+        "<function <testcase> at 0x7f00>",
+        "<bound method Graph.run of <testcase object at 0x7f00>>",
+        "<bound method Graph.run of <tests.Graph object at 0x7f00>",
+        "<bound method Graph.run of <tests.Graph object at 0xzz>>",
+        "<bound method Graph.run of <class 'testcase'>>",
+        "<bound method Graph.run of <class 'tests.Graph'>",
+        "<bound method Graph.run of <class 'tests.Graph' `>>",
+        "<bound method Graph.run of <tests.Graph.<locals> object at 0x7f00>>",
+        "<built-in function len extra>",
+        "<module 'sys' (built-in) extra>",
+        "<Perm.R||W: 3>",
+        "<Color.NONE: NoneMore>",
+        r#"<Token.QUOTE: "unfinished'>"#,
+        r#"<Token.QUOTE: "'\">"#,
+        "<Token.TICK: '`' `>",
+    ] {
+        let log = failure(object);
+        assert!(read(&log).incomplete_xml, "{log}");
     }
 }
 

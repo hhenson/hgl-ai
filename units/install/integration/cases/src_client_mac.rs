@@ -73,6 +73,8 @@ echo confined
             put(&path, code, 0o600)?;
             let commands = match unit {
                 "cap" | "tree" | "checks" => format!("commands=['{unit}']\n"),
+                "builder" if role == unit => "commands=['build']\n".into(),
+                "tester" if role == unit => "commands=['test']\n".into(),
                 _ => String::new(),
             };
             let platforms = "platforms=['linux-x86_64','linux-arm64','macos-arm64']";
@@ -123,12 +125,17 @@ echo confined
             tables: &str,
             stopped: impl Fn(&Host, &str) -> bool,
         ) -> Result<()> {
-            let s = toml::from_str(&format!(
+            self.home
+                .open()?
+                .stage_on(layout, self.input(tables)?, stopped)
+        }
+
+        fn input(&self, tables: &str) -> Result<Stage> {
+            Ok(toml::from_str(&format!(
                 "host='one'\nmachine='{}'\nuser='{}'\nendpoint='nats://127.0.0.1:0'\n{tables}",
                 identity("uname", "-n")?,
                 identity("id", "-un")?
-            ))?;
-            self.home.open()?.stage_on(layout, s, stopped)
+            ))?)
         }
 
         fn refused(&self, layout: &Layout, tables: &str, why: &str) -> Result<()> {
@@ -168,6 +175,118 @@ echo confined
         }
     }
 
+    /// The Git that the bootstrap provides: the system's, with a record of each call.
+    struct OwnGit {
+        log: PathBuf,
+    }
+
+    impl OwnGit {
+        fn new(f: &Fixture) -> Result<Self> {
+            let dir = f.home.git_tools(crate::client::build_home::FIXTURE_GIT)?;
+            let git = dir.join("git");
+            let script = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\nPATH={SYSTEM_PATH}\nexec git \"$@\"\n"
+            );
+            put(&git, &script, 0o755)?;
+            // The installer does not retry a program that a sibling test's fork still holds
+            // open for writing. Once it ran, none does.
+            assert!(Command::new(&git).arg("--version").run()?.success());
+            let own = Self {
+                log: dir.join("git.log"),
+            };
+            assert_eq!(own.calls("--version")?.len(), 1);
+            Ok(own)
+        }
+
+        /// The calls since the last time that start with `what`.
+        fn calls(&self, what: &str) -> Result<Vec<String>> {
+            let text = if self.log.try_exists()? {
+                fs::read_to_string(&self.log)?
+            } else {
+                String::new()
+            };
+            fs::write(&self.log, "")?;
+            let calls = text.lines().filter(|line| line.starts_with(what));
+            Ok(calls.map(str::to_owned).collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_build_account_checks_both_ssh_submodule_redirects() -> Result<()> {
+        both_ssh_redirects(false).await
+    }
+
+    #[tokio::test]
+    async fn stage_and_doctor_ask_the_git_of_the_bootstrap_for_both_redirects() -> Result<()> {
+        let case = "stage_and_doctor_ask_the_git_of_the_bootstrap_for_both_redirects";
+        if crate::scratch_child(module_path!(), case)? {
+            both_ssh_redirects(true).await?;
+        }
+        Ok(())
+    }
+
+    /// With `provided`, each question about a redirect goes to the bootstrap's Git. Without
+    /// it the system's answers.
+    async fn both_ssh_redirects(provided: bool) -> Result<()> {
+        let f = Fixture::new(BUILD_DIRS)?;
+        let own = provided.then(|| OwnGit::new(&f)).transpose()?;
+        let layout = crate::hub::workers(true)?;
+        let all = (f.tools()? + &f.workers(FOUND, "")?).replace(
+            "https://example.invalid/{repo}",
+            "ssh://git@127.0.0.1:1/mirror/{repo}.git",
+        );
+        let path = f
+            .home
+            .path
+            .join(".config/hgl-v3/submodule-redirects.gitconfig");
+        assert!(!path.exists());
+        let reads = [
+            r"config --includes --show-origin -z --get-regexp ^url\..*\.insteadof$".to_owned(),
+            "config --global --includes --path --get-all include.path".to_owned(),
+        ];
+        let add = format!("config --global --add include.path {}", path.display());
+        f.stage(&layout, &all, false)?;
+        if let Some(own) = &own {
+            assert_eq!(own.calls("config ")?, [&reads[..], &[add]].concat());
+        }
+        let text = fs::read_to_string(&path)?;
+        // Again: it asks the same Git and has nothing to add.
+        f.stage(&layout, &all, false)?;
+        if let Some(own) = &own {
+            assert_eq!(own.calls("config ")?, reads);
+        }
+        assert_eq!(fs::read_to_string(&path)?, text);
+        let spec = "https://github.com/hhenson/hgl_spec.git";
+        let core = "https://github.com/hhenson/hgl_core.git";
+        assert!(text.contains("ssh://git@127.0.0.1:1/mirror/hgl_spec.git"));
+        assert!(text.contains("ssh://git@127.0.0.1:1/mirror/hgl_core.git"));
+        let asked = || -> Result<()> {
+            if let Some(own) = &own {
+                let mut calls = own.calls("ls-remote --get-url ")?;
+                calls.sort();
+                let both = [core, spec].map(|url| format!("ls-remote --get-url -- {url}"));
+                assert_eq!(calls, both);
+            }
+            Ok(())
+        };
+        let host = f.home.open()?;
+        let level = |rows: &[Check], source| {
+            rows.iter()
+                .find(|row| row.name == format!("one submodule {source}"))
+                .map(|row| row.level)
+        };
+        let (rows, _) = crate::doctor::run(&host).await?;
+        assert_eq!(level(&rows, spec), Some(hgl_ai_kit::Level::Ok));
+        assert_eq!(level(&rows, core), Some(hgl_ai_kit::Level::Ok));
+        asked()?;
+
+        fs::write(&path, text.replace(&format!("\tinsteadOf = {core}\n"), ""))?;
+        let (rows, _) = crate::doctor::run(&host).await?;
+        assert_eq!(level(&rows, spec), Some(hgl_ai_kit::Level::Ok));
+        assert_eq!(level(&rows, core), Some(hgl_ai_kit::Level::Fail));
+        asked()
+    }
+
     #[test]
     fn both_workers_are_staged_in_the_bootstrap_home_and_find_their_tools() -> Result<()> {
         let f = Fixture::new(BUILD_DIRS)?;
@@ -175,6 +294,19 @@ echo confined
         let home = &f.home.path;
         let all = f.tools()? + &f.workers(FOUND, "")?;
         f.refused(&crate::hub::workers(false)?, &all, "hgl-ai#2680")?;
+        f.refused(
+            &layout,
+            &all.replace("includes=['hgl-ai#3193']", ""),
+            "hgl-ai#3193",
+        )?;
+        let mut invalid = f.input(&all)?;
+        invalid.endpoint = "wrong://example".into();
+        let err = f
+            .home
+            .open()?
+            .stage_on(&layout, invalid, |_, _| true)
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid hub endpoint"));
         assert!(!home.join("host.toml").exists() && !home.join("services").exists());
         f.stage(&layout, &all, false)?;
         let first = f.state()?;
@@ -195,6 +327,10 @@ echo confined
         );
         for (app, root) in [("builder", "build"), ("tester", "test")] {
             let file = fs::read_to_string(home.join(format!("services/{app}.toml")))?;
+            assert_eq!(
+                digest(file.as_bytes()),
+                crate::client::mac_host::worker_digest(&f.input(&all)?, home, app)?
+            );
             let cfg: toml::Table = toml::from_str(&file)?;
             let at = |table: &str, key: &str| PathBuf::from(cfg[table][key].as_str().unwrap());
             let key = format!("credentials/{app}.one.cred");
@@ -278,12 +414,74 @@ echo confined
         // A bad value is refused and leaves the last one, which a later stage keeps.
         let state = f.state()?;
         f.refused(&layout, "[build_home]\ntools=[]\n", "build_home.tools")?;
+        f.refused(
+            &layout,
+            "[build_home]\nread_seconds=0\n",
+            "build_home.read_seconds",
+        )?;
         f.refused(&layout, "[build_home]\n", "no reviewed programs")?;
         assert_eq!(f.state()?, state);
         assert!(stage(&f.tools()?)?.contains("hgl-absent"));
         // It can be staged alone.
         let said = stage("[build_home]\ntools=['cargo']\n")?;
         assert!(!said.contains("WARNING"), "{said}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_seat_stages_the_build_and_test_commands_without_worker_services() -> Result<()> {
+        let seat = Fixture::new(SEAT_DIRS)?;
+        let layout = crate::hub::workers(true)?;
+        let code = "#!/bin/sh\nprintf '%s\\n' \"$@\"\n";
+        let tables = seat.table("builder", code, "")? + &seat.table("tester", code, "")?;
+        seat.refused(
+            &layout,
+            &format!("{tables}includes=['hgl-ai#3193']\n"),
+            "without service settings or changes",
+        )?;
+        seat.stage(&layout, &tables, false)?;
+
+        let host = seat.home.open()?;
+        let settings = host.settings()?;
+        let groups = settings.command_groups(&host)?;
+        for (group, unit) in [("build", "builder"), ("test", "tester")] {
+            assert_eq!(groups.get(group).map(String::as_str), Some(unit));
+            let command = settings
+                .staged_command(&host, unit)
+                .context("missing CLI")?;
+            for operation in ["status", "log"] {
+                for args in [
+                    vec![group, operation, "example"],
+                    vec!["--json", group, operation, "example"],
+                    vec![group, "--json", operation, "example"],
+                    vec![group, operation, "example", "--json"],
+                    vec![
+                        "--host-file",
+                        "serve",
+                        group,
+                        "--request=-",
+                        operation,
+                        "example",
+                    ],
+                ] {
+                    let out = Command::new(&command).args(&args).output()?;
+                    assert!(out.status.success(), "{args:?}");
+                    assert_eq!(String::from_utf8(out.stdout)?, args.join("\n") + "\n");
+                }
+            }
+            for operation in ["serve", "run", "again", "override", "list"] {
+                assert_eq!(
+                    Command::new(&command)
+                        .args([group, "--json", "--host-file", "status", operation])
+                        .run()?
+                        .code(),
+                    Some(2),
+                    "{group} {operation}"
+                );
+            }
+            assert!(!settings.program.contains_key(unit));
+            assert!(!host.base.join("services/bin").join(unit).exists());
+        }
         Ok(())
     }
 
@@ -306,6 +504,7 @@ echo confined
         let tools = build.tools()?;
         for more in [
             "[limits]\nadaptor_seconds=600\n",
+            "[bridge.tuning]\nquiet_beats=3\n",
             "[worker]\nuser='w'\nfile='/w'\napi='a'\nmain='m'\nwrites=[]\nreads=[]\n",
             "[landing]\npath='/p'\nsha256='0'\n",
             "[skills.a]\npath='/p'\nsha256='0'\n",
@@ -400,6 +599,83 @@ echo confined
     }
 
     #[test]
+    fn the_scheduler_runs_from_either_mac_home_with_the_fleet_key() -> Result<()> {
+        use single_user::tests::{Mac, login};
+        let layout = crate::hub::contracts()?;
+        let code = r#"#!/bin/sh
+set -eu
+[ "$*" = serve ]
+[ "$HGL_AI_HOST_FILE" = "$HOME/services/scheduler.toml" ]
+echo serving
+"#;
+        for dirs in [SEAT_DIRS, SINGLE_DIRS] {
+            let f = Fixture::new(dirs)?;
+            let home = &f.home.path;
+            let key = home.join("credentials/scheduler.cred");
+            let table = f.table("scheduler", code, "")?;
+            let named = f.table("scheduler.one", code, "")?;
+            f.refused(&layout, &named, "role does not match")?;
+            put(&key, &Credential::generate("bridge.one")?.render(), 0o600)?;
+            f.refused(&layout, &table, "wrong credential")?;
+            put(&key, &Credential::generate("scheduler")?.render(), 0o600)?;
+            let queue = home.join("queue-scheduler");
+            if dirs == SEAT_DIRS {
+                put(&queue.join("ready"), "", 0o600)?;
+                f.refused(&layout, &table, "would start it")?;
+                assert!(!home.join("bin/scheduler").exists());
+                fs::remove_file(queue.join("ready"))?;
+            }
+            f.stage(&layout, &table, false)?;
+            let state = f.state()?;
+            f.stage(&layout, &table, false)?;
+            assert_eq!(state, f.state()?);
+            let file = fs::read_to_string(home.join("services/scheduler.toml"))?;
+            let settings: toml::Value = toml::from_str(&file)?;
+            let hub = &settings["scheduler"]["hub"];
+            assert_eq!(hub["credential"].as_str(), key.to_str());
+            assert_eq!(hub["url"].as_str(), Some("nats://127.0.0.1:0"));
+            assert_eq!(f.launch("scheduler", SYSTEM_PATH)?, "serving\n");
+            if dirs == SINGLE_DIRS {
+                let person = home.parent().context("home")?;
+                files::directory(&person.join("Library"), true)?;
+                let mac = Mac::new(person);
+                let host = f.home.open()?;
+                let login = login(&host)?;
+                let s = host.settings()?;
+                login.apply(&mac, &host, &s, None)?;
+                let rows = single_user::rows(&mac, &host, &s);
+                assert!(rows.iter().any(|row| row.name == "scheduler LaunchAgent"
+                    && row.level == hgl_ai_kit::Level::Ok
+                    && row.detail.contains("running")));
+                let plist =
+                    person.join("Library/LaunchAgents/org.hgl-ai.v3.single.scheduler.plist");
+                assert!(fs::read_to_string(&plist)?.contains("/bin/scheduler</string>"));
+                #[cfg(target_os = "macos")]
+                {
+                    // Run the actual property list, including the private log opener.
+                    let out = Command::new("/usr/bin/plutil")
+                        .args(["-convert", "json", "-o", "-"])
+                        .arg(&plist)
+                        .output()?;
+                    ensure!(out.status.success(), "invalid LaunchAgent");
+                    let job: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+                    let args: Vec<String> =
+                        serde_json::from_value(job["ProgramArguments"].clone())?;
+                    ensure!(Command::new(&args[0]).args(&args[1..]).run()?.success());
+                    assert_eq!(
+                        fs::read_to_string(home.join("logs/scheduler.log"))?,
+                        "serving\n"
+                    );
+                }
+                drop(host);
+                login.stop(&mac, &["scheduler"])?;
+                assert!(!plist.exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn one_persons_stack_takes_the_bridge_and_both_workers() -> Result<()> {
         use single_user::tests::{Mac, login};
         let f = Fixture::new(SINGLE_DIRS)?;
@@ -453,7 +729,7 @@ echo confined
         f.stage(&layout, &all, false)?;
         assert_eq!(f.state()?, state);
         assert!(fs::read_to_string(home.join("host.toml"))?.contains("[bridge.hub]"));
-        for app in single_user::SERVICES {
+        for app in single_user::CAP_USERS {
             f.launch(app, SYSTEM_PATH)?;
         }
 
@@ -474,7 +750,7 @@ echo confined
             .partition(|(path, _)| path.starts_with(home.join("logs")));
         assert_eq!(rest, state);
         let empty = |app: &str| logs[&home.join(format!("logs/{app}.log"))].1.is_empty();
-        assert!(logs.len() == 3 && single_user::SERVICES.into_iter().all(empty));
+        assert!(logs.len() == 3 && single_user::CAP_USERS.into_iter().all(empty));
         let state = applied;
         let agents = person.join("Library/LaunchAgents");
         assert_eq!(fs::read_dir(&agents)?.count(), 3);
@@ -494,7 +770,7 @@ echo confined
         // cap holds what all of them run, so none may be there while it is replaced.
         let new = f.table("cap", &format!("{CAP}# new\n"), "replace=true\n")?;
         let replace = || f.stage_by(&layout, &new, |h, app| single_user::stopped(&mac, h, app));
-        for left in single_user::SERVICES {
+        for left in single_user::CAP_USERS {
             let state = f.state()?;
             let e = replace().err().context("one runs")?.to_string();
             assert!(e.contains(left) && e.contains("cap is replaced"), "{e}");
@@ -638,6 +914,16 @@ echo confined
         let f = agent_home()?;
         let layout = crate::hub::workers(true)?;
         let table = agent_table(&f, "deploy-agent.one", AGENT, "")?;
+        f.refused(
+            &layout,
+            &table.replace(&format!("manifests.{}", "a".repeat(40)), "manifests.bad"),
+            "invalid manifest version",
+        )?;
+        f.refused(
+            &layout,
+            &format!("{table}\n[limits]\nprogram_mib=0\n"),
+            "limits.program_mib",
+        )?;
         for role in ["deploy", "deploy-agent", "deploy-agent.two"] {
             let other = table.replace("deploy-agent.one", role);
             f.refused(
@@ -756,11 +1042,91 @@ echo confined
             assert!(next.contains(from));
             f.refused(&layout, &next.replace(from, to), why)?;
         }
+        // Nor does a service come or go: root made no helper and no right for another one.
+        let at = "[program.'deploy-agent.one'.settings.agent.units.";
+        let (head, rest) = next.split_once(&format!("{at}bridge]")).unwrap();
+        let (bridge, rest) = rest.split_once(at).unwrap();
+        let builder = bridge.replace("bridge", "builder");
+        for text in [
+            format!("{head}{at}{rest}"),
+            format!("{head}{at}bridge]{bridge}{at}builder]{builder}{at}{rest}"),
+        ] {
+            f.refused(&layout, &text, "agent.units stays")?;
+        }
         assert_eq!(f.state()?, state);
         let other = next.replace("/fixture/reboot", "/fixture/other");
         f.stage(&layout, &other, false)?;
         let file = fs::read_to_string(home.join("services/deploy.toml"))?;
         assert!(file.contains("/fixture/other"), "{file}");
+        Ok(())
+    }
+
+    // Before root has made a directory, with the services in two homes and no signer here.
+    #[test]
+    fn the_agent_table_of_deploy_setup_passes_the_stage_of_a_mac() -> Result<()> {
+        use crate::client::deploy_setup::{Given, render};
+        let f = agent_home()?;
+        let layout = crate::hub::workers(true)?;
+        let home = &f.home.path;
+        f.stage(
+            &layout,
+            &f.table("bridge.one", "#!/bin/sh\nexit 0\n", "")?,
+            true,
+        )?;
+
+        let beside = |name: &str| home.with_file_name(name);
+        let release = beside("release/units/deploy");
+        fs::create_dir_all(release.join("bin"))?;
+        let platforms = format!("platforms=['{}']", platform());
+        let manifest = format!("name='deploy'\njob='x'\n{platforms}\ncommands=['deploy']\n");
+        put(&release.join("unit.toml"), &manifest, 0o644)?;
+        put(&release.join("bin/hgl-ai-deploy"), AGENT, 0o755)?;
+        let sha = digest(b"x");
+        let part = format!(
+            "[build]\nuser='_build'\nuid={}\nhome='{}'\n[build.programs]\nbuilder='{sha}'\ntester='{sha}'\n",
+            unsafe { libc::geteuid() } + 1,
+            beside("build").display()
+        );
+        put(&beside("build.toml"), &part, 0o644)?;
+        let print = |args: &[&str]| -> Result<String> {
+            let host = f.home.open()?;
+            let machine = identity("uname", "-n")?;
+            render(&host, &host.settings()?, &machine, &Given::read(args)?)
+        };
+        let (root, build) = (beside("release"), beside("build.toml"));
+        let key = nkeys::KeyPair::new_user().public_key();
+        let root = ["--root", root.to_str().unwrap()];
+        let first = [
+            &["--repo", "example", "--key", &key][..],
+            &["--build", build.to_str().unwrap()],
+            &root,
+        ]
+        .concat();
+        let table = print(&first)?;
+        assert!(
+            !units(home)?.exists() && !table.contains("signer"),
+            "{table}"
+        );
+        let stage = |table: &str| {
+            f.home
+                .open()?
+                .stage_on(&layout, toml::from_str(table)?, |_, _| false)
+        };
+        stage(&table)?;
+        f.launch("deploy", SYSTEM_PATH)?;
+        let host = f.home.open()?;
+        let file = fs::read_to_string(home.join("services/deploy.toml"))?;
+        let (_, services) = crate::mac_pairs::places(&host, &toml::from_str(&file)?)?;
+        assert_eq!(services, ["bridge", "builder", "tester"]);
+        host.check_manifests(&host.settings()?)?;
+        drop(host);
+
+        // Again, also once root has its directories.
+        let state = f.state()?;
+        stage(&print(&root)?)?;
+        fs::create_dir_all(units(home)?.join("deploy"))?;
+        stage(&print(&root)?)?;
+        assert_eq!(f.state()?, state);
         Ok(())
     }
 

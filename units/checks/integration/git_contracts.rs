@@ -160,7 +160,8 @@ fn an_unreadable_base_blob_is_no_pass() {
         .join(".git/objects")
         .join(&blob[..2])
         .join(&blob[2..]);
-    std::fs::remove_file(&object).unwrap();
+    // Loose objects may be read-only on Windows. Take it out of the object store.
+    std::fs::rename(&object, repo.root().join(".git/removed-blob")).unwrap();
     assert_output(
         repo.check("contracts", &["--base", "main"]),
         1,
@@ -323,13 +324,36 @@ fn a_kept_caller_prevents_removing_its_unlisted_payload() {
 }
 
 #[test]
+fn a_changed_alias_spelling_uses_the_platforms_traversal_rules() {
+    let repo = Fixture::new();
+    repo.init();
+    let alias = "contracts/demo/alias";
+    let payload = "contracts/demo/payload";
+    write_reference(&repo, "alias");
+    repo.write(alias, r#"{"$ref":"payload"}"#);
+    repo.write(payload, r#"{"type":"string"}"#);
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+    repo.write(alias, r#"{"$ref":"sub/../payload"}"#);
+    run(&repo, 0, &["contracts: pass"]);
+    repo.git(&["rm", "-q", payload]);
+    if cfg!(windows) {
+        run(&repo, 3, &[alias, "version-in-use", payload]);
+    } else {
+        // The new spelling on Unix needs a real subdirectory.
+        run(&repo, 0, &["contracts: pass"]);
+    }
+}
+
+#[test]
 fn an_already_broken_reference_does_not_prevent_removing_an_unused_file() {
     use hgl_ai_kit::testing::schema::Schemas;
     use serde_json::json;
 
     let schema = r#"{"type":"string"}"#;
     for (intermediate_is_directory, payload_text, valid_in_base) in [
-        (false, schema, false),
+        // Windows folds a canceled directory before looking it up.
+        (false, schema, cfg!(windows)),
         (true, schema, true),
         (true, "legacy notes", false),
     ] {
@@ -446,7 +470,6 @@ fn a_kept_symlink_does_not_hide_a_removed_payload() {
 }
 
 /// A caller of the contract file `reference`, with its examples.
-#[cfg(unix)]
 fn write_reference(repo: &Fixture, reference: &str) {
     let caller = "contracts/demo/caller.v1";
     repo.write(
@@ -564,6 +587,100 @@ fn a_symlink_text_that_is_not_utf8_is_no_reference_to_a_removed_file() {
     run(&repo, 0, &["contracts: pass"]);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_non_utf8_name_does_not_mask_a_removed_symlink_payload() {
+    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt, os::unix::fs::symlink};
+
+    for neighbor_is_link in [false, true] {
+        let repo = Fixture::new();
+        repo.init();
+        let caller = "contracts/demo/caller.v1.schema.json";
+        let payload = "contracts/demo/bad-\u{fffd}";
+        write_reference(&repo, "alias");
+        repo.write(payload, r#"{"type":"string"}"#);
+        let demo = repo.root().join("contracts/demo");
+        symlink("bad-\u{fffd}", demo.join("alias")).unwrap();
+        let neighbor = demo.join(OsStr::from_bytes(b"bad-\xff"));
+        if neighbor_is_link {
+            symlink("alias", neighbor).unwrap();
+        } else {
+            fs::write(neighbor, r#"{"type":"string"}"#).unwrap();
+        }
+        repo.commit();
+        repo.git(&["checkout", "-q", "-b", "change"]);
+
+        run(&repo, 0, &["contracts: pass"]);
+        repo.git(&["rm", "-q", payload]);
+        run(&repo, 3, &[caller, "version-in-use", payload]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_dangling_symlink_does_not_make_a_non_utf8_neighbor_required() {
+    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt, os::unix::fs::symlink};
+
+    let repo = Fixture::new();
+    repo.init();
+    write_reference(&repo, "alias");
+    let demo = repo.root().join("contracts/demo");
+    symlink("bad-\u{fffd}", demo.join("alias")).unwrap();
+    let neighbor = demo.join(OsStr::from_bytes(b"bad-\xff"));
+    fs::write(&neighbor, r#"{"type":"string"}"#).unwrap();
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+
+    fs::remove_file(neighbor).unwrap();
+    run(&repo, 0, &["contracts: pass"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_contract_schema_with_a_non_utf8_name_is_reported() {
+    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
+
+    let repo = repo();
+    let schema = OsStr::from_bytes(b"contracts/demo/bad-\xff.schema.json");
+    fs::write(repo.root().join(schema), "{").unwrap();
+    repo.stage();
+    assert_output(
+        repo.check("contracts", &[]),
+        3,
+        &["not-json", r"contracts/demo/bad-\xff.schema.json"],
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_non_utf8_example_cannot_be_removed_from_a_retained_contract() {
+    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
+
+    let repo = Fixture::new();
+    repo.init();
+    repo.write(&format!("{ID}.schema.json"), &schema(""));
+    repo.write(
+        &format!("{ID}.examples/ok/bad-\u{fffd}.json"),
+        r#"{"id":"a"}"#,
+    );
+    repo.write(&format!("{ID}.examples/bad/one.json"), "{}");
+    let dir = repo.root().join(format!("{ID}.examples/ok"));
+    let raw_example = dir.join(OsStr::from_bytes(b"bad-\xff.json"));
+    fs::write(&raw_example, r#"{"id":"a"}"#).unwrap();
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+
+    fs::remove_file(raw_example).unwrap();
+    run(
+        &repo,
+        3,
+        &[
+            "example-changed",
+            &format!(r"{ID}.examples/ok/bad-\xff.json"),
+        ],
+    );
+}
+
 /// A link out of the contracts is not followed, and a cycle of links ends.
 #[cfg(unix)]
 #[test]
@@ -582,22 +699,18 @@ fn a_symlink_that_leads_to_no_contract_file_is_no_reference_to_a_removed_one() {
     }
 }
 
-#[cfg(unix)]
-#[test]
-fn an_unrelated_symlink_does_not_hide_a_state_alias() {
+fn state_alias(reference: &str, setup: impl FnOnce(&Fixture)) -> (Fixture, &'static str) {
     let repo = Fixture::new();
     repo.init();
     repo.write(
         "contracts/demo/state",
         r#"{"type":"object","description":"Level: the task's."}"#,
     );
-    repo.write("contracts/demo/plain", "{}");
-    std::os::unix::fs::symlink("plain", repo.root().join("contracts/demo/link")).unwrap();
+    setup(&repo);
     repo.commit();
     repo.git(&["checkout", "-q", "-b", "change"]);
-
     let event = "contracts/demo/evt.demo.snapshot.v1.schema.json";
-    repo.write(event, r#"{"$ref":"state"}"#);
+    repo.write(event, &serde_json::json!({"$ref": reference}).to_string());
     repo.write(
         "contracts/demo/evt.demo.snapshot.v1.examples/ok/one.json",
         "{}",
@@ -607,6 +720,35 @@ fn an_unrelated_symlink_does_not_hide_a_state_alias() {
         "1",
     );
     run(&repo, 3, &[event, "must declare"]);
+    (repo, event)
+}
+
+#[cfg(windows)]
+#[test]
+fn a_canceled_junction_does_not_hide_a_state_alias() {
+    let (repo, event) = state_alias("sub/../state", |_| {});
+    // Leave the index unchanged. Only the canceled component differs on disk.
+    repo.write("contracts/demo/store/handoff.v1.schema.json", "{}");
+    let junction = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J", "sub", "store"])
+        .current_dir(repo.root().join("contracts/demo"))
+        .output()
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+    let check = || repo.check("contracts", &["--base", "main"]);
+    assert_output(check(), 3, &[event, "must declare"]);
+    // A surviving junction must still be refused before even a known state name.
+    repo.write(event, r#"{"$ref":"sub/handoff.v1.schema.json"}"#);
+    assert_output(check(), 0, &["contracts: pass"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unrelated_symlink_does_not_hide_a_state_alias() {
+    let (repo, event) = state_alias("state", |repo| {
+        repo.write("contracts/demo/plain", "{}");
+        std::os::unix::fs::symlink("plain", repo.root().join("contracts/demo/link")).unwrap();
+    });
     repo.write(
         event,
         r#"{"$ref":"state","description":"Level: the task's."}"#,

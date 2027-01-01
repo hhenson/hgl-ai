@@ -30,12 +30,17 @@ async fn reusing(p: &Player, built: &Value) -> Value {
 
 /// A role's build of tests for the packed `tested`, with the builder's record of it.
 async fn carrier(p: &Player, tested: &Value) -> Value {
+    carrier_of(p, tested, &["unit"]).await
+}
+
+/// The same for the tests `steps`.
+async fn carrier_of(p: &Player, tested: &Value, steps: &[&str]) -> Value {
     let mut built = fixture(p, "evt.builder.built.v2", "custom-final-review-x.json");
     built["env"]["about"]["repo"] = tested["body"]["repo"].clone();
     let b = &mut built["body"];
     b["id"] = CARRIER.into();
     b["for"] = tested["body"]["id"].clone();
-    b["test"] = json!({"steps":["unit"],"times":1});
+    b["test"] = json!({"steps":steps,"times":1});
     for k in ["repo", "platform", "arch", "steps", "unit"] {
         b[k] = tested["body"][k].clone();
     }
@@ -188,6 +193,83 @@ async fn a_replaced_build_under_test_gives_its_asker_no_result() {
         service.stop().await.unwrap();
         w.shutdown().await;
         server.abort();
+    }
+}
+
+/// hgl-ai#7431: the coordinator reads the cause, and the author the reason in full. The
+/// recipe tells what is wrong, so nothing else is fetched, of the build under test neither.
+#[tokio::test]
+async fn a_wrong_test_name_ends_the_run_as_an_invalid_request_that_names_it() {
+    // The record has room for the first two reasons, and the log has the third.
+    for (count, steps, fits) in [(200, 1, true), (761, 16_000, true), (4_000, 16_000, false)] {
+        let names: Vec<_> = (0..count).map(|n| format!("{n:x>40}")).collect();
+        let known: Vec<_> = (0..steps).map(|n| format!("{n:0>40}")).collect();
+        let rows: Vec<_> = known
+            .iter()
+            .map(|n| format!("{{name='{n}',run='x'}}"))
+            .collect();
+        let recipe = format!("repo='demo'\nunit='builder'\nstep=[{}]\n", rows.join(","));
+        let own = format!("{CARRIER}:artifacts/pack/tests.toml");
+        let mut asked = vec![known[0].as_str()];
+        asked.extend(names.iter().map(String::as_str));
+        let e = Examples::new();
+        let manifest = UnitToml::load(&e.manifest()).unwrap();
+        let mut p = Player::new(&e.roots()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (tested, server) = pack_with(&p, BTreeMap::from([(own, recipe.into_bytes())])).await;
+        let built = carrier_of(&p, &tested, &asked).await;
+        let (w, mut service) = start(&p, &e, dir.path()).await;
+        deliver(&mut p, &mut service, "evt.builder.built.v2", &built).await;
+        w.drained().await;
+        check_no_result(&p, "asking again with the same names cannot succeed");
+        let ended = events(&p, "evt.tester.not_run");
+        assert_eq!(ended[0].body["not_run_cause"], "invalid-request");
+        let want = format!(
+            "asking again with the same names cannot succeed: no step {}; steps on {} {}: {}",
+            names.join(", "),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            known.join(", ")
+        );
+        let reason = ended[0].body["reason"].as_str().unwrap();
+        if fits {
+            assert!(reason == want, "{count} of {steps}");
+        } else {
+            let id = ended[0].body["id"].as_str().unwrap();
+            let (h, name) = (p.connect("tester"), format!("doc.tester.run.{id}"));
+            let record = h.doc_get(&name).await.unwrap().unwrap().value;
+            let (told, whole) = reason.split_once("…; the whole reason has ").unwrap();
+            assert!(want.starts_with(told), "{count} of {steps}");
+            let (bytes, command) = whole.split_once(" bytes, read 65536 at a time: ").unwrap();
+            assert_eq!(
+                command,
+                format!("`hgl-ai test log {id} --bytes 0-65536`, then 65536-131072 and so on")
+            );
+            let bytes: usize = bytes.parse().unwrap();
+            let mut log = Vec::new();
+            while log.len() < bytes {
+                let range = format!("{}-{}", log.len(), log.len() + 65536);
+                let part = w.lane.log(&record, &json!({"bytes":range})).unwrap();
+                assert!(!part.is_empty());
+                log.extend(part);
+            }
+            let lines: Vec<_> = want.split("; ").flat_map(|s| s.split(": ")).collect();
+            let lines: Vec<_> = lines.iter().flat_map(|s| s.split(", ")).collect();
+            let log = String::from_utf8(log).unwrap();
+            let got = log.lines().map(|line| line.trim_end_matches(':'));
+            assert!(got.eq(lines), "{count} of {steps}");
+        }
+        let fetched = events(&p, "req.builder.artifact");
+        assert!(!fetched.is_empty());
+        for fetched in fetched {
+            assert_eq!(fetched.body["id"], CARRIER);
+            assert_eq!(fetched.body["step"], "artifacts/pack/tests.toml");
+        }
+        service.stop().await.unwrap();
+        w.shutdown().await;
+        server.abort();
+        let errors = p.check_published(&manifest);
+        assert!(errors.is_empty(), "{errors:?}");
     }
 }
 
@@ -446,10 +528,10 @@ async fn a_pass_that_fresh_replaces_as_it_is_told_gives_no_verdict() {
     let (w, mut service) = start_gated(&p, &e, dir.path(), &[&gate]).await;
     deliver_build(&mut p, &mut service, &built).await;
     gate.reached(w.drained()).await;
-    // The build is read as the pass is saved, and again before the verdict.
-    let read = hold_run(&p, &built);
+    // The build is read again between the saved pass and its verdict.
+    let read = hold_read_after(&p, &built, |r| r["id"] == GATE_RUN && r["status"] == "pass");
     gate.open();
-    read.reached().await;
+    let read = read.await;
     fresh(&mut p, &mut service).await;
     read.open();
     gate.open();

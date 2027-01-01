@@ -134,21 +134,28 @@ async fn an_attempt_states_every_place_that_the_judgement_read() -> Result<()> {
 /// How the first push fails.
 #[derive(Clone, Copy, Debug)]
 enum First {
-    HubChanged,
+    HubChanged(&'static str),
     HungUp,
     FactsChanged,
 }
 
 #[tokio::test]
 async fn a_refused_attempt_is_counted_by_its_reason_and_a_new_one_lands() -> Result<()> {
-    for first in [First::HubChanged, First::HungUp, First::FactsChanged] {
+    for first in [
+        First::HubChanged("hgl-refused"),
+        First::HubChanged("hgl-refused-v2"),
+        First::HungUp,
+        First::FactsChanged,
+    ] {
         let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
         fleet.publish(&fleet.facts().await?).await?;
         let hooks = fleet.rig.primary.path().join("hooks");
-        let hub_changed = "hgl-refused {\"nonce\":\"NONCE\",\"reason\":\"the hub changed\",\
+        let hub_changed = "{\"nonce\":\"NONCE\",\"reason\":\"the hub changed\",\
             \"hub\":{\"stream\":\"EVT\",\"subject\":\"evt.builder.built\",\"after\":9,\"found\":11}}\n";
         match first {
-            First::HubChanged => std::fs::write(hooks.join("refuse"), hub_changed)?,
+            First::HubChanged(prefix) => {
+                std::fs::write(hooks.join("refuse"), format!("{prefix} {hub_changed}"))?;
+            }
             First::HungUp => std::fs::write(hooks.join("hang-up"), "")?,
             First::FactsChanged => {}
         }
@@ -172,7 +179,7 @@ async fn a_refused_attempt_is_counted_by_its_reason_and_a_new_one_lands() -> Res
         assert_eq!(counted[1], "landed");
         let shown = health(&fleet, "attempts").await?.to_string();
         match first {
-            First::HubChanged => {
+            First::HubChanged(_) => {
                 assert_eq!(counted[0]["hub"]["subject"], "evt.builder.built");
                 assert!(shown.contains("1 refused by the hub (evt.builder.built 1)"));
             }
@@ -262,7 +269,7 @@ fn reviewed_again(facts: &[Message]) -> Message {
 }
 
 #[tokio::test]
-async fn a_review_counts_only_after_the_lander_saw_the_visit() -> Result<()> {
+async fn without_a_known_push_a_review_counts_only_after_the_first_observation() -> Result<()> {
     // The push is seen before the review, also where the first save fails.
     for fails in [false, true] {
         let (fleet, hub, idle) = unseen().await?;
@@ -282,14 +289,191 @@ async fn a_review_counts_only_after_the_lander_saw_the_visit() -> Result<()> {
         past_errors(&fleet, &hub, &idle, &lander, landed).await;
         running.stop().await?;
     }
-    // The review was there first, so no one can say which visit it saw.
+    // A cutoff can come from the lander's first observation, with no
+    // intervening push. A refusal alone does not prove the branch moved.
     let (fleet, hub, idle) = unseen().await?;
     let facts = fleet.facts().await?;
     fleet.publish(&facts).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
     fleet.ask("coordinator", fleet.landing()).await?;
     past_errors(&fleet, &hub, &idle, &lander, lacks_review).await;
+    let visits = fleet.hub("lander").doc_get(VISITS).await?.unwrap();
+    let visit = &visits.value["seen"]["34"];
+    assert_eq!(visit["first"], true);
+    let after = visit["after"].as_u64().unwrap();
+    let receipt = super::stated(&hub, "evt.roles.receipt").pop().unwrap();
+    assert!(receipt.place.seq <= after);
+    let status = super::stated(&hub, STATUS).pop().unwrap();
+    let reason = format!(
+        "which counts after EVT {after} (first receiver observation, no push bound to this visit)"
+    );
+    assert!(row(&status, 2).1.contains(&reason), "{status:?}");
     fleet.publish(&[reviewed_again(&facts)]).await?;
+    past_errors(&fleet, &hub, &idle, &lander, landed).await;
+    running.stop().await?;
+    Ok(())
+}
+
+/// Tell of the fixture head's push with the complete comparison.
+fn tell_push(facts: &mut [Message]) {
+    let push = facts
+        .iter_mut()
+        .find(|m| m.body["kind"] == "pull-request-opened")
+        .unwrap();
+    push.body["kind"] = json!("pull-request-synchronized");
+    push.body["push"] = json!(71);
+}
+
+fn say_move(fleet: &Fleet) -> Result<()> {
+    let moved = fleet
+        .clock
+        .now()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    std::fs::write(fleet.rig.primary.path().join("hooks/source-moved"), moved)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_first_observation_credits_the_review_with_a_move_time() -> Result<()> {
+    // The incident's forge event bodies are unavailable, so replay both histories.
+    for (known_push, timed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (fleet, hub, idle) = unseen().await?;
+        let rules = fleet.hub("rules");
+        let saved = rules.doc_get("doc.rules.rules").await?.unwrap();
+        let mut policy = saved.value;
+        policy["review"] = json!({"rule":[{"id":"first-landing","path":[{"id":"one","stage":[{
+            "id":"review", "main":"any", "proof":["bridge"],
+            "reviewer":{"model":["gpt-6.3-astra","gpt-6.2-sol","gemini-4-neon"]},
+            "seat_not_in":["contributors"], "writer_family_counts":true, "after_findings":true
+        }]}]}]});
+        rules
+            .doc_update("doc.rules.rules", policy, saved.revision)
+            .await?;
+        let mut facts = fleet.facts().await?;
+        if known_push {
+            tell_push(&mut facts);
+        }
+        let ws = &fleet.rig.primary;
+        if timed {
+            say_move(&fleet)?;
+        }
+        fleet.clock.advance(seconds(2));
+        fleet.publish(&facts).await?;
+        let receipt = super::stated(&hub, "evt.roles.receipt").pop().unwrap();
+        let mut ask = Message::decode(
+            include_bytes!(
+                "../../../../contracts/lander/req.lander.land.v1.examples/ok/coordinator-task.json"
+            ),
+            Place::new("REQ", 1),
+        )
+        .map_err(|error| anyhow::anyhow!("decode coordinator landing request: {error}"))?;
+        ask.env.about.as_mut().unwrap().head = Some(fleet.rig.staged.head.clone());
+        let own = fleet.hub("lander");
+        let mut journal = Journal::acquire(own.clone(), "demo", "setup", TTL).await?;
+        journal.enqueue(&ask, fleet.clock.now()).await?;
+        journal.release().await?;
+        assert!(own.doc_get(VISITS).await?.is_none());
+
+        let base = &fleet.rig.staged.main;
+        let who = CommitIdentity {
+            name: "test".into(),
+            email: "test@example.invalid".into(),
+        };
+        let main = ws
+            .commit_tree(
+                &ws.tree_of(base).await?,
+                &[base],
+                "main advanced",
+                &who,
+                Time::UNIX_EPOCH,
+            )
+            .await?;
+        ws.run_checked(&["update-ref", MAIN, &main], None, None)
+            .await?;
+        let mut unrelated = Message::decode(
+            include_bytes!("../../../../contracts/bridge/evt.bridge.seat.v1.examples/ok/idle.json"),
+            Place::new("EVT", 1),
+        )
+        .map_err(|error| anyhow::anyhow!("decode idle bridge event: {error}"))?;
+        unrelated.body["seat"]["issue"] = json!(99);
+        fleet.publish(&[unrelated]).await?;
+        let tail = own.events_tail().await?.seq;
+        assert!(receipt.place.seq < tail);
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        if timed {
+            past_errors(&fleet, &hub, &idle, &lander, landed).await;
+            assert_eq!(attempts(ws)[0]["land"]["base"], main);
+            running.stop().await?;
+            continue;
+        }
+        past_errors(&fleet, &hub, &idle, &lander, lacks_review).await;
+        let visits = own.doc_get(VISITS).await?.unwrap();
+        let observed = visits.value["seen"]["34"]["after"].as_u64().unwrap();
+        assert!(observed >= tail);
+        let status = super::stated(&hub, STATUS).pop().unwrap();
+        let declined = format!("seq {}", receipt.place.seq);
+        let cutoff = format!("which counts after EVT {observed} (first receiver observation");
+        for text in [row(&status, 2).1, status.body["summary"].as_str().unwrap()] {
+            assert!(text.contains(&declined) && text.contains(&cutoff), "{text}");
+        }
+        assert_eq!(status.body["main"], main);
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_first_observation_of_an_unannounced_return_needs_a_new_review() -> Result<()> {
+    let (fleet, hub, idle) = unseen().await?;
+    let mut facts = fleet.facts().await?;
+    tell_push(&mut facts);
+    let settings = fleet.dir.path().join("landing.toml");
+    let rows = std::fs::read_to_string(&settings)?;
+    std::fs::write(
+        &settings,
+        rows.replace("tier3_paths=[]", "tier3_paths=[]\nowner_bar=true"),
+    )?;
+    let mut old = crate::independence::architect_signoff(&fleet.rig.staged, facts.last().unwrap());
+    old.env.seat = None;
+    old.env.seat_parts = Some(serde_json::from_value(old.body["reviewer"].clone())?);
+    let mut fresh = old.clone();
+    fresh.env.id = "fresh-signoff".into();
+    fresh.body["evidence"] = json!("Signed after the return.");
+    facts.push(old);
+    fleet.clock.advance(seconds(2));
+    fleet.publish(&facts).await?;
+    let receipt = super::stated(&hub, "evt.roles.receipt").pop().unwrap();
+    // The source leaves and returns without either move being published.
+    let next = commit(&fleet.rig.primary, &[&fleet.rig.visit], "visit-3").await?;
+    for (name, to) in [
+        (SOURCE, &next),
+        (SOURCE, &fleet.rig.staged.head),
+        (VISIT, &next),
+    ] {
+        fleet
+            .rig
+            .primary
+            .run_checked(&["update-ref", name, to], None, None)
+            .await?;
+    }
+    say_move(&fleet)?;
+    fleet.clock.advance(seconds(2));
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    past_errors(&fleet, &hub, &idle, &lander, lacks_review).await;
+    let saved = hub
+        .writes()
+        .into_iter()
+        .find(|w| w.name == VISITS && w.value["seen"]["34"]["first"] == true)
+        .unwrap();
+    let visit = &saved.value["seen"]["34"];
+    assert_eq!(visit["visit"], visit_of(&next, 34));
+    assert!(receipt.place.seq <= visit["after"].as_u64().unwrap());
+    let status = super::stated(&hub, STATUS).pop().unwrap();
+    assert!(row(&status, 2).1.contains("receiver branch move"));
+    assert_eq!(row(&status, 3).0, "missing");
+    assert!(row(&status, 3).1.contains("receiver branch move"));
+    fleet.publish(&[reviewed_again(&facts), fresh]).await?;
     past_errors(&fleet, &hub, &idle, &lander, landed).await;
     running.stop().await?;
     Ok(())
@@ -298,7 +482,8 @@ async fn a_review_counts_only_after_the_lander_saw_the_visit() -> Result<()> {
 #[tokio::test]
 async fn a_branch_that_left_and_came_back_unannounced_needs_a_new_review() -> Result<()> {
     let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
-    let facts = fleet.facts().await?;
+    let mut facts = fleet.facts().await?;
+    tell_push(&mut facts);
     fleet.publish(&facts).await?;
     let example: Value = serde_json::from_str(include_str!(
         "../../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"
@@ -320,6 +505,7 @@ async fn a_branch_that_left_and_came_back_unannounced_needs_a_new_review() -> Re
     past_errors(&fleet, &hub, &idle, &lander, lacks_review).await;
     // The status says why the review and the build do not count.
     let last = super::stated(&hub, STATUS).pop().unwrap();
+    assert!(row(&last, 2).1.contains("(receiver observation)"));
     for (item, what) in [(2, " seq "), (5, id.as_str())] {
         let (status, record) = row(&last, item);
         assert_eq!(status, "missing");

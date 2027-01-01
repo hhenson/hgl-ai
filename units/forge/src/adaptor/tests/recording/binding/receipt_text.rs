@@ -1,4 +1,4 @@
-//! The text of a review's receipt on its pull request (#3767).
+//! Review receipts, contract reads and withheld sign-offs on a pull request.
 use super::*;
 use hgl_ai_kit::Clock;
 use tokio::task::JoinHandle;
@@ -239,7 +239,7 @@ async fn a_failure_is_told_and_tried_again_and_a_lost_answer_writes_no_second_on
         assert_eq!(rig.hear(&example("evt-1", 5)).await, Handled::Done);
         let trouble = rig.trouble();
         assert!(
-            trouble.contains("demo#40 lacks a review receipt"),
+            trouble.contains("demo#40 has a comment waiting"),
             "{trouble}"
         );
         // By the retry, or by a start.
@@ -335,4 +335,312 @@ async fn the_first_start_leaves_out_what_was_there_and_a_later_one_finds_what_it
     rig.restart().await;
     assert_eq!(rig.comments().len(), 1);
     assert_eq!(rig.trouble(), QUIET);
+}
+
+pub(super) fn designer_read(kind: &str, id: &str, at: u64, said: &str) -> Message {
+    let mut m = example(id, at);
+    m.env.kind = kind.into();
+    m.env.v = if kind == receipts::BLOCKED { 1 } else { 2 };
+    m.env.role = Some("designer".into());
+    let about = m.env.about.as_mut().unwrap();
+    about.head = Some(HEAD.into());
+    about.step = Some("read-contract".into());
+    m.body = json!({"text": said});
+    m
+}
+
+#[tokio::test(start_paused = true)]
+async fn designer_reads_are_masked_and_posted_once_with_the_head_and_place() {
+    let mut rig = Rig::new().await;
+    let said = format!(
+        "First edit: token=abc123.\nSecond edit:\n````\n{}\nThird edit: closes #7.",
+        "details ".repeat(150)
+    );
+    for (kind, outcome, seq) in [
+        (receipts::BLOCKED, "blocked", 5),
+        (receipts::DONE, "passed", 6),
+    ] {
+        let m = designer_read(kind, outcome, seq, &said);
+        // Forgejo keeps the comment, but the worker loses the POST answer.
+        rig.forge(|f| f.write_answers = vec![None]);
+        assert_eq!(rig.hear(&m).await, Handled::Done);
+        assert!(rig.trouble().contains("demo#40 has a comment waiting"));
+        rig.restart().await;
+        assert_eq!(rig.hear(&m).await, Handled::Done);
+        assert_eq!(rig.trouble(), QUIET);
+        let comments = rig.comments();
+        let text = comments.last().unwrap();
+        assert!(text.starts_with(&format!(
+            "Designer contract read: **{outcome}** for head {HEAD} at EVT {seq}.\n\n`````text\n"
+        )));
+        assert!(text.contains("First edit: [redacted]"));
+        assert!(!text.contains("abc123"));
+        assert!(text.contains("Second edit:"));
+        assert!(text.contains("Third edit: closes #7."));
+        assert_eq!(
+            receipts::outside_block(text),
+            format!("`````\n\n{}", marker(outcome))
+        );
+    }
+    assert_eq!(rig.comments().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_withheld_sign_off_survives_a_lost_answer_and_replay_in_full() {
+    let mut rig = Rig::new().await;
+    let said = format!(
+        "First edit.\n{}\ntoken=abc123\n````\ncloses #7\n{}\n{}\nLast edit.",
+        "é".repeat(59_982),
+        "patch line with spaces ".repeat(20),
+        "字".repeat(60_000)
+    );
+    let mut m = designer_read(receipts::BLOCKED, "objection", 17, &said);
+    m.env.role = Some("architect".into());
+    let about = m.env.about.as_mut().unwrap();
+    about.issue = None;
+    about.step = None;
+    rig.forge(|f| f.write_answers = vec![None]);
+    assert_eq!(rig.hear(&m).await, Handled::Done);
+    assert!(rig.trouble().contains("demo#40 has a comment waiting"));
+    rig.restart().await;
+    assert_eq!(rig.hear(&m).await, Handled::Done);
+    assert_eq!(rig.trouble(), QUIET);
+    let comments = rig.comments();
+    assert_eq!(comments.len(), 3);
+    let mut full = String::new();
+    for (index, text) in comments.iter().enumerate() {
+        let number = index + 1;
+        assert!(text.starts_with(&format!(
+            "Architect sign-off: **withheld** for head {HEAD} at EVT 17, part {number} of 3.\n\n"
+        )));
+        let (_, block) = text.split_once("text\n").unwrap();
+        let outside = receipts::outside_block(text);
+        assert!(outside.contains("<!-- forge-receipt-"));
+        assert!(!outside.contains("#7"));
+        full.push_str(
+            block
+                .strip_suffix(outside)
+                .unwrap()
+                .strip_suffix('\n')
+                .unwrap(),
+        );
+        let edited = format!("{text}\n\ncloses #8");
+        assert!(receipts::outside_block(&edited).ends_with("closes #8"));
+    }
+    assert_eq!(full, said.replace("token=abc123", "[redacted]"));
+    assert_eq!(rig.forge(|f| f.written.len()), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_bridges_own_objection_naming_a_pr_and_head_is_posted() {
+    let rig = Rig::new().await;
+    let mut valid = designer_read(receipts::BLOCKED, "objection", 5, "Change this.");
+    valid.env.role = Some("architect".into());
+    let mut refused = valid.clone();
+    refused.body["commit_refused"] = json!({"turn":"turn","at":[]});
+    let mut passed = valid.clone();
+    passed.env.kind = receipts::DONE.into();
+    passed.env.v = 2;
+    let mut foreign = valid.clone();
+    foreign.env.sender = "coordinator".into();
+    let mut no_pr = valid.clone();
+    no_pr.env.about.as_mut().unwrap().pr = None;
+    let mut no_head = valid.clone();
+    no_head.env.about.as_mut().unwrap().head = None;
+    for m in [refused, passed, foreign, no_pr, no_head] {
+        assert_eq!(rig.hear(&m).await, Handled::Done);
+    }
+    assert!(rig.comments().is_empty());
+    assert_eq!(rig.hear(&valid).await, Handled::Done);
+    assert_eq!(rig.comments().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_bridges_designer_contract_read_for_a_ready_repository_is_posted() {
+    let rig = Rig::new().await;
+    for kind in [receipts::BLOCKED, receipts::DONE] {
+        let valid = designer_read(kind, "read", 5, "Here is the read.");
+        let mut other_role = valid.clone();
+        other_role.env.role = Some("impl".into());
+        let mut other_sender = valid.clone();
+        other_sender.env.sender = "coordinator".into();
+        let mut other_step = valid.clone();
+        other_step.env.about.as_mut().unwrap().step = Some("review".into());
+        let mut no_pr = valid.clone();
+        no_pr.env.about.as_mut().unwrap().pr = None;
+        let mut no_head = valid.clone();
+        no_head.env.about.as_mut().unwrap().head = None;
+        let mut other_repo = valid;
+        other_repo.env.about.as_mut().unwrap().repo = Some("other".into());
+        for m in [
+            other_role,
+            other_sender,
+            other_step,
+            no_pr,
+            no_head,
+            other_repo,
+        ] {
+            assert_eq!(rig.hear(&m).await, Handled::Done);
+        }
+    }
+    assert!(rig.comments().is_empty());
+}
+
+pub(super) fn read_draft(m: Message) -> Draft {
+    Draft::new(m.env.kind, m.body)
+        .v(m.env.v)
+        .id(m.env.id)
+        .about(m.env.about.unwrap())
+        .from_parts(
+            hgl_ai_kit::Seat::Topic {
+                name: "designer".into(),
+                repo: "demo".into(),
+                issue: 12,
+            },
+            "designer",
+        )
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_start_recovers_both_kinds_of_retained_designer_read() {
+    let mut rig = Rig::new().await;
+    rig.bus
+        .rights(&json!({"unit":"bridge","identity":"bridge","per_host":true}));
+    rig.bus.grant("bridge", "evt.roles.>");
+    let bridge = rig.bus.connect("bridge.host-a");
+    let mut reads = [
+        designer_read(receipts::BLOCKED, "before-blocked", 0, "Earlier edits."),
+        designer_read(receipts::DONE, "before-passed", 0, "Earlier approval."),
+    ];
+    for read in &mut reads {
+        read.place = bridge
+            .publish(read_draft(read.clone()))
+            .await
+            .unwrap()
+            .place;
+    }
+
+    rig.restart().await;
+    let comments = rig.comments();
+    assert_eq!(comments.len(), 2);
+    for read in &reads {
+        let text = comments
+            .iter()
+            .find(|text| text.ends_with(&marker(&read.env.id)))
+            .unwrap();
+        assert!(text.contains(&format!("at EVT {}.", read.place.seq)));
+        assert!(text.contains(read.body["text"].as_str().unwrap()));
+    }
+
+    for read in &reads {
+        assert_eq!(rig.hear(read).await, Handled::Done);
+    }
+    rig.restart().await;
+    assert_eq!(rig.comments(), comments);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_upgrade_recovers_an_objection_behind_the_saved_designer_position() {
+    const DESIGNER: &str = "doc.forge.contract-read-blocked";
+    const ARCHITECT: &str = "doc.forge.architect-objection";
+    let mut rig = Rig::new().await;
+    rig.bus
+        .rights(&json!({"unit":"bridge","identity":"bridge","per_host":true}));
+    rig.bus.grant("bridge", "evt.roles.>");
+    let bridge = rig.bus.connect("bridge.host-a");
+    rig.restart().await;
+    // Before the upgrade only the designer had a saved position.
+    let hub = &rig.ingress.hub;
+    let saved = hub.doc_get(ARCHITECT).await.unwrap().unwrap();
+    hub.doc_delete(ARCHITECT, saved.revision).await.unwrap();
+    let draft = Draft::new(receipts::BLOCKED, json!({"text": "Earlier objection."}))
+        .id("earlier")
+        .about(example("earlier", 0).env.about.unwrap())
+        .from_seat("arch", "architect");
+    let earlier = bridge.publish(draft).await.unwrap().place;
+    let mut read = designer_read(receipts::BLOCKED, "later", 0, "Later edits.");
+    read.place = bridge
+        .publish(read_draft(read.clone()))
+        .await
+        .unwrap()
+        .place;
+    assert!(earlier.seq < read.place.seq);
+    assert_eq!(rig.hear(&read).await, Handled::Done);
+    assert_eq!(
+        hub.doc_get(DESIGNER).await.unwrap().unwrap().value["seq"],
+        read.place.seq
+    );
+    assert_eq!(rig.comments().len(), 1);
+
+    rig.restart().await;
+    let comments = rig.comments();
+    assert_eq!(comments.len(), 2);
+    assert!(comments[1].contains(&format!("at EVT {}, part 1 of 1.", earlier.seq)));
+    assert!(comments[1].contains("Earlier objection."));
+    rig.restart().await;
+    assert_eq!(rig.comments(), comments);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_receipt_does_not_skip_a_designer_read_on_restart() {
+    let mut rig = Rig::new().await;
+    rig.bus
+        .rights(&json!({"unit":"bridge","identity":"bridge","per_host":true}));
+    rig.bus.grant("bridge", "evt.roles.>");
+    let bridge = rig.bus.connect("bridge.host-a");
+    rig.restart().await;
+    // The consumer only gives the later receipt. Restart reads the missed block.
+    let m = designer_read(receipts::BLOCKED, "missed-read", 2, "Later edits.");
+    let read = bridge.publish(read_draft(m)).await.unwrap().place;
+    let receipt = bridge.publish(draft("later-receipt")).await.unwrap().place;
+    rig.hear(&example("later-receipt", receipt.seq)).await;
+    assert_eq!(rig.comments().len(), 1);
+    rig.restart().await;
+    let comments = rig.comments();
+    assert_eq!(comments.len(), 2);
+    assert!(comments[1].contains(&format!("at EVT {}.", read.seq)));
+    assert!(comments[1].ends_with(&marker("missed-read")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn replay_of_a_cut_contract_scan_renews_the_page_once_before_advancing() {
+    const CURSOR: &str = "doc.forge.contract-read-done";
+    const PAGE: &str = "doc.forge.owed.v2.receipt";
+    let (bus, _) = MemoryHub::scripted();
+    bus.rights(&json!({"unit":"bridge","identity":"bridge","per_host":true}));
+    bus.grant("bridge", "evt.roles.>");
+    let bridge = bus.connect("bridge.host-a");
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let mut read = designer_read(receipts::DONE, "read", 0, "Earlier approval.");
+    for n in 0..64 {
+        read.env.id = format!("read-{n}");
+        bridge.publish(read_draft(read.clone())).await.unwrap();
+    }
+
+    // Stop after saving all the comments, just before committing the position.
+    bus.cut(CURSOR, 0);
+    assert!(receipts::load(&start(&bus, &state)).await.is_err());
+    let hub = bus.connect(ROLE);
+    assert!(hub.doc_get(CURSOR).await.unwrap().is_none());
+    let old = hub.doc_get(PAGE).await.unwrap().unwrap();
+    let tokens = old.value["entries"].as_object().unwrap();
+    assert_eq!(tokens.len(), 64);
+    let before = bus.writes().len();
+
+    receipts::load(&start(&bus, &state)).await.unwrap();
+    let saved = hub.doc_get(PAGE).await.unwrap().unwrap();
+    let cursor = hub.doc_get(CURSOR).await.unwrap().unwrap();
+    assert!(saved.revision < cursor.revision);
+    for (key, token) in tokens {
+        let renewed = &saved.value["entries"][key.as_str()];
+        assert!(renewed.is_string() && renewed != token, "{key}");
+    }
+    let bytes: usize = bus
+        .writes()
+        .iter()
+        .skip(before)
+        .filter(|write| write.name.starts_with("doc.forge.owed."))
+        .map(|write| serde_json::to_vec(&write.value).unwrap().len())
+        .sum();
+    assert_eq!(bytes, serde_json::to_vec(&saved.value).unwrap().len());
 }

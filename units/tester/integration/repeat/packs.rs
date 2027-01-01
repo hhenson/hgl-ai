@@ -176,7 +176,7 @@ async fn an_invalid_or_incomplete_pack_never_passes() {
         ("fail", EXAMPLE, None, false),
         ("fail", CONTRACTS, None, false),
         // The builder lists the file and does not have it.
-        ("artifact unavailable", CONTRACTS, None, true),
+        ("unavailable: artifact gone", CONTRACTS, None, true),
         ("unusable packed tests.toml", TESTS, None, false),
         (
             "test recipe belongs to another unit",

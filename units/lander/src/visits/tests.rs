@@ -14,6 +14,29 @@ async fn event(hub: &MemoryHub, pr: u64, kind: &str) -> Result<Message> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_later_visit_keeps_the_saved_move_and_legacy_floor() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    let moved = Time::from_timestamp(10, 0).unwrap();
+    let earlier = Time::from_timestamp(9, 0).unwrap();
+    event(&hub, 12, "pull-request-opened").await?;
+    visits.note_head(12, "legacy", 0, "a", None).await?;
+    let made = visits.evt().await?.created;
+    assert_eq!(visits.move_bound(12, made), None);
+
+    visits.note_head(12, "timed", 0, "b", Some(moved)).await?;
+    let mut visits = Visits::load(lander, "demo").await?;
+    visits
+        .note_head(12, "return", 0, "a", Some(earlier))
+        .await?;
+    assert_eq!(visits.move_bound(12, made), Some((moved, 1)));
+    visits.note_head(12, "return", 0, "a", None).await?;
+    assert_eq!(visits.move_bound(12, made), None);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_visit_keeps_its_first_place_and_a_return_gets_a_new_one() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
@@ -310,16 +333,28 @@ async fn a_refusal_does_not_hide_that_visits_were_lost() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
     event(&hub, 12, "pull-request-opened").await?;
+    event(&hub, 13, "pull-request-opened").await?;
     lander
         .doc_create("doc.lander.visits.demo", json!({"seen":1}))
         .await?;
-    let mut visits = Visits::load(lander, "demo").await?;
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
     let evt = visits.evt().await?;
     visits.refuse(12, 1, &evt).await?;
-    visits.sure(Some((evt.created, 1))).await?;
+    visits.missing_fork(13, 2, &evt);
+    visits.sure(Some((evt.created, evt.last))).await?;
+    let mut visits = Visits::load(lander, "demo").await?;
     assert!(visits.unsure.is_none());
+    assert!(visits.refused(12, 1, &evt));
+    assert!(!visits.refused(13, 2, &evt));
+    assert!(!visits.knows(13, 2, &evt));
+    // Another miss after the rebuild must not erase the lost visit.
+    visits.missing_fork(13, 2, &evt);
     visits.note(12, "a", 2).await?;
-    assert_eq!(visits.began(12), Some(2));
+    assert_eq!(visits.began(12), Some(evt.last + 1));
+    let later = event(&hub, 12, "pull-request-edited").await?;
+    let after = visits.note(13, "returned", 2).await?;
+    assert_eq!(after, later.place.seq);
+    assert_eq!(visits.began(13), Some(after + 1));
     Ok(())
 }
 
@@ -347,4 +382,54 @@ fn an_edit_that_can_have_moved_the_base_tells_of_it_anew() {
     }
     assert_eq!(told("pull-request-closed", unsaid.clone()), Some(None));
     assert_eq!(told("pull-request-labelled", unsaid), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn receiver_only_returns_cut_the_review_history_across_restart() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    visits.note_head(12, "first", 0, "a", None).await?;
+    event(&hub, 12, "pull-request-labelled").await?;
+    visits.note_head(12, "elsewhere", 0, "x", None).await?;
+    visits.note_head(12, "back", 0, "a", None).await?;
+    let mut visits = Visits::load(lander, "demo").await?;
+    visits.note_head(12, "follow", 1, "b", None).await?;
+    assert_eq!(
+        visits.trail(12),
+        &[("a".to_owned(), 1), ("b".to_owned(), 1)]
+    );
+    visits.note_head(12, "returned", 1, "b", None).await?;
+    assert_eq!(visits.trail(12), &[("b".to_owned(), 1)]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn saved_visits_keep_only_the_suffix_that_fits() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    for i in 0..=MAX_TRAIL {
+        event(&hub, 12, "pull-request-synchronized").await?;
+        visits
+            .note_head(12, &i.to_string(), 0, &format!("{i:040x}"), None)
+            .await?;
+    }
+    let visits = Visits::load(lander, "demo").await?;
+    let trail = visits.trail(12);
+    assert_eq!(trail.len(), MAX_TRAIL);
+    assert_eq!(trail[0].1, 2);
+    assert_eq!(trail.last().unwrap().1, MAX_TRAIL as u64 + 1);
+
+    let mut seen = visits.seen.clone();
+    seen.insert(13, seen[&12].clone());
+    let mut required = seen.clone();
+    for row in required.values_mut() {
+        row.trail.clear();
+    }
+    let minimum = json!({"seen": required});
+    let limit = minimum.to_string().len();
+    assert_eq!(visits.document(&mut seen, limit), minimum);
+    assert_eq!(seen, required);
+    Ok(())
 }

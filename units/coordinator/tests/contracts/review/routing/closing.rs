@@ -11,7 +11,7 @@ fn landed(seq: u64, issue: Option<u64>, pr: Option<u64>) -> Message {
     m
 }
 
-fn issue(seq: u64, kind: &str) -> Message {
+pub(super) fn issue(seq: u64, kind: &str) -> Message {
     let mut m = event("forge/evt.forge.issue.v1.examples/ok/labelled", seq);
     m.env.about.as_mut().unwrap().repo = Some("demo".into());
     m.body = json!({"kind":kind,"number":12});
@@ -264,6 +264,7 @@ async fn the_operator_ends_a_task_whose_merge_has_no_record_once() {
         let closed = decisions(&p, "closed");
         assert_eq!(closed.len(), 1, "{cut:?}");
         assert_eq!(closed[0].body["state"], "applied");
+        assert!(closed[0].body.get("trigger_evt_created").is_none());
         assert_eq!(closed[0].body["override"], json!({"request":"ov-1"}));
 
         // The lander records it after all: that corrects the end, and no seat
@@ -271,6 +272,8 @@ async fn the_operator_ends_a_task_whose_merge_has_no_record_once() {
         play(&ctx, &landed(25, Some(12), Some(40))).await;
         let landed = decisions(&p, "landed");
         assert_eq!(landed.len(), 1, "{cut:?}");
+        let evt = ctx.hub.stream_state("evt.forge.pr").await.unwrap();
+        assert_eq!(landed[0].body["trigger_evt_created"], json!(evt.created));
         assert_eq!(landed[0].body["supersedes"], closed[0].env.id);
         assert_eq!(landed[0].body["rule"], "task-end");
         assert_eq!(told(&p, "note.closed"), sorted(&own()), "{cut:?}");
@@ -290,18 +293,19 @@ async fn the_operators_end_supersedes_only_decisions_on_record() {
     let first = service().handle(&ctx, &shut).await;
     assert!(matches!(first, Handled::Stuck(_)), "{first:?}");
     assert_eq!(one(&ctx).await.trigger, 21);
-    let place = |id: &str| {
-        let mut said = all(&p, "evt.coordinator.decision").into_iter();
-        said.find(|m| m.env.id == id).map(|m| m.place.seq)
+    let owed = |p: &Player| {
+        let mut said = all(p, "evt.coordinator.decision").into_iter();
+        said.find(|m| m.env.id.starts_with("inputs-21-"))
     };
-    assert_eq!(place("inputs-21"), None);
+    assert!(owed(&p).is_none());
 
     crate::step::set_aside(close_by_word(&ctx, "ov-1").await);
     assert!(ended(&ctx).await);
     let said = all(&p, "evt.coordinator.decision");
-    let end = said.iter().find(|m| m.body["supersedes"] == "inputs-21");
+    let owed = owed(&p).expect("the review decision is on record");
+    let end = said.iter().find(|m| m.body["supersedes"] == owed.env.id);
     let end = end.expect("the end replaces the review decision");
-    let owed = place("inputs-21").expect("the review decision is on record");
+    let owed = owed.place.seq;
     assert!(owed < end.place.seq);
     // The event given again adds nothing.
     play(&ctx, &shut).await;
@@ -793,6 +797,8 @@ async fn refused_clear(paused: bool, retry: Retry) {
         }
     }
 
+    // A rules revision makes the refused choice eligible again.
+    capacity(&p, 2).await;
     let room = event("rules/evt.rules.changed.v1.examples/ok/set", 26);
     play(&ctx, &room).await;
     assert_eq!(binds(), 3);
@@ -1025,4 +1031,44 @@ async fn an_ended_task_settles_its_open_bind_once_the_document_can_be_read() {
     let end = &pool.unwrap().value["row"]["closing"]["end"];
     assert!(end["binds"].as_array().is_none_or(Vec::is_empty), "{end}");
     assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+}
+
+#[tokio::test]
+async fn interrupted_reopen_does_not_repeat_completed_unrelated_ranges() {
+    use super::altered::{Altered, counted};
+    let (p, _, ctx, _) = setup_route(19, true, false).await;
+    play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+    play(&ctx, &issue(21, "issue-closed")).await;
+    assert!(ended(&ctx).await);
+    let opened = issue(30, "issue-opened");
+    let range = hgl_ai_coordinator::Tuning::default().history_reads as u64;
+    let mut other = issue(0, "issue-opened");
+    other.body["number"] = json!(99);
+    other.env.about.as_mut().unwrap().issue = Some(99);
+    for n in 0..(30 + 3 * range) {
+        other.env.id = format!("other-{n}");
+        if n % 2 == 0 {
+            let mut skipped = event("rules/evt.rules.changed.v1.examples/ok/set", 0);
+            skipped.env.id = other.env.id.clone();
+            inject(&p, &mut skipped);
+        } else {
+            inject(&p, &mut other);
+        }
+    }
+    let mut cut = ctx.clone();
+    cut.hub = Arc::new(Altered {
+        interrupt_after: Some(other.place.seq - 1),
+        ..Altered::new(&ctx)
+    });
+    let result = service().handle(&cut, &opened).await;
+    assert!(matches!(result, Handled::Stuck(_)), "{result:?}");
+    let (restart, calls) = counted(&ctx);
+    play(&restart, &opened).await;
+    assert!(!ended(&ctx).await);
+    let calls = calls.lock().unwrap();
+    let reads = calls
+        .iter()
+        .filter(|c| c.starts_with("event_next evt.forge.issue,"))
+        .count();
+    assert!(reads <= range as usize + 1, "{reads} reads after restart");
 }

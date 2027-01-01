@@ -1,0 +1,68 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261226T051100Z-host-a-controller-1-1",
+    "seat": {
+      "kind": "control",
+      "name": "controller"
+    },
+    "role": "controller",
+    "binding": {
+      "runtime": "claude",
+      "family": "claude",
+      "model": "claude-opus-5-5",
+      "host": "host-a",
+      "account": "claude-a"
+    },
+    "target": {
+      "kind": "inbox"
+    },
+    "notes": []
+  },
+  "control": {
+    "out": [
+      {
+        "warning": {
+          "id": "soft-limit-3b6f0c2d9e8a7f1b4c5d6e7f",
+          "kind": "evt.roles.limit",
+          "body": {
+            "turn": "20261226T051100Z-host-a-controller-1-1"
+          }
+        },
+        "silent": {
+          "id": "silent-20261226T051100Z-host-a-controller-1-1-1",
+          "kind": "evt.roles.silent",
+          "body": {
+            "turn": "20261226T051100Z-host-a-controller-1-1",
+            "host": "host-a",
+            "seat": {
+              "kind": "control",
+              "name": "controller"
+            },
+            "alert": 1,
+            "silent_minutes": 15,
+            "processes": [
+              {
+                "name": "git",
+                "pid": 4215,
+                "ppid": 4200,
+                "start": 987654321,
+                "killable": true
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "in": []
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": []
+  }
+}

@@ -62,18 +62,24 @@ pub(super) fn lock(seat: &Seat) -> Result<String> {
 }
 
 /// A seat's document that cannot be read: the contract or this bridge's own reader
-/// refuses it. It holds that seat alone, and only the operator's way rewrites it.
+/// refuses it. It holds that seat alone, and only the operator's way rewrites it. One
+/// whose turn has another message under its id on the hub holds its seat the same way.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Unread {
     pub name: String,
     /// None where the hub's value is no JSON, which the way does not take.
     at: Option<Revision>,
     why: &'static str,
+    /// The turn that the hub has another message of.
+    turn: Option<String>,
 }
 
 impl std::fmt::Display for Unread {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", document(&self.name))?;
+        if let Some(turn) = &self.turn {
+            return write!(f, " keeps the turn {turn}: {}", self.why);
+        }
         if let Some(at) = self.at {
             write!(f, " at revision {}", at.0)?;
         }
@@ -97,12 +103,32 @@ impl Unread {
             name: name_of(document).to_owned(),
             at: None,
             why: "it is no JSON",
+            turn: None,
         };
         unread.into()
     }
 
+    /// The hub's message under the id `turn` is not the start of that turn of `seat`.
+    pub fn conflict(seat: &Value, turn: &str) -> Result<anyhow::Error> {
+        let unread = Self {
+            name: key(&serde_json::from_value(seat.clone())?)?,
+            at: None,
+            why: "the message that the hub has under its id is not its start",
+            turn: Some(turn.to_owned()),
+        };
+        Ok(unread.into())
+    }
+
+    /// Whether it is of a turn, and not of the document ([`Self::conflict`]).
+    pub fn conflicts(&self) -> bool {
+        self.turn.is_some()
+    }
+
     /// The command that rewrites the document, on `host`.
     fn way(&self, host: &str) -> String {
+        if let Some(turn) = &self.turn {
+            return format!("no way ends the turn {turn} while the hub has that message");
+        }
         let Some(at) = self.at else {
             return format!("no way takes {}, as it is no JSON", document(&self.name));
         };
@@ -143,7 +169,14 @@ pub(super) fn check(bus: &Bus, name: &str, at: Option<Revision>, value: &Value) 
         return Ok(());
     };
     let name = name.to_owned();
-    Err(Unread { name, at, why }.into())
+    let turn = None;
+    Err(Unread {
+        name,
+        at,
+        why,
+        turn,
+    }
+    .into())
 }
 
 /// Read the live document of a worker or a topic into its record. One that is not

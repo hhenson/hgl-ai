@@ -48,7 +48,11 @@ case "$1" in
     fi
     [ ! -f "$login/refuse" ] || exit 1
     [ ! -f "$login/no-write" ] || exit 0
-    echo '{"tokens":{"account_id":"acct-fixture-0001","access_token":"fixture"}}' > "$CODEX_HOME/auth.json"
+    if [ -f "$login/next-auth.json" ]; then
+      cat "$login/next-auth.json" > "$CODEX_HOME/auth.json"
+    else
+      echo '{"tokens":{"account_id":"acct-fixture-0001","access_token":"fixture"}}' > "$CODEX_HOME/auth.json"
+    fi
     exit 0 ;;
   app-server)
     # hgl-ai#3687: nor may the limits call. The CLI refuses --ignore-user-config here.
@@ -60,6 +64,10 @@ case "$1" in
     echo '{"id":1,"result":{}}'
     ask initialized
     ask account/rateLimits/read
+    if [ -f "$CODEX_HOME/app-server-refresh.json" ]; then
+      cat "$CODEX_HOME/app-server-refresh.json" > "$CODEX_HOME/auth.json"
+      rm -f "$CODEX_HOME/app-server-refresh.json"
+    fi
     echo '{"method":"remoteControl/status/changed","params":{}}'
     if [ -f "$CODEX_HOME/limits.json" ]; then
       echo '{"id":2,"result":'"$(cat "$CODEX_HOME/limits.json")"'}'
@@ -71,7 +79,7 @@ case "$1" in
   exec) shift ;;
   *) exit 2 ;;
 esac
-[ -L "$CODEX_HOME/auth.json" ]
+[ -f "$CODEX_HOME/auth.json" ] && [ ! -L "$CODEX_HOME/auth.json" ]
 grep -q acct-fixture-0001 "$CODEX_HOME/auth.json"
 resume=no
 if [ "$1" = resume ]; then resume=yes; shift; fi
@@ -98,6 +106,40 @@ shift
 [ "$1" = --skip-git-repo-check ]
 shift
 prompt=$(cat)
+if [ "$prompt" = confidential-project ]; then
+  echo '{"type":"error","message":"invalid input: confidential-project"}'
+  echo "Error: invalid input '$prompt'" >&2
+  exit 1
+fi
+if [ "$prompt" = multiline-error ]; then
+  echo '{"type":"error","message":"model unavailable"}'
+  echo 'failed to start turn' >&2
+  echo 'Caused by:' >&2
+  echo 'network error' >&2
+  echo 'connection refused' >&2
+  echo 'cleanup complete' >&2
+  exit 1
+fi
+if [ "$prompt" = dns-error ]; then
+  echo 'Error: could not resolve host: private.example' >&2
+  exit 1
+fi
+if [ "$prompt" = "You've hit your usage limit. Try again in 31415 seconds." ]; then
+  echo "{\"type\":\"error\",\"message\":\"$prompt\"}"
+  exit 1
+fi
+if [ "$prompt" = 'Input exceeds the maximum length of 654321 characters.' ]; then
+  echo 'user' >&2
+  echo "$prompt" >&2
+  exit 1
+fi
+if [ "$prompt" = early-error ]; then
+  echo 'user' >&2
+  echo "$prompt" >&2
+  cat "$CODEX_HOME/auth.json" >&2
+  echo 'Error: turn/start failed: input rejected' >&2
+  exit 1
+fi
 day=$CODEX_HOME/sessions/2026/11/27
 if [ "$resume" = yes ]; then
   id=$1
@@ -123,17 +165,34 @@ if [ "$prompt" = hang ]; then
   echo $$ > "$CODEX_HOME/run.pid"
   mkfifo "$CODEX_HOME/block"
 fi
+if [ "$prompt" = wait-renew ]; then
+  exec 3< "$CODEX_HOME/auth.json"
+fi
 echo '{"type":"thread.started","thread_id":"'"$id"'"}'
 echo '{"type":"turn.started"}'
 case "$prompt" in
   swap-captures)
     mv "$CODEX_HOME/captures" "$CODEX_HOME/old-captures"
     ln -s "$(pwd -P)" "$CODEX_HOME/captures" ;;
+  wait-renew)
+    read -r _ < "$CODEX_HOME/continue"
+    cat <&3 > "$CODEX_HOME/auth-before"
+    exec 3<&-
+    [ -f "$CODEX_HOME/auth.json" ] && [ ! -L "$CODEX_HOME/auth.json" ]
+    cat "$CODEX_HOME/auth.json" > "$CODEX_HOME/auth-after" ;;
   hang) exec cat "$CODEX_HOME/block" ;;
-  quota) echo '{"type":"turn.failed","error":{"message":"You hit your usage limit."}}'; exit 1 ;;
+  quota) echo "{\"type\":\"turn.failed\",\"error\":{\"message\":\"You've hit your usage limit. Try again in 2 days.\"}}"; exit 1 ;;
   refuse) echo '{"type":"turn.failed","error":{"message":"model unavailable"}}'; exit 1 ;;
-  flagged)
+  policy) echo '{"type":"turn.failed","error":{"message":"Request blocked by policy."}}'; exit 1 ;;
+  policy-usage) echo '{"type":"turn.failed","error":{"message":"Request blocked by policy. This does not count toward your usage limit."}}'; exit 1 ;;
+  policy-rate) echo '{"type":"turn.failed","error":{"message":"Request blocked by policy, not by a rate limit."}}'; exit 1 ;;
+  network-after-answer)
     echo '{"type":"item.completed","item":{"type":"agent_message","text":"some work"}}'
+    echo 'Error: connection reset by peer' >&2
+    exit 1 ;;
+  flagged|.)
+    echo '{"type":"item.completed","item":{"type":"agent_message","text":"some work"}}'
+    if [ "$prompt" = . ]; then rm "$CODEX_HOME/auth.json"; fi
     echo '{"type":"turn.failed","error":{"message":"This content was flagged for possible cybersecurity risk."}}'
     exit 1 ;;
   crash) exit 139 ;;

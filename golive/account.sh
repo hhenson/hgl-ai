@@ -135,7 +135,15 @@ version() (
     fi
     printf '%s\n' "$said" | grep -E '^[[:alnum:] ,._+()/-]*[0-9]+\.[0-9]+[[:alnum:] ,._+()/-]*$' | tail -1 | grep .
 )
-signed() { grep -qxF "[bridge.logins.$login]" "$host" 2>/dev/null; }
+# A login has a file of its own (hgl-ai#5693). It goes before a table that the
+# host file has from earlier, also where it says that the login is removed.
+registered_runtime() {
+    from=$base/bridge/logins/$login.toml at='[login]'
+    if [ ! -e "$from" ] && [ ! -L "$from" ]; then from=$host at="[bridge.logins.$login]"; fi
+    [ -f "$from" ] || return 0
+    awk -v at="$at" '/^\[/ { on=($0==at) } on && /^runtime = "[a-z0-9_-]+"$/ { split($0, part, "\""); print part[2] }' "$from"
+}
+signed() { [ -n "$(registered_runtime)" ]; }
 # Only these public fields cross hosts. A hub usage record can change
 # reporters between sign-in and preview, even before the first preview.
 seat_reading() {
@@ -150,37 +158,25 @@ program() {
     printf "\n[program.\"%s\"]\npath = '%s'\nsha256 = '%s'\nmanifest = '%s'\nreplace = true\n" \
         "$1" "$set_/bin/$2" "$(sha "$set_/bin/$2")" "$set_/manifests/$2/unit.toml"
 }
-# The installer has no unregister command. Keep the staged programs and the
-# sign-in. Drop just this registration from the two installer-generated maps.
+# Asked before anything changes: could unregister take this login away?
+can_unregister() {
+    [ "$(registered_runtime)" = "$kind" ] || no "$login is not of $kind"
+    "$RELEASE/bin/install" install --help </dev/null 2>/dev/null | grep -q '^install login .*--remove' ||
+        no "the staged installer cannot remove a login (hgl-ai#5693): roll first"
+}
+# The installer takes the registration away in either form. The staged programs
+# and the vendor's sign-in stay.
 unregister() (
     signed || no "no registered $login"
-    if [ "$base" = "$HOME" ]; then idle; fi
-    journal=$base/.host-generation
-    old=$(mktemp -d "$here/away-$login.XXXXXX")
-    trap 'rm -rf "$old"' EXIT
-    cp "$host" "$journal" "$old/"
-
-    before=$(sha "$old/host.toml")
-    grep -qxF "$before" "$old/.host-generation" || no "host generation drift"
-    awk -v login="$login" -v kind="$kind" '
-        /^\[/ {
-            skip=($0=="[bridge.logins." login "]" || $0=="[install.logins." login "]")
-            if (skip) tables++
-        }
-        skip && $0=="runtime = \"" kind "\"" { runtimes++ }
-        !skip { print }
-        END { if (tables!=2 || runtimes!=2) exit 1 }
-    ' "$old/host.toml" >"$old/next" || no "unexpected login tables"
-    after=$(sha "$old/next")
-    cmp -s "$host" "$old/host.toml" && cmp -s "$journal" "$old/.host-generation" || no "host changed. Retry"
-    # Same two-generation rename protocol as install::client::Host::save.
-    printf '%s\n%s' "$before" "$after" >"$old/intent"
-    trap - EXIT
-    mv "$old/intent" "$journal"
-    mv "$old/next" "$host"
-    printf %s "$after" >"$old/final"
-    mv "$old/final" "$journal"
-    echo "unregistered $login. Backup in $old. Programs, service and vendor sign-in retained"
+    if [ "$base" = "$HOME" ]; then
+        idle
+        [ -f "$here/set" ] || no "nothing staged"
+        RELEASE=$(cat "$here/set")
+    fi
+    can_unregister
+    "$RELEASE/bin/install" install login "$login" --remove || no "the installer did not remove $login, see above"
+    ! signed || no "$login is still registered"
+    echo "unregistered $login. Programs, service and vendor sign-in retained"
 )
 
 if [ "$platform" != Darwin ]; then
@@ -454,6 +450,7 @@ if [ "$platform" != Darwin ]; then
             snapshot
             removable
             if $local_seat; then
+                if signed; then can_unregister; fi
                 prior=$(held) || no "holds unavailable"
                 hold
                 # If a concurrent edit blocks removal, undo our own hold.
@@ -488,7 +485,9 @@ export COPYFILE_DISABLE=1
 shared='cap tree checks install'
 required=$(catalog | awk '$10=="yes" {print "seat-" $1}')
 extras=$(catalog | awk '$10=="no" {print "seat-" $1}')
-own="bridge roles cli $required"
+# A seat gets their log commands alone: no service, no credential.
+clients='builder tester'
+own="bridge roles cli $clients $required"
 sums() { (cd "$1" && shasum -a 256 -c SHA256SUMS >/dev/null 2>&1) || no "bad checksums in $1"; }
 seat_set() {
     sums "$1"
@@ -525,6 +524,15 @@ build|pack)
     mkdir -p "$seat/bin"
     rm -f "$seat/SHA256SUMS"
     for u in $own; do
+        # A build host's set can have the clients already.
+        case " $clients " in *" $u "*)
+            if [ -e "$set_/bin/$u" ]; then
+                sealed "$set_" "bin/$u"
+                install -m 700 "$set_/bin/$u" "$seat/bin/$u"
+                echo "took $u of the set"
+                continue
+            fi ;;
+        esac
         v=$(sed -n "s/^$u //p" "$set_/VERSIONS")
         [ -n "$v" ] || no "VERSIONS has no $u"
         # Take the artifact of this build only. Two units can call their binary hgl-ai.
@@ -588,7 +596,7 @@ need_set() {
 table() {
     printf "host = '%s'\nmachine = '%s'\nuser = '%s'\nendpoint = '%s'\n" "$HOST" "$(uname -n)" "$(id -un)" "$ENDPOINT"
     printf "\n[tree]\nclone_url = '%s'\n%s\n" "$CLONE_URL" "${BRANCH_PREFIX:+branch_prefix = '$BRANCH_PREFIX'}"
-    for u in cap tree checks cli roles $required; do program "$u" "$u"; done
+    for u in cap tree checks cli $clients roles $required; do program "$u" "$u"; done
     for u in $extras; do
         [ ! -x "$set_/bin/$u" ] || program "$u" "$u"
     done
@@ -624,6 +632,12 @@ stop() {
     end=$(($(date +%s) + STOP_SECONDS))
     while running=$(pids) || no "cannot check processes"; [ -n "$running" ] || [ "$(job_state)" != "not running" ]; do
         [ "$(date +%s)" -lt "$end" ] || no "job still $(job_state). Repeat stop to wait again"
+        # launchd can miss that the queue directory is empty, and starts the job again and
+        # again: a change in it makes launchd look.
+        if [ -z "$running" ]; then
+            (: >"${ready%/*}/look") 2>/dev/null || true
+            rm -f "${ready%/*}/look"
+        fi
         sleep "$RETRY_SECONDS"
     done
     rm -f "$here/stopping"
@@ -700,7 +714,12 @@ add)
         mv "$cli.new" "$cli"
         touch "$marker"
     fi
-    [ "$(command -v "$kind")" = "$cli" ] || no "$cli is missing or shadowed on the bridge PATH"
+    # Another copy may be in Homebrew's folder, which is searched for Git: links in the first folder win over it.
+    mkdir -p "$bin/v3/bin"
+    for f in "$cli" "$bin/$kind"-*; do
+        if [ -f "$f" ]; then ln -sfn "$f" "$bin/v3/bin/${f##*/}"; fi
+    done
+    [ "$(command -v "$kind")" -ef "$cli" ] || no "$cli is missing or shadowed on the bridge PATH"
     said=$(version "$cli" "$kind") || no "cannot verify $cli"
     echo "$cli: $said"
     table >"$here/table.toml"

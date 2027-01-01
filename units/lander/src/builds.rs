@@ -1,14 +1,18 @@
 //! The exact gate pass and the work behind both statements.
+pub(crate) mod kept;
 mod repository;
 mod targets;
+mod train;
 use crate::evidence::Target;
 use crate::git::full_head;
 use crate::schema::accepts;
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Hub, Message, Revision, hub};
 pub use repository::Change;
+pub(crate) use repository::changes_recipe;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+pub(crate) use train::one_build;
 
 const BUILD: &str = "doc.builder.build";
 const RUN: &str = "doc.tester.run";
@@ -31,6 +35,10 @@ pub struct DispatchPass {
     pub build: u64,
     pub verdict: u64,
     pub records: BTreeMap<String, Revision>,
+    /// Of a unit train: the build that each event behind the tests names.
+    pub(crate) triggers: BTreeMap<String, String>,
+    /// The build was compiled ahead and its tests were admitted later.
+    pub(crate) kept: bool,
 }
 
 fn string(v: &Value) -> &str {
@@ -115,6 +123,12 @@ fn complete(kind: &str, d: &Value) -> bool {
         && d.get("for").is_none()
         && d.get("tests").is_none_or(|tests| tests["failed"] == 0)
         && d["recipe_rev"].as_u64().is_some_and(|n| n > 0)
+        // Check each statement and producer, even if reuse dropped the marker.
+        && ["steps", "test_plan"]
+            .iter()
+            .filter_map(|key| d[*key].as_array())
+            .flatten()
+            .all(|row| row.get("left_for").is_none())
         && d["steps"].as_array().is_some_and(|rows| {
             (rows.iter().any(|r| r["status"] == "pass")
                 || (planned && repository::may_be_empty(kind, d)))
@@ -145,19 +159,6 @@ fn build_plan(job: &Value, d: &Value) -> bool {
     if job.get("steps").is_some() {
         return false;
     }
-    if d["purpose"] == "iterate" {
-        // The request schema validates the trigger. Like builder Identity::of,
-        // compare its actual exclusions in work() via the recorded step rows.
-        // A named test handoff only selects a subsequent tester run.
-        return [job, d].iter().all(|v| {
-            v.get("test").is_none_or(|test| {
-                test.get("release").is_none()
-                    && test["steps"]
-                        .as_array()
-                        .is_some_and(|steps| !steps.is_empty())
-            })
-        });
-    }
     let full = match string(&d["purpose"]) {
         // `false` lets the builder of `repository` leave out steps by path.
         "gate" | "ready" => job
@@ -175,7 +176,6 @@ fn build_plan(job: &Value, d: &Value) -> bool {
 }
 
 fn check_build_scope(d: &Value) -> Result<()> {
-    ensure!(accepts("doc.builder.build.v2", d), "invalid build document");
     let asked = &d["asked"];
     let request = &asked["request"];
     let job = if request.is_object() {
@@ -183,6 +183,11 @@ fn check_build_scope(d: &Value) -> Result<()> {
     } else {
         &asked["event"]["body"]
     };
+    let gate = d["purpose"] == "gate";
+    if gate {
+        targets::build(d, job)?;
+    }
+    ensure!(accepts("doc.builder.build.v2", d), "invalid build document");
     ensure!(
         ["repo", "unit", "purpose", "head"]
             .iter()
@@ -193,7 +198,9 @@ fn check_build_scope(d: &Value) -> Result<()> {
             && build_plan(job, d),
         "wrong build scope"
     );
-    targets::build(d, job)?;
+    if !gate {
+        targets::build(d, job)?;
+    }
     if d["purpose"] == "artifact" || d["purpose"] == "release" {
         if let Some(event) = asked.get("event") {
             ensure!(
@@ -221,7 +228,7 @@ fn check_build_scope(d: &Value) -> Result<()> {
             );
         }
     }
-    if d["purpose"] == "gate" {
+    if gate {
         let env = &request["env"];
         let target = &env["about"];
         ensure!(
@@ -238,11 +245,12 @@ fn check_build_scope(d: &Value) -> Result<()> {
     Ok(())
 }
 
-fn check_run_scope(d: &Value) -> Result<()> {
+fn check_run_scope(d: &Value, unit_train: bool) -> Result<()> {
     let ask = &d["asked"]["event"];
     ensure!(
         accepts("doc.tester.run.v2", d)
-            || (d.get("notify_parts").is_none()
+            || (!unit_train
+                && d.get("notify_parts").is_none()
                 && ask.get("notify_parts").is_none()
                 && accepts("doc.tester.run.v1", d)),
         "invalid run document"
@@ -298,37 +306,36 @@ async fn landed_artifacts(h: &dyn Hub, w: &Want<'_>) -> Result<BTreeMap<String, 
 }
 
 impl DispatchPass {
-    async fn read(&mut self, h: &dyn Hub, kind: &str, id: &str) -> Result<Value> {
+    async fn read(&mut self, h: &dyn Hub, kind: &str, id: &str, unit_train: bool) -> Result<Value> {
         ensure!(valid_id(id), "invalid work id");
         let key = format!("{kind}.{id}");
         let d = h.doc_get(&key).await?.context("missing work record")?;
-        ensure!(
-            self.records
-                .insert(key, d.revision)
-                .is_none_or(|r| r == d.revision),
-            "work changed during gate"
-        );
+        if let Some(revision) = self.records.get(&key) {
+            ensure!(*revision == d.revision, "work changed during gate");
+            return Ok(d.value);
+        }
         ensure!(
             d.value["id"] == id && complete(kind, &d.value),
             "incomplete or replaced {kind} {id}"
         );
         if kind == RUN {
-            check_run_scope(&d.value)?;
+            check_run_scope(&d.value, unit_train)?;
         } else {
             check_build_scope(&d.value)?;
         }
+        self.records.insert(key, d.revision);
         Ok(d.value)
     }
 
     /// The producing record may be for another head. The statement must be
     /// for this exact gate, and it must name the producer directly.
-    async fn work(&mut self, h: &dyn Hub, kind: &str, id: &str) -> Result<Work> {
-        let record = self.read(h, kind, id).await?;
+    async fn work(&mut self, h: &dyn Hub, kind: &str, id: &str, unit_train: bool) -> Result<Work> {
+        let record = self.read(h, kind, id, unit_train).await?;
         let original = if record["reused"].is_null() {
             record.clone()
         } else {
             let from = string(&record["reused"]["from"]);
-            let maker = self.read(h, kind, from).await?;
+            let maker = self.read(h, kind, from, unit_train).await?;
             ensure!(
                 maker["reused"].is_null()
                     && record["reused"]["host"] == maker["host"]
@@ -384,7 +391,7 @@ impl DispatchPass {
                     && row["without"].is_null(),
                 "wrong packed input"
             );
-            let named = self.work(h, BUILD, id).await?;
+            let named = self.work(h, BUILD, id, false).await?;
             let artifact =
                 if named.record["purpose"] == "artifact" && named.record["version"] == version {
                     named
@@ -396,7 +403,7 @@ impl DispatchPass {
                     let statement = index
                         .get(id)
                         .context("missing landed artifact for packed work")?;
-                    let found = self.work(h, BUILD, statement).await?;
+                    let found = self.work(h, BUILD, statement, false).await?;
                     ensure!(found.original["id"] == id, "packed work changed");
                     found
                 };
@@ -471,6 +478,29 @@ impl Want<'_> {
         built: &Message,
         tested: &Message,
     ) -> Result<DispatchPass> {
+        Ok(self.judge(h, built, tested, false).await?.0)
+    }
+
+    /// The same, for one pair of a unit train that sent these `jobs` (`train.rs`).
+    pub(crate) async fn train_verdict(
+        &self,
+        h: &dyn Hub,
+        built: &Message,
+        tested: &Message,
+        jobs: &crate::journal::TrainJobs,
+    ) -> Result<DispatchPass> {
+        let (pass, found) = self.judge(h, built, tested, true).await?;
+        let triggers = self.check_train(jobs, [built, tested], &found)?;
+        Ok(DispatchPass { triggers, ..pass })
+    }
+
+    async fn judge(
+        &self,
+        h: &dyn Hub,
+        built: &Message,
+        tested: &Message,
+        unit_train: bool,
+    ) -> Result<(DispatchPass, train::Found)> {
         let (b, v) = (&built.body, &tested.body);
         ensure!(
             stated_by(built, "builder")
@@ -504,8 +534,8 @@ impl Want<'_> {
             verdict: tested.place.seq,
             ..Default::default()
         };
-        let build = pass.work(h, BUILD, string(&b["id"])).await?;
-        let run = pass.work(h, RUN, string(&v["id"])).await?;
+        let build = pass.work(h, BUILD, string(&b["id"]), unit_train).await?;
+        let run = pass.work(h, RUN, string(&v["id"]), unit_train).await?;
         let request = &build.record["asked"]["request"]["env"];
         let about = &request["about"];
         ensure!(
@@ -558,22 +588,27 @@ impl Want<'_> {
         );
         repository::same_plan(&run.record, &build.record)?;
         pass.packed_inputs(h, self, b).await?;
-        let mut builds = vec![&build.record, &build.original];
+        let mut builds = vec![&build.record];
+        if build.original["id"] != build.record["id"] {
+            builds.push(&build.original);
+        }
         let tested_id = string(&run.original["build"]);
-        let prior;
+        let mut prior = None;
         if tested_id == b["id"] {
             check_tested_build(&run.original, &build.record)?;
         } else {
-            prior = pass.work(h, BUILD, tested_id).await?;
+            let prior = prior.insert(pass.work(h, BUILD, tested_id, unit_train).await?);
             check_tested_build(&run.original, &prior.record)?;
             ensure!(
                 prior.original["id"] == build.original["id"],
                 "different artifact tested"
             );
-            builds.push(&prior.record);
+            if prior.record["id"] != build.original["id"] {
+                builds.push(&prior.record);
+            }
         }
         repository::check(self, &builds, &run.record)?;
-        Ok(pass)
+        Ok((pass, train::Found { build, run, prior }))
     }
 }
 

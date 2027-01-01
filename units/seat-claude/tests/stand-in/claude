@@ -169,7 +169,7 @@ case "${1:-}" in
           fi
           echo "Paste code here if prompted >"
           read -r code || die "no code"
-          [ "$code" = "$expected" ] || die "OAuth error: invalid code"
+          [ "$code" = "$expected" ] || die "OAuth error: invalid code $code"
         fi
         umask 077
         echo '{"claudeAiOauth":{"accessToken":"stand-in-access","refreshToken":"stand-in-refresh"}}' \

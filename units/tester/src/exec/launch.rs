@@ -9,6 +9,7 @@ use crate::cap::{CapSpec, Method};
 use crate::container::{self, NONCE_ENV};
 
 use super::record::{Container, Held, Record, Records};
+use super::share::{SLICE_ENV, Share};
 use super::{Cancel, StepRun};
 
 impl Method {
@@ -114,8 +115,8 @@ fn let_go_of_writers(_: &mut Command) {}
 const POOLED_ENV: &str = "HGL_AI_STEP_POOLED";
 const GRACE: Duration = Duration::from_secs(5);
 
-/// The most bytes of a piped child's output kept in its log.
-pub(crate) const PIPED_LOG_BYTES: u64 = 64 << 20;
+use super::diagnostic::stop_diagnostic;
+pub(crate) use super::diagnostic::{PIPED_LOG_BYTES, append_stop_reason};
 
 /// Starts a lane's children; see the module documentation.
 #[derive(Clone, Default)]
@@ -125,8 +126,13 @@ pub struct Launcher {
     /// Directories outside the workspace where a test's script marks its attempts.
     #[cfg(all(test, feature = "integration"))]
     pub(crate) marks: Vec<PathBuf>,
-    fenced: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) fenced: Arc<std::sync::atomic::AtomicBool>,
     recorder: Option<Arc<Recorder>>,
+    /// What the packed steps start by.
+    own: Option<Arc<super::own::Own>>,
+    share: Arc<Share>,
+    /// Reads the setting `cpu_weight`.
+    weight: Option<Arc<dyn Fn() -> u32 + Send + Sync>>,
 }
 
 struct Recorder {
@@ -268,12 +274,20 @@ pub struct Launch {
     roots: Vec<PathBuf>,
     /// Directories that the command may read and not write.
     pub(super) readable: Vec<PathBuf>,
+    pub(super) resource_notes: Vec<String>,
     /// The one directory below which the command may have named Unix sockets.
     pub(super) sockets: Option<PathBuf>,
     /// The command may open a pseudo-terminal.
     pub(super) terminal: bool,
     diagnostics: Option<PathBuf>,
+    /// Private temporary directory retained with the workspace if cap cannot prove drainage.
+    pub(super) temp: Option<tempfile::TempDir>,
     pub(super) registration: Option<crate::driver::SliceRegistration>,
+    /// The slice of all steps, in which cap makes the scope of this one.
+    slice: Option<String>,
+    share: Arc<Share>,
+    /// The nice value of the command, where the steps have no such slice.
+    nice: Option<i32>,
 }
 /// What a takeover found in the records of former holders.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -302,6 +316,8 @@ impl Launcher {
     /// [`Method::Scope`], else a session.
     pub fn recorded(dir: PathBuf, method: Method) -> Launcher {
         Launcher {
+            share: Arc::new(Share::of(&dir, method == Method::Scope)),
+            weight: None,
             #[cfg(all(test, feature = "integration"))]
             before_result: None,
             #[cfg(all(test, feature = "integration"))]
@@ -311,6 +327,32 @@ impl Launcher {
                 records: Records::new(dir),
                 method,
             })),
+            own: None,
+        }
+    }
+
+    /// Go by `weight`, the setting `cpu_weight`, which is read again at each use.
+    pub fn following_weight(mut self, weight: impl Fn() -> u32 + Send + Sync + 'static) -> Self {
+        self.weight = Some(Arc::new(weight));
+        self
+    }
+
+    /// How the steps share the processors.
+    pub fn share(&self) -> &Share {
+        &self.share
+    }
+
+    /// Start the packed steps by a copy of `program` in `dir`, whatever becomes of its file.
+    pub fn keep_program(&mut self, dir: &Path, program: std::fs::File) -> io::Result<()> {
+        self.own = Some(Arc::new(super::own::Own::keep(dir, program)?));
+        Ok(())
+    }
+
+    /// The program that a packed step starts by.
+    pub(super) fn program(&self) -> io::Result<PathBuf> {
+        match &self.own {
+            Some(own) => Ok(own.path().to_owned()),
+            None => packed::executable(),
         }
     }
 
@@ -365,10 +407,15 @@ impl Launcher {
             recorded,
             roots: writable.collect(),
             readable: Vec::new(),
+            resource_notes: Vec::new(),
             sockets: None,
             terminal: false,
             diagnostics: None,
+            temp: None,
             registration: None,
+            slice: self.share.slice().map(str::to_owned),
+            nice: self.weight.as_ref().and_then(|w| self.share.nice(w())),
+            share: self.share.clone(),
         })
     }
     /// A session around cap cannot prove anything about its inner command.
@@ -474,16 +521,21 @@ pub(crate) fn new_nonce() -> io::Result<String> {
 fn copy(cmd: &Command) -> Command {
     let mut c = Command::new(cmd.get_program());
     c.args(cmd.get_args());
-    for (k, v) in cmd.get_envs() {
+    copy_settings(cmd, &mut c);
+    c
+}
+
+/// Give `to` the environment changes of `from`, removals too, and its working directory.
+fn copy_settings(from: &Command, to: &mut Command) {
+    for (k, v) in from.get_envs() {
         match v {
-            Some(v) => c.env(k, v),
-            None => c.env_remove(k),
+            Some(v) => to.env(k, v),
+            None => to.env_remove(k),
         };
     }
-    if let Some(d) = cmd.get_current_dir() {
-        c.current_dir(d);
+    if let Some(d) = from.get_current_dir() {
+        to.current_dir(d);
     }
-    c
 }
 
 impl Launch {
@@ -507,15 +559,7 @@ impl Launch {
             c.arg("-i")
                 .arg(format!("{NONCE_ENV}={nonce}"))
                 .args(cmd.get_args().skip(1));
-            for (k, v) in cmd.get_envs() {
-                match v {
-                    Some(v) => c.env(k, v),
-                    None => c.env_remove(k),
-                };
-            }
-            if let Some(d) = cmd.get_current_dir() {
-                c.current_dir(d);
-            }
+            copy_settings(cmd, &mut c);
             c
         } else {
             copy(cmd)
@@ -528,7 +572,13 @@ impl Launch {
     /// copies at most 64 MiB of it into `log`. The child never has a descriptor of the
     /// log file, which it could seek, truncate or keep after the build. The copier has
     /// ended and released `log` before this returns, even if a descendant holds the pipe.
-    pub fn run_piped(self, cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
+    pub fn run_piped(
+        mut self,
+        cmd: &Command,
+        spec: CapSpec,
+        log: &Path,
+        cancel: &Cancel,
+    ) -> StepRun {
         let mut r = StepRun {
             cap: Some(spec.mem_bytes),
             ..StepRun::default()
@@ -547,7 +597,13 @@ impl Launch {
             incomplete: false,
             last_byte: None,
         };
+        let notes = std::mem::take(&mut self.resource_notes);
         let mut r = self.capped(cmd, spec, &mut output, cancel, r);
+        // Supervisor messages cannot count as tests or match a failure pattern.
+        for line in notes {
+            r.parsed_bytes = Some(output.written);
+            output.append_line(&line);
+        }
         record_stop_reason(&mut r, &spec, &mut output);
         r.output_incomplete = output.incomplete;
         r
@@ -587,6 +643,7 @@ impl Launch {
             command.arg("--no-address-limit");
         }
         mark_pooled(&mut command, spec.pooled);
+        join_slice(&mut command, self.slice.as_deref());
         for root in &self.roots {
             command.arg("--writable").arg(root);
         }
@@ -642,6 +699,12 @@ impl Launch {
         if let Some(dir) = cmd.get_current_dir() {
             command.current_dir(dir);
         }
+        if let Some(temp) = &self.temp {
+            command
+                .env("TMPDIR", temp.path())
+                .env("TMP", temp.path())
+                .env("TEMP", temp.path());
+        }
         let mut gated = gate(&self.tag(&command));
         gated.stdin(Stdio::piped()).stdout(Stdio::piped());
         // SAFETY: setsid is async signal safe and has no arguments.
@@ -661,6 +724,8 @@ impl Launch {
             // closes it before invoking the test, even through env -i.
             let evidence = if let Some((held, _)) = &self.recorded {
                 std::fs::File::create_new(held.evidence())?
+            } else if let Some(temp) = &self.temp {
+                tempfile::tempfile_in(temp.path())?
             } else {
                 tempfile::tempfile()?
             };
@@ -672,6 +737,10 @@ impl Launch {
             }
             let mut child = start_child(&mut gated)?;
             drop(gated);
+            // The gate waits for its permit, so cap and the step begin with it.
+            if let Some(nice) = self.nice {
+                self.share.lower(child.id(), nice);
+            }
             let Some(leader) = self.permit_gate(&mut child, cancel)? else {
                 r.stopped = true;
                 return Ok(());
@@ -686,7 +755,7 @@ impl Launch {
             let mut ready = [0];
             let mut input = child.stdin.take().unwrap();
             let armed = if reader.read_exact(&mut ready).is_ok()
-                && ready == *b"R"
+                && ready == packed::THERE
                 && rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK).is_ok()
             {
                 self.start_command(child.id(), leader, &mut input, cancel)
@@ -741,6 +810,8 @@ impl Launch {
             }
             evidence.rewind()?;
             let reply = cap_output(evidence, output)?;
+            r.packed_final_missing =
+                self.packed && !matches!(&reply, CapReply::Result(out) if out.packed_final_started);
             let missing_launch = self.packed
                 && matches!(&reply, CapReply::Result(out)
                 if !out.stopped && !out.memory_limit && !out.time_limit && out.packed_exit != Some(out.command_status));
@@ -754,7 +825,8 @@ impl Launch {
                 r.launched = None;
                 r.exit = None;
                 r.error = Some(match refused {
-                    Some(Refused { why, mark }) => {
+                    Some(Refused { why, mark, unfit }) => {
+                        r.unfit = unfit;
                         r.absent = mark == packed::ABSENT;
                         r.blocked = mark == packed::BLOCKED;
                         let why = crate::redact::single_line(&why, 240);
@@ -861,6 +933,11 @@ impl Launch {
             record.container,
             Container::Cap { .. } | Container::CapSetup | Container::Gate
         ) {
+            // The recorded container may still use the directory. Recovery keeps
+            // the run's scratch until it can prove the container has ended.
+            if let Some(temp) = self.temp.take() {
+                let _ = temp.keep();
+            }
             self.fenced
                 .store(true, std::sync::atomic::Ordering::Release);
             return;
@@ -918,11 +995,15 @@ struct Refused {
     why: String,
     /// What kind of reason it is, as the launcher marks its line.
     mark: &'static str,
+    /// The path of the workspace that is the reason, and the cause.
+    unfit: Option<(PathBuf, String)>,
 }
 #[derive(serde::Deserialize)]
 struct Outcome {
     #[serde(skip)]
     packed_exit: Option<i32>,
+    #[serde(skip)]
+    packed_final_started: bool,
     #[serde(skip)]
     packed_refused: Option<Refused>,
     started: Option<bool>,
@@ -983,42 +1064,6 @@ fn apply_reply(r: &mut StepRun, status: i32, reply: CapReply) -> io::Result<()> 
     Ok(())
 }
 
-/// Diagnostic line appended to a step's log when the tester stops it or cap
-/// cuts it short on a resource limit.
-fn stop_diagnostic(r: &StepRun, spec: &CapSpec) -> Option<String> {
-    let reason = match r.limit {
-        Some("memory") => {
-            let cap = crate::cap::format_size(spec.mem_bytes);
-            format!("reached its {cap} memory cap")
-        }
-        Some("time") => match spec.time {
-            Some(time) => {
-                let limit = crate::cap::format_duration(time);
-                format!("reached its {limit} time limit")
-            }
-            None => "reached its time limit".into(),
-        },
-        Some(other) => format!("reached its {other} limit"),
-        None if r.stopped => "cancelled".into(),
-        None => return None,
-    };
-    let mut details = Vec::new();
-    if r.limit == Some("memory")
-        && let Some(peak) = r.peak
-    {
-        details.push(format!("peak {}", crate::cap::format_size(peak)));
-    }
-    if let Some(exit) = r.exit {
-        details.push(format!("exit {exit}"));
-    }
-    if details.is_empty() {
-        Some(format!("hgl-ai tester: step stopped: {reason}"))
-    } else {
-        let details = details.join(", ");
-        Some(format!("hgl-ai tester: step stopped: {reason} ({details})"))
-    }
-}
-
 fn record_stop_reason<W: io::Write>(r: &mut StepRun, spec: &CapSpec, output: &mut StepLog<W>) {
     if let Some(line) = stop_diagnostic(r, spec) {
         r.parsed_bytes = Some(output.written);
@@ -1026,37 +1071,14 @@ fn record_stop_reason<W: io::Write>(r: &mut StepRun, spec: &CapSpec, output: &mu
     }
 }
 
-/// Append the stop or resource-limit diagnostic to an existing step log file
-/// (creating it if absent) without disturbing earlier byte ranges.
-pub(crate) fn append_stop_reason(path: &Path, r: &StepRun, spec: &CapSpec) -> io::Result<()> {
-    use std::io::{Read, Seek, SeekFrom, Write};
-    let Some(line) = stop_diagnostic(r, spec) else {
-        return Ok(());
-    };
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create(true)
-        .open(path)?;
-    let len = file.metadata()?.len();
-    let needs_newline = if len > 0 {
-        file.seek(SeekFrom::End(-1))?;
-        let mut last = [0u8; 1];
-        file.read_exact(&mut last)?;
-        last[0] != b'\n'
-    } else {
-        false
-    };
-    let prefix = if needs_newline { "\n" } else { "" };
-    file.write_all(format!("{prefix}{line}\n").as_bytes())
-}
-
 fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result<CapReply> {
     let mut bytes = [0; 8192];
     let mut line = Vec::new();
     let mut result: Option<Outcome> = None;
     let mut packed_exit = None;
+    let mut packed_final_started = false;
     let mut packed_refused = None;
+    let mut unfit = None;
     let mut invalid = false;
     let mut diagnostic = None;
     let mut long_line = false;
@@ -1070,15 +1092,28 @@ fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result
                 invalid = true;
             }
             if b == b'\n' {
-                if !long_line && let Some(code) = line.strip_prefix(packed::EXIT.as_bytes()) {
+                if !long_line && line == packed::FINAL_STARTED.as_bytes() {
+                    packed_final_started = true;
+                } else if !long_line && let Some(code) = line.strip_prefix(packed::EXIT.as_bytes())
+                {
                     packed_exit = std::str::from_utf8(code).ok().and_then(|s| s.parse().ok());
+                } else if !long_line && let Some(path) = line.strip_prefix(packed::UNFIT.as_bytes())
+                {
+                    use std::os::unix::ffi::OsStringExt;
+                    let pair = serde_json::from_slice::<(Vec<u8>, String)>(path).ok();
+                    unfit =
+                        pair.map(|(path, why)| (std::ffi::OsString::from_vec(path).into(), why));
                 } else if !long_line
                     && let Some((why, mark)) = [packed::REFUSED, packed::ABSENT, packed::BLOCKED]
                         .into_iter()
                         .find_map(|mark| Some((line.strip_prefix(mark.as_bytes())?, mark)))
                 {
                     let why = String::from_utf8_lossy(why).into_owned();
-                    packed_refused = Some(Refused { why, mark });
+                    packed_refused = Some(Refused {
+                        why,
+                        mark,
+                        unfit: unfit.take(),
+                    });
                 } else if !long_line
                     && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line)
                     && value["cap"] == "result"
@@ -1086,6 +1121,7 @@ fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result
                     result = serde_json::from_value(value).ok();
                     if let Some(out) = &mut result {
                         out.packed_exit = packed_exit;
+                        out.packed_final_started = packed_final_started;
                         out.packed_refused = packed_refused.take();
                     }
                     invalid |= result.is_none();
@@ -1160,6 +1196,13 @@ fn mark_pooled(cap: &mut Command, pooled: bool) {
     }
 }
 
+/// Have cap make its scope in `slice`. Without one it goes by what the tester has.
+fn join_slice(cap: &mut Command, slice: Option<&str>) {
+    if let Some(slice) = slice {
+        cap.env(SLICE_ENV, slice);
+    }
+}
+
 /// `cmd` behind [`GATE`]: the same program, arguments, environment and directory.
 fn gate(cmd: &Command) -> Command {
     let handoff = r#"exec "$@""#;
@@ -1177,15 +1220,7 @@ fn gate(cmd: &Command) -> Command {
         .arg("hgl-ai-gate")
         .arg(cmd.get_program())
         .args(cmd.get_args());
-    for (k, v) in cmd.get_envs() {
-        match v {
-            Some(v) => g.env(k, v),
-            None => g.env_remove(k),
-        };
-    }
-    if let Some(d) = cmd.get_current_dir() {
-        g.current_dir(d);
-    }
+    copy_settings(cmd, &mut g);
     g
 }
 
@@ -1266,6 +1301,46 @@ mod tests {
     // Installed boundary probe. The ordinary gate plays cap from the unit fixture.
 
     #[test]
+    fn a_packed_exit_alone_does_not_prove_the_final_command_started() {
+        let result = serde_json::json!({"cap":"result","status":1,"command_status":1,
+            "memory_limit":false,"time_limit":false,"stopped":false});
+        for started in [false, true] {
+            let marker = if started {
+                format!("{}\n", packed::FINAL_STARTED)
+            } else {
+                String::new()
+            };
+            let evidence = format!("{marker}{}1\n{result}\n", packed::EXIT);
+            let mut log = Vec::new();
+            let CapReply::Result(out) = cap_output(evidence.as_bytes(), &mut log).unwrap() else {
+                panic!("missing cap result")
+            };
+            assert_eq!(out.packed_exit, Some(1));
+            assert_eq!(out.packed_final_started, started);
+            assert!(log.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_refused_path_comes_with_its_cause() {
+        let result = serde_json::json!({"cap":"result","status":125,"command_status":125,
+            "memory_limit":false,"time_limit":false,"stopped":false});
+        use std::os::unix::ffi::OsStrExt;
+        // No UTF-8, and as text the same as another name.
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"a: b\n\xff"));
+        let pair = (path.to_owned(), "leads out".to_owned());
+        let line = serde_json::json!([path.as_os_str().as_bytes(), pair.1]);
+        let (unfit, refused) = (packed::UNFIT, packed::REFUSED);
+        let evidence = format!("{unfit}{line}\n{refused}a: b: leads out\n{result}\n");
+        let mut log = Vec::new();
+        let CapReply::Result(out) = cap_output(evidence.as_bytes(), &mut log).unwrap() else {
+            panic!("missing cap result")
+        };
+        assert_eq!(out.packed_refused.unwrap().unfit, Some(pair));
+        assert!(log.is_empty());
+    }
+
+    #[test]
     fn launch_failures_and_host_oom_are_not_build_failures() {
         let mut run = StepRun::default();
         let line = b"hgl-ai cap: cannot start\n";
@@ -1320,15 +1395,43 @@ mod tests {
         assert_eq!(own.exit, Some(125));
     }
 
+    /// What `cmd` does to the variable `name`: `Some(None)` removes it.
+    fn change<'a>(cmd: &'a Command, name: &str) -> Option<Option<&'a str>> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.map(|v| v.to_str().unwrap()))
+    }
+
+    /// Let `cmd` set one variable, remove another and name `dir`.
+    fn set_up(cmd: &mut Command, dir: &Path) {
+        cmd.env("SET", "value")
+            .env_remove("REMOVED")
+            .current_dir(dir);
+    }
+
+    fn assert_set_up(cmd: &Command, dir: &Path) {
+        assert_eq!(change(cmd, "SET"), Some(Some("value")));
+        assert_eq!(change(cmd, "REMOVED"), Some(None));
+        assert_eq!(cmd.get_current_dir(), Some(dir));
+    }
+
     #[test]
     fn only_a_pooled_step_tells_cap_so_and_the_gate_keeps_it() {
         for (pooled, value) in [(true, Some("1")), (false, None)] {
             let mut cap = Command::new("cap");
-            cap.env(POOLED_ENV, "forged");
+            cap.args(["1G", "--", "true"]).env(POOLED_ENV, "forged");
+            set_up(&mut cap, Path::new("/"));
             mark_pooled(&mut cap, pooled);
+            // Pooled or not, its scope goes into the slice of all steps.
+            join_slice(&mut cap, Some("app-x.slice"));
             let gated = gate(&cap);
-            let found = gated.get_envs().find(|(k, _)| *k == POOLED_ENV).unwrap();
-            assert_eq!(found.1.and_then(|v| v.to_str()), value);
+            // Not pooled is an explicit removal: cap would else inherit the variable.
+            assert_eq!(change(&gated, POOLED_ENV), Some(value));
+            assert_eq!(change(&gated, SLICE_ENV), Some(Some("app-x.slice")));
+            assert_set_up(&gated, Path::new("/"));
+            // After `-c`, the script and its name.
+            let args: Vec<_> = gated.get_args().skip(3).collect();
+            assert_eq!(args, ["cap", "1G", "--", "true"]);
         }
     }
 
@@ -1375,12 +1478,6 @@ mod tests {
         "Process::open(",
     ];
 
-    /// Starts that are not builder commands: `build shell` (BUILD-14), which is never
-    /// recorded nor killed, and the read-only probe of a tool's version. (The rustup
-    /// query `crate::cache::fetch_env::resolve_rust` makes is read-only too:
-    /// `RUSTUP_AUTO_INSTALL=0`.)
-    const ALLOWED: [(&str, &str); 2] = [("exec/local.rs", "shell"), ("exec/local.rs", "version")];
-
     /// `(module, function, line)` of each start outside the launcher.
     fn direct_starts(module: &str, text: &str) -> Vec<(String, String, String)> {
         let mut found = Vec::new();
@@ -1423,7 +1520,7 @@ mod tests {
                             && (after.starts_with("async") || after.starts_with("move")))
                 })
             });
-            if start && !ALLOWED.contains(&(module, function.as_str())) {
+            if start {
                 found.push((module.to_owned(), function.clone(), t.to_owned()));
             }
         }
@@ -1442,7 +1539,7 @@ mod tests {
         );
     }
 
-    /// The check itself finds each way a child could start, and leaves the allowed ones.
+    /// The check itself finds each way a child could start, in any module and function.
     #[test]
     fn the_spawn_check_finds_a_direct_start() {
         let text = r#"
@@ -1469,18 +1566,18 @@ mod tests {
     fn t() { Command::new("x").status(); }
 }
 "#;
-        let found = direct_starts("exec/local.rs", text);
-        let functions: Vec<_> = found.iter().map(|(_, f, _)| f.as_str()).collect();
-        assert_eq!(
-            functions,
-            ["checkout", "evict", "evict", "stop"],
-            "{found:#?}"
-        );
-        assert_eq!(
-            direct_starts("exec/mod.rs", text).len(),
-            5,
-            "shell is allowed in local.rs only"
-        );
+        for name in ["shell", "version"] {
+            let text = text.replace("fn shell()", &format!("fn {name}()"));
+            for module in ["exec/mod.rs", "exec/local.rs"] {
+                let found = direct_starts(module, &text);
+                let functions: Vec<_> = found.iter().map(|(_, f, _)| f.as_str()).collect();
+                assert_eq!(
+                    functions,
+                    ["checkout", "evict", "evict", "stop", name],
+                    "{module}: {found:#?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1491,9 +1588,12 @@ mod tests {
         let nonce = launch.nonce().unwrap().to_owned();
         assert!(container::valid_nonce(&nonce));
         let mut env_i = Command::new("/usr/bin/env");
-        env_i
-            .args(["-i", "PATH=/bin", "/bin/sh", "-c", "true"])
-            .current_dir(dir.path());
+        env_i.args(["-i", "PATH=/bin", "/bin/sh", "-c", "true"]);
+        set_up(&mut env_i, dir.path());
+        let copied = copy(&env_i);
+        assert_eq!(copied.get_program(), env_i.get_program());
+        assert!(copied.get_args().eq(env_i.get_args()));
+        assert_set_up(&copied, dir.path());
         let tagged = launch.tag(&env_i);
         let args: Vec<_> = tagged
             .get_args()
@@ -1501,7 +1601,8 @@ mod tests {
             .collect();
         assert_eq!(args[..2], ["-i".to_owned(), format!("{NONCE_ENV}={nonce}")]);
         assert_eq!(args[2..], ["PATH=/bin", "/bin/sh", "-c", "true"]);
-        assert_eq!(tagged.get_current_dir(), Some(dir.path()));
+        assert_set_up(&tagged, dir.path());
+        assert_eq!(change(&tagged, NONCE_ENV), Some(Some(nonce.as_str())));
         let plain = launch.tag(&Command::new("git"));
         assert!(plain.get_args().next().is_none());
         assert!(

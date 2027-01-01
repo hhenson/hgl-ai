@@ -12,6 +12,8 @@ use std::{
     sync::OnceLock,
 };
 
+#[path = "live/exact_worker.rs"]
+mod exact_worker;
 #[path = "live/kept.rs"]
 mod kept;
 #[path = "live/life.rs"]
@@ -51,6 +53,13 @@ fn binary() -> PathBuf {
         return dir.parent().unwrap().join("bin/tree");
     }
     env!("CARGO_BIN_EXE_tree").into()
+}
+/// A Git lock past the age guard: stale also where the host hides other users' processes.
+/// While the returned file is open, the lock has a holder.
+fn old_lock(path: &Path) -> fs::File {
+    let file = fs::File::create(path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    file
 }
 fn dir(v: &Value) -> PathBuf {
     PathBuf::from(v["dir"].as_str().unwrap())
@@ -287,7 +296,7 @@ fn one_place_across_turns_and_builds() {
     let first = f.ok(&["make"], make());
     assert_eq!(first["key"], KEY);
     let root = dir(&first);
-    assert_eq!(root.file_name().unwrap(), "demo#12");
+    assert_eq!(root.file_name().unwrap(), "demo-12");
     assert_eq!(first["file"]["notes_stream"], 42);
     assert_eq!(first["file"]["created_stream"], 42);
     assert!(first["file"].get("seat").is_none());
@@ -422,10 +431,112 @@ fn simultaneous_retries_share_a_claim() {
 }
 
 #[test]
+fn a_copy_drops_read_only_cmake_output_and_leaves_the_primary_intact() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    let worker = dir(&f.ok(&["make"], make()));
+    let cpp = worker.join("build/cpp");
+    let readonly = cpp.join("_deps/readonly");
+    fs::create_dir_all(&readonly).unwrap();
+    fs::write(cpp.join("CMakeCache.txt"), "paths").unwrap();
+    fs::write(readonly.join("header.h"), "original").unwrap();
+    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let test = dir(&f.ok(&["copy"], copy("test", &f.head)));
+    assert!(!test.join("build/cpp").try_exists().unwrap());
+    let mode = fs::metadata(&readonly).unwrap().permissions().mode();
+    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(mode & 0o777, 0o555);
+    assert_eq!(
+        fs::read_to_string(cpp.join("CMakeCache.txt")).unwrap(),
+        "paths"
+    );
+    assert_eq!(
+        fs::read_to_string(readonly.join("header.h")).unwrap(),
+        "original"
+    );
+}
+
+#[test]
+fn a_copy_with_a_root_marker_starts_without_output_or_its_roots_record() {
+    let f = Fixture::new();
+    let worker = dir(&f.ok(&["make"], make()));
+    fs::write(worker.join("build/CMakeCache.txt"), "paths").unwrap();
+    fs::write(worker.join("build/out"), "original").unwrap();
+    fs::write(worker.join("tmp/build-generation"), "roots").unwrap();
+
+    let test = dir(&f.ok(&["copy"], copy("test", &f.head)));
+    assert!(fs::read_dir(test.join("build")).unwrap().next().is_none());
+    assert!(!test.join("tmp/build-generation").try_exists().unwrap());
+    assert!(worker.join("build/CMakeCache.txt").is_file());
+    assert!(worker.join("tmp/build-generation").is_file());
+}
+
+/// The builder starts cold without a record, so a missing one stops no copy. A record
+/// without its output is not copied.
+#[test]
+fn a_copy_takes_no_roots_record_that_it_cannot_use() {
+    let f = Fixture::new();
+    let worker = dir(&f.ok(&["make"], make()));
+    let record = worker.join("tmp/build-generation");
+    fs::write(worker.join("build/out"), "original").unwrap();
+    fs::create_dir(worker.join("build/cpp")).unwrap();
+    fs::write(worker.join("build/cpp/.ninja_deps"), "paths").unwrap();
+    let test = dir(&f.ok(&["copy"], copy("test", &f.head)));
+    assert!(test.join("build/out").is_file());
+    assert!(!test.join("tmp/build-generation").exists());
+    // It names the sources of the primary tree.
+    assert!(!test.join("build/cpp").exists());
+    assert!(worker.join("build/cpp/.ninja_deps").is_file());
+    // Not a regular file.
+    fs::create_dir(&record).unwrap();
+    let debug = dir(&f.ok(&["copy"], copy("debug", &f.head)));
+    assert!(debug.join("build/out").is_file());
+    assert!(!debug.join("tmp/build-generation").exists());
+    // No output.
+    fs::remove_dir(&record).unwrap();
+    fs::write(&record, "roots").unwrap();
+    fs::remove_dir_all(worker.join("build")).unwrap();
+    let gate = dir(&f.ok(&["copy"], f.gate()));
+    assert!(gate.join("build").is_dir());
+    assert!(!gate.join("tmp/build-generation").exists());
+}
+
+/// The valid start of a damaged record must not pass for the record, nor one behind a link
+/// for that of this output.
+#[test]
+fn a_copy_takes_neither_a_part_of_a_roots_record_nor_another_s() {
+    let f = Fixture::new();
+    let worker = dir(&f.ok(&["make"], make()));
+    let tmp = worker.join("tmp");
+    let name = "build-generation";
+    fs::write(worker.join("build/out"), "original").unwrap();
+    let mut damaged = b"{}".to_vec();
+    damaged.resize(1 << 20, b' ');
+    damaged.extend(b"more");
+    fs::write(tmp.join(name), &damaged).unwrap();
+    let test = dir(&f.ok(&["copy"], copy("test", &f.head)));
+    assert!(test.join("build/out").is_file());
+    assert!(fs::read(test.join("tmp").join(name)).unwrap() == damaged);
+
+    let other = f.root.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join(name), "roots").unwrap();
+    fs::remove_dir_all(&tmp).unwrap();
+    std::os::unix::fs::symlink(&other, &tmp).unwrap();
+    let debug = dir(&f.ok(&["copy"], copy("debug", &f.head)));
+    assert!(debug.join("build/out").is_file());
+    assert!(!debug.join("tmp").join(name).exists());
+}
+
+#[test]
 fn copies_are_isolated_and_retired_together() {
     let f = Fixture::new();
     let worker = dir(&f.ok(&["make"], make()));
     fs::write(worker.join("build/out"), "original").unwrap();
+    let roots = "tmp/build-generation";
+    fs::write(worker.join(roots), "roots").unwrap();
     let mut dirs = vec![];
     for name in ["test", "debug"] {
         let c = f.ok(&["copy"], copy(name, &f.head));
@@ -438,13 +549,16 @@ fn copies_are_isolated_and_retired_together() {
             fs::read_to_string(path.join("build/out")).unwrap(),
             "original"
         );
+        assert_eq!(fs::read_to_string(path.join(roots)).unwrap(), "roots");
         fs::write(path.join("build/out"), "own").unwrap();
+        fs::write(path.join(roots), "own roots").unwrap();
         f.free(&key, turn(name));
         let again = f.ok(&["copy"], copy(name, &f.base));
         assert_eq!(again["reused"], true);
         assert_eq!(dir(&again), path);
         assert_eq!(f.head(&path), f.base);
         assert_eq!(fs::read_to_string(path.join("build/out")).unwrap(), "own");
+        assert_eq!(fs::read_to_string(path.join(roots)).unwrap(), "own roots");
         f.free(&key, turn(name));
         dirs.push(path);
     }
@@ -611,7 +725,7 @@ fn conversion_respects_a_live_branch_and_salvages_a_leftover() {
 #[test]
 fn worker_make_recovers_only_an_interrupted_create() {
     let f = Fixture::new();
-    let dir = f.root.join("work/.tasks/demo#12/demo#12");
+    let dir = f.root.join("work/.tasks/demo-12/demo-12");
     for sub in ["tmp", "build"] {
         fs::create_dir_all(dir.join(sub)).unwrap();
     }
@@ -1226,7 +1340,7 @@ fn ordinary_removal_names_all_work_and_salvage_preserves_it_together() {
     assert_eq!(f.head(&debug), private);
     assert!(worker.join("src/notes").exists());
     assert!(!f.root.join("work/salvage").exists());
-    assert!(!f.root.join("work/.tasks/.removed-demo#12").exists());
+    assert!(!f.root.join("work/.tasks/.removed-demo-12").exists());
     // Failure to write salvage must leave all trees available to retry.
     let blocked = f.root.join("work/salvage");
     fs::write(&blocked, "blocked").unwrap();
@@ -1234,7 +1348,7 @@ fn ordinary_removal_names_all_work_and_salvage_preserves_it_together() {
     assert_eq!(f.head(&test), probe);
     assert_eq!(f.head(&debug), private);
     assert!(worker.join("src/notes").exists());
-    assert!(!f.root.join("work/.tasks/.removed-demo#12").exists());
+    assert!(!f.root.join("work/.tasks/.removed-demo-12").exists());
     fs::remove_file(blocked).unwrap();
     let removed = f.ok(&["remove", KEY, "--salvage"], Value::Null);
     assert!(!worker.parent().unwrap().exists());
@@ -1287,9 +1401,9 @@ fn plain_retry_finishes_stopped_salvage_without_returning_its_path() {
     fs::write(&blocked, "held").unwrap();
     f.err(&["remove", KEY, "--salvage"], Value::Null, "tree");
     assert!(reference.exists() && !worker.parent().unwrap().exists());
-    let retired = f.root.join("work/.tasks/.retired-demo#12");
+    let retired = f.root.join("work/.tasks/.retired-demo-12");
     assert!(retired.is_dir());
-    let mark = f.root.join("work/.tasks/.removed-demo#12");
+    let mark = f.root.join("work/.tasks/.removed-demo-12");
     let journal: Value = serde_json::from_slice(&fs::read(&mark).unwrap()).unwrap();
     let patch = journal["result"]["salvage"].as_str().unwrap();
 
@@ -1410,7 +1524,7 @@ fn legacy_listing_and_removal_are_local() {
 fn interrupted_copy_reseeds_output_and_recovers_an_unrecorded_checkout() {
     let f = Fixture::new();
     let main = dir(&f.ok(&["make"], make()));
-    let copy_dir = main.parent().unwrap().join("demo#12-test");
+    let copy_dir = main.parent().unwrap().join("demo-12-test");
     fs::write(main.join("build/warm"), "complete").unwrap();
     fs::create_dir_all(copy_dir.join("tmp")).unwrap();
     fs::create_dir(copy_dir.join("build")).unwrap();
@@ -1433,7 +1547,7 @@ fn interrupted_copy_reseeds_output_and_recovers_an_unrecorded_checkout() {
 #[test]
 fn interrupted_review_build_and_run_recover_before_reuse() {
     let f = Fixture::new();
-    let path = f.root.join("work/.tasks/demo#12/demo#12");
+    let path = f.root.join("work/.tasks/demo-12/demo-12");
     fs::create_dir_all(path.join("tmp")).unwrap();
     let review = json!({"task":task(),"user":turn("review"),"at":f.head});
     let mut request = make();
@@ -1463,7 +1577,7 @@ fn partial_trees_list_and_retire_without_hiding_or_discarding_work() {
     let debug = dir(&f.ok(&["copy"], copy("debug", &f.head)));
     f.free(&format!("{KEY}=debug"), turn("debug"));
     fs::remove_file(debug.join("task.json")).unwrap();
-    let pending = worker.parent().unwrap().join("demo#12-test");
+    let pending = worker.parent().unwrap().join("demo-12-test");
     fs::create_dir_all(pending.join("tmp")).unwrap();
     let main = f.root.join("work/.main/demo");
     fs::create_dir_all(main.join("build")).unwrap();
@@ -1987,7 +2101,7 @@ fn a_base_that_only_the_clone_has_is_refused() {
     let unknown = "1".repeat(40);
     for base in [&private, &unknown] {
         f.err(&["copy"], onto(&f, "copy", base), "not-clean");
-        assert!(!worker.with_file_name("demo#12-gate").exists());
+        assert!(!worker.with_file_name("demo-12-gate").exists());
         f.err(&["make"], onto(&f, "make", base), "not-clean");
     }
     assert_eq!(f.head(&worker), f.head);
@@ -2083,7 +2197,7 @@ fn a_later_life_finishes_a_removal_that_was_cut_short() {
     f.free(KEY, turn("impl"));
     let reference = f.root.join("work/clones/demo/refs/heads/q12-fix");
     let blocked = reference.with_extension("lock");
-    let retired = f.root.join("work/.tasks/.retired-demo#12");
+    let retired = f.root.join("work/.tasks/.retired-demo-12");
     // The second round has the mark of the first beside it.
     for (life, late) in [(70, make()), (71, of(70))] {
         fs::write(&blocked, "held").unwrap();
@@ -2132,7 +2246,7 @@ fn a_removed_place_is_opened_again_by_hand_and_the_record_stays() {
 
     f.ok(&["remove", KEY], Value::Null);
     f.err(&["make"], make(), "removed");
-    let mark = fs::read(f.root.join("work/.tasks/.removed-demo#12")).unwrap();
+    let mark = fs::read(f.root.join("work/.tasks/.removed-demo-12")).unwrap();
     let mark: Value = serde_json::from_slice(&mark).unwrap();
     let record = &mark["opened"][0];
     assert_eq!(record["reason"], REOPEN[3]);
@@ -2204,7 +2318,7 @@ fn a_place_is_not_opened_by_hand_while_an_earlier_salvage_is_left() {
         assert_eq!(f.ok(&["remove", KEY], Value::Null)["salvage"], Value::Null);
         if !named {
             // The mark of a removal before this change names only the index.
-            let path = f.root.join("work/.tasks/.removed-demo#12");
+            let path = f.root.join("work/.tasks/.removed-demo-12");
             let mut mark: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             let after = mark["opened"][0]["after"].as_object_mut().unwrap();
             after.remove("saved").unwrap();
@@ -2310,7 +2424,7 @@ fn a_place_is_not_opened_by_hand_while_the_forge_lacks_an_earlier_tip() {
 
 /// The mark as a removal before this change wrote it: it names only the first file.
 fn unname_salvage(f: &Fixture) {
-    let path = f.root.join("work/.tasks/.removed-demo#12");
+    let path = f.root.join("work/.tasks/.removed-demo-12");
     let mut mark: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     for list in ["saved", "files"] {
         mark.as_object_mut().unwrap().remove(list).unwrap();

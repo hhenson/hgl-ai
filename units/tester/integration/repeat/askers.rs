@@ -30,7 +30,15 @@ fn finished(p: &Player) -> Vec<Value> {
     // The second version keeps copies of the first one's runs: take each run once.
     let copied: Vec<Value> = first.iter().map(|e| e.value["id"].clone()).collect();
     let (mut second, _) = p.contracts.examples(RECORD).unwrap();
-    second.retain(|e| !copied.contains(&e.value["id"]));
+    // Only finished examples belong here. Restart recovers a running row
+    // without a saved result as another not-run.
+    second.retain(|e| {
+        !copied.contains(&e.value["id"])
+            && matches!(
+                e.value["status"].as_str(),
+                Some("pass" | "fail" | "stopped")
+            )
+    });
     assert!(!second.is_empty());
     // The first version has control seats only: a direct ask and two builds.
     let first = first.into_iter().filter(|e| {
@@ -110,6 +118,26 @@ fn check_answer(p: &Player, r: &Value, started: bool) {
         assert_eq!(starts[0].body["build"], r["build"]);
         assert_eq!(json!(starts[0].env.about.as_ref().unwrap().ask), ask);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_ends_an_interrupted_fetch_only_once() {
+    let e = Examples::new();
+    let p = Player::new(&e.roots()).unwrap();
+    let h = p.connect("tester");
+    let run = fixture(&p, RECORD, "fetching.json");
+    save(h.as_ref(), &run).await;
+    let dir = tempfile::tempdir().unwrap();
+    for _ in 0..2 {
+        let w = worker(dir.path());
+        w.start(h.clone()).await.unwrap();
+        w.shutdown().await;
+    }
+    let name = format!("doc.tester.run.{}", run["id"].as_str().unwrap());
+    let ended = h.doc_get(&name).await.unwrap().unwrap().value;
+    assert_eq!(ended["status"], "not-run");
+    assert!(ended.get("fetching").is_none());
+    assert_eq!(events(&p, "evt.tester.not_run").len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -201,7 +229,7 @@ async fn a_record_with_a_wrong_target_publishes_nothing_on_restart() {
 }
 
 /// A Ready build in v2, for `seat`, that reuses the packed build of `server`.
-async fn ready(p: &Player, seat: Value, id: &str, ask: &str, server: &Value) -> Value {
+pub(super) async fn ready(p: &Player, seat: Value, id: &str, ask: &str, server: &Value) -> Value {
     let mut built = fixture(p, BUILT, "ready-worker.json");
     built["env"]["id"] = format!("built-{ask}").into();
     built["env"]["about"]["ask"] = ask.into();
@@ -356,13 +384,14 @@ async fn an_event_must_restate_the_request_of_its_build() {
     builder.doc_delete(&name, at).await.unwrap();
     refused(&built, "unknown build").await;
     builder.doc_create(&name, good.value).await.unwrap();
-    // v1 has no parts. A failed v2 event is not read as v1.
+    // v1 has no parts. A failed v2 event is not read as v1. v3 takes this body too, so the
+    // version that the tester does not know is one that no contract has.
     let (_, bad) = p.contracts.examples(BUILT).unwrap();
     let mut wrong: Vec<_> = bad.into_iter().map(|e| e.value).collect();
     let mut old = built.clone();
     old["env"]["v"] = 1.into();
     let mut new = built.clone();
-    new["env"]["v"] = 3.into();
+    new["env"]["v"] = 99.into();
     wrong.extend([old, new]);
     for wrong in &wrong {
         let handled = tester.handle(&ctx, &message(wrong)).await;
@@ -927,19 +956,54 @@ async fn an_event_too_large_for_a_run_is_refused_and_the_next_one_runs() {
 /// hgl-ai#4213: the run ended as not run, and no note reached the worker.
 #[tokio::test]
 async fn a_worker_whose_step_names_a_missing_file_is_told_at_the_first_try() {
+    told_at_the_first_try(
+        "toolchain/test-live",
+        "test command could not start: toolchain/test-live of `run` is missing",
+    )
+    .await;
+}
+
+/// hgl-ai#7140: the run was asked for again three times, and went to the operator.
+#[tokio::test]
+async fn a_worker_whose_step_has_a_command_that_cannot_start_is_told_at_the_first_try() {
+    told_at_the_first_try(
+        "tar -xf artifacts/x/x.tar.gz one two && tests/check",
+        "test command cannot start: `tar -xf artifacts/x/x.tar.gz one two` is not accepted; \
+         accepted, joined by `&&`: `cd DIR`, `tar -xf artifacts/PATH`, \
+         a program with a slash in its name; the last is a program; paths are relative, no `..`",
+    )
+    .await;
+}
+
+/// hgl-ai#7140: the note keeps the paths of a test, so the reason has none of the command.
+#[tokio::test]
+async fn a_worker_is_told_the_number_of_a_part_with_an_absolute_path() {
+    told_at_the_first_try(
+        r#"tests/check && sh -c "case x in x)//srv/private;; esac""#,
+        "test command cannot start: part 2 of `run` is not accepted; \
+         accepted, joined by `&&`: `cd DIR`, `tar -xf artifacts/PATH`, \
+         a program with a slash in its name; the last is a program; paths are relative, no `..`",
+    )
+    .await;
+}
+
+/// A step with the command `run` fails for `why`, and its worker has the note.
+async fn told_at_the_first_try(run: &str, why: &str) {
     let e = Examples::new();
     let manifest = UnitToml::load(&e.manifest()).unwrap();
     let mut p = Player::new(&e.roots()).unwrap();
     p.limit_reads(&manifest);
     let dir = tempfile::tempdir().unwrap();
-    let recipe = b"repo='demo'
+    let recipe = format!(
+        "repo='demo'
 unit='builder'
 [[step]]
 name='live'
-run='toolchain/test-live'
+run='{run}'
 parser='cargo'
-";
-    let own = BTreeMap::from([("artifacts/pack/tests.toml".into(), recipe.to_vec())]);
+"
+    );
+    let own = BTreeMap::from([("artifacts/pack/tests.toml".into(), recipe.into_bytes())]);
     let (packed, server) = pack_with(&p, own).await;
     let seat = worker_seat("impl", "demo");
     let built = ready(
@@ -960,7 +1024,6 @@ parser='cargo'
     assert_eq!(json!(env.recipient().unwrap()), seat);
     assert_eq!(json!(env.about.as_ref().unwrap().ask), "ask-one");
     assert_eq!(body["status"], "fail");
-    let why = "test command could not start: toolchain/test-live of `run` is missing";
     assert_eq!(body["steps"][0]["reason"], why);
     let told = body["tests"]["failures"][0]["message"].as_str().unwrap();
     assert!(told.starts_with(why), "{told}");
@@ -1056,6 +1119,23 @@ async fn a_retry_of_a_direct_ask_is_of_the_task_in_its_request_until_that_closes
     old["asked"]["request"]["body"]["build"] = b["id"].clone();
     save(h.as_ref(), &old).await;
     let (w, mut service) = start(&p, &e, dir.path()).await;
+    let name = format!("doc.tester.run.{}", old["id"].as_str().unwrap());
+    let saved = h.doc_get(&name).await.unwrap().unwrap();
+    let mut wrong = old.clone();
+    wrong["about"] = old["asked"]["request"]["env"]["about"].clone();
+    wrong["about"]["issue"] = 8.into();
+    let revision = h.doc_update(&name, wrong, saved.revision).await.unwrap();
+    let mut again = fixture(&p, "req.tester.again.v1", "deploy.json");
+    again["body"]["id"] = old["id"].clone();
+    again["env"]["id"] = "again-with-wrong-task".into();
+    let reply = ask(&mut p, &mut service, "req.tester.again.v1", &again).await;
+    assert_eq!(reply.state, State::Refused, "{reply:?}");
+    assert_eq!(reply.reason.as_deref(), Some("run is for another task"));
+    assert_eq!(
+        h.doc_keys("doc.tester.run.").await.unwrap(),
+        std::slice::from_ref(&name)
+    );
+    h.doc_update(&name, old.clone(), revision).await.unwrap();
     let row = retried(&mut p, &mut service, &w, &old).await;
     assert_eq!(row["status"], "pass", "{row}");
     let task = json!({"repo":"demo","issue":7});

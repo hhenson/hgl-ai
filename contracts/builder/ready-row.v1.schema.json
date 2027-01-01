@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "ready-row.v1 (hgl-ai#6210): what holds for `left_for` in a row of a Ready result, be it a step of `summary.v1` or a row of `test_plan` (`doc.builder.build`), which has no `status`. A part, not a message: an example is the row. It says nothing of a row without `left_for`. The rest of the row is its own contract's.",
+  "type": "object",
+  "properties": {
+    "status": {"$ref": "summary.v1.schema.json#/properties/steps/items/properties/status"},
+    "trigger_skip": {"$ref": "summary.v1.schema.json#/properties/steps/items/properties/trigger_skip"},
+    "left_for": {"$ref": "summary.v1.schema.json#/properties/steps/items/properties/left_for"}
+  },
+  "oneOf": [
+    {},
+    {
+      "description": "Refused: only a `skipped` step is left for another run.",
+      "properties": {"status": {"enum": ["running", "pass", "fail", "not-run", "stopped"]}},
+      "required": ["left_for", "status"]
+    },
+    {
+      "description": "Refused: `left_for` without `trigger_skip`, or beside a reason other than `trigger-mismatch`.",
+      "properties": {"trigger_skip": {"enum": ["main-only", "release-only", "main-release-only"]}},
+      "required": ["left_for"]
+    }
+  ]
+}

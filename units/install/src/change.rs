@@ -274,7 +274,11 @@ pub fn ending(old: &str, new: &str, ended: &[String]) -> Result<Change> {
             let kept = |s: &String, now: &BTreeSet<String>| {
                 now.contains(&s.replace(&before.key, &after.key))
             };
-            for subject in &before.publish {
+            // A key made anew takes no right from one in use: the earlier key ends. In the hub's
+            // login it asks nothing (`Keys::accounts`), so its line may have less. What the
+            // contracts take away is lost to the account, and named above.
+            let publish = same.map(|_| &before.publish);
+            for subject in publish.into_iter().flatten() {
                 let named = (name.clone(), subject.clone());
                 if !kept(subject, &after.publish) && !lost.named.contains(&named) {
                     lost.of(subject, &before.identity);
@@ -497,6 +501,45 @@ mod tests {
         );
     }
 
+    /// hgl-ai#7177: the console's key comes back to the hub's login, where it asks nothing.
+    #[test]
+    fn a_new_key_that_asks_nothing_takes_no_right_away_but_the_contracts_still_can() {
+        let layout = contracts().unwrap();
+        let (mut keys, p) = (keys(&layout, &["one"]), profile());
+        let at = keys.users.iter().position(|u| u.identity == "console");
+        let here = keys.users.remove(at.unwrap());
+        let theirs = Credential::generate("console").unwrap();
+        keys.apart = vec![("console".into(), theirs.public_key())];
+        let old = render(&keys, &layout, &p);
+        let asks = |conf: &str| {
+            let line = conf.lines().find(|l| l.ends_with("  # console"));
+            line.unwrap().contains("req.owner.answer")
+        };
+        assert!(asks(&old));
+
+        keys.apart.clear();
+        keys.users.push(here);
+        let new = render(&keys, &layout, &p);
+        assert!(!asks(&new));
+        let change = between(&old, &new).unwrap();
+        assert!(change.only_adds() && !change.ends, "{change:?}");
+
+        // A right that the contracts no longer give is named all the same.
+        let mut less = layout.clone();
+        let mut rows = less.requests.iter_mut();
+        let row = rows.find(|r| r.name == "req.owner.answer").unwrap();
+        row.senders.retain(|s| s != "console");
+        let lost = between(&old, &render(&keys, &less, &p)).unwrap().lost;
+        let named = "req.owner.answer (console)".to_owned();
+        assert!(lost.contains(&named), "{lost:?}");
+
+        // The same key with less is one in use that loses rights.
+        keys.users.pop();
+        keys.users.push(theirs);
+        let lost = between(&old, &render(&keys, &layout, &p)).unwrap().lost;
+        assert!(lost.contains(&named), "{lost:?}");
+    }
+
     /// hgl-ai#2777: the end of one of the keys of deploy, and of no other, is a reload.
     #[test]
     fn only_a_key_that_is_named_may_end_while_the_hub_runs() {
@@ -552,6 +595,39 @@ mod tests {
         assert_eq!(smaller.conf, other);
         let smaller = next(&first, &other, &[&name(&other)]).unwrap();
         assert_ne!(name(&smaller.conf), name(&other));
+    }
+
+    /// hgl-ai#6721: a hub that runs without them takes both keys, and no other line changes.
+    #[test]
+    fn the_owner_and_the_watcher_join_a_running_hub_with_the_contracts_rights_alone() {
+        let layout = contracts().unwrap();
+        let (mut keys, p) = (keys(&layout, &["one"]), profile());
+        let full = render(&keys, &layout, &p);
+        let mine = |id: &String| ["owner", "watcher"].contains(&id.as_str());
+        keys.users.retain(|key| !mine(&key.identity));
+        let old = render(&keys, &layout, &p);
+        let next = next(&old, &full, &[]).unwrap();
+        assert!(next.change.only_adds() && !next.change.any_setting);
+        let name = |conf: &str| crate::hub::checked_name(conf).unwrap();
+        assert_eq!(name(&next.conf), name(&old));
+        let body = |conf: &str| conf.lines().skip(1).map(str::to_owned).collect::<Vec<_>>();
+        let (was, now) = (body(&old), body(&next.conf));
+        let new: Vec<_> = now.iter().filter(|line| !was.contains(line)).collect();
+        assert_eq!((new.len(), now.len()), (2, was.len() + 2), "{new:#?}");
+
+        // Each request that the contracts let the unit send is in its line, and no other.
+        for unit in ["owner", "watcher"] {
+            let end = format!("  # {unit}");
+            let line = new.iter().find(|line| line.ends_with(&end)).unwrap();
+            for row in layout.requests.iter().filter(|r| !r.name.contains('*')) {
+                let sends = row.senders.iter().any(|s| s == unit);
+                let given = line.contains(&format!("\"_{}\"", row.name))
+                    || line.contains(&format!("\"{}\"", row.name));
+                assert_eq!(given, sends, "{unit}: {}", row.name);
+            }
+            // The words of the owner go to a seat as a note. The watcher writes none.
+            assert_eq!(line.contains("\"note.>\""), unit == "owner");
+        }
     }
 
     #[test]

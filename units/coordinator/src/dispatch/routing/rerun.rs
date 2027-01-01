@@ -12,6 +12,7 @@
 use super::report::{Decides, Halted};
 use super::unbuilt::{Back, Refused};
 use super::*;
+use crate::dispatch::held::Sets;
 use crate::{
     again::{self, Later, RUN},
     events::NotRun,
@@ -28,6 +29,9 @@ pub(in crate::dispatch) struct Rerun {
     /// The newest build or run that was not run, and its event's EVT place.
     id: String,
     trigger: u64,
+    /// The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger_in: Option<Origin>,
     /// Explicit predecessor for a test retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retry_of: Option<String>,
@@ -53,12 +57,31 @@ enum Next {
 }
 
 impl Rerun {
+    pub(super) fn at(&self) -> At {
+        At::of(self.trigger, self.trigger_in)
+    }
+
+    /// Whether it is the implementor's build that was not run by the event at
+    /// this place.
+    pub(super) fn built_at(&self, seq: u64) -> bool {
+        !self.test && self.trigger == seq && self.worker.role == "impl"
+    }
+
+    /// Find the EVT of its event if an earlier version saved it without.
+    pub(in crate::dispatch) async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
+        if self.trigger_in.is_none() {
+            let found = not_run_in(hub, self.test, &self.id, self.trigger).await?;
+            self.trigger_in = Some(found);
+        }
+        Ok(())
+    }
+
     /// It as a Ready build that the builder refused.
     fn refused(&self) -> Refused<'_> {
         Refused {
             worker: &self.worker,
             build: &self.id,
-            trigger: self.trigger,
+            at: self.at(),
             head: self.head.as_deref(),
             reason: &self.reason,
         }
@@ -72,6 +95,10 @@ impl Rerun {
         if self.test { "tester" } else { "builder" }
     }
 
+    fn request_id(&self) -> String {
+        format!("again-{}", self.id)
+    }
+
     /// The same work again, for the same asker.
     fn request(&self) -> Draft {
         let (kind, v) = if self.test {
@@ -81,7 +108,7 @@ impl Rerun {
         };
         Draft::new(kind, json!({"id":self.id}))
             .v(v)
-            .id(format!("again-{}", self.id))
+            .id(self.request_id())
             .about(About {
                 repo: Some(self.worker.task.repo.clone()),
                 issue: Some(self.worker.task.issue),
@@ -110,7 +137,7 @@ impl Rerun {
         let name = self.worker.seat().written();
         let command = if self.test { "test" } else { "build" };
         let halted = Halted {
-            trigger: self.trigger,
+            at: self.at(),
             rule: "not-run",
             worker: self.worker.clone(),
             head: self.head.clone(),
@@ -119,6 +146,7 @@ impl Rerun {
                  Once the cause is gone: hgl-ai {command} again {id}"
             ),
             said: vec![("reason".to_owned(), self.reason.clone())],
+            message: None,
         };
         Report::new(halted, Decides::Control(to), tuning)
     }
@@ -139,9 +167,31 @@ impl Handling<'_> {
         &self,
         hub: &dyn Hub,
         row: &mut Row,
-        trigger: u64,
+        at: At,
         work: NotRun,
     ) -> Result<()> {
+        // Check before touching a newer run's retry on a delayed event.
+        // A fenced release run has no usable local pack on another host.
+        // Its builder owns the linked rebuild, including recovery on restart.
+        if work.test
+            && let Some(run) = hub.doc_get(&format!("{RUNS}{}", work.id)).await?
+            && run.value["ready_rebuild"] == true
+            && run.value["id"] == work.id
+            && run.value["status"] == "not-run"
+            && run.value["purpose"] == "ready"
+            && run.value["kind"] == "release"
+            && run.value["asked"]["event"]["ask"].as_str() == work.ask.as_deref()
+        {
+            return Ok(());
+        }
+        // A later one of any ask stands for it: the row keeps both as they are.
+        let last = row.refused_builds.as_ref();
+        if work.refused_change()
+            && work.worker == row.task.worker("impl")
+            && last.is_some_and(|last| !at.newer(&last.at()))
+        {
+            return Ok(());
+        }
         let old = row
             .reruns
             .iter()
@@ -149,7 +199,7 @@ impl Handling<'_> {
         let mut done = 0;
         if let Some(old) = old {
             let r = &row.reruns[old];
-            if r.id == work.id || r.trigger >= trigger {
+            if r.id == work.id || !at.newer(&r.at()) {
                 return Ok(());
             }
             if r.test && r.predecessors(hub).await?.contains(&work.id) {
@@ -171,7 +221,8 @@ impl Handling<'_> {
             worker: work.worker,
             test: work.test,
             id: work.id,
-            trigger,
+            trigger: at.seq,
+            trigger_in: at.origin,
             retry_of: work.retry_of,
             head: work.head,
             reason: single_line(&work.reason, tuning.lander_text_bytes),
@@ -210,7 +261,7 @@ impl Handling<'_> {
             Ok(due) => rerun.next = Next::Due(due),
             Err(why) => {
                 let wait = if !invalid && in_a_row.is_none() && rerun.ask.is_some() {
-                    rerun.wait(hub).await?
+                    rerun.wait(hub, &self.kept.sets).await?
                 } else {
                     Wait::Stands
                 };
@@ -219,7 +270,7 @@ impl Handling<'_> {
                     Wait::Hidden => rerun.next = Next::Due(hub.clock().now()),
                     Wait::Stands => {
                         let report = rerun.give_up(&why, control(&rules, "controller"), &tuning);
-                        if hub.fetch(&report.id()).await?.is_none() {
+                        if !report.told(hub).await? {
                             row.reports.push(report);
                         }
                     }
@@ -240,7 +291,7 @@ impl Handling<'_> {
         trigger: u64,
     ) -> Result<()> {
         let task = j.row.task.clone();
-        let mut next: Option<Later> = None;
+        let mut pending = Vec::new();
         if j.row.work.ended {
             again::set(&RUN, hub, &task, trigger, None).await?;
             if !j.row.reruns.is_empty() {
@@ -255,10 +306,8 @@ impl Handling<'_> {
             return again::set(&RUN, hub, &task, trigger, None).await;
         }
         for i in 0..j.row.reruns.len() {
-            if let Some(later) = Box::pin(self.rerun(hub, j, rev, i, trigger)).await?
-                && next.is_none_or(|n| later.at() < n.at())
-            {
-                next = Some(later);
+            if let Some(later) = Box::pin(self.rerun(hub, j, rev, i, trigger)).await? {
+                pending.push(later);
             }
             if j.row.held {
                 return again::set(&RUN, hub, &task, trigger, None).await;
@@ -270,11 +319,43 @@ impl Handling<'_> {
         self.end_review_pause(hub, j, rev, now).await?;
         for pause in j.row.pauses(now) {
             crate::wake::not_run(hub, &task, pause.at, pause.why).await?;
-            if next.is_none_or(|n| pause.due < n.at()) {
-                next = Some(Later::NotRun(pause.due));
+            pending.push(Later::NotRun(pause.due));
+        }
+        again::set_all(&RUN, hub, &task, trigger, &pending).await
+    }
+
+    /// Stop a superseded retry, or leave it pending until the seat catches up.
+    async fn retry_stands(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        i: usize,
+        due: impl FnOnce() -> Time,
+        new_intent: bool,
+    ) -> Result<ControlFlow<Option<Later>>> {
+        let wait = j.row.reruns[i].wait(hub, &self.kept.sets).await;
+        // An earlier send may still be taken. Only withdraw an intent
+        // created by this invocation, before it reached the producer.
+        if new_intent && !matches!(wait, Ok(Wait::Stands)) {
+            j.row.reruns[i].sent = false;
+            if !matches!(wait, Ok(Wait::Over)) {
+                *rev = j.save(hub, Some(*rev)).await?;
             }
         }
-        again::set(&RUN, hub, &task, trigger, next).await
+        match wait? {
+            Wait::Stands => Ok(ControlFlow::Continue(())),
+            Wait::Hidden => Ok(ControlFlow::Break(Some(Later::Waiting(
+                due(),
+                j.row.reruns[i].request_id(),
+                "waiting for seat fold",
+            )))),
+            Wait::Over => {
+                j.row.reruns[i].runs();
+                *rev = j.save(hub, Some(*rev)).await?;
+                Ok(ControlFlow::Break(None))
+            }
+        }
     }
 
     /// Gives when this work is looked at again, if it is.
@@ -300,14 +381,8 @@ impl Handling<'_> {
             return Ok(Some(Later::NotRun(at)));
         }
         let due = || clock.now() + chrono::Duration::seconds(tuning.land_retry_seconds as i64);
-        match r.wait(hub).await? {
-            Wait::Stands => (),
-            Wait::Hidden => return Ok(Some(Later::Record(due()))),
-            Wait::Over => {
-                j.row.reruns[i].runs();
-                *rev = j.save(hub, Some(*rev)).await?;
-                return Ok(None);
-            }
+        if let ControlFlow::Break(later) = self.retry_stands(hub, j, rev, i, due, false).await? {
+            return Ok(later);
         }
         // The figure can have dropped since the wait began. A request that went
         // out is still settled under its own ID.
@@ -327,9 +402,16 @@ impl Handling<'_> {
             return Ok(None);
         }
         // Saved first: the builder or the tester can take it after our wait.
-        if !j.row.reruns[i].sent {
+        let new_intent = !j.row.reruns[i].sent;
+        if new_intent {
             j.row.reruns[i].sent = true;
             *rev = j.save(hub, Some(*rev)).await?;
+        }
+        // Saving the intent can race a replacement or the end of a wait.
+        if let ControlFlow::Break(later) =
+            self.retry_stands(hub, j, rev, i, due, new_intent).await?
+        {
+            return Ok(later);
         }
         let sent = clock.now();
         let valid = chrono::Duration::seconds(tuning.land_valid_seconds as i64);
@@ -355,7 +437,11 @@ impl Handling<'_> {
             }
             // It answers an earlier try. The one just sent can still be taken.
             State::Refused if reply.reason.as_deref() == Some(LATE) => {
-                return Ok(Some(Later::Record(due())));
+                return Ok(Some(Later::Waiting(
+                    due(),
+                    j.row.reruns[i].request_id(),
+                    "late producer reply",
+                )));
             }
             State::Refused => {
                 let reason = reply.reason.unwrap_or_default();
@@ -384,14 +470,96 @@ async fn tell(
 ) -> Result<()> {
     let to = control(&rules(hub).await?, "controller");
     let report = j.row.reruns[i].give_up(why, to, tuning);
-    if hub.fetch(&report.id()).await?.is_none() {
+    if !report.told(hub).await? {
         j.row.reports.push(report);
     }
     *rev = j.save(hub, Some(*rev)).await?;
     Ok(())
 }
 
-const RUNS: &str = "doc.tester.run.";
+pub(super) const RUNS: &str = "doc.tester.run.";
+
+const BUILDS: &str = "doc.builder.build.";
+
+/// Keep the producer's identity and timestamp checks within the ask.
+fn made_since<'a>(
+    docs: &'a [std::sync::Arc<Doc>],
+    prefix: &str,
+    since: &str,
+    ours: impl Fn(&Value) -> bool,
+) -> Vec<&'a Value> {
+    docs.iter()
+        .filter_map(|doc| {
+            let id = doc.name.strip_prefix(prefix)?;
+            (id.get(..15) >= since.get(..15) && doc.value["id"] == id && ours(&doc.value))
+                .then_some(&doc.value)
+        })
+        .collect()
+}
+
+/// The attempt that no other one follows. The links order those made in the same
+/// second: `again_of` of a Ready build, `retry_of` of a test run.
+fn newest_try<'a>(tries: &[&'a Value]) -> Option<&'a Value> {
+    let over = |old: &Value| {
+        tries.iter().any(|r| {
+            let links = [&r["again_of"], &r["retry_of"], &r["replaces"]];
+            r["id"] != old["id"]
+                && (links.contains(&&old["id"]) || r["id"] == old["replaced"]["by"])
+        })
+    };
+    let last = tries.iter().copied().filter(|r| !over(r));
+    last.max_by_key(|r| r["id"].as_str())
+}
+
+/// The head of a Ready build that this open ask still waits for, by its active
+/// attempt: the bridge keeps the first reference while others take over. None if
+/// that attempt or its release run was stopped or given up. One that failed
+/// counts: its own note is on the way to the worker.
+pub(super) async fn builds_at(
+    hub: &dyn Hub,
+    ask: &Value,
+    reruns: &[Rerun],
+    sets: &Sets,
+) -> Result<Option<String>> {
+    let (Some(id), Some(first)) = (ask["id"].as_str(), ask["ref"].as_str()) else {
+        return Ok(None);
+    };
+    let ours = |b: &Value| b["asked"]["request"]["env"]["id"] == id;
+    let docs = sets.builds.attempts(hub, id).await?;
+    let builds = made_since(&docs, BUILDS, first, ours);
+    let build = newest_try(&builds);
+    let mut over = build.is_some_and(|b| b["status"] == "stopped")
+        || reruns.iter().any(|r| r.given_up(false, id, build));
+    if let Some(made) = build.filter(|b| b["status"] == "pass")
+        && let Some(made) = made["id"].as_str()
+    {
+        let ours = |r: &Value| {
+            let event = &r["asked"]["event"];
+            event["ask"] == id && event["build"] == made
+        };
+        let docs = sets.runs.attempts(hub, id).await?;
+        let runs = made_since(&docs, RUNS, made, ours);
+        if let Some(run) = newest_try(&runs) {
+            over |= run["status"] == "stopped"
+                || reruns.iter().any(|r| r.given_up(true, id, Some(run)));
+        }
+    }
+    let head = ask["head"].as_str();
+    let head = head.or_else(|| build?["head"].as_str());
+    Ok(head.filter(|_| !over).map(str::to_owned))
+}
+
+/// The EVT of the event that says of this build or test run that it was not run,
+/// where an earlier version saved its place alone.
+pub(super) async fn not_run_in(hub: &dyn Hub, test: bool, id: &str, seq: u64) -> Result<Origin> {
+    let kind = if test {
+        "evt.tester.not_run"
+    } else {
+        "evt.builder.not_run"
+    };
+    let same = |m: &Message| m.body["id"] == id;
+    Origin::of_place(hub, &[kind], seq, same).await
+}
 
 impl Rerun {
     /// Follow the test retry chain. Saved rows can predate the retry link
@@ -425,7 +593,7 @@ impl Rerun {
     /// of a seat, the newest that was not run, and shows it until a result
     /// comes. The bridge records which asks are still open, and the
     /// producer records which work has taken over.
-    async fn wait(&self, hub: &dyn Hub) -> Result<Wait> {
+    async fn wait(&self, hub: &dyn Hub, sets: &Sets) -> Result<Wait> {
         // The bridge can settle the ask before state folds the turn start.
         if let Some(ask) = self.ask.as_deref()
             && let Some(bridge) = closing::worker_doc(hub, &self.worker).await?
@@ -445,50 +613,53 @@ impl Rerun {
         {
             return Ok(Wait::Over);
         }
-        if self.replaced(hub).await? {
+        if self.replaced(hub, sets).await? {
             return Ok(Wait::Over);
         }
         Ok(folded.map_or(Wait::Hidden, |_| Wait::Stands))
     }
 
+    /// Whether this was the last word on the active attempt at this ask. Without
+    /// a record of any attempt it is of the ask.
+    fn given_up(&self, test: bool, ask: &str, active: Option<&Value>) -> bool {
+        self.test == test
+            && self.ask.as_deref() == Some(ask)
+            && matches!(self.next, Next::Told)
+            && active.is_none_or(|active| active["id"] == self.id.as_str())
+    }
+
     /// Whether the same ask has newer work on record: the same again, or for a
     /// test run a newer build, whose own tests follow it.
-    async fn replaced(&self, hub: &dyn Hub) -> Result<bool> {
-        const BUILDS: &str = "doc.builder.build.";
-        let prefixes: &[&str] = if self.test {
-            &[RUNS, BUILDS]
-        } else {
-            &[BUILDS]
+    async fn replaced(&self, hub: &dyn Hub, sets: &Sets) -> Result<bool> {
+        let Some(ask) = self.ask.as_deref() else {
+            return Ok(false);
         };
         let predecessors = if self.test {
             self.predecessors(hub).await?
         } else {
             BTreeSet::new()
         };
-        for &prefix in prefixes {
-            let same_kind = self.test == (prefix == RUNS);
-            for key in hub.doc_keys(prefix).await? {
+        for test in [true, false] {
+            if test && !self.test {
+                continue;
+            }
+            let same_kind = self.test == test;
+            let (prefix, docs) = if test {
+                (RUNS, sets.runs.attempts(hub, ask).await?)
+            } else {
+                (BUILDS, sets.builds.attempts(hub, ask).await?)
+            };
+            for doc in docs {
                 // An ID starts with the second in which it was made. A build of
                 // the run's own second can be the one that it tests.
-                let id = key.strip_prefix(prefix).unwrap_or_default();
+                let id = doc.name.strip_prefix(prefix).unwrap_or_default();
                 let (made, ours) = (id.get(..15), self.id.get(..15));
                 // The retry link orders attempts made in the same second.
                 if same_kind && predecessors.contains(id) {
                     continue;
                 }
                 let newer = made > ours || (same_kind && made == ours && id != self.id);
-                if !newer {
-                    continue;
-                }
-                let Some(doc) = hub.doc_get(&key).await? else {
-                    continue;
-                };
-                let asked = &doc.value["asked"];
-                let ask = [&asked["request"]["env"]["id"], &asked["event"]["ask"]];
-                if ask
-                    .iter()
-                    .any(|id| id.is_string() && id.as_str() == self.ask.as_deref())
-                {
+                if newer {
                     return Ok(true);
                 }
             }

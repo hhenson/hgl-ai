@@ -27,6 +27,19 @@ async fn event(hub: &MemoryHub, kind: &str, pr: u64) -> Message {
     from.read_at(&place).await.unwrap().unwrap()
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_evidence_page_keeps_the_hub_storage_time() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let original = event(&hub, "evt.forge.pr", 12).await;
+    let stored = row(&original);
+    let at = original.accepted_at().unwrap();
+    assert_eq!(fact(&stored)?.accepted_at(), Some(at));
+    let mut legacy = stored;
+    legacy.as_object_mut().unwrap().remove("accepted_at");
+    assert_eq!(fact(&legacy)?.accepted_at(), None);
+    Ok(())
+}
+
 async fn load(hub: &MemoryHub) -> History {
     History::open(Arc::new(hub.connect("lander")), &Figures::default())
         .await
@@ -77,9 +90,441 @@ async fn a_reload_has_each_fact_once_at_its_place_over_several_pages() {
     assert_eq!(pages.len(), 4);
 }
 
+// Observe the exact event_next calls of one recovery and pause its first
+// response while the legacy writer advances. Other history reads run normally.
+tokio::task_local! {
+    pub(crate) static READS_AFTER: (std::cell::RefCell<Vec<u64>>, Arc<tokio::sync::Barrier>);
+}
+
+pub(super) async fn decision_read(after: u64) {
+    if let Ok(Some(pause)) = READS_AFTER.try_with(|(calls, pause)| {
+        let mut calls = calls.borrow_mut();
+        calls.push(after);
+        (calls.len() == 1).then(|| pause.clone())
+    }) {
+        pause.wait().await;
+        pause.wait().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn standby_reads_each_place_once_across_conflicts_and_deferred_views() -> Result<()> {
+    let (hub, clock) = MemoryHub::scripted();
+    let mut active = load(&hub).await;
+    let own = Arc::new(hub.connect("lander"));
+    let figures = Figures {
+        decision_recovery_tries: 2,
+        ..Figures::default()
+    };
+    let coordinator = hub.connect("coordinator");
+    let decision = async |id: &str| {
+        let draft = Draft::new(DECISION, json!({
+            "pr": 1, "repo": "demo", "action": "superseded", "detached_writer_head": "b".repeat(40)
+        })).v(2).id(id);
+        coordinator.publish(draft).await.unwrap().place
+    };
+    let first = decision("before").await;
+    let second = decision("also-before").await;
+    let mut legacy = active.head.clone();
+    legacy.writer_decisions = false;
+    legacy.through = second.seq;
+    active.save_head(legacy).await?;
+
+    let pause = Arc::new(tokio::sync::Barrier::new(2));
+    let writer = async {
+        pause.wait().await;
+        let during = decision("during").await;
+        let mut head = active.head.clone();
+        head.through = during.seq;
+        clock.advance(chrono::Duration::milliseconds(3));
+        active.save_head(head).await?;
+        // The first attempt has already lost. Race the remaining startup
+        // attempt, a delivery reload and the first landing view.
+        let first_put = hub.gate(&format!("put:{HEAD}"));
+        pause.wait().await;
+        first_put.reached().await;
+        first_put.open();
+        for _ in 1..3 * figures.decision_recovery_tries {
+            let gate = hub.gate(&format!("put:{HEAD}"));
+            gate.reached().await;
+            clock.advance(chrono::Duration::milliseconds(3));
+            active.save_head(active.head.clone()).await?;
+            gate.open();
+        }
+        Ok::<_, anyhow::Error>(during)
+    };
+    let reader = async {
+        let mut standby = History::open(own.clone(), &figures).await?;
+        assert!(standby.recovery_pending());
+        assert_eq!(standby.through(), 3);
+        // The first two decisions share a page. The later one needs a second.
+        let pages = own.doc_keys(PAGES).await?;
+        assert_eq!(pages.len(), 2);
+        assert!(own.doc_keys(index::NODES).await?.is_empty());
+        standby.refresh(&figures).await?;
+        assert!(standby.recovery_pending());
+        let result = standby.view(target(1), Issues::new()).await;
+        assert!(result.is_err_and(|e| e.is::<NotNow>()));
+        assert!(standby.recovery_pending());
+        assert_eq!(own.doc_keys(PAGES).await?, pages);
+        assert!(own.doc_keys(index::NODES).await?.is_empty());
+        assert_eq!(seen(&mut standby, 1).await.0, [first.seq, second.seq, 3]);
+        assert_eq!(standby.head.facts, 3);
+        assert_eq!(own.doc_keys(PAGES).await?, pages);
+        assert_eq!(own.doc_keys(index::NODES).await?.len(), 1);
+        assert!(!standby.recovery_pending());
+        READS_AFTER.with(|(calls, _)| assert_eq!(*calls.borrow(), [0, 1, 2]));
+        Ok::<_, anyhow::Error>(())
+    };
+    let read = READS_AFTER.scope((Default::default(), pause.clone()), reader);
+    let (during, ()) = tokio::try_join!(writer, read)?;
+    hub.remove(&during);
+    let mut reopened = load(&hub).await;
+    assert_eq!(seen(&mut reopened, 1).await.0, [1, 2, during.seq]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn index_rotation_during_each_traversal_defers_the_upgrade() -> Result<()> {
+    rotating_index(false).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_current_head_also_bounds_index_verification() -> Result<()> {
+    rotating_index(true).await
+}
+
+async fn rotating_index(current: bool) -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let mut active = load(&hub).await;
+    let own = Arc::new(hub.connect("lander"));
+    let figures = Figures {
+        page_bytes: 1,
+        evidence_head_pages: 1,
+        evidence_index_rows: 2,
+        decision_recovery_tries: 2,
+        ..Figures::default()
+    };
+    for _ in 0..4 {
+        let m = event(&hub, "evt.forge.comment", 1).await;
+        active.take(&m, &figures).await?;
+    }
+    let mut legacy = active.head.clone();
+    legacy.writer_decisions = current;
+    active.save_head(legacy).await?;
+    let writer = async {
+        for _ in 0..figures.decision_recovery_tries {
+            // MemoryHub pauses after reading the root and before its children.
+            let root = json!(active.head.root);
+            let id = root["id"].as_str().unwrap();
+            let gate = hub.gate(&format!("get:{}{id}", index::NODES));
+            gate.reached().await;
+            let m = event(&hub, "evt.forge.comment", 1).await;
+            active.take(&m, &figures).await?;
+            gate.open();
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let ((), mut standby) = tokio::try_join!(biased; writer, History::open(own, &figures))?;
+    assert!(standby.verify_index);
+    assert_eq!(standby.recovery_pending(), !current);
+    standby.maintain(&figures).await?;
+    assert!(!standby.verify_index);
+    assert!(standby.mended().is_none());
+    assert_eq!(standby.through(), 6);
+    assert_eq!(seen(&mut standby, 1).await.0, [1, 2, 3, 4, 5, 6]);
+    assert!(!standby.recovery_pending());
+    Ok(())
+}
+
+async fn four_decisions(hub: &MemoryHub) -> Result<Vec<Message>> {
+    let own = hub.connect("lander");
+    let sender = hub.connect("coordinator");
+    let mut decisions = Vec::new();
+    for n in 1..=4 {
+        let body = json!({"action":"superseded","detached_writer_head":"b".repeat(40)});
+        let draft = Draft::new(DECISION, body)
+            .v(2)
+            .id(format!("decision-{n}"))
+            .about(About {
+                repo: Some("demo".into()),
+                issue: Some(101),
+                ..Default::default()
+            });
+        let place = sender.publish(draft).await?.place;
+        decisions.push(own.read_at(&place).await?.unwrap());
+    }
+    Ok(decisions)
+}
+
+async fn passed_decisions(hub: &MemoryHub) -> Result<(History, Vec<Message>)> {
+    let mut active = load(hub).await;
+    let decisions = four_decisions(hub).await?;
+    let mut legacy = active.head.clone();
+    legacy.writer_decisions = false;
+    legacy.through = decisions.last().unwrap().place.seq;
+    active.save_head(legacy).await?;
+    Ok((active, decisions))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_wildcard_page_cannot_delay_retained_decisions_until_a_view() -> Result<()> {
+    for startup in [true, false] {
+        let (hub, _) = MemoryHub::scripted();
+        let (mut active, decisions) = passed_decisions(&hub).await?;
+        let own = Arc::new(hub.connect("lander"));
+        let place = hub
+            .connect("forge")
+            .publish(Draft::new("evt.forge.comment", json!({})))
+            .await?
+            .place;
+        let rows = Changes::from([(fact_key("*#*", place.seq), Some(json!("missing")))]);
+        let (root, _) = active.index.update(None, rows).await?;
+        spoil(&hub, HEAD, |head| {
+            head["through"] = json!(place.seq);
+            head["root"] = json!(root);
+            head["facts"] = json!(1);
+            head["indexed"] = json!(1);
+            let fields = head.as_object_mut().unwrap();
+            fields.remove("writer_decisions");
+            fields.remove("archived");
+        })
+        .await;
+        let figures = Figures::default();
+        let standby = if startup {
+            History::open(own.clone(), &figures).await?
+        } else {
+            let mut reader = History::saved(own.clone(), &figures).await?;
+            reader.maintain(&figures).await?;
+            reader
+        };
+        assert!(standby.verify_index && !standby.head.archived);
+        for m in &decisions {
+            hub.remove(&m.place);
+        }
+        let mut saved = History::saved(own, &figures).await?;
+        assert!(!saved.recovery_pending());
+        let wanted = BTreeSet::from([subject(Some("demo"), Some(101))]);
+        assert_eq!(
+            saved.find(&wanted).await?.into_values().collect::<Vec<_>>(),
+            decisions
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn deferred_upgrade_replaces_lost_and_changed_pages_before_marking() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let (mut active, decisions) = passed_decisions(&hub).await?;
+    let own = Arc::new(hub.connect("lander"));
+    let figures = Figures {
+        page_bytes: 1,
+        decision_recovery_tries: 1,
+        ..Figures::default()
+    };
+    let gate = hub.gate(&format!("put:{HEAD}"));
+    let writer = async {
+        gate.reached().await;
+        active.save_head(active.head.clone()).await?;
+        gate.open();
+        Ok::<_, anyhow::Error>(())
+    };
+    let (mut standby, ()) = tokio::try_join!(History::open(own.clone(), &figures), writer)?;
+    assert!(standby.recovery_pending());
+    let pages = own.doc_keys(PAGES).await?;
+    assert_eq!(pages.len(), 4);
+    let lost = own.doc_get(&pages[0]).await?.unwrap();
+    own.doc_delete(&lost.name, lost.revision).await?;
+    spoil(&hub, &pages[1], |v| v["facts"] = json!([])).await;
+    spoil(&hub, &pages[2], |v| {
+        v["facts"][0]["message"]["body"]["action"] = json!("review");
+    })
+    .await;
+    // Only the retained candidates can restore the three damaged pages.
+    for m in &decisions {
+        hub.remove(&m.place);
+    }
+    let view = standby.view(target(1), Issues::new()).await?;
+    assert_eq!(view.events, decisions);
+    assert_eq!(own.doc_keys(PAGES).await?.len(), 6);
+    let mut reopened = History::saved(own, &figures).await?;
+    assert!(!reopened.recovery_pending());
+    assert_eq!(reopened.head.facts, 4);
+    assert_eq!(
+        reopened.view(target(1), Issues::new()).await?.events,
+        decisions
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_ambiguous_marker_write_keeps_the_staged_documents() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    passed_decisions(&hub).await?;
+    let own = Arc::new(hub.connect("lander"));
+    hub.cut(HEAD, 0);
+    let err = History::upgrade_decisions(own.clone(), &Figures::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref(),
+        Some(HubError::Unreachable { .. })
+    ));
+    assert_eq!(own.doc_keys(PAGES).await?.len(), 1);
+    assert_eq!(own.doc_keys(index::NODES).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn serving_upgrade_rechecks_a_filled_gap_and_a_rotated_index() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let mut active = load(&hub).await;
+    let own = Arc::new(hub.connect("lander"));
+    let figures = Figures {
+        page_bytes: 1,
+        evidence_head_pages: 1,
+        ..Figures::default()
+    };
+    let messages = four_decisions(&hub).await?;
+    let mut legacy = active.head.clone();
+    legacy.writer_decisions = false;
+    legacy.through = 2;
+    legacy.missing = vec![(2, 2)];
+    active.save_head(legacy).await?;
+
+    let gate = hub.gate(&format!("put:{HEAD}"));
+    let writer = async {
+        gate.reached().await;
+        for m in &messages[1..] {
+            active.take(m, &figures).await?;
+        }
+        assert_eq!(active.head.indexed, 2);
+        gate.open();
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(History::upgrade_decisions(own.clone(), &figures), writer)?;
+    let mut saved = History::saved(own.clone(), &figures).await?;
+    assert!(!saved.recovery_pending());
+    assert_eq!((saved.head.indexed, saved.head.facts), (3, 4));
+    assert_eq!(seen(&mut saved, 1).await.0, [1, 2, 3, 4]);
+    History::upgrade_decisions(own.clone(), &figures).await?;
+    assert_eq!(
+        own.doc_get(HEAD).await?.unwrap().revision,
+        saved.head_revision
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrade_recovers_an_acknowledged_writer_decision_at_its_original_place() -> Result<()> {
+    upgrade_with_decision(None).await
+}
+
+#[tokio::test]
+async fn unavailable_evt_allows_startup_but_a_fresh_view_must_retry_the_upgrade() -> Result<()> {
+    // Fail either the first stream check or the one after reading the decision.
+    for after in [0, 1] {
+        upgrade_with_decision(Some(after)).await?;
+    }
+    Ok(())
+}
+
+async fn upgrade_with_decision(cut: Option<usize>) -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let own = hub.connect("lander");
+    let mut history = load(&hub).await;
+    let first = event(&hub, "evt.forge.pr", 1).await;
+    history.take(&first, &page(1)).await?;
+    let head = "d".repeat(40);
+    let about = About {
+        head: Some(head.clone()),
+        ..first.env.about.clone().unwrap()
+    };
+    let body = json!({"trigger":0,"rule":"override","action":"superseded",
+        "state":"applied","to":null,"candidates":[],"reason":"obsolete branch",
+        "override":{"request":"operator-1"},"detached_writer_head":"b".repeat(40)});
+    let draft = Draft::new(DECISION, body).v(2).about(about);
+    let place = hub.connect("coordinator").publish(draft).await?.place;
+    let decision = own.read_at(&place).await?.unwrap();
+    // The old reader advanced past the decision without writing a row.
+    let mut legacy = json!(history.head);
+    legacy["through"] = json!(place.seq);
+    legacy.as_object_mut().unwrap().remove("writer_decisions");
+    let revision = own.doc_update(HEAD, legacy, history.head_revision).await?;
+    let mut given = own.consume("lander", &["evt.>".to_owned()]).await?;
+    for _ in 0..2 {
+        given.next().await.unwrap()?.ack().await?;
+    }
+    assert!(own.settled("lander", "lander", &place).await?);
+    if let Some(after) = cut {
+        hub.cut("stream:EVT", 0); // History::open cannot confirm the saved EVT.
+        hub.cut("stream:EVT", after);
+    }
+    let mut upgraded = load(&hub).await;
+    assert!(upgraded.mended().is_none());
+    let t = Target {
+        head: &head,
+        ..target(1)
+    };
+    if cut.is_some() {
+        assert!(!upgraded.head.writer_decisions);
+        assert_eq!(upgraded.through(), place.seq);
+        let saved = upgraded.of_pull("demo", 1).await?;
+        assert_eq!(saved.as_slice(), std::slice::from_ref(&first));
+        hub.cut("stream:EVT", 0);
+        let failed = upgraded.view_past(t, Issues::new(), None).await;
+        assert!(failed.is_err_and(|e| e.is::<NotNow>()));
+        assert_eq!(own.doc_get(HEAD).await?.unwrap().revision, revision);
+        let view = upgraded.view_past(t, Issues::new(), None).await?;
+        assert_eq!(view.events, [first.clone(), decision.clone()]);
+    }
+    assert!(upgraded.head.writer_decisions);
+    assert!(!upgraded.take(&decision, &page(1)).await?);
+    hub.remove(&place);
+    let mut reopened = load(&hub).await;
+    for h in [&mut upgraded, &mut reopened] {
+        let view = h.view(t, Issues::new()).await?;
+        assert_eq!(view.through, place.seq);
+        assert!(view.passed.is_empty());
+        assert_eq!(view.events, [first.clone(), decision.clone()]);
+        assert!(crate::contract_read::decided(
+            &view.events[1],
+            t,
+            "superseded"
+        ));
+        assert_eq!(h.head.facts, 2);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrade_leaves_indexed_places_gaps_and_new_deliveries_alone() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let mut history = load(&hub).await;
+    let mut figures = page(1);
+    figures.evidence_head_pages = 1;
+    let decisions = four_decisions(&hub).await?;
+    history.take(&decisions[0], &figures).await?;
+    history.take(&decisions[2], &figures).await?;
+    assert_eq!(history.head.indexed, 1);
+    let mut head = history.head.clone();
+    head.writer_decisions = false;
+    history.save_head(head).await?;
+    let mut upgraded = load(&hub).await;
+    assert_eq!(upgraded.through(), 3);
+    assert_eq!(upgraded.missing(), [(2, 2)]);
+    assert_eq!(upgraded.head.facts, 2);
+    assert_eq!(seen(&mut upgraded, 1).await.0, [1, 3]);
+    assert!(upgraded.take(&decisions[1], &figures).await?);
+    assert!(upgraded.take(&decisions[3], &figures).await?);
+    assert_eq!(seen(&mut load(&hub).await, 1).await.0, [1, 2, 3, 4]);
+    Ok(())
+}
+
 /// A contract needs the order of the read and of each request for a review.
 #[tokio::test]
-async fn only_the_requests_for_a_read_or_a_review_are_facts_of_the_coordinator() {
+async fn only_requests_for_a_read_or_a_review_and_an_operators_step_are_facts() {
     let (hub, _) = MemoryHub::scripted();
     // Only the coordinator may publish one, and this is not about the sender.
     let mut m = event(&hub, "evt.forge.pr", 1).await;
@@ -95,6 +540,8 @@ async fn only_the_requests_for_a_read_or_a_review_are_facts_of_the_coordinator()
         assert_eq!(is_fact(&m), fact, "{rule} {action}");
         assert_eq!(concerns(&m, "demo", 101, 1), fact);
     }
+    m.body = json!({"rule":"ready-review","action":"land","override":{"request":"ov-1"}});
+    assert!(is_fact(&m) && concerns(&m, "demo", 101, 1));
 }
 
 /// A closing issue names neither the task nor the pull request.
@@ -1734,4 +2181,222 @@ async fn whole_through_stops_before_a_missing_range_and_is_none_after_a_remake()
     h.take(&second, &page(BIG)).await.unwrap();
     assert_eq!(h.missing(), [(1, 1)]);
     assert_eq!(h.whole_through(), Some((made, 0)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_control_turn_stays_archived_without_a_page_read_for_a_judgement() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let figures = Figures {
+        page_bytes: 1,
+        evidence_head_pages: 1,
+        ..Figures::default()
+    };
+    let mut h = History::open(Arc::new(hub.connect("lander")), &figures).await?;
+    let bridge = hub.connect("bridge");
+    let body = json!({"seat":{"kind":"control","name":"controller"}});
+    let place = bridge
+        .publish(Draft::new("evt.bridge.turn", body))
+        .await?
+        .place;
+    let control = bridge.read_at(&place).await?.unwrap();
+    assert!(h.take(&control, &figures).await?);
+    h.take(&event(&hub, "evt.forge.comment", 1).await, &figures)
+        .await?;
+    assert_eq!(h.head.indexed, 1);
+    assert_eq!(seen(&mut h, 1).await.0, [2]);
+    assert_eq!(h.read.len(), 0);
+
+    // Reopen with the former wildcard mapping, then with its migration saved.
+    let mut legacy = h.head.clone();
+    legacy.archived = false;
+    let archive = fact_key("archive", 1);
+    let page = h.index.get(legacy.root.as_ref(), &archive).await?.unwrap();
+    let changes = Changes::from([
+        (archive.clone(), None),
+        (fact_key("*#*", 1), Some(page.clone())),
+    ]);
+    let (root, old) = h.index.update(legacy.root.as_ref(), changes).await?;
+    legacy.root = root;
+    h.save_head(legacy).await?;
+    h.index.forget(old).await;
+    let mut standby = History::saved(Arc::new(hub.connect("lander")), &figures).await?;
+    assert!(load(&hub).await.head.archived);
+    // One reader cached the retired node and loses the head write.
+    // The other has to read the node and finds it gone.
+    for reader in [&mut h, &mut standby] {
+        reader.maintain(&figures).await?;
+        assert!(reader.verify_index);
+        reader.maintain(&figures).await?;
+        assert!(reader.head.archived && !reader.verify_index);
+    }
+    let mut reopened = load(&hub).await;
+    assert_eq!(
+        reopened
+            .index
+            .get(reopened.head.root.as_ref(), &archive)
+            .await?,
+        Some(page)
+    );
+    assert_eq!(seen(&mut reopened, 1).await.0, [2]);
+    assert_eq!(reopened.read.len(), 0);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_losing_rollover_leaves_only_the_winners_index() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let own = Arc::new(hub.connect("lander"));
+    let figures = Figures {
+        page_bytes: 1,
+        evidence_head_pages: 1,
+        ..Figures::default()
+    };
+    let mut winner = History::open(own.clone(), &figures).await?;
+    winner
+        .take(&event(&hub, "evt.forge.comment", 1).await, &figures)
+        .await?;
+    let mut loser = History::load(own.clone(), &figures).await?;
+    let next = event(&hub, "evt.forge.comment", 1).await;
+    winner.take(&next, &figures).await?;
+    let nodes = own.doc_keys(index::NODES).await?;
+    let err = loser.take(&next, &figures).await.unwrap_err();
+    assert!(matches!(
+        err.downcast_ref(),
+        Some(HubError::Conflict { .. })
+    ));
+    assert_eq!(own.doc_keys(index::NODES).await?, nodes);
+    assert_eq!(seen(&mut load(&hub).await, 1).await.0, [1, 2]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn deferred_check_survives_read_failure_and_reports_a_rebuild_once() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let own = hub.connect("lander");
+    let figures = Figures {
+        page_bytes: 1,
+        evidence_head_pages: 1,
+        ..Figures::default()
+    };
+    let mut active = load(&hub).await;
+    for _ in 0..2 {
+        active
+            .take(&event(&hub, "evt.forge.comment", 1).await, &figures)
+            .await?;
+    }
+    let key = own.doc_keys(index::NODES).await?.pop().unwrap();
+    hub.reads("reader", &[HEAD.into(), format!("{PAGES}>")]);
+    let mut standby = History::saved(Arc::new(hub.connect("reader")), &figures).await?;
+    standby.verify_index = true;
+    standby.maintain(&figures).await?;
+    assert!(standby.verify_index);
+    assert!(
+        hub.refused_reads()
+            .contains(&("reader".into(), key.clone()))
+    );
+    let rev = own.doc_get(&key).await?.unwrap().revision;
+    own.doc_delete(&key, rev).await?;
+    standby.hub = Arc::new(own);
+    standby.maintain(&figures).await?;
+    assert!(!standby.verify_index);
+    let registry = unread::Mended::default();
+    standby.report_mend(&registry);
+    assert!(standby.mended().is_none());
+    assert!(registry.lines().iter().any(|line| line.contains(HEAD)));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_single_delivery_cannot_erase_a_published_batch() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let mut active = load(&hub).await;
+    let first = event(&hub, "evt.forge.pr", 1).await;
+    active.take(&first, &page(BIG)).await?;
+    let second = event(&hub, "evt.forge.pr", 2).await;
+    let third = event(&hub, "evt.forge.pr", 3).await;
+    let batch = Figures {
+        evidence_batch: 2,
+        ..page(BIG)
+    };
+    let gate = hub.gate(&format!("put:{HEAD}"));
+    let read_between_writes = async {
+        gate.reached().await;
+        let stale = load(&hub).await;
+        gate.open();
+        stale
+    };
+    let (published, mut stale) = tokio::join!(active.take(&second, &batch), read_between_writes);
+    assert!(published?);
+    assert_eq!(active.through(), 3);
+    assert_eq!(stale.through(), 1);
+    let error = stale.take(&second, &page(BIG)).await.unwrap_err();
+    assert!(matches!(error.downcast_ref(), Some(HubError::Conflict { key, .. }) if key == HEAD));
+
+    // Load without repair or any replay from EVT.
+    let mut reopened = History::load(Arc::new(hub.connect("lander")), &batch).await?;
+    assert_eq!(reopened.head.facts, 3);
+    for pr in 1..=3 {
+        assert_eq!(seen(&mut reopened, pr).await.0, [pr]);
+    }
+    assert!(!reopened.take(&third, &batch).await?);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_batch_is_replayed_once_and_respects_a_new_page_limit() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let mut h = load(&hub).await;
+    let first = event(&hub, "evt.forge.pr", 1).await;
+    h.take(&first, &page(BIG)).await?;
+    let second = event(&hub, "evt.forge.pr", 2).await;
+    let third = event(&hub, "evt.forge.pr", 3).await;
+    let fourth = event(&hub, "evt.forge.pr", 4).await;
+    let mut figures = Figures {
+        evidence_batch: 3,
+        ..page(BIG)
+    };
+    hub.cut(HEAD, 0);
+    assert!(h.take(&second, &figures).await.is_err());
+    let mut h = load(&hub).await;
+    assert_eq!(h.through(), 1);
+    assert!(seen(&mut h, 3).await.0.is_empty());
+    // The interrupted page stays sealed. Only the second row goes on the new page.
+    figures.page_bytes = serde_json::to_vec(&page_of(h.made(), &[row(&second)]))?.len();
+    h.take(&second, &figures).await?;
+    assert_eq!(h.through(), 2);
+    assert_eq!(h.head.pages.len(), 2);
+    assert_eq!(h.page_size, figures.page_bytes);
+    figures.page_bytes = BIG;
+    h.take(&third, &figures).await?;
+    assert_eq!(h.through(), 4);
+    let mut h = load(&hub).await;
+    let before = hub.writes().len();
+    assert!(!h.take(&fourth, &figures).await?);
+    for pr in 1..=4 {
+        assert_eq!(seen(&mut h, pr).await.0, [pr]);
+    }
+    assert_eq!(h.head.facts, 4);
+    assert_eq!(hub.writes().len(), before);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn control_migration_preserves_an_append_on_the_same_index() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let mut active = load(&hub).await;
+    let mut head = active.head.clone();
+    head.archived = false;
+    active.save_head(head).await?;
+    let mut standby = History::saved(Arc::new(hub.connect("lander")), &page(BIG)).await?;
+    let first = event(&hub, "evt.forge.pr", 1).await;
+    let second = event(&hub, "evt.forge.pr", 2).await;
+    active.take(&second, &page(BIG)).await?;
+    standby.archive_controls().await?;
+    assert!(standby.head.archived);
+    assert_eq!(standby.missing(), [(1, 1)]);
+    standby.take(&first, &page(BIG)).await?;
+    let mut reopened = load(&hub).await;
+    assert_eq!(seen(&mut reopened, 2).await.0, [2]);
+    assert_eq!(seen(&mut reopened, 1).await.0, [1]);
+    Ok(())
 }

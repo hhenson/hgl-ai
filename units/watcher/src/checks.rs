@@ -59,9 +59,78 @@ fn task_from_parts(parts: &Value) -> Option<Value> {
     }
 }
 
-/// Check `doc.state.pr.*` for `ready_stalled` (waiting on review or landing).
-pub fn check_ready_stalled(prs: &[Value], limits: &Limits, now: DateTime<Utc>) -> Vec<Stall> {
+fn review_since(pr: &Value, task: &Value, head: &str, in_flight: bool) -> Option<DateTime<Utc>> {
+    if let Some(waits) = task["open_waits"].as_array() {
+        return waits.iter().find(|wait| wait["on"] == "review")?["since"]
+            .as_str()
+            .and_then(parse_stamp);
+    }
+    for wait in [&pr["waits"], &task["waits"]] {
+        if wait["on"] == "review" {
+            return wait["since"].as_str().and_then(parse_stamp);
+        }
+    }
+    let ready = &pr["unread_ready"];
+    if !in_flight && ready["head"] == head {
+        return ready["at"].as_str().and_then(parse_stamp);
+    }
+    None
+}
+
+fn landing_wait_reason(pr: &Value, task: &Value) -> Option<&'static str> {
+    let waits = task["open_waits"]
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(&task["waits"]), Vec::as_slice);
+    let wait = |on: &str| {
+        waits.iter().any(|wait| wait["on"] == on)
+            || (task["open_waits"].is_null() && task["state"]["for"] == on)
+    };
+    let author_due = |wait: &Value, on: &Value| {
+        on == "turn" && matches!(wait["detail"].as_str(), Some("assign" | "sendback"))
+    };
+    if pr["waits"]["on"] == "gate" || wait("gate") {
+        Some("the landing gate")
+    } else if wait("queue") || pr["waits"]["queue"]["place"].is_number() {
+        Some("the landing queue")
+    } else if matches!(task["state"]["name"].as_str(), Some("CODING" | "FIXING"))
+        || waits.iter().any(|wait| author_due(wait, &wait["on"]))
+        || (task["open_waits"].is_null() && author_due(&task["state"], &task["state"]["for"]))
+        || task["pending"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["in_flight"] == true))
+    {
+        Some("the author's turn")
+    } else if task["state"]["name"] == "LANDING" {
+        Some("landing")
+    } else {
+        None
+    }
+}
+
+// The task can keep the same review timestamp after a concurrent gate clears.
+const REVIEW_GATE_PREFIX: &str = "ready-review-gate:";
+
+/// Check current review and landing waits against the live rules.
+pub fn check_ready_stalled<'a>(
+    prs: impl IntoIterator<Item = &'a Value>,
+    tasks: &[Value],
+    rules: &Rules,
+    limits: &Limits,
+    now: DateTime<Utc>,
+    first_seen: &mut FirstSeen,
+) -> Vec<Stall> {
+    let tasks: BTreeMap<_, _> = tasks
+        .iter()
+        .filter(|task| task["closed_at"].is_null() && task["landed"].is_null())
+        .filter_map(|task| {
+            let repo = task["repo"].as_str()?;
+            let number = task["pr"]["number"].as_u64()?;
+            let head = task["pr"]["head"].as_str()?;
+            Some(((repo, number, head), task))
+        })
+        .collect();
     let mut stalls = Vec::new();
+    let mut review_gate_keys = BTreeSet::new();
     for pr in prs {
         if pr["draft"].as_bool() == Some(true) {
             continue;
@@ -83,47 +152,83 @@ pub fn check_ready_stalled(prs: &[Value], limits: &Limits, now: DateTime<Utc>) -
             ..About::default()
         });
         let waits_on = pr["waits"]["on"].as_str();
-        // Review wait: `waits.on == "review"`, or `unread_ready` at the current head.
-        if let Some(limit) = limits.ready_stalled {
-            let review_since = if waits_on == Some("review") {
-                pr["waits"]["since"].as_str().and_then(parse_stamp)
-            } else {
-                None
+        let issue = pr["task"]["issue"].as_u64();
+        let task = tasks
+            .get(&(repo, number, head))
+            .copied()
+            .filter(|task| issue.is_none() || task["issue"].as_u64() == issue)
+            .unwrap_or(&Value::Null);
+        let reason = landing_wait_reason(pr, task);
+        let operator_limit = limits
+            .operator_silent
+            .map(|limit| ("operator_silent", limit));
+        let landing_limit = if let Some(review) = rules.lander.review_wait(repo)
+            && reason.is_some()
+            && Some(review) > limits.operator_silent
+        {
+            Some(("review_wait", review))
+        } else {
+            operator_limit
+        };
+        let review_limit = if reason.is_some() {
+            landing_limit
+        } else {
+            limits.ready_stalled.map(|limit| ("ready_stalled", limit))
+        };
+        let task_gate = task["open_waits"]
+            .as_array()
+            .and_then(|waits| waits.iter().find(|wait| wait["on"] == "gate"));
+        let review = review_since(pr, task, head, reason.is_some()).and_then(|since| {
+            if task["open_waits"].is_null() {
+                return Some((since, since));
             }
-            .or_else(|| {
-                let ur = pr.get("unread_ready")?;
-                (ur["head"].as_str() == Some(head))
-                    .then(|| ur["at"].as_str().and_then(parse_stamp))
-                    .flatten()
+            let key = format!(
+                "{REVIEW_GATE_PREFIX}{repo}#{number}:{head}:{}",
+                utc_stamp(since)
+            );
+            review_gate_keys.insert(key.clone());
+            if task_gate.is_some() {
+                first_seen.insert(key, "gate".to_owned());
+                return None;
+            }
+            let budget_start = first_seen.get_mut(&key).map_or(since, |stamp| {
+                if stamp == "gate" {
+                    *stamp = utc_stamp(now);
+                }
+                parse_stamp(stamp).unwrap_or(now).max(since)
             });
-            if let Some(since) = review_since
-                && now - since >= limit
-            {
-                let stamp = utc_stamp(since);
-                let body = json!({
-                    "kind": "ready_stalled",
-                    "repo": repo,
-                    "pr": number,
-                    "head": head,
-                    "since": stamp,
-                    "limit": limit_secs("ready_stalled", limit),
-                });
-                let summary = format!(
-                    "PR {repo}#{number} at {} waiting on review since {stamp}",
-                    &head[..8]
-                );
-                stalls.push(Stall::simple(
-                    format!("ready-stalled:{repo}#{number}:{head}:review"),
-                    about.clone(),
-                    body,
-                    summary,
-                ));
-            }
+            Some((since, budget_start))
+        });
+        if let Some((name, limit)) = review_limit
+            && let Some((since, budget_start)) = review
+            && now - budget_start >= limit
+        {
+            let stamp = utc_stamp(since);
+            let body = json!({
+                "kind": "ready_stalled",
+                "repo": repo,
+                "pr": number,
+                "head": head,
+                "since": stamp,
+                "limit": limit_secs(name, limit),
+            });
+            let summary = format!(
+                "PR {repo}#{number} at {} waiting on review since {stamp}",
+                &head[..8]
+            );
+            stalls.push(Stall::simple(
+                format!("ready-stalled:{repo}#{number}:{head}:review"),
+                about.clone(),
+                body,
+                summary,
+            ));
         }
-        // Landing wait: `waits.on == "landing"` past `operator_silent`.
-        if waits_on == Some("landing")
-            && let Some(limit) = limits.operator_silent
-            && let Some(since) = pr["waits"]["since"].as_str().and_then(parse_stamp)
+        let landing_wait = task_gate
+            .or_else(|| matches!(waits_on, Some("landing" | "gate")).then_some(&pr["waits"]));
+        if let Some((name, limit)) = landing_limit
+            && let Some(since) = landing_wait
+                .and_then(|wait| wait["since"].as_str())
+                .and_then(parse_stamp)
             && now - since >= limit
         {
             let stamp = utc_stamp(since);
@@ -134,10 +239,11 @@ pub fn check_ready_stalled(prs: &[Value], limits: &Limits, now: DateTime<Utc>) -
                 "head": head,
                 "on": "landing",
                 "since": stamp,
-                "limit": limit_secs("operator_silent", limit),
+                "limit": limit_secs(name, limit),
             });
+            let wait_for = reason.unwrap_or("landing");
             let summary = format!(
-                "PR {repo}#{number} at {} waiting on landing since {stamp}",
+                "PR {repo}#{number} at {} waiting on {wait_for} since {stamp}",
                 &head[..8]
             );
             stalls.push(Stall::simple(
@@ -148,6 +254,8 @@ pub fn check_ready_stalled(prs: &[Value], limits: &Limits, now: DateTime<Utc>) -
             ));
         }
     }
+    first_seen
+        .retain(|key, _| !key.starts_with(REVIEW_GATE_PREFIX) || review_gate_keys.contains(key));
     stalls
 }
 
@@ -203,63 +311,36 @@ pub fn check_not_run_wait(
                 ..About::default()
             })
         });
-        match waits["on"].as_str() {
-            Some("build") => {
-                let Some(build_id) = waits["build_id"].as_str() else {
-                    continue;
-                };
-                let mut body = json!({
-                    "kind": "not_run_wait",
-                    "build_id": build_id,
-                    "since": since_str,
-                    "limit": limit_secs("not_run_wait", limit),
-                    "target": "build",
-                });
-                if let Some(p) = parts {
-                    body["parts"] = p.clone();
-                } else if let Some(s) = name {
-                    body["seat"] = json!(s);
-                }
-                if let Some(t) = task {
-                    body["task"] = t;
-                }
-                let summary = format!("seat {seat_id} waiting on not-run build {build_id}");
-                stalls.push(Stall::simple(
-                    format!("not-run-wait:build:{seat_id}:{build_id}:{since_str}"),
-                    about,
-                    body,
-                    summary,
-                ));
-            }
-            Some("test") => {
-                let Some(run_id) = waits["run_id"].as_str() else {
-                    continue;
-                };
-                let mut body = json!({
-                    "kind": "not_run_wait",
-                    "run_id": run_id,
-                    "since": since_str,
-                    "limit": limit_secs("not_run_wait", limit),
-                    "target": "run",
-                });
-                if let Some(p) = parts {
-                    body["parts"] = p.clone();
-                } else if let Some(s) = name {
-                    body["seat"] = json!(s);
-                }
-                if let Some(t) = task {
-                    body["task"] = t;
-                }
-                let summary = format!("seat {seat_id} waiting on not-run test {run_id}");
-                stalls.push(Stall::simple(
-                    format!("not-run-wait:run:{seat_id}:{run_id}:{since_str}"),
-                    about,
-                    body,
-                    summary,
-                ));
-            }
-            _ => {}
+        // The event's target and id field, and the word for a person.
+        let (target, field, work) = match waits["on"].as_str() {
+            Some("build") => ("build", "build_id", "build"),
+            Some("test") => ("run", "run_id", "test"),
+            _ => continue,
+        };
+        let Some(id) = waits[field].as_str() else {
+            continue;
+        };
+        let mut body = json!({
+            "kind": "not_run_wait",
+            "since": since_str,
+            "limit": limit_secs("not_run_wait", limit),
+            "target": target,
+        });
+        body[field] = json!(id);
+        if let Some(p) = parts {
+            body["parts"] = p.clone();
+        } else if let Some(s) = name {
+            body["seat"] = json!(s);
         }
+        if let Some(t) = task {
+            body["task"] = t;
+        }
+        stalls.push(Stall::simple(
+            format!("not-run-wait:{target}:{seat_id}:{id}:{since_str}"),
+            about,
+            body,
+            format!("seat {seat_id} waiting on not-run {work} {id}"),
+        ));
     }
     // Gate not-run waits from `doc.state.pr.*` (`waits.on == "gate"`, never `gate_held`).
     for pr in prs {
@@ -337,7 +418,13 @@ pub fn check_not_run_wait(
     stalls
 }
 
-/// Check `doc.scheduler.heartbeat` for `scheduler_stale`.
+/// What the incident keys of `scheduler_stale` start with.
+pub(crate) const SCHEDULER_STALE: &str = "scheduler-stale:";
+/// The incident, and the first-seen key, of no heartbeat at all.
+pub(crate) const SCHEDULER_MISSING: &str = "scheduler-stale:missing";
+
+/// Check `doc.scheduler.heartbeat` for `scheduler_stale`. A scheduler that never wrote one,
+/// as on a new hub, has the same limit to start in, from when it was first missed.
 pub fn check_scheduler_stale(
     heartbeat: Option<&Value>,
     limits: &Limits,
@@ -345,9 +432,11 @@ pub fn check_scheduler_stale(
     first_seen: &mut FirstSeen,
 ) -> Option<Stall> {
     let limit = limits.scheduler_stale?;
-    let missing_key = "scheduler-stale:missing";
     let Some(hb) = heartbeat else {
-        let since = track_since(first_seen, missing_key, now);
+        let since = track_since(first_seen, SCHEDULER_MISSING, now);
+        if now - since <= limit {
+            return None;
+        }
         let stamp = utc_stamp(since);
         let body = json!({
             "kind": "scheduler_stale",
@@ -358,13 +447,13 @@ pub fn check_scheduler_stale(
             "limit": limit_secs("scheduler_stale", limit),
         });
         return Some(Stall::simple(
-            missing_key.to_owned(),
+            SCHEDULER_MISSING.to_owned(),
             None,
             body,
             "no scheduler heartbeat recorded".into(),
         ));
     };
-    first_seen.remove(missing_key);
+    first_seen.remove(SCHEDULER_MISSING);
     let (Some(instance), Some(lease), Some(at_str)) = (
         hb["instance"].as_str(),
         hb["lease"].as_u64(),
@@ -388,7 +477,7 @@ pub fn check_scheduler_stale(
     let summary =
         format!("scheduler heartbeat stale ({age}s old, last on {instance}, lease {lease})");
     Some(Stall::simple(
-        format!("scheduler-stale:{}:{lease}", single_line(instance, 100)),
+        format!("{SCHEDULER_STALE}{}:{lease}", single_line(instance, 100)),
         None,
         body,
         summary,
@@ -827,6 +916,20 @@ pub fn check_unread_inbox(
     stalls
 }
 
+/// A round can depend on a seat only while its push is overdue and the
+/// task carries no worker of its own.
+pub(crate) fn overdue_push(task: &Value, now: DateTime<Utc>, limit: TimeDelta) -> Option<&str> {
+    if task["closed_at"].is_string()
+        || task["landed"].is_object()
+        || task["state"]["name"] != "WAITING"
+        || task["state"]["for"] != "push"
+    {
+        return None;
+    }
+    let stamp = task["state"]["since"].as_str()?;
+    (now - parse_stamp(stamp)? >= limit).then_some(stamp)
+}
+
 /// Check the four v3 worker stalls (#2445):
 /// `unbound_work`, `bound_after_task`, `handover_open`, `round_end_owed`.
 pub fn check_v3_workers(
@@ -836,6 +939,20 @@ pub fn check_v3_workers(
     limits: &Limits,
     now: DateTime<Utc>,
     first_seen: &mut FirstSeen,
+) -> Vec<Stall> {
+    check_workers_scoped(tasks, seats, rules, limits, now, first_seen, |_| true)
+}
+
+// A capacity decision or a missing seat requires complete evidence. Positive
+// observations such as a task's inline binding need no such inference.
+pub(crate) fn check_workers_scoped(
+    tasks: &[Value],
+    seats: &[Value],
+    rules: &Rules,
+    limits: &Limits,
+    now: DateTime<Utc>,
+    first_seen: &mut FirstSeen,
+    known: impl Fn(&str) -> bool,
 ) -> Vec<Stall> {
     let mut stalls = Vec::new();
     let task_by_key: BTreeMap<(String, u64), &Value> = tasks
@@ -961,6 +1078,10 @@ pub fn check_v3_workers(
                     })
                 })
             };
+            let unbound_key = |role: &str| {
+                let key = format!("unbound-work:{repo}#{issue}:{role}");
+                known(&key).then_some(key)
+            };
             // Ready task waiting for impl.
             let queued = t["queue"].is_object()
                 && t["slot"].is_null()
@@ -979,8 +1100,8 @@ pub fn check_v3_workers(
                     .dispatch_hold
                     .holding_work(&task_ref, "impl")
                     .is_none()
+                && let Some(key) = unbound_key("impl")
             {
-                let key = format!("unbound-work:{repo}#{issue}:impl");
                 active_v3_keys.insert(key.clone());
                 let since = t["state"]["since"]
                     .as_str()
@@ -1019,8 +1140,8 @@ pub fn check_v3_workers(
                     .dispatch_hold
                     .holding_work(&task_ref, "review")
                     .is_none()
+                && let Some(key) = unbound_key("review")
             {
-                let key = format!("unbound-work:{repo}#{issue}:review");
                 active_v3_keys.insert(key.clone());
                 let since = t["state"]["since"]
                     .as_str()
@@ -1153,6 +1274,9 @@ pub fn check_v3_workers(
                     continue;
                 }
                 let key = format!("handover-open:{wkey}:{to}");
+                if seat.is_none() && !known(&key) {
+                    continue;
+                }
                 active_v3_keys.insert(key.clone());
                 let since = t["state"]["since"]
                     .as_str()
@@ -1191,27 +1315,13 @@ pub fn check_v3_workers(
     // 4. round_end_owed
     if let Some(limit) = limits.round_end_owed {
         for t in tasks {
-            if t["closed_at"].is_string() || t["landed"].is_object() {
-                continue;
-            }
-            if t["state"]["name"].as_str() != Some("WAITING")
-                || t["state"]["for"].as_str() != Some("push")
-            {
-                continue;
-            }
             let (Some(repo), Some(issue), Some(since_str)) = (
                 t["repo"].as_str(),
                 t["issue"].as_u64(),
-                t["state"]["since"].as_str(),
+                overdue_push(t, now, limit),
             ) else {
                 continue;
             };
-            let Some(since) = parse_stamp(since_str) else {
-                continue;
-            };
-            if now - since < limit {
-                continue;
-            }
             // Locate the task's worker (impl first, else any worker of the task).
             let worker_entry = t["workers"].as_array().and_then(|ws| {
                 ws.iter()
@@ -1246,6 +1356,10 @@ pub fn check_v3_workers(
             let Some(wkey) = parts_key(&parts) else {
                 continue;
             };
+            let key = format!("round-end-owed:{wkey}:{binding}");
+            if worker_entry.is_none() && !known(&key) {
+                continue;
+            }
             let body = json!({
                 "kind": "round_end_owed",
                 "worker": parts,
@@ -1255,7 +1369,7 @@ pub fn check_v3_workers(
                 "limit": limit_secs("round_end_owed", limit),
             });
             stalls.push(Stall::simple(
-                format!("round-end-owed:{wkey}:{binding}"),
+                key,
                 Some(About {
                     repo: Some(repo.to_owned()),
                     issue: Some(issue),

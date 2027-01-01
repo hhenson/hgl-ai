@@ -129,6 +129,24 @@ base = "https://api.kimi.example.test/coding/v1"
         fs::write(&self.host_file, text).unwrap();
     }
 
+    /// The refresh token of a credential in `home`, a CLI's directory.
+    fn refresh(&self, home: &Path) -> String {
+        let file = home.join(CREDENTIALS_DIR).join("kimi-code.json");
+        let v: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        v["refresh_token"].as_str().unwrap().into()
+    }
+
+    /// The fixture of a login whose account is known, without the vendor's answer.
+    fn bind_account(&self, refresh: &str) {
+        let id = hgl_ai_kit::adaptor::stamp::sha256_hex(refresh.as_bytes());
+        private_dir(&self.root.join("logins/kimi-a")).unwrap();
+        fs::write(
+            self.root.join("logins/kimi-a/.renewal.account"),
+            format!("0123456789ab\n{id}\n"),
+        )
+        .unwrap();
+    }
+
     fn call(&self, args: &[&str], input: &[u8]) -> Out {
         let mut child = Command::new(binary())
             .args(args)
@@ -141,6 +159,9 @@ base = "https://api.kimi.example.test/coding/v1"
             .env("PATH", "/usr/bin:/bin")
             .env("KIMI_API_KEY", "wrong")
             .env("MOONSHOT_API_KEY", "wrong")
+            .env("KIMI_CODE_TRUST_WORKSPACE", "1")
+            .env("KIMI_CODE_OAUTH_HOST", "https://wrong.example.test")
+            .env("KIMI_MODEL_NAME", "wrong")
             .env("HGL_AI_HUB_CREDENTIAL", "forbidden")
             .env("CARGO_HOME", self.root.join("host-cargo"))
             .env("GIT_CONFIG_GLOBAL", self.root.join(".gitconfig"))
@@ -199,7 +220,7 @@ base = "https://api.kimi.example.test/coding/v1"
         let cred = creds.join("kimi-code.json");
         fs::write(
             &cred,
-            r#"{"access_token":"disposable-token","refresh_token":"disposable-refresh"}"#,
+            r#"{"access_token":"disposable-token","refresh_token":"disposable-refresh","expires_at":4102444000,"expires_in":3600}"#,
         )
         .unwrap();
         fs::set_permissions(&cred, fs::Permissions::from_mode(0o600)).unwrap();
@@ -351,36 +372,32 @@ fn describe_reports_kimi_capabilities_and_not_installed() {
     assert_eq!(missing.result()["code"], "not-installed");
 }
 
-/// Covers device login, #605 (login survives the first turn even on binding refresh),
-/// effort/tool env forwarding (#2802), capture, and v2's resume flow.
+/// Device login, the environment of a turn (#2802), its capture, and v2's resume flow. The
+/// sign-in that the CLI renews during a turn is not lost (#605).
 #[test]
 fn device_login_signs_in_and_survives_first_turn_and_resumes() {
     let h = Host::new();
     let login = h.device_login();
     assert_eq!(login.code, 0, "{}{}", login.stdout, login.stderr);
-    assert_eq!(login.lines.len(), 2);
     assert_eq!(
-        login.lines[0],
-        json!({"line": "code", "address": "https://login.example/device", "code": "ABCD-EFGH"})
+        login.lines,
+        [
+            json!({"line": "code", "address": "https://login.example/device?user_code=ABCD-EFGH",
+                   "code": "ABCD-EFGH"}),
+            json!({"account": "kimi-a", "signed_in": true, "code": "ABCD-EFGH"})
+        ]
     );
-    assert_eq!(
-        login.result(),
-        &json!({"account": "kimi-a", "signed_in": true, "code": "ABCD-EFGH"})
-    );
+    let native = h.root.join(NATIVE);
+    assert_eq!(h.refresh(&native), "disposable-refresh");
+    h.bind_account("disposable-refresh");
 
     let dir = h.where_("kimi-a", 1);
-    assert!(
-        dir.join(".kimi-code/config.toml")
-            .symlink_metadata()
-            .unwrap()
-            .is_symlink()
-    );
-    assert!(
-        dir.join(".kimi-code/credentials/kimi-code.json")
-            .symlink_metadata()
-            .unwrap()
-            .is_symlink()
-    );
+    let other = h.where_("kimi-a", 2);
+    for file in ["config.toml", "credentials/kimi-code.json"] {
+        let meta = dir.join(NATIVE).join(file).symlink_metadata().unwrap();
+        assert!(meta.is_file(), "{file}");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{file}");
+    }
 
     let first = h.run(
         "kimi-a",
@@ -402,13 +419,12 @@ fn device_login_signs_in_and_survives_first_turn_and_resumes() {
     assert_eq!(cap["summary"], "OK");
     assert_eq!(cap["actions"][0]["argv"], "cargo test");
 
-    // #605: native credential survived the turn untouched; next turn re-links it and resumes.
-    let native_cred = h.root.join(NATIVE).join("credentials/kimi-code.json");
-    assert!(
-        fs::read_to_string(&native_cred)
-            .unwrap()
-            .contains("disposable-token")
-    );
+    // The vendor renewed the turn's sign-in. Without its account's name that waits, and the
+    // next turn goes on all the same.
+    let waiting = h.root.join("logins/kimi-a/renewal.offer");
+    assert_eq!(h.refresh(&waiting), "disposable-renewed");
+    assert_eq!(h.refresh(&native), "disposable-refresh");
+    assert!(!h.refresh(&other.join(NATIVE)).is_empty());
     let second = h.run(
         "kimi-a",
         1,
@@ -419,6 +435,95 @@ fn device_login_signs_in_and_survives_first_turn_and_resumes() {
     );
     assert_eq!(second.code, 0, "{}{}", second.stdout, second.stderr);
     assert_eq!(second.result()["session_id"], "session_fixture");
+
+    // A login that is signed in can be signed in anew, and nothing of the old one stays.
+    let again = h.device_login();
+    assert_eq!(again.code, 0, "{}{}", again.stdout, again.stderr);
+    assert!(!waiting.exists());
+    for home in [&native, &dir.join(NATIVE), &other.join(NATIVE)] {
+        assert_eq!(h.refresh(home), "disposable-refresh");
+    }
+    let left = fs::read_dir(h.root.join("logins/kimi-a")).unwrap();
+    for entry in left {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        assert!(!name.starts_with("sign-in."), "{name}");
+    }
+}
+
+/// A login near its end is renewed by `where` and `usage`, before a worker's CLI would.
+#[test]
+fn a_login_near_its_end_is_renewed_for_every_binding() {
+    let h = Host::new();
+    let native = h.signed_in_native();
+    let dir = h.where_("kimi-a", 1);
+    fs::write(
+        native.join("credentials/kimi-code.json"),
+        r#"{"access_token":"disposable-token","refresh_token":"disposable-refresh","expires_at":2,"expires_in":3600}"#,
+    )
+    .unwrap();
+    h.where_("kimi-a", 2);
+    for home in [&native, &dir.join(NATIVE)] {
+        assert_eq!(h.refresh(home), "disposable-renewed");
+    }
+}
+
+/// As in cap's sandbox: the run can read neither the native login nor the login's lock. It
+/// goes by its binding's copy, and what the CLI renewed there reaches the login afterwards.
+#[test]
+fn a_run_that_cannot_read_the_login_uses_its_bindings_copy() {
+    let h = Host::new();
+    let native = h.signed_in_native();
+    h.bind_account("disposable-refresh");
+    let dir = h.where_("kimi-a", 1);
+    let closed = [
+        native.join(CONFIG_FILE),
+        native.join("credentials/kimi-code.json"),
+        h.root.join("logins/kimi-a/.renewal.lock"),
+    ];
+    let mode = |mode| {
+        for file in &closed {
+            fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    mode(0);
+    if fs::File::open(&closed[0]).is_ok() {
+        return; // The superuser can read all.
+    }
+    let out = h.run("kimi-a", 1, PRO, None, None, "refresh-login");
+    let unprepared = h.run("kimi-a", 2, PRO, None, None, "first");
+    mode(0o600);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(h.refresh(&dir.join(NATIVE)), "disposable-turn");
+    assert_eq!(h.refresh(&native), "disposable-refresh");
+    assert_eq!(unprepared.result()["ended"]["kind"], "cannot-start");
+    h.where_("kimi-a", 1);
+    let waiting = h.root.join("logins/kimi-a/renewal.offer");
+    assert_eq!(h.refresh(&waiting), "disposable-renewed");
+}
+
+/// A failed sign-in leaves the login as it was.
+#[test]
+fn a_refused_sign_in_changes_nothing() {
+    let h = Host::new();
+    let native = h.signed_in_native();
+    fs::write(h.root.join("unchanged-login"), "").unwrap();
+    let out = h.device_login();
+    assert_eq!(out.code, 1);
+    assert_eq!(out.result()["code"], "refused");
+    assert!(!out.stdout.contains("fixture secret"));
+    assert_eq!(h.refresh(&native), "disposable-refresh");
+}
+
+/// The run goes on in another checkout: the CLI itself would refuse the session there.
+#[test]
+fn a_session_goes_on_in_another_directory() {
+    let mut h = Host::new();
+    h.signed_in_native();
+    assert_eq!(h.run("kimi-a", 1, PRO, None, None, "first").code, 0);
+    h.cwd = h.root.join("other/src");
+    fs::create_dir_all(&h.cwd).unwrap();
+    let out = h.run("kimi-a", 1, PRO, None, Some("session_fixture"), "next");
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
 }
 
 #[test]
@@ -521,16 +626,17 @@ fn a_session_is_replayed_to_another_model_on_one_account() {
         let run = h.run("kimi-a", n, model, None, Some(&name), "next");
         assert_eq!(run.code, 0, "{}", run.stdout);
         let id = run.result()["session_id"].as_str().unwrap();
-        let copied = fs::read_to_string(
-            target
-                .join(NATIVE)
-                .join("sessions")
-                .join(format!("{id}.jsonl")),
-        )
-        .unwrap();
+        let session = target
+            .join(NATIVE)
+            .join("sessions/wd_src_0123456789ab")
+            .join(id);
+        let copied = fs::read_to_string(session.join("agents/main/wire.jsonl")).unwrap();
         if level == "full" {
             assert_eq!(id, "session_fixture");
-            assert_eq!(copied.as_bytes(), bytes.as_slice());
+            let source = dir
+                .join(NATIVE)
+                .join("sessions/wd_src_0123456789ab/session_fixture/agents/main/wire.jsonl");
+            assert_eq!(copied, fs::read_to_string(source).unwrap());
         } else {
             assert_ne!(id, "session_fixture");
             assert!(copied.contains("\"first\"") && copied.contains("\"answer\""));
@@ -599,5 +705,8 @@ fn health_reports_checks_and_writes_nothing() {
     let out = h.call(&["health", "--json"], b"");
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert_eq!(out.result()["unit"], "seat-kimi");
-    assert_eq!(out.result()["status"], "ok");
+    for check in out.result()["checks"].as_array().unwrap() {
+        assert_eq!(check["level"], "ok", "{check}");
+    }
+    assert!(!h.root.join("logins").exists());
 }

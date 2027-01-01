@@ -1,0 +1,13 @@
+{
+  "repo": "hgl-compiler",
+  "unit": "repository",
+  "step": [
+    {
+      "name": "compile",
+      "run": "sh ci/build.sh",
+      "on": [
+        "gate"
+      ]
+    }
+  ]
+}

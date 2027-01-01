@@ -174,7 +174,7 @@ async fn a_program_that_main_does_not_hold_judges_nothing() {
     let landed = home
         .site
         .worker
-        .landed_checks(&records(home.site.h.as_ref()).await.unwrap());
+        .landed_checks(records(home.site.h.as_ref()).await.unwrap().iter());
     assert_eq!(landed.len(), 2);
     let row = |main: &str| {
         let mut asked = home.asked("gate", "demo", FIRST, &head);
@@ -379,6 +379,7 @@ async fn an_alert_that_the_hub_does_not_take_holds_up_nothing() {
     let home = Home::with_old_rules().await;
     let (h, worker) = (&home.site.h, &home.site.worker);
     assert_eq!(worker.slots.available_permits(), 1);
+    home.site.allow_tests(HOME);
     home.land(&[(LIST, "name\n")]);
     let head = home.change(&[("units/demo/src/lib.rs", Some("a"))]);
     // The sender tries again only as the scripted clock goes on: one cut is an outage.
@@ -393,7 +394,7 @@ async fn an_alert_that_the_hub_does_not_take_holds_up_nothing() {
         worker.submit(h.clone(), row).await.unwrap();
     }
     drop(held);
-    worker.drained().await;
+    home.site.ends(&id(1)).await;
     let ended = async || {
         for n in [0, 1] {
             let row = get(h.as_ref(), &id(n)).await.unwrap().value;

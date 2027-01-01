@@ -1,17 +1,23 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use hgl_ai_kit::{UtcClock, command, hub::nats::NatsHub, settings};
+use hgl_ai_kit::hub::relay::RELAY_ENV;
+use hgl_ai_kit::{Check, UtcClock, command, hub::nats::NatsHub, settings};
+use hgl_ai_watcher::readers::Placements;
 use hgl_ai_watcher::{command as cmd, service, way};
 
 #[derive(serde::Deserialize)]
 struct Settings {
     hub: settings::HubSettings,
+    #[serde(default)]
+    placements: Placements,
 }
 
 #[derive(serde::Deserialize)]
 struct Reader {
     hub: Option<settings::HubSettings>,
+    #[serde(default)]
+    placements: Placements,
 }
 
 fn reader(ctx: &command::Ctx) -> Result<settings::HubSettings> {
@@ -21,6 +27,21 @@ fn reader(ctx: &command::Ctx) -> Result<settings::HubSettings> {
         Some(hub) => hub,
         None => settings::load_from(&path, "hub")?,
     })
+}
+
+fn placements(ctx: &command::Ctx) -> Result<Option<Placements>> {
+    if ctx.host_file.is_none() && ctx.env.contains_key(std::ffi::OsStr::new(RELAY_ENV)) {
+        return Ok(None);
+    }
+    Ok(Some(
+        settings::load_from::<Reader>(&ctx.host_file()?, "watcher")?.placements,
+    ))
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?)
 }
 
 struct WatcherCmd;
@@ -34,6 +55,22 @@ impl command::Command for WatcherCmd {
         env!("CARGO_PKG_VERSION")
     }
 
+    fn checks(&self, ctx: &command::Ctx) -> Vec<Check> {
+        let checks = runtime().and_then(|rt| {
+            rt.block_on(async {
+                let hub = command::hub(ctx, || reader(ctx)).await?;
+                Ok(
+                    service::health_checks_with_placements(hub.as_ref(), placements(ctx)?.as_ref())
+                        .await,
+                )
+            })
+        });
+        checks.unwrap_or_else(|e| {
+            let fix = "check [watcher.hub] or [hub] in the host file, and that the hub runs";
+            vec![Check::fail("hub", format!("{e:#}"), fix)]
+        })
+    }
+
     fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
         let raw: Vec<&str> = ctx.args.iter().map(String::as_str).collect();
         if raw.as_slice() == ["watcher"] {
@@ -45,6 +82,7 @@ impl command::Command for WatcherCmd {
                 return Err(command::Usage("override takes no --request".into()).into());
             }
             ["override"] => return Ok(way::list()),
+            ["health"] => return cmd::grouped_health(self, ctx),
             ["override", rest @ ..] => Some(way::parse(rest)?),
             _ => None,
         };
@@ -57,32 +95,36 @@ impl command::Command for WatcherCmd {
                 Some(cmd::parse(args)?)
             }
         };
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async {
-                if let Some(order) = order {
+        runtime()?.block_on(async {
+            if let Some(order) = order {
+                let path = ctx.host_file()?;
+                let cfg: settings::HubSettings = settings::load_from(&path, "hub")?;
+                let cred = cfg.credential_path()?;
+                let hub = NatsHub::connect(&cfg.url, &cred, Arc::new(UtcClock)).await?;
+                return order.send(&hub).await;
+            }
+            match action.expect("action parsed") {
+                cmd::Action::Check => {
+                    let hub = command::hub(ctx, || reader(ctx)).await?;
+                    cmd::run_check_with_placements(
+                        hub.as_ref(),
+                        &placements(ctx)?.unwrap_or_default(),
+                    )
+                    .await
+                }
+                cmd::Action::Serve => {
                     let path = ctx.host_file()?;
-                    let cfg: settings::HubSettings = settings::load_from(&path, "hub")?;
-                    let cred = cfg.credential_path()?;
-                    let hub = NatsHub::connect(&cfg.url, &cred, Arc::new(UtcClock)).await?;
-                    return order.send(&hub).await;
+                    let cfg: Settings = settings::load_from(&path, "watcher")?;
+                    let cred = cfg.hub.credential_path()?;
+                    let hub = NatsHub::connect(&cfg.hub.url, &cred, Arc::new(UtcClock)).await?;
+                    service::start_with_placements(Arc::new(hub), cfg.placements)
+                        .await?
+                        .join()
+                        .await?;
+                    Ok(command::Done::new(serde_json::Value::Null, ""))
                 }
-                match action.expect("action parsed") {
-                    cmd::Action::Check => {
-                        let hub = command::hub(ctx, || reader(ctx)).await?;
-                        cmd::run_check(hub.as_ref()).await
-                    }
-                    cmd::Action::Serve => {
-                        let path = ctx.host_file()?;
-                        let cfg = settings::load_from::<Settings>(&path, "watcher")?.hub;
-                        let cred = cfg.credential_path()?;
-                        let hub = NatsHub::connect(&cfg.url, &cred, Arc::new(UtcClock)).await?;
-                        service::start(Arc::new(hub)).await?.join().await?;
-                        Ok(command::Done::new(serde_json::Value::Null, ""))
-                    }
-                }
-            })
+            }
+        })
     }
 }
 

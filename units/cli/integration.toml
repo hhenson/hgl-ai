@@ -2,6 +2,7 @@ repo = "hgl-ai"
 unit = "cli"
 
 [pack]
+needs = ["tool:nats-server"]
 targets = [
     "integration",
 ]

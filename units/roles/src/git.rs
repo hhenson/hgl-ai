@@ -2,12 +2,14 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read};
+use std::os::{fd::AsRawFd as _, unix::process::CommandExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use crate::{
     Env, Result, TreeError,
-    child::Stop,
+    child::{Prefix, Stop},
     limits::{FORGE_ANSWER, GIT_BUSY_TRIES, Limits, Wait},
 };
 
@@ -20,6 +22,7 @@ pub struct Git {
     pub env: Vec<(OsString, OsString)>,
     /// Names the host file with the settings.
     pub(crate) host: Stop,
+    pub(crate) follow_claim: Option<Arc<std::fs::File>>,
 }
 
 /// Whether a program that was busy once more is started again.
@@ -36,6 +39,7 @@ impl Default for Git {
             program: PathBuf::from("git"),
             env: Vec::new(),
             host: Stop::new(&Env::new()),
+            follow_claim: None,
         }
     }
 }
@@ -75,6 +79,7 @@ impl Git {
                 ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
             ],
             host: Stop::new(&Env::new()),
+            follow_claim: None,
         }
     }
 
@@ -198,13 +203,26 @@ impl Git {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C")
             .stdin(Stdio::null());
+        if let Some(claim) = &self.follow_claim {
+            let fd = claim.as_raw_fd();
+            // SAFETY: the claim stays open in self through spawn. Clear
+            // close-on-exec in the child only, so a surviving push fences
+            // follow-check even if the role that started it was killed.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         cmd
     }
 
     /// [`Git::output_env`] for a command that `stop` or its `limit` ends, as one that reaches
     /// the forge, which can accept a connection and never answer. An error where it was
-    /// ended: its outcome is unknown. With `most` only that many bytes are read of what it
-    /// prints, and its status says nothing where there are more.
+    /// ended: its outcome is unknown. Reading only a prefix can close the pipe early.
     async fn stoppable_env(
         &self,
         cwd: &Path,
@@ -212,18 +230,29 @@ impl Git {
         env: &[(&str, &OsStr)],
         stop: &Stop,
         limit: Option<&Wait>,
-        most: Option<u64>,
+        prefix: Option<Prefix<'_>>,
     ) -> Result<std::process::Output> {
         #[cfg(test)]
         if let Some(script) = &self.script {
-            return Ok(script.next(args));
+            if script.silent(args) {
+                let why = crate::child::over(stop, limit).await;
+                return Err(failed(args, None, &why));
+            }
+            let mut out = script.next(args);
+            if let Some(prefix) = prefix {
+                out.stdout = prefix
+                    .read(out.stdout.as_slice())
+                    .await
+                    .map_err(|e| TreeError::io(&self.program, e))?;
+            }
+            return Ok(out);
         }
         // Busy as in `raw_output_env`.
         let mut tries = 0;
         loop {
             let mut cmd = self.command(cwd, args, env).into();
-            let ran = match most {
-                Some(most) => crate::child::first(&mut cmd, stop, limit, most).await,
+            let ran = match prefix {
+                Some(prefix) => crate::child::first(&mut cmd, stop, limit, prefix).await,
                 None => crate::child::output(&mut cmd, stop, limit).await,
             };
             match ran {
@@ -391,15 +420,31 @@ impl TreeGit {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        Ok(Out::from(
+            self.stoppable_output(cwd, args, self.answer, None).await?,
+        ))
+    }
+
+    /// Preserve Git's exit status and byte output for commands with meaningful nonzero exits.
+    pub(crate) async fn stoppable_output<I, S>(
+        &self,
+        cwd: &Path,
+        args: I,
+        wait: Option<&Wait>,
+        prefix: Option<Prefix<'_>>,
+    ) -> Result<std::process::Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let (args, vars) = self.args_env(cwd, args, &[])?;
         let vars: Vec<_> = vars
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_os_str()))
             .collect();
-        let out = self
-            .git
-            .stoppable_env(cwd, &args, &vars, &self.stop, self.answer, None);
-        Ok(Out::from(out.await?))
+        self.git
+            .stoppable_env(cwd, &args, &vars, &self.stop, wait, prefix)
+            .await
     }
 
     /// [`TreeGit::run_bytes_env`] for a local command that a controller's end stops.
@@ -422,15 +467,10 @@ impl TreeGit {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let (args, vars) = self.args_env(cwd, args, &[])?;
-        let vars: Vec<_> = vars
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_os_str()))
-            .collect();
+        let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
         let out = self
-            .git
-            .stoppable_env(cwd, &args, &vars, &self.stop, None, most);
-        let out = out.await?;
+            .stoppable_output(cwd, &args, None, most.map(Prefix::Bytes))
+            .await?;
         // Git fails where nobody reads on.
         let full = most.is_some_and(|most| out.stdout.len() as u64 >= most);
         if full || out.status.success() {

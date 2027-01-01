@@ -147,6 +147,8 @@ pub(super) enum Work {
     Once(&'static str),
     /// Accepted, and nothing after that.
     Silent,
+    /// Each build is recorded and does not end.
+    Queued,
     /// Answers for Linux alone, and says x86_64 whatever was asked for.
     LinuxAsX86,
     /// Passes by this plan of this `tests.toml`: each step, and whether its
@@ -177,9 +179,16 @@ pub(super) enum Work {
     /// retries of the first unit and the second unit's first request record as queued and do
     /// not end, while later requests for the second unit pass.
     DelayedReply(&'static str, &'static str),
+    /// As `DelayedReply`, but the first unit's later requests for another system than Linux
+    /// come too late.
+    DelayedMixed(&'static str, &'static str),
     /// Holds this unit's requests (no reply, no record yet) until another unit's request
     /// arrives, then finishes recording the held builds as queued after answering the other.
     DelayedRecord(&'static str),
+    /// Gives this unit's requests for the first head no reply until another head asks. `true`:
+    /// their builds are recorded and running all the while. Then those pass first, each is
+    /// tested unless the lander has stopped it, and the other head's builds reuse them.
+    Replaced(&'static str, bool),
     /// Passes all but this target. Its build is recorded, no reply about it can be read,
     /// and it has no verdict. `true`: the build passes.
     Lost(&'static str, bool),
@@ -259,6 +268,14 @@ impl Fleet {
         let text = text.split("[lander.figures]").next().unwrap();
         std::fs::write(&file, format!("{text}[lander.figures]\n{figures}\n"))?;
         Ok(())
+    }
+
+    /// Have the lander write the marks that name each task.
+    pub fn scoped(&self) -> Result<()> {
+        let file = self.dir.path().join("host.toml");
+        let text = std::fs::read_to_string(&file)?;
+        let text = text.replacen("[lander]\n", "[lander]\nwrite_scoped=true\n", 1);
+        Ok(std::fs::write(&file, text)?)
     }
 
     pub fn wide(&self, wide: &str) -> Result<()> {
@@ -480,6 +497,9 @@ async fn retried(
     }
 }
 
+/// With this document the played builder takes a cancellation and never answers it.
+pub(super) const MUTE: &str = "doc.builder.mute";
+
 async fn play_gate(
     builder: Arc<dyn Hub>,
     tester: Arc<dyn Hub>,
@@ -490,11 +510,23 @@ async fn play_gate(
     let mut requests = builder.requests("builder").await?;
     let mut waiting = Vec::new();
     let mut delayed: Vec<Message> = Vec::new();
+    let mut replaced: Vec<Message> = Vec::new();
     let mut dropped = 0usize;
     let mut slowed = false;
     while let Some(delivery) = requests.next().await {
         let delivery = delivery?;
         let m = delivery.message.clone().unwrap();
+        // It comes too late here: the build goes on to its end.
+        if m.env.kind == "req.builder.cancel" {
+            if builder.doc_get(MUTE).await?.is_some() {
+                delivery.ack().await?;
+                continue;
+            }
+            let body = Reply::accepted().body(&m.env.id);
+            builder.answer(&m, body).await?;
+            delivery.ack().await?;
+            continue;
+        }
         let nth = {
             let mut gates = gates.lock().unwrap();
             gates.push(m.clone());
@@ -509,11 +541,53 @@ async fn play_gate(
         }
         if matches!(
             work,
-            Work::DelayedReply(unit, _) if m.body["unit"] == unit && dropped < 2
+            Work::DelayedReply(unit, _) | Work::DelayedMixed(unit, _)
+                if m.body["unit"] == unit && dropped < 2
         ) {
             dropped += 1;
             delivery.ack().await?;
             continue;
+        }
+        let mut reused = None;
+        if let Work::Replaced(unit, recorded) = work
+            && m.body["unit"] == unit
+        {
+            let old = replaced.first().map(|old| old.body["head"].clone());
+            if old.is_none_or(|old| old == m.body["head"]) {
+                if !replaced.iter().any(|old| old.body["id"] == m.body["id"]) {
+                    if recorded {
+                        let id = m.body["id"].as_str().unwrap();
+                        let mut running = m.body.clone();
+                        running["host"] = json!("build-a");
+                        running["status"] = json!("running");
+                        running["asked"] = json!({"request":m.to_json()});
+                        let key = format!("doc.builder.build.{id}");
+                        builder.doc_create(&key, running).await?;
+                    }
+                    replaced.push(m);
+                }
+                delivery.ack().await?;
+                continue;
+            }
+            for old in &replaced {
+                let [id, base, head] = ["id", "base", "head"].map(|k| old.body[k].as_str());
+                let (id, base, head) = (id.unwrap(), base.unwrap(), head.unwrap());
+                let key = format!("doc.builder.build.{id}");
+                let built = builder.doc_get(&key).await?;
+                if built.is_some_and(|b| b.value["status"] == "pass") {
+                    continue;
+                }
+                let tree = ws.merge_tree(base, head).await?.unwrap();
+                let stop = tester.doc_get(&format!("doc.lander.cancel.{id}")).await?;
+                let play = match stop {
+                    Some(_) => Work::LateThenBuilt(unit),
+                    None => Work::Pass,
+                };
+                answer_gate(builder.as_ref(), tester.as_ref(), play, old, id, &tree).await?;
+            }
+            let same = |old: &&Message| old.body["platform"] == m.body["platform"];
+            let from = replaced.iter().find(same).expect("the build to reuse");
+            reused = from.body["id"].as_str().map(str::to_owned);
         }
         if matches!(work, Work::DelayedRecord(unit) if m.body["unit"] == unit) {
             let id = m.body["id"].as_str().unwrap().to_owned();
@@ -533,7 +607,9 @@ async fn play_gate(
             Work::Late(unit) | Work::LateAndSlow(unit, _) if m.body["unit"] == unit => {
                 Some("late: received after its until")
             }
-            Work::LateAndLost(unit) if m.body["unit"] == unit && m.body["platform"] != "linux" => {
+            Work::LateAndLost(unit) | Work::DelayedMixed(unit, _)
+                if m.body["unit"] == unit && m.body["platform"] != "linux" =>
+            {
                 Some("late: received after its until")
             }
             Work::LateMacOnce if m.body["platform"] == "macos" && dropped == 0 => {
@@ -556,11 +632,18 @@ async fn play_gate(
         let id = m.body["id"].as_str().unwrap().to_owned();
         let mut reply = Reply::accepted();
         reply.value = Some(json!({"id":id}));
-        let known = builder
-            .doc_get(&format!("doc.builder.build.{id}"))
-            .await?
-            .is_some();
+        let known = builder.doc_get(&format!("doc.builder.build.{id}")).await?;
+        // As the builder does: a taken ID stays with the work that has it.
+        let taken = |doc: &hgl_ai_kit::hub::Doc| doc.value["asked"]["request"]["body"] != m.body;
+        if known.as_ref().is_some_and(taken) {
+            let body = Reply::refused("build id is already taken").body(&m.env.id);
+            builder.answer(&m, body).await?;
+            delivery.ack().await?;
+            continue;
+        }
+        let known = known.is_some();
         let slow = match work {
+            Work::Queued => true,
             Work::LateMacOnce => m.body["platform"] == "linux",
             Work::Slow(unit)
             | Work::LateAndSlow(_, unit)
@@ -573,7 +656,7 @@ async fn play_gate(
                 slowed |= first_second;
                 first_second
             }
-            Work::DelayedReply(first, second) => {
+            Work::DelayedReply(first, second) | Work::DelayedMixed(first, second) => {
                 let first_second = m.body["unit"] == second && !slowed;
                 slowed |= first_second;
                 m.body["unit"] == first || first_second
@@ -587,11 +670,12 @@ async fn play_gate(
             builder.doc_create(&key, queued).await?;
         }
         let silent = match work {
-            Work::Silent => true,
+            Work::Silent | Work::Queued => true,
             Work::Slow(_)
             | Work::LateAndSlow(..)
             | Work::SilentAndSlow(..)
             | Work::DelayedReply(..)
+            | Work::DelayedMixed(..)
             | Work::LateAndLost(_)
             | Work::LateMacOnce
             | Work::LateThenLost(_)
@@ -618,13 +702,14 @@ async fn play_gate(
         builder.answer(&m, body).await?;
         delivery.ack().await?;
         if let Some(tree) = tree {
-            waiting.push((m, id, tree));
+            waiting.push((m, id, tree, reused));
         }
         if matches!(work, Work::Together(all) if nth < all) {
             continue;
         }
-        for (m, id, tree) in waiting.drain(..) {
-            answer_gate(builder.as_ref(), tester.as_ref(), work, &m, &id, &tree).await?;
+        for (m, id, tree, reused) in waiting.drain(..) {
+            let (from, tree) = (reused.as_deref(), tree.as_str());
+            answer_gate_from(builder.as_ref(), tester.as_ref(), work, &m, &id, tree, from).await?;
         }
         for held in delayed.drain(..) {
             let id = held.body["id"].as_str().unwrap().to_owned();
@@ -646,6 +731,35 @@ async fn answer_gate(
     id: &str,
     tree: &str,
 ) -> Result<()> {
+    answer_gate_from(builder, tester, work, m, id, tree, None).await
+}
+
+/// A build stated by the scripted builder, based on the gate event contract.
+fn gate_build_body(m: &Message, host: Option<&str>) -> Result<Value> {
+    let example: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"
+    ))?;
+    let mut built = example["body"].clone();
+    for k in ["id", "repo", "head", "unit", "platform", "arch"] {
+        built[k] = m.body[k].clone();
+    }
+    if let Some(host) = host {
+        built["host"] = json!(host);
+    }
+    built["base_sha"] = m.body["base"].clone();
+    Ok(built)
+}
+
+/// `from`: the build that this one restates. Its tests are its own.
+async fn answer_gate_from(
+    builder: &dyn Hub,
+    tester: &dyn Hub,
+    work: Work,
+    m: &Message,
+    id: &str,
+    tree: &str,
+    from: Option<&str>,
+) -> Result<()> {
     let about = m.env.about.clone().unwrap();
     if work == Work::NotRun {
         let mut event: Value = serde_json::from_str(include_str!(
@@ -661,17 +775,13 @@ async fn answer_gate(
             .await?;
         return Ok(());
     }
-    let example: Value = serde_json::from_str(include_str!(
-        "../../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"
-    ))?;
-    let mut built = example["body"].clone();
-    for k in ["id", "repo", "head", "unit", "platform", "arch"] {
-        built[k] = m.body[k].clone();
+    let mut built = gate_build_body(m, builder.host())?;
+    if let Some(from) = from {
+        built["reused"] = json!({"from":from,"host":built["host"],"how":"pass"});
     }
     if work == Work::LinuxAsX86 {
         built["arch"] = json!("x86_64");
     }
-    built["base_sha"] = m.body["base"].clone();
     built["tree"] = json!(tree);
     // As the builder states it for a release list without packed units.
     if built["unit"] == "release" {
@@ -710,7 +820,12 @@ async fn answer_gate(
     build["asked"] = json!({"request":m.to_json()});
     let key = format!("doc.builder.build.{id}");
     match builder.doc_get(&key).await? {
-        Some(queued) => builder.doc_update(&key, build, queued.revision).await?,
+        Some(queued) => {
+            if let Some(moved) = queued.value.get("moved") {
+                build["moved"] = moved.clone();
+            }
+            builder.doc_update(&key, build, queued.revision).await?
+        }
         None => builder.doc_create(&key, build).await?,
     };
     let event = Draft::new("evt.builder.built", built.clone()).v(2);
@@ -733,6 +848,10 @@ async fn answer_gate(
     );
     run["id"] = json!(run_id);
     run["build"] = json!(id);
+    run["builder"] = built["host"].clone();
+    if let Some(host) = tester.host() {
+        run["host"] = json!(host);
+    }
     run["asked"]["event"]["build"] = json!(id);
     run["asked"]["event"]["unit"] = built["unit"].clone();
     run["asked"]["event"]["id"] = json!(format!("built-{id}"));
@@ -847,7 +966,10 @@ async fn lands_through_its_gate(per_host: bool) -> Result<()> {
     assert_eq!(first.body["outcome"], "not_ready", "{}", first.body);
     assert_eq!(
         first.body["summary"],
-        format!("demo#34 at {}: missing: gate", &s.head[..12])
+        format!(
+            "demo#34 at {}: missing: gate. New trains: figures.batch 16 (host)",
+            &s.head[..12]
+        )
     );
     assert_eq!(first.body["queue"], json!({"place":1,"of":1}));
     let last = statuses.last().unwrap();
@@ -999,7 +1121,9 @@ impl Clock for Watched {
         self.0.now()
     }
     async fn until(&self, time: Time) {
-        if time - self.now() == self.1 {
+        let wait = time - self.now();
+        // Service fixtures that advance on errors also cover refused pushes.
+        if wait == self.1 || (self.1 == seconds(RETRY) && wait == seconds(3)) {
             self.2.notify_one();
         }
         self.0.until(time).await;
@@ -1291,6 +1415,14 @@ async fn a_landing_is_stated_while_the_second_host_is_down() -> Result<()> {
     assert_eq!(stated(&hub, LANDED).len(), 1);
     let main = fleet.on(MAIN).await?;
     assert_eq!(fleet.rig._mirror.resolve_commit(MAIN).await?, main);
+    let remote = &fleet.rig.remote;
+    assert_eq!(
+        remote
+            .ws
+            .remote_ref(&remote.mirror, "refs/landing/34")
+            .await?,
+        None
+    );
     running.stop().await?;
     Ok(())
 }
@@ -2326,6 +2458,94 @@ async fn dropped_at(fleet: &Fleet, head: &str, request: &str, id: &str) -> Resul
     Ok(())
 }
 
+#[tokio::test]
+async fn a_late_gate_completion_leaves_a_dropped_ask_retired() -> Result<()> {
+    use futures::FutureExt;
+
+    let clock = ScriptedClock::at_epoch();
+    let idle = Arc::new(tokio::sync::Notify::new());
+    // Watch the repository loop's lease refresh wait at the end of a clean round.
+    let hub = memory(Watched(clock.clone(), seconds(41), idle.clone()));
+    hub.unit("builder", "builder", true);
+    let of = hub.clone();
+    let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
+    let fleet = Fleet::new(connect, clock, Work::Slow("demo")).await?;
+    fleet.figures("lease_seconds=123\nlease_refreshes=3")?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    until(&lander, &hub, |hub| {
+        hub.writes()
+            .iter()
+            .any(|w| w.name.starts_with("doc.builder.build.") && w.value["status"] == "queued")
+    })
+    .await;
+    let request = fleet.gates.lock().unwrap()[0].clone();
+    let id = request.body["id"].as_str().unwrap();
+    let key = format!("doc.builder.build.{id}");
+    let original = fleet.hub("builder");
+    let replacement = fleet.hub("builder.build-b");
+    let queued = original.doc_get(&key).await?.unwrap();
+    let mut row = queued.value;
+    row["host"] = json!("build-a");
+    let revision = original
+        .doc_update(&key, row.clone(), queued.revision)
+        .await?;
+    row["host"] = json!("build-b");
+    row["moved"] = json!([{"from":"build-a","at":utc_stamp(fleet.clock.now())}]);
+    replacement.doc_update(&key, row, revision).await?;
+    dropped(&fleet, "land-34", "drop-1").await?;
+
+    let requests = || {
+        hub.sent_calls()
+            .iter()
+            .filter(|(subject, _)| subject.starts_with("req.builder.run"))
+            .count()
+    };
+    let count = requests();
+    assert_eq!(count, 1);
+    let tester = fleet.hub("tester");
+    answer_gate(
+        &*replacement,
+        &*tester,
+        Work::Pass,
+        &request,
+        id,
+        &fleet.rig.staged.tree,
+    )
+    .await?;
+    let completed = stated(&hub, "evt.builder.built").pop().unwrap();
+    assert_eq!(completed.env.sender, "builder.build-b");
+    assert_eq!(completed.body["id"], id);
+    assert_eq!(completed.body["host"], "build-b");
+    let finished = replacement.doc_get(&key).await?.unwrap().value;
+    assert_eq!(finished["moved"][0]["from"], "build-a");
+    assert_eq!(finished["asked"]["request"], request.to_json());
+    let through = stated(&hub, "evt.tester.verdict").last().unwrap().place.seq;
+    hub.until(|hub| {
+        hub.writes().iter().any(|w| {
+            w.name == EVIDENCE
+                && w.value["through"]
+                    .as_u64()
+                    .is_some_and(|seq| seq >= through)
+        })
+    })
+    .await;
+    // Discard any wait reported before the completion was read.
+    let _ = idle.notified().now_or_never();
+    tokio::select! {
+        biased;
+        ended = lander.work() => panic!("{ended:?}"),
+        () = idle.notified() => {}
+    }
+    assert_eq!(fleet.asks().await?, json!([]));
+    assert_eq!(requests(), count);
+    assert!(stated(&hub, LANDED).is_empty());
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    running.stop().await?;
+    Ok(())
+}
+
 /// #3384: a request that was on its way when the operator dropped the head.
 #[tokio::test]
 async fn a_dropped_head_comes_back_only_by_a_person_or_a_new_push() -> Result<()> {
@@ -3193,6 +3413,50 @@ async fn health(fleet: &Fleet) -> Result<String> {
 const REMADE: &str = "EVT was made again at";
 const EVIDENCE: &str = "doc.lander.evidence";
 
+#[tokio::test]
+async fn standby_serves_health_then_finishes_the_upgrade_and_lands() -> Result<()> {
+    use hgl_ai_lander::history::History;
+
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    fleet.figures("decision_recovery_tries=1")?;
+    let active = fleet.hub("lander");
+    History::open(active.clone(), &Default::default()).await?;
+    let doc = active.doc_get(EVIDENCE).await?.unwrap();
+    let mut legacy = doc.value;
+    legacy.as_object_mut().unwrap().remove("writer_decisions");
+    let revision = active
+        .doc_update(EVIDENCE, legacy.clone(), doc.revision)
+        .await?;
+    let gate = hub.gate(&format!("put:{EVIDENCE}"));
+    let writer = async {
+        gate.reached().await;
+        fleet.clock.advance(chrono::Duration::milliseconds(3));
+        active.doc_update(EVIDENCE, legacy, revision).await?;
+        gate.open();
+        Ok::<_, anyhow::Error>(())
+    };
+    let ((lander, running), ()) = tokio::try_join!(fleet.start(fleet.site()), writer)?;
+    assert!(
+        health(&fleet)
+            .await?
+            .contains("writer decision recovery deferred")
+    );
+    fleet.publish(&fleet.facts().await?).await?;
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    assert_eq!(reply.state, Said::Accepted);
+    until(&lander, &hub, landed).await;
+    let saved = active.doc_get(EVIDENCE).await?.unwrap();
+    assert_eq!(saved.value["writer_decisions"], true);
+    assert!(
+        !health(&fleet)
+            .await?
+            .contains("writer decision recovery deferred")
+    );
+    assert_eq!(stated(&hub, LANDED).len(), 1);
+    running.stop().await?;
+    Ok(())
+}
+
 /// The ask lacks one fact. The EVT made again gives it at the very next
 /// place, so by the places alone the evidence would be complete. This run
 /// takes nothing of it and ends, for the next one to begin anew (`loss.rs`).
@@ -3368,5 +3632,41 @@ async fn a_lost_fence_is_not_judged_by_the_evidence_of_another_evt() -> Result<(
     not_now(&reply, "not known to be of this EVT");
     assert_eq!(fleet.asks().await?[0]["request"], "owner-2");
     running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreachable_mirror_reports_role_and_exit_without_the_url() -> Result<()> {
+    let rig = Rig::new().await?;
+    let mut mirror = rig.remote.mirror;
+    mirror.url.push_str("-missing");
+    let remote = Remotes::new(rig.remote.forge, mirror).await?;
+    let error = remote
+        .ws
+        .remote_ref(&remote.mirror, MAIN)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("mirror") && error.contains("exit status"),
+        "{error}"
+    );
+    assert!(!error.contains(&remote.mirror.url));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_atomic_push_to_a_missing_forge_reports_no_url() -> Result<()> {
+    let rig = Rig::new().await?;
+    let mut forge = rig.remote.forge;
+    forge.url.push_str("-private-missing");
+    let remote = Remotes::new(forge, rig.remote.mirror).await?;
+    let error = remote.identity().await.unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("git push failed on forge") && message.contains("exit status"),
+        "{message}"
+    );
+    assert!(!message.contains("private-missing"));
     Ok(())
 }

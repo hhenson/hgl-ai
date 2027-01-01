@@ -18,14 +18,14 @@ async fn health(ctx: &Ctx) -> (Level, String) {
     (check.level, check.detail)
 }
 /// Every try of an ask, with those that the hub takes for a repeat.
-fn tries(p: &Player) -> Vec<String> {
+pub(crate) fn tries(p: &Player) -> Vec<String> {
     let mut calls = p.hub.sent_calls();
     calls.retain(|(subject, _)| subject.starts_with("req.lander.land"));
     calls.into_iter().map(|(_, id)| id).collect()
 }
 
 /// Handle this while the lander is silent: one wait for its reply at most.
-async fn unheard(p: &Player, ctx: &Ctx, m: &Message) {
+pub(crate) async fn unheard(p: &Player, ctx: &Ctx, m: &Message) {
     let sent = tries(p).len();
     let d = lands();
     let mut turn = std::pin::pin!(d.handle(ctx, m));
@@ -249,4 +249,23 @@ async fn a_fault_of_the_lander_is_tried_again_and_nobody_is_told() {
     assert_eq!(health(&ctx).await.0, Level::Ok);
     assert!(answering.findings().is_empty());
     keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn repeated_late_lander_replies_keep_the_request_and_show_the_wait() {
+    let (mut p, unit, ctx, m) = issue_12().await;
+    let late = Reply::refused("late: received after its until");
+    p.fixtures = p.fixtures.reply("req.lander.land.v1", late);
+    let _answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    p.clock.advance(RETRY);
+    give(&ctx, &changed(50)).await;
+    let ids = tries(&p);
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1]);
+    let (level, detail) = health(&ctx).await;
+    assert_eq!(level, Level::Warn, "{detail}");
+    for word in ["demo#12", "300s", "late"] {
+        assert!(detail.contains(word), "{detail}");
+    }
 }

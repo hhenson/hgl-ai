@@ -2,6 +2,172 @@
 //! only the transitions visible to a reader following a build.
 use super::*;
 use crate::build::StepStatus;
+use std::{collections::VecDeque, time::Duration};
+use tokio::time::Instant;
+
+#[derive(Default)]
+struct ProgressRate {
+    ordinary: VecDeque<Instant>,
+}
+
+impl ProgressRate {
+    fn allows(&mut self, now: Instant, limit: usize) -> bool {
+        while self
+            .ordinary
+            .front()
+            .is_some_and(|sent| now - *sent >= Duration::from_secs(60))
+        {
+            self.ordinary.pop_front();
+        }
+        if self.ordinary.len() >= limit {
+            return false;
+        }
+        self.ordinary.push_back(now);
+        true
+    }
+}
+
+fn steps_done(summary: &Summary) -> usize {
+    summary
+        .steps
+        .iter()
+        .filter(|step| step.status != StepStatus::Running)
+        .count()
+}
+
+#[derive(Default)]
+struct Updates {
+    running: BTreeSet<String>,
+    observed: Option<usize>,
+    announced: Option<usize>,
+    rate: ProgressRate,
+    seq: u64,
+}
+
+struct Update {
+    done: usize,
+    started: Vec<String>,
+    changed: bool,
+}
+
+impl Updates {
+    fn observe(&mut self, summary: &Summary, packing: bool) -> Update {
+        let done = steps_done(summary);
+        let running: BTreeSet<_> = summary
+            .steps
+            .iter()
+            .filter(|row| row.status == StepStatus::Running)
+            .map(|row| row.name.clone())
+            .collect();
+        let mut started: Vec<_> = running.difference(&self.running).cloned().collect();
+        if packing && !running.contains("pack") {
+            started.push("pack".into());
+        }
+        self.running = running;
+        let changed = self.observed.replace(done) != Some(done) || !started.is_empty();
+        Update {
+            done,
+            started,
+            changed,
+        }
+    }
+
+    fn drafts(
+        &mut self,
+        update: Update,
+        progress: &Progress,
+        summary: &Summary,
+        limit: usize,
+    ) -> Vec<Draft> {
+        let steps = if update.started.is_empty() {
+            let first = self.announced.is_none();
+            if self.announced == Some(update.done)
+                || (!first && !self.rate.allows(Instant::now(), limit))
+            {
+                return Vec::new();
+            }
+            vec![None]
+        } else {
+            update.started.into_iter().map(Some).collect()
+        };
+        // Compare the next snapshot to the last announced count, even if the driver
+        // already reported the current count while its budget was exhausted.
+        self.announced = Some(update.done);
+        steps
+            .into_iter()
+            .map(|step| {
+                let id = format!("{}-{}", progress.id, self.seq);
+                self.seq += 1;
+                let body = progress.body(summary, step);
+                Draft::new("evt.builder.progress", body)
+                    .id(id)
+                    .about(progress.about.clone())
+            })
+            .collect()
+    }
+}
+
+struct Progress {
+    id: String,
+    work: String,
+    platform: String,
+    about: About,
+    task: Option<Value>,
+    total: usize,
+    usual: Option<u64>,
+}
+
+impl Progress {
+    fn new(r: &Value, platform: String, total: usize, usual: Option<u64>) -> Result<Self> {
+        let work = field(r, "id")?.to_owned();
+        // Keep the IDs of starts on different hosts distinct.
+        let id = match former_hosts(r).count() {
+            0 => format!("progress-{work}"),
+            n => format!("progress-{work}-moved-{n}"),
+        };
+        Ok(Self {
+            id,
+            work,
+            platform,
+            total,
+            usual,
+            about: change(r),
+            task: task_issue(r)
+                .filter(|&issue| issue > 0)
+                .map(|issue| json!({"repo":r["repo"],"issue":issue})),
+        })
+    }
+
+    fn body(&self, summary: &Summary, step: Option<String>) -> Value {
+        let total = summary.total_steps.map_or(self.total, |n| n as usize);
+        let mut fields = vec![json!({"name":"steps","value":steps_done(summary),"total":total})];
+        if let Some(step) = step {
+            fields.push(json!({"name":"step","value":step}));
+        }
+        fields.push(json!({"name":"elapsed_s","value":summary.wall_ms/1000,"unit":"s"}));
+        if let Some(ms) = self.usual {
+            fields.push(json!({"name":"usual_s","value":ms/1000,"unit":"s"}));
+        }
+        let mut body = json!({"work":{"kind":"build","id":self.work},"platform":self.platform,"fields":fields});
+        if let Some(task) = &self.task {
+            body["task"] = task.clone();
+        }
+        body
+    }
+}
+
+pub(super) fn save_final_progress(
+    r: &mut Value,
+    platform: String,
+    summary: &Summary,
+) -> Result<()> {
+    let total = r["total_steps"]
+        .as_u64()
+        .map_or(summary.steps.len(), |n| n as usize);
+    let progress = Progress::new(r, platform, total, r["usual_ms"].as_u64())?;
+    r["final_progress"] = progress.body(summary, None);
+    Ok(())
+}
 
 /// The record of a pending build, while the build changes only what it states there.
 pub(super) struct Row<'a> {
@@ -53,10 +219,15 @@ fn report<T>(runtime: &tokio::runtime::Handle, write: impl Future<Output = T>) -
 impl Worker {
     pub(super) async fn phase(&self, h: &dyn Hub, doc: &mut Doc, phase: &str) -> Result<()> {
         let id = field(&doc.value, "id")?.to_owned();
+        let final_progress = doc.value.get("final_progress").cloned();
         let mut row = Row::of(doc);
         self.state(h, &mut row, |r| deadline::progress(h, r, phase))
             .await;
-        self.settle_done(h, &id, &mut row).await
+        self.settle_done(h, &id, &mut row).await?;
+        if let Some(progress) = final_progress {
+            row.doc.value["final_progress"] = progress;
+        }
+        Ok(())
     }
     /// After a write that failed, read what the hub has. A successor's record is not ours.
     pub(super) async fn settle(&self, h: &dyn Hub, row: &mut Row<'_>) -> Result<()> {
@@ -118,18 +289,19 @@ impl Worker {
     ) -> Result<Summary> {
         let r = &d.value;
         let lane = self.lane.clone();
-        let usual = median(&records(h.as_ref()).await?, r, true);
+        let history = self.history(h.as_ref()).await?;
+        let usual = median(history.values().map(|doc| &doc.value), r, true);
+        drop(history);
         deadline::usual(usual);
         let writing = self.writing(r)?;
         let id = field(r, "id")?.to_owned();
+        let total = job.recipe.steps.len()
+            + usize::from(!job.recipe.steps.iter().any(|s| s.name == "pack"));
+        let progress = Progress::new(r, lane.platform(), total, usual)?;
         let runtime = tokio::runtime::Handle::current();
-        let task = task_issue(r)
-            .filter(|&issue| issue > 0)
-            .map(|issue| json!({"repo":r["repo"],"issue":issue}));
-        let about = change(r);
         let (worker, mut doc) = (self.clone(), d.clone());
         let run = move || -> Result<(Summary, Doc)> {
-            lane.remember_log(&id, &job.opts.log_dir)?;
+            lane.remember_log_at(&id, &job.opts.log_dir, Some(&job.ws.src))?;
             let mut row = Row::of(&mut doc);
             let expect = |r: &mut Value| {
                 if let Some(ms) = usual {
@@ -137,44 +309,23 @@ impl Worker {
                 }
             };
             report(&runtime, worker.state(h.as_ref(), &mut row, expect))?;
-            let total = job.recipe.steps.len()
-                + usize::from(!job.recipe.steps.iter().any(|s| s.name == "pack"));
-            let mut running = BTreeSet::new();
-            let mut last_done = None;
-            let mut seq = 0;
-            let mut progress = |s: &Summary, packing: bool| {
-                let done = s
-                    .steps
-                    .iter()
-                    .filter(|row| row.status != StepStatus::Running)
-                    .count();
+            let mut updates = Updates::default();
+            let mut snapshot = |s: &Summary, packing: bool, finishing: bool| {
                 if let Err(e) = crate::store::write_status(&job.opts.log_dir, s) {
                     tracing::error!(%id,%e,"could not save running status");
                     cancel.cancel();
                     return;
                 }
-                let now: BTreeSet<_> = s
-                    .steps
-                    .iter()
-                    .filter(|row| row.status == StepStatus::Running)
-                    .map(|s| s.name.clone())
-                    .collect();
-                let mut changes: Vec<_> = now.difference(&running).cloned().map(Some).collect();
-                if last_done != Some(done) {
-                    changes.insert(0, None);
-                }
-                running = now;
-                last_done = Some(done);
+                let update = updates.observe(s, packing);
                 if packing
-                    || (!changes.is_empty() && !s.steps.is_empty())
+                    || (update.changed && !s.steps.is_empty())
                     || s.admission.is_some()
                     || row.doc.value.get("admission").is_some()
                 {
                     let shown = crate::summary::portable(s);
-                    let changed = !changes.is_empty();
                     let stated = worker.state(h.as_ref(), &mut row, |r| {
-                        if changed || packing {
-                            let phase = if packing || running.contains("pack") {
+                        if update.changed || packing {
+                            let phase = if packing || updates.running.contains("pack") {
                                 "pack"
                             } else {
                                 "steps"
@@ -193,35 +344,36 @@ impl Worker {
                         // Its own write may have failed.
                         expect(r);
                     });
-                    if report(&runtime, stated).is_err() {
+                    let Ok(stated) = report(&runtime, stated) else {
                         return;
+                    };
+                    // A peer can have the build since this host was away. Then nothing more
+                    // of it is told here, and it need not run on. While the hub does not say
+                    // whose it is, it runs on and tells nothing.
+                    if !stated {
+                        match report(&runtime, worker.owns(h.as_ref(), &id)) {
+                            Ok(Some(true)) => {}
+                            Ok(Some(false)) => {
+                                cancel.cancel();
+                                return;
+                            }
+                            Ok(None) | Err(_) => return,
+                        }
                     }
                 }
-                for step in changes {
-                    let mut fields = vec![json!({"name":"steps","value":done,"total":total})];
-                    if let Some(step) = step {
-                        fields.push(json!({"name":"step","value":step}));
-                    }
-                    fields.push(json!({"name":"elapsed_s","value":s.wall_ms/1000,"unit":"s"}));
-                    if let Some(ms) = usual {
-                        fields.push(json!({"name":"usual_s","value":ms/1000,"unit":"s"}));
-                    }
-                    let mut body = json!({"work":{"kind":"build","id":id},"platform":lane.platform(),"fields":fields});
-                    if let Some(t) = &task {
-                        body["task"] = t.clone();
-                    }
-                    let p =
-                        Draft::new("evt.builder.progress", body).id(format!("progress-{id}-{seq}"));
-                    let p = p.about(about.clone());
-                    seq += 1;
-                    // Nothing acts on progress. A lost owner is stopped by its fence.
-                    if let Ok(Err(e)) = report(&runtime, h.publish(p)) {
-                        tracing::warn!(%id,%e,"could not publish progress");
+                // The result publisher sends the final snapshot before the result.
+                if !finishing {
+                    let limit = lane.cfg.waits.get().progress_per_minute;
+                    for event in updates.drafts(update, &progress, s, limit) {
+                        if let Ok(Err(e)) = report(&runtime, h.publish(event)) {
+                            tracing::warn!(%id,%e,"could not publish progress");
+                        }
                     }
                 }
             };
-            let summary = lane.execute_with_progress(&job, &cancel, &mut progress)?;
+            let summary = lane.execute_with_progress(&job, &cancel, &mut snapshot)?;
             report(&runtime, worker.settle_done(h.as_ref(), &id, &mut row))??;
+            row.doc.value["final_progress"] = progress.body(&summary, None);
             Ok((summary, doc))
         };
         let (summary, doc) = self.blocking(writing, run).await??;
@@ -230,9 +382,12 @@ impl Worker {
     }
 }
 /// Median pass of this unit here, restricted to this recipe once it is known.
-pub(super) fn median(rows: &[Value], r: &Value, exact: bool) -> Option<u64> {
+pub(super) fn median<'a>(
+    rows: impl Iterator<Item = &'a Value>,
+    r: &Value,
+    exact: bool,
+) -> Option<u64> {
     let mut times: Vec<_> = rows
-        .iter()
         .filter(|v| {
             v["unit"] == r["unit"]
                 && v["repo"] == r["repo"]
@@ -249,4 +404,63 @@ pub(super) fn median(rows: &[Value], r: &Value, exact: bool) -> Option<u64> {
         .collect();
     times.sort_unstable();
     times.get(times.len() / 2).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn snapshots_fold_counters_and_announce_steps_with_a_full_budget() {
+        let row = json!({"id":"20261218-000000-a1b2c3"});
+        let mut snapshot: Summary = serde_json::from_value(json!({
+            "v":1,"id":row["id"],"repo":"demo","host":"host-a",
+            "platform":"linux","executor":"local",
+            "status":"running","started_at":"20261218T000000Z","log_dir":"","steps":[]
+        }))
+        .unwrap();
+        let mut updates = Updates::default();
+        let progress = Progress::new(&row, "linux-x86_64".into(), 101, None).unwrap();
+        let limit = crate::waits::Waits::default().progress_per_minute;
+        let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = memory.connect("builder");
+        for counter in 0..=100 {
+            if counter != 0 {
+                let step = StepSummary::new(format!("step-{counter}"), StepStatus::Pass);
+                snapshot.steps.push(step);
+                tokio::time::advance(Duration::from_millis(500)).await;
+            }
+            let update = updates.observe(&snapshot, false);
+            for event in updates.drafts(update, &progress, &snapshot, limit) {
+                hub.publish(event).await.unwrap();
+            }
+        }
+        let events = memory.stored();
+        assert_eq!(events.len(), limit + 1);
+        assert_eq!(events[0].decode().unwrap().body["fields"][0]["value"], 0);
+
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let update = updates.observe(&snapshot, false);
+        let folded = updates.drafts(update, &progress, &snapshot, limit);
+        for event in folded {
+            hub.publish(event).await.unwrap();
+        }
+        snapshot
+            .steps
+            .push(StepSummary::new("pack", StepStatus::Running));
+        let update = updates.observe(&snapshot, true);
+        let step = updates.drafts(update, &progress, &snapshot, 0);
+        for event in step {
+            hub.publish(event).await.unwrap();
+        }
+        let events = memory.stored();
+        assert_eq!(events.len(), limit + 3);
+        let folded = events[limit + 1].decode().unwrap();
+        let step = events[limit + 2].decode().unwrap();
+        assert_eq!(folded.body["fields"][0]["value"], 100);
+        assert_eq!(
+            step.body["fields"][1],
+            json!({"name":"step","value":"pack"})
+        );
+    }
 }

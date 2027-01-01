@@ -1,0 +1,19 @@
+{
+  "build": "20261218-164110-a70101",
+  "kind": "build_not_kept",
+  "programs": [
+    {
+      "name": "contract",
+      "status": "passed"
+    },
+    {
+      "name": "recipe",
+      "status": "failed"
+    },
+    {
+      "name": "missing",
+      "status": "not_run",
+      "reason": "Program absent from the pack"
+    }
+  ]
+}

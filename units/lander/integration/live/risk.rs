@@ -487,7 +487,7 @@ fn readies(hub: &MemoryHub) -> usize {
     all.iter().filter(|m| m.body["outcome"] == "ready").count()
 }
 
-fn labelled(id: &str, repo: &str, number: u64, names: &[&str]) -> Message {
+pub(crate) fn labelled(id: &str, repo: &str, number: u64, names: &[&str]) -> Message {
     let bytes =
         include_bytes!("../../../../contracts/forge/evt.forge.issue.v1.examples/ok/labelled.json");
     let mut m = Message::decode(bytes, Place::new("EVT", 1)).unwrap();
@@ -783,7 +783,7 @@ async fn the_wait_for_the_forge_ends_with_the_lease() -> Result<()> {
 }
 
 /// The forge's event for these labels of the pull request.
-fn pull_labelled(facts: &[Message], id: &str, names: &[&str]) -> Message {
+pub(crate) fn pull_labelled(facts: &[Message], id: &str, names: &[&str]) -> Message {
     let of = |m: &&Message| m.body["kind"] == "pull-request-labelled";
     let mut m = facts.iter().find(of).unwrap().clone();
     m.env.id = id.into();

@@ -26,6 +26,58 @@ struct SocketSettings {
     socket_calls: Option<NonZeroU32>,
 }
 
+#[derive(Default, Deserialize)]
+struct ShareSettings {
+    /// The CPU weight of all author runs together; a slice without a setting has 100.
+    author_cpu_weight: Option<u32>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default, Deserialize)]
+struct PlaceSettings {
+    /// The directory with the units' protected places, `PLACES/UNIT/bin/UNIT`.
+    unit_places: Option<PathBuf>,
+}
+
+fn absolute_places(set: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+    if set.as_ref().is_some_and(|path| !path.is_absolute()) {
+        return Err("cap.unit_places must be an absolute path".into());
+    }
+    Ok(set)
+}
+
+/// The `unit_places` that the file has now. A refused file or value names none; `cap
+/// health` says why.
+#[cfg(target_os = "linux")]
+pub(crate) fn unit_places(file: Option<&Path>) -> Option<PathBuf> {
+    let set = load::<PlaceSettings>(file).ok()?;
+    absolute_places(set.unit_places).ok()?
+}
+
+#[derive(Default, Deserialize)]
+struct ReloadSettings {
+    author_weight_recheck: Option<String>,
+}
+
+const DEFAULT_AUTHOR_RECHECK: Duration = Duration::from_secs(30);
+
+fn reload_interval(value: Option<&str>) -> Result<Duration, String> {
+    match value {
+        None => Ok(DEFAULT_AUTHOR_RECHECK),
+        Some(text) => parse_duration(text)
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| "cap.author_weight_recheck: expected a positive duration".into()),
+    }
+}
+
+/// A malformed interval leaves the last cadence intact, independently of the weight.
+pub(crate) fn author_weight_recheck(file: Option<&Path>) -> Option<Duration> {
+    let settings = load::<ReloadSettings>(file).ok()?;
+    reload_interval(settings.author_weight_recheck.as_deref()).ok()
+}
+
+/// Default `author_cpu_weight`: a quarter of what the builder has.
+const DEFAULT_AUTHOR_CPU_WEIGHT: u32 = 25;
 /// Default limit on concurrently held `--sockets` calls on Linux.
 const DEFAULT_SOCKET_CALLS: u32 = 128;
 /// Default `census_limit` on macOS.
@@ -34,7 +86,7 @@ const DEFAULT_CENSUS_LIMIT: Duration = Duration::from_secs(60);
 const DEFAULT_CENSUS_RETRIES: u32 = 8;
 
 /// All `[cap]` host settings in force across Linux and macOS.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CapSettings {
     pub total_gib: u32,
     pub count_percent: u32,
@@ -48,6 +100,10 @@ pub(crate) struct CapSettings {
     /// `None` when configured as `"0"` (never stop).
     pub census_limit: Option<Duration>,
     pub census_retries: u32,
+    pub author_cpu_weight: u32,
+    pub author_weight_recheck: Duration,
+    /// Used on Linux only.
+    pub unit_places: Option<PathBuf>,
 }
 
 impl Default for CapSettings {
@@ -64,6 +120,9 @@ impl Default for CapSettings {
             socket_calls: DEFAULT_SOCKET_CALLS,
             census_limit: Some(DEFAULT_CENSUS_LIMIT),
             census_retries: DEFAULT_CENSUS_RETRIES,
+            author_cpu_weight: DEFAULT_AUTHOR_CPU_WEIGHT,
+            author_weight_recheck: DEFAULT_AUTHOR_RECHECK,
+            unit_places: None,
         }
     }
 }
@@ -76,7 +135,8 @@ impl CapSettings {
         format!(
             "total_gib={} count_percent={} reserve_gib={} start_percent={} \
              block_for={} recheck={} report_every={} slice_wait={} \
-             socket_calls={} census_limit={} census_retries={}",
+             socket_calls={} census_limit={} census_retries={} \
+             author_cpu_weight={} author_weight_recheck={} unit_places={}",
             self.total_gib,
             self.count_percent,
             self.reserve_gib,
@@ -88,6 +148,11 @@ impl CapSettings {
             self.socket_calls,
             census_limit,
             self.census_retries,
+            self.author_cpu_weight,
+            crate::format_duration(self.author_weight_recheck),
+            self.unit_places
+                .as_deref()
+                .map_or_else(|| "none".into(), Path::to_string_lossy),
         )
     }
 }
@@ -106,6 +171,9 @@ struct RawCapSettings {
     socket_calls: Option<NonZeroU32>,
     census_limit: Option<String>,
     census_retries: Option<u32>,
+    author_cpu_weight: Option<u32>,
+    author_weight_recheck: Option<String>,
+    unit_places: Option<PathBuf>,
 }
 
 impl Default for RawCapSettings {
@@ -122,6 +190,9 @@ impl Default for RawCapSettings {
             socket_calls: None,
             census_limit: None,
             census_retries: None,
+            author_cpu_weight: None,
+            author_weight_recheck: None,
+            unit_places: None,
         }
     }
 }
@@ -169,6 +240,9 @@ impl RawCapSettings {
             socket_calls,
             census_limit,
             census_retries: self.census_retries.unwrap_or(DEFAULT_CENSUS_RETRIES),
+            author_cpu_weight: author_weight(self.author_cpu_weight)?,
+            author_weight_recheck: reload_interval(self.author_weight_recheck.as_deref())?,
+            unit_places: absolute_places(self.unit_places)?,
         })
     }
 }
@@ -233,6 +307,23 @@ fn last_good(refused: Option<&str>) -> String {
         let why = why.lines().next().unwrap_or_default();
         format!(", the last good values; the host file is refused: {why}")
     })
+}
+
+/// The weight to use for this value of the file, in systemd's range.
+fn author_weight(set: Option<u32>) -> Result<u32, String> {
+    let weight = set.unwrap_or(DEFAULT_AUTHOR_CPU_WEIGHT);
+    if !(1..=10_000).contains(&weight) {
+        return Err("cap.author_cpu_weight must be from 1 to 10000".into());
+    }
+    Ok(weight)
+}
+
+/// The `author_cpu_weight` that the file has now, or the first line of why it is refused.
+pub(crate) fn author_cpu_weight(file: Option<&Path>) -> Result<u32, String> {
+    load::<ShareSettings>(file)
+        .and_then(|set| author_weight(set.author_cpu_weight))
+        // The rest of a parse error quotes the file.
+        .map_err(|why| why.lines().next().unwrap_or_default().to_owned())
 }
 
 /// The `socket_calls` setting in force: the last good one.
@@ -396,6 +487,51 @@ mod tests {
             let mut calls = SocketCalls::new(Some(file.clone()));
             assert!(calls.allows(1) && !calls.allows(2), "{bad}");
             assert_eq!(calls.text(), "[cap] socket_calls is 2", "{bad}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unit_places_are_an_absolute_path_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let read = || unit_places(Some(&file));
+        assert_eq!(read(), None);
+        // A bad value of another reader changes nothing here.
+        std::fs::write(
+            &file,
+            "[cap]\nunit_places = \"/places\"\nsocket_calls = 0\n",
+        )
+        .unwrap();
+        assert_eq!(read(), Some("/places".into()));
+        std::fs::write(&file, "[cap]\nunit_places = \"/places\"\n").unwrap();
+        let SettingsLoad::Loaded(settings) = inspect(&file) else {
+            panic!("refused");
+        };
+        assert!(settings.summary().ends_with(" unit_places=/places"));
+        for bad in ["\"places\"", "\"\"", "5", "["] {
+            std::fs::write(&file, format!("[cap]\nunit_places = {bad}\n")).unwrap();
+            assert_eq!(read(), None, "{bad}");
+            assert!(matches!(inspect(&file), SettingsLoad::Invalid(_)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_author_weight_is_in_range_or_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let read = || author_cpu_weight(Some(&file));
+        assert_eq!(read(), Ok(25));
+        for good in [1, 60, 10_000] {
+            // A bad value of another reader changes nothing here.
+            let text = format!("[cap]\nauthor_cpu_weight = {good}\nsocket_calls = 0\n");
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(read(), Ok(good));
+        }
+        for bad in ["0", "10001", "-1", "["] {
+            std::fs::write(&file, format!("[cap]\nauthor_cpu_weight = {bad}\n")).unwrap();
+            let why = read().unwrap_err();
+            assert!(!why.is_empty() && !why.contains('\n'), "{bad}: {why}");
         }
     }
 

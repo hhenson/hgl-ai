@@ -1,12 +1,17 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "evt.coordinator.decision: v2's RoutingEvent (crates/proto/src/routing.rs), which v2 publishes on its routing stream with a decision-routing sidecar. Nothing is taken from decision-controller and decision-owner: no code publishes them. v2's id, at and by are the envelope's id, time and sender, and its task is the envelope's about (repo, issue), with the head the decision is for in about.head (added: the card has one decision for each task, head and step); none is repeated in the body (#2382's mapping). Added (#2445, hgl-ai#2448): `binding`, for a step that binds a worker; an assign or sendback that binds one names no `to` and no note; one to a worker already bound names it in `worker`, with its note; override.over is a boolean for a v3 step. v2 (hgl-ai#2448; the designer's ruling on the version in use, PR #2478 comment 88713, applied to #2495): v1's arms gain constraints and two v3 arms, and override.over a boolean, so the contract takes the next major number; v1 goes, as no unit.toml, kit or unit code names it. Added (hgl-ai#3885): `for`, optional, on a park.",
+  "description": "evt.coordinator.decision: v2's RoutingEvent (crates/proto/src/routing.rs), which v2 publishes on its routing stream with a decision-routing sidecar. Nothing is taken from decision-controller and decision-owner: no code publishes them. v2's id, at and by are the envelope's id, time and sender, and its task is the envelope's about (repo, issue), with the head the decision is for in about.head (added: the card has one decision for each task, head and step); none is repeated in the body (#2382's mapping). Added (#2445, hgl-ai#2448): `binding`, for a step that binds a worker; an assign or sendback that binds one names no `to` and no note; one to a worker already bound names it in `worker`, with its note; override.over is a boolean for a v3 step. v2 (hgl-ai#2448; the designer's ruling on the version in use, PR #2478 comment 88713, applied to #2495): v1's arms gain constraints and two v3 arms, and override.over a boolean, so the contract takes the next major number; v1 goes, as no unit.toml, kit or unit code names it. Added (hgl-ai#3885): `for`, optional, on a park. Added (hgl-ai#6678): `trigger_evt_created`, optional, on the end of a task.",
   "properties": {
     "trigger": {
       "type": "integer",
       "minimum": 0,
       "description": "v2's trigger: the place of the message the decision answers, or 0. Here a place in EVT (evt.>): the coordinator reads events, where v2's trigger is a seq of its notes stream. The note that the decision issues is `note`, a place in NOTE."
+    },
+    "trigger_evt_created": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$",
+      "description": "Added (hgl-ai#6678): when the EVT that `trigger` is a place in was made, as the hub's stream info gives it, at full precision. An EVT that was deleted and made again counts anew, so another event can have the same place there. On a `task-end` decision `landed` or `closed` that answers an event. The coordinator publishes what it saved with the end, also on a retry and after EVT was made again. It never takes the value from the EVT that the decision goes out in. A decision that supersedes another states the EVT of its own trigger. Absent: not known, as in each decision from before this field, and a reader infers nothing. Never with `trigger` 0, which is no place (reader check). A reader compares it, as a time and not as text, with when today's EVT was made: only where they are equal is `trigger` a place in today's EVT."
     },
     "rule": {
       "type": "string",

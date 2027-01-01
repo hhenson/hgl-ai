@@ -81,6 +81,7 @@ impl Bridge {
             name: key.to_owned(),
             revision: Some(old.revision),
             value: Value::Null,
+            lease: None,
             writing: None,
         };
         // A retry with only events left can use this revision directly.
@@ -413,6 +414,15 @@ pub(super) fn replies_to(by: &Senders, value: &Value, msg: &Message) -> bool {
         .any(|a| waiting(a) && replies::candidate(by, value, a, msg))
 }
 
+/// The asks of `before` that an admission with the answers `ids` ended.
+pub(super) fn taken_asks(before: &Value, ids: &Value) -> Vec<Value> {
+    let ids = ids.as_array().map_or(&[][..], Vec::as_slice);
+    let asks = bindings::list(before, "asks").iter();
+    asks.filter(|ask| ids.contains(&ask["id"]))
+        .cloned()
+        .collect()
+}
+
 /// End the asks named in `ids`. None are where a turn saved none.
 pub(super) fn clear(value: &mut Value, ids: &Value) {
     let ids = ids.as_array().map_or(&[][..], Vec::as_slice);
@@ -554,24 +564,36 @@ impl SeatRt {
             name,
             revision: old.map(|d| d.revision),
             value: Value::Null,
+            lease: None,
             writing: None,
         };
-        if !record.save_if_current(bus, claimed).await? || claimant != opts.host {
+        if claimant != opts.host {
+            record.save_if_current(bus, claimed).await?;
             return Ok(None);
         }
+        let Some(claimed_at) = record.claim(bus, claimed).await? else {
+            return Ok(None);
+        };
         let mut activity = Activity::load(
             opts.data_dir
                 .join("activity")
                 .join(format!("{}.json", cfg.name)),
-            now,
+            claimed_at,
         );
         if !completion::recover(bus, &mut record, Some(&cfg), &mut activity, prepared).await? {
             return Ok(None);
         }
         let inbox = bus
             .hub
-            .control_inbox(&format!("control-{}", cfg.name), &cfg.name)
+            .expiring_control_inbox(
+                &format!("control-{}", cfg.name),
+                &cfg.name,
+                opts.tuning.note_reader_idle(),
+            )
             .await?;
+        let Some(confirmed) = record.revalidate(bus, claimed_at).await? else {
+            return Ok(None);
+        };
         let owed = held::Owed::open(&inbox, bus.hub.clock().now());
         let gather = gather::Gather::open(bus.hub.clock().now(), inbox.opened_through);
         let inbox = inbox.deliveries;
@@ -579,11 +601,13 @@ impl SeatRt {
             cfg,
             _lock: lock,
             activity,
+            said: None,
             doc: Arc::new(tokio::sync::Mutex::new(record)),
             topics: BTreeMap::new(),
             unread: BTreeMap::new(),
             ends: BTreeMap::new(),
             held: None,
+            keeper: None,
             renewed: false,
             inbox,
             replays: requests::Replays::new(),
@@ -596,17 +620,22 @@ impl SeatRt {
             done: None,
             retiring: false,
         };
+        seat.keep(bus, confirmed).await?;
         seat.open_topics(bus).await?;
         seat.resume_sends(bus).await?;
         Ok(Some(seat))
     }
 
+    pub(super) async fn renew(&mut self, bus: &Bus) -> Result<()> {
+        let mut doc = bus.record(&self.doc).await?;
+        let next = doc.value.clone();
+        doc.save(bus, next).await
+    }
+
     pub async fn refresh(&mut self, bus: &Bus) -> Result<()> {
         let held = self.held.is_some();
-        if !held {
-            let mut doc = bus.record(&self.doc).await?;
-            let next = doc.value.clone();
-            doc.save(bus, next).await?;
+        if !held && self.keeper.is_none() {
+            self.renew(bus).await?;
         }
         for d in self
             .pending
@@ -731,6 +760,8 @@ impl SeatRt {
         Ok(())
     }
 
+    /// State what the seat does now, if that changed or was last stated `seat_alive_s`
+    /// ago. This runs at each pass of the loop, which any seat's work causes.
     pub async fn beat(&mut self, bus: &Bus, state: &RunState) -> Result<()> {
         let record = bus.record(&self.doc).await?;
         let mut body = json!({"seat":self.cfg.seat(),"role":self.cfg.role,
@@ -757,6 +788,7 @@ impl SeatRt {
                 turn.remove("more");
                 turn.remove(gather::ABOUTS);
                 turn.remove(gather::ENDED_BY);
+                give_back::hide(turn);
                 // Private to the bridge, for evt.roles.run (hgl-ai#5247).
                 turn.remove(accounts::TURN_ACCOUNT);
             }
@@ -767,6 +799,9 @@ impl SeatRt {
             "stopped"
         } else if state.invalid {
             body["held"] = json!({"reason":passed::UNREAD,"queued":queued});
+            "held"
+        } else if let Some(why) = self.barred(state) {
+            body["held"] = json!({"reason":why,"queued":queued});
             "held"
         } else if deputy::is(&self.cfg) {
             let (status, held) = self.desk.status(state, &self.cfg, queued);
@@ -796,7 +831,23 @@ impl SeatRt {
         };
         body["state"] = json!(status);
         drop(record);
+        // Of a turn, what its readers take: the rest of its row changes as it runs.
+        let mut news = body.clone();
+        if let Some(turn) = body.get("turn") {
+            news["turn"] = bound::turn_event(turn);
+        }
+        let now = bus.hub.clock().now();
+        // A clock that was set back gives an age under 0. The seat is stated then, and its
+        // time counts from there.
+        let recent = |at: Time| at <= now && now - at < state.tuning.seat_alive();
+        if let Some((said, at)) = &self.said
+            && *said == news
+            && recent(*at)
+        {
+            return Ok(());
+        }
         bus.hub.publish(Draft::new("evt.bridge.seat", body)).await?;
+        self.said = Some((news, now));
         Ok(())
     }
 
@@ -828,6 +879,10 @@ impl SeatRt {
             self.follow_ticks(bus, state).await?;
         }
         if self.retiring || self.running.is_some() || self.desk.forgetting {
+            return Ok(());
+        }
+        // No place has room. A `deliver` passes a hold, and gives no room.
+        if self.barred(state).is_some() {
             return Ok(());
         }
         if self.close_again(bus, state, opts, turns).await? {
@@ -1031,17 +1086,21 @@ impl SeatRt {
         }
         next["turn"] = job.turn.clone();
         next["turn"]["answers"] = replies::ends(&doc.name, &scoped, msg, found.as_ref());
+        job.undo.asks = taken_asks(&before, &next["turn"]["answers"]);
+        job.undo.again = deputy::owed(&before, &msg.env.id)
+            .filter(|_| again)
+            .cloned();
         if let Some(found) = &found {
-            replies::claim(&mut next["turn"], &msg.env.id, old, found);
+            replies::claim(&doc.name, &mut next, &msg.env.id, old, found)?;
         }
         if bus.stopping() {
             gather::requeue(&mut self.pending, d, more);
             return Ok(());
         }
         doc.save(bus, next.clone()).await?;
-        // A rule, the login's allowance or the reply's work changed during admission.
+        // A rule, the place, the login's allowance or the reply's work changed during admission.
         // Process it in watch order.
-        let changed = !current(bus, state.revision).await?
+        let changed = !state.basis(&self.cfg.name).stands(bus).await?
             || accounts::unheard(bus, &cfg.binding["account"]).await?
             || match &found {
                 Some(found) => {
@@ -1057,6 +1116,9 @@ impl SeatRt {
         let first = gather::Claim { key, note, at: old };
         let (mut ours, mut lost) = (Vec::new(), Vec::new());
         for (d, claim) in std::iter::once((d, first)).chain(more) {
+            if !again && let Ok(msg) = &d.message {
+                job.undo.note(&msg.env.id, &claim.note);
+            }
             // A note that runs again keeps the end that its first turn wrote.
             if again || claim.write(bus, &job.turn).await? {
                 ours.push(d);
@@ -1082,9 +1144,9 @@ impl SeatRt {
         if doc.value != next {
             doc.save(bus, next).await?;
         }
+        doc.before_start(bus).await?;
         replies::matched(&mut job, &doc.value["turn"]);
         drop(doc);
-        job.publish(bus).await?;
         let (decision, rx) = mpsc::channel(4);
         let warning = Arc::new(Mutex::new(None));
         let mut relay = crate::note_send::Handler::new(
@@ -1095,6 +1157,9 @@ impl SeatRt {
             warning.clone(),
         );
         relay.thread = thread;
+        // Its start is stated once its command runs: a turn that waits for that, and is given
+        // back at a stop, says nothing.
+        relay.starts = Some(bus.clone());
         self.running = Some(RunningTurn {
             id: job.id.clone(),
             job: job.id.clone(),
@@ -1103,15 +1168,14 @@ impl SeatRt {
             topic: None,
             claims: None,
             login: cfg.binding["account"].clone(),
+            moved: false,
             decision,
             warning,
             ending: false,
         });
-        if deputy {
-            self.desk.started(&cfg.binding);
-        }
+        self.desk.started(&cfg.binding);
         let name = self.cfg.name.clone();
-        let program = opts.roles.clone();
+        let program = accounts::Program::roles(opts);
         if let Some(link) = &bus.link {
             link.runs(true);
         }
@@ -1258,6 +1322,7 @@ mod tests {
             name: name.clone(),
             revision: Some(revision),
             value,
+            lease: None,
             writing: None,
         };
         assert!(doc.release(&bus).await.unwrap());

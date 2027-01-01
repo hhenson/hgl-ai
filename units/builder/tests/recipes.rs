@@ -205,7 +205,7 @@ fn jetbrains_plugin_recipe_runs_the_linux_gate() {
 
 crate::integration_items!("tests_recipes.rs");
 
-#[cfg(feature = "integration")]
+#[cfg(all(unix, feature = "integration"))]
 fn assert_jdk_25_version_check(script: &str) {
     let start = "case \"$version\" in\n";
     let (_, arms) = script.split_once(start).unwrap();
@@ -1138,6 +1138,7 @@ fn hgraph_extension_steps_follow_the_changed_paths() {
 /// 8950. The wrapper below carries 500 characters more environment than the failed run's
 /// measured one, so a step that passes here has that margin.
 #[test]
+#[cfg(unix)]
 fn hgraph_windows_steps_fit_the_remote_command_limit() {
     use hgl_ai_builder::build::Platform;
     use hgl_ai_builder::exec::ssh::{Dialect, MAX_COMMAND};
@@ -2149,7 +2150,7 @@ fn hgl_compiler_and_core_steps_can_overlap() {
 #[path = "support/pathspec.rs"]
 mod pathspec;
 
-#[cfg(feature = "integration")]
+#[cfg(all(unix, feature = "integration"))]
 #[path = "support/program.rs"]
 mod program;
 

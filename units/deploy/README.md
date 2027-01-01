@@ -13,7 +13,7 @@ The kit host file's `[deploy]` section supplies `host`, `repo`, `hub`,
 a separate signing credential at `signer`. At SIGTERM the service finishes the
 message in hand and exits 0. One that is not done within `[kit] stop_for` goes back
 to the hub at once (kit README, "Stopped by SIGTERM"). A stop for a replaced binary
-has no such limit, also where SIGTERM comes during it.
+has no limit until SIGTERM comes, and from then on has this one.
 The contracts are those that the program was built with. A `contracts` setting
 has no effect.
 
@@ -128,6 +128,13 @@ hold a roll, as a reader can land before its provider. Deploy status names it
 in `unprovided`, with the unit and version that consume it, while that unit
 rolls.
 
+Where nobody has the `unit.toml` of a wanted version, it holds only the units that consume a contract which its unit is known to provide, by an installed or kept version.
+`stalled` of those names the wanted version.
+
+A unit that a host only observes (Observed units, below) counts there as installed, for
+this and for the next rule. An older one holds the roll until another hand has brought it
+up to date.
+
 A version that stops providing a contract waits until no installed or kept
 version of another unit consumes it. Another installed provider does not count
 here, as two providers may each do a part: `roles` forms `evt.roles.ready` and
@@ -155,7 +162,9 @@ document), or unresolved failure, rollback, or signed-order stall requiring
 operator action (dropping settled and healthy in-progress rolls; combining
 `--waiting` and `--stalled` behaves the same as `--stalled`, since every
 stalled item is also waiting). `restarts` in deploy status has the `hgl-ai hold clear` for each
-restart that is not done, also of a host without a report. The `hgl-ai restart` that waits
+restart that is not done, also of a host without a report. If the rules read
+fails, status shows unknown restart holds and the error. JSON has `restarts`
+set to null and the reason in `restarts_error`. The `hgl-ai restart` that waits
 for a hold which is cleared goes on waiting where the bridge of the host has answered, as the restart then
 still comes. Else it ends with an error, and `restarts` of the host shows whether one came. Restart waits for the agent's decision, which
 waits for a roll under way on that host but not for a broken unit. The operator
@@ -255,6 +264,60 @@ in `closed`, unless the rules pin the unit at the order's version.
 [--id ID]` sets a stuck event aside, and `hgl-ai deploy override unskip
 MESSAGE --reason TEXT [--thread ID] [--id ID]` gives it again.
 
+### The first start, and one after a long stop
+
+Do this before deploy is switched on for the first time, and again after a long stop:
+
+1. Set `held = true` in `[deploy]` of the service's host file.
+2. Start the agent of each host. Each one reports what is installed there.
+3. Start the service. It reads the events that are on the hub. Until it has read the newest one that was there at its start, no tick makes a round, so nothing is ordered. `deploy status` says `Reading` meanwhile.
+4. Run `hgl-ai deploy status`. It says `Held`, and lists under `Without the hold` the order that each unit would get: `next` is the first one, and the others come `later`, one at a time. Before the first tick has looked it says `not known yet`: wait for the list. A unit that waits has its reason in the table of units, such as `installed is newer`. A unit in neither has nothing to do.
+5. Pin each unit that must not roll at the version and build that it has. `hgl-ai deploy status --json` has them for each host as `installed` and `build` of the unit:
+
+   ```sh
+   hgl-ai rules set pins.UNIT '{"version":"COMMIT","build":"BUILD","reason":"first start","by":"operator","at":"YYYYMMDDTHHMMSSZ"}' --reason TEXT
+   ```
+
+   After the next tick look at `hgl-ai deploy status` again. Go on only when no pinned unit is under `Without the hold`, and the reason of each one with something to roll says `pinned`.
+6. Set `held = false`. The next tick gives the order that was `next`, unless an event, a pin or a report has changed since.
+
+`held` is false where it is left out.
+The service reads it again at each event, so a change needs no restart.
+A bad value or file leaves the last good one in force, and status and health say why. The service does not start with one.
+While it is held:
+
+- It reads events, saves the set and answers status and health. Health warns with `held`.
+- It gives no order, asks builder and tester for no retry and gives no rights on the hub. So `next` can still wait for its rights once the hold has ended.
+- An override goes on, with all that it needs. So does an order that was under way.
+- An ordinary request, `hgl-ai deploy rollback` too, waits, and ends after `wait` as any other. To go back at once, use `hgl-ai deploy override roll`.
+
+An older version of deploy does not know `held`, and orders.
+
+There is no command yet that sets the hold with a reason: it needs a new version of the override contract first (hgl-ai#7344).
+
+### Never an older version by itself
+
+An ordinary round never orders a version that landed before the installed one.
+`stalled` then says `installed is newer`, no way is named, and the host does not count as `behind`.
+Only a request takes a unit back: a rollback, a signed order or an override.
+What such a request rolled is still wanted on the unit's other hosts, until each one that reports has had it at the same time.
+While requests for that version wait, a host with a later version goes back if one of them that has had its turn names the host's version as the prior one, or names none.
+Once all of them have ended, only the last one counts in this way.
+One that ended without moving a host does not count: the one before it is then the last.
+Once every host has had it, a host with a later version keeps it, also one that reports again or is new, and going back takes another request.
+
+Which one landed first is told by the landings themselves: each names `main` before it and after it.
+The set keeps these steps for the versions in use, the latest landings and the end of `main`.
+A time, a place in the event stream or an ID proves nothing here, as a copy of a landing or a stream that was made again changes them.
+Where no steps connect the two versions nobody can tell, and the unit waits: `stalled` says `cannot tell` with the reason, and no way is named.
+A request goes all the same, and one for each such unit is enough until the next gap.
+There is a gap:
+
+- after a merge by the owner's own hand, or by another lander, whose landing does not name `main` before it, and after a push that no landing tells of;
+- where a landing was set aside;
+- where the hub had dropped the installed version's landing before this set read it: it keeps events for 14 days, so at a first start each unit that landed earlier than that waits once;
+- in a set that an older version of deploy left, unless one of the two landings directly follows the other and the hub still has it.
+
 ### Rights on the hub
 
 A new version can need rights on the hub that the one before did not have. Last of all
@@ -285,7 +348,8 @@ same login, read at the start. Left out, it is where install stages that command
 
 The hub refuses a document above 1 MiB + 64 KiB. The figures down to
 `restarts` keep both documents below that, and the others are waits and counts. Each
-is a setting in `[deploy.limits]` of the host file:
+can be set in `deploy.limits` in `doc.rules.rules`. An omitted field uses
+`[deploy.limits]` from the host file, then the default below:
 
 | Setting | Default | Acts on |
 | --- | --- | --- |
@@ -307,6 +371,7 @@ is a setting in `[deploy.limits]` of the host file:
 | `authorisation_seconds` | 30 | How long the agent's last look at the set authorises the start of the incoming slot of a hand-over, counted from before its save. The agent looks again at its next pass, with no build marked failed, if the start has not reached its worker by then. An end decided after that look counts as an end after the hand-over: the slot is then judged by its health. |
 | `missing_round_seconds` | 900 | A host whose report did not change for so long after a round is gone: health has `missing-round`, it gets no order and its flight can be ended. The larger of the service's figure and the one in the host's report counts. |
 | `fetch_save_seconds` | 60 | While it fetches an artifact, the agent saves its report each time that this has passed. |
+| `fetch_tries` | 3 | How often the agent asks for one piece of an artifact, each time as a new request that waits `ask_seconds`. All go to the host that did the work of the verified build. A silence and a refusal both count. After the last one the order is cancelled, and its reason names the last failure. |
 | `helper_seconds` | 600 | One call of the helper, an install too. Keep it above `manager_seconds` of a user pair. |
 | `inspect_seconds` | 150 | For an inspection before or after an install or after a roll-back, with its retries. They share this one deadline: the agent then stops waiting and the command is cancelled, but its process can take a little longer to be gone. |
 | `inspect_every_seconds`, `inspect_once_seconds` | 5, 15 | Between two of those retries, and the most for one inspection. |
@@ -323,10 +388,12 @@ Two sizes are no settings: an order needs 16 KiB of room below 1 MiB in the host
 follows from the hub's limit, and an answer of a helper or a health command is below
 128 KiB, as it is a few lines or one document.
 
-The service and each agent read their own host's file again at each use, so a
-change needs no restart. It counts from the next event or tick. A health check
-under way ends with the figures that it began with. All the figures are
-checked together: `0 < rest < retire < warn < pressure <= 0.926`,
+The service refreshes its limits on the next event or request that loads the
+set. The agent refreshes on a set or rules update. Removing a rule restores its
+file value or default. A health check under way keeps its starting limits.
+The rules writer can change waits and retention within the limits below.
+Signing keys, installation authority, credentials and document size ceilings
+are set independently of these rules. Effective values are checked together: `0 < rest < retire < warn < pressure <= 0.926`,
 `0 < health_every_seconds <= health_restored_seconds <= health_seconds`,
 `own_end_seconds`, `authorisation_seconds`, `inspect_seconds`, `ask_seconds`,
 `command_health_seconds` and `reboot_seconds` at most `helper_seconds`,
@@ -337,7 +404,7 @@ checked together: `0 < rest < retire < warn < pressure <= 0.926`,
 `ready_seconds` and `behind_seconds` at most 86400, `exit_poll_milliseconds` at most
 1000, each wait is above 0, each count is at
 least 1, and full request histories and queues must fit below
-`warn`. If the file is refused, the last good figures stay, also over a
+`warn`. If the effective limits are refused, the last good figures stay, also over a
 restart. The set and each host report hold the figures in force under
 `limits`, with the reason in `refused`. `deploy status` shows both, and health
 has `set-limits` and `HOST-limits`.
@@ -420,7 +487,13 @@ its default.
 Nothing is dropped while a host report is unreadable, as its versions are
 unknown. To retire a host, stop its agent, let its order finish and delete its
 `doc.deploy.host.HOST`. If its order cannot finish, delete the report and end
-the flight. Its versions and health conditions then go too.
+the flight. Its versions and health conditions then go too. Finish any restart
+before retirement. A stopped bridge can still require one after its hold clears.
+The set keeps service start evidence until outstanding orders and restarts
+settle, including stopped bridge answers set aside by `skip`. Those answers
+remain due if the report returns before `unskip`. Retirement records a sequence
+boundary that includes the host's skipped starts, even those beyond the
+saved cursor. Only later events can supply new evidence for that host.
 
 ## Host boundary
 
@@ -450,6 +523,45 @@ that order, at each start, and rolls nothing on its host:
   unit can look at a repair. Put the unit back in the settings. Repair a broken
   one, end its order, and then take it out.
 - An order that the agent had not taken yet is ended with `override end`.
+
+### Observed units
+
+A unit that another hand installs on this host, such as a command that deploy does not
+roll yet, is named by its program alone, with an absolute path:
+
+```
+[deploy.agent.observed.roles]
+binary = "PATH"
+```
+
+The agent runs `PROGRAM --json health`, as the health command of a unit that it rolls and
+within `command_health_seconds`, and takes `running_commit` of the answer (`health.v1`).
+That is the commit that the builder stamps into the program. A failed check does not
+matter, but the answer must be a valid one of this unit. The agent looks before the first
+report of its start and at each of its passes, so at each tick. It runs the program again
+only once another file has its place or the last try gave no such answer. The report has
+the version in `observed`, with the program's name in `where`.
+
+The look before the first report ends at the latest 150 seconds after the agent's start,
+also where `command_health_seconds` is more, so that a program that hangs does not keep the
+agent from getting ready. One without an answer by then is not in that report, and the next
+pass, right after it, asks again. Keep `agent_start_seconds` of install (300) well above
+that, or `command_health_seconds` well below it.
+
+- It never gets an order on this host, also not by an override or a rollback, whatever is
+  wanted. It is not `behind`.
+- What its version provides and consumes counts as that of an installed unit. The set
+  keeps the results of that version, and the hub its rights. Its `unit.toml` must be known
+  as that of any version: else each roll that needs it waits.
+- One that states no commit, or does not answer, is not in the report, and a warning in
+  the agent's log names it. Then nobody knows that it is there: what it provides does
+  not count, and a contract that it consumes can be withdrawn.
+- A unit is either in `units` or in `observed`. In both, `units` counts and `deploy health`
+  fails. After a move from `units`, the version observed counts once the agent has
+  forgotten its own (Host boundary, above).
+
+A command of the kit does not state its commit yet: its `health` has no `running_commit`,
+only that of a service on the hub has. Until it does, it cannot be observed.
 
 ### Deploy itself
 
@@ -541,6 +653,11 @@ cannot hold them:
 
 `a/new/digests` has the `sha256sum` line of `profile`, then `HASH  BINARY`.
 `stage` is the one directory of the deploy login: mode 0700, its parents root's.
+The agent reserves `program.next`, `commit.next` and `proved.next` there.
+The Linux helper reserves `BINARY.deploy-next` beside the executable.
+Each writer removes its interrupted copy under its lock before writing again.
+Linux and Mac helpers read the last transaction of older journals and publish
+only the current transaction on install and rollback.
 
 Both services must be `Type=notify`, start `binary` itself in `ExecStart`, and
 be loaded in that manager. Slot `a` is enabled and runs, `b` is disabled and
@@ -660,6 +777,14 @@ SIGKILL goes to a label (`launchctl kill`), and only once launchd was told to un
 it then starts no other process there. So only a process that was seen to run the version
 taken back can get it.
 
+For these pairs, `install` keeps a hard link to the incumbent beside `binary` as
+`client-a` or `client-b` before replacing the launch path. Each slot's `.pid` file
+(for example `client-a.pid`) holds the boot session UUID and launchd PID separated
+by a space. The helper publishes `client-slot` last, one letter (`a` or `b`).
+`drain` publishes the proved process before retiring the other slot. On rollback
+`abandon` publishes the process running the restored version. The CLI must match
+both the current boot and the slot's live PID before using the link.
+
 `abandon` prints `pending` if a process that was told to stop still works after 30 seconds: one
 of the version put back that started just before, or any of a unit that does not hand over. It
 notes the slots that have to end in `private/ending`, and handles each one whatever becomes of
@@ -698,10 +823,15 @@ selection of `service/daemon_pair.rs`. Not carried: accounts, homes, logs, login
 ready file, the drain by SIGHUP (launchd's own stop is SIGTERM, which v3 takes) and
 the enabled state of a label, which a restart between two changes could leave on for both.
 
-Not yet seen on a real Mac, so for the operator to check before the first automatic roll:
-sudo's hand-over of the socket and of the locked file, the output of `launchctl print`, `bootout`
-and `kill` of a service that drains for long, `lsof` for a replaced program, a restart of the
-host in a switch, and the guard under launchd.
+Before the first automatic roll, check with root on the Mac that sudo hands over the
+socket and the locked file, the guard works under launchd, and a restart of the host
+during a switch leaves the right slot running.
+
+### The pair of Windows
+
+`hgl-ai-deploy-windows`, a program of its own, rolls one unit's pair of services by hand, with a way back: [Windows](docs/windows.md).
+The service and the agent of deploy do not run on Windows, so no order of the fleet reaches it.
+The gate builds this program on Linux alone, where it only refuses.
 
 ### The reboot helper of a Mac
 
@@ -739,7 +869,23 @@ and without a restart of the host. Integration
 starts the real service on JetStream with played peers and an in-process
 host helper. Linux also runs the privileged helper under mapped Podman
 users, with real user managers that see only the test's own units, and with
-scripted managers. This helper test is independent of release selection.
+scripted managers. On macOS the integration target `integration_launchd` needs a
+non-root login with a working `user/UID` launchd domain, outside any sandbox. It uses private plists and fresh labels for a roll, a failed
+start, a drain held open by the old worker, and an abandon that kills the rejected
+worker. It checks the replaced executable with `lsof` and unloads both labels on
+exit. Only the fixture names a user domain. The installed helper uses `system`.
+
+The sandbox of a builder step denies process information, and launchd then refuses
+`launchctl print` (hgl-ai#6425). In a single-user install it denies the start of
+`launchctl` itself. In both cases the target prints `NOT RUN integration_launchd` and
+ends with 0, so a green `v3-integration` on a Mac does not show that the rehearsal ran:
+only the line `PASSED integration_launchd` does. Any other failure to read the domain
+fails, also a denial outside a sandbox. For evidence, run it from a checkout in
+`units/deploy`, as an ordinary login of a Mac. There `NOT RUN` is a failure:
+
+```
+cargo test --locked --features integration --test integration_launchd -- --required
+```
 
 `tests.toml` leaves out `tests/helper.rs` and `tests/deploy_deadline.rs`. They
 need rootless Podman, which cannot start in the profile that the tester gives

@@ -12,7 +12,7 @@ use super::admission::{Admission, BuildAdmission, Client, Permit};
 use super::figures::Rules;
 use super::step::{Completion, StepContext};
 use crate::exec::{Cancel, HostError, StepSpec};
-use crate::recipe::{Need, Step};
+use crate::recipe::{Need, ParserKind, Step};
 use crate::render::waiting;
 use crate::selection::StepPlan;
 use crate::summary::{Collect, overall};
@@ -39,6 +39,7 @@ struct Schedule<'a> {
     summary: Summary,
     started: Instant,
     stop_rest: Option<String>,
+    stopped_after_failure: bool,
     unreachable: bool,
     /// What the last look found its first step waiting for at the step pool.
     waiting: Option<AdmissionWait>,
@@ -91,6 +92,7 @@ impl<'a> Schedule<'a> {
             summary,
             started,
             stop_rest: None,
+            stopped_after_failure: false,
             unreachable: false,
             waiting: None,
         }
@@ -107,6 +109,61 @@ impl<'a> Schedule<'a> {
                         .as_ref()
                         .is_some_and(|st| st.status != StepStatus::Running)
                 }))
+    }
+
+    fn retain_passes(&mut self, prior: &[StepSummary]) {
+        if prior.is_empty() {
+            return;
+        }
+        let mut needed = vec![false; self.slots.len()];
+        let mut later_executes = false;
+        let mut later_barrier_executes = false;
+        for (index, slot) in self.slots.iter_mut().enumerate().rev() {
+            if slot.plan.is_skipped() {
+                continue;
+            }
+            // Packing needs fresh artifact files and executable Cargo outputs.
+            // Executing steps need fresh outputs from prerequisites and earlier
+            // steps ordered before them by an unaudited barrier.
+            let position = u32::try_from(index + 1).ok();
+            if !needed[index]
+                && !later_barrier_executes
+                && (slot.step.parallel_safe || !later_executes)
+                && slot.step.artifacts.is_empty()
+                && slot.step.name != "pack"
+                && let Some(pass) = prior.iter().find(|pass| {
+                    pass.status == StepStatus::Pass
+                        && pass.name == slot.step.name
+                        && pass.index.is_none_or(|_| pass.index == position)
+                        && pass.selection == slot.plan.selection
+                        && (slot.step.parser != ParserKind::Cargo || pass.cargo_pack_empty)
+                        && pass.test_counts.map_or_else(
+                            || {
+                                matches!(
+                                    slot.step.parser,
+                                    ParserKind::Lines
+                                        | ParserKind::Gcc
+                                        | ParserKind::Clang
+                                        | ParserKind::Msvc
+                                )
+                            },
+                            |counts| counts[1] == 0,
+                        )
+                })
+            {
+                let mut pass = pass.clone();
+                pass.index = position;
+                self.findings[index].retain_tests(pass.test_counts.unwrap_or_default());
+                slot.summary = Some(pass);
+            } else {
+                later_executes = true;
+                later_barrier_executes |= !slot.step.parallel_safe;
+                for &dep in &slot.deps {
+                    needed[dep] = true;
+                }
+            }
+        }
+        Collect::fill_ordered(&self.findings, &mut self.summary);
     }
 
     /// Record an immediate outcome or prepare a command. A missing static
@@ -130,6 +187,7 @@ impl<'a> Schedule<'a> {
             st.reason = Some("stopped before it started".into());
         } else if slot.plan.is_skipped() {
             st.status = StepStatus::Skipped;
+            st.left_for = slot.plan.left_for;
             if slot.plan.omitted {
                 st.reason = Some(
                     if ctx.opts.without.as_ref() == Some(&step.name) {
@@ -224,7 +282,7 @@ impl<'a> Schedule<'a> {
         st.time_limit_secs = Some(spec.time.as_secs());
         if let Some(permit) = &permit {
             st.admission_wait_ms = Some(permit.waited.as_millis() as u64);
-            let cmake = super::capacity::bound_jobs(permit.jobs, &mut spec.env);
+            let cmake = crate::step_width::bound_jobs(permit.jobs, &mut spec.env);
             st.jobs = Some(permit.jobs);
             st.reserved_bytes = Some(permit.reserved);
             st.cmake_jobs = (cmake < permit.jobs).then_some(cmake);
@@ -425,9 +483,23 @@ impl<'a> Schedule<'a> {
             if reason == HOST_OOM {
                 self.summary.reason = Some(reason.clone());
             }
+            if self.stop_rest.is_none() {
+                // Record why siblings stopped. A time limit on the failed step
+                // still makes the result retryable in its own right.
+                self.stopped_after_failure = st.status == StepStatus::Fail;
+            }
+            if st.status == StepStatus::Stopped
+                && self.stopped_after_failure
+                && !ctx.build_stop.is_cancelled()
+            {
+                st.reason = Some(crate::build::FAIL_FAST_STOP.into());
+            }
             self.stop_after(reason, cancel);
         }
         (st.errors, st.warnings) = self.findings[index].add(&st.name, done.parsed);
+        if st.status == StepStatus::Pass {
+            st.test_counts = Some(self.findings[index].test_counts());
+        }
         self.slots[index].summary = Some(st);
         Collect::fill_ordered(&self.findings, &mut self.summary);
     }
@@ -490,6 +562,7 @@ pub(super) fn run(
 ) -> Driven {
     assert!(width > 0);
     let mut state = Schedule::new(plan, summary, started);
+    state.retain_passes(&ctx.opts.prior_passes);
     let child = Cancel::default();
     let forward = child.clone();
     let _hook = external.hook(move || forward.cancel());
@@ -540,12 +613,21 @@ pub(super) fn run(
                         {
                             state.publish(progress);
                         }
+                        // Progress writes and running siblings still use the budget.
+                        let _idle = crate::service::suspend_budget();
+                        #[cfg(test)]
+                        if running == 0
+                            && let Some((policy, _)) = admission
+                        {
+                            policy.host.idle.notify_one();
+                        }
                         // Another builder process's release wakes nobody here: a shared
                         // pool looks again each `step_poll_ms` (hgl-ai#1530).
                         let event = if poll_ledger {
                             match rx.recv_timeout(poll()) {
                                 Ok(event) => event,
                                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    drop(_idle);
                                     if let Some((policy, _)) = admission {
                                         policy.host.retry_waiter();
                                     }
@@ -567,6 +649,7 @@ pub(super) fn run(
                 // A retry publishes progress while retaining its slot and permit.
                 if let WorkerEvent::Finished(index, result, permit) = event {
                     running -= 1;
+                    crate::service::running_steps(running);
                     let done = result.unwrap_or_else(|panic| resume_unwind(panic));
                     state.finished(index, *done, ctx, child);
                     drop(permit);
@@ -648,6 +731,7 @@ pub(super) fn run(
                     }
                 });
                 running += 1;
+                crate::service::running_steps(running);
             }
         }
     });

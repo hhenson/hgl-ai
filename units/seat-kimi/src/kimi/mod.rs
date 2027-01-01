@@ -7,6 +7,7 @@ pub mod command;
 pub mod kept;
 pub mod login;
 pub mod parser;
+pub mod renewal;
 pub mod run;
 pub mod session;
 pub mod usage;
@@ -36,9 +37,6 @@ pub(crate) fn run_error(message: &str) -> String {
 // The only login is the selected OS user's saved OAuth file login.
 const LOGIN_ENV: LoginEnv<'static> = LoginEnv {
     exclude: &[
-        KIMI_CODE_HOME,
-        "KIMI_API_KEY",
-        "MOONSHOT_API_KEY",
         "GEMINI_API_KEY",
         "CODEX_HOME",
         "CODEX_API_KEY",
@@ -59,6 +57,10 @@ const LOGIN_ENV: LoginEnv<'static> = LoginEnv {
         "ANTHROPIC_",
         "CLAUDE_",
         "NATS_",
+        // Any of them can point the CLI at another login, host or model, or have
+        // it trust the checkout's MCP servers (KIMI_CODE_TRUST_WORKSPACE).
+        "KIMI_",
+        "MOONSHOT_",
     ],
 };
 
@@ -80,6 +82,9 @@ const UNATTENDED: &[(&str, &str)] = &[
     ("GH_BROWSER", "/usr/bin/false"),
     ("GH_PROMPT_DISABLED", "1"),
     ("NO_COLOR", "1"),
+    // A turn neither replaces the program nor reports to the vendor.
+    ("KIMI_CODE_NO_AUTO_UPDATE", "1"),
+    ("KIMI_DISABLE_TELEMETRY", "1"),
 ];
 
 /// `[seat-kimi]` of the host file.
@@ -87,30 +92,42 @@ const UNATTENDED: &[(&str, &str)] = &[
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     /// Name of the single native login on this OS user.
+    /// setting: none | file | rights: local account or filesystem access
     pub account: Option<String>,
     /// The OS user's home, which holds the native login and toolchain: an
     /// absolute path spelled as cap's service HOME. Default `$HOME`.
+    /// setting: account home | file | rights: local account or filesystem access
     pub home: Option<String>,
     /// Where the adaptor keeps bindings. `~/` is the home directory.
     /// Default the home's `.config/hgl-ai/seat-kimi/logins`.
+    /// setting: account configuration directory | file | keys: login or signing material
     pub logins: Option<String>,
     /// The CLI; default `<home>/.kimi-code/bin/kimi` if executable, else `kimi` on `PATH`.
+    /// setting: kimi of the login, else on PATH | file | rights: trusted code or destination
     pub program: Option<String>,
     /// The host's label in a usage record; default the host name.
+    /// setting: system hostname | file | rights: local account or filesystem access
     pub host: Option<String>,
     /// The longest line of the CLI's output kept, in bytes.
+    /// setting: 16777216 | file | move: service policy #7611
     pub max_line: Option<usize>,
     /// How long one usage or version probe may take (`2m`).
+    /// setting: 120s | file | move: service policy #7611
     pub usage_timeout: Option<serde_json::Value>,
     /// How long one sign-in may take (`15m`).
+    /// setting: 900s | file | move: service policy #7611
     pub login_timeout: Option<serde_json::Value>,
     /// How long the CLI's killed process group may take to go (`5s`).
+    /// setting: 5s | file | move: service policy #7611
     pub cleanup_timeout: Option<serde_json::Value>,
     /// How long output may stay open after the CLI's exit (`2s`).
+    /// setting: 2s | file | move: service policy #7611
     pub drain_timeout: Option<serde_json::Value>,
     /// How long the transcript of an ended task is kept (`14d`).
+    /// setting: 14d | file | move: service policy #7611
     pub keep_transcripts: Option<serde_json::Value>,
     /// Trusted regional usage origins and managed provider profile (`[seat-kimi.usage]`).
+    /// setting: none | file | rights: trusted code or destination
     pub usage: Option<usage::KimiUsage>,
 }
 
@@ -542,6 +559,9 @@ mod tests {
         for key in [
             "KIMI_CODE_HOME",
             "KIMI_API_KEY",
+            "KIMI_CODE_OAUTH_HOST",
+            "KIMI_CODE_TRUST_WORKSPACE",
+            "KIMI_MODEL_NAME",
             "MOONSHOT_API_KEY",
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",

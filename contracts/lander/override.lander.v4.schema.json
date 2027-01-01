@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.lander, v4 (hgl-ai#6024): the ways of `req.lander.override`, the body of the request. v3's ways are unchanged. New, which a closed list takes only with the next number: `waive-gate`. The bounds are override.v2's. The lander obeys it only from a sender that the landing settings name. v1 to v3 stay while a unit.toml or a schema names them. No reader of v3 may be sent `waive-gate`. Enable it last: first the forge's receiver, then every recovery reader of the lander, then the command and the writer.",
+  "$ref": "../common/override.v2.schema.json",
+  "type": "object",
+  "properties": {
+    "way": {
+      "type": "string",
+      "enum": [
+        "merge",
+        "drop",
+        "set-aside",
+        "skip-merge",
+        "queue-renew",
+        "waive-gate",
+        "skip",
+        "unskip"
+      ]
+    },
+    "item": {
+      "description": "waive-gate: `repo`, `base`, `tip`, `tree`, `members`, `plan`, `gate`. The other ways as in v3. Omit known fields belonging only to other ways (reader check).",
+      "type": "object"
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "override.lander.v3.schema.json#/oneOf/0"
+    },
+    {
+      "$ref": "override.lander.v3.schema.json#/oneOf/1"
+    },
+    {
+      "$ref": "override.lander.v3.schema.json#/oneOf/2"
+    },
+    {
+      "$ref": "override.lander.v3.schema.json#/oneOf/3"
+    },
+    {
+      "$ref": "override.lander.v3.schema.json#/oneOf/4"
+    },
+    {
+      "$ref": "override.lander.v3.schema.json#/oneOf/5"
+    },
+    {
+      "description": "`waive-gate REPO` with the train as the lander shows it (override a constraint): this one train of at least two members lands though the gate proof in `item.gate` is missing. It sets aside that proof alone. Each review, sign-off, hold and owner decision of each member is judged as for a landing by the rules, and so is every other line. The gate proof that `item.gate` does not name still has to hold. No build result and no verdict is made.\n\nIt is not for a pass from elsewhere that can be proved. Such a pass has v3 records, or a v2 build record of known origin, for the build and the tests of this tree and plan, and it counts by the rules. v2's `BuildCompletion` and its `Summary` can agree with each other and still be anyone's: the reader has to know who wrote them. A build ID, an equal tree or a reason proves no pass.\n\nThe lander compares all of `item` with its own train when it takes the request, and again before each push. It refuses where a member, head, visit, `main`, tree, setting or required target differs, where the missing proof is not exactly `item.gate` (proof can have come: the train then lands by the rules), and where a gate failed. A new train needs a new request.\n\nOne request has one outcome. The decision is saved as doc.lander.waiver.v1 before each push. A repeat under the same ID, a lost reply and a restart go on from it: settle the push from Git, then publish the events that are missing. A push that is known to have missed can be made again under the request while `item` still holds: with a new nonce, everything judged again, and a document of its own with the reviews of that judgement. So a changed rule or receipt needs no new request while every member still passes. If one no longer passes, the request is refused. It is never split into single landings. The record (override-record.v1) repeats `item`, and `set_aside` has a line `gate waived: UNIT PLATFORM lacks build` or `... lacks tests` for each entry of `item.gate`. Past 64 entries the last line says how many more `item` has.",
+      "properties": {
+        "way": {
+          "const": "waive-gate"
+        },
+        "item": {
+          "$ref": "doc.lander.waiver.v1.schema.json#/properties/item"
+        },
+        "value": {
+          "description": "Absent: no value passes an empty enum.",
+          "enum": []
+        }
+      }
+    }
+  ]
+}

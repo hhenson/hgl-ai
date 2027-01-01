@@ -1,5 +1,5 @@
 use super::*;
-use crate::lane::scripted::MAIN;
+use crate::lane::scripted::{MAIN, RESTAGED_TIP, Train};
 
 async fn submit(site: &Site, id: &str, unit: &str) {
     site.worker
@@ -9,13 +9,425 @@ async fn submit(site: &Site, id: &str, unit: &str) {
 }
 
 fn gate(site: &Site, id: &str, unit: &str) -> Value {
+    gate_at(site, id, unit, MAIN)
+}
+
+fn gate_at(site: &Site, id: &str, unit: &str, base: &str) -> Value {
     let mut ask = site.ask(id)["asked"].take();
     ask["request"]["env"]["about"] = json!({"repo":"hgl-ai","issue":12});
     let b = &mut ask["request"]["body"];
     b["purpose"] = "gate".into();
     b["unit"] = unit.into();
-    b["base"] = MAIN.into();
+    b["base"] = base.into();
     site.worker.initial(site.h.as_ref(), id, ask)
+}
+
+async fn compile_site(unit: &'static str, steps: &str, suite_producer: &'static str) -> Site {
+    let site = Site::with_unit(unit, steps, None, |_| {}).await;
+    fs::write(
+        site.root
+            .path()
+            .join("task/src")
+            .join(crate::unit::path(unit, "tests.toml")),
+        include_str!("../../../../../../tests.toml")
+            .replace("unit = \"repository\"", &format!("unit = \"{unit}\"")),
+    )
+    .unwrap();
+    site.run(move |ws, step, log, _| {
+        assert_ne!(step.name, "main-packager");
+        if step.name == suite_producer {
+            let file = Path::new(&ws.build).join("hgl_ai_checks");
+            fs::write(&file, "suite").unwrap();
+            let artifact = json!({"reason":"compiler-artifact","target":{"name":"hgl_ai_checks","kind":["lib"]},
+                "profile":{"test":true},"executable":file});
+            fs::write(log, format!("{artifact}\n")).unwrap();
+        }
+        Script::pass()
+    });
+    site
+}
+
+async fn kept_compile(
+    site: &Site,
+    id: &str,
+    unit: &str,
+    options: impl FnOnce(&mut Value),
+) -> Value {
+    let until = utc_stamp(site.h.clock().now() + chrono::Duration::hours(1));
+    let mut ask = gate(site, id, unit)["asked"].take();
+    ask["request"]["env"]["v"] = 3.into();
+    let body = &mut ask["request"]["body"];
+    body["compile_only"] = json!({"keep":{"stack":id,"until":until}});
+    options(body);
+    let request = site.worker.initial(site.h.as_ref(), id, ask);
+    site.worker.submit(site.h.clone(), request).await.unwrap();
+    let row = site.ended(id).await;
+    site.worker.drained().await;
+    row
+}
+
+#[tokio::test(start_paused = true)]
+async fn kept_compile_without_a_test_producer_records_an_invalid_request() {
+    let site = compile_site(
+        "demo",
+        r#"
+[[step]]
+name = "build"
+run = "cargo build --locked"
+parser = "cargo"
+"#,
+        "test-programs",
+    )
+    .await;
+    let row = kept_compile(&site, FIRST, "demo", |body| body["full"] = true.into()).await;
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+    assert_eq!(
+        row["reason"], "recipe: no test executable producer",
+        "{row}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn kept_compile_distinguishes_unreviewed_packers_from_checkout_errors() {
+    let steps = r#"
+[[step]]
+name = "compile"
+run = "sh pack.sh"
+parser = "cargo"
+"#;
+    for readable in [false, true] {
+        let site = compile_site("demo", steps, "compile").await;
+        if readable {
+            fs::write(site.root.path().join("task/src/units/demo/pack.sh"), "true").unwrap();
+        }
+        let row = kept_compile(&site, FIRST, "demo", |body| body["full"] = true.into()).await;
+        assert_eq!(row["status"], "not-run", "{row}");
+        if readable {
+            assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+            assert_eq!(
+                row["reason"], "recipe: unreviewed compile-only pack script for demo",
+                "{row}"
+            );
+        } else {
+            assert!(row["not_run_cause"].is_null(), "{row}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn kept_compile_rejects_an_approved_omission_of_the_producer() {
+    let steps = r#"
+[[step]]
+name = "compile"
+run = "cargo test --no-run --message-format=json"
+parser = "cargo"
+package = "binary"
+[[left_out]]
+what = "package"
+package = "binary"
+by = "owner"
+why = "unavailable"
+on = "2026-12-01"
+"#;
+    let site = compile_site("demo", steps, "compile").await;
+    let row = kept_compile(&site, FIRST, "demo", |body| body["full"] = true.into()).await;
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+    assert_eq!(row["reason"], "recipe: compile step omitted", "{row}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn kept_full_gates_publish_main_only_build_skips() {
+    let steps = r#"
+[[step]]
+name = "compile"
+run = "cargo test --no-run --message-format=json"
+parser = "cargo"
+[[step]]
+name = "main-packager"
+on = ["main"]
+run = "sh pack.sh"
+"#;
+    for unit in ["demo", crate::unit::REPOSITORY] {
+        let site = compile_site(unit, steps, "compile").await;
+        let quick: Vec<_> = crate::lane::generated_checks("gate")
+            .map(|name| format!("checks-{name}"))
+            .collect();
+        let row = kept_compile(&site, FIRST, unit, |body| {
+            body["full"] = true.into();
+            body["compile_only"]["quick_steps"] = json!(quick);
+        })
+        .await;
+        assert_eq!(row["proof"], "compiled", "{row}");
+        assert!(row["pack_bytes"].as_u64().unwrap() > 0);
+        let event = site
+            .memory
+            .stored()
+            .iter()
+            .filter(|m| m.subject == BUILT)
+            .map(|m| m.decode().unwrap())
+            .find(|m| m.body["id"] == FIRST)
+            .unwrap();
+        assert_eq!(row["compile_only"]["quick_steps"], json!(quick));
+        assert_eq!(event.body["steps"], row["steps"]);
+        for rows in [&row["steps"], &row["gate_plan"]["build"]] {
+            let rows = rows.as_array().unwrap();
+            let skip = rows
+                .iter()
+                .find(|step| step["name"] == "main-packager")
+                .unwrap();
+            assert_eq!(skip["status"], "skipped");
+            assert_eq!(skip["trigger_skip"], "main-only");
+            assert!(skip["reason"].is_null());
+            assert!(
+                rows.iter()
+                    .any(|step| step["name"] == "pack" && step["status"] == "pass")
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_generations_share_compilation_and_neither_starts_tests() {
+    let recipe = include_str!("../../../../../../recipe.toml");
+    // Site supplies repo and unit.
+    let steps = &recipe[recipe.find("[[step]]").unwrap()..];
+    let site = compile_site(crate::unit::REPOSITORY, steps, "compile").await;
+    for id in [FIRST, SECOND] {
+        let row = kept_compile(&site, id, crate::unit::REPOSITORY, |_| {}).await;
+        assert_eq!(row["proof"], "compiled", "{row}");
+        assert_eq!(row["base_sha"], MAIN);
+        assert_eq!(row["planned"], json!(["compile"]));
+        assert!(row["pack_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(
+            row["reused"]["from"].as_str(),
+            (id == SECOND).then_some(FIRST)
+        );
+        let event = site
+            .memory
+            .stored()
+            .iter()
+            .filter(|m| m.subject == BUILT)
+            .map(|m| m.decode().unwrap())
+            .find(|m| m.body["id"] == id)
+            .unwrap();
+        assert_eq!(event.env.v, 3);
+        assert_eq!(event.body["proof"], "compiled");
+        assert_eq!(event.body["compile_only"], row["compile_only"]);
+        for k in ["test", "test_plan", "tests", "verdict"] {
+            assert!(row.get(k).is_none() && event.body.get(k).is_none(), "{k}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn kept_compile_uses_the_activated_roles_and_preserves_gate_selection() {
+    use crate::unit::{HOME, REPOSITORY};
+
+    let steps = r#"
+[[step]]
+name = "clippy"
+compile = "check"
+parser = "cargo"
+paths = ["README.md"]
+run = """
+prepare-lint
+lint
+"""
+[[step]]
+name = "test-programs"
+compile = "suites"
+parser = "cargo"
+needs = ["step:clippy"]
+run = """
+configure-tests
+build-tests
+"""
+[[step]]
+name = "sdk"
+compile = "check"
+needs = ["sdk:optional"]
+on = ["nightly"]
+run = "build-sdk"
+[[step]]
+name = "sanitizer"
+on = ["nightly"]
+run = "run-sanitizer"
+[[step]]
+name = "standalone-build"
+compile = "build"
+run = """
+configure-library
+build-library
+"""
+[[step]]
+name = "other-platform"
+compile = "build"
+platforms = ["macos"]
+run = "build-macos"
+"#;
+    for activated_roles in [false, true] {
+        let activated = format!("repo='{HOME}'\nunit='{REPOSITORY}'\n{steps}");
+        let candidate = if activated_roles {
+            steps.replacen("compile = \"check\"", "compile = \"unknown\"", 1)
+        } else {
+            steps.to_owned()
+        };
+        let site = compile_site(REPOSITORY, &candidate, "test-programs").await;
+        *site.script.main_recipe.lock().unwrap() = Some(if activated_roles {
+            activated
+        } else {
+            activated.replacen("compile = \"check\"\n", "", 1)
+        });
+        let quick: Vec<_> = crate::lane::generated_checks("gate")
+            .map(|name| format!("checks-{name}"))
+            .collect();
+        let row = kept_compile(&site, FIRST, REPOSITORY, |body| {
+            body["full"] = true.into();
+            body["compile_only"]["quick_steps"] = json!(quick);
+        })
+        .await;
+        if !activated_roles {
+            assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+            assert!(
+                row["reason"].as_str().is_some_and(|reason| reason
+                    .contains("unknown compile producer clippy: recipe step lacks compile")),
+                "{row}"
+            );
+            continue;
+        }
+        assert_eq!(row["proof"], "compiled", "{row}");
+        assert!(row["pack_bytes"].as_u64().unwrap() > 0);
+        let ran = |name: &str| {
+            row["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|step| step["name"] == name && step["status"] == "pass")
+        };
+        assert!(ran("standalone-build"), "{row}");
+        for name in ["sdk", "sanitizer", "other-platform"] {
+            assert!(!ran(name), "{row}");
+        }
+        let build = row["gate_plan"]["build"].as_array().unwrap();
+        let proof = |name: &str| build.iter().find(|step| step["name"] == name).unwrap();
+        assert_eq!(proof("clippy")["selection"], "full");
+        assert_eq!(proof("test-programs")["status"], "pass");
+        for name in ["sdk", "sanitizer"] {
+            assert_eq!(proof(name)["status"], "skipped");
+            assert_eq!(proof(name)["trigger_skip"], "trigger-mismatch");
+        }
+        assert!(!build.iter().any(|step| step["name"] == "other-platform"));
+        assert_eq!(row["gate_plan"]["tests"], json!([{"name":"tiers"}]));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plain_repository_gate_reuses_only_work_on_its_base() {
+    use crate::unit::REPOSITORY;
+
+    const RESTAGED: &str = "ffffffffffffffffffffffffffffffffffffffff";
+    let site = Site::with_unit(
+        REPOSITORY,
+        "[[step]]\nname='build'\nrun='true'\non=['nightly','pull-request']\n",
+        None,
+        |_| {},
+    )
+    .await;
+    fs::write(
+        site.root.path().join("task/src/tests.toml"),
+        "repo='hgl-ai'\n[[step]]\nname='test'\nrun='true'\non=['nightly','pull-request']\n",
+    )
+    .unwrap();
+
+    for (id, base, reused) in [
+        (FIRST, MAIN, None),
+        (SECOND, RESTAGED, None),
+        (THIRD, RESTAGED, Some(SECOND)),
+    ] {
+        *site.script.main.lock().unwrap() = Some(base);
+        site.worker
+            .submit(site.h.clone(), gate_at(&site, id, REPOSITORY, base))
+            .await
+            .unwrap();
+        let row = site.ended(id).await;
+        assert_eq!(row["status"], "pass", "{row}");
+        assert_eq!(row["reused"]["from"].as_str(), reused, "{row}");
+        assert_eq!(row["base_sha"], base, "{row}");
+        assert_eq!(row["compared"], base, "{row}");
+        assert_eq!(row["test_plan"], json!([{"name":"test"}]));
+        assert!(row["tree"].is_string(), "{row}");
+        let first = site.saved(FIRST).await;
+        assert_eq!(row["tree"], first["tree"]);
+        assert_eq!(row["head"], first["head"]);
+        let producer = site.saved(reused.unwrap_or(id)).await;
+        assert_eq!(producer["tree"], row["tree"]);
+        assert_eq!(producer["base_sha"], base);
+        assert_eq!(producer["compared"], base);
+        site.worker.drained().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ready_omission_in_either_file_cannot_answer_a_gate_on_the_same_tree() {
+    use crate::unit::REPOSITORY;
+
+    for build_only in [false, true] {
+        let file = |name: &str, train: bool| {
+            let mut text = format!("[[step]]\nname='{name}'\nrun='true'\non=['pull-request']\n");
+            if train {
+                text.push_str("[[step]]\nname='slow'\nrun='true'\non=['train']\n");
+            }
+            text
+        };
+        let site = Site::with_unit(REPOSITORY, &file("build", build_only), None, |_| {}).await;
+        fs::write(
+            site.root.path().join("task/src/tests.toml"),
+            format!("repo='hgl-ai'\n{}", file("test", !build_only)),
+        )
+        .unwrap();
+
+        let mut ask = site.ask(FIRST)["asked"].take();
+        ask["request"]["body"]["unit"] = REPOSITORY.into();
+        let row = site.worker.initial(site.h.as_ref(), FIRST, ask);
+        site.worker.submit(site.h.clone(), row).await.unwrap();
+        let ready = site.ended(FIRST).await;
+        site.worker.drained().await;
+        assert_eq!(ready["status"], "pass", "{ready}");
+        assert!(ready["ready_key"].is_null());
+        let rows = if build_only { "steps" } else { "test_plan" };
+        let slow = |record: &Value| {
+            record[rows]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["name"] == "slow")
+                .unwrap()
+                .clone()
+        };
+        let skipped = slow(&ready);
+        assert_eq!(skipped["trigger_skip"], "trigger-mismatch");
+        assert_eq!(skipped["left_for"], "train");
+        if build_only {
+            assert_eq!(skipped["status"], "skipped");
+        }
+
+        submit(&site, SECOND, REPOSITORY).await;
+        let gate = site.ended(SECOND).await;
+        site.worker.drained().await;
+        assert_eq!(gate["status"], "pass", "{gate}");
+        assert_eq!(gate["tree"], ready["tree"]);
+        assert_ne!(gate["work_key"], ready["work_key"]);
+        assert!(gate["reused"].is_null(), "{gate}");
+        let ran = slow(&gate);
+        assert!(ran["left_for"].is_null() && ran["trigger_skip"].is_null());
+        if build_only {
+            assert_eq!(ran["status"], "pass");
+        } else {
+            assert_eq!(ran, json!({"name":"slow"}));
+        }
+    }
 }
 
 async fn kit() -> Site {
@@ -29,9 +441,118 @@ async fn kit() -> Site {
     site
 }
 
+async fn train() -> Site {
+    let site = kit().await;
+    site.script
+        .kit
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    *site.script.train.lock().unwrap() = Train::Two;
+    site
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_units_of_the_same_train_build_at_the_tip() {
+    share_checkout(train().await).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_train_refuses_an_unrelated_unit() {
+    let site = train().await;
+    submit(&site, FIRST, "other").await;
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ordinary_ready_pass_still_answers_the_gate_before_checkout() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.submit(FIRST).await;
+    let ready = site.ended(FIRST).await;
+    site.worker.drained().await;
+    assert!(ready["ready_key"].is_string(), "{ready}");
+    submit(&site, SECOND, "demo").await;
+    let gate = site.ended(SECOND).await;
+    site.worker.drained().await;
+    assert_eq!(gate["reused"]["from"], FIRST, "{gate}");
+    assert_eq!(site.script.tree.lock().unwrap().makes.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_saved_ready_pass_at_a_batch_tip_answers_neither_gate_route() {
+    let site = train().await;
+    *site.script.train.lock().unwrap() = Train::Single;
+    site.submit(FIRST).await;
+    let ready = site.ended(FIRST).await;
+    site.worker.drained().await;
+    assert_eq!(ready["status"], "pass", "{ready}");
+    assert!(ready["ready_key"].is_null(), "{ready}");
+    for (id, pr, expected) in [(SECOND, 13, "not-run"), (THIRD, 12, "pass")] {
+        let mut asked = gate(&site, id, "demo")["asked"].take();
+        asked["request"]["body"]["issue"] = json!(pr);
+        asked["request"]["env"]["about"]["issue"] = json!(pr);
+        site.script.tree.lock().unwrap().checkout["key"] = format!("host-a=hgl-ai={pr}").into();
+        let row = site.worker.initial(site.h.as_ref(), id, asked);
+        site.worker.submit(site.h.clone(), row).await.unwrap();
+        let gate = site.ended(id).await;
+        site.worker.drained().await;
+        assert_eq!(gate["status"], expected, "{gate}");
+        assert!(gate["reused"].is_null(), "{gate}");
+        if pr == 12 {
+            assert_ne!(gate["work_key"], ready["work_key"]);
+        } else {
+            assert_eq!(gate["not_run_cause"], "invalid-request", "{gate}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_incorrect_earlier_merge_refuses_even_the_last_target() {
+    let site = train().await;
+    *site.script.train.lock().unwrap() = Train::WrongFirstTree;
+    submit(&site, FIRST, "second").await;
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_revert_keeps_the_earlier_target_even_when_only_second_remains() {
+    let site = train().await;
+    *site.script.train.lock().unwrap() = Train::Revert;
+    submit(&site, FIRST, "demo").await;
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_train_tip_with_the_same_tree_cannot_take_the_first_pass() {
+    let site = train().await;
+    submit(&site, FIRST, "demo").await;
+    let first = site.ended(FIRST).await;
+    site.worker.drained().await;
+    assert_eq!(first["status"], "pass", "{first}");
+    *site.script.train.lock().unwrap() = Train::Restaged;
+    let mut asked = gate(&site, SECOND, "demo")["asked"].take();
+    asked["request"]["body"]["head"] = RESTAGED_TIP.into();
+    let row = site.worker.initial(site.h.as_ref(), SECOND, asked);
+    site.worker.submit(site.h.clone(), row).await.unwrap();
+    let second = site.ended(SECOND).await;
+    site.worker.drained().await;
+    assert_eq!(second["status"], "pass", "{second}");
+    assert_eq!(first["tree"], second["tree"]);
+    assert_ne!(first["work_key"], second["work_key"]);
+    assert!(second["reused"].is_null(), "{second}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn kit_units_read_one_checkout_and_the_last_returns_it() {
-    let site = kit().await;
+    share_checkout(kit().await).await;
+}
+
+async fn share_checkout(site: Site) {
     let (started, mut steps) = tokio::sync::mpsc::unbounded_channel();
     site.run(move |ws, _, _, _| {
         let (go, resume) = oneshot::channel();
@@ -78,6 +599,9 @@ async fn kit_units_read_one_checkout_and_the_last_returns_it() {
     finish_one.send(()).unwrap();
     let done = site.ended(FIRST).await;
     assert_eq!(done["status"], "pass", "{done}");
+    assert_eq!(done["unit"], "demo");
+    assert_eq!(done["head"], HEAD);
+    assert_eq!(done["base_sha"], MAIN);
     assert_eq!(done["taking_tree"], true);
     assert!(
         !site
@@ -91,6 +615,9 @@ async fn kit_units_read_one_checkout_and_the_last_returns_it() {
     finish_two.send(()).unwrap();
     let done = site.ended(SECOND).await;
     assert_eq!(done["status"], "pass", "{done}");
+    assert_eq!(done["unit"], "second");
+    assert_eq!(done["head"], HEAD);
+    assert_eq!(done["base_sha"], MAIN);
     site.worker.drained().await;
     assert!(site.worker.reserved.lock().unwrap().is_empty());
     assert_retired(&site).await;
@@ -198,7 +725,12 @@ async fn waits_for_owner(site: &Site, id: &str) {
         .unwrap()
         .value;
     assert_eq!(row["status"], "queued", "{row}");
-    assert_eq!(row["reason"], format!("waits for the checkout of {FIRST}"));
+    assert!(
+        field(&row, "reason")
+            .unwrap()
+            .starts_with(&format!("waits for the checkout of {FIRST} (queue order: ")),
+        "{row}"
+    );
     assert!(!site.root.path().join("task/tmp").join(id).exists());
 }
 
@@ -517,11 +1049,11 @@ async fn restart_owner_first(owner_status: &str, reader_status: &str) {
     let script = Arc::downgrade(&site.script);
     *site.script.free.lock().unwrap() = Some(Box::new(move || {
         sent.send((scratch.exists(), marker.exists())).unwrap();
-        // Startup rechecks its original list after reconciling running jobs.
         script.upgrade().unwrap().tree.lock().unwrap().list = Some(json!([]));
     }));
     site.worker = Worker::new(Lane::new(site.worker.lane.cfg.clone()).await.unwrap());
     let owner = site.worker.start(site.h.clone()).await.unwrap();
+    site.worker.slots.first_look().await;
     owner.abort();
     assert_eq!(seen.now_or_never(), Some(Ok((false, false))));
     assert_eq!(site.script.tree.lock().unwrap().events.len(), 1);

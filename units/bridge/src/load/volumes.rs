@@ -15,9 +15,6 @@ use tokio::sync::oneshot::{self, error::TryRecvError};
 
 const TABLE: &str = "load";
 
-/// The most volumes that the contract takes.
-const MOST: usize = 8;
-
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(deny_unknown_fields)]
 pub struct Named {
@@ -32,20 +29,23 @@ struct Table {
     volumes: Vec<Named>,
 }
 
-/// `volumes` of `[load]` of the host file. None are named where it has no list.
-pub fn read(file: &Path) -> Result<Vec<Named>> {
+/// `volumes` of `[load]` of the host file, at most `most`. None are named where it has no list.
+pub fn read(file: &Path, most: u32) -> Result<Vec<Named>> {
     let table: Table = settings::load_from(file, TABLE)?;
     let named = table.volumes.into_iter().map(|named| {
         let path = settings::expand(&named.path.to_string_lossy())?;
         Ok(Named { path, ..named })
     });
     let named = named.collect::<Result<Vec<_>>>()?;
-    valid(&named).with_context(|| format!("[{TABLE}] of {}", file.display()))?;
+    valid(&named, most).with_context(|| format!("[{TABLE}] of {}", file.display()))?;
     Ok(named)
 }
 
-fn valid(all: &[Named]) -> Result<()> {
-    ensure!(all.len() <= MOST, "volumes has more than {MOST}");
+fn valid(all: &[Named], most: u32) -> Result<()> {
+    ensure!(
+        all.len() <= most as usize,
+        "volumes has more than {most}, by load_volumes of [bridge.tuning]"
+    );
     for (i, Named { name, path }) in all.iter().enumerate() {
         let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
         let named = name.len() <= 32
@@ -71,9 +71,12 @@ pub fn shown(all: &[Named]) -> String {
     all.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 
-// Allow a full replacement of the list and work root while the old paths
-// are blocked, but bound the threads even if every reload names new paths.
-const MAX_PENDING: usize = 2 * (MOST + 1);
+/// The most reads at once, for lists of at most `most` volumes. It allows a full
+/// replacement of the list and work root while the old paths are blocked, but bounds
+/// the threads even if every reload names new paths.
+fn max_pending(most: u32) -> usize {
+    2 * (most as usize + 1)
+}
 
 // A whole pool and a work directory can have different space figures and
 // block on different filesystem calls, even when their paths are identical.
@@ -111,7 +114,8 @@ pub struct Volumes {
 }
 
 impl Volumes {
-    /// Look at each of `all`, for at most `wait_s` seconds together.
+    /// Look at each of `all`, for at most `wait_s` seconds together. A list has at most
+    /// `most` volumes.
     pub async fn sample(
         &mut self,
         all: &[Named],
@@ -119,7 +123,9 @@ impl Volumes {
         machine: &Arc<dyn Machine>,
         clock: &Arc<dyn Clock>,
         wait_s: u32,
+        most: u32,
     ) -> Seen {
+        let max_pending = max_pending(most);
         self.last.retain(|named, _| all.contains(named));
         // Discard late replies, including those for paths no longer configured.
         self.pending
@@ -142,7 +148,7 @@ impl Volumes {
         // Reuse a slot as soon as any new read finishes. Reads from previous
         // samples still count toward the bound but never hold up this sample.
         loop {
-            while self.pending.len() + active.len() < MAX_PENDING && clock.now() < until {
+            while self.pending.len() + active.len() < max_pending && clock.now() < until {
                 let Some(probe) = queue.next() else { break };
                 let asked = ask(machine.clone(), probe.clone(), clock.clone());
                 active.push((probe, asked));
@@ -173,7 +179,7 @@ impl Volumes {
                 format!("gave no answer in {wait_s} s")
             } else if reply.is_some() {
                 "is not there or cannot be read".into()
-            } else if self.pending.len() == MAX_PENDING {
+            } else if self.pending.len() >= max_pending {
                 "could not be checked while too many reads are pending".into()
             } else {
                 format!("was not checked before the {wait_s} s deadline")
@@ -248,6 +254,8 @@ fn figures(was: Option<&Volume>, is: &Volume) -> Figures {
 mod tests {
     use super::*;
 
+    const MOST: u32 = 8;
+
     #[tokio::test(start_paused = true)]
     async fn the_deadline_can_pass_before_dispatch_with_slots_free() {
         // Set the deadline at 5 s, dispatch the named read at 3 s and
@@ -275,8 +283,10 @@ mod tests {
         }];
         let mut volumes = Volumes::default();
         let work = Some(Path::new("/work"));
-        let seen = volumes.sample(&named, work, &machine, &clock, 5).await;
-        assert!(volumes.pending.len() < MAX_PENDING);
+        let seen = volumes
+            .sample(&named, work, &machine, &clock, 5, MOST)
+            .await;
+        assert!(volumes.pending.len() < max_pending(MOST));
         assert_eq!(
             seen.work_error.as_deref(),
             Some("the work root /work was not checked before the 5 s deadline")
@@ -287,7 +297,7 @@ mod tests {
     async fn new_paths_wait_for_capacity_until_old_reads_end() {
         let mut volumes = Volumes::default();
         let mut held = Vec::new();
-        for n in 0..MAX_PENDING {
+        for n in 0..max_pending(MOST) {
             let (send, recv) = oneshot::channel();
             volumes
                 .pending
@@ -300,9 +310,9 @@ mod tests {
         play.has("/", "system", 100);
         let machine: Arc<dyn Machine> = play;
         let work = Some(Path::new("/work"));
-        let seen = volumes.sample(&[], work, &machine, &clock, 5).await;
+        let seen = volumes.sample(&[], work, &machine, &clock, 5, MOST).await;
         assert!(seen.work_error.unwrap().contains("too many reads"));
-        assert_eq!(volumes.pending.len(), MAX_PENDING);
+        assert_eq!(volumes.pending.len(), max_pending(MOST));
 
         // With only one slot free, both healthy probes must run each time.
         drop(held.pop());
@@ -311,17 +321,19 @@ mod tests {
             path: "/".into(),
         }];
         for _ in 0..2 {
-            let seen = volumes.sample(&named, work, &machine, &clock, 5).await;
+            let seen = volumes
+                .sample(&named, work, &machine, &clock, 5, MOST)
+                .await;
             assert!(seen.missing.is_empty());
             assert_eq!(seen.volumes[0].1["used_bytes"], 100);
             assert!(seen.work_error.is_none());
             assert_eq!(seen.work.disk.unwrap().used, 70);
-            assert_eq!(volumes.pending.len(), MAX_PENDING - 1);
+            assert_eq!(volumes.pending.len(), max_pending(MOST) - 1);
             scripted.advance(chrono::Duration::seconds(30));
         }
 
         drop(held);
-        let seen = volumes.sample(&[], work, &machine, &clock, 5).await;
+        let seen = volumes.sample(&[], work, &machine, &clock, 5, MOST).await;
         assert!(seen.work_error.is_none());
         assert_eq!(seen.work.disk.unwrap().used, 70);
         assert!(volumes.pending.is_empty());
@@ -333,19 +345,20 @@ mod tests {
         let file = dir.path().join("host.toml");
         let read = |text: &str| {
             std::fs::write(&file, text).unwrap();
-            read(&file)
+            read(&file, MOST)
         };
         assert_eq!(read("[tree]\nwork_root='/work'\n").unwrap(), []);
         let one = |name: &str, path: &str| format!("{{name='{name}',path='{path}'}}");
         let list = |all: &[String]| format!("[load]\nvolumes=[{}]\n", all.join(","));
         let good = read(&list(&[one("system", "/"), one("builds-2", "/b")])).unwrap();
         assert_eq!(shown(&good), "system (/), builds-2 (/b)");
-        let many = |n: usize| {
+        let many = |n: u32| {
             (0..n)
                 .map(|i| one(&format!("v{i}"), "/"))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(read(&list(&many(MOST))).unwrap().len(), MOST);
+        let most = read(&list(&many(MOST))).unwrap();
+        assert_eq!(most.len(), MOST as usize);
         for bad in [
             list(&many(MOST + 1)),
             list(&[one("a", "/"), one("a", "/b")]),

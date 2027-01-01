@@ -1,12 +1,17 @@
 //! Adopt the account and paths prepared by the platform bootstrap. A
 //! reviewed entry point is an input, never a command line from the profile.
 pub(crate) mod build_home;
-mod launch;
+pub(crate) mod deploy_setup;
+pub(crate) mod launch;
 mod load;
 pub(crate) mod mac;
+pub(crate) mod mac_budget;
+pub(crate) mod mac_host;
 mod pins;
 mod program;
+pub(crate) mod programs;
 pub(crate) mod single_user;
+mod tuning;
 use crate::{
     files,
     managed::Managed,
@@ -79,6 +84,8 @@ pub struct Stage {
     #[serde(default)]
     skills: BTreeMap<String, Policy>,
     limits: Option<Figures>,
+    /// Remote hosts whose expired worker heartbeats doctor reports as away.
+    intermittent_hosts: Option<Vec<String>>,
     /// The workers' forge user, from `install landing` alone.
     worker: Option<crate::worker::Worker>,
     /// The contract tree of the workers' build, in a Mac's build home.
@@ -87,6 +94,13 @@ pub struct Stage {
     build_home: Option<build_home::BuildHome>,
     /// The volumes that the bridge reports.
     load: Option<load::Load>,
+    /// The figures of the bridge.
+    bridge: Option<tuning::Bridge>,
+}
+/// The tables of the host file that a stage gives anew.
+struct Tables {
+    load: Option<toml::Value>,
+    tuning: Option<toml::Value>,
 }
 /// Figures of the host that the owner can stage. Each command reads those in force. All but
 /// the first are written only where staged, so that an installer from before them reads the
@@ -226,7 +240,91 @@ impl Default for Limits {
         LIMITS
     }
 }
+async fn client_rules(
+    hub: &dyn hgl_ai_kit::Hub,
+    host: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let Some(doc) = hub.doc_get("doc.rules.rules").await? else {
+        return Ok(Default::default());
+    };
+    let mut row = doc.value;
+    for key in ["install", "client", host] {
+        let Some(value) = row
+            .as_object_mut()
+            .context("expected a rules object")?
+            .remove(key)
+        else {
+            return Ok(Default::default());
+        };
+        row = value;
+    }
+    match row {
+        serde_json::Value::Object(row) => Ok(row),
+        _ => anyhow::bail!("expected an install.client host object"),
+    }
+}
+
+fn rule_figure(
+    row: &serde_json::Map<String, serde_json::Value>,
+    host: &str,
+    key: &str,
+    fallback: u32,
+) -> Result<u32> {
+    match row.get(key) {
+        Some(value) => serde_json::from_value(value.clone())
+            .with_context(|| format!("invalid install.client.{host}.{key}")),
+        None => Ok(fallback),
+    }
+}
+
 impl Limits {
+    pub async fn connected_start_health(
+        self,
+        hub: &dyn hgl_ai_kit::Hub,
+        host: &str,
+    ) -> Result<u32> {
+        let row = client_rules(hub, host).await?;
+        let seconds = rule_figure(
+            &row,
+            host,
+            "start_health_seconds",
+            self.start_health_seconds,
+        )?;
+        ensure!(
+            START_HEALTH_SECONDS.contains(&seconds),
+            "install.client.{host}.start_health_seconds must be 1 to 3600"
+        );
+        Ok(seconds)
+    }
+
+    pub async fn connected_health(self, hub: &dyn hgl_ai_kit::Hub, host: &str) -> Result<u32> {
+        let row = client_rules(hub, host).await?;
+        let seconds = rule_figure(&row, host, "health_seconds", self.health_seconds)?;
+        ensure!(
+            seconds > 0,
+            "install.client.{host}.health_seconds must be at least 1"
+        );
+        Ok(seconds)
+    }
+
+    /// Effective figures for doctor, with the host file as the fallback.
+    pub async fn connected(self, hub: &dyn hgl_ai_kit::Hub, host: &str) -> Result<Self> {
+        let row = client_rules(hub, host).await?;
+        let figure = |key, fallback| rule_figure(&row, host, key, fallback);
+        let limits = Self {
+            adaptor_seconds: figure("adaptor_seconds", self.adaptor_seconds)?,
+            command_seconds: figure("command_seconds", self.command_seconds)?,
+            health_seconds: figure("health_seconds", self.health_seconds)?,
+            start_health_seconds: figure("start_health_seconds", self.start_health_seconds)?,
+            usage_age_seconds: figure("usage_age_seconds", self.usage_age_seconds)?,
+            store_warn_percent: figure("store_warn_percent", self.store_warn_percent)?,
+            store_fail_percent: figure("store_fail_percent", self.store_fail_percent)?,
+            ..self
+        };
+        limits.validate()?;
+        Ok(limits)
+    }
+
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -274,16 +372,16 @@ struct Tree {
     #[serde(default)]
     shared_places: bool,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Program {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "toml::Table::is_empty")]
     settings: toml::Table,
     /// Changes that the reviewed build holds, where a first start needs them.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     includes: Vec<String>,
     /// Replace the staged program and its settings with these.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     replace: bool,
     manifest: PathBuf,
     path: PathBuf,
@@ -322,6 +420,9 @@ pub struct Settings {
     pub includes: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Limits::is_default")]
     pub limits: Limits,
+    /// The public registration key each intermittent host was staged against.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub intermittent_hosts: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<crate::worker::Worker>,
     /// By worker, the digest of the contract tree that its settings name.
@@ -369,6 +470,28 @@ impl Settings {
         self.files.contains_key(key).then_some(path)
     }
 
+    /// The program of `name` that stage put here and that runs outside a pair: that of its
+    /// service, else that of its command, behind any launcher.
+    fn program_of(&self, host: &Host, name: &str) -> Option<PathBuf> {
+        let commands = host.commands();
+        let unit = commands.join("units").join(name).join("bin");
+        let front = if name == "cli" { "hgl-ai" } else { name };
+        let mut places = vec![
+            host.base.join("services/bin").join(name),
+            unit.join(name),
+            unit.join(format!("hgl-ai-{name}")),
+            commands.join("bin").join(front),
+            host.base.join("bin").join(name),
+        ];
+        if name == "cli" {
+            places.rotate_left(3);
+        }
+        places.into_iter().find(|path| {
+            let key = path.strip_prefix(&host.home).ok().and_then(Path::to_str);
+            key.is_some_and(|key| self.files.contains_key(key))
+        })
+    }
+
     pub fn skill_paths(&self, home: &Path) -> Vec<String> {
         self.files
             .keys()
@@ -388,6 +511,7 @@ impl Settings {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Login {
     pub user: String,
     pub runtime: String,
@@ -407,12 +531,18 @@ pub struct Host {
     record_limit: usize,
     /// The commands of this run that `limits.command_seconds` ended.
     pub expired: RefCell<Vec<String>>,
+    /// Asks for the login that runs this. A unit test, which starts no process, has its own.
+    pub(crate) user: fn() -> Result<String>,
 }
 
 pub(crate) fn identity(tool: &str, arg: &str) -> Result<String> {
     let o = RealSystem.run(&Cmd::new(tool).arg(arg).bounded_output(1024))?;
     ensure!(o.ok() && !o.stdout_invalid, "cannot verify local identity");
     Ok(o.stdout.trim().to_owned())
+}
+
+pub(crate) fn login() -> Result<String> {
+    identity("id", "-un")
 }
 
 pub fn digest(bytes: &[u8]) -> String {
@@ -598,6 +728,94 @@ fn local_service<'a>(unit: &'a str, role: &'a str) -> &'a str {
     if role == "deploy-agent" { role } else { unit }
 }
 
+impl Program {
+    // A seat runs the build and test commands through the turn relay.
+    // Only the build home admits their services and credentials.
+    fn seat_command(&self, home: Role, role: &str, unit: &str) -> Result<bool> {
+        let command =
+            home == Role::Seat && role == unit && crate::requests::WORKERS.contains(&unit);
+        ensure!(
+            !command || self.settings.is_empty() && self.includes.is_empty(),
+            "stage takes the seat's {unit} command without service settings or changes"
+        );
+        Ok(command)
+    }
+}
+
+impl Stage {
+    // The plan applies these inputs to a fresh home. Stage keeps any existing
+    // figures that the new table does not name. `tables` is the host file.
+    fn configure(
+        &self,
+        role: Role,
+        settings: &mut Settings,
+        tables: &toml::Table,
+    ) -> Result<Tables> {
+        if let Some(limits) = self.limits {
+            settings.limits = limits.over(settings.limits, role)?;
+        }
+        if let Some(given) = self.build_home.clone() {
+            settings.build_home = given.over(settings.build_home.clone())?;
+        }
+        if let Some(hosts) = &self.intermittent_hosts {
+            ensure!(role == Role::Hub, "intermittent_hosts belongs on the hub");
+            let mut seen = std::collections::BTreeSet::new();
+            for host in hosts {
+                ensure!(
+                    is_host(host) && host != &self.host && seen.insert(host),
+                    "intermittent_hosts must name distinct remote hosts"
+                );
+            }
+        }
+        let bridge = tables.get("bridge");
+        let new = self.bridge.as_ref().map(|b| b.over(bridge)).transpose()?;
+        let (tuning, set) = new.unzip();
+        // The volumes go by the figures that this stage leaves.
+        let most = || -> Result<u32> {
+            let set = set.map_or_else(|| tuning::of(bridge), Ok)?;
+            Ok(set.load_volumes)
+        };
+        let load = self.load.as_ref();
+        let load = load.map(|l| l.table(most()?)).transpose()?;
+        if load.is_none()
+            && self.bridge.as_ref().is_some_and(|b| b.sets_volumes())
+            // The bridge takes an empty table for no volumes, and refuses any other without them.
+            && let Some(now) = tables.get("load")
+            && !now.as_table().is_some_and(toml::Table::is_empty)
+        {
+            let now: load::Load = now
+                .clone()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid [load] in the host file"))?;
+            now.table(most()?).context(
+                "this stage would leave the host with too long a [load]: give a shorter one too",
+            )?;
+        }
+        Ok(Tables { load, tuning })
+    }
+
+    fn fresh_inputs(&self, role: Role) -> Result<()> {
+        role.inputs(self)?;
+        self.check_endpoint()?;
+        self.configure(role, &mut Settings::default(), &toml::Table::new())?;
+        launch::manifest_inputs(&self.manifests)
+    }
+
+    fn check_endpoint(&self) -> Result<()> {
+        ensure!(
+            self.endpoint
+                .split_once("://")
+                .is_some_and(|(scheme, addr)| matches!(scheme, "nats" | "tls")
+                    && !addr.is_empty()
+                    && addr
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b".-:[]".contains(&c))),
+            "invalid hub endpoint"
+        );
+        Ok(())
+    }
+}
+
 impl Host {
     pub fn commands(&self) -> PathBuf {
         self.home.join(".local/bin/v3")
@@ -608,7 +826,25 @@ impl Host {
         Self::open_at(home, cfg!(target_os = "macos"))
     }
 
+    /// For a command that never saves the host file. Others of its kind run beside it.
+    pub fn open_to_read() -> Result<Self> {
+        let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
+        Self::open_with(
+            home,
+            cfg!(target_os = "macos"),
+            files::DirectoryLock::shared,
+        )
+    }
+
     pub(crate) fn open_at(home: PathBuf, mac: bool) -> Result<Self> {
+        Self::open_with(home, mac, files::DirectoryLock::acquire)
+    }
+
+    fn open_with(
+        home: PathBuf,
+        mac: bool,
+        lock_as: fn(File) -> Result<files::DirectoryLock>,
+    ) -> Result<Self> {
         ensure!(
             home.is_absolute()
                 && !home.as_os_str().as_encoded_bytes().contains(&b':')
@@ -640,7 +876,7 @@ impl Host {
                 base.join("bridge/host.toml"),
             )
         };
-        let lock = files::DirectoryLock::acquire(lock).context("installation in progress")?;
+        let lock = lock_as(lock).context("installation in progress")?;
         let previous = managed.read(&file)?;
         verify_host(&managed, &base, &home, previous.as_deref())?;
         let tables: toml::Table = toml::from_str(previous.as_deref().unwrap_or_default())
@@ -659,7 +895,14 @@ impl Host {
             tables,
             record_limit: crate::managed::READ_LIMIT,
             expired: RefCell::default(),
+            user: login,
         })
+    }
+
+    /// Let other commands of install go on, such as while a person signs in. What was read
+    /// stays as it was, and nothing may be saved after this.
+    pub fn unlock(&self) -> Result<()> {
+        Ok(self._lock.unlock()?)
     }
 
     /// The figures in force: the defaults before the first stage.
@@ -671,9 +914,13 @@ impl Host {
 
     /// Runs the commands of this host, each within the limit in force.
     pub fn system(&self) -> Within<'_> {
+        self.system_with(self.limits())
+    }
+
+    pub fn system_with(&self, limits: Limits) -> Within<'_> {
         Within {
             system: RealSystem,
-            limit: Duration::from_secs(self.limits().command_seconds.into()),
+            limit: Duration::from_secs(limits.command_seconds.into()),
             setting: "limits.command_seconds",
             expired: Some(&self.expired),
         }
@@ -688,7 +935,7 @@ impl Host {
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid install settings"))?;
         ensure!(
-            settings.user == identity("id", "-un")? && is_host(&settings.host),
+            settings.user == (self.user)()? && is_host(&settings.host),
             "wrong service login"
         );
         Ok(settings)
@@ -712,7 +959,7 @@ impl Host {
             .context("apply the hub first")?;
         Ok(Settings::bootstrap(
             host,
-            &identity("id", "-un")?,
+            &(self.user)()?,
             &crate::hub::endpoint(&conf)?,
         ))
     }
@@ -769,7 +1016,7 @@ impl Host {
     }
 
     // Kit readers see only their own table. Rebuild the bridge view on
-    // every save, including logins installed before bridge staging.
+    // every save, with the logins from before each had a file (`logins`).
     fn record(&self, tables: &mut toml::Table, settings: &Settings) -> Result<String> {
         if self.role != Role::Build {
             let bridge = tables
@@ -856,13 +1103,13 @@ impl Host {
     /// bridge's launcher finds it.
     fn seat_path(&self) -> String {
         match self.role {
-            Role::Single => mac::single_path(&self.home),
+            Role::Seat | Role::Single => mac::seat_path(&self.home),
             _ => self.service_path(),
         }
     }
 
     /// Where the services of this home find their tools. On a person's own Mac these are
-    /// the workers: the bridge and its roles have [`mac::single_path`].
+    /// the workers: the bridge and its roles have [`mac::seat_path`].
     pub fn service_path(&self) -> String {
         if self.role.builds() {
             mac::service_path(&self.home)
@@ -912,8 +1159,8 @@ impl Host {
         launch::interrupted(self, settings, &[]).map(drop)
     }
 
-    /// Root's guard watches the lock of these settings, and its helpers have fixed places. Once
-    /// they are there, a change of the settings leaves both.
+    /// Root's guard watches the lock of these settings, and its helpers and rights are for the
+    /// units that they name. Once they are there, a change of the settings leaves both.
     fn keeps_places(&self, settings: &toml::Table) -> Result<()> {
         let deploy = crate::hub::DEPLOY;
         if !mac::handed_over(self, deploy)? {
@@ -921,10 +1168,34 @@ impl Host {
         }
         let new = toml::Table::from_iter([(deploy.to_owned(), settings.clone().into())]);
         let old = launch::reader_settings(self, deploy)?;
+        let (lock, services) = crate::mac_pairs::places(self, &new)?;
+        let (had, rolled) = crate::mac_pairs::places(self, &old)?;
         ensure!(
-            crate::mac_pairs::lock(self, &new)? == crate::mac_pairs::lock(self, &old)?,
+            lock == had,
             "agent.lock stays as it is: the guard that root installed watches it"
         );
+        ensure!(
+            services == rolled,
+            "agent.units stays as it is ({rolled:?} and deploy, not {services:?}): root installed \
+             the helpers and rights of just these. Go back first (install mac-pairs, back)"
+        );
+        Ok(())
+    }
+
+    /// Refuse while deploy's agent runs since before its settings changed: it can still roll a
+    /// unit that they no longer have, and nothing here says which.
+    fn agent_knows_its_units(
+        &self,
+        control: impl Fn(&[&str]) -> Result<String>,
+        times: impl Fn(&Path) -> Result<[std::time::SystemTime; 2]>,
+    ) -> Result<()> {
+        if let Some(service) = crate::pair::stale_agent(self, control, times)? {
+            anyhow::bail!(
+                "{service} runs since before its settings changed, so it can still roll a unit \
+                 that they no longer have. Before a program is replaced restart it: systemctl \
+                 --user restart {service}"
+            );
+        }
         Ok(())
     }
 
@@ -1020,14 +1291,20 @@ impl Host {
     pub fn check_manifests(&self, settings: &Settings) -> Result<()> {
         let staged = launch::Bundle::default();
         staged.reconcile(self, settings)?;
-        ensure!(
-            staged.has_manifests(self, settings),
-            "no archived manifests"
-        );
         for app in launch::READERS {
+            if !settings.program.contains_key(app) {
+                continue;
+            }
             ensure!(
-                !settings.program.contains_key(app) || launch::located(self, app)?,
+                launch::located(self, app)?,
                 "{app} reads its manifests elsewhere"
+            );
+            // It may be empty, but deploy's own health wants it.
+            let archive = self.base.join("manifests");
+            ensure!(
+                self.managed.optional_dir(&archive)?.is_some(),
+                "the archive directory of {app} is missing: {}. A repeated stage of {app} makes it",
+                archive.display()
             );
         }
         Ok(())
@@ -1091,28 +1368,19 @@ impl Host {
     ) -> Result<()> {
         self.role.inputs(&s)?;
         ensure!(
-            is_host(&s.host)
-                && s.machine == identity("uname", "-n")?
-                && s.user == identity("id", "-un")?,
+            is_host(&s.host) && s.machine == identity("uname", "-n")? && s.user == (self.user)()?,
             "host or user mismatch"
         );
-        ensure!(
-            s.endpoint
-                .split_once("://")
-                .is_some_and(|(scheme, addr)| matches!(scheme, "nats" | "tls")
-                    && !addr.is_empty()
-                    && addr
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b".-:[]".contains(&c))),
-            "invalid hub endpoint"
-        );
+        s.check_endpoint()?;
         ensure!(
             !s.program.is_empty()
                 || !s.manifests.is_empty()
                 || s.limits.is_some_and(Figures::any)
                 || s.build_home.as_ref().is_some_and(|b| !b.is_default())
-                || s.load.is_some(),
-            "no reviewed programs, manifests, limits, load or build_home"
+                || s.load.is_some()
+                || s.bridge.is_some()
+                || s.intermittent_hosts.is_some(),
+            "no reviewed programs, manifests or install settings"
         );
         let mut settings = if self.tables.contains_key("install") {
             let old = self.settings()?;
@@ -1126,6 +1394,7 @@ impl Host {
         };
         let open = launch::settle(self, &mut settings)?;
         let prior = (self.tables.clone(), settings.clone());
+        let rolled = launch::rolled_here(self, &settings)?;
         if self.role == Role::Hub {
             ensure!(
                 self.tables
@@ -1135,7 +1404,18 @@ impl Host {
                     == Some(&s.host),
                 "bootstrap host mismatch"
             );
-            self.audit_on(layout, &settings)?;
+            let (keys, _, _) = self.audit_on(layout, &settings)?;
+            if let Some(intermittent) = &s.intermittent_hosts {
+                settings.intermittent_hosts = intermittent
+                    .iter()
+                    .map(|host| {
+                        let key = keys
+                            .host_registration(host)
+                            .context("intermittent_hosts must name hosts registered on this hub")?;
+                        Ok((host.clone(), key))
+                    })
+                    .collect::<Result<_>>()?;
+            }
         }
         if let Some(policy) = s.landing.clone() {
             ensure!(
@@ -1146,15 +1426,18 @@ impl Host {
             crate::doctor::landing(&policy, &self.home)?;
             settings.landing = Some(policy);
         }
-        if let Some(limits) = s.limits {
-            settings.limits = limits.over(settings.limits, self.role)?;
+        let new = s.configure(self.role, &mut settings, &self.tables)?;
+        if let Some(load) = new.load {
+            self.tables.insert("load".into(), load);
         }
-        if let Some(given) = s.build_home.clone() {
-            settings.build_home = given.over(settings.build_home)?;
-        }
-        // Without one the table that is there stays, as each save keeps every table.
-        if let Some(load) = &s.load {
-            self.tables.insert("load".into(), load.table()?);
+        if let Some(tuning) = new.tuning {
+            let bridge = self
+                .tables
+                .entry("bridge".to_owned())
+                .or_insert_with(|| toml::Table::new().into())
+                .as_table_mut()
+                .context("invalid bridge settings")?;
+            bridge.insert("tuning".into(), tuning);
         }
         if let Some(worker) = s.worker.clone() {
             ensure!(
@@ -1195,7 +1478,7 @@ impl Host {
         };
         let builds = self.role == Role::Build || self.role == Role::Single && workers;
         if builds {
-            mac::toolchain(self)?;
+            mac::toolchain(self, &["cargo", "rustc"])?;
             if let Some(given) = &s.contracts {
                 contracts = Some(mac::Contracts::check(self, given)?);
             }
@@ -1203,12 +1486,8 @@ impl Host {
         for (name, policy) in &s.skills {
             bundle.skill(self, name, policy)?;
         }
-        // Agents check these when their launchers are added below.
         bundle.manifests(self, &s.manifests)?;
         bundle.reconcile(self, &settings)?;
-        if self.role == Role::Hub {
-            bundle.operator(self, &s.endpoint)?;
-        }
         let mut alone = vec![];
         for (role, input) in &s.program {
             bundle.replacing(input.replace);
@@ -1233,6 +1512,18 @@ impl Host {
                 !unit.job.is_empty() && unit.platforms.iter().any(|p| p == platform()),
                 "unsupported program"
             );
+            if self.role == Role::Hub {
+                program::keeps_place(self, &settings, name, &input.sha256)?;
+            }
+            if input.seat_command(self.role, role, name)? {
+                let group = if name == "builder" { "build" } else { "test" };
+                ensure!(
+                    unit.commands.iter().any(|c| c == group),
+                    "missing command group"
+                );
+                bundle.command(self, name, manifest, input)?;
+                continue;
+            }
             let service = account.is_some_and(|u| u.identity.is_some());
             let per_host = account.is_some_and(|u| u.per_host);
             self.role.takes(name, service, per_host)?;
@@ -1325,7 +1616,7 @@ impl Host {
                     self.issued_for(role)?;
                     self.keeps_places(&input.settings)?;
                 }
-                if self.role.builds() && name != "bridge" {
+                if self.role.builds() && crate::requests::WORKERS.contains(&name) {
                     let tree = contracts.as_ref().context("missing contract tree")?;
                     settings.contracts.insert(name.into(), tree.sha.clone());
                     let work = self.base.join(launch::work_root(name));
@@ -1438,6 +1729,9 @@ impl Host {
         if !s.manifests.is_empty() {
             bundle.locate_readers(self, &settings)?;
         }
+        if self.role == Role::Hub {
+            bundle.operator(self, &settings)?;
+        }
         ensure!(
             open.iter().all(|path| bundle.holds(path)),
             "a replacement was interrupted. Repeat its stage first"
@@ -1448,13 +1742,15 @@ impl Host {
         for app in &programs {
             ensure!(
                 matches!(self.role, Role::Hub | Role::Single) || !mac::handed_over(self, app)?,
-                "{app} runs from its protected directory, and deploy rolls its program. Leave it out of this stage. For other settings alone name the program that is staged: {}",
-                self.base.join("services/bin").join(app).display()
+                "{app} runs from its protected directory, and deploy rolls its program. Leave it out of this stage. For other settings alone name the program that is staged: {}. {}",
+                self.base.join("services/bin").join(app).display(),
+                launch::way_to_roll(crate::pair::unit_of(app))
             );
             ensure!(
                 self.role != Role::Hub || !crate::pair::in_use(&self.home, app),
-                "{app} runs as a pair, and deploy rolls its program. Leave it out of this stage. For other settings alone name the program that is staged: {}",
-                self.base.join("services/bin").join(app).display()
+                "{app} runs as a pair, and deploy rolls its program. Leave it out of this stage. For other settings alone name the program that is staged: {}. {}",
+                self.base.join("services/bin").join(app).display(),
+                launch::way_to_roll(crate::pair::unit_of(app))
             );
             let how = match self.role {
                 Role::Hub => format!("systemctl --user stop hgl-v3-{app}.service"),
@@ -1468,9 +1764,42 @@ impl Host {
                 "{app} is not seen stopped. Before its program is replaced: {how}"
             );
         }
+        // Also a command, or a service that runs outside its pair. The helper would find another
+        // program than its journal has: the unit is `broken` then, and holds every roll.
+        for (unit, binary) in &rolled {
+            // A Mac's agent is staged with its units before root makes their places. Until then
+            // it can roll none of them.
+            if self.role == Role::Seat && !mac::handed_over(self, unit)? {
+                continue;
+            }
+            ensure!(
+                !programs.iter().any(|app| crate::pair::unit_of(app) == unit)
+                    && !ready.replaces_command(self, unit)
+                    && !ready.replaces(self, binary),
+                "deploy's agent rolls {unit} on this host. Leave its program out of this stage. {}",
+                launch::way_to_roll(unit)
+            );
+        }
+        // A Mac's agent keeps the units that root's step gave it (`keeps_places`).
+        if self.role == Role::Hub && ready.exchanges(self) {
+            let io = crate::pair::Real(&self.home);
+            self.agent_knows_its_units(
+                |args| crate::pair::Io::control(&io, args, None),
+                crate::pair::times,
+            )?;
+        }
+        // One that is pending has asked the old adaptor what it can do.
+        let mut adaptors = vec![];
+        for name in settings.program.keys() {
+            if let Some(runtime) = name.strip_prefix("seat-")
+                && ready.replaces_command(self, name)
+            {
+                adaptors.push(crate::logins::no_sign_in_by(self, runtime)?);
+            }
+        }
         // cap alone holds what these services run, and only apply looks whether it does.
         if self.role == Role::Single && ready.replaces_command(self, "cap") {
-            for app in single_user::SERVICES {
+            for app in single_user::CAP_USERS {
                 ensure!(
                     stopped(self, app),
                     "{app} is not seen stopped. Before cap is replaced: install stop --single-user"
@@ -1481,7 +1810,7 @@ impl Host {
         let jobs: &[&str] = match self.role {
             // A person's own Mac has no queue: apply alone starts a service there.
             Role::Hub | Role::Single => &[],
-            Role::Seat => &["bridge", crate::hub::DEPLOY],
+            Role::Seat => &["bridge", crate::hub::DEPLOY, crate::hub::SCHEDULER],
             Role::Build => &crate::requests::WORKERS,
         };
         for app in jobs {
@@ -1491,12 +1820,16 @@ impl Host {
             );
         }
         self.preflight(&settings)?;
+        if self.role != Role::Hub {
+            crate::worker::stage_redirects(&self.system(), self)?;
+        }
         self.announce(prior, &ready)?;
         if let Some(contracts) = contracts {
             contracts.publish(self)?;
         }
         ready.publish(self)?;
         self.save(&settings)?;
+        drop(adaptors);
         for app in programs {
             report!("{app}: program replaced, start it again");
         }
@@ -1511,6 +1844,10 @@ impl Host {
         if let Some(load) = &s.load {
             let shown = load.shown();
             report!("load.volumes: {shown}. The bridge takes them at its next sample");
+        }
+        if let Some(bridge) = &s.bridge {
+            let shown = bridge.shown();
+            report!("bridge.tuning: {shown}. The bridge takes them at its next beat");
         }
         // The operator can add a tool later, so a missing one refuses nothing.
         if builds {
@@ -1527,6 +1864,111 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn connected_limits_follow_the_current_host_row() {
+        use hgl_ai_kit::{Hub, hub::memory::MemoryHub};
+        use serde_json::json;
+
+        let (memory, _) = MemoryHub::scripted();
+        memory.unit("rules", "rules", false);
+        let writer = memory.connect("rules");
+        let operator = memory.connect("operator");
+        let key = "doc.rules.rules";
+        let staged = Limits {
+            health_seconds: 25,
+            store_fail_percent: 90,
+            ..Limits::default()
+        };
+        assert_eq!(staged.connected(&operator, "here").await.unwrap(), staged);
+
+        let rule =
+            |row| json!({"install": {"client": {"here": row, "elsewhere": {"health_seconds": 1}}}});
+        let mut rev = writer
+            .doc_create(
+                key,
+                rule(json!({
+                    "adaptor_seconds": 400, "command_seconds": 80, "usage_age_seconds": 600,
+                    "health_seconds": 40, "start_health_seconds": 120, "store_warn_percent": 70
+                })),
+            )
+            .await
+            .unwrap();
+        let effective = staged.connected(&operator, "here").await.unwrap();
+        assert_eq!(effective.adaptor_seconds, 400);
+        assert_eq!(effective.command_seconds, 80);
+        assert_eq!(effective.usage_age_seconds, 600);
+        assert_eq!(effective.health_seconds, 40);
+        assert_eq!(effective.start_health_seconds, 120);
+        assert_eq!(effective.store_warn_percent, 70);
+        assert_eq!(effective.store_fail_percent, 90);
+        assert_eq!(staged.connected(&operator, "other").await.unwrap(), staged);
+        assert_eq!(
+            staged
+                .connected_start_health(&operator, "here")
+                .await
+                .unwrap(),
+            120
+        );
+        assert_eq!(
+            staged.connected_health(&operator, "here").await.unwrap(),
+            40
+        );
+
+        rev = writer
+            .doc_update(key, rule(json!({"store_fail_percent": 95})), rev)
+            .await
+            .unwrap();
+        let effective = staged.connected(&operator, "here").await.unwrap();
+        assert_eq!(
+            effective,
+            Limits {
+                store_fail_percent: 95,
+                ..staged
+            }
+        );
+        for bad in [
+            json!({"adaptor_seconds": 253}),
+            json!({"command_seconds": 9}),
+            json!({"usage_age_seconds": -1}),
+            json!({"health_seconds": 0}),
+            json!({"start_health_seconds": 3601}),
+            json!({"store_fail_percent": null}),
+            json!({"store_warn_percent": 90}),
+        ] {
+            rev = writer.doc_update(key, rule(bad), rev).await.unwrap();
+            assert!(staged.connected(&operator, "here").await.is_err());
+        }
+        // A sparse store override can conflict with the staged threshold.
+        assert_eq!(
+            staged
+                .connected_start_health(&operator, "here")
+                .await
+                .unwrap(),
+            90
+        );
+        assert_eq!(
+            staged.connected_health(&operator, "here").await.unwrap(),
+            25
+        );
+        rev = writer
+            .doc_update(
+                key,
+                rule(json!({"start_health_seconds": 3601, "health_seconds": 0})),
+                rev,
+            )
+            .await
+            .unwrap();
+        assert!(
+            staged
+                .connected_start_health(&operator, "here")
+                .await
+                .is_err()
+        );
+        assert!(staged.connected_health(&operator, "here").await.is_err());
+        writer.doc_update(key, json!({}), rev).await.unwrap();
+        assert_eq!(staged.connected(&operator, "here").await.unwrap(), staged);
+    }
 
     #[test]
     fn a_stage_changes_the_limits_that_it_names_and_no_others() {

@@ -323,7 +323,7 @@ async fn each_ready_after_the_note_records_one_wait_in_any_order() {
     play(&ctx, &m).await;
     // This Ready is here before the failure, whatever its place.
     play(&ctx, &ready(12, HEAD, Some(40))).await;
-    play(&ctx, &refused(10, "BLOCKED", "checks_failed")).await;
+    play(&ctx, &refused(10, "CONFLICT", "blocked")).await;
     play(&ctx, &changed(13)).await;
     assert_eq!(told(&p), (1, 1));
     assert_eq!(waits(&p), Vec::<Value>::new());

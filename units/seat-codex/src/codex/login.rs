@@ -181,11 +181,20 @@ pub async fn login(
         }
     };
     let shown = shown.ok_or_else(|| failed("refused", "the CLI showed no device challenge"))?;
-    if !ok || !auth::present(fresh.path()).map_err(|e| local(format!("reading auth.json: {e}")))? {
+    let bytes = if ok {
+        match auth::read(&fresh.path().join(auth::FILE)) {
+            Ok(bytes) if auth::has_token(&bytes) => Some(bytes),
+            Ok(_) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(local(format!("reading auth.json: {e}"))),
+        }
+    } else {
+        None
+    };
+    let Some(bytes) = bytes else {
         return Err(failed("refused", "the CLI did not sign the login in"));
-    }
-    std::fs::rename(fresh.path().join("auth.json"), dir.join("auth.json"))
-        .map_err(|e| local(format!("installing auth.json: {e}")))?;
+    };
+    auth::install(&dir, &bytes).map_err(|e| local(format!("installing auth.json: {e}")))?;
     Ok(json!({"account": account, "signed_in": true, "code": shown}))
 }
 

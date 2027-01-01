@@ -12,7 +12,7 @@ use super::command::{TurnInput, check_prompt, command};
 use super::kept::{self, Kept};
 use super::parser::{Parser, limit_line};
 use super::session::{self, Tag};
-use super::{Config, KIMI_CODE_HOME, SECRET_KEYS, UNATTENDED, auth};
+use super::{Config, KIMI_CODE_HOME, SECRET_KEYS, UNATTENDED, auth, renewal};
 use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
 use hgl_ai_kit::adaptor::capture::Capture;
 use hgl_ai_kit::adaptor::login::LoginError;
@@ -85,7 +85,6 @@ impl Args {
 #[derive(Debug, Clone)]
 pub struct Ready {
     pub login: PathBuf,
-    pub cred_file: String,
     pub kept: Kept,
     pub binding: Binding,
     pub cwd: PathBuf,
@@ -142,24 +141,34 @@ pub fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
         LoginError::Missing(_) => format!("no login for the account {account}"),
         e => format!("the login of {account}: {e}"),
     };
-    let native = cfg.native(account).map_err(login_error)?;
+    let confined = is_confined(cfg);
     let login = match cfg.logins.checked(account) {
-        Err(LoginError::Missing(_)) => cfg.checked(account),
+        Err(LoginError::Missing(_)) if !confined => cfg.checked(account),
+        _ if cfg.account.as_deref() != Some(account) => {
+            Err(LoginError::Missing(cfg.logins.dir(account)))
+        }
         result => result,
     }
     .map_err(login_error)?;
+    if !confined {
+        cfg.check_login(account).map_err(login_error)?;
+    }
     let dir = session::directory(&login, &binding).map_err(|e| e.to_string())?;
     let _held = session::claim(&login, &binding).map_err(|e| e.to_string())?;
     let mut cfg = cfg.clone();
     if let Ok(last) = kept::read(&dir.join(kept::FILE)) {
         cfg.kept.fall_back(last);
     }
-    let cred_file = auth::active(&native, cfg.managed())
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("the login of {account} is not signed in"))?;
+    // A worker's sandbox lets it read its binding's copy alone, which `where` gave it.
+    let home = match confined {
+        true => dir.join(auth::NATIVE),
+        false => cfg.home.join(auth::NATIVE),
+    };
+    if !auth::signed_in(&home, cfg.managed()) {
+        return Err(format!("the login of {account} is not signed in"));
+    }
     Ok(Ready {
         login,
-        cred_file,
         kept: cfg.kept,
         binding,
         cwd,
@@ -169,6 +178,12 @@ pub fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
         writable: a.writable.clone(),
         capture: a.capture,
     })
+}
+
+/// Whether this run may not read the native login, as in cap's sandbox.
+fn is_confined(cfg: &Config) -> bool {
+    std::fs::File::open(cfg.home.join(auth::NATIVE).join(auth::CONFIG_FILE))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
 }
 
 /// The binding of `--binding FILE`, as `where` and `forget` take it.
@@ -198,7 +213,28 @@ fn not_started(end: &Ended) -> Value {
 }
 
 /// Send progress as it arrives and return the success flag and final result to the kit.
-pub async fn run(
+/// A sign-in that the CLI renews reaches the login here, or from a sandbox by the next
+/// `where`, `usage` or `forget` of the login ([`renewal`]).
+pub async fn run(cfg: &Config, r: &Ready, prompt: &[u8], out: impl FnMut(&Value)) -> (bool, Value) {
+    let ended = turn(cfg, r, prompt, out).await;
+    drop(share(cfg, r).await);
+    ended
+}
+
+/// `None`: in a sandbox, or it failed. The run then has its binding's copy.
+async fn share<'a>(cfg: &'a Config, r: &'a Ready) -> Option<renewal::Held<'a>> {
+    match renewal::settle(cfg, &r.login).await {
+        Ok(held) => Some(held),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::PermissionDenied {
+                tracing::warn!("the login's sign-in: {e}");
+            }
+            None
+        }
+    }
+}
+
+async fn turn(
     cfg: &Config,
     r: &Ready,
     prompt: &[u8],
@@ -212,7 +248,7 @@ pub async fn run(
         ..cfg.clone()
     };
     let (held, resume) = match &r.resume {
-        Some(s) => match session::resume(&r.login, &r.binding, s, &r.model) {
+        Some(s) => match session::resume(&r.login, &r.binding, s, &r.model, &r.cwd) {
             Ok((held, id)) => (session::ready(held), Some(id)),
             Err(refusal) => {
                 return (
@@ -232,8 +268,13 @@ pub async fn run(
             );
         }
     };
-    if let Err(e) = session::link_login(&cfg.home, &dir, Some(&r.cred_file)) {
+    if let Some(shared) = share(cfg, r).await
+        && let Err(e) = shared.place(&dir)
+    {
         return (false, cannot_start(&format!("binding login: {e}")));
+    }
+    if !auth::signed_in(&dir.join(auth::NATIVE), cfg.managed()) {
+        return (false, cannot_start("the login is not signed in"));
     }
     let input = TurnInput {
         prompt,

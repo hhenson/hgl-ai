@@ -2,7 +2,7 @@
 //! message (#4861). A document is parsed when it changes. What is closed is kept
 //! apart, so no step walks it.
 use super::*;
-use hgl_ai_kit::{Doc, Held, HeldDocs, Seat};
+use hgl_ai_kit::{Doc, Held, HeldDocs, Seat, Time};
 use std::sync::Arc;
 
 /// What is kept of the documents under one prefix.
@@ -89,7 +89,7 @@ impl<T: Shape> Following<T> {
     }
 }
 
-/// The five sets.
+/// Sets shared by successive messages.
 #[derive(Default)]
 pub(super) struct Sets {
     pub seats: Set<Seats>,
@@ -97,11 +97,86 @@ pub(super) struct Sets {
     pub pulls: Set<Pulls>,
     pub questions: Set<Questions>,
     pub usage: Set<Usage>,
+    pub served: Set<Served>,
+    pub builds: Set<Attempts<false>>,
+    pub runs: Set<Attempts<true>>,
+}
+
+/// Producer document keys by original ask, and Ready rebuild fences by build.
+/// A revision can move the same key between asks or remove a fence.
+#[derive(Clone, Default)]
+pub(super) struct Attempts<const TEST: bool> {
+    #[cfg(test)]
+    changes: usize,
+    asks: BTreeMap<String, BTreeSet<String>>,
+    fences: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl<const TEST: bool> Shape for Attempts<TEST> {
+    const PREFIX: &'static str = if TEST {
+        "doc.tester.run."
+    } else {
+        "doc.builder.build."
+    };
+
+    fn change(&mut self, key: &str, old: Option<&Doc>, new: Option<&Arc<Doc>>) -> Result<()> {
+        #[cfg(test)]
+        {
+            self.changes += 1;
+        }
+        for (add, doc) in [(false, old), (true, new.map(Arc::as_ref))] {
+            let Some(doc) = doc else { continue };
+            let asked = &doc.value["asked"];
+            let event = &asked["event"];
+            let update = |index: &mut BTreeMap<String, BTreeSet<String>>, id: &Value| {
+                let Some(id) = id.as_str() else { return };
+                if add {
+                    list(index, id, key);
+                } else {
+                    unlist(index, id, key);
+                }
+            };
+            update(&mut self.asks, &asked["request"]["env"]["id"]);
+            update(&mut self.asks, &event["ask"]);
+            if TEST
+                && doc.value["ready_rebuild"] == true
+                && key.strip_prefix(Self::PREFIX) == doc.value["id"].as_str()
+            {
+                update(&mut self.fences, &event["build"]);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<const TEST: bool> Set<Attempts<TEST>> {
+    /// Refresh even on a miss. Another producer can supersede an attempt
+    /// without an intervening event for this task.
+    pub async fn attempts(&self, hub: &dyn Hub, ask: &str) -> Result<Vec<Arc<Doc>>> {
+        let (index, docs) = self.newest(hub).await?;
+        Ok(index
+            .asks
+            .get(ask)
+            .into_iter()
+            .flatten()
+            .map(|key| docs[key].clone())
+            .collect())
+    }
+}
+
+impl Attempts<true> {
+    pub fn fenced(&self, build: &str, since: &str) -> bool {
+        self.fences.get(build).into_iter().flatten().any(|key| {
+            key.strip_prefix(Self::PREFIX).and_then(|id| id.get(..15)) >= since.get(..15)
+        })
+    }
 }
 
 /// The bridges' seats.
 #[derive(Clone, Default)]
 pub(super) struct Seats {
+    // Indexed separately from past writers, who may now be on another task.
+    running: BTreeMap<String, Task>,
     /// What each document says by itself.
     read: BTreeMap<String, Arc<Snapshot>>,
     /// The documents that say something of a task, or whose key names it.
@@ -112,28 +187,43 @@ pub(super) struct Seats {
     bad: BTreeSet<String>,
 }
 
-fn list(index: &mut BTreeMap<Task, BTreeSet<String>>, task: &Task, key: &str) {
-    index.entry(task.clone()).or_default().insert(key.into());
+fn list<K: Ord + ToOwned + ?Sized>(
+    index: &mut BTreeMap<K::Owned, BTreeSet<String>>,
+    id: &K,
+    key: &str,
+) where
+    K::Owned: Ord,
+{
+    index.entry(id.to_owned()).or_default().insert(key.into());
 }
 
-fn unlist(index: &mut BTreeMap<Task, BTreeSet<String>>, task: &Task, key: &str) {
-    if let Some(keys) = index.get_mut(task) {
+fn unlist<K: Ord + ToOwned + ?Sized>(
+    index: &mut BTreeMap<K::Owned, BTreeSet<String>>,
+    id: &K,
+    key: &str,
+) where
+    K::Owned: Ord,
+{
+    if let Some(keys) = index.get_mut(id) {
         keys.remove(key);
         if keys.is_empty() {
-            index.remove(task);
+            index.remove(id);
         }
+    }
+}
+
+fn seat_task(key: &str) -> Option<Task> {
+    match Seat::from_key(key.strip_prefix(Seats::PREFIX)?).ok()? {
+        Seat::Worker { repo, issue, .. } | Seat::Topic { repo, issue, .. } => {
+            Some(Task { repo, issue })
+        }
+        Seat::Control { .. } => None,
     }
 }
 
 /// The tasks that a seat's document is of.
 fn touched(key: &str, read: &Snapshot) -> BTreeSet<Task> {
-    let named = key.strip_prefix(Seats::PREFIX);
-    let named = match named.and_then(|key| Seat::from_key(key).ok()) {
-        Some(Seat::Worker { repo, issue, .. } | Seat::Topic { repo, issue, .. }) => {
-            Some(Task { repo, issue })
-        }
-        _ => None,
-    };
+    let named = seat_task(key);
     let workers = read.workers.keys().map(|w| &w.task);
     let said = workers.chain(read.tasks.keys()).chain(read.unread.keys());
     said.cloned().chain(named).collect()
@@ -143,6 +233,7 @@ impl Shape for Seats {
     const PREFIX: &'static str = "doc.bridge.seat.";
 
     fn change(&mut self, key: &str, _: Option<&Doc>, new: Option<&Arc<Doc>>) -> Result<()> {
+        self.running.remove(key);
         if let Some(was) = self.read.remove(key) {
             for task in touched(key, &was) {
                 unlist(&mut self.of, &task, key);
@@ -153,6 +244,14 @@ impl Shape for Seats {
         let Some(new) = new else {
             return Ok(());
         };
+        let turn = &new.value["turn"];
+        if turn.is_object()
+            && let Some(task) = Task::deserialize(&turn["task"])
+                .ok()
+                .or_else(|| seat_task(key))
+        {
+            self.running.insert(key.into(), task);
+        }
         let mut read = Snapshot::default();
         read.take(key, &new.value);
         for task in touched(key, &read) {
@@ -170,6 +269,10 @@ impl Shape for Seats {
 }
 
 impl Seats {
+    pub fn running(&self) -> impl Iterator<Item = &Task> {
+        self.running.values()
+    }
+
     /// All that the seats say of each task with a worker that is not cleared, and
     /// of the named ones. Of the others only what cannot be read is in it.
     pub fn snapshot(&self, named: &[&Task]) -> Snapshot {
@@ -243,6 +346,31 @@ impl Tasks {
         }
     }
 
+    /// A place in an older EVT cannot cover a label in the current one.
+    pub(super) fn caught_up(&self, task: &Task, at: At) -> bool {
+        at.seq == 0
+            || self.docs.get(task).is_some_and(|docs| {
+                docs.len() == 1
+                    && docs.values().all(|doc| {
+                        !at.origin.is_some_and(|evt| evt.after(doc.created))
+                            && doc.value["folded"]["place"]
+                                .as_u64()
+                                .is_some_and(|n| n >= at.seq)
+                    })
+            })
+    }
+
+    pub(super) fn labels(&self, task: &Task, at: At) -> Option<Vec<String>> {
+        if !self.caught_up(task, at) {
+            return None;
+        }
+        let docs = self.docs.get(task)?;
+        if docs.len() != 1 {
+            return None;
+        }
+        serde_json::from_value(docs.values().next()?.value.get("labels")?.clone()).ok()
+    }
+
     /// The documents of this task: one, unless state is wrong.
     pub fn of(&self, task: &Task) -> Vec<Arc<Doc>> {
         let docs = self.docs.get(task).into_iter().flatten();
@@ -266,8 +394,10 @@ impl Tasks {
 pub(super) struct Open {
     pub repo: String,
     pub number: u64,
+    pub head: Option<String>,
     pub task: Option<Task>,
-    pub folded: Option<u64>,
+    /// The place that state folded it through, and when it wrote that.
+    pub folded: Option<(u64, Time)>,
 }
 
 /// State's open pull requests.
@@ -279,17 +409,19 @@ impl Shape for Pulls {
 
     fn change(&mut self, key: &str, _: Option<&Doc>, new: Option<&Arc<Doc>>) -> Result<()> {
         self.0.remove(key);
-        let Some(pr) = new.map(|new| &new.value) else {
+        let Some(new) = new else {
             return Ok(());
         };
+        let pr = &new.value;
         if pr["closed"] == true || pr.get("landed").is_some() {
             return Ok(());
         }
         let open = Open {
             repo: pr["repo"].as_str().context("missing repo")?.into(),
             number: pr["number"].as_u64().context("missing PR")?,
+            head: pr["head"].as_str().map(str::to_owned),
             task: pr.get("task").map(Task::deserialize).transpose()?,
-            folded: pr["folded"]["place"].as_u64(),
+            folded: pr["folded"]["place"].as_u64().map(|at| (at, new.created)),
         };
         self.0.insert(key.into(), open);
         Ok(())
@@ -358,6 +490,33 @@ impl Usage {
     }
 }
 
+/// By the key of its document, where each standing role serves (place.rs).
+#[derive(Clone, Default)]
+pub(super) struct Served(BTreeMap<String, (String, allowance::Offered)>);
+
+impl Shape for Served {
+    const PREFIX: &'static str = crate::place::PREFIX;
+
+    fn change(&mut self, key: &str, _: Option<&Doc>, new: Option<&Arc<Doc>>) -> Result<()> {
+        self.0.remove(key);
+        // One that cannot be read holds up no task: the role then counts at its row's
+        // own account, and the watcher of the places names the document.
+        if let Some(new) = new
+            && let Some(seat) = new.value["seat"].as_str()
+            && let Ok(at) = serde_json::from_value(new.value["place"].clone())
+        {
+            self.0.insert(key.into(), (seat.into(), at));
+        }
+        Ok(())
+    }
+}
+
+impl Served {
+    pub fn seats(&self) -> BTreeMap<String, allowance::Offered> {
+        self.0.values().cloned().collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,6 +550,62 @@ mod tests {
             Some(old) => hub.doc_update(key, value, old.revision).await.unwrap(),
             None => hub.doc_create(key, value).await.unwrap(),
         };
+    }
+
+    #[tokio::test]
+    async fn retries_and_fences_follow_revisions_and_deletions() {
+        let hub = client("tester");
+        let set = Set::<Attempts<true>>::default();
+        let id = "20261220-020200-cd0001";
+        let key = format!("doc.tester.run.{id}");
+        let doc = |ask: &str, build: &str| {
+            json!({"id":id,"ready_rebuild":true,
+            "asked":{"event":{"ask":ask,"build":build}}})
+        };
+        write(&hub, &key, doc("first", "old")).await;
+        let other = "doc.tester.run.20261220-020200-cd0002";
+        write(&hub, other, json!({"asked":{"event":{"ask":"other"}}})).await;
+        let (before, cold) = set.newest(&hub).await.unwrap();
+        assert_eq!(cold.len(), 2);
+        assert_eq!(before.changes, cold.len());
+        let (same, warm) = set.newest(&hub).await.unwrap();
+        assert!(Arc::ptr_eq(&before, &same));
+        assert!(Arc::ptr_eq(&cold, &warm));
+        assert!(before.fenced("old", id));
+        assert_eq!(set.attempts(&hub, "first").await.unwrap().len(), 1);
+        write(&hub, &key, doc("second", "new")).await;
+        assert!(set.attempts(&hub, "first").await.unwrap().is_empty());
+        let (now, docs) = set.newest(&hub).await.unwrap();
+        assert_eq!(now.changes, before.changes + 1);
+        assert!(Arc::ptr_eq(&cold[other], &docs[other]));
+        assert!(!Arc::ptr_eq(&cold[&key], &docs[&key]));
+        assert!(before.fenced("old", id));
+        assert!(!now.fenced("old", id));
+        assert!(now.fenced("new", id));
+        assert_eq!(set.attempts(&hub, "second").await.unwrap().len(), 1);
+        hub.doc_delete(&key, docs[&key].revision).await.unwrap();
+        assert!(set.attempts(&hub, "second").await.unwrap().is_empty());
+        assert!(!set.newest(&hub).await.unwrap().0.fenced("new", id));
+    }
+
+    #[tokio::test]
+    async fn running_turns_follow_the_current_task_only() {
+        let hub = client("bridge");
+        let set = Set::<Seats>::default();
+        let key = key("pin", 8);
+        let mut doc = seat("pin", 8, false, 7);
+        doc["turn"] = json!({"id":"active"});
+        write(&hub, &key, doc.clone()).await;
+        let (seats, _) = set.newest(&hub).await.unwrap();
+        assert!(seats.keys(&task(7)).any(|k| k == &key));
+        assert_eq!(seats.running().cloned().collect::<Vec<_>>(), [task(8)]);
+        doc["turn"]["task"] = json!(task(9));
+        write(&hub, &key, doc.clone()).await;
+        let (seats, _) = set.newest(&hub).await.unwrap();
+        assert_eq!(seats.running().cloned().collect::<Vec<_>>(), [task(9)]);
+        doc["turn"] = Value::Null;
+        write(&hub, &key, doc).await;
+        assert_eq!(set.newest(&hub).await.unwrap().0.running().count(), 0);
     }
 
     #[tokio::test]
@@ -443,6 +658,27 @@ mod tests {
         let (seats, _) = set.newest(&hub).await.unwrap();
         let s = seats.snapshot(&[]);
         assert!(s.unread.is_empty() && s.faults.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_older_streams_high_fold_cannot_supply_labels() {
+        let hub = client("state");
+        let key = "doc.state.task.demo.1";
+        write(
+            &hub,
+            key,
+            json!({"repo":"demo","issue":1,"labels":["urgent"],
+            "folded":{"place":90}}),
+        )
+        .await;
+        let (tasks, _) = Set::<Tasks>::default().newest(&hub).await.unwrap();
+        let created = tasks.of(&task(1))[0].created;
+        let label = |time| At::of(8, Some(Origin::of(time)));
+        assert_eq!(
+            tasks.labels(&task(1), label(created)),
+            Some(vec![String::from("urgent")])
+        );
+        assert!(!tasks.caught_up(&task(1), label(created + chrono::Duration::seconds(1))));
     }
 
     #[tokio::test]

@@ -114,6 +114,7 @@ struct Ask {
     land: Option<(u64, String)>,
     /// The change whose reviewer is asked again: its PR and head.
     review: Option<(u64, String)>,
+    writer_aside: Option<String>,
     /// The task is to end.
     closes: bool,
     /// The bridge of the worker's host does not answer.
@@ -125,8 +126,13 @@ fn read(req: &Message) -> Result<Ask, String> {
     if req.env.sender != "operator" {
         return Err("only the operator takes a step".into());
     }
-    if req.env.v != 2 || !crate::schema::accepts("override.coordinator.v2", b) {
-        return Err("not an override.coordinator.v2".into());
+    // v3 has the ways of v2 as they were, and those of a standing role (place.rs).
+    let contract = match req.env.v {
+        3 => "override.coordinator.v3",
+        _ => "override.coordinator.v2",
+    };
+    if !(2..=3).contains(&req.env.v) || !crate::schema::accepts(contract, b) {
+        return Err(format!("not an {contract}"));
     }
     if b["way"] != "step" {
         return Err(format!("the way {} is not served yet", b["way"]));
@@ -162,6 +168,19 @@ fn read(req: &Message) -> Result<Ask, String> {
         }
         _ => (None, None),
     };
+    let writer_aside = match value.get("set_aside") {
+        Some(v) if step == "review" => Some(
+            v.as_str()
+                .filter(|s| hgl_ai_kit::hub::is_head(s))
+                .ok_or("set-aside commit must be a full commit")?
+                .to_owned(),
+        ),
+        Some(_) => return Err("a writer line can only be set aside for review".into()),
+        None => None,
+    };
+    if writer_aside.is_some() && b["reason"].as_str().is_none_or(|s| s.trim().is_empty()) {
+        return Err("setting aside a writer line needs a reason".into());
+    }
     let over = value["over"] == true;
     if over && value.get("account").is_none() {
         return Err("--over needs --account: one on a host whose bridge answers".into());
@@ -174,6 +193,7 @@ fn read(req: &Message) -> Result<Ask, String> {
         reason: text(&b["reason"]).unwrap_or_default(),
         land,
         review,
+        writer_aside,
         closes: step == "closed",
         over,
     })
@@ -187,7 +207,9 @@ fn asked_by(request: &str, ask: &Ask, max_bytes: usize) -> AskedBy {
         seat: None,
         supersedes: None,
         conflict: None,
+        failed: None,
         over: ask.over,
+        keeps: None,
     }
 }
 
@@ -290,6 +312,11 @@ pub(super) async fn at_rest(
     if let Some(id) = row.open_note(hub, &doc).await? {
         return Ok(Err(format!("its worker's last note is not over: {id}")));
     }
+    no_turn(hub, worker, over).await
+}
+
+/// The same, whatever note waits.
+async fn no_turn(hub: &dyn Hub, worker: &Worker, over: bool) -> Result<Result<Value, String>> {
     let doc = closing::worker_doc(hub, worker).await?;
     let doc = doc.context("the worker's document moved")?;
     if doc["cleared"] == true || doc.get("ended").is_some() {
@@ -331,26 +358,27 @@ impl Handling<'_> {
             return WayOutcome::Refused(why);
         }
         let tuning = self.tuning.get();
-        let mut last = String::new();
+        let mut last = None;
         // Kept here too, for when the row that names it cannot be saved.
         let mut voided = None;
         for _ in 0..tuning.step_tries {
             self.reading.end();
             match Box::pin(self.try_step(hub, &req.env.id, &ask, &mut voided)).await {
                 Ok(answer) => return answer,
-                Err(e) => last = e.to_string(),
+                Err(e) => last = Some(e),
             }
         }
+        let last = last.unwrap_or_else(|| anyhow::anyhow!("no try"));
         if ask.land.is_some() || ask.closes {
             return WayOutcome::Refused(format!(
                 "no outcome after {} tries: {}",
                 tuning.step_tries,
-                single_line(&last, tuning.escalation_bytes),
+                single_line(&last.to_string(), tuning.escalation_bytes),
             ));
         }
         // Even the last try can save a refusal and then fail to publish
         // its wake. Read without taking up the timer's work.
-        if let Ok(row) = Box::pin(Row::newest(hub, &ask.task)).await
+        if let Ok(row) = Row::newest(hub, &ask.task).await
             && let Some(why) = row.refused_binds.get(&req.env.id)
         {
             return WayOutcome::Refused(why.clone());
@@ -421,10 +449,18 @@ impl Handling<'_> {
     }
 
     /// What is said of a step whose outcome is not known after its tries.
-    pub(super) async fn no_outcome(&self, hub: &dyn Hub, task: &Task, mut last: String) -> String {
+    pub(super) async fn no_outcome(
+        &self,
+        hub: &dyn Hub,
+        task: &Task,
+        error: anyhow::Error,
+    ) -> String {
         let tuning = self.tuning.get();
         // For the health check alone: the entry is there since before the bind.
-        if let Err(e) = again::silent(&STEP, hub, task).await {
+        let mut last = error.to_string();
+        let reason =
+            (!error.is::<Unanswered>()).then(|| single_line(&last, tuning.step_reason_bytes));
+        if let Err(e) = again::step_error(hub, task, reason).await {
             last = format!("{last}; {e}");
         }
         let Task { repo, issue } = task;
@@ -494,7 +530,7 @@ impl Handling<'_> {
         if j.row.routing.unwanted(request, now.as_ref()) {
             j.save(hub, rev).await?;
             return refused(
-                "its review or its sign-off no longer holds at this head, or an answer to its \
+                "a required join proof no longer holds at this head, or an answer to its \
                  review stands in the way: see hgl-ai coordinator why"
                     .into(),
             );
@@ -523,6 +559,11 @@ impl Handling<'_> {
             Some(rev) if open => match self.resume(hub, &mut j, rev, Some(trigger)).await {
                 Ok((_, rev)) => {
                     self.park(hub, &mut j, rev).await?;
+                }
+                Err(e) if !e.is::<Unanswered>() => {
+                    let reason = single_line(&e.to_string(), tuning.step_reason_bytes);
+                    return again::failed_step(hub, task, rev, trigger, self.step_due(hub), reason)
+                        .await;
                 }
                 Err(_) => {
                     let later = Later::Unanswered(self.step_due(hub));
@@ -647,6 +688,9 @@ impl Handling<'_> {
             return refused(landed.what());
         }
         let tasks = self.reading.slots(hub, &mut s).await?;
+        if let Some(labels) = tasks.labels(task, j.row.labelled()) {
+            s.labels.insert(task.clone(), labels);
+        }
         let docs = tasks.of(task);
         let Some(state) = docs.first().map(|doc| &doc.value) else {
             return refused("state has no such task".into());
@@ -657,6 +701,9 @@ impl Handling<'_> {
         let mut asked = asked_by(request, ask, tuning.step_reason_bytes);
         if let Some((pr, head)) = &ask.review {
             let change = (*pr, head.as_str());
+            if let Some(commit) = &ask.writer_aside {
+                return Box::pin(self.set_aside_writers(hub, j, rev, change, commit, asked)).await;
+            }
             let waits = crate::question::aside(&j.row.asks_owner(hub, &self.reading).await?);
             if Self::first_review(&j.row, request, waits.is_some()) {
                 if let Some(waits) = &waits {
@@ -665,7 +712,7 @@ impl Handling<'_> {
                 let asked = (asked, waits.into_iter().collect());
                 return Box::pin(self.review_past(hub, j, rev, change, asked)).await;
             }
-            let order = Box::pin(self.again(hub, &j.row, &s, change, asked.clone())).await?;
+            let order = Box::pin(self.again(hub, &mut j.row, &s, change, asked.clone())).await?;
             let order = match order {
                 Ok(order) => order,
                 Err(why) => return refused(why),
@@ -682,6 +729,7 @@ impl Handling<'_> {
         let main = routing::newest_main(hub, &task.repo).await?;
         let main = main.as_ref().map(|(at, main)| (*at, main.as_str()));
         asked.conflict = j.row.conflicted(main).map(Box::new);
+        asked.failed = j.row.failed_lead();
         let worker = task.worker("impl");
         if s.pending.contains_key(&worker) {
             return refused("a bind of its worker is still open".into());
@@ -695,8 +743,23 @@ impl Handling<'_> {
         }
         let history = history.filter(|h| !h.cleared);
         let bound = history.is_some_and(|h| h.current.is_some());
+        let mut unsent = None;
         if bound {
-            let doc = match at_rest(hub, &j.row, &worker, ask.over).await? {
+            let found = if ask.account.is_some() {
+                // What waits for the worker goes with it, and is the turn that the
+                // step gives. As in `at_rest`, it is read before the turn.
+                let doc = closing::worker_doc(hub, &worker).await?;
+                let doc = doc.context("the worker's document moved")?;
+                asked.keeps = j.row.waiting_note(hub, &doc, tuning.history_reads).await?;
+                no_turn(hub, &worker, ask.over).await?
+            } else {
+                at_rest(hub, &j.row, &worker, ask.over).await?
+            };
+            if asked.keeps.is_some() {
+                // These are for a note of the step's own. The decision has the first.
+                (unsent, asked.failed) = (asked.conflict.take(), None);
+            }
+            let doc = match found {
                 Ok(doc) => doc,
                 Err(why) => return refused(why),
             };
@@ -737,17 +800,8 @@ impl Handling<'_> {
                     set_aside.push("start_labels has none of its labels alone".into());
                 }
             }
-            s.tasks.insert(task.clone(), j.row.work.clone());
-            self.reading.restore(hub, task, &mut s).await?;
-            let usage = self.reading.usage(hub).await?;
-            let signed_out = allowance::signed_out(hub).await?;
-            let pool = Pool {
-                rules: &rules,
-                snapshot: &s,
-                usage: &usage,
-                signed_out: &signed_out,
-                now: hub.clock().now(),
-            };
+            let accounts = self.accounts(hub, rules, &j.row, &mut s).await?;
+            let pool = accounts.pool(&s);
             let named = Named {
                 account: ask.account.as_deref(),
                 model: ask.model.as_deref(),
@@ -764,19 +818,34 @@ impl Handling<'_> {
             if !set_aside.is_empty() {
                 pick.reason += &format!("; set aside: {}", set_aside.join("; "));
             }
+            if let Some(note) = &asked.keeps {
+                pick.reason += &format!("; {note} waits, and goes with the worker");
+            }
+            if let Some(c) = &unsent {
+                pick.reason += &format!(
+                    "; not sent back: the merge conflict of {} with {}",
+                    c.head, c.base
+                );
+            }
             pick.reason += &format!("; the operator: {}", asked.reason);
             j.reserve(&worker, &pick.binding)?;
             j.row.pending = Some(Step {
                 trigger: 0,
+                trigger_in: None,
+                mark: None,
                 completed: None,
+                completed_in: None,
                 incomplete_labels: false,
                 replay: None,
+                delivered_in: None,
                 scope: None,
                 asked: Some(asked.clone()),
                 resent: None,
+                moved: None,
                 worker,
                 class,
                 choice: Ok(pick),
+                offer_revision: None,
             });
         }
         let step = Stepped {
@@ -787,6 +856,53 @@ impl Handling<'_> {
             done: false,
         };
         Box::pin(self.take_up(hub, j, rev, step)).await
+    }
+
+    async fn set_aside_writers(
+        &self,
+        hub: &dyn Hub,
+        mut j: Journal,
+        rev: Revision,
+        (pr, head): (u64, &str),
+        commit: &str,
+        asked: AskedBy,
+    ) -> Result<Result<Vec<String>, String>> {
+        let task = j.row.task.clone();
+        let review = &mut j.row.review;
+        let already_saved = review
+            .writer_aside
+            .as_ref()
+            .is_some_and(|aside| aside.asked.request == asked.request);
+        if !already_saved {
+            let Some(now) = review.visit() else {
+                return Ok(Err(
+                    "the task has no open pull request with a known head".into()
+                ));
+            };
+            if (now.pr, now.head.as_str()) != (pr, head) || review.awaits_push() {
+                return Ok(Err("the pull request or head is no longer current".into()));
+            }
+            let rules = rules(hub).await?;
+            if review.writers.chain(&task, head, &rules).is_ok() {
+                return Ok(Err("no detached writer line to set aside".into()));
+            }
+            if let Err(why) = review.writers.chain_with(&task, head, &rules, Some(commit)) {
+                return Ok(Err(why));
+            }
+            review.writer_aside = Some(crate::review::WriterAside {
+                pr,
+                head: head.into(),
+                commit: commit.into(),
+                asked,
+                published: false,
+            });
+            let trigger = hub.events_tail().await?.seq;
+            review.refresh(&task, trigger, None, &rules, &self.landing);
+            j.save(hub, Some(rev)).await?;
+        }
+        let trigger = hub.events_tail().await?.seq;
+        Box::pin(self.route(hub, &task, trigger)).await?;
+        Ok(Ok(vec![format!("detached writer line at {commit}")]))
     }
 
     /// `--over`, where a bind of the worker is open on a host whose bridge does
@@ -842,14 +958,14 @@ impl Handling<'_> {
             binding.number, binding.host
         );
         *voided = Some(what.clone());
-        let (asked, resent) = (step.asked.is_some(), step.resent.is_some());
-        let incomplete = step.incomplete_labels && !resent;
+        let (asked, in_place) = (step.asked.is_some(), step.in_place());
+        let incomplete = step.incomplete_labels && !in_place;
         j.reservations
             .retain(|(w, b)| *w != worker || *b != binding);
         if incomplete {
             j.row.work.class = None;
         }
-        if !asked && !resent {
+        if !asked && !in_place {
             // If this step is refused, the task waits on for a place.
             j.row.wants_room = true;
         }

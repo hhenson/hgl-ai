@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command's name."
+    },
+    "env": {
+      "$ref": "./cmd.seat.run.v1.schema.json#/properties/env"
+    },
+    "lines": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "line": {
+            "enum": [
+              "agent",
+              "started",
+              "usage",
+              "limit",
+              "event"
+            ]
+          },
+          "pid": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 2147483647,
+            "description": "Added (hgl-ai#5886), `agent` only: OS PID (> 1, <= i32::MAX) of the spawned vendor CLI process, so roles (outside cap's sandbox) can anchor live ancestry strictly below the agent."
+          },
+          "start": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615,
+            "description": "Added (hgl-ai#5886), `agent` only, optional: OS process start token (`Process::start_token()`) when readable by the adaptor. Roles verifies the live PID and identity against the active launch even when a token is supplied. If absent, roles may capture a token outside cap only with launch-bound evidence proving the PID still belongs to the agent spawned for this turn. A lookup of the reported PID alone is insufficient. If the identity cannot be established, roles marks no process killable and refuses kill-child without signalling."
+          },
+          "session_id": {
+            "$ref": "./cmd.seat.run.v1.schema.json#/properties/lines/items/properties/session_id"
+          },
+          "result_ok": {
+            "$ref": "./cmd.seat.run.v1.schema.json#/properties/lines/items/properties/result_ok"
+          },
+          "quota": {
+            "$ref": "./cmd.seat.run.v1.schema.json#/properties/lines/items/properties/quota"
+          },
+          "rate_limit": {
+            "$ref": "./cmd.seat.run.v1.schema.json#/properties/lines/items/properties/rate_limit"
+          },
+          "network": {
+            "$ref": "./cmd.seat.run.v1.schema.json#/properties/lines/items/properties/network"
+          },
+          "activity": {
+            "$ref": "./cmd.seat.run.v1.schema.json#/properties/lines/items/properties/activity"
+          },
+          "error": {
+            "$ref": "./cmd.seat.run.v1.schema.json#/properties/lines/items/properties/error"
+          },
+          "input_tokens": {
+            "$ref": "./cmd.seat.run.v1.schema.json#/properties/lines/items/properties/input_tokens"
+          },
+          "output_tokens": {
+            "$ref": "./cmd.seat.run.v1.schema.json#/properties/lines/items/properties/output_tokens"
+          },
+          "refused": {
+            "$ref": "./cmd.seat.run.v1.schema.json#/properties/lines/items/properties/refused"
+          },
+          "resets": {
+            "$ref": "./cmd.seat.run.v1.schema.json#/properties/lines/items/properties/resets"
+          }
+        },
+        "required": [
+          "line"
+        ],
+        "description": "One line on stdout before the result, one JSON object. The fields are v2 Parsed's (crates/seats/src/adapter.rs), under their names; `refused` and `resets` are added. Left out of Parsed: none. Added (hgl-ai#5886): `pid` and `start`. `started`, `usage`, `limit` and `event` each signal a live agent event and reset the turn's silent-turn observer; `agent` records the spawned vendor CLI process so roles can inspect and verify descendants strictly below it, and does not count as model output.",
+        "oneOf": [
+          {
+            "properties": {
+              "line": {
+                "const": "agent"
+              }
+            },
+            "required": [
+              "pid"
+            ],
+            "description": "Emitted when the vendor CLI process spawns, before model output."
+          },
+          {
+            "properties": {
+              "pid": {
+                "enum": []
+              },
+              "start": {
+                "enum": []
+              }
+            },
+            "oneOf": [
+              {
+                "$ref": "./cmd.seat.run.v1.schema.json#/properties/lines/items/oneOf/0"
+              },
+              {
+                "$ref": "./cmd.seat.run.v1.schema.json#/properties/lines/items/oneOf/1"
+              },
+              {
+                "$ref": "./cmd.seat.run.v1.schema.json#/properties/lines/items/oneOf/2"
+              },
+              {
+                "properties": {
+                  "line": {
+                    "const": "event"
+                  }
+                },
+                "description": "Added (hgl-ai#5886): an agent event observed on the vendor CLI stream (tool call, message, progress) that emits no `started`, `usage` or `limit` line, so roles can detect silence accurately in any v3 role."
+              }
+            ]
+          }
+        ]
+      },
+      "description": "The lines before the result, one JSON object each, in order."
+    },
+    "result": {
+      "$ref": "./cmd.seat.run.v1.schema.json#/properties/result"
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    },
+    "binding": {
+      "$ref": "./cmd.seat.run.v1.schema.json#/properties/binding"
+    }
+  },
+  "required": [
+    "args",
+    "env",
+    "exit",
+    "lines",
+    "result"
+  ],
+  "description": "cmd.seat.run: `<adaptor> run --account NAME --serves NAME --binding FILE --cwd DIR --model MODEL [--effort E] [--resume SESSION] [--writable DIR]... [--capture] < PROMPT`, in the environment `env`: one vendor run (v2 TurnInput, crates/seats/src/adapter.rs). Lines out: started, usage, limit, agent, event, and last, once, the result with its session. A spent allowance (quota), a refusal (`refused`) and a crash (ended exited non-zero) are told apart. Exit 0 exactly where v2's success holds (result_ok true and ended exited 0), else 1; the schema ties the exit to the result. Every run writes its result, also one that cannot start. Added (#2445): `--account`, the login it runs under, whose directory the adaptor places by the account's name (no contract holds a path); `--serves`, the written name of the worker or topic that the session serves, or the name of a control seat without a topic (`triage`), for its name only, `<model>-[impl-hgl-ai#2734]`, no account in it, and read by no reader as a seat; `--binding FILE`, the binding whose own directory keeps this copy of the session, by the seat's parts and the number, as `where` and `forget` name it (`binding`), so the three agree on one directory; `--serves` is the session's name only. The account and the model come with each run, so one adaptor on a host serves every seat of its vendor. Where the runtime can fork a session that already holds the base layers, a new topic may start from such a fork. Level: the model's (the session that it continues or begins, and returns). v2 (hgl-ai#5886) adds `agent` (the spawned vendor CLI PID and optional start token, anchoring live descendant verification strictly below the agent) and `event` (live agent activity on the vendor CLI stream so roles can detect silence in any v3 role) to the closed `lines[].line` enum. cmd.seat.run.v1 stays while a unit.toml or schema names it.",
+  "oneOf": [
+    {
+      "$ref": "./cmd.seat.run.v1.schema.json#/oneOf/0"
+    },
+    {
+      "$ref": "./cmd.seat.run.v1.schema.json#/oneOf/1"
+    }
+  ]
+}

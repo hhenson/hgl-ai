@@ -1,0 +1,70 @@
+{
+  "v": 3,
+  "receiver": "454349e422f05297191ead13e21d3db5",
+  "nonce": "waived-train-1",
+  "land": {
+    "by": "waiver",
+    "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "tip": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "tree": "ffffffffffffffffffffffffffffffffffffffff",
+    "members": [
+      {
+        "pr": 12,
+        "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "visit": "1111111111111111111111111111111111111111111111111111111111111111",
+        "merge": "cccccccccccccccccccccccccccccccccccccccc",
+        "issues": [
+          7
+        ],
+        "facts": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      {
+        "pr": 14,
+        "head": "dddddddddddddddddddddddddddddddddddddddd",
+        "visit": "3333333333333333333333333333333333333333333333333333333333333333",
+        "merge": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "issues": [],
+        "facts": "4444444444444444444444444444444444444444444444444444444444444444"
+      }
+    ],
+    "evidence": {
+      "settings": "5555555555555555555555555555555555555555555555555555555555555555",
+      "hub": []
+    },
+    "waiver": {
+      "request": "ov-20261227-001",
+      "by": "operator",
+      "reason": "the linux builder is away; build 20261227-050000-ab12cd ran by hand on this tree, and its record cannot be read",
+      "plan": {
+        "settings": "5555555555555555555555555555555555555555555555555555555555555555",
+        "targets": [
+          {
+            "unit": "repository",
+            "platforms": [
+              "linux-x86_64",
+              "macos-arm64"
+            ],
+            "full": false
+          }
+        ]
+      },
+      "gate": [
+        {
+          "unit": "repository",
+          "platform": "linux-x86_64",
+          "lacks": "build"
+        },
+        {
+          "unit": "repository",
+          "platform": "macos-arm64",
+          "lacks": "tests",
+          "build": "20261222-120000-ab0001"
+        }
+      ],
+      "decision": {
+        "document": "doc.lander.waiver.demo.ov-20261227-001.1",
+        "sha256": "177f4798a7a8f8065eacf8954cbde9a5d987e3cd46ba4b6b3998134b0bdca619"
+      }
+    }
+  }
+}

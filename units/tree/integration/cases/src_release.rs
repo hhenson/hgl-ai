@@ -81,7 +81,7 @@ mod integration {
             assert_eq!(freed.unwrap()["freed"], true);
         }
         fn record(&self, name: &str) -> PathBuf {
-            self.root.join("work/.tasks/demo#12/released").join(name)
+            self.root.join("work/.tasks/demo-12/released").join(name)
         }
         fn read(&self, name: &str) -> Value {
             serde_json::from_slice(&std::fs::read(self.record(name)).unwrap()).unwrap()
@@ -188,7 +188,7 @@ mod integration {
 
         // The same of a claim that cannot be read, whose new directory is still empty.
         std::fs::write(tree.join("user.json"), "{").unwrap();
-        let empty = f.root.join("work/salvage/user-demo#12-x");
+        let empty = f.root.join("work/salvage/user-demo-12-x");
         std::fs::create_dir_all(&empty).unwrap();
         f.pend(&of_file(&empty.join("user.json")));
         let done = f.release(KEY, UNREADABLE).unwrap();
@@ -219,9 +219,9 @@ mod integration {
         let other = f.root.join("other");
         std::fs::create_dir(&other).unwrap();
         let salvage = f.root.join("work/salvage");
-        let foreign = salvage.join("user-demo#13-x");
+        let foreign = salvage.join("user-demo-13-x");
         std::fs::create_dir_all(&foreign).unwrap();
-        let earlier = salvage.join("user-demo#12-y");
+        let earlier = salvage.join("user-demo-12-y");
         std::fs::create_dir(&earlier).unwrap();
         std::fs::write(earlier.join("user.json"), "{").unwrap();
         let without = |name: &str| {
@@ -246,7 +246,7 @@ mod integration {
             of_user("host-a=demo", LOST, turn(LOST)),
             of_file(&other.join("user.json")),
             of_file(&foreign.join("user.json")),
-            of_file(&salvage.join("user-demo#12-x/../../../other/user.json")),
+            of_file(&salvage.join("user-demo-12-x/../../../other/user.json")),
             // One that an earlier release kept.
             of_file(&earlier.join("user.json")),
         ] {
@@ -273,7 +273,7 @@ mod integration {
         let f = Fixture::new();
         let tree = f.make(LOST);
         std::fs::remove_file(tree.join("user.json")).unwrap();
-        let lost = f.root.join("work/salvage/user-demo#12-x/user.json");
+        let lost = f.root.join("work/salvage/user-demo-12-x/user.json");
         f.pend(&of_file(&lost));
         let (why, told) = code(f.release(KEY, UNREADABLE));
         assert!(why == "not-held" && !told.contains("released"), "{told}");
@@ -304,12 +304,12 @@ mod integration {
         let f = Fixture::new();
         let user = f.make(LOST).join("user.json");
         let outside = f.root.join("outside");
-        let empty = outside.join("user-demo#12-x");
+        let empty = outside.join("user-demo-12-x");
         std::fs::create_dir_all(&empty).unwrap();
         let salvage = f.root.join("work/salvage");
         assert!(!salvage.exists());
         std::os::unix::fs::symlink(&outside, &salvage).unwrap();
-        f.pend(&of_file(&salvage.join("user-demo#12-x/user.json")));
+        f.pend(&of_file(&salvage.join("user-demo-12-x/user.json")));
         let freed = f.trees.free(&json!({"key":KEY,"user":turn(LOST)}));
         assert_eq!(code(freed).0, "user-unknown");
         assert!(empty.is_dir() && user.is_file());
@@ -331,9 +331,18 @@ mod integration {
             .run(&f.seed, ["push", "--quiet", "origin", "main"])
             .unwrap();
         let tree = f.make(LOST);
+        // The gate gets the build output with the builder's record of it.
+        let seeded = [("build/out", "warm"), ("tmp/build-generation", "roots")];
+        for (name, text) in seeded {
+            std::fs::write(tree.join(name), text).unwrap();
+        }
         let ask = json!({"task":{"repo":"demo","issue":12},"purpose":"gate","user":build(),
             "merge":{"head":head,"base":base}});
-        f.trees.take(&ask, true).unwrap();
+        let made = f.trees.take(&ask, true).unwrap();
+        let copy = Path::new(made["dir"].as_str().unwrap());
+        for (name, text) in seeded {
+            assert_eq!(std::fs::read_to_string(copy.join(name)).unwrap(), text);
+        }
         let gate = format!("{KEY}=gate");
         assert_eq!(f.release(&gate, ID).unwrap()["user"], build());
         assert_eq!(code(f.release(&gate, ID)).0, "not-held");

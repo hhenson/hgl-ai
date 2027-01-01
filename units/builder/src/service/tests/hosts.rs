@@ -4,13 +4,21 @@ use crate::{build::Platform, exec::local::Local};
 use hgl_ai_kit::{Answer, Running, clock::ScriptedClock};
 use std::{fs, path::Path};
 
+mod absent;
 mod admission;
 mod away;
+mod claims;
 mod election;
 pub(super) use crate::examples;
 mod gone;
+mod listing;
+mod newer;
 mod placement;
+mod reads;
+mod ready_placement;
+mod ready_rebuild;
 mod repository;
+mod windows;
 
 const RECIPE: &str = "repo='demo'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\n";
 const LINUX: &str = "host-a";
@@ -75,13 +83,15 @@ impl Site {
     }
 
     async fn serve(&self) -> Running {
+        let late = standby::Late::new(true);
+        late.begin(Builder::new(
+            Contracts::built().unwrap(),
+            self.worker.clone(),
+        ));
         Builder::service(self.h.clone())
             .boot(self.h.clock().now(), Some("Display-Name"))
             .started(self.h.clock().now())
-            .start(Builder::new(
-                Contracts::built().unwrap(),
-                self.worker.clone(),
-            ))
+            .start(late)
             .await
             .unwrap()
     }
@@ -178,10 +188,34 @@ async fn mac_seat_asks_linux_once_even_if_passer_stops_before_ack() {
     linux.worker.drained().await;
 }
 
+/// Ask at once for a range of the log and of the piece that [`log_fixture`] made with
+/// `abcdef`, and check both answers.
+async fn reads_log_and_piece(op: &dyn Hub, host: Option<&str>) {
+    let until = op.clock().now() + chrono::Duration::seconds(30);
+    let read = |kind: &str, step: &str| {
+        let draft = Draft::new(kind, json!({"id":FIRST,"step":step,"bytes":"0-3"}));
+        let draft = match host {
+            Some(host) => draft.host(host),
+            None => draft,
+        };
+        op.request(draft, until)
+    };
+    let (log, piece) = tokio::join!(
+        read("req.builder.log", "check"),
+        read("req.builder.artifact", "artifacts/check/report")
+    );
+    for (answer, want) in [(log, b"abc"), (piece, b"rep")] {
+        let answer = reply(answer);
+        assert_eq!(answer.env.sender, "builder.host-a");
+        assert_eq!(answer.body["state"], "done", "{}", answer.body);
+        let data = answer.body["value"]["data"].as_str().unwrap();
+        assert_eq!(STANDARD.decode(data).unwrap(), want);
+    }
+}
+
 /// hgl-ai#4858: also where another host passes the read on.
 #[tokio::test(start_paused = true)]
 async fn a_piece_and_a_log_range_leave_no_document_and_a_run_keeps_its_claim() {
-    const PIECE: &str = "artifacts/check/report";
     let (memory, _) = fleet();
     let linux = Site::new(&memory, LINUX).await;
     let mac = Site::new(&memory, MAC).await;
@@ -195,23 +229,6 @@ async fn a_piece_and_a_log_range_leave_no_document_and_a_run_keeps_its_claim() {
             .collect()
     };
     let op = memory.connect("operator");
-    let until = op.clock().now() + chrono::Duration::seconds(30);
-    let read = |kind: &str, step: &str, host: Option<&str>| {
-        let body = json!({"id":FIRST,"step":step,"bytes":"0-3"});
-        let draft = Draft::new(kind, body);
-        let draft = match host {
-            Some(host) => draft.host(host),
-            None => draft,
-        };
-        op.request(draft, until)
-    };
-    let data = |answer| {
-        let answer = reply(answer);
-        assert_eq!(answer.env.sender, "builder.host-a");
-        assert_eq!(answer.body["state"], "done", "{}", answer.body);
-        let data = answer.body["value"]["data"].as_str().unwrap();
-        STANDARD.decode(data).unwrap()
-    };
 
     // Only the other host serves at first, and passes both on.
     let mut passer = mac.serve().await;
@@ -220,23 +237,14 @@ async fn a_piece_and_a_log_range_leave_no_document_and_a_run_keeps_its_claim() {
         passer.stop().await.unwrap();
         linux.serve().await
     };
-    let (log, piece, service) = tokio::join!(
-        read("req.builder.log", "check", None),
-        read("req.builder.artifact", PIECE, None),
-        serve
-    );
-    assert_eq!(data(log), b"abc");
-    assert_eq!(data(piece), b"rep");
+    let ((), service) = tokio::join!(reads_log_and_piece(&op, None), serve);
     for host in [None, Some(LINUX)] {
-        assert_eq!(data(read("req.builder.log", "check", host).await), b"abc");
-        assert_eq!(
-            data(read("req.builder.artifact", PIECE, host).await),
-            b"rep"
-        );
+        reads_log_and_piece(&op, host).await;
     }
     assert!(kept().is_empty(), "{:?}", kept());
 
     let bridge = memory.connect("bridge.host-b");
+    let until = bridge.clock().now() + chrono::Duration::seconds(30);
     reply(bridge.request(ready(SECOND).host(LINUX), until).await);
     assert_eq!(
         kept(),
@@ -300,6 +308,7 @@ async fn pinned_copy_reaches_only_its_own_host() {
     let until = bridge.clock().now() + chrono::Duration::seconds(30);
     let mut draft = ready(FIRST);
     draft.body["purpose"] = "iterate".into();
+    draft.body["steps"] = json!(["lint"]);
     draft.body["tree"] = "host-b=demo=12=debug".into();
     for field in ["platform", "arch"] {
         draft.body.as_object_mut().unwrap().remove(field);
@@ -410,6 +419,7 @@ async fn reads_and_retry_follow_saved_work_even_through_reuse() {
     let h = linux.h.as_ref();
     log_fixture(&linux.worker.lane.cfg.root, h, b"output").await;
     let mut reuse = record(SECOND, "pass");
+    reuse["purpose"] = "iterate".into();
     reuse["host"] = MAC.into();
     reuse["reused"] = json!({"from":FIRST,"host":LINUX,"how":"pass"});
     h.doc_create(&key(SECOND), reuse).await.unwrap();
@@ -452,6 +462,7 @@ async fn reads_and_retry_follow_saved_work_even_through_reuse() {
                 .decode(answer.body["value"]["data"].as_str().unwrap())
                 .unwrap();
             assert_eq!(bytes, if *kind == "log" { b"output" } else { b"report" });
+            assert!(answer.body["value"].get("purpose").is_none());
             assert_eq!(records(h).await.unwrap().len(), 3);
         }
         service.stop().await.unwrap();
@@ -680,7 +691,7 @@ async fn without_and_again_check_only_the_remaining_sdk_needs() {
     h.doc_create(&key(FIRST), old.clone()).await.unwrap();
     assert!(
         site.worker
-            .validate_local(h, &old["asked"], None)
+            .validate_local(h, &old["asked"], None, None)
             .await
             .is_err()
     );

@@ -328,6 +328,13 @@ const build = (id, more = {}) => ({
   status: "running", started_at: at, steps: [], ...more,
 });
 
+test("iterate builds and their runs say TEST", () => {
+  for (const name of ["doc.builder.build.b-1", "doc.tester.run.r-1"]) {
+    const [row] = model.runs({ [name]: build("one", { purpose: "iterate" }) }, STATUS);
+    assert.equal(row.why, "TEST");
+  }
+});
+
 test("a build says what runs, how far it is and what the change does not need", () => {
   const fields = [{ name: "steps", value: 2, total: 75 }, { name: "step", value: "lint" }, { name: "usual_s", value: 840 }];
   const all = {
@@ -370,6 +377,38 @@ test("a test run's count is of the steps that it runs", () => {
   // Before the first row it is not known what is left out.
   assert.equal(done([]), "");
   assert.equal(done([night], 1), "");
+});
+
+test("first tests that failed are counted by repository, platform and time", () => {
+  const first = (repo, at, failed, platform = "linux-x86_64") => ({ repo, platform, at, failed });
+  const rows = model.firstTests([
+    first("demo", "20261223T110000Z", true),
+    first("demo", "20261222T120001Z", false, "macos-aarch64"),
+    first("demo", "20261222T130000Z", false),
+    // To the second a day ago: of the days before.
+    first("demo", "20261222T120000Z", true),
+    first("demo", "20261215T120001Z", false),
+    // Older than both.
+    first("demo", "20261215T120000Z", true),
+    first("older", "20261201T120000Z", true),
+    first("core", "20261220T120000Z", false),
+    // Now, and by a clock that is ahead.
+    first("core", "20261223T120000Z", true),
+    first("core", "20261223T120001Z", true),
+    first("ahead", "20261223T120001Z", true),
+    // Its record states no end.
+    first("core", null, true),
+  ], NOW);
+  assert.deepEqual(rows.map((r) => r.undated), [1, 0]);
+  assert.deepEqual(rows.map((r) => [r.repo, r.day, r.before]), [
+    ["core", { failed: 1, ended: 1, share: "100%" }, { failed: 0, ended: 1, share: "0%" }],
+    ["demo", { failed: 1, ended: 3, share: "33%" }, { failed: 1, ended: 2, share: "50%" }],
+  ]);
+  assert.deepEqual(rows[1].platforms.map((p) => [p.platform, p.day.share, p.day.ended, p.before.ended]), [
+    ["linux-x86_64", "50%", 2, 2],
+    ["macos-aarch64", "0%", 1, 0],
+  ]);
+  assert.deepEqual(model.firstTests(null, NOW), []);
 });
 
 test("a service is shown as it was last stated, those that need a look first", () => {
@@ -415,6 +454,19 @@ test("a service runs, or is silent, by its own sign of life", () => {
     "bridge host-a: Runs ", "state host-a: Runs ", "tester host-a: Installed ", "usage host-a: Not installed ",
   ]);
   assert.deepEqual([rows[2].version, rows[2].started], ["3.0.1", "20261223T100000Z"]);
+});
+
+test("a service and a machine are silent after as many beats as their own record states", () => {
+  const silent = (at, more) => {
+    const beat = { host: "host-a", at, every_s: 60, ...more };
+    const docs = { "doc.usage.alive.host-a": { ...beat, unit: "usage", version: "3.0.1", id: "usage-1", started_at: at }, "doc.bridge.load.host-a": beat };
+    return [model.services(docs, NOW)[0].silent !== null, model.machines(docs, NOW)[0].silent];
+  };
+  // 180 s ago, and 181 s.
+  const [three, over] = ["20261223T115700Z", "20261223T115659Z"];
+  assert.deepEqual([silent(three), silent(over)], [[false, false], [true, true]]);
+  assert.deepEqual([silent(three, { silent_after: 2 }), silent(over, { silent_after: 5 })], [[true, true], [false, false]]);
+  assert.deepEqual([silent("20261223T115500Z", { silent_after: 5 }), silent("20261223T115459Z", { silent_after: 5 })], [[false, false], [true, true]]);
 });
 
 test("an account has its windows, each with its reset and its forecast", () => {
@@ -782,6 +834,60 @@ test("each account has its work eligibility and refusal cause from doc.coordinat
   assert.deepEqual([short.Second.login, short.Second.work.name, short.Second.work.cause], ["codex-b", "codex-b", "hold"]);
   assert.deepEqual([short["agy-a"].work.until, short["agy-a"].work.says], ["20261223T180000Z", "Spent"]);
   assert.deepEqual([short["kimi-a"].main, short["kimi-a"].read, short["kimi-a"].workers, short["kimi-a"].work.cause], [null, null, 0, "unread"]);
+});
+
+test("both coordinator logins show the shared vendor windows regardless of the writer", () => {
+  const usage = "claude.aaaaaaaaaaaa";
+  const key = `doc.usage.account.${usage}`;
+  const resets = "20261225T060000Z";
+  const spent = "20261224T000000Z";
+  const reading = {
+    runtime: "claude", account: "aaaaaaaaaaaa", label: "Shared", observed_at: "20261223T115900Z",
+    buckets: [{ scope: "all", window: "week", used_pct: 75, resets_at: resets }],
+    forecast: [{ scope: "all", window: "week", spent_at: spent }],
+  };
+  const entry = (host, open, workers, stop) => ({
+    host, runtime: "claude", usage, open, workers, ...(open ? {} : { cause: "stop" }),
+    models: { opus: { open, workers, stops: [{ scope: "all", window: "week", stop_at_pct: stop }] } },
+  });
+  const docs = {
+    "doc.coordinator.accounts": { accounts: {
+      "login-a": entry("build-1", true, 1, 85),
+      "login-b": entry("build-2", false, 2, 70),
+      "login-c": { host: "build-3", runtime: "claude", usage: "claude.bbbbbbbbbbbb", open: true },
+    } },
+    "doc.usage.account.claude.bbbbbbbbbbbb": {
+      ...reading, account: "bbbbbbbbbbbb", label: "unrelated", login: "login-c", host: "build-3",
+      buckets: [{ scope: "all", window: "week", used_pct: 10 }], forecast: [],
+    },
+  };
+  let ids;
+  for (const [login, host] of [["login-a", "build-1"], ["login-b", "build-2"]]) {
+    docs[key] = { ...reading, login, host };
+    const rows = model.accounts(docs);
+    assert.deepEqual(rows.map((row) => row.name), ["login-a", "login-b", "unrelated"]);
+    const [a, b, other] = rows;
+    assert.equal(new Set(rows.map((row) => row.id)).size, rows.length);
+    const sharedIds = [a.id, b.id];
+    ids ??= sharedIds;
+    assert.deepEqual(sharedIds, ids);
+    const window = { name: "Week", used: 75, resets, spent };
+    for (const row of [a, b]) {
+      assert.deepEqual(row.windows, [window]);
+      assert.equal(row.work.name, row.name);
+    }
+    assert.deepEqual([a.host, a.work.open, a.work.models[0].stops], ["build-1", true, [{ name: "Week", stop: 85 }]]);
+    assert.deepEqual([b.host, b.work.cause, b.work.models[0].stops], ["build-2", "stop", [{ name: "Week", stop: 70 }]]);
+    assert.deepEqual([other.work.name, other.windows[0].used], ["login-c", 10]);
+    const short = model.allowances(docs, NOW).slice(0, 2);
+    assert.deepEqual(short.map((row) => [row.main.used, row.soon, row.workers]), [[75, spent, 1], [75, spent, 2]]);
+  }
+  docs[key].replaced_by = "bbbbbbbbbbbb";
+  const [a, b, other] = model.accounts(docs);
+  assert.deepEqual([a.id, b.id], ids);
+  assert.deepEqual([a.read, a.windows, a.work.open, b.read, b.windows, b.work.cause], [null, [], true, null, [], "stop"]);
+  assert.equal(other.windows[0].used, 10);
+  assert.deepEqual(model.allowances(docs, NOW).slice(0, 2).map((row) => row.main), [null, null]);
 });
 
 test("conflicting or unreferenced readings stay separate, past end times drop on Now, and unknown causes stay as stated", () => {
@@ -1212,10 +1318,13 @@ test("each row of what wakes the deputy is in words", () => {
   const { wakes, gather } = model.deputy(deputyWith({ wakes: { rows } }));
   assert.equal(gather, 5);
   assert.equal(model.deputy(deputyWith({ wakes: { rows, gather_minutes: 0 } })).gather, 0);
-  // Notifier takes a day at most.
-  const long = model.deputy(deputyWith({ wakes: { rows: [{ ...rows[2], minutes: 2880 }], gather_minutes: 2880 } }));
-  assert.equal(long.gather, 1440);
-  assert.match(long.wakes[0].does, /waits up to 1440 min/);
+  // Notifier takes at most what its record states, and a day where it states nothing.
+  const rules = deputyWith({ wakes: { rows: [{ ...rows[2], minutes: 4000 }], gather_minutes: 3000 } });
+  for (const [record, gather, waits] of [[undefined, 1440, 1440], [{ days: {} }, 1440, 1440], [{ days: {}, most_minutes: 60 }, 60, 60], [{ days: {}, most_minutes: 3600 }, 3000, 3600]]) {
+    const long = model.deputy({ ...rules, "doc.notifier.wakes": record });
+    assert.equal(long.gather, gather);
+    assert.ok(long.wakes[0].does.includes(`waits up to ${waits} min`), long.wakes[0].does);
+  }
   assert.deepEqual(wakes.map((w) => w.when), ["", 'kind is "x" or "y", and host is "h"', ""]);
   assert.match(wakes[0].does, /starts nothing/);
   assert.match(wakes[1].does, /Can send the deputy a note for a wake, at most 10 notes a day/);
@@ -1319,7 +1428,7 @@ test("an active task matches its usual step duration by unit, falling back to th
       task(5, { name: "WAITING", for: "review", since: "20261223T114500Z" }),
       // WAITING fallback: builder review usual is 15 min -> 20 min is late.
       task(6, { name: "WAITING", for: "review", since: "20261223T114000Z" }),
-      // Reported block uses raw state (WAITING, owner): 40 min > 30 min -> late.
+      // Even with an owner row, a reported block has no usual duration.
       task(7, { name: "WAITING", for: "owner", detail: "blocked", since: "20261223T112000Z" }),
       // Unit row with usual_s 0 is preserved (does not fall back); hour-old task is late, 0s is on time.
       task(8, { name: "BUILDING", since: "20261223T110000Z" }),
@@ -1347,7 +1456,7 @@ test("an active task matches its usual step duration by unit, falling back to th
     "demo#4": ["40 min", 2_400_000, true],
     "demo#5": ["20 min", 1_200_000, false],
     "demo#6": ["15 min", 900_000, true],
-    "demo#7": ["30 min", 1_800_000, true],
+    "demo#7": ["", null, false],
     "demo#8": ["less than a minute", 0, true],
     "demo#11": ["less than a minute", 0, false],
   });
@@ -1359,6 +1468,110 @@ test("an active task matches its usual step duration by unit, falling back to th
   assert.deepEqual([single.usual, single.usualMs, single.late], ["30 min", 1_800_000, true]);
   const withoutNow = model.task(all, "demo.1", STATUS);
   assert.deepEqual([withoutNow.usual, withoutNow.usualMs, withoutNow.late], ["30 min", 1_800_000, false]);
+});
+
+test("owner waits and blocked tasks without a turn show the reason instead of a usual duration", () => {
+  const detail = "Waiting for access to the review queue";
+  const all = {
+    ...docs(
+      task(1, stopped(detail)),
+      task(2, stopped("blocked")),
+      task(3, { name: "WAITING", for: "review", detail, since: "20261223T100000Z" }, { labels: ["blocked"] }),
+      task(4, { name: "CODING", since: "20261223T100000Z" }, { labels: ["blocked"] }),
+      task(5, stopped("blocked"), { labels: ["blocked"] }),
+      task(6, stopped("blocked"), { labels: ["blocked"] }),
+      task(7, stopped("rules r7: merge conflict"), { labels: ["blocked"] }),
+    ),
+    ...asks("q-1", "demo#2"),
+    ...asks("q-2", "demo#6"),
+    "doc.state.seat.worker.impl.demo.4": { turn: { started_at: "20261223T100000Z" } },
+    "doc.state.usual.demo": { rows: [
+      { state: "WAITING", for: "owner", usual_s: 1800 },
+      { state: "WAITING", for: "review", usual_s: 900 },
+      { state: "CODING", usual_s: 1800 },
+    ] },
+  };
+  const rows = model.tasks(all, STATUS, NOW).active;
+  const by = (r) => [r.detail, r.usual, r.usualMs, r.late];
+  assert.deepEqual(Object.fromEntries(rows.map((r) => [r.name, by(r)])), {
+    "demo#1": [detail, "", null, false],
+    "demo#2": ["blocked", "", null, false],
+    "demo#3": [detail, "", null, false],
+    "demo#4": ["", "30 min", 1_800_000, true],
+    "demo#5": ["", "", null, false],
+    "demo#6": ["blocked", "", null, false],
+    "demo#7": ["rules r7: merge conflict", "", null, false],
+  });
+  assert.deepEqual(by(model.task(all, "demo.1", STATUS, [], NOW)), [detail, "", null, false]);
+  const status = (r) => [r.step, r.blocked, r.person, r.act, r.detail];
+  for (const [key, expected] of [
+    ["demo.5", ["Reported as blocked", true, false, "", ""]],
+    ["demo.6", ["Waits for the owner’s answer", false, true, "Answer its question", "blocked"]],
+    ["demo.7", ["Waits for a person", false, true, "Read why it stopped and decide", "rules r7: merge conflict"]],
+  ]) {
+    assert.deepEqual(status(rows.find((r) => r.key === key)), expected);
+    assert.deepEqual(status(model.task(all, key, STATUS, [], NOW)), expected);
+  }
+  assert.deepEqual(forPerson(all).tasks.map((r) => r.name), ["demo#1", "demo#7"]);
+});
+
+test("a task has the time of its present turn and the limit, not of its whole state", () => {
+  const coding = { name: "CODING", since: "20261223T080000Z" };
+  const seat = (at) => ({ turn: { started_at: at } });
+  const all = {
+    ...docs(task(1, coding), task(2, coding), task(12, coding), task(3, { name: "DONE", since: "20261223T110000Z" }, { landed: { place: 9 } })),
+    "doc.state.seat.worker.review-x.demo.1": seat("20261223T115000Z"),
+    "doc.state.seat.worker.review-y.demo.1": seat("20261223T115500Z"),
+    "doc.state.seat.worker.impl.demo.1": seat("20261223T111300Z"),
+    "doc.state.seat.worker.impl.demo.3": seat("20261223T111300Z"),
+    "doc.state.seat.worker.impl.demo.12": seat("not a time"),
+  };
+  const status = { ...STATUS, turn_minutes: 120 };
+  const { active, landed } = model.tasks(all, status, NOW);
+  const says = Object.fromEntries([...active, ...landed].map((r) => [r.name, r.turns.map((t) => [t.who, t.says, t.most])]));
+  assert.deepEqual(says, {
+    "demo#1": [["writes", "47 min", "2 h"], ["reviews (x)", "10 min", "2 h"], ["reviews (y)", "5 min", "2 h"]],
+    "demo#2": [],
+    "demo#12": [],
+    "demo#3": [],
+  });
+  assert.deepEqual(model.task(all, "demo.1", status, [], NOW).turns, active.find((r) => r.name === "demo#1").turns);
+  // A console from before the setting states no limit.
+  assert.equal(model.task(all, "demo.1", STATUS, [], NOW).turns[0].most, "");
+});
+
+test("a task says how many of its turns ended at the time limit", () => {
+  const says = (told, why) => model.limited("demo.1", { key: "demo.1", told, why });
+  assert.deepEqual(says({ ended: 5, limited: 2, unread: 0 }), { says: "2 of 5", bad: true, more: "" });
+  assert.deepEqual(says({ ended: 5, limited: 0, unread: 1 }),
+    { says: "0 of the 5 that can be read", bad: false, more: "1 record of a turn cannot be read" });
+  assert.deepEqual(says({ ended: 0, limited: 0, unread: 0 }), { says: "0, no turn has ended yet", bad: false, more: "" });
+  assert.deepEqual(says({ ended: 0, limited: 0, unread: 2 }), { says: "not known", bad: false, more: "2 records of turns cannot be read" });
+  assert.deepEqual(says(undefined, "refused"), { says: "not known", bad: false, more: "refused" });
+  assert.equal(says(undefined), null);
+  assert.equal(model.limited("demo.2", { key: "demo.1", told: { ended: 1, limited: 1, unread: 0 } }), null);
+});
+
+test("turns are counted again for other turn events or after a failure, and for nothing else", () => {
+  const turn = (place, id = `e-${place}`) => ({ kind: "evt.bridge.turn", place, id });
+  const build = { kind: "evt.builder.progress", place: 5, id: "b" };
+  const told = { ended: 1, limited: 0, unread: 0 };
+  const rows = [turn(3), turn(4)];
+  const first = model.recount(null, "demo.1", rows, NOW);
+  assert.deepEqual([first.key, first.told], ["demo.1", undefined]);
+  const held = { ...first, told, again: NOW };
+  assert.equal(model.recount(held, "demo.1", [...rows, build], NOW + 9), null);
+  // A new one, and a timeline made again with the same last event. The last count stands until the new one is there.
+  for (const other of [[...rows, turn(6)], [turn(4)], [turn(2), ...rows], [turn(3, "e-x"), turn(4)]]) {
+    const wanted = model.recount(held, "demo.1", other, NOW);
+    assert.equal(wanted.told, told);
+    assert.equal(model.recount(wanted, "demo.1", other, NOW), null);
+  }
+  assert.equal(model.recount(held, "demo.2", rows, NOW).told, undefined);
+  assert.equal(model.recount(model.recount(null, "demo.2", [], NOW), "demo.2", [build], NOW), null);
+  const failed = { ...held, why: "offline" };
+  assert.equal(model.recount(failed, "demo.1", rows, NOW), null);
+  assert.deepEqual(model.recount(failed, "demo.1", rows, NOW + 1), { ...first, told });
 });
 
 test("missing or empty doc.state.usual leaves active tasks unmarked, and repo names are tokenised", () => {
@@ -1737,4 +1950,103 @@ test("machines show both queues during a slot decrease, even without load", () =
   const [m] = model.machines({"doc.builder.resources.a":row, "doc.tester.resources.a":row}, NOW);
   assert.deepEqual(m.resources, ["builder","tester"].map(unit => ({unit, slots:2, used:3, waiting:1, jobs:8})));
   assert.equal(m.loads, "");
+});
+
+const WEEK = { ...STATUS, landed_hours: 168 };
+const QUEUE = { priority: false, created_at: "2026-12-20T00:00:00Z" };
+const idle = (issue, labels, more = {}) => task(issue, { name: "QUEUED" }, { ...(labels && { labels }), ...more });
+const works = (issue, labels) => task(issue, { name: "CODING", since: "20261223T100000Z" }, labels && { labels });
+const lands = (issue, since, labels, more = {}) => task(issue, { name: "DONE", since }, { landed: { place: issue }, ...(labels && { labels }), ...more });
+/** Each theme by its name: in work, in the queue, not started, blocked, landed, of these in a day, and the mark. */
+const counted = ({ themes }) => themes.map((x) => [x.name, x.active.length, x.queue.length, x.open.length, x.blocked, x.landed.length, x.lately, x.nobody]);
+
+test("a theme with nobody on it stands first, then those with the most in work", () => {
+  const all = docs(
+    works(1, ["theme:feature-a"]),
+    works(2, ["theme:refactor"]), works(3, ["theme:refactor"]),
+    idle(5, ["blocked", "theme:rust-runtime"]), idle(4, ["theme:rust-runtime"]),
+    idle(6, ["ready", "theme:waits"], { queue: QUEUE }), idle(7, ["theme:waits"]),
+  );
+  const { hours, repos: [demo, ...others] } = model.themes(all, WEEK, NOW);
+  assert.deepEqual([hours, others], [168, []]);
+  assert.deepEqual(counted(demo), [
+    ["Rust runtime", 0, 0, 2, 1, 0, 0, true],
+    ["Refactor", 2, 0, 0, 0, 0, 0, false],
+    ["Feature a", 1, 0, 0, 0, 0, 0, false],
+    ["Waits", 0, 1, 1, 0, 0, 0, false],
+  ]);
+  assert.deepEqual([demo.repo, demo.working, demo.nobody], ["demo", 3, 1]);
+  // The oldest first.
+  assert.deepEqual(demo.themes[0].open.map((r) => [r.name, r.stopped]), [["demo#4", false], ["demo#5", true]]);
+});
+
+test("a landing counts for its theme for 7 days, and apart for 24 hours", () => {
+  const all = docs(
+    lands(1, "20261223T110000Z", ["theme:kit"], { headline: "A clock no longer stops." }),
+    lands(2, "20261222T120000Z", ["theme:kit"]),
+    lands(3, "20261216T120001Z", ["theme:kit"]),
+    lands(4, "20261216T120000Z", ["theme:kit"]),
+    idle(5, ["theme:kit"]),
+    lands(6, "20261215T120000Z", ["theme:old"]), idle(7, ["theme:old"]),
+  );
+  all["doc.state.thread.demo.2"] = { issue_text: { title: "[P2] v3 kit: a bell is late" } };
+  const { repos: [demo] } = model.themes(all, WEEK, NOW);
+  assert.deepEqual(counted(demo), [["Old", 0, 0, 1, 0, 0, 0, true], ["Kit", 0, 0, 1, 0, 3, 1, false]]);
+  assert.deepEqual(demo.themes[1].landed.map((r) => r.title), ["A clock no longer stops.", "Fixed: A bell is late", "demo#3"]);
+  // A longer time on the page "Landed" changes no count.
+  const long = model.themes(all, { ...STATUS, landed_hours: 720 }, NOW);
+  assert.deepEqual([long.hours, counted(long.repos[0])], [168, counted(demo)]);
+});
+
+test("where the page is told of less than a week, no theme is said to have nobody on it", () => {
+  const all = docs(idle(1, ["theme:kit"]), lands(2, "20261220T120000Z", ["theme:kit"]), lands(3, "20261223T110000Z", ["theme:zoo"]));
+  const told = (landed_hours) => {
+    const { hours, repos: [demo] } = model.themes(all, { ...STATUS, landed_hours }, NOW);
+    return [hours, demo.nobody, counted(demo)];
+  };
+  assert.deepEqual(told(48), [48, null, [["Kit", 0, 0, 1, 0, 0, 0, false], ["Zoo", 0, 0, 0, 0, 1, 1, false]]]);
+  // A part of a day is not given as the day.
+  assert.deepEqual(told(12), [12, null, [["Kit", 0, 0, 1, 0, 0, null, false], ["Zoo", 0, 0, 0, 0, 1, null, false]]]);
+  assert.deepEqual(told(24)[2][1], ["Zoo", 0, 0, 0, 0, 1, 1, false]);
+});
+
+test("what has no theme is in the last row, and an issue of unknown labels only while it moves", () => {
+  const all = docs(
+    idle(1, []), idle(2, ["bug", "theme:"]), idle(3),
+    works(4), idle(5, null, { queue: QUEUE }), lands(6, "20261223T110000Z"), lands(7, "20261201T110000Z"),
+    works(8, ["theme:zoo"]),
+  );
+  const { repos: [demo] } = model.themes(all, WEEK, NOW);
+  assert.deepEqual(counted(demo), [["Zoo", 1, 0, 0, 0, 0, 0, false], ["No theme yet", 1, 1, 2, 0, 1, 1, false]]);
+  assert.deepEqual(demo.themes[1].open.map((r) => r.name), ["demo#1", "demo#2"]);
+  // It is no theme, so nobody is missed there.
+  const { repos: [alone] } = model.themes(docs(idle(1, [])), WEEK, NOW);
+  assert.deepEqual([counted(alone), alone.nobody], [[["No theme yet", 0, 0, 1, 0, 0, 0, false]], 0]);
+  assert.deepEqual(model.themes(docs(idle(3)), WEEK, NOW).repos, []);
+});
+
+test("an issue with two themes counts in the first by name, and a closed one that did not land in none", () => {
+  const closed = { closed_at: "2026-12-23T10:00:00Z" };
+  const all = docs(
+    works(1, ["theme:zoo", "bug", "theme:ant"]),
+    task(2, { name: "DONE", since: "20261223T100000Z" }, { labels: ["theme:gone"], ...closed }),
+    idle(3, ["theme:gone"], closed), idle(4, ["theme:gone"], { ...closed, queue: QUEUE }),
+  );
+  assert.deepEqual(counted(model.themes(all, WEEK, NOW).repos[0]), [["Ant", 1, 0, 0, 0, 0, 0, false]]);
+});
+
+test("the repositories of the themes are in the order of their newest landing, then by name", () => {
+  const of = (repo, t) => ({ ...t, repo });
+  const all = docs(of("alpha", idle(1, ["theme:a"])), of("beta", works(1, ["theme:a"])),
+    of("gamma", lands(1, "20261222T100000Z", ["theme:a"])), of("omega", lands(1, "20261223T100000Z", ["theme:a"])));
+  const order = (more, status = WEEK) => model.themes({ ...all, ...more }, status, NOW).repos.map((r) => r.repo);
+  assert.deepEqual(order(), ["omega", "gamma", "alpha", "beta"]);
+  // As "Landed" has it, also by a landing that is too old to count here.
+  const older = docs(of("zeta", lands(1, "20261215T100000Z", ["theme:a"])), of("zeta", idle(2, ["theme:a"])));
+  assert.deepEqual(order(older), ["omega", "gamma", "alpha", "beta", "zeta"]);
+  assert.deepEqual(order(older, { ...STATUS, landed_hours: 336 }), ["omega", "gamma", "zeta", "alpha", "beta"]);
+  // One of the rules is there with nothing to show.
+  const rules = { "doc.rules.rules": { repos: ["omega", "bare"] } };
+  assert.deepEqual(order(rules), ["omega", "gamma", "alpha", "bare", "beta"]);
+  assert.deepEqual(model.themes(rules, WEEK, NOW).repos[0], { repo: "bare", themes: [], working: 0, nobody: 0 });
 });

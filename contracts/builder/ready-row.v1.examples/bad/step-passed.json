@@ -1,0 +1,6 @@
+{
+  "name": "slow",
+  "status": "pass",
+  "trigger_skip": "trigger-mismatch",
+  "left_for": "train"
+}

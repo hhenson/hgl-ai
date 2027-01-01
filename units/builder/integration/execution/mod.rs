@@ -76,15 +76,21 @@ fn gate(repo: &str, id: &str, head: &str, base: &str) -> Message {
 }
 
 impl Site {
-    /// Have tree give `at` of this repository at the place `key`.
-    fn give(&self, origin: &Path, repo: &str, key: &str, at: &str) -> std::path::PathBuf {
+    /// Have a tree that lists no checkout.
+    fn install_tree(&self) {
         let root = self.root.path().canonicalize().unwrap();
         let tree = root.join("tree");
         if !tree.exists() {
             let played = Path::new("tests/support/tree").canonicalize().unwrap();
-            std::os::unix::fs::symlink(played, tree).unwrap();
             fs::write(root.join("list.json"), "[]").unwrap();
+            std::os::unix::fs::symlink(played, tree).unwrap();
         }
+    }
+
+    /// Have tree give `at` of this repository at the place `key`.
+    fn give(&self, origin: &Path, repo: &str, key: &str, at: &str) -> std::path::PathBuf {
+        let root = self.root.path().canonicalize().unwrap();
+        self.install_tree();
         let dir = root.join(format!("{repo}-place"));
         let src = dir.join("src");
         if !src.exists() {
@@ -117,11 +123,38 @@ impl Site {
         self.worker.lane.refresh_recipe(repo, "repository").unwrap();
     }
 
+    /// Give the `iterate` builds of `repo` a TEST slot, as the rules do. The default is none
+    /// (hgl-ai#6137).
+    fn allow_tests(&self, repo: &str) {
+        let slots = &self.worker.slots;
+        slots.resize(slots.limit(), [(repo.to_owned(), 1)].into());
+    }
+
+    /// Once every build has ended. Nothing gives a TEST slot meanwhile, so the build `id`
+    /// fails its test as soon as its record says that it waits for one.
+    async fn ends(&self, id: &str) {
+        let mut rows = self.h.doc_watch(&key(id)).await.unwrap();
+        let waits = async {
+            loop {
+                let row = rows.next().await.unwrap().unwrap().value;
+                let why = row["reason"].as_str().unwrap_or_default();
+                if why.starts_with("waits for a TEST slot") {
+                    return row;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = self.worker.drained() => {}
+            row = waits => panic!("it would never start: {row}"),
+        }
+    }
+
     async fn build(&self, asked: Value) -> Value {
         let id = field(asked_body(&asked), "id").unwrap().to_owned();
         let row = self.worker.initial(self.h.as_ref(), &id, asked);
         self.worker.submit(self.h.clone(), row).await.unwrap();
-        self.worker.drained().await;
+        self.ends(&id).await;
         get(self.h.as_ref(), &id).await.unwrap().value
     }
 

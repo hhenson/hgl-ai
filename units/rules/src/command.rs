@@ -1,10 +1,10 @@
 //! Commands read the public document and its archive. All edits go through
 //! req.rules.set with the caller's hub identity.
-use crate::{hold, store, view, ways};
+use crate::{flow, hold, store, view, waiver, ways};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, builder::NonEmptyStringValueParser};
 use hgl_ai_kit::{
-    Answer, Draft, Hub, Reply, State,
+    Answer, Draft, Hub, Reply, State, Time,
     command::{Done, NotReady, Usage},
 };
 use serde_json::{Value, json};
@@ -108,6 +108,8 @@ impl LogFilter {
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum Section {
     Ways,
+    Flow,
+    Waivers,
     Schedules,
     #[value(alias = "screen_rules")]
     Screen,
@@ -191,8 +193,35 @@ async fn load_revision(h: &dyn Hub, revision: Option<u64>) -> Result<(u64, Value
     Ok((revision, document))
 }
 
-fn show_section(section: Section, revision: u64, document: &Value) -> Result<Done> {
+fn show_section(
+    section: Section,
+    revision: u64,
+    document: &Value,
+    now: Time,
+    preview: usize,
+) -> Result<Done> {
     let (key, kept, text) = match section {
+        Section::Flow => {
+            let kept = document.get("flow").cloned().unwrap_or_else(|| json!([]));
+            let mut value = json!({"revision":revision,"flow":kept});
+            let warnings = flow::warnings(&value["flow"]);
+            if !warnings.is_empty() {
+                value["warnings"] = json!(warnings);
+            }
+            return output(value);
+        }
+        Section::Waivers => {
+            let kept = document
+                .get("waivers")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let mut value = json!({"revision":revision,"waivers":kept});
+            let warnings = waiver::warnings(&value["waivers"], now);
+            if !warnings.is_empty() {
+                value["warnings"] = json!(warnings);
+            }
+            return output(value);
+        }
         Section::Ways => {
             let kept = document.get("ways").cloned().unwrap_or_else(|| json!({}));
             let text = ways::lines(&kept);
@@ -203,7 +232,7 @@ fn show_section(section: Section, revision: u64, document: &Value) -> Result<Don
                 .get("schedules")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let text = view::schedules_lines(&kept);
+            let text = view::schedules_lines(&kept, preview);
             ("schedules", kept, text)
         }
         Section::Screen => {
@@ -229,12 +258,12 @@ fn show_section(section: Section, revision: u64, document: &Value) -> Result<Don
                 .get("stall_limits")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let text = view::limits_lines(&kept);
+            let text = view::limits_lines(&kept, preview);
             ("stall_limits", kept, text)
         }
         Section::Deputy => {
             let kept = document.get("deputy").cloned().unwrap_or(Value::Null);
-            let text = view::deputy_lines(&kept);
+            let text = view::deputy_lines(&kept, preview);
             ("deputy", kept, text)
         }
         Section::Holds => {
@@ -242,7 +271,7 @@ fn show_section(section: Section, revision: u64, document: &Value) -> Result<Don
                 .get("dispatch_hold")
                 .cloned()
                 .unwrap_or_else(|| json!({"next":0,"holds":[]}));
-            let text = view::holds_lines(document)?;
+            let text = view::holds_lines(document, preview)?;
             ("dispatch_hold", kept, text)
         }
     };
@@ -264,23 +293,46 @@ pub async fn run(h: &dyn Hub, args: &[String], request: Option<&Value>) -> Resul
     let body = match group {
         Group::Hold(cmd) => return hold::run(h, cmd).await,
         Group::Rules(Cmd::Show { section, revision }) => {
+            let historical = revision.is_some();
             let (revision, document) = load_revision(h, revision).await?;
+            let now = h.clock().now();
             if let Some(section) = section {
-                return show_section(section, revision, &document);
+                let preview = if historical
+                    && matches!(
+                        section,
+                        Section::Schedules | Section::Limits | Section::Deputy | Section::Holds
+                    ) {
+                    view::preview_bytes(&crate::operating::live(h).await?)
+                } else {
+                    view::preview_bytes(&document)
+                };
+                return show_section(section, revision, &document, now, preview);
             }
-            return output(json!({"revision":revision,"document":document}));
+            let mut value = json!({"revision":revision,"document":document});
+            let mut warnings = flow::warnings(&value["document"]["flow"]);
+            warnings.extend(waiver::warnings(&value["document"]["waivers"], now));
+            if !warnings.is_empty() {
+                value["warnings"] = json!(warnings);
+            }
+            return output(value);
         }
         Group::Rules(Cmd::Diff { from, to }) => {
             let (from_rev, from_doc) = load_revision(h, Some(from)).await?;
             let (to_rev, to_doc) = load_revision(h, to).await?;
+            let preview = if to.is_none() {
+                view::preview_bytes(&to_doc)
+            } else {
+                view::preview_bytes(&crate::operating::live(h).await?)
+            };
             let diff = view::Diff::between(from_rev, &from_doc, to_rev, &to_doc);
-            let text = diff.render();
+            let text = diff.render(preview);
             return Ok(Done::new(json!(diff), text));
         }
         Group::Rules(Cmd::Log(filter)) => {
             filter.check()?;
             let events = filter.apply(store::log(h).await?);
-            let text = view::log_lines(&events, filter.is_filtered());
+            let document = crate::operating::live(h).await?;
+            let text = view::log_lines(&events, filter.is_filtered(), &document);
             return Ok(Done::new(json!(events), text));
         }
         Group::Rules(Cmd::Set { key, value, meta }) => {

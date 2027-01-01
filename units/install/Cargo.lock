@@ -454,7 +454,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-nats",
+ "async-trait",
  "base64",
+ "chrono",
  "futures",
  "hgl-ai-kit",
  "libc",
@@ -491,6 +493,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

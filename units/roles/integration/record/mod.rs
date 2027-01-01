@@ -9,7 +9,7 @@ const PAGE: &str = "# Work\n\n- **WRK-1 — Small.** One task.\n- **WRK-11 — W
 impl Fixture {
     /// The run does this before all else. What `name` printed is in the file `name`, and its
     /// exit in `name-exit`.
-    fn opens(&self, commands: &[(&str, &str)]) {
+    pub(super) fn opens(&self, commands: &[(&str, &str)]) {
         let line = |(name, args): &(&str, &str)| {
             format!("hgl-ai record {args} >{name} 2>&1\necho $? >{name}-exit\n")
         };
@@ -17,7 +17,7 @@ impl Fixture {
         fs::write(self.root.join("before"), lines).unwrap();
     }
 
-    fn opened(&self, name: &str) -> (String, String) {
+    pub(super) fn opened(&self, name: &str) -> (String, String) {
         let exit = self.opened_text(&format!("{name}-exit"));
         (exit.trim().to_owned(), self.opened_text(name))
     }
@@ -29,7 +29,7 @@ impl Fixture {
     /// The host file, with the forge of [`Fixture::layer`] and `more`.
     fn records(&self, more: &str) {
         let url = format!("{}/layers/{{repo}}", self.root.display());
-        self.host_file(&format!("[roles]\nclone_url = '{url}'\n{more}\n"));
+        self.host_file(&format!("[tree]\nclone_url = '{url}'\n[roles]\n{more}\n"));
     }
 
     fn names_the_command(&self, repos: &str) {

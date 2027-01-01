@@ -21,7 +21,7 @@ use std::{
 use tokio::sync::watch;
 
 const HEALTH: &str = "req.builder.health";
-const NO_WORK: &str = "no build until the other builder ends";
+const NO_WORK: &str = "no build until the other builder takes no more work";
 const STARTING: &str = "reads the working copies";
 const STARTING_WORK: &str = "no build until startup finishes";
 
@@ -65,7 +65,7 @@ impl Late {
         }
     }
 
-    /// The other builder has ended and this one holds `builder.lock`.
+    /// The other builder takes no more work and this one holds `builder.lock`.
     pub(crate) fn starting(&self) {
         self.starting.store(true, Ordering::Release);
     }
@@ -121,13 +121,16 @@ impl Unit for Late {
             None => self.answer(ctx, m, reply).await.map(|()| true),
         }
     }
-    fn late_request(&self, m: &Message) -> Option<Reply> {
-        self.builder.get()?.late_request(m)
-    }
     async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
         match self.builder.get() {
             Some(builder) => builder.way(ctx, m, ov).await,
             None => WayOutcome::Refused(self.no_work().into()),
+        }
+    }
+    async fn way_or_later(&self, ctx: &Ctx, m: &Message, ov: &Override) -> Option<WayOutcome> {
+        match self.builder.get() {
+            Some(builder) => builder.way_or_later(ctx, m, ov).await,
+            None => Some(WayOutcome::Refused(self.no_work().into())),
         }
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
@@ -244,6 +247,17 @@ impl Hub for Standby {
     async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
         self.hub.read_at(place).await
     }
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> Result<hgl_ai_kit::EventStep> {
+        self.hub.event_next(filters, after, through).await
+    }
+    async fn stream_state(&self, of: &str) -> Result<hgl_ai_kit::StreamState> {
+        self.hub.stream_state(of).await
+    }
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.hub.settled(identity, durable, place).await
     }
@@ -262,11 +276,17 @@ impl Hub for Standby {
     async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
         self.hub.doc_delete(name, revision).await
     }
+    async fn doc_purge_before(&self, name: &str, keep: Revision, created: Time) -> Result<()> {
+        self.hub.doc_purge_before(name, keep, created).await
+    }
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
         self.hub.doc_watch(name).await
     }
     async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
         self.hub.doc_watch_all(prefix).await
+    }
+    async fn doc_hold(&self, prefix: &str) -> Result<hgl_ai_kit::Held> {
+        self.hub.doc_hold(prefix).await
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
@@ -278,6 +298,82 @@ mod tests {
     use super::*;
     use hgl_ai_kit::hub::memory::MemoryHub;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn standby_trims_recovered_history_after_ack_and_keeps_newer_writes() {
+        struct Recover(AtomicBool);
+
+        #[async_trait]
+        impl Unit for Recover {
+            async fn handle(&self, _: &Ctx, _: &Message) -> Handled {
+                if self.0.swap(false, Ordering::Relaxed) {
+                    Handled::Stuck("waiting to recover".into())
+                } else {
+                    Handled::Done
+                }
+            }
+        }
+
+        let (memory, clock) = MemoryHub::scripted();
+        memory.rights(&crate::rights(false));
+        let writer = Arc::new(memory.connect("builder"));
+        let (standby, open) = hub(writer.clone(), Live::default(), true);
+        open.send_replace(true);
+        let event = "evt.lander.landed";
+        let sent = memory
+            .connect("lander")
+            .publish(Draft::new(event, json!({})))
+            .await
+            .unwrap();
+        let ack = memory.gate(&format!("ack:{}", sent.place));
+        let name = format!("doc.builder.stuck.{}", sent.id);
+        let retry = chrono::Duration::seconds(30);
+        let mut service = hgl_ai_kit::Service::new("builder", "v1", standby)
+            .boot(clock.now(), None)
+            .started(clock.now())
+            .consume(&[event])
+            .retry(retry)
+            .start(Recover(AtomicBool::new(true)))
+            .await
+            .unwrap();
+
+        service.wait(|s| s.stuck.is_some()).await;
+        let stuck = writer.doc_get(&name).await.unwrap().unwrap();
+        assert_eq!(stuck.value["hold"], "stuck");
+        clock.advance(retry);
+        ack.reached().await;
+        let past = writer.doc_get(&name).await.unwrap().unwrap();
+        assert_eq!(past.value["hold"], "past");
+        assert_eq!(
+            writer.doc_get_at(&name, stuck.revision).await.unwrap(),
+            Some(stuck.clone())
+        );
+
+        let mut value = past.value.clone();
+        value["why"] = json!("newer write");
+        let newer = writer
+            .doc_update(&name, value, past.revision)
+            .await
+            .unwrap();
+        let current = writer.doc_get(&name).await.unwrap().unwrap();
+        assert_eq!(current.revision, newer);
+        ack.open();
+        service.wait(|s| !s.handled.is_empty()).await;
+
+        assert!(
+            writer
+                .doc_get_at(&name, stuck.revision)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            writer.doc_get_at(&name, past.revision).await.unwrap(),
+            Some(past)
+        );
+        assert_eq!(writer.doc_get(&name).await.unwrap(), Some(current));
+        service.stop().await.unwrap();
+    }
 
     /// A wait that is given up does not keep the lock that it then gets.
     #[tokio::test]
@@ -422,6 +518,9 @@ mod tests {
         }
         async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
             self.hub.doc_watch_all(prefix).await
+        }
+        async fn doc_hold(&self, prefix: &str) -> Result<hgl_ai_kit::Held> {
+            self.hub.doc_hold(prefix).await
         }
         async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
             self.hub.doc_keys(prefix).await

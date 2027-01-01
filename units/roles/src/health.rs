@@ -4,7 +4,8 @@
 //! - `git`: `git --version` succeeds with a recognizable Git version (bounded stdout/stderr).
 //! - `settings`: `[roles]` host-file settings parse cleanly and report effective tuning values.
 //! - `tools`: `PATH` `hgl-ai` install root (and `HGL_AI_ROOT` when set) registers and provides
-//!   executable `tree` and `cap` sibling units.
+//!   executable `tree` and `cap` sibling units. It warns with the names of the groups that
+//!   a prompt would name and that are missing there.
 
 use crate::limits::{self, Limits, SettingsInspect};
 use crate::{Env, redact};
@@ -132,11 +133,42 @@ pub fn checks(env: &Env, host_file: Option<&Path>) -> Vec<Check> {
     } else {
         Some(env.get(OsStr::new("PATH")).cloned().unwrap_or_default())
     };
-    checks_with(
+    let mut checks = checks_with(
         host_file,
         |key| env_var(env, key),
-        |_| probe_git(path_override.as_deref()),
-    )
+        |_| {
+            // Health must not write the last-good settings or take their lock.
+            let path = host_file
+                .map(Path::to_owned)
+                .or_else(|| settings::host_file_from(|key| env_var(env, key)).ok());
+            let limits = match path.as_deref().map(limits::inspect_file) {
+                Some(SettingsInspect::Loaded(limits)) => limits,
+                _ => Limits::default(),
+            };
+            probe_git(path_override.as_deref(), &limits)
+        },
+    );
+    let mut state_env = Env::new();
+    for key in ["XDG_STATE_HOME", "HOME"] {
+        if let Some(value) = env_var(env, key) {
+            state_env.insert(key.into(), value);
+        }
+    }
+    for (detail, refusal) in crate::turn::state_path(&state_env)
+        .iter()
+        .flat_map(|dir| limits::live::health(dir))
+    {
+        let check = match refusal {
+            Some(why) => Check::warn(
+                "rules-settings",
+                format!("{why}. {detail}"),
+                "correct the roles overrides in the rules document",
+            ),
+            None => Check::ok("rules-settings", detail),
+        };
+        checks.push(sanitize_check(check));
+    }
+    checks
 }
 
 pub(crate) fn checks_with(
@@ -171,12 +203,6 @@ fn sanitize_check(mut check: Check) -> Check {
     check.detail = clean_detail(&check.detail);
     check.fix = check.fix.map(|fix| clean_detail(&fix));
     check
-}
-
-fn read_bounded_pipe(pipe: impl Read, limit: u64) -> std::io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    pipe.take(limit).read_to_end(&mut buf)?;
-    Ok(buf)
 }
 
 fn is_git_version(line: &str) -> bool {
@@ -225,7 +251,26 @@ pub(crate) fn parse_git_version(
     Ok(first.to_owned())
 }
 
-fn probe_git(env_path: Option<&OsStr>) -> std::result::Result<String, String> {
+fn probe_git(env_path: Option<&OsStr>, limits: &Limits) -> std::result::Result<String, String> {
+    // Called by synchronous health, including from programs with their own runtime.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("starting git probe: {e}"))?;
+                runtime.block_on(git_version(env_path, limits))
+            })
+            .join()
+            .unwrap_or_else(|_| Err("git probe failed".into()))
+    })
+}
+
+async fn git_version(
+    env_path: Option<&OsStr>,
+    limits: &Limits,
+) -> std::result::Result<String, String> {
     let mut cmd = std::process::Command::new("git");
     cmd.arg("--version")
         .current_dir(Path::new("/"))
@@ -242,20 +287,18 @@ fn probe_git(env_path: Option<&OsStr>) -> std::result::Result<String, String> {
     if let Some(path) = env_path {
         cmd.env("PATH", path);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("cannot run git: {e}"))?;
-    let stdout_pipe = child.stdout.take().expect("piped stdout");
-    let stderr_pipe = child.stderr.take().expect("piped stderr");
-    let limit = GIT_OUTPUT_LIMIT;
-    let (stdout, stderr) = std::thread::scope(|scope| {
-        let err_read = scope.spawn(move || read_bounded_pipe(stderr_pipe, limit));
-        let out = read_bounded_pipe(stdout_pipe, limit);
-        let err = err_read.join().expect("stderr reader thread");
-        (out, err)
-    });
-    let status = child.wait().map_err(|e| format!("waiting for git: {e}"))?;
-    let stdout = stdout.map_err(|e| format!("reading git stdout: {e}"))?;
-    let stderr = stderr.map_err(|e| format!("reading git stderr: {e}"))?;
-    parse_git_version(status.success(), status.code(), &stdout, &stderr)
+    let out = crate::child::first_with_limits(
+        &mut cmd.into(),
+        &crate::child::Stop::new(&Env::new()),
+        Some(&limits::HELP_ANSWER),
+        crate::child::Prefix::Bytes(GIT_OUTPUT_LIMIT),
+        Some(limits),
+    )
+    .await
+    .map_err(|e| format!("cannot run git: {e}"))?
+    .map_err(|why| format!("git --version: {why}"))?;
+    let stderr = &out.stderr[..out.stderr.len().min(GIT_OUTPUT_LIMIT as usize)];
+    parse_git_version(out.status.success(), out.status.code(), &out.stdout, stderr)
 }
 
 fn check_git(
@@ -274,6 +317,7 @@ pub(crate) fn check_settings_from(
     var: impl Fn(&str) -> Option<OsString>,
 ) -> Check {
     let invalid_fix = "correct [roles] in the host file";
+    let tree_fix = "correct clone_url in [tree] of the host file";
     if let Some(path) = host_file {
         let shown = path.display();
         return match limits::inspect_file(path) {
@@ -288,6 +332,7 @@ pub(crate) fn check_settings_from(
                 Check::warn("settings", detail, fix)
             }
             SettingsInspect::Invalid(why) => Check::fail("settings", why, invalid_fix),
+            SettingsInspect::InvalidTreeUrl(why) => Check::fail("settings", why, tree_fix),
         };
     }
 
@@ -305,6 +350,7 @@ pub(crate) fn check_settings_from(
                     Check::ok("settings", detail)
                 }
                 SettingsInspect::Invalid(why) => Check::fail("settings", why, invalid_fix),
+                SettingsInspect::InvalidTreeUrl(why) => Check::fail("settings", why, tree_fix),
             }
         }
         Err(err) => {
@@ -408,7 +454,8 @@ fn read_manifest(path: &Path) -> std::io::Result<String> {
     String::from_utf8(buf).map_err(err)
 }
 
-fn inspect_install_root(root: &Path) -> std::result::Result<(), String> {
+/// Which of [`crate::groups::NAMED`] the install lacks, or why it cannot run a turn.
+fn inspect_install_root(root: &Path) -> std::result::Result<Vec<&'static str>, String> {
     if !std::fs::metadata(root).is_ok_and(|m| m.is_dir()) {
         return Err(format!("{} is not an existing directory", root.display()));
     }
@@ -416,10 +463,11 @@ fn inspect_install_root(root: &Path) -> std::result::Result<(), String> {
     let entries = match std::fs::read_dir(&units_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(format!(
+            let why = format!(
                 "no units/ directory under {} (missing tree, cap)",
                 root.display()
-            ));
+            );
+            return Err(with_missing(why, &crate::groups::NAMED));
         }
         Err(e) => return Err(format!("cannot read {}: {e}", units_dir.display())),
     };
@@ -462,8 +510,7 @@ fn inspect_install_root(root: &Path) -> std::result::Result<(), String> {
                 problems.push(format!("{group} not registered in units/*/unit.toml"));
             }
             Some([unit]) => {
-                let bin = unit_binary(root, unit);
-                if !is_executable_file(&bin) {
+                if !runs(root, unit) {
                     problems.push(format!("{group} binary missing or not executable"));
                 }
             }
@@ -473,11 +520,44 @@ fn inspect_install_root(root: &Path) -> std::result::Result<(), String> {
             }
         }
     }
+    let answers = |group: &str| {
+        let owners = owners.get(group).map(Vec::as_slice);
+        matches!(owners, Some([unit]) if runs(root, unit))
+    };
+    let named = crate::groups::NAMED.into_iter();
+    let missing: Vec<_> = named.filter(|group| !answers(group)).collect();
     if problems.is_empty() {
-        Ok(())
+        Ok(missing)
     } else {
-        Err(problems.join("; "))
+        Err(with_missing(problems.join("; "), &missing))
     }
+}
+
+/// Whether the program of `unit` is there to be started.
+fn runs(root: &Path, unit: &str) -> bool {
+    is_executable_file(&unit_binary(root, unit))
+}
+
+fn install_root(cli: &Path) -> Option<PathBuf> {
+    let resolved = canonical_or_self(cli);
+    Some(resolved.parent()?.parent()?.to_path_buf())
+}
+
+fn with_missing(detail: String, missing: &[&str]) -> String {
+    if missing.is_empty() {
+        return detail;
+    }
+    format!("{detail}; missing groups: {}", missing.join(", "))
+}
+
+/// `detail` of a usable install, as a warning where it lacks `missing`.
+fn tools_ready(detail: String, missing: &[&str]) -> Check {
+    if missing.is_empty() {
+        return Check::ok("tools", detail);
+    }
+    let detail = with_missing(detail, missing);
+    let fix = "install the units of the missing groups under the hgl-ai install root";
+    Check::warn("tools", detail, fix)
 }
 
 fn canonical_or_self(path: &Path) -> PathBuf {
@@ -493,11 +573,15 @@ pub(crate) fn check_tools_from(var: impl Fn(&str) -> Option<OsString>) -> Check 
 
     if let Some(root) = root_var {
         let shown = root.display();
-        if let Err(why) = inspect_install_root(&root) {
-            let detail = format!("HGL_AI_ROOT ({shown}): {why}");
-            let fix = "install tree and cap with unit.toml under HGL_AI_ROOT or fix HGL_AI_ROOT";
-            return Check::fail("tools", detail, fix);
-        }
+        let root_missing = match inspect_install_root(&root) {
+            Ok(missing) => missing,
+            Err(why) => {
+                let detail = format!("HGL_AI_ROOT ({shown}): {why}");
+                let fix =
+                    "install tree and cap with unit.toml under HGL_AI_ROOT or fix HGL_AI_ROOT";
+                return Check::fail("tools", detail, fix);
+            }
+        };
         let Some(cli_path) = cli_on_path else {
             let cli_in_root = root
                 .join("bin")
@@ -505,15 +589,14 @@ pub(crate) fn check_tools_from(var: impl Fn(&str) -> Option<OsString>) -> Check 
             if is_executable_file(&cli_in_root) {
                 let detail = format!("HGL_AI_ROOT ({shown}): tree, cap ready, hgl-ai not on PATH");
                 let fix = "add HGL_AI_ROOT/bin to PATH";
-                return Check::warn("tools", detail, fix);
+                return Check::warn("tools", with_missing(detail, &root_missing), fix);
             }
             let detail = format!("HGL_AI_ROOT ({shown}): tree, cap ready, hgl-ai not found");
             let fix = "install hgl-ai on PATH";
-            return Check::warn("tools", detail, fix);
+            return Check::warn("tools", with_missing(detail, &root_missing), fix);
         };
         let cli_shown = cli_path.display();
-        let resolved = canonical_or_self(&cli_path);
-        let Some(path_root) = resolved.parent().and_then(Path::parent) else {
+        let Some(path_root) = install_root(&cli_path) else {
             let detail = format!(
                 "PATH hgl-ai ({cli_shown}) has no install root; \
                  roles does not forward HGL_AI_ROOT ({shown})"
@@ -521,41 +604,43 @@ pub(crate) fn check_tools_from(var: impl Fn(&str) -> Option<OsString>) -> Check 
             let fix = "put HGL_AI_ROOT/bin first on PATH";
             return Check::fail("tools", detail, fix);
         };
-        if let Err(why) = inspect_install_root(path_root) {
-            let detail = format!(
-                "PATH hgl-ai ({cli_shown}) cannot dispatch tree/cap ({why}); \
-                 roles does not forward HGL_AI_ROOT ({shown})"
-            );
-            let fix = "put HGL_AI_ROOT/bin first on PATH or repair the PATH install root";
-            return Check::fail("tools", detail, fix);
-        }
-        if canonical_or_self(path_root) != canonical_or_self(&root) {
+        let missing = match inspect_install_root(&path_root) {
+            Ok(missing) => missing,
+            Err(why) => {
+                let detail = format!(
+                    "PATH hgl-ai ({cli_shown}) cannot dispatch tree/cap ({why}); \
+                     roles does not forward HGL_AI_ROOT ({shown})"
+                );
+                let fix = "put HGL_AI_ROOT/bin first on PATH or repair the PATH install root";
+                return Check::fail("tools", detail, fix);
+            }
+        };
+        if canonical_or_self(&path_root) != canonical_or_self(&root) {
             let path_shown = path_root.display();
             let detail = format!(
                 "PATH hgl-ai uses {path_shown} (tree, cap ready), differing from \
                  HGL_AI_ROOT ({shown}) which roles does not forward"
             );
             let fix = "align PATH and HGL_AI_ROOT";
-            return Check::warn("tools", detail, fix);
+            return Check::warn("tools", with_missing(detail, &missing), fix);
         }
         let detail = format!("HGL_AI_ROOT ({shown}): tree, cap ready; hgl-ai on PATH");
-        return Check::ok("tools", detail);
+        return tools_ready(detail, &missing);
     }
 
     if let Some(cli_path) = cli_on_path {
         let cli_shown = cli_path.display();
-        let resolved = canonical_or_self(&cli_path);
-        let Some(path_root) = resolved.parent().and_then(Path::parent) else {
+        let Some(path_root) = install_root(&cli_path) else {
             let detail =
                 format!("hgl-ai on PATH ({cli_shown}) has no install root (missing tree, cap)");
             let fix = "install hgl-ai, tree, and cap in an install root on PATH";
             return Check::warn("tools", detail, fix);
         };
-        return match inspect_install_root(path_root) {
-            Ok(()) => {
+        return match inspect_install_root(&path_root) {
+            Ok(missing) => {
                 let root_shown = path_root.display();
                 let detail = format!("hgl-ai on PATH; tree, cap ready ({root_shown})");
-                Check::ok("tools", detail)
+                tools_ready(detail, &missing)
             }
             Err(why) => {
                 let detail = format!("hgl-ai on PATH ({cli_shown}): {why}");
@@ -580,8 +665,9 @@ mod tests {
     use hgl_ai_kit::way::Level;
     use serde_json::{Value, json};
     use std::ffi::CString;
-    use std::io::Cursor;
     use std::os::unix::ffi::OsStrExt as _;
+
+    crate::integration_items!("src_health.rs");
 
     struct StubRoles {
         env: Env,
@@ -662,6 +748,9 @@ mod tests {
         make_executable(&bin_dir.join("hgl-ai"));
         write_unit(&root, "tree", &["tree"], true);
         write_unit(&root, "cap", &["cap"], true);
+        write_unit(&root, "builder", &["build", "builder"], true);
+        write_unit(&root, "tester", &["test"], true);
+        write_unit(&root, "forge", &["forge", "issues"], true);
         (root, bin_dir)
     }
 
@@ -881,8 +970,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn parse_git_version_validates_output_and_bounds_pipes() {
+    #[tokio::test]
+    async fn parse_git_version_validates_output_and_bounds_pipes() {
         let linux = b"git version 2.47.0\n";
         assert_eq!(
             parse_git_version(true, Some(0), linux, b""),
@@ -912,7 +1001,10 @@ mod tests {
 
         // Pipe capture caps retained bytes at GIT_OUTPUT_LIMIT.
         let noisy = vec![b'x'; (GIT_OUTPUT_LIMIT as usize) * 3];
-        let capped = read_bounded_pipe(Cursor::new(noisy), GIT_OUTPUT_LIMIT).unwrap();
+        let capped = crate::child::Prefix::Bytes(GIT_OUTPUT_LIMIT)
+            .read(noisy.as_slice())
+            .await
+            .unwrap();
         assert_eq!(capped.len(), GIT_OUTPUT_LIMIT as usize);
     }
 
@@ -937,6 +1029,8 @@ mod tests {
         for expected in [
             "run_grace=15s",
             "run_kill_wait=5s",
+            "prepare_answer=600s",
+            "state_sweep=86400s",
             "forge_answer=600s",
             "child_grace=5s",
             "child_kill_wait=5s",
@@ -945,6 +1039,7 @@ mod tests {
             "checkout_git=300s",
             "checkout_git_retry=2s",
             "record_answer=60s",
+            "help_answer=10s",
             "bundle_least=4",
             "bundle_most=8",
             "comment_bytes=65536",
@@ -953,7 +1048,10 @@ mod tests {
             "git_busy_tries=200",
             "diagnostic_bytes=300",
             "turn_gib=16",
+            "cargo_build_jobs=4",
+            "rust_test_threads=4",
             "record_bytes=24576",
+            "skill_bytes=4096",
             "ask_words=150",
             "merge_main=true",
             "clone_url=unset",
@@ -1044,6 +1142,19 @@ mod tests {
             assert!(!d.contains("s3cret-val"), "{bad}: {d}");
             assert!(!d.contains('\n'), "{bad}: {d}");
         }
+
+        std::fs::write(
+            &file,
+            "[tree]\nclone_url = 'https://s3cret-val.invalid/fixed'\n",
+        )
+        .unwrap();
+        let inherited = check_settings_from(Some(&file), |_| None);
+        assert_eq!(inherited.level, Level::Fail);
+        assert_eq!(
+            inherited.fix.as_deref(),
+            Some("correct clone_url in [tree] of the host file")
+        );
+        assert!(!inherited.detail.contains("s3cret-val"));
 
         // FIFO path fails without blocking.
         let fifo = dir.path().join("host.fifo");
@@ -1176,6 +1287,77 @@ mod tests {
         let empty = check_tools_from(|_| None);
         assert_eq!(empty.level, Level::Warn, "{empty:?}");
         assert!(empty.fix.is_some());
+    }
+
+    #[test]
+    fn tools_check_warns_with_the_names_of_the_missing_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        for (unit, group) in [
+            ("builder", "build"),
+            ("tester", "test"),
+            ("forge", "issues"),
+        ] {
+            let (root, bin) = make_named_install_root(dir.path(), unit);
+            std::fs::remove_file(root.join("units").join(unit).join("unit.toml")).unwrap();
+            for with_root in [true, false] {
+                let check = check_tools_from(|key| match key {
+                    "PATH" => Some(bin.clone().into()),
+                    "HGL_AI_ROOT" if with_root => Some(root.clone().into()),
+                    _ => None,
+                });
+                assert_eq!(check.level, Level::Warn, "{check:?}");
+                let named = format!("; missing groups: {group}");
+                assert!(check.detail.ends_with(&named), "{check:?}");
+                assert!(check.fix.is_some());
+            }
+        }
+        // The other diagnostics name them too.
+        let (whole, _) = make_named_install_root(dir.path(), "whole");
+        let (root, bin) = make_named_install_root(dir.path(), "lacks-test");
+        std::fs::remove_file(unit_binary(&root, "tester")).unwrap();
+        let check = |set: Option<&Path>, path: Option<&Path>| {
+            let check = check_tools_from(|key| match key {
+                "PATH" => path.map(|p| p.as_os_str().to_owned()),
+                "HGL_AI_ROOT" => set.map(|p| p.as_os_str().to_owned()),
+                _ => None,
+            });
+            (check.level, check.detail)
+        };
+        let named = |(level, detail): (Level, String), want: Level, part: &str| {
+            assert_eq!(level, want, "{detail}");
+            assert!(detail.contains(part), "{part}: {detail}");
+            assert!(detail.contains("; missing groups: test"), "{detail}");
+        };
+        // Roles uses the install on PATH, so its groups count.
+        named(
+            check(Some(&whole), Some(&bin)),
+            Level::Warn,
+            "differing from",
+        );
+        named(check(Some(&root), None), Level::Warn, "not on PATH");
+        std::fs::remove_file(root.join("bin/hgl-ai")).unwrap();
+        named(check(Some(&root), None), Level::Warn, "not found");
+        make_executable(&root.join("bin/hgl-ai"));
+        std::fs::remove_file(unit_binary(&root, "cap")).unwrap();
+        named(check(Some(&root), None), Level::Fail, "cap binary missing");
+        named(check(None, Some(&bin)), Level::Warn, "cap binary missing");
+        named(
+            check(Some(&whole), Some(&bin)),
+            Level::Fail,
+            "cannot dispatch",
+        );
+
+        // A group that is registered without its program does not answer.
+        let (root, bin) = make_named_install_root(dir.path(), "no-programs");
+        for unit in ["builder", "forge"] {
+            std::fs::remove_file(unit_binary(&root, unit)).unwrap();
+        }
+        let check = check_tools_from(|key| (key == "PATH").then(|| bin.clone().into()));
+        assert_eq!(check.level, Level::Warn, "{check:?}");
+        assert!(
+            check.detail.ends_with("; missing groups: build, issues"),
+            "{check:?}"
+        );
     }
 
     #[test]

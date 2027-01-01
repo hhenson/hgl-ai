@@ -85,8 +85,31 @@ struct Seat {
     turns: Vec<serde_json::Value>,
 }
 
+/// Whether a task in hand keeps places for its coming reviews (#7194).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stand {
+    /// A worker of it runs a turn or waits for a build, a test run or a helper,
+    /// or its author has a note to take.
+    Works,
+    /// Its Ready waits for review, sign-off or landing.
+    Asked,
+    /// Neither: it is blocked, held, or waits for a person.
+    Parked,
+}
+
+impl Stand {
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            Self::Works => "in work",
+            Self::Asked => "review asked for",
+            Self::Parked => "parked",
+        }
+    }
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct Snapshot {
+    pub(crate) labels: BTreeMap<Task, Vec<String>>,
     pub tasks: BTreeMap<Task, Work>,
     pub workers: BTreeMap<Worker, History>,
     pub pending: BTreeMap<Worker, Binding>,
@@ -96,11 +119,23 @@ pub struct Snapshot {
     pub task_prs: BTreeMap<Task, u64>,
     /// What usage held back at the last pick, if that alone could be short.
     pub(crate) spent: BTreeSet<crate::allowance::Offered>,
+    /// Refused stage offers each task is on record as waiting for an allowance
+    /// on, keyed by worker role and kept until its review binds (allowance.rs).
+    pub waiting_offers: BTreeMap<Task, BTreeMap<String, BTreeSet<crate::allowance::Offered>>>,
+    /// Offers accepted by the receipt policy for the current missing stage.
+    /// An empty map for a task means the policy yielded no missing stage.
+    /// An empty set for a role means its stage accepts no configured offer.
+    pub(crate) review_offers: BTreeMap<Task, BTreeMap<String, BTreeSet<crate::allowance::Offered>>>,
     /// The tasks with a worker that an open question to the owner holds,
     /// whoever asked it (question.rs).
     pub(crate) asked: BTreeSet<Task>,
+    /// How the other tasks in hand stand. One that is not in it keeps its places.
+    pub stands: BTreeMap<Task, Stand>,
     /// Hosts whose bridge gave no answer to a bind of another task.
     pub(crate) silent: BTreeSet<String>,
+    /// By its seat, where each standing role serves (place.rs). One that is not in
+    /// it serves at its row's own account.
+    pub(crate) serves: BTreeMap<String, crate::allowance::Offered>,
     /// The tasks with a seat document that cannot be read, and why. Each goes
     /// no further until it can. No other task waits for it.
     pub(crate) unread: BTreeMap<Task, String>,
@@ -323,13 +358,18 @@ impl Snapshot {
         let own = self.workers.iter();
         let own = own.filter(|(w, h)| w.task == *task && !h.cleared);
         let mut asks = self.asked.contains(task);
-        for (w, h) in own {
-            if h.busy || self.ask_open(w) {
-                return false;
-            }
+        for (_, h) in own {
             asks |= h.asks_owner;
         }
-        asks && !self.pending.keys().any(|w| w.task == *task)
+        asks && !self.at_work(task)
+    }
+
+    /// Whether a worker of the task runs a turn, waits for a build, a test run or
+    /// a helper, or is about to be bound.
+    pub(crate) fn at_work(&self, task: &Task) -> bool {
+        let mut own = self.workers.iter().filter(|(w, _)| w.task == *task);
+        own.any(|(w, h)| !h.cleared && (h.busy || self.ask_open(w)))
+            || self.pending.keys().any(|w| w.task == *task)
     }
 
     /// The tasks with a worker bound or about to be. The implementor's binding
@@ -366,8 +406,23 @@ impl Snapshot {
         tasks
     }
 
+    /// Those of these tasks that a pick for `own` keeps review places for. A
+    /// parked one takes its places again when it goes on.
+    pub(crate) fn keeping(&self, tasks: BTreeSet<Task>, own: &Task) -> BTreeSet<Task> {
+        let mut tasks = self.readable(tasks);
+        tasks.retain(|t| t == own || self.stands.get(t) != Some(&Stand::Parked));
+        tasks
+    }
+
     pub(crate) fn ended(&self, task: &Task) -> bool {
         self.tasks.get(task).is_some_and(|w| w.ended)
+    }
+
+    pub(crate) fn waiting_for(&self, stage: &Worker) -> Option<&BTreeSet<crate::Offered>> {
+        self.waiting_offers
+            .get(&stage.task)
+            .and_then(|roles| roles.get(&stage.role))
+            .filter(|offers| !offers.is_empty())
     }
 }
 
@@ -396,6 +451,9 @@ fn shown(doc: &serde_json::Value) -> History {
         host: text("host").unwrap_or_default(),
         account: text("account"),
         model: text("model"),
+        effort: last
+            .and_then(|entry| entry["effort"].as_str())
+            .map(str::to_owned),
     });
     let numbers = list("bindings").map(|entry| number(entry).unwrap_or(u64::MAX));
     let numbers = numbers.chain(list("voided").filter_map(serde_json::Value::as_u64));
@@ -419,6 +477,8 @@ pub(crate) struct Counts {
     pub(crate) hosts: BTreeMap<String, usize>,
     accounts: BTreeMap<String, usize>,
     models: BTreeMap<(String, String), usize>,
+    account_holders: BTreeMap<String, BTreeSet<Worker>>,
+    model_holders: BTreeMap<(String, String), BTreeSet<Worker>>,
 }
 
 impl Counts {
@@ -438,6 +498,21 @@ impl Counts {
             (None, _) => (),
         }
     }
+    pub(crate) fn bind_worker(&mut self, w: &Worker, b: &Binding) {
+        self.bind(b);
+        if let Some(login) = &b.account {
+            self.account_holders
+                .entry(login.clone())
+                .or_default()
+                .insert(w.clone());
+            if let Some(model) = &b.model {
+                self.model_holders
+                    .entry((login.clone(), model.clone()))
+                    .or_default()
+                    .insert(w.clone());
+            }
+        }
+    }
     pub(crate) fn account(&self, login: &str) -> usize {
         self.accounts.get(login).copied().unwrap_or_default()
     }
@@ -447,23 +522,53 @@ impl Counts {
             .copied()
             .unwrap_or_default()
     }
+    pub(crate) fn account_holders(&self, login: &str) -> Option<&BTreeSet<Worker>> {
+        self.account_holders.get(login)
+    }
+    pub(crate) fn model_holders(&self, login: &str, model: &str) -> Option<&BTreeSet<Worker>> {
+        self.model_holders.get(&(login.into(), model.into()))
+    }
 }
 
 impl Pool<'_> {
     /// The places that control seats hold. No end of a task frees them.
     pub(crate) fn seats(&self) -> Counts {
+        self.seats_but(None)
+    }
+
+    /// The same without the place of this one.
+    pub(crate) fn seats_but(&self, without: Option<&str>) -> Counts {
         let mut counts = Counts::default();
         for seat in &self.rules.seat {
-            if let (Some(account), Some(model)) = (&seat.account, &seat.model) {
-                counts.add(account, model);
+            if let (Some(account), Some(model)) = (&seat.account, &seat.model)
+                && Some(seat.name.as_str()) != without
+            {
+                match self.snapshot.serves.get(&seat.name) {
+                    Some(at) => counts.add(&at.account, &at.model),
+                    None => counts.add(account, model),
+                }
             }
         }
         counts
     }
 
+    /// The places taken by all but this standing role.
+    pub(crate) fn counts_but(&self, seat: &str) -> Counts {
+        self.counted(self.seats_but(Some(seat)), None, &BTreeSet::new())
+    }
+
     /// The places taken, without those of a worker that is to be replaced.
     pub(crate) fn counts(&self, replacing: Option<&Worker>, landed: &BTreeSet<Task>) -> Counts {
-        let mut counts = self.seats();
+        self.counted(self.seats(), replacing, landed)
+    }
+
+    /// These places, and those of the workers.
+    fn counted(
+        &self,
+        mut counts: Counts,
+        replacing: Option<&Worker>,
+        landed: &BTreeSet<Task>,
+    ) -> Counts {
         let s = self.snapshot;
         for (w, h) in &s.workers {
             if Some(w) == replacing || h.cleared || s.ended(&w.task) || landed.contains(&w.task) {
@@ -473,7 +578,7 @@ impl Pool<'_> {
             if w.helper() && !s.pending.contains_key(w) && !s.ask_open(w) {
                 *counts.hosts.entry(b.host.clone()).or_default() += 1;
             } else {
-                counts.bind(b);
+                counts.bind_worker(w, b);
             }
         }
         for (w, b) in &s.pending {
@@ -485,7 +590,7 @@ impl Pool<'_> {
                     .and_then(|h| h.current.as_ref())
                     .is_some_and(|current| current.number >= b.number)
             {
-                counts.bind(b);
+                counts.bind_worker(w, b);
             }
         }
         counts
@@ -559,12 +664,12 @@ impl Pool<'_> {
 // A stage needs one model slot and one slot of its account. Keep residual
 // capacity in both directions so a later, less flexible stage can displace
 // a tentative choice without taking a place twice.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Room(BTreeMap<Node, BTreeMap<Node, usize>>);
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Node {
-    Stage(Worker),
+    Stage(Worker, usize),
     Model(String, String),
     Account(String),
     Free,
@@ -586,13 +691,29 @@ impl Room {
         w: &Worker,
         options: &[Binding],
     ) -> bool {
+        self.reserve_claim(rules, counts, w, 0, options).is_ok()
+    }
+
+    /// Reserve one slot for `w` (distinguished by `claim` when one stage holds
+    /// separate claims per waiting account). On failure, returns the stages
+    /// occupying the bottleneck accounts or models.
+    pub(crate) fn reserve_claim(
+        &mut self,
+        rules: &crate::Rules,
+        counts: &Counts,
+        w: &Worker,
+        claim: usize,
+        options: &[Binding],
+    ) -> Result<(), BTreeSet<Worker>> {
         use Node::*;
-        let start = Stage(w.clone());
+        let start = Stage(w.clone(), claim);
         for b in options {
             let (Some(login), Some(model)) = (&b.account, &b.model) else {
                 continue;
             };
-            let row = &rules.accounts[login];
+            let Some(row) = rules.accounts.get(login) else {
+                continue;
+            };
             let model_room = row
                 .models
                 .get(model)
@@ -623,7 +744,7 @@ impl Room {
                         .or_default() += 1;
                     child = prev;
                 }
-                return true;
+                return Ok(());
             }
             for (to, &room) in self.0.get(&from).into_iter().flatten() {
                 if room > 0 && !parent.contains_key(to) {
@@ -632,6 +753,13 @@ impl Room {
                 }
             }
         }
-        false
+        let blockers = parent
+            .into_keys()
+            .filter_map(|node| match node {
+                Stage(other, _) if other != *w => Some(other),
+                _ => None,
+            })
+            .collect();
+        Err(blockers)
     }
 }

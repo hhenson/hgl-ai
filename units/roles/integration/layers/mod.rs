@@ -97,7 +97,7 @@ const WAYS: &str = "The owner's ways of working, at revision 42";
 fn starts(f: &Fixture, role: &str, mut req: Value) {
     let [wrapper, project] = f.layered();
     req.as_object_mut().unwrap().remove("layers");
-    let mut given = contract("roles/cmd.roles.turn.v2.examples/ok/ways-first-in-session.json");
+    let mut given = contract("roles/cmd.roles.turn.v3.examples/ok/ways-first-in-session.json");
     req["ways"] = given["request"]["ways"].take();
     let context = places(role);
     let (r, prompt) = if role == "triage" {
@@ -127,6 +127,32 @@ fn a_worker_s_session_starts_with_the_three_layers() {
     starts(&Fixture::implementor(), "implementor", assign());
     let f = Fixture::reviewer();
     starts(&f, "reviewer", f.review("review", "clean"));
+}
+
+#[test]
+fn reviewer_skills_follow_main_even_with_a_pinned_project_and_another_branch_checked_out() {
+    let f = Fixture::reviewer();
+    let [_, project] = f.layered();
+    let skill = "---\ndescription: Review it\nmetadata:\n  roles: [reviewer]\n---\nPrivate body";
+    f.lands("demo", ".agents/skills/landed/SKILL.md", skill);
+    let work = f.root.join("layers/demo");
+    f.git.run(&work, ["checkout", "-qb", "task"]).unwrap();
+    f.lands("demo", ".agents/skills/branch-only/SKILL.md", skill);
+    let mut req = f.review("review", "clean");
+    req["layers"] = json!({"project":project});
+    let mut context = places("reviewer");
+    context["skills"] = json!({"workers":["{task}"]});
+    let (_, prompt) = f.placed(&req, &context);
+    ordered(
+        &prompt,
+        &[
+            HEAD,
+            "Role, old.",
+            "hgl-ai record demo .agents/skills/landed/SKILL.md",
+            "You are seat",
+        ],
+    );
+    assert!(!prompt.contains("branch-only") && !prompt.contains("Private body"));
 }
 
 #[test]
@@ -231,6 +257,48 @@ fn a_landing_that_leaves_the_layers_alone_changes_no_byte_of_them() {
     assert!(base(&before).contains("Role, old."));
     for key in ["core", "project", "role"] {
         assert_ne!(first["layers"][key], second["layers"][key], "{key}");
+    }
+}
+
+/// An implementor's turn, the `turn`th, whose rules have `figures` as `roles`. Gives its prompt
+/// and the environment of its run.
+fn figured(f: &Fixture, turn: usize, figures: &Value) -> (String, String) {
+    let mut req = assign();
+    req["turn_id"] = json!(format!(
+        "20261219T1{turn}0000Z-host-a-impl-demo-12-1-{turn}"
+    ));
+    let (_, prompt) = f.run_told(&req, &ARGS, |bridge| {
+        let taken = Taken::next(bridge);
+        assert_eq!(taken.1["read"], json!({"doc":"doc.rules"}));
+        let value = json!({"context":{},"roles":figures});
+        taken.answer(&json!({"ok":{"revision":turn,"value":value}}).to_string());
+        assert!(serve(bridge, accept).is_some());
+    });
+    (prompt, f.text("run-env"))
+}
+
+#[test]
+fn an_author_s_next_turn_takes_the_rules_figures_of_its_host() {
+    let f = Fixture::implementor();
+    let both = json!({"cargo_build_jobs":{"host-a":1,"host-b":8},"rust_test_threads":{"host-a":3}});
+    let one = json!({"cargo_build_jobs":{"host-a":6}});
+    for (turn, figures, jobs, threads) in [(2, both, 1, 3), (3, one, 6, 4)] {
+        let (_, env) = figured(&f, turn, &figures);
+        for (key, count) in [("CARGO_BUILD_JOBS", jobs), ("RUST_TEST_THREADS", threads)] {
+            let line = format!("{key}={count}");
+            assert!(env.lines().any(|l| l == line), "{line}: {env}");
+        }
+    }
+}
+
+#[test]
+fn an_author_s_next_turn_goes_by_the_rule_on_its_compiler() {
+    let f = Fixture::implementor();
+    for (turn, on) in [(2, false), (3, true)] {
+        let figures = json!({"author_cargo":{"host-a":{"demo":on},"host-b":{"demo":!on}}});
+        let (prompt, env) = figured(&f, turn, &figures);
+        assert_eq!(env.contains("CARGO_HOME="), on, "{env}");
+        assert_eq!(prompt.contains("Run Cargo here"), on, "{prompt}");
     }
 }
 
@@ -354,7 +422,7 @@ fn a_layer_that_the_rules_moved_comes_whole_though_nothing_landed() {
     assert!(prompt.starts_with("You are seat"), "{prompt}");
 
     // Where the session had its layers from is lost, so each comes whole.
-    let state = f.root.join("state/hgl-ai/roles");
+    let state = f.root.join("state/hgl-ai/roles/expiring");
     let mut lost = 0;
     for entry in fs::read_dir(state).unwrap() {
         let entry = entry.unwrap();
@@ -398,16 +466,32 @@ fn a_version_that_the_forge_has_no_more_gives_the_whole_text() {
 }
 
 #[test]
-fn a_session_whose_versions_the_request_does_not_give_is_told_nothing() {
+fn a_resumed_session_without_versions_gets_skills_but_no_layers() {
     let f = Fixture::implementor();
     f.layered();
+    f.lands(
+        "demo",
+        ".agents/skills/check/SKILL.md",
+        "---\ndescription: Check changes\nmetadata:\n  roles: [implementor]\n---\nSkill body",
+    );
     let mut req = assign();
     req["binding"]["session"] = json!("continued");
     req.as_object_mut().unwrap().remove("layers");
-    let (r, prompt) = f.run_told(&req, &ARGS, |bridge| {
-        assert!(serve(bridge, accept).is_some());
-    });
-    assert!(prompt.starts_with("You are seat"), "{prompt}");
+    let mut context = places("implementor");
+    context["skills"] = json!({"workers":["{task}"]});
+    let (r, prompt) = f.placed(&req, &context);
+    ordered(
+        &prompt,
+        &[
+            "Skills for your role",
+            "hgl-ai record demo .agents/skills/check/SKILL.md",
+            "You are seat",
+        ],
+    );
+    assert!(
+        !prompt.contains("Context:") && !prompt.contains("Skill body"),
+        "{prompt}"
+    );
     assert!(r.get("layers").is_none(), "{r}");
 }
 

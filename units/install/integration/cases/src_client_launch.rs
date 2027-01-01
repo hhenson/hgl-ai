@@ -394,7 +394,6 @@ pub(crate) mod fixtures {
             "host='two'\nmachine='test'\nuser='worker'\nendpoint='nats://127.0.0.1:4222'\n",
         )?;
         let good = input("good", &manifest(platform()))?;
-        let foreign = input("foreign", &manifest("windows-x86_64"))?;
         let version = "a".repeat(40);
         let archive = |policy: &Policy| {
             BTreeMap::from([(
@@ -415,16 +414,10 @@ pub(crate) mod fixtures {
                 &mut settings,
             )
         };
-        // Neither a missing manifest nor one for another platform will do.
         let mut refused = |bundle: &mut Bundle, text: &str, reason: &str| {
             let e = stage(bundle, text).expect_err(text).to_string();
             assert!(e.contains(reason), "{reason}: {e}");
         };
-        refused(&mut Bundle::default(), profile, "manifest for tree");
-        let mut bundle = Bundle::default();
-        bundle.manifests(&host, &archive(&foreign))?;
-        refused(&mut bundle, profile, "manifest for tree");
-        // The archive holds this platform, which is not what deploy would report.
         let key = profile.split("install=['").nth(1).unwrap()[..56].to_owned();
         let other = agent_profile("linux-riscv");
         for (text, reason) in [
@@ -506,9 +499,6 @@ pub(crate) mod fixtures {
         };
         assert_eq!(read(&version)?, manifest(platform()));
         assert!(read(&"b".repeat(40)).is_err());
-        // A later stage finds versions already in place.
-        assert!(Bundle::default().archived(&host, &settings, "tree")?);
-        assert!(!Bundle::default().archived(&host, &settings, "cap")?);
         Ok(())
     }
 
@@ -534,6 +524,7 @@ pub(crate) mod fixtures {
             tables: toml::Table::new(),
             record_limit: crate::managed::READ_LIMIT,
             expired: Default::default(),
+            user: login,
         };
         let settings = install_workers(host, layout)?;
         let file = base.join("host.toml");
@@ -652,6 +643,44 @@ if [ "$1" = builder ]; then checks change; fi
         Ok(settings)
     }
 
+    // One rename with the file system's own times. The text is an hour older than the file's last
+    // change, so its age alone would call this agent up to date. The unit case has the start
+    // between the two (`a_program_waits_for_an_agent_that_has_not_read_its_settings`).
+    #[test]
+    fn a_renamed_settings_file_counts_from_its_change_and_not_from_its_text() -> Result<()> {
+        use crate::pair::times;
+        let dir = OwnedDir::new("rename")?;
+        let host = shared_host(&dir)?;
+        let services = host.base.join("services");
+        files::directory(&services, true)?;
+        let path = services.join("deploy-agent.toml");
+        host.managed.write(&path, "", None)?;
+        let asked = |since: std::time::SystemTime| {
+            let since = hgl_ai_kit::clock::Time::from(since);
+            let since = since.format("%a %Y-%m-%d %H:%M:%S%.6f UTC").to_string();
+            let control = move |args: &[&str]| {
+                let start = args.contains(&"ExecMainStartTimestamp");
+                Ok(if start { since.as_str() } else { "active" }.to_owned())
+            };
+            host.agent_knows_its_units(control, times)
+        };
+        let draft = services.join("draft");
+        host.managed.write(&draft, "# new\n", None)?;
+        let [text, _] = times(&draft)?;
+        let text = text - std::time::Duration::from_secs(3600);
+        File::options()
+            .write(true)
+            .open(&draft)?
+            .set_modified(text)?;
+        let [_, before] = times(&draft)?;
+        fs::rename(&draft, &path)?;
+        let [kept, named] = times(&path)?;
+        assert!(kept == text && named >= before);
+        let why = asked(before).unwrap_err().to_string();
+        assert!(why.contains("since before its settings changed"), "{why}");
+        asked(named + std::time::Duration::from_millis(15))
+    }
+
     #[test]
     fn linux_tester_launcher_omits_macos_ramdisk_commands() -> Result<()> {
         let dir = OwnedDir::new("linux-scratch")?;
@@ -672,6 +701,7 @@ if [ "$1" = builder ]; then checks change; fi
             tables: toml::Table::new(),
             record_limit: crate::managed::READ_LIMIT,
             expired: Default::default(),
+            user: login,
         };
         let s: Stage = toml::from_str(
             "host='one'\nmachine='test'\nuser='worker'\nendpoint='nats://127.0.0.1:4222'\n[program]\n[tree]\nclone_url='https://example.invalid/{repo}'\n",

@@ -16,7 +16,9 @@ use std::{
 };
 
 mod facts;
-pub(crate) use facts::{LabelHistory, Labels, Seen, from_originals};
+pub(crate) use facts::{
+    LabelHistory, Labels, Seen, bound, carry_visit, from_originals, require_ready,
+};
 #[cfg(test)]
 mod tests;
 
@@ -88,6 +90,10 @@ fn highest_tier(labels: &[String]) -> Option<u8> {
         .find_map(|(tier, name)| has_label(labels, name).then_some(tier))
 }
 
+pub(crate) fn owner_questions(settings: &Value, repo: &str, labels: &Labels) -> Result<()> {
+    Gate::read(settings, repo)?.check_questions(labels)
+}
+
 impl Gate {
     fn read(settings: &Value, repo: &str) -> Result<Self> {
         ensure!(
@@ -100,14 +106,7 @@ impl Gate {
         Ok(serde_json::from_value(gate.clone())?)
     }
 
-    fn assess(&self, files: &BTreeSet<String>, labels: &Labels) -> Result<Assessment> {
-        // Only the owner can resolve the effective prefixes, including [].
-        let tier3_paths = self
-            .tier3_paths
-            .as_deref()
-            .context("unresolved tier3_paths")?;
-        let issue = &labels.issue.current;
-        let pr = &labels.pr.current;
+    fn check_questions(&self, labels: &Labels) -> Result<()> {
         // RepoGate defaults to needs-owner. An explicit [] disables only
         // the label check, never the separate owner thread read.
         let all = || {
@@ -126,6 +125,17 @@ impl Gate {
                 "owner-question label on PR, task or closing issue",
             ));
         }
+        Ok(())
+    }
+
+    fn assess(&self, files: &BTreeSet<String>, labels: &Labels) -> Result<Assessment> {
+        // Only the owner can resolve the effective prefixes, including [].
+        let tier3_paths = self
+            .tier3_paths
+            .as_deref()
+            .context("unresolved tier3_paths")?;
+        let issue = &labels.issue.current;
+        let pr = &labels.pr.current;
         let mut risks = issue.iter().filter_map(|label| {
             let (scope, value) = label.split_once(':')?;
             scope
@@ -138,7 +148,12 @@ impl Gate {
             "invalid or conflicting task risk"
         );
         // Git can count lines but coordinator cannot. Even a small bug stays at 2.
-        let high = risk == "sensitive" || all().any(|s| s.high) || touches(files, tier3_paths);
+        let high = risk == "sensitive"
+            || [&labels.issue, &labels.pr]
+                .into_iter()
+                .chain(&labels.closing)
+                .any(|s| s.high)
+            || touches(files, tier3_paths);
         let floor = if high { 3 } else { 2 };
         let minimum = floor.max(highest_tier(issue).unwrap_or(0));
         let tier =
@@ -202,6 +217,21 @@ fn check_scope(scope: &[&str], files: &BTreeSet<String>) -> Result<()> {
     Ok(())
 }
 
+/// Scope covers both comparisons. A train must also prove that each
+/// independently selects the same target and repository trigger.
+#[derive(Clone)]
+pub(crate) struct MemberPaths {
+    pub fork: String,
+    pub branch: BTreeSet<String>,
+    pub merged: BTreeSet<String>,
+}
+
+impl MemberPaths {
+    pub fn combined(&self) -> BTreeSet<String> {
+        &self.branch | &self.merged
+    }
+}
+
 impl Remotes {
     pub(crate) async fn verify_target(
         &self,
@@ -244,6 +274,15 @@ impl Remotes {
         merge: &str,
         stage: Stage<'_>,
     ) -> Result<BTreeSet<String>> {
+        Ok(self.landing_changes(t, merge, stage).await?.combined())
+    }
+
+    pub(crate) async fn landing_changes(
+        &self,
+        t: Target<'_>,
+        merge: &str,
+        stage: Stage<'_>,
+    ) -> Result<MemberPaths> {
         let (tree, paths) = self.merged_paths(t.main, t.head, stage).await?;
         ensure!(
             self.matches_merge(merge, t.main, t.head, &tree).await?,
@@ -258,8 +297,8 @@ impl Remotes {
         main: &str,
         head: &str,
         stage: Stage<'_>,
-    ) -> Result<(String, BTreeSet<String>)> {
-        let (_, mut paths) = carry::comparison(&self.ws, main, head).await?;
+    ) -> Result<(String, MemberPaths)> {
+        let (fork, branch) = carry::comparison(&self.ws, main, head).await?;
         let tree = match stage {
             Stage::Single => self.ws.merge_tree(main, head).await?,
             Stage::Member { .. } => self.ws.batch_tree(main, head).await?,
@@ -268,8 +307,15 @@ impl Remotes {
         // Main can rename a file edited on the branch. Preserve the original
         // name and include the edit's destination, excluding unrelated changes
         // already present on main.
-        paths.extend(carry::files(&self.ws, main, &tree, false).await?);
-        Ok((tree, paths))
+        let merged = carry::files(&self.ws, main, &tree, false).await?;
+        Ok((
+            tree,
+            MemberPaths {
+                fork,
+                branch,
+                merged,
+            },
+        ))
     }
 
     /// Call inside the repository lease, after staging the merge.
@@ -298,9 +344,10 @@ impl Remotes {
             seen: &seen,
         };
         let labels = risk::judge(risk, t, full, &read)?;
-        let (assessment, _) = self
+        let (assessment, _, questions) = self
             .landing_tier_snapshot(t, Some(mark), &labels, settings, scope, Stage::Single)
             .await?;
+        questions?;
         require_current(events, &[], current_evt().await?)?;
         Ok(assessment)
     }
@@ -315,7 +362,7 @@ impl Remotes {
         settings: &Path,
         scope: &[&str],
         stage: Stage<'_>,
-    ) -> Result<(Assessment, String)> {
+    ) -> Result<(Assessment, String, Result<()>)> {
         ensure!(
             hub::is_repo(t.repo)
                 && t.issue > 0
@@ -336,7 +383,7 @@ impl Remotes {
             self.verify_target(t, mark, stage).await? == merge,
             "staged merge moved"
         );
-        Ok((result, text))
+        Ok((result, text, gate.check_questions(labels)))
     }
 }
 

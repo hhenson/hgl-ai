@@ -21,6 +21,8 @@ mod linux;
 #[cfg(target_os = "linux")]
 mod metadata;
 #[cfg(target_os = "linux")]
+mod places;
+#[cfg(target_os = "linux")]
 pub(crate) use broker::supported as sockets_supported;
 #[cfg(target_os = "linux")]
 pub(crate) use filter::{
@@ -404,7 +406,7 @@ impl LaunchOptions {
         let is_agy = role == Role::Seat && program.file_name() == Some(OsStr::new("seat-agy"));
         let agy_run = is_agy && is_seat_run(args);
         let session_index = match (profile, writable) {
-            (Profile::Reviewer, [_]) => 0,
+            (Profile::Reviewer | Profile::Seat, [_]) => 0,
             _ => 1,
         };
         let writable = writable
@@ -859,7 +861,7 @@ impl Launch {
             Role::Source => Network::None,
         };
         let mut run = seatbelt::Launch::prepare(
-            opts.role, network, stack.mode, work, cache, &scratch, state, &scratch, &scratch,
+            opts.role, network, stack.mode, work, cache, &scratch, state,
         )?;
         run.check_roots(work, cache, state)?;
         if opts.role == Role::BuilderStep {
@@ -873,6 +875,17 @@ impl Launch {
             && let Ok(home) = seatbelt::service_home()
         {
             run.toolchain(&home)?;
+        }
+        let mut path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+        // The builder and the tester give their steps the tools that they chose.
+        let named = std::env::var_os("DEVELOPER_DIR");
+        let selected = Path::new(seatbelt::compiler::SELECTED);
+        if opts.role == Role::Seat
+            && let Some(tools) = run.compiler(named.as_deref(), selected)
+        {
+            let sdkroot = std::env::var_os("SDKROOT");
+            path = run.use_compiler(&tools, &path, sdkroot.as_deref())?;
+            run.set_env("PATH", &path);
         }
         for path in &opts.read {
             if opts.pinned_cwds.iter().any(|root| root.path == *path) {
@@ -941,7 +954,7 @@ impl Launch {
                     }
                 }
                 if let Some(bin_dir) = &view.bin_dir {
-                    run.set_env("PATH", git::prepend_path(bin_dir)?);
+                    run.set_env("PATH", git::prepend_path(bin_dir, &path)?);
                 }
                 direct_git_shim = direct_git.zip(view.direct_shim);
             }
@@ -1445,14 +1458,15 @@ fn check_login_file(adaptor: &str, name: &str) {
     let selected = |expected| {
         assert_eq!(reads(Profile::Reviewer, sole), expected);
         assert_eq!(reads(Profile::Reviewer, both), expected);
+        assert_eq!(reads(Profile::Seat, sole), expected);
+        assert_eq!(reads(Profile::Seat, both), expected);
         assert_eq!(reads(Profile::Implementor, both), expected);
     };
     selected(Some(credential.clone()));
     assert_eq!(reads(Profile::Implementor, sole), None);
-    assert_eq!(
-        reads(Profile::Reviewer, &[mine.clone(), tree.clone()]),
-        None
-    );
+    for profile in [Profile::Reviewer, Profile::Seat] {
+        assert_eq!(reads(profile, &[mine.clone(), tree.clone()]), None);
+    }
     assert_eq!(reads(Profile::Reviewer, &[tree]), None);
     if adaptor == "seat-codex" {
         assert_eq!(login_file(&mine, &program, &["usage".into()]), None);
@@ -1503,6 +1517,8 @@ fn seatbelt_grants_only_the_login_file_and_keeps_review_checkouts_read_only() {
         check_seatbelt(program, name, Profile::Reviewer, true);
         check_seatbelt(program, name, Profile::Implementor, true);
     }
+    check_seatbelt("seat-example", ".credentials.json", Profile::Seat, false);
+    check_seatbelt("seat-codex", "auth.json", Profile::Seat, false);
 }
 
 #[cfg(all(test, target_os = "macos"))]

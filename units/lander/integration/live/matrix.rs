@@ -554,7 +554,7 @@ pub(super) async fn contract_read_for(
     issue: u64,
     head: &str,
 ) -> Result<()> {
-    let step = format!("read-3-7-demo-{issue}");
+    let step = format!("read-{pr}-7-demo-{issue}");
     let note_id = format!("note-{step}");
     let about = About {
         repo: Some("demo".into()),
@@ -586,7 +586,9 @@ pub(super) async fn contract_read_for(
     let turn_of = |example: &str| {
         let mut event: Value = serde_json::from_str(example).unwrap();
         let body = &mut event["body"];
-        body["id"] = json!(format!("20261219T083000Z-host-a-designer-demo-{issue}-1-1"));
+        body["id"] = json!(format!(
+            "20261219T083000Z-host-a-designer-demo-{issue}-{pr}-1"
+        ));
         body["seat"] = designer.clone();
         body["role"] = json!("designer");
         body["can_write"] = json!(false);

@@ -1,0 +1,50 @@
+{
+  "v": 1,
+  "id": "20261228-045954-6509ab",
+  "repo": "demo",
+  "head": "f7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d",
+  "host": "host-b",
+  "ready_placement": "",
+  "platform": "macos",
+  "arch": "aarch64",
+  "executor": "local",
+  "started_at": "20261228T050000Z",
+  "log_dir": "",
+  "purpose": "ready",
+  "unit": "demo",
+  "notify_parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 71},
+  "recipe_rev": 41,
+  "status": "pass",
+  "steps": [{"name": "compile", "status": "pass"}],
+  "test": {"release": true},
+  "asked": {
+    "request": {
+      "env": {
+        "id": "ask-ready-placed",
+        "kind": "req.builder.run",
+        "v": 2,
+        "time": "20261228T045954Z",
+        "sender": "bridge.host-a",
+        "about": {"repo": "demo", "issue": 71, "head": "f7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d"},
+        "seat_parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 71},
+        "role": "implementor",
+        "account": "worker-a",
+        "model": "vendor/model-1",
+        "until": "20261228T050454Z",
+        "reply": "_INBOX.bridge.host-a.placed"
+      },
+      "body": {
+        "id": "20261228-045954-6509ab",
+        "repo": "demo",
+        "issue": 71,
+        "head": "f7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d",
+        "purpose": "ready",
+        "unit": "demo",
+        "platform": "linux",
+        "arch": "x86_64",
+        "ready_alternatives": [{"platform": "macos", "arch": "aarch64"}],
+        "test": {"release": true}
+      }
+    }
+  }
+}

@@ -104,18 +104,23 @@ fn writer(m: &Message, t: &Target<'_>) -> Option<Seat> {
 pub(crate) struct Chain<'a> {
     writers: Writers,
     // Only a validated carried stamp can replace the Git root proof.
-    pub root: Option<&'a str>,
+    root: Option<&'a str>,
+    // Where turns off the line ended as they started. Each must be on main.
+    idle: BTreeSet<&'a str>,
 }
 
-impl Chain<'_> {
+impl<'a> Chain<'a> {
+    /// The heads besides the target's that `prove` asks `on_main` about.
+    pub fn bases(&self) -> impl Iterator<Item = &'a str> {
+        self.root.into_iter().chain(self.idle.iter().copied())
+    }
+
     pub fn prove(self, t: &Target<'_>, on_main: impl Fn(&str) -> bool) -> Result<Writers, String> {
         if on_main(t.head) {
             return Err(t.head.into());
         }
-        if let Some(root) = self.root
-            && !on_main(root)
-        {
-            return Err(root.into());
+        if let Some(base) = self.bases().find(|base| !on_main(base)) {
+            return Err(base.into());
         }
         Ok(self.writers)
     }
@@ -125,6 +130,7 @@ impl Chain<'_> {
 // events as well, including predecessors supplied on the start only.
 fn predecessors<'a>(
     tips: &BTreeMap<&'a str, &'a str>,
+    merges: &BTreeMap<&'a str, &'a str>,
     prior: &BTreeMap<&'a str, (&'a str, &'a str)>,
 ) -> Result<(), String> {
     let mut checked = BTreeSet::new();
@@ -135,7 +141,13 @@ fn predecessors<'a>(
             if checked.contains(cursor) {
                 break;
             }
-            if !path.insert(cursor) || tips.get(from).copied() != Some(start) {
+            let mut head = start;
+            while tips.get(from).copied() != Some(head)
+                && let Some(&parent) = merges.get(head)
+            {
+                head = parent;
+            }
+            if !path.insert(cursor) || tips.get(from).copied() != Some(head) {
                 return Err(start.into());
             }
             cursor = from;
@@ -216,6 +228,21 @@ fn consistent(start: &serde_json::Value, end: &serde_json::Value) -> bool {
             .all(|k| start.get(k).is_none() || end.get(k).is_none() || start[k] == end[k])
 }
 
+/// Include the root so stationary turns there also have a proof.
+fn walk<'a>(
+    mut at: &'a str,
+    links: &BTreeMap<&'a str, &'a str>,
+) -> Result<(&'a str, BTreeSet<&'a str>), String> {
+    let mut seen = BTreeSet::new();
+    while seen.insert(at) {
+        let Some(&parent) = links.get(at) else {
+            return Ok((at, seen));
+        };
+        at = parent;
+    }
+    Err(at.into())
+}
+
 impl Writers {
     /// The error is the first unproved head, as reported in item 2.
     /// A late replay may fill an earlier gap. Follow heads, never arrival times.
@@ -232,12 +259,16 @@ impl Writers {
         events: &[&Message],
         on_main: impl Fn(&str) -> bool,
     ) -> Result<Self, String> {
-        Self::trace(t, events)?.prove(t, on_main)
+        Self::trace(t, events, &BTreeMap::new())?.prove(t, on_main)
     }
 
-    pub(crate) fn trace<'a>(t: &Target<'a>, events: &[&'a Message]) -> Result<Chain<'a>, String> {
+    pub(crate) fn trace<'a>(
+        t: &Target<'a>,
+        events: &[&'a Message],
+        merges: &BTreeMap<&'a str, &'a str>,
+    ) -> Result<Chain<'a>, String> {
         let mut writers = Self::default();
-        let mut links = BTreeMap::new();
+        let mut links = merges.clone();
         let mut tips = BTreeMap::new();
         let mut prior = BTreeMap::new();
         let Turns {
@@ -334,31 +365,52 @@ impl Writers {
         if let Some((_, m)) = starts.iter().find(|(id, _)| !completed.contains(*id)) {
             return Err(m.body["start_head"].as_str().unwrap_or(t.head).into());
         }
-        predecessors(&tips, &prior)?;
-        if !tips.values().any(|&h| h == t.head) {
+        predecessors(&tips, merges, &prior)?;
+        let mut written = t.head;
+        while let Some(&parent) = merges.get(written) {
+            written = parent;
+        }
+        if !tips.values().any(|&h| h == written) {
             return Err(t.head.into());
         }
-        let mut at = t.head;
-        let mut seen = BTreeSet::new();
-        while let Some(&start) = links.get(at) {
-            if !seen.insert(at) {
-                return Err(at.into());
+        let (at, seen) = walk(t.head, &links)?;
+        // A turn that wrote nothing off the line leaves its head for `prove`.
+        let (wrote, mut idle): (BTreeSet<_>, BTreeSet<_>) = tips
+            .values()
+            .copied()
+            .filter(|tip| !seen.contains(tip))
+            .partition(|tip| links.contains_key(tip) && !merges.contains_key(tip));
+        // Only a changed writer tip can name the line set aside.
+        let mut detached_root = None;
+        if let Some(&gap) = wrote.first() {
+            let parents: BTreeSet<_> = links.values().copied().collect();
+            let mut outer = wrote.iter().copied().filter(|h| !parents.contains(h));
+            let tip = outer.next().ok_or(gap)?;
+            if !events.iter().any(|m| {
+                m.body["detached_writer_head"] == tip
+                    && m.body["rule"] == "override"
+                    && m.body["override"].is_object()
+                    && crate::contract_read::decided(m, *t, "superseded")
+            }) {
+                return Err(gap.into());
             }
-            at = start;
+            let (root, line) = walk(tip, &links)?;
+            detached_root = Some(root);
+            // A second line cannot be waived.
+            if let Some(&other) = wrote.iter().find(|h| !line.contains(*h)) {
+                return Err(other.into());
+            }
+            idle.retain(|h| !line.contains(h));
         }
-        // A stationary turn must still sit on the chain, including its root.
-        if let Some(gap) = tips
-            .into_values()
-            .find(|tip| *tip != at && !seen.contains(tip))
+        if carried
+            .is_some_and(|root| root != at && Some(root) != detached_root && !idle.contains(root))
         {
-            return Err(gap.into());
-        }
-        if carried.is_some_and(|root| root != at) {
             return Err(at.into());
         }
         Ok(Chain {
             writers,
-            root: carried.is_none().then_some(at),
+            root: (carried != Some(at)).then_some(at),
+            idle,
         })
     }
 }

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+pub(super) mod anchors;
 mod order;
 pub(super) use order::{Observation, begin_claim, observe_cursor, published, saved_origin};
 
@@ -504,15 +505,15 @@ pub(super) async fn untrack(hub: &dyn Hub, repo: &str, number: u64) -> Outcome<(
     Ok(())
 }
 
-pub(super) async fn tracked(hub: &dyn Hub) -> Outcome<Vec<(String, u64)>> {
+pub(super) async fn tracked(ingress: &super::Ingress) -> crate::Result<Vec<(String, u64)>> {
     let mut items = Vec::new();
-    for key in hub.doc_keys(OPEN).await.map_err(lookup_error)? {
-        let Some(doc) = hub.doc_get(&key).await.map_err(lookup_error)? else {
+    for key in ingress.list(OPEN).await? {
+        let Some(doc) = ingress.get(&key).await? else {
             continue;
         };
         let (Some(repo), Some(number)) = (doc.value["repo"].as_str(), doc.value["number"].as_u64())
         else {
-            return Err(BAD);
+            return Err(crate::invalid(format!("invalid tracked item {key}")));
         };
         items.push((repo.to_owned(), number));
     }
@@ -918,10 +919,18 @@ async fn drain(
     mut revision: Revision,
     recovering: bool,
 ) -> Outcome<Revision> {
+    if value.is_null() {
+        return Ok(revision);
+    }
+    let ticket = super::recovery::ticket(hub, key)
+        .await
+        .map_err(lookup_error)?;
     while !value.is_null() {
+        order::discard_legacy_anchor(&mut value);
         let Ok(pending) = serde_json::from_value::<Pending>(value.clone()) else {
             reject(hub, value).await?;
-            return put(hub, key, Value::Null, Some(revision)).await;
+            revision = put(hub, key, Value::Null, Some(revision)).await?;
+            break;
         };
         if pending.record.validate(hub).is_err() {
             // Pre-upgrade pending records can exceed the wire budget.
@@ -947,6 +956,7 @@ async fn drain(
         };
         revision = put(hub, key, value.clone(), Some(revision)).await?;
     }
+    super::recovery::clear(hub, key, ticket).await;
     Ok(revision)
 }
 
@@ -989,6 +999,15 @@ pub(super) async fn resume(
     let Some(doc) = hub.doc_get(key).await.map_err(|_| UNAVAILABLE)? else {
         return Ok(None);
     };
+    resume_doc(hub, docs, key, doc).await
+}
+
+pub(super) async fn resume_doc(
+    hub: &dyn Hub,
+    docs: &Documents,
+    key: &str,
+    doc: hgl_ai_kit::Doc,
+) -> Outcome<Option<Revision>> {
     // Only the kit's unskip handler may finish this batch. Keep its
     // place in PR order across a restart or a lease takeover. A durable
     // completion receipt means only clearing the last link remains.
@@ -998,16 +1017,19 @@ pub(super) async fn resume(
         if !recorded(hub, &[key], request).await? {
             return Err(StatusCode::LOCKED);
         }
-        return put(hub, key, Value::Null, Some(doc.revision))
+        let ticket = super::recovery::ticket(hub, key)
             .await
-            .map(Some);
+            .map_err(lookup_error)?;
+        let revision = put(hub, key, Value::Null, Some(doc.revision)).await?;
+        super::recovery::clear(hub, key, ticket).await;
+        return Ok(Some(revision));
     }
     drain(hub, docs, key, doc.value, doc.revision, true)
         .await
         .map(Some)
 }
 
-async fn recorded(hub: &dyn Hub, keys: &[&str], request: &str) -> Outcome<bool> {
+pub(super) async fn recorded(hub: &dyn Hub, keys: &[&str], request: &str) -> Outcome<bool> {
     match hub
         .doc_get(&read_key(request))
         .await
@@ -1157,6 +1179,9 @@ pub(super) async fn publish(
             request: read.map(str::to_owned)
         });
         if index == 0 {
+            super::recovery::mark(hub, &key)
+                .await
+                .map_err(lookup_error)?;
             let at = put(hub, &key, value.clone(), revision).await?;
             drain(hub, docs, &key, value, at, false).await?;
         } else {

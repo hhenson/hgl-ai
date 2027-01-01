@@ -1,20 +1,23 @@
-//! Stalls (`evt.watcher.stall.v2`) and their re-notification on later `watch` ticks
+//! Stalls (`evt.watcher.stall`) and their re-notification on later `watch` ticks
 //! (`evt.scheduler.tick.v1`): initial urgent push, deduplication, doubling repeat wait,
 //! current-state verification via `doc.state.*`, and clearing once resolved.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::Duration;
 use hgl_ai_kit::{
     About, Check, Hub, HubError, Message, Place, Revision, Time,
     adaptor::stamp::sha256_hex,
-    clock::compact,
+    clock::{compact, parse_stamp, utc_stamp},
+    command::Done,
     hub::{self, EVENTS, key_token, nats::MAX_MESSAGE_BYTES},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, to_value};
+use serde_json::{Value, json, to_value};
 
 use crate::{
-    item::{Row, StallRef, canonical_token, short, shown},
+    item::{Row, SAID_BYTES, StallRef, canonical_token, short, shown},
+    release::MOST_BYTES as MOST_TEXT_BYTES,
     settings::Tuning,
     wake::Hold,
 };
@@ -26,6 +29,11 @@ pub const WATCH_SCHEDULE: &str = "watch";
 pub const RECORD: &str = "doc.notifier.stalls";
 /// Content-addressed exact row-tag sets for stalls whose matching rows exceed `MAX_FIELDS_BYTES`.
 pub const ROWS_PREFIX: &str = "doc.notifier.stall-rows.";
+/// One for each stall that is told once, `{ "key", "at", "tasks" }`, by the digest of its key.
+/// `at` is when it was told.
+pub const TOLD_PREFIX: &str = "doc.notifier.stall-told.";
+/// Days for which the hub holds an event.
+const HUB_DAYS: i64 = 14;
 
 const KEPT: usize = 256;
 const MOST_BYTES: usize = MAX_MESSAGE_BYTES;
@@ -35,9 +43,9 @@ const MAX_IDS: usize = 64;
 /// Core short scalar identifiers retained alongside fields explicitly named in
 /// `doc.rules.urgent`, so rule narrowing (e.g. filtering by `level`, `host`, `on`, or
 /// `target`) keeps working while unrelated or arbitrary extra fields stay bounded out.
-const CORE_FIELDS: [&str; 14] = [
+const CORE_FIELDS: [&str; 15] = [
     "kind", "level", "on", "target", "host", "repo", "platform", "role", "state", "problem",
-    "schedule", "seat", "builder", "priority",
+    "schedule", "seat", "builder", "priority", "unit",
 ];
 
 /// Current state backing an active stall, checked on `watch` ticks so reminders rely on
@@ -143,6 +151,8 @@ pub struct ActiveStall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_seq: Option<u64>,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reader_wait: Option<ReaderWait>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, String>,
     #[serde(default = "default_true")]
@@ -192,7 +202,8 @@ pub struct Ledger {
 /// What the notifier should do when an `evt.watcher.stall` arrives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
-    /// This exact event id was already committed to the ledger.
+    /// This exact event id was already committed to the ledger, or its stall is told once
+    /// and the owner has it, or it comes too late to be told.
     Duplicate,
     /// Do not push to the owner (not urgent, or active within its repeat wait).
     Suppress,
@@ -200,9 +211,16 @@ pub enum Decision {
     Push { repeat: bool, state_backed: bool },
 }
 
+pub(crate) struct Observation {
+    pub key: String,
+    pub superseded: Option<String>,
+}
+
 /// Parameters for committing a handled `evt.watcher.stall` into `doc.notifier.stalls`.
 pub struct RecordInput<'a> {
     pub msg: &'a Message,
+    pub key: &'a str,
+    pub superseded: Option<&'a str>,
     pub urgent: bool,
     pub pushed: bool,
     pub repeat: bool,
@@ -211,6 +229,42 @@ pub struct RecordInput<'a> {
     pub rules: &'a Value,
     pub rows: &'a [Row],
     pub tuning: &'a Tuning,
+}
+
+/// A reader observation can omit either optional identifier. Keep the most specific
+/// identity separately so learning a reader never changes a queued reminder's key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ReaderWait {
+    service: String,
+    since: String,
+    stream: Option<String>,
+    reader: Option<String>,
+}
+
+impl ReaderWait {
+    fn of(body: &Value) -> Option<Self> {
+        (body["kind"] == "reader_stopped").then(|| Self {
+            service: canonical_token(text(body, "service")),
+            since: text(body, "since").to_owned(),
+            stream: body["stream"].as_str().map(canonical_token),
+            reader: body["reader"].as_str().map(canonical_token),
+        })
+    }
+
+    fn compatible(&self, other: &Self) -> bool {
+        let agrees = |a: &Option<String>, b: &Option<String>| a.is_none() || b.is_none() || a == b;
+        self.service == other.service
+            && self.since == other.since
+            && agrees(&self.stream, &other.stream)
+            && agrees(&self.reader, &other.reader)
+    }
+
+    fn refines(&self, other: &Self) -> bool {
+        self != other
+            && self.compatible(other)
+            && (other.stream.is_none() || self.stream.is_some())
+            && (other.reader.is_none() || self.reader.is_some())
+    }
 }
 
 fn bytes(v: &impl Serialize) -> usize {
@@ -225,11 +279,65 @@ fn push_capped(list: &mut Vec<String>, id: String, limit: usize) {
     }
 }
 
-fn add_wait(at: Time, wait: chrono::Duration) -> Time {
+fn add_wait(at: Time, wait: Duration) -> Time {
     at.checked_add_signed(wait).unwrap_or(at)
 }
 
 impl Ledger {
+    fn observation(&self, msg: &Message, urgent: bool) -> Observation {
+        let single = |key| Observation {
+            key,
+            superseded: None,
+        };
+        let base = key(&msg.body);
+        let Some(wait) = ReaderWait::of(&msg.body) else {
+            return single(base);
+        };
+        let known = || {
+            self.active.iter().filter_map(|(key, entry)| {
+                entry.reader_wait.as_ref().map(|identity| (key, identity))
+            })
+        };
+        if let Some((key, _)) = known().find(|(_, identity)| **identity == wait) {
+            let mut candidates = known()
+                .filter(|(other_key, identity)| *other_key != key && wait.compatible(identity));
+            if urgent
+                && let Some((identified_key, identity)) = candidates.next()
+                && candidates.next().is_none()
+                && identity.refines(&wait)
+            {
+                return Observation {
+                    key: identified_key.clone(),
+                    superseded: Some(key.clone()),
+                };
+            }
+            return single(key.clone());
+        }
+        // A partial observation can identify one known wait. A more specific observation
+        // can refine a partial wait only if that partial wait has no other possible owner.
+        // A non-urgent partial report can clear only its own identity. It may lack
+        // fields that still make a compatible, more specific reader report urgent.
+        let mut matches = known().filter(|(_, identity)| wait.compatible(identity));
+        if urgent
+            && let Some((key, identity)) = matches.next()
+            && matches.next().is_none()
+            && !known().any(|(other_key, other)| {
+                other_key != key && identity.compatible(other) && !wait.compatible(other)
+            })
+        {
+            return single(key.clone());
+        }
+        if self
+            .active
+            .get(&base)
+            .is_some_and(|entry| entry.reader_wait.is_some())
+        {
+            // This key began as a partial identity and now belongs to a specific wait.
+            return single(short(format!("{base}:{}", msg.env.id)));
+        }
+        single(base)
+    }
+
     /// Whether `key` is specifically recorded as evicted under size pressure rather than
     /// cleared or resolved. Never falls back to the lifetime `dropped` counter.
     pub fn was_evicted(&self, key: &str) -> bool {
@@ -328,6 +436,118 @@ pub(crate) fn gate_ids(b: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What the schema of v6 cannot say (`contracts/README.md`). An older version has none of it.
+pub(crate) fn reader_check(msg: &Message) -> Result<(), &'static str> {
+    if msg.env.v < 6 {
+        return Ok(());
+    }
+    let b = &msg.body;
+    let rows = |field: &str| b[field].as_array().map(Vec::as_slice).unwrap_or_default();
+    match text(b, "kind") {
+        "version_drift" => {
+            let hosts: BTreeSet<_> = rows("hosts").iter().map(|h| text(h, "host")).collect();
+            let versions: BTreeSet<_> = rows("hosts").iter().map(|h| text(h, "version")).collect();
+            if hosts.len() != rows("hosts").len() {
+                return Err("a host is named twice");
+            }
+            if hosts.len() < 2 || versions.len() < 2 {
+                return Err("no two hosts differ");
+            }
+        }
+        "disk" => {
+            let budget = b["target_budget_gb"].as_u64().unwrap_or_default();
+            let budget = budget.saturating_mul(1_000_000_000);
+            let within = |row: &Value| row["build_bytes"].as_u64().is_some_and(|n| n <= budget);
+            if rows("over_budget").iter().any(within) {
+                return Err("a tree in over_budget is within the budget");
+            }
+        }
+        "turns_at_limit" => {
+            if b["turns"].as_u64() < b["limit"]["turns"].as_u64() {
+                return Err("fewer turns than the limit");
+            }
+            let tasks: BTreeSet<_> = rows("tasks").iter().map(task_display).collect();
+            if tasks.len() != rows("tasks").len() {
+                return Err("a task is named twice");
+            }
+            if parse_stamp(text(b, "since")).is_none() {
+                return Err("since is no time");
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// A count that was reached is no state that lasts: it is told once for its key, and has no
+/// reminder. The watcher reports it again under another key, after it was below the number.
+pub(crate) fn is_told_once(b: &Value) -> bool {
+    text(b, "kind") == "turns_at_limit"
+}
+
+fn told_id(key: &str) -> String {
+    sha256_hex(key.as_bytes())[..16].to_owned()
+}
+
+fn told_name(key: &str) -> String {
+    format!("{TOLD_PREFIX}{}", told_id(key))
+}
+
+/// Whether an event that the hub took at `at` is too late to be told: the hub no longer holds
+/// the end of the turn that it is about. So no event of a crossing is told that comes after
+/// this, and a record has to outlast only those that came before ([`prune_told`]).
+fn is_late(b: &Value, at: Time) -> bool {
+    parse_stamp(text(b, "since")).is_none_or(|since| at - since > Duration::days(HUB_DAYS))
+}
+
+async fn record_told(hub: &dyn Hub, key: &str, body: &Value) -> hub::Result<()> {
+    let now = hub.clock().now();
+    // Never before `since`, by which `is_late` judges.
+    let at = parse_stamp(text(body, "since")).map_or(now, |since| since.max(now));
+    let value = json!({ "key": key, "at": utc_stamp(at), "tasks": body["tasks"] });
+    match hub.doc_create(&told_name(key), value).await {
+        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Delete the records that no event can need. One that is not late came at most `HUB_DAYS`
+/// after `at`, and the hub holds it for as long again, read or not.
+pub(crate) async fn prune_told(hub: &dyn Hub) -> hub::Result<()> {
+    let old = hub.clock().now() - Duration::days(2 * HUB_DAYS);
+    for name in hub.doc_keys(TOLD_PREFIX).await? {
+        let Some(doc) = hub.doc_get(&name).await? else {
+            continue;
+        };
+        if parse_stamp(text(&doc.value, "at")).is_some_and(|at| at < old) {
+            match hub.doc_delete(&name, doc.revision).await {
+                Ok(()) | Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `hgl-ai notifier tasks ID`: all tasks of a message that counts some of them. `None` where
+/// there is no such record.
+pub async fn show_tasks(hub: &dyn Hub, id: &str) -> hub::Result<Option<Done>> {
+    let Some(doc) = hub.doc_get(&format!("{TOLD_PREFIX}{id}")).await? else {
+        return Ok(None);
+    };
+    let tasks = doc.value["tasks"].as_array().cloned().unwrap_or_default();
+    let lines: Vec<_> = tasks
+        .iter()
+        .map(|task| shown(&task_display(task), usize::MAX))
+        .collect();
+    Ok(Some(Done::new(json!({ "tasks": tasks }), lines.join("\n"))))
+}
+
+/// The ID in `hgl-ai notifier tasks ID`.
+pub fn is_told_id(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn has_new_gate_id(b: &Value, named_ids: &[String]) -> bool {
     let ids = gate_ids(b);
     !ids.is_empty() && ids.iter().any(|id| !named_ids.contains(id))
@@ -339,30 +559,36 @@ pub(crate) async fn decide(
     msg: &Message,
     urgent: bool,
     at: Time,
-) -> hub::Result<Decision> {
+) -> hub::Result<(Decision, Observation)> {
     let (ledger, _) = load(hub).await?;
+    let observation = ledger.observation(msg, urgent);
+    if is_told_once(&msg.body)
+        && (is_late(&msg.body, at) || hub.doc_get(&told_name(&observation.key)).await?.is_some())
+    {
+        return Ok((Decision::Duplicate, observation));
+    }
     if ledger.seen_events.contains(&msg.env.id) {
-        return Ok(Decision::Duplicate);
+        return Ok((Decision::Duplicate, observation));
     }
     if !urgent {
-        return Ok(Decision::Suppress);
+        return Ok((Decision::Suppress, observation));
     }
-    let k = key(&msg.body);
-    match ledger.active.get(&k) {
-        None => Ok(Decision::Push {
+    let decision = match ledger.active.get(&observation.key) {
+        None => Decision::Push {
             repeat: false,
             state_backed: false,
-        }),
-        Some(entry) if has_new_gate_id(&msg.body, &entry.named_ids) => Ok(Decision::Push {
+        },
+        Some(entry) if has_new_gate_id(&msg.body, &entry.named_ids) => Decision::Push {
             repeat: false,
             state_backed: entry.state_backed,
-        }),
-        Some(entry) if at >= entry.next_push => Ok(Decision::Push {
+        },
+        Some(entry) if at >= entry.next_push => Decision::Push {
             repeat: true,
             state_backed: entry.state_backed,
-        }),
-        Some(_) => Ok(Decision::Suppress),
-    }
+        },
+        Some(_) => Decision::Suppress,
+    };
+    Ok((decision, observation))
 }
 
 /// Bounded rule-matching projection extracted from an `evt.watcher.stall` body.
@@ -458,7 +684,21 @@ pub fn summary_for(msg: &Message, title_chars: usize) -> String {
 /// Record a handled `evt.watcher.stall` in `doc.notifier.stalls`.
 pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     let msg = input.msg;
-    let k = key(&msg.body);
+    let k = input.key;
+    if is_told_once(&msg.body) {
+        if input.pushed {
+            record_told(hub, k, &msg.body).await?;
+        }
+        let seen = change(hub, None, |ledger| {
+            if ledger.seen_events.contains(&msg.env.id) {
+                return false;
+            }
+            push_capped(&mut ledger.seen_events, msg.env.id.clone(), KEPT);
+            true
+        });
+        return seen.await.map(drop);
+    }
+    let reader_wait = ReaderWait::of(&msg.body);
     let target = state_target(&msg.body);
     let state_backed = match target.doc_key() {
         Some(doc_key) => hub.doc_get(doc_key).await?.is_some(),
@@ -477,18 +717,26 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     let rule_every = rule_every_secs(input.rules, &kind);
     let ids = gate_ids(&msg.body);
     let base = input.hold.map_or(input.at, |h| h.until.max(input.at));
-    change(hub, Some(&k), |ledger| {
+    change(hub, Some(k), |ledger| {
         if ledger.seen_events.contains(&msg.env.id) {
             return false;
         }
         push_capped(&mut ledger.seen_events, msg.env.id.clone(), KEPT);
-        ledger.evicted.retain(|x| x != &k);
+        ledger.evicted.retain(|x| x != k);
+        if let Some(superseded) = input.superseded {
+            ledger.active.remove(superseded);
+        }
         if !input.urgent {
-            ledger.active.remove(&k);
+            ledger.active.remove(k);
             return true;
         }
-        match ledger.active.get_mut(&k) {
+        match ledger.active.get_mut(k) {
             Some(entry) => {
+                if let Some(observed) = &reader_wait {
+                    let identity = entry.reader_wait.get_or_insert_with(|| observed.clone());
+                    identity.stream = identity.stream.take().or_else(|| observed.stream.clone());
+                    identity.reader = identity.reader.take().or_else(|| observed.reader.clone());
+                }
                 let new_work =
                     !ids.is_empty() && ids.iter().any(|id| !entry.named_ids.contains(id));
                 for id in &ids {
@@ -530,11 +778,12 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                 let count = u32::from(input.pushed).max(1);
                 let wait = input.tuning.stall_backoff(count, rule_every);
                 ledger.active.insert(
-                    k.clone(),
+                    k.to_owned(),
                     ActiveStall {
                         event_id: msg.env.id.clone(),
                         event_seq: Some(msg.place.seq),
                         kind: kind.clone(),
+                        reader_wait: reader_wait.clone(),
                         fields: snap.fields.clone(),
                         fields_complete: snap.complete,
                         rows_ref: rows_ref.clone(),
@@ -1322,8 +1571,9 @@ fn seat_parts_display(v: &Value) -> String {
 
 /// Canonical deduplication key for an `evt.watcher.stall` body, naming the stalled thing
 /// rather than moving counters or event ids. Includes `since` for `ready_stalled` and
-/// `not_run_wait` build/run so a fresh wait after resolution/retry alerts immediately;
-/// gate stalls key by `(repo, pr, head, main)` and track `named_ids`.
+/// `reader_stopped` and `not_run_wait` build/run so a fresh wait alerts immediately;
+/// gate stalls key by `(repo, pr, head, main)` and track `named_ids`. `turns_at_limit` keys
+/// by the turn that reached the number.
 pub fn key(b: &Value) -> String {
     let raw = match text(b, "kind") {
         "nightly" => format!(
@@ -1374,6 +1624,18 @@ pub fn key(b: &Value) -> String {
         "unread_inbox" => format!("unread_inbox:{}", text(b, "seat")),
         "schedule_missed" => format!("schedule_missed:{}", text(b, "schedule")),
         "scheduler_stale" => "scheduler_stale".into(),
+        "reader_stopped" => {
+            let wait = [
+                text(b, "service"),
+                text(b, "stream"),
+                text(b, "reader"),
+                text(b, "since"),
+            ];
+            format!(
+                "reader_stopped:{}",
+                serde_json::to_string(&wait).expect("reader wait fields are strings")
+            )
+        }
         "restart_hold" => format!("restart_hold:{}:{}", text(b, "host"), num(b, "hold")),
         "reboot_pending" => format!("reboot_pending:{}", text(b, "host")),
         "not_run_wait" => match text(b, "target") {
@@ -1426,6 +1688,10 @@ pub fn key(b: &Value) -> String {
             seat_parts_key(&b["worker"]),
             num(b, "binding")
         ),
+        "version_drift" => format!("version_drift:{}:{}", text(b, "unit"), text(b, "since")),
+        "test_queue_idle" => format!("test_queue_idle:{}:{}", text(b, "host"), text(b, "since")),
+        // Two crossings can fall in one second, so `since` is no key.
+        "turns_at_limit" => format!("turns_at_limit:{}:{}", text(b, "host"), text(b, "turn")),
         other => format!("other:{other}"),
     };
     short(raw)
@@ -1437,8 +1703,50 @@ pub fn title(on: &str, b: &Value, repeat: bool) -> String {
     format!("{prefix}: {}", detail(on, b))
 }
 
+/// What a channel delivers of a stall: its title within `max` characters. Where the tasks of
+/// `turns_at_limit` do not fit there, they follow whole on a line of their own, as many as a
+/// channel takes with `link` and the longest message of the deputy. The rest is counted, with
+/// the command that shows all.
+pub(crate) fn message(on: &str, b: &Value, repeat: bool, max: usize, link: &str) -> String {
+    let line = title(on, b, repeat);
+    let tasks = b["tasks"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if text(b, "kind") != "turns_at_limit"
+        || tasks.is_empty()
+        || shown(&line, usize::MAX).chars().count() <= max
+    {
+        return shown(&line, max);
+    }
+    let mut bare = b.clone();
+    bare["tasks"] = json!([]);
+    let mut out = shown(&title(on, &bare, repeat), max) + "\nTasks: ";
+    let all = format!("more, see hgl-ai notifier tasks {}", told_id(&key(b)));
+    // With the blank line under the deputy's message, and "and N " before `all`.
+    let most = MOST_TEXT_BYTES.saturating_sub(link.len() + SAID_BYTES + 2 + all.len() + 30);
+    for (n, task) in tasks.iter().enumerate() {
+        let task = shown(&task_display(task), usize::MAX);
+        let comma = if n == 0 { "" } else { ", " };
+        if out.len() + comma.len() + task.len() > most {
+            out += &format!("{comma}and {} {all}", tasks.len() - n);
+            break;
+        }
+        out += &format!("{comma}{task}");
+    }
+    out
+}
+
 fn detail(on: &str, b: &Value) -> String {
     match text(b, "kind") {
+        "reader_stopped" => {
+            let mut service = text(b, "service").to_owned();
+            if let Some(initial) = service.get_mut(..1) {
+                initial.make_ascii_uppercase();
+            }
+            format!(
+                "{service} reader stopped ({} waiting) since {}",
+                num(b, "waiting"),
+                text(b, "since")
+            )
+        }
         "nightly" => {
             let mut s = format!(
                 "nightly {} {} {}",
@@ -1650,8 +1958,56 @@ fn detail(on: &str, b: &Value) -> String {
             num(b, "binding"),
             text(b, "since")
         ),
+        "version_drift" => {
+            let runs = |h: &Value| format!("{} {}", text(h, "host"), text(h, "version"));
+            format!(
+                "{} versions differ since {}: {}",
+                text(b, "unit"),
+                text(b, "since"),
+                joined(&b["hosts"], runs)
+            )
+        }
+        "test_queue_idle" => format!(
+            "{} test run(s) waiting on {} beside {} free slot(s) since {}",
+            num(b, "waiting"),
+            text(b, "host"),
+            num(b, "free"),
+            text(b, "since")
+        ),
+        "turns_at_limit" => {
+            let mut s = format!(
+                "{} turn(s) on {} ended at the time limit within {} (number reached {})",
+                num(b, "turns"),
+                text(b, "host"),
+                period(b["limit"]["seconds"].as_u64().unwrap_or_default()),
+                text(b, "since")
+            );
+            let tasks = joined(&b["tasks"], task_display);
+            if !tasks.is_empty() {
+                s += &format!(": {tasks}");
+            }
+            s
+        }
         other => format!("{other} on {on}"),
     }
+}
+
+fn task_display(task: &Value) -> String {
+    format!("{}#{}", text(task, "repo"), num(task, "issue"))
+}
+
+/// Seconds in the largest unit that has them whole, as `parse_duration` reads them.
+fn period(seconds: u64) -> String {
+    match seconds {
+        s if s > 0 && s % 3600 == 0 => format!("{}h", s / 3600),
+        s if s > 0 && s % 60 == 0 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    }
+}
+
+fn joined(v: &Value, show: impl Fn(&Value) -> String) -> String {
+    let items = v.as_array().map(Vec::as_slice).unwrap_or_default();
+    items.iter().map(show).collect::<Vec<_>>().join(", ")
 }
 
 fn joined_list(v: &Value) -> String {
@@ -1885,13 +2241,14 @@ mod tests {
         let start: Time = "2026-12-18T00:00:00Z".parse().unwrap();
         let mut ledger = Ledger::default();
         for n in 0..10_i64 {
-            let at = start + chrono::Duration::minutes(n);
+            let at = start + Duration::minutes(n);
             ledger.active.insert(
                 format!("k-{n:02}"),
                 ActiveStall {
                     event_id: format!("e-{n}"),
                     event_seq: Some(n as u64 + 1),
                     kind: "disk".into(),
+                    reader_wait: None,
                     fields: BTreeMap::from([
                         ("kind".into(), "disk".into()),
                         ("level".into(), "critical".into()),
@@ -1909,7 +2266,7 @@ mod tests {
                     seen_in_cycle: true,
                     pushed: 1,
                     last_pushed: at,
-                    next_push: at + chrono::Duration::hours(1),
+                    next_push: at + Duration::hours(1),
                 },
             );
         }

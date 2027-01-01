@@ -18,9 +18,26 @@
       "type": "integer",
       "minimum": 0
     },
+    "running_short": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Added (hgl-ai#6529): the IDs of the runs in extra slots for short runs. `used` does not count them. Absent in older rows."
+    },
     "waiting": {
       "type": "integer",
       "minimum": 0
+    },
+    "idle_since": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "Added (hgl-ai#6292): since when runs wait beside a free slot with no step start. A step start sets it anew. Absent: no run waits or no slot is free."
+    },
+    "queue_stall_seconds": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Added (hgl-ai#6292): how long that may last before the watcher reports it, from the host's own `[tester]` settings. 0: never. Absent in older rows."
     },
     "in_force": {
       "description": "The set in force. Null before the first.",

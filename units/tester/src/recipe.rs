@@ -365,6 +365,7 @@ pub enum StepTrigger {
     Main,
     Release,
     PullRequest,
+    Train,
     WorkflowDispatch,
     Nightly,
 }
@@ -466,6 +467,8 @@ pub enum Need {
     Source(String),
     /// `git:NAME`: a pinned `[[git]]` dependency.
     Git(String),
+    /// A builder directory, optionally restricted to one mode.
+    Resource(String, Option<String>),
 }
 
 impl Need {
@@ -476,6 +479,16 @@ impl Need {
                     .all(|c| c.is_ascii_alphanumeric() || "_.+-".contains(c))
         };
         let (kind, name) = s.split_once(':').unwrap_or(("step", s));
+        if kind == "resource" {
+            let (name, mode) = match name.split_once('/') {
+                Some((name, mode)) => (name, Some(mode)),
+                None => (name, None),
+            };
+            if !name_ok(name) || name.contains(['.', '-']) || mode.is_some_and(|m| !name_ok(m)) {
+                return Err(RecipeError::Invalid(format!("need {s:?}")));
+            }
+            return Ok(Need::Resource(name.into(), mode.map(String::from)));
+        }
         if !ok(name) {
             return Err(RecipeError::Invalid(format!("need {s:?}")));
         }
@@ -486,7 +499,7 @@ impl Need {
             "source" => Ok(Need::Source(name.into())),
             "git" => Ok(Need::Git(name.into())),
             _ => Err(RecipeError::Invalid(format!(
-                "need {s:?}: use sdk:, tool:, step:, source: or git:"
+                "need {s:?}: use sdk:, tool:, step:, source:, git: or resource:"
             ))),
         }
     }
@@ -500,6 +513,8 @@ impl std::fmt::Display for Need {
             Need::Step(n) => write!(f, "step:{n}"),
             Need::Source(n) => write!(f, "source:{n}"),
             Need::Git(n) => write!(f, "git:{n}"),
+            Need::Resource(n, None) => write!(f, "resource:{n}"),
+            Need::Resource(n, Some(m)) => write!(f, "resource:{n}/{m}"),
         }
     }
 }
@@ -771,6 +786,13 @@ impl Recipe {
         }
         for s in &self.steps {
             let at = |m: &str| RecipeError::Invalid(format!("step {:?}: {m}", s.name));
+            if s.env
+                .get(crate::driver::test_retry::MODE)
+                .is_some_and(|value| value == "1")
+                && matches!(s.parser, ParserKind::Junit | ParserKind::Catch2)
+            {
+                return Err(at("program retries require a non-XML parser"));
+            }
             if s.arch
                 .as_ref()
                 .is_some_and(|a| a.iter().any(|v| !arch_ok(v)))
@@ -884,8 +906,16 @@ impl Recipe {
             {
                 return Err(at(&format!("time {t:?}: use 90s, 40m, 2h")));
             }
+            let mut resources = BTreeMap::new();
             for n in &s.needs {
                 match Need::parse(n)? {
+                    Need::Resource(name, mode) => {
+                        if let Some(old) = resources.insert(name.clone(), mode.clone())
+                            && old != mode
+                        {
+                            return Err(at(&format!("conflicting modes for resource:{name}")));
+                        }
+                    }
                     Need::Step(dep) if !seen.contains(&dep) => {
                         return Err(at(&format!("needs step {dep}, which is not before it")));
                     }
@@ -983,6 +1013,26 @@ impl Recipe {
 mod tests {
     use super::*;
 
+    #[test]
+    fn program_retries_require_a_non_xml_parser() {
+        for parser in ["junit", "catch2"] {
+            let recipe = format!(
+                r#"
+repo = "demo"
+[[step]]
+name = "suite"
+run = "tests/suite"
+parser = "{parser}"
+env = {{ HGL_AI_RETRY_PROGRAMS = "1" }}
+"#
+            );
+            assert!(
+                matches!(Recipe::parse(&recipe), Err(RecipeError::Invalid(message))
+                if message.contains("program retries require a non-XML parser"))
+            );
+        }
+    }
+
     const R: &str = r#"
 repo = "demo"
 env = { A = "1" }
@@ -1013,6 +1063,24 @@ time = "40m"
             .plan(Platform::Linux, Some(&["new-step".into()]))
             .unwrap_err();
         assert_eq!(err, RecipeError::MissingStep("new-step".into()));
+    }
+
+    #[test]
+    fn resource_modes_must_be_unambiguous_within_a_step() {
+        for invalid in [
+            "resource:x/",
+            "resource:X",
+            "resource:x-y",
+            "resource:x/a/b",
+        ] {
+            assert!(Need::parse(invalid).is_err());
+        }
+        let recipe = "repo='demo'
+            [[step]]
+            name='test'
+            run='tests/check'
+            needs=['resource:x/plain', 'resource:x/debug']";
+        assert!(Recipe::parse(recipe).is_err());
     }
 
     #[test]
@@ -1467,18 +1535,20 @@ on = ["main", "release"]
         );
         text.push(b' ');
         std::fs::write(&path, &text).unwrap();
-        let args = ["recipe".to_owned(), path.display().to_string()];
         let error = read(&path).unwrap_err().to_string();
         assert_eq!(error, "recipe: longer than 1048576 bytes");
-        // The command reads by the same rule, even from a source without an end.
-        for endless in [args[1].as_str(), "/dev/zero"] {
+        let check_command = |source: &std::path::Path| {
             let ctx = hgl_ai_kit::command::Ctx {
-                args: vec![args[0].clone(), endless.into()],
+                args: vec!["recipe".into(), source.display().to_string()],
                 ..Default::default()
             };
             let told = hgl_ai_kit::command::Command::run(&crate::cli::Test, &ctx);
             assert_eq!(told.unwrap_err().to_string(), error);
-        }
+        };
+        check_command(&path);
+        // Also exercise a source without an end on Unix.
+        #[cfg(unix)]
+        check_command(std::path::Path::new("/dev/zero"));
         std::fs::write(&path, b"repo='\xff'").unwrap();
         let error = read(&path).unwrap_err().to_string();
         assert_eq!(error, "recipe: not UTF-8");

@@ -1,7 +1,7 @@
 //! The nine seat commands and health. The kit writes every line and final result.
 
 use std::ffi::OsStr;
-use std::io::{self, BufRead, Read as _, Write};
+use std::io::{self, BufRead, Write};
 use std::os::fd::{AsFd as _, BorrowedFd};
 use std::path::{Path, PathBuf};
 
@@ -12,7 +12,7 @@ use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, fstat, openat, stata
 use rustix::io::Errno;
 use serde_json::{Value, json};
 
-use crate::codex::auth::{self, Status};
+use crate::codex::auth::{self, Renewal, Status};
 use crate::codex::session::{self, Ending, Level};
 use crate::codex::{Config, RUNTIME, UNIT, VARIABLE, login, run};
 
@@ -163,17 +163,8 @@ impl SeatCodex {
             .config(ctx)
             .map_err(|e| cannot_start(format!("{e:#}")))?;
         let ready = run::check(&cfg, &args).map_err(cannot_start)?;
-        let mut prompt = Vec::new();
-        stdin
-            .take(run::MAX_PROMPT as u64 + 1)
-            .read_to_end(&mut prompt)
-            .map_err(|e| cannot_start(format!("reading the prompt: {e}")))?;
-        if prompt.len() > run::MAX_PROMPT {
-            return Err(cannot_start(format!(
-                "the prompt is over {} bytes",
-                run::MAX_PROMPT
-            )));
-        }
+        let prompt =
+            run::read_prompt(stdin, cfg.max_prompt, cfg.max_prompt_chars).map_err(cannot_start)?;
 
         // Finish the run and reap its process tree even after a reader goes away.
         let mut written = Ok(());
@@ -187,7 +178,8 @@ impl SeatCodex {
         if success {
             Ok(done(value))
         } else {
-            Err(WithValue::new(anyhow!("run failed"), value).into())
+            let why = value["error"].as_str().unwrap_or("run failed");
+            Err(WithValue::new(anyhow!("{why}"), value).into())
         }
     }
 
@@ -401,18 +393,36 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
     let login = login_of(cfg, account, Some("no-login"))?;
     // The bridge calls this at its own interval, for a signed-out login too.
     expire(cfg, &login);
-    if !crate::codex::auth::present(&login)
-        .map_err(|e| refuse(None, format!("reading auth.json: {e}")))?
-    {
-        return Err(refuse(
+    let read_credentials =
+        || auth::credentials(&login).map_err(|e| refuse(None, format!("reading auth.json: {e}")));
+    let signed_out = || {
+        refuse(
             Some("not-signed-in"),
             format!("the login {account} is not signed in"),
-        ));
-    }
-    match runtime(crate::codex::usage::collect(cfg, &login, account))? {
+        )
+    };
+    let Some(before) = read_credentials()? else {
+        if let Err(e) = auth::sync_refreshed(&login) {
+            tracing::warn!("clearing signed-out binding credentials: {e}");
+        }
+        return Err(signed_out());
+    };
+    let result = match runtime(crate::codex::usage::collect(cfg, &login, account))? {
         Ok(record) => Ok(serde_json::to_value(record)?),
         Err(why) => Err(refuse(None, why)),
+    };
+    let after = read_credentials()?;
+    if after.as_deref() != Some(before.as_slice()) {
+        if let Err(e) = auth::sync_refreshed(&login) {
+            tracing::warn!("syncing refreshed binding credentials: {e}");
+        }
+    } else if let Err(e) = auth::retry_pending(&login) {
+        tracing::warn!("retrying pending binding credentials: {e}");
     }
+    if after.is_none() {
+        return Err(signed_out());
+    }
+    result
 }
 
 /// Delete the transcripts of ended tasks whose time is up; nothing waits for it.
@@ -530,6 +540,9 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let dir = session::prepare(&login, &b)
         .map_err(|e| refuse(None, format!("the binding's directory: {e}")))?;
     debug_assert_eq!(dir, binding_dir(&login, &b));
+    if let Err(e) = auth::retry_pending(&login) {
+        tracing::warn!("retrying pending binding credentials: {e}");
+    }
     expire(cfg, &login);
     Ok(json!({ "dir": dir.to_string_lossy() }))
 }
@@ -540,6 +553,9 @@ fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let kept = cfg.keep_transcripts.time != Some(std::time::Duration::ZERO);
     let forgotten = session::forget(&login, &b, kept, chrono::Utc::now())
         .map_err(|e| refuse(None, format!("forgetting: {e}")))?;
+    if let Err(e) = auth::retry_pending(&login) {
+        tracing::warn!("retrying pending binding credentials: {e}");
+    }
     expire(cfg, &login);
     Ok(json!({ "forgotten": forgotten }))
 }
@@ -893,6 +909,24 @@ fn account_checks(
     // Inspect staging independently when the directory is owned and not group/other writable.
     if mode & 0o022 == 0 {
         ending_checks(dir_fd.as_fd(), account, uid, out);
+        pending_checks(dir_fd.as_fd(), account, out);
+    }
+}
+
+fn pending_checks(dir: BorrowedFd<'_>, account: &str, out: &mut Vec<Check>) {
+    let name = format!("login {account} bindings");
+    match auth::renewal_at(dir) {
+        Ok(Renewal::Clean | Renewal::Busy) => {}
+        Ok(Renewal::Incomplete) => out.push(Check::warn(
+            name,
+            "some bindings still hold older credentials from an incomplete login renewal",
+            "fix or forget broken bindings, then run seat-codex where, usage, or login",
+        )),
+        Err(e) => out.push(Check::warn(
+            name,
+            format!("cannot inspect .auth.pending and its lock: {e}"),
+            "check permissions on the account directory",
+        )),
     }
 }
 
@@ -1307,6 +1341,37 @@ mod tests {
             let mode600 = std::fs::Permissions::from_mode(0o600);
             std::fs::set_permissions(unread.join("auth.json"), mode600).unwrap();
         }
+
+        // Pending binding credential update warns without failing healthy logins.
+        let pending = cfg.logins.create("codex-pending").unwrap();
+        write_auth(&pending, r#"{"OPENAI_API_KEY":"fixture"}"#, 0o600);
+        std::fs::write(pending.join(".auth.pending"), "deadbeef").unwrap();
+        // While a live command holds the login's lock, the renewal is not incomplete.
+        // The lock is released before anything is asserted, so a check that waited for it ends.
+        let busy = std::thread::scope(|s| {
+            let held = auth::lock(&pending).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let cfg = cfg.clone();
+            s.spawn(move || tx.send(checks(Ok(cfg))));
+            // test-sleeps: exception: guard a hang of a check that waits for the lock.
+            let busy = rx.recv_timeout(std::time::Duration::from_secs(30));
+            drop(held);
+            busy
+        });
+        let busy = busy.expect("health never waits for the lock");
+        assert_eq!(level_of(&busy, "login codex-pending"), CheckLevel::Ok);
+        assert!(
+            !busy
+                .iter()
+                .any(|c| c.name == "login codex-pending bindings"),
+            "an active renewal must not warn: {busy:?}"
+        );
+        let got = checks(Ok(cfg.clone()));
+        assert_eq!(level_of(&got, "login codex-pending"), CheckLevel::Ok);
+        assert_eq!(
+            level_of(&got, "login codex-pending bindings"),
+            CheckLevel::Warn
+        );
     }
 
     #[test]

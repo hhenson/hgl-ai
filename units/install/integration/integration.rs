@@ -6,6 +6,8 @@ mod forge;
 #[cfg(target_os = "linux")]
 #[path = "live/kept.rs"]
 mod kept;
+#[path = "live/mac_host.rs"]
+mod mac_host;
 #[cfg(target_os = "linux")]
 #[path = "live/pairs.rs"]
 mod pairs;
@@ -25,11 +27,11 @@ fn binary() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_hgl-ai-install").into())
 }
+fn fixture_binary() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_hgl-ai-install-fixture"))
+}
 fn run(home: &Path, args: &[&str], input: &str) -> Output {
-    let mut child = Command::new(binary())
-        .env_clear()
-        .env("HOME", home)
-        .env("PATH", "/usr/bin:/bin")
+    let mut child = fixture_command(home)
         .args(args)
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
@@ -38,6 +40,14 @@ fn run(home: &Path, args: &[&str], input: &str) -> Output {
         .unwrap();
     let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
     child.wait_with_output().unwrap()
+}
+fn fixture_command(home: &Path) -> Command {
+    let mut command = Command::new(fixture_binary());
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin");
+    command
 }
 fn identity(program: &str, arg: &str) -> String {
     let o = Command::new(program).arg(arg).output().unwrap();
@@ -229,6 +239,9 @@ impl Fixture {
                 "deploy-agent",
                 "notifier",
                 "console",
+                "scheduler",
+                "watcher",
+                "owner",
                 "receiver",
             ] {
                 let id = if role == "deploy-agent" {
@@ -245,7 +258,7 @@ impl Fixture {
                 accounts.unwrap()
             };
             let full = render(&layout);
-            // As the installer has it: the console's key alone sends no request.
+            // This fixture keeps the console key under the hub's login.
             for request in &mut layout.requests {
                 request.senders.retain(|s| s != "console");
             }
@@ -296,6 +309,21 @@ impl Fixture {
         )
     }
 
+    /// Stage these tables of settings, with no program.
+    fn stage_tables(&self, tables: &str) -> Output {
+        let text = format!(
+            "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n{tables}",
+            self.user,
+            identity("uname", "-n")
+        );
+        run(&self.home, &["install", "stage"], &text)
+    }
+
+    /// The host file as it is.
+    fn host_tables(&self) -> toml::Table {
+        toml::from_str(&fs::read_to_string(&self.file).unwrap()).unwrap()
+    }
+
     fn adaptor(&self, runtime: &str) {
         let json = if runtime == "agy" {
             include_str!(
@@ -325,14 +353,26 @@ usage) [ ! -e "$HOME/signed-out" ] && echo '{usage}' ;;
 health) echo '{}'; exit 1 ;;
 login)
     [ "$2" = --request ] && [ "$4" = --json ]
-    grep -q '"account":"claude-b"' "$3" || exit 1
+    account=$(sed -n 's/.*"account":"\(claude-[bc]\)".*/\1/p' "$3")
+    [ -n "$account" ] || exit 1
     echo '{}'
-    if [ -e "$HOME/cancel" ]; then exit 1; fi
+    if [ -e "$HOME/cancel" ]; then
+        cat "$HOME/cancel"
+        # With something said, stay until the input ends.
+        [ ! -s "$HOME/cancel" ] || cat >/dev/null
+        exit 1
+    fi
     if grep -q pasted "$3"; then
         read -r answer
-        [ "$answer" = correct ] || {{ echo secret-on-error >&2; exit 1; }}
+        case "$answer" in
+        correct) ;;
+        refused) echo '{{"error":"the account is locked","code":"refused"}}'; exit 1 ;;
+        refused-with-0) echo '{{"error":"the account is locked"}}'; exit 0 ;;
+        echoed-*) echo "{{\"error\":\"no such code: $answer\"}}"; exit 1 ;;
+        *) echo secret-on-error >&2; exit 1 ;;
+        esac
     fi
-    echo '{}' ;;
+    echo '{}' | sed "s/claude-b/$account/" ;;
 *) exit 1 ;;
 esac
 "#,
@@ -343,6 +383,10 @@ esac
             &["install", "stage"],
             &self.stage(&format!("seat-{runtime}"), &script),
         ));
+    }
+    /// The file of a login.
+    fn registered(&self, account: &str) -> PathBuf {
+        self.base.join(format!("bridge/logins/{account}.toml"))
     }
     fn login(&self, runtime: &str, account: &str, input: &str) -> Output {
         run(
@@ -362,11 +406,70 @@ esac
 }
 
 #[test]
+fn stage_from_the_running_installers_package() {
+    let f = Fixture::new();
+    let root = f.home.join("package");
+    let installer = root.join("units/install/bin/hgl-ai-install");
+    let bridge = root.join("units/bridge/bin/hgl-ai-bridge");
+    for path in [&installer, &bridge] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    fs::copy(fixture_binary(), &installer).unwrap();
+    write(
+        &root.join("units/bridge/unit.toml"),
+        &Archive::unit("bridge"),
+    );
+    write(&bridge, "#!/bin/sh\nexit 0\n");
+    let programs = |args: &[&str]| {
+        Command::new(&installer)
+            .args(["install", "programs"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = programs(&["bridge.one"]);
+    ok(&out);
+    let tables = String::from_utf8(out.stdout).unwrap();
+    let json = programs(&["--json", "bridge.one"]);
+    ok(&json);
+    let result: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(result["messages"][0], tables.trim_end());
+    let bad = programs(&["--json", "bridge.one", "unknown"]);
+    assert_eq!(bad.status.code(), Some(1));
+    let result: Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(result["ok"], false);
+    assert!(result["error"].as_str().unwrap().contains("unknown"));
+
+    let profile = format!(
+        "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n{tables}",
+        f.user,
+        identity("uname", "-n")
+    );
+    ok(&run(&f.home, &["install", "stage"], &profile));
+    assert!(f.base.join("bin/bridge.one").is_file());
+}
+
+#[test]
 fn pinned_no_arg_entrypoints_are_idempotent_and_do_not_enable_any_job() {
     let f = Fixture::new();
     let script = "#!/bin/sh\n[ \"$#\" = 0 ]\n";
     let stage = f.stage("bridge", script);
     let args = ["install", "stage"];
+    if cfg!(target_os = "linux") {
+        let kept = f.home.join("by-root");
+        fs::create_dir(&kept).unwrap();
+        let record = kept.join("console-key.toml");
+        write(&record, "");
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o666)).unwrap();
+        let out = run(&f.home, &args, &stage);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("must be a plain file that only root can change"),
+            "{stderr}"
+        );
+        fs::remove_file(&record).unwrap();
+    }
     assert!(
         !run(&f.home, &args, &stage.replace("bridge.one", "bridge.other"))
             .status
@@ -549,14 +652,7 @@ fn the_adaptor_limit_is_staged_alone_and_a_bad_one_keeps_the_last() {
         row.unwrap()["detail"].as_str().unwrap().to_owned()
     };
     let shown = || row("adaptor limit");
-    let stage = |limits: &str| {
-        let text = format!(
-            "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n{limits}",
-            f.user,
-            identity("uname", "-n")
-        );
-        run(&f.home, &["install", "stage"], &text)
-    };
+    let stage = |limits: &str| f.stage_tables(limits);
     assert_eq!(shown(), "300 s (limits.adaptor_seconds)");
     ok(&stage("[limits]\nadaptor_seconds=600\n"));
     assert_eq!(shown(), "600 s (limits.adaptor_seconds)");
@@ -630,14 +726,7 @@ fn the_adaptor_limit_is_staged_alone_and_a_bad_one_keeps_the_last() {
 fn a_stage_of_the_limits_alone_changes_the_hubs_store_in_the_host_file() {
     let f = Fixture::new();
     f.adaptor("codex");
-    let stage = |limits: &str| {
-        let text = format!(
-            "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n[limits]\n{limits}",
-            f.user,
-            identity("uname", "-n")
-        );
-        run(&f.home, &["install", "stage"], &text)
-    };
+    let stage = |limits: &str| f.stage_tables(&format!("[limits]\n{limits}"));
     let store = || {
         let own: toml::Table = toml::from_str(&fs::read_to_string(&f.file).unwrap()).unwrap();
         own.get("hub_store").map(|t| {
@@ -665,18 +754,8 @@ fn a_stage_of_the_limits_alone_changes_the_hubs_store_in_the_host_file() {
 fn a_stage_writes_the_volumes_and_every_later_one_keeps_them() {
     let f = Fixture::new();
     f.adaptor("codex");
-    let stage = |tables: &str| {
-        let text = format!(
-            "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n{tables}",
-            f.user,
-            identity("uname", "-n")
-        );
-        run(&f.home, &["install", "stage"], &text)
-    };
-    let load = || {
-        let own: toml::Table = toml::from_str(&fs::read_to_string(&f.file).unwrap()).unwrap();
-        own.get("load").cloned()
-    };
+    let stage = |tables: &str| f.stage_tables(tables);
+    let load = || f.host_tables().get("load").cloned();
     assert_eq!(load(), None);
     let given = "[load]\nvolumes = [{ name = 'system', path = '/' }, \
                  { name = 'builds', path = '~/builds' }]\n";
@@ -704,7 +783,72 @@ fn a_stage_writes_the_volumes_and_every_later_one_keeps_them() {
     }
     assert_eq!(fs::read_to_string(&f.file).unwrap(), before);
     ok(&stage("[load]\nvolumes = []\n"));
-    assert_eq!(load().unwrap()["volumes"].as_array().unwrap().len(), 0);
+    let count = || load().unwrap()["volumes"].as_array().unwrap().len();
+    assert_eq!(count(), 0);
+    // The list is as long as the bridge of this host takes (hgl-ai#7191).
+    let tune = |most: usize| format!("[bridge.tuning]\nload_volumes = {most}\n");
+    let list = |n: usize| {
+        let rows: Vec<_> = (0..n)
+            .map(|i| format!("{{ name = 'v{i}', path = '/' }}"))
+            .collect();
+        format!("[load]\nvolumes = [{}]\n", rows.join(", "))
+    };
+    ok(&stage(&list(8)));
+    assert!(!stage(&list(9)).status.success());
+    assert_eq!(count(), 8);
+    for most in [9, 64, 3] {
+        ok(&stage(&(tune(most) + &list(most))));
+        let before = fs::read_to_string(&f.file).unwrap();
+        let out = stage(&list(most + 1));
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(
+            said.contains(&format!("more than {most} volumes")),
+            "{said}"
+        );
+        assert_eq!(fs::read_to_string(&f.file).unwrap(), before);
+        assert_eq!(count(), most);
+    }
+}
+
+// The bridge's figures (hgl-ai#7210).
+#[test]
+fn a_stage_sets_the_bridges_figures_and_every_later_one_keeps_them() {
+    let f = Fixture::new();
+    f.adaptor("codex");
+    let stage = |tables: &str| f.stage_tables(tables);
+    let bridge = || f.host_tables()["bridge"].as_table().unwrap().clone();
+    let first = bridge();
+    assert!(!first.contains_key("tuning"));
+    let wanted = |tuning: &str| {
+        let mut all = first.clone();
+        let tuning: toml::Table = toml::from_str(tuning).unwrap();
+        all.insert("tuning".into(), tuning.into());
+        all
+    };
+    let out = stage("[bridge.tuning]\nload_volumes = 9\n");
+    ok(&out);
+    let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("bridge.tuning: load_volumes 9"), "{said}");
+    assert_eq!(bridge(), wanted("load_volumes = 9"));
+    // Another stage keeps them, also one of other figures.
+    ok(&stage("[limits]\nadaptor_seconds=600\n"));
+    f.adaptor("codex");
+    ok(&stage("[bridge.tuning]\nquiet_beats = 3\n"));
+    let both = wanted("load_volumes = 9\nquiet_beats = 3");
+    assert_eq!(bridge(), both);
+    let before = fs::read_to_string(&f.file).unwrap();
+    for bad in [
+        "[bridge.tuning]\nquiet_beats = 0\n",
+        "[bridge.tuning]\nload_every_s = 601\n",
+        "[bridge.tuning]\nquite_beats = 3\n",
+        "[bridge.tuning]\n",
+        "[bridge]\nhost = 'two'\n",
+        "[bridge]\n",
+    ] {
+        assert!(!stage(bad).status.success(), "{bad}");
+    }
+    assert_eq!(fs::read_to_string(&f.file).unwrap(), before);
 }
 
 #[test]
@@ -754,7 +898,7 @@ fn a_growing_archive_stays_within_a_fixed_descriptor_budget() {
             .env("HOME", &f.home)
             .env("PATH", "/usr/bin:/bin")
             .args(["-c", "ulimit -n 64 && exec \"$0\" \"$@\""])
-            .arg(binary())
+            .arg(fixture_binary())
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -878,10 +1022,6 @@ cat "$root/$VERSION/tree/unit.toml"
         let f = Fixture::new();
         let a = Archive(&f);
         let agent = profile(&f, "deploy-agent");
-        let e = a.stage(&agent).unwrap_err();
-        assert!(e.contains("manifest for tree"), "{e}");
-        assert!(!f.base.join("bin/deploy-agent").exists());
-
         let version = "a".repeat(40);
         let tree = a.entry("tree/unit.toml", &Archive::unit("tree"));
         let archive = format!("[manifests.{version}]\n{tree}");
@@ -889,6 +1029,15 @@ cat "$root/$VERSION/tree/unit.toml"
             .stage(&(agent.replace("platform='linux-", "platform='windows-") + &archive))
             .unwrap_err();
         assert!(e.contains("agent platform"), "{e}");
+        assert!(!f.base.join("bin/deploy-agent").exists());
+        // Deploy takes the files from the build records, so none has to be staged.
+        a.stage(&agent).unwrap();
+        assert_eq!(doctor(&f), "ok");
+        fs::remove_dir(f.base.join("manifests")).unwrap();
+        assert_eq!(doctor(&f), "fail");
+        a.stage(&agent).unwrap();
+        assert_eq!(doctor(&f), "ok");
+        assert!(!start(&f, "deploy-agent", &version).status.success());
         a.stage(&(agent.clone() + &archive)).unwrap();
         let out = start(&f, "deploy-agent", &version);
         ok(&out);
@@ -916,6 +1065,136 @@ cat "$root/$VERSION/tree/unit.toml"
             "stray",
         );
         assert_eq!(doctor(&f), "fail");
+    }
+
+    // A printed table goes into stage as it is, also once more after the move of deploy.
+    #[test]
+    fn the_table_of_deploy_setup_passes_stage() {
+        let f = Fixture::new();
+        for app in ["deploy", "deploy-agent"] {
+            profile(&f, app);
+        }
+        let top = f.home.join("by-root");
+        let put = |path: PathBuf, text: &str, mode: u32| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            write(&path, text);
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let unit = top.join("units/deploy");
+        let at = unit.display();
+        let text = format!(
+            "deploy_user {}\nbinary {at}/bin/deploy\nstage {at}/stage\n",
+            f.user
+        );
+        put(unit.join("profile"), &text, 0o644);
+        put(unit.join("bin/deploy"), PLAYED, 0o755);
+        let release = top.join("release");
+        put(
+            release.join("units/deploy/unit.toml"),
+            &(Archive::unit("deploy") + "commands=['deploy']\n"),
+            0o644,
+        );
+        let units = top.join("units");
+        let print = |more: &[&str]| {
+            let mut args = vec![
+                "install",
+                "deploy-setup",
+                "--units",
+                units.to_str().unwrap(),
+            ];
+            args.extend(more);
+            let out = run(&f.home, &args, "");
+            ok(&out);
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let first = ["--repo", "example", "--root", release.to_str().unwrap()];
+        let table = print(&first);
+        let key = f.base.join("deploy/signer.cred");
+        let made = fs::read(&key).unwrap();
+        assert_eq!(key.metadata().unwrap().mode() & 0o7777, 0o600);
+        assert_eq!(print(&first), table);
+        ok(&run(&f.home, &["install", "stage"], &table));
+        assert_eq!(doctor(&f), "ok");
+
+        // As `install pair deploy` leaves it.
+        let wants = f.home.join(".config/systemd/user/default.target.wants");
+        fs::create_dir_all(&wants).unwrap();
+        for app in ["deploy", "deploy-agent"] {
+            symlink("x", wants.join(format!("hgl-v3-{app}-a.service"))).unwrap();
+        }
+        // What it needs besides is staged now.
+        let table = print(&["--units", "deploy"]);
+        assert!(table.contains("agent.units.deploy]"), "{table}");
+        ok(&run(&f.home, &["install", "stage"], &table));
+        assert_eq!(print(&[]), table);
+        assert_eq!(fs::read(&key).unwrap(), made);
+        let config = f.base.join("services/deploy-agent.toml");
+        let deploy: toml::Table = hgl_ai_kit::settings::load_from(&config, "deploy").unwrap();
+        assert!(deploy["agent"]["units"].get("deploy").is_some());
+        // The operator's file has what the client needs, with the operator's own key.
+        let operator = f.base.join("operator.toml");
+        let deploy: toml::Table = hgl_ai_kit::settings::load_from(&operator, "deploy").unwrap();
+        assert_eq!(deploy["repo"].as_str(), Some("example"));
+        let key = deploy["credential"].as_str().unwrap();
+        assert!(key.ends_with("/operator.cred"), "{key}");
+        assert!(!deploy.contains_key("signer"));
+    }
+
+    #[test]
+    fn an_observed_unit_needs_its_program_and_a_deploy_that_knows_it() {
+        let f = Fixture::new();
+        let a = Archive(&f);
+        let agent = profile(&f, "deploy-agent");
+        let watched = f.home.join("roles");
+        let observed = format!(
+            "[program.deploy-agent.settings.agent.observed.roles]\nbinary='{}'\n",
+            watched.display()
+        );
+        let e = a.stage(&(agent.clone() + &observed)).unwrap_err();
+        assert!(e.contains("agent.observed.roles: no program that"), "{e}");
+        let program = |path: &Path| {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        program(&f.home.join("entry"));
+        write(&watched, "#!/bin/sh\n");
+        program(&watched);
+        // One from before hgl-ai#7281 says nothing of the unit.
+        let e = a.stage(&(agent.clone() + &observed)).unwrap_err();
+        assert!(e.contains("does not know agent.observed"), "{e}");
+        assert!(!f.base.join("bin/deploy-agent").exists());
+
+        // This one names what it was given, as deploy's health does.
+        let knows = PLAYED.replace("set -eu\n", "case \"$*\" in *health) cat; exit 1 ;; esac\n");
+        let (old, new) = [PLAYED, &knows]
+            .map(|text| format!("{:x}", Sha256::digest(text)))
+            .into();
+        write(&f.home.join("entry"), &knows);
+        program(&f.home.join("entry"));
+        let known = agent.replace(&old, &new) + &observed;
+        a.stage(&known).unwrap();
+        a.stage(&known).unwrap();
+    }
+
+    #[test]
+    fn the_program_of_a_unit_that_deploy_rolls_is_not_exchanged_by_hand() {
+        let f = Fixture::new();
+        let a = Archive(&f);
+        let tree = |text: &str| {
+            let table = f.stage("tree", text) + "replace=true\n";
+            let manifest = f.home.join("manifest");
+            let text = fs::read_to_string(&manifest).unwrap() + "commands=['tree']\n";
+            write(&manifest, &text);
+            a.stage(&table)
+        };
+        tree("#!/bin/sh\nexit 1\n").unwrap();
+        // The agent has no unit yet.
+        tree("#!/bin/sh\nexit 2\n").unwrap();
+        a.stage(&profile(&f, "deploy-agent")).unwrap();
+        let e = tree("#!/bin/sh\nexit 3\n").unwrap_err();
+        assert!(e.contains("deploy override roll tree@"), "{e}");
+        assert!(e.contains("take tree out of the units"), "{e}");
+        // The same program is no exchange.
+        tree("#!/bin/sh\nexit 2\n").unwrap();
     }
 
     #[test]
@@ -989,21 +1268,34 @@ cat "$root/$VERSION/tree/unit.toml"
             rewind(&f, app, location);
             let config = f.base.join(format!("services/{app}.toml"));
             let before = fs::read_to_string(&config).unwrap();
-            let host = fs::read_to_string(&f.file).unwrap();
+            // The operator's file follows what the reader has now, so its pin alone may move.
+            let pins = || {
+                let mut host = f.host_tables();
+                let files = host["install"]["files"].as_table_mut().unwrap();
+                let operator = files.keys().find(|key| key.ends_with("/operator.toml"));
+                let operator = operator.unwrap().clone();
+                files.remove(&operator);
+                host
+            };
+            let host = pins();
             let result = a.stage(&program);
             match (app, location) {
-                ("deploy", None) => result.unwrap(),
-                ("deploy", _) => {
+                (_, None) => result.unwrap(),
+                _ => {
                     let e = result.unwrap_err();
                     assert!(e.contains("supply the reviewed manifests"), "{e}");
                 }
-                _ => {
-                    let e = result.unwrap_err();
-                    assert!(e.contains("manifest for tree"), "{e}");
-                }
             }
             assert_eq!(fs::read_to_string(&config).unwrap(), before);
-            assert_eq!(fs::read_to_string(&f.file).unwrap(), host);
+            assert_eq!(pins(), host);
+            if location.is_none() {
+                let operator = f.base.join("operator.toml");
+                let deploy: toml::Table =
+                    hgl_ai_kit::settings::load_from(&operator, "deploy").unwrap();
+                assert!(!deploy.contains_key("manifests"));
+                let taken = deploy["taken"].as_str().unwrap();
+                assert!(taken.ends_with("/services/manifests-taken"), "{taken}");
+            }
             assert_eq!(doctor(&f), "fail");
             a.stage(&both).unwrap();
             ok(&start(&f, app, &version));
@@ -1054,11 +1346,28 @@ fn login_is_private_before_registration_and_doctor_keeps_failing_checks() {
     let out = f.login("claude", "claude-b", "bad-paste\n");
     assert!(!out.status.success());
     assert!(!String::from_utf8_lossy(&out.stderr).contains("secret-on-error"));
+    // The adaptor's reason is shown, but not with a wrong exit or with the code in it.
+    for (code, said) in [
+        ("refused", "Error: login refused: the account is locked"),
+        ("refused-with-0", "Error: login refused"),
+        ("echoed-0f3a77", "Error: login refused"),
+    ] {
+        let out = f.login("claude", "claude-b", &format!("{code}\n"));
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stderr.lines().last(), Some(said), "{code}");
+    }
     assert_eq!(fs::read(&f.file).unwrap(), before);
     assert!(bridge()["logins"].as_table().unwrap().is_empty());
+    let own = f.registered("claude-b");
+    assert!(!own.exists());
     ok(&f.login("claude", "claude-b", "correct\n"));
-    let saved = fs::read(&f.file).unwrap();
+    // Held open, so that no later file has its number.
+    let first = fs::File::open(&own).unwrap();
+    let number = |m: fs::Metadata| m.ino();
+    let ino = || number(own.metadata().unwrap());
     ok(&f.login("claude", "claude-b", ""));
+    assert_eq!(ino(), number(first.metadata().unwrap()));
     write(&f.home.join("signed-out"), "yes");
     let out = f.login("claude", "claude-b", "correct\n");
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--reauth"));
@@ -1076,9 +1385,11 @@ fn login_is_private_before_registration_and_doctor_keeps_failing_checks() {
         ],
         "correct\n",
     ));
-    assert_eq!(fs::read(&f.file).unwrap(), saved);
-    let logins = bridge()["logins"].clone();
-    let row = logins["claude-b"].as_table().unwrap();
+    // The bridge knows a new sign-in by the new file.
+    assert_ne!(ino(), number(first.metadata().unwrap()));
+    assert_eq!(fs::read(&f.file).unwrap(), before);
+    assert_eq!(own.metadata().unwrap().mode() & 0o777, 0o600);
+    let row: toml::Table = hgl_ai_kit::settings::load_from(&own, "login").unwrap();
     assert_eq!(row.len(), 3);
     assert_eq!(row["runtime"].as_str(), Some("claude"));
     assert_eq!(row["user"].as_str(), Some(f.user.as_str()));
@@ -1089,7 +1400,7 @@ fn login_is_private_before_registration_and_doctor_keeps_failing_checks() {
     ok(&run(&f.home, &["install", "stage"], &stage));
     assert_eq!(fs::read(&f.file).unwrap(), saved);
     let table = bridge();
-    assert_eq!(table["logins"], logins);
+    assert!(table["logins"].as_table().unwrap().is_empty());
     assert_eq!(table["host"].as_str(), Some("one"));
     assert_eq!(table["roles"].as_str(), f.base.join("bin/roles").to_str());
     let hub: hgl_ai_kit::settings::HubSettings = table["hub"].clone().try_into().unwrap();
@@ -1100,7 +1411,7 @@ fn login_is_private_before_registration_and_doctor_keeps_failing_checks() {
     assert_eq!(seat["logins"].as_str(), f.base.join("logins").to_str());
     let text = fs::read_to_string(&f.file).unwrap();
     assert!(!text.contains("correct"));
-    assert!(text.contains("[install.logins.claude-b]"));
+    assert!(!text.contains("claude-b"));
     assert_eq!(
         f.base.join("logins/claude-b").metadata().unwrap().mode() & 0o777,
         0o700
@@ -1120,6 +1431,76 @@ fn login_is_private_before_registration_and_doctor_keeps_failing_checks() {
             .iter()
             .any(|c| c["name"] == "seat-claude forge" && c["level"] == "fail")
     );
+    // Doctor reads the login from its file, and names a file that it cannot read.
+    let named = |checks: &Value, name: &str| {
+        let mut rows = checks.as_array().unwrap().iter();
+        rows.any(|c| c["name"] == name)
+    };
+    assert!(named(&checks, "claude-b usage"));
+    write(&own, "[login]\nruntime = 1\n");
+    let out = run(&f.home, &["doctor", "--json"], "");
+    let checks: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(named(&checks, "bridge/logins/claude-b.toml"));
+    assert!(!named(&checks, "claude-b usage"));
+}
+
+#[test]
+fn sign_ins_go_on_beside_each_other_and_a_login_can_be_removed() {
+    use std::io::{BufRead, BufReader};
+    let f = Fixture::new();
+    f.adaptor("claude");
+    let words = ["install", "login", "claude-b", "--runtime", "claude"];
+    let mut first = fixture_command(&f.home)
+        .args(words)
+        .args(["--user", &f.user])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(first.stderr.take().unwrap()).lines();
+    // From here on it waits for the code.
+    assert!(said.any(|line| line.unwrap().starts_with("Open ")));
+    let remove = |account: &str| run(&f.home, &["install", "login", account, "--remove"], "");
+    for out in [
+        f.login("claude", "claude-b", "correct\n"),
+        remove("claude-b"),
+    ] {
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("of claude-b is in progress"), "{stderr}");
+    }
+    ok(&f.login("claude", "claude-c", "correct\n"));
+    // A stage is not held up either, and what it saves stays.
+    let stage = f.stage("bridge", "#!/bin/sh\nexit 0\n");
+    ok(&run(&f.home, &["install", "stage"], &stage));
+    let saved = fs::read(&f.file).unwrap();
+    // One that replaces the adaptor of the pending sign-in waits for it.
+    let stage = f.stage("seat-claude", "#!/bin/sh\nexit 1\n") + "replace = true\n";
+    let refused = run(&f.home, &["install", "stage"], &stage);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && stderr.contains("with seat-claude is in progress"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&f.file).unwrap(), saved);
+    assert!(!f.registered("claude-b").exists());
+    let mut code = first.stdin.take().unwrap();
+    code.write_all(b"correct\n").unwrap();
+    drop(code);
+    assert!(first.wait().unwrap().success());
+    for account in ["claude-b", "claude-c"] {
+        assert!(f.registered(account).is_file(), "{account}");
+    }
+
+    ok(&remove("claude-b"));
+    assert!(!f.registered("claude-b").exists());
+    assert!(f.registered("claude-c").is_file());
+    assert!(f.base.join("logins/claude-b").is_dir());
+    let again = remove("claude-b");
+    ok(&again);
+    assert!(String::from_utf8_lossy(&again.stdout).contains("not registered"));
+    assert_eq!(fs::read(&f.file).unwrap(), saved);
+    ok(&run(&f.home, &["install", "stage"], &stage));
 }
 
 #[test]
@@ -1129,11 +1510,26 @@ fn a_native_login_is_unique_for_the_user_and_runtime() {
     ok(&f.login("agy", "claude-b", ""));
     assert!(!f.login("agy", "other", "").status.success());
     assert!(!f.base.join("logins/other").exists());
-    let table: toml::Table = hgl_ai_kit::settings::load_from(&f.file, "bridge").unwrap();
-    assert_eq!(
-        table["logins"]["claude-b"]["login_dir"].as_bool(),
-        Some(false)
-    );
+    let own = f.registered("claude-b");
+    let row: toml::Table = hgl_ai_kit::settings::load_from(&own, "login").unwrap();
+    assert_eq!(row["login_dir"].as_bool(), Some(false));
+}
+
+#[test]
+fn no_sign_in_begins_under_a_login_that_root_has_set_apart() {
+    let f = Fixture::new();
+    f.adaptor("claude");
+    let by_root = f.home.join("by-root");
+    fs::DirBuilder::new().mode(0o755).create(&by_root).unwrap();
+    let apart = by_root.join("console-login");
+    // No service names it yet.
+    write(&apart, &format!("{}\n", f.user));
+    let out = f.login("claude", "claude-b", "correct\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && stderr.contains("no agent may run under it"));
+    assert!(!f.registered("claude-b").exists());
+    write(&apart, "page\n");
+    ok(&f.login("claude", "claude-b", "correct\n"));
 }
 
 // The built adaptor with the stand-in for its vendor's CLI (hgl-ai#3863).
@@ -1190,22 +1586,13 @@ fn the_real_agy_adaptor_signs_in_the_selected_account_alone() {
     ok(&stage(select));
     let selected = file();
     assert_eq!(table()["seat-agy"]["account"].as_str(), Some("agy-a"));
-    let registered = || {
-        let own = table();
-        let logins = |unit: &str| {
-            own[unit]
-                .get("logins")
-                .and_then(|v| v.get("agy-a"))
-                .is_some()
-        };
-        [logins("install"), logins("bridge")]
-    };
-    assert_eq!(registered(), [false, false]);
+    let registered = || f.registered("agy-a").is_file();
+    assert!(!registered());
     refused(login("agy-b", good));
     refused(login("agy-a", "another-code\n"));
     assert_eq!(file(), selected);
     ok(&login("agy-a", good));
-    assert_eq!(registered(), [true, true]);
+    assert!(registered());
 
     // Again, with the selection and without it. Another account changes nothing.
     let signed_in = file();
@@ -1218,7 +1605,7 @@ fn the_real_agy_adaptor_signs_in_the_selected_account_alone() {
     // Another runtime signs in beside it, by a device code.
     f.adaptor("codex");
     ok(&f.login("codex", "claude-b", ""));
-    assert_eq!(registered(), [true, true]);
+    assert!(registered());
     assert_eq!(table()["seat-agy"]["account"].as_str(), Some("agy-a"));
 }
 
@@ -1344,31 +1731,38 @@ fn cli_cap_tree_and_checks_receive_the_exact_caller_argv() {
 }
 
 #[test]
-fn cancellation_during_paste_releases_the_install_lock() {
+fn cancellation_during_paste_releases_the_lock_of_the_login() {
     let f = Fixture::new();
     f.adaptor("claude");
-    write(&f.home.join("cancel"), "yes");
-    let mut child = Command::new(binary())
-        .env_clear()
-        .env("HOME", &f.home)
-        .env("PATH", "/usr/bin:/bin")
-        .args([
-            "install",
-            "login",
-            "claude-b",
-            "--runtime",
-            "claude",
-            "--user",
-            &f.user,
-        ])
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let _hold = child.stdin.take().unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("cancelled"));
+    for (reason, said) in [
+        ("", "adaptor cancelled login"),
+        (
+            "{\"error\":\"the sign-in was not done in time\",\"code\":\"timed-out\"}\n",
+            "login refused: the sign-in was not done in time",
+        ),
+        // A part of a line, and no more of it.
+        ("{\"error\":\"the sign", "invalid adaptor output"),
+    ] {
+        write(&f.home.join("cancel"), reason);
+        let mut child = fixture_command(&f.home)
+            .args([
+                "install",
+                "login",
+                "claude-b",
+                "--runtime",
+                "claude",
+                "--user",
+                &f.user,
+            ])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _hold = child.stdin.take().unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(said));
+    }
     fs::remove_file(f.home.join("cancel")).unwrap();
     ok(&f.login("claude", "claude-b", "correct\n"));
 }
@@ -1474,7 +1868,10 @@ fn doctor_reads_the_bootstrap_stub_before_the_first_stage() {
     let services = rows
         .iter()
         .filter(|r| r["name"].as_str().unwrap().ends_with(" service"));
-    assert_eq!(services.count(), 13);
+    assert_eq!(services.count(), 16);
+    for name in ["scheduler service", "watcher service", "owner service"] {
+        assert!(rows.iter().any(|r| r["name"] == name), "{name}");
+    }
     assert_eq!(fs::read(&f.file).unwrap(), before);
     // Only the stub that apply wrote is read.
     write(&f.file, "[bridge]\nhost = 'one'\n");
@@ -1640,7 +2037,7 @@ cat "$(dirname "$(command -v hgl-ai)")/../skills/worker/SKILL.md"
         Command::new(f.base.join("bin/hgl-ai"))
             .env_clear()
             .env("HOME", &f.home)
-            .env("INSTALL_BINARY", binary().canonicalize().unwrap())
+            .env("INSTALL_BINARY", fixture_binary().canonicalize().unwrap())
             .env("PATH", "/usr/bin:/bin")
             .args(args)
             .output()

@@ -35,9 +35,24 @@ async fn turn() -> (
     (hub, clock, relay)
 }
 
+/// The exit code, stdout and stderr of the command line `args` in the turn of `relay`.
+async fn relayed(relay: &PlayedRelay, args: &[&str]) -> (i32, String, String) {
+    let env = relay.env();
+    let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    tokio::task::spawn_blocking(move || {
+        captured(&Build, &args, |ctx| {
+            ctx.host_file = Some("no-such-host-file.toml".into());
+            ctx.env = env;
+        })
+    })
+    .await
+    .unwrap()
+}
+
 /// hgl-ai#3674
 #[tokio::test]
 async fn a_command_in_a_turn_gives_the_output_of_the_hub() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use futures::StreamExt;
     let (hub, _, relay) = turn().await;
     let builder = hub.connect("builder");
@@ -47,9 +62,7 @@ async fn a_command_in_a_turn_gives_the_output_of_the_hub() {
         "status":"pass","started_at":"20261218T160000Z","log_dir":"","steps":[]});
     let name = format!("doc.builder.build.{BUILT}");
     builder.doc_create(&name, row).await.unwrap();
-    let claim = json!({"host":"host-a","asked":{"event":{"body":{"unit":"release"}}}});
-    let untaken = claim_doc("20261218-160000-7a6b5d");
-    builder.doc_create(&untaken, claim).await.unwrap();
+    // Compare public builds only. The operator also sees private claims (hgl-ai#6767).
     for args in [
         &["status", BUILT][..],
         &["list"],
@@ -101,31 +114,7 @@ async fn a_command_in_a_turn_gives_the_output_of_the_hub() {
 async fn list_renders_a_table_without_json_and_preserves_json_array() {
     let (hub, _, relay) = turn().await;
     let builder = hub.connect("builder");
-    let run = async |args: &[&str]| {
-        let raw: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        let env = relay.env();
-        tokio::task::spawn_blocking(move || {
-            let mut stdin: &[u8] = &[];
-            let mut ctx = hgl_ai_kit::command::parse(&raw, &mut stdin).unwrap();
-            ctx.host_file = Some("no-such-host-file.toml".into());
-            ctx.env = env;
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let code = hgl_ai_kit::command::run_parsed(
-                &Build,
-                &raw,
-                Ok(ctx),
-                &mut stdin,
-                &mut out,
-                &mut err,
-            );
-            let out = String::from_utf8(out).unwrap();
-            let err = String::from_utf8(err).unwrap();
-            (code, out, err)
-        })
-        .await
-        .unwrap()
-    };
+    let run = async |args: &[&str]| relayed(&relay, args).await;
     let (code, out, err) = run(&["build", "list"]).await;
     assert_eq!((code, err.as_str()), (0, ""));
     assert_eq!(out.trim(), "no matching builds");
@@ -157,9 +146,10 @@ async fn list_renders_a_table_without_json_and_preserves_json_array() {
         .unwrap();
     builder
         .doc_create(
-            &claim_doc(third),
-            json!({"host":"host-a","asked":{"event":{"body":{
-                "repo":"demo","unit":"release","platform":"linux"}}}}),
+            &format!("doc.builder.build.{third}"),
+            json!({"v":1,"id":third,"repo":"demo","unit":"release","purpose":"artifact",
+                "host":"host-a","platform":"linux","arch":"x86_64","executor":"local",
+                "status":"queued","started_at":"20261218T160002Z","log_dir":"","steps":[]}),
         )
         .await
         .unwrap();
@@ -173,7 +163,7 @@ async fn list_renders_a_table_without_json_and_preserves_json_array() {
     let purpose_col = lines[0].find("PURPOSE").unwrap();
     let started_col = lines[0].find("STARTED").unwrap();
     assert!(lines[1].starts_with(third), "{out}");
-    assert_eq!(&lines[1][started_col..], "-", "{out}");
+    assert_eq!(&lines[1][started_col..], "20261218T160002Z", "{out}");
     assert!(lines[2].starts_with(second), "{out}");
     assert_eq!(lines[2].find("host-b"), Some(host_col), "{out}");
     assert_eq!(lines[2].find("gate"), Some(purpose_col), "{out}");
@@ -191,6 +181,7 @@ async fn list_renders_a_table_without_json_and_preserves_json_array() {
     let rows = parsed.as_array().unwrap();
     let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
     assert_eq!(ids, [third, second, first]);
+    assert_eq!(rows[0]["status"], "queued");
     assert!(rows.iter().all(|r| r["files"].is_null()));
 
     let (code, out, err) = run(&["build", "list", "--host", "host-z"]).await;
@@ -227,32 +218,7 @@ async fn speed_and_resources_distinguish_text_and_json_output() {
         .await
         .unwrap();
 
-    let run = async |args: &[&str]| {
-        let env = relay.env();
-        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-        tokio::task::spawn_blocking(move || {
-            let mut ctx = command::parse(&args, &mut std::io::empty()).unwrap();
-            ctx.host_file = Some("no-such-host-file.toml".into());
-            ctx.env = env;
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let code = command::run_parsed(
-                &Build,
-                &args,
-                Ok(ctx),
-                &mut std::io::empty(),
-                &mut out,
-                &mut err,
-            );
-            (
-                code,
-                String::from_utf8(out).unwrap(),
-                String::from_utf8(err).unwrap(),
-            )
-        })
-        .await
-        .unwrap()
-    };
+    let run = async |args: &[&str]| relayed(&relay, args).await;
 
     let (code, text, err) = run(&["build", "speed"]).await;
     assert_eq!(code, command::EXIT_OK, "{err}");
@@ -368,7 +334,7 @@ async fn each_start_gives_the_boot_of_the_host() {
     for start in 1..=2 {
         let mut cfg = host_a(root.path());
         cfg.script = None;
-        let service = serve(builder.clone(), cfg, stream::pending());
+        let service = serve(builder.clone(), cfg, stream::pending(), Default::default());
         let stop = async {
             hub.until(|h| ups(h).len() == start).await;
             control(builder.as_ref(), "host-a", "handover")
@@ -385,12 +351,11 @@ async fn each_start_gives_the_boot_of_the_host() {
     }
 }
 
-/// hgl-ai#5257: a tree list that takes 5 minutes on virtual time reports starting
-/// health at once, takes no work until it ends, and does not fail the start.
+/// hgl-ai#6569: while tree makes its first list, however long that takes, the builder says that
+/// it is there and accepts a build. No build starts until the list ends (hgl-ai#5257).
 #[cfg(feature = "integration")]
 #[tokio::test]
-async fn a_five_minute_tree_list_reports_starting_health_and_takes_work_after() {
-    use hgl_ai_kit::hub::memory::Ev;
+async fn a_builder_takes_requests_during_a_five_minute_tree_list_and_starts_builds_after() {
     use std::io::{BufRead as _, Write as _};
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -472,7 +437,7 @@ async fn a_five_minute_tree_list_reports_starting_health_and_takes_work_after() 
     builder.doc_create(&queued_doc, queued_row).await.unwrap();
     let operator = hub.connect("operator");
     let (stop, stops) = futures::channel::mpsc::unbounded();
-    let mut served = std::pin::pin!(serve(builder.clone(), cfg, stops));
+    let mut served = std::pin::pin!(serve(builder.clone(), cfg, stops, Default::default()));
 
     let listed = tokio::task::spawn_blocking(move || {
         let mut line = String::new();
@@ -502,25 +467,22 @@ async fn a_five_minute_tree_list_reports_starting_health_and_takes_work_after() 
         assert_eq!(reply.state, State::Done, "{reply:?}");
         reply.value.unwrap()
     };
-    let is_starting = |report: &Value| {
-        let checks = report["checks"].as_array().unwrap();
-        assert!(checks.iter().all(|c| c["level"] == "ok"), "{report}");
-        let starting =
-            |c: &Value| c["name"] == "starting" && c["detail"] == "reads the working copies";
-        checks.iter().any(starting)
-    };
-
-    // Health is reported before `tree list` ends; no sign is written and queued work waits.
+    // The sign and health do not wait for `tree list`.
+    let mut signs = builder.doc_watch(sign_doc).await.unwrap();
+    tokio::select! {
+        ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+        sign = signs.next() => assert_eq!(sign.unwrap().unwrap().value["runs"], true),
+    }
     let report = tokio::select! {
         ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
         report = health() => report,
     };
-    assert!(is_starting(&report), "{report}");
-    assert!(builder.doc_get(sign_doc).await.unwrap().is_none());
-    let queued = builder.doc_get(&queued_doc).await.unwrap().unwrap();
-    assert_eq!(queued.value["status"], "queued", "{}", queued.value);
+    let checks = report["checks"].as_array().unwrap();
+    let is_executor =
+        |c: &Value| c["name"] == "executor" && c["level"] == "ok" && c["detail"] == "host-a";
+    assert!(checks.iter().any(is_executor), "{report}");
 
-    // Work sent while `tree list` runs is returned and not admitted.
+    // So does a request, and the build stays queued beside the one that was there.
     let build_id = "20261218-163500-4c2a19";
     let build_doc = format!("doc.builder.build.{build_id}");
     let until = operator.clock().now() + chrono::Duration::minutes(10);
@@ -540,80 +502,36 @@ async fn a_five_minute_tree_list_reports_starting_health_and_takes_work_after() 
     )
     .v(2)
     .host("host-a");
-    let asker = operator.clone();
-    let asked = tokio::spawn(async move { asker.request(ask, until).await });
-    let sent = |h: &hgl_ai_kit::hub::memory::MemoryHub| {
-        let mut stored = h.stored().into_iter();
-        stored.find(|s| s.decode().is_ok_and(|m| m.env.kind == "req.builder.run"))
+    let answer = tokio::select! {
+        ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+        answer = operator.request(ask, until) => answer.unwrap(),
     };
-    tokio::select! {
-        ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
-        () = hub.until(|h| sent(h).is_some()) => {}
-    }
-    let place = sent(&hub).unwrap().place;
-    let wait = std::time::Duration::from_secs(2);
-    tokio::select! {
-        ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
-        () = hub.until(|h| h.events(&place).len() == 1) => {}
-    }
-    assert_eq!(hub.events(&place), [Ev::Nak(wait)]);
-    assert!(builder.doc_get(&build_doc).await.unwrap().is_none());
-
-    // Five virtual minutes pass while `tree list` is still running: start does not fail,
-    // health still reports starting, queued work still waits, and new work is returned.
+    let Answer::Reply(reply) = answer else {
+        panic!("no reply during the list: {answer:?}");
+    };
+    let (_, reply) = Reply::of(&reply.body).unwrap();
+    assert_eq!(reply.state, State::Accepted, "{reply:?}");
+    assert_eq!(reply.value, Some(json!({"id": build_id})));
     clock.advance(chrono::Duration::minutes(5));
-    tokio::select! {
-        ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
-        () = hub.until(|h| h.events(&place).len() == 2) => {}
-    }
-    assert_eq!(hub.events(&place), [Ev::Nak(wait), Ev::Nak(wait)]);
-    assert!(builder.doc_get(&build_doc).await.unwrap().is_none());
-    assert!(builder.doc_get(sign_doc).await.unwrap().is_none());
-    let queued = builder.doc_get(&queued_doc).await.unwrap().unwrap();
-    assert_eq!(queued.value["status"], "queued", "{}", queued.value);
     let report = tokio::select! {
         ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
         report = health() => report,
     };
-    assert!(is_starting(&report), "{report}");
+    assert_eq!(report["checks"][0]["level"], "ok", "{report}");
+    for doc in [&queued_doc, &build_doc] {
+        let row = builder.doc_get(doc).await.unwrap().unwrap().value;
+        assert_eq!(row["status"], "queued", "{row}");
+    }
 
-    // Once `tree list` finishes, health switches to `executor`, queued work starts, and
-    // incoming work is accepted.
-    let mut signs = builder.doc_watch(sign_doc).await.unwrap();
+    // Once `tree list` ends, the queued build starts.
     let mut watch = builder.doc_watch(&queued_doc).await.unwrap();
     release.write_all(b"go\n").unwrap();
-    tokio::select! {
-        ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
-        sign = signs.next() => { sign.unwrap().unwrap(); }
-    }
-    let report = tokio::select! {
-        ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
-        report = health() => report,
-    };
-    assert!(!is_starting(&report), "{report}");
-    let checks = report["checks"].as_array().unwrap();
-    let is_executor =
-        |c: &Value| c["name"] == "executor" && c["level"] == "ok" && c["detail"] == "host-a";
-    assert!(checks.iter().any(is_executor), "{report}");
     let started =
         async { while watch.next().await.unwrap().unwrap().value["status"] == "queued" {} };
     tokio::select! {
         ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
         () = started => {}
     }
-
-    clock.advance(chrono::Duration::seconds(2));
-    let answer = tokio::select! {
-        ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
-        answer = asked => answer.unwrap().unwrap(),
-    };
-    let Answer::Reply(reply) = answer else {
-        panic!("expected reply after startup: {answer:?}");
-    };
-    let (_, reply) = Reply::of(&reply.body).unwrap();
-    assert_eq!(reply.state, State::Accepted, "{reply:?}");
-    assert_eq!(reply.value, Some(json!({"id": build_id})));
-    assert!(builder.doc_get(&build_doc).await.unwrap().is_some());
 
     stop.unbounded_send(()).unwrap();
     served.await.unwrap();
@@ -627,32 +545,7 @@ async fn status_renders_human_summary_without_json_and_preserves_json_output() {
 
     let (hub, _, relay) = turn().await;
     let builder = hub.connect("builder");
-    let run = async |args: &[&str]| {
-        let env = relay.env();
-        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-        tokio::task::spawn_blocking(move || {
-            let mut ctx = command::parse(&args, &mut std::io::empty()).unwrap();
-            ctx.host_file = Some("no-such-host-file.toml".into());
-            ctx.env = env;
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let code = command::run_parsed(
-                &Build,
-                &args,
-                Ok(ctx),
-                &mut std::io::empty(),
-                &mut out,
-                &mut err,
-            );
-            (
-                code,
-                String::from_utf8(out).unwrap(),
-                String::from_utf8(err).unwrap(),
-            )
-        })
-        .await
-        .unwrap()
-    };
+    let run = async |args: &[&str]| relayed(&relay, args).await;
 
     let cases = [
         (

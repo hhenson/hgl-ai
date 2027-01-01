@@ -16,7 +16,7 @@ use hgl_ai_kit::{
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-const DOCS: &str = "doc.coordinator.triage.";
+pub(super) const DOCS: &str = "doc.coordinator.triage.";
 /// When the coordinator began to count for each repository. It is the unit's own
 /// record, so no contract names it (units/README.md, rule 8).
 const COUNTING: &str = "doc.coordinator.counting";
@@ -32,6 +32,7 @@ const PART: u64 = 1000;
 const ROLE: &str = "triage";
 /// How each note's ID begins, so that no other note's end reads a document.
 const NOTE: &str = "triage-";
+const RETRY: &str = "triage-retry";
 const DAILY: &str = "daily";
 const NEW_ISSUES: &str = "new-issues";
 
@@ -50,7 +51,8 @@ struct Passes {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Pass {
     note: String,
-    to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to: Option<String>,
     cause: String,
     at: String,
     /// The EVT place of the event that started it.
@@ -61,6 +63,10 @@ struct Pass {
     opened: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ended: Option<Ended>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_of: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -201,8 +207,8 @@ fn made(m: &Message) -> Option<String> {
     Some(utc_stamp(at.to_utc()))
 }
 
-/// The notes whose wait is over by this event, and how they ended.
-fn ended(m: &Message) -> Option<(Vec<&str>, &'static str)> {
+/// The notes with this prefix whose wait is over by this event, and how they ended.
+pub(super) fn ended<'m>(m: &'m Message, prefix: &str) -> Option<(Vec<&'m str>, &'static str)> {
     let b = &m.body;
     let (ids, how) = match (m.env.kind.as_str(), b["phase"].as_str()) {
         ("evt.bridge.turn", Some(phase @ ("ended" | "failed"))) => {
@@ -217,7 +223,10 @@ fn ended(m: &Message) -> Option<(Vec<&str>, &'static str)> {
         }
         _ => return None,
     };
-    let own: Vec<_> = ids.into_iter().filter(|id| id.starts_with(NOTE)).collect();
+    let own: Vec<_> = ids
+        .into_iter()
+        .filter(|id| id.starts_with(prefix))
+        .collect();
     (!own.is_empty()).then_some((own, how))
 }
 
@@ -227,9 +236,22 @@ impl Passes {
         Ok(format!("{DOCS}{repo}"))
     }
 
+    fn decode(key: &str, value: Value) -> Result<Self> {
+        let passes: Self =
+            serde_json::from_value(value).map_err(|error| anyhow::anyhow!("{key}: {error}"))?;
+        if let Some(pass) = &passes.pass {
+            ensure!(
+                pass.ended.is_some() || pass.to.as_ref().is_some_and(|to| !to.is_empty()),
+                "{key}: unfinished pass requires a seat in `to`"
+            );
+        }
+        Ok(passes)
+    }
+
     async fn read(hub: &dyn Hub, repo: &str) -> Result<(Self, Option<Revision>)> {
-        Ok(match hub.doc_get(&Self::key(repo)?).await? {
-            Some(doc) => (serde_json::from_value(doc.value)?, Some(doc.revision)),
+        let key = Self::key(repo)?;
+        Ok(match hub.doc_get(&key).await? {
+            Some(doc) => (Self::decode(&key, doc.value)?, Some(doc.revision)),
             None => {
                 let new = Self {
                     repo: repo.to_owned(),
@@ -245,7 +267,7 @@ impl Passes {
         let mut all = Vec::new();
         for key in hub.doc_keys(DOCS).await? {
             if let Some(doc) = hub.doc_get(&key).await? {
-                all.push((serde_json::from_value(doc.value)?, doc.revision));
+                all.push((Self::decode(&key, doc.value)?, doc.revision));
             }
         }
         Ok(all)
@@ -267,7 +289,33 @@ impl Passes {
     }
 }
 
+/// Whether a pass of the repository is under way or is to be tried again.
+pub(super) async fn running(hub: &dyn Hub, repo: &str) -> Result<bool> {
+    let passes = Passes::read(hub, repo).await?.0;
+    let retry = passes.pass.as_ref().is_some_and(|p| p.retry_at.is_some());
+    Ok(retry || passes.running())
+}
+
+/// Whether the last pass is the automatic one that this place starts.
+pub(super) async fn began(hub: &dyn Hub, repo: &str, place: u64) -> Result<bool> {
+    let last = Passes::read(hub, repo).await?.0.pass;
+    Ok(last.is_some_and(|p| p.cause == DAILY && p.first() == place))
+}
+
 impl Pass {
+    /// The place of the event that started it first, also after a retry.
+    fn first(&self) -> u64 {
+        self.retry_of.unwrap_or(self.place)
+    }
+
+    fn due(&self) -> Option<hgl_ai_kit::clock::Time> {
+        self.retry_at.as_deref().and_then(parse_stamp)
+    }
+
+    fn retry_id(&self) -> String {
+        format!("triage-retry-{}", self.note)
+    }
+
     fn note(&self, repo: &str) -> Draft {
         let mut body = json!({"cause":self.cause});
         if let Some(since) = &self.since {
@@ -295,6 +343,12 @@ impl Handling<'_> {
                 let late = self.named(hub, m).await?;
                 self.other_rules(hub, m, late).await
             }
+            ("evt.coordinator.decision", _)
+                if m.env.sender == hub.identity() && b["rule"] == RETRY =>
+            {
+                self.send_owed(hub, m).await?;
+                self.retry_pass(hub, m).await
+            }
             ("evt.scheduler.tick", _) => {
                 self.send_owed(hub, m).await?;
                 self.tick(hub, m).await
@@ -311,7 +365,7 @@ impl Handling<'_> {
                     .await
             }
             _ => {
-                let Some((notes, how)) = ended(m) else {
+                let Some((notes, how)) = ended(m, NOTE) else {
                     return Ok(());
                 };
                 self.send_owed(hub, m).await?;
@@ -399,7 +453,7 @@ impl Handling<'_> {
     async fn send_pass(&self, hub: &dyn Hub, repo: &str, pass: &Pass) -> Result<()> {
         let note = pass.note(repo);
         let to = Seat::Control {
-            name: pass.to.clone(),
+            name: pass.to.clone().context("no seat for triage note")?,
         };
         // The note can outlive JetStream's duplicate window.
         if routing::published(hub, &note, Some(&to)).await?.is_none() {
@@ -418,6 +472,9 @@ impl Handling<'_> {
         }
         for repo in &rules.triage.repos {
             let (passes, revision) = Passes::read(hub, repo).await?;
+            if passes.pass.as_ref().is_some_and(|p| p.retry_at.is_some()) {
+                continue;
+            }
             self.start_pass(hub, &rules, (passes, revision), m, DAILY)
                 .await?;
         }
@@ -453,11 +510,7 @@ impl Handling<'_> {
             let made = made(m);
             let old = made_before(made.as_ref(), bound.as_ref());
             if (!old || passes.pass.is_none())
-                && Box::pin(Row::newest(hub, &task))
-                    .await?
-                    .review
-                    .issue_state
-                    .unknown()
+                && Row::newest(hub, &task).await?.review.issue_state.unknown()
             {
                 if !old {
                     passes.opened.insert(task.issue);
@@ -483,6 +536,15 @@ impl Handling<'_> {
                 continue;
             }
             if pass.ended.is_none() {
+                if super::seat_failures::failed(&m.body) && pass.retry_of.is_none() {
+                    let ended = m.body["ended_at"]
+                        .as_str()
+                        .and_then(parse_stamp)
+                        .unwrap_or(m.env.time);
+                    let at = ended
+                        + chrono::Duration::seconds(self.tuning.get().triage_retry_seconds as i64);
+                    pass.retry_at = Some(utc_stamp(at));
+                }
                 pass.ended = Some(Ended {
                     at: utc_stamp(m.env.time),
                     how: how.to_owned(),
@@ -493,7 +555,7 @@ impl Handling<'_> {
                 && let Some(count) = pass.opened
             {
                 let times = (pass.at.as_str(), end.at.as_str());
-                expected::ended(hub, &before.repo, pass.place, times, count).await?;
+                expected::ended(hub, &before.repo, pass.first(), times, count).await?;
             }
             let (rules, _) = rules_now(hub).await?;
             self.settle_passes(hub, &rules, (before, passes), Some(revision), m)
@@ -512,12 +574,53 @@ impl Handling<'_> {
         m: &Message,
     ) -> Result<()> {
         let changed = passes != before;
-        let started = passes.opened.len() >= rules.triage.new_issues
+        let waits = passes.pass.as_ref().is_some_and(|p| {
+            p.retry_at.is_some()
+                || (p.retry_of.is_some() && p.ended.as_ref().is_some_and(|end| end.how != "done"))
+        });
+        let started = !waits
+            && passes.opened.len() >= rules.triage.new_issues
             && self
                 .start_pass(hub, rules, (passes.clone(), revision), m, NEW_ISSUES)
                 .await?;
         if changed && !started {
             passes.save(hub, revision).await?;
+        }
+        Ok(())
+    }
+
+    async fn retry_pass(&self, hub: &dyn Hub, m: &Message) -> Result<()> {
+        let Some(repo) = m.env.about.as_ref().and_then(|about| about.repo.as_deref()) else {
+            return Ok(());
+        };
+        let (mut passes, revision) = Passes::read(hub, repo).await?;
+        let Some(pass) = passes.pass.as_mut() else {
+            return Ok(());
+        };
+        if pass.retry_id() != m.env.id || pass.due().is_none_or(|at| hub.clock().now() < at) {
+            return Ok(());
+        }
+        let (rules, _) = rules_now(hub).await?;
+        pass.retry_at = None;
+        if let Ok(to) = seat(&rules)
+            && rules.triage.repos.contains(repo)
+        {
+            pass.to = Some(to);
+            pass.note = note_id(&m.env.id, repo);
+            pass.retry_of = Some(pass.place);
+            pass.place = m.place.seq;
+            pass.at = utc_stamp(hub.clock().now());
+            pass.ended = None;
+            if let Some(opened) = pass.opened.as_mut() {
+                *opened += passes.opened.len();
+            }
+            passes.opened.clear();
+        }
+        passes.save(hub, revision).await?;
+        if let Some(pass) = &passes.pass
+            && pass.place == m.place.seq
+        {
+            self.send_pass(hub, repo, pass).await?;
         }
         Ok(())
     }
@@ -542,10 +645,13 @@ impl Handling<'_> {
         let Ok(to) = seat(rules) else {
             return Ok(false);
         };
+        if let Some(last) = passes.pass.as_ref().filter(|p| p.cause == DAILY) {
+            expected::started(hub, &passes.repo, last.first()).await?;
+        }
         let opened = std::mem::take(&mut passes.opened).len();
         let pass = Pass {
             note: note_id(&m.env.id, &passes.repo),
-            to,
+            to: Some(to),
             cause: cause.to_owned(),
             at: utc_stamp(hub.clock().now()),
             place: m.place.seq,
@@ -554,6 +660,8 @@ impl Handling<'_> {
             // Old passes without this measurement remain uncounted.
             opened: Some(opened),
             ended: None,
+            retry_at: None,
+            retry_of: None,
         };
         if cause == DAILY {
             expected::began(hub, &passes.repo, m).await?;
@@ -562,6 +670,71 @@ impl Handling<'_> {
         passes.save(hub, revision).await?;
         self.send_pass(hub, &passes.repo, &pass).await?;
         Ok(true)
+    }
+}
+
+/// Wake due retries through the normal EVT consumer, which owns pass writes.
+pub async fn watch_retries(hub: std::sync::Arc<dyn Hub>) -> std::convert::Infallible {
+    let clock = hub.clock();
+    loop {
+        if let Err(error) = follow_retries(hub.as_ref()).await {
+            let why = crate::redact::single_line(&format!("{error:#}"), 512);
+            eprintln!("coordinator: triage retry watch failed: {why}");
+        }
+        clock
+            .until(clock.now() + chrono::Duration::seconds(5))
+            .await;
+    }
+}
+
+async fn follow_retries(hub: &dyn Hub) -> Result<()> {
+    let mut changes = hub.doc_watch_all(DOCS).await?;
+    let clock = hub.clock();
+    let mut sent = BTreeSet::new();
+    loop {
+        let mut next: Option<hgl_ai_kit::clock::Time> = None;
+        let mut current = BTreeSet::new();
+        for (passes, _) in Passes::all(hub).await? {
+            let Some(pass) = passes.pass.as_ref() else {
+                continue;
+            };
+            let Some(at) = pass.due() else {
+                continue;
+            };
+            let id = pass.retry_id();
+            if sent.contains(&id) {
+                current.insert(id);
+            } else if clock.now() < at {
+                next = Some(next.map_or(at, |other| at.min(other)));
+            } else {
+                let body = json!({"trigger":pass.place,"rule":RETRY,"action":"again",
+                    "state":"not-acted","to":null,"candidates":[],"reason":"retry the failed triage pass"});
+                let draft = Draft::new("evt.coordinator.decision", body)
+                    .v(2)
+                    .id(id.clone())
+                    .about(About {
+                        repo: Some(passes.repo),
+                        ..About::default()
+                    });
+                if routing::published(hub, &draft, None).await?.is_none() {
+                    hub.publish(draft).await?;
+                }
+                current.insert(id);
+            }
+        }
+        sent = current;
+        let due = async {
+            match next {
+                Some(at) => clock.until(at).await,
+                None => futures::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = due => (),
+            change = changes.next() => {
+                change.context("triage retry watch closed")??;
+            }
+        }
     }
 }
 

@@ -55,8 +55,9 @@ pub(super) struct Followed {
     /// What of it the start's settings keep for scratch.
     scratch: u64,
     now: Mutex<InForce>,
-    /// Told when the host file changed a step figure.
+    /// Told when the host file changed a step figure or the CPU weight.
     changed: watch::Sender<()>,
+    progress_rate: watch::Sender<u32>,
 }
 
 impl Followed {
@@ -82,6 +83,7 @@ impl Followed {
             scratch,
             now: Mutex::new(now),
             changed: watch::channel(()).0,
+            progress_rate: watch::channel(cfg.figures.progress_per_minute).0,
         })
     }
 
@@ -122,9 +124,17 @@ impl Followed {
                 if figures != now.figures || rules != now.rules {
                     let from = now.to_string();
                     let reported = rules != now.rules
+                        || figures.cpu_weight != now.figures.cpu_weight
                         || figures.after_failure != now.figures.after_failure
                         || figures.after_failure_minutes != now.figures.after_failure_minutes;
                     (now.figures, now.rules) = (figures, rules);
+                    self.progress_rate.send_if_modified(|rate| {
+                        if *rate == now.figures.progress_per_minute {
+                            return false;
+                        }
+                        *rate = now.figures.progress_per_minute;
+                        true
+                    });
                     tracing::info!(%from, to = %*now, "settings changed");
                     if reported {
                         self.changed.send_replace(());
@@ -161,6 +171,10 @@ impl Followed {
         now.figures = figures;
         now.set = set;
         Ok(())
+    }
+
+    pub fn progress_rate(&self) -> watch::Receiver<u32> {
+        self.progress_rate.subscribe()
     }
 
     pub fn changes(&self) -> watch::Receiver<()> {
@@ -221,6 +235,33 @@ mod tests {
             followed.read().rules.report()["jobs_by_step"],
             good["jobs_by_step"]
         );
+    }
+
+    #[test]
+    fn a_new_cpu_weight_is_told_and_a_bad_one_changes_nothing() {
+        let (dir, path, followed) = setup();
+        let mut changes = followed.changes();
+        for (weight, force, told) in [(40, 40, true), (0, 40, false), (40, 40, false)] {
+            let body = format!("artifact_tries = 5\ncpu_weight = {weight}\n");
+            std::fs::write(&path, host_toml(dir.path(), &body)).unwrap();
+            assert_eq!(followed.read().figures.cpu_weight, force, "{weight}");
+            assert_eq!(changes.has_changed().unwrap(), told, "{weight}");
+            changes.mark_unchanged();
+        }
+    }
+
+    #[test]
+    fn progress_rate_follows_valid_host_edits() {
+        let (dir, path, followed) = setup();
+        let mut updates = followed.progress_rate();
+        assert_eq!(*updates.borrow_and_update(), 4);
+        for (rate, in_force, changed) in [(12, 12, true), (0, 12, false), (2, 2, true)] {
+            let body = format!("progress_per_minute = {rate}\n");
+            std::fs::write(&path, host_toml(dir.path(), &body)).unwrap();
+            assert_eq!(followed.read().figures.progress_per_minute, in_force);
+            assert_eq!(updates.has_changed().unwrap(), changed);
+            assert_eq!(*updates.borrow_and_update(), in_force);
+        }
     }
 
     #[test]

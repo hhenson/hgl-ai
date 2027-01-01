@@ -1,6 +1,7 @@
 //! Fence the v2 remote owner before reclaiming interrupted work.
 use super::*;
 use crate::waits::{Live, Shown};
+use hgl_ai_kit::clock::Time;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -76,9 +77,13 @@ pub(super) fn place(r: &Value) -> Place {
 }
 
 /// The ended builds whose checkout an unproven command may still write. Each one's record
-/// keeps `taking_tree`, so a restart finds it again.
+/// keeps `taking_tree`, so a restart finds it again. With when each one ended. The sender
+/// tells of each one that is added, as nothing else may change at that time.
 #[derive(Default)]
-pub(super) struct Kept(Mutex<BTreeMap<String, Place>>);
+pub(super) struct Kept(
+    Mutex<BTreeMap<String, (Place, Option<Time>)>>,
+    tokio::sync::watch::Sender<()>,
+);
 
 impl Kept {
     /// Keep the build of the ended row `r` if its checkout is not free yet.
@@ -91,12 +96,29 @@ impl Kept {
     /// Keep the build of `r`, whose checkout tree lists, whatever its row says.
     fn hold(&self, r: &Value) {
         if let Some(id) = r["id"].as_str() {
-            self.0.lock().unwrap().insert(id.into(), place(r));
+            let ended = r["ended_at"].as_str().and_then(crate::parse_stamp);
+            self.0.lock().unwrap().insert(id.into(), (place(r), ended));
+            self.1.send_replace(());
         }
     }
 
     pub(super) fn has(&self, id: &str) -> bool {
         self.0.lock().unwrap().contains_key(id)
+    }
+
+    /// Leave all others to the next builder.
+    pub(super) fn only(&self, own: impl Fn(&str) -> bool) {
+        self.0.lock().unwrap().retain(|id, _| own(id));
+    }
+
+    /// Changes after a build was added.
+    pub(super) fn added(&self) -> tokio::sync::watch::Receiver<()> {
+        self.1.subscribe()
+    }
+
+    /// When the build `id` ended, if its checkout is still not free.
+    pub(super) fn since(&self, id: &str) -> Option<Time> {
+        self.0.lock().unwrap().get(id)?.1
     }
 }
 
@@ -111,19 +133,20 @@ struct Posted {
 /// With a bad table: the last good waits, which the hub still has from the builder before.
 pub(crate) async fn restore_waits(h: &dyn Hub, host: &str, waits: &Live) -> Result<()> {
     let last = h.doc_get(&waits_doc(host)).await?;
-    if let Some(last) = last.and_then(|d| serde_json::from_value::<Posted>(d.value).ok()) {
-        waits.restore(last.shown.in_force);
+    if let Some(baseline) = last.and_then(|doc| {
+        // Before live overrides, the effective waits were the host-file baseline.
+        // New rows always distinguish a missing baseline with an explicit null.
+        let legacy = doc.value.get("host_file").is_none();
+        let last: Posted = serde_json::from_value(doc.value).ok()?;
+        if legacy {
+            Some(last.shown.in_force)
+        } else {
+            last.shown.host_file
+        }
+    }) {
+        waits.restore(baseline);
     }
     Ok(())
-}
-
-/// Keep the restored waits of a standby as the host file has them. It shows none: the document is
-/// the other builder's until this one takes over. Never returns.
-pub(crate) async fn follow_waits(clock: &dyn hgl_ai_kit::Clock, waits: &Live) {
-    loop {
-        waits.pause(clock, |w| w.reread).await;
-        waits.reread();
-    }
 }
 
 /// Show the waits in force, unless a later start has shown its own.
@@ -184,6 +207,16 @@ impl Worker {
         self.generation.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Another owner has the lane: end all that runs here, and write nothing of it.
+    pub(super) fn fence(&self) {
+        // Before the cancels: a cancelled build must find that its record now belongs to
+        // the successor.
+        self.fenced.cancel();
+        for c in self.active.lock().unwrap().values() {
+            c.cancel();
+        }
+    }
+
     /// Whether no other worker has taken the lane since this one did.
     pub(super) async fn leads(&self, h: &dyn Hub) -> Result<bool> {
         if self.fenced.is_cancelled() {
@@ -198,6 +231,10 @@ impl Worker {
 
     /// A pending record that a later owner took is no longer this worker's to end.
     pub(super) fn check_owner(&self, r: &Value) -> Result<()> {
+        ensure!(
+            r["host"] == self.lane.cfg.host,
+            "another builder has this build now"
+        );
         let later = r["owner"].as_u64().is_some_and(|n| n > self.generation());
         ensure!(self.generation() == 0 || !later, "successor took over");
         Ok(())
@@ -205,10 +242,16 @@ impl Worker {
 
     /// Whether build `id`, which has stopped here, is a successor's now.
     pub(super) async fn lost(&self, h: &dyn Hub, id: &str) -> bool {
-        self.fenced.is_cancelled()
-            || get(h, id)
-                .await
-                .is_ok_and(|d| self.check_owner(&d.value).is_err())
+        self.owns(h, id).await == Some(false)
+    }
+
+    /// Whether build `id` is still this worker's. `None`: the hub does not say.
+    pub(super) async fn owns(&self, h: &dyn Hub, id: &str) -> Option<bool> {
+        if self.fenced.is_cancelled() {
+            return Some(false);
+        }
+        let d = get(h, id).await.ok()?;
+        Some(self.check_owner(&d.value).is_ok())
     }
 
     /// Have the successor look again at the queue and at the checkouts.
@@ -239,14 +282,15 @@ impl Worker {
         Ok(d)
     }
 
-    /// Take the queued record of build `id`. `None`: it is not this worker's to start. An
-    /// error of the hub says nothing of an accepted build, which waits for the next try.
+    /// Take the queued record of build `id`, and whether its end is asked for. `None`: it is
+    /// not this worker's to start. An error of the hub says nothing of an accepted build,
+    /// which waits for the next try.
     pub(super) async fn take_queued(
         &self,
         h: &dyn Hub,
         id: &str,
         cancel: &Cancel,
-    ) -> Result<Option<Doc>> {
+    ) -> Result<Option<(Doc, bool)>> {
         loop {
             let error = match self.claim_queued(h, id).await {
                 Err(error) if error.is::<HubError>() => error,
@@ -262,20 +306,34 @@ impl Worker {
         }
     }
 
-    async fn claim_queued(&self, h: &dyn Hub, id: &str) -> Result<Option<Doc>> {
+    async fn claim_queued(&self, h: &dyn Hub, id: &str) -> Result<Option<(Doc, bool)>> {
         if !self.leads(h).await? {
             return Ok(None);
         }
-        let queued =
-            |d: &Doc| d.value["host"] == self.lane.cfg.host && d.value["status"] == "queued";
+        let queued = |d: &Doc| {
+            d.value["host"] == self.lane.cfg.host
+                && d.value["status"] == "queued"
+                && !accepted::is_unplaced(&d.value)
+        };
         let d = get(h, id).await?;
         if !queued(&d) {
             return Ok(None);
         }
         // Only the job itself takes its record. Another write to it here would make the
         // job's next one fail.
-        let d = self.claim_record(h, d).await?;
-        Ok(queued(&d).then_some(d))
+        let mut d = self.claim_record(h, d).await?;
+        if !queued(&d) {
+            return Ok(None);
+        }
+        // A peer can assign a kept compile after resolving the trigger.
+        // Only this host knows its executor.
+        if d.value["moved"].is_array()
+            && crate::lane::compile::kept_repository(asked_body(&d.value["asked"]))
+        {
+            d.value["executor"] = self.lane.exec.kind().into();
+        }
+        let end_asked = self.end_asked(h, id).await?;
+        Ok(Some((d, end_asked)))
     }
 
     /// Start the queued builds that an earlier owner still accepted after this one had
@@ -284,11 +342,17 @@ impl Worker {
         if self.shutdown.is_cancelled() {
             return Ok(());
         }
-        for r in records(h.as_ref()).await? {
-            let id = field(&r, "id")?;
+        for doc in self.history(h.as_ref()).await?.values() {
+            let r = &doc.value;
+            let id = field(r, "id")?;
             // The same request may come here meanwhile. The job that starts first takes
             // the record.
-            if r["host"] == self.lane.cfg.host && r["status"] == "queued" {
+            if r["compile_return"] == self.lane.cfg.host
+                && self.accept_compile_return(h.as_ref(), doc).await?
+                || r["host"] == self.lane.cfg.host
+                    && r["status"] == "queued"
+                    && !accepted::is_unplaced(r)
+            {
                 self.dispatch(h.clone(), id.into());
             }
         }
@@ -333,12 +397,12 @@ impl Worker {
     /// not free stays for the next try.
     pub(super) async fn free_kept(&self, h: &dyn Hub, only: Option<&Place>) {
         let mut builds = self.kept.0.lock().unwrap().clone();
-        builds.retain(|_, place| only.is_none_or(|only| only == place));
+        builds.retain(|_, (place, _)| only.is_none_or(|only| only == place));
         // After restart an ended owner can sort before its ended readers.
         // Revisit it once if this pass released another build of its place.
         let mut lent = Vec::new();
         let mut freed = BTreeSet::new();
-        for (id, place) in builds {
+        for (id, (place, _)) in builds {
             match self.free_kept_build(h, &id).await {
                 Outcome::Lent => lent.push((id, place)),
                 Outcome::Freed => {
@@ -357,29 +421,62 @@ impl Worker {
             .filter(|(_, task)| task.is_none())
             .map(|(repo, _)| repo.clone());
         let lane = self.lane.clone();
-        if !all && main.is_none() {
+        // The shells are the next builder's too.
+        if !all && main.is_none() || self.handed_over() {
             return;
         }
+        let keep = all.then(|| {
+            let mut ids = self.beside_builds();
+            ids.extend(self.kept.0.lock().unwrap().keys().cloned());
+            ids
+        });
         let rest = self.cleanup_attempt(h, async {
             let writing = self
                 .slots
                 .releasing("shells")
                 .await
                 .context("shell cleanup busy")?;
-            self.blocking(writing, move || -> Result<()> {
-                let shells = lane.reclaim_shells(main.as_deref());
-                // A command of no kept checkout must end too.
-                if all {
-                    let ended = lane.exec.settle(None);
-                    lane.look_new();
-                    ended.map_err(|e| anyhow::anyhow!("a command may still run: {e:?}"))?;
-                }
-                shells
-            })
-            .await?
+            Ok(self
+                .blocking(writing, move || {
+                    let shells = lane.reclaim_shells(main.as_deref());
+                    let commands = if all {
+                        let ended = lane.exec.sweep_commands();
+                        lane.look_new();
+                        ended.err().map(|error| format!("{error:?}"))
+                    } else {
+                        None
+                    };
+                    let cleanup = keep.and_then(|ids| lane.exec.clean_older(&ids).err());
+                    [
+                        cleanup.map(|e| format!("{e:?}")),
+                        shells.err().map(|error| error.to_string()),
+                        commands,
+                    ]
+                })
+                .await?)
         });
-        if let Err(error) = rest.await {
-            tracing::warn!(%error, "cannot free all that ended");
+        let observed = match rest.await {
+            Ok(warnings) => warnings.map(Some),
+            // A failed attempt did not tell us whether the shell or command errors cleared.
+            Err(error) => [Some(Some(error.to_string())), None, None],
+        };
+        let mut previous = self.cleanup_warnings.lock().unwrap();
+        for (index, (activity, error)) in ["cleanup", "shells", "commands"]
+            .into_iter()
+            .zip(observed)
+            .enumerate()
+        {
+            let Some(error) = error else {
+                continue;
+            };
+            if !all || previous[index] != error {
+                if let Some(error) = &error {
+                    tracing::warn!(activity, %error, "cannot free all that ended");
+                }
+                if all {
+                    previous[index] = error;
+                }
+            }
         }
     }
 
@@ -418,6 +515,10 @@ impl Worker {
     /// The last reader may already have returned the tree while the owner
     /// was still publishing its result. Only change an ended record.
     pub(super) async fn keep(&self, h: &dyn Hub, r: &Value) {
+        // The checkout that a moved build names is on its new host.
+        if r["host"] != self.lane.cfg.host {
+            return;
+        }
         self.kept.add(r);
         if r["taking_tree"] == true
             && let Some(id) = r["id"].as_str()
@@ -470,6 +571,10 @@ impl Worker {
     async fn clear_claim(&self, h: &dyn Hub, id: &str) -> Result<()> {
         loop {
             let mut d = get(h, id).await?;
+            // What it says of a checkout is of the one on its new host.
+            if d.value["host"] != self.lane.cfg.host {
+                return Ok(());
+            }
             ensure!(
                 !pending(&d.value),
                 "cannot clear an active build's checkout"
@@ -494,46 +599,59 @@ impl Worker {
         tokio::task::spawn_blocking(move || lane.build_users()).await?
     }
 
-    /// Hold checkouts of ended builds from `users`, removing those settled here.
-    async fn hold_listed(&self, h: &dyn Hub, users: &mut BTreeSet<String>) -> Result<bool> {
-        let mut handled = Vec::new();
-        let mut held = false;
-        for id in users.iter() {
+    /// Hold the checkouts of the ended builds among `users`.
+    async fn hold_listed(&self, h: &dyn Hub, users: BTreeSet<String>) -> Result<()> {
+        for id in &users {
             // A shell is such a user too. It has no record.
             let Some(d) = h.doc_get(&key(id)).await? else {
-                handled.push(id.clone());
                 continue;
             };
-            if d.value["host"] == self.lane.cfg.host
-                && !pending(&d.value)
+            // A peer has a build that moved, but not the checkout that it had here.
+            let here = d.value["host"] == self.lane.cfg.host;
+            let moved = !here && had(&d.value, &self.lane.cfg.host);
+            if (moved || here && !pending(&d.value))
                 && !self.held_beside(id)
                 && !self.active.lock().unwrap().contains_key(id)
             {
                 self.kept.hold(&d.value);
-                handled.push(id.clone());
-                held = true;
+                if moved {
+                    self.forget_moved(h, id).await;
+                }
             }
         }
-        for id in handled {
-            users.remove(&id);
-        }
-        Ok(held)
-    }
-
-    async fn free_listed(&self, h: &dyn Hub, users: &mut BTreeSet<String>) -> Result<()> {
-        if self.hold_listed(h, users).await? {
-            self.free_kept(h, None).await;
-        }
         Ok(())
     }
 
-    /// Free the checkouts whose user is an ended build. A former builder took such a one
-    /// after this one had read the record, and could not give it back.
+    /// Free the checkouts whose user is an ended build, and those of shells that ended. A
+    /// former builder can have taken such a one after this one had read the record. Those
+    /// that are known are tried also where tree or the hub does not answer.
     pub(super) async fn free_left(&self, h: &dyn Hub) -> Result<()> {
-        let mut users = self.list_build_users().await?;
-        let _ = self.hold_listed(h, &mut users).await?;
+        let held = async { self.hold_listed(h, self.list_build_users().await?).await };
+        let held = held.await;
         self.free_kept(h, None).await;
-        Ok(())
+        held
+    }
+
+    /// [`Worker::free_left`], and whether to do it again. No build starts before one of these
+    /// has succeeded and the landings that were saved until then are looked at: a checkout can
+    /// still be a former build's, and a place can be one that a former end removes.
+    async fn look_at_checkouts(&self, h: &dyn Hub) -> bool {
+        if self.looked("checkouts", self.free_left(h).await) {
+            return true;
+        }
+        if self.slots.awaits_look() {
+            self.slots.listed();
+            if self.looked("landings", self.resume_landings(h).await) {
+                return true;
+            }
+            self.lane.first_look_over();
+            self.slots.looked();
+            // Until here the removal of a place that another process still builds in was left
+            // to its retry: a wait for that process would have held up every build.
+            self.follows_from_now();
+            self.left_changed();
+        }
+        false
     }
 
     pub(super) async fn kept_pause(&self, h: &dyn Hub) {
@@ -553,12 +671,24 @@ impl Worker {
 
     /// Read the waits again when it is time, and show a change. `shown` is what the hub
     /// has, `None` after a write that failed.
-    async fn next_waits(&self, h: &dyn Hub, owner: i64, shown: &mut Option<Shown>) {
+    async fn next_waits(
+        &self,
+        h: &dyn Hub,
+        owner: i64,
+        shown: &mut Option<Shown>,
+        changes: &mut tokio::sync::watch::Receiver<Shown>,
+        reread_from: &mut Time,
+    ) {
         let cfg = &self.lane.cfg;
         let clock = h.clock();
-        cfg.waits.pause(clock.as_ref(), |w| w.reread).await;
-        cfg.waits.reread();
-        let now = cfg.waits.shown();
+        tokio::select! {
+            () = cfg.waits.pause_since(clock.as_ref(), *reread_from, |w| w.reread) => {
+                cfg.waits.reread();
+                *reread_from = clock.now();
+            }
+            _ = changes.changed() => {}
+        }
+        let now = changes.borrow_and_update().clone();
         if shown.as_ref() == Some(&now) {
             return;
         }
@@ -586,6 +716,17 @@ impl Worker {
     }
     pub async fn start(&self, h: Bus) -> Result<tokio::task::JoinHandle<Result<()>>> {
         self.check_identity(h.as_ref())?;
+        let cfg = &self.lane.cfg;
+        restore_waits(h.as_ref(), &cfg.host, &cfg.waits).await?;
+        self.start_with_restored_waits(h).await
+    }
+
+    /// Start after the caller has restored the host baseline, before following any rules.
+    pub(crate) async fn start_with_restored_waits(
+        &self,
+        h: Bus,
+    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
+        self.check_identity(h.as_ref())?;
         *self.own.lock().unwrap() = Some(h.clone());
         // Before the first command, and before anything here is ended or freed.
         let beside = self.look_beside(h.as_ref()).await?;
@@ -597,9 +738,6 @@ impl Worker {
         let (epoch, generation) = claim(h.as_ref(), &owner, known).await?;
         self.generation
             .store(generation, std::sync::atomic::Ordering::SeqCst);
-        // Before the first command.
-        let cfg = &self.lane.cfg;
-        restore_waits(h.as_ref(), &cfg.host, &cfg.waits).await?;
         let lane = self.lane.clone();
         let gone = beside.gone();
         tokio::task::spawn_blocking(move || {
@@ -616,13 +754,6 @@ impl Worker {
         })
         .await??;
         self.forget_gone(&beside);
-        // Tried again with the kept checkouts. One that cannot be freed must not keep the
-        // builder from starting.
-        let lane = self.lane.clone();
-        let shells = tokio::task::spawn_blocking(move || lane.reclaim_shells(None));
-        if let Err(error) = shells.await.unwrap_or_else(|e| Err(e.into())) {
-            tracing::warn!(%error, "cannot free the checkout of a shell yet");
-        }
         let mut ownership = h.doc_watch(&owner).await?;
         ensure!(
             h.doc_get(&owner)
@@ -631,7 +762,8 @@ impl Worker {
             "successor took over"
         );
         // Only a start that has taken over shows its waits: the next one may restore them.
-        let first = self.lane.cfg.waits.shown();
+        let mut wait_changes = self.lane.cfg.waits.changes();
+        let first = wait_changes.borrow_and_update().clone();
         post_waits(h.as_ref(), &self.lane.cfg.host, epoch, &first).await?;
         let mut shown = Some(first);
         let mut artifacts = if h.host().is_some() {
@@ -641,26 +773,12 @@ impl Worker {
         };
         alive::drop_old(h.as_ref(), &self.lane.cfg.host).await?;
         let mut late = h.doc_watch(&late_doc(&self.lane.cfg.host)).await?;
-        // Read the working copies before reconciling or dispatching queued builds
-        // (hgl-ai#5257), then free checkouts of builds already ended and of any that
-        // reconciliation ends.
-        let mut listed = self.list_build_users().await;
-        let mut checkouts = match &mut listed {
-            Ok(users) => self.looked("checkouts", self.free_listed(h.as_ref(), users).await),
-            Err(_) => false,
-        };
-        self.reconcile_runs(h.clone()).await?;
-        checkouts |= match listed {
-            Ok(mut users) => {
-                let freed = self.free_listed(h.as_ref(), &mut users).await;
-                self.looked("checkouts", freed)
-            }
-            Err(error) => self.looked("checkouts", Err(error)),
-        };
-        let mut look = Look {
-            queue: false,
-            checkouts,
-        };
+        // Tree can take minutes for its list, so the start does not wait for it: requests are
+        // taken meanwhile (hgl-ai#6569). The builds wait until the checkouts that ended ones
+        // left are freed (hgl-ai#5257).
+        self.slots.await_look();
+        self.lane.await_first_look();
+        self.settle_runs(h.clone()).await?;
         self.signs.lock().await.owner = epoch;
         self.shows.send_replace(Some(epoch));
         let worker = self.clone();
@@ -668,18 +786,17 @@ impl Worker {
             let fence = async {
                 while let Some(changed) = ownership.next().await {
                     if changed?.revision.0 != generation {
-                        // Before the cancels: a cancelled build must find that its
-                        // record now belongs to the successor.
-                        worker.fenced.cancel();
-                        for c in worker.active.lock().unwrap().values() {
-                            c.cancel();
-                        }
+                        worker.fence();
                         bail!("successor took over")
                     }
                 }
                 bail!("lost ownership")
             };
             let joins = async {
+                let mut look = Look {
+                    queue: false,
+                    checkouts: worker.look_at_checkouts(h.as_ref()).await,
+                };
                 loop {
                     tokio::select! {
                         change = late.next() => { change.context("lost queue watch")??; look = Look::ALL; }
@@ -689,38 +806,67 @@ impl Worker {
                     // KV watches can coalesce updates. Each is a hint to
                     // reconcile all pending joins, including other tasks.
                     if h.host().is_some() {
-                        worker.resume_artifacts(h.clone(), false).await?;
+                        worker.take_claims(h.clone()).await?;
                     }
                     if look.queue {
-                        look.queue = worker.looked("queue", worker.adopt(&h).await);
+                        let moved = worker.stop_moved(h.as_ref()).await;
+                        let superseded = worker.stop_superseded(h.as_ref()).await;
+                        let adopted = worker.adopt(&h).await;
+                        let queue = moved.and(superseded).and(adopted);
+                        look.queue = worker.looked("queue", queue);
                     }
                     if look.checkouts {
-                        look.checkouts =
-                            worker.looked("checkouts", worker.free_left(h.as_ref()).await);
+                        look.checkouts = worker.look_at_checkouts(h.as_ref()).await;
                     }
                     worker.look_at_landings(h.as_ref()).await;
+                }
+            };
+            let landings = async {
+                loop {
+                    worker.landing_saved.notified().await;
+                    worker.remove_saved(h.as_ref()).await;
                 }
             };
             let kept = async {
                 loop {
                     worker.kept_pause(h.as_ref()).await;
                     worker.free_kept(h.as_ref(), None).await;
+                    // A missed decision need not cause any queue or artifact write here.
+                    // Search even if the opening itself appeared after the first look.
+                    worker.looked("task ends", worker.discover_ends(h.as_ref()).await);
                 }
             };
             let waits = async {
+                let mut reread_from = h.clock().now();
                 loop {
-                    worker.next_waits(h.as_ref(), epoch, &mut shown).await;
+                    worker
+                        .next_waits(
+                            h.as_ref(),
+                            epoch,
+                            &mut shown,
+                            &mut wait_changes,
+                            &mut reread_from,
+                        )
+                        .await;
                 }
             };
             tokio::select! {
                 result = fence => result,
                 result = joins => result,
+                () = landings => unreachable!("the owner follows new landings for ever"),
                 result = worker.follow_beside(&h, beside) => result,
                 () = waits => unreachable!("the waits are read for ever"),
+                () = worker.look_at_claims(&h) => unreachable!("the claims are looked at for ever"),
+                () = worker.follow_left(h.as_ref()) => unreachable!("the left places are looked at for ever"),
+                () = worker.watch_claims(&h) => unreachable!("their ages are watched for ever"),
                 () = kept => unreachable!("the kept checkouts are retried for ever"),
+                () = worker.follow_final_progress(h.as_ref()) => unreachable!("final progress is retried for ever"),
                 () = worker.tell_faults(h.as_ref()) => unreachable!("faults are told for ever"),
+                () = worker.follow_packs(h.as_ref())=>unreachable!("reservations are checked for ever"),
                 () = worker.follow_kept() => unreachable!("the kept commands are followed for ever"),
                 () = worker.beats(h.as_ref()) => unreachable!("the beats go on for ever"),
+                () = worker.follow_absent(&h) => unreachable!("the others are watched for ever"),
+                () = worker.follow_fences(&h) => unreachable!("the fenced releases are watched for ever"),
             }
         }))
     }
@@ -770,6 +916,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn effective_rules_without_a_host_baseline_are_not_restored() {
+        let (memory, _) = MemoryHub::scripted();
+        let h = memory.connect("builder");
+        let dir = tempfile::tempdir().unwrap();
+        let live = Live::of(dir.path().join("missing.toml"));
+        let mut last = Shown::default();
+        last.in_force.standby_return = std::time::Duration::from_secs(45);
+        post_waits(&h, "host-a", 1, &last).await.unwrap();
+
+        restore_waits(&h, "host-a", &live).await.unwrap();
+        assert_eq!(live.get(), crate::waits::Waits::default());
+        assert!(live.shown().host_file.is_none());
+    }
+
+    #[tokio::test]
     async fn a_standby_has_the_last_good_waits_and_takes_up_a_change() {
         let (memory, clock) = MemoryHub::scripted();
         let h = memory.connect("builder");
@@ -781,6 +942,8 @@ mod tests {
         };
         let mut last = Shown::default();
         last.in_force.standby_return = std::time::Duration::from_secs(9);
+        last.host_file = Some(last.in_force.clone());
+        last.in_force.standby_return = std::time::Duration::from_secs(45);
         post_waits(&h, "host-a", 1, &last).await.unwrap();
         let posted = h.doc_get(&waits_doc("host-a")).await.unwrap().unwrap();
 

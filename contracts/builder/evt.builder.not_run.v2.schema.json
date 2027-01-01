@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. Main build that could not run or was stopped. Host names the reporting builder, including when no builder could take the pair.",
+  "$ref": "main-build.v1.schema.json",
+  "properties": {
+    "status": {
+      "enum": [
+        "not-run",
+        "stopped"
+      ]
+    },
+    "handoff": {
+      "enum": []
+    },
+    "steps": {
+      "$ref": "evt.builder.built.v5.schema.json#/oneOf/1/properties/steps"
+    }
+  },
+  "required": [
+    "status",
+    "reason"
+  ]
+}

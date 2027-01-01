@@ -106,8 +106,26 @@ fn service(role: &str, server: &Path, monitor: std::net::SocketAddrV4) -> String
     }
 }
 
+/// Leave rules and deploy running until the last tick, whichever slot runs.
+/// After alone never starts a disabled service.
+pub fn order(role: &str) -> String {
+    if role != hub::SCHEDULER {
+        return String::new();
+    }
+    let mut after = String::from("After=hgl-v3-rules.service hgl-v3-deploy.service");
+    for app in ["rules", hub::DEPLOY] {
+        for slot in crate::pair::slots(app) {
+            after.push(' ');
+            after.push_str(&crate::pair::slot(app, slot));
+        }
+    }
+    after.push('\n');
+    after
+}
+
 pub fn application(role: &str) -> String {
     let program = format!("%h/.local/share/hgl-v3/bin/{role}");
+    let after = order(role);
     let env = if role == "bridge" {
         "Environment=HGL_AI_HOST_FILE=%h/.local/share/hgl-v3/bridge/host.toml\n"
     } else {
@@ -115,7 +133,7 @@ pub fn application(role: &str) -> String {
     };
     unit_text(
         role,
-        format!("After={SERVICE}\nConditionFileIsExecutable={program}\n"),
+        format!("After={SERVICE}\n{after}ConditionFileIsExecutable={program}\n"),
         format!("{env}ExecStart={program}\n"),
     )
 }
@@ -140,10 +158,10 @@ pub fn check_app(home: &Path, managed: &Managed, role: &str, staged: bool) -> Re
     let name = format!("hgl-v3-{role}.service");
     let path = units.join(&name);
     ensure!(
-        managed.read(&path)?.as_ref() == Some(&application(role))
-            && !present(&path.with_extension("service.d"))?,
+        managed.read(&path)?.as_ref() == Some(&application(role)),
         "application definition drift"
     );
+    crate::weight::drop_ins(managed, &path)?;
     let wants = units.join("default.target.wants");
     if present(&wants)? {
         managed.dir(&wants)?;
@@ -992,10 +1010,7 @@ impl Plan {
             if regular(&log, p.uid)? {
                 ensure!(existing.is_some(), "log collision");
             }
-            ensure!(
-                !present(&unit.with_extension("service.d"))?,
-                "unit overrides present"
-            );
+            crate::weight::drop_ins(managed, &unit)?;
             if let Some(text) = managed.read(&unit)? {
                 ensure!(existing.is_some() && text == wanted, "unit collision");
             } else {

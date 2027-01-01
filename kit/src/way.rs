@@ -10,11 +10,13 @@ use serde_json::{Map, Value, json};
 
 use crate::Time;
 use crate::hub::{Message, Place, key_token};
+use crate::service::BUILD_COMMIT;
 
 mod parts;
 
+pub(crate) use parts::decode as decode_base64;
 pub use parts::{Cut, InParts, Part, Side, Whole};
-pub(crate) use parts::{short_refusal, short_way};
+pub(crate) use parts::{encode, short_refusal, short_way};
 
 /// A field that may hold JSON `null`: absent is `None`, `null` is `Some(Value::Null)`.
 mod present {
@@ -517,9 +519,18 @@ pub fn any_fail(checks: &[Check]) -> bool {
     checks.iter().any(|c| c.level == Level::Fail)
 }
 
-/// `health.v1` of a process that has no `up`: a command's.
+/// `health.v1` of a process that has no `up`: a command's. `running_commit` is the commit
+/// that this program was built from ([`BUILD_COMMIT`]); a build without a stamp has none.
 pub fn health(unit: &str, version: &str, checks: &[Check]) -> Value {
-    json!({ "unit": unit, "version": version, "checks": checks })
+    health_at(unit, version, checks, BUILD_COMMIT)
+}
+
+fn health_at(unit: &str, version: &str, checks: &[Check], commit: Option<&str>) -> Value {
+    let mut value = json!({ "unit": unit, "version": version, "checks": checks });
+    if let Some(commit) = commit {
+        value["running_commit"] = json!(commit);
+    }
+    value
 }
 
 /// `up.v1`: v2's `BridgeInstance` with the host's boot and name.
@@ -542,7 +553,7 @@ pub struct Up {
 }
 
 /// `alive.v1`, the value of `doc.<unit>.alive.<host>`: that the process of an `up` runs. A
-/// service is silent where `at` is older than three times `every_s`.
+/// service is silent where `at` is older than `silent_after` times `every_s`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Alive {
     pub unit: String,
@@ -554,15 +565,22 @@ pub struct Alive {
     /// When it was written, as a compact stamp.
     pub at: String,
     pub every_s: u64,
+    /// The beats after which a service with no newer sign is silent.
+    #[serde(default = "Alive::silent_after_default")]
+    pub silent_after: u64,
 }
 
 impl Alive {
-    /// The beats after which a service with no newer sign is silent.
-    const BEATS: u64 = 3;
+    /// `silent_after` of a record that does not state it, and where the host file does not.
+    pub const SILENT_AFTER: u64 = 3;
+
+    fn silent_after_default() -> u64 {
+        Self::SILENT_AFTER
+    }
 
     /// Until when a sign written at `written` holds. `None`: past the end of the calendar.
     pub(crate) fn holds_until(&self, written: Time) -> Option<Time> {
-        let secs = i64::try_from(self.every_s.checked_mul(Self::BEATS)?).ok()?;
+        let secs = i64::try_from(self.every_s.checked_mul(self.silent_after)?).ok()?;
         written.checked_add_signed(chrono::Duration::try_seconds(secs)?)
     }
 
@@ -576,11 +594,9 @@ impl Up {
     /// `health.v1` of this process. It carries the `id` and `running_commit` given here,
     /// so that a reader can tell which of two running processes answered.
     pub fn health(&self, unit: &str, checks: &[Check]) -> Value {
-        let mut value = health(unit, &self.running_version, checks);
+        let commit = self.running_commit.as_deref();
+        let mut value = health_at(unit, &self.running_version, checks, commit);
         value["id"] = json!(self.id);
-        if let Some(commit) = &self.running_commit {
-            value["running_commit"] = json!(commit);
-        }
         value
     }
 }
@@ -818,6 +834,18 @@ mod tests {
         // An unstamped build has none, as in its `up`.
         up.running_commit = None;
         assert!(up.health("sample", &[]).get("running_commit").is_none());
+    }
+
+    #[test]
+    fn a_commands_health_states_the_commit_of_a_stamped_build() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let checks = [Check::ok("store", "here")];
+        let bare = json!({ "unit": "sample", "version": "v1",
+            "checks": [{ "name": "store", "level": "ok", "detail": "here" }] });
+        assert_eq!(health_at("sample", "v1", &checks, None), bare);
+        let mut stamped = bare;
+        stamped["running_commit"] = json!(commit);
+        assert_eq!(health_at("sample", "v1", &checks, Some(commit)), stamped);
     }
 
     /// v2's `doctor::tests::lines`.

@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "place-missing-test",
+    "kind": "req.coordinator.ready-placement",
+    "v": 1,
+    "time": "20261228T045955Z",
+    "sender": "builder.host-c",
+    "about": {"repo": "demo", "issue": 71, "head": "f7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d"},
+    "until": "20261228T050055Z",
+    "reply": "_INBOX.builder.host-c.place-missing-test"
+  },
+  "body": {
+    "candidates": [
+      {
+        "host": "host-b",
+        "platform": "macos",
+        "build": {"slots": 4, "used": 1, "waiting": 0}
+      }
+    ]
+  }
+}

@@ -16,11 +16,12 @@ use crate::Clock as _;
 use crate::clock::utc_stamp;
 use crate::command::{self, Arg, Command};
 use crate::hub::memory::{MemoryHub, NoteReader};
-use crate::hub::{Hub, Place, matches};
+use crate::hub::{Hub, Place, covers, matches};
 use crate::service::{Handled, Running, Status};
 use crate::testing::hub_process::OwnedDir;
 use crate::testing::player::{
-    Answering, Contracts, ENVELOPE, Example, OPERATOR, Player, UnitToml, seat_read, split_version,
+    Answering, Contracts, ENVELOPE, Example, OPERATOR, PLAYED_SEAT, Player, UnitToml, seat_read,
+    split_version,
 };
 use crate::way::{Reply, SKIP, State, UNSKIP};
 
@@ -152,7 +153,7 @@ where
         }
     };
     let name = unit.name.clone();
-    let ask = |player: &mut Player, what: &str, body: Value| player.ask(&name, what, body);
+    let ask = |player: &mut Player, what: &str, body: Value| player.ask_at(&name, what, body);
     // The kit's own: health, and a way out that names nothing.
     for (what, body, refused) in [
         ("health", json!({}), false),
@@ -163,8 +164,8 @@ where
         ),
     ] {
         match ask(&mut player, what, body) {
-            Ok(id) => {
-                if wait(&mut running, &answering, |s| s.answered.contains(&id))
+            Ok((id, place)) => {
+                if wait(&mut running, &answering, |s| finished(s, &id, &place))
                     .await
                     .is_none()
                 {
@@ -172,6 +173,10 @@ where
                 }
                 r.played.push(format!("req.{name}.{what}"));
                 let reply = reply_to(&player, &id);
+                if reply.is_none() {
+                    r.findings.push(format!("req.{name}.{what}: no answer"));
+                    continue;
+                }
                 if reply.as_ref().map(|r| r.state == State::Refused) != Some(refused) {
                     r.findings
                         .push(format!("req.{name}.{what}: the reply {reply:?}"));
@@ -261,7 +266,7 @@ where
 /// A note that the player has put on the hub for an inbox.
 struct Sent {
     inbox: NoteReader,
-    /// The inbox names the seat, so the unit serves it ([`names`]).
+    /// The inbox names the seat, so the unit serves it ([`inbox_seat`]).
     named: bool,
     from: String,
     place: Place,
@@ -269,15 +274,30 @@ struct Sent {
     example: Option<Value>,
 }
 
-/// Whether `inbox` serves `seat`: a filter of it is the seat's own, or a fixture named the
-/// `served` seat and a filter reads it. A wildcard also reads the notes of seats that the
-/// unit does not serve, and the player makes one up for it: to end such a note, for that
-/// inbox alone, is no refusal. Another inbox, such as an observer's, may end its copy of a
-/// served seat's note: only the inbox that was given it is judged.
-fn names(inbox: &NoteReader, seat: &str, served: Option<&str>) -> bool {
-    let own = format!("note.{seat}");
-    inbox.filters.contains(&own)
-        || (served == Some(seat) && inbox.filters.iter().any(|f| matches(f, &own)))
+/// Give the fixture's seat to its most specific readers. A broader observer gets
+/// its own probe and may end its copy of the seat's notes.
+fn inbox_seat(
+    inbox: &NoteReader,
+    open: &[NoteReader],
+    own: &str,
+    served: Option<&str>,
+) -> Option<(String, bool)> {
+    if let Some(key) = served {
+        let subject = format!("note.{key}");
+        let serves = |filter: &String| {
+            matches(filter, &subject)
+                && !open.iter().flat_map(|i| &i.filters).any(|other| {
+                    other != filter && covers(filter, other) && matches(other, &subject)
+                })
+        };
+        if inbox.filters.iter().any(serves) {
+            return Some((key.to_owned(), true));
+        }
+    }
+    let fallback = if served.is_some() { PLAYED_SEAT } else { own };
+    let seat = seat_read(&inbox.filters, fallback, None)?;
+    let named = inbox.filters.contains(&format!("note.{seat}"));
+    Some((seat, named))
 }
 
 /// The notes of a unit that takes them by their envelopes alone ([`ENVELOPE`]), given to the
@@ -323,10 +343,9 @@ async fn give_to_inboxes(
     for id in unit.consumes.iter().filter(|id| id.starts_with("note.")) {
         match player.contracts.examples(id) {
             Ok((ok, bad)) => {
-                let example = |ex: Example| (ex.file.display().to_string(), ex.value);
+                let example = |ex: Example| (ex.report_name(), ex.value);
                 examples.extend(ok.into_iter().map(example));
-                let files = bad.iter().map(|ex| ex.file.display().to_string());
-                r.not_run.extend(files);
+                r.not_run.extend(bad.iter().map(Example::report_name));
             }
             Err(e) => r.findings.push(e),
         }
@@ -355,44 +374,48 @@ async fn give_to_inboxes(
             }
         }
         let mut next = Vec::new();
-        for inbox in open.iter().filter(|i| !met.contains(*i)) {
-            match seat_read(&inbox.filters, &own, served) {
-                Some(seat) => {
-                    let note = json!({
-                        "env": { "id": "", "kind": "note.x-kit-unread", "v": 1,
-                                 "sender": OPERATOR, "time": utc_stamp(player.clock.now()) },
-                        "body": {},
-                    });
-                    next.push((
-                        inbox,
-                        seat.clone(),
-                        format!("{ENVELOPE} to {seat}"),
-                        note,
-                        false,
+        let mut seats = Vec::new();
+        for inbox in &open {
+            let first = met.insert(inbox.clone());
+            let Some((seat, named)) = inbox_seat(inbox, &open, &own, served) else {
+                if first {
+                    r.findings.push(format!(
+                        "{name} reads notes by {:?}, which no seat's notes match",
+                        inbox.filters
                     ));
                 }
-                None => r.findings.push(format!(
-                    "{name} reads notes by {:?}, which no seat's notes match",
-                    inbox.filters
-                )),
+                continue;
+            };
+            if first {
+                let note = json!({
+                    "env": { "id": "", "kind": "note.x-kit-unread", "v": 1,
+                             "sender": OPERATOR, "time": utc_stamp(player.clock.now()) },
+                    "body": {},
+                });
+                next.push((
+                    inbox,
+                    seat.clone(),
+                    named,
+                    format!("{ENVELOPE} to {seat}"),
+                    note,
+                    false,
+                ));
             }
+            seats.push((inbox, seat, named));
         }
-        met.extend(open.iter().cloned());
         // To one that names its seat, where one is open: what it does with them is judged.
-        let seats = open
-            .iter()
-            .filter_map(|i| Some((i, seat_read(&i.filters, &own, served)?)));
-        let (named, others): (Vec<_>, Vec<_>) = seats.partition(|(i, seat)| names(i, seat, served));
-        let mut takers = if named.is_empty() { others } else { named }.into_iter();
+        let has_named = seats.iter().any(|(_, _, named)| *named);
+        let mut takers = seats
+            .into_iter()
+            .filter(|(_, _, named)| *named == has_named);
         if !out.iter().any(|sent| sent.example.is_some())
-            && let Some((inbox, seat)) = takers.find(|(i, _)| ready.contains(*i))
+            && let Some((inbox, seat, named)) = takers.find(|(i, _, _)| ready.contains(*i))
             && let Some((from, note)) = examples.pop_front()
         {
-            next.push((inbox, seat, from, note, true));
+            next.push((inbox, seat, named, from, note, true));
         }
-        for (inbox, seat, from, note, example) in next {
+        for (inbox, seat, named, from, note, example) in next {
             answered = false;
-            let named = names(inbox, &seat, served);
             player.seat = seat;
             match player.give(&note, true) {
                 Ok((_, place)) => out.push(Sent {
@@ -420,11 +443,16 @@ async fn give_to_inboxes(
         } else if answered {
             break;
         } else {
-            let asked = player.ask(name, "health", json!({}));
-            let id = asked.expect("health is asked of any unit");
-            let answer = wait(running, answering, |s| s.answered.contains(&id));
+            let asked = player.ask_at(name, "health", json!({}));
+            let (id, place) = asked.expect("health is asked of any unit");
+            let answer = wait(running, answering, |s| finished(s, &id, &place));
             if answer.await.is_none() {
                 return given;
+            }
+            if reply_to(player, &id).is_none() {
+                r.findings.push(format!(
+                    "req.{name}.health: no answer while checking inboxes"
+                ));
             }
             answered = true;
         }
@@ -474,6 +502,10 @@ async fn wait(
     }
 }
 
+fn finished(status: &Status, id: &str, place: &Place) -> bool {
+    status.settled.contains(place) || status.deferred.iter().any(|request| request == id)
+}
+
 fn reply_to(player: &Player, id: &str) -> Option<Reply> {
     player
         .reply(id)
@@ -501,7 +533,7 @@ async fn play(
             let place = match player.give_example(id, &ex.value, good) {
                 Ok(given) => given.place,
                 Err(e) => {
-                    r.findings.push(format!("{}: {e}", ex.file.display()));
+                    r.findings.push(format!("{}: {e}", ex.report_name()));
                     continue;
                 }
             };
@@ -511,15 +543,15 @@ async fn play(
             else {
                 return false;
             };
-            r.played.push(ex.file.display().to_string());
+            r.played.push(ex.report_name());
             let handled = status.handled.iter().find(|(p, _, _)| *p == place);
             match (handled.map(|(_, _, h)| h), good) {
                 (Some(Handled::Done), true) | (Some(Handled::Refused(_)), false) => {}
-                (Some(h), _) => r.findings.push(format!("{}: {h:?}", ex.file.display())),
+                (Some(h), _) => r.findings.push(format!("{}: {h:?}", ex.report_name())),
                 (None, _) => {
                     r.findings.push(format!(
                         "{}: the unit is stuck: {:?}",
-                        ex.file.display(),
+                        ex.report_name(),
                         status.stuck
                     ));
                     return false;
@@ -555,7 +587,7 @@ async fn ask_examples(
     let ways = split_version(id).is_some_and(|(stem, _)| stem.starts_with("override."));
     for (examples, good) in [(ok, true), (bad, false)] {
         for ex in examples {
-            let file = ex.file.display();
+            let file = ex.report_name();
             if good {
                 for e in player.contracts.check(id, &ex.value) {
                     r.findings.push(format!("{file}: {e}"));
@@ -592,7 +624,7 @@ async fn ask_examples(
             else {
                 return;
             };
-            r.played.push(ex.file.display().to_string());
+            r.played.push(file.clone());
             if put_off(&status) && !status.settled.contains(&destination(&status)) {
                 if !good {
                     r.findings.push(format!("{file}: not refused, but put off"));
@@ -714,13 +746,13 @@ pub fn files(
                     true => player.contracts.with_unknown(id, &ex.value),
                     false => ex.value.clone(),
                 };
-                r.played.push(ex.file.display().to_string());
-                let file = ex.file.display();
+                let file = ex.report_name();
                 match (good, read(id, &value)) {
                     (true, Err(e)) => r.findings.push(format!("{file}: the unit refuses it: {e}")),
                     (false, Ok(())) => r.findings.push(format!("{file}: the unit reads it")),
                     _ => {}
                 }
+                r.played.push(file);
             }
         }
     }
@@ -767,7 +799,7 @@ pub fn command(contracts: &[PathBuf], unit_toml: &Path, cmd: &dyn Command) -> Re
         };
         for (examples, good) in [(ok, true), (bad, false)] {
             for ex in examples {
-                let file = ex.file.display().to_string();
+                let file = ex.report_name();
                 let record = match play_command(cmd, cmd.words(id), ex.value, lines) {
                     Ok(None) => {
                         r.not_run.push(file);
@@ -980,16 +1012,14 @@ pub fn examples(roots: &[PathBuf]) -> Report {
         }
         for (examples, good) in [(ok, true), (bad, false)] {
             for ex in examples {
-                r.played.push(ex.file.display().to_string());
+                let file = ex.report_name();
                 let errors = contracts.check(&id, &ex.value);
                 match (good, errors.is_empty()) {
-                    (true, false) => {
-                        r.findings
-                            .push(format!("{}: {}", ex.file.display(), errors.join("; ")))
-                    }
-                    (false, true) => r.findings.push(format!("{}: passes", ex.file.display())),
+                    (true, false) => r.findings.push(format!("{file}: {}", errors.join("; "))),
+                    (false, true) => r.findings.push(format!("{file}: passes")),
                     _ => {}
                 }
+                r.played.push(file);
             }
         }
     }
@@ -1044,6 +1074,46 @@ mod tests {
     }
 
     struct Idle;
+
+    #[tokio::test]
+    async fn a_synthetic_request_cannot_wait_past_deferral_or_unread_settlement() {
+        struct Silent;
+        #[async_trait::async_trait]
+        impl Unit for Silent {
+            async fn answer_or_later(
+                &self,
+                _: &crate::Ctx,
+                msg: &crate::Message,
+                _: Reply,
+            ) -> crate::hub::Result<bool> {
+                if msg.env.kind.ends_with(".health") {
+                    Ok(false)
+                } else {
+                    Err(crate::hub::HubError::Invalid("no answer".into()))
+                }
+            }
+        }
+        let mut player = Player::new(&roots()).unwrap();
+        let mut running = Service::new("asker", "v1", player.connect("asker"))
+            .boot(chrono::DateTime::UNIX_EPOCH, None)
+            .start(Silent)
+            .await
+            .unwrap();
+        let (health, first) = player.ask_at("asker", "health", json!({})).unwrap();
+        let (skip, second) = player
+            .ask_at(
+                "asker",
+                "override",
+                json!({"way":"skip", "item":{"id":"absent"}, "reason":"test"}),
+            )
+            .unwrap();
+        let status = running
+            .wait(|s| s.deferred.contains(&health) && s.unread.contains(&second))
+            .await;
+        assert!(!finished(&status, "other", &first));
+        assert!(finished(&status, &health, &first));
+        assert!(finished(&status, &skip, &second));
+    }
 
     #[async_trait::async_trait]
     impl Unit for Idle {}

@@ -2,12 +2,14 @@
 //! before the store can claim a revision.
 use crate::{
     dispatch_hold::{Hold, Holds, KEY, MAX_BY, MAX_HOLDS},
+    operating,
     redact::single_line,
     schema,
     screen::ScreenRule,
+    waiver,
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Message, hub};
+use hgl_ai_kit::{Message, Time, hub};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,6 +22,33 @@ pub fn check_reason(reason: &str) -> Result<()> {
         "reason must be one line of 1 to 200 bytes"
     );
     Ok(())
+}
+
+pub fn attribution(event: &Value, base: u64, stamp: &str) -> Value {
+    let mut set = json!({"rev":base,"at":stamp,"by":event["by"],"reason":event["reason"]});
+    if let Some(thread) = event.get("thread") {
+        set["thread"] = thread.clone();
+    }
+    set
+}
+
+/// Record a change in content, keeping the original attribution on a no-op.
+pub fn attribute(value: &mut Value, prior: Option<&Value>, set: &Value) {
+    let Some(fields) = value.as_object_mut() else {
+        return;
+    };
+    fields.remove("set");
+    if let Some(prior) = prior
+        && prior.get("set").is_some()
+    {
+        let mut content = prior.clone();
+        content.as_object_mut().unwrap().remove("set");
+        if *value == content {
+            *value = prior.clone();
+            return;
+        }
+    }
+    value["set"] = set.clone();
 }
 
 /// Who may ask for a change of a key.
@@ -38,12 +67,15 @@ use Asker::{Controller, Operator, Owner};
 /// is set by [`ANYONE`]. To let another asker set a key, add it to the key's row.
 /// In a row `*` is one name of a map. Its key holds more than that field, so such a row
 /// limits only the field.
-const SETTERS: [(&str, &[Asker]); 16] = [
+const SETTERS: [(&str, &[Asker]); 20] = [
     ("runbook", &[Owner, Operator]),
     ("seat", &[Owner, Operator]),
     ("context", &[Owner, Operator]),
     ("screen_rules", &[Owner, Operator]),
     ("review", &[Owner, Operator]),
+    ("flow", &[Owner, Operator]),
+    ("waivers", &[Owner, Operator]),
+    ("lander", &[Owner, Operator]),
     // Its menu, and its limits for a day (hgl-ai#3954).
     ("deputy", &[Owner, Operator]),
     // What the deputy may have done (hgl-ai#3965).
@@ -55,6 +87,7 @@ const SETTERS: [(&str, &[Asker]); 16] = [
     ("builder", &[Owner, Operator]),
     // The same figures for the tester (hgl-ai#3117).
     ("tester", &[Owner, Operator]),
+    ("roles", &[Owner, Operator]),
     ("accounts.*.host", &[Owner, Operator]),
     ("accounts.*.user", &[Owner, Operator]),
     ("accounts.*.runtime", &[Owner, Operator]),
@@ -123,7 +156,17 @@ fn setters(key: &str) -> &'static [Asker] {
             key.strip_prefix(row)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
         })
-        .map_or(ANYONE, |(_, who)| who)
+        .map_or_else(
+            || {
+                let section = key.split('.').next().unwrap_or_default();
+                if operating::SECTIONS.contains(&section) {
+                    &[Owner, Operator]
+                } else {
+                    ANYONE
+                }
+            },
+            |(_, who)| who,
+        )
 }
 
 /// Why `m` may not set `key`, which only `who` may. The owner may set every key, so unit
@@ -302,16 +345,46 @@ fn write(
         !matches!(section, "caps" | "implementor_pool" | "review_pools"),
         "use mix for worker assignments"
     );
+    ensure!(
+        section != "flow" || sub.is_none(),
+        "set flow as a whole list"
+    );
+    ensure!(
+        section != "waivers" || sub.is_some() || value.is_null(),
+        "use waivers.ID"
+    );
+    if section == "lander" {
+        let repo = sub
+            .and_then(|s| s.strip_prefix("batch."))
+            .context("use lander.batch.REPO")?;
+        ensure!(hub::is_repo(repo), "invalid repository in lander.batch");
+    }
+    let operating = operating::SECTIONS.contains(&section);
     let Some(sub) = sub else {
         // With no hold to clear, the section stays as it is, also in form.
         if section == KEY && value.is_null() && holds(doc)?.holds.is_empty() {
             return Ok(());
+        }
+        if operating {
+            operating::check_fields(shape, value, key)?;
         }
         replace(doc, section, value);
         return Ok(());
     };
     if section == KEY {
         return one_hold(doc, sub, value, deploy, name);
+    }
+    if operating
+        && shape["properties"].get(sub).is_some()
+        && shape["properties"][sub]
+            .get("additionalProperties")
+            .is_none()
+    {
+        operating::check_fields(&shape["properties"][sub], value, key)?;
+        if !value.is_null() || doc.get(section).is_some() {
+            replace(&mut doc[section], sub, value);
+        }
+        return Ok(());
     }
     let (field, k) = if shape.get("additionalProperties").is_some() {
         (None, sub)
@@ -330,9 +403,28 @@ fn write(
     {
         return Ok(());
     }
+    if operating && let Some(field) = field {
+        operating::check_fields(
+            &shape["properties"][field]["additionalProperties"],
+            value,
+            key,
+        )?;
+    }
     let mut map = &mut doc[section];
     if let Some(f) = field {
         map = &mut map[f];
+    }
+    if section == "builder" && field == Some("test_slots") {
+        let (host, repo) = k.split_once('.').context("expected test_slots.HOST.REPO")?;
+        ensure!(
+            hub::is_host(host) && hub::is_repo(repo),
+            "invalid host or repository"
+        );
+        replace(&mut map[host], repo, value);
+        if map[host].as_object().is_none_or(|v| v.is_empty()) {
+            replace(map, host, &Value::Null);
+        }
+        return Ok(());
     }
     replace(map, k, value);
     Ok(())
@@ -382,10 +474,11 @@ fn screen_rules(v: Option<&Value>) -> Option<Value> {
 /// What a row of [`SETTERS`] limits, as its readers see it: screen rules typed, with
 /// their defaults, the bridge hosts with their seats as sets, and the owner-only actions
 /// with their default.
-fn view(row: &str, doc: &Value) -> Value {
+fn view(row: &str, doc: &Value, now: Time) -> Value {
     match row {
         // An empty reviewer group is a valid named selector. Never prune it.
         "review" => doc[row].clone(),
+        "waivers" => waiver::unexpired(&doc[row], now),
         "screen_rules" => effective(screen_rules(doc.get(row)).as_ref().or(doc.get(row))),
         "fleet.bridge_hosts" => {
             let hosts = &doc["fleet"]["bridge_hosts"];
@@ -396,6 +489,8 @@ fn view(row: &str, doc: &Value) -> Value {
             Value::Null => json!(crate::fleet::default_owner_only()),
             v => v.clone(),
         },
+        // An empty list may switch off an operating feature.
+        _ if operating::SECTIONS.contains(&row) => prune(&doc[row]),
         _ => effective(Some(&field(doc, row))),
     }
 }
@@ -416,11 +511,12 @@ fn field(v: &Value, path: &str) -> Value {
 
 /// Field edits, whole-section replacements and reverts must leave what their asker may
 /// not set as it was, as its readers see it.
-pub fn authorize_change(m: &Message, old: &Value, doc: &Value) -> Result<()> {
+pub fn authorize_change(m: &Message, old: &Value, doc: &Value, now: Time) -> Result<()> {
     let asker = asker(m)?;
-    for (row, may) in SETTERS {
+    let operating = operating::SECTIONS.iter().map(|&row| (row, setters(row)));
+    for (row, may) in SETTERS.into_iter().chain(operating) {
         let allowed = asker.is_some_and(|a| may.contains(&a));
-        if !allowed && view(row, old) != view(row, doc) {
+        if !allowed && view(row, old, now) != view(row, doc, now) {
             return Err(refusal(m, row, may));
         }
     }

@@ -52,6 +52,54 @@ use crate::build::Platform;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+/// Expand `$VAR` and `${VAR}` from `env` (others are left as written).
+pub fn expand_vars(s: &str, env: &[(String, String)]) -> String {
+    expand(s, env, |a, b| a == b)
+}
+
+/// As [`expand_vars`], with names that differ only in case as one, as Windows has them.
+pub(crate) fn expand_windows_vars(s: &str, env: &[(String, String)]) -> String {
+    expand(s, env, str::eq_ignore_ascii_case)
+}
+
+fn expand(s: &str, env: &[(String, String)], same: impl Fn(&str, &str) -> bool) -> String {
+    let get = |k: &str| {
+        env.iter()
+            .rev()
+            .find(|(n, _)| same(n, k))
+            .map(|(_, v)| v.clone())
+    };
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let (name, used) = if let Some(b) = after.strip_prefix('{') {
+            match b.find('}') {
+                Some(e) => (&b[..e], e + 2),
+                None => ("", 0),
+            }
+        } else {
+            let e = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            (&after[..e], e)
+        };
+        match (name.is_empty(), get(name)) {
+            (false, Some(v)) => {
+                out.push_str(&v);
+                rest = &after[used..];
+            }
+            _ => {
+                out.push('$');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RecipeError {
     #[error("recipe: {0}")]
@@ -75,6 +123,25 @@ impl RecipeError {
     }
 }
 
+/// `*` and `?` within one path segment.
+pub fn wildcard(pattern: &str, name: &str) -> bool {
+    fn go(p: &[u8], n: &[u8]) -> bool {
+        match (p.first(), n.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => go(&p[1..], n) || (!n.is_empty() && go(p, &n[1..])),
+            (Some(b'?'), Some(_)) => go(&p[1..], &n[1..]),
+            (Some(a), Some(b)) if a == b => go(&p[1..], &n[1..]),
+            _ => false,
+        }
+    }
+    go(pattern.as_bytes(), name.as_bytes())
+}
+
+/// The default of `step_artifacts_mib`, in bytes.
+pub const ARTIFACT_LIMIT: u64 = 256 << 20;
+/// The most artifacts kept of one step.
+pub const ARTIFACT_FILES: usize = 100;
+
 pub const DEFAULT_MEMCAP_GB: u64 = 32;
 pub const DEFAULT_TIME: &str = "60m";
 
@@ -97,6 +164,8 @@ pub struct Recipe {
     pub inert: Option<Vec<String>>,
     #[serde(rename = "step")]
     pub steps: Vec<Step>,
+    #[serde(default, rename = "resource", skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<Resource>,
     /// Pinned archives the dependency fetch stages for steps that need them.
     #[serde(default, rename = "source", skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Source>,
@@ -109,6 +178,57 @@ pub struct Recipe {
     /// A pull request that cuts a release gates on the nightly's steps (hgl-ai#2441).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<Release>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resource {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock: Option<String>,
+    pub paths: Vec<String>,
+    pub run: Run,
+    pub platforms: Vec<Platform>,
+    pub mode: String,
+    pub output: String,
+}
+
+pub(crate) fn resource_name(name: &str) -> bool {
+    source_name_ok(name) && !name.contains('-')
+}
+
+impl Run {
+    fn validate(&self) -> Result<(), String> {
+        match self {
+            Run::One(r) if r.trim().is_empty() => return Err("empty run".into()),
+            Run::One(_) => {}
+            Run::PerPlatform(m) => {
+                if m.is_empty() {
+                    return Err("empty run table".into());
+                }
+                for (k, v) in m {
+                    if k != "default" && k.parse::<Platform>().is_err() {
+                        return Err(format!(
+                            "run.{k}: use a platform (linux, macos, windows) or default"
+                        ));
+                    }
+                    if v.trim().is_empty() {
+                        return Err(format!("empty run.{k}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn command(&self, p: Platform) -> Option<&str> {
+        match self {
+            Run::One(s) => Some(s),
+            Run::PerPlatform(m) => m.get(p.as_str()).or_else(|| m.get("default")),
+        }
+        .map(String::as_str)
+    }
 }
 
 /// What makes a pull request a release cut, and the steps its passing builds must hold.
@@ -337,6 +457,7 @@ pub enum StepTrigger {
     Main,
     Release,
     PullRequest,
+    Train,
     WorkflowDispatch,
     Nightly,
 }
@@ -350,6 +471,31 @@ pub struct CxxCache {
     pub direct: bool,
 }
 
+/// The role of an activated step in a compile-only build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompileKind {
+    Check,
+    Build,
+    Suites,
+    /// A value rejected by build recipe validation.
+    #[serde(skip)]
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for CompileKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Defer validation until the reader knows whether compile is relevant.
+        let value = toml::Value::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            Some("check") => Self::Check,
+            Some("build") => Self::Build,
+            Some("suites") => Self::Suites,
+            _ => Self::Invalid,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -360,6 +506,8 @@ pub struct Step {
     pub package: Option<String>,
     pub name: String,
     pub run: Run,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile: Option<CompileKind>,
     #[serde(default = "dot")]
     pub cwd: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -430,6 +578,7 @@ pub enum Need {
     Source(String),
     /// `git:NAME`: a pinned `[[git]]` dependency.
     Git(String),
+    Resource(String, String),
 }
 
 impl Need {
@@ -440,6 +589,12 @@ impl Need {
                     .all(|c| c.is_ascii_alphanumeric() || "_.+-".contains(c))
         };
         let (kind, name) = s.split_once(':').unwrap_or(("step", s));
+        if kind == "resource" {
+            let (name, mode) = name.split_once('/').unwrap_or((name, "plain"));
+            if resource_name(name) && name_ok(mode) {
+                return Ok(Need::Resource(name.into(), mode.into()));
+            }
+        }
         if !ok(name) {
             return Err(RecipeError::Invalid(format!("need {s:?}")));
         }
@@ -450,7 +605,7 @@ impl Need {
             "source" => Ok(Need::Source(name.into())),
             "git" => Ok(Need::Git(name.into())),
             _ => Err(RecipeError::Invalid(format!(
-                "need {s:?}: use sdk:, tool:, step:, source: or git:"
+                "need {s:?}: use sdk:, tool:, step:, source:, resource: or git:"
             ))),
         }
     }
@@ -463,6 +618,7 @@ impl std::fmt::Display for Need {
             Need::Tool(n) => write!(f, "tool:{n}"),
             Need::Step(n) => write!(f, "step:{n}"),
             Need::Source(n) => write!(f, "source:{n}"),
+            Need::Resource(n, m) => write!(f, "resource:{n}/{m}"),
             Need::Git(n) => write!(f, "git:{n}"),
         }
     }
@@ -538,6 +694,7 @@ impl Step {
     }
 
     /// Its commands for every platform.
+    #[cfg(unix)]
     pub(crate) fn scripts(&self) -> impl Iterator<Item = &str> {
         let (one, more) = match &self.run {
             Run::One(s) => (Some(s), None),
@@ -550,11 +707,7 @@ impl Step {
 
     /// The command on `p`, if the step has one there.
     pub fn run_for(&self, p: Platform) -> Option<&str> {
-        match &self.run {
-            Run::One(s) => Some(s),
-            Run::PerPlatform(m) => m.get(p.as_str()).or_else(|| m.get("default")),
-        }
-        .map(String::as_str)
+        self.run.command(p)
     }
 
     /// Runs on `p`: listed (or no list) and a command for it.
@@ -604,10 +757,81 @@ impl Recipe {
         Ok(r)
     }
 
+    #[cfg(unix)]
+    fn without_compile(text: &str) -> Result<Self, RecipeError> {
+        let mut recipe: Self =
+            toml::from_str(text).map_err(|e| RecipeError::Parse(e.to_string()))?;
+        for step in &mut recipe.steps {
+            step.compile = None;
+        }
+        Ok(recipe)
+    }
+
+    /// Compile-ahead only uses roles from the activated recipe.
+    #[cfg(unix)]
+    pub(crate) fn compile_candidate(text: &str) -> Result<Self, RecipeError> {
+        let recipe = Self::without_compile(text)?;
+        recipe.validate()?;
+        Ok(recipe)
+    }
+
+    /// Resource needs are resolved by the tester. They introduce no edges
+    /// in the builder's joint plan and stay intact in the packed file.
+    #[cfg(unix)]
+    pub(crate) fn test_plan(text: &str) -> Result<Self, RecipeError> {
+        let mut plan = Self::without_compile(text)?;
+        for step in &mut plan.steps {
+            let mut names = BTreeSet::new();
+            for need in step
+                .needs
+                .iter()
+                .filter_map(|n| n.strip_prefix("resource:"))
+            {
+                let (name, mode) = need.split_once('/').unwrap_or((need, "plain"));
+                if !resource_name(name) || !name_ok(mode) || !names.insert(name) {
+                    return Err(RecipeError::Invalid(format!(
+                        "invalid or repeated resource need {need}"
+                    )));
+                }
+            }
+            step.needs.retain(|n| !n.starts_with("resource:"));
+        }
+        plan.validate()?;
+        Ok(plan)
+    }
+
     pub fn validate(&self) -> Result<(), RecipeError> {
         let bad = |m: String| Err(RecipeError::Invalid(m));
         if self.unit.as_deref().is_some_and(|s| !unit_ok(s)) {
             return bad("invalid unit".into());
+        }
+        let mut pairs = BTreeSet::new();
+        for r in &self.resources {
+            if !resource_name(&r.name)
+                || !name_ok(&r.mode)
+                || !pairs.insert((&r.name, &r.mode))
+                || (r.paths.is_empty() && r.git.is_none())
+                || r.git
+                    .as_ref()
+                    .is_some_and(|name| !self.git_dependencies.iter().any(|d| &d.name == name))
+                || r.lock.as_ref().is_some_and(|path| {
+                    r.git.is_none()
+                        || !generated_path_ok(path)
+                        || path.rsplit('/').next() != Some("Cargo.lock")
+                })
+                || !r.paths.iter().all(|p| path_pattern_ok(p))
+                || r.platforms.is_empty()
+                || r.output.contains(['\\', ':', '\0'])
+                || r.output.split('/').any(|p| matches!(p, "" | "." | ".."))
+            {
+                return bad(format!(
+                    "invalid or duplicate resource {}/{}",
+                    r.name, r.mode
+                ));
+            }
+            r.run
+                .validate()
+                .map_err(|e| RecipeError::Invalid(format!("resource {}: {e}", r.name)))?;
         }
         for o in &self.left_out {
             let what = o["what"].as_str().unwrap_or_default();
@@ -750,6 +974,9 @@ impl Recipe {
         }
         for s in &self.steps {
             let at = |m: &str| RecipeError::Invalid(format!("step {:?}: {m}", s.name));
+            if s.compile == Some(CompileKind::Invalid) {
+                return Err(at("compile must be check, build or suites"));
+            }
             if s.arch
                 .as_ref()
                 .is_some_and(|a| a.iter().any(|v| !arch_ok(v)))
@@ -777,25 +1004,7 @@ impl Recipe {
             {
                 return Err(at("cargo_group must be a portable lowercase group name"));
             }
-            match &s.run {
-                Run::One(r) if r.trim().is_empty() => return Err(at("empty run")),
-                Run::One(_) => {}
-                Run::PerPlatform(m) => {
-                    if m.is_empty() {
-                        return Err(at("empty run table"));
-                    }
-                    for (k, v) in m {
-                        if k != "default" && k.parse::<Platform>().is_err() {
-                            return Err(at(&format!(
-                                "run.{k}: use a platform (linux, macos, windows) or default"
-                            )));
-                        }
-                        if v.trim().is_empty() {
-                            return Err(at(&format!("empty run.{k}")));
-                        }
-                    }
-                }
-            }
+            s.run.validate().map_err(|e| at(&e))?;
             if s.cwd.starts_with('/')
                 || s.cwd.contains(':')
                 || s.cwd.split(['/', '\\']).any(|p| p == "..")
@@ -863,6 +1072,7 @@ impl Recipe {
             {
                 return Err(at(&format!("time {t:?}: use 90s, 40m, 2h")));
             }
+            let mut resources = BTreeSet::new();
             for n in &s.needs {
                 match Need::parse(n)? {
                     Need::Step(dep) if !seen.contains(&dep) => {
@@ -870,6 +1080,11 @@ impl Recipe {
                     }
                     Need::Source(src) if !self.sources.iter().any(|x| x.name == src) => {
                         return Err(at(&format!("needs source {src}, which is not declared")));
+                    }
+                    Need::Resource(name, mode) => {
+                        if !pairs.contains(&(&name, &mode)) || !resources.insert(name.clone()) {
+                            return Err(at(&format!("unknown or repeated resource {name}/{mode}")));
+                        }
                     }
                     Need::Git(git) if !self.git_dependencies.iter().any(|x| x.name == git) => {
                         return Err(at(&format!(
@@ -992,6 +1207,24 @@ time = "40m"
             .plan(Platform::Linux, Some(&["new-step".into()]))
             .unwrap_err();
         assert_eq!(err, RecipeError::MissingStep("new-step".into()));
+    }
+
+    #[test]
+    fn rejects_invalid_compile_roles() {
+        for compile in [r#""""#, r#"["suites"]"#, r#""unknown""#] {
+            let text =
+                format!("repo='demo'\n[[step]]\nname='build'\nrun='true'\ncompile={compile}\n");
+            let error = Recipe::parse(&text).unwrap_err();
+            assert!(error.to_string().contains("compile"), "{error}");
+            #[cfg(unix)]
+            {
+                assert_eq!(
+                    Recipe::compile_candidate(&text).unwrap().steps[0].compile,
+                    None
+                );
+                assert_eq!(Recipe::test_plan(&text).unwrap().steps[0].compile, None);
+            }
+        }
     }
 
     #[test]

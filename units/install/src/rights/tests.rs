@@ -455,18 +455,16 @@ fn a_right_of_the_operators_that_the_hub_has_stays_only_while_a_version_may_need
 }
 
 #[test]
-fn a_request_that_no_key_of_the_unit_may_send_is_named() {
+fn a_contracted_console_request_has_no_outstanding_grant() {
     let console = "unit = \"console\"\nidentity = \"console\"\n";
-    let new = files(&[
-        ("console", console),
-        ("state", &asks("req.state.find", &["console"])),
-    ]);
+    let name = "req.state.find";
+    let new = files(&[("console", console), ("state", &asks(name, &["console"]))]);
     let mut record = record(&new);
     let left = record
         .give(request(&[("console", &[1])], &[("console", 1, &new)]))
         .unwrap();
-    assert_eq!(named(&left), [("console", "sending req.state.find")]);
-    assert!(!left[0].by_apply);
+    assert!(left.is_empty());
+    assert!(may(&record, "console", name));
 }
 
 #[test]

@@ -13,6 +13,7 @@ use super::step::{Completion, StepContext};
 use super::{Driven, FailurePolicy, FailureSource};
 use crate::exec::{Cancel, HostError, StepSpec};
 
+use crate::parse::Parsed;
 use crate::recipe::{Need, Step};
 use crate::selection::StepPlan;
 use crate::summary::{Collect, overall};
@@ -49,7 +50,7 @@ struct Schedule<'a> {
     /// How many rows had ended at the last progress.
     stated: usize,
     shown_jobs: std::collections::BTreeMap<String, usize>,
-    shown_holders: std::collections::BTreeMap<String, usize>,
+    shown_wait: Option<crate::build::Admission>,
 }
 
 impl<'a> Schedule<'a> {
@@ -120,7 +121,7 @@ impl<'a> Schedule<'a> {
             unreachable: false,
             stated: 0,
             shown_jobs: Default::default(),
-            shown_holders: Default::default(),
+            shown_wait: Default::default(),
         }
     }
 
@@ -195,17 +196,8 @@ impl<'a> Schedule<'a> {
             st.status = StepStatus::Stopped;
             st.reason = Some("stopped before it started".into());
         } else if slot.plan.is_skipped() {
-            st.status = StepStatus::Skipped;
-            if slot.plan.omitted {
-                st.reason = Some(
-                    if ctx.opts.without.as_ref() == Some(&step.name) {
-                        "left out by the override (without)"
-                    } else {
-                        "left out by the landed recipe"
-                    }
-                    .into(),
-                );
-            }
+            st = super::skipped_step(index, &step.name, slot.plan, ctx.opts);
+            st.admission_wait_ms = slot.unlaunched_wait_ms;
         } else if let Some(why) = &self.stop_rest {
             st.status = StepStatus::Skipped;
             st.reason = Some(why.clone());
@@ -259,6 +251,7 @@ impl<'a> Schedule<'a> {
                         st.reason = Some(why);
                     }
                     None => {
+                        st.resources = spec.resources.iter().map(|r| r.record.clone()).collect();
                         st.log = Some(ctx.log(step).display().to_string());
                         self.slots[index].prepared = Some((spec, st));
                         return true;
@@ -268,6 +261,59 @@ impl<'a> Schedule<'a> {
         }
         self.slots[index].summary = Some(st);
         false
+    }
+
+    /// Fail each step that is due and whose command no host can start, and leave out the
+    /// others. The cause is in the change, so the run is a result and is not asked for again
+    /// (hgl-ai#7140).
+    fn refuse_commands(&mut self, ctx: &StepContext<'_>, external: &Cancel, child: &Cancel) {
+        // A finding answers for each of its programs: one that cannot start has no result, and
+        // the others still have theirs.
+        if ctx.opts.program_ids.is_some() || external.is_cancelled() {
+            return;
+        }
+        let mut due: Vec<bool> = Vec::with_capacity(self.slots.len());
+        for index in 0..self.slots.len() {
+            let slot = &self.slots[index];
+            // Prerequisites come first. A step behind one that is left out does not start.
+            let starts = !slot.plan.is_skipped()
+                && slot.missing.is_none()
+                && slot.deps.iter().all(|&dep| due[dep]);
+            due.push(starts);
+            if !starts {
+                continue;
+            }
+            let step = slot.step;
+            let script = step
+                .run_for(ctx.exec.platform())
+                .expect("planned steps run here");
+            let Err(why) = ctx.exec.check_command(script) else {
+                continue;
+            };
+            let why = format!("test command cannot start: {why}");
+            let mut st = StepSummary::new(&step.name, StepStatus::Fail);
+            st.index = u32::try_from(index + 1).ok();
+            st.selection = slot.plan.selection;
+            st.trigger_skip = slot.plan.trigger_skip;
+            st.reason = Some(why.clone());
+            let parsed = Parsed {
+                tests: vec![super::failed::of_step(&step.name, why, 0..0)],
+                ..Default::default()
+            };
+            self.findings[index].add(&step.name, parsed);
+            self.slots[index].summary = Some(st);
+            self.failed_step.get_or_insert_with(|| step.name.clone());
+        }
+        if self.failed_step.is_none() {
+            return;
+        }
+        Collect::fill_ordered(&self.findings, &mut self.summary);
+        self.stopped_by_failure = true;
+        for index in 0..self.slots.len() {
+            if self.slots[index].summary.is_none() {
+                self.prepare(index, ctx, external, child, Some(FailurePolicy::default()));
+            }
+        }
     }
 
     fn dispatch(&mut self, index: usize, permit: Option<Permit>) -> Dispatch {
@@ -300,12 +346,11 @@ impl<'a> Schedule<'a> {
         }
     }
 
-    // A request can outlive its eligibility when a sibling backfills.
-    // Keeping it in the pool would block every later build as soon as it
-    // fits (or ages out), even though choose cannot dispatch it.
-    fn withdraw_blocked(&self, client: &Client, index: usize, full: bool) {
+    // A backfilled sibling makes queued steps in its group ineligible.
+    // Leaving them queued would let them block other runs while they cannot dispatch.
+    fn withdraw_blocked(&self, client: &Client, index: usize) {
         let group = self.slots[index].group();
-        client.withdraw(|i| full || self.slots[i].group() == group);
+        client.withdraw(|i| self.slots[i].group() == group);
     }
 
     fn choose(
@@ -318,8 +363,8 @@ impl<'a> Schedule<'a> {
         width: usize,
     ) -> Result<Dispatch, Idle> {
         self.summary.waiting_jobs.clear();
-        self.summary.held_jobs.clear();
-        if self.unreachable || running >= width {
+        self.summary.admission = None;
+        if self.unreachable || (admission.is_none() && running >= width) {
             return Err(if running == 0 { Idle::Done } else { Idle::Wait });
         }
         // Snapshot the live failure policy once so readiness, barriers, and preparation
@@ -386,13 +431,17 @@ impl<'a> Schedule<'a> {
                 Ok(Some(permit)) => {
                     let group = self.slots[i].group();
                     self.summary.waiting_jobs.retain(|name, _| {
-                        running + 1 < width
-                            && self.slots[..i]
-                                .iter()
-                                .any(|s| s.step.name == *name && s.group() != group)
+                        self.slots[..i]
+                            .iter()
+                            .any(|s| s.step.name == *name && s.group() != group)
                     });
-                    if self.summary.waiting_jobs.is_empty() {
-                        self.summary.held_jobs.clear();
+                    if self
+                        .summary
+                        .admission
+                        .as_ref()
+                        .is_some_and(|a| !self.summary.waiting_jobs.contains_key(&a.step))
+                    {
+                        self.summary.admission = None;
                     }
                     return Ok(self.dispatch(i, Some(permit)));
                 }
@@ -400,7 +449,7 @@ impl<'a> Schedule<'a> {
                     blocked = true;
                     if let Ok(jobs) = policy.host.jobs(step) {
                         if self.summary.waiting_jobs.is_empty() {
-                            self.summary.held_jobs = client.holders();
+                            self.summary.admission = client.wait();
                         }
                         self.summary.waiting_jobs.insert(step.name.clone(), jobs);
                     }
@@ -424,8 +473,7 @@ impl<'a> Schedule<'a> {
                     return Err(Idle::Retry);
                 }
             }
-            // Width one preserves recipe order even when the host is full.
-            if width == 1 || !step.parallel_safe {
+            if !step.parallel_safe {
                 break;
             }
         }
@@ -436,7 +484,7 @@ impl<'a> Schedule<'a> {
     }
 
     fn publish(&mut self, progress: &mut dyn FnMut(&Summary)) {
-        self.shown_holders.clone_from(&self.summary.held_jobs);
+        self.shown_wait.clone_from(&self.summary.admission);
         self.shown_jobs.clone_from(&self.summary.waiting_jobs);
         self.stated = self.ended();
         self.snapshot();
@@ -453,7 +501,7 @@ impl<'a> Schedule<'a> {
         if !self.unreachable
             && (self.ended() != self.stated
                 || self.shown_jobs != self.summary.waiting_jobs
-                || self.shown_holders != self.summary.held_jobs)
+                || self.shown_wait != self.summary.admission)
         {
             self.publish(progress);
         }
@@ -610,6 +658,7 @@ pub(super) fn run(
         }
     }
     state.stated = state.ended();
+    state.refuse_commands(ctx, external, &child);
     // Serialize the launch decision with delivery of a stopping completion.
     // Neither preparation nor a potentially blocking progress callback holds this lock.
     let closing = &Mutex::new(Closing::default());
@@ -636,7 +685,6 @@ pub(super) fn run(
             let policy = ctx.opts.admission.as_ref();
             policy.map_or_else(Default::default, |a| a.host.poll())
         };
-        let width = admission.map_or(width, |(policy, _)| policy.width());
         let mut running = 0;
         loop {
             let (work, event) = match rx.try_recv() {
@@ -695,7 +743,7 @@ pub(super) fn run(
                 continue;
             };
             if let Some((_, client)) = admission {
-                state.withdraw_blocked(client, index, running + 1 == width);
+                state.withdraw_blocked(client, index);
             }
             let step = state.slots[index].step;
             let skip = |guard: &Closing| {
@@ -722,9 +770,7 @@ pub(super) fn run(
                 continue;
             }
 
-            // A shared pool of width one also needs the coordinator's ledger
-            // wakes while its one worker runs. Width still limits dispatch.
-            if width == 1 && !shared {
+            if admission.is_none() && width == 1 {
                 drop(guard);
                 let done = ctx.execute(step, spec, st, child, || state.publish(progress));
                 state.finished(index, done, ctx, external, child);
@@ -778,7 +824,7 @@ pub(super) fn run(
         }
     });
     state.summary.waiting_jobs.clear();
-    state.summary.held_jobs.clear();
+    state.summary.admission = None;
     state.snapshot();
     if !state.unreachable {
         state.summary.status = if state.summary.reason.as_deref() == Some(HOST_OOM) {
@@ -800,7 +846,6 @@ mod tests {
     use crate::driver::scripted::Script;
     use crate::driver::{Meta, Options, start};
     use crate::exec::{StepRun, Workspace};
-    use crate::parse::Parsed;
     use crate::recipe::Recipe;
 
     fn completion(name: &str, status: StepStatus) -> Completion {

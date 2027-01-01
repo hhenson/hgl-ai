@@ -1,9 +1,7 @@
 //! Run the owning program in place, preserving its streams, signals and exit status.
 
 use std::io::{self, Write as _};
-use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
-use std::process::Command;
 
 use hgl_ai_kit::command::{EXIT_FAIL, EXIT_OK, raw_stdout};
 
@@ -70,8 +68,8 @@ fn main() {
         let _ = writeln!(io::stderr(), "hgl-ai: {e}");
         std::process::exit(EXIT_FAIL);
     });
-    let reply = match hgl_ai_cli::dispatch(&root, &args, |run| {
-        Err(Command::new(root.join(run.program)).args(run.argv).exec())
+    let reply = match hgl_ai_cli::dispatch_operator(&root, &args, |run| {
+        hgl_ai_cli::execute_installed(&root, run)
     }) {
         Ok(reply) => reply,
         Err(e) => {

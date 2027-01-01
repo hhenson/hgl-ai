@@ -1,9 +1,43 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.builder.not_run: a build that could not run, or that `end` or a restart ended as not run (builder card, builder 8). No result and no note follow. The body is v2's `Summary` (`summary.v1`) as the `not-run` event carries it (`NotRunCause`; `not_run` in crates/build-client/src/summary.rs). Narrowed: `status`; `reason`, `purpose` and `unit` are required. The envelope carries the request's `about`, so a gate that did not run names the task where the request did.",
+  "description": "evt.builder.not_run: a build that could not run, or that `end` or a restart ended as not run (builder card, builder 8). No result follows, and no note but note.build.v2, to an implementor whose own `iterate` build ended as `not-run` (hgl-ai#7373). The body is v2's `Summary` (`summary.v1`) as the `not-run` event carries it (`NotRunCause`; `not_run` in crates/build-client/src/summary.rs). Narrowed: `status`; `reason`, `purpose` and `unit` are required. The envelope carries the request's `about`, so a gate that did not run names the task where the request did.",
   "$ref": "summary.v1.schema.json",
   "type": "object",
   "properties": {
+    "conflict": {
+      "description": "The builder writes conflict only for a Ready merge stopped by conflicts before any build step starts. The builder and readers that understand conflict check this scope and the count, order and uniqueness of files. State and coordinator can use these fields to report the conflict. A consumer that does not know conflict handles the notice as before using reason.",
+      "type": "object",
+      "properties": {
+        "head": {
+          "$ref": "summary.v1.schema.json#/properties/head",
+          "description": "The author’s head the builder tried to merge."
+        },
+        "base_sha": {
+          "$ref": "summary.v1.schema.json#/properties/base_sha",
+          "description": "The main commit the builder tried to merge the head onto."
+        },
+        "files": {
+          "description": "At least one conflicting path, with at most the first 20. Sort by ascending UTF-8 bytes, with each path once.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "description": "A path in the repository, as evt.forge.pr files has it."
+          },
+          "oneOf": [
+            {},
+            {
+              "const": []
+            }
+          ]
+        }
+      },
+      "required": [
+        "head",
+        "base_sha",
+        "files"
+      ]
+    },
     "purpose": {
       "description": "Added (card): what the build is for. It stands in for v2's job flags `verdict` and `at_ready`; `worktree_trigger` still selects the steps.",
       "enum": ["iterate", "ready", "gate", "custom", "release", "artifact"]
@@ -19,7 +53,7 @@
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
     },
     "notify_parts": {
-      "description": "The asking worker or topic. Readers refuse both forms together, a target without a seat or a target that differs from the original ask. For a seat, carry the original request envelope id in `env.about.ask` for retry. No note follows.",
+      "description": "The asking worker or topic. Readers refuse both forms together, a target without a seat or a target that differs from the original ask. For a seat, carry the original request envelope id in `env.about.ask` for retry and for note.build.v2.",
       "$ref": "../bridge/seat-parts.v1.schema.json",
       "properties": {"kind": {"enum": ["worker", "topic"]}, "issue": {"maximum": 18446744073709551615}}
     },

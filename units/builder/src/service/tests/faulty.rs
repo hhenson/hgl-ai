@@ -6,7 +6,7 @@ use hgl_ai_kit::{
 };
 
 #[derive(Clone, Copy)]
-pub(in crate::service) enum Fault {
+pub(crate) enum Fault {
     No,
     /// The hub does not get the call.
     Away,
@@ -14,46 +14,90 @@ pub(in crate::service) enum Fault {
     Lost,
     /// The hub rejects the call.
     Invalid,
+    /// A listing ends after its first name, and the caller is not told.
+    Short,
 }
 
 type Pick = dyn Fn(&str, &str, &Value) -> Fault + Send + Sync;
 
-pub(in crate::service) struct Faulty {
+struct ReadPause {
+    name: String,
+    reached: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
+
+pub(crate) struct Faulty {
     hub: Bus,
     pick: Box<Pick>,
-    clock: Option<Arc<dyn Clock>>,
+    turn: bool,
+    before_get: Mutex<Option<ReadPause>>,
 }
 
 impl Faulty {
+    /// The relay of a turn, which gives only the documents that `public` takes.
+    pub(crate) fn in_turn(hub: &Bus, public: fn(&str) -> bool) -> Bus {
+        Arc::new(Self {
+            hub: hub.clone(),
+            pick: Box::new(move |_, name, _| match public(name) {
+                true => Fault::No,
+                false => Fault::Invalid,
+            }),
+            turn: true,
+            before_get: Mutex::new(None),
+        })
+    }
+
     /// `pick` gets the operation, its document, subject or request ID, and the value
     /// being written when available.
-    pub(in crate::service) fn picked(
+    pub(crate) fn picked(
         hub: &Bus,
         pick: impl Fn(&str, &str, &Value) -> Fault + Send + Sync + 'static,
     ) -> Bus {
         Arc::new(Self {
             hub: hub.clone(),
             pick: Box::new(pick),
-            clock: None,
+            turn: false,
+            before_get: Mutex::new(None),
         })
     }
 
-    pub(in crate::service) fn with_clock(hub: &Bus, clock: Arc<dyn Clock>) -> Bus {
-        Arc::new(Self {
+    /// MemoryHub gates a read after taking its snapshot. Pause before it instead.
+    pub(crate) fn before_get(
+        hub: &Bus,
+        name: String,
+    ) -> (
+        Bus,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached, wait) = tokio::sync::oneshot::channel();
+        let (open, resume) = tokio::sync::oneshot::channel();
+        let relay = Self {
             hub: hub.clone(),
             pick: Box::new(|_, _, _| Fault::No),
-            clock: Some(clock),
+            turn: false,
+            before_get: Mutex::new(Some(ReadPause {
+                name,
+                reached,
+                resume,
+            })),
+        };
+        (Arc::new(relay), wait, open)
+    }
+
+    /// [`Self::picked`] on a hub that gives no held copy, so that builds are read by name.
+    pub(crate) fn unheld(
+        hub: &Bus,
+        pick: impl Fn(&str, &str, &Value) -> Fault + Send + Sync + 'static,
+    ) -> Bus {
+        Self::picked(hub, move |call, name, value| match call {
+            "hold" => Fault::Invalid,
+            _ => pick(call, name, value),
         })
     }
 
     /// The first `times` calls `call` of `name` have `fault`.
-    pub(in crate::service) fn at(
-        hub: &Bus,
-        call: &str,
-        name: &str,
-        fault: Fault,
-        times: usize,
-    ) -> Bus {
+    pub(crate) fn at(hub: &Bus, call: &str, name: &str, fault: Fault, times: usize) -> Bus {
         let at = (call.to_owned(), name.to_owned());
         let left = Mutex::new(times);
         Self::picked(hub, move |call, name, _| {
@@ -73,8 +117,16 @@ impl Faulty {
         value: &Value,
         done: impl Future<Output = Result<T>> + Send,
     ) -> Result<T> {
-        let fault = (self.pick)(call, name, value);
-        if matches!(fault, Fault::No) {
+        Self::faulted((self.pick)(call, name, value), call, name, done).await
+    }
+
+    async fn faulted<T: Send>(
+        fault: Fault,
+        call: &str,
+        name: &str,
+        done: impl Future<Output = Result<T>> + Send,
+    ) -> Result<T> {
+        if matches!(fault, Fault::No | Fault::Short) {
             return done.await;
         }
         if matches!(fault, Fault::Lost) {
@@ -83,23 +135,30 @@ impl Faulty {
         if matches!(fault, Fault::Invalid) {
             return Err(HubError::Invalid(format!("{call} {name}")));
         }
-        Err(HubError::Unreachable {
-            url: "faulty".into(),
-            reason: format!("{call} {name}"),
-        })
+        Err(away(call, name))
+    }
+}
+
+fn away(call: &str, name: &str) -> HubError {
+    HubError::Unreachable {
+        url: "faulty".into(),
+        reason: format!("{call} {name}"),
     }
 }
 
 #[async_trait]
 impl Hub for Faulty {
     fn identity(&self) -> &str {
-        self.hub.identity()
+        match self.turn {
+            true => hgl_ai_kit::hub::relay::IDENTITY,
+            false => self.hub.identity(),
+        }
     }
     fn host(&self) -> Option<&str> {
         self.hub.host()
     }
     fn clock(&self) -> Arc<dyn Clock> {
-        self.clock.clone().unwrap_or_else(|| self.hub.clock())
+        self.hub.clock()
     }
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
         let kind = event.kind.clone();
@@ -125,6 +184,9 @@ impl Hub for Faulty {
     async fn requests(&self, unit: &str) -> Result<Deliveries> {
         self.hub.requests(unit).await
     }
+    async fn addressed_requests(&self, unit: &str) -> Result<Deliveries> {
+        self.hub.addressed_requests(unit).await
+    }
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
         self.hub.pass(request, host).await
     }
@@ -148,12 +210,36 @@ impl Hub for Faulty {
         self.hub.consume(durable, filters).await
     }
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
-        self.hub.fetch(id).await
+        self.call("fetch", id, &Value::Null, self.hub.fetch(id))
+            .await
     }
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.hub.settled(identity, durable, place).await
     }
+    async fn read_at(&self, place: &hgl_ai_kit::Place) -> Result<Option<Message>> {
+        self.call("at", &place.stream, &Value::Null, self.hub.read_at(place))
+            .await
+    }
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &hgl_ai_kit::Place,
+        through: &hgl_ai_kit::Place,
+    ) -> Result<hgl_ai_kit::EventStep> {
+        let step = self.hub.event_next(filters, after, through);
+        self.call("next", &after.stream, &json!(after.seq), step)
+            .await
+    }
+    async fn stream_state(&self, of: &str) -> Result<hgl_ai_kit::StreamState> {
+        self.call("stream", of, &Value::Null, self.hub.stream_state(of))
+            .await
+    }
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+        let pause = self.before_get.lock().unwrap().take_if(|p| p.name == name);
+        if let Some(pause) = pause {
+            pause.reached.send(()).unwrap();
+            pause.resume.await.unwrap();
+        }
         self.call("get", name, &Value::Null, self.hub.doc_get(name))
             .await
     }
@@ -168,11 +254,48 @@ impl Hub for Faulty {
         let done = self.hub.doc_update(name, value.clone(), revision);
         self.call("put", name, &value, done).await
     }
+    async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
+        let done = self.hub.doc_delete(name, revision);
+        self.call("delete", name, &Value::Null, done).await
+    }
+    /// `Lost`: the watch opens, and then fails.
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-        self.hub.doc_watch(name).await
+        match (self.pick)("watch", name, &Value::Null) {
+            Fault::No => self.hub.doc_watch(name).await,
+            Fault::Lost => {
+                let lost = std::future::ready(Err(away("watch", name)));
+                Ok(futures::stream::once(lost).boxed())
+            }
+            _ => Err(away("watch", name)),
+        }
+    }
+    async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
+        match (self.pick)("watch_all", prefix, &Value::Null) {
+            Fault::No => self.hub.doc_watch_all(prefix).await,
+            Fault::Short => Ok(futures::stream::empty().boxed()),
+            Fault::Lost => Ok(futures::stream::once(std::future::ready(Err(away(
+                "watch_all",
+                prefix,
+            ))))
+            .boxed()),
+            _ => Err(away("watch_all", prefix)),
+        }
+    }
+    /// The relay of a turn has none.
+    async fn doc_hold(&self, prefix: &str) -> Result<hgl_ai_kit::Held> {
+        if self.turn {
+            return Err(HubError::Invalid(format!("hold {prefix}")));
+        }
+        self.call("hold", prefix, &Value::Null, self.hub.doc_hold(prefix))
+            .await
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        self.call("keys", prefix, &Value::Null, self.hub.doc_keys(prefix))
-            .await
+        let fault = (self.pick)("keys", prefix, &Value::Null);
+        let listed = Self::faulted(fault, "keys", prefix, self.hub.doc_keys(prefix));
+        let mut names = listed.await?;
+        if matches!(fault, Fault::Short) {
+            names.truncate(1);
+        }
+        Ok(names)
     }
 }

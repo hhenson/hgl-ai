@@ -33,7 +33,7 @@ mod fleet;
 mod inputs;
 #[path = "support/world.rs"]
 mod world;
-use fleet::{Fleet, event, example, head, landed, receipt};
+use fleet::{Fleet, answer, event, example, head, hgraph, landed, receipt};
 use world::{Bench, World, step};
 
 const BASE_SETTINGS: &str = "status_by = [\"windows-check\"]\n\
@@ -62,23 +62,17 @@ impl Case {
     async fn new(approval: Option<&str>) -> Self {
         let bench = Bench::new();
         bench.settings(&settings_for(approval));
-        let old = bench.world.land("hgraph", "Old (#2)", &[]);
-        let at = bench.now() - Duration::days(1);
-        bench.world.publish("hgraph", "0.9.41", &old, at);
-        let first = bench.world.land("hgraph", "Keep the order (#3)", &[]);
-        bench.world.rehearsed("hgraph");
         let forge = bench.adaptor(None).await;
         let (fleet, builder) = Fleet::start(&bench).await;
         let coordinator = bench.coordinator().await;
-        let case = Self {
+        let first = hgraph(&bench, "Keep the order (#3)").await;
+        Self {
             bench,
             fleet,
             seq: Cell::new(1),
-            first: first.clone(),
+            first,
             _services: [forge, builder, coordinator],
-        };
-        case.landed(3, &first, None).await;
-        case
+        }
     }
 
     fn set_approval(&self, mode: Option<&str>) {
@@ -105,20 +99,7 @@ impl Case {
     }
 
     fn windows(&self, commit: &str, state: &str, by: &str) {
-        let row = json!({
-            "context": "windows",
-            "state": state,
-            "by": by,
-            "at": "20261224T055500Z",
-            "text": "",
-            "url": "https://builds.example/1",
-        });
-        self.bench
-            .board
-            .lock()
-            .unwrap()
-            .statuses
-            .insert(commit.to_owned(), vec![row]);
+        fleet::windows(&self.bench, commit, state, by);
     }
 
     fn open_issue(&self, number: u64, title: &str, labels: &[&str]) {
@@ -167,13 +148,7 @@ impl Case {
     /// Pass all proofs (Linux, macOS, Windows) at the run's current commit, then advance.
     async fn all_pass(&self) -> Value {
         let run = self.bench.run("hgraph").await;
-        let commit = run["commit"].as_str().unwrap().to_owned();
-        self.windows(&commit, "success", "windows-check");
-        for proof in run["proofs"].as_array().into_iter().flatten() {
-            if let Some(id) = proof["build"].as_str() {
-                self.fleet.pass(&self.bench, id).await;
-            }
-        }
+        self.fleet.pass_all(&self.bench, &run).await;
         self.look().await
     }
 
@@ -199,18 +174,8 @@ impl Case {
 
     /// Deliver an `evt.owner.answer` directly to `Preparer::answer`.
     async fn answer_raw(&self, sender: &str, repo: Option<&str>, body: Value) {
-        let mut env = json!({
-            "id": new_id(),
-            "kind": "evt.owner.answer",
-            "v": 1,
-            "time": "20261224T060000Z",
-            "sender": sender,
-        });
-        if let Some(repo) = repo {
-            env["about"] = json!({ "repo": repo });
-        }
-        let whole = json!({ "env": env, "body": body });
-        let msg = self.event(whole, "evt.owner.answer.v1");
+        self.seq.set(self.seq.get() + 1);
+        let msg = answer(&self.bench, self.seq.get(), sender, repo, body);
         self.bench.preparer().answer(&msg).await.unwrap();
     }
 
@@ -751,7 +716,12 @@ async fn setting_changed_to_owner_before_tag_asks_and_after_tag_does_not() {
         case.set_approval(Some("owner"));
         let run = case.look().await;
         assert_eq!(run["state"], "publishing", "{tag_state}");
-        assert_eq!(run["approval"], "none", "{tag_state}");
+        // The unit has not recorded an open one as its own, so `approval` has to hold still.
+        let kept = if tag_state == "done" { "none" } else { "" };
+        let approval = run["approval"].as_str().unwrap_or_default();
+        assert_eq!(approval, kept, "{tag_state}");
+        let found = step(&run, "tag")["found"].as_bool();
+        assert_eq!(found, (tag_state == "open").then_some(true));
         assert!(case.questions().is_empty(), "{tag_state}");
     }
 }
@@ -903,9 +873,8 @@ async fn proof_replaced_review_revoked_or_version_taken_withdraws_the_question()
     let run = case.all_pass().await;
     assert_eq!(run["state"], "asked");
     let at = case.bench.now();
-    case.bench
-        .world
-        .publish("hgraph", "0.9.42", &case.first, at);
+    let old = run["since"]["commit"].as_str().unwrap();
+    case.bench.world.publish("hgraph", "0.9.42", old, at);
     let run = case.look().await;
     assert_eq!(run["stop"]["step"], "recheck");
     assert_eq!(run["stop"]["command"], "hgl-ai release withdraw hgraph");
@@ -2310,10 +2279,10 @@ async fn blocker_lookup_failure_on_bug_label_preserves_issue_until_close() {
     assert_eq!(run["commit"], newer);
 }
 
-/// A transient landing-row read failure while `reviews` is `set_aside` tracks the retry on
-/// `recheck` without overwriting `reviews = set_aside` to `open`.
+/// A landing row that cannot be read while `reviews` is `set_aside` stops the run at `recheck`,
+/// without overwriting `reviews = set_aside`.
 #[tokio::test]
-async fn transient_review_read_failure_under_reviews_waiver_preserves_set_aside() {
+async fn an_unreadable_review_under_a_reviews_waiver_stops_at_recheck_and_keeps_the_waiver() {
     let case = Case::new(Some("none")).await;
     case.prepare().await;
     let _ = case.all_pass().await;
@@ -2341,10 +2310,12 @@ async fn transient_review_read_failure_under_reviews_waiver_preserves_set_aside(
         .await
         .unwrap();
 
+    // Waiting does not mend it, so the run stops at once, and the waiver stays as it is.
     let run = case.look().await;
     assert_eq!(step(&run, "reviews")["state"], "set_aside");
-    assert_eq!(step(&run, "recheck")["state"], "open");
-    assert_eq!(step(&run, "recheck")["tries"], 1);
+    assert_eq!(step(&run, "recheck")["state"], "stopped");
+    let reason = run["stop"]["reason"].as_str().unwrap();
+    assert!(reason.contains("review-renew hgraph 3 --at"), "{reason}");
 }
 
 /// An unreadable persistent issue-history document (`doc.release.issues.hgraph`) is never

@@ -1,7 +1,6 @@
 //! `READY=1` to the service manager that started this process, by v2's `notify_ready`
 //! (`crates/hgl-ai/src/cmd/bridge.rs`): once the service takes its requests and no check
-//! of its health fails. Without `NOTIFY_SOCKET`, as under `Type=exec` and on macOS,
-//! nothing here runs and no check is asked.
+//! of its health fails. A Windows service reports running at the same point.
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -22,15 +21,53 @@ const MOST: u64 = 60;
 static OF_PROCESS: OnceLock<Option<OsString>> = OnceLock::new();
 
 /// The socket of this process, read once.
-pub(super) fn socket() -> Option<OsString> {
+fn socket() -> Option<OsString> {
     let read = || std::env::var_os(SOCKET).filter(|s| !s.is_empty());
     OF_PROCESS.get_or_init(read).clone()
 }
 
-/// Keep the socket for this process alone: no program that it starts gets the name.
-pub(crate) fn take_socket() {
-    if socket().is_some() {
-        // SAFETY: a program's `main` calls this first, before any other thread starts.
+pub(super) enum Target {
+    Socket(OsString),
+    #[cfg(any(windows, test))]
+    Scm(Arc<Mutex<super::scm::Host>>),
+}
+
+pub(super) fn target() -> Option<Target> {
+    #[cfg(windows)]
+    if let Some(host) = super::scm::host() {
+        return Some(Target::Scm(host));
+    }
+    socket().map(Target::Socket)
+}
+
+impl Target {
+    fn send(&self) -> std::io::Result<()> {
+        match self {
+            Self::Socket(name) => send(name),
+            #[cfg(any(windows, test))]
+            Self::Scm(host) => host
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .running(),
+        }
+    }
+}
+
+/// Keep the service manager's socket out of an environment for children.
+pub(crate) fn omit_socket(env: &mut std::collections::BTreeMap<OsString, OsString>) {
+    let _ = socket();
+    env.remove(OsStr::new(SOCKET));
+}
+
+/// Save the service manager's socket and remove it from the process environment.
+/// Call this first in a custom `main` that uses [crate::command::parse_process].
+///
+/// # Safety
+/// Call before starting any other thread, as required by [std::env::remove_var].
+pub unsafe fn take_socket() {
+    let _ = socket();
+    if std::env::var_os(SOCKET).is_some() {
+        // SAFETY: the caller guarantees single-threaded startup.
         unsafe { std::env::remove_var(SOCKET) };
     }
 }
@@ -42,7 +79,7 @@ pub(crate) fn take_socket() {
 pub async fn tell_ready(clock: &dyn Clock) {
     if let Some(socket) = socket() {
         let file = settings::process_path().ok();
-        until_told(Ready::new(socket, file, clock.now()), clock).await;
+        until_told(Ready::new(Target::Socket(socket), file, clock.now()), clock).await;
     }
 }
 
@@ -79,7 +116,7 @@ impl Trouble {
 
 /// The notice that is still to be sent.
 pub(super) struct Ready {
-    socket: OsString,
+    target: Target,
     every: Every,
     /// When health is asked next, on the hub's clock.
     pub(super) again: crate::Time,
@@ -87,9 +124,9 @@ pub(super) struct Ready {
 }
 
 impl Ready {
-    pub(super) fn new(socket: OsString, file: Option<PathBuf>, now: crate::Time) -> Self {
+    pub(super) fn new(target: Target, file: Option<PathBuf>, now: crate::Time) -> Self {
         Self {
-            socket,
+            target,
             every: Every::new(file, "ready_every", DEFAULT, MOST),
             again: now,
             trouble: Trouble::default(),
@@ -104,7 +141,7 @@ impl Ready {
             .map(|c| c.name.as_str())
             .collect();
         let why = match failing.is_empty() {
-            true => match send(&self.socket) {
+            true => match self.target.send() {
                 Ok(()) => {
                     self.trouble.set(None);
                     tracing::info!("ready: the service manager is told");
@@ -174,7 +211,7 @@ mod tests {
         let open = std::fs::File::open(dir.path()).unwrap();
         let name = format!("/proc/self/fd/{}/notify", open.as_raw_fd());
         let clock = crate::clock::ScriptedClock::new(chrono::DateTime::UNIX_EPOCH);
-        let ready = Ready::new(name.clone().into(), None, clock.now());
+        let ready = Ready::new(Target::Socket(name.clone().into()), None, clock.now());
         let mut telling = std::pin::pin!(until_told(ready, &clock));
         assert!(futures::poll!(telling.as_mut()).is_pending());
         let manager = UnixDatagram::bind(&name).unwrap();

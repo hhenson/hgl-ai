@@ -1,13 +1,31 @@
 //! Which tester acts, where the tester of each host has a hub identity of its
 //! own (`tester.<host>`). A run belongs to the host in its record. The first
-//! create of that record settles who that is, so each automatic test has one
-//! owner, whoever else was given the same event. With one identity for the
+//! create settles initial ownership. A transfer after silence compares the
+//! same record revision (see `rescue`). With one identity for the
 //! unit there are no peers, and nothing here changes what it does.
 use super::*;
 use crate::config::Peer;
 use std::collections::BTreeMap;
 
 impl Worker {
+    pub(super) async fn placed_build(&self, h: &dyn Hub, r: &Value) -> Result<Option<Value>> {
+        let Some(build) = self.placement(h, r).await? else {
+            return Ok(None);
+        };
+        self.lane.check_build(&build.name, &build.value)?;
+        Ok(Some(build.value))
+    }
+
+    /// The build of `r` as it is saved, if `r` is its placed Ready.
+    pub(super) async fn placement(&self, h: &dyn Hub, r: &Value) -> Result<Option<Doc>> {
+        if !plan::ready_release(r) {
+            return Ok(None);
+        }
+        let name = format!("{}{}", lane::BUILDS, field(r, "build")?);
+        let build = h.doc_get(&name).await?;
+        Ok(build.filter(|b| plan::placed_ready(r, &b.value)))
+    }
+
     /// Runs are found by the host that they name, so it has to be the one
     /// that the hub proves.
     pub(crate) fn check_identity(&self, h: &dyn Hub) -> Result<()> {
@@ -72,9 +90,10 @@ impl Worker {
                     None => {
                         let runs = match &saved {
                             Some(runs) => runs,
-                            None => saved.insert(records(h).await.unwrap_or_default()),
+                            None => saved.insert(self.history(h).await.unwrap_or_default()),
                         };
-                        runs.iter()
+                        runs.values()
+                            .map(|d| &d.value)
                             .filter(|r| pending(r) && r["host"] == host)
                             .count() as u64
                     }
@@ -128,6 +147,17 @@ impl Worker {
             let host = r["host"].as_str()?;
             (self.owns(r) || self.peers(h).contains_key(host)).then(|| host.to_owned())
         };
+        if m.env.kind == "req.tester.programs" {
+            if let Some(saved) = h.doc_get(&programs::key(m)).await? {
+                return Ok(installed(&saved.value));
+            }
+            let id = field(&m.body, "build")?;
+            crate::build::check_build_id(id)?;
+            if let Some(build) = h.doc_get(&format!("{}{id}", lane::BUILDS)).await? {
+                return self.place(h, &build.value).await;
+            }
+            return Ok(None);
+        }
         let id = field(&m.body, "id")?;
         crate::build::check_build_id(id)?;
         match m.env.kind.as_str() {
@@ -143,6 +173,9 @@ impl Worker {
             }
             "req.tester.again" => {
                 let old = get(h, id).await?.value;
+                if let Some(build) = self.repeat_build(h, &old).await? {
+                    return Ok(installed(&build));
+                }
                 match installed(&old) {
                     Some(host) if self.runs_on(h, &host, &old) => Ok(Some(host)),
                     // No tester could run it then, or its tester is gone.

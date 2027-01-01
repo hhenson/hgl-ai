@@ -1,3 +1,0 @@
-; Part 3 of 4, no network at all (hgl-ai#636): a recipe source's listing and
-; extraction. No connection, loopback included, no bind, no inbound, no DNS.
-(deny network*)

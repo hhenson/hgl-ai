@@ -1,11 +1,16 @@
 //! Compare the hub with what an attempt bound, last and under every lock.
 //!
-//! Only sequences are read. A document's revision, a set of documents and an
+//! A document's revision, a set of documents and an
 //! event subject are all the same question: does the stream hold a message on
-//! this subject after that place? The content is the lander's to judge.
+//! this subject after that place? A unit train also needs the contents of
+//! its exact build and test records before the final check of all bounds.
 //!
 //! "No" counts only if the stream could still answer. It must be the one that
 //! the lander read, and must have lost nothing that it stored after the place.
+mod scoped;
+pub use scoped::scoped_events;
+pub(super) use scoped::{Related, Tasks, related};
+
 use super::Config;
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::hub::{cred::Credential, nats::API_PREFIX};
@@ -37,9 +42,13 @@ impl Bound {
 }
 
 /// The receiver compares sequence numbers. Deciding whether each PR has
-/// enough reviews belongs to the lander. No train may omit the receipt
-/// subject or bind receiver reports, even indirectly through a wildcard.
+/// enough reviews belongs to the lander. Legacy trains always require receipts.
+/// No train may bind receiver reports, even indirectly through a wildcard.
 pub(super) fn train_bounds(bounds: &[Bound]) -> Result<()> {
+    validate_bounds(bounds, true)
+}
+
+pub(super) fn validate_bounds(bounds: &[Bound], require_receipts: bool) -> Result<()> {
     const STREAMS: &[&str] = include!(concat!(env!("OUT_DIR"), "/streams.rs"));
     let mut receipts = false;
     for b in bounds {
@@ -77,7 +86,10 @@ pub(super) fn train_bounds(bounds: &[Bound]) -> Result<()> {
             );
         }
     }
-    ensure!(receipts, "the train binds no receipt events");
+    ensure!(
+        !require_receipts || receipts,
+        "the train binds no receipt events"
+    );
     Ok(())
 }
 
@@ -93,6 +105,38 @@ pub struct Passed {
 
 pub struct Reader {
     client: async_nats::Client,
+}
+
+/// By sequence, never by latest value. The bucket sequence can name another
+/// key, or a deletion. Neither proves anything about this key.
+fn payload(mut reply: Value, subject: &str, seq: u64) -> Result<Vec<u8>> {
+    use async_nats::jetstream::{message::StreamMessage, stream::RawMessage};
+    ensure!(reply.get("error").is_none(), "the hub refused a gate read");
+    let raw: RawMessage = serde_json::from_value(
+        reply
+            .get_mut("message")
+            .context("missing gate message")?
+            .take(),
+    )
+    .ok()
+    .context("missing gate message")?;
+    let message = StreamMessage::try_from(raw)
+        .ok()
+        .context("invalid gate message")?;
+    ensure!(
+        message.subject.as_str() == subject
+            && message.sequence == seq
+            && message
+                .headers
+                .get("KV-Operation")
+                .is_none_or(|op| op.as_str() == "PUT")
+            && message
+                .headers
+                .get(async_nats::header::NATS_MARKER_REASON)
+                .is_none(),
+        "wrong gate message or deleted record"
+    );
+    Ok(message.payload.to_vec())
 }
 
 impl Reader {
@@ -127,6 +171,17 @@ impl Reader {
         Ok(serde_json::from_slice(&reply.payload)?)
     }
 
+    pub(super) async fn exact(&self, stream: &str, subject: &str, seq: u64) -> Result<Vec<u8>> {
+        let reply = self
+            .ask(
+                format!("{API_PREFIX}.STREAM.MSG.GET.{stream}"),
+                json!({"seq": seq}),
+            )
+            .await?;
+        check_stream(&reply, stream)?;
+        payload(reply, subject, seq)
+    }
+
     /// Refuse the first difference. A read that fails refuses too.
     pub async fn unchanged(&self, bound: &[Bound]) -> Result<()> {
         for b in bound {
@@ -139,17 +194,14 @@ impl Reader {
                     json!({"seq": next, "next_by_subj": b.subject}),
                 )
                 .await?;
-            if let Some(seq) = found.pointer("/message/seq") {
-                bail!(Passed {
-                    stream: name.clone(),
-                    subject: b.subject.clone(),
-                    after: b.after,
-                    found: seq.as_u64().context("the hub gave no sequence")?,
-                });
-            }
-            // "No message found" is the only answer that lets a landing pass.
+            let matched = found
+                .pointer("/message/seq")
+                .map(|seq| seq.as_u64().context("the hub gave no sequence"))
+                .transpose()?;
             ensure!(
-                found.pointer("/error/err_code") == Some(&json!(10037)),
+                matched.is_some_and(|seq| seq >= next && found.get("error").is_none())
+                    || (found.get("message").is_none()
+                        && found.pointer("/error/err_code") == Some(&json!(10037))),
                 "the hub refused to read {name}"
             );
             // Asked after the search: a stream that is the same one and whole
@@ -163,8 +215,10 @@ impl Reader {
                     .and_then(Value::as_u64)
             };
             ensure!(
-                created.and_then(|t| t.parse().ok()) == Some(b.created)
-                    && state("last_seq").is_some_and(|last| last >= b.after),
+                info.get("error").is_none()
+                    && info["config"]["name"].as_str() == Some(name.as_str())
+                    && created.and_then(|t| t.parse().ok()) == Some(b.created)
+                    && state("last_seq").is_some_and(|last| last >= matched.unwrap_or(b.after)),
                 "stream {name} is not the one that the attempt read"
             );
             // Age removes the oldest messages first. With the next one gone, a
@@ -174,6 +228,14 @@ impl Reader {
                 "stream {name} no longer holds what came after {}",
                 b.after
             );
+            if let Some(found) = matched {
+                bail!(Passed {
+                    stream: name.clone(),
+                    subject: b.subject.clone(),
+                    after: b.after,
+                    found,
+                });
+            }
         }
         Ok(())
     }
@@ -196,4 +258,128 @@ pub(super) fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?)
+}
+
+fn check_stream(reply: &Value, stream: &str) -> Result<()> {
+    for row in [reply, &reply["message"]] {
+        ensure!(
+            row.get("stream").is_none_or(|s| s == stream),
+            "wrong stream"
+        );
+    }
+    Ok(())
+}
+
+// All reads use the receiver's existing leader MSG.GET right. In particular
+// listing a set needs neither a consumer nor a subscription to the bucket.
+impl Reader {
+    pub(super) async fn event_at(&self, seq: u64) -> Result<(String, Vec<u8>)> {
+        let reply = self
+            .ask(
+                format!("{API_PREFIX}.STREAM.MSG.GET.EVT"),
+                json!({"seq":seq}),
+            )
+            .await?;
+        check_stream(&reply, hgl_ai_kit::hub::EVENTS)?;
+        let subject = reply["message"]["subject"]
+            .as_str()
+            .context("missing event subject")?
+            .to_owned();
+        let data = payload(reply, &subject, seq)?;
+        super::unique::check(&data)?;
+        Ok((subject, data))
+    }
+
+    pub(super) async fn next_value(
+        &self,
+        b: &Bound,
+        start: u64,
+    ) -> Result<Option<(u64, String, Vec<u8>)>> {
+        let reply = self
+            .ask(
+                format!("{API_PREFIX}.STREAM.MSG.GET.{}", b.stream),
+                json!({"seq":start,"next_by_subj":b.subject}),
+            )
+            .await?;
+        check_stream(&reply, &b.stream)?;
+        if reply.get("message").is_none() && reply.pointer("/error/err_code") == Some(&json!(10037))
+        {
+            return Ok(None);
+        }
+        let seq = reply["message"]["seq"]
+            .as_u64()
+            .context("missing proof sequence")?;
+        let subject = reply["message"]["subject"]
+            .as_str()
+            .context("missing proof subject")?
+            .to_owned();
+        ensure!(
+            seq >= start
+                && (subject == b.subject
+                    || b.subject
+                        .strip_suffix('>')
+                        .is_some_and(|s| subject.starts_with(s))),
+            "unexpected proof message"
+        );
+        let bytes = payload(reply, &subject, seq)?;
+        super::unique::check(&bytes)?;
+        Ok(Some((seq, subject, bytes)))
+    }
+
+    pub(super) async fn finish(
+        &self,
+        bounds: &[Bound],
+        tasks: Option<&Tasks>,
+        dir: &std::path::Path,
+    ) -> Result<()> {
+        use super::flow;
+        self.check(bounds, tasks).await?;
+        let repo = super::train::scope::destination(dir)?;
+        let reply = self
+            .ask(
+                format!("{API_PREFIX}.STREAM.MSG.GET.KV_doc_rules"),
+                json!({"last_by_subj":flow::RULES}),
+            )
+            .await
+            .context("cannot read current landing rules")?;
+        let rev = reply["message"]["seq"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .context("missing current landing rules")?;
+        let bytes = payload(reply, flow::RULES, rev)?;
+        super::unique::check(&bytes)?;
+        let rules = serde_json::from_slice(&bytes)?;
+        if let Some(land) = tasks.and_then(|t| t.flow.as_ref()) {
+            flow::final_rules(land, &rules, rev)
+        } else {
+            flow::legacy(&rules, repo)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_stream_claims_must_match() {
+        check_stream(&json!({"message":{"seq":1}}), "EVT").unwrap();
+        assert!(check_stream(&json!({"stream":"wrong"}), "EVT").is_err());
+        assert!(check_stream(&json!({"message":{"stream":"wrong"}}), "EVT").is_err());
+    }
+
+    #[test]
+    fn a_bucket_sequence_must_hold_the_requested_key_and_a_value() {
+        let subject = "$KV.doc_builder.build.one";
+        let mut reply = json!({"message":{"subject":subject,"seq":17,"data":"e30=","time":"2026-12-21T01:00:00Z"}});
+        assert_eq!(payload(reply.clone(), subject, 17).unwrap(), b"{}");
+        assert!(payload(reply.clone(), subject, 18).is_err());
+        assert!(payload(reply.clone(), "$KV.doc_builder.build.two", 17).is_err());
+        // NATS/1.0 with KV-Operation: DEL. Even a nonempty payload is no value.
+        reply["message"]["hdrs"] = "TkFUUy8xLjANCktWLU9wZXJhdGlvbjogREVMDQoNCg==".into();
+        assert!(payload(reply, subject, 17).is_err());
+        for bad in [json!(true), json!({}), json!({"error":{"err_code":10037}})] {
+            assert!(payload(bad, subject, 17).is_err());
+        }
+    }
 }

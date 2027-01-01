@@ -1,0 +1,60 @@
+{
+  "env": {
+    "id": "ov-20261227-001",
+    "kind": "req.lander.override",
+    "v": 4,
+    "time": "20261227T080000Z",
+    "sender": "operator",
+    "until": "20261227T080500Z",
+    "reply": "_INBOX.operator.ov-20261227-001"
+  },
+  "body": {
+    "way": "waive-gate",
+    "item": {
+      "repo": "demo",
+      "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "tip": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "tree": "ffffffffffffffffffffffffffffffffffffffff",
+      "members": [
+        {
+          "pr": 12,
+          "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "visit": "1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        {
+          "pr": 14,
+          "head": "dddddddddddddddddddddddddddddddddddddddd",
+          "visit": "3333333333333333333333333333333333333333333333333333333333333333"
+        }
+      ],
+      "plan": {
+        "settings": "5555555555555555555555555555555555555555555555555555555555555555",
+        "targets": [
+          {
+            "unit": "repository",
+            "platforms": [
+              "linux-x86_64",
+              "macos-arm64"
+            ],
+            "full": false
+          }
+        ]
+      },
+      "gate": [
+        {
+          "unit": "repository",
+          "platform": "linux-x86_64",
+          "lacks": "build"
+        },
+        {
+          "unit": "repository",
+          "platform": "macos-arm64",
+          "lacks": "tests",
+          "build": "20261222-120000-ab0001"
+        }
+      ]
+    },
+    "reason": "the linux builder is away; build 20261227-050000-ab12cd ran by hand on this tree, and its record cannot be read",
+    "thread": "q-1a2b3c4d"
+  }
+}

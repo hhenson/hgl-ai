@@ -1,3 +1,4 @@
+import { listen } from "./live.js";
 import * as chats from "./chat.js";
 import { desk } from "./drafts.js";
 import * as threads from "./find.js";
@@ -29,7 +30,7 @@ function bar(used, pace, full) {
   return e;
 }
 
-const state = { docs: {}, status: null, offset: 0, heard: 0, lost: null, timeline: null, past: null, words: "", box: "", thread: null, aim: null, next: null, sought: "", listAt: 0 };
+const state = { docs: {}, firsts: null, status: null, offset: 0, lost: null, timeline: null, turns: null, past: null, words: "", box: "", thread: null, aim: null, next: null, sought: "", listAt: 0 };
 const now = () => Date.now() + state.offset;
 const { list, some } = model;
 const timed = (ms, from) => model.clock(ms, from, state.status?.weekday_days ?? 6);
@@ -37,36 +38,25 @@ const clock = (stamp) => timed(typeof stamp === "number" ? stamp : model.time(st
 
 // ---- The connection -------------------------------------------------------------------
 
-function connect() {
-  const source = new EventSource("api/live");
-  source.onmessage = (e) => {
-    const update = JSON.parse(e.data);
-    const away = !state.status || state.status.lost || state.lost;
-    if (update.all) state.docs = {};
-    state.offset = model.time(update.now) - Date.now();
-    [state.heard, state.lost] = [Date.now(), null];
-    if (update.status) state.status = update.status;
-    for (const [name, doc] of Object.entries(update.docs ?? {})) {
-      if (doc === null) delete state.docs[name];
-      else state.docs[name] = doc;
-    }
-    chat.settle();
-    // The hub is back, or the page is new: what was not recorded goes out again.
-    if (away && !state.status?.lost) chat.run();
-    drawing.soon();
-  };
-  // The browser connects again by itself, unless the answer was no stream at all.
-  source.onerror = () => {
-    state.lost ??= state.heard || Date.now();
-    if (source.readyState === EventSource.CLOSED) setTimeout(connect, 5_000);
-    drawing.soon();
-  };
+function receive(update) {
+  const away = !state.status || state.status.lost || state.lost;
+  if (update.all) [state.docs, state.firsts, state.past] = [{}, null, null];
+  state.offset = model.time(update.now) - Date.now();
+  state.lost = null;
+  if (update.status) state.status = update.status;
+  if (update.first_tests) state.firsts = update.first_tests;
+  for (const [name, doc] of Object.entries(update.docs ?? {})) {
+    if (doc === null) delete state.docs[name];
+    else state.docs[name] = doc;
+  }
+  chat.settle();
+  // The hub is back, or the page is new: what was not recorded goes out again.
+  if (away && !state.status?.lost) chat.run();
+  drawing.soon();
 }
 
-/** A connection can die without an error, as when a laptop sleeps. */
-function listen() {
-  const beat = (state.status?.beat_seconds ?? 10) * 1000;
-  if (state.heard && Date.now() - state.heard > 3 * beat) state.lost ??= state.heard;
+function tick() {
+  checkStream();
   // The times count on. A change that waits for its turn brings them along.
   if (!drawing.waits()) draw();
 }
@@ -144,6 +134,7 @@ const fold = (key, label, ...inside) =>
 document.addEventListener("toggle", (e) => {
   const key = e.target.dataset?.key;
   if (key) unfolded[e.target.open ? "add" : "delete"](key);
+  if (key?.startsWith("thread ") && threads.missing(ownDoc(key.slice(7)))) drawing.soon();
 }, true);
 
 /** The parts of the way, those behind the task and the one it is on marked. */
@@ -151,10 +142,10 @@ const way = (row) =>
   h("span", { class: "way", role: "img", "aria-label": row.part === null ? "Its place on the way is not stated" : `Part ${row.part + 1} of ${model.WAY.length}: ${model.WAY[row.part]}` },
     model.WAY.map((_, i) => h("i", { class: row.part === null || i > row.part ? null : i < row.part ? "done" : "on" })));
 
-/** What a person does about a task. Why one is blocked is in no document: its issue may say it. */
+/** What a person does about a task, or where to look for a missing reason. */
 const asksFor = (row) => [
   row.act ? h("small", null, row.act) : null,
-  row.blocked ? h("small", null, "Why is not stated here", row.issue ? [", see ", a(row.issue, "its issue")] : "") : null,
+  row.blocked && !row.detail ? h("small", null, "Why is not stated here", row.issue ? [", see ", a(row.issue, "its issue")] : "") : null,
 ];
 
 const taskRow = (row) =>
@@ -166,7 +157,8 @@ const taskRow = (row) =>
       row.detail ? h("small", { title: row.detail }, row.detail) : null),
     h("span", { title: clock(row.since) },
       row.late ? "▲ " : "", model.ago(row.since, now(), LEAST),
-      row.usual ? h("small", null, row.late ? `late, usually ${row.usual}` : `usually ${row.usual}`) : null));
+      row.usual ? h("small", null, row.late ? `late, usually ${row.usual}` : `usually ${row.usual}`) : null,
+      row.turns.length ? h("small", { title: clock(row.turns[0].since) }, `this turn ${row.turns[0].says}${row.turns[0].most ? `, limit set for its model ${row.turns[0].most}` : ""}`) : null));
 
 const activeList = (rows, kind) =>
   rows.length
@@ -290,7 +282,10 @@ async function reply(id) {
 
 /** One question as a card. A signed-in reader answers an open one on it. `alone`: its thread
  *  stands below it. */
-function questionCard(q, alone = false) {
+function questionCard(q, alone = false, searching = false) {
+  const expanded = unfolded.has("thread " + q.id);
+  const outcome = ownDoc(q.id)?.messages?.some((m) => m.outcome);
+  const words = !alone && (expanded || (outcome && !searching)) ? loadWords(q.id) : null;
   const asks = q.open && signedIn();
   const says = (o) => [h("b", null, `${o.label}. `, prose(o.line)), o.best ? h("small", null, " ✓ recommended") : null,
     o.consequence ? h("span", { class: "more" }, prose(o.consequence)) : null,
@@ -308,10 +303,11 @@ function questionCard(q, alone = false) {
     asks ? h("ul", { class: "options" }, q.options.length ? h("li", null, pick(q, "reject", "None of these")) : null, h("li", null, pick(q, "other", "Something else"))) : null,
     q.answer ? h("p", null, h("b", null, "Your answer: "), prose(q.answer)) : null,
     q.became.length ? h("ol", { class: "became" }, q.became.map((b) => h("li", { class: b.bad ? "bad" : null }, b.bad ? "▲ " : "", prose(b.says), b.at === null ? "" : h("small", null, ` ${clock(b.at)}`)))) : null,
+    !expanded ? words : null,
     q.ended ? h("p", null, h("b", null, q.ended)) : null,
     q.messages.length && !alone ? fold(`thread ${q.id}`, `The thread, ${some(q.messages.length + q.older, "message")}`,
       q.older ? h("p", null, threadLink(q.id, null, `${q.older} older, in the whole thread`)) : null,
-      h("ol", { class: "thread" }, q.messages.map((m) => h("li", { class: m.who === "You" ? "you" : null }, h("small", null, `${m.who}, ${clock(m.at)}`), rich(m.says))))) : null,
+      words ? (expanded ? words : null) : h("ol", { class: "thread" }, q.messages.map((m) => h("li", { class: m.who === "You" ? "you" : null }, h("small", null, `${m.who}, ${clock(m.at)}`), rich(m.says))))) : null,
     q.open ? answering(q) : null);
 }
 
@@ -359,7 +355,7 @@ function proposalCard(p, row = { "data-row": p.row }) {
     p.became ? h("p", { class: p.became.bad ? "bad" : null }, h("b", null, p.became.says), p.by === "tap" ? " after your tap" : "", " ", h("small", null, clock(p.became.at)),
       p.became.did ? [". ", a(p.became.did.url, prose(p.became.did.says))] : null) : null,
     (waits || p.back) && tap.off && !tap.busy ? h("p", { role: "status" }, "✓ Your tap is recorded.", waits ? "" : " What comes of it is on a card of its own.") : null,
-    deciding(p, tap));
+    p.needsWords ? loadWords(p.thread) : deciding(p, tap));
 }
 
 /** An answered card leaves the first screen, so that says where it went. */
@@ -368,13 +364,19 @@ const answeredNote = () =>
 
 function questionsView() {
   const { open, over } = model.questions(state.docs, state.status);
+  const { left, failed } = bodies.search(state.words.trim() ? over : [], state.status.question_reads ?? 4);
+  const progress = left ? h("p", { class: failed.length ? "failed" : "quiet", role: "status" },
+    "Partial results. ", left > failed.length ? "Reading the remaining threads… " : "",
+    failed.length ? [some(failed.length, "thread"), " could not be read. ",
+      h("button", { type: "button", "data-retry-search": "" }, "Try again")] : null) : null;
   const shown = model.found(over, state.words);
   return [
     h("section", { class: "cards" }, h("h2", null, "Open questions ", h("small", null, open.length ? `${open.length}, those that hold up a task first` : "")),
       open.length ? open.map((q) => questionCard(q)) : h("p", { class: "empty card" }, "No question waits for you.")),
     h("section", { class: "cards" }, h("h2", null, "Answered and closed ", h("small", null, String(over.length))),
       over.length ? h("input", { id: "words", type: "search", placeholder: "Find by words", "aria-label": "Find by words", value: state.words }) : null,
-      shown.length ? shown.map((q) => questionCard(q)) : h("p", { class: "empty card" }, over.length ? "None has these words." : "None yet.")),
+      progress,
+      shown.length ? shown.map((q) => questionCard(q, false, Boolean(progress))) : progress ? null : h("p", { class: "empty card" }, over.length ? "None has these words." : "None yet.")),
   ];
 }
 
@@ -387,7 +389,7 @@ const draftOf = (id) => (id ? `way-${id}` : NEW);
 
 /** The earlier versions are read again when the lines change. What was read stays until then. */
 async function readPast() {
-  const of = JSON.stringify(state.docs[RULES]?.ways ?? {});
+  const of = JSON.stringify([state.status?.archive, state.docs[RULES]?.ways ?? {}]);
   const held = state.past;
   if (held?.of === of && !(held.why && Date.now() > held.again)) return;
   const wanted = { ...held, of, again: Infinity };
@@ -919,14 +921,56 @@ function landedView() {
     : h("p", { class: "empty card" }, "Nothing has landed lately.")];
 }
 
-/** The timeline is read again when the task's document changes: state writes both. */
-async function readTimeline(key) {
-  const held = model.taskTimeline(state.docs, key, state.timeline);
-  if (held && !(held.why && Date.now() > held.again)) return;
-  const wanted = { key, place: model.folded(state.docs, key) };
-  state.timeline = wanted;
+/** So many tasks of each kind are listed in a theme. */
+const MOST_OF_THEME = 20;
+
+/** One kind of a theme's tasks, as `show` lists them, with the number of those left out. */
+const themePart = (id, name, rows, show) => (rows.length
+  ? h("div", { "data-part": id }, h("h3", null, name, " ", h("small", null, String(rows.length))),
+    show(rows.slice(0, MOST_OF_THEME)),
+    rows.length > MOST_OF_THEME ? h("p", { class: "quiet" }, h("small", null, `And ${rows.length - MOST_OF_THEME} more.`)) : null)
+  : null);
+
+const taskLink = (r) => h("a", { href: `#task/${r.key}` }, prose(r.title));
+
+const themeRow = (repo, x, span) => {
+  const count = (n, says, more) => h("span", null, figure("b", String(n)), ` ${says}`, more ? h("small", null, more) : null);
+  // No label is "none": those of the themes have their prefix here.
+  return h("li", { "data-row": x.id === null ? "none" : `theme:${x.id}` }, fold(`theme/${repo}/${x.id ?? ""}`,
+    [h("span", { class: "name" }, x.name, x.nobody ? [" ", badge("warn", "Nobody on it")] : null),
+      count(x.active.length, "in work"),
+      count(x.queue.length, "in the queue"),
+      count(x.open.length, "not started", `${x.blocked} blocked`),
+      count(x.landed.length, `landed in ${span}`, x.lately === null ? "" : `${x.lately} in 24 hours`)],
+    themePart("active", "In work", x.active, (rows) => activeList(rows, "")),
+    themePart("landed", "Landed", x.landed, (rows) => h("ul", { class: "list" }, rows.map((r) =>
+      h("li", { "data-row": r.key }, a(r.pr?.url ?? r.issue, prose(r.title)), " ", h("small", null, clock(r.since)))))),
+    themePart("queue", "In the queue", x.queue, (rows) => h("ol", { class: "list" }, rows.map((r) =>
+      h("li", { "data-row": r.key }, taskLink(r), " ", h("small", null, queued(r)))))),
+    themePart("open", "Not started", x.open, (rows) => h("ul", { class: "list" }, rows.map((r) =>
+      h("li", { "data-row": r.key }, taskLink(r), " ", h("small", null, r.area), r.stopped ? [" ", badge("warn", "blocked")] : null))))));
+};
+
+function themesView() {
+  const { hours, repos } = model.themes(state.docs, state.status, now());
+  const span = hours % 24 ? some(hours, "hour") : some(hours / 24, "day");
+  if (!repos.length) return [back(), h("p", { class: "empty card" }, "No task is known.")];
+  return [
+    back(),
+    h("ul", { class: "card list" }, repos.map((r) => h("li", { "data-row": r.repo }, h("b", null, r.repo), ": ",
+      `${r.working} in work${r.nobody === null ? "" : `, ${some(r.nobody, "theme has nobody on it", "themes have nobody on them")}`}.`))),
+    repos.some((r) => r.nobody === null) ? h("p", { class: "quiet" }, `“Nobody on it” is not shown: it needs the landings of 7 days, and this page has those of ${span} only.`) : null,
+    repos.map((r) => h("section", { "data-part": r.repo }, h("h2", null, r.repo),
+      r.themes.length
+        ? h("ol", { class: "card list themes" }, r.themes.map((x) => themeRow(r.repo, x, span)))
+        : h("p", { class: "empty card" }, "No open issue is known, and nothing has landed lately."))),
+  ];
+}
+
+/** Reads `path` into `wanted`: what it `told` or `why` it did not, and when it may be asked for `again`. */
+async function readInto(wanted, path) {
   try {
-    const answer = await fetch(`api/timeline/${encodeURIComponent(key)}`);
+    const answer = await fetch(path);
     const body = await answer.json();
     if (!answer.ok) throw new Error(body.why);
     wanted.told = body;
@@ -935,6 +979,24 @@ async function readTimeline(key) {
   }
   wanted.again = Date.now() + 5_000;
   draw();
+}
+
+/** The timeline is read again when the task's document changes: state writes both. */
+async function readTimeline(key) {
+  const held = model.taskTimeline(state.docs, key, state.timeline);
+  if (held && !(held.why && Date.now() > held.again)) return;
+  const wanted = { key, place: model.folded(state.docs, key) };
+  state.timeline = wanted;
+  await readInto(wanted, `api/timeline/${encodeURIComponent(key)}`);
+}
+
+/** The count of a task's turns is read beside its timeline, which does not wait for it. */
+async function readTurns(key) {
+  const rows = model.taskTimeline(state.docs, key, state.timeline)?.told?.rows;
+  const wanted = rows && model.recount(state.turns, key, rows, Date.now());
+  if (!wanted) return;
+  state.turns = wanted;
+  await readInto(wanted, `api/turns/${encodeURIComponent(key)}`);
 }
 
 const findingView = (f) =>
@@ -985,6 +1047,8 @@ function taskView(key) {
   const row = model.task(state.docs, key, state.status, [], now());
   const { told, why } = model.taskTimeline(state.docs, key, state.timeline) ?? {};
   const fact = (name, ...value) => h("div", null, h("dt", null, name), h("dd", null, ...value));
+  const cut = model.limited(key, state.turns);
+  const cutFact = cut ? fact("Turns ended at the time limit", h("span", { class: cut.bad ? "warn" : null }, cut.says), cut.more ? h("small", null, cut.more) : null) : null;
   return [
     back(),
     row ? [
@@ -993,11 +1057,14 @@ function taskView(key) {
         fact("Step", way(row), h("b", null, row.step), asksFor(row), row.detail ? h("small", null, row.detail) : null),
         row.since ? fact("Since", clock(row.since),
           row.usual ? h("small", { class: row.late ? "warn" : null }, row.late ? `▲ late, usually ${row.usual}` : `usually ${row.usual}`) : null) : null,
+        row.turns.length ? fact("Present turn", row.turns.map((t) => h("div", { title: clock(t.since) }, t.says, " ", h("small", null, t.who))),
+          row.turns[0].most ? h("small", null, `Limit set for the model’s run: ${row.turns[0].most}. That run begins a little after the turn.`) : null) : null,
+        cutFact,
         row.workers.length ? fact("Who", workers(row)) : null,
         row.cost ? fact("Cost", row.cost.says, row.cost.money && row.cost.tokens ? h("small", null, row.cost.tokens) : null) : null,
         row.round ? fact("Rounds of review", String(row.round)) : null,
         row.pr ? fact("Pull request", a(row.pr.url, row.pr.name)) : null),
-    ] : h("h2", null, key),
+    ] : [h("h2", null, key), cutFact ? h("dl", { class: "facts" }, cutFact) : null],
     why ? h("p", { class: "empty card" }, `The timeline cannot be shown: ${why}`) : null,
     told ? storyView(key, told, row) : null,
     !told && !why ? h("p", { class: "quiet" }, "Reading the timeline…") : null,
@@ -1025,12 +1092,31 @@ const serviceRow = (s) =>
     cell("started", { class: "nowrap", title: clock(s.started) }, model.when(s.started, now())),
     cell("version", null, s.version));
 
+const shareOf = ({ share, ended }) => (ended ? `${share} of ${ended}` : "none ended");
+
+/** Its platforms stand below the whole, where there are several. */
+const firstCell = (r, span) =>
+  cell(span === "day" ? "last 24 hours" : "7 days before", null, h("span", { class: "count" }, shareOf(r[span])),
+    r.platforms.length > 1 ? r.platforms.map((p) => h("small", null, `${p.platform}: ${shareOf(p[span])}`)) : h("small", null, r.platforms[0]?.platform));
+
+function firstTestsView() {
+  const rows = model.firstTests(state.firsts, now());
+  return [
+    h("h3", null, "First tests that failed"),
+    rows.length ? table(["Repository", "Last 24 hours", "7 days before"], rows.map((r) =>
+      h("tr", { "data-row": `first ${r.repo}` }, cell("", null, r.repo, r.undated ? h("small", null, `${r.undated} not counted, no end stated`) : null), firstCell(r, "day"), firstCell(r, "before"))), "firsts")
+      : h("p", { class: "empty card" }, state.firsts ? "No first test has ended in these eight days." : "Not read yet."),
+    h("p", { class: "quiet" }, "Of each task the first test of a change that was handed in, on each platform: how many failed, of how many that ended. Repeats, results taken over from another run, landing checks, artifact tests and runs that ended without a result are left out."),
+  ];
+}
+
 function healthView() {
   const [runs, services] = [model.runs(state.docs, state.status), model.services(state.docs, now())];
   return [
     h("section", null, h("h2", null, "Builds and tests"),
       runs.length ? table(["What", "Of", "Task", "State", "For", "Step now", "Host"], runs.map(runRow), "runs")
-        : h("p", { class: "empty card" }, "No build and no test runs or waits.")),
+        : h("p", { class: "empty card" }, "No build and no test runs or waits."),
+      firstTestsView()),
     h("section", null, h("h2", null, "Services"),
       services.length ? table(["Service", "Host", "State", "Started", "Version"], services.map(serviceRow), "services")
         : h("p", { class: "empty card" }, "No service has said that it started."),
@@ -1207,17 +1293,6 @@ function put({ put: where, to, about = "" }) {
   chat.say(where, to || null, { about, from: location.hash });
 }
 
-/** A message of a thread whole. Its document can have shortened it, and says only that something is.
- *  It is read anew then: what the page has read of the thread can have parts of the document in it. */
-async function wholeText(id, m) {
-  const doc = ownDoc(id);
-  if (!doc.cut) return m.body;
-  const read = m.id ? await ask(threads.place(id, m.id)) : null;
-  const whole = read?.messages?.find((x) => x.id === m.id)?.body;
-  if (whole === undefined) throw new Error("Unit owner did not give it.");
-  return whole;
-}
-
 /** Have the last message of a thread in the box once more. */
 async function askAgain(where, id) {
   const again = chats.waits(state.docs, ownDoc(id), now(), (m) => chat.asked(m, id), clock)?.again;
@@ -1225,7 +1300,7 @@ async function askAgain(where, id) {
   if (!again || !user) return;
   let whole;
   try {
-    whole = await wholeText(id, again);
+    whole = await threads.wholeText(ownDoc(id), again, bodies, ask);
   } catch (e) {
     if (signedIn()?.id === user) chat.fail(where, `Your message cannot be read whole, so it is not in the box: ${e.message}`);
     return;
@@ -1411,6 +1486,20 @@ function threadsView() {
 
 const ownDoc = (id) => state.docs[`doc.owner.thread.${id}`];
 
+const bodies = threads.bodies(() => state.docs, async (id) => {
+  const answer = await fetch(`api/threads/${id}`);
+  if (!answer.ok) throw new Error("The thread could not be read.");
+  return answer.json();
+}, () => drawing.soon());
+
+function loadWords(id) {
+  const doc = ownDoc(id);
+  if (!threads.missing(doc)) return null;
+  const { why } = bodies.read(doc);
+  return why ? h("p", { class: "failed" }, why, " ", h("button", { type: "button", "data-words": id }, "Try again"))
+    : h("p", { class: "quiet" }, "Reading the thread…");
+}
+
 /** The thread that is open, with what was read of it beyond its document. */
 function opened(id, goal) {
   if (state.thread?.id !== id || state.thread.goal !== goal) state.thread = { id, goal, read: null, busy: null, why: null, begun: false };
@@ -1421,6 +1510,11 @@ function opened(id, goal) {
     if (t.why && !t.read) Object.assign(t, { begun: false, why: null });
   }
   const doc = ownDoc(id);
+  const words = loadWords(id);
+  if (words) {
+    t.shown = threads.joined(t.pending ?? t.read, null);
+    return { t, doc, words, shown: t.shown };
+  }
   const has = doc && !doc.cut && (!goal || doc.messages?.some((m) => m.id === goal));
   // Its document has only the newest messages, and a long text in it can be cut.
   const from = goal ?? (doc ? threads.edge(threads.joined(null, doc), "newer") : null);
@@ -1428,23 +1522,26 @@ function opened(id, goal) {
     t.begun = true;
     readPlace(t, from);
   }
-  return { t, doc, shown: threads.joined(t.read, doc) };
+  t.shown = threads.joined(t.read, doc);
+  return { t, doc, shown: t.shown };
 }
 
 /** Read the messages around `message`, or those on one side of it. */
-async function readPlace(t, message, way = null) {
-  Object.assign(t, { busy: way ?? "all", why: null, failed: null });
+async function readPlace(t, message, way = null, before = null) {
+  // Keep the anchor visible while the document's words load. Only a successful
+  // reply commits history, so a failed first read still follows the live document.
+  Object.assign(t, { busy: way ?? "all", pending: before, why: null, failed: null });
   try {
     const got = await ask(threads.place(t.id, message, way));
-    const before = threads.joined(t.read, ownDoc(t.id));
     t.read = way ? threads.grown(before, got, message, way) : got;
     if (way && t.read[way] && t.read.messages.length === before.messages.length) {
       t.why = `The next message is too long to be shown here. The command hgl-ai thread show ${t.id} shows it.`;
     }
   } catch (e) {
     t.why = String(e.message ?? e);
-    t.failed = [message, way];
+    t.failed = [message, way, before];
   }
+  t.pending = null;
   t.busy = null;
   if (state.thread !== t) return;
   if (way === "older") drawAbove();
@@ -1453,9 +1550,9 @@ async function readPlace(t, message, way = null) {
 
 function readOn(way) {
   const t = state.thread;
-  const from = threads.edge(threads.joined(t.read, ownDoc(t.id)), way);
+  const from = t.shown && threads.edge(t.shown, way);
   if (t.busy || !from) return;
-  readPlace(t, from, way);
+  readPlace(t, from, way, t.shown);
   draw(true);
 }
 
@@ -1496,7 +1593,7 @@ const further = (t, shown, way) => {
 };
 
 function threadView({ thread: id, message: goal }) {
-  const { t, doc, shown } = opened(id, goal);
+  const { t, doc, shown, words } = opened(id, goal);
   const { open, over } = model.questions(state.docs, state.status);
   const q = [...open, ...over].find((x) => x.id === id);
   const decisions = doc?.decisions ?? [];
@@ -1508,24 +1605,27 @@ function threadView({ thread: id, message: goal }) {
       h("ul", { class: "card list" }, decisions.map((d) => h("li", { "data-row": `decision ${d.id}` }, d.message ? threadLink(id, d.message, d.line) : d.line, " ", h("small", null, clock(d.at)), decisionNotes(d))))) : null,
     h("section", { class: "cards", "data-part": "messages" }, h("h2", null, "Messages"),
       t.why ? h("p", { class: "failed", role: "alert", "data-part": "why" }, "▲ ", t.why, " ", t.failed ? h("button", { type: "button", "data-retry": "" }, "Try again") : null) : null,
+      words,
       further(t, shown, "older"),
       rows.length ? h("ol", { class: "thread", id: "messages" }, rows.map((r) => (r.card ? cardInThread(r.card) : messageView(r.message, goal))))
-        : h("p", { class: "empty card" }, noMessage(t, doc)),
+        : words ? null : h("p", { class: "empty card" }, noMessage(t, doc)),
       further(t, shown, "newer"),
       doc ? chatEnd(doc) : null),
   ];
 }
 
 const VIEWS = {
-  "#threads": threadsView,
+  "#themes": themesView, "#threads": threadsView,
   "#questions": questionsView, "#active": activeView, "#queue": queueView, "#landed": landedView, "#health": healthView, "#accounts": accountsView, "#rules": rulesView, "#ways": waysView, "#deputy": deputyView,
 };
 
 /** The view that the address names. */
 function view(hash) {
+  if (hash !== "#questions") bodies.search([], 0);
   const key = /^#task\/(.+)$/.exec(hash)?.[1];
   if (key) {
     readTimeline(decodeURIComponent(key));
+    readTurns(decodeURIComponent(key));
     return taskView(decodeURIComponent(key));
   }
   const place = threads.addressed(hash);
@@ -1580,7 +1680,7 @@ function draw(own = false, ms = glide()) {
   const warned = above.textContent === wrong.join("");
   const warn = () => { if (!warned) above.replaceChildren(...wrong.map((text) => h("p", null, text))); };
   const page = threads.addressed(location.hash) ? "#threads"
-    : ["#questions", "#threads", "#landed", "#health", "#accounts", "#rules", "#ways", "#deputy"].includes(location.hash) ? location.hash : "#";
+    : ["#themes", "#questions", "#threads", "#landed", "#health", "#accounts", "#rules", "#ways", "#deputy"].includes(location.hash) ? location.hash : "#";
   for (const link of document.querySelectorAll("nav a")) {
     if (link.getAttribute("href") === page) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
@@ -1699,6 +1799,15 @@ document.addEventListener("click", (e) => {
   }
   if (more !== undefined) goOn();
   if (way) readOn(way);
+  const { words } = button.dataset;
+  if (words) {
+    bodies.retry(ownDoc(words));
+    draw(true);
+  }
+  if (button.dataset.retrySearch !== undefined) {
+    for (const q of model.questions(state.docs, state.status).over) bodies.retry(ownDoc(q.id));
+    draw(true);
+  }
   if (retry !== undefined && state.thread.failed) {
     readPlace(state.thread, ...state.thread.failed);
     draw(true);
@@ -1749,5 +1858,9 @@ for (const [name, on] of [["compositionstart", true], ["compositionend", false]]
   document.addEventListener(name, () => { composing = on; draw(); });
 }
 window.addEventListener("hashchange", () => draw(true));
-setInterval(listen, 1000);
-connect();
+const checkStream = listen(() => new EventSource("api/live/v2"), Date.now, setTimeout,
+  () => (state.status?.beat_seconds ?? 10) * 1000, receive, (since) => {
+    state.lost ??= since;
+    drawing.soon();
+  });
+setInterval(tick, 1000);

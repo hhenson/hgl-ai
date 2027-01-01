@@ -1,7 +1,11 @@
 //! The hgl-ai front. Only the installed unit parses the words after the group.
 
+mod health;
 mod installed;
 pub mod output;
+mod worker_client;
+
+pub use worker_client::execute as execute_installed;
 
 use std::ffi::OsString;
 use std::io;
@@ -9,32 +13,10 @@ use std::path::Path;
 
 use clap::{Parser, Subcommand};
 use hgl_ai_kit::command::{EXIT_FAIL, EXIT_USAGE};
+use hgl_ai_kit::service::BUILD_COMMIT;
 use installed::Installed;
 pub use installed::Unit;
 use serde_json::{Value, json};
-
-const fn is_head(s: &str) -> bool {
-    if s.len() != 40 {
-        return false;
-    }
-    let mut bytes = s.as_bytes();
-    while let [digit, rest @ ..] = bytes {
-        if !digit.is_ascii_hexdigit() {
-            return false;
-        }
-        bytes = rest;
-    }
-    true
-}
-
-/// Deploy builds supply the full commit. Cargo tracks this input without consulting Git.
-const BUILD_COMMIT: Option<&str> = {
-    let commit = option_env!("HGL_AI_BUILD_COMMIT");
-    if let Some(sha) = commit {
-        assert!(is_head(sha), "HGL_AI_BUILD_COMMIT must be 40 hex digits");
-    }
-    commit
-};
 
 fn version(commit: Option<&str>) -> String {
     let package = env!("CARGO_PKG_VERSION");
@@ -75,9 +57,14 @@ enum Command {
         #[arg(trailing_var_arg = true, value_name = "COMMAND")]
         words: Vec<OsString>,
     },
+    /// Report the health of this program and the groups installed beside it.
+    Health,
     #[command(external_subcommand)]
     Group(Vec<OsString>),
 }
+
+/// Groups of the front itself. No unit can own one.
+const BUILT_IN: [&str; 2] = ["help", "health"];
 
 #[derive(Debug, Default)]
 pub struct Reply {
@@ -108,28 +95,54 @@ pub struct Invocation<'a> {
 }
 
 /// The executor receives the program relative to the install root, and every
-/// original argument. On Unix a successful exec never returns.
+/// original argument. On Unix a successful exec never returns. Health is local.
 pub fn dispatch(
     root: &Path,
     args: &[OsString],
     exec: impl FnOnce(Invocation<'_>) -> io::Result<i32>,
+) -> Result<Reply, clap::Error> {
+    dispatch_inner(root, args, exec, false)
+}
+
+/// Dispatch an executable invocation, including configured operator checks for health.
+pub fn dispatch_operator(
+    root: &Path,
+    args: &[OsString],
+    exec: impl FnOnce(Invocation<'_>) -> io::Result<i32>,
+) -> Result<Reply, clap::Error> {
+    dispatch_inner(root, args, exec, true)
+}
+
+fn dispatch_inner(
+    root: &Path,
+    args: &[OsString],
+    exec: impl FnOnce(Invocation<'_>) -> io::Result<i32>,
+    operator: bool,
 ) -> Result<Reply, clap::Error> {
     let cli =
         Cli::try_parse_from(std::iter::once(OsString::from("hgl-ai")).chain(args.iter().cloned()))?;
     // Clap leaves everything after an external group untouched. Only front
     // errors need to know if --json appeared there, before any child argv.
     let mut json = cli.json;
+    if matches!(cli.command, Some(Command::Health)) && !cli.help {
+        return Ok(health::report(
+            Installed::read(root),
+            BUILD_COMMIT,
+            json,
+            operator,
+        ));
+    }
     let group = match &cli.command {
         Some(Command::Group(words) | Command::Help { words }) if !cli.help => {
             json |= words
                 .iter()
                 .take_while(|arg| *arg != "--")
                 .any(|arg| arg == "--json");
-            // Bare help and help on the built-in stay here. For nested help
+            // Bare help and help on a built-in stay here. For nested help
             // the owner receives the entire request, including the help word.
             words
                 .first()
-                .filter(|word| *word != "help")
+                .filter(|word| !BUILT_IN.iter().any(|own| *word == *own))
                 .map(|word| word.to_string_lossy())
         }
         None if !cli.help => {

@@ -3,10 +3,7 @@
 //! the scripted clock's. What a run waits for at its proofs is in `prove.rs`.
 use chrono::Duration;
 use hgl_ai_kit::{Hub, clock::utc_stamp, hub::new_id};
-use hgl_ai_release::{
-    prepare::{Act, Asked, Started},
-    sync::Syncer,
-};
+use hgl_ai_release::{prepare::Act, sync::Syncer};
 use serde_json::json;
 
 #[path = "support/inputs.rs"]
@@ -37,16 +34,7 @@ async fn stopped() -> Bench {
 
 /// The operator's `again`.
 async fn again(bench: &Bench) {
-    let asked = Asked {
-        id: &new_id(),
-        repo: "hgraph",
-        run: None,
-        version: None,
-        reason: None,
-        act: Act::Again,
-    };
-    let went = bench.preparer().act(&asked).await.unwrap();
-    assert_eq!(went, Started::Yes);
+    bench.act(&new_id(), "hgraph", Act::Again).await;
 }
 
 // --- A run -------------------------------------------------------------------------------

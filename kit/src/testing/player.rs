@@ -70,6 +70,17 @@ pub struct Example {
     pub value: Value,
 }
 
+impl Example {
+    /// Reports identify examples by suffixes such as `ok/1.json`. Keep the
+    /// native path for file access and preserve literal backslashes on Unix.
+    pub(super) fn report_name(&self) -> String {
+        let name = self.file.display().to_string();
+        #[cfg(windows)]
+        let name = name.replace('\\', "/");
+        name
+    }
+}
+
 /// Every contract under the `contracts/` directories given, or that this program was built
 /// with, by id.
 pub struct Contracts {
@@ -648,7 +659,7 @@ pub struct Player {
     /// The documents and the replies that the unit's dependencies are given.
     pub fixtures: Fixtures,
     given: u64,
-    /// The seat that a fixture named in `seat`, which the unit serves: [`Player::serves`].
+    /// The key of the seat that a fixture named in `seat`.
     served: Option<String>,
 }
 
@@ -680,10 +691,14 @@ impl Player {
     /// given to the inbox that reads them by a wildcard too, and the unit's own ending of
     /// one is a finding there.
     pub fn serves_the_seat_named(&mut self) {
-        self.served = (self.seat != PLAYED_SEAT).then(|| self.seat.clone());
+        self.served = if self.seat == PLAYED_SEAT {
+            None
+        } else {
+            seat_of(&self.seat).and_then(|seat| seat.key()).ok()
+        };
     }
 
-    /// The seat that a fixture named, which the unit serves.
+    /// The canonical key of the seat that a fixture named, which the unit serves.
     pub fn served(&self) -> Option<&str> {
         self.served.as_deref()
     }
@@ -978,7 +993,7 @@ impl Player {
                         Keying::Of(key) => key(&ex.value),
                     };
                     let name = named(&key);
-                    let from = ex.file.display().to_string();
+                    let from = ex.report_name();
                     if let Err(e) = check_name("doc", &name) {
                         findings.push(format!("{from}: {name} is not a document name: {e}"));
                         continue;
@@ -1130,6 +1145,15 @@ impl Player {
     /// Ask `unit` a request in the operator's name: `req.<unit>.<name>` with `body`, from
     /// the operator's identity.
     pub fn ask(&mut self, unit: &str, name: &str, body: Value) -> Result<String, String> {
+        self.ask_at(unit, name, body).map(|(id, _)| id)
+    }
+
+    pub(super) fn ask_at(
+        &mut self,
+        unit: &str,
+        name: &str,
+        body: Value,
+    ) -> Result<(String, Place), String> {
         let example = json!({
             "env": {
                 "id": "", "kind": format!("req.{unit}.{name}"), "v": 1,
@@ -1137,7 +1161,7 @@ impl Player {
             },
             "body": body,
         });
-        self.give(&example, false).map(|(id, _)| id)
+        self.give(&example, false)
     }
 
     /// The last reply to the request `id`, if one was sent.
@@ -1295,6 +1319,23 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn example_reports_use_the_same_separator_on_every_host() {
+        let example = Example {
+            file: Path::new("a.v1.examples").join("ok").join("1.json"),
+            value: Value::Null,
+        };
+        assert_eq!(example.report_name(), "a.v1.examples/ok/1.json");
+        #[cfg(unix)]
+        {
+            let literal = Example {
+                file: PathBuf::from(r"ok/a\b.json"),
+                value: Value::Null,
+            };
+            assert_eq!(literal.report_name(), r"ok/a\b.json");
+        }
+    }
 
     /// The program carries every schema of the tree that built it, word for word, and judges
     /// each example as the tree's own files do, with no file of this host (hgl-ai#4083).

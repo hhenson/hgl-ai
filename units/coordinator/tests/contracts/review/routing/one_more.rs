@@ -7,7 +7,7 @@ use hgl_ai_kit::State;
 
 const WHY: &str = "the builder is back";
 
-fn again(id: &str, escalation: &str) -> Message {
+pub(in crate::review::routing) fn again(id: &str, escalation: &str) -> Message {
     let e = json!({
         "env":{"id":id,"kind":"req.coordinator.again","v":1,"time":"20261223T170000Z",
             "sender":"bridge.host-a","about":{"repo":"demo","issue":12},
@@ -185,6 +185,13 @@ async fn each_escalation_of_a_reviewer_repeats_its_request_once() {
         let why = refused(&service(), &ctx, &again("ask-2", &said.env.id)).await;
         assert!(why.contains("the owner decides"), "{why}");
         assert_eq!(asks(&p).len(), 2);
+        p.clock.advance(chrono::Duration::days(1));
+        let tick = follow_up_tick(&p, "owner-reminder");
+        play(&ctx, &tick).await;
+        let reminders = reminders(&p);
+        assert_eq!(reminders.len(), 1, "{how}");
+        assert!(reason(&reminders[0]).contains("the owner decides"));
+        assert_eq!(all(&p, "note.escalate").len(), 1, "{how}");
         assert!(answering.findings().is_empty());
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
@@ -245,8 +252,17 @@ async fn a_second_stall_at_the_same_head_is_the_owners_and_a_push_the_controller
 /// It speaks while its turn runs, so only the turn's end gives the head.
 #[tokio::test]
 async fn a_blocked_worker_is_judged_at_the_head_where_its_turn_ends() {
-    for end in ["same", "new", "lost", "task over"] {
+    for end in [
+        "same",
+        "ready",
+        "new",
+        "lost",
+        "both lost",
+        "remade",
+        "task over",
+    ] {
         let (p, _, ctx) = coding().await;
+        upgrade(&p, 60);
         let play = async |m: &Message| {
             assert_eq!(played(false).handle(&ctx, m).await, Handled::Done);
         };
@@ -267,6 +283,12 @@ async fn a_blocked_worker_is_judged_at_the_head_where_its_turn_ends() {
             play(&spoke).await;
             assert_eq!(told(&p).len(), 1, "{end}");
         }
+        if end == "ready" {
+            let mut m = ready(0, HEAD, None);
+            inject(&p, &mut m);
+            play(&m).await;
+            assert_eq!(told(&p).len(), 1);
+        }
         revise(&p, "bridge.host-a", IMPL, |d| {
             d.as_object_mut().unwrap().remove("turn");
         })
@@ -278,6 +300,13 @@ async fn a_blocked_worker_is_judged_at_the_head_where_its_turn_ends() {
                 continue;
             }
             "lost" => turn(&p, "started", "turn-3", |_| ()),
+            // The start of the later turn is lost too, here or with its EVT.
+            "both lost" => turn(&p, "ended", "turn-3", |_| ()),
+            "remade" => {
+                crate::review::routing::landing::restored::remake(&p);
+                upgrade(&p, 20);
+                turn(&p, "ended", "turn-3", |_| ())
+            }
             _ => turn(&p, "ended", "turn-2-end", |m| {
                 m.body["id"] = id.clone();
                 m.body["end_head"] = json!(if end == "new" { NEXT } else { HEAD });
@@ -286,9 +315,19 @@ async fn a_blocked_worker_is_judged_at_the_head_where_its_turn_ends() {
         for _ in 0..2 {
             play(&next).await;
         }
-        let said = told(&p);
+        let mut said = told(&p);
+        if end == "remade" {
+            // What was said before has gone with its EVT.
+            assert!(next.place.seq < spoke.place.seq);
+            said.insert(0, spoke.clone());
+        }
         assert_eq!(said.len(), 2, "{end}");
         assert_eq!(said[1].body["trigger"], spoke.place.seq);
+        if matches!(end, "same" | "ready") {
+            p.clock.advance(chrono::Duration::days(1));
+            play(&follow_up_tick(&p, end)).await;
+            assert_eq!(reminders(&p).len(), usize::from(end == "same"), "{end}");
+        }
         let notes = all(&p, "note.escalate");
         if end != "new" {
             is_the_owners(&said[1]);
@@ -635,6 +674,74 @@ async fn an_operators_step_does_not_count_and_is_not_refused() {
 }
 
 #[tokio::test]
+async fn a_later_turn_ending_during_the_rest_check_refuses_again() {
+    let (p, _, ctx) = coding().await;
+    let stop = idle(&p, "stop-1", |_| ());
+    play(&ctx, &stop).await;
+    let again = again("ask-1", &last(&p));
+    let mut operator = request("ov-1", 12, assign());
+    operator.body["item"]["repo"] = json!("demo");
+    set_aside(take(&ctx, &operator).await);
+    let note = assigns(&p).pop().unwrap();
+    over(&p, &note).await;
+
+    // Only the bridge document sees the later turn during the request.
+    let later = json!({"id":"20261220T110000Z-host-a-turn-2",
+        "binding":1,"notes":[{"id":note.env.id,"kind":"assign"}]});
+    revise(&p, "bridge.host-a", IMPL, |d| {
+        d["turns"] = json!([{"body":stop.body}]);
+        d["turn"] = later.clone();
+    })
+    .await;
+
+    // The note read falls between the two worker reads in at_rest.
+    let gate = p.hub.gate(&format!("get:doc.bridge.note.{}", note.env.id));
+    let finish = async {
+        gate.reached().await;
+        revise(&p, "bridge.host-a", IMPL, |d| {
+            d.as_object_mut().unwrap().remove("turn");
+            d["turns"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"body":later}));
+        })
+        .await;
+        gate.open();
+        std::future::pending::<()>().await;
+    };
+    let dispatch = service();
+    let why = tokio::select! {
+        why = refused(&dispatch, &ctx, &again) => why,
+        () = finish => unreachable!(),
+    };
+    assert!(
+        why.contains("a later turn of its worker has started"),
+        "{why}"
+    );
+    assert_eq!(assigns(&p).len(), 1);
+    assert!(
+        !decisions(&p, "assign").iter().any(|d| {
+            d.body["state"] == "applied" && d.body["asked"]["request"] == again.env.id
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_round_end_alone_in_the_worker_document_leaves_again_eligible() {
+    let (p, _, ctx) = coding().await;
+    let stop = idle(&p, "stop-1", |_| ());
+    play(&ctx, &stop).await;
+    revise(&p, "bridge.host-a", IMPL, |d| {
+        d["turns"] = json!([{"body":stop.body},{"body":{
+            "id":"20261220T110000Z-host-a-alone","binding":1,"can_write":false,"notes":[]
+        }}]);
+    })
+    .await;
+    given(&ctx, &again("ask-1", &last(&p))).await;
+    assert_eq!(assigns(&p).len(), 1);
+}
+
+#[tokio::test]
 async fn what_the_controller_cannot_answer_is_refused_with_the_reason() {
     let (p, _, ctx) = coding().await;
     play(&ctx, &idle(&p, "stop-1", |_| ())).await;
@@ -828,3 +935,63 @@ async fn a_cut_turn_whose_worker_went_on_sends_nothing() {
 }
 
 crate::integration_items!("tests_contracts_review_routing_one_more.rs");
+
+#[tokio::test]
+async fn an_assignment_held_across_the_reminder_answers_the_stop() {
+    for controller in [true, false] {
+        let (p, _, ctx) = coding().await;
+        play(&ctx, &idle(&p, "stop", |_| ())).await;
+        assert_eq!(told(&p).len(), 1);
+        p.clock.advance(chrono::Duration::hours(1));
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["dispatch_hold"]["holds"] = json!([{"id":1,"covers":{"kind":"fleet"},
+                "reason":"night","by":"operator","at":"20261218T120000Z"}]);
+        })
+        .await;
+        if controller {
+            given(&ctx, &again("ask-1", &last(&p))).await;
+        } else {
+            let mut ask = request("ov-1", 12, assign());
+            ask.body["item"]["repo"] = json!("demo");
+            set_aside(take(&ctx, &ask).await);
+        }
+        let note = assigns(&p).pop().unwrap();
+        let assignment = decisions(&p, "assign").pop().unwrap();
+        assert_eq!(assignment.body["note"]["id"], note.env.id);
+        p.clock.advance(chrono::Duration::hours(23));
+        play(&ctx, &follow_up_tick(&p, "held")).await;
+        assert!(reminders(&p).is_empty());
+
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["dispatch_hold"]["holds"] = json!([]);
+        })
+        .await;
+        let admit = |m: &mut Message| {
+            m.body["id"] = json!("20261220T100000Z-host-a-resumed");
+            m.body["notes"][0]["id"] = json!(note.env.id);
+            m.body["notes"][0]["seq"] = json!(note.place.seq);
+            if m.body["phase"] == "started" {
+                m.body["note"]["seq"] = json!(note.place.seq);
+            } else {
+                m.body["trigger"][0]["seq"] = json!(note.place.seq);
+            }
+        };
+        play(&ctx, &turn(&p, "started", "resume-start", admit)).await;
+        let mut build = event(
+            "builder/evt.builder.progress.v1.examples/ok/build-starts",
+            0,
+        );
+        let about = build.env.about.as_mut().unwrap();
+        about.repo = Some("demo".into());
+        about.issue = Some(12);
+        about.head = Some(HEAD.into());
+        build.body["task"] = json!({"repo":"demo","issue":12});
+        inject(&p, &mut build);
+        play(&ctx, &turn(&p, "ended", "resume-end", admit)).await;
+        assert!(
+            decisions(&p, "escalate")
+                .iter()
+                .all(|m| m.place.seq < assignment.place.seq)
+        );
+    }
+}

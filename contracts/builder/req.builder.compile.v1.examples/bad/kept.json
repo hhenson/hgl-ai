@@ -1,0 +1,34 @@
+{
+  "env": {
+    "id": "compile-train-14",
+    "kind": "req.builder.compile",
+    "v": 1,
+    "time": "20261231T120000Z",
+    "sender": "lander",
+    "about": {
+      "repo": "demo",
+      "issue": 13,
+      "pr": 14,
+      "head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    },
+    "until": "20261231T120500Z",
+    "reply": "_INBOX.lander.compile14"
+  },
+  "body": {
+    "id": "20261231-120000-ab7606",
+    "repo": "demo",
+    "issue": 14,
+    "head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "tree": "ffffffffffffffffffffffffffffffffffffffff",
+    "unit": "repository",
+    "platform": "linux",
+    "arch": "x86_64",
+    "recipe_rev": 41,
+    "purpose": "gate",
+    "group_proof": "compile",
+    "rules_rev": 31,
+    "compile_only": {},
+    "classifier": "6666666666666666666666666666666666666666666666666666666666666666"
+  }
+}

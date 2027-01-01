@@ -207,9 +207,10 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
                 format!("Every check held at {looked}{how}")
             };
             let what = format!(
-                "{lead}, and the run is ready to publish. This version does not tag or publish yet \
-                 (hgl-ai#4355 to hgl-ai#4356); release by hand (hgl-ai#4340) and then end the run \
-                 with the command."
+                "{lead}, and the run is ready to publish: the service makes the tag next. If the \
+                 run stays here, the service is down. The owner's own release command (hgl-ai#4340) \
+                 does it then, and the service goes on from the tag; or end the run with the \
+                 command."
             );
             let alert = Alert::Other {
                 cause: "not_served".into(),

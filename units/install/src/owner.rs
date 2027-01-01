@@ -30,6 +30,7 @@ mod console;
 mod pairs;
 mod release;
 mod sudo;
+mod window;
 
 /// Set by a signal to stop. A run then ends at its next step, and still
 /// deletes its temporary administrator and starts what it stopped.
@@ -179,11 +180,17 @@ impl Default for Forges {
 #[serde(deny_unknown_fields)]
 struct Snapshot {
     /// Root's own directory, better on another disk. Made if missing.
+    #[serde(default = "snapshots")]
     dir: PathBuf,
+    /// An earlier after-snapshot generation accepted on runs without a hub upgrade.
+    accept: Option<String>,
 }
 impl Default for Snapshot {
     fn default() -> Self {
-        Self { dir: snapshots() }
+        Self {
+            dir: snapshots(),
+            accept: None,
+        }
     }
 }
 
@@ -195,6 +202,10 @@ struct Receiver {
     #[serde(default = "forge_service")]
     service: String,
     repositories: Vec<String>,
+    /// Those of them where v2 can land too. This command never gives v3's lander the right to
+    /// push there: `install window` does.
+    #[serde(default)]
+    shared: Vec<String>,
     /// The v3 lander's own user on the forge.
     lander: String,
     /// Only where the forge's settings do not say it.
@@ -456,6 +467,17 @@ impl Plan {
             !plan.receiver.repositories.is_empty(),
             "receiver.repositories is empty"
         );
+        let sha256 = &plan.receiver.sha256;
+        ensure!(
+            sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            "receiver.sha256 is no SHA-256"
+        );
+        for repo in &plan.receiver.shared {
+            ensure!(
+                plan.receiver.repositories.contains(repo),
+                "receiver.shared names {repo}, and receiver.repositories does not"
+            );
+        }
         wait(&plan.health_wait)?;
         wait(&plan.step_wait)?;
         plan.limits.validate()?;
@@ -952,6 +974,7 @@ impl Owner<'_> {
                 credential: None,
                 undo: false,
                 limits: plan.limits,
+                git_home: Some(crate::forge::git_home(ini, &running.work)?),
             },
             user: running.user,
             pid: RefCell::new(running.pid),
@@ -1519,6 +1542,10 @@ impl Owner<'_> {
 
         let mut made = Made::default();
         let (_lock, work, this) = self.begin(&mut made)?;
+        let withheld = match undo {
+            true => Vec::new(),
+            false => self.withheld(&plan.receiver)?,
+        };
         let trial = self.program(&work, "hgl-ai-receiver", &receiver)?;
 
         let home = self.home(account)?;
@@ -1554,6 +1581,7 @@ impl Owner<'_> {
             all.extend(words);
             let login = Login {
                 api: plan.word("forge", &["api_base"])?.into(),
+                owner: plan.word("forge", &["owner"])?.into(),
                 user: plan.forge.worker.clone(),
                 token,
             };
@@ -1612,8 +1640,22 @@ impl Owner<'_> {
         self.protected(&dir.join("x"))?;
         // Each snapshot stops the hub, which a running service would lose.
         // So one from before a reload is enough where this run does not change the hub.
+        let mut accepted = None;
+        if !upgrade && let Some(generation) = &plan.snapshot.accept {
+            ensure!(
+                generation.len() >= 12 && generation.bytes().all(|b| b.is_ascii_hexdigit()),
+                "snapshot.accept must contain at least 12 hexadecimal digits"
+            );
+            let path = snapshot(dir, "after", generation);
+            ensure!(
+                self.taken(&path),
+                "snapshot.accept names {}, which is not there",
+                path.display()
+            );
+            accepted = Some(path);
+        }
         let after = |generation: &String| self.taken(&snapshot(dir, "after", generation));
-        let copied = !upgrade && generations.iter().any(after);
+        let copied = !upgrade && (accepted.is_some() || generations.iter().any(after));
         if !copied {
             self.install(v3(), &["hub", "free"], String::new(), limit)?;
         }
@@ -1683,7 +1725,9 @@ impl Owner<'_> {
                 report!("v3 hub:");
                 self.install(v3(), &["apply"], hub_text.clone(), limit)?;
             }
-            if copied {
+            if let Some(path) = &accepted {
+                report!("accepted snapshot {}", path.display());
+            } else if copied {
                 report!("the snapshot from after the hub's upgrade is already there");
             } else {
                 let ([now, _], _) = profile()?;
@@ -1839,7 +1883,15 @@ impl Owner<'_> {
             request.program = installed.clone();
             report!("forge:");
             self.install(git(), &["receiver"], ask(&request)?, limit)?;
-            access(&forge.access, Step::Allow)?;
+            let mut given = forge.access.clone();
+            given.lander.repositories.retain(|r| !withheld.contains(r));
+            access(&given, Step::Allow)?;
+            for repo in &withheld {
+                report!(
+                    "  {repo} is shared with v2, so this command changes nothing of who may \
+                     push there. install window FILE --to v3 gives v3 the right"
+                );
+            }
             // Before the v3 lander starts, which may move main itself.
             still()?;
 
@@ -2020,7 +2072,7 @@ mod tests {
     const KEY: &str = "the receiver's private key";
 
     /// The host's commands, played. `refuse` names one that fails.
-    struct Host {
+    pub(super) struct Host {
         dir: OwnedDir,
         ran: RefCell<Vec<(String, String)>>,
         /// The seconds that each command of the installer may take.
@@ -2253,6 +2305,44 @@ mod tests {
         }
     }
 
+    /// hgl-ai#2674: another run of this command is no way round the landing window.
+    #[test]
+    fn a_second_run_gives_v3_no_right_in_the_window_of_v2() {
+        let host = Host::new();
+        let allowed = || {
+            host.run().unwrap();
+            let ran = host.ran.borrow();
+            let mut asked = ran.iter().filter(|(words, _)| words == "access");
+            asked
+                .find_map(|(_, input)| {
+                    let r: access::Request = serde_json::from_str(input).unwrap();
+                    (r.step == Step::Allow).then_some(r.lander.repositories)
+                })
+                .unwrap()
+        };
+        let repos = allowed();
+        assert_eq!(repos.len(), 1);
+        // Shared from the start, also without a record.
+        let share = |on: bool| {
+            host.plan(|plan| {
+                let receiver = plan["receiver"].as_table_mut().unwrap();
+                let shared = if on { repos.clone() } else { vec![] };
+                receiver.insert("shared".into(), shared.into());
+            });
+        };
+        share(true);
+        assert!(allowed().is_empty());
+        share(false);
+        let mut record = crate::window::Record::new(&repos[0]);
+        record.intent = Some(crate::window::Holder::V2);
+        let file = host.file(&format!("base{STATE}/{}", window::record_name(&repos[0])));
+        fs::write(&file, serde_json::to_string(&record).unwrap()).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(allowed().is_empty());
+        fs::remove_file(&file).unwrap();
+        assert_eq!(allowed(), repos);
+    }
+
     /// hgl-ai#4411: a child that another thread starts holds a copy of each descriptor of
     /// this process until it runs its program.
     #[test]
@@ -2270,7 +2360,7 @@ mod tests {
     }
 
     impl Host {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let dir = OwnedDir::new("owner").unwrap();
             let at = |p: &str| dir.path().join(p);
             fs::create_dir_all(at("base/etc/f")).unwrap();
@@ -2428,12 +2518,12 @@ mod tests {
             fs::write(self.file("base/etc/f/app.ini"), ini).unwrap();
         }
 
-        fn file(&self, name: &str) -> PathBuf {
+        pub(super) fn file(&self, name: &str) -> PathBuf {
             self.dir.path().join(name)
         }
 
         /// Write the owner's file, with one change.
-        fn plan(&self, change: impl Fn(&mut toml::Table)) {
+        pub(super) fn plan(&self, change: impl Fn(&mut toml::Table)) {
             let program = |name: &str| {
                 let path = self.file(name);
                 let sha256 = digest(&fs::read(&path).unwrap());
@@ -2590,6 +2680,54 @@ mod tests {
         let ran = host.run().unwrap();
         assert_eq!(copies(&ran), 0);
         assert!(!ran.iter().any(|c| c == "hub free"));
+    }
+
+    #[test]
+    fn snapshot_accept_uses_the_default_directory_when_dir_is_omitted() {
+        let snapshot: Snapshot = toml::from_str("accept = 'dddddddddddd'").unwrap();
+        assert_eq!(snapshot.dir, snapshots());
+        assert_eq!(snapshot.accept.as_deref(), Some("dddddddddddd"));
+    }
+
+    #[test]
+    fn an_explicit_snapshot_is_checked_only_without_a_hub_upgrade() {
+        let host = Host::new();
+        host.reloaded.set(true);
+        let accept = |generation: &str| {
+            host.plan(|t| {
+                t["snapshot"]
+                    .as_table_mut()
+                    .unwrap()
+                    .insert("accept".into(), generation.to_owned().into());
+            });
+        };
+
+        // An upgrade ignores the field and takes its own snapshots.
+        accept("malformed");
+        let ran = host.run().unwrap();
+        assert!(ran.iter().any(|step| step == "apply"));
+        assert_eq!(ran.iter().filter(|step| *step == "copy store").count(), 2);
+        let current = host.file("base/backup/v3/after-bbbbbbbbbbbb");
+        assert!(current.join("manifest.json").is_file());
+
+        for malformed in ["abcdef12345", "abcdef12345g"] {
+            accept(malformed);
+            let why = host.run().unwrap_err();
+            assert!(why.contains("at least 12 hexadecimal digits"), "{why}");
+        }
+        accept("eeeeeeeeeeee");
+        let why = host.run().unwrap_err();
+        assert!(why.contains("/backup/v3/after-eeeeeeeeeeee"), "{why}");
+
+        // Only the earlier snapshot is available after further reloads.
+        let earlier = host.file("base/backup/v3/after-dddddddddddd");
+        fs::rename(current, &earlier).unwrap();
+        accept("dddddddddddd");
+        let ran = host.run().unwrap();
+        assert!(
+            !ran.iter()
+                .any(|step| step == "copy store" || step == "hub free")
+        );
     }
 
     #[test]
@@ -3264,12 +3402,19 @@ mod tests {
         );
         host.ini("loopback");
         type Change = fn(&mut toml::Table);
-        let bad: [(&str, Change); 13] = [
+        let bad: [(&str, Change); 15] = [
             ("not the reviewed file", |t| {
                 t["landing"]["sha256"] = "0".into();
             }),
-            ("receiver program", |t| {
+            ("receiver program is not the reviewed file", |t| {
+                t["receiver"]["sha256"] = "0".repeat(64).into();
+            }),
+            ("receiver.sha256 is no SHA-256", |t| {
                 t["receiver"]["sha256"] = "0".into();
+            }),
+            // A cut after 12 bytes would be inside a character.
+            ("receiver.sha256 is no SHA-256", |t| {
+                t["receiver"]["sha256"] = "0é".repeat(22).into();
             }),
             ("snapshot.dir", |t| {
                 t["snapshot"]["dir"] = "none".into();

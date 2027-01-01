@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::schedule::{Schedule, Secs};
 use crate::wire::{
-    Created, Hb, ScheduleSource, ScheduleSpec, TICK_KIND, TickEvent, TimerName, TriggerRequest,
-    normalize_instance, secs_to_stamp, tick_event_id,
+    Attribution, Created, Hb, ScheduleSource, ScheduleSpec, TICK_KIND, TickEvent, TimerName,
+    TriggerRequest, normalize_instance, secs_to_stamp, tick_event_id,
 };
 
 /// Upper bound on slots counted in a single catch-up step.
@@ -38,6 +38,8 @@ pub struct PendingTick {
     pub not_after: Secs,
     #[serde(default)]
     pub manual: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<Attribution>,
 }
 
 impl PendingTick {
@@ -49,6 +51,7 @@ impl PendingTick {
             due: secs_to_stamp(self.due),
             not_after: secs_to_stamp(self.not_after),
             manual: self.manual,
+            operator: self.operator.clone(),
         }
     }
 
@@ -219,7 +222,7 @@ pub fn step_due(st: &mut ScheduleState, created: Created, now: Secs) -> DueOutco
             let due = *at;
             st.next = None;
             if now - due <= st.spec.grace {
-                let tick = allocate_tick(st, created, due, now, false);
+                let tick = allocate_tick(st, created, now, TickSource::Scheduled(due));
                 DueOutcome::TickAllocated { tick, missed: 0 }
             } else {
                 st.misses = st.misses.saturating_add(1);
@@ -234,7 +237,7 @@ pub fn step_due(st: &mut ScheduleState, created: Created, now: Secs) -> DueOutco
             if now - newest <= st.spec.grace {
                 let missed = count - 1;
                 st.misses = st.misses.saturating_add(missed);
-                let tick = allocate_tick(st, created, newest, now, false);
+                let tick = allocate_tick(st, created, now, TickSource::Scheduled(newest));
                 DueOutcome::TickAllocated { tick, missed }
             } else {
                 st.misses = st.misses.saturating_add(count);
@@ -281,16 +284,26 @@ pub(crate) fn step_accepted_trigger(
         return None;
     }
     st.last_trigger_id = Some(req.id.clone());
-    Some(allocate_tick(st, created, now, now, true))
+    Some(allocate_tick(st, created, now, TickSource::Trigger))
 }
 
-fn allocate_tick(
+pub(crate) enum TickSource {
+    Scheduled(Secs),
+    Trigger,
+    Operator(Attribution),
+}
+
+pub(crate) fn allocate_tick(
     st: &mut ScheduleState,
     created: Created,
-    due: Secs,
     fired_at: Secs,
-    manual: bool,
+    source: TickSource,
 ) -> PendingTick {
+    let (due, manual, operator) = match source {
+        TickSource::Scheduled(due) => (due, false, None),
+        TickSource::Trigger => (fired_at, true, None),
+        TickSource::Operator(audit) => (fired_at, true, Some(audit)),
+    };
     st.seq = st.seq.saturating_add(1);
     st.last_ran = Some(fired_at);
     if manual {
@@ -305,6 +318,7 @@ fn allocate_tick(
         fired_at,
         not_after: fired_at.saturating_add(st.spec.not_after),
         manual,
+        operator,
     };
     st.pending_tick = Some(tick.clone());
     tick

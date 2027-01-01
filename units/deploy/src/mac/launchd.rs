@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const LAUNCHCTL: &str = "/bin/launchctl";
+pub(super) const LAUNCHCTL: &str = "/bin/launchctl";
 /// How long one verb takes at most, where install gives no `manager_seconds`.
 const MANAGER_SECONDS: u64 = 540;
 /// A process that lives so long after its start did not fail at it.
@@ -21,7 +21,23 @@ const STEADY: Duration = Duration::from_secs(2);
 /// launchd starts a process within this time. An abandon waits as long for the end of one.
 const SPAWN: Duration = Duration::from_secs(30);
 /// For launchd to answer a question, or to take a request whose end nobody waits for.
-const REQUEST: Duration = Duration::from_secs(30);
+pub(super) const REQUEST: Duration = Duration::from_secs(30);
+
+/// Only an explicit missing service or domain proves absence.
+pub(super) fn loaded(out: &Output, target: &str) -> Result<bool> {
+    match out.code {
+        Some(0) => Ok(true),
+        Some(3 | 113 | 125) => Ok(false),
+        _ => bail!("cannot inspect {target}"),
+    }
+}
+
+pub(super) fn wait_until_gone(sys: &dyn System, loaded: impl Fn() -> Result<bool>) -> Result<()> {
+    while loaded()? {
+        sys.pause();
+    }
+    Ok(())
+}
 
 pub(super) struct Pair<'a> {
     place: &'a Place,
@@ -85,16 +101,20 @@ impl<'a> Pair<'a> {
         let uid: u32 = uid.parse().context("bad service UID")?;
         ensure!(uid != 0, "a service must not run as root");
         ensure!(user_id(sys, &role)? == uid, "{role} is not UID {uid}");
-        let groups = sys.run("/usr/bin/id", &["-Gn", &role], REQUEST)?;
-        let mut names = groups.stdout.split_whitespace().peekable();
-        ensure!(
-            groups.ok() && names.peek().is_some(),
-            "cannot verify the groups of {role}"
-        );
-        ensure!(
-            !names.any(|name| matches!(name, "admin" | "wheel")),
-            "{role} is an admin"
-        );
+        if sys.domain() == "system" {
+            let groups = sys.run("/usr/bin/id", &["-Gn", &role], REQUEST)?;
+            let mut names = groups.stdout.split_whitespace().peekable();
+            ensure!(
+                groups.ok() && names.peek().is_some(),
+                "cannot verify the groups of {role}"
+            );
+            ensure!(
+                !names.any(|name| matches!(name, "admin" | "wheel")),
+                "{role} is an admin"
+            );
+        } else {
+            ensure!(uid == place.owner, "wrong login for the test pair");
+        }
         place.trusted(&place.boot, true)?;
         let (seconds, limit) = limit(place, state)?;
         let pair = Self {
@@ -120,7 +140,7 @@ impl<'a> Pair<'a> {
         &self.labels[at(slot)]
     }
     fn target(&self, slot: Slot) -> String {
-        format!("system/{}", self.label(slot))
+        format!("{}/{}", self.sys.domain(), self.label(slot))
     }
 
     fn left(&self) -> Duration {
@@ -156,9 +176,11 @@ impl<'a> Pair<'a> {
         ensure!(out.ok(), "cannot read {path}");
         let plist: Value = serde_json::from_str(&out.stdout)?;
         let binary = binary.to_str().context("invalid path")?;
+        // A user domain runs its own agents and has no UserName override.
+        let user = (self.sys.domain() == "system").then_some(self.role.as_str());
         let wrong = [
             (plist["Label"] != self.label(slot), "Label"),
-            (plist["UserName"] != self.role.as_str(), "UserName"),
+            (plist["UserName"] != json!(user), "UserName"),
             (!plist["GroupName"].is_null(), "GroupName"),
             (plist["ProgramArguments"][0] != binary, "ProgramArguments"),
             (
@@ -188,11 +210,8 @@ impl<'a> Pair<'a> {
     fn look(&self, slot: Slot) -> Result<Option<Job>> {
         let label = self.label(slot);
         let out = self.run(LAUNCHCTL, &["print", &self.target(slot)], Duration::MAX)?;
-        match out.code {
-            Some(0) => {}
-            // No such service or domain. Any other failure proves nothing.
-            Some(3 | 113 | 125) => return Ok(None),
-            _ => bail!("cannot inspect {label}"),
+        if !loaded(&out, label)? {
+            return Ok(None);
         }
         let mut depth = 0;
         let mut fields = std::collections::BTreeMap::new();
@@ -210,7 +229,8 @@ impl<'a> Pair<'a> {
         let path = fields.get("path").map(Path::new);
         let ours = path.is_some_and(|p| p == self.boot || p == self.plists[at(slot)]);
         ensure!(
-            ours && fields.get("username") == Some(&self.role.as_str()),
+            ours && (fields.get("username") == Some(&self.role.as_str())
+                || (self.sys.domain() != "system" && !fields.contains_key("username"))),
             "{label} is loaded from another definition or for another account"
         );
         // It can have the meaning behind it: `78: EX_CONFIG`.
@@ -235,7 +255,7 @@ impl<'a> Pair<'a> {
     /// The slot runs alone, it is what launchd starts at boot, and the other one is idle.
     pub(super) fn settled(&self, slot: Slot) -> Result<()> {
         let (label, other) = (self.label(slot), self.label(slot.other()));
-        let out = self.run(LAUNCHCTL, &["print-disabled", "system"], REQUEST)?;
+        let out = self.run(LAUNCHCTL, &["print-disabled", self.sys.domain()], REQUEST)?;
         ensure!(out.ok(), "cannot read which services are disabled");
         for label in &self.labels {
             let name = format!("\"{label}\"");
@@ -303,7 +323,7 @@ impl<'a> Pair<'a> {
         let fresh = match self.look(slot)? {
             None => {
                 let plist = self.plists[at(slot)].to_str().context("invalid path")?;
-                let out = self.change(&["bootstrap", "system", plist], Duration::MAX)?;
+                let out = self.change(&["bootstrap", self.sys.domain(), plist], Duration::MAX)?;
                 // The reply can be lost after launchd has loaded the service.
                 ensure!(
                     out.ok() || self.look(slot)?.is_some(),
@@ -436,11 +456,8 @@ impl<'a> Pair<'a> {
         Ok(())
     }
 
-    fn gone(&self, slot: Slot) -> Result<()> {
-        while self.look(slot)?.is_some() {
-            self.sys.pause();
-        }
-        Ok(())
+    pub(super) fn gone(&self, slot: Slot) -> Result<()> {
+        wait_until_gone(self.sys, || Ok(self.look(slot)?.is_some()))
     }
 
     /// Whether the slot's process runs the version taken back. `rejected` tells by its PID, or

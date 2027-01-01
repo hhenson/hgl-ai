@@ -41,6 +41,13 @@ repo = "hgraph"
 cut = "main"
 rehearsal = "branch"
 pypi = ["hgraph", "hgraph-analytics", "hgraph-kafka", "hgraph-persistence", "hgraph-web"]
+# What each of them has to have there.
+pypi_files = [
+  "*-{version}.tar.gz",
+  "*-{version}-*manylinux*_x86_64.whl",
+  "*-{version}-*macosx*_arm64.whl",
+  "*-{version}-*win_amd64.whl",
+]
 prepare = { every_days = 7 }
 proof = [
   { platform = "macos-arm64" },
@@ -85,12 +92,17 @@ assets = ["hgl-{version}-{target}.tar.gz", "hgl-debug-{version}-{target}.tar.gz"
 targets = ["macos-arm64", "linux-x86_64"]
 checksums = "sha256"
 
+# Both formulae are one pull request, so these two say the same of it. It is merged only at a head
+# where each of `checks` has passed.
 [[release.target]]
 name = "tap-hgl"
 kind = "homebrew-tap"
 repo = "homebrew-hgraph"
 formula = "hgl"
 flow = "workflow-pr"
+bottles = ["arm64_tahoe"]
+branch = "codex/hgl-{version}"
+checks = ["linux-formula"]
 merge = true
 
 [[release.target]]
@@ -99,6 +111,8 @@ kind = "homebrew-tap"
 repo = "homebrew-hgraph"
 formula = "hgl-debug"
 flow = "workflow-pr"
+branch = "codex/hgl-{version}"
+checks = ["linux-formula"]
 merge = true
 
 # --- hgl_jetbrains_plugin -------------------------------------------------------------
@@ -131,6 +145,8 @@ kind = "github-release"
 assets = ["hgl-jetbrains-plugin-{version}.zip"]
 checksums = "sha256"
 
+# Without `plugin`, the number that the Marketplace gave the plugin, no release of it gets its
+# tag: whether the Marketplace has it could not be checked (hgl-ai#4356).
 [[release.target]]
 name = "marketplace"
 kind = "jetbrains-marketplace"
@@ -167,15 +183,8 @@ scheme = "year.month.count"
 tag = "{version}"
 next = "file"
 sources = [
-  { kind = "cargo-workspace", path = "Cargo.toml" },
-  { kind = "cargo-lock", path = "Cargo.lock", packages = [
-    "hgl-ai", "hgl-ai-bridge", "hgl-ai-build", "hgl-ai-build-client", "hgl-ai-bus", "hgl-ai-cap",
-    "hgl-ai-ci", "hgl-ai-config", "hgl-ai-console", "hgl-ai-forge", "hgl-ai-gh", "hgl-ai-install",
-    "hgl-ai-lan", "hgl-ai-notify", "hgl-ai-output", "hgl-ai-owner", "hgl-ai-proto", "hgl-ai-release", "hgl-ai-roles",
-    "hgl-ai-slack", "hgl-ai-seatbelt", "hgl-ai-seats", "hgl-ai-test-hub", "hgl-ai-tree", "hgl-ai-usage",
-    "hgl-ai-watchers",
-  ] },
-  { kind = "toml-key", path = "containers/versions.toml", key = "hgl_ai" },
+  { kind = "toml-key", path = "units/cli/Cargo.toml", key = "package.version" },
+  { kind = "cargo-lock", path = "units/cli/Cargo.lock", packages = ["hgl-ai-cli"] },
 ]
 
 [release.trigger]
@@ -197,4 +206,8 @@ kind = "homebrew-tap"
 repo = "homebrew-hgraph"
 formula = "hgl-ai"
 flow = "workflow-pr"
+optional_bottles = ["arm64_tahoe"]
+template = "packaging/hgl-ai.rb.tmpl"
+branch = "codex/hgl-ai-{version}"
+checks = ["linux-formula"]
 merge = true

@@ -709,6 +709,12 @@ fn a_stale_index_lock_does_not_stop_the_removal() {
         assert!(out.status.success(), "{out:?}");
         return;
     }
+    // A stale lock must qualify for cleanup even with incomplete process visibility.
+    let stale_lock = |path: &Path| {
+        let file = std::fs::File::create(path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        file
+    };
     let e = env();
     let c = e
         .trees
@@ -717,7 +723,7 @@ fn a_stale_index_lock_does_not_stop_the_removal() {
     let src = c.dir.join("src");
     std::fs::write(src.join("dirty.txt"), "wip\n").unwrap();
     let gitdir = git_dir(&src).unwrap();
-    std::fs::write(gitdir.join("index.lock"), "").unwrap();
+    drop(stale_lock(&gitdir.join("index.lock")));
     let rm = e
         .trees
         .remove(&seat("w1"), &task(1), false)
@@ -734,7 +740,7 @@ fn a_stale_index_lock_does_not_stop_the_removal() {
         .create(&seat("w1"), &task(2), &implement("Two"))
         .unwrap();
     let lock = git_dir(&c.dir.join("src")).unwrap().join("index.lock");
-    std::fs::write(&lock, "").unwrap();
+    drop(stale_lock(&lock));
     let again = e
         .trees
         .create(&seat("w1"), &task(2), &implement("Two"))
@@ -742,9 +748,8 @@ fn a_stale_index_lock_does_not_stop_the_removal() {
     assert!(again.reused);
     assert!(!lock.exists());
     assert!(again.record.size_bytes > 0, "a kept tree is measured too");
-    // One a live process holds is left alone.
-    std::fs::write(&lock, "").unwrap();
-    let _held = std::fs::File::open(&lock).unwrap();
+    // A live holder keeps the lock in place even past the age guard.
+    let _held = stale_lock(&lock);
     assert!(!clear_stale_index_lock(&c.dir.join("src")));
     assert!(lock.exists());
 }
@@ -4351,7 +4356,7 @@ fn a_retired_place_with_a_file_that_cannot_go_stands_aside() {
     use crate::place::{Place, publish};
     let e = env();
     let p = Place::parse(&e.trees, "build-1=demo=12").unwrap();
-    let left = p.retired().join("demo#12/tmp");
+    let left = p.retired().join("demo-12/tmp");
     std::fs::create_dir_all(&left).unwrap();
     std::fs::write(left.join("theirs"), "x").unwrap();
     let journal = serde_json::json!({"result":{"key":p.key,"salvage":null},"old":null,"life":7,
@@ -4442,10 +4447,10 @@ fn a_retired_place_goes_only_by_the_word_of_its_own_journal() {
             None => std::fs::remove_file(&path).unwrap(),
         }
         assert!(e.trees.remove_place(&p.key, false).is_err());
-        assert!(p.retired().join("demo#12/src/draft").is_file());
+        assert!(p.retired().join("demo-12/src/draft").is_file());
         let done = e.trees.remove_place(&p.key, true).unwrap();
         let kept = PathBuf::from(done["salvage"].as_str().unwrap());
-        assert!(kept.join("demo#12/src/draft").is_file());
+        assert!(kept.join("demo-12/src/draft").is_file());
         assert_eq!(p.life().unwrap().life, 8);
         assert!(!p.life().unwrap().unknown && p.removed().unwrap());
     }
@@ -4458,8 +4463,8 @@ fn an_earlier_versions_removal_keeps_its_patch() {
     use crate::place::{Place, publish};
     let e = env();
     let p = Place::parse(&e.trees, "build-1=demo=12").unwrap();
-    std::fs::create_dir_all(p.retired().join("demo#12/src")).unwrap();
-    std::fs::write(p.retired().join("demo#12/src/rest"), "rest").unwrap();
+    std::fs::create_dir_all(p.retired().join("demo-12/src")).unwrap();
+    std::fs::write(p.retired().join("demo-12/src/rest"), "rest").unwrap();
     let patch = e.root.join("work/salvage/task-demo-12.patch");
     let copies = serde_json::json!({"dir":"files-x","files":["notes"],"left":[]});
     std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
@@ -4481,7 +4486,7 @@ fn an_earlier_versions_removal_keeps_its_patch() {
     assert_eq!(done["salvage"], serde_json::json!(patch));
     assert_eq!(done["kept"], copies);
     let kept = PathBuf::from(done["rest"].as_str().unwrap());
-    assert!(kept.join("demo#12/src/rest").is_file());
+    assert!(kept.join("demo-12/src/rest").is_file());
     assert_eq!(p.life().unwrap().life, 8);
     // The receipt alone guards both.
     let mark = std::fs::read_to_string(p.mark()).unwrap();
@@ -4508,7 +4513,7 @@ fn a_gate_tree_that_cannot_be_separated_holds_the_move() {
     let e = env();
     let p = Place::parse(&e.trees, "build-1=demo=12").unwrap();
     let retired = p.retired();
-    for tree in ["demo#12", "demo#12-gate"] {
+    for tree in ["demo-12", "demo-12-gate"] {
         std::fs::create_dir_all(retired.join(tree).join("src")).unwrap();
         std::fs::write(retired.join(tree).join("src/draft"), "draft").unwrap();
     }
@@ -4525,11 +4530,11 @@ fn a_gate_tree_that_cannot_be_separated_holds_the_move() {
     let stopped = e.trees.finish_place(&p);
     mode(0o700);
     assert!(stopped.is_err());
-    assert!(retired.join("demo#12/src/draft").is_file());
+    assert!(retired.join("demo-12/src/draft").is_file());
     assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 0);
     e.trees.finish_place(&p).unwrap();
-    assert!(kept.join("demo#12/src/draft").is_file());
-    assert!(!kept.join("demo#12-gate").exists() && !retired.exists());
+    assert!(kept.join("demo-12/src/draft").is_file());
+    assert!(!kept.join("demo-12-gate").exists() && !retired.exists());
 }
 
 /// hgl-ai#4780: the operator's command for a tree of v2 ends a removal that stopped behind
@@ -4721,7 +4726,7 @@ fn a_staged_patch_of_a_salvage_that_fails_is_named() {
     assert_eq!(files.len(), 1, "{note}");
     assert_eq!(files[0]["path"], serde_json::json!(staged));
     assert_eq!(salvage_names(&e, ".patch"), patches);
-    assert!(Path::new(kept).join("demo#12/src/mine").is_file());
+    assert!(Path::new(kept).join("demo-12/src/mine").is_file());
 }
 
 /// Review of #5104: the directory can turn read-only between the bundle and the outer patch,
@@ -4977,4 +4982,110 @@ fn health_command_detects_bad_settings_work_root_git_locks_and_usage() {
     assert!(out_buf.is_empty());
     let err = String::from_utf8(err_buf).unwrap();
     assert!(err.contains("usage: tree health [--json]"), "{err}");
+}
+
+/// Only the helper opens the writer. Its open releases the injected deadline,
+/// and EOF after cancellation proves that killing the leader alone did not suffice.
+fn stalled_git(e: &mut Env) -> std::sync::mpsc::Receiver<std::fs::File> {
+    use std::os::unix::fs::PermissionsExt;
+    let alive = e.root.join("alive");
+    let block = e.root.join("block");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&alive)
+            .arg(&block)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let runner = &mut e.trees.git.git;
+    runner.program = e.root.join("transport");
+    runner
+        .env
+        .push(("ALIVE".into(), alive.clone().into_os_string()));
+    runner.env.push(("BLOCK".into(), block.into_os_string()));
+    std::fs::write(
+        &runner.program,
+        r#"#!/bin/sh
+case "$*" in
+    "ls-remote "*|"submodule --quiet update --init "*) ;;
+    *) exec git "$@" ;;
+esac
+sh -c 'exec 3>"$ALIVE"; read -r line <"$BLOCK"' &
+wait
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&runner.program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    crate::git_remote::EXPIRE_AFTER.with(|hook| {
+        hook.set(Some(Box::new(move || {
+            send.send(std::fs::File::open(alive).unwrap()).unwrap();
+        })))
+    });
+    receive
+}
+
+fn helper_exited(ready: std::sync::mpsc::Receiver<std::fs::File>) {
+    use std::io::Read;
+    let mut pipe = ready.try_recv().expect("transport started");
+    assert_eq!(pipe.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn a_stalled_transport_cannot_hold_a_changed_checkout_at_free() {
+    let mut e = env();
+    let make = serde_json::json!({"task":task(12),"create":{"kind":"implement","title":"Fix"},
+        "user":{"kind":"turn","seat":{"kind":"worker","role":"impl","repo":"demo","issue":12},
+            "turn":"20261219T103000Z-impl"}});
+    let dir = PathBuf::from(e.trees.take(&make, false).unwrap()["dir"].as_str().unwrap());
+    let p = crate::place::Place::parse(&e.trees, "build-1=demo=12").unwrap();
+    p.keep_head(
+        e.git
+            .run(&dir.join("src"), ["rev-parse", "HEAD"])
+            .unwrap()
+            .trim(),
+    )
+    .unwrap();
+    commit(&e.git, &dir.join("src"), "change", "new", "change");
+    let ready = stalled_git(&mut e);
+    let request = serde_json::json!({"key":p.key,"user":make["user"]});
+    assert_eq!(e.trees.free(&request).unwrap()["freed"], true);
+    helper_exited(ready);
+    assert!(!dir.join("user.json").exists());
+    assert!(!dir.join("pushed-head.json").exists());
+    assert_eq!(e.trees.free(&request).unwrap()["freed"], false);
+}
+
+#[test]
+fn initial_submodule_fill_stops_a_stalled_helper() {
+    let mut e = env();
+    let (dir, _) = pushed_tree(&e, 12);
+    let src = dir.join("src");
+    let pin = e.git.run(&src, ["rev-parse", "HEAD"]).unwrap();
+    std::fs::write(
+        src.join(".gitmodules"),
+        "[submodule \"lib\"]\npath = sub\nurl = ../lib.git\n",
+    )
+    .unwrap();
+    e.git.run(&src, ["add", ".gitmodules"]).unwrap();
+    e.git
+        .run(
+            &src,
+            [
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{},sub", pin.trim()),
+            ],
+        )
+        .unwrap();
+    let ready = stalled_git(&mut e);
+    let _lock = e.trees.lock_clone("demo").unwrap();
+    assert!(
+        e.trees
+            .fill_submodules(&src, crate::submodule::Fill::Copy)
+            .is_err()
+    );
+    helper_exited(ready);
 }

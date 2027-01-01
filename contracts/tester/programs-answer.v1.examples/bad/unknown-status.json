@@ -1,0 +1,9 @@
+{
+  "build": "20261218-164110-a70101",
+  "programs": [
+    {
+      "name": "contract",
+      "status": "skipped"
+    }
+  ]
+}

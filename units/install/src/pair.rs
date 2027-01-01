@@ -1,25 +1,52 @@
 //! `install pair UNIT [--back]`: move one unit from its single service to the pair that
 //! deploy rolls, and back (hgl-ai#4069). Root has made the unit's protected directory
 //! (`install pairs FILE`). All here is done by the service login: its own services, and
-//! the fixed words of the helper that sudo lets it use.
-use crate::client::{Host, Role, digest, installed_program, service_path};
+//! the fixed words of the helper that sudo lets it use. A unit without a service goes to its
+//! place the same way ([`command`]).
+use crate::{
+    client::{Host, Role, digest, installed_program, service_path},
+    sys::Output,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    os::{fd::OwnedFd, unix::net::UnixStream},
+    os::{
+        fd::OwnedFd,
+        unix::{fs::MetadataExt, net::UnixStream},
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
+
+mod command;
+pub use command::{in_place, launched, launcher};
 
 /// Each unit's protected directory is here, by its name.
 pub const ROOT: &str = "/opt/hgl-v3/units";
 pub const SLOTS: [&str; 2] = ["a", "b"];
 /// Their old process works on beside the new one, for as long as its work takes.
 pub const HANDS_OVER: [&str; 3] = ["bridge", "builder", "tester"];
+/// It hands nothing over, but ends the push in work before it releases its lease (hgl-ai#7337).
+const LANDER: &str = "lander";
+/// Seconds that systemd gives the lander's stop. It reads `[kit] stop_for` again at the signal,
+/// so this covers the most that the kit takes, 3600, then the lander's own 20 and some to end.
+const LANDER_STOP: u32 = 3660;
 /// It restarts by itself once its program is replaced, so it has a helper and no pair.
 pub const ALONE: &str = "deploy";
+/// Units without a service: each turn or call starts their program anew, by a launcher of the
+/// login that starts the one in the protected directory (hgl-ai#7287).
+pub const COMMANDS: [&str; 8] = [
+    "roles",
+    "tree",
+    "cap",
+    "checks",
+    "cli",
+    "seat-claude",
+    "seat-codex",
+    "seat-agy",
+];
 const AGENT: &str = "deploy-agent";
 /// What deploy's programs end with when they saw that they were replaced.
 const REPLACED: i32 = 75;
@@ -119,12 +146,21 @@ pub fn slot(app: &str, slot: &str) -> String {
     format!("hgl-v3-{app}-{slot}.service")
 }
 
+/// Whether the unit is a pair, whose helper has a manager and knows two slots.
+pub fn slotted(unit: &str) -> bool {
+    unit != ALONE && !COMMANDS.contains(&unit)
+}
+
+pub fn slots(unit: &str) -> &'static [&'static str] {
+    if unit == ALONE { &SLOTS[..1] } else { &SLOTS }
+}
+
 /// The words that a service's program gets.
 pub fn arguments(app: &str) -> &'static str {
     match app {
         "builder" => " builder serve",
         "tester" => " test serve",
-        "deploy" => " serve",
+        "deploy" | crate::hub::SCHEDULER => " serve",
         AGENT => " agent",
         _ => "",
     }
@@ -160,6 +196,11 @@ pub fn in_use(home: &Path, app: &str) -> bool {
     label(home, app) != single(app)
 }
 
+/// Whether `app` is over to its pair: a slot is enabled, and the single service no longer.
+pub fn moved(home: &Path, app: &str) -> bool {
+    SLOTS.iter().any(|s| enabled(home, &slot(app, s))) && !enabled(home, &single(app))
+}
+
 /// The slot of `app` that runs or is about to. A move that was cut off can have left one
 /// that is not enabled yet.
 fn live(
@@ -175,6 +216,21 @@ fn live(
         }
     }
     Ok(None)
+}
+
+/// Whether anything of `app` runs or is about to: either slot, enabled or not, or the single
+/// service. One that its manager says nothing of is an error.
+pub fn runs(app: &str, control: impl Fn(&[&str]) -> Result<String>) -> Result<bool> {
+    let [a, b] = SLOTS.map(|s| slot(app, s));
+    let mut any = false;
+    for name in [a, b, single(app)] {
+        // With its LoadState, by which `control` knows one that is not installed.
+        let shown = control(&["show", "-p", "LoadState,ActiveState", &name])?;
+        let state = shown.lines().find_map(|l| l.strip_prefix("ActiveState="));
+        let state = state.filter(|s| !s.is_empty());
+        any |= !idle(state.with_context(|| format!("the state of {name} is not shown"))?);
+    }
+    Ok(any)
 }
 
 /// Whether a slot of `app` is enabled, runs or is about to.
@@ -209,13 +265,13 @@ pub fn to_stop(
 }
 
 /// What systemd says with `--timestamp=us+utc`: `Fri 2026-12-18 06:58:31.036331 UTC`.
-fn started(said: &str) -> Option<std::time::SystemTime> {
+fn started(said: &str) -> Option<SystemTime> {
     let [_, day, time, "UTC"] = said.split(' ').collect::<Vec<_>>()[..] else {
         return None;
     };
     let (whole, micros) = time.split_once('.').filter(|(_, m)| m.len() == 6)?;
     let stamp = format!("{day}T{whole}Z").replace(['-', ':'], "");
-    let whole: std::time::SystemTime = hgl_ai_kit::clock::parse_stamp(&stamp)?.into();
+    let whole: SystemTime = hgl_ai_kit::clock::parse_stamp(&stamp)?.into();
     Some(whole + Duration::from_micros(micros.parse().ok()?))
 }
 
@@ -247,10 +303,33 @@ pub fn known(unit: &str) -> Result<()> {
          login may use would end that. Its program stays with: install {unit} FILE"
     );
     ensure!(
-        crate::hub::APPLICATIONS.contains(&unit) && unit != AGENT,
-        "{unit} is no unit with a service"
+        COMMANDS.contains(&unit) || crate::hub::APPLICATIONS.contains(&unit) && unit != AGENT,
+        "{unit} is no unit that deploy can roll here"
     );
     Ok(())
+}
+
+/// The profile that root wrote into `dir`, the protected directory of `name`, if it is for
+/// this login and this place.
+pub fn profile(dir: &Path, name: &str, user: &str) -> Result<String> {
+    let profile = fs::read_to_string(dir.join("profile")).with_context(|| {
+        format!(
+            "{} is not there. Root makes it once: install pairs FILE",
+            dir.display()
+        )
+    })?;
+    for wanted in [
+        format!("binary {}", dir.join("bin").join(name).display()),
+        format!("stage {}", dir.join("stage").display()),
+        format!("deploy_user {user}"),
+    ] {
+        ensure!(
+            profile.lines().any(|l| l == wanted),
+            "the profile in {} is for another login or program",
+            dir.display()
+        );
+    }
+    Ok(profile)
 }
 
 /// `COMMIT.BUILD`, as the helper's journal has it.
@@ -285,6 +364,20 @@ pub trait Io {
     fn control(&self, args: &[&str], limit: Option<Duration>) -> Result<String>;
     /// A verb of the unit's helper, as root.
     fn helper(&self, unit: &Unit, verb: &str) -> Result<String>;
+    /// Whether deploy's agent has its note of an order at `path`.
+    fn noted(&self, path: &Path) -> bool {
+        there(path.into())
+    }
+    /// As [`times`] has them.
+    fn times(&self, path: &Path) -> Result<[SystemTime; 2]> {
+        times(path)
+    }
+    /// What `program` says of its health when it is asked as deploy's agent asks a unit
+    /// without a service.
+    fn health(&self, host: &Host, program: &Path) -> Result<Output>;
+    /// Whether a run that cap confines can start `program`, with `files` as the host file and
+    /// the staged workers' settings.
+    fn confined(&self, host: &Host, program: &Path, files: &[PathBuf]) -> Result<bool>;
 }
 
 pub struct Real<'a>(pub &'a Path);
@@ -336,6 +429,14 @@ impl Io for Real<'_> {
         );
         Ok(String::from_utf8(out.stdout)?)
     }
+
+    fn health(&self, host: &Host, program: &Path) -> Result<Output> {
+        command::ask_health(host, program)
+    }
+
+    fn confined(&self, host: &Host, program: &Path, files: &[PathBuf]) -> Result<bool> {
+        command::start_confined(host, program, files)
+    }
 }
 
 /// A unit's protected directory, and its services that are staged here.
@@ -344,55 +445,42 @@ pub struct Unit {
     pub dir: PathBuf,
     pub program: PathBuf,
     apps: Vec<&'static str>,
+    /// The login's files that hold the staged program.
+    copies: Vec<PathBuf>,
     hands_over: bool,
     home: PathBuf,
 }
 
 impl Unit {
     fn open(root: &Path, host: &Host, name: &str) -> Result<Self> {
-        ensure!(
-            host.role == Role::Hub,
-            "a pair needs systemd, on the hub's host"
-        );
+        ensure!(host.role == Role::Hub, "this is for the hub's host");
         known(name)?;
         let settings = host.settings()?;
         let apps = crate::hub::APPLICATIONS.iter().copied();
         let apps: Vec<_> = apps
             .filter(|app| unit_of(app) == name && settings.program.contains_key(*app))
             .collect();
-        ensure!(!apps.is_empty(), "{name} is not staged");
+        let copies = if COMMANDS.contains(&name) {
+            settings.copies(host, name)
+        } else {
+            let dir = host.base.join("services/bin");
+            apps.iter().map(|app| dir.join(app)).collect()
+        };
+        ensure!(!copies.is_empty(), "{name} is not staged");
         for app in &apps {
             crate::plan::check_app(&host.home, &host.managed, app, true)?;
         }
         let dir = root.join(name);
-        let profile = fs::read_to_string(dir.join("profile")).with_context(|| {
-            format!(
-                "{} is not there. Root makes it once: install pairs FILE",
-                dir.display()
-            )
-        })?;
-        let unit = Self {
+        let profile = profile(&dir, name, &settings.user)?;
+        Ok(Self {
             name: name.into(),
             program: dir.join("bin").join(name),
             dir,
             apps,
+            copies,
             hands_over: profile.lines().any(|l| l == "hands_over yes"),
             home: host.home.clone(),
-        };
-        let says = |key: &str, path: &Path| {
-            let wanted = format!("{key} {}", path.display());
-            profile.lines().any(|l| l == wanted)
-        };
-        ensure!(
-            says("binary", &unit.program)
-                && says("stage", &unit.dir.join("stage"))
-                && profile
-                    .lines()
-                    .any(|l| l == format!("deploy_user {}", settings.user)),
-            "the profile in {} is for another login or program",
-            unit.dir.display()
-        );
-        Ok(unit)
+        })
     }
 
     fn helper(&self) -> PathBuf {
@@ -400,11 +488,7 @@ impl Unit {
     }
 
     fn slots(&self) -> &'static [&'static str] {
-        if self.name == ALONE {
-            &SLOTS[..1]
-        } else {
-            &SLOTS
-        }
+        slots(&self.name)
     }
 
     fn base(&self) -> PathBuf {
@@ -433,6 +517,9 @@ impl Unit {
             // systemd kills what is left after 90 s.
             let stop = within(limits.stop_seconds);
             more += &format!("KillMode=mixed\nTimeoutStopSec={stop}\n");
+        } else if app == LANDER {
+            // Its running Git commands must not get the stop signal.
+            more += &format!("KillMode=mixed\nTimeoutStopSec={LANDER_STOP}\n");
         }
         if crate::requests::WORKERS.contains(&app) {
             let cap = self.home.join(".local/bin/v3/bin/cap");
@@ -449,6 +536,7 @@ impl Unit {
         }
         let program = self.program.display();
         let other = single(app);
+        let after = crate::plan::order(app);
         let of = match self.name.as_str() {
             ALONE => String::new(),
             _ => format!(", slot {slot} of its pair"),
@@ -456,7 +544,7 @@ impl Unit {
         format!(
             "# Written by hgl-ai install pair\n\
              [Unit]\nDescription=HGL v3 {app}{of}\nAfter=hgl-v3-nats.service {other}\n\
-             Conflicts={other}\nConditionFileIsExecutable={program}\n\n\
+             {after}Conflicts={other}\nConditionFileIsExecutable={program}\n\n\
              [Service]\nType=notify\nUMask=0077\n\
              Environment=HGL_AI_HOST_FILE={}\n{env}Environment=PATH={}\n\
              ExecStart={program}{}\nTimeoutStartSec={start}\n{more}\
@@ -516,15 +604,37 @@ impl Unit {
         Ok(files)
     }
 
+    /// The operator's CPU weights are the only drop-ins that the services may have. They are
+    /// read and never written, so they outlast a roll and the way back.
+    fn weights(&self, host: &Host) -> Result<()> {
+        for app in &self.apps {
+            let path = |s: &&str| unit_dir(&self.home).join(slot(app, s));
+            let slots: Vec<_> = self.slots().iter().map(path).collect();
+            crate::weight::same(&host.managed, &slots)?;
+        }
+        Ok(())
+    }
+
+    /// Have the user manager read the services again. One that is new has no drop-ins for it
+    /// before that, so only now is it known that each slot has its own files and no others.
+    fn reload(&self, host: &Host, io: &impl Io) -> Result<()> {
+        io.control(&["daemon-reload"], None)?;
+        for app in &self.apps {
+            for service in self.slots().iter().map(|s| slot(app, s)) {
+                let loaded =
+                    io.control(&["show", "-p", "DropInPaths", "--value", &service], None)?;
+                let path = unit_dir(&self.home).join(&service);
+                crate::weight::only_own(&host.managed, &path, &loaded)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Write what differs. True if anything did.
     fn write(&self, host: &Host, limits: &Limits) -> Result<bool> {
         let mut changed = false;
         for (name, text) in self.files(host, limits)? {
             let path = unit_dir(&self.home).join(&name);
-            ensure!(
-                !there(path.with_extension("service.d")),
-                "{name} has overrides, which this command does not know"
-            );
             let old = host.managed.read(&path)?;
             if old.as_ref() != Some(&text) {
                 host.managed.write(&path, &text, old.as_deref())?;
@@ -548,7 +658,7 @@ impl Unit {
     }
 
     fn selected(&self, io: &impl Io) -> Result<&'static str> {
-        if self.name == ALONE {
+        if !slotted(&self.name) {
             return Ok(SLOTS[0]);
         }
         let said = io.helper(self, "selection")?;
@@ -562,13 +672,13 @@ impl Unit {
     /// Deploy's own order is open until its agent has removed the note beside its lock, also
     /// while the helper says `installed`. Only an agent that has the unit can end it, so this
     /// comes before what `unserved` asks for.
-    fn no_order(&self, host: &Host) -> Result<()> {
+    fn no_order(&self, host: &Host, io: &impl Io) -> Result<()> {
         let Some(lock) = lock(host)?.filter(|_| self.name == ALONE) else {
             return Ok(());
         };
         let note = format!("{lock}.rolling");
         ensure!(
-            !there(note.clone().into()),
+            !io.noted(Path::new(&note)),
             "an order for {ALONE} is open: {note} is there. Leave {ALONE} in the agent's settings \
              until it has ended (hgl-ai deploy status). One that is broken: repair it, then \
              hgl-ai deploy override end"
@@ -587,27 +697,15 @@ impl Unit {
             "deploy's agent rolls {0} already. Take {0} out of its settings {when}, and restart it",
             self.name
         );
-        let settings = self.settings(AGENT);
-        let service = to_stop(&self.home, AGENT, |args| io.control(args, None))?;
-        if !there(settings.clone()) || idle(&self.state(io, &service)?) {
-            return Ok(());
+        if let Some(service) =
+            stale_agent(host, |args| io.control(args, None), |path| io.times(path))?
+        {
+            anyhow::bail!(
+                "{service} runs since before its settings changed, so it can still roll {}. \
+                 Restart it: systemctl --user restart {service}",
+                self.name
+            );
         }
-        let ask = [
-            "--timestamp=us+utc",
-            "show",
-            "-p",
-            "ExecMainStartTimestamp",
-            "--value",
-            &service,
-        ];
-        let said = io.control(&ask, None)?;
-        let since = started(&said).with_context(|| format!("{service} runs since {said:?}?"))?;
-        ensure!(
-            since > settings.metadata()?.modified()?,
-            "{service} runs since before its settings changed, so it can still roll {}. Restart \
-             it: systemctl --user restart {service}",
-            self.name
-        );
         Ok(())
     }
 
@@ -625,11 +723,11 @@ impl Unit {
 
     fn staged(&self) -> Result<Vec<u8>> {
         let mut found: Option<Vec<u8>> = None;
-        for app in &self.apps {
-            let bytes = installed_program(&self.base().join("services/bin").join(app))?;
+        for copy in &self.copies {
+            let bytes = installed_program(copy)?;
             ensure!(
                 found.as_ref().is_none_or(|old| *old == bytes),
-                "the services of {} have two programs. Stage them from one build first",
+                "{} has two programs here. Stage them from one build first",
                 self.name
             );
             found = Some(bytes);
@@ -672,7 +770,7 @@ impl Unit {
         let (name, now) = (&self.name, self.installed(io)?);
         ensure!(
             release == now,
-            "the move of {name} to its pair is not over, and it has {now}, not {release}. End it \
+            "the move of {name} is not over, and it has {now}, not {release}. End it \
              first: install pair {name} --release {now}"
         );
         Ok(())
@@ -701,13 +799,13 @@ impl Unit {
                 && said.lines().nth(1) == Some(&format!("checked {release} over {now}")),
             "the helper checked something else"
         );
-        // Nothing starts deploy's program before the switch, so it needs no idle pair.
+        // Nothing starts a program without a pair before the switch, so it needs none idle.
         io.helper(
             self,
-            if self.name == ALONE {
-                "install"
-            } else {
+            if slotted(&self.name) {
                 "install-idle"
+            } else {
+                "install"
             },
         )?;
         ensure!(
@@ -899,11 +997,60 @@ fn agent(host: &Host) -> Result<Option<toml::Table>> {
     Ok(agent.and_then(|a| a.as_table()).cloned())
 }
 
+/// The service of deploy's agent, if it runs since before its settings changed. It reads its
+/// units at its start, so it can still roll one that they no longer have.
+pub fn stale_agent(
+    host: &Host,
+    control: impl Fn(&[&str]) -> Result<String>,
+    times: impl Fn(&Path) -> Result<[SystemTime; 2]>,
+) -> Result<Option<String>> {
+    let settings = host.base.join(format!("services/{AGENT}.toml"));
+    if !there(settings.clone()) {
+        return Ok(None);
+    }
+    let service = to_stop(&host.home, AGENT, &control)?;
+    if idle(&control(&[
+        "show",
+        "-p",
+        "ActiveState",
+        "--value",
+        &service,
+    ])?) {
+        return Ok(None);
+    }
+    let said = control(&[
+        "--timestamp=us+utc",
+        "show",
+        "-p",
+        "ExecMainStartTimestamp",
+        "--value",
+        &service,
+    ])?;
+    let since = started(&said).with_context(|| format!("{service} runs since {said:?}?"))?;
+    let is_stale = times(&settings)?.iter().any(|t| since <= *t + CLOCK_STEP);
+    Ok(is_stale.then_some(service))
+}
+
+/// The kernel can stamp a file with the time of its last tick, at most 10 ms before.
+const CLOCK_STEP: Duration = Duration::from_millis(10);
+
+/// When the text of the file was written, and when the file got its name. The text is older: it
+/// is written beside the old file, which a program that starts meanwhile still reads. The rename
+/// gives it a new change time (ctime).
+pub fn times(path: &Path) -> Result<[SystemTime; 2]> {
+    let file = path.metadata()?;
+    let (seconds, nanos) = (file.ctime(), file.ctime_nsec());
+    let changed = Duration::new(u64::try_from(seconds)?, u32::try_from(nanos)?);
+    Ok([file.modified()?, SystemTime::UNIX_EPOCH + changed])
+}
+
 /// The path of its lock, beside which it notes a roll of deploy itself.
 fn lock(host: &Host) -> Result<Option<String>> {
-    let Some(agent) = agent(host)? else {
-        return Ok(None);
-    };
+    agent(host)?.map(|agent| lock_of(&agent)).transpose()
+}
+
+/// The lock that `[deploy.agent]` names, if a service can take its path.
+fn lock_of(agent: &toml::Table) -> Result<String> {
     let lock = agent.get("lock").and_then(|v| v.as_str());
     let lock = lock.context("deploy's agent has no lock")?;
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"/._-".contains(&b);
@@ -911,13 +1058,13 @@ fn lock(host: &Host) -> Result<Option<String>> {
         lock.starts_with('/') && lock.bytes().all(plain),
         "the path of the agent's lock has a character that a service cannot take"
     );
-    Ok(Some(lock.into()))
+    Ok(lock.into())
 }
 
 /// Move `name` to its pair, or bring a pair up to date with its settings.
 pub fn switch(
     root: &Path,
-    host: &Host,
+    host: &mut Host,
     name: &str,
     release: Option<&str>,
     io: &impl Io,
@@ -927,7 +1074,12 @@ pub fn switch(
         "a release is COMMIT.BUILD, 40 hex digits and the builder's ID of the build"
     );
     let unit = Unit::open(root, host, name)?;
-    unit.no_order(host)?;
+    if COMMANDS.contains(&name) {
+        return command::switch(&unit, host, release, io);
+    }
+    let host = &*host;
+    unit.no_order(host, io)?;
+    unit.weights(host)?;
     let limits = host.limits().pair;
     report!("{name}: {}", limits.shown());
     let home = &host.home;
@@ -945,11 +1097,13 @@ pub fn switch(
         let open = unit.apps.iter().any(|app| enabled(home, &single(app)));
         ensure!(
             open || release.is_none(),
-            "{name} runs as a pair already. Deploy rolls its program"
+            "{name} runs as a pair already. Deploy rolls its program: hgl-ai deploy override \
+             roll {name}@COMMIT --reason TEXT"
         );
         unit.same_release(io, release)?;
-        if unit.write(host, &limits)? {
-            io.control(&["daemon-reload"], None)?;
+        let changed = unit.write(host, &limits)?;
+        unit.reload(host, io)?;
+        if changed {
             report!("{name}: its services have the new settings, without a restart");
         }
         report!("{name} runs as a pair already");
@@ -984,7 +1138,8 @@ pub fn switch(
     let own = ran.is_empty() && slots.iter().all(|s| enabled(home, s));
     ensure!(
         !own || release.is_none(),
-        "{name} is a pair already. Deploy rolls its program"
+        "{name} is a pair already. Deploy rolls its program: hgl-ai deploy override \
+             roll {name}@COMMIT --reason TEXT"
     );
     let whole = todo.len() == unit.apps.len() && !own;
     if whole && left.is_empty() {
@@ -1002,7 +1157,7 @@ pub fn switch(
          first, or repeat the release that it has"
     );
     unit.write(host, &limits)?;
-    io.control(&["daemon-reload"], None)?;
+    unit.reload(host, io)?;
     // From here on a boot has the single services, and a failure starts them again.
     unit.enable(io, &ran)?;
     if let Some(newer) = newer {
@@ -1085,10 +1240,13 @@ fn ready(unit: &Unit, io: &impl Io, service: impl Fn(&str) -> String) -> Result<
 /// Move `name` from its pair to its single service, with the program that it has now.
 pub fn back(root: &Path, host: &mut Host, name: &str, io: &impl Io) -> Result<()> {
     let unit = Unit::open(root, host, name)?;
+    if COMMANDS.contains(&name) {
+        return command::back(&unit, host, io);
+    }
     // Its files go last, so what is left of them is a way back that was cut off.
     let left = |app: &&str| there(unit_dir(&host.home).join(slot(app, SLOTS[0])));
     ensure!(unit.apps.iter().any(left), "{name} is no pair here");
-    unit.no_order(host)?;
+    unit.no_order(host, io)?;
     unit.unserved(host, io, "first")?;
     let now = unit.selected(io)?;
     let limits = host.limits().pair;
@@ -1116,7 +1274,7 @@ pub fn back(root: &Path, host: &mut Host, name: &str, io: &impl Io) -> Result<()
         let same = unit.staged().is_ok_and(|staged| staged == program);
         // Also if it is the same: a run that was cut off can have left some of the services
         // with it, or all of them and no record.
-        host.adopt_program(&unit.apps, &unit.program, &digest(&program))?;
+        host.adopt_program(&unit.copies, &unit.program, &digest(&program))?;
         if !same {
             report!("{name}: the single service has {release} now");
         }

@@ -7,9 +7,10 @@ use std::{collections::HashMap, sync::LazyLock};
 static FILES: LazyLock<Value> = LazyLock::new(|| {
     macro_rules! schemas {
         ($($dir:literal / $id:literal),*) => {
-            serde_json::json!({$($id: serde_json::from_str::<Value>(include_str!(
+            // Not by `json!`, which recurses for each entry and has a limit.
+            Value::from_iter([$(($id, serde_json::from_str::<Value>(include_str!(
                 concat!("../../../contracts/", $dir, "/", $id, ".schema.json")
-            )).unwrap()),*})
+            )).unwrap())),*])
         };
     }
     schemas!(
@@ -21,27 +22,38 @@ static FILES: LazyLock<Value> = LazyLock::new(|| {
         "forge" / "evt.forge.refused.v1",
         "builder" / "summary.v1",
         "builder" / "evt.builder.not_run.v1",
+        "builder" / "ready-row.v1",
+        "builder" / "ready-summary.v1",
         "tester" / "evt.tester.not_run.v1",
+        "tester" / "evt.tester.verdict.v1",
+        "tester" / "evt.tester.verdict.v2",
         "common" / "work-pass.v1",
         "coordinator" / "doc.coordinator.work.v1",
         "common" / "override-record.v1",
         "lander" / "evt.lander.landed.v1",
+        "roles" / "evt.roles.ready.v1",
         "roles" / "evt.roles.receipt.v2",
         "roles" / "evt.roles.signoff.v2",
         "roles" / "evt.roles.blocked.v1",
         "roles" / "evt.roles.asked.v1",
+        "roles" / "evt.roles.refilled.v1",
         "bridge" / "seat-ref.v1",
         "bridge" / "seat-parts.v1",
         "bridge" / "evt.bridge.seat.v1",
         "bridge" / "evt.bridge.account.v1",
         "bridge" / "evt.bridge.turn.v2",
         "bridge" / "evt.bridge.turn.v3",
+        "bridge" / "doc.bridge.turn-message.v1",
         "bridge" / "evt.bridge.note.v1",
         "scheduler" / "evt.scheduler.tick.v1",
         "common" / "binding.v1",
         "coordinator" / "evt.coordinator.decision.v2",
         "coordinator" / "override.coordinator.v2",
+        "coordinator" / "override.coordinator.v3",
+        "coordinator" / "req.coordinator.move.v1",
         "coordinator" / "req.coordinator.again.v1",
+        "coordinator" / "req.coordinator.ready-placement.v1",
+        "coordinator" / "ready-placement-answer.v1",
         "coordinator" / "req.coordinator.review.v1"
     )
 });
@@ -224,5 +236,38 @@ fn same(a: &Value, b: &Value) -> bool {
             x.len() == y.len() && x.iter().all(|(k, a)| y.get(k).is_some_and(|b| same(a, b)))
         }
         _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accepts_at;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn landed_schema_can_validate_ready_rule_rows() {
+        let accepts_rule = |rule: &Value| {
+            accepts_at(
+                "evt.lander.landed.v1",
+                "../roles/evt.roles.ready.v1.schema.json#/properties/rule",
+                rule,
+            )
+        };
+        let mut rule = json!({"id": "normal", "rev": 0, "needs": ["tested-alone"]});
+        assert!(accepts_rule(&rule));
+        rule["needs"] = json!([]);
+        assert!(accepts_rule(&rule));
+
+        for (field, value) in [
+            ("id", json!("")),
+            ("rev", json!(-1)),
+            ("needs", json!(["Invalid proof"])),
+        ] {
+            let mut invalid = rule.clone();
+            invalid[field] = value;
+            assert!(!accepts_rule(&invalid), "accepted invalid {field}");
+        }
+        rule.as_object_mut().unwrap().remove("needs");
+        assert!(!accepts_rule(&rule));
     }
 }

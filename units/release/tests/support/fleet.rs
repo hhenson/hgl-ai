@@ -12,7 +12,7 @@ use chrono::Duration;
 use hgl_ai_kit::{
     Ctx, Hub, Message, Reply, Running, Service, Unit,
     clock::utc_stamp,
-    hub::{Place, memory::MemoryClient},
+    hub::{Place, memory::MemoryClient, new_id},
 };
 use hgl_ai_release::schema;
 use serde_json::{Value, json};
@@ -100,6 +100,9 @@ impl Fleet {
     pub async fn built(&self, id: &str, with: impl FnOnce(&mut Value)) {
         let mut build = self.build(id).await;
         build["status"] = json!("pass");
+        build["tree"] = json!(head(90));
+        build["version"] = build["head"].clone();
+        build["fingerprint"] = json!(format!("doc.builder.admit.{}", "a".repeat(64)));
         build["steps"] = json!([{ "name": "compile", "status": "pass" }]);
         with(&mut build);
         assert!(schema::accepts("doc.builder.build.v2", &build), "{build}");
@@ -143,8 +146,14 @@ impl Fleet {
         run["id"] = json!(run_id);
         run["build"] = json!(id);
         run["asked"]["event"]["build"] = json!(id);
+        run["fingerprint"] = json!(format!("doc.tester.admit.{}", "b".repeat(64)));
+        run["tree"] = build["tree"].clone();
+        run["base_sha"] = build["base_sha"].clone();
         for key in ["repo", "head", "platform", "arch", "purpose", "unit"] {
             run[key] = build[key].clone();
+        }
+        if let Some(version) = build.get("version") {
+            run["version"] = version.clone();
         }
         run["asked"]["event"]["purpose"] = build["purpose"].clone();
         run["asked"]["event"]["unit"] = build["unit"].clone();
@@ -224,4 +233,53 @@ pub fn receipt(pr: u64, issue: u64, verdict: &str) -> Value {
 pub fn answers(mut receipt: Value, request: u64) -> Value {
     receipt["body"]["receipt_checkout"]["request"] = json!(request);
     receipt
+}
+
+/// `hgraph` with 0.9.41 out and one landing since, #3 on its review, which GitHub's `main` has
+/// and whose rehearsal passed there. The landing.
+pub async fn hgraph(bench: &Bench, subject: &str) -> String {
+    let world = &bench.world;
+    let old = world.land("hgraph", "Old (#2)", &[]);
+    world.publish("hgraph", "0.9.41", &old, bench.now() - Duration::days(1));
+    let cut = world.land("hgraph", subject, &[]);
+    world.rehearsed("hgraph");
+    let msg = event(bench, 1, landed(3, &cut, None), "evt.lander.landed.v1");
+    bench.preparer().landed(&msg).await.unwrap();
+    cut
+}
+
+/// The commit status `windows` of a commit, set by this login.
+pub fn windows(bench: &Bench, commit: &str, state: &str, by: &str) {
+    let row = json!({
+        "context": "windows", "state": state, "by": by, "at": "20261224T055500Z", "text": "",
+        "url": "https://builds.example/1",
+    });
+    let mut board = bench.board.lock().unwrap();
+    board.statuses.insert(commit.to_owned(), vec![row]);
+}
+
+impl Fleet {
+    /// Every proof of the run passes at its cut.
+    pub async fn pass_all(&self, bench: &Bench, run: &Value) {
+        let commit = run["commit"].as_str().unwrap();
+        windows(bench, commit, "success", "windows-check");
+        for proof in run["proofs"].as_array().into_iter().flatten() {
+            if let Some(id) = proof["build"].as_str() {
+                self.pass(bench, id).await;
+            }
+        }
+    }
+}
+
+/// `evt.owner.answer` with this body, from `sender`.
+pub fn answer(bench: &Bench, seq: u64, sender: &str, repo: Option<&str>, body: Value) -> Message {
+    let mut env = json!({
+        "id": new_id(), "kind": "evt.owner.answer", "v": 1, "time": "20261224T060000Z",
+        "sender": sender,
+    });
+    if let Some(repo) = repo {
+        env["about"] = json!({ "repo": repo });
+    }
+    let whole = json!({ "env": env, "body": body });
+    event(bench, seq, whole, "evt.owner.answer.v1")
 }

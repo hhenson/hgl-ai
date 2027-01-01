@@ -1,6 +1,7 @@
 use anyhow::Result;
 use hgl_ai_coordinator::{
-    Dispatch, Kept, Live, Settings, Tuning, accounts, blocked, health, one_more, step, triage, why,
+    Dispatch, Kept, Live, Refiller, Settings, Tuning, accounts, blocked, health, one_more, place,
+    step, triage, why,
 };
 use hgl_ai_kit::{
     Check, Hub, Service, UtcClock, command,
@@ -90,6 +91,17 @@ impl command::Command for Coordinator {
                 one_more::send(hub.as_ref(), asked, &figures(ctx)).await
             });
         }
+        if let Some(seat) = place::asked(ctx)? {
+            return with_hub(
+                ctx,
+                |hub| async move { place::show(hub.as_ref(), &seat).await },
+            );
+        }
+        if let Some(place) = why::message_asked(ctx)? {
+            return with_hub(ctx, |hub| async move {
+                why::turn_message(hub.as_ref(), place).await
+            });
+        }
         let step = step::asked(ctx)?;
         let asked = match step {
             Some(_) => None,
@@ -109,7 +121,7 @@ impl command::Command for Coordinator {
                     return Ok(command::Done::new(serde_json::Value::Null, ""));
                 };
                 let hub = connect(&reader(&path)?).await?;
-                let (done, beside) = why::why(&hub, &task, figures(ctx).history_reads).await?;
+                let (done, beside) = why::why(&hub, &task, &figures(ctx)).await?;
                 for line in beside {
                     eprintln!("coordinator: {line}");
                 }
@@ -128,24 +140,27 @@ async fn serve(path: PathBuf) -> Result<()> {
     let hub: Arc<dyn hgl_ai_kit::Hub> = Arc::new(connect(&config.hub).await?);
     let service = Service::new("coordinator", env!("CARGO_PKG_VERSION"), hub.clone());
     let kept = Kept::default();
+    let landing = std::fs::read_to_string(config.landing)?;
     let dispatch = Dispatch {
         notes: Arc::new(hgl_ai_coordinator::Inbox),
-        landing: toml::from_str(&std::fs::read_to_string(config.landing)?)?,
+        landing: toml::from_str(&landing)?,
         bind_seconds: config.bind_seconds,
         tuning: Live::at(path.clone()),
         kept: kept.clone(),
     };
     let monitor = hgl_ai_coordinator::expected::Monitor::new(&dispatch.landing);
+    let refiller = Refiller::new(dispatch.notes.clone(), toml::from_str(&landing)?);
     let running = dispatch.start(service).await?;
     // Parked rows wake when their task timeline catches up (wake.rs).
     tokio::select! {
         done = running.join() => done?,
         never = hgl_ai_coordinator::expected::watch(monitor, hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
+        never = hgl_ai_coordinator::watch_follow(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
         never = hgl_ai_coordinator::watch_accounts(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
-        watched = hgl_ai_coordinator::watch(hub, Live::at(path), kept) => {
-            watched?;
-            anyhow::bail!("the wait watch ended");
-        }
+        never = place::watch_places(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
+        never = refiller.watch(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
+        never = hgl_ai_coordinator::watch_retries(hub.clone()) => match never {},
+        never = hgl_ai_coordinator::watch(hub, Live::at(path), kept) => match never {},
     }
     Ok(())
 }

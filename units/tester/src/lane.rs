@@ -18,20 +18,47 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg_attr(windows, path = "lane/windows_cleanup.rs")]
 pub(crate) mod cleanup;
 mod followed;
+mod programs;
+pub(crate) use programs::MissingPack;
+#[cfg(unix)]
+mod local;
+#[cfg(any(target_os = "macos", all(unix, test)))]
+mod memory_disk;
+#[cfg(unix)]
+pub(crate) mod resource;
+#[cfg(unix)]
+pub(crate) mod reuse;
 pub(crate) mod scratch;
 use followed::{Followed, InForce};
+
+fn reuse_seconds() -> u64 {
+    7 * 24 * 3600
+}
+
+fn queue_stall_seconds() -> u32 {
+    180
+}
 
 #[derive(Deserialize)]
 pub struct Settings {
     pub host: String,
     pub root: PathBuf,
+    /// Alert when a queued test has free capacity but no step starts.
+    #[serde(default = "queue_stall_seconds")]
+    pub queue_stall_seconds: u32,
+    #[serde(default = "reuse_seconds")]
+    pub reuse_seconds: u64,
+    /// The local builder's service root, set independently of any file offer.
+    pub builder_root: Option<PathBuf>,
     #[serde(flatten)]
     pub figures: Figures,
     /// Where the figures are read again. Without it they stay as they are.
@@ -56,6 +83,28 @@ fn scratch_free_gib() -> u32 {
     2
 }
 impl Settings {
+    #[cfg(unix)]
+    fn local_builder(&self) -> Option<PathBuf> {
+        let root = match &self.builder_root {
+            Some(root) => root.clone(),
+            None => {
+                // install's worker_settings puts the two roots at build and test
+                // under the base that holds the private service settings.
+                let file = self.host_file.as_ref()?;
+                let base = file.parent()?.parent()?;
+                if file != &base.join("services/tester.toml") || self.root != base.join("test") {
+                    return None;
+                }
+                base.join("build")
+            }
+        };
+        (root.is_absolute()
+            && !root
+                .components()
+                .any(|p| p == std::path::Component::ParentDir))
+        .then_some(root)
+    }
+
     fn check_scratch(&self) -> std::result::Result<(), String> {
         match &self.scratch {
             Some(dir) if !dir.is_absolute() => Err("scratch is not an absolute path".into()),
@@ -80,6 +129,8 @@ pub struct Lane {
     pub launcher: Launcher,
     /// Held while a run's directory is made, and while a task's empty one is removed.
     task_dirs: Mutex<()>,
+    #[cfg(unix)]
+    resources: resource::Copies,
     pub live: Arc<Live>,
     /// What this host runs.
     pub(crate) here: Peer,
@@ -87,15 +138,22 @@ pub struct Lane {
     step_times: Arc<Mutex<driver::times::StepTimes>>,
     // Those that this program was built with.
     contracts: Mutex<Contracts>,
+    packs: programs::Packs,
     followed: Arc<Followed>,
     /// Looked up at the start, for every run.
+    #[cfg(unix)]
     apple: Arc<crate::exec::apple::Host>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("unknown build")]
+pub(crate) struct UnknownBuild;
+
 pub const BUILDS: &str = "doc.builder.build.";
 const TESTS: &str = "artifacts/pack/tests.toml";
-/// The most one artifact reply carries.
-const CHUNK: u64 = 65536;
+/// Builders can change during a transfer. Accept either bound on each reply.
+const CHUNK: u64 = 64 << 10;
+const LARGE: u64 = 512 << 10;
 const BUILD_CONTRACT: &str = "doc.builder.build.v2";
 
 pub fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
@@ -109,6 +167,11 @@ fn place(e: &serde_json::Error) -> String {
     let kind = format!("{:?}", e.classify()).to_lowercase();
     format!("{kind} error at line {} column {}", e.line(), e.column())
 }
+/// A custom selection from a gate build is still an ordinary run.
+pub(crate) fn landing(r: &Value) -> bool {
+    r["kind"] == "release" && r["purpose"] == "gate"
+}
+
 /// Whether a run is shared work: an artifact, release or nightly run and a
 /// rehearsal are for no task, whatever their build says about its origin. A
 /// custom request for the same artifact is its asker's own.
@@ -170,6 +233,21 @@ fn artifact_host(build: &Value) -> Result<&str> {
     }
 }
 
+pub(crate) fn check_ready_build(r: &Value, b: &Value) -> Result<()> {
+    ensure!(
+        b["status"] == "pass"
+            && b["purpose"] == "ready"
+            && b["id"] == r["build"]
+            && b["host"] == r["builder"]
+            && artifact_host(b)? == field(b, "host")?
+            && ["repo", "unit", "head", "platform", "arch"]
+                .iter()
+                .all(|k| r[k] == b[k]),
+        "different placed Ready build or artifact host"
+    );
+    Ok(())
+}
+
 /// Why nothing may be stated of the build `b`, if its work is replaced.
 pub(crate) fn replaced(b: &Value) -> Option<String> {
     let id = b["id"].as_str().unwrap_or_default();
@@ -177,6 +255,21 @@ pub(crate) fn replaced(b: &Value) -> Option<String> {
         Some(by) => format!("build replaced: {by} is in place of {id}"),
         None => format!("build replaced: {id}"),
     })
+}
+
+/// The same for `b`, which states the work of `maker`. A fence replaces that for its own
+/// ask alone (`replaced.ready_run`): what another ask made from it stands.
+pub(crate) fn source_replaced(b: &Value, maker: &Value) -> Option<String> {
+    let ask = |b: &Value| {
+        let request = &b["asked"]["request"];
+        (request["env"]["id"].clone(), request["body"]["id"].clone())
+    };
+    let link = &maker["replaced"];
+    let other = link["ready_run"].is_string() && link["override"].is_null();
+    if other && ask(b) != ask(maker) {
+        return None;
+    }
+    replaced(maker)
 }
 
 /// An artifact or a release build is of one version. An older tester did not save it.
@@ -188,17 +281,50 @@ pub(crate) fn check_version(r: &Value, b: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Reads the artifacts of one build, one piece after the other.
+#[derive(Debug)]
+pub(crate) struct PackedRecipe {
+    pub(crate) recipe: Recipe,
+    pub(crate) revision: u64,
+    bytes: Vec<u8>,
+    mode: u64,
+    taken: Option<String>,
+}
+
+pub(crate) enum ReleaseRecipe {
+    Unchecked,
+    Empty(Vec<crate::build::StepSummary>, u64),
+    Runnable(Box<PackedRecipe>),
+}
+
+#[derive(Debug)]
+enum Part {
+    #[cfg(unix)]
+    File(local::Source),
+    Data(u64, u64, Vec<u8>),
+}
+
+/// Reads the artifacts of one build.
 struct Pieces<'a> {
     hub: &'a dyn Hub,
     lane: &'a Lane,
     build: &'a Value,
+    #[cfg(unix)]
+    builder_root: Option<PathBuf>,
     /// The request whose piece is here. The next one names it, and the builder then takes
     /// the piece off the hub (hgl-ai#3940).
     taken: Option<String>,
     /// Ask once only, and wait for no hub: for who goes on without the artifact.
     once: bool,
+    /// A placed Ready may only copy a verified local file.
+    local_only: bool,
+    /// Holds the recipe, which then comes first, to the request before any other file.
+    check: Option<RecipeCheck<'a>>,
+    recipe: Option<PackedRecipe>,
+    #[cfg(unix)]
+    reported: BTreeSet<String>,
 }
+
+type RecipeCheck<'a> = Box<dyn Fn(&Path) -> Result<()> + Send + Sync + 'a>;
 
 impl<'a> Pieces<'a> {
     fn of(hub: &'a dyn Hub, lane: &'a Lane, build: &'a Value) -> Self {
@@ -206,17 +332,95 @@ impl<'a> Pieces<'a> {
             hub,
             lane,
             build,
+            #[cfg(unix)]
+            builder_root: lane.cfg.local_builder(),
             taken: None,
             once: false,
+            local_only: false,
+            check: None,
+            recipe: None,
+            #[cfg(unix)]
+            reported: BTreeSet::new(),
         }
     }
 
-    /// The size and mode of an artifact, and its bytes from `offset`, one chunk. While the
-    /// hub is full or away this waits for it.
-    async fn range(&mut self, path: &str, offset: u64) -> Result<(u64, u64, Vec<u8>)> {
+    #[cfg(unix)]
+    fn fallback(&mut self, why: &str) {
+        if self.reported.insert(why.to_owned()) {
+            tracing::info!(build = %self.build["id"], %why, "fetching artifact in pieces");
+        }
+    }
+
+    #[cfg(unix)]
+    fn refused(&mut self, why: anyhow::Error) {
+        if self.reported.insert(why.to_string()) {
+            tracing::warn!(build = %self.build["id"], %why, "refused local artifact, fetching in pieces");
+        }
+    }
+
+    #[cfg(windows)]
+    async fn range(&mut self, path: &str, offset: u64, _offer: bool) -> Result<Part> {
+        ensure!(!self.local_only, "local Ready artifacts unavailable");
+        let (_, value) = self.ask(path, offset, false).await?;
+        Self::decode(&value, offset)
+    }
+
+    #[cfg(unix)]
+    async fn range(&mut self, path: &str, offset: u64, offer: bool) -> Result<Part> {
+        let host = artifact_host(self.build)?;
+        let here = self.lane.cfg.host.as_str();
+        let local = offer && offset == 0 && host == here && self.hub.host() == Some(here);
+        if self.local_only {
+            let root = self
+                .builder_root
+                .as_ref()
+                .context("no local Ready builder root")?
+                .clone();
+            ensure!(local, "placed Ready needs a local artifact");
+            let (sender, value) = self.ask(path, 0, true).await?;
+            ensure!(
+                sender.strip_prefix("builder.") == Some(host),
+                "unconfirmed builder"
+            );
+            return Ok(Part::File(local::Source::open(
+                &root, &value, self.build, path,
+            )?));
+        }
+        if offer {
+            if !local {
+                self.fallback("different or unconfirmed host");
+            } else if self.builder_root.is_none() {
+                self.fallback("no trusted local builder root");
+            }
+        }
+        let (sender, mut v) = self
+            .ask(path, offset, local && self.builder_root.is_some())
+            .await?;
+        if local && let Some(root) = &self.builder_root {
+            if v.get("data").is_some() {
+                self.fallback("builder supplied bytes");
+            } else {
+                let source = if sender.strip_prefix("builder.") == Some(host) {
+                    local::Source::open(root, &v, self.build, path)
+                } else {
+                    Err(anyhow::anyhow!("unconfirmed builder"))
+                };
+                match source {
+                    Ok(source) => return Ok(Part::File(source)),
+                    Err(e) => self.refused(e),
+                }
+                v = self.ask(path, offset, false).await?.1;
+            }
+        }
+        Self::decode(&v, offset)
+    }
+
+    async fn ask(&mut self, path: &str, offset: u64, local: bool) -> Result<(String, Value)> {
         let (h, b) = (self.hub, self.build);
-        let mut body =
-            json!({"id":b["id"],"step":path,"bytes":format!("{offset}-{}", offset + CHUNK)});
+        let mut body = json!({"id":b["id"],"step":path,"bytes":format!("{offset}-{}", offset + LARGE),"large":true});
+        if local {
+            body["local"] = true.into();
+        }
         if let Some(taken) = &self.taken {
             body["taken"] = taken.as_str().into();
         }
@@ -224,7 +428,9 @@ impl<'a> Pieces<'a> {
         // Without it the hub keeps a document of who took each piece (hgl-ai#4855).
         let host = artifact_host(b)?;
         let mut tries = 0;
-        let m = loop {
+        // A silence and a refusal of any kind are one case (hgl-ai#6615): each try is a new
+        // request with its own ID, and the last one says why the read failed.
+        loop {
             let ask = || async {
                 let until = h.clock().now() + self.lane.artifact_wait();
                 let ask = Draft::new("req.builder.artifact", body.clone()).host(host);
@@ -234,35 +440,61 @@ impl<'a> Pieces<'a> {
                 true => ask().await?,
                 false => crate::service::retry_unreachable(h, id, ask).await?,
             };
-            match answer {
-                Answer::Reply(m) => break m,
-                Answer::NoAnswer { .. } => {
-                    tries += 1;
-                    let most = match self.once {
-                        true => 1,
-                        false => self.lane.figures().artifact_tries,
-                    };
-                    ensure!(
-                        tries < most,
-                        "builder did not answer (asked {tries} times, tester.artifact_tries)"
-                    );
-                    tracing::warn!(%id, %path, tries, most, "builder did not answer");
+            let mut missing = false;
+            let why = match answer {
+                Answer::Reply(m) => {
+                    let (asked, reply) = Reply::of(&m.body).context("invalid artifact reply")?;
+                    match reply.state {
+                        State::Done => {
+                            let v = reply.value.context("missing artifact bytes")?;
+                            self.taken = Some(asked);
+                            return Ok((m.env.sender, v));
+                        }
+                        State::Refused => {
+                            let reason = reply.with_reason().reason.unwrap_or_default();
+                            missing = matches!(
+                                reason.as_str(),
+                                "no such artifact"
+                                    | "no artifacts"
+                                    | "No such file or directory (os error 2)"
+                            );
+                            let reason = crate::redact::single_line(&reason, 240);
+                            format!("artifact unavailable: {reason}")
+                        }
+                        State::Accepted => bail!("invalid artifact reply"),
+                    }
                 }
+                Answer::NoAnswer { .. } => "builder did not answer".to_owned(),
+            };
+            tries += 1;
+            let most = match self.once {
+                true => 1,
+                false => self.lane.figures().artifact_tries,
+            };
+            if missing && tries >= most {
+                return Err(anyhow::Error::new(MissingPack).context(format!(
+                    "{why} (asked {tries} times, tester.artifact_tries)"
+                )));
             }
-        };
-        let (asked, reply) = Reply::of(&m.body).context("invalid artifact reply")?;
-        ensure!(reply.state == State::Done, "artifact unavailable");
-        let v = reply.value.context("missing artifact bytes")?;
+            ensure!(
+                tries < most,
+                "{why} (asked {tries} times, tester.artifact_tries)"
+            );
+            tracing::warn!(%id, %path, tries, most, %why, "asking for the piece again");
+        }
+    }
+
+    fn decode(v: &Value, offset: u64) -> Result<Part> {
         let size = v["size"].as_u64().context("invalid size")?;
         let mode = v["mode"].as_u64().context("invalid mode")?;
-        let data = STANDARD.decode(field(&v, "data")?)?;
+        let data = STANDARD.decode(field(v, "data")?)?;
         ensure!(
-            size.checked_sub(offset)
-                .is_some_and(|left| data.len() as u64 == left.min(CHUNK)),
+            size.checked_sub(offset).is_some_and(|left| [CHUNK, LARGE]
+                .iter()
+                .any(|&cap| data.len() as u64 == left.min(cap))),
             "incomplete artifact"
         );
-        self.taken = Some(asked);
-        Ok((size, mode, data))
+        Ok(Part::Data(size, mode, data))
     }
 }
 
@@ -272,6 +504,17 @@ fn check_owner(recipe: &Recipe, v: &Value) -> Result<()> {
         v["repo"] == recipe.repo && recipe.unit.as_ref().is_none_or(|u| v["unit"] == **u),
         "test recipe belongs to another unit"
     );
+    Ok(())
+}
+
+fn check_run_recipe(recipe: &Recipe, r: &Value) -> Result<()> {
+    check_owner(recipe, r)?;
+    #[cfg(windows)]
+    for step in &recipe.steps {
+        // Names also become step log and report filenames.
+        hgl_ai_kit::windows::validate(Path::new(&step.name))?;
+        hgl_ai_kit::windows::validate(Path::new(&step.cwd))?;
+    }
     Ok(())
 }
 
@@ -290,78 +533,315 @@ fn oversized(path: &str, size: u64, most: u64, left: u64) -> String {
     )
 }
 
-// req.builder.artifact is a range request, including the mode on every reply.
-// A short read, changing length or changing mode invalidates the whole run.
-async fn fetch(
-    h: &dyn Hub,
-    b: &Value,
-    dest: &Path,
-    inputs: &mut BTreeMap<PathBuf, [u8; 32]>,
-    cancel: &Cancel,
-    lane: &Lane,
-) -> Result<()> {
-    ensure!(lane.here.runs(b), "no tester on this platform");
-    let initial_files = inputs.len();
-    let most = u64::from(lane.figures().build_artifacts_gib) << 30;
-    let mut bytes_left = most;
-    let stop = Arc::new(tokio::sync::Notify::new());
-    let wake = stop.clone();
-    let _hook = cancel.hook(move || wake.notify_one());
-    let mut pieces = Pieces::of(h, lane, b);
-    for row in b["steps"]
+#[derive(Clone)]
+struct Progress {
+    send: tokio::sync::watch::Sender<Value>,
+    file: usize,
+    files: usize,
+}
+
+impl Progress {
+    fn bytes(&self, bytes: u64, size: u64) {
+        self.send
+            .send_replace(json!({"file":self.file,"files":self.files,"bytes":bytes,"size":size}));
+    }
+
+    fn advance(&self, offset: &mut u64, len: usize, size: u64) {
+        let previous = *offset;
+        *offset += len as u64;
+        // A slow hub only needs the latest count. Bound writes even on a fast one.
+        if *offset >> 20 != previous >> 20 || *offset == size {
+            self.bytes(*offset, size);
+        }
+    }
+}
+
+fn inventory(build: &Value) -> Result<Vec<&str>> {
+    build["steps"]
         .as_array()
         .context("missing inventory")?
         .iter()
         .filter(|row| row["status"] == "pass")
-    {
-        for item in row["artifacts"].as_array().into_iter().flatten() {
-            let path = item.as_str().context("invalid artifact")?;
-            ensure!(
-                path.starts_with("artifacts/")
-                    && !path.contains(['\\', '\0'])
-                    && path.split('/').all(|p| !matches!(p, "" | "." | "..")),
-                "invalid artifact path"
-            );
-            let target = dest.join(path);
-            fs::create_dir_all(target.parent().unwrap())?;
-            let mut file = fs::File::create_new(&target)?;
-            let mut offset = 0u64;
-            let mut expected = None;
-            let mut hash = Sha256::new();
-            loop {
-                ensure!(!cancel.is_cancelled(), "ended");
-                let (size, mode, data) = tokio::select! {
-                    part = pieces.range(path, offset) => part?,
-                    _ = stop.notified() => bail!("ended")
-                };
-                ensure!(
-                    mode <= 0o777 && *expected.get_or_insert((size, mode)) == (size, mode),
-                    "inconsistent artifact"
-                );
-                ensure!(
-                    size <= bytes_left,
-                    "{}",
-                    oversized(path, size, most, bytes_left)
-                );
-                file.write_all(&data)?;
-                hash.update(&data);
-                offset += data.len() as u64;
-                if offset == size {
-                    bytes_left -= size;
-                    file.set_permissions(fs::Permissions::from_mode(mode as u32))?;
-                    break;
-                }
-            }
-            inputs.insert(target, hash.finalize().into());
+        .flat_map(|row| row["artifacts"].as_array().into_iter().flatten())
+        // Reserved resource archives never enter the writable test pack.
+        .filter(|item| {
+            !item
+                .as_str()
+                .is_some_and(|p| p.starts_with("artifacts/@resource/"))
+        })
+        .map(|item| item.as_str().context("invalid artifact"))
+        .collect()
+}
+
+/// Give `recipe` a step for each of `names` that it lacks and whose program is in the
+/// pack's `tests/`, which `packed` knows. The driver refuses a name that has neither.
+fn add_packed(
+    recipe: &mut Recipe,
+    names: &[String],
+    packed: impl Fn(&str) -> bool,
+) -> Result<BTreeSet<String>> {
+    let mut added = BTreeSet::new();
+    let known: BTreeSet<_> = recipe.steps.iter().map(|s| s.name.clone()).collect();
+    for name in names {
+        if known.contains(name)
+            || !crate::recipe::name_ok(name)
+            || !(packed(name) || (cfg!(windows) && packed(&format!("{name}.exe"))))
+        {
+            continue;
         }
+        let run = if cfg!(windows) {
+            format!("./tests/{name}")
+        } else {
+            format!("tests/{name}")
+        };
+        recipe
+            .steps
+            .push(serde_json::from_value(json!({"name":name,"run":run}))?);
+        added.insert(name.clone());
+    }
+    Ok(added)
+}
+
+/// Whether the recipe at `path`, with the programs that `b` lists, has the tests that `r`
+/// names. What is wrong with them needs no other file (hgl-ai#7431).
+fn check_named(r: &Value, b: &Value, names: &[String], path: &Path) -> Result<()> {
+    // The pack goes to the same volume. One that ignores case finds a program under
+    // another spelling, as the look at the unpacked files will.
+    let any_case = path.with_file_name("TESTS.TOML").try_exists()?;
+    check_listed(r, b, names, path, any_case)
+}
+
+fn check_listed(r: &Value, b: &Value, names: &[String], path: &Path, any_case: bool) -> Result<()> {
+    let text = crate::recipe::read(path).context("unusable packed tests.toml")?;
+    let mut recipe = Recipe::parse(&text)?;
+    check_owner(&recipe, r)?;
+    let spelled = |path: &str| match any_case {
+        true => path.to_lowercase(),
+        false => path.to_owned(),
+    };
+    let listed: BTreeSet<_> = inventory(b)?.into_iter().map(spelled).collect();
+    add_packed(&mut recipe, names, |file| {
+        listed.contains(&format!("artifacts/pack/tests/{file}"))
+    })?;
+    let platform = crate::build::Platform::current().context("unknown tester platform")?;
+    let opts = driver::Options {
+        release: r["kind"] == "release",
+        only: Some(names.to_vec()),
+        trigger: trigger(r)?,
+        ..Default::default()
+    };
+    Ok(driver::check_names(&recipe, platform, &opts)?)
+}
+
+fn trigger(r: &Value) -> Result<driver::Trigger> {
+    let asked = r.get("worktree_trigger").cloned();
+    Ok(asked
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default())
+}
+
+fn run_scope(r: &Value, b: &Value, only: Option<Vec<String>>) -> Result<driver::Options> {
+    Ok(driver::Options {
+        release: r["kind"] == "release",
+        ready: r["purpose"] == "ready",
+        train: landing(r),
+        times: crate::plan::times(&r["times"])?,
+        only,
+        plan: crate::plan::test_plan(r, b)
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?,
+        trigger: trigger(r)?,
+        ..Default::default()
+    })
+}
+
+/// Fingerprint the selected steps and recipe-wide execution settings.
+pub(crate) fn timing_steps(recipe: &Recipe, r: &Value, b: &Value) -> Result<u64> {
+    let opts = run_scope(r, b, crate::plan::selectors(r)?)?;
+    let platform = crate::build::Platform::current().context("unknown tester platform")?;
+    let plan = driver::plan(recipe, platform, &opts)?;
+    let selected: Vec<_> = plan
+        .rows
+        .into_iter()
+        .filter_map(|(step, how)| (!how.is_skipped()).then_some(step))
+        .collect();
+    let scope = (
+        &recipe.env,
+        &recipe.sources,
+        &recipe.git_dependencies,
+        &recipe.generated,
+        selected,
+    );
+    Ok(digest(&serde_json::to_vec(&scope)?))
+}
+
+fn offers_recipe(b: &Value) -> bool {
+    b["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["status"] == "pass")
+        .flat_map(|row| row["artifacts"].as_array().into_iter().flatten())
+        .any(|path| path == TESTS)
+}
+
+async fn fetch(
+    mut pieces: Pieces<'_>,
+    dest: &Path,
+    inputs: &mut BTreeMap<PathBuf, [u8; 32]>,
+    cancel: &Cancel,
+    send: &tokio::sync::watch::Sender<Value>,
+) -> Result<u64> {
+    let build = pieces.build;
+    let mut items = inventory(build)?;
+    if pieces.check.is_some() {
+        items.sort_by_key(|path| *path != TESTS);
+    }
+    let most = u64::from(pieces.lane.figures().build_artifacts_gib) << 30;
+    fetch_paths(&mut pieces, dest, inputs, cancel, send, &items, most).await
+}
+
+async fn fetch_paths(
+    pieces: &mut Pieces<'_>,
+    dest: &Path,
+    inputs: &mut BTreeMap<PathBuf, [u8; 32]>,
+    cancel: &Cancel,
+    send: &tokio::sync::watch::Sender<Value>,
+    items: &[&str],
+    most: u64,
+) -> Result<u64> {
+    ensure!(
+        pieces.lane.here.runs(pieces.build),
+        "no tester on this platform"
+    );
+    let initial_files = inputs.len();
+    let mut bytes_left = most;
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let wake = stop.clone();
+    let _hook = cancel.hook(move || wake.notify_one());
+    let files = items.len();
+    for (index, &path) in items.iter().enumerate() {
+        let progress = Progress {
+            send: send.clone(),
+            file: index + 1,
+            files,
+        };
+        send.send_replace(json!({"file":index+1,"files":files}));
+        ensure!(
+            path.starts_with("artifacts/")
+                && !path.contains(['\\', '\0'])
+                && path.split('/').all(|p| !matches!(p, "" | "." | "..")),
+            "invalid artifact path"
+        );
+        let target = dest.join(path);
+        #[cfg(windows)]
+        let _parent = {
+            hgl_ai_kit::windows::validate(Path::new(path))?;
+            hgl_ai_kit::windows::Directory::open(target.parent().unwrap(), true)?
+        };
+        #[cfg(unix)]
+        fs::create_dir_all(target.parent().unwrap())?;
+        let mut file = None;
+        let mut offset = 0u64;
+        let mut expected = None;
+        let mut hash = Sha256::new();
+        let mut offer = true;
+        let digest = loop {
+            ensure!(!cancel.is_cancelled(), "ended");
+            let part = match (path, offset) {
+                (TESTS, 0) => pieces
+                    .recipe
+                    .take()
+                    .map(|recipe| Part::Data(recipe.bytes.len() as u64, recipe.mode, recipe.bytes)),
+                _ => None,
+            };
+            let part = if let Some(part) = part {
+                part
+            } else {
+                tokio::select! {
+                    part = pieces.range(path, offset, offer) => part?,
+                    _ = stop.notified() => bail!("ended")
+                }
+            };
+            offer = false;
+            let (size, mode, data) = match part {
+                #[cfg(unix)]
+                Part::File(source) => {
+                    let size = source.size;
+                    ensure!(
+                        size <= bytes_left,
+                        "{}",
+                        oversized(path, size, most, bytes_left)
+                    );
+                    progress.bytes(0, size);
+                    let (to, guard, report) = (target.clone(), cancel.clone(), progress.clone());
+                    // Keep report inside the blocking task. On handover its
+                    // sender keeps cleanup waiting even if the join is dropped.
+                    match tokio::task::spawn_blocking(move || source.copy(&to, &guard, &report))
+                        .await?
+                    {
+                        Ok(digest) => {
+                            bytes_left -= size;
+                            break digest;
+                        }
+                        Err(e) if pieces.local_only => return Err(e),
+                        Err(e) => {
+                            ensure!(!cancel.is_cancelled(), "ended");
+                            pieces.refused(e);
+                            continue;
+                        }
+                    }
+                }
+                Part::Data(size, mode, data) => (size, mode, data),
+            };
+            ensure!(
+                mode <= 0o777 && *expected.get_or_insert((size, mode)) == (size, mode),
+                "inconsistent artifact"
+            );
+            ensure!(
+                size <= bytes_left,
+                "{}",
+                oversized(path, size, most, bytes_left)
+            );
+            if file.is_none() {
+                file = Some(fs::File::create_new(&target)?);
+                progress.bytes(0, size);
+            }
+            let out = file.as_mut().unwrap();
+            out.write_all(&data)?;
+            hash.update(&data);
+            progress.advance(&mut offset, data.len(), size);
+            if offset == size {
+                bytes_left -= size;
+                #[cfg(unix)]
+                out.set_permissions(fs::Permissions::from_mode(mode as u32))?;
+                break hash.finalize().into();
+            }
+        };
+        if path == TESTS
+            && let Some(check) = &pieces.check
+        {
+            check(&target)?;
+        }
+        inputs.insert(target, digest);
     }
     ensure!(inputs.len() > initial_files, "empty artifact");
-    Ok(())
+    Ok(bytes_left)
 }
 
 impl Lane {
     pub fn new(cfg: Settings) -> Result<Self> {
         Self::with_method(cfg, Method::detect())
+    }
+    /// The lane of a service that runs `program`, whose file can be replaced while it serves.
+    pub fn of_service(cfg: Settings, program: fs::File) -> Result<Self> {
+        let mut lane = Self::new(cfg)?;
+        let dir = lane.cfg.root.join("program");
+        let kept = lane.launcher.keep_program(&dir, program);
+        kept.context("cannot keep the tester's own program for its steps")?;
+        Ok(lane)
     }
     pub fn with_method(cfg: Settings, method: Method) -> Result<Self> {
         Self::with_processors(
@@ -375,23 +855,43 @@ impl Lane {
         method: Method,
         processors: usize,
     ) -> Result<Self> {
+        Self::with_tools(
+            cfg,
+            method,
+            processors,
+            #[cfg(unix)]
+            crate::exec::apple::Host::default(),
+        )
+    }
+    /// `apple` is asked for its tools here. One that has its answer starts no process.
+    fn with_tools(
+        cfg: Settings,
+        method: Method,
+        processors: usize,
+        #[cfg(unix)] apple: crate::exec::apple::Host,
+    ) -> Result<Self> {
         ensure!(hgl_ai_kit::hub::is_host(&cfg.host), "invalid host");
+        #[cfg(windows)]
+        ensure!(cfg!(target_arch = "x86_64"), "tester requires Windows x64");
         // Also without a pool, so that turning it on later cannot stop the start.
         let ram = driver::admission::physical_memory()?;
         let followed = Arc::new(Followed::new(&cfg, ram, processors).map_err(anyhow::Error::msg)?);
         let rustup = cfg.figures.rustup_check(|name| std::env::var(name).ok());
         tracing::info!(check = %rustup.line(), "toolchain of the steps");
-        let apple = Arc::new(crate::exec::apple::Host::default());
+        #[cfg(unix)]
+        let apple = Arc::new(apple);
+        #[cfg(unix)]
         apple.tools();
+        #[cfg(unix)]
         if let Some(check) = apple.check() {
             tracing::info!(check = %check.line(), "compiler of the steps");
         }
+        #[cfg(windows)]
+        let _pin = hgl_ai_kit::windows::Directory::open(&cfg.root, true)?;
+        #[cfg(unix)]
         fs::create_dir_all(&cfg.root)?;
         let root = cfg.root.canonicalize()?;
         let scratch = scratch::Scratch::new(&cfg, &root);
-        if let Some(scratch) = &scratch {
-            tracing::info!(check = %scratch.check().line(), "scratch of the runs");
-        }
         let roots = vec![cfg.root.clone(), root];
         let records = cfg.root.join("records");
         let logs = cfg.root.join("logs");
@@ -408,12 +908,21 @@ impl Lane {
         } else {
             None
         };
+        let launcher = Launcher::recorded(records, method);
+        #[cfg(unix)]
+        let launcher = {
+            let figures = followed.clone();
+            launcher.following_weight(move || figures.read().figures.cpu_weight)
+        };
         Ok(Self {
             live: Live::new(&logs),
             here: Peer::here(),
-            launcher: Launcher::recorded(records, method),
+            launcher,
             task_dirs: Mutex::default(),
+            #[cfg(unix)]
+            resources: Default::default(),
             followed,
+            #[cfg(unix)]
             apple,
             roots,
             scratch,
@@ -423,7 +932,16 @@ impl Lane {
             admission,
             step_times: Arc::new(Mutex::new(driver::times::StepTimes::default())),
             contracts: Mutex::new(build_contracts()?),
+            packs: Default::default(),
         })
+    }
+    /// Only after takeover. Even the write probe makes a temporary file.
+    pub(crate) fn prepare_scratch(&self) {
+        #[cfg(target_os = "macos")]
+        memory_disk::prepare(&self.cfg);
+        if let Some(check) = self.scratch_check() {
+            tracing::info!(check = %check.line(), "scratch of the runs");
+        }
     }
     /// Where the scratch of the runs is, if that is set.
     pub(crate) fn scratch_check(&self) -> Option<hgl_ai_kit::Check> {
@@ -440,6 +958,13 @@ impl Lane {
     /// Remove the scratch outside `root` of the run `id`, or of every run. After a cap
     /// that ended without its result a command may still use it, so it stays.
     pub(crate) fn clear_scratch(&self, id: Option<&str>) {
+        if id.is_none() && !self.launcher.fenced() {
+            let _ = fs::remove_dir_all(self.cfg.root.join("programs"));
+        }
+        #[cfg(unix)]
+        if id.is_none() && !self.launcher.fenced() {
+            let _ = fs::remove_dir_all(self.cfg.root.join(resource::STORE));
+        }
         if let Some(scratch) = &self.scratch
             && !self.launcher.fenced()
         {
@@ -468,6 +993,9 @@ impl Lane {
     /// The figures in force now.
     pub fn figures(&self) -> Figures {
         self.in_force_now().figures.clone()
+    }
+    pub(crate) fn progress_rate(&self) -> tokio::sync::watch::Receiver<u32> {
+        self.followed.progress_rate()
     }
     /// The figures in force, for those who ask the running service.
     pub fn figures_check(&self) -> hgl_ai_kit::Check {
@@ -512,19 +1040,34 @@ impl Lane {
         let pool = self.admission.as_ref().map(|_| now.rules.total);
         (report, pool)
     }
-    /// Told when the host file changed a step figure.
+    /// Whether all steps are below one slice, whose weight [`Lane::weigh`] sets.
+    #[cfg(unix)]
+    pub(crate) fn has_slice(&self) -> bool {
+        self.launcher.share().slice().is_some()
+    }
+    /// Give the slice of the steps the weight that the host file has now. Blocks.
+    #[cfg(unix)]
+    pub(crate) fn weigh(&self) {
+        let weight = self.figures().cpu_weight;
+        self.launcher.share().apply(weight);
+    }
+    /// How the steps share the processors, for those who ask the running service.
+    #[cfg(unix)]
+    pub(crate) fn weight_check(&self) -> hgl_ai_kit::Check {
+        self.launcher.share().check(self.figures().cpu_weight)
+    }
+    /// Told when the host file changed a step figure or the CPU weight.
     pub(crate) fn step_figure_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.followed.changes()
     }
-    #[cfg(test)]
     pub(crate) fn pool(&self) -> Option<&Arc<driver::admission::Host>> {
         self.admission.as_ref()
     }
     /// The steps of later runs reserve what these records show that theirs used, and judge
     /// short steps after a failure by their usual duration here.
-    pub(crate) fn learn(&self, runs: &[Value]) {
+    pub(crate) fn learn<'a>(&self, runs: impl IntoIterator<Item = &'a Value> + Clone) {
         if let Some(pool) = &self.admission {
-            pool.learn(peaks::Peaks::of(runs, &self.here));
+            pool.learn(peaks::Peaks::of(runs.clone(), &self.here));
         }
         self.step_times
             .lock()
@@ -569,6 +1112,7 @@ impl Lane {
         self.figures().rustup_check(|name| std::env::var(name).ok())
     }
     /// Apple's compiler for the steps, on a Mac.
+    #[cfg(unix)]
     pub(crate) fn apple_check(&self) -> Option<hgl_ai_kit::Check> {
         self.apple.check()
     }
@@ -576,12 +1120,29 @@ impl Lane {
     pub(crate) fn standby_return(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.figures().standby_return_seconds.into())
     }
-    fn artifact_wait(&self) -> chrono::Duration {
+    pub(crate) fn artifact_wait(&self) -> chrono::Duration {
         chrono::Duration::seconds(self.figures().artifact_wait_seconds.into())
+    }
+    pub(crate) fn check_compiled_event(&self, m: &hgl_ai_kit::Message) -> Result<()> {
+        let errors = self
+            .contracts
+            .lock()
+            .unwrap()
+            .check("evt.builder.built.v3", &m.to_json());
+        ensure!(errors.is_empty(), "{}", errors.join(", "));
+        Ok(())
     }
     /// What the builder's contract has against `record`.
     fn build_errors(&self, record: &Value) -> Vec<String> {
-        self.contracts.lock().unwrap().check(BUILD_CONTRACT, record)
+        let schema = if record.get("reservation_ended").is_some()
+            || record["gate"].is_object()
+            || record["compile_only"].get("keep").is_some()
+        {
+            "doc.builder.build.v4"
+        } else {
+            BUILD_CONTRACT
+        };
+        self.contracts.lock().unwrap().check(schema, record)
     }
     /// Another unit wrote this document. Nothing in it selects, names or
     /// judges a run until the whole of it fits the builder's contract. The
@@ -633,17 +1194,109 @@ impl Lane {
 
     /// A build's own test recipe alone, without the pack around it.
     pub async fn recipe(&self, h: &dyn Hub, b: &Value) -> Result<Recipe> {
+        Ok(self.read_recipe(h, b, false, true).await?.recipe)
+    }
+    /// Read the packed recipe using the same placement constraint as execution.
+    pub(crate) async fn timing_recipe(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        b: &Value,
+    ) -> Result<(Recipe, u64)> {
+        let packed = self
+            .read_recipe(h, b, crate::plan::placed_ready(r, b), true)
+            .await?;
+        Ok((packed.recipe, packed.revision))
+    }
+
+    /// A Ready release may leave every step for the train without a recorded plan.
+    pub(crate) fn needs_ready_recipe(r: &Value, b: &Value) -> bool {
+        r["kind"] == "release"
+            && r["purpose"] == "ready"
+            && crate::plan::test_plan(r, b).is_none()
+            && offers_recipe(b)
+    }
+
+    /// Verify a release selection without fetching the rest of the pack.
+    pub(crate) async fn release_recipe(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        b: &Value,
+        check_ready: bool,
+    ) -> Result<ReleaseRecipe> {
+        if r["kind"] != "release" {
+            return Ok(ReleaseRecipe::Unchecked);
+        }
+        let opts = run_scope(r, b, crate::plan::selectors(r)?)?;
+        if opts.only.is_some()
+            || match &opts.plan {
+                Some(rows) => rows.iter().any(|row| {
+                    row.trigger_skip.is_none()
+                        && row.selection != Some(crate::build::StepSelection::Unrelated)
+                }),
+                None => !check_ready,
+            }
+        {
+            return Ok(ReleaseRecipe::Unchecked);
+        }
+        let packed = self
+            .read_recipe(h, b, crate::plan::placed_ready(r, b), false)
+            .await?;
+        let recipe = &packed.recipe;
+        check_run_recipe(recipe, r)?;
+        self.check_jobs(recipe)?;
+        crate::plan::check_pack(r, b, recipe, packed.revision, &opts)?;
+        let platform = crate::build::Platform::current().context("unknown tester platform")?;
+        let planned = driver::plan(recipe, platform, &opts)?;
+        if planned.rows.iter().all(|(_, how)| how.is_skipped()) {
+            let steps = planned
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(index, (step, how))| driver::skipped_step(index, &step.name, *how, &opts))
+                .collect();
+            Ok(ReleaseRecipe::Empty(steps, packed.revision))
+        } else {
+            Ok(ReleaseRecipe::Runnable(Box::new(packed)))
+        }
+    }
+
+    async fn read_recipe(
+        &self,
+        h: &dyn Hub,
+        b: &Value,
+        local_only: bool,
+        once: bool,
+    ) -> Result<PackedRecipe> {
         let mut text = Vec::new();
         let mut expected = None;
         let mut pieces = Pieces {
-            once: true,
+            once,
+            local_only,
             ..Pieces::of(h, self, b)
         };
+        // Unlike fetch, this read does not iterate the build's inventory.
+        let mut offer = offers_recipe(b);
         loop {
             let at = text.len() as u64;
-            let (size, _, data) = pieces.range(TESTS, at).await?;
+            let part = pieces.range(TESTS, at, offer).await?;
+            offer = false;
+            let (size, mode, data) = match part {
+                #[cfg(unix)]
+                Part::File(source) => match source.recipe() {
+                    Ok(data) => (source.size, u64::from(source.mode), data),
+                    Err(e) => {
+                        pieces.refused(e);
+                        continue;
+                    }
+                },
+                Part::Data(size, mode, data) => (size, mode, data),
+            };
             ensure!(
-                size <= crate::recipe::MAX_BYTES && *expected.get_or_insert(size) == size,
+                size <= crate::recipe::MAX_BYTES
+                    && mode <= 0o777
+                    && *expected.get_or_insert((size, mode)) == (size, mode),
                 "inconsistent or oversized tests.toml"
             );
             text.extend(data);
@@ -651,16 +1304,33 @@ impl Lane {
                 let recipe = Recipe::parse(std::str::from_utf8(&text)?)?;
                 check_owner(&recipe, b)?;
                 // Nightly selection reads metadata. Prepare validates the execution host.
-                return Ok(recipe);
+                return Ok(PackedRecipe {
+                    recipe,
+                    revision: digest(&text),
+                    bytes: text,
+                    mode,
+                    taken: pieces.taken,
+                });
             }
         }
     }
+    pub(crate) fn check_placement(&self, r: &Value, b: &Value) -> Result<()> {
+        if crate::plan::placed_ready(r, b) {
+            check_ready_build(r, b)?;
+            ensure!(
+                r["host"] == b["host"] && b["host"] == self.cfg.host,
+                "placed Ready must run on its builder"
+            );
+        }
+        Ok(())
+    }
+
     pub async fn build(&self, h: &dyn Hub, id: &str) -> Result<Value> {
         check_build_id(id)?;
         let doc = h
             .doc_get(&format!("{BUILDS}{id}"))
             .await?
-            .context("unknown build")?;
+            .context(UnknownBuild)?;
         self.check_build(&doc.name, &doc.value)?;
         ensure!(doc.value["status"] == "pass", "build did not pass");
         Ok(doc.value)
@@ -675,6 +1345,21 @@ impl Lane {
             return Ok(());
         };
         let maker = self.build(h, from).await?;
+        if b["gate"].is_object() {
+            ensure!(
+                maker["tree"] == b["tree"]
+                    && maker["host"] == b["reused"]["host"]
+                    && maker["reused"].is_null()
+                    && inventory(&maker)? == inventory(b)?,
+                "different kept pack producer"
+            );
+        }
+        if b["ready_placement"].is_string() {
+            ensure!(
+                maker["host"] == b["host"] && artifact_host(&maker)? == field(b, "host")?,
+                "placed Ready reuses a remote build"
+            );
+        }
         ensure!(
             ["repo", "unit", "platform", "arch"]
                 .iter()
@@ -688,7 +1373,7 @@ impl Lane {
                 || maker["version"] == b["version"],
             "build reuses the work of another version"
         );
-        match replaced(&maker) {
+        match source_replaced(b, &maker) {
             Some(why) => bail!(why),
             None => Ok(()),
         }
@@ -725,15 +1410,34 @@ impl Lane {
             self.cfg.root.join("logs")
         };
         let making = self.task_dirs.lock().unwrap();
+        #[cfg(windows)]
+        let _pin = hgl_ai_kit::windows::Directory::open(&root, true)?;
+        #[cfg(unix)]
         fs::create_dir_all(&root)?;
         ensure!(
             root.symlink_metadata()?.is_dir(),
             "invalid output directory"
         );
+        #[cfg(windows)]
+        let dir = _pin.path().join(id);
+        #[cfg(unix)]
         let dir = root.canonicalize()?.join(id);
+        // A run can return to this host. Keep each attempt separate, even
+        // when a crash left a complete result under the same run id.
+        let generation = r["claims"].as_array().map_or(0, Vec::len);
+        let dir = if generation == 0 {
+            dir
+        } else {
+            fs::create_dir_all(&dir)?;
+            ensure!(dir.symlink_metadata()?.is_dir(), "invalid run directory");
+            dir.join(format!("claim-{generation}"))
+        };
         fs::create_dir(&dir)?;
         drop(making);
         let index = self.cfg.root.join("index");
+        #[cfg(windows)]
+        let _index = hgl_ai_kit::windows::Directory::open(&index, true)?;
+        #[cfg(unix)]
         fs::create_dir_all(&index)?;
         // A recovering owner must see either a complete directory name or
         // no index. The run record already identifies the task.
@@ -754,18 +1458,37 @@ impl Lane {
             Err(e) => bail!("unreadable run index: {}", place(&e)),
             Ok(dir) => dir,
         };
+        let attempt = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("claim-"))
+            .is_some_and(|n| n.parse::<usize>().is_ok());
+        let run = if attempt {
+            dir.parent()
+        } else {
+            Some(dir.as_path())
+        };
         ensure!(
-            dir.file_name() == Some(id.as_ref()),
+            run.and_then(Path::file_name) == Some(id.as_ref()),
             "invalid run directory"
         );
         Ok(Some(dir))
+    }
+    fn attempt_dir(&self, r: &Value) -> Result<Option<PathBuf>> {
+        let id = field(r, "id")?;
+        let generation = r["claims"].as_array().map_or(0, Vec::len);
+        let mut suffix = PathBuf::from(id);
+        if generation != 0 {
+            suffix.push(format!("claim-{generation}"));
+        }
+        Ok(self.indexed(id)?.filter(|dir| dir.ends_with(suffix)))
     }
     pub fn saved_result(&self, r: &Value) -> Result<Option<crate::build::Summary>> {
         if r["taking"] != true || r["status"] != "running" {
             return Ok(None);
         }
         let id = field(r, "id")?;
-        let Some(dir) = self.indexed(id)? else {
+        let Some(dir) = self.attempt_dir(r)? else {
             return Ok(None);
         };
         let bytes = match fs::read(dir.join(crate::store::SUMMARY_FILE)) {
@@ -798,10 +1521,40 @@ impl Lane {
             None => false,
         })
     }
-    pub fn log(&self, id: &str, body: &Value) -> Result<Vec<u8>> {
-        let dir = self.indexed(id)?.context("missing run directory")?;
+    pub fn log(&self, r: &Value, body: &Value) -> Result<Vec<u8>> {
+        let id = field(r, "id")?;
+        let dir = self.attempt_dir(r)?.context("missing run directory")?;
         let (host, step) = (&self.cfg.host, body["step"].as_str());
         crate::log::saved_redacted(&dir, id, host, step, body["bytes"].as_str())
+    }
+    /// Keep `why`, which refuses the named tests of `r`, as the one log of the run, with a
+    /// name on each line. Its length is returned.
+    pub(crate) fn keep_refusal(&self, r: &Value, why: &str) -> Result<usize> {
+        const STEP: &str = "refusal";
+        let dir = self.attempt_dir(r)?.context("missing run directory")?;
+        let text = why
+            .replace("; ", "\n")
+            .replace(": ", ":\n")
+            .replace(", ", "\n")
+            + "\n";
+        let path = dir.join(format!("{STEP}.log"));
+        fs::write(&path, &text)?;
+        let mut row = crate::build::StepSummary::new(STEP, crate::build::StepStatus::NotRun);
+        row.log = Some(path.display().to_string());
+        row.log_bytes = text.len() as u64;
+        let status = json!({"v":r["v"],"id":r["id"],"repo":r["repo"],"host":self.cfg.host,
+            "platform":r["platform"],"executor":"local","status":"not-run",
+            "started_at":r["started_at"],"log_dir":dir.display().to_string(),"steps":[row]});
+        // The result itself has no such step, so only what finds a log names it.
+        crate::store::write_status(&dir, &serde_json::from_value(status)?)?;
+        Ok(text.len())
+    }
+    pub(crate) fn attach_failure_logs(&self, r: &Value, body: &mut Value) {
+        if let Ok(Some(dir)) = self.attempt_dir(r)
+            && let Ok(id) = field(r, "id")
+        {
+            crate::log::attach_failure_logs(&dir, id, &self.cfg.host, &self.figures().failed, body);
+        }
     }
     pub fn remove(&self, t: &Value, ids: &[String]) -> Result<()> {
         // Derive deletion targets from the task and the run records,
@@ -829,23 +1582,26 @@ impl Lane {
         }
         ensure!(index.symlink_metadata()?.is_dir(), "invalid run index");
         for id in ids {
-            if let Err(e) = fs::remove_file(index.join(id))
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
+            for path in [index.join(id), index.join(format!("{id}.return"))] {
+                if let Err(e) = fs::remove_file(path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(e.into());
+                }
             }
         }
         Ok(())
     }
 
-    pub async fn prepare(
+    pub(crate) async fn prepare(
         &self,
         h: &dyn Hub,
         r: &Value,
         dir: PathBuf,
         cancel: &Cancel,
+        progress: tokio::sync::watch::Sender<Value>,
+        checked: Option<(&Value, PackedRecipe)>,
     ) -> Result<Prepared> {
-        let id = field(r, "id")?;
         let b = self.build(h, field(r, "build")?).await?;
         ensure!(
             b["unit"] == r["unit"]
@@ -858,36 +1614,106 @@ impl Lane {
         // The steps and the result follow this read, not the one before admission.
         // So what that one was held to holds for this one, before anything is fetched.
         check_version(r, &b)?;
+        self.check_placement(r, &b)?;
         crate::asker::check_build(r, &b)?;
         crate::plan::same_plan(r, &b)?;
         crate::plan::check_plan(r, &b)?;
         self.in_force(h, &b).await?;
-        let under_test = self.under_test(h, r).await?;
+        // If the builder record changed while we waited, use its current pack.
+        let recipe = checked
+            .filter(|(before, _)| **before == b)
+            .map(|(_, recipe)| recipe);
+        self.prepare_pack(h, r, (&b, recipe), dir, cancel, progress)
+            .await
+    }
+
+    pub(crate) async fn prepare_pack(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        (b, mut recipe): (&Value, Option<PackedRecipe>),
+        dir: PathBuf,
+        cancel: &Cancel,
+        progress: tokio::sync::watch::Sender<Value>,
+    ) -> Result<Prepared> {
+        let id = field(r, "id")?;
+        let diagnostic = r["kind"] == "programs";
+        let under_test = if diagnostic {
+            None
+        } else {
+            self.under_test(h, r).await?
+        };
         let place = self.place(id)?;
         let base = place.as_ref().map_or(&dir, |place| &place.dir);
+        #[cfg(windows)]
+        let _pin = hgl_ai_kit::windows::Directory::open(base, false)?;
         let root = base.join("work");
         let tmp = base.join("scratch");
         let out = base.join("output");
         let mut inputs = BTreeMap::new();
-        fetch(h, &b, &root, &mut inputs, cancel, self).await?;
+        let named = match diagnostic {
+            true => None,
+            false => crate::plan::selectors(r)?,
+        };
+        let pieces = Pieces {
+            taken: recipe.as_mut().and_then(|recipe| recipe.taken.take()),
+            recipe,
+            local_only: crate::plan::placed_ready(r, b),
+            check: named.map(|names| -> RecipeCheck<'_> {
+                Box::new(move |path| check_named(r, b, &names, path))
+            }),
+            ..Pieces::of(h, self, b)
+        };
+        let pack_left = if diagnostic {
+            self.program_pack(pieces, &root, &mut inputs, cancel, &progress)
+                .await?
+        } else {
+            fetch(pieces, &root, &mut inputs, cancel, &progress).await?
+        };
         let pack = root.join("artifacts/pack");
+        // Keep the step's pack path for notes published after scratch cleanup or restart.
+        if place.is_some()
+            && pack.to_str().is_some()
+            && let Err(e) = fs::write(
+                dir.join(crate::log::CHECKOUT_FILE),
+                crate::exec::step_path(&pack),
+            )
+        {
+            tracing::warn!(%id, kind = ?e.kind(), "could not save test pack path");
+        }
+        #[cfg(windows)]
+        let pack_pin = hgl_ai_kit::windows::Directory::open(&pack, false)?;
         let mut env = vec![
             ("HGL_AI_BUILD_ID".into(), field(r, "build")?.to_owned()),
             ("HGL_AI_RUN_ID".into(), id.into()),
         ];
-        if let Some(source) = under_test {
+        let remaining = if let Some(source) = &under_test {
             let under = pack.join("under-test");
             fs::create_dir(&under)?;
-            fetch(h, &source, &under, &mut inputs, cancel, self).await?;
+            let left = fetch(
+                Pieces::of(h, self, source),
+                &under,
+                &mut inputs,
+                cancel,
+                &progress,
+            )
+            .await?;
             env.push((
                 "HGL_AI_UNDER_TEST".into(),
-                under.join("artifacts").display().to_string(),
+                crate::exec::step_path(&under.join("artifacts")),
             ));
-        }
+            left
+        } else {
+            pack_left
+        };
+        #[cfg(windows)]
+        let _ = remaining;
         // Packed entry points run from the unpacked unit. Preserve the
         // declared paths of additional outputs alongside tests/ and bin/.
         let artifacts = pack.join("artifacts");
         fs::create_dir(&artifacts)?;
+        #[cfg(windows)]
+        let _outputs = hgl_ai_kit::windows::Directory::open(&artifacts, false)?;
         for entry in fs::read_dir(root.join("artifacts"))? {
             let entry = entry?;
             if entry.file_name() != "pack" {
@@ -904,27 +1730,45 @@ impl Lane {
                     .collect();
             }
         }
-        let text =
-            crate::recipe::read(&pack.join("tests.toml")).context("unusable packed tests.toml")?;
-        let mut recipe = Recipe::parse(&text)?;
-        check_owner(&recipe, r)?;
-        self.check_jobs(&recipe)?;
-        let only = crate::plan::selectors(r)?;
-        let mut build_only = BTreeSet::new();
-        if let Some(names) = &only {
-            for name in names {
-                if !recipe.steps.iter().any(|s| &s.name == name) {
-                    ensure!(
-                        crate::recipe::name_ok(name) && pack.join("tests").join(name).is_file(),
-                        "missing packed test"
-                    );
-                    recipe.steps.push(serde_json::from_value(
-                        json!({"name":name,"run":format!("tests/{name}")}),
-                    )?);
-                    build_only.insert(name.clone());
-                }
-            }
+        #[cfg(windows)]
+        let _recipe = pack_pin.read("tests.toml")?;
+        // Some compile-only packs contain just tests/ entry points.
+        // An advertised recipe must always parse and own this build.
+        let manifest = pack.join("tests.toml");
+        let (text, mut recipe) =
+            if diagnostic && !inputs.contains_key(&manifest) && !manifest.try_exists()? {
+                (
+                    String::new(),
+                    serde_json::from_value(json!({"repo":b["repo"],"unit":b["unit"],"step":[]}))?,
+                )
+            } else {
+                let text = crate::recipe::read(&manifest).context("unusable packed tests.toml")?;
+                let recipe = Recipe::parse(&text)?;
+                (text, recipe)
+            };
+        check_run_recipe(&recipe, r)?;
+        let mut program_ids = BTreeMap::new();
+        let only = if diagnostic {
+            let names: Vec<String> = serde_json::from_value(r["programs"].clone())?;
+            Some(programs::select(
+                &mut recipe,
+                &pack,
+                &names,
+                &mut program_ids,
+            )?)
+        } else {
+            crate::plan::selectors(r)?
+        };
+        if diagnostic && let Some(selected) = &only {
+            recipe.steps.retain(|s| selected.contains(&s.name));
         }
+        self.check_jobs(&recipe)?;
+        let build_only = match &only {
+            None => BTreeSet::new(),
+            Some(names) => add_packed(&mut recipe, names, |file| {
+                pack.join("tests").join(file).is_file()
+            })?,
+        };
         if self.admission.is_none() {
             self.in_force_now()
                 .rules
@@ -942,12 +1786,8 @@ impl Lane {
         env = taken.into_iter().chain(env).collect();
         fs::create_dir(&tmp)?;
         fs::create_dir(&out)?;
-        env.push(("HGL_AI_BUILD_DIR".into(), out.display().to_string()));
-        let ws = Workspace {
-            src: pack.display().to_string(),
-            build: out.display().to_string(),
-            tmp: tmp.display().to_string(),
-        };
+        let ws = Workspace::of(&pack, &out, &tmp);
+        env.push(("HGL_AI_BUILD_DIR".into(), ws.build.clone()));
         let meta = driver::Meta {
             id: id.into(),
             host: self.cfg.host.clone(),
@@ -957,37 +1797,51 @@ impl Lane {
             recipe_rev: Some(digest(text.as_bytes())),
             ..Default::default()
         };
-        let times = crate::plan::times(&r["times"])?;
+        let scope = run_scope(r, b, only)?;
         let after_failure = Some(self.after_failure(r));
-        let step_usual_ms = self.step_usual_ms(r, &recipe, &build_only, times);
+        let step_usual_ms = self.step_usual_ms(r, &recipe, &build_only, scope.times);
         let opts = driver::Options {
-            admission: self.admission.as_ref().map(|h| h.build()),
+            program_ids: diagnostic.then_some(program_ids),
+            admission: self
+                .admission
+                .as_ref()
+                .map(|h| h.build().for_gate(landing(r))),
             serial_processors: self.admission.is_none().then_some(self.followed.processors),
             measured_as: peaks::scope(r),
-            release: r["kind"] == "release",
-            times,
-            only,
-            plan: crate::plan::test_plan(r, &b)
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()?,
-            trigger: r
-                .get("worktree_trigger")
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()?
-                .unwrap_or_default(),
             keep_going: r["kind"] == "release"
                 || r["asked"]["request"]["body"]["keep_going"] == true,
             after_failure,
             step_usual_ms,
-            step_times: Some(self.step_times.clone()),
+            step_times: (!diagnostic).then(|| self.step_times.clone()),
             time_scope: driver::times::scope(r),
             env,
             artifact_limit: figures.step_artifacts(),
+            run: field(r, "id")?.to_owned(),
             failed: figures.failed,
             log_dir: dir,
-            ..Default::default()
+            ..scope
+        };
+        crate::plan::check_pack(r, b, &recipe, digest(text.as_bytes()), &opts)?;
+        #[cfg(unix)]
+        let opts = {
+            let mut opts = opts;
+            opts.reuse = Some(reuse::Store::new(
+                &self.cfg.root,
+                self.cfg.reuse_seconds,
+                &recipe.repo,
+                r,
+                b,
+            ));
+            let tested = under_test.as_ref().unwrap_or(b);
+            let mut resources = Pieces {
+                once: true,
+                local_only: crate::plan::placed_ready(r, tested),
+                ..Pieces::of(h, self, tested)
+            };
+            resources
+                .supply(&recipe, &mut opts, cancel, &progress, remaining)
+                .await;
+            opts
         };
         let inputs = inputs
             .into_iter()
@@ -1003,6 +1857,7 @@ impl Lane {
             inputs,
             sdk: self.cfg.sdk.clone(),
             rustup_home,
+            #[cfg(unix)]
             apple: self.apple.clone(),
             states: Default::default(),
         };
@@ -1016,10 +1871,96 @@ impl Lane {
     }
 }
 
+/// How many passed runs outside a task keep their output.
+const KEPT: usize = 100;
+/// In a run's directory: its result is sent, so its output can age out.
+const PUBLISHED: &str = "published";
+const DIAGNOSTIC: &str = "not-run-published";
+
+/// Whether a run outside a task has output here that cannot age out yet.
+pub(crate) fn unmarked(root: &Path, id: &str) -> std::io::Result<bool> {
+    if check_build_id(id).is_err() {
+        return Ok(false);
+    }
+    let dir = root.join("logs").join(id);
+    let metadata = match dir.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !metadata.is_dir() {
+        return Ok(false);
+    }
+    for marker in [PUBLISHED, DIAGNOSTIC] {
+        match dir.join(marker).symlink_metadata() {
+            Ok(meta) if meta.is_file() => return Ok(false),
+            Ok(_) => return Err(std::io::Error::other("invalid publication marker")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+/// A failed probe goes to the same per-run retry as an absent marker.
+/// Only errors listing the directory require another scan.
+pub(crate) fn unmarked_runs(root: &Path) -> std::io::Result<BTreeSet<String>> {
+    let entries = match fs::read_dir(root.join("logs")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(e),
+    };
+    let mut runs = BTreeSet::new();
+    for entry in entries {
+        if let Ok(id) = entry?.file_name().into_string()
+            && unmarked(root, &id).unwrap_or(true)
+        {
+            runs.insert(id);
+        }
+    }
+    Ok(runs)
+}
+
+/// Let the output of a published pass outside a task age out.
+pub(crate) fn age_out(root: &Path, id: &str) -> std::io::Result<()> {
+    fs::File::create_new(root.join("logs").join(id).join(PUBLISHED))?;
+    prune_logs(root, KEPT);
+    Ok(())
+}
+
+/// Only for a drained shared run with no verdict. Keep its summaries,
+/// step logs and output, including those of previous attempts.
+pub(crate) fn retire_copy(root: &Path, id: &str) -> Result<()> {
+    check_build_id(id)?;
+    let dir = root.join("logs").join(id);
+    let clear = |base: &Path| -> Result<()> {
+        for name in ["work", "scratch"] {
+            cleanup::task(&base.join(name))?;
+        }
+        Ok(())
+    };
+    clear(&dir)?;
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
+            && entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.strip_prefix("claim-"))
+                .is_some_and(|s| s.parse::<usize>().is_ok())
+        {
+            clear(&entry.path())?;
+        }
+    }
+    fs::File::create_new(dir.join(DIAGNOSTIC))?;
+    prune_logs(root, KEPT);
+    Ok(())
+}
+
 /// Ends the name of a run's directory that is being removed.
 const PRUNED: &str = ".pruned";
 
-/// Only published, successful runs outside a task can age out. The marker
+/// Published passes and diagnostics age out separately. The marker
 /// follows the last send so interrupted runs keep their evidence on restart.
 /// A stop can come between any two steps: the next prune goes on from there.
 pub fn prune_logs(root: &Path, keep: usize) {
@@ -1029,41 +1970,46 @@ pub fn prune_logs(root: &Path, keep: usize) {
     };
     let is_run = |id: &str| check_build_id(id).is_ok();
     let mut dirs = Vec::new();
+    let mut diagnostics = Vec::new();
     for e in rd.flatten() {
         let (name, path) = (e.file_name(), e.path());
         let Some(name) = name.to_str() else { continue };
         if !e.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        if is_run(name) && path.join("published").is_file() {
+        if is_run(name) && path.join(PUBLISHED).is_file() {
             dirs.push(path);
+        } else if is_run(name) && path.join(DIAGNOSTIC).is_file() {
+            diagnostics.push(path);
         } else if name.strip_suffix(PRUNED).is_some_and(is_run) {
             remove_pruned(&path);
         }
     }
-    dirs.sort();
-    let n = dirs.len().saturating_sub(keep);
     let live = Live::new(&logs);
-    for dir in &dirs[..n] {
-        let Some(id) = dir.file_name().and_then(|id| id.to_str()) else {
-            continue;
-        };
-        let Ok(Some(_idle)) = live.try_idle(id) else {
-            continue;
-        };
-        let gone = |r: std::io::Result<()>| match r {
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-            Ok(()) => true,
-        };
-        // The next prune finds a run by its directory with the marker, so the directory
-        // goes last, and under another name first: a removal cut short can take the marker
-        // before the rest. Taking the lock made its file anew.
-        let pruned = logs.join(format!("{id}{PRUNED}"));
-        if gone(fs::remove_file(live.dir().join(id)))
-            && gone(fs::remove_file(root.join("index").join(id)))
-            && fs::rename(dir, &pruned).is_ok()
-        {
-            remove_pruned(&pruned);
+    for mut group in [dirs, diagnostics] {
+        group.sort();
+        let n = group.len().saturating_sub(keep);
+        for dir in &group[..n] {
+            let Some(id) = dir.file_name().and_then(|id| id.to_str()) else {
+                continue;
+            };
+            let Ok(Some(_idle)) = live.try_idle(id) else {
+                continue;
+            };
+            let gone = |r: std::io::Result<()>| match r {
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                Ok(()) => true,
+            };
+            // The next prune finds a run by its directory with the marker, so the directory
+            // goes last, and under another name first: a removal cut short can take the marker
+            // before the rest. Taking the lock made its file anew.
+            let pruned = logs.join(format!("{id}{PRUNED}"));
+            if gone(fs::remove_file(live.dir().join(id)))
+                && gone(fs::remove_file(root.join("index").join(id)))
+                && fs::rename(dir, &pruned).is_ok()
+            {
+                remove_pruned(&pruned);
+            }
         }
     }
 }
@@ -1304,12 +2250,14 @@ fn task_cleanup_is_scoped_even_with_a_missing_or_misdirected_index() {
         .take(&run("20261218-172235-9c04ee", "demo", 13))
         .unwrap();
     let index = root.path().join("index");
-    fs::remove_file(index.join(&ids[0])).unwrap();
+    let marker = index.join(format!("{}.return", ids[0]));
+    fs::rename(index.join(&ids[0]), &marker).unwrap();
     fs::write(index.join(&ids[1]), serde_json::to_vec(&other).unwrap()).unwrap();
     let task = task(&first).unwrap();
     // A run that is not named keeps its output.
     lane.remove(&task, &ids[..1]).unwrap();
     assert!(!dir.exists() && second.exists());
+    assert!(!marker.exists());
     for _ in 0..2 {
         lane.remove(&task, &ids).unwrap();
         assert!(!second.exists() && !second.parent().unwrap().exists());
@@ -1399,9 +2347,23 @@ fn a_prune_that_was_cut_short_is_finished_by_the_next() {
     // A file in the way ends it before the directory goes: the lock file is gone by then,
     // and the marker still names the run.
     fs::write(&pruned, b"").unwrap();
+    // Windows can replace a regular file on rename unless an open
+    // handle denies delete sharing.
+    #[cfg(windows)]
+    let blocker = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&pruned)
+            .unwrap()
+    };
     prune_logs(root.path(), 0);
-    assert!(dir.join("published").is_file() && !index.exists());
+    assert!(dir.join("published").is_file());
+    assert!(!index.exists());
     assert!(!live.dir().join(id).exists());
+    #[cfg(windows)]
+    drop(blocker);
     fs::remove_file(&pruned).unwrap();
     prune_logs(root.path(), 0);
     assert!(!dir.exists() && !pruned.exists() && !live.dir().join(id).exists());
@@ -1410,6 +2372,47 @@ fn a_prune_that_was_cut_short_is_finished_by_the_next() {
     fs::create_dir_all(pruned.join("artifacts")).unwrap();
     prune_logs(root.path(), 100);
     assert!(!pruned.exists());
+}
+
+/// hgl-ai#7431
+#[test]
+fn the_check_before_the_fetch_finds_a_program_as_the_volume_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let recipe = dir.path().join("tests.toml");
+    fs::write(
+        &recipe,
+        "repo='demo'\nunit='kit'\n[[step]]\nname='unit'\nrun='unit'\n",
+    )
+    .unwrap();
+    let r = json!({"repo":"demo","unit":"kit","kind":"custom"});
+    let program = if cfg!(windows) { "Suite.EXE" } else { "Suite" };
+    let listed = [
+        format!("artifacts/pack/tests/{program}"),
+        "artifacts/pack/other".into(),
+    ];
+    let b = json!({"steps":[{"name":"pack","status":"pass","artifacts":listed}]});
+    let check = |names: &[&str], any_case| {
+        let names: Vec<_> = names.iter().map(|n| (*n).to_owned()).collect();
+        check_listed(&r, &b, &names, &recipe, any_case)
+    };
+    check(&["unit", "suite"], true).unwrap();
+    // What is told is certain: a name in another spelling is a step or is refused too.
+    for (any_case, wrong, here) in [
+        (true, "typo, other", "unit, suite"),
+        (false, "suite, typo, other", "unit"),
+    ] {
+        let e = check(&["suite", "typo", "other"], any_case).unwrap_err();
+        assert!(e.downcast_ref::<driver::NoPlan>().unwrap().invalid);
+        let e = e.to_string();
+        assert!(e.contains(&format!(": no step {wrong}; steps on ")), "{e}");
+        assert!(e.ends_with(&format!(": {here}")), "{e}");
+    }
+    // The volume itself is asked.
+    fs::write(dir.path().join("Probe"), "").unwrap();
+    let ignores_case = dir.path().join("probe").exists();
+    let names = ["suite".to_owned()];
+    let found = check_named(&r, &b, &names, &recipe).is_ok();
+    assert_eq!(found, ignores_case);
 }
 
 #[test]
@@ -1426,10 +2429,210 @@ fn an_unreadable_saved_result_is_told_by_its_place_only() {
 mod piece_tests {
     use super::*;
     use futures::StreamExt;
-    use hgl_ai_kit::hub::memory::MemoryHub;
+    use hgl_ai_kit::hub::memory::{MemoryClient, MemoryHub};
+
+    #[cfg(unix)]
+    mod resources;
 
     const BUILD: &str = "20261219-110000-abcdef";
     const PATH: &str = "artifacts/build/tests.tar";
+
+    #[test]
+    fn progress_crosses_each_mib_after_a_builder_upgrade() {
+        let (send, updates) = tokio::sync::watch::channel(Value::Null);
+        let progress = Progress {
+            send,
+            file: 1,
+            files: 1,
+        };
+        let size = CHUNK + 4 * LARGE + 7;
+        let mut offset = 0;
+        progress.bytes(0, size);
+        progress.advance(&mut offset, CHUNK as usize, size);
+        for previous in [0, CHUNK + (1 << 20)] {
+            progress.advance(&mut offset, LARGE as usize, size);
+            assert_eq!(updates.borrow()["bytes"], previous);
+            progress.advance(&mut offset, LARGE as usize, size);
+            assert_eq!(updates.borrow()["bytes"], offset);
+        }
+        progress.advance(&mut offset, 7, size);
+        assert_eq!(updates.borrow()["bytes"], size);
+    }
+
+    #[test]
+    fn each_piece_must_fill_a_negotiated_range_or_reach_the_end() {
+        let part = |n: u64, size| {
+            let data = STANDARD.encode(vec![1; n as usize]);
+            Pieces::decode(&json!({"size":size,"mode":0o600,"data":data}), CHUNK)
+        };
+        for n in [CHUNK, LARGE] {
+            assert!(part(n, 2 * LARGE).is_ok());
+            assert!(part(n - 1, 2 * LARGE).is_err());
+            assert!(part(n + 1, 2 * LARGE).is_err());
+        }
+        assert!(part(7, CHUNK + 7).is_ok());
+        assert!(part(8, CHUNK + 7).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_reused_file_is_private_and_a_changed_offer_restarts_at_zero() {
+        use std::os::unix::fs::MetadataExt;
+        let (memory, _) = MemoryHub::scripted();
+        memory
+            .rights(&toml::from_str(include_str!("../../../contracts/builder/hub.toml")).unwrap());
+        memory.unit("tester", "tester", true);
+        let h = memory.connect("tester.test-a");
+        let builder = memory.connect("builder.test-a");
+        let mut asks = builder.requests("builder").await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let trusted = root.path().canonicalize().unwrap().join("build");
+        let cfg = json!({"host":"test-a","root":root.path().join("tester"),"builder_root":trusted});
+        let lane = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
+        let build = json!({"id":"20261219-120000-abcdef","host":"test-b",
+            "reused":{"from":BUILD,"host":"test-a","how":"pass"},
+            "platform":std::env::consts::OS,"arch":std::env::consts::ARCH,
+            "steps":[{"status":"pass","artifacts":[PATH]}]});
+        let suffix = Path::new("artifacts").join(BUILD).join("build/tests.tar");
+        let source = trusted.join(&suffix);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, b"local").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o751)).unwrap();
+        let meta = source.metadata().unwrap();
+        let offer = json!({"path":source,"mode":0o751,"size":5,"dev":meta.dev(),"ino":meta.ino()});
+        // Placed Ready transfers finish with a verified file or fail closed.
+        // A changed inode must not cause another request for the pack bytes.
+        for valid in [true, false] {
+            let mut value = offer.clone();
+            if !valid {
+                value["ino"] = 0.into();
+            }
+            let serve = async {
+                let d = asks.next().await.unwrap().unwrap();
+                let m = d.message.as_ref().unwrap();
+                assert_eq!(m.body["local"], true);
+                builder
+                    .answer(m, Reply::value(value).body(&m.env.id))
+                    .await
+                    .unwrap();
+                d.ack().await.unwrap();
+                asks.next().await
+            };
+            let mut pieces = Pieces {
+                local_only: true,
+                ..Pieces::of(&h, &lane, &build)
+            };
+            tokio::select! {
+                result = pieces.range(PATH,0,true) => {
+                    if valid { assert!(matches!(result,Ok(Part::File(_)))); }
+                    else { assert!(result.is_err()); }
+                }
+                _ = serve => panic!("unexpected remote fallback"),
+            }
+        }
+        for (case, key) in ["ok", "size", "mode", "ino", "other root", "link"]
+            .iter()
+            .enumerate()
+        {
+            let dest = root.path().join(case.to_string());
+            let mut inputs = BTreeMap::new();
+            let (send, updates) = tokio::sync::watch::channel(Value::Null);
+            let mut value = offer.clone();
+            let want = if case == 0 { b"local" } else { b"bytes" };
+            if *key == "other root" {
+                // Same owner, inventory path, mode and size. All offered
+                // metadata is true of the file under the wrong root.
+                let other = root
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .join("other")
+                    .join(&suffix);
+                fs::create_dir_all(other.parent().unwrap()).unwrap();
+                fs::write(&other, b"wrong").unwrap();
+                fs::set_permissions(&other, meta.permissions()).unwrap();
+                let other_meta = other.metadata().unwrap();
+                value["path"] = json!(other);
+                value["dev"] = other_meta.dev().into();
+                value["ino"] = other_meta.ino().into();
+            } else if *key == "link" {
+                let moved = root.path().join("moved");
+                fs::rename(&trusted, &moved).unwrap();
+                std::os::unix::fs::symlink(moved, &trusted).unwrap();
+            } else if case != 0 {
+                value[*key] = 0.into();
+            }
+            let serve = async {
+                let mut taken = None;
+                for n in 0..=usize::from(case != 0) {
+                    let d = asks.next().await.unwrap().unwrap();
+                    let m = d.message.as_ref().unwrap();
+                    assert_eq!(m.body["bytes"], "0-524288");
+                    assert_eq!(m.body["large"], true);
+                    assert_eq!(m.body["local"] == true, n == 0);
+                    assert_eq!(m.body["taken"].as_str(), taken.as_deref());
+                    taken = Some(m.env.id.clone());
+                    let reply = if n == 0 {
+                        value.clone()
+                    } else {
+                        json!({"size":5,"mode":0o751,"data":STANDARD.encode(want)})
+                    };
+                    builder
+                        .answer(m, Reply::value(reply).body(&m.env.id))
+                        .await
+                        .unwrap();
+                    d.ack().await.unwrap();
+                }
+                let _extra = asks.next().await;
+            };
+            let cancel = Cancel::default();
+            tokio::select! {
+                result = fetch(Pieces::of(&h, &lane, &build), &dest, &mut inputs, &cancel, &send) => { result.unwrap(); },
+                () = serve => panic!("unexpected piece request for {key}"),
+            }
+            let target = dest.join(PATH);
+            assert_eq!(inputs[&target], <[u8; 32]>::from(Sha256::digest(want)));
+            assert_eq!(target.metadata().unwrap().mode() & 0o777, 0o751);
+            assert_eq!(fs::read(&target).unwrap(), want);
+            fs::write(target, b"changed").unwrap();
+            assert_eq!(fs::read(&source).unwrap(), b"local");
+            assert_eq!(
+                *updates.borrow(),
+                json!({"file":1,"files":1,"bytes":5,"size":5})
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_installed_pair_has_an_implicit_builder_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let mut cfg: Settings = serde_json::from_value(json!({
+            "host":"test-a", "root":base.join("test")
+        }))
+        .unwrap();
+        assert_eq!(cfg.local_builder(), None);
+        cfg.host_file = Some(base.join("services/tester.toml"));
+        assert_eq!(cfg.local_builder(), Some(base.join("build")));
+        cfg.root = base.join("elsewhere");
+        assert_eq!(cfg.local_builder(), None);
+        cfg.builder_root = Some("relative".into());
+        assert_eq!(cfg.local_builder(), None);
+        cfg.builder_root = Some(base.join("../build"));
+        assert_eq!(cfg.local_builder(), None);
+    }
+
+    async fn serve_piece(asks: &mut hgl_ai_kit::Deliveries, builder: &MemoryClient, bytes: &[u8]) {
+        let d = asks.next().await.unwrap().unwrap();
+        let m = d.message.clone().unwrap();
+        let value = json!({"size":bytes.len(),"mode":0o644,"data":STANDARD.encode(bytes)});
+        builder
+            .answer(&m, Reply::value(value).body(&m.env.id))
+            .await
+            .unwrap();
+        d.ack().await.unwrap();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn nightly_inspection_can_skip_an_oversized_daytime_test() {
@@ -1444,17 +2647,11 @@ mod piece_tests {
             Lane::with_processors(serde_json::from_value(cfg).unwrap(), Method::Rlimit, 2).unwrap();
         let build = json!({"id":BUILD,"host":"test-a","repo":"demo"});
         let mut asks = builder.requests("builder").await.unwrap();
-        let serve = async {
-            let d = asks.next().await.unwrap().unwrap();
-            let m = d.message.clone().unwrap();
-            let text = "repo='demo'\n[[step]]\nname='day'\nrun='test'\njobs=3";
-            let value = json!({"size":text.len(),"mode":0o644,"data":STANDARD.encode(text)});
-            builder
-                .answer(&m, Reply::value(value).body(&m.env.id))
-                .await
-                .unwrap();
-            d.ack().await.unwrap();
-        };
+        let serve = serve_piece(
+            &mut asks,
+            &builder,
+            b"repo='demo'\n[[step]]\nname='day'\nrun='test'\njobs=3",
+        );
         let (read, ()) = tokio::join!(lane.recipe(&h, &build), serve);
         let recipe = read.unwrap();
         assert!(!driver::has_night_tests(
@@ -1464,23 +2661,178 @@ mod piece_tests {
         lane.check_jobs(&recipe).unwrap();
     }
 
+    /// A tester that reads a reused build of one file, and the builder of the work on the
+    /// same host, on a scripted hub. A piece has 60 seconds and two tries.
+    struct Scripted {
+        memory: MemoryHub,
+        clock: hgl_ai_kit::ScriptedClock,
+        builder: MemoryClient,
+        h: MemoryClient,
+        lane: Lane,
+        build: Value,
+        asks: hgl_ai_kit::Deliveries,
+        dir: tempfile::TempDir,
+    }
+
+    impl Scripted {
+        async fn new() -> Self {
+            let (memory, clock) = MemoryHub::scripted();
+            let layout = include_str!("../../../contracts/builder/hub.toml");
+            memory.rights(&toml::from_str(layout).unwrap());
+            memory.unit("tester", "tester", true);
+            let builder = memory.connect(&memory.identity_of("builder", "test-a"));
+            let h = memory.connect(&memory.identity_of("tester", "test-a"));
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = json!({"host":"test-a","root":dir.path().join("tester"),
+                "builder_root":cfg!(windows).then(|| dir.path().join("build")),
+                "artifact_wait_seconds":60,"artifact_tries":2});
+            let lane = Lane::with_tools(
+                serde_json::from_value(cfg).unwrap(),
+                Method::Rlimit,
+                2,
+                #[cfg(unix)]
+                crate::exec::apple::Host::with(Err("not looked for".into())),
+            )
+            .unwrap();
+            // The builder of the work's host alone is given the request.
+            let build = json!({"id":BUILD,"host":"test-b",
+                "reused":{"from":"20261219-100000-abcdef","host":"test-a","how":"pass"},
+                "platform":std::env::consts::OS,"arch":std::env::consts::ARCH,
+                "steps":[{"status":"pass","artifacts":[PATH]}]});
+            let asks = builder.requests("builder").await.unwrap();
+            Self {
+                memory,
+                clock,
+                builder,
+                h,
+                lane,
+                build,
+                asks,
+                dir,
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_program_inventory_means_the_pack_is_gone() {
+        let Scripted {
+            h,
+            lane,
+            mut build,
+            dir,
+            ..
+        } = Scripted::new().await;
+        build["steps"] = json!([{"status":"pass","artifacts":[]}]);
+        let (send, _) = tokio::sync::watch::channel(Value::Null);
+        let result = lane
+            .program_pack(
+                Pieces::of(&h, &lane, &build),
+                dir.path(),
+                &mut BTreeMap::new(),
+                &Cancel::default(),
+                &send,
+            )
+            .await;
+        assert!(result.is_err_and(|e| e.is::<MissingPack>()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_during_transfer_does_not_populate_the_cache() {
+        let Scripted {
+            builder,
+            h,
+            lane,
+            mut build,
+            mut asks,
+            dir,
+            ..
+        } = Scripted::new().await;
+        build["compile_only"] = json!({"keep":{"until":"20261219T164000Z","stack":"stack-42"}});
+        let key = format!("{BUILDS}{}", field(&build, "id").unwrap());
+        let revision = builder.doc_create(&key, build.clone()).await.unwrap();
+        let mut ended = build.clone();
+        ended["reservation_ended"] = json!({"reason":"release"});
+        let (send, _) = tokio::sync::watch::channel(Value::Null);
+        let mut inputs = BTreeMap::new();
+        let cancel = Cancel::default();
+        let copy = lane.program_pack(
+            Pieces::of(&h, &lane, &build),
+            dir.path(),
+            &mut inputs,
+            &cancel,
+            &send,
+        );
+        tokio::pin!(copy);
+        assert!(futures::poll!(&mut copy).is_pending());
+        builder.doc_update(&key, ended, revision).await.unwrap();
+        let (result, ()) = tokio::join!(copy, serve_piece(&mut asks, &builder, b"pack"));
+        assert!(result.unwrap_err().is::<MissingPack>());
+        assert!(!dir.path().join(PATH).exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kept_pack_is_transferred_once_and_each_workspace_is_private() {
+        let Scripted {
+            builder,
+            h,
+            lane,
+            mut build,
+            mut asks,
+            dir,
+            ..
+        } = Scripted::new().await;
+        build["compile_only"] = json!({"keep":{"until":"20261219T164000Z","stack":"stack-42"}});
+        let serve = async {
+            serve_piece(&mut asks, &builder, b"pack").await;
+            assert!(asks.next().await.is_none(), "second transfer");
+        };
+        let read = async {
+            let (send, _) = tokio::sync::watch::channel(Value::Null);
+            for name in ["first", "second"] {
+                if name == "second" {
+                    build["id"] = "20261219-100000-a00102".into();
+                    build["compile_only"]["keep"]["stack"] = "stack-43".into();
+                }
+                builder
+                    .doc_create(
+                        &format!("{BUILDS}{}", field(&build, "id").unwrap()),
+                        build.clone(),
+                    )
+                    .await
+                    .unwrap();
+                let dest = dir.path().join(name);
+                let mut inputs = BTreeMap::new();
+                lane.program_pack(
+                    Pieces::of(&h, &lane, &build),
+                    &dest,
+                    &mut inputs,
+                    &Cancel::default(),
+                    &send,
+                )
+                .await
+                .unwrap();
+                let file = dest.join(PATH);
+                assert_eq!(fs::read(&file).unwrap(), b"pack");
+                fs::write(file, b"modified").unwrap();
+            }
+        };
+        tokio::select! { () = read => {}, () = serve => panic!("builder stopped") }
+    }
+
     /// hgl-ai#3940
     #[tokio::test(start_paused = true)]
     async fn a_read_names_the_piece_before_it_and_waits_for_a_full_hub_and_its_builder() {
-        let (memory, clock) = MemoryHub::scripted();
-        let layout = include_str!("../../../contracts/builder/hub.toml");
-        memory.rights(&toml::from_str(layout).unwrap());
-        let builder = memory.connect(&memory.identity_of("builder", "test-a"));
-        let h = memory.connect(&memory.identity_of("tester", "test-a"));
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = json!({"host":"test-a","root":dir.path(),
-            "artifact_wait_seconds":60,"artifact_tries":2});
-        let lane = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
-        // The builder of the work's host alone is given the request.
-        let build = json!({"id":BUILD,"host":"test-b",
-            "reused":{"from":"20261219-100000-abcdef","host":"test-a","how":"pass"}});
+        let Scripted {
+            memory,
+            clock,
+            builder,
+            h,
+            lane,
+            build,
+            mut asks,
+            dir: _dir,
+        } = Scripted::new().await;
         let mut pieces = Pieces::of(&h, &lane, &build);
-        let mut asks = builder.requests("builder").await.unwrap();
         let mut ids = Vec::new();
 
         for (piece, silent) in [(0u64, 0), (1, 1)] {
@@ -1498,6 +2850,9 @@ mod piece_tests {
                         let d = asks.next().await.unwrap().unwrap();
                         let m = d.message.clone().unwrap();
                         assert_eq!(m.env.host.as_deref(), Some("test-a"));
+                        // Unix has no trusted root here. Windows must use pieces
+                        // even with a configured root on the same host.
+                        assert!(m.body.get("local").is_none());
                         assert_eq!(m.body["taken"].as_str(), ids.last().map(String::as_str));
                         if n == silent {
                             let data = STANDARD.encode(vec![b'x'; CHUNK as usize]);
@@ -1515,8 +2870,8 @@ mod piece_tests {
                     () = time => {}
                 }
             };
-            let (read, ()) = tokio::join!(pieces.range(PATH, piece * CHUNK), played);
-            assert_eq!(read.unwrap().2.len() as u64, CHUNK);
+            let (read, ()) = tokio::join!(pieces.range(PATH, piece * CHUNK, piece == 0), played);
+            assert!(matches!(read.unwrap(),Part::Data(_,_,data) if data.len() as u64 == CHUNK));
         }
 
         // One that never answers ends the read, after the tries of the setting.
@@ -1527,9 +2882,186 @@ mod piece_tests {
             }
         };
         let ended = tokio::select! {
-            read = pieces.range(PATH, 0) => read.unwrap_err().to_string(),
+            read = pieces.range(PATH, 0,true) => read.unwrap_err().to_string(),
             () = silent => unreachable!(),
         };
         assert!(ended.contains("asked 2 times"), "{ended}");
     }
+
+    /// What the builder does with one request for the second piece.
+    #[derive(Clone, Copy)]
+    enum Play {
+        Bytes,
+        /// No answer reaches the hub, and the tester's wait ends.
+        Lost,
+        /// This refusal replaces the answer before the tester reads it.
+        Replaced(&'static str),
+    }
+
+    /// Fetch a file of two pieces. The builder answers the first piece at once, and each
+    /// request for the second one as `plays` says. Gives the bytes and the digest of the
+    /// file if it is whole, and the requests.
+    async fn fetch_two_pieces(
+        once: bool,
+        plays: &[Play],
+    ) -> (Result<(Vec<u8>, [u8; 32])>, Vec<hgl_ai_kit::Message>) {
+        let Scripted {
+            memory: _memory,
+            clock,
+            builder,
+            h,
+            lane,
+            build,
+            mut asks,
+            dir,
+        } = Scripted::new().await;
+        let mut asked = Vec::new();
+        let serve = async {
+            for play in [Play::Bytes].iter().chain(plays) {
+                let d = asks.next().await.unwrap().unwrap();
+                let m = d.message.clone().unwrap();
+                asked.push(m.clone());
+                if matches!(play, Play::Lost) {
+                    d.ack().await.unwrap();
+                    clock.set(m.env.until.unwrap());
+                    continue;
+                }
+                let data = STANDARD.encode(vec![b'x'; CHUNK as usize]);
+                let value = json!({"size":2 * CHUNK,"mode":0o644,"data":data});
+                let reply = Reply::value(value).body(&m.env.id);
+                builder.answer(&m, reply).await.unwrap();
+                if let Play::Replaced(why) = play {
+                    let target = m.reply_target().unwrap();
+                    let reply = Reply::refused(*why).body(&m.env.id);
+                    builder.replace_reply(&target, reply).await.unwrap();
+                }
+                d.ack().await.unwrap();
+            }
+            let _extra = asks.next().await;
+        };
+        let dest = dir.path().join("work");
+        let mut inputs = BTreeMap::new();
+        let (send, _updates) = tokio::sync::watch::channel(Value::Null);
+        let cancel = Cancel::default();
+        let pieces = Pieces {
+            once,
+            ..Pieces::of(&h, &lane, &build)
+        };
+        let fetched = tokio::select! {
+            fetched = fetch(pieces, &dest, &mut inputs, &cancel, &send) => fetched,
+            () = serve => panic!("a request too many"),
+        };
+        let target = dest.join(PATH);
+        let whole = fetched.map(|_| (fs::read(&target).unwrap(), inputs[&target]));
+        (whole, asked)
+    }
+
+    /// Each request after the first is for the second piece, has an ID of its own and still
+    /// names the first piece as taken.
+    fn check_asks(asked: &[hgl_ai_kit::Message], want: usize) {
+        assert_eq!(asked.len(), want);
+        let ids: BTreeSet<_> = asked.iter().map(|m| &m.env.id).collect();
+        assert_eq!(ids.len(), want);
+        assert!(asked[0].body.get("taken").is_none());
+        for m in asked {
+            assert_eq!(m.env.host.as_deref(), Some("test-a"));
+        }
+        for m in &asked[1..] {
+            assert_eq!(m.body["bytes"], format!("{CHUNK}-{}", CHUNK + LARGE));
+            assert_eq!(m.body["taken"], asked[0].env.id.as_str());
+        }
+    }
+
+    fn check_whole(fetched: Result<(Vec<u8>, [u8; 32])>) {
+        let (bytes, digest) = fetched.unwrap();
+        let want = vec![b'x'; 2 * CHUNK as usize];
+        assert!(bytes == want, "{} bytes", bytes.len());
+        assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&want)));
+    }
+
+    /// hgl-ai#6615
+    #[tokio::test(start_paused = true)]
+    async fn a_piece_whose_reply_is_lost_is_asked_for_again() {
+        let (fetched, asked) = fetch_two_pieces(false, &[Play::Lost, Play::Bytes]).await;
+        check_whole(fetched);
+        check_asks(&asked, 3);
+    }
+
+    /// hgl-ai#6615
+    #[tokio::test(start_paused = true)]
+    async fn a_piece_that_was_gone_before_it_was_read_is_asked_for_again() {
+        let plays = [Play::Replaced("gone"), Play::Bytes];
+        let (fetched, asked) = fetch_two_pieces(false, &plays).await;
+        check_whole(fetched);
+        check_asks(&asked, 3);
+    }
+
+    /// hgl-ai#6615
+    #[tokio::test(start_paused = true)]
+    async fn silences_and_refusals_share_the_tries_and_the_last_reason_is_told() {
+        let late = Play::Replaced("late");
+        for (first, last, want) in [
+            (Play::Lost, late, "unavailable: late (asked 2 times"),
+            (late, Play::Lost, "did not answer (asked 2 times"),
+        ] {
+            let (fetched, asked) = fetch_two_pieces(false, &[first, last]).await;
+            let why = fetched.unwrap_err().to_string();
+            assert!(why.contains(want), "{why}");
+            check_asks(&asked, 3);
+        }
+    }
+
+    /// hgl-ai#6615
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_asks_once_ends_at_its_first_failure() {
+        for (play, want) in [
+            (Play::Lost, "builder did not answer"),
+            (Play::Replaced("gone"), "artifact unavailable: gone"),
+        ] {
+            let (fetched, asked) = fetch_two_pieces(true, &[play]).await;
+            let why = fetched.unwrap_err().to_string();
+            assert!(why.contains(want), "{why}");
+            check_asks(&asked, 2);
+        }
+    }
+}
+
+#[test]
+fn diagnostics_age_out_independently_of_passes_and_failures() {
+    let root = tempfile::tempdir().unwrap();
+    let logs = root.path().join("logs");
+    let dir = |n| logs.join(format!("20261218-17223{n}-9c04ee"));
+    for n in 0..4 {
+        std::fs::create_dir_all(dir(n)).unwrap();
+    }
+    age_out(root.path(), "20261218-172230-9c04ee").unwrap();
+    for n in 1..3 {
+        let claim = dir(n).join("claim-1");
+        std::fs::create_dir_all(claim.join("work")).unwrap();
+        std::fs::create_dir_all(claim.join("scratch")).unwrap();
+        std::fs::write(claim.join("summary"), b"diagnostic").unwrap();
+        retire_copy(root.path(), &format!("20261218-17223{n}-9c04ee")).unwrap();
+        assert!(!claim.join("work").exists() && !claim.join("scratch").exists());
+        assert!(claim.join("summary").exists());
+    }
+    prune_logs(root.path(), 1);
+    assert!(dir(0).exists() && !dir(1).exists() && dir(2).exists() && dir(3).exists());
+}
+
+#[test]
+fn a_failed_output_scan_or_probe_is_distinct_from_missing_output() {
+    let root = tempfile::tempdir().unwrap();
+    let logs = root.path().join("logs");
+    let id = "20261218-172230-9c04ee";
+    assert!(unmarked_runs(root.path()).unwrap().is_empty());
+    assert!(!unmarked(root.path(), id).unwrap());
+    fs::write(&logs, b"not a directory").unwrap();
+    assert!(unmarked_runs(root.path()).is_err());
+    fs::remove_file(&logs).unwrap();
+    let marker = logs.join(id).join(PUBLISHED);
+    fs::create_dir_all(&marker).unwrap();
+    assert!(unmarked(root.path(), id).is_err());
+    assert!(unmarked_runs(root.path()).unwrap().contains(id));
+    fs::remove_dir(marker).unwrap();
+    assert!(unmarked_runs(root.path()).unwrap().contains(id));
 }

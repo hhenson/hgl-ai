@@ -68,3 +68,60 @@ impl Former {
 pub(super) fn found(hold: impl Hold + 'static) {
     let _ = OF_OPEN.try_with(|former| former.lock().push(Arc::new(hold)));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::memory::MemoryHub;
+    use crate::{Answer, Clock, Ctx, Draft, Handled, Hub, Message, Reply, Service, Unit};
+    use serde_json::json;
+
+    struct Waiting(Time);
+
+    #[async_trait]
+    impl Hold for Waiting {
+        async fn now(&self) -> Result<Held> {
+            Ok(Held::Until(self.0))
+        }
+    }
+
+    #[async_trait]
+    impl Unit for Waiting {
+        async fn handle(&self, _: &Ctx, _: &Message) -> Handled {
+            // As when a standby opens its inner consumer on the runner's first pull.
+            found(Waiting(self.0));
+            Handled::Done
+        }
+    }
+
+    #[tokio::test]
+    async fn health_includes_a_hold_found_after_start() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.only("req.worker.health", &["asker"]);
+        let worker = Arc::new(hub.connect("worker"));
+        let until = clock.now() + chrono::Duration::minutes(1);
+        let mut running = Service::new("worker", "v1", worker.clone())
+            .boot(clock.now(), None)
+            .started(clock.now())
+            .consume(&["evt.worker.x"])
+            .start(Waiting(until))
+            .await
+            .unwrap();
+        worker
+            .publish(Draft::new("evt.worker.x", json!({})))
+            .await
+            .unwrap();
+        running.wait(|s| !s.handled.is_empty()).await;
+        let ask = Draft::new("req.worker.health", json!({}));
+        let Answer::Reply(reply) = hub.connect("asker").request(ask, until).await.unwrap() else {
+            panic!("no health reply")
+        };
+        let checks = Reply::of(&reply.body).unwrap().1.value.unwrap();
+        let detail = checks["checks"][0]["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("former process") && detail.ends_with(&crate::clock::utc_stamp(until)),
+            "{detail}"
+        );
+        running.stop().await.unwrap();
+    }
+}

@@ -1,0 +1,26 @@
+{
+  "args": ["--local", "--no-size", "--json"],
+  "exit": 0,
+  "result": [
+    {
+      "host": "host-a",
+      "key": "host-a=demo=12",
+      "task": {"repo": "demo", "issue": 12},
+      "kind": "task",
+      "path": "work/demo-12",
+      "created_at": "20261219T101500Z",
+      "life": 7,
+      "opening": "01kd9m2v7q4e8r5t6y1w3z0abc"
+    },
+    {
+      "host": "host-a",
+      "key": "host-a=demo=12=test",
+      "task": {"repo": "demo", "issue": 12},
+      "kind": "test",
+      "path": "work/demo-12-test",
+      "created_at": "20261219T102000Z",
+      "life": 7,
+      "opening": "01kd9m2v7q4e8r5t6y1w3z0abc"
+    }
+  ]
+}

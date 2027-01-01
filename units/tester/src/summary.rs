@@ -208,6 +208,7 @@ pub(crate) mod tests {
             log_dir: "/w/build-logs/20261127-083000-3fa9c1".into(),
             waiting_jobs: Default::default(),
             held_jobs: Default::default(),
+            admission: None,
             steps: vec![],
             total_steps: None,
             errors: vec![],
@@ -332,6 +333,50 @@ pub(crate) mod tests {
         // Evidence, and no directory of the tester.
         assert_eq!(b.errors[1].file.as_deref(), Some("/usr/include/x.h"));
         assert!(!serde_json::to_string(&b).unwrap().contains("/srv/"));
+
+        let windows_root = std::path::Path::new(r"D:\jobs");
+        for (printed, masked) in [
+            (r"D:\jobs\scratch\s0\x", r"[path]\scratch\s0\x"),
+            (r"\\?\D:\jobs\scratch\s0\x", r"[path]\scratch\s0\x"),
+            (r"D:\jobs/scratch\s0/x", r"[path]/scratch\s0/x"),
+            (r"D:\jobs-old\scratch\s0\x", r"D:\jobs-old\scratch\s0\x"),
+        ] {
+            s.tests.failures[0].message = printed.into();
+            let b = shared(&s, &[windows_root]);
+            assert_eq!(b.tests.failures[0].message, masked);
+        }
+        for root in [r"D:\", r"\\?\D:\"] {
+            s.tests.failures[0].message =
+                r"d: 1; D:relative; D:\scratch\x; \\?\D:/scratch/x".into();
+            let b = shared(&s, &[std::path::Path::new(root)]);
+            assert_eq!(
+                b.tests.failures[0].message,
+                r"d: 1; D:relative; [path]\scratch\x; [path]/scratch/x"
+            );
+        }
+    }
+
+    #[test]
+    fn a_longer_mask_still_leaves_room_for_the_footer() {
+        let mut s = sample();
+        let output = format!("{}end\n", "/r ".repeat(70)).repeat(200);
+        s.tests.failures.push(crate::build::TestFailure {
+            step: "unit".into(),
+            name: "case".into(),
+            message: format!("why\n{output}[no reason found; lines before these 0; parser 1; left out: warnings 0; output: LOG]"),
+            start: 0,
+            end: output.len() as u64,
+            source: None,
+        });
+        let b = shared(&s, &[std::path::Path::new("/r")]);
+        let message = &b.tests.failures[0].message;
+        assert!(message.len() <= 64 << 10);
+        assert!(message.starts_with("why\n[path] "));
+        let omitted = 200 - (message.lines().count() - 2);
+        assert!(omitted > 0);
+        assert!(message.ends_with(&format!(
+            "[no reason found; lines before these {omitted}; parser 1; left out: warnings 0; output: LOG]"
+        )));
     }
 
     #[test]

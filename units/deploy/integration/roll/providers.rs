@@ -291,3 +291,154 @@ async fn a_broken_unit_of_unknown_version_holds_no_other_unit_once_its_flight_en
         running.stop().await.unwrap();
     }
 }
+
+/// `bridge` is installed and its new version consumes what the landed `roles` provides.
+/// That one is proven too, so it would get an order on each host that rolls it.
+async fn beside_roles() -> (Fleet, hgl_ai_kit::Running) {
+    let (f, running) = memory().await;
+    f.seed_platforms("bridge", None, &["linux-x86_64"], false)
+        .await;
+    for version in [OLD, MAIN] {
+        let dir = f.dir.path().join(version).join("roles");
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "name = 'roles'\njob = 'demo'\nplatforms = ['linux-x86_64']\n";
+        std::fs::write(dir.join("unit.toml"), text).unwrap();
+    }
+    declare(&f, &[(MAIN, "bridge", "consumes")]);
+    // The landing copies this manifest.
+    declare(&f, &[(MAIN, "roles", "provides")]);
+    inputs::land(&f, FIRST, OLD, "roles").await;
+    landings::land(&f, &["roles"]).await;
+    let next = landings::NEXT;
+    let mut b = landings::build(&f, BUILD, landings::NEW_BUILD, next, next).await;
+    b["unit"] = json!("roles");
+    b["asked"]["event"]["body"]["unit"] = json!("roles");
+    f.result(b.clone()).await;
+    landings::verdict(&f, landings::NEW_RUN, &b).await;
+    (f, running)
+}
+
+fn seen(version: &str) -> Value {
+    json!({"roles": {"version": version, "where": "program hgl-ai-roles"}})
+}
+
+fn stalled(p: &Plan, why: &str) {
+    assert!(p.flight.is_none());
+    let reason = p.stalled.get("bridge");
+    assert!(reason.is_some_and(|r| r.contains(why)), "{:?}", p.stalled);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_observed_provider_counts_as_installed_and_gets_no_order() {
+    let (f, running) = beside_roles().await;
+    let p = f.tick().await;
+    assert_eq!(p.wanted["roles"], landings::NEXT);
+    stalled(&p, &format!("missing provider for {NEED}"));
+
+    // An older one holds the bridge, and is not brought up to date.
+    change(&f, |host| host["observed"] = seen(OLD)).await;
+    let older = format!("roles does not yet provide {NEED}");
+    stalled(&f.tick().await, &older);
+    stalled(&f.tick().await, &older);
+
+    // Another hand installs the new one.
+    change(&f, |host| host["observed"] = seen(landings::NEXT)).await;
+    let p = f.tick().await;
+    let flight = p.flight.as_ref();
+    let flight = flight.unwrap_or_else(|| panic!("{:?}", p.stalled)).op();
+    assert_eq!((&*flight.unit, &*flight.version), ("bridge", MAIN));
+    assert!(p.unprovided.is_empty());
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    // The agent's own save keeps what it observed.
+    let report = f.report().await;
+    assert_eq!(report["units"]["bridge"]["installed"], MAIN);
+    assert_eq!(report["observed"], seen(landings::NEXT));
+
+    // Nor does an old one get an order once nothing else is to be rolled.
+    change(&f, |host| host["observed"] = seen(OLD)).await;
+    assert!(f.tick().await.flight.is_none());
+    // The same version in `units` does.
+    let build = "20261218-160000-444444";
+    f.record("roles", OLD, build, FIRST).await;
+    change(&f, |host| {
+        host.as_object_mut().unwrap().remove("observed");
+        let mut roles = host["units"]["bridge"].clone();
+        roles["installed"] = json!(OLD);
+        roles["build"] = json!(build);
+        host["units"]["roles"] = roles;
+    })
+    .await;
+    let p = f.tick().await;
+    let flight = p.flight.as_ref();
+    let flight = flight.unwrap_or_else(|| panic!("{:?}", p.stalled)).op();
+    assert_eq!((&*flight.unit, &*flight.prior), ("roles", OLD));
+    running.stop().await.unwrap();
+}
+
+/// The agents of two hosts see different versions of it.
+#[tokio::test(start_paused = true)]
+async fn an_observed_provider_must_be_ready_on_each_host() {
+    let (f, running) = beside_roles().await;
+    let mut other = f.report().await;
+    other["units"] = json!({});
+    other["observed"] = seen(OLD);
+    change(&f, |host| host["observed"] = seen(landings::NEXT)).await;
+    let h = f.hub("deploy");
+    h.doc_create("doc.deploy.host.other", other).await.unwrap();
+    let older = format!("roles does not yet provide {NEED}");
+    stalled(&f.tick().await, &older);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_withdrawn_contract_waits_for_its_observed_consumer() {
+    let (f, running) = memory().await;
+    f.seed_platforms("bridge", None, &["linux-x86_64"], false)
+        .await;
+    declare(&f, &[(OLD, "bridge", "provides")]);
+    for (version, consumes) in [(OLD, NEED), (MAIN, "health.v1")] {
+        let dir = f.dir.path().join(version).join("roles");
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "name = 'roles'\njob = 'demo'\nplatforms = ['linux-x86_64']\n";
+        let text = format!("{text}consumes = ['{consumes}']\n");
+        std::fs::write(dir.join("unit.toml"), text).unwrap();
+    }
+    change(&f, |host| host["observed"] = seen(OLD)).await;
+    stalled(&f.tick().await, &format!("roles still consumes {NEED}"));
+    change(&f, |host| host["observed"] = seen(MAIN)).await;
+    assert_eq!(f.tick().await.flight.unwrap().op().unit, "bridge");
+    running.stop().await.unwrap();
+}
+
+/// A unit that was taken out of the settings keeps a record. Only one that says nothing of
+/// a version gives way to what the agent observes.
+#[tokio::test(start_paused = true)]
+async fn a_record_that_still_counts_goes_before_what_is_observed() {
+    let bare = json!({"installed": null, "last_round": BOOT, "state": "idle",
+        "failed": {}, "seconds": {}, "since_us": 0});
+    for (key, value) in [
+        ("state", json!("idle")),
+        ("build", json!(BASE)),
+        ("pending", json!("an-order")),
+        ("state", json!("broken")),
+    ] {
+        let (f, running) = beside_roles().await;
+        let mut record = bare.clone();
+        record[key] = value;
+        // On a host of its own, as an open order there would hold the others by itself.
+        let mut other = f.report().await;
+        other["units"] = json!({"roles": record});
+        other["observed"] = seen(landings::NEXT);
+        let h = f.hub("deploy");
+        h.doc_create("doc.deploy.host.other", other).await.unwrap();
+        let p = f.tick().await;
+        if record == bare {
+            assert_eq!(p.flight.unwrap().op().unit, "bridge");
+        } else {
+            assert!(p.flight.is_none(), "{record}");
+            let why = &p.stalled["bridge"];
+            assert!(why.contains("unknown installed version"), "{why}");
+        }
+        running.stop().await.unwrap();
+    }
+}

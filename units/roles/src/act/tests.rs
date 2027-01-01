@@ -383,6 +383,7 @@ async fn turn(v: &Value, acts: Vec<Value>) -> (Vec<Result<Value, String>>, Vec<V
         job: &j,
         trees: &trees,
         dir: dir.path(),
+        start: None,
         scope: None,
         kept: &kept,
         tests: None,
@@ -519,6 +520,7 @@ async fn one_that_replaces_another_of_the_turn_goes_out_alone() {
         job: &j,
         trees: &trees,
         dir: dir.path(),
+        start: None,
         scope: None,
         kept: &kept,
         tests: None,
@@ -570,6 +572,7 @@ async fn another_role_and_a_command_that_is_gone_propose_nothing() {
         job: &j,
         trees: &trees,
         dir: dir.path(),
+        start: None,
         scope: None,
         kept: &kept,
         tests: None,
@@ -582,7 +585,7 @@ async fn another_role_and_a_command_that_is_gone_propose_nothing() {
 }
 
 #[tokio::test]
-async fn a_wake_proposes_no_act() {
+async fn a_wake_proposes_nothing_before_its_message_or_without_a_thread_of_its_note() {
     let mut wake = request();
     wake.as_object_mut().unwrap().remove("owner_thread");
     wake["notes"][0]["note"] = crate::job::contract("roles/note.wake.v1.examples/ok/beside.json");
@@ -591,17 +594,19 @@ async fn a_wake_proposes_no_act() {
         json!(format!("https://console.example/t/{THREAD}"));
     let mut blank = first(12, None);
     blank["thread"] = json!("");
-    for v in [wake, in_thread] {
+    let mut named = wake.clone();
+    named["notes"][0]["note"]["env"]["about"] = json!({"ask":THREAD});
+    for (v, why) in [
+        (wake, "names no thread to propose in"),
+        (in_thread, "names no thread to propose in"),
+        (named, "only after its message there"),
+    ] {
         let (said, sent) = turn(&v, vec![first(12, None), blank.clone()]).await;
         for said in said {
-            assert!(said.unwrap_err().contains("an event woke this turn"));
+            let said = said.unwrap_err();
+            assert!(said.contains(why), "{said}");
         }
         assert!(sent.is_empty());
-        let act = command(&["priority", "--issue", "demo#12"]).unwrap();
-        let e = made(&Job::parse(&v).unwrap(), act, Ok(Value::Null))
-            .err()
-            .unwrap();
-        assert!(e.to_string().contains("an event woke this turn"), "{e}");
     }
 }
 

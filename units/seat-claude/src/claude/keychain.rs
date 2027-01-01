@@ -7,6 +7,11 @@
 //! own directory, as on Linux. A CLI that does not fall back signs nobody in: `login` looks
 //! for the file.
 //!
+//! The profile also denies the start of `security`, by which the CLI reaches a keychain.
+//! For an account without a login keychain that program does not fail when it is kept from
+//! the keychains: it has the system ask the person at the screen, and waits, so the CLI
+//! never falls back (hgl-ai#6561).
+//!
 //! No profile can be put in another one. In a sandbox that denies the keychains itself, as
 //! `cap`'s does, the CLI starts as it is. In one that does not, it does not start.
 //!
@@ -36,6 +41,7 @@ const PROFILE: &str = r#"(version 1)
   (global-name "com.apple.secd")
   (global-name "com.apple.security.agent")
   (global-name "com.apple.security.authhost"))
+(deny process-exec* (literal "/usr/bin/security"))
 (deny file-write* (subpath (string-append (param "SYSTEM_LIBRARY") "/Keychains")))
 (deny file-read* file-write*
   (regex (string-append "^/.+" (param "SYSTEM_LIBRARY") "/Keychains(/|$)")))

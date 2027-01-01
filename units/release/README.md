@@ -1,21 +1,26 @@
 # Release
 
 Pieces R1 (hgl-ai#4348), R4 (hgl-ai#4351), R2 (hgl-ai#4349), R3 (hgl-ai#4350), R5
-(hgl-ai#4352), R6 (hgl-ai#4353), R7 (hgl-ai#4354) and R12 (hgl-ai#4359) of the design on
-hgl-ai#4341: the release list, `status`, `plan`, `prepare`, which takes a release through its
+(hgl-ai#4352), R6 (hgl-ai#4353), R7 (hgl-ai#4354), R8 (hgl-ai#4355), R9 (hgl-ai#4356) and R12
+(hgl-ai#4359) of the
+design on hgl-ai#4341: the release list, `status`, `plan`, `prepare`, which takes a release through its
 proofs, reviews, blockers, rehearsal, recheck, and where needed the question to the owner, the
 request for a review (hgl-ai#4639), the client of GitHub, the sync, the intake of what the public
-opens there, and the ways past a stop (hgl-ai#4783, hgl-ai#4985). The service tags and publishes
-nothing yet. What it writes is its own documents, issues, `evt.release.question`, `main` by the
-sync, and on GitHub the branch of a rehearsal, whose workflows it starts.
+opens there, the ways past a stop (hgl-ai#4783, hgl-ai#4985, hgl-ai#5029), the tag, the
+release page and the wait for the workflows, and then the check of what came out, the tap, the tag
+on the forge and `evt.release.published`. What it writes is its own documents, issues, its events,
+`main` by the sync, on the forge the tag of a release that is out, and on GitHub the branch of a
+rehearsal, the tag and the release page of a release that was let out, its workflows, which it
+starts or has run their failed jobs again, and the merge of the tap's pull request.
 
 - Provides `file.release.release.v1` (the list, `release.toml`), `doc.release.run.v1`, the
   kit's `health` with the checks `list`, `landing` (the revoked bridges), `prepare`, `public`,
   `sync` and `intake` (the settings in force), `start-REPO` (why no run could be started),
   `run-REPO` (an open run that `serves` does not name, or one there that cannot be read),
   `sync-REPO` (how its sync stands) and `intake-REPO` (how its intake stands),
-  `evt.release.stopped.v1` (hgl-ai#4564), `evt.release.question.v1` (hgl-ai#4354), and
-  `override` v3 with `base`, `skip` and `unskip`.
+  `evt.release.stopped.v1` (hgl-ai#4564), `evt.release.question.v1` (hgl-ai#4354),
+  `evt.release.published.v1` (hgl-ai#4356), and
+  `override` v4 with `base`, `review-renew`, `skip` and `unskip`.
 - Consumes `evt.scheduler.tick.v1` (the schedules `release-prepare` and `github-sync`),
   `evt.lander.landed.v1`, `evt.release.published.v1`, `evt.roles.receipt.v2`,
   `evt.coordinator.decision.v2` (a review that it asked for, and the end of a task),
@@ -28,17 +33,20 @@ sync, and on GitHub the branch of a rehearsal, whose workflows it starts.
   `prepare REPO [VERSION]`, `sync REPO`, `again REPO`, `withdraw REPO`,
   `abandon REPO VERSION`, `override`, `github-proof SCRATCH_REPO`.
 
-**Requests.** `req.release.run.v1` is served whole. `override.release.v3` is served in part:
+**Requests.** `req.release.run.v1` is served whole. `override.release.v4` is served in part:
 `publish` and `settle` come with hgl-ai#4357. Neither is in `provides` yet: a unit's contract
 test plays every example of what stands there, on a hub with no run and with no forge.
-`skip` and `unskip` are read by `override.release.v2` too: one that the version before left half
-done is finished under its own number.
+`skip` and `unskip` are read by `override.release.v2` and `v3` too, and `base` by `v3`: one that
+an earlier version left half done is finished under its own number.
 
 ## The list
 
 `release.toml` says what is released, what is only synced, and nothing else. A repository
 that is not in it is never pushed. It is part of the program: a change to it lands, and is
 installed, as any other change to the unit.
+
+The version of hgl-ai is `package.version` in `units/cli/Cargo.toml`. The entry for
+`hgl-ai-cli` in `units/cli/Cargo.lock` must give the same version.
 
 The reader takes a list that matches the contract and refuses one that contradicts itself:
 a repository that stands in it twice; a need that the list does not release or sync to
@@ -109,10 +117,10 @@ cut that names no release, stops it at once with `hgl-ai release withdraw REPO`.
   held, it is a stop of its own, `waits`. The next run takes that document away when it starts.
 - **A need that never comes** is mended by another cut. With a version file that takes a new
   version too, since the cut is where the version landed: the same one gives the same cut.
-- **No way yet:** a row of a landing (`doc.release.landing.REPO.ROW`) that cannot be read is
-  refused whole: the landing does not pass, in this run or a later one. The run tries until its
-  limit and stops with `again`, and its reason names the row (hgl-ai#5029). A landing that no
-  receipt can name waits for `override publish` (hgl-ai#4357).
+- **A row of a landing that cannot be read** (`doc.release.landing.REPO.ROW`) is refused whole:
+  the landing does not pass, in this run or a later one. That does not mend by waiting, so the run
+  stops at `reviews` at once. Its reason names each such row and the commands past it, below.
+- **No way yet:** a landing that no receipt can name waits for `override publish` (hgl-ai#4357).
 
 #### Which landing a tag stands for
 
@@ -136,6 +144,41 @@ names it. In doubt an earlier one is safe: what counts as released is never revi
 - **The record,** `evt.release.override`, has the repository, the commit and the tag in `item`.
 - **`status`** shows the command from the first look that met the stall, by `prepare` or a tick, until
   one finds the landing. A restart forgets it until the next such look.
+
+#### A row of a landing that cannot be read
+
+`hgl-ai release override review-renew REPO ROW --at REVISION --reason REASON` (hgl-ai#5029), after
+`withdraw` and before the next `prepare`. The stop gives all three as they are typed. ROW is the
+last part of the document's name: the number of the pull request, or the commit. REVISION is the
+one that the operator read.
+
+No part of such a row is evidence, however sound it looks. So the landing gets a new review issue,
+and only a receipt for that one can pass it. The forge gives no number twice, so no receipt from
+before names it.
+
+- **It is refused** where the row can be read, is at another revision or is not there, and where the
+  repository has an open run, which is ended first. The id of the request has at most 100
+  characters, since the key of the new issue has it.
+- **What it does,** in this order: the row is copied as it is to
+  `doc.release.aside.REPO.ROW.REVISION`, for a person; each `doc.release.asked.REPO.ISSUE` that
+  names it is taken away, so the events of an old issue change nothing; and the row is replaced by
+  one that has only `renewed`, the id of the request. A request that is cut off is finished, and one
+  that comes twice acts once, by `doc.release.renewed.ID`.
+- **The old issues** are named in the answer and in the record, in `set_aside`. The operator can
+  close them. The next `prepare` files the new one.
+- **The lander's word does not pass such a landing,** also where its event comes again. A receipt
+  that came while the row could not be read was passed by, and is for an old issue.
+
+Two limits:
+
+- With the row the lander's word is lost. The head then comes from the merge's second parent. If the
+  merge has none, no receipt can name it, and only `override publish` passes it (hgl-ai#4357).
+- That this landing had mended what a review of another one found is forgotten too. The way of that
+  other issue still works: close it with the reason, and open it again once `status` says so. That
+  asks for one more review.
+
+A row that is no JSON at all is not reached: the hub's client gives no such document. The run then
+waits and tries again, the log says why, and `review-renew` is refused with that reason.
 
 ### Proofs, reviews and blockers
 
@@ -175,7 +218,9 @@ Once the needs are there, all three are looked at together, at each event and ev
   word, as of a landing from before the unit kept its rows, the merge's second parent; the
   lander has `landed_wait` from the cut on to say it before an issue is filed. A landing with no
   pull request, or with neither, can have no receipt: its issue and `status` say that only
-  `override publish` passes it.
+  `override publish` passes it. If the lander later supplies the head, the unit corrects
+  the instructions on that issue and asks for the review. Historical merges that share
+  a pull request number keep separate issues and requests for each merge commit.
 - **The unit asks for that review** by `req.coordinator.review.v1`, once the issue is there: the
   issue, the pull request, the head, `main` before the landing, and the places of the receipts
   with findings at that head. The id is saved before it is sent, so a restart sends the same
@@ -232,7 +277,7 @@ Once all three hold, the run goes to GitHub, where it publishes nothing.
   the tap's pull request, asks for a tag. This repository's build also makes public attestations
   of the archives it built, on a branch too. The unit does not check this: a change to one of
   these workflows has to keep it. A workflow that needs the tag has its dry run after it
-  (hgl-ai#4355).
+  ([below](#the-tag-and-the-workflows)).
 - **The newest run counts,** of that workflow, started by hand on that branch at the cut, whoever
   started it. One that had failed before the unit first looked does not.
 - **It is started once.** That is written down before, so one whose answer was lost is waited for;
@@ -247,11 +292,100 @@ Once all three hold, the run goes to GitHub, where it publishes nothing.
 - **A sync that stops** tells of its own stop, and the run waits until one passes.
 - **The branch stays.** A new cut of the same version moves it forward, never back.
 
+### The tag and the workflows
+
+Once the recheck passed and the run is let out, by `approval` `none` or by the owner's yes, the unit
+asks nothing more. The recheck is made again right before the tag.
+
+| Step | What is done |
+| --- | --- |
+| `tag` | The tag is put on the cut, also where `main` went on since |
+| `rehearsal` | With `rehearsal = "tag"`: each workflow is started on the tag by hand (`workflow_dispatch`), without inputs, and has to pass. It has to publish nothing so, which the unit does not check |
+| `github-release` | With `github_release`: the release page, with the note. Its title is the tag |
+| `workflow` | Each workflow that the tag starts, or with `github_release` the page, ends well |
+
+- **What is there counts,** whoever did it: each step reads GitHub first, and so does a run that
+  was cut off. What is right is `done`, with `found` where the unit had not come to it. What is
+  missing is made once and read back. A page that is there counts with any title.
+- **What is wrong stops the run.** A tag at another commit is never moved, and is looked at before
+  each later step too: `abandon`, and the next number. A page that is a draft or for another commit
+  is for a person to put right on GitHub, and then `again`.
+- **A run of a workflow** counts by the workflow, the event, the tag and the commit, and the newest
+  one does. A branch can have the name of the tag, and GitHub shows a run by the name alone. While
+  there is such a branch none counts and none is started, and the reason says to take it away. Once
+  it is gone, a run counts only if it names the tag's whole ref, if a release page started it, or
+  if GitHub's record of the repository goes back beyond the run and has no such branch then. Where
+  that cannot be told, none counts, and the run stops with the reason. If such a run was the
+  branch's, delete it on GitHub, and `again` goes on.
+- **Its failed jobs run again** by themselves, `reruns` times. After that the run stops. `again`
+  gives it a new limit and as many new tries. If GitHub refuses to, it is asked again for
+  `retry_for` from the first refusal, and not after that. A wish that GitHub does not show within
+  `start_wait` is sent again, as the same try.
+- **It has `start_wait` to begin** and then `timeout.REPO` to end, from each new attempt on.
+- **A tag that was made by hand** at the cut is accepted at the recheck. An open question is
+  withdrawn. If the run was let out by then, the whole recheck is made for it, also where the unit
+  had begun to make the tag and not recorded it. Only where all of it holds, and the forge has no
+  tag of that version, may it still change GitHub. Any other run loses its yes and its `approval`.
+  It changes nothing on GitHub: it reads and records each step, and stops at one that is missing or
+  failed there. The owner's own command (hgl-ai#4340) does that step, and `again` goes on from it.
+- **What the workflow itself decides,** which files it builds, verifies and publishes, is in
+  `src/assets.rs` with its tests. The workflow still uses the scripts in `ci/` (hgl-ai#7203).
+
+### What came out
+
+Once the workflows ended well, the run goes on to its end by these steps, in this order.
+
+| Step | What is done |
+| --- | --- |
+| `check-NAME`, a release page | Each file that the list names is there, also the `bottles` of a formula, and no other. Each is read whole: its bytes have the checksum that GitHub gives, and an archive that of its checksum file |
+| `check-pypi` | Each package of `pypi` has the version, with a file for each pattern of `pypi_files` and no other file. Each is read whole and has the checksum that the index gives |
+| `check-NAME`, the Marketplace | It has the version of the plugin, approved or not |
+| `tap` | The pull request of the list's `branch` changes the listed formulae and nothing else. Each formula installs from every one of its own archives and nothing else, with the published checksums, and names each published bottle of it once, at this release. Each of `checks` has passed at its head. Then exactly that head is merged, and the forge's tap goes forward to GitHub's |
+| `check-NAME`, a formula | The formula on the tap's `main` is that of this release |
+| `forge-tag` | The forge gets the tag, on the cut. It comes last, so a tag there means "published" |
+| `event` | `evt.release.published`, and the run is `published` |
+
+- **What is not there yet** is looked for again every `retry_every` for `retry_for`; then the run
+  stops. What is wrong stops it at once. A person puts it right where it is, and `again` goes on.
+  Do not `abandon` a release that is out: its number would count as never released.
+- **Before the tag** the run stops, at `recheck`, if one of these steps could not be done: the list
+  names no `branch` or no `checks` for a formula, no `pypi_files` for the packages of `pypi` or no
+  `plugin` for the Marketplace, or
+  `index_base` or `market_base` is not set. What is out cannot be taken back.
+- **A file that the list does not name** is wrong. A checksum file beside its archive counts as
+  named, and so does a bottle in `optional_bottles` of its formula, which can come later.
+- **What was compared is kept** by the number and the checksum of each file. The page is read again
+  at each later step, right before the merge and right before the tag on the forge. A file that
+  came or was replaced since is read whole too, with all that belongs to it, and the formulae on the
+  tap's `main` have to be those of the files that are there then. The forge's tap is brought to that
+  commit before the tag. Which files have to be there is asked of the list each time.
+- **A check that was set aside** is that of one target. The files that another one names, also where
+  both name them, and the formula of another one are looked at all the same, also right before the tag.
+- **A signature** is not checked here. That its bundle is there is, and the workflow verifies it
+  before it publishes.
+- **A formula** is Ruby that Homebrew runs. A line that names an address or a checksum in another
+  form than the known ones is refused. With `template` in the list the whole formula has to be what
+  that file gives at the cut, with at most the stanza of a published bottle after its licence. That
+  holds at the head and, once it is merged, at the merge too. Where there is a bottle, the first
+  commit of the pull request has to be the formula without it.
+- **At each look** the pull request, its files, its formulae and its checks are read anew, the checks
+  last, and GitHub is told the head. So a head that moved is looked at from the start, and a check
+  that was started again after it had passed is waited for. A check has `start_wait` to begin and
+  `timeout.REPO` to end, for each head. Only the newest run counts, and only one of GitHub Actions.
+- **A run that nobody let out** does not merge: it stops there, and the owner's own command
+  (hgl-ai#4340) does it. It still brings the tap and the tag to the forge.
+- **The forge's tag** is looked at before the merge too: one on another commit stops the run while
+  the merge has not been made. Right before the push GitHub has to show its tag at the cut.
+- **The event** has `approval`, the owner's answer where there was a yes, the release builds and
+  their test runs, and in `links` the release page and the packages. Where the list has a release page, the event waits
+  until GitHub shows it. It is written down with its id
+  before it goes out, so a restart sends the same one.
+
 The hub keeps events for 14 days, so the unit keeps what it needs of them in documents of its
 own, which no other unit reads: `doc.release.landing.REPO.PR`, what a pull request landed as,
 its receipts, the issue that asks for its review, from before it is filed, the closing of that
 issue and the last request; `doc.release.asked.REPO.ISSUE`, the row of such an issue; and `doc.release.waits.REPO`, the causes of the run with their issues, and its rehearsal. The
-start of a run takes away the rows of what is out.
+start of a run takes away the rows of what is out. One that cannot be read stays, and is logged.
 
 ### Settings
 
@@ -262,6 +396,16 @@ release list, is read again at each `health`. `landing`, the file of the landing
 (`/etc/hgl-v3/landing.toml` by `install landing`), is read again at each look. The owner names it
 in `[settings]` of the file for `install release`.
 
+The scheduler reads the `release-prepare` and `github-sync` schedules from the rules
+document. Release receives their ticks. The release credential has no read grant for
+`doc.rules.rules`, so the `release.prepare`, `release.sync`, `release.intake` and
+`release.public` sections of `doc.rules.v2` do not affect this service. The tables
+below and the installed release list supply the configurable values. For release
+asset downloads, the HTTP reader follows at most five redirects. The outcome
+reader retains outcome text from asset bodies up to 4,096 bytes of valid UTF-8. Publication
+targets and release code come from the installed list and build, and app keys
+stay in local configuration.
+
 `[release.prepare]` is read again at each use, so a change needs no restart. A table that
 cannot be taken changes nothing: the last good one stays, and the check `prepare` of `health`
 says why, with every value in force.
@@ -271,7 +415,7 @@ says why, with every value in force.
 | `serves` | none | The repositories that are prepared: those that v3's lander serves |
 | `approval.REPO` | `none` | `none` (goes out without a question once every proof holds) or `owner` (one question to the owner first); read again at each use, shown in `health` (`prepare`) and `release status`. Until a table was read well once, no release goes out |
 | `every_days.REPO` | the list's | Days between two releases |
-| `timeout.REPO` | the list's | The limit of its workflows, for the rehearsal |
+| `timeout.REPO` | the list's | The limit of its workflows, for the rehearsal and for the release |
 | `fetch_wait` | `10m` | One Git command, or one read of the forge |
 | `ask_wait` | `1m` | The answer of the forge adaptor, the builder or the coordinator |
 | `retry_every`, `retry_for` | `1m`, `1h` | A step that failed |
@@ -285,7 +429,8 @@ says why, with every value in force.
 | `landed_wait` | `15m` | How long the lander has to say what a landing was, and the forge why a blocker is gone |
 | `stop_wait` | `15m` | How long a need, a missing setting or label, or an answer that cannot be read holds a run before the operator is told |
 | `watch_every` | `1m` | A workflow that is under way at GitHub is looked at |
-| `start_wait` | `10m` | How long GitHub may take to show a workflow that was started, before it is started again |
+| `start_wait` | `10m` | How long GitHub may take to show a workflow that was started, before it is started again; and one that a tag or a release page starts, before the run stops |
+| `reruns` | 1 | How often the failed jobs of a release's workflow run again by themselves, 0 to 10 |
 | `max_issues` | 10 | Issues of one run for what is missing, open at once, at most 1000 |
 | `keep_receipts` | `30d` | A receipt whose pull request has not landed |
 | `max_findings` | 20000 | Characters of a review's findings on the issue, at most 60000 |
@@ -393,7 +538,7 @@ No look, tick or restart repeats it. The notifier's part is not here.
 | `need` | Repository and version or commit | After `stop_wait` | It is there |
 | `setting`, `unread` | The setting, label or read | After `stop_wait` | A look finds it there |
 | `unread` | `run`, `waits` | At once | The run is ended, or it can be read |
-| `not_served` | `tag`; the reason says when the recheck held (or waivers were approved) and that this version does not tag or publish yet | After `stop_wait` | The run is ended, or a later version goes on |
+| `not_served` | `tag`, where a run that is let out does not come to it | After `stop_wait` | The run is ended, or goes on |
 | `foreign_commit`, `other_tree`, `no_main`, `pin`, `submodule`, `limit`, `wrong` | The commit, the repository, the path, or what was done and the status | When the sync stops | A sync passes, or comes past the check that stopped it |
 
 - **A stop that comes back is new** once the unit has found it gone, also if it looks the same.
@@ -416,19 +561,20 @@ No look, tick or restart repeats it. The notifier's part is not here.
 ## GitHub
 
 `src/github.rs`, with what is below it, alone speaks to GitHub. Whatever is done there is a step on one repository,
-with a token of its own. The service uses `read`, `sync`, `branch`, `start`, `watch` and `intake` now; the
-later pieces use the others.
+with a token of its own. The service uses all but `issue`. Only a run that was let out comes to
+`tag`, `page` and the merge: they are behind `Publisher` of `src/sources.rs`, which nothing before
+the recheck has. The package index and the Marketplace are asked there too, without a credential.
 
 | Step | Rights of its token | For |
 | --- | --- | --- |
-| `read` | contents read | Tags, commits, release pages |
+| `read` | contents read | Tags, commits, release pages with their files, a formula |
 | `sync` | contents and workflows write | `main` |
 | `branch` | contents and workflows write | The branch of a rehearsal |
 | `tag` | contents and workflows write | The tag of a release |
 | `page` | contents write | The release page |
-| `start` | actions write | Starting a workflow |
+| `start` | actions write | Starting a workflow, or its failed jobs again |
 | `watch` | actions and checks read | Waiting for it |
-| `tap` | contents write, pull requests and checks read | Merging the tap's pull request |
+| `tap` | contents write, pull requests and checks read | Reading and merging the tap's pull request |
 | `issue` | issues write | Issues |
 | `intake` | issues and pull requests read | What the public has open, which GitHub gives in one list |
 
@@ -470,6 +616,9 @@ step, as `[release.prepare]` is; the check `public` shows what is in force.
 | `max_bytes` | 16777216 | One answer, and all pages of a list; of the releases, each page |
 | `max_message` | 300 | Characters of GitHub's words in an error or a proof |
 | `max_tag_depth` | 8 | Objects looked at under a ref to find its commit, since a tag can be of a tag; at most 100 |
+| `index_base` | none | The package index: `PACKAGE/VERSION/json` is added. HTTPS only. A release with `pypi` gets no tag without it |
+| `market_base` | none | The Marketplace. HTTPS only. The same for a plugin |
+| `file_wait`, `max_file` | `10m`, 2147483648 | One published file: how long it may take to read, and its most bytes |
 
 ### `github-proof SCRATCH_REPO`
 
@@ -520,9 +669,13 @@ has a run.
 | A needed release is not out | `hgl-ai release prepare` for that repository; `withdraw` where it never will be, once another is named and, with a version file, a new version has landed |
 | What the run waits for cannot be read | `hgl-ai release withdraw REPO` |
 | A pin or a needed commit is not on GitHub | `hgl-ai release sync` for that repository; `withdraw` where the list does not send it there |
+| What is known of a landing cannot be read | `hgl-ai release withdraw REPO`; the reason has the two that follow it, `override review-renew REPO ROW --at REVISION` for each row and `prepare REPO` |
 | A proof was not run | `hgl-ai build again`, `hgl-ai test again` |
 | A proof failed or its commit status is missing, a landing has no review, a blocker is open, the rehearsal failed; each with its issue | `hgl-ai release override publish REPO COMMIT` |
-| Every check held at the recheck (or the owner approved waived items), and the run is in `publishing` before the tag, which is as far as this version goes | Release by hand (hgl-ai#4340), then `hgl-ai release withdraw REPO` |
+| Every check held at the recheck (or the owner approved waived items), and the run is in `publishing` before the tag. The service makes it next, so this stays only where it is down | The owner's own release command (hgl-ai#4340), and the service goes on from the tag; or `hgl-ai release withdraw REPO` |
+| GitHub did not answer until the limit, a workflow failed, did not start or did not end, or a release page is wrong | `hgl-ai release again REPO` |
+| The tag is at another commit | `hgl-ai release abandon REPO VERSION`, or `withdraw REPO` where the run had not come to its tag |
+| A published file, the tap's pull request or the tag on the forge is wrong or missing, or could not be checked after the tag | `hgl-ai release again REPO`, once what the reason names is put right |
 | The run cannot be read | `hgl-ai release withdraw REPO`, or `abandon REPO VERSION` |
 | No run could be started | `hgl-ai release prepare REPO`, once the reason is mended |
 | It is not known which landing GitHub's last tag stands for | `hgl-ai release override base REPO COMMIT TAG` |
@@ -568,6 +721,10 @@ Copied at `7559d94c3fe6929d700e7f7094e505a76596025a`.
 | `App::jwt`, `App::mint`, `exchange`, `valid_token` of `crates/forge/src/forge/github/app.rs` | `src/github/app.rs`, `src/github.rs` | One App in place of two, and a scope for each step. The installation is asked for, and the key has to be a file of mode 0600 |
 | `Http`, the `Link` parser and `check_same_api_base` of `crates/forge/src/forge/http.rs` and `http/transport.rs` | `src/github/http.rs` | One provider, so one way to page; its limits are settings |
 | `push`, `update_branch_if` of `crates/forge/src/forge/github/git.rs` | `src/git.rs`, `Copy::push` | One function; it refuses a move that is not forward |
+| The steps `tag`, `workflow` and the page of `tooling/release-run.sh` (hgl-ai#4340), with `workflow` and `wrong_tag` of `tooling/test-release-run.sh` | `src/prepare/publish.rs`, `tests/publish.rs` | The run's document is the record in place of a log, a failed job runs again by itself, and a branch with the tag's name is told apart |
+| The steps `files`, `tap`, `tap-back` and `tag-back` of `tooling/release-run.sh`, with their cases in `tooling/test-release-run.sh` | `src/published.rs`, `src/tap.rs`, `src/formula.rs`, `src/prepare/outcome.rs`, `tests/outcome.rs` | Every published file is read whole and compared, where v2 took the checksum that GitHub gives. Which files, branch and checks is in the release list |
+| `formula` and `check` of `ci/tap-formula.sh`, with their cases in `ci/test-release.sh` | `src/formula.rs` | The bottle's platform comes from its file. Opening the pull request stays in the hosted job, with its credential (`ci/release-tap.sh`, `ci/tap-app-token.sh`) |
+| The decisions of `ci/release-plan.sh`, `ci/verify-release.sh` and `ci/publish-release.sh`, with their cases in `ci/test-release.sh` | `src/assets.rs` | They take what was read and do nothing themselves; an attestation is given as what it says |
 | `GithubPublicProvider::runs_at` of `crates/forge/src/forge/github/release_back.rs` | `src/github.rs`, `Session::runs` | Without the jobs |
 | The daily sync by hand (a script on the hub's host, not in this repository) | `src/sync.rs`, `src/github/sync.rs` | Its rule for an earlier sync commit is kept. A direct push takes the place of its pull request, pins give the order, and the tap goes to the forge |
 | `read` of `crates/forge/src/forge/github/intake.rs`; `IntakeRecord` of `crates/release/src/release_back/store.rs` | `src/github/intake.rs`; `Book` in `src/intake.rs` | One REST list of a repository in place of a GraphQL batch, and all that is open in place of a cursor. The record has one document for each repository, with the request until it is filed |

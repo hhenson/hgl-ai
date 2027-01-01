@@ -20,13 +20,25 @@ use tempfile::TempDir;
 use crate::{
     change::{owner, usable},
     diff::{self, Diff},
+    link::is_link,
     options::Options,
 };
 
 /// A tree of files, by their paths from the repository root with `/`.
 pub trait Source {
-    /// Every file of the tree, sorted.
-    fn paths(&self) -> Result<Vec<String>>;
+    /// Every file of the tree by its exact name.
+    fn path_bytes(&self) -> Result<Vec<Vec<u8>>>;
+    /// Every file of the tree as lossy text, sorted.
+    fn paths(&self) -> Result<Vec<String>> {
+        let mut paths: Vec<_> = self
+            .path_bytes()?
+            .into_iter()
+            .map(|path| String::from_utf8_lossy(&path).into_owned())
+            .collect();
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
     /// A file as raw bytes, or `None` where the tree has none.
     fn read_bytes(&self, path: &str) -> Result<Option<Vec<u8>>>;
     /// A file as text (invalid UTF-8 read lossily), or `None` where the tree has none.
@@ -38,6 +50,14 @@ pub trait Source {
     /// Whether `path` exists in the tree (as a file or a directory), without reading any
     /// file's content, following a link, or exposing Git metadata.
     fn exists(&self, path: &str) -> Result<bool>;
+    /// Read a symlink target without following it. For request trees, callers interpret
+    /// a file at a path reserved for a symlink as the target text.
+    fn link_target(&self, path: &str) -> Result<Option<String>> {
+        if self.exists(path)? {
+            return Ok(None);
+        }
+        self.read(path)
+    }
     /// The names of the directories under `units/` that hold a path of the tree.
     fn units(&self) -> Result<BTreeSet<String>> {
         Ok(self.paths()?.iter().filter_map(|p| unit_of(p)).collect())
@@ -49,20 +69,56 @@ fn has_git_metadata(path: &str) -> bool {
     path.split('/').any(|p| p.eq_ignore_ascii_case(".git"))
 }
 
+/// Each Git component must still be one ordinary name when pushed onto the
+/// checkout root. Git revisions and in-memory trees do not use host path syntax.
+pub(crate) fn checkout_path(path: &str) -> bool {
+    usable(path)
+        && !has_git_metadata(path)
+        && !path.contains('\0')
+        && (!cfg!(windows) || path.split('/').all(windows_component))
+}
+
+fn windows_component(part: &str) -> bool {
+    if part.ends_with(['.', ' '])
+        || part.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
+        || part.bytes().any(|b| b < 32)
+        || part.eq_ignore_ascii_case("git~1")
+    {
+        return false;
+    }
+    // Device names also apply before an extension, even in a subdirectory.
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_lowercase();
+    !matches!(
+        stem.as_str(),
+        "con" | "prn" | "aux" | "nul" | "conin$" | "conout$"
+    ) && !matches!(
+        stem.strip_prefix("com")
+            .or_else(|| stem.strip_prefix("lpt")),
+        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+    )
+}
+
 /// Whether a metadata lookup error means no such path can exist on this host (absent,
 /// not a directory, invalid path bytes, or an overlong component/path), as opposed to a
 /// genuine I/O or permission error.
 fn absent_path_error(err: &std::io::Error) -> bool {
     #[cfg(target_os = "linux")]
-    let too_long = err.raw_os_error() == Some(36);
+    let invalid_name = err.raw_os_error() == Some(36);
     #[cfg(target_os = "macos")]
-    let too_long = err.raw_os_error() == Some(63);
+    let invalid_name = err.raw_os_error() == Some(63);
+    // An overlong NTFS component can give ERROR_INVALID_NAME (123) as well
+    // as ERROR_FILENAME_EXCED_RANGE (206).
     #[cfg(windows)]
-    let too_long = err.raw_os_error() == Some(206);
+    let invalid_name = matches!(err.raw_os_error(), Some(123 | 206));
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    let too_long = false;
+    let invalid_name = false;
 
-    too_long
+    invalid_name
         || matches!(
             err.kind(),
             std::io::ErrorKind::NotFound
@@ -97,6 +153,16 @@ pub fn git_output(root: &Path, args: &[&str]) -> Result<Output> {
 
 pub fn git(root: &Path, args: &[&str]) -> Result<String> {
     text(git_output(root, args)?, args)
+}
+
+pub(crate) fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    bytes(git_output(root, args)?, args)
+}
+
+pub(crate) fn nul_byte_fields(output: &[u8]) -> impl Iterator<Item = &[u8]> {
+    output
+        .split_inclusive(|&byte| byte == 0)
+        .map(|field| field.strip_suffix(b"\0").unwrap_or(field))
 }
 
 fn text(output: Output, args: &[&str]) -> Result<String> {
@@ -200,20 +266,16 @@ pub fn nul_fields(output: &str) -> impl Iterator<Item = &str> {
 pub struct Checkout(pub PathBuf);
 
 impl Source for Checkout {
-    fn paths(&self) -> Result<Vec<String>> {
-        let mut paths: Vec<String> = nul_fields(&git(&self.0, &["ls-files", "-z"])?)
-            .map(str::to_owned)
-            .collect();
-        paths.sort();
-        paths.dedup();
-        Ok(paths)
+    fn path_bytes(&self) -> Result<Vec<Vec<u8>>> {
+        let out = git_bytes(&self.0, &["ls-files", "-z"])?;
+        Ok(nul_byte_fields(&out).map(<[u8]>::to_vec).collect())
     }
 
     /// A symlink is read as git stores it, its target's text (a 120000 blob), and never
     /// followed: a link to a host file shows none of the host. A path that is not a plain
     /// repository path, or that runs through a link, is none.
     fn read_bytes(&self, path: &str) -> Result<Option<Vec<u8>>> {
-        if !usable(path) || has_git_metadata(path) {
+        if !checkout_path(path) {
             return Ok(None);
         }
         let mut here = self.0.clone();
@@ -226,8 +288,8 @@ impl Source for Checkout {
                 Err(e) => return Err(e).with_context(|| format!("read {path}")),
             };
             let last = i + 1 == parts.len();
-            if meta.file_type().is_symlink() {
-                if !last {
+            if is_link(&meta) {
+                if !last || !meta.is_symlink() {
                     return Ok(None);
                 }
                 let target = fs::read_link(&here).with_context(|| format!("read {path}"))?;
@@ -248,7 +310,7 @@ impl Source for Checkout {
     fn exists(&self, path: &str) -> Result<bool> {
         let want_dir = path.ends_with('/');
         let path = path.strip_suffix('/').unwrap_or(path);
-        if !usable(path) || has_git_metadata(path) || path.contains('\0') {
+        if !checkout_path(path) {
             return Ok(false);
         }
         let mut here = self.0.clone();
@@ -260,7 +322,7 @@ impl Source for Checkout {
                 Err(e) if absent_path_error(&e) => return Ok(false),
                 Err(e) => return Err(e).with_context(|| format!("stat {path}")),
             };
-            if meta.file_type().is_symlink() {
+            if is_link(&meta) {
                 return Ok(false);
             }
             let last = i + 1 == parts.len();
@@ -305,14 +367,12 @@ pub struct Rev {
 }
 
 impl Source for Rev {
-    fn paths(&self) -> Result<Vec<String>> {
-        let out = git(
+    fn path_bytes(&self) -> Result<Vec<Vec<u8>>> {
+        let out = git_bytes(
             &self.root,
             &["ls-tree", "-r", "-z", "--name-only", &self.commit],
         )?;
-        let mut paths: Vec<String> = nul_fields(&out).map(str::to_owned).collect();
-        paths.sort();
-        Ok(paths)
+        Ok(nul_byte_fields(&out).map(<[u8]>::to_vec).collect())
     }
 
     fn read_bytes(&self, path: &str) -> Result<Option<Vec<u8>>> {
@@ -391,6 +451,10 @@ impl Mem {
 }
 
 impl Source for Mem {
+    fn path_bytes(&self) -> Result<Vec<Vec<u8>>> {
+        Ok(self.0.keys().map(|path| path.as_bytes().to_vec()).collect())
+    }
+
     fn paths(&self) -> Result<Vec<String>> {
         Ok(self.0.keys().cloned().collect())
     }
@@ -407,6 +471,10 @@ impl Source for Mem {
             return Ok(None);
         }
         Ok(self.0.get(path).cloned())
+    }
+
+    fn link_target(&self, path: &str) -> Result<Option<String>> {
+        self.read(path)
     }
 
     fn exists(&self, path: &str) -> Result<bool> {
@@ -492,6 +560,56 @@ mod tests {
     use super::*;
     use std::io::{Error, ErrorKind};
 
+    #[cfg(unix)]
+    #[test]
+    fn checkout_reads_only_terminal_symlinks_as_link_targets() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("dir")).unwrap();
+        fs::write(root.join("file"), "dir").unwrap();
+        symlink("dir", root.join("mirror")).unwrap();
+        symlink("../file", root.join("dir").join("nested")).unwrap();
+
+        let checkout = Checkout(root.to_owned());
+        let target = checkout.link_target("mirror").unwrap();
+        assert_eq!(target.as_deref(), Some("dir"));
+        for path in ["file", "dir", "missing", "mirror/nested"] {
+            assert_eq!(checkout.link_target(path).unwrap(), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn one_windows_component_never_changes_the_directory_or_selects_a_device() {
+        for part in [
+            "first item.json",
+            "compute",
+            "lpt10",
+            "auxiliary.rs",
+            ".github",
+        ] {
+            assert!(windows_component(part), "{part}");
+        }
+        for part in [
+            r"..\file",
+            r"\file",
+            "C:",
+            "doc:stream",
+            ".git.",
+            ".git ",
+            "GIT~1",
+            "prn",
+            "Nul.txt",
+            "COM1 .log",
+            "lpt²",
+            "CONOUT$",
+            "a?",
+        ] {
+            assert!(!windows_component(part), "{part}");
+        }
+    }
+
     #[test]
     fn absent_path_error_excludes_genuine_io_errors() {
         assert!(absent_path_error(&Error::from(ErrorKind::NotFound)));
@@ -501,6 +619,12 @@ mod tests {
         assert!(absent_path_error(&Error::from_raw_os_error(36)));
         #[cfg(target_os = "macos")]
         assert!(absent_path_error(&Error::from_raw_os_error(63)));
+        #[cfg(windows)]
+        {
+            assert!(absent_path_error(&Error::from_raw_os_error(123)));
+            assert!(absent_path_error(&Error::from_raw_os_error(206)));
+            assert!(!absent_path_error(&Error::from_raw_os_error(5))); // Access denied.
+        }
         assert!(!absent_path_error(&Error::from(
             ErrorKind::PermissionDenied
         )));

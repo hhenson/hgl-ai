@@ -34,6 +34,48 @@ pub(crate) struct Made {
     pub train: Vec<u64>,
 }
 
+impl Made {
+    /// Forge can also report the tip for a prefix member. Keep all PRs
+    /// together so the caller never records a second, by-hand landing.
+    fn from_train(repo: &str, merge: &str, train: &Train) -> Result<Option<Self>> {
+        let Some((base, member)) = train.steps().find(|(_, m)| m.merge == merge) else {
+            return Ok(None);
+        };
+        train.check_repo(repo)?;
+        Ok(Some(Self {
+            pr: member.pr,
+            base: base.into(),
+            head: member.head.clone(),
+            by: By::Rules,
+            train: train.land.members.iter().map(|m| m.pr).collect(),
+        }))
+    }
+}
+
+#[test]
+fn a_prior_landing_names_the_whole_train_at_each_merge() -> Result<()> {
+    for text in [
+        include_str!(
+            "../../../contracts/lander/landing-attempt.v5.examples/ok/train-tested-waiver.json"
+        ),
+        include_str!("../../../contracts/lander/landing-attempt.v7.examples/ok/units.json"),
+    ] {
+        let Mark::Train(train) = Mark::read(&format!("lander mark\n\n{text}"))? else {
+            panic!("expected a train");
+        };
+        for (base, member) in train.steps() {
+            let made = Made::from_train("demo", &member.merge, &train)?.unwrap();
+            assert_eq!(made.pr, member.pr);
+            assert_eq!(made.base, base);
+            assert_eq!(made.head, member.head);
+            assert_eq!(made.train, [12, 14]);
+            assert!(Made::from_train("other", &member.merge, &train).is_err());
+        }
+        assert!(Made::from_train("demo", &train.land.base, &train)?.is_none());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Staged {
     pub pr: u64,
@@ -70,7 +112,7 @@ pub(crate) fn ahead_ref(base: &str) -> String {
 }
 
 /// The merge commit's author and committer.
-pub(crate) fn lander_identity() -> CommitIdentity {
+pub fn lander_identity() -> CommitIdentity {
     CommitIdentity {
         name: "hgl-ai lander".into(),
         email: "lander@hgl-ai.invalid".into(),
@@ -84,7 +126,7 @@ impl Remotes {
     pub async fn new(forge: GitEndpoint, mirror: GitEndpoint) -> Result<Self> {
         ensure!(forge.url != mirror.url, "landing requires a second host");
         Ok(Self {
-            ws: GitWorkspace::for_landing().await?,
+            ws: GitWorkspace::for_landing(&forge, &mirror).await?,
             forge,
             mirror,
         })
@@ -103,7 +145,10 @@ impl Remotes {
             self.ws.delete_ref(&self.forge, &name, &object).await?;
             anyhow::bail!("the forge has no receiver that checks a landing");
         }
-        Answer::read(&pushed.output, about.map(|(pr, _)| pr))
+        match Answer::read(&pushed.receiver, about.map(|(pr, _)| pr)) {
+            Err(e) if e.is::<crate::attempt::NoAnswer>() => Err(e.context(pushed.output)),
+            result => result,
+        }
     }
 
     /// The identity of the forge's receiver. A copy of the repository or a
@@ -152,7 +197,7 @@ impl Remotes {
     /// did not make it. v2's lander commits by the same address, so a mark on the forge has
     /// to state the attempt as well. The pull request that Forge names the merge for can be
     /// another one, whose head it brought.
-    pub(crate) async fn made(&self, merge: &str) -> Result<Vec<Made>> {
+    pub(crate) async fn made(&self, repo: &str, merge: &str) -> Result<Vec<Made>> {
         ensure!(full_head(merge), "invalid merge commit");
         let args = ["show", "-s", "--format=%ce", merge];
         let by = self.ws.run_checked(&args, None, None).await?;
@@ -177,6 +222,7 @@ impl Remotes {
                         && land.base == *base
                         && land.head == *head
                     {
+                        ensure!(land.is_of(repo), "wrong landing repository");
                         lands.push(Made {
                             pr: land.pr,
                             base: land.base,
@@ -187,16 +233,10 @@ impl Remotes {
                     }
                 }
                 Mark::Train(train) => {
-                    if let Some((_, member)) = train.steps().find(|(_, m)| m.merge == merge) {
+                    if let Some(made) = Made::from_train(repo, merge, &train)? {
                         let main = self.required_main().await?;
                         self.verify_train(&train, &main).await?;
-                        lands.push(Made {
-                            pr: member.pr,
-                            base: base.clone(),
-                            head: head.clone(),
-                            by: By::Rules,
-                            train: train.land.members.iter().map(|m| m.pr).collect(),
-                        });
+                        lands.push(made);
                     }
                 }
             }
@@ -490,11 +530,7 @@ impl Remotes {
         let (next, name) = (self.next_fence().await?, ahead_ref(base));
         let moves = [(next.as_str(), FENCE, fence), ("", name.as_str(), base)];
         let pushed = self.ws.push_together(&self.forge, &moves, &[]).await?;
-        ensure!(
-            pushed.taken,
-            "{name} is not deleted: {}",
-            pushed.output.trim()
-        );
+        ensure!(pushed.taken, "{name} is not deleted: {}", pushed.output);
         Ok(next)
     }
 
@@ -513,12 +549,17 @@ impl Remotes {
     /// Delete the staged ref of a change that landed, unless it holds another
     /// merge by now.
     pub async fn unstage(&self, staged: &Staged) -> Result<()> {
-        let name = landing_ref(staged.pr);
+        self.unstage_pair(staged.pr, &staged.merge).await
+    }
+
+    pub(crate) async fn unstage_pair(&self, pr: u64, merge: &str) -> Result<()> {
+        ensure!(pr > 0 && full_head(merge), "invalid staged ref");
+        let name = landing_ref(pr);
         let there = self.ws.remote_ref(&self.mirror, &name).await?;
-        if there.as_ref() != Some(&staged.merge) {
+        if there.as_deref() != Some(merge) {
             return Ok(());
         }
-        self.ws.delete_ref(&self.mirror, &name, &staged.merge).await
+        self.ws.delete_ref(&self.mirror, &name, merge).await
     }
 
     /// What can be checked before the evidence is read for the last time.
@@ -580,6 +621,16 @@ impl Remotes {
         self.accepted_train(previous, &fence, train).await
     }
 
+    /// The same for a single landing whose whole mark was saved before its push.
+    pub(crate) async fn fence_single(&self, previous: &str, attempt: &Attempt) -> Result<bool> {
+        self.require(&attempt.receiver).await?;
+        let current = self.bound(previous).await?;
+        let fence = self
+            .advance_from(&attempt.receiver, &current, &|| Ok(()))
+            .await?;
+        self.accepted_single(previous, &fence, attempt).await
+    }
+
     /// Read the direct successor without advancing the mark again when
     /// replaying a confirmed landing.
     pub(crate) async fn accepted_train(
@@ -588,13 +639,41 @@ impl Remotes {
         fence: &str,
         train: &Train,
     ) -> Result<bool> {
+        let same = |found: &Mark| matches!(found, Mark::Train(t) if t == train);
+        self.accepted(previous, fence, &train.nonce, same).await
+    }
+
+    pub(crate) async fn accepted_single(
+        &self,
+        previous: &str,
+        fence: &str,
+        attempt: &Attempt,
+    ) -> Result<bool> {
+        let same = |found: &Mark| matches!(found, Mark::Single(a) if a == attempt);
+        self.accepted(previous, fence, &attempt.nonce, same).await
+    }
+
+    async fn accepted(
+        &self,
+        previous: &str,
+        fence: &str,
+        nonce: &str,
+        same: impl Fn(&Mark) -> bool,
+    ) -> Result<bool> {
         let range = format!("{previous}..{fence}");
-        let args = ["log", "--first-parent", "--reverse", "--format=%H", &range];
+        let args = [
+            "log",
+            "--topo-order",
+            "--first-parent",
+            "--reverse",
+            "--format=%H",
+            &range,
+        ];
         let commits = self.ws.run_checked(&args, None, None).await?;
-        let next = commits.lines().next().context("missing train fence")?;
+        let next = commits.lines().next().context("missing mark fence")?;
         ensure!(
             full_head(next) && self.ws.parents_of(next).await? == [previous],
-            "invalid train mark chain"
+            "invalid mark chain"
         );
         let message = self
             .ws
@@ -604,16 +683,12 @@ impl Remotes {
                 None,
             )
             .await?;
-        match Mark::read(&message)? {
-            Mark::Train(found) if found.nonce == train.nonce => {
-                ensure!(
-                    found == *train,
-                    "accepted train differs from saved decision"
-                );
-                Ok(true)
-            }
-            _ => Ok(false),
+        let found = Mark::read(&message)?;
+        if found.nonce() != nonce {
+            return Ok(false);
         }
+        ensure!(same(&found), "accepted mark differs from saved decision");
+        Ok(true)
     }
 
     pub(crate) async fn matches_merge(

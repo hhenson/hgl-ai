@@ -42,6 +42,7 @@
       "id": "20261219-085000-4c2a11",
       "issue": 7,
       "purpose": "iterate",
+      "steps": ["lint"],
       "repo": "final-x",
       "unit": "demo"
     },
@@ -76,6 +77,7 @@
       "id": "20261219-085000-4c2a12",
       "issue": 7,
       "purpose": "iterate",
+      "steps": ["lint"],
       "repo": "x",
       "unit": "demo"
     },
@@ -110,6 +112,7 @@
       "id": "20261219-085000-4c2a13",
       "issue": 7,
       "purpose": "iterate",
+      "steps": ["lint"],
       "repo": "demo",
       "unit": "demo"
     },

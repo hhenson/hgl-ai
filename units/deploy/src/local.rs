@@ -2,6 +2,7 @@
 //! own executable, private stage and A/B journal. No message supplies a path.
 use super::*;
 use base64::Engine;
+pub use image::Image;
 use limits::{Limits, Live};
 use slots::{Selection, Slot};
 use std::{fs::File, io::Write, path::Path};
@@ -18,6 +19,9 @@ pub(crate) const PROVED: &str = "proved";
 pub struct Config {
     pub platform: String,
     pub units: Map<String, Local>,
+    /// Units that this agent does not roll. It only reports their version.
+    #[serde(default)]
+    pub observed: Map<String, Watched>,
     pub reboot: PathBuf,
     pub lock: PathBuf,
 }
@@ -34,25 +38,20 @@ pub struct Local {
     #[serde(skip)]
     pub(crate) live: Live,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Image {
-    pub version: String,
-    pub build: String,
+/// The program of a unit that the agent only observes.
+#[derive(Deserialize)]
+pub struct Watched {
+    pub binary: PathBuf,
+    #[serde(skip)]
+    pub(crate) host_file: PathBuf,
 }
-impl Image {
-    pub fn stamp(&self) -> String {
-        format!("{}.{}", self.version, self.build)
-    }
-    pub fn parse(s: &str) -> Result<Self> {
-        let (version, build) = s.split_once('.').context("missing build")?;
-        ensure!(
-            hgl_ai_kit::hub::is_head(version) && build_id(build),
-            "invalid helper commit"
-        );
-        Ok(Self {
-            version: version.into(),
-            build: build.into(),
-        })
+impl Watched {
+    /// The answer of its health command. With a failed check that command ends in an
+    /// error, and its answer still says which program gave it.
+    pub(crate) async fn health(&self) -> Result<Value> {
+        ensure!(self.binary.is_absolute(), "`binary` must be absolute");
+        let out = ask_health(&self.binary, &self.host_file).await?;
+        serde_json::from_slice(&out.stdout).context("no health answer")
     }
 }
 #[derive(Clone, Debug)]
@@ -105,6 +104,25 @@ pub(crate) fn parse(out: &str) -> Result<Inspection> {
         installed,
         previous,
     })
+}
+
+/// A piece of the program did not come, however often it was asked for. The last silence or
+/// refusal is its source, so `passing` goes by that one.
+#[derive(Debug, thiserror::Error)]
+#[error("{why} (bytes {bytes}, asked {tries} times, fetch_tries)")]
+struct Unfetched {
+    why: String,
+    bytes: String,
+    tries: usize,
+}
+
+/// Why an order ends whose check failed. The fleet sees it, so an error that can hold a
+/// path of the host is left out.
+pub(crate) fn check_refused(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<Unfetched>() {
+        Some(e) => format!("check refused: {e}"),
+        None => "check refused".into(),
+    }
 }
 
 /// The report of the agent that calls a helper. At most one wait runs between two
@@ -257,11 +275,39 @@ pub(crate) async fn invoke(
     supervised(verb, out)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct CommandFailure(String);
+
+// Only fixed helper messages may be logged. Other stderr can contain
+// paths, command arguments or private output from a service manager.
+fn diagnostic(stderr: &str) -> &str {
+    match stderr.trim() {
+        s @ ("deploy: busy"
+        | "deploy: check required"
+        | "deploy: standby busy"
+        | "deploy: incomplete transaction"
+        | "deploy: executable reservation required"
+        | "deploy: digest mismatch or incomplete deployment"
+        | "deploy: no install to roll back") => s,
+        "" => "no diagnostic",
+        s if s.contains("No space left on device") => "no space left on device",
+        s if s.contains("Permission denied") => "permission denied",
+        _ => "diagnostic redacted",
+    }
+}
+
 fn supervised(verb: &str, out: sys::Output) -> Result<String> {
-    ensure!(
-        out.ok() && !out.stdout_invalid && !out.timed_out && out.stdout.len() < LIMIT as usize,
-        "deploy command failed"
-    );
+    if out.timed_out || !out.ok() || out.stdout_invalid || out.stdout.len() >= LIMIT as usize {
+        let reason = match (out.timed_out, out.code) {
+            (true, _) => format!("{verb} timed out"),
+            (_, None) => format!("{verb} terminated by signal"),
+            (_, Some(0)) => format!("{verb} returned invalid output"),
+            (_, Some(code)) => format!("{verb} exited with code {code}"),
+        };
+        tracing::warn!(%verb, %reason, diagnostic = diagnostic(&out.stderr), "deploy command failed");
+        return Err(CommandFailure(reason).into());
+    }
     if matches!(verb, "status" | "check") {
         ensure!(
             out.stderr.lines().any(|s| s == "deploy: supervised"),
@@ -269,6 +315,39 @@ fn supervised(verb: &str, out: sys::Output) -> Result<String> {
         );
     }
     Ok(out.stdout)
+}
+
+/// The command can fail after the switch. Keep only a path-free diagnostic
+/// until the journal establishes what happened.
+pub(crate) fn switch_cause(verb: &str, error: &anyhow::Error) -> Option<String> {
+    if let Some(cause) = error.downcast_ref::<CommandFailure>() {
+        return Some(cause.to_string());
+    }
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        tracing::warn!(%verb, kind = ?io.kind(), "deploy command error");
+        if io.kind() == std::io::ErrorKind::TimedOut {
+            return Some(format!("{verb} timed out"));
+        }
+        return Some(format!("{verb} I/O error ({:?})", io.kind()));
+    }
+    tracing::warn!(%verb, "deploy command failed, diagnostic redacted");
+    None
+}
+
+pub(crate) fn switch_reason(verb: &str, summary: &str, result: Result<()>) -> String {
+    match result.err().and_then(|error| switch_cause(verb, &error)) {
+        Some(cause) => format!("{summary}: {cause}"),
+        None => summary.into(),
+    }
+}
+
+/// The host that keeps the artifacts of a verified build: that of the work it states, where
+/// it did none itself. The builder there reads them with no look for their host first
+/// (hgl-ai#6778).
+fn artifact_host(build: &Value) -> Result<&str> {
+    let reused = build["reused"]["host"].as_str();
+    let host = reused.or_else(|| build["host"].as_str());
+    host.context("missing artifact host")
 }
 
 impl Local {
@@ -284,14 +363,64 @@ impl Local {
         );
         Ok(())
     }
+    // The agent holds the host lock. Unlink first so even a stale hard
+    // link cannot cause a write to the published file.
+    fn staging_file(&self, name: &str) -> Result<tempfile::NamedTempFile> {
+        let next = format!("{name}.next");
+        match std::fs::remove_file(self.stage.join(&next)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(tempfile::Builder::new()
+            .prefix(&next)
+            .rand_bytes(0)
+            .tempfile_in(&self.stage)?)
+    }
     fn note_proved(&self, pid: u32) -> Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(&self.stage)?;
+        let mut file = self.staging_file(PROVED)?;
         writeln!(file, "{pid}")?;
         file.persist(self.stage.join(PROVED))?;
         Ok(())
     }
     async fn selection(&self) -> Result<Selection> {
         Selection::parse(&self.helper("selection").await?).context("invalid slot journal")
+    }
+
+    /// The answer for one range of the program, and the ID of the request that got it. A
+    /// refusal is final for its ID and a silence can be a lost answer, so each try is a new
+    /// request. `taken` is the request before, whose bytes are in the file: the builder can
+    /// free them. A piece that did not come is never named so. Each try goes to `host`.
+    async fn piece(
+        &self,
+        h: &dyn Hub,
+        host: &str,
+        build: &str,
+        bytes: &str,
+        taken: Option<&str>,
+        report: &mut dyn Report,
+    ) -> Result<(String, Value)> {
+        let mut body = json!({"id":build,"step":self.artifact,"bytes":bytes});
+        if let Some(taken) = taken {
+            body["taken"] = taken.into();
+        }
+        let mut tries = 0;
+        loop {
+            let limits = self.live.get();
+            let draft = Draft::new("req.builder.artifact", body.clone()).host(host);
+            let e = match ask_with_id(h, limits.ask_wait(), draft).await {
+                Err(e) if e.is::<NoAnswer>() || e.is::<Refusal>() => e,
+                other => return other,
+            };
+            tries += 1;
+            let why = hgl_ai_kit::redact::single_line(&e.to_string(), 110);
+            if tries >= limits.fetch_tries {
+                let bytes = bytes.into();
+                return Err(e.context(Unfetched { why, bytes, tries }));
+            }
+            tracing::warn!(%host, %build, %bytes, tries, %why, "asking for the piece again");
+            report.while_waiting().await?;
+        }
     }
 
     // Fetch exactly the configured program from the artifact list. An
@@ -314,18 +443,17 @@ impl Local {
                         .is_some_and(|a| a.contains(&json!(self.artifact)))),
             "missing program artifact"
         );
-        let mut file = tempfile::NamedTempFile::new_in(&self.stage)?;
+        let host = artifact_host(build)?;
+        let mut file = self.staging_file("program")?;
         let mut offset = 0;
         let mut size = None;
+        let mut taken: Option<String> = None;
         let mut hash = Sha256::new();
         loop {
-            let body = json!({"id":main.build,"step":self.artifact,"bytes":format!("{offset}-{}",offset+65536)});
-            let reply = ask(
-                h,
-                self.live.get().ask_wait(),
-                Draft::new("req.builder.artifact", body),
-            )
-            .await?;
+            let bytes = format!("{offset}-{}", offset + 65536);
+            let (id, reply) = self
+                .piece(h, host, &main.build, &bytes, taken.as_deref(), report)
+                .await?;
             let n = reply["size"].as_u64().context("missing artifact size")?;
             ensure!(
                 (1..=512 * 1024 * 1024).contains(&n)
@@ -341,6 +469,7 @@ impl Local {
             hash.update(&data);
             file.write_all(&data)?;
             offset += data.len() as u64;
+            taken = Some(id);
             if offset == n {
                 break;
             }
@@ -348,7 +477,7 @@ impl Local {
         }
         file.as_file().sync_all()?;
         file.persist(self.stage.join("program"))?;
-        let mut ticket = tempfile::NamedTempFile::new_in(&self.stage)?;
+        let mut ticket = self.staging_file("commit")?;
         writeln!(ticket, "{}", main.stamp())?;
         ticket.persist(self.stage.join("commit"))?;
         Ok(hex::encode(hash.finalize()))
@@ -450,6 +579,7 @@ impl Helper for Local {
             }
             Selection::Starting(_) | Selection::Switching(_) => {}
             Selection::Legacy => bail!("unpaired service"),
+            Selection::Failed(_) => bail!("invalid slot journal"),
         }
         Ok(())
     }
@@ -474,27 +604,53 @@ impl Helper for Local {
         })
     }
     async fn command_health(&self) -> Result<Value> {
-        let out = tokio::time::timeout(
-            self.live.get().command_health(),
-            Command::new(&self.binary)
-                .args(["--json", "health"])
-                .env_clear()
-                .env(hgl_ai_kit::settings::HOST_FILE_ENV, &self.host_file)
-                .envs(
-                    ["HOME", "XDG_CONFIG_HOME", "PATH"]
-                        .into_iter()
-                        .filter_map(|key| std::env::var_os(key).map(|value| (key, value))),
-                )
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await??;
-        ensure!(
-            out.status.success() && out.stdout.len() < LIMIT as usize,
-            "command health failed"
-        );
+        let most = self.live.get().command_health();
+        let answer = ask_health(&self.binary, &self.host_file);
+        let out = tokio::time::timeout(most, answer).await??;
+        ensure!(out.status.success(), "command health failed");
         Ok(serde_json::from_slice(&out.stdout)?)
     }
+}
+
+/// `PROGRAM --json health`, with this host file and only the lookup variables. It is
+/// ended once nobody waits for it.
+async fn ask_health(program: &Path, host_file: &Path) -> Result<std::process::Output> {
+    use std::process::Stdio;
+    let mut child = Command::new(program)
+        .args(["--json", "health"])
+        .env_clear()
+        .env(hgl_ai_kit::settings::HOST_FILE_ENV, host_file)
+        .envs(
+            ["HOME", "XDG_CONFIG_HOME", "PATH"]
+                .into_iter()
+                .filter_map(|key| std::env::var_os(key).map(|value| (key, value))),
+        )
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let pipe = child.stdout.take().context("missing health pipe")?;
+    let stdout = match health_answer(pipe).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            child.kill().await?;
+            return Err(error);
+        }
+    };
+    Ok(std::process::Output {
+        status: child.wait().await?,
+        stdout,
+        stderr: Vec::new(),
+    })
+}
+
+async fn health_answer(pipe: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    pipe.take(LIMIT).read_to_end(&mut bytes).await?;
+    ensure!(bytes.len() < LIMIT as usize, "too long an answer");
+    Ok(bytes)
 }
 
 pub async fn reboot(path: &Path, limits: &Limits) -> Result<()> {
@@ -506,6 +662,15 @@ pub async fn reboot(path: &Path, limits: &Limits) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_oversized_answer_is_rejected_without_reading_the_rest() {
+        let data = vec![b'x'; LIMIT as usize + 1];
+        let mut pipe = data.as_slice();
+        assert!(health_answer(&mut pipe).await.is_err());
+        assert_eq!(pipe, b"x");
+        assert_eq!(health_answer(pipe).await.unwrap(), b"x");
+    }
     const A: &str = "1111111111111111111111111111111111111111.20261218-160000-000000";
     const B: &str = "2222222222222222222222222222222222222222.20261218-160001-000001";
     fn status(text: String) -> sys::Output {
@@ -546,14 +711,55 @@ mod tests {
             Ok(())
         }
     }
-    /// A fetch has no limit of its own, so the report can be saved between its parts.
-    #[tokio::test(start_paused = true)]
-    async fn a_fetch_lets_the_agent_report_after_each_part_but_the_last() {
+    const SIZE: usize = 3 * 65536 + 1;
+    const RANGES: [&str; 4] = ["0-65536", "65536-131072", "131072-196608", "196608-262144"];
+    /// What the builder does with one request.
+    #[derive(Clone, Copy)]
+    enum Play {
+        Bytes,
+        /// The bytes, of a file that nobody may execute.
+        Plain,
+        /// No answer reaches the hub, and the agent's wait ends.
+        Lost,
+        /// This refusal replaces the bytes before the agent reads them.
+        Refused(&'static str),
+    }
+    struct Fetched {
+        hash: Result<String>,
+        asked: Vec<Message>,
+        parts: usize,
+        stage: tempfile::TempDir,
+    }
+    /// The bytes that the request asks for, of a program with this mode.
+    fn part(m: &Message, mode: u32) -> Reply {
+        let from = string(&m.body["bytes"]).split_once('-').unwrap().0;
+        let left = SIZE - from.parse::<usize>().unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(vec![7; left.min(65536)]);
+        Reply::value(json!({"size":SIZE,"mode":mode,"data":data}))
+    }
+    /// A passed build with the program, whose record says this of its hosts.
+    fn built(hosts: Value) -> Value {
+        let mut build = json!({"steps":[{"status":"pass","artifacts":["program"]}]});
+        let fields = hosts.as_object().unwrap().clone();
+        build.as_object_mut().unwrap().extend(fields);
+        build
+    }
+    async fn fetch(plays: &[Play]) -> Fetched {
+        fetch_of(&built(json!({"host":"host-a"})), plays).await
+    }
+    /// Fetch a program of `SIZE` bytes from the builder on `host-a`. The requests are played
+    /// in their order, and those after the last play get their bytes. A request without an
+    /// address would reach the builder on `host-b`, which gets none.
+    async fn fetch_of(build: &Value, plays: &[Play]) -> Fetched {
+        fetch_into(build, plays, tempfile::tempdir().unwrap()).await
+    }
+    async fn fetch_into(build: &Value, plays: &[Play], stage: tempfile::TempDir) -> Fetched {
         use futures::StreamExt;
-        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let (hub, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
         hub.only("req.builder.artifact", &["deploy"]);
-        let (deploy, builder) = (hub.connect("deploy"), hub.connect("builder"));
-        let stage = tempfile::tempdir().unwrap();
+        hub.unit("builder", "builder", true);
+        let deploy = hub.connect("deploy");
+        let (builder, peer) = (hub.connect("builder.host-a"), hub.connect("builder.host-b"));
         let local = Local {
             helper: "/helper".into(),
             stage: stage.path().into(),
@@ -563,31 +769,207 @@ mod tests {
             host_file: PathBuf::new(),
             live: Live::default(),
         };
-        let size = 3 * 65536 + 1;
-        let build = json!({"steps":[{"status":"pass","artifacts":["program"]}]});
-        let mut asks = builder.requests("builder").await.unwrap();
+        let mut asks = builder.addressed_requests("builder").await.unwrap();
+        let mut others = peer.requests("builder").await.unwrap();
+        let mut asked = Vec::new();
         let play = async {
+            let mut plays = plays.iter().copied();
             loop {
-                let ask = asks.next().await.unwrap().unwrap();
+                let ask = tokio::select! {
+                    ask = asks.next() => ask.unwrap().unwrap(),
+                    other = others.next() => {
+                        let other = other.unwrap().unwrap();
+                        panic!("a request to the peer: {:?}", other.message.unwrap().env);
+                    }
+                };
                 let m = ask.message.as_ref().unwrap();
-                let from = string(&m.body["bytes"]).split_once('-').unwrap().0;
-                let left = size - from.parse::<usize>().unwrap();
-                let data =
-                    base64::engine::general_purpose::STANDARD.encode(vec![7; left.min(65536)]);
-                let part = json!({"size":size,"mode":0o755,"data":data});
-                let reply = Reply::value(part).body(&m.env.id);
-                builder.answer(m, reply).await.unwrap();
+                asked.push(m.clone());
+                let body = |reply: Reply| reply.body(&m.env.id);
+                match plays.next().unwrap_or(Play::Bytes) {
+                    Play::Bytes => builder.answer(m, body(part(m, 0o755))).await.unwrap(),
+                    Play::Plain => builder.answer(m, body(part(m, 0o644))).await.unwrap(),
+                    Play::Refused(why) => {
+                        builder.answer(m, body(part(m, 0o755))).await.unwrap();
+                        let (target, gone) = (m.reply_target().unwrap(), Reply::refused(why));
+                        builder.replace_reply(&target, body(gone)).await.unwrap();
+                    }
+                    Play::Lost => clock.set(m.env.until.unwrap()),
+                }
                 ask.ack().await.unwrap();
             }
         };
         let mut parts = Parts::default();
         let main = Image::parse(A).unwrap();
         let hash = tokio::select! {
-            hash = local.snapshot(&deploy, &build, &main, &mut parts) => hash.unwrap(),
+            hash = local.snapshot(&deploy, build, &main, &mut parts) => hash,
             () = play => unreachable!(),
         };
-        assert_eq!(parts.0, 3);
-        assert_eq!(hash, hex::encode(Sha256::digest(vec![7; size])));
+        Fetched {
+            hash,
+            asked,
+            parts: parts.0,
+            stage,
+        }
+    }
+    /// The ranges asked for. Each request has its own ID and names the host that keeps the
+    /// program. It names as taken the last one that got its bytes: those in `failed` got none.
+    fn ranges(asked: &[Message], failed: &[usize]) -> Vec<String> {
+        let ids: Set<_> = asked.iter().map(|m| &m.env.id).collect();
+        assert_eq!(ids.len(), asked.len());
+        let mut taken = None;
+        for (n, m) in asked.iter().enumerate() {
+            assert_eq!(m.env.host.as_deref(), Some("host-a"), "{n}");
+            assert_eq!(m.body.get("taken").and_then(Value::as_str), taken, "{n}");
+            if !failed.contains(&n) {
+                taken = Some(m.env.id.as_str());
+            }
+        }
+        let range = |m: &Message| string(&m.body["bytes"]).to_owned();
+        asked.iter().map(range).collect()
+    }
+    fn check_whole(fetched: &Fetched) {
+        use std::os::unix::fs::PermissionsExt;
+        let want = vec![7u8; SIZE];
+        let program = fetched.stage.path().join("program");
+        // Nobody runs it from the stage. The helper makes its own copy executable.
+        let mode = program.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let staged = std::fs::read(program).unwrap();
+        assert!(staged == want, "{} bytes", staged.len());
+        let hash = fetched.hash.as_ref().unwrap();
+        assert_eq!(*hash, hex::encode(Sha256::digest(&want)));
+        let commit = std::fs::read_to_string(fetched.stage.path().join("commit")).unwrap();
+        assert_eq!(commit, format!("{A}\n"));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_fetch_reclaims_the_partial_program_of_a_killed_agent() {
+        let stage = tempfile::tempdir().unwrap();
+        let partial = stage.path().join("program.next");
+        let prior = stage.path().join("prior");
+        std::fs::write(&prior, b"prior").unwrap();
+        std::fs::hard_link(&prior, &partial).unwrap();
+        std::fs::write(stage.path().join("commit.next"), b"interrupted ticket").unwrap();
+        let fetched = fetch_into(&built(json!({"host":"host-a"})), &[], stage).await;
+        check_whole(&fetched);
+        assert!(!partial.exists());
+        assert_eq!(std::fs::read(prior).unwrap(), b"prior");
+        assert!(!fetched.stage.path().join("commit.next").exists());
+    }
+
+    /// A fetch has no limit of its own, so the report can be saved between its parts.
+    #[tokio::test(start_paused = true)]
+    async fn a_fetch_lets_the_agent_report_after_each_part_but_the_last() {
+        let fetched = fetch(&[]).await;
+        check_whole(&fetched);
+        assert_eq!(fetched.parts, 3);
+        assert_eq!(ranges(&fetched.asked, &[]), RANGES);
+    }
+    /// hgl-ai#6778: the build that did the work can be another, on this host or not.
+    #[tokio::test(start_paused = true)]
+    async fn a_reused_build_is_fetched_from_the_host_that_did_the_work() {
+        let reused = json!({"from":"20261218-150000-000000","host":"host-a","how":"pass"});
+        for host in ["host-a", "host-b"] {
+            let build = built(json!({"host":host,"reused":reused}));
+            let fetched = fetch_of(&build, &[Play::Bytes, Play::Lost]).await;
+            check_whole(&fetched);
+            let want = [RANGES[0], RANGES[1], RANGES[1], RANGES[2], RANGES[3]];
+            assert_eq!(ranges(&fetched.asked, &[1]), want);
+        }
+    }
+    /// hgl-ai#6778
+    #[tokio::test(start_paused = true)]
+    async fn a_build_that_names_no_host_is_asked_of_nobody() {
+        let fetched = fetch_of(&built(json!({})), &[]).await;
+        let e = fetched.hash.unwrap_err();
+        assert_eq!(e.to_string(), "missing artifact host");
+        assert!(!passing(&e));
+        assert!(fetched.asked.is_empty());
+        assert_eq!(std::fs::read_dir(fetched.stage.path()).unwrap().count(), 0);
+    }
+    /// hgl-ai#6617
+    #[tokio::test(start_paused = true)]
+    async fn a_piece_that_did_not_come_is_alone_asked_for_again() {
+        for play in [Play::Lost, Play::Refused("gone"), Play::Refused("late")] {
+            let fetched = fetch(&[Play::Bytes, play]).await;
+            check_whole(&fetched);
+            // Once more, before the second try: the report can be saved between the waits.
+            assert_eq!(fetched.parts, 4);
+            let want = [RANGES[0], RANGES[1], RANGES[1], RANGES[2], RANGES[3]];
+            assert_eq!(ranges(&fetched.asked, &[1]), want);
+        }
+    }
+    /// hgl-ai#6617: silences and refusals share the tries, and the last one is told.
+    #[tokio::test(start_paused = true)]
+    async fn a_piece_that_never_comes_ends_the_fetch_and_stages_nothing() {
+        let (gone, late) = (Play::Refused("gone"), Play::Refused("late"));
+        let refused = "req.builder.artifact refused";
+        for (plays, last, again) in [
+            ([gone, gone, gone], format!("{refused}: gone"), false),
+            ([gone, Play::Lost, late], format!("{refused}: late"), false),
+            (
+                [gone, late, Play::Lost],
+                "no answer from req.builder.artifact".into(),
+                true,
+            ),
+        ] {
+            let fetched = fetch(&[&[Play::Bytes][..], &plays].concat()).await;
+            let e = fetched.hash.unwrap_err();
+            assert_eq!(
+                check_refused(&e),
+                format!("check refused: {last} (bytes 65536-131072, asked 3 times, fetch_tries)")
+            );
+            assert_eq!(passing(&e), again);
+            let want = [RANGES[0], RANGES[1], RANGES[1], RANGES[1]];
+            assert_eq!(ranges(&fetched.asked, &[1, 2, 3]), want);
+            assert_eq!(std::fs::read_dir(fetched.stage.path()).unwrap().count(), 0);
+        }
+    }
+    /// hgl-ai#6617: an answer to a later try is checked as the first one is.
+    #[tokio::test(start_paused = true)]
+    async fn a_piece_of_a_file_that_is_not_executable_ends_the_fetch() {
+        for first in [Play::Lost, Play::Refused("gone")] {
+            let fetched = fetch(&[Play::Bytes, first, Play::Plain]).await;
+            let e = fetched.hash.unwrap_err();
+            assert_eq!(e.to_string(), "invalid artifact");
+            assert!(!passing(&e));
+            let want = [RANGES[0], RANGES[1], RANGES[1]];
+            assert_eq!(ranges(&fetched.asked, &[1, 2]), want);
+            assert_eq!(std::fs::read_dir(fetched.stage.path()).unwrap().count(), 0);
+        }
+    }
+    #[test]
+    fn helper_failures_report_the_verb_and_exit_without_private_output() {
+        for (verb, code, timed_out, why) in [
+            ("install", None, true, "install timed out"),
+            ("rollback", Some(7), false, "rollback exited with code 7"),
+        ] {
+            let out = sys::Output {
+                code,
+                timed_out,
+                stderr: "failed at /stage/program".into(),
+                ..Default::default()
+            };
+            let error = supervised(verb, out).unwrap_err();
+            assert_eq!(error.to_string(), why);
+            assert_eq!(
+                switch_reason(verb, "failed", Err(error)),
+                format!("failed: {why}")
+            );
+        }
+        assert_eq!(
+            diagnostic("failed at /stage/program"),
+            "diagnostic redacted"
+        );
+        assert_eq!(
+            diagnostic("/stage/program: No space left on device"),
+            "no space left on device"
+        );
+    }
+
+    #[test]
+    fn the_reason_of_a_failed_check_holds_no_path_of_the_host() {
+        let e = anyhow::anyhow!("no space at /stage/program");
+        assert_eq!(check_refused(&e), "check refused");
     }
     #[test]
     fn the_proof_for_the_drain_is_the_newest_process() {

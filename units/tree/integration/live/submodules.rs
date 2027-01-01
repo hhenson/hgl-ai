@@ -697,7 +697,7 @@ fn ordinary_files_can_take_the_place_of_a_submodule() {
         let w = world();
         let f = &w.f;
         let key = format!("{KEY}=debug");
-        let mut tree = f.root.join("work/.tasks/demo#12/demo#12-debug");
+        let mut tree = f.root.join("work/.tasks/demo-12/demo-12-debug");
         if stopped {
             w.hide("core");
             w.error(&["copy"], copy("debug", &f.head), "tree");
@@ -1035,18 +1035,21 @@ fn the_operator_gets_past_work_in_a_submodule() {
     let module = f.git.run(&core, ["rev-parse", "--absolute-git-dir"]);
     let module = PathBuf::from(module.unwrap().trim());
     // Another file may name the checkout as well.
-    let names = format!("[core]\n\tworktree = {}\n", core.display());
+    let names = format!("[core]\n\tworktree = \"{}\"\n", core.display());
     fs::write(module.join("extra"), names).unwrap();
     f.git
         .run(&core, ["config", "include.path", "extra"])
         .unwrap();
-    fs::write(module.join("config.lock"), "").unwrap();
+    let named = ["config", "--includes", "--get", "core.worktree"];
+    let set = f.git.run(&core, named).unwrap();
+    assert_eq!(Path::new(set.trim()), core);
+    drop(old_lock(&module.join("config.lock")));
     let why = w.error(&["remove", KEY], Value::Null, "tree");
     assert!(why.contains("hgl-ai bridge override tree remove"), "{why}");
 
     let gone = f.ok(&["remove", KEY, "--salvage"], Value::Null);
     assert!(!tree.parent().unwrap().exists());
-    let kept = PathBuf::from(gone["salvage"].as_str().unwrap()).join("demo#12/src");
+    let kept = PathBuf::from(gone["salvage"].as_str().unwrap()).join("demo-12/src");
     let status = |path: &str| {
         let at = kept.join(path);
         let top = f.git.run(&at, ["rev-parse", "--show-toplevel"]).unwrap();
@@ -1055,7 +1058,6 @@ fn the_operator_gets_past_work_in_a_submodule() {
     };
     assert_eq!(rev(f, &kept.join(CORE), "HEAD"), mine);
     assert!(status(CORE).contains("M  README"));
-    let named = ["config", "--includes", "--get", "core.worktree"];
     let named = f.git.output(&kept.join(CORE), named).unwrap();
     assert_eq!(named.code, Some(1), "{}", named.stdout);
     assert!(status(DEEP).contains("?? draft"));
@@ -1083,7 +1085,7 @@ fn a_submodule_whose_forge_does_not_answer_is_kept_whole() {
     assert_eq!(rev(f, &core, "HEAD"), mine);
     fs::rename(f.root.join("offline"), f.root.join("demo.git")).unwrap();
     let gone = f.ok(&["remove", KEY, "--salvage"], Value::Null);
-    let kept = PathBuf::from(gone["salvage"].as_str().unwrap()).join("demo#12/src");
+    let kept = PathBuf::from(gone["salvage"].as_str().unwrap()).join("demo-12/src");
     assert_eq!(rev(f, &kept.join(CORE), "HEAD"), mine);
     w.show("core");
     let mut next = again();

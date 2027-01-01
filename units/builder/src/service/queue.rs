@@ -1,26 +1,147 @@
 //! Drain stops new starts, while the hub keeps queued records available
 //! for resume. A successor takes them through startup reconciliation.
 use super::*;
+pub(super) mod policy;
 use crate::{lane::gates::Gate, turn::gates_first};
+use hgl_ai_kit::clock::Time;
+use policy::Policy;
 use std::pin::pin;
 use std::sync::Weak;
 use tokio::sync::watch;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gate(repo: &str, n: u64) -> Value {
+        json!({
+            "id": n.to_string(), "repo": repo, "purpose": "gate",
+            "asked": {"request": {"env": {"about": {"issue": n}}}}
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn later_gates_from_another_repo_take_turns_at_two_places() {
+        for later in [1, 2] {
+            let places = Places::new(2);
+            if later == 2 {
+                let policy = Policy::read(&json!({"queue_order":{"a":[]}}), "a").unwrap();
+                places.configure(2, BTreeMap::new(), policy);
+            }
+            let ask = |repo, n| places.build(places.number(), &gate(repo, n)).unwrap();
+            let a: Vec<_> = (1..=24).map(|n| ask("a", n)).collect();
+            let first = a[0].take().unwrap();
+            let second = a[1].take().unwrap();
+            let b: Vec<_> = (1..=later).map(|n| ask("b", 24 + n)).collect();
+            assert!(b[0].take().is_none());
+            drop(first);
+            let now = crate::parse_stamp("20261218T163500Z").unwrap();
+            for (asker, position, count) in [(&a[2], later as usize + 1, 1), (&b[0], 1, 0)] {
+                let (at, _, rule, _) = asker.position(&places.0.borrow(), now);
+                assert_eq!(at, position);
+                assert!(
+                    rule.contains(&format!("fewer running gates first ({count} in repo)")),
+                    "{rule}"
+                );
+            }
+            assert!(a[2].take().is_none());
+            let other = b[0].take().unwrap();
+            drop(second);
+            let third = a[2].take().unwrap();
+            drop(other);
+            if later == 2 {
+                assert!(a[3].take().is_none());
+                let next = b[1].take().unwrap();
+                drop(third);
+                assert!(a[3].take().is_some());
+                drop(next);
+            } else {
+                assert!(a[3].take().is_some());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gates_keep_arrival_order_within_one_repo_and_pass_ordinary_builds() {
+        let places = Places::new(2);
+        let ordinary = json!({"id":"ordinary", "repo":"b", "purpose":"ready", "issue":1});
+        let ordinary = places.build(1, &ordinary).unwrap();
+        let line: Vec<_> = (2..=25)
+            .map(|n| places.build(n, &gate("a", n)).unwrap())
+            .collect();
+        let mut running = Vec::new();
+        for (i, next) in line.iter().enumerate() {
+            if running.len() == 2 {
+                drop(running.remove(0));
+            }
+            assert!(ordinary.take().is_none());
+            if let Some(later) = line.get(i + 1) {
+                assert!(later.take().is_none());
+            }
+            running.push(next.take().unwrap());
+        }
+        drop(running);
+        assert!(ordinary.take().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_predecessors_gate_counts_until_its_place_returns() {
+        let places = Places::new(2);
+        let old = gate("a", 1);
+        let old = places.beside_build(Some(tree(&old)), "1", &old);
+        let a = places.build(places.number(), &gate("a", 2)).unwrap();
+        let b = places.build(places.number(), &gate("b", 3)).unwrap();
+        assert!(a.take().is_none());
+        let b = b.take().unwrap();
+        drop(old);
+        assert!(a.take().is_some());
+        drop(b);
+    }
+}
+
 /// What a queued build waits for. Those that need only a place start first.
 #[derive(Clone, PartialEq, Eq)]
-enum For {
+pub(super) enum For {
     Slot,
+    TestSlot,
     Tree(String),
+    Activation,
     Inputs,
     Resume,
 }
 
-/// The task whose checkout a build takes, with its repository. `None`: that of main.
+/// Positive numbers identify task checkouts. Zero serializes one landed
+/// unit while it borrows a checkout. None is a missing task identity.
 pub(super) type Tree = Option<(String, u64)>;
+
+#[derive(Default)]
+struct Build {
+    purpose: String,
+    priority: bool,
+    since: Option<Time>,
+    id: String,
+    repo: String,
+    test_repo: Option<String>,
+}
+
+impl Build {
+    fn of(id: &str, r: &Value) -> Self {
+        Self {
+            id: id.into(),
+            purpose: r["purpose"].as_str().unwrap_or_default().into(),
+            priority: false,
+            since: r["started_at"].as_str().and_then(crate::parse_stamp),
+            repo: r["repo"].as_str().unwrap_or_default().into(),
+            test_repo: test_repo(r).map(str::to_owned),
+        }
+    }
+}
 
 /// What a build asks for.
 enum Ask {
-    Build(Tree, String, Option<Gate>),
+    Build(Tree, Box<Build>, Option<Gate>),
+    /// A build of this unit already starting or running on a peer.
+    Peer(String),
     /// The end of a build that replaces an input. Like the next, nothing here gives it.
     Inputs,
     /// The end of a drain.
@@ -30,27 +151,57 @@ enum Ask {
     Slot,
 }
 
+/// What the first build of a start waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum First {
+    /// The checkouts have not been listed, and freed where their build has ended.
+    List,
+    /// The saved ends of tasks have not been carried out. A task that was opened again would
+    /// otherwise get the place that its former end still removes.
+    Landings,
+    /// Nothing, any more.
+    Over,
+}
+
 /// The places of the host, the checkouts in use and the builds that wait.
 pub(super) struct Held {
+    policy: Policy,
+    clock: Option<Arc<dyn hgl_ai_kit::clock::Clock>>,
     /// Below 0 while the builders beside this one run more builds than there are places.
     free: isize,
     limit: isize,
+    // Iterate counts are a subset of the host's places, including a draining predecessor.
+    test_slots: BTreeMap<String, u32>,
+    testing: BTreeMap<String, u32>,
     /// The places that the builds of this builder have.
     used: usize,
     /// By how many it is stopped: no build may start while any does. See [`Places::pause`].
     stopped: usize,
     /// No build may start any more. See [`Places::close`].
     closed: bool,
+    /// No build may start yet. See [`Places::await_look`].
+    first: First,
     /// By how many. A build of another builder can have freed its checkout, and is counted
     /// until it ends.
     trees: BTreeMap<Tree, Users>,
+    /// A saved end can still remove these checkouts, even when no build holds them.
+    retiring: BTreeSet<Tree>,
     /// A dropped async waiter does not end its blocking writer.
     /// True for a recovery, which another recovery can wait for.
     writers: BTreeMap<String, bool>,
+    /// Those of them that no stop waits for. See [`Places::leave_writer`].
+    left: BTreeSet<String>,
     /// The last number given to a build.
     last: u64,
+    /// Last arrival before recipe refresh began.
+    activating: Option<u64>,
     /// Who waits, by number, so in the order asked.
     line: BTreeMap<u64, (Turn, Ask)>,
+    /// Place grants have their own numbers. A predecessor has no arrival in this line.
+    last_grant: u64,
+    /// Builds holding a place, including those finishing beside this builder.
+    running: BTreeMap<u64, (Turn, Build)>,
+    attached: BTreeMap<String, usize>,
 }
 
 #[derive(Default)]
@@ -70,30 +221,103 @@ impl Users {
 }
 
 impl Held {
+    fn capped(&self, ask: &Ask) -> bool {
+        let Ask::Build(_, build, _) = ask else {
+            return false;
+        };
+        let Some(repo) = &build.test_repo else {
+            return false;
+        };
+        self.testing.get(repo).copied().unwrap_or(0)
+            >= self.test_slots.get(repo).copied().unwrap_or(0)
+    }
+
+    fn start(&mut self, turn: Turn, build: Build) -> u64 {
+        if let Some(repo) = &build.test_repo {
+            *self.testing.entry(repo.clone()).or_default() += 1;
+        }
+        self.last_grant += 1;
+        self.running.insert(self.last_grant, (turn, build));
+        self.last_grant
+    }
+
+    fn end(&mut self, grant: u64) {
+        let (_, build) = self.running.remove(&grant).expect("build counted");
+        if let Some(repo) = build.test_repo {
+            let count = self.testing.get_mut(&repo).expect("test counted");
+            *count -= 1;
+            if *count == 0 {
+                self.testing.remove(&repo);
+            }
+        }
+    }
+
+    fn is_gate(&self, turn: Turn, build: &Build) -> bool {
+        turn == Turn::Gate || self.attached.contains_key(&build.id)
+    }
+
     /// The builds that wait, in the order in which they start, with what each waits for.
     /// One whose checkout is in use cannot start, so it changes the order of no other.
-    fn order(&self) -> Vec<(u64, For)> {
+    pub(super) fn order(&self, now: Option<Time>) -> Vec<(u64, For)> {
+        let priority = |turn: Turn, ask: &Ask| match ask {
+            Ask::Build(_, build, _) if self.is_gate(turn, build) => Turn::Gate,
+            _ => turn,
+        };
         let line = |keep: &dyn Fn(&Ask) -> bool| {
             let kept = self.line.iter().filter(|(_, (_, ask))| keep(ask));
-            gates_first(kept.collect::<Vec<_>>(), |(_, (turn, _))| *turn)
+            gates_first(kept.collect::<Vec<_>>(), |(_, (turn, ask))| {
+                priority(*turn, ask)
+            })
+        };
+        let after_activation = |n: u64, ask: &Ask| {
+            self.activating.is_some_and(|last| n > last) && matches!(ask, Ask::Build(..))
         };
         let can_start = |ask: &Ask| match ask {
             Ask::Build(tree, _, gate) => {
-                self.trees.get(tree).is_none_or(|users| users.accepts(gate))
+                !self.capped(ask)
+                    && !self.retiring.contains(tree)
+                    && self.trees.get(tree).is_none_or(|users| users.accepts(gate))
             }
-            Ask::Inputs | Ask::Resume => false,
+            Ask::Inputs | Ask::Resume | Ask::Peer(_) => false,
             #[cfg(test)]
             Ask::Slot => true,
         };
         let mut order = Vec::new();
         let mut taken = BTreeMap::new();
-        for (n, (_, ask)) in line(&can_start) {
+        // Recount on each grant. Stable sorting keeps arrival order on ties.
+        let mut counts = BTreeMap::new();
+        for (turn, build) in self.running.values() {
+            if self.is_gate(*turn, build) {
+                *counts.entry(&build.repo).or_insert(0usize) += 1;
+            }
+        }
+        let mut ready: Vec<_> = self
+            .line
+            .iter()
+            .filter(|(_, (_, ask))| can_start(ask))
+            .collect();
+        ready.sort_by_key(|(_, (turn, ask))| match ask {
+            Ask::Build(_, build, _) => {
+                let gate = self.is_gate(*turn, build);
+                let running = if gate {
+                    counts.get(&build.repo).copied().unwrap_or_default()
+                } else {
+                    0
+                };
+                self.rank(gate, build, now, running)
+            }
+            _ => policy::Rank::Ordinary(usize::MAX, true, 0),
+        });
+        for (n, (_, ask)) in ready {
+            if after_activation(*n, ask) {
+                continue;
+            }
             // A free checkout goes to the first request. A shared checkout
             // can serve every compatible reader in slot order.
             let first = match ask {
-                Ask::Build(tree, id, _) => {
+                Ask::Build(tree, build, ..) => {
                     let first = !taken.contains_key(tree);
-                    taken.entry(tree).or_insert(id);
+                    taken.entry(tree).or_insert(&build.id);
                     first || self.trees.contains_key(tree)
                 }
                 _ => true,
@@ -103,21 +327,33 @@ impl Held {
             }
         }
         let starts: BTreeSet<_> = order.iter().map(|(n, _)| *n).collect();
-        // The others keep the order asked. A gate goes first only among those that wait
-        // for the same checkout.
+        // Preserve arrival order across blocked checkouts. Within one
+        // checkout show the order that would apply if it were free.
         let mut waits = Vec::new();
+        let mut deferred = Vec::new();
         let mut same: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (n, (turn, ask)) in &self.line {
-            if let Ask::Build(tree, ..) = ask
+            if let Ask::Peer(id) = ask {
+                deferred.push((*n, For::Tree(id.clone())));
+            } else if after_activation(*n, ask) {
+                deferred.push((*n, For::Activation));
+            } else if self.capped(ask) {
+                deferred.push((*n, For::TestSlot));
+            } else if let Ask::Build(tree, build, _) = ask
                 && !starts.contains(n)
             {
                 waits.push(tree);
-                same.entry(tree).or_default().push((*n, *turn));
+                same.entry(tree)
+                    .or_default()
+                    .push((*n, self.rank(self.is_gate(*turn, build), build, now, 0)));
             }
         }
         let mut same: BTreeMap<_, _> = same
             .into_iter()
-            .map(|(tree, line)| (tree, gates_first(line, |w| w.1).into_iter()))
+            .map(|(tree, mut line)| {
+                line.sort_by(|a, b| a.1.cmp(&b.1));
+                (tree, line.into_iter())
+            })
             .collect();
         for tree in waits {
             let next = same.get_mut(tree).and_then(|line| line.next());
@@ -130,6 +366,7 @@ impl Held {
                 .unwrap_or_default();
             order.extend(next.map(|(n, _)| (n, For::Tree(blocker))));
         }
+        order.extend(deferred);
         let inputs = line(&|ask| matches!(ask, Ask::Inputs));
         order.extend(inputs.into_iter().map(|(n, _)| (*n, For::Inputs)));
         let drained = line(&|ask| matches!(ask, Ask::Resume));
@@ -150,11 +387,12 @@ pub(super) struct Hold {
 }
 
 enum What {
-    Place,
+    Activation,
+    Place(Option<u64>),
     Writer(String, Option<Tree>),
     Tree(Tree, String, bool),
     /// The place of a build that another builder of this host runs, and its checkout.
-    Beside(Option<Tree>, String),
+    Beside(Option<Tree>, String, u64),
 }
 
 impl Held {
@@ -185,18 +423,24 @@ impl Hold {
 impl Drop for Hold {
     fn drop(&mut self) {
         self.places.0.send_modify(|held| match &self.what {
+            What::Activation => held.activating = None,
             What::Writer(id, tree) => {
                 held.writers.remove(id);
+                held.left.remove(id);
                 if let Some(tree) = tree {
                     held.leave(tree, id);
                 }
             }
             What::Tree(tree, id, _) => held.leave(tree, id),
-            What::Place => {
+            What::Place(grant) => {
+                if let Some(grant) = grant {
+                    held.end(*grant);
+                }
                 held.free += 1;
                 held.used -= 1;
             }
-            What::Beside(tree, id) => {
+            What::Beside(tree, id, grant) => {
+                held.end(*grant);
                 held.free += 1;
                 if let Some(tree) = tree {
                     held.leave(tree, id);
@@ -243,32 +487,53 @@ impl Drop for Asker<'_> {
 
 impl Asker<'_> {
     /// Its place in the line, and what it waits for.
-    fn position(&self, held: &Held) -> (usize, For) {
-        let order = held.order();
+    fn position(&self, held: &Held, now: Time) -> (usize, For, String, Option<Time>) {
+        let order = held.order(Some(now));
         let at = order.iter().position(|(asked, _)| *asked == self.asked);
         let at = at.expect("it waits");
-        (at + 1, order[at].1.clone())
+        let (rule, deadline) = held.rule(self.asked, now);
+        (at + 1, order[at].1.clone(), rule, deadline)
+    }
+
+    /// The build that ended last of those with its checkout, and when, if each of them has
+    /// `ended` and none lends it. A unit turn has no fixed physical checkout.
+    fn left_by(&self, held: &Held, ended: impl Fn(&str) -> Option<Time>) -> Option<(Time, String)> {
+        let (_, Ask::Build(tree, _, gate)) = held.line.get(&self.asked)? else {
+            return None;
+        };
+        if tree.as_ref()?.1 == 0 {
+            return None;
+        }
+        let users = held.trees.get(tree).filter(|users| !users.accepts(gate))?;
+        let mut last = None;
+        for id in users.counts.keys() {
+            last = last.max(Some((ended(id)?, id.clone())));
+        }
+        last
     }
 
     /// Take what it asks for, if it is the next to start.
     fn take(&self) -> Option<(Option<Hold>, Hold)> {
         let mut got = None;
-        let mut reader = false;
-        self.places.0.send_if_modified(|held| {
+        let mut grant = None;
+        let took = self.places.0.send_if_modified(|held| {
             let own = (self.asked, For::Slot);
             if held.free <= 0
                 || held.stopped > 0
                 || held.closed
-                || held.order().first() != Some(&own)
+                || held.first != First::Over
+                || held.order(held.clock.as_ref().map(|c| c.now())).first() != Some(&own)
             {
                 return false;
             }
             held.free -= 1;
             held.used += 1;
-            got = held.line.remove(&self.asked);
-            if let Some((_, Ask::Build(tree, id, _))) = &got {
-                reader = held.trees.contains_key(tree);
-                held.enter(tree, id);
+            let (turn, ask) = held.line.remove(&self.asked).expect("next in line");
+            if let Ask::Build(tree, build, _) = ask {
+                let reader = held.trees.contains_key(&tree);
+                held.enter(&tree, &build.id);
+                got = Some(What::Tree(tree, build.id.clone(), reader));
+                grant = Some(held.start(turn, *build));
             }
             true
         });
@@ -276,13 +541,7 @@ impl Asker<'_> {
             places: self.places.clone(),
             what,
         };
-        got.map(|(_, ask)| {
-            let tree = match ask {
-                Ask::Build(tree, id, _) => Some(hold(What::Tree(tree, id, reader))),
-                _ => None,
-            };
-            (tree, hold(What::Place))
-        })
+        took.then(|| (got.map(hold), hold(What::Place(grant))))
     }
 
     /// Wait for what it asks for.
@@ -304,31 +563,94 @@ impl Asker<'_> {
     }
 }
 
+/// The identity includes the lane. Count gate followers here so that
+/// cancellation restores ordinary priority only when the last one leaves.
+pub(super) struct Attachment<'a> {
+    worker: &'a Worker,
+    id: String,
+}
+
+impl Worker {
+    pub(super) fn attach_gate(&self, id: &str) -> Attachment<'_> {
+        self.slots.0.send_modify(|held| {
+            let n = held.attached.entry(id.into()).or_default();
+            *n += 1;
+            if *n == 1
+                && let Some(pool) = self.lane.pool()
+            {
+                pool.gate_attached(id, true);
+            }
+        });
+        Attachment {
+            worker: self,
+            id: id.into(),
+        }
+    }
+}
+
+impl Drop for Attachment<'_> {
+    fn drop(&mut self) {
+        self.worker.slots.0.send_modify(|held| {
+            let n = held.attached.get_mut(&self.id).expect("counted follower");
+            *n -= 1;
+            if *n == 0 {
+                held.attached.remove(&self.id);
+                if let Some(pool) = self.worker.lane.pool() {
+                    pool.gate_attached(&self.id, false);
+                }
+            }
+        });
+    }
+}
+
 impl Places {
     pub(super) fn new(free: usize) -> Self {
         Self(Arc::new(watch::Sender::new(Held {
+            policy: Policy::default(),
+            clock: None,
             free: free.try_into().unwrap_or(isize::MAX),
             limit: free.try_into().unwrap_or(isize::MAX),
             used: 0,
+            test_slots: Default::default(),
+            testing: Default::default(),
             stopped: 0,
             closed: false,
+            first: First::Over,
             trees: Default::default(),
+            retiring: Default::default(),
             writers: Default::default(),
+            left: Default::default(),
             last: 0,
+            activating: None,
             line: Default::default(),
+            last_grant: 0,
+            running: Default::default(),
+            attached: Default::default(),
         })))
     }
 
-    pub(super) fn resize(&self, slots: u32) {
+    #[cfg(test)]
+    pub(super) fn resize(&self, slots: u32, tests: BTreeMap<String, u32>) {
+        self.configure(slots, tests, Policy::default());
+    }
+
+    pub(super) fn configure(&self, slots: u32, tests: BTreeMap<String, u32>, policy: Policy) {
         self.0.send_if_modified(|held| {
             let limit = slots as isize;
-            if limit == held.limit {
+            if limit == held.limit && tests == held.test_slots && held.policy == policy {
                 return false;
             }
+            held.policy = policy;
+            held.test_slots = tests;
             held.free += limit - held.limit;
             held.limit = limit;
             true
         });
+    }
+
+    /// How many TEST builds of `repo` may run at a time, by the figures in force.
+    pub(super) fn test_slots(&self, repo: &str) -> u32 {
+        self.0.borrow().test_slots.get(repo).copied().unwrap_or(0)
     }
 
     pub(super) fn counts(&self) -> (u32, usize, usize) {
@@ -363,19 +685,21 @@ impl Places {
     /// is known. It has its place already, so this waits for none.
     #[cfg(test)]
     pub(super) fn beside(&self, tree: Option<Tree>) -> Hold {
-        self.beside_build(tree, "")
+        self.beside_build(tree, "", &Value::Null)
     }
 
-    pub(super) fn beside_build(&self, tree: Option<Tree>, id: &str) -> Hold {
+    pub(super) fn beside_build(&self, tree: Option<Tree>, id: &str, r: &Value) -> Hold {
+        let mut grant = 0;
         self.0.send_modify(|held| {
             held.free -= 1;
+            grant = held.start(turn(r), Build::of(id, r));
             if let Some(tree) = &tree {
                 held.enter(tree, id);
             }
         });
         Hold {
             places: self.clone(),
-            what: What::Beside(tree, id.into()),
+            what: What::Beside(tree, id.into(), grant),
         }
     }
 
@@ -383,6 +707,61 @@ impl Places {
     pub(super) fn pause(&self) -> Stopped {
         self.0.send_modify(|held| held.stopped += 1);
         Stopped(self.clone())
+    }
+
+    /// Start no build until [`Places::looked`]: ended builds may still have checkouts. Unlike
+    /// [`Places::pause`] this lets those be freed.
+    pub(super) fn await_look(&self) {
+        self.0.send_modify(|held| held.first = First::List);
+    }
+
+    /// The checkouts are listed, so places can be removed.
+    pub(super) fn listed(&self) {
+        self.0.send_modify(|held| held.first = First::Landings);
+    }
+
+    pub(super) fn pending_removals(&self) -> Vec<(String, u64)> {
+        self.0.borrow().retiring.iter().flatten().cloned().collect()
+    }
+
+    /// A cleanup retry takes no slot. Check it in the same step that grants a checkout.
+    pub(super) fn retiring(&self, repo: &str, issue: u64, pending: bool) {
+        let tree = Some((repo.to_owned(), issue));
+        self.0.send_if_modified(|held| {
+            if pending {
+                held.retiring.insert(tree)
+            } else {
+                held.retiring.remove(&tree)
+            }
+        });
+    }
+
+    /// The first look at the checkouts and the landings is over.
+    pub(super) fn looked(&self) {
+        self.0.send_if_modified(|held| {
+            std::mem::replace(&mut held.first, First::Over) != First::Over
+        });
+    }
+
+    /// Whether the first list is still to come.
+    pub(super) fn awaits_list(&self) -> bool {
+        self.0.borrow().first == First::List
+    }
+
+    /// Whether the first look is not over.
+    pub(super) fn awaits_look(&self) -> bool {
+        self.0.borrow().first != First::Over
+    }
+
+    /// Wait for [`Places::looked`].
+    #[cfg(test)]
+    pub(super) async fn first_look(&self) {
+        let mut changes = self.0.subscribe();
+        let looked = changes
+            .wait_for(|held| held.first == First::Over)
+            .await
+            .map(drop);
+        looked.expect("the sender lives in self");
     }
 
     /// Start no build any more: what others hold is no longer known.
@@ -436,7 +815,15 @@ impl Places {
         tree: Tree,
         cancel: &Cancel,
     ) -> Result<(Option<Hold>, Hold)> {
-        self.ask(asked, turn, Ask::Build(tree, String::new(), None))
+        let build = Build {
+            id: String::new(),
+            repo: tree
+                .as_ref()
+                .map(|(repo, _)| repo.clone())
+                .unwrap_or_default(),
+            ..Build::default()
+        };
+        self.ask(asked, turn, Ask::Build(tree, Box::new(build), None))
             .taken(cancel)
             .await
     }
@@ -445,7 +832,11 @@ impl Places {
         Ok(self.ask(
             asked,
             turn(r),
-            Ask::Build(tree(r), field(r, "id")?.into(), Gate::of(r)),
+            Ask::Build(
+                tree(r),
+                Box::new(Build::of(field(r, "id")?, r)),
+                Gate::of(r),
+            ),
         ))
     }
 
@@ -520,13 +911,20 @@ impl Places {
             if writer.is_some() || stale || self.build_writing(id) {
                 return writer;
             }
-            changed.changed().await.expect("places alive");
+            deadline::waiting(changed.changed())
+                .await
+                .expect("places alive");
         }
     }
 
     /// The build's own writer, as opposed to a recovery sweep.
     pub(super) fn build_writing(&self, id: &str) -> bool {
         self.0.borrow().writers.get(id) == Some(&false)
+    }
+
+    /// Whether anything still writes in the checkout of the build `id`.
+    pub(super) fn writing(&self, id: &str) -> bool {
+        self.0.borrow().writers.contains_key(id)
     }
 
     /// Exclude a new recovery writer until the build's live file is released.
@@ -539,6 +937,34 @@ impl Places {
         true
     }
 
+    /// A stop has given up the writer of the build `id`, if there is one. It keeps its
+    /// hold and the build's file until it returns or the process is gone.
+    pub(super) fn leave_writer(&self, id: &str) {
+        self.0.send_if_modified(|held| {
+            held.writers.contains_key(id) && held.left.insert(id.to_owned())
+        });
+    }
+
+    /// Wait for each writer but those that were left, and say whether there are such.
+    pub(super) async fn written(&self) -> bool {
+        let mut changed = self.0.subscribe();
+        let written = changed
+            .wait_for(|held| held.writers.keys().all(|id| held.left.contains(id)))
+            .await
+            .expect("places alive");
+        !written.writers.is_empty()
+    }
+
+    /// Wait until no recovery sweep works on a checkout, but for one that was left.
+    pub(super) async fn swept(&self) {
+        let mut changed = self.0.subscribe();
+        let swept = changed.wait_for(|held| {
+            let mut writers = held.writers.iter();
+            !writers.any(|(id, sweep)| *sweep && !held.left.contains(id))
+        });
+        swept.await.map(drop).expect("places alive");
+    }
+
     pub(super) async fn writer_done(&self, id: &str) {
         let mut changed = self.0.subscribe();
         changed
@@ -547,19 +973,19 @@ impl Places {
             .expect("places alive");
     }
 
-    /// The checkout of main, if no build has it or waits for it.
-    pub(super) fn try_main(&self) -> Option<Hold> {
+    /// Only activations use main now. The refresh owns this guard even
+    /// when its async caller has gone away. No execution slot is needed.
+    pub(super) fn try_activation(&self) -> Option<Hold> {
         let free = self.0.send_if_modified(|held| {
-            let waits = |(_, ask): &(Turn, Ask)| matches!(ask, Ask::Build(None, ..));
-            let free = !held.line.values().any(waits) && !held.trees.contains_key(&None);
-            if free {
-                held.enter(&None, "");
+            if held.activating.is_some() {
+                return false;
             }
-            free
+            held.activating = Some(held.last);
+            true
         });
         free.then(|| Hold {
             places: self.clone(),
-            what: What::Tree(None, String::new(), false),
+            what: What::Activation,
         })
     }
 
@@ -577,7 +1003,22 @@ impl Places {
 
 /// The checkout that a build takes.
 pub(super) fn tree(r: &Value) -> Tree {
-    task_issue(r).map(|n| (r["repo"].as_str().unwrap_or_default().into(), n))
+    let repo = r["repo"].as_str().unwrap_or_default();
+    if crate::lane::pooled(r) {
+        let unit = r["unit"].as_str().unwrap_or_default();
+        return Some((format!("{repo}={unit}"), 0));
+    }
+    task_issue(r).map(|n| (repo.into(), n))
+}
+
+pub(super) fn test_repo(r: &Value) -> Option<&str> {
+    let env = &r["asked"]["request"]["env"];
+    (r["purpose"] == "iterate"
+        && !request::debugger(
+            env["sender"].as_str().unwrap_or_default(),
+            env["role"].as_str(),
+        ))
+    .then(|| r["repo"].as_str().unwrap_or_default())
 }
 
 impl Worker {
@@ -585,11 +1026,17 @@ impl Worker {
         let host = self.lane.cfg.host.clone();
         let tree = tree(r);
         let in_tree = match &tree {
+            Some((unit, 0)) => unit.clone(),
             Some((repo, n)) => format!("{repo}#{n}"),
             None => "main".into(),
         };
         // `input` is the build that replaces an input, if it waits for that.
         match (what, self.slots.limit()) {
+            (For::Activation, _) => format!("waits for recipe activation on {host}"),
+            (For::TestSlot, _) => format!(
+                "waits for a TEST slot (builder.test_slots.{host}.{})",
+                r["repo"].as_str().unwrap_or_default()
+            ),
             (For::Resume, _) => format!(
                 "waits until {host} starts builds again: it is drained, and \
                  `hgl-ai build override resume {host} --reason TEXT` ends that"
@@ -599,12 +1046,55 @@ impl Worker {
                  `hgl-ai build list` shows it"
             ),
             (For::Tree(id), _) if id.is_empty() => format!("waits for the checkout of {in_tree}"),
+            (For::Tree(id), _) if crate::lane::pooled(r) => {
+                format!("waits for build {id} of the same unit")
+            }
             (For::Tree(id), _) => format!("waits for the checkout of {id}"),
+            (For::Slot, _) if self.slots.awaits_look() => {
+                format!("waits until {host} has looked at its checkouts")
+            }
             (For::Slot, 1) => {
                 format!("waits for its turn on {host}, which runs one build at a time")
             }
             (For::Slot, n) => {
                 format!("waits for one of the {n} places on {host}: other builds have them")
+            }
+        }
+    }
+
+    /// Wait until the checkout has been left unfree for the build limit by builds that have
+    /// ended. Their writer may never end, and the queue has no limit of its own: a gate
+    /// would hold the landing line for good, and nobody would be told.
+    async fn never_freed(&self, h: &dyn Hub, asker: &Asker<'_>) -> anyhow::Error {
+        let mut line = self.slots.changes();
+        // A builder beside this one can hold it too.
+        let (mut kept, mut beside) = (self.kept.added(), self.beside.ended());
+        let (start, budget) = watch::channel(None);
+        let mut limit = pin!(self.limit(h, budget));
+        let mut holder = String::new();
+        loop {
+            let left = {
+                let beside = beside.borrow_and_update();
+                asker.left_by(&line.borrow_and_update(), |id| {
+                    self.kept.since(id).or_else(|| beside.get(id).copied())
+                })
+            };
+            start.send_replace(left.map(|(at, id)| {
+                holder = id;
+                deadline::Budget::from(at)
+            }));
+            tokio::select! {
+                biased;
+                _ = line.changed() => {}
+                _ = kept.changed() => {}
+                _ = beside.changed() => {}
+                after = &mut limit => {
+                    return anyhow::anyhow!(
+                        "builder host fault: the checkout of {holder} is not free {}s after that \
+                         build ended: a command may still write there",
+                        after.as_secs()
+                    );
+                }
             }
         }
     }
@@ -617,13 +1107,40 @@ impl Worker {
         asked: u64,
         cancel: &Cancel,
         stop: impl Future<Output = ()>,
+        peer_turn: Option<Hold>,
     ) -> Result<Option<(Option<Hold>, Hold)>> {
-        let asker = self.slots.build(asked, &row.doc.value)?;
+        let r = &row.doc.value;
+        let issue = r["asked"]["request"]["env"]["about"]["issue"]
+            .as_u64()
+            .or_else(|| r["issue"].as_u64())
+            .or_else(|| r["landing"].as_u64())
+            .filter(|n| *n > 0);
+        let repo = field(r, "repo")?.to_owned();
+        self.slots.0.send_if_modified(|held| {
+            held.clock.get_or_insert_with(|| h.clock());
+            false
+        });
+        let asker = self.slots.build(asked, r)?;
+        // Rejoin at the original number before releasing the unit. Even a
+        // concurrently polled retry now sees this build ahead of it.
+        drop(peer_turn);
+        let label = async {
+            if policy::priority(h, &repo, issue).await {
+                self.slots.0.send_modify(|held| {
+                    if let Some((_, Ask::Build(_, build, _))) = held.line.get_mut(&asked) {
+                        build.priority = true;
+                    }
+                });
+            }
+            std::future::pending::<()>().await
+        };
         let taken = async {
             tokio::select! {
                 biased;
+                () = label => unreachable!(),
                 taken = asker.taken(cancel) => taken.map(Some),
                 () = stop => Ok(None),
+                error = self.never_freed(h, &asker) => Err(error),
             }
         };
         self.wait_for(h, row, &asker, "", taken).await
@@ -648,17 +1165,50 @@ impl Worker {
         let clock = h.clock();
         let mut line = self.slots.0.subscribe();
         loop {
-            let (position, what) = asker.position(&line.borrow_and_update());
-            let stated = self
-                .state(h, row, |r| {
+            let (position, what, rule, deadline) =
+                asker.position(&line.borrow_and_update(), clock.now());
+            let aged = async {
+                if let Some(at) = deadline {
+                    clock.until(at).await;
+                } else {
+                    std::future::pending().await
+                }
+            };
+            let stated = {
+                let mut write = pin!(self.state(h, row, |r| {
                     r["queue_position"] = position.into();
-                    r["reason"] = self.wait_reason(what, r, input).into();
-                })
-                .await;
+                    let ranked = matches!(what, For::Slot | For::Tree(_));
+                    let mut reason = self.wait_reason(what, r, input);
+                    if ranked && !rule.is_empty() {
+                        reason.push_str(&format!(" (queue order: {rule})"));
+                    }
+                    r["reason"] = reason.into();
+                }));
+                // The hub may never answer the write, which must not hold up the end.
+                tokio::select! {
+                    biased;
+                    stated = &mut write => stated,
+                    got = &mut end => {
+                        // A build that goes on writes the record next: a write that still
+                        // comes after its look at the revision would end it. So give this
+                        // one a while. If it was dropped, `row` is read again.
+                        if got.is_ok() {
+                            let waits = &self.lane.cfg.waits;
+                            tokio::select! {
+                                biased;
+                                _ = &mut write => {}
+                                () = waits.pause(clock.as_ref(), |w| w.owner_retry) => {}
+                            }
+                        }
+                        return got;
+                    }
+                }
+            };
             tokio::select! {
                 biased;
                 got = &mut end => return got,
                 changed = line.changed() => changed?,
+                () = aged => self.slots.0.send_modify(|_| {}),
                 () = self.lane.cfg.waits.pause(clock.as_ref(), |w| w.owner_retry), if !stated => {}
             }
         }
@@ -680,12 +1230,12 @@ impl Worker {
 
     /// Whether no queued build starts here any more: this builder stops, or what others
     /// hold is no longer known and it is about to.
-    fn starts_none(&self) -> bool {
+    pub(super) fn starts_none(&self) -> bool {
         self.is_closing() || self.slots.is_closed()
     }
 
     /// Wait for [`Worker::starts_none`].
-    async fn none_starts(&self) {
+    pub(super) async fn none_starts(&self) {
         tokio::select! {
             () = self.closed() => {}
             () = self.slots.closed() => {}
@@ -696,6 +1246,11 @@ impl Worker {
     pub(crate) fn end_running(&self) {
         self.close();
         self.ending.cancel();
+    }
+
+    /// The last wait before the exit. `true`: a writer that may never end is left.
+    pub(crate) async fn leaves_writers(&self) -> bool {
+        self.slots.written().await
     }
 
     pub(crate) async fn ended_running(&self) {
@@ -734,8 +1289,21 @@ impl Worker {
         let _end = cancel.hook(move || wake.notify_one());
         let wake = stop.clone();
         let _closing = self.closing.hook(move || wake.notify_one());
+        // A successor can inherit a queued announcement from a stopped
+        // process. It competes afresh, including if this host is drained.
+        if d.value
+            .as_object_mut()
+            .unwrap()
+            .remove("starting_unit")
+            .is_some()
+        {
+            self.save(h, d).await?;
+        }
         let turn = turn(&d.value);
+        let mut peer_turn = None;
         let mut row = Row::of(d);
+        // Before the first look at `starts_none`: see `Worker::claimed`.
+        let _claiming = handover::Claiming::new(self);
         loop {
             ensure!(!cancel.is_cancelled(), "ended");
             if self.starts_none() {
@@ -771,6 +1339,7 @@ impl Worker {
             if row.doc.value["unit"] == "release"
                 && let Some(input) = self.replaced_input(h, &row.doc.value).await?
             {
+                drop(peer_turn.take());
                 let ended = async {
                     tokio::select! {
                         ended = self.replacement_changed(h, &input, &stop) => ended,
@@ -781,9 +1350,15 @@ impl Worker {
                 self.wait_for(h, &mut row, &asker, &input.id, ended).await?;
                 continue;
             }
-            // All the units of a landing use the same main tree. A build that waits for
-            // it takes no place on the host.
-            let taken = self.wait_for_build(h, &mut row, asked, cancel, self.none_starts());
+            // A build waiting for its unit takes no place on the host.
+            let taken = self.wait_for_build(
+                h,
+                &mut row,
+                asked,
+                cancel,
+                self.none_starts(),
+                peer_turn.take(),
+            );
             let Some((tree, slot)) = taken.await? else {
                 return Ok(None);
             };
@@ -801,8 +1376,59 @@ impl Worker {
                 continue;
             }
             self.settle(h, &mut row).await?;
-            // The hub's answers above can have taken long enough for a stop to come.
+            let fleet = h.host().is_some() && crate::lane::pooled(&row.doc.value);
+            if fleet {
+                row.doc.value["starting_unit"] = true.into();
+                self.save(h, row.doc).await?;
+            }
+            if fleet || row.doc.value["landing"].is_u64() {
+                let decision = self.unit_turn(h, row.doc).await?;
+                row.doc
+                    .value
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("starting_unit");
+                match decision {
+                    landing::UnitTurn::Superseded(by) => {
+                        let reason = format!("newer landing in build {by}");
+                        waits_no_more(&mut row.doc.value);
+                        row.doc.value["superseded_by"] = by.into();
+                        drop((tree, slot));
+                        self.conclude(h, row.doc.clone(), Some(&reason)).await?;
+                        return Ok(None);
+                    }
+                    landing::UnitTurn::Wait(id) => {
+                        // Only the local unit turn is held during a peer wait.
+                        // The physical checkout is borrowed after admission.
+                        peer_turn = tree;
+                        drop(slot);
+                        self.save(h, row.doc).await?;
+                        deadline::queued();
+                        let ended = async {
+                            let mut updates = h.doc_watch(&key(&id)).await?;
+                            loop {
+                                tokio::select! {
+                                    () = stop.notified() => return Ok(()),
+                                    () = self.slots.closed() => return Ok(()),
+                                    next = updates.next() => {
+                                        if !landing::starting_or_running(&next.context("build stream ended")??.value) {
+                                            return Ok(());
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        let asker = self.slots.ask(asked, turn, Ask::Peer(id.clone()));
+                        self.wait_for(h, &mut row, &asker, "", ended).await?;
+                        continue;
+                    }
+                    landing::UnitTurn::Start => {}
+                }
+            }
             if self.starts_none() {
+                if fleet {
+                    self.save(h, row.doc).await?;
+                }
                 return Ok(None);
             }
             // Before the record says so: the next builder tells by the file whether the
@@ -810,6 +1436,9 @@ impl Worker {
             let id = field(&row.doc.value, "id")?;
             if !self.live.take(id).context("cannot hold the build")? {
                 tracing::error!(%id, "another process of this host runs this queued build");
+                if fleet {
+                    self.save(h, row.doc).await?;
+                }
                 return Ok(None);
             }
             waits_no_more(&mut row.doc.value);

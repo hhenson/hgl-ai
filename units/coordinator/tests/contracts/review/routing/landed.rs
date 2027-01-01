@@ -9,12 +9,12 @@ use crate::{
 use hgl_ai_kit::{Level, State, hub::memory::Stored};
 use sha2::{Digest, Sha256};
 
-pub(super) const U: u64 = 73;
+pub(in crate::review::routing) const U: u64 = 73;
 const CLOSED_AT: &str = "2026-12-20T09:00:00Z";
 
 /// demo#40 of the task demo#12 has landed at HEAD, and U is open. A family of
 /// gpt wrote the change.
-pub(super) async fn setup_landed() -> (Player, UnitToml, Ctx) {
+pub(in crate::review::routing) async fn setup_landed() -> (Player, UnitToml, Ctx) {
     setup_with(14, Vec::new()).await
 }
 
@@ -124,7 +124,7 @@ fn issue_of(p: &Player, number: u64, kind: &str) -> Message {
     m
 }
 
-pub(super) fn wanted(id: &str, edit: impl FnOnce(&mut Value)) -> Message {
+pub(in crate::review::routing) fn wanted(id: &str, edit: impl FnOnce(&mut Value)) -> Message {
     let mut e = json!({
         "env":{"id":id,"kind":"req.coordinator.review","v":1,"time":"20261224T130000Z",
             "sender":"release","until":"20261224T130100Z",
@@ -1262,5 +1262,89 @@ async fn an_unsent_retry_is_planned_again_when_its_reviewer_is_lost_under_the_sa
             }
             assert!(answering.findings().is_empty(), "{at}");
         }
+    }
+}
+
+/// Nothing else waits, and no event tells of the reviewer that left. The retry is the
+/// task's review order, so the room that a parked task leaves is offered to it (#7194).
+#[tokio::test]
+async fn a_retry_that_waits_for_room_goes_out_when_another_task_is_parked() {
+    let (p, unit, ctx) = setup_landed().await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["accounts"]["codex-b"]["workers"] = json!(1);
+    })
+    .await;
+    let answering = p.answer_requests(&unit).await;
+    accepted(&ctx, "rel-1").await;
+    bridge_wrote(&p, &binds(&p)[0]).await;
+    let first = asks(&p).remove(0);
+    let crash = turn_of(&p, "failed", "crash-1", &first);
+    p.hub.cut("evt.coordinator.decision", 0);
+    let cut = service().handle(&ctx, &crash).await;
+    assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+    let other = "doc.bridge.seat.worker.review.other.88";
+    let doc = json!({"seat":{"kind":"worker","role":"review","repo":"other","issue":88},
+        "repo":"other","issue":88,
+        "bindings":[{"number":1,"host":"host-b","account":"codex-b","model":NEON}]});
+    let bridge = p.connect("bridge.host-b");
+    bridge.doc_create(other, doc).await.unwrap();
+    play(&ctx, &crash).await;
+    let parked = decisions(&p, "park");
+    assert!(parked.iter().any(|m| m.body["for"] == "room"));
+    assert_eq!(asks(&p).len(), 1);
+
+    revise(&p, "bridge.host-b", other, |d| d["cleared"] = json!(true)).await;
+    implementor(&p, 11).await;
+    let over = turn(&p, "ended", "over-11", |m| {
+        m.env.about.as_mut().unwrap().issue = Some(11);
+        m.body["seat"]["issue"] = json!(11);
+        m.body["task"]["issue"] = json!(11);
+    });
+    play(&ctx, &over).await;
+    assert_eq!(asks(&p).len(), 2);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn landed_pick_uses_one_policy_even_when_the_rules_move() {
+    for review in [false, true] {
+        let (p, unit, ctx) = setup_with(19, Vec::new()).await;
+        let answering = p.answer_requests(&unit).await;
+        let rules = p.connect("rules");
+        let key = "doc.rules.rules";
+        let mut before = rules.doc_get(key).await.unwrap().unwrap();
+        let old = before.revision.0;
+        let racing = altered::during(
+            &ctx,
+            |name, revision| name == "doc.rules.rules" && revision.is_number(),
+            Box::pin(async move {
+                if review {
+                    before.value["review"]["rule"][0]["path"][0]["stage"][0]["reviewer"] =
+                        json!("carbon");
+                } else {
+                    before.value["tester"]["slots"]["host-a"] = json!(7);
+                    before.value["stall_limits"]["not_run_wait"] = json!("1m");
+                    before.value["stall_limits"]["not_run_tries"] = json!(5);
+                }
+                rules
+                    .doc_update(key, before.value, before.revision)
+                    .await
+                    .unwrap();
+            }),
+        );
+        accepted(&racing, "rel-1").await;
+        let new = ctx.hub.doc_get(key).await.unwrap().unwrap().revision.0;
+        assert_ne!(new, old);
+        let steps = decisions(&p, "review");
+        assert_eq!(steps.len(), 1);
+        let (revision, model) = if review { (new, CARBON) } else { (old, NEON) };
+        assert_eq!(steps[0].body["binding"]["model"], model);
+        assert!(
+            steps[0].body["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("rules r{revision}:"))
+        );
+        assert!(answering.findings().is_empty());
     }
 }

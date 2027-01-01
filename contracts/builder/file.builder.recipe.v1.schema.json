@@ -23,7 +23,11 @@
       "type": "array",
       "items": {"type": "string"}
     },
-    "step": {"type": "array", "items": {"$ref": "step.v1.schema.json"}},
+    "step": {
+      "description": "Each step may declare its compile-ahead role with `compile` as defined by `step.v1`. Compile ahead reads the key only from the activated recipe and uses the existing command classification for steps that omit it.",
+      "type": "array",
+      "items": {"$ref": "step.v1.schema.json"}
+    },
     "source": {
       "type": "array",
       "items": {

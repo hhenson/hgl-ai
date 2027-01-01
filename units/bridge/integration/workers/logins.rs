@@ -617,6 +617,71 @@ async fn real_admission_keeps_the_admitted_account_across_mid_turn_changes_and_r
     w.check();
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_rules_update_reads_a_newly_registered_login_of_another_runtime() {
+    let mut h = H::new(json!([])).await;
+    h.opts.logins.remove("login");
+    let agy = h.opts.logins.get_mut("other").unwrap();
+    agy.runtime = "agy".into();
+    agy.login_dir = false;
+    let played = h.opts.played.take().unwrap();
+    h.opts.played = Some(std::sync::Arc::new(move |host, login, words| {
+        let (exit, mut result) = played(host, login, words);
+        if words[0] == "describe" {
+            result["login_dir"] = if login.login_dir {
+                json!({"available":true,"how":"env","name":"CODEX_HOME"})
+            } else {
+                json!({"available":false})
+            };
+        }
+        (exit, result)
+    }));
+    let mut initial = rules(json!([]));
+    initial["seat"] = json!([]);
+    initial["accounts"] = json!({"other":{"host":PLAYED_HOST,"user":own(),"runtime":"agy"}});
+    h.change(initial.clone()).await;
+
+    let running = h.start().await;
+    h.p.hub
+        .until(|hub| {
+            messages(hub, "evt.bridge.account")
+                .iter()
+                .any(|m| {
+                    m.body["login"] == "other"
+                        && m.body["runtime"] == "agy"
+                        && m.body["signed_in"] == true
+                        && m.body["adaptor"]["login_dir"]["available"] == false
+                })
+        })
+        .await;
+
+    let dir = h.opts.data_dir.join("logins");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("login.toml"),
+        format!(
+            "[login]\nruntime = 'codex'\nuser = '{}'\nlogin_dir = true\n",
+            own()
+        ),
+    )
+    .unwrap();
+    initial["accounts"]["login"] = json!({"host":PLAYED_HOST,"user":own(),"runtime":"codex"});
+    h.change(initial).await;
+
+    // No clock advance to the next bridge beat.
+    h.p.hub
+        .until(|hub| {
+            messages(hub, "evt.bridge.account").iter().any(|m| {
+                m.body["login"] == "login"
+                    && m.body["runtime"] == "codex"
+                    && m.body["signed_in"] == true
+                    && m.body["adaptor"]["login_dir"]["available"] == true
+            })
+        })
+        .await;
+    running.stop().await.unwrap();
+}
+
 /// Adding, renewing and removing logins via `<data_dir>/logins/<account>.toml`
 /// never touches `host.toml`: a running turn goes on and ends with its receipt,
 /// while the bridge picks up the new login, immediately re-reads the renewed

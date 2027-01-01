@@ -6,6 +6,14 @@ The CLI comes from `crates/hgl-ai`, size formatting from `crates/output`, and
 macOS profile assembly from `crates/seatbelt` and `crates/seats/src/seatbelt.rs`.
 The builder keeps the remote helper, fetch and cache layout. There is no hub client.
 
+Cap has no rules record to follow, so the `cap` fields in `doc.rules.v2` have
+no effect on this command (#7615). The administrator's `[cap]` host settings
+and the built-in defaults still govern [Linux admission](ADMISSION.md),
+[author CPU weight and refresh](PROCESSORS.md), Linux socket calls and macOS
+process census. The command's internal sampling, cleanup and bounded-read
+limits are compiled in. Cap operates under the calling login's existing OS
+privileges and sandbox constraints.
+
 ```
 hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit]
     [--soft SIZE] [--soft-time DUR] [--profile NAME] [--writable DIR]...
@@ -48,11 +56,18 @@ when no check fails and `1` otherwise.
 A run ends with one JSON result including the command status, limit flags
 and measured peak when available. A launch or usage error ends with an error
 line instead. The child inherits stdin, stdout and stderr.
+Soft warnings are queued in order. A slow stderr reader can delay the result
+after cleanup. While the command runs, limits and signal forwarding continue
+even if stderr blocks or a write fails.
 
 On Linux a cap may wait until the host has room for it. Where the host refuses it, it ends
 with status 125 and an error line, and nothing ran: [When a cap starts](ADMISSION.md).
 A 125 without a result is v2's alone; a reader of v1 takes it as a failure. Cap provides
 v1 beside v2 until its last reader, installed or kept, has gone (hgl-ai#5003).
+
+All runs of author turns together have one share of the processors, below the builder's.
+`author_cpu_weight` in `[cap]` of the host file sets it, also for runs that have started:
+[How author runs share the processors](PROCESSORS.md).
 
 `--slice-record PATH` (Linux, hgl-ai#6111) tells the caller the control group of the run
 before the command starts. Cap makes the slice, writes `PATH` and only then starts the
@@ -140,6 +155,18 @@ directory is a checkout, and no writable grant may overlap it. A writable
 directory is writable wherever it stands. Neither flag accepts a link.
 Directories are compared by identity, not by name. Linux grants the ones it
 compared, even if a parent is replaced meanwhile.
+
+`unit_places` in `[cap]` of the host file is the absolute path, with no link in it, of the
+directory with the units' protected places, where root and deploy's helper alone write
+(hgl-ai#7333). On
+Linux a run of every profile but `fetch` and `source` can then read and start what is in
+`PLACES/UNIT/bin`. It gets nothing else there, neither `stage` nor `private` nor a list of
+the units. Cap reads the setting and the places at each start. It leaves out names that
+begin with a dot, links, and a directory that is not root's or the account's own or that
+group or others can write. Without the setting, or where the places cannot be listed, the
+run starts without these grants. So does a cap with a profile inside a sandboxed run:
+such a run starts no program from a place. A bad value fails `cap health`. macOS does not
+use the setting yet.
 
 `source` is for the listing and extraction of a recipe source (hgl-ai#3097). The
 caller names the run directory with `--writable`. The run writes there and in its
@@ -257,6 +284,9 @@ outbound TCP to SSH and the default egress proxy port (3128). The Seatbelt
 fetch profile also denies `.git`, after every grant, and uses a private writable cache.
 Seatbelt profiles cannot nest. When already confined, cap refuses a new
 profile or writable grant before starting the command.
+Every profile denies the keychains and the start of `/usr/bin/security`. Under seat-claude's
+profile, `security add-generic-password` opened a dialog on the screen and waited, for an
+account without a login keychain (hgl-ai#6561). It was not reproduced under cap's profiles.
 
 On macOS cap adds the single-user rules (`profiles/single-user.sb`, for a seat also
 `single-user-seat.sb`) to every profile when `single-user` in its `HOME` is a directory,
@@ -266,6 +296,19 @@ that is a link or a file is an error, and the command does not start. The rules 
 `/bin/launchctl`, the account's preferences and all process information. A seat then
 connects on loopback to one port only: that of `HGL_AI_NOTE_ENDPOINT`, its turn's bridge,
 or 443 without it. An endpoint that is not a loopback address is an error.
+
+No profile grants the account's own Darwin temporary directory. A compiler run in one
+step from source to program keeps its intermediate objects in `TMPDIR`, if it is the real
+one of Xcode or the Command Line Tools. `/usr/bin/cc` and Apple's other starters of that
+kind set `TMPDIR` back to the account's directory, so there such a run is refused
+(hgl-ai#6440). The builder and the tester put the real tools before `/usr/bin` on `PATH`.
+For the seat profiles, `implementor` and the like, cap does so itself and sets
+`SDKROOT` unless the caller has (hgl-ai#7300). It takes the directory of `DEVELOPER_DIR`,
+else the one that `xcode-select` chose, else Apple's default. It grants nothing for it: with
+its links resolved the directory must be in `/Applications/Xcode.app` or in the system's
+`Library/Developer`, which every profile lets a run read. Without such a one, as with an
+Xcode of another name, the run starts unchanged. A command that names `/usr/bin/cc`, or a
+login shell that puts `/usr/bin` first, still gets Apple's starter.
 
 Cap counts and limits such a run as any other, since it is itself outside the rules. A
 plain cap inside the run cannot read its processes. Its result, time limit and stop work as
@@ -287,6 +330,10 @@ A process list that fails is an error, never an empty list, and sends no signal 
 own. While a session drains it is read again for up to 2 s. If the last list fails, so
 that it cannot show the processes gone, the wait for the command is an error. So it is
 when a process of the session is still there 2 s after KILL.
+On Linux with rlimit, while the leader remains alive, cap keeps sending KILL and
+holds its share. Every KILL grace period (2 s) it reports the PID, time
+since KILL and last inspection error on stderr. A full warning queue
+can skip these progress reports.
 
 Run `sh ci/v3-gate.sh cap` from the repository root. The integration tier
 checks actual stderr against the schema, releases a blocked child after its

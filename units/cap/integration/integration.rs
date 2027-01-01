@@ -48,6 +48,13 @@ fn in_step(cmd: Command) -> Command {
     cmd
 }
 
+fn soft_warning(line: &str) -> Value {
+    let warning: Value = serde_json::from_str(line)
+        .unwrap_or_else(|error| panic!("expected a soft warning, got {line:?}: {error}"));
+    assert_eq!(warning["cap"], "soft", "{line}");
+    warning
+}
+
 /// Build a record from what the executable actually wrote. A result is
 /// always last, and may never be followed by another result or error.
 fn check(args: &[&str], out: &Output) -> Value {
@@ -61,9 +68,10 @@ fn check(args: &[&str], out: &Output) -> Value {
         if line.starts_with("hgl-ai cap: ") {
             continue;
         }
-        let soft: Value = serde_json::from_str(line).unwrap_or_else(|_| panic!("{stderr}"));
-        assert_eq!(soft["cap"], "soft");
-        record["lines"].as_array_mut().unwrap().push(soft);
+        record["lines"]
+            .as_array_mut()
+            .unwrap()
+            .push(soft_warning(line));
     }
     if last.starts_with("hgl-ai cap: ") {
         record["error"] = json!(last);
@@ -196,7 +204,42 @@ fn command_exits_and_errors_are_distinct() {
 #[test]
 fn both_soft_warnings_arrive_before_the_command_is_released() {
     let args = ["1G", "--soft-time", "0s", "--soft", "1B", "--", "cat"];
-    let mut child = cap(&args)
+    check_soft_warnings(&args, None);
+}
+
+#[test]
+fn soft_time_warning_reports_the_monotonic_launch_deadline() {
+    let args = [
+        "1G",
+        "--time",
+        "1h",
+        "--soft-time",
+        "0s",
+        "--soft",
+        "1B",
+        "--",
+        "cat",
+    ];
+    check_soft_warnings(&args, Some(3_600_000));
+}
+
+fn monotonic_ms() -> u64 {
+    #[cfg(target_os = "linux")]
+    let clock = libc::CLOCK_MONOTONIC;
+    #[cfg(target_os = "macos")]
+    let clock = libc::CLOCK_UPTIME_RAW;
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: now is writable and the host supports this clock.
+    assert_eq!(unsafe { libc::clock_gettime(clock, &mut now) }, 0);
+    now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000
+}
+
+fn check_soft_warnings(args: &[&str], hard_limit_ms: Option<u64>) {
+    let before_launch = hard_limit_ms.map(|_| monotonic_ms());
+    let mut child = cap(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -204,21 +247,41 @@ fn both_soft_warnings_arrive_before_the_command_is_released() {
         .unwrap();
     let mut stderr = BufReader::new(child.stderr.take().unwrap());
     let mut lines = String::new();
-    for _ in 0..2 {
+    let mut warnings = 0;
+    while warnings < 2 {
+        let start = lines.len();
         assert_ne!(stderr.read_line(&mut lines).unwrap(), 0, "{lines}");
-        let line: Value = serde_json::from_str(lines.lines().last().unwrap()).unwrap();
-        assert_eq!(line["cap"], "soft");
+        let line = lines[start..].trim_end_matches(['\r', '\n']);
+        if cfg!(target_os = "linux")
+            && (line.starts_with("hgl-ai cap: waiting for memory for ")
+                || line.starts_with("hgl-ai cap: the host has room; waited ")
+                    && line.ends_with(", which --time does not count"))
+        {
+            continue;
+        }
+        soft_warning(line);
+        warnings += 1;
     }
+    let after_warning = hard_limit_ms.map(|_| monotonic_ms());
     child.stdin.take().unwrap().write_all(b"continued").unwrap();
     let mut out = child.wait_with_output().unwrap();
     assert_eq!(out.stdout, b"continued");
     assert_ne!(stderr.read_line(&mut lines).unwrap(), 0);
     assert_eq!(stderr.read_line(&mut lines).unwrap(), 0);
     out.stderr = lines.into_bytes();
-    let record = check(&args, &out);
+    let record = check(args, &out);
     assert_eq!(record["exit"], 0);
     assert_eq!(record["lines"][0]["soft"], "0s");
     assert_eq!(record["lines"][1]["soft"], "1B");
+    let time = &record["lines"][0];
+    assert!(record["lines"][1].get("hard_at_ms").is_none(), "{record}");
+    if let Some(limit) = hard_limit_ms {
+        let deadline = time["hard_at_ms"].as_u64().expect("hard deadline in ms");
+        let bounds = before_launch.unwrap() + limit..=after_warning.unwrap() + limit;
+        assert!(bounds.contains(&deadline), "{record}, expected {bounds:?}");
+    } else {
+        assert!(time.get("hard_at_ms").is_none(), "{record}");
+    }
     assert!(record["result"]["peak_bytes"].as_u64().unwrap() > 0);
 }
 
@@ -1015,6 +1078,64 @@ fn single_user_home(root: &std::path::Path) -> PathBuf {
     home
 }
 
+/// Run `script` under each profile, with `work` writable and as its directory. It gets
+/// `work` as `$WORK` and `params` as its parameters, and has to reach its end.
+///
+/// The script runs under `-e`. There the shell of macOS gives 1 for a start that is refused,
+/// as for a program that ran and failed. Without `-e` it gives 126, so a script starts what
+/// has to be refused in a `/bin/sh -c` of its own.
+#[cfg(target_os = "macos")]
+fn in_every_profile(
+    home: &std::path::Path,
+    work: &std::path::Path,
+    script: &str,
+    params: &[&std::path::Path],
+) {
+    let profiles = [
+        "seat",
+        "implementor",
+        "reviewer",
+        "build",
+        "test",
+        "fetch",
+        "source",
+    ];
+    in_profiles(&profiles, home, work, &[], script, params, &[]);
+}
+
+/// As [`in_every_profile`], under `profiles` alone, with the directories `readable` and with
+/// `env` set for cap.
+#[cfg(target_os = "macos")]
+fn in_profiles(
+    profiles: &[&str],
+    home: &std::path::Path,
+    work: &std::path::Path,
+    readable: &[&std::path::Path],
+    script: &str,
+    params: &[&std::path::Path],
+    env: &[(&str, &str)],
+) {
+    let script = format!("WORK=$1; shift\n{script}\necho ok > \"$WORK/out\"");
+    let work_arg = work.to_str().unwrap();
+    for profile in profiles {
+        let mut args = vec!["1G", "--profile", profile, "--writable", work_arg];
+        for dir in readable {
+            args.extend(["--readable", dir.to_str().unwrap()]);
+        }
+        args.extend(["--", "/bin/sh", "-ceu", &script, "sh", work_arg]);
+        args.extend(params.iter().map(|p| p.to_str().unwrap()));
+        let out = cap(&args)
+            .env("HOME", home)
+            .envs(env.iter().copied())
+            .current_dir(work)
+            .output()
+            .unwrap();
+        if checked_sandbox_run(&args, &out) {
+            std::fs::remove_file(work.join("out")).unwrap();
+        }
+    }
+}
+
 // What the single-user install asks of cap before it starts a service (hgl-ai#5423).
 #[cfg(target_os = "macos")]
 #[test]
@@ -1028,46 +1149,148 @@ fn a_single_user_stack_hides_its_credential_the_person_and_launchctl() {
     if (cat "$file") >/dev/null 2>&1; then exit 11; fi
 done
 code=0
-/bin/launchctl version >/dev/null 2>&1 || code=$?
+/bin/sh -c '/bin/launchctl version >/dev/null 2>&1 || exit $?' || code=$?
+test "$code" = 126 || exit 12"#;
+    let hidden = [
+        home.join("single-user/credential"),
+        root.join("person/file"),
+    ];
+    in_every_profile(&home, &work, script, &[&hidden[0], &hidden[1]]);
+}
+
+/// The probe's own observation, in a run of [`no_profile_starts_the_keychain_tool`].
+#[cfg(target_os = "macos")]
+#[test]
+fn keychain_probe_helper() {
+    if std::env::var_os("CAP_KEYCHAIN_HELPER").is_some() {
+        // Every Mac has this one.
+        let keychain: PathBuf = ["/Library", "Keychains", "System.keychain"]
+            .iter()
+            .collect();
+        assert!(hgl_ai_cap::seatbelt::probe::denies_keychain(&keychain).unwrap());
+    }
+}
+
+// The tool could open a dialog and wait (hgl-ai#6561). `help` opens none, so a missing rule
+// fails here without one. A shell gives 126 for a start that is refused, and 127 for a
+// program that is not there. Then the probe asks the kernel and starts it itself.
+#[cfg(target_os = "macos")]
+#[test]
+fn no_profile_starts_the_keychain_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let single = single_user_home(&root);
+    let (multi, work) = (root.join("multi"), root.join("work"));
+    for dir in [&multi, &work] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    // In `work` each profile can run it.
+    std::fs::copy(std::env::current_exe().unwrap(), work.join("probe")).unwrap();
+    let script = r#"test -f /usr/bin/security || exit 11
+code=0
+/bin/sh -c '/usr/bin/security help >/dev/null 2>&1 || exit $?' || code=$?
 test "$code" = 126 || exit 12
-echo ok > "$WORK/out""#;
-    let script = format!("WORK=$1; shift; {script}");
-    for profile in [
-        "seat",
-        "implementor",
-        "reviewer",
-        "build",
-        "test",
-        "fetch",
-        "source",
-    ] {
-        let (credential, person) = (
-            home.join("single-user/credential"),
-            root.join("person/file"),
-        );
-        let args = [
-            "1G",
-            "--profile",
-            profile,
-            "--writable",
-            work.to_str().unwrap(),
-            "--",
-            "/bin/sh",
-            "-ceu",
-            &script,
-            "sh",
-            work.to_str().unwrap(),
-            credential.to_str().unwrap(),
-            person.to_str().unwrap(),
-        ];
-        let out = cap(&args)
-            .env("HOME", &home)
-            .current_dir(&work)
-            .output()
-            .unwrap();
-        if checked_sandbox_run(&args, &out) {
-            std::fs::remove_file(work.join("out")).unwrap();
-        }
+seen=$(CAP_KEYCHAIN_HELPER=1 "$WORK/probe" --exact keychain_probe_helper 2>&1) || {
+    echo "$seen" >&2
+    exit 13
+}
+case $seen in *"1 passed"*) ;; *) exit 14 ;; esac"#;
+    for home in [&multi, &single] {
+        in_every_profile(home, &work, script, &[]);
+    }
+}
+
+// Apple's compiler makes an object between source and program. It belongs in the run's
+// `TMPDIR`, never in the account's Darwin temporary directory (hgl-ai#6440). Under an outer
+// profile, as in a Mac builder step, this checks nothing: it needs an unconfined Mac.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_real_clang_keeps_its_temporary_objects_in_the_runs_directory() {
+    if hgl_ai_cap::seatbelt::probe::is_confined().unwrap() {
+        return;
+    }
+    let ask = |program: &str, args: &[&str]| {
+        let out = Command::new(program).args(args).output().unwrap();
+        assert!(out.status.success(), "{program} {args:?}: {out:?}");
+        let path = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
+        path.canonicalize().unwrap()
+    };
+    let developer = ask("/usr/bin/xcode-select", &["-p"]);
+    let clang = ask("/usr/bin/xcrun", &["--find", "clang"]);
+    let sdk = ask("/usr/bin/xcrun", &["--sdk", "macosx", "--show-sdk-path"]);
+    let account = ask("/usr/bin/getconf", &["DARWIN_USER_TEMP_DIR"]);
+    // A name of the form that clang gives. Outside a profile the account can make it.
+    let object = tempfile::Builder::new()
+        .prefix("unit-")
+        .suffix(".o")
+        .tempfile_in(&account)
+        .unwrap()
+        .into_temp_path();
+    let object_path = object.to_path_buf();
+    object.close().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let single = single_user_home(&root);
+    let (multi, work) = (root.join("multi"), root.join("work"));
+    for dir in [&multi, &work, &work.join("tmp")] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    std::fs::write(work.join("unit.c"), "int main(void) { return 0; }\n").unwrap();
+    // First cap's own directory, then one that a step sets, as the builder does.
+    let script = r#"if (: > "$3") 2>/dev/null; then rm -f "$3"; exit 11; fi
+for tmp in "$TMPDIR" "$PWD/tmp"; do
+    TMPDIR=$tmp "$1" -isysroot "$2" -v unit.c -o program 2>log || { cat log >&2; exit 12; }
+    grep -qF -- "-o $tmp/unit-" log || { cat log >&2; exit 13; }
+    ./program || exit 14
+    for left in "$tmp"/unit-*; do test ! -e "$left" || exit 15; done
+    rm program
+done"#;
+    for home in [&multi, &single] {
+        let profiles = ["build", "test", "implementor"];
+        let params = [&*clang, &*sdk, &*object_path];
+        in_profiles(&profiles, home, &work, &[&developer], script, &params, &[]);
+        assert!(!object_path.exists());
+    }
+}
+
+// A dependency's build script starts `cc` by its name. Preprocessed assembly, as in `psm`,
+// needs a file between the two steps, and `/usr/bin/cc` would put that into the account's
+// Darwin temporary directory (hgl-ai#7300). It needs an unconfined Mac.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_seat_compiles_c_and_assembly_with_the_cc_on_its_path() {
+    if hgl_ai_cap::seatbelt::probe::is_confined().unwrap() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let single = single_user_home(&root);
+    let (multi, work) = (root.join("multi"), root.join("work"));
+    for dir in [&multi, &work] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let main = "#include <stdio.h>\nint nothing(void);\nint main(void) { nothing(); return 0; }\n";
+    std::fs::write(work.join("main.c"), main).unwrap();
+    let assembly = "#define NAME _nothing\n.globl NAME\nNAME:\n    ret\n";
+    std::fs::write(work.join("nothing.s"), assembly).unwrap();
+    let script = r#"test "$(command -v cc)" != /usr/bin/cc || exit 11
+test -d "$SDKROOT" || exit 12
+cc -c main.c -o main.o 2>log || { cat log >&2; exit 13; }
+cc -xassembler-with-cpp -c nothing.s -o nothing.o 2>log || { cat log >&2; exit 14; }
+cc main.o nothing.o -o program 2>log || { cat log >&2; exit 15; }
+./program || exit 16
+rm main.o nothing.o program"#;
+    // The step that runs this test may have the real tools already. cap alone gives them
+    // here: it takes an empty variable for one that is not set.
+    let env = [
+        ("PATH", "/usr/bin:/bin"),
+        ("SDKROOT", ""),
+        ("DEVELOPER_DIR", ""),
+    ];
+    for home in [&multi, &single] {
+        let profiles = ["seat", "implementor"];
+        in_profiles(&profiles, home, &work, &[], script, &[], &env);
     }
 }
 
@@ -1250,6 +1473,93 @@ if (echo x >> "$1/toolchain/bin/tool") 2>/dev/null; then exit 13; fi"#;
         ];
         let out = cap(&args).env("HOME", home).output().unwrap();
         checked_sandbox_run(&args, &out);
+    }
+}
+
+// The login's launcher stands in the home and starts the program in the unit's place.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_starts_a_program_from_its_protected_place_and_reads_nothing_beside_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let places = root.join("units");
+    let home = root.join("home");
+    let put = |path: &Path, text: &str, mode| {
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for unit in ["tree", ".new-roles"] {
+        for name in ["bin", "stage", "private"] {
+            std::fs::create_dir_all(places.join(unit).join(name)).unwrap();
+        }
+        let program = places.join(unit).join("bin/tree");
+        put(&program, "#!/bin/sh\necho \"ran $1\"\n", 0o755);
+        for name in ["stage/tree", "private/tree", "profile"] {
+            put(&places.join(unit).join(name), "#!/bin/sh\n", 0o755);
+        }
+    }
+    for path in ["", "tree", "tree/bin", ".new-roles", ".new-roles/bin"] {
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(places.join(path), mode).unwrap();
+    }
+    std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+    let launcher = home.join(".local/bin/tree");
+    let start = format!(
+        "#!/bin/sh\nexec '{}' \"$@\"\n",
+        places.join("tree/bin/tree").display()
+    );
+    put(&launcher, &start, 0o755);
+    let named = root.join("host.toml");
+    let text = format!("[cap]\nunit_places = '{}'\n", places.display());
+    std::fs::write(&named, text).unwrap();
+    let unnamed = root.join("other.toml");
+    std::fs::write(&unnamed, "[cap]\n").unwrap();
+
+    let runs = r#"test "$("$1" now)" = "ran now" || exit 11
+if (echo x >> "$2/tree/bin/tree") 2>/dev/null; then exit 12; fi
+if (echo x > "$2/tree/bin/new") 2>/dev/null; then exit 13; fi"#;
+    // Named directly: fetch and source cannot read the launcher either.
+    let refused = r#"if "$2/tree/bin/tree" now >/dev/null 2>&1; then exit 14; fi
+if cat "$2/tree/bin/tree" >/dev/null 2>&1; then exit 18; fi
+if ls "$2/tree/bin" >/dev/null 2>&1; then exit 19; fi"#;
+    let hidden = r#"
+for path in tree/stage/tree tree/private/tree tree/profile .new-roles/bin/tree; do
+    if cat "$2/$path" >/dev/null 2>&1; then exit 15; fi
+done
+for path in . tree tree/stage tree/private; do
+    if ls "$2/$path" >/dev/null 2>&1; then exit 16; fi
+done
+if "$2/tree/stage/tree" >/dev/null 2>&1; then exit 17; fi"#;
+    for (profile, host, first) in [
+        ("seat", &named, runs),
+        ("implementor", &named, runs),
+        ("build", &named, runs),
+        ("test", &named, runs),
+        ("fetch", &named, refused),
+        ("source", &named, refused),
+        ("seat", &unnamed, refused),
+        ("build", &unnamed, refused),
+    ] {
+        let script = format!("{first}{hidden}");
+        let args = [
+            "1G",
+            "--profile",
+            profile,
+            "--",
+            "sh",
+            "-c",
+            &script,
+            "sh",
+            launcher.to_str().unwrap(),
+            places.to_str().unwrap(),
+        ];
+        let out = cap(&args)
+            .env("HOME", &home)
+            .env("HGL_AI_HOST_FILE", host)
+            .output()
+            .unwrap();
+        assert!(checked_sandbox_run(&args, &out), "{profile}: {out:?}");
     }
 }
 
@@ -2008,7 +2318,7 @@ fn codex_reads_only_the_login_linked_from_the_selected_session() {
 set -e
 cat task/source
 echo ok > login/sessions/mine/state
-if [ "$PROFILE" = reviewer ]; then
+if [ "$PROFILE" != implementor ]; then
     if (echo forbidden > task/source) 2>/dev/null; then exit 11; fi
     if (echo forbidden > task/out) 2>/dev/null; then exit 12; fi
 else
@@ -2039,6 +2349,8 @@ done
             ("implementor", &["--writable", "task"][..]),
             ("reviewer", &[]),
             ("reviewer", &["--writable", "test"]),
+            ("seat", &[]),
+            ("seat", &["--writable", "test"]),
         ] {
             let args = [
                 &["1G", "--profile", profile],
@@ -3683,6 +3995,81 @@ fn a_command_reads_the_record_of_its_own_slice() {
     }
 }
 
+/// All author runs are below one slice, which each start gives the weight that the host file
+/// has then. A command of the builder or the tester is not. The stand-in keeps the weight
+/// from the slice itself, which other runs of this host may be in.
+#[test]
+#[cfg(target_os = "linux")]
+fn author_runs_are_in_one_slice_with_the_weight_of_the_host_file() {
+    use hgl_ai_cap::container::NONCE_ENV;
+    if !records() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let given = temp.path().join("given");
+    let script = r#"case " $* " in *" set-property "*author*) echo "$*" >>"$GIVEN"; exit 0;; esac
+next "$@""#;
+    let (_systemctl, path) = in_place_of("systemctl", script);
+    let run = |weight: &str, nonce: Option<&str>| {
+        let line = format!("author_cpu_weight = {weight}");
+        let args = ["512M", "--", "cat", "/proc/self/cgroup"];
+        let mut cmd = outermost(cap(&args));
+        cmd.env("PATH", &path)
+            .env("GIVEN", &given)
+            .env("HGL_AI_HOST_FILE", host_file(temp.path(), "host", &line))
+            .env_remove(NONCE_ENV);
+        if let Some(nonce) = nonce {
+            cmd.env(NONCE_ENV, nonce);
+        }
+        let out = cmd.output().unwrap();
+        let run = check(&args, &out);
+        assert_eq!(run["result"]["method"], "scope", "{run}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        text.contains("/app-hgl_ai_author.slice/app-hgl_ai_author-hgl_ai_cap_")
+    };
+    assert!(run("40", None) && run("60", None));
+    // A refused setting leaves the weight of the slice alone.
+    assert!(run("0", None));
+    assert!(!run("80", Some("0123456789abcdef0123456789abcdef")));
+    let set = "--user set-property --runtime app-hgl_ai_author.slice";
+    let given = std::fs::read_to_string(&given).unwrap();
+    let expected = format!("{set} CPUWeight=40\n{set} CPUWeight=60\n");
+    assert_eq!(given, expected);
+}
+
+/// macOS has no slices: an author run gets a nice value, and the commands of the builder and
+/// the tester keep theirs.
+#[test]
+#[cfg(target_os = "macos")]
+fn an_author_run_has_a_nice_value_on_macos() {
+    use hgl_ai_cap::{POOLED_ENV, SLICE_ENV, container::NONCE_ENV};
+    let script = "ps -o nice= -p $$";
+    let nice = |out: &Output| {
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.trim().parse::<i32>().ok()
+    };
+    let own = Command::new("sh").args(["-c", script]).output().unwrap();
+    let Some(own) = nice(&own) else {
+        eprintln!("skipped: ps cannot read a process here");
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("host.toml");
+    std::fs::write(&file, "[cap]\nauthor_cpu_weight = 25\n").unwrap();
+    for (nonce, expected) in [(None, own.max(6)), (Some("1"), own)] {
+        let mut cmd = cap(&["512M", "--", "sh", "-c", script]);
+        cmd.env("HGL_AI_HOST_FILE", &file)
+            .env_remove(POOLED_ENV)
+            .env_remove(SLICE_ENV)
+            .env_remove(NONCE_ENV);
+        if let Some(nonce) = nonce {
+            cmd.env(NONCE_ENV, nonce);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(nice(&out), Some(expected), "{}", err(&out));
+    }
+}
+
 /// Each way to fail before the command starts ends cap, which says which one it was.
 #[test]
 #[cfg(target_os = "linux")]
@@ -4030,7 +4417,8 @@ fn cap_health_cli_matches_health_v1_contract() {
          slice_wait = \"2s\"\n\
          socket_calls = 64\n\
          census_limit = \"45s\"\n\
-         census_retries = 4\n",
+         census_retries = 4\n\
+         author_cpu_weight = 40\n",
     )
     .unwrap();
     std::fs::write(&invalid_file, "[cap]\ntotal_gib = 0\n").unwrap();
@@ -4073,6 +4461,7 @@ fn cap_health_cli_matches_health_v1_contract() {
         "socket_calls=64",
         "census_limit=45s",
         "census_retries=4",
+        "author_cpu_weight=40",
     ] {
         assert!(detail.contains(expected), "{expected}: {detail}");
     }

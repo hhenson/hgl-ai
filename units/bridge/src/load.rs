@@ -4,7 +4,7 @@
 //! seat, and a bridge whose seats are held or drained still reports. The
 //! document keeps the short history too, which goes on from it after a restart.
 use super::*;
-use kit::{Check, clock::parse_stamp};
+use kit::{Check, clock::parse_stamp, hub::nats::MAX_MESSAGE_BYTES};
 use serde_json::Map;
 use std::path::Path;
 use store::{Monitor, Port};
@@ -15,9 +15,6 @@ mod store;
 mod system;
 mod volumes;
 pub(super) use system::free;
-
-/// The most rows that the contract takes.
-pub(super) const MOST_ROWS: u32 = 288;
 
 /// The figures that a row of the history has: the means of `now`'s.
 const MEANS: [&str; 6] = [
@@ -232,8 +229,24 @@ impl History {
         let oldest = at - chrono::Duration::seconds(tuning.load_history_s.into());
         self.rows
             .retain(|row| row_at(row).is_some_and(|t| t > oldest && t <= at));
-        let over = self.rows.len().saturating_sub(MOST_ROWS as usize);
+        let most = tuning.load_history_rows as usize;
+        let over = self.rows.len().saturating_sub(most);
         self.rows.drain(..over);
+    }
+
+    /// Keep the newest rows that fit in `room` bytes of the document, with their commas.
+    fn fit(&mut self, mut room: usize) -> Result<()> {
+        let mut first = self.rows.len();
+        for row in self.rows.iter().rev() {
+            let bytes = serde_json::to_vec(row)?.len();
+            if bytes > room {
+                break;
+            }
+            room = room.saturating_sub(bytes + 1);
+            first -= 1;
+        }
+        self.rows.drain(..first);
+        Ok(())
     }
 
     fn close(&mut self) {
@@ -460,11 +473,15 @@ impl Keeper {
             Some(Err(error)) => wrong.push(format!("not taken: {error:#}")),
             None => {}
         }
-        match self.file.as_deref().map(volumes::read) {
+        let most = tuning.load_volumes;
+        let named = self.file.as_deref().map(|file| volumes::read(file, most));
+        match named {
             Some(Ok(named)) => self.named = named,
             Some(Err(error)) => wrong.push(format!("not taken: {error:#}")),
             None => {}
         }
+        // The last good list can be from before the setting was lowered.
+        self.named.truncate(most as usize);
         let mut volumes = std::mem::take(&mut self.volumes);
         let clock = self.bus.hub.clock();
         let wait = tuning.volume_wait_s.min(tuning.load_every_s);
@@ -476,7 +493,8 @@ impl Keeper {
                 self.work.as_deref(),
                 &self.machine,
                 &clock,
-                wait
+                wait,
+                most
             )
         );
         self.volumes = volumes;
@@ -568,10 +586,14 @@ impl Keeper {
             self.read = true;
         }
         let mut value = json!({"host":self.host,"at":utc_stamp(at),"every_s":tuning.load_every_s,
-            "now":now,"history_every_s":tuning.load_history_every_s,"history":self.history.rows});
+            "silent_after":tuning.load_silent_after,"now":now,
+            "history_every_s":tuning.load_history_every_s,"history":[]});
         if let Some(store) = hub_store {
             value["hub_store"] = store;
         }
+        let rest = serde_json::to_vec(&value)?.len();
+        self.history.fit(MAX_MESSAGE_BYTES.saturating_sub(rest))?;
+        value["history"] = json!(self.history.rows);
         self.bus.check(CONTRACT, &value)?;
         self.revision = Some(self.bus.put(&name, value, self.revision).await?);
         Ok(())

@@ -122,6 +122,7 @@ fn reproduces_the_adaptors_examples() {
         if verb == "where" {
             host.signed_in_native();
         }
+        std::fs::write(host.root.join("plain-address"), "").unwrap();
         let id = format!("cmd.seat.{verb}.v1");
         let mut expected = contracts
             .examples(&id)

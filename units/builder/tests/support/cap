@@ -15,8 +15,19 @@ stopped() {
 # A disposable clone can name the real cap (hgl-ai#2999). Its own runs start in
 # the clone, and a checkout's runs in a worktree of it. An SDK installer's start
 # two levels below the directory that names it (hgl-ai#3810).
-for dir in . ../.. "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; do
-  if [ -f "$dir/real-cap" ]; then
+# A demo resource runs in a private snapshot under the fixture service root.
+resource_root=
+case "$PWD" in
+  */service/artifacts/*/src/units/demo|*/service/artifacts/*/fetch|*/service/artifacts/*/locate-project)
+    # There can be a packing stage between artifacts/ and this workspace.
+    resource_root=${PWD%%/service/artifacts/*}/service
+    # Seed the offline cache. Cargo must still unpack the locked crate.
+    if [ "${PWD##*/}" = fetch ] && [ -d "$resource_root/registry-seed" ]; then
+      cp -R "$resource_root/registry-seed/." ../cargo/ || exit 1
+    fi ;;
+esac
+for dir in . ../.. "$resource_root" "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; do
+  if [ -n "$dir" ] && [ -f "$dir/real-cap" ]; then
     real=$(cat "$dir/real-cap")
     # From here on a TERM ends this shell. One from before was only noted.
     trap - TERM

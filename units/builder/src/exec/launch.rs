@@ -52,6 +52,33 @@ fn probe(program: impl AsRef<std::ffi::OsStr>) -> Command {
     cap
 }
 
+/// The probe changes only its own namespace and exits before exec. It has
+/// no writable executor roots or descendants to record (BUILD-19).
+///
+/// # Safety
+/// The caller must ensure `trial` is safe to run after fork in a multithreaded
+/// process. It must use only async-signal-safe operations, without allocation,
+/// locking or unwinding.
+#[cfg(target_os = "linux")]
+pub(super) unsafe fn trial_mounts(
+    mut trial: impl FnMut() -> io::Result<i32> + Send + Sync + 'static,
+) -> io::Result<std::process::ExitStatus> {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = Command::new("/");
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: the caller guarantees the callback is safe here. _exit is
+    // async-signal-safe and prevents the child from executing a program.
+    unsafe {
+        // Return unexpected setup errors through the command errno pipe.
+        command.pre_exec(move || libc::_exit(trial()?));
+    }
+    command.status()
+}
+
 /// Tells cap that the pool holds the memory of this step (units/cap, `POOLED_ENV`).
 const POOLED_ENV: &str = "HGL_AI_STEP_POOLED";
 /// How long a recorded command's leftovers have between TERM and KILL.
@@ -155,6 +182,81 @@ fn stop_slices(names: &[String]) {
     if !stopped.as_ref().is_ok_and(|out| out.status.success()) {
         tracing::warn!(?stopped, "cannot drop the slices of former starts");
     }
+    let weighted = weighted(&settings_dir(), names);
+    if weighted.is_empty() {
+        return;
+    }
+    let reverted = Command::new("systemctl")
+        .args(["--user", "revert"])
+        .args(weighted)
+        .env("XDG_RUNTIME_DIR", runtime_dir())
+        .stdin(Stdio::null())
+        .output();
+    if !reverted.as_ref().is_ok_and(|out| out.status.success()) {
+        tracing::warn!(?reverted, "cannot drop the CPU weights of former starts");
+    }
+}
+
+/// Where the user manager keeps what `set-property --runtime` sets. It outlasts the slice,
+/// and is there before it.
+fn settings_dir() -> PathBuf {
+    runtime_dir().join("systemd/user.control")
+}
+
+/// The slices that have settings in `dir`.
+fn with_settings(dir: &Path) -> impl Iterator<Item = String> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.filter_map(|entry| {
+        let name = entry.file_name();
+        let name = name.to_str()?.strip_suffix(".d")?;
+        container::valid_slice(name).then(|| name.to_owned())
+    })
+}
+
+/// Those of `slices`, and of the slices in them, that have settings in `dir`.
+fn weighted(dir: &Path, slices: &[String]) -> Vec<String> {
+    let ours = |name: &String| {
+        slices.iter().any(|slice| {
+            let stem = slice.strip_suffix(".slice").unwrap_or(slice);
+            let rest = name.strip_prefix(stem);
+            rest.is_some_and(|rest| rest == ".slice" || rest.starts_with('-'))
+        })
+    };
+    with_settings(dir).filter(ours).collect()
+}
+
+/// The slices of starts, named `prefix...`, that have no process: those below `root`, and
+/// those that only have settings in `dir`, as their start ended before its first scope.
+fn former_slices(root: &Path, dir: &Path, prefix: &str) -> Vec<String> {
+    let mut names = container::empty_slices(root, prefix).unwrap_or_default();
+    let start = |name: String| {
+        let rest = name.strip_prefix(prefix)?.strip_suffix(".slice")?;
+        // A dash begins the name of a slice in it.
+        let id = rest.split('-').next()?;
+        Some(format!("{prefix}{id}.slice"))
+    };
+    let set: std::collections::BTreeSet<_> = with_settings(dir).filter_map(start).collect();
+    for name in set {
+        if !names.contains(&name) && container::slice_is_empty(root, &name).unwrap_or(false) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Give `slice` this CPU weight, whether it runs already or not. Whether that worked.
+pub(crate) fn set_cpu_weight(slice: &str, weight: u32) -> bool {
+    let set = Command::new("systemctl")
+        .args(["--user", "--runtime", "set-property", slice])
+        .arg(format!("CPUWeight={weight}"))
+        .env("XDG_RUNTIME_DIR", runtime_dir())
+        .stdin(Stdio::null())
+        .output();
+    let worked = set.as_ref().is_ok_and(|out| out.status.success());
+    if !worked {
+        tracing::warn!(slice, weight, ?set, "cannot set a CPU weight");
+    }
+    worked
 }
 
 /// The profiles that this unit asks cap for. A launch takes only one of these, so the
@@ -182,16 +284,25 @@ profiles!(Build = "build", Fetch = "fetch", Source = "source");
 
 /// One command about to start, recorded or not.
 pub struct Launch {
+    #[cfg(target_os = "linux")]
+    pub(super) mounts: Option<super::mounts::Mounts>,
     recorded: Option<(Held, Arc<Recorder>)>,
     /// The gate was opened, so cap may have started the command.
     released: bool,
     roots: Vec<PathBuf>,
     readable: Vec<PathBuf>,
+    #[cfg(target_os = "linux")]
+    offline: bool,
     profile: Profile,
     // Where Git's configuration is read from, if not the command's directory.
     config_dir: Option<PathBuf>,
     diagnostics: Option<PathBuf>,
-    pub(super) registration: Option<crate::driver::SliceRegistration>,
+    // Keep cap's scratch alive through the final sweep.
+    temp: Option<PathBuf>,
+    unrecorded_temp: Option<tempfile::TempDir>,
+    registration: Option<crate::driver::SliceRegistration>,
+    /// The slice of its build, inside the one that the record names.
+    build_slice: Option<String>,
     /// Where the launcher has its cgroups and its records.
     places: Option<(PathBuf, PathBuf)>,
 }
@@ -330,18 +441,27 @@ impl Launcher {
             None
         };
         Ok(Launch {
+            #[cfg(target_os = "linux")]
+            mounts: None,
             recorded,
             released: false,
             roots: roots.iter().map(|p| p.to_path_buf()).collect(),
             readable: readable.iter().map(|p| p.to_path_buf()).collect(),
             config_dir: None,
             diagnostics: None,
+            temp: None,
+            unrecorded_temp: None,
             registration: None,
+            build_slice: None,
             places: self.recorder.as_ref().and_then(|r| {
                 let cgroups = r.cgroups.clone()?;
                 Some((cgroups, r.records.dir().to_owned()))
             }),
+            #[cfg(target_os = "linux")]
+            offline: what == "resource",
             profile: match what {
+                #[cfg(not(target_os = "linux"))]
+                "resource" => Profile::Source,
                 "fetch" | "toolchain" => Profile::Fetch,
                 "source" => Profile::Source,
                 _ => Profile::Build,
@@ -539,13 +659,23 @@ impl Recorder {
         let mut found = r.kept().clone();
         found.retain(|dead| pick(dead));
         let mut unproven = None;
+        let mut failed = None;
         for dead in &found {
             if r.cgroups.is_some() && !dead.past() {
                 container::kill_carriers(dead.nonce());
             }
-            if !r.settled(dead)? {
-                unproven.get_or_insert(dead);
+            match r.settled(dead) {
+                Ok(true) => {}
+                Ok(false) => {
+                    unproven.get_or_insert(dead);
+                }
+                Err(error) => {
+                    failed.get_or_insert(error);
+                }
             }
+        }
+        if let Some(error) = failed {
+            return Err(error);
         }
         match unproven {
             None => Ok(()),
@@ -576,20 +706,28 @@ impl Recorder {
         if !self.kept().iter().any(|k| k.nonce() == dead.nonce()) {
             return Ok(true);
         }
-        let finished = || {
+        let past = dead.past();
+        let proof = if past {
+            Ok(true)
+        } else {
             dead.finished(self.cgroups.as_deref())
-                .unwrap_or_else(|error| {
-                    tracing::warn!(%error, "cannot see whether a former command has ended");
-                    false
-                })
         };
-        let carried =
-            || self.cgroups.is_some() && !container::nonce_carriers(dead.nonce()).is_empty();
-        let gone = dead.past() || finished() && !carried();
+        let gone = past
+            || matches!(proof, Ok(true))
+                && (self.cgroups.is_none() || container::nonce_carriers(dead.nonce()).is_empty());
         if gone {
             self.remove(dead)?;
         } else {
-            tracing::warn!(record = %dead.path().display(), "a command whose cap is gone may still run");
+            let mut previous = dead.last_warning.lock().unwrap_or_else(|e| e.into_inner());
+            let outcome = proof.map(|_| ()).map_err(|error| error.to_string());
+            if previous.as_ref() != Some(&outcome) {
+                tracing::warn!(
+                    record = %dead.path().display(),
+                    error = ?outcome.as_ref().err(),
+                    "a command whose cap is gone may still run"
+                );
+                *previous = Some(outcome);
+            }
         }
         Ok(gone)
     }
@@ -600,11 +738,8 @@ impl Recorder {
         let (Some(root), Some(own)) = (&self.cgroups, &self.slice) else {
             return;
         };
-        let names = container::empty_slices(
-            root,
-            &slice_prefix(self.records.dir(), outer_slice().as_deref()),
-        );
-        let mut names = names.unwrap_or_default();
+        let prefix = slice_prefix(self.records.dir(), outer_slice().as_deref());
+        let mut names = former_slices(root, &settings_dir(), &prefix);
         names.retain(|name| name != own);
         if !names.is_empty() {
             (self.stop_slices)(&names);
@@ -615,8 +750,7 @@ impl Recorder {
     /// a former holder: without the proof that those need, it fences its roots, now and
     /// after a restart.
     fn release(&self, held: Held, ended: bool) {
-        if ended {
-            let _ = held.remove();
+        if ended && held.try_remove().is_ok() {
             return;
         }
         let dead = Arc::new(held.into_dead());
@@ -802,13 +936,48 @@ fn git_config(list: &[u8], network: bool) -> Option<Vec<u8>> {
 }
 
 impl Launch {
+    pub(super) fn step_temp(&mut self, scratch: &Path) -> io::Result<()> {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+        let scratch = scratch.canonicalize()?;
+        let path = if let Some((held, _)) = &mut self.recorded {
+            let path = scratch.join(super::record::runner_name(&held.record().nonce));
+            held.add_runner(&path)?;
+            std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+            path
+        } else {
+            let temp = tempfile::Builder::new()
+                .prefix(".step-runner-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in(scratch)?;
+            let path = temp.path().to_owned();
+            self.unrecorded_temp = Some(temp);
+            path
+        };
+        self.temp = Some(path);
+        Ok(())
+    }
+
     pub fn nonce(&self) -> Option<&str> {
         self.recorded
             .as_ref()
             .map(|(h, _)| h.record().nonce.as_str())
     }
 
+    /// The pool has admitted it. In a scope it then runs in the slice of its build. The
+    /// record keeps the slice of this start, which is empty only when that one is.
+    pub(super) fn admitted(&mut self, registration: Option<crate::driver::SliceRegistration>) {
+        self.build_slice = registration
+            .as_ref()
+            .zip(self.slice())
+            .and_then(|(step, start)| step.slice_in(start));
+        self.registration = registration;
+    }
+
     fn slice(&self) -> Option<&str> {
+        if let Some(slice) = &self.build_slice {
+            return Some(slice);
+        }
         self.recorded.as_ref()?.0.record().slice.as_deref()
     }
 
@@ -944,7 +1113,18 @@ impl Launch {
         let finish = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let copier = {
             let finish = finish.clone();
-            std::thread::spawn(move || copy_output(&mut reader, &mut file, most, &finish))
+            #[cfg(target_os = "linux")]
+            let mounts = self.mounts.clone();
+            std::thread::spawn(move || {
+                #[cfg(target_os = "linux")]
+                if let Some(mounts) = mounts {
+                    use std::io::Write;
+                    let mut log = super::mounts::Log::new(file, mounts);
+                    copy_output(&mut reader, &mut log, most, &finish)?;
+                    return log.flush();
+                }
+                copy_output(&mut reader, &mut file, most, &finish)
+            })
         };
         // The command, and with it this process's copies of the write end, is consumed
         // by the spawn.
@@ -1047,16 +1227,36 @@ impl Launch {
         if let Some(dir) = cmd.get_current_dir() {
             command.current_dir(dir);
         }
+        if let Some(temp) = &self.temp {
+            command
+                .env("TMPDIR", temp)
+                .env("TMP", temp)
+                .env("TEMP", temp);
+        }
         let mut gated = gate(&self.tag(&command));
         gated.stdin(Stdio::piped()).stdout(stdout);
         own_session(&mut gated);
+        #[cfg(target_os = "linux")]
+        if self.offline {
+            super::resource::offline::restrict(&mut gated);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(mounts) = &self.mounts
+            && let Err(e) = mounts.install(&mut gated)
+        {
+            r.error = Some(format!("preparing private job mounts: {e}"));
+            return r;
+        }
         let mut cpu = None;
         let started = Instant::now();
         let result = (|| -> io::Result<()> {
             use std::io::Seek as _;
             let mut report = match &self.recorded {
                 Some((held, _)) => held.cap_report()?,
-                None => tempfile::tempfile()?,
+                None => match &self.temp {
+                    Some(temp) => tempfile::tempfile_in(temp)?,
+                    None => tempfile::tempfile()?,
+                },
             };
             report.write_all(WAITING)?;
             gated.stderr(report.try_clone()?);
@@ -1803,8 +2003,9 @@ mod tests {
     /// a child started, or a process signalled, other than through this launcher and its
     /// records' containers (BUILD-19). Code under
     /// `#[cfg(test)]` is not read.
-    const MODULES: [(&str, &str); 11] = [
+    const MODULES: [(&str, &str); 12] = [
         ("exec/mod.rs", include_str!("mod.rs")),
+        ("exec/mounts.rs", include_str!("mounts.rs")),
         ("exec/local.rs", include_str!("local.rs")),
         (
             "exec/local/hgraph_sdk.rs",
@@ -2380,6 +2581,67 @@ mod tests {
         assert!(own("app-hgl_ai_turn_1.slice").is_some());
         assert_eq!(own("app-a b.slice"), None);
         assert_eq!(own(&format!("{}.slice", "a".repeat(249))), None);
+    }
+
+    #[test]
+    fn the_weights_of_a_dropped_slice_go_with_those_of_its_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "app-b_1.slice.d",
+            "app-b_1-build_0.slice.d",
+            "app-b_12.slice.d",
+            "app-b_2-build_0.slice.d",
+            "app-b_1.slice",
+        ] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let mut found = weighted(dir.path(), &["app-b_1.slice".into()]);
+        found.sort_unstable();
+        assert_eq!(found, ["app-b_1-build_0.slice", "app-b_1.slice"]);
+        assert!(weighted(&dir.path().join("absent"), &found).is_empty());
+    }
+
+    /// A start can set a weight and end before its first scope is there.
+    #[test]
+    fn a_former_start_that_only_has_settings_is_dropped_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, settings) = (dir.path().join("cgroup"), dir.path().join("settings"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("cgroup.controllers"), "").unwrap();
+        for (name, processes) in [("app-b_1", 0), ("app-b_2", 1)] {
+            let slice = root.join(format!("app.slice/{name}.slice"));
+            std::fs::create_dir_all(&slice).unwrap();
+            let events = format!("populated {processes}\n");
+            std::fs::write(slice.join("cgroup.events"), events).unwrap();
+        }
+        for name in [
+            "app-b_1.slice.d",
+            "app-b_2-build_0.slice.d",
+            "app-b_3-build_0.slice.d",
+            "app-b_3-build_1.slice.d",
+            "app-b_4.slice.d",
+            "app-c_5.slice.d",
+        ] {
+            std::fs::create_dir_all(settings.join(name)).unwrap();
+        }
+        let found = former_slices(&root, &settings, "app-b_");
+        assert_eq!(found, ["app-b_1.slice", "app-b_3.slice", "app-b_4.slice"]);
+        // Without a view of the cgroups nothing is known to be unused.
+        std::fs::remove_file(root.join("cgroup.controllers")).unwrap();
+        assert!(former_slices(&root, &settings, "app-b_").is_empty());
+    }
+
+    /// The record names the slice of the start, and the command runs in its build's.
+    #[test]
+    fn an_admitted_command_runs_in_the_slice_of_its_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = Launcher::recorded(dir.path().into(), Method::Scope);
+        let mut launch = launcher.start("step", &[], &[]).unwrap();
+        let start = launch.slice().unwrap().to_owned();
+        launch.build_slice = Some("app-b_1-build_0.slice".into());
+        assert_eq!(launch.slice(), Some("app-b_1-build_0.slice"));
+        let (held, _) = launch.recorded.as_ref().unwrap();
+        assert_eq!(held.record().slice.as_deref(), Some(start.as_str()));
     }
 
     /// A cap that the command starts must put its own scope in the same slice.

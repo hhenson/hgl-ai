@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "resource.v1: one repository-built directory in recipe.toml, read as JSON. An example is the value of one resource entry.",
+  "type": "object",
+  "properties": {
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_]{0,39}$"
+    },
+    "paths": {
+      "$ref": "step.v1.schema.json#/properties/paths",
+      "description": "All checkout-relative source inputs the producer can read. The key covers the producer command, all sources it can read (including scripts and generated inputs), the platform including architecture, the toolchain, every SDK the builder makes available to the producer, the mode, and the effective value of the recipe-level env supplied to the producer. Determine the key from the actual inputs and publish under it only once the complete input set is established. An unreviewed change to an input must never publish under the key of different inputs."
+    },
+    "git": {
+      "$ref": "file.builder.recipe.v1.schema.json#/properties/git/items/properties/name",
+      "description": "Name of a single [[git]] declaration in this recipe. The reader resolves it to a repository allowed by the host and a full commit in rev. Fetch that commit and its pinned submodules before running the producer without network access. Include the repository, commit and submodule commits in the input key."
+    },
+    "lock": {
+      "type": "string",
+      "pattern": "^([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+)(/([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+))*$",
+      "description": "Optional path to Cargo.lock relative to the checkout. The reader resolves it inside the checkout, includes its contents in the input key and fetches the locked packages before the producer runs."
+    },
+    "run": {
+      "$ref": "step.v1.schema.json#/properties/run"
+    },
+    "platforms": {
+      "$ref": "step.v1.schema.json#/properties/platforms"
+    },
+    "mode": {
+      "$ref": "step.v1.schema.json#/properties/name"
+    },
+    "output": {
+      "type": "string",
+      "pattern": "^([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+)(/([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+))*$",
+      "description": "Directory relative to HGL_AI_BUILD_DIR. It must resolve inside that build directory."
+    }
+  },
+  "required": [
+    "name",
+    "paths",
+    "run",
+    "platforms",
+    "mode",
+    "output"
+  ]
+}

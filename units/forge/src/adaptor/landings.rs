@@ -1,22 +1,24 @@
 //! Closes what the lander has landed (#3695): one comment on the pull request with
 //! the landed commit, then the pull request, and the task's issue if the pull
-//! request says that it closes it. The landing is saved first, so a forge that is
+//! request says that it closes it, plus the issues in its Also settles line. The
+//! landing is saved first, so a forge that is
 //! away holds back no other event, and one worker writes. Once it is settled
 //! nothing is closed again, so what a person opens later stays open.
 use super::{
     ForgejoForge, Ingress,
+    closes::{Closes, Turn},
     due::{Due, Job, Trouble},
     figures::Source,
-    missed::Missed,
+    missed::{Missed, Which, create},
     ready, receipts, risk, sync,
 };
 use crate::{
     MAX_JSON,
     fact::{digest, exact_commit},
-    http::{Method, Request},
+    http::{Method, Request, unwritten},
     sha_at,
 };
-use hgl_ai_kit::{Check, Handled, Hub, Message, Place, Time};
+use hgl_ai_kit::{Check, Handled, Hub, Message, Place, Time, landing::ExceptionStyle};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -90,6 +92,10 @@ struct Landed {
 }
 
 impl Landed {
+    fn judged(&self) -> Option<&Value> {
+        self.given.as_ref()?.message["body"].get("judged")
+    }
+
     fn key(&self) -> String {
         format!("{PREFIX}{}", digest(&(&self.repo, self.pr, &self.merge)))
     }
@@ -182,10 +188,11 @@ struct Last {
 
 /// What is not settled. A start finds it in the documents again.
 pub(super) struct Landings {
-    figures: Source<Figures>,
+    pub(in crate::adaptor) figures: Source<Figures>,
     due: Due,
     /// A try and an unskip of one landing take turns, by its key.
     turns: ready::Turns,
+    pub(super) closes: Closes,
     open: Mutex<BTreeMap<String, Landed>>,
     /// The last settled landing of each issue, by repository and number.
     last: Mutex<BTreeMap<(String, u64), Last>>,
@@ -198,6 +205,7 @@ impl Landings {
             figures: Source::new(figures, file, |cfg| cfg.landed.valid()),
             due: Due::new("a landed pull request is not closed"),
             turns: ready::Turns::default(),
+            closes: Closes::default(),
             open: Mutex::default(),
             last: Mutex::default(),
             missed: Missed::new(SUBJECT, THROUGH, "a landing among them may not be closed"),
@@ -269,6 +277,11 @@ impl Landings {
         let open = self.open.lock().unwrap();
         let names = |l: &Landed| l.repo == repo && (l.pr == number || l.issue == Some(number));
         open.values().any(names)
+    }
+
+    /// How far the read of EVT is, while one runs.
+    pub fn reading(&self) -> Option<String> {
+        self.missed.reading()
     }
 
     pub fn check(&self) -> Check {
@@ -361,12 +374,21 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
         return Handled::Done;
     }
     if landed.issue.is_none() {
-        let Ok(issue) = bound_issue(hub, repo, landed.pr).await else {
+        let Ok(issue) = ready::bound_issue(ingress, hub, repo, landed.pr).await else {
             return away();
         };
         landed.issue = issue;
     }
-    let closed = close(repo, writer, &ingress.main_branch, &landed, None).await;
+    let closed = close(
+        hub,
+        ingress,
+        repo,
+        writer,
+        &ingress.main_branch,
+        &landed,
+        None,
+    )
+    .await;
     copy(ingress, &landed);
     match closed {
         Ok(task) => landed.found(&ingress.landings, task),
@@ -391,13 +413,6 @@ fn copy(ingress: &Ingress, landed: &Landed) {
     }
 }
 
-async fn bound_issue(hub: &dyn Hub, repo: &ForgejoForge, pr: u64) -> crate::Result<Option<u64>> {
-    let full = repo.full(&repo.repo);
-    let bound = ready::bindings(hub).await?;
-    let own = bound.iter().find(|b| b.0 == full && b.1 == pr);
-    Ok(own.map(|b| b.2))
-}
-
 // A landing that comes again changes nothing.
 async fn save(ingress: &Ingress, hub: &dyn Hub, mut landed: Landed) -> crate::Result<()> {
     let unsaved = |_| crate::invalid("the hub could not be read or written");
@@ -414,9 +429,9 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, mut landed: Landed) -> crate::Re
         landed.issue = landed.issue.or(doc.value["issue"].as_u64());
     } else {
         if landed.issue.is_none() {
-            landed.issue = bound_issue(hub, repo, landed.pr).await?;
+            landed.issue = ready::bound_issue(ingress, hub, repo, landed.pr).await?;
         }
-        let saved = hub.doc_create(&key, json!(landed)).await;
+        let saved = create(hub, &key, json!(landed)).await;
         saved.map_err(unsaved)?;
     }
     ingress.landings.add(landed, hub.clock().now());
@@ -428,9 +443,8 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, mut landed: Landed) -> crate::Re
 /// among its filters (#3469), and gives the others only after the scan.
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     let hub = ingress.hub.as_ref();
-    let unread = |_| crate::invalid("could not read the landings");
-    for key in hub.doc_keys(PREFIX).await.map_err(unread)? {
-        let doc = hub.doc_get(&key).await.map_err(unread)?;
+    for key in ingress.list(PREFIX).await? {
+        let doc = ingress.get(&key).await?;
         let Some(doc) = doc else { continue };
         if doc.value["settled"] == true {
             if let Ok(mut landed) = serde_json::from_value::<Landed>(doc.value) {
@@ -446,12 +460,28 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
             Err(_) => ingress.landings.due.add(key, hub.clock().now()),
         }
     }
-    let missed = &ingress.landings.missed;
-    let mut scan = missed.scan(hub).await.map_err(unread)?;
-    while let Some(msg) = scan.next().await.map_err(unread)? {
+    catch_up(ingress, Which::All).await
+}
+
+/// Save each landing in EVT since the last one that was saved.
+pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<()> {
+    let hub = &super::later::ServiceHub::startup(ingress);
+    let unread = |error: hgl_ai_kit::HubError| {
+        hub.failure(format!(
+            "save landings recovery progress: {}",
+            hgl_ai_kit::redact::redact(&error.to_string())
+        ))
+    };
+    let scan = ingress.landings.missed.scan(ingress, which).await?;
+    let Some(mut scan) = scan else {
+        return Ok(());
+    };
+    while let Some(msg) = scan.next().await? {
         // One that is not valid is refused when it is delivered.
         if let Ok(landed) = landed(&msg) {
-            save(ingress, hub, landed).await?;
+            save(ingress, hub, landed)
+                .await
+                .map_err(|err| hub.failure(err))?;
         }
     }
     scan.finish().await.map_err(unread)
@@ -530,7 +560,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
             landed.left_open = true;
         } else {
             let main = &ingress.main_branch;
-            let closed = close(repo, writer, main, &landed, held.as_mut()).await;
+            let closed = close(hub, ingress, repo, writer, main, &landed, held.as_mut()).await;
             copy(ingress, &landed);
             match closed {
                 Ok(task) => landed.found(&ingress.landings, task),
@@ -621,6 +651,7 @@ pub(super) async fn left_open(
 }
 
 /// What the forge shows of the task's issue once the landing is closed.
+#[derive(Serialize, Deserialize)]
 enum Task {
     Closed,
     /// It is open, or the landing names none.
@@ -631,6 +662,8 @@ enum Task {
 
 /// With `held` a skip that comes first stops each write that is still to come.
 async fn close(
+    hub: &dyn Hub,
+    ingress: &Ingress,
     repo: &ForgejoForge,
     writer: u64,
     main: &str,
@@ -649,19 +682,77 @@ async fn close(
         return Err("the forge answered with another pull request".into());
     }
     let head = sha_at(&pull, "/head/sha").ok_or(PULL)?;
+    let settlement = ready::closing::accepted(hub, &landed.repo, landed.pr, &landed.head).await;
     // One that the forge shows as merged has the commit already, but no mark of an override.
-    if !pull["merged"].as_bool().ok_or(PULL)? || landed.by_override().is_some() {
+    if !pull["merged"].as_bool().ok_or(PULL)?
+        || landed.by_override().is_some()
+        || landed.judged().is_some()
+    {
         comment(repo, &api, writer, main, landed, head, held.as_deref_mut()).await?;
     }
     if is_open(&pull).ok_or(PULL)? {
         let what = format!("#{}", landed.pr);
         shut(repo, &path, &what, held.as_deref_mut()).await?;
     }
+    let mut extra_failure = None;
+    let settlement = settlement?;
+    let mut keeps_open = false;
+    if let Some(settlement) = &settlement {
+        keeps_open = settlement.keep_open;
+        for &issue in &settlement.issues {
+            if let Err(why) = settle_extra(
+                hub,
+                ingress,
+                repo,
+                writer,
+                landed,
+                issue,
+                held.as_deref_mut(),
+            )
+            .await
+            {
+                extra_failure.get_or_insert(why);
+            }
+        }
+    }
+    let task = if settlement.is_some_and(|entry| !entry.issues.is_empty()) {
+        let key = format!("doc.forge.landing-task.{}", digest(&landed.key()));
+        if let Some(doc) = hub.doc_get(&key).await.map_err(|_| HUB)? {
+            serde_json::from_value(doc.value).map_err(|_| HUB)?
+        } else {
+            let task = close_task(hub, ingress, repo, writer, landed, keeps_open, held).await?;
+            hub.doc_create(&key, json!(task)).await.map_err(|_| HUB)?;
+            task
+        }
+    } else {
+        close_task(hub, ingress, repo, writer, landed, keeps_open, held).await?
+    };
+    match extra_failure {
+        Some(why) => Err(why),
+        None => Ok(task),
+    }
+}
+
+async fn close_task(
+    hub: &dyn Hub,
+    ingress: &Ingress,
+    repo: &ForgejoForge,
+    writer: u64,
+    landed: &Landed,
+    keeps_open: bool,
+    held: Option<&mut ready::Held<'_>>,
+) -> Result<Task, String> {
     let Some(issue) = landed.issue else {
         return Ok(Task::Left);
     };
     const ISSUE: &str = "the issue could not be read";
+    let api = repo.repo_api(&repo.repo).map_err(|e| e.to_string())?;
     let path = format!("{api}/issues/{issue}");
+    let turn = ingress
+        .landings
+        .closes
+        .turn(hub, repo, issue, ingress.writes.settle_s())
+        .await;
     let row = repo.get_opt("issue", &path, MAX_JSON).await;
     let Some(row) = row.map_err(|_| ISSUE)? else {
         tracing::warn!(pr=%landed.name(), issue, "the issue of a landing is gone from the forge");
@@ -676,13 +767,76 @@ async fn close(
             tracing::warn!(pr=%landed.name(), issue, "a landing names a pull request as its issue");
             return Ok(Task::Left);
         }
-        let closes = risk::closes(repo, landed.pr, issue).await;
-        if !closes.map_err(|_| "the issue's record of the pull request could not be read")? {
+        if keeps_open {
             return Ok(Task::Left);
         }
-        shut(repo, &path, &format!("issue #{issue}"), held).await?;
+        let named = risk::closes(repo, landed.pr, issue).await;
+        if !named.map_err(|_| "the issue's record of the pull request could not be read")? {
+            return Ok(Task::Left);
+        }
+        shut_issue(&turn, repo, writer, landed, issue, held).await?;
     }
     Ok(Task::Closed)
+}
+
+/// Record each result as it completes, so a later failure does not cause an
+/// issue that someone has since reopened to be closed again.
+async fn settle_extra(
+    hub: &dyn Hub,
+    ingress: &Ingress,
+    repo: &ForgejoForge,
+    writer: u64,
+    landed: &Landed,
+    issue: u64,
+    mut held: Option<&mut ready::Held<'_>>,
+) -> Result<(), String> {
+    let mark = digest(&(&landed.repo, landed.pr, &landed.merge, issue));
+    let key = format!("doc.forge.landing-issue.{mark}");
+    if hub.doc_get(&key).await.map_err(|_| HUB)?.is_some() {
+        return Ok(());
+    }
+    let api = repo.repo_api(&repo.repo).map_err(|err| err.to_string())?;
+    let path = format!("{api}/issues/{issue}");
+    let turn = ingress
+        .landings
+        .closes
+        .turn(hub, repo, issue, ingress.writes.settle_s())
+        .await;
+    let row = repo
+        .get_opt("issue to settle", &path, MAX_JSON)
+        .await
+        .map_err(|_| format!("issue #{issue} could not be read"))?;
+    let Some(row) = row.filter(|row| row["number"] == issue && row["pull_request"].is_null())
+    else {
+        tracing::warn!(pr=%landed.name(), issue, "the Ready's target is no longer an issue in this repository");
+        return finish_extra(hub, &key).await;
+    };
+    if !is_open(&row).ok_or_else(|| format!("issue #{issue} has no readable state"))? {
+        return finish_extra(hub, &key).await;
+    }
+
+    let marker = format!("<!-- forge-settled-{mark} -->");
+    let text = format!(
+        "Settled by pull request #{} in merge {}.",
+        landed.pr, landed.merge
+    );
+    comment_once(
+        repo,
+        &api,
+        writer,
+        issue,
+        &text,
+        &marker,
+        held.as_deref_mut(),
+    )
+    .await?;
+    shut_issue(&turn, repo, writer, landed, issue, held).await?;
+    finish_extra(hub, &key).await
+}
+
+async fn finish_extra(hub: &dyn Hub, key: &str) -> Result<(), String> {
+    hub.doc_create(key, json!(true)).await.map_err(|_| HUB)?;
+    Ok(())
 }
 
 fn is_open(row: &Value) -> Option<bool> {
@@ -711,6 +865,9 @@ async fn comment(
     if let Some(record) = landed.by_override() {
         let said = set_aside(record);
         text += &format!("\n\n**Landed by an override**, not by the landing rules.\n\n{said}");
+    }
+    if let Some(j) = landed.judged() {
+        text += &judgement(j);
     }
     comment_once(repo, api, writer, landed.pr, &text, &landed.marker(), held).await
 }
@@ -749,6 +906,51 @@ async fn shut(
     let body = json!({"state":"closed"});
     let what = format!("to close {what}");
     alone(held, write(repo, Method::Patch, path, &body, &what)).await
+}
+
+/// Closes this open issue, unless this landing closed it and somebody opened it again.
+async fn shut_issue(
+    turn: &Turn<'_>,
+    repo: &ForgejoForge,
+    writer: u64,
+    landed: &Landed,
+    issue: u64,
+    held: Option<&mut ready::Held<'_>>,
+) -> Result<(), String> {
+    let by = landed.key();
+    if !turn.claim(writer, &by, None).await? {
+        return Ok(());
+    }
+    // A skip can come before anything is sent.
+    let mut done = true;
+    let what = format!("to close issue #{issue}");
+    let api = repo.repo_api(&repo.repo).map_err(|e| e.to_string())?;
+    let url = repo.url(&format!("{api}/issues/{issue}"));
+    let body = json!({"state":"closed"});
+    let authorization = repo.read_authorization();
+    let send = async {
+        let request = Request::write(
+            Method::Patch,
+            &url,
+            Some(&body),
+            Some(&authorization),
+            MAX_JSON,
+        );
+        done = false;
+        let status = repo.transport.send_status(request).await;
+        done = match &status {
+            // Any other, as a 202, leaves open what is still to come.
+            Ok(status) => taken(*status, &what).is_ok() || unwritten(*status),
+            Err(err) => matches!(err, crate::Error::NotSent),
+        };
+        taken(
+            status.map_err(|_| format!("no answer to the write: {what}"))?,
+            &what,
+        )
+    };
+    let shut = alone(held, send).await;
+    turn.ended(&by, done).await;
+    shut
 }
 
 /// One write, during which a skip waits. A skip that came first lets none begin. It is
@@ -805,4 +1007,40 @@ impl Landings {
     pub async fn idle(&self, now: hgl_ai_kit::Time) {
         self.due.idle(now).await;
     }
+}
+
+fn judgement(j: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(rule) = j.get("rule") {
+        lines.push(format!(
+            "Landing rule {} at revision {}",
+            rule["id"].as_str().unwrap_or_default(),
+            rule["rev"]
+        ));
+    }
+    for exception in j["exceptions"].as_array().into_iter().flatten() {
+        lines.extend(ExceptionStyle::Comment.line(exception));
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{}", receipts::block(&lines.join("\n")))
+    }
+}
+
+#[test]
+fn reports_both_exceptions_for_a_supporting_waiver() {
+    let j = json!({"rule":{"id":"urgent","rev":40},"exceptions":[
+ {"kind":"omitted","proof":"tested","by":"owner","reason":"restoration"},
+ {"kind":"waived","proof":"tested","by":"operator","reason":"offline","until":"20261230T120000Z"}]});
+    assert_eq!(
+        judgement(&j),
+        concat!(
+            "\n\n```text\n",
+            "Landing rule urgent at revision 40\n",
+            "omitted tested by owner — restoration\n",
+            "waived tested by operator until 20261230T120000Z — offline\n",
+            "```"
+        )
+    );
 }

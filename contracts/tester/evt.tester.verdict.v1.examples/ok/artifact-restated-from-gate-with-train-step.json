@@ -1,0 +1,56 @@
+{
+  "env": {
+    "id": "verdict-artifact-restated-from-gate",
+    "kind": "evt.tester.verdict",
+    "v": 1,
+    "time": "20261229T110201Z",
+    "sender": "tester",
+    "about": {
+      "repo": "demo",
+      "head": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1"
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261229-110200-6210ac",
+    "repo": "demo",
+    "head": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
+    "base_sha": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
+    "tree": "ccbf88defa6735783eca30df2ca7b5c14d2f6401",
+    "host": "test-a",
+    "platform": "linux",
+    "arch": "x86_64",
+    "executor": "local",
+    "recipe_rev": 7,
+    "started_at": "20261229T110200Z",
+    "log_dir": "",
+    "status": "pass",
+    "steps": [
+      {
+        "name": "unit",
+        "status": "pass"
+      },
+      {
+        "name": "slow",
+        "status": "pass"
+      }
+    ],
+    "tests": {
+      "passed": 13,
+      "failed": 0,
+      "skipped": 0
+    },
+    "build": "20261229-110100-6210ad",
+    "builder": "build-a",
+    "full": true,
+    "kind": "release",
+    "purpose": "artifact",
+    "unit": "demo",
+    "word": "pass",
+    "reused": {
+      "from": "20261229-100200-6210ae",
+      "host": "test-a",
+      "how": "pass"
+    }
+  }
+}

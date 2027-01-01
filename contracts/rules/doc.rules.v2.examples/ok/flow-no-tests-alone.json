@@ -1,0 +1,23 @@
+{
+  "flow": [
+    {
+      "id": "compiler",
+      "when": {
+        "repo": [
+          "hgl-compiler"
+        ]
+      },
+      "steps": {
+        "ready": {
+          "needs": []
+        }
+      },
+      "set": {
+        "rev": 812,
+        "at": "20261229T050000Z",
+        "by": "operator",
+        "reason": "the stack is tested once (hgl-ai#6689)"
+      }
+    }
+  ]
+}

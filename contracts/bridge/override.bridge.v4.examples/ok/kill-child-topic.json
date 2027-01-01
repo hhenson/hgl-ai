@@ -1,0 +1,28 @@
+{
+  "env": {
+    "id": "kill-child-topic-1",
+    "kind": "req.bridge.override",
+    "v": 4,
+    "time": "20261226T052800Z",
+    "sender": "operator",
+    "host": "host-a",
+    "until": "20261226T053300Z",
+    "reply": "_INBOX.operator.kill-child-topic-1"
+  },
+  "body": {
+    "way": "kill-child",
+    "item": {
+      "host": "host-a",
+      "seat": {
+        "kind": "topic",
+        "name": "controller",
+        "repo": "demo",
+        "issue": 12
+      },
+      "turn": "20261226T051100Z-host-a-topic-1-1",
+      "pid": 6215,
+      "start": 18446744073709551615
+    },
+    "reason": "hung child process in topic turn"
+  }
+}

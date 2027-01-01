@@ -37,6 +37,7 @@ pub(super) struct Request {
     /// The identity that the attempt names.
     pub receiver: String,
     pub land: Landing,
+    pub tasks: Option<hub::Tasks>,
     pub all: Vec<Update>,
 }
 
@@ -277,6 +278,9 @@ impl Request {
             locks.push(SourceLock::take(&self.cfg, dir, branches)?);
         }
         for (input, at) in bindings {
+            if let Some(land) = self.tasks.as_ref().and_then(|t| t.flow.as_ref()) {
+                at.check_holds(db, land, input.pr)?;
+            }
             let (now, _) = at.source(db, self.repo, input.pr, input.issues)?;
             now.require(&input)
                 .with_context(|| format!("pull request {}", input.pr))?;
@@ -378,7 +382,7 @@ pub(super) fn serve(place: &Place, text: &str) -> Result<()> {
 
 fn held(place: &Place, text: &str) -> Result<()> {
     outlast_sigterm()?;
-    let ask: Request = serde_json::from_str(text)?;
+    let mut ask: Request = serde_json::from_str(text)?;
     let land = &ask.land;
     let cfg = &ask.cfg;
     let limit = wait(&cfg.answer_wait)?;
@@ -402,11 +406,24 @@ fn held(place: &Place, text: &str) -> Result<()> {
         ask.receiver == identity(place, &ask.dir, ask.repo)?,
         "the attempt names another receiver"
     );
+    if let Some(tasks) = &mut ask.tasks {
+        let main = ask
+            .all
+            .iter()
+            .find(|u| u.name == cfg.main())
+            .context("missing main")?;
+        tasks.destination(&ask.dir, cfg, main, land)?;
+        land.verify_for(main, &ask.dir, cfg, Some(tasks))?;
+    }
     // The hub shares no transaction with Git, so it is read last. A write that
     // it stored before this read refuses the attempt; a later one follows it.
     if let (Some((settings, hub)), Some(reader)) = (land.evidence(), reader) {
         settings_unchanged(settings, cfg)?;
-        hub::within(&runtime, hub_wait, reader.unchanged(hub))?;
+        hub::within(
+            &runtime,
+            hub_wait,
+            reader.finish(hub, ask.tasks.as_ref(), &ask.dir),
+        )?;
     }
     drop(runtime);
     let (_dir, path) = socket(place)?;

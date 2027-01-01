@@ -4,6 +4,7 @@ use anyhow::{Result, ensure};
 use hgl_ai_kit::{Draft, hub::Seat};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 /// The id of the event of a merge, whoever made it.
 pub(crate) fn landed_id(repo: &str, pr: u64, merge: &str) -> String {
@@ -11,18 +12,99 @@ pub(crate) fn landed_id(repo: &str, pr: u64, merge: &str) -> String {
     format!("merged-{}", &digest[..24])
 }
 
-pub(super) fn visit_bound(train: &attempt::Train) -> Result<&attempt::Bound> {
-    let mut bounds = train
-        .land
-        .evidence
-        .hub
-        .iter()
-        .filter(|b| b.stream == "EVT" && b.subject == "evt.forge.pr");
-    let Some(bound) = bounds.next() else {
-        anyhow::bail!("train lacks the Forge event bound")
+/// Only a member that changed a deployable unit announces it. Wide proofs
+/// also name untouched units. Read platforms from the push, never today's settings.
+pub(super) fn changed(
+    train: &attempt::Train,
+    files: &BTreeSet<String>,
+) -> Result<Option<Vec<super::GateUnit>>> {
+    let Some(gate) = &train.land.gate else {
+        return Ok(None);
     };
-    ensure!(bounds.next().is_none(), "ambiguous Forge event bound");
-    Ok(bound)
+    let units = crate::plan::units(files);
+    ensure!(units.len() <= 1, "multiple units in a train member");
+    units
+        .into_iter()
+        .map(|unit| {
+            let platforms: Vec<_> = gate
+                .iter()
+                .filter(|p| p.unit == unit)
+                .map(|p| p.platform.clone())
+                .collect();
+            ensure!(!platforms.is_empty(), "changed unit absent from train gate");
+            Ok(super::GateUnit { unit, platforms })
+        })
+        .collect::<Result<_>>()
+        .map(Some)
+}
+
+/// A path under units/ can also be ordinary repository content. Only
+/// directories with a manifest at this member's merge can be deployed.
+pub(super) async fn deployable(
+    ws: &crate::git::GitWorkspace,
+    merge: &str,
+    files: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    let mut names = crate::plan::units(files);
+    if !names.is_empty() {
+        let inventory = ws
+            .unit_manifests(merge, "units/ in the merge", &["unit.toml"])
+            .await?;
+        names.retain(|name| {
+            inventory
+                .get(name)
+                .is_some_and(|files| files.contains("unit.toml"))
+        });
+    }
+    Ok(names)
+}
+
+/// A mark with no gate binds the merge but no platform settings. Derive
+/// publication from the same immutable manifests on dispatch and renewal.
+pub(super) async fn ungated(
+    ws: &crate::git::GitWorkspace,
+    merge: &str,
+    pr: u64,
+    names: &BTreeSet<String>,
+) -> Result<Vec<super::GateUnit>> {
+    ensure!(names.len() <= 1, "multiple deployments in one member");
+    let mut units = Vec::new();
+    if let Some(unit) = names.first() {
+        let path = format!("{merge}:units/{unit}/unit.toml");
+        let text = ws.texts(&[path]).await?.pop().flatten();
+        let platforms = crate::required::manifest(unit, text.as_deref())?;
+        let target = super::GateUnit {
+            unit: unit.clone(),
+            platforms,
+        };
+        ensure!(
+            crate::schema::gate_unit(&json!(target)),
+            "invalid deployment unit or platforms for {unit} in #{pr}"
+        );
+        units.push(target);
+    }
+    check_deployment(pr, names, &units)?;
+    Ok(units)
+}
+
+/// Without a gate the mark has no platform rows. Keep the saved platforms,
+/// but require exactly the deployable units in the first-parent change.
+pub(super) fn check_deployment<'a>(
+    pr: u64,
+    changed: &BTreeSet<String>,
+    units: impl IntoIterator<Item = &'a super::GateUnit>,
+) -> Result<()> {
+    let mut names = BTreeSet::new();
+    for target in units {
+        ensure!(
+            names.insert(target.unit.clone())
+                && !target.platforms.is_empty()
+                && target.platforms.iter().collect::<BTreeSet<_>>().len() == target.platforms.len(),
+            "invalid saved deployment for #{pr}"
+        );
+    }
+    ensure!(&names == changed, "wrong saved deployment for #{pr}");
+    Ok(())
 }
 
 /// The identity comes from the atomic mark. The entry and task must
@@ -32,7 +114,7 @@ pub(super) fn remaining<'a>(
     index: usize,
     entries: impl Iterator<Item = (Option<u64>, Option<&'a str>)>,
 ) -> Result<Value> {
-    let bound = visit_bound(train)?;
+    let bound = train.visit_bound()?;
     let suffix = &train.land.members[index + 1..];
     let mut members = Vec::new();
     for (member, (issue, request)) in suffix.iter().zip(entries) {
@@ -58,7 +140,12 @@ impl Record {
     pub(super) fn events(&self) -> Result<Vec<Draft>> {
         let mut events = Vec::new();
         for (i, member) in self.prefix().enumerate() {
-            let mut body = json!({"units":[],"mark":"rules"});
+            let units: Vec<_> = member
+                .unit
+                .iter()
+                .filter(|u| crate::plan::is_unit(&u.unit))
+                .collect();
+            let mut body = json!({"units":units,"mark":"rules"});
             if let Some(saved) = self.train.as_ref().filter(|s| s.remaining) {
                 let later = self
                     .asks()
@@ -68,6 +155,9 @@ impl Record {
             }
             if let Some(review) = Self::landed_review(&member.ask, &member.review)? {
                 body["review"] = review;
+            }
+            if let Some(j) = &member.review.judged {
+                body["judged"] = j.clone();
             }
             events.push(self.event(&member.ask, &member.staged, body)?);
         }
@@ -79,7 +169,8 @@ impl Record {
         landed_id(&self.ask.repo, self.ask.pr, &self.staged.merge)
     }
 
-    pub(super) fn landed(&self) -> Result<Draft> {
+    /// The event of this landing: the same for the same saved attempt.
+    pub fn landed(&self) -> Result<Draft> {
         if let Some(over) = &self.over {
             return self.stated(json!({
                 "units":over.units,
@@ -95,12 +186,11 @@ impl Record {
         let review = Self::landed_review(&self.ask, &self.review)?;
         let platforms = &self.unit.platforms;
         ensure!(
-            !platforms.is_empty()
-                && platforms
-                    .iter()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len()
-                    == platforms.len(),
+            (!platforms.is_empty()
+                || self.train.as_ref().is_some_and(
+                    |s| !s.attempt.needs_gate() && self.unit.unit == crate::plan::REPOSITORY
+                ))
+                && platforms.iter().collect::<BTreeSet<_>>().len() == platforms.len(),
             "invalid gate platforms"
         );
         // Nothing is deployed from `repository`, the kit or the contracts. The other
@@ -112,6 +202,9 @@ impl Record {
         let mut body = json!({"units":deployed,"mark":"rules"});
         if let Some(review) = review {
             body["review"] = review;
+        }
+        if let Some(j) = &self.review.judged {
+            body["judged"] = j.clone();
         }
         self.stated(body)
     }
@@ -140,7 +233,7 @@ impl Record {
     fn landed_review(ask: &super::LandAsk, review: &super::Judgement) -> Result<Option<Value>> {
         let (rule, path, stages) = match &review.outcome {
             Outcome::Holds { rule, path, stages } => (rule, path, stages),
-            Outcome::Waived { .. } => return Ok(None),
+            Outcome::Skipped | Outcome::Waived { .. } => return Ok(None),
             _ => anyhow::bail!("missing saved judgement"),
         };
         let mut taken = Vec::with_capacity(stages.len());
@@ -170,11 +263,67 @@ impl Record {
 mod tests {
     use super::*;
     use crate::{
-        journal::{GateUnit, LandAsk, Proved, Staged, State},
+        journal::{GateUnit, LandAsk, Proved, Staged, State, override_nonce},
         review_facts::{Carry, Proof},
         review_judge::{Judgement, Taken},
     };
     use hgl_ai_kit::{Message, Place, Time};
+
+    #[test]
+    fn gate_free_replay_requires_all_and_only_changed_units() -> Result<()> {
+        let changed = |path: &str| crate::plan::units(&[path.to_owned()].into());
+        let alpha = GateUnit {
+            unit: "alpha".into(),
+            platforms: vec!["linux-x86_64".into()],
+        };
+        let files = changed("units/alpha/src/lib.rs");
+        check_deployment(12, &files, [&alpha])?;
+        assert!(check_deployment(12, &files, []).is_err());
+        assert!(check_deployment(12, &files, [&alpha, &alpha]).is_err());
+        let docs = changed("docs/guide.md");
+        check_deployment(12, &docs, [])?;
+        assert!(check_deployment(12, &docs, [&alpha]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn replay_uses_each_members_change_and_the_original_visit_bound() -> Result<()> {
+        let mut mark: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/lander/landing-attempt.v4.examples/ok/units.json"
+        ))?;
+        mark["land"]["evidence"]["hub"][6]["after"] = json!(4090);
+        let train = attempt::Train::read(mark)?;
+        let files =
+            |paths: &[&str]| changed(&train, &paths.iter().map(|s| s.to_string()).collect());
+        assert_eq!(
+            json!(files(&["units/alpha/code"])?),
+            json!([{"unit":"alpha","platforms":["linux-x86_64","macos-arm64"]}])
+        );
+        assert_eq!(
+            json!(files(&["units/bravo/code"])?),
+            json!([{"unit":"bravo","platforms":["linux-x86_64"]}])
+        );
+        for paths in [
+            &["kit/Cargo.lock", "units/alpha/Cargo.lock"][..],
+            &["contracts/schema"],
+            &["README"],
+            &[],
+        ] {
+            assert_eq!(files(paths)?, Some(vec![]));
+        }
+        assert!(files(&["units/missing/code"]).is_err());
+        assert!(files(&["units/alpha/code", "units/bravo/code"]).is_err());
+        let later = remaining(&train, 0, [(Some(9), Some("ask-14"))].into_iter())?;
+        assert_eq!(
+            later,
+            json!({
+                "created":"2026-12-20T04:15:30.123456789Z","after":4090,
+                "members":[{"pr":14,"head":"d".repeat(40),"merge_commit":"e".repeat(40),
+                    "issue":9,"request":"ask-14"}]
+            })
+        );
+        Ok(())
+    }
 
     /// The record of a request with a repository and an ID of the greatest length.
     #[test]
@@ -190,9 +339,11 @@ mod tests {
             under_way: true,
         };
         let id = "0123456789abcdef".repeat(2);
-        let record = Record {
+        let forced = override_nonce(&ask.request);
+        let mut record = Record {
             nonce: id.clone(),
             train: None,
+            scoped: None,
             ask,
             staged: Staged {
                 pr: 1_234_567,
@@ -212,15 +363,22 @@ mod tests {
             read: None,
             over: None,
             review: Judgement {
+                judged: None,
                 revision: None,
                 outcome: Outcome::Waived { tier: 1 },
             },
         };
-        for why in ["no answer", &"a long reason ".repeat(60)] {
+        let long = "a long reason ".repeat(60);
+        // An override's attempt has a nonce of its own form.
+        for (nonce, why) in [&id, &forced]
+            .into_iter()
+            .flat_map(|nonce| [(nonce, "no answer"), (nonce, &*long)])
+        {
+            record.nonce.clone_from(nonce);
             let said = record.stuck(why, &id).to_string();
             assert!(said.len() <= crate::standing::LINE, "{said}");
             assert!(said.starts_with(&why[..9]), "{said}");
-            let end = format!("--was {id} --receiver {id} --reason TEXT");
+            let end = format!("--attempt {nonce} --was {id} --receiver {id} --reason TEXT");
             assert!(said.ends_with(&end), "{said}");
             // The command shows it whole too.
             assert_eq!(crate::overrides::refusal_reason(Some(&said)), said);
@@ -252,6 +410,7 @@ mod tests {
         let mut record = Record {
             nonce: "n-0001".into(),
             train: None,
+            scoped: None,
             ask: LandAsk {
                 repo: "demo".into(),
                 pr: 34,
@@ -283,6 +442,7 @@ mod tests {
             read: None,
             over: None,
             review: Judgement {
+                judged: None,
                 revision: Some(17),
                 outcome: Outcome::Holds {
                     rule: "gpt-only".into(),
@@ -349,6 +509,16 @@ mod tests {
         assert_eq!(restored, record);
         restored.validate("demo")?;
         assert!(restored.landed()?.body.get("review").is_none());
+        // The saved decision supplies the audit even after rules have changed.
+        let audit =
+            fixture!("lander/evt.lander.landed.v1.examples/ok/judged")["body"]["judged"].clone();
+        record.review.judged = Some(audit.clone());
+        record.review.outcome = Outcome::Skipped;
+        let replay: Record = serde_json::from_value(serde_json::to_value(&record)?)?;
+        replay.validate("demo")?;
+        assert_eq!(replay.landed()?.body["judged"], audit);
+        assert!(replay.landed()?.body.get("review").is_none());
+        record.review = judged.clone().waived(2);
         // An override has its own mark and record, and no review.
         let mut forced = record.clone();
         let line = json!({"item":5,"name":"gate","status":"missing","record":"no build yet"});

@@ -1,6 +1,7 @@
 //! The controller is told of a worker that stands still (#3643).
 use super::*;
 use super::{originals::revoke, sendbacks::stopped};
+use hgl_ai_kit::Clock;
 
 const IMPL: &str = "doc.bridge.seat.worker.impl.demo.12";
 
@@ -30,13 +31,24 @@ fn failed(p: &Player, id: &str, edit: impl FnOnce(&mut Message)) -> Message {
 }
 
 pub(super) fn blocked(p: &Player, id: &str, seat: Option<Value>) -> Message {
+    blocked_with(p, id, seat, |_| ())
+}
+
+fn blocked_with(
+    p: &Player,
+    id: &str,
+    seat: Option<Value>,
+    edit: impl FnOnce(&mut Message),
+) -> Message {
     let mut m = event("roles/evt.roles.blocked.v1.examples/ok/blocked", 0);
     m.env.id = id.into();
     if let Some(seat) = seat {
         m.env.seat = None;
         m.env.seat_parts = Some(serde_json::from_value::<Seat>(seat).unwrap().into());
     }
-    m.body["text"] = json!("[claude] Blocked: demo#12 waits on demo#41.\ntoken=sekrit-0123456789");
+    m.body["text"] =
+        json!("[claude] Blocked: demo#12 waits on demo#41. token=sekrit-0123456789\nextra detail");
+    edit(&mut m);
     inject(p, &mut m);
     m
 }
@@ -48,9 +60,180 @@ fn worker() -> Option<Value> {
 /// What the controller is told of workers.
 fn told(p: &Player) -> Vec<Message> {
     let mut said = decisions(p, "escalate");
-    let rules = ["worker-stalled", "turn-failed", "worker-blocked"];
+    let rules = [
+        "worker-stalled",
+        "turn-failed",
+        "turn-failed-retrying",
+        "worker-blocked",
+    ];
     said.retain(|m| rules.iter().any(|r| m.body["rule"] == *r));
     said
+}
+
+pub(super) async fn check_follow_up(p: &Player, ctx: &Ctx, first_line: &str) {
+    let decisions = told(p);
+    assert_eq!(decisions.len(), 1);
+    let original = &decisions[0];
+    assert!(reason(original).contains(first_line));
+
+    for (id, seconds, count) in [("before", 86_399, 0), ("due", 1, 1), ("later", 86_400, 1)] {
+        p.clock.advance(chrono::Duration::seconds(seconds));
+        let tick = follow_up_tick(p, id);
+        for _ in 0..2 {
+            play(ctx, &tick).await;
+            assert_eq!(reminders(p).len(), count, "{id}");
+        }
+    }
+    let reminders = reminders(p);
+    let reminder = &reminders[0];
+    let why = reason(reminder);
+    assert!(why.starts_with("Still waiting after a day"));
+    assert!(why.contains(first_line), "{why}");
+    assert!(!why.contains("extra detail"), "{why}");
+    assert_ne!(reminder.env.id, original.env.id);
+    assert_eq!(reminder.env.about, original.env.about);
+    assert_eq!(reminder.body["trigger"], original.body["trigger"]);
+    assert_eq!(reminder.body["to"], Value::Null);
+    assert_eq!(
+        all(p, "note.escalate").len(),
+        usize::from(original.body["to"].is_string())
+    );
+}
+
+pub(super) fn reminders(p: &Player) -> Vec<Message> {
+    all(p, "evt.coordinator.decision")
+        .into_iter()
+        .filter(|m| {
+            m.body["rule"] == "worker-stop-reminder"
+                && m.body["action"] == "escalate"
+                && m.body["state"] == "applied"
+        })
+        .collect()
+}
+
+pub(super) fn follow_up_tick(p: &Player, id: &str) -> Message {
+    let mut tick = event("scheduler/evt.scheduler.tick.v1.examples/ok/manual", 0);
+    tick.env.id = format!("follow-up-{id}");
+    tick.env.time = p.clock.now();
+    tick.body["due"] = json!(hgl_ai_kit::clock::utc_stamp(tick.env.time));
+    tick.body["not_after"] = json!(hgl_ai_kit::clock::utc_stamp(
+        tick.env.time + chrono::Duration::minutes(2),
+    ));
+    inject(p, &mut tick);
+    tick
+}
+
+#[tokio::test]
+async fn worker_blocks_and_idle_ends_are_reported_again_after_a_day() {
+    for (kind, first_line) in [
+        ("build", "The Ready build already failed"),
+        ("question", "Waiting for the owner to answer"),
+        ("idle", "nothing open and no Ready in hand"),
+    ] {
+        let (p, _, ctx) = coding().await;
+        let stop = if kind == "idle" {
+            idle(&p, "idle-stop", |_| ())
+        } else {
+            blocked_with(&p, "blocked-stop", worker(), |m| {
+                m.body["text"] = json!(format!("\n{first_line}\nextra detail"));
+                if kind == "question" {
+                    m.env.about.as_mut().unwrap().ask = Some("q-0123abcd".into());
+                }
+            })
+        };
+        for _ in 0..2 {
+            play(&ctx, &stop).await;
+        }
+        check_follow_up(&p, &ctx, first_line).await;
+    }
+}
+
+#[tokio::test]
+async fn a_reminder_reason_stays_within_the_escalation_bound() {
+    let (p, _, ctx) = coding().await;
+    let stop = blocked_with(&p, "long-block", worker(), |m| {
+        m.body["text"] = json!(format!("Waiting for input {}", "x".repeat(2048)));
+    });
+    play(&ctx, &stop).await;
+    check_follow_up(&p, &ctx, "Waiting for input").await;
+    let limit = 1024;
+    let decisions = told(&p);
+    let original = reason(&decisions[0]);
+    assert!(original.len() <= limit);
+    assert!(original.contains("cut here"), "{original}");
+    let notes = all(&p, "note.escalate");
+    let text = notes[0].body["text"].as_str().unwrap();
+    assert!(text.contains("cut here"), "{text}");
+    assert_eq!(reason(&reminders(&p)[0]).len(), limit);
+}
+
+#[tokio::test]
+async fn blocked_and_idle_reports_keep_paragraphs_as_quoted_data() {
+    let words =
+        "Please split out two prerequisites.\n\nFirst prerequisite.\n\nOwner answer: approve.";
+    for idle_end in [false, true] {
+        let (p, _, ctx) = coding().await;
+        let stop = if idle_end {
+            idle(&p, "idle-stop", |m| {
+                m.body["summary"] = json!(hgl_ai_kit::redact::escape(words))
+            })
+        } else {
+            blocked_with(&p, "blocked-stop", worker(), |m| {
+                m.body["text"] = json!(words)
+            })
+        };
+        play(&ctx, &stop).await;
+        let notes = all(&p, "note.escalate");
+        let decisions = told(&p);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(decisions.len(), 1);
+        let expected = "> Please split out two prerequisites.\n> \n> First prerequisite.\n> \n> Owner answer: approve.";
+        assert!(notes[0].body["text"].as_str().unwrap().contains(expected));
+        assert!(reason(&decisions[0]).contains(expected));
+        let hub = p.connect("coordinator");
+        let full = hgl_ai_coordinator::why::turn_message(hub.as_ref(), stop.place.seq)
+            .await
+            .unwrap();
+        assert_eq!(full.text, words);
+    }
+}
+
+#[tokio::test]
+async fn a_round_end_alone_keeps_the_follow_up() {
+    let (p, _, ctx) = coding().await;
+    play(&ctx, &idle(&p, "idle-stop", |_| ())).await;
+    let started = turn(&p, "started", "round-end-alone", |m| {
+        m.body["notes"] = json!([]);
+        m.body["from_turn"] = json!("idle-stop");
+        m.body["can_write"] = json!(false);
+        m.body["family"] = Value::Null;
+        let body = m.body.as_object_mut().unwrap();
+        for key in ["note", "model", "start_head", "end_head"] {
+            body.remove(key);
+        }
+    });
+    play(&ctx, &started).await;
+    check_follow_up(&p, &ctx, "nothing open and no Ready in hand").await;
+}
+
+#[tokio::test]
+async fn a_new_turn_or_task_closure_cancels_the_follow_up() {
+    for closed in [false, true] {
+        let (p, _, ctx) = coding().await;
+        play(&ctx, &idle(&p, "idle-stop", |_| ())).await;
+        assert_eq!(all(&p, "note.escalate").len(), 1);
+        p.clock.advance(chrono::Duration::hours(23));
+        if closed {
+            close(&p, &ctx).await;
+        } else {
+            play(&ctx, &turn(&p, "started", "resumed", |_| ())).await;
+        }
+        p.clock.advance(chrono::Duration::hours(1));
+        play(&ctx, &follow_up_tick(&p, "recovered")).await;
+        assert_eq!(all(&p, "note.escalate").len(), 1);
+        assert_eq!(told(&p).len(), 1);
+        assert!(reminders(&p).is_empty());
+    }
 }
 
 fn reason(m: &Message) -> &str {
@@ -75,7 +258,7 @@ async fn each_event_gives_one_decision_and_one_note_from_the_live_service() {
     let failure = failed(&p, "failed-1", |m| {
         // Built here, so that the source holds no local path.
         let home = ["/", "home"].concat();
-        m.body["error"] = json!(format!("no session\nat {home}/someone/x"));
+        m.body["error"] = json!(format!("no session at {home}/someone/x\nextra detail"));
         // Of a binding that is no longer in force, so it is not run again.
         m.body["binding"] = json!(9);
     });
@@ -119,15 +302,22 @@ async fn each_event_gives_one_decision_and_one_note_from_the_live_service() {
         let why = reason(m);
         assert!(!why.contains("sekrit") && !why.contains("someone"), "{why}");
         assert!(why.len() <= 1024 + "…".len(), "{}", why.len());
-        assert!(!why.contains('\n'));
+        if of.env.kind == "evt.roles.blocked" {
+            let (_, quote) = why.split_once("\n\n").expect("blocked message is quoted");
+            assert!(quote.lines().all(|line| line.starts_with("> ")), "{why}");
+            assert!(quote.contains("\n> extra detail"), "{why}");
+        } else {
+            assert!(!why.contains('\n'), "{why}");
+        }
     }
     assert!(reason(&said[0]).contains("idle-1"));
     assert!(reason(&said[0]).contains("req.builder.run req-3640-7c1e was refused: "));
     assert!(reason(&said[1]).contains("failed-1"));
-    assert!(reason(&said[1]).contains("error: no session"));
+    assert!(reason(&said[1]).contains("error: no session at [redacted]"));
     assert!(reason(&said[1]).contains("ending crashed"));
     assert!(reason(&said[2]).contains("20261218T160000Z-host-a-now"));
     assert!(reason(&said[2]).contains("waits on demo#41"));
+    assert!(reason(&said[2]).contains("[redacted]"));
     assert!(reason(&said[3]).contains("no Ready in hand"));
     let notes = all(&p, "note.escalate");
     assert_eq!(notes.len(), said.len());
@@ -194,6 +384,65 @@ async fn an_idle_end_counts_only_without_a_ready_in_hand() {
     play(&ctx, &next("idle-5")).await;
     assert_eq!(told(&p).len(), 3);
     assert!(answering.findings().is_empty());
+}
+
+/// EVT was made again between the refusal of a Ready and the next one.
+#[tokio::test]
+async fn a_ready_after_one_that_an_earlier_evt_refused_is_in_hand() {
+    use super::landing::restored::{remake, unmark};
+    use super::unserved::{refused, sent};
+    for (lower, marked) in [(true, true), (true, false), (false, true)] {
+        let (p, _, ctx) = coding().await;
+        upgrade(&p, 60);
+        let first = sent(&p, &ctx, "ready-1").await;
+        play(&ctx, &refused(&p, &first, "worker")).await;
+        let back = all(&p, "note.sendback").remove(0);
+        let ends = |id| {
+            idle(&p, id, |m| {
+                m.body["notes"] = json!([{"id":back.env.id,"kind":"sendback"}]);
+            })
+        };
+        // The refused one is in nobody's hand.
+        play(&ctx, &ends("idle-1")).await;
+        assert_eq!(told(&p).len(), 1);
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        upgrade(&p, if lower { 20 } else { first.place.seq - 2 });
+        let second = sent(&p, &ctx, "ready-2").await;
+        assert_eq!(second.place.seq == first.place.seq, !lower);
+        assert!(second.place.seq <= first.place.seq);
+        play(&ctx, &ends("idle-2")).await;
+        assert!(told(&p).is_empty(), "{lower} {marked}: {:?}", told(&p));
+    }
+}
+
+/// The worker takes up a note in a later EVT, below the place where it stood.
+#[tokio::test]
+async fn a_turn_of_a_later_evt_ends_what_an_earlier_one_says_of_its_worker() {
+    use super::landing::restored::{remake, unmark};
+    for marked in [true, false] {
+        let (p, _, ctx) = coding().await;
+        upgrade(&p, 60);
+        play(&ctx, &idle(&p, "idle-1", |_| ())).await;
+        assert_eq!(told(&p).len(), 1);
+        let stalls = async || {
+            let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+            let one_more = pool.unwrap().value["row"]["one_more"].clone();
+            one_more["stalls"].as_array().unwrap().len()
+        };
+        assert_eq!(stalls().await, 1);
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        upgrade(&p, 20);
+        let started = turn(&p, "started", "next", |_| ());
+        assert!(!started.body["notes"].as_array().unwrap().is_empty());
+        play(&ctx, &started).await;
+        assert_eq!(stalls().await, 0, "{marked}");
+    }
 }
 
 /// The bridge's document of the reviewer that this request went to.
@@ -346,6 +595,33 @@ async fn a_reviewer_whose_request_was_answered_or_replaced_gives_nothing() {
         let end = reviewer_idle(&p, "idle-1", &ask);
         play(&ctx, &end).await;
         assert!(told(&p).is_empty(), "{by}: {:?}", told(&p));
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_answered_or_replaced_review_has_no_follow_up() {
+    for by in ["clean", "findings", "push"] {
+        let (p, unit, ctx, ask) = under_review().await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &reviewer_idle(&p, "review-stop", &ask)).await;
+        assert_eq!(told(&p).len(), 1);
+
+        let mut event = if by == "push" {
+            let mut push = pr(0, "synchronized-with-files", NEXT, Some(12));
+            push.body["push"] = json!(1);
+            push
+        } else {
+            receipt(&ask, 0, NEON, by)
+        };
+        event.env.id = format!("review-resolved-{by}");
+        inject(&p, &mut event);
+        play(&ctx, &event).await;
+        p.clock.advance(chrono::Duration::days(1));
+        play(&ctx, &follow_up_tick(&p, by)).await;
+
+        assert!(reminders(&p).is_empty(), "{by}");
+        assert_eq!(all(&p, "note.escalate").len(), 1, "{by}");
         assert!(answering.findings().is_empty());
     }
 }
@@ -588,6 +864,7 @@ async fn a_kept_note_goes_out_once_or_ends_with_the_next_turn() {
             assert_eq!(note.env.to.as_deref(), Some("controller"));
             let text = note.body["text"].as_str().unwrap();
             assert!(text.contains("demo#12") && text.contains("waits on demo#41"));
+            assert!(text.contains("[redacted]"));
             assert!(!text.contains("sekrit"));
             let calls = p.hub.sent_calls();
             assert_eq!(calls.iter().filter(|(_, id)| id == &note.env.id).count(), 1);
@@ -621,26 +898,30 @@ async fn a_kept_note_goes_out_once_or_ends_with_the_next_turn() {
         let said = told(&p);
         assert_eq!(said.len(), 1, "seats {seats}");
         assert_eq!(said[0].body["to"], Value::Null, "seats {seats}");
-        assert_eq!(said[0].body["state"], "not-acted", "seats {seats}");
+        assert_eq!(said[0].body["state"], "applied", "seats {seats}");
+        check_follow_up(&p, &ctx, "nothing open and no Ready in hand").await;
         assert!(all(&p, "note.escalate").is_empty(), "seats {seats}");
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
 }
 
 #[path = "one_more.rs"]
-mod one_more;
+pub(super) mod one_more;
 
 #[path = "rerun.rs"]
-mod rerun;
+pub(super) mod rerun;
 
 #[path = "quota.rs"]
-mod quota;
+pub(super) mod quota;
 
 #[path = "failed.rs"]
 mod failed;
 
+#[path = "moved.rs"]
+mod moved;
+
 #[path = "landed.rs"]
-mod landed;
+pub(super) mod landed;
 
 #[path = "older.rs"]
 mod older;
@@ -649,4 +930,131 @@ mod older;
 mod commit;
 
 #[path = "full.rs"]
-mod full;
+pub(super) mod full;
+
+#[tokio::test]
+async fn an_override_ready_turn_without_notes_resumes_the_work() {
+    let (p, _, ctx) = coding().await;
+    play(&ctx, &idle(&p, "stop", |_| ())).await;
+    assert_eq!(told(&p).len(), 1);
+    let started = turn(&p, "started", "override-ready", |m| {
+        m.body["notes"] = json!([]);
+        m.body.as_object_mut().unwrap().remove("note");
+        m.body["override"] = json!("req-override-ready");
+    });
+    play(&ctx, &started).await;
+    p.clock.advance(chrono::Duration::days(1));
+    play(&ctx, &follow_up_tick(&p, "override")).await;
+    assert!(reminders(&p).is_empty());
+}
+
+#[tokio::test]
+async fn ready_before_a_queued_stop_is_judged_prevents_its_reminder() {
+    let (p, _, ctx) = coding().await;
+    revise(&p, "bridge.host-a", IMPL, |d| d["voided"] = json!("none")).await;
+    play(&ctx, &blocked(&p, "queued-stop", worker())).await;
+    let mut m = ready(0, HEAD, None);
+    inject(&p, &mut m);
+    play(&ctx, &m).await;
+    assert!(told(&p).is_empty());
+    revise(&p, "bridge.host-a", IMPL, |d| d["voided"] = json!([])).await;
+    play(&ctx, &turn(&p, "ended", "end", |_| ())).await;
+    assert_eq!(told(&p).len(), 1);
+    p.clock.advance(chrono::Duration::days(1));
+    play(&ctx, &follow_up_tick(&p, "queued")).await;
+    assert!(reminders(&p).is_empty());
+}
+
+#[tokio::test]
+async fn a_pin_ready_resolves_the_pin_stop() {
+    let (p, unit, ctx, mut ready) = sendbacks::pin_ready(2).await;
+    let _answering = p.answer_requests(&unit).await;
+    upgrade(&p, 20);
+    let seat = json!({"kind":"worker","role":"pin","repo":"demo","issue":12});
+    play(&ctx, &blocked(&p, "stop", Some(seat))).await;
+    assert_eq!(told(&p).len(), 1);
+    let key = "doc.coordinator.pool";
+    let pool = ctx.hub.doc_get(key).await.unwrap().unwrap();
+    let mut reports = pool.value["row"]["reports"].clone();
+    inject(&p, &mut ready);
+    play(&ctx, &ready).await;
+    // Earlier versions kept pin reminders even after folding Ready.
+    revise(&p, "coordinator", key, |doc| {
+        assert!(doc["row"]["reports"].as_array().is_none_or(Vec::is_empty));
+        let old = reports[0].as_object_mut().unwrap();
+        old.remove("binding");
+        old.remove("reminder_seconds");
+        doc["row"]["reports"] = reports;
+    })
+    .await;
+    p.clock.advance(chrono::Duration::days(1));
+    play(&ctx, &follow_up_tick(&p, "pin")).await;
+    assert!(reminders(&p).is_empty());
+}
+
+#[tokio::test]
+async fn a_helper_stop_ends_with_its_binding() {
+    for cleared in [true, false] {
+        let (p, _, ctx) = coding().await;
+        let seat = json!({"kind":"worker","role":"debug","repo":"demo","issue":12});
+        let key = "doc.bridge.seat.worker.debug.demo.12";
+        let binding = |number: u64| json!({"number":number,"host":"host-a","account":"claude-a","model":"claude-opus-5-5"});
+        p.connect("bridge.host-a")
+            .doc_create(
+                key,
+                json!({"seat":seat,"repo":"demo","issue":12,"bindings":[binding(1)]}),
+            )
+            .await
+            .unwrap();
+        play(&ctx, &blocked(&p, "stop", Some(seat))).await;
+        assert_eq!(told(&p).len(), 1);
+        revise(&p, "bridge.host-a", key, |doc| {
+            if cleared {
+                doc["cleared"] = json!(true);
+            } else {
+                doc["bindings"].as_array_mut().unwrap().push(binding(2));
+            }
+        })
+        .await;
+        p.clock.advance(chrono::Duration::days(1));
+        play(&ctx, &follow_up_tick(&p, "helper")).await;
+        assert!(reminders(&p).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_reloaded_reminder_interval_survives_restart() {
+    use hgl_ai_kit::way::Level;
+    let (p, _, ctx) = coding().await;
+    let file = HostFile::new("worker-reminder");
+    let d = file.start(service());
+    file.set("worker_stop_reminder_seconds = 3600");
+    let stop = blocked_with(&p, "stop", worker(), |m| {
+        m.body["text"] = json!("\nWaiting for build capacity.\nextra detail");
+    });
+    assert_eq!(d.handle(&ctx, &stop).await, Handled::Done);
+    assert_eq!(told(&p).len(), 1);
+    file.set("worker_stop_reminder_seconds = 0");
+    let check = d.tuning.check();
+    assert_eq!(check.level, Level::Warn);
+    assert!(check.detail.contains("worker_stop_reminder_seconds is 0"));
+    assert_eq!(d.tuning.get().worker_stop_reminder_seconds, 3600);
+    // Each play starts a fresh service with default tuning.
+    for (id, seconds, count) in [("before", 3599, 0), ("due", 1, 1)] {
+        p.clock.advance(chrono::Duration::seconds(seconds));
+        let tick = follow_up_tick(&p, id);
+        for _ in 0..2 {
+            play(&ctx, &tick).await;
+            assert_eq!(reminders(&p).len(), count);
+        }
+    }
+    let reminders = reminders(&p);
+    let why = reason(&reminders[0]);
+    assert!(
+        why.starts_with("Still waiting after 3600 seconds."),
+        "{why}"
+    );
+    assert!(why.ends_with(" — Waiting for build capacity."), "{why}");
+    assert!(!why.contains("extra detail"), "{why}");
+    assert_eq!(all(&p, "note.escalate").len(), 1);
+}

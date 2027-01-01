@@ -160,7 +160,9 @@ impl Fake {
             }
             ["bootout", target] => {
                 let mut jobs = self.jobs.borrow_mut();
-                let job = jobs.get_mut(&label(target)).unwrap();
+                let Some(job) = jobs.get_mut(&label(target)) else {
+                    return (113, String::new());
+                };
                 if self.crash_at_stop.take() {
                     self.spawn(job);
                 }
@@ -282,56 +284,10 @@ impl Fixture {
     fn new(more: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        // SAFETY: the call has no condition.
-        let owner = unsafe { libc::geteuid() };
-        let paired = !more.is_empty();
-        for (name, mode) in [
-            ("bin", 0o755),
-            ("boot", 0o755),
-            ("unit", 0o755),
-            ("stage", 0o700),
-            ("unit/private", 0o700),
-            ("unit/private/a", 0o700),
-            ("unit/private/a/new", 0o700),
-        ] {
-            fs::create_dir(root.join(name)).unwrap();
-            chmod(&root.join(name), mode);
-        }
-        let base = root.join("unit");
-        let binary = root.join("bin/program");
-        let write = |path: &Path, text: &[u8], mode: u32| {
-            fs::write(path, text).unwrap();
-            chmod(path, mode);
-        };
-        let profile = format!(
-            "deploy_user _deploy\nstage {}\nbinary {}\n{more}",
-            root.join("stage").display(),
-            binary.display()
-        );
-        write(&base.join("profile"), profile.as_bytes(), 0o644);
-        write(&binary, &program("one"), 0o755);
-        let a = base.join("private/a");
-        write(&a.join("new/program"), &program("one"), 0o755);
-        let digests = format!(
-            "{}  {}\n{}  {}\n",
-            hash(&base.join("profile")).unwrap(),
-            base.join("profile").display(),
-            hash(&binary).unwrap(),
-            binary.display()
-        );
-        write(&a.join("new/digests"), digests.as_bytes(), 0o600);
-        let journal = format!("bootstrap {ONE} over none\n");
-        write(&a.join("journal"), journal.as_bytes(), 0o600);
-        write(&a.join("phase"), b"complete\n", 0o600);
-        std::os::unix::fs::symlink("a", base.join("private/live")).unwrap();
+        let place =
+            fixture::bootstrap(&root, "_deploy", more, ONE, program("one").as_slice()).unwrap();
         // As root the deploy login has to be another one, which owns the stage.
-        let deploy_uid = if owner == 0 { 1 } else { owner };
-        let place = Place {
-            boot: root.join("boot"),
-            base,
-            root: root.clone(),
-            owner,
-        };
+        let deploy_uid = if place.owner == 0 { 1 } else { place.owner };
         let sys = Fake {
             dir: root,
             jobs: RefCell::default(),
@@ -360,15 +316,12 @@ impl Fixture {
             _dir: dir,
         };
         f.give(&f.sys.dir.join("stage"));
-        if paired {
-            let base = &f.place.base;
-            write(&base.join("labels"), format!("{A} {B}\n").as_bytes(), 0o644);
-            write(&base.join("service-user"), b"_seat 471\n", 0o644);
-            write(&base.join("private/slot"), b"a\n", 0o600);
+        if !more.is_empty() {
+            fixture::pair(&f.place, [A, B], "_seat", 471).unwrap();
             for (name, label) in [("a.plist", A), ("b.plist", B)] {
-                write(&base.join(name), &f.plist(label), 0o644);
+                fixture::write(&f.place.base.join(name), f.plist(label), 0o644).unwrap();
             }
-            write(&f.boot(), &f.plist(A), 0o644);
+            fixture::write(&f.boot(), f.plist(A), 0o644).unwrap();
             f.sys.reboot();
         }
         f
@@ -489,6 +442,21 @@ impl Fixture {
     fn selected(&self, text: &str) {
         assert_eq!(self.ok("selection"), format!("{text}\n"));
     }
+
+    fn client(&self, letter: &str, pid: i32, name: &str) {
+        let bin = self.sys.dir.join("bin");
+        let selected = bin.join("client-slot");
+        let client = bin.join(format!("client-{letter}"));
+        let identity = files::with(&client, ".pid");
+        assert_eq!(text(&selected).unwrap(), format!("{letter}\n"));
+        let boot = self.sys.boots.get();
+        assert_eq!(text(&identity).unwrap(), format!("BOOT-{boot} {pid}\n"));
+        assert_eq!(fs::read(&client).unwrap(), program(name));
+        for (file, expected) in [(selected, 0o644), (identity, 0o644), (client, 0o755)] {
+            self.place.trusted(&file, false).unwrap();
+            assert_eq!(mode(&file).unwrap(), expected);
+        }
+    }
 }
 
 fn sha2_of(bytes: &[u8]) -> Vec<u8> {
@@ -516,11 +484,22 @@ fn only_the_fixed_verbs_are_taken() {
 #[test]
 fn a_command_rolls_twice_and_goes_back() {
     let f = Fixture::new("");
+    let journal = f.place.base.join("private/live/journal");
+    let first = fs::read_to_string(&journal).unwrap();
+    fs::write(&journal, format!("install {TWO} over {ONE}\n{first}")).unwrap();
     f.installed(ONE, None);
     f.ok("verify");
     f.install("two", TWO, ONE);
     f.install("three", THREE, TWO);
+    assert_eq!(
+        fs::read_to_string(&journal).unwrap(),
+        format!("install {THREE} over {TWO}\n")
+    );
     f.ok("rollback");
+    assert_eq!(
+        fs::read_to_string(&journal).unwrap(),
+        format!("rollback {TWO} over {THREE}\n")
+    );
     f.installed(TWO, Some(THREE));
     assert_eq!(
         fs::read(f.sys.dir.join("bin/program")).unwrap(),
@@ -836,6 +815,21 @@ fn what_was_checked_is_what_is_installed() {
     f.refused(&["--supervised", "status"], "digest mismatch");
 }
 
+/// The agent stages the program for itself alone (hgl-ai#6617).
+#[test]
+fn a_program_that_is_private_in_the_stage_is_installed_executable() {
+    let f = Fixture::new("");
+    f.stage("two", TWO);
+    chmod(&f.sys.dir.join("stage/program"), 0o600);
+    f.ok("check");
+    f.ok("install");
+    f.installed(TWO, Some(ONE));
+    let binary = f.sys.dir.join("bin/program");
+    assert_eq!(fs::read(&binary).unwrap(), program("two"));
+    let mode = binary.metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o755);
+}
+
 #[test]
 fn a_candidate_of_another_type_or_owner_is_refused() {
     let f = Fixture::new("");
@@ -1017,6 +1011,68 @@ fn a_drain_waits_for_the_end_of_the_outgoing_process() {
     f.ok("drain");
     f.selected("b");
     f.runs(B, "two");
+}
+
+#[test]
+fn the_client_follows_the_serving_process_through_handover_and_rollback() {
+    let f = Fixture::bridge();
+    let old = f.runs(A, "one");
+    f.install("two", TWO, ONE);
+    f.client("a", old, "one");
+    f.ok("start-b");
+    f.client("a", old, "one");
+    f.ok("rollback");
+    f.ok("abandon");
+    f.client("a", old, "one");
+
+    f.install("two", TWO, ONE);
+    f.ok("start-b");
+    let proved = f.newest().unwrap();
+    f.sys.working.set(true);
+    f.drain(&format!("{proved}\n")).unwrap();
+    f.client("b", proved, "two");
+    assert_eq!(f.sys.jobs.borrow().len(), 2);
+    f.sys.finish();
+    f.ok("rollback");
+    f.ok("abandon");
+    f.client("b", f.runs(B, "one"), "one");
+}
+
+#[test]
+fn the_client_identity_is_refreshed_when_the_old_slot_proves_after_reboot() {
+    let f = Fixture::bridge();
+    f.install("two", TWO, ONE);
+    f.ok("start-b");
+    f.sys.reboot();
+    let pid = f.runs(A, "two");
+    f.ok("drain");
+    f.client("a", pid, "two");
+}
+
+#[test]
+fn a_writable_bin_cannot_receive_a_client_selection() {
+    let f = Fixture::bridge();
+    f.stage("two", TWO);
+    f.ok("check");
+    let bin = f.sys.dir.join("bin");
+    chmod(&bin, 0o775);
+    f.refused(&["--reserved", "install"], "unprotected");
+    assert!(!bin.join("client-slot").exists());
+    assert!(!bin.join("client-a").exists());
+}
+
+#[test]
+fn a_restart_during_the_image_check_does_not_publish_a_stale_proof() {
+    let f = Fixture::bridge();
+    let old = f.runs(A, "one");
+    f.install("two", TWO, ONE);
+    f.ok("start-b");
+    f.sys.crash.set(true);
+    f.refused(&["drain"], "the service restarted");
+    f.selected("start b");
+    f.client("a", old, "one");
+    f.ok("drain");
+    f.client("b", f.runs(B, "two"), "two");
 }
 
 /// The old process works on for longer than the helper can wait. It is not ended with a
@@ -1343,4 +1399,77 @@ fn an_unsafe_reboot_helper_restarts_nothing() {
     f.place.owner -= 1;
     assert!(f.sys.shutdowns.borrow().is_empty());
     reboot::run(&f.place, &path, &f.sys).unwrap();
+}
+
+#[test]
+fn cleanup_retries_a_lost_bootout_without_reading_the_fixture() {
+    let f = Fixture::service();
+    fs::remove_file(f.place.base.join("profile")).unwrap();
+    f.sys.deaf.set(1);
+    f.sys.working.set(true);
+    fixture::cleanup(&f.sys, &[A.into(), B.into()]).unwrap();
+    assert!(f.sys.jobs.borrow().is_empty());
+    assert_eq!(f.sys.kills.borrow().len(), 1);
+}
+
+#[test]
+fn cleanup_reports_the_unconfirmed_label_and_still_removes_the_other() {
+    let f = Fixture::service();
+    f.sys.load(&f.place.base.join("b.plist"));
+    f.sys.deaf.set(2);
+    let error = fixture::cleanup(&f.sys, &[A.into(), B.into()]).unwrap_err();
+    assert!(error.to_string().contains(&format!("system/{A}:")));
+    assert!(f.sys.jobs.borrow().contains_key(A));
+    assert!(!f.sys.jobs.borrow().contains_key(B));
+    assert_eq!(f.sys.kills.borrow().len(), 1);
+}
+
+#[test]
+fn a_failed_print_does_not_confirm_cleanup_of_either_label() {
+    let f = Fixture::service();
+    f.sys.print_fails.set(true);
+    let error = fixture::cleanup(&f.sys, &[A.into(), B.into()]).unwrap_err();
+    for label in [A, B] {
+        assert!(error.to_string().contains(&format!("system/{label}:")));
+    }
+    assert!(f.sys.jobs.borrow().is_empty());
+}
+
+#[test]
+fn only_a_denial_inside_a_sandbox_withholds_the_rehearsal() {
+    let answer = |code, stderr: &str| -> Result<Output> {
+        Ok(Output {
+            code,
+            stderr: stderr.into(),
+            ..Default::default()
+        })
+    };
+    let unstarted =
+        |errno| -> Result<Output> { Err(std::io::Error::from_raw_os_error(errno).into()) };
+    let refused = || {
+        answer(
+            Some(1),
+            "Could not print domain: 1: Operation not permitted\n",
+        )
+    };
+    let read = |confined, probe| fixture::access("user/471", confined, probe);
+    for denied in [refused(), unstarted(libc::EPERM)] {
+        assert_eq!(read(true, denied).unwrap(), fixture::Access::Withheld);
+    }
+    for denied in [refused(), unstarted(libc::EPERM)] {
+        let error = format!("{:#}", read(false, denied).unwrap_err());
+        assert!(error.contains("user/471") && error.contains("not permitted"));
+    }
+
+    for confined in [true, false] {
+        let usable = read(confined, answer(Some(0), "")).unwrap();
+        assert_eq!(usable, fixture::Access::Usable);
+        let absent = answer(Some(113), "Could not find domain");
+        for broken in [absent, answer(Some(1), "other"), answer(None, "")] {
+            assert!(read(confined, broken).is_err());
+        }
+        for errno in [libc::ENOENT, libc::EACCES] {
+            assert!(read(confined, unstarted(errno)).is_err());
+        }
+    }
 }

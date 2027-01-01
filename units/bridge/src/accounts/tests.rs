@@ -200,6 +200,56 @@ async fn a_login_is_reported_with_its_own_times_before_any_rules() {
     t.shows("main", "ok", "signed in as 0123456789ab").await;
 }
 
+#[test]
+fn health_names_unregistered_logins_of_this_host() {
+    let mut t = T::new();
+    let opts: Options = serde_json::from_value(json!({
+        "host": PLAYED_HOST,
+        "roles": "roles",
+        "data_dir": "data",
+    }))
+    .unwrap();
+    let rules = json!({"accounts": {
+        "missing": {"host": PLAYED_HOST, "runtime": "codex", "user": "hgl"},
+        "remote": {"host": "second", "runtime": "agy", "user": "hgl"},
+    }});
+    t.accounts.set(&t.bus, &opts, &opts.tuning, &rules);
+    let checks = t.accounts.shown.checks();
+    assert_eq!(checks.len(), 1);
+    assert!(checks[0].line().contains("login missing:"));
+    assert!(checks[0].line().contains("not registered on this host"));
+
+    t.accounts.set(&t.bus, &opts, &opts.tuning, &Value::Null);
+    assert!(t.accounts.shown.checks().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn health_shows_a_missing_login_directory_before_the_hub_confirms_it() {
+    let mut t = T::new();
+    t.follow(&logins(&[("main", "hgl")]), &Value::Null);
+    t.reading(0, figures(FIRST, OLD), 1).await;
+    t.shows("main", "ok", "signed in").await;
+
+    t.p.hub.cut("evt.bridge.account", 0);
+    t.advance(900);
+    t.describe(true).await;
+    let asked = t.next("usage").await;
+    let result = json!({"error":"private words","code":"no-login"});
+    let _ = asked.answer.send(Ok(Said { exit: 1, result }));
+    t.shows("main", "warn", "not confirmed").await;
+    t.shows("main", "warn", "login directory missing").await;
+    t.reported(1).await;
+
+    t.advance(60);
+    assert_eq!(t.reported(2).await[1].body["signed_in"], false);
+    t.shows("main", "warn", "login directory missing").await;
+
+    t.quiet().await;
+    t.advance(60);
+    t.reading(0, figures(FIRST, OLD), 3).await;
+    t.shows("main", "ok", "signed in").await;
+}
+
 /// #3803: a login that is signed in again is not held for the rest of `usage_every_s`.
 #[tokio::test(start_paused = true)]
 async fn a_signed_out_login_is_read_again_after_the_least_time() {
@@ -439,6 +489,44 @@ async fn a_guard_that_takes_only_young_figures_shortens_the_interval() {
 }
 
 #[test]
+fn tree_verification_and_roles_use_the_selected_hosts_origin() {
+    use kit::settings::{HOST_FILE_ENV, host_file_from, load_from};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = |origin: &str| {
+        let path = dir.path().join(format!("{origin}.toml"));
+        std::fs::write(
+            &path,
+            format!(
+                "[bridge]\nhost='{PLAYED_HOST}'\ndata_dir='data'\nroles='roles'\n\
+             [tree]\nclone_url='https://{origin}.invalid/{{repo}}'\n"
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let inherited = config("inherited");
+    let opts = Options::load_host(&config("selected")).unwrap();
+    let verify =
+        Program::tree(&opts).command(&["verify-head", "--request", "request.json", "--json"]);
+    for command in [verify, Program::roles(&opts).command(&[])] {
+        let path = host_file_from(|key| {
+            command
+                .as_std()
+                .get_envs()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.map(|v| v.to_owned()))
+                .unwrap_or_else(|| {
+                    (key == HOST_FILE_ENV).then(|| inherited.clone().into_os_string())
+                })
+        })
+        .unwrap();
+        let tree: Value = load_from(&path, "tree").unwrap();
+        assert_eq!(tree["clone_url"], "https://selected.invalid/{repo}");
+    }
+}
+
+#[test]
 fn another_users_adaptor_runs_through_installs_helper() {
     let mut opts = Options {
         host: PLAYED_HOST.into(),
@@ -458,7 +546,7 @@ fn another_users_adaptor_runs_through_installs_helper() {
     let of = |opts: &Options, own| Program::of(opts, &login("hgl"), own);
     assert_eq!(
         of(&opts, Some("hgl")),
-        Program("seat-claude".into(), vec![])
+        Program::new("seat-claude".into(), vec![])
     );
     let helper = [
         "-n",
@@ -469,12 +557,34 @@ fn another_users_adaptor_runs_through_installs_helper() {
         "/usr/local/libexec/hgl-v3-seat",
         "claude",
     ];
-    let helped = Program("/usr/bin/sudo".into(), helper.map(str::to_owned).into());
+    let helped = Program::new("/usr/bin/sudo".into(), helper.map(str::to_owned).into());
     assert_eq!(of(&opts, Some("bridge")), helped);
     opts.adaptors.insert("claude".into(), "/opt/seat".into());
-    assert_eq!(of(&opts, Some("hgl")), Program("/opt/seat".into(), vec![]));
+    assert_eq!(
+        of(&opts, Some("hgl")),
+        Program::new("/opt/seat".into(), vec![])
+    );
     // A row that names an own program says nothing of another user's.
     assert_eq!(of(&opts, None), helped);
+
+    let file = PathBuf::from("selected-host.toml");
+    opts.file = Some(file.clone());
+    for words in [
+        &["describe", "--json"][..],
+        &["usage", "--account", "main", "--json"][..],
+    ] {
+        let direct = of(&opts, Some("hgl")).command(words);
+        assert!(direct.as_std().get_envs().any(|(key, value)| {
+            key == kit::settings::HOST_FILE_ENV && value == Some(file.as_os_str())
+        }));
+        let other = of(&opts, Some("bridge")).command(words);
+        assert!(
+            !other
+                .as_std()
+                .get_envs()
+                .any(|(key, _)| key == kit::settings::HOST_FILE_ENV)
+        );
+    }
 }
 
 /// A name that sudo or an adaptor could take for an option runs nothing.
@@ -536,6 +646,17 @@ impl Gate {
             "max_age_s":3600,"limits":[{"scope":"all","window":"5h","stop_at_pct":90}]});
         change(&mut guard);
         self.state.rules["usage_dispatch"] = json!({"guards":{"impl":guard}});
+        self
+    }
+
+    /// A second guard of the login, for another model.
+    fn beside(mut self, change: impl FnOnce(&mut Value)) -> Self {
+        let guards = &mut self.state.rules["usage_dispatch"]["guards"];
+        let mut guard = guards["impl"].clone();
+        guard["model"] = json!("haiku");
+        change(&mut guard);
+        // It comes before the first one in the order of the names.
+        guards["desk"] = guard;
         self
     }
 
@@ -633,6 +754,22 @@ fn figures_that_are_too_old_or_of_later_than_now_allow_nothing() {
     let c = new().guard(|g| g["max_age_s"] = json!(600));
     assert_eq!(c.bar_at("20261218T163000Z"), None);
     stale(&c, "20261218T163001Z");
+    // Another model's guard says so only for a model that has none of its own,
+    // and only with a limit of all models.
+    let c = new().guard(|g| {
+        g["model"] = json!("haiku");
+        g["max_age_s"] = json!(600);
+    });
+    assert_eq!(c.bar_at("20261218T163000Z"), None);
+    stale(&c, "20261218T163001Z");
+    let c = new().guard(|g| {
+        g["model"] = json!("haiku");
+        g["max_age_s"] = json!(600);
+        g["limits"][0]["scope"] = json!("haiku");
+    });
+    assert_eq!(c.bar_at("20261218T163001Z"), None);
+    let c = new().guard(|_| {}).beside(|g| g["max_age_s"] = json!(600));
+    assert_eq!(c.bar_at("20261218T163001Z"), None);
 }
 
 #[test]
@@ -681,7 +818,23 @@ fn a_guards_stop_holds_and_an_owners_waiver_sets_aside_the_stop_alone() {
     used(90.0)
         .guard(|_| {})
         .spent("all 5h is 90% used, and 90% is the most");
-    used(90.0).guard(|g| g["model"] = json!("haiku")).allows();
+    // A stop of all models holds for each one of the login, a narrower one for
+    // the guard's own alone.
+    let haiku = |g: &mut Value| g["model"] = json!("haiku");
+    let bound = |mut c: Gate, model: &str| {
+        c.cfg.binding["model"] = json!(model);
+        c
+    };
+    for model in ["opus", "haiku"] {
+        bound(used(89.0).guard(haiku), model).allows();
+        bound(used(90.0).guard(haiku), model).spent("all 5h is 90% used, and 90% is the most");
+    }
+    used(90.0)
+        .guard(|g| {
+            haiku(g);
+            g["limits"][0]["scope"] = json!("haiku");
+        })
+        .allows();
     let mut other = used(90.0).guard(|_| {});
     other.state.rules["usage_dispatch"]["guards"]["impl"]["profile"] = json!("other");
     other.allows();
@@ -703,6 +856,29 @@ fn a_guards_stop_holds_and_an_owners_waiver_sets_aside_the_stop_alone() {
     assert_eq!(resets(90.0, 85.0), parse_stamp("20261218T180000Z"));
     assert_eq!(resets(100.0, 100.0), parse_stamp("20261218T180000Z"));
     assert_eq!(resets(84.0, 85.0), None);
+    // One reading and the guard of haiku, for the binding of each model.
+    let resets_of = |model: &str, scope: &str| {
+        let c = used(90.0)
+            .found(|f| {
+                f["buckets"][0]["scope"] = json!(scope);
+                f["buckets"][0]["resets_at"] = json!("20261218T180000Z");
+            })
+            .guard(|g| {
+                haiku(g);
+                g["limits"][0]["scope"] = json!(scope);
+            });
+        let c = bound(c, model);
+        let now = parse_stamp(NOW).unwrap();
+        let state = &c.state;
+        state
+            .logins
+            .resets("main", &c.cfg.binding, &state.rules, now)
+    };
+    for model in ["opus", "haiku"] {
+        assert_eq!(resets_of(model, "all"), parse_stamp("20261218T180000Z"));
+    }
+    assert_eq!(resets_of("haiku", "haiku"), parse_stamp("20261218T180000Z"));
+    assert_eq!(resets_of("opus", "haiku"), None);
 
     let waiver = |issue: u64, account: &str| json!([{"task":{"repo":"Demo","issue":issue},"account":account,"owner_comment":1}]);
     let waived = |pct, w: Value| used(pct).guard(|g| g["waivers"] = w);
@@ -710,6 +886,43 @@ fn a_guards_stop_holds_and_an_owners_waiver_sets_aside_the_stop_alone() {
     waived(95.0, waiver(13, FIRST)).spent("95% used");
     waived(95.0, waiver(12, "0123456789ab")).spent("95% used");
     waived(100.0, waiver(12, FIRST)).spent("100% used");
+
+    // The waiver of the model's own guard holds against another one's stop too,
+    // and that of another model's guard does nothing for this model.
+    // The reading is below the own stop, so the other one alone holds the model.
+    let two = |pct: f64, waivers: Value| {
+        used(pct)
+            .guard(|g| {
+                g["limits"][0]["stop_at_pct"] = json!(97);
+                g["waivers"] = waivers;
+            })
+            .beside(|g| {
+                g["limits"][0]["stop_at_pct"] = json!(90);
+                g["waivers"] = json!([]);
+            })
+    };
+    two(89.0, json!([])).allows();
+    two(95.0, json!([])).spent("95% used, and 90% is the most");
+    two(95.0, waiver(13, FIRST)).spent("95% used, and 90% is the most");
+    two(95.0, waiver(12, FIRST)).allows();
+    // It sets aside neither a spent window, nor exhaustion, nor the age.
+    two(100.0, waiver(12, FIRST)).spent("100% used");
+    two(95.0, waiver(12, FIRST))
+        .found(|f| {
+            f["exhaustion"] = json!([{"scope":"all","window":"week","observed_at":OLD,
+                "resets_at":"20261219T000000Z"}]);
+        })
+        .spent("all is spent until 20261219T000000Z");
+    match two(95.0, waiver(12, FIRST)).bar_at("20261218T172001Z") {
+        Some(Bar::Not(why)) => assert!(why.contains("are stale")),
+        other => panic!("{other:?}"),
+    }
+    used(95.0)
+        .guard(|g| {
+            haiku(g);
+            g["waivers"] = waiver(12, FIRST);
+        })
+        .spent("95% used");
 }
 
 /// A command that failed leaves the figures as they are, which only get older.

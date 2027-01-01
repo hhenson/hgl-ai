@@ -1,15 +1,17 @@
 //! What the page shows: the documents as the hub has them, followed live. The feed holds
-//! each document as its unit wrote it, less secrets, and derives nothing.
+//! each document as its unit wrote it, with secrets masked and malformed usual-duration rows
+//! skipped. It derives which test run was the first of a task ([`crate::first`]).
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
 };
 
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Check, Doc, Hub, HubError, Time,
+    Check, Doc, Hub, HubError, Place, Time,
     clock::{parse_stamp, utc_stamp},
+    hub::EVENTS,
     redact::{redact, single_line},
 };
 use hmac::{Hmac, Mac};
@@ -19,6 +21,7 @@ use sha2::Sha256;
 use tokio::sync::watch;
 
 use crate::{
+    first::{self, First, Tests},
     schema,
     settings::{Live, Settings},
 };
@@ -72,7 +75,7 @@ pub fn sources() -> impl Iterator<Item = Source> {
     SOURCES.into_iter().chain(alive)
 }
 
-const SOURCES: [Source; 18] = [
+const SOURCES: [Source; 19] = [
     all("doc.state.task.", "doc.state.task.v1", &[]),
     // The issue's title alone, of a task's whole text.
     all(
@@ -118,12 +121,14 @@ const SOURCES: [Source; 18] = [
         "doc.state.seat.v2",
         &["role", "state", "turn", "held", "activity"],
     ),
+    // Of a worker its present turn alone, which is there only while it runs.
+    all("doc.state.seat.worker.", "doc.state.seat.v2", &["turn"]),
     all("doc.state.host.", "doc.state.host.v1", &["host", "units"]),
     // How long each step of a task usually takes, by repository.
     all("doc.state.usual.", "doc.state.usual.v1", &["rows"]),
     all("doc.deploy.host.", "doc.deploy.host.v1", &["units"]),
     live(
-        "doc.builder.build.",
+        first::BUILD,
         "doc.builder.build.v2",
         &[
             "id",
@@ -144,7 +149,7 @@ const SOURCES: [Source; 18] = [
         ],
     ),
     live(
-        "doc.tester.run.",
+        first::RUN,
         // A record does not say its version. The second accepts each good one of the first.
         "doc.tester.run.v2",
         &[
@@ -174,9 +179,13 @@ const SOURCES: [Source; 18] = [
     },
     // One document: how each act of the deputy did by its cards.
     all("doc.owner.acts", "doc.owner.acts.v1", &["rows"]),
-    // One document: how often each row of the rules' `wakes` counted, by day. The rest of it is
-    // the notifier's own.
-    all("doc.notifier.wakes", "doc.notifier.wakes.v1", &["days"]),
+    // One document: how often each row of the rules' `wakes` counted, by day, and the
+    // longest wait in force. The rest of it is the notifier's own.
+    all(
+        "doc.notifier.wakes",
+        "doc.notifier.wakes.v1",
+        &["days", "most_minutes"],
+    ),
     // The turns of each day. The page shows the deputy's, whose name is in the rules.
     all("doc.usage.seat.", "doc.usage.seat.v1", &["days"]),
     all(
@@ -225,7 +234,7 @@ impl Source {
     }
 
     /// The document as the page has it. `Ok(None)`: it is no longer there.
-    fn read(&self, value: Value) -> Result<Option<Value>, String> {
+    fn read(&self, mut value: Value) -> Result<Option<Value>, String> {
         if value.is_null() || value["withdrawn"] == true {
             return Ok(None);
         }
@@ -234,7 +243,7 @@ impl Source {
         if self.until_ended && value["status"].as_str().is_some_and(|s| !live.contains(&s)) {
             return Ok(None);
         }
-        if !accepts(self.contract, &value) {
+        if !validate(self.contract, &mut value) {
             return Err(format!("not {}", self.contract));
         }
         let mut value = match self.fields {
@@ -247,45 +256,36 @@ impl Source {
     }
 }
 
-const USUAL_MOST_RECENT: usize = 50;
+/// How far back the page counts the first tests: a day, and the seven before it.
+const FIRST_DAYS: i64 = 8;
 
-/// Schema check plus contract reader checks that JSON Schema does not express.
-fn accepts(contract: &str, value: &Value) -> bool {
-    if !schema::accepts(contract, value) {
-        return false;
-    }
-    contract != "doc.state.usual.v1" || usual_ok(value)
-}
-
-/// Reader checks stated in `doc.state.usual.v1`: no duplicate `(state, for, unit)`
-/// keys, and at most `USUAL_MOST_RECENT` durations in `recent_s`.
-fn usual_ok(value: &Value) -> bool {
-    let Some(rows) = value["rows"].as_array() else {
-        return false;
-    };
-    let mut seen = BTreeSet::new();
-    for row in rows {
-        let key = (
-            row["state"].as_str(),
-            row.get("for").and_then(Value::as_str),
-            row.get("unit").and_then(Value::as_str),
-        );
-        if !seen.insert(key) {
-            return false;
-        }
-        let Some(recent) = row["recent_s"].as_array() else {
-            return false;
-        };
-        if recent.len() > USUAL_MOST_RECENT {
+fn validate(contract: &str, value: &mut Value) -> bool {
+    if contract == "doc.state.usual.v1"
+        && let Some(rows) = value.get_mut("rows").and_then(Value::as_array_mut)
+    {
+        rows.retain(|row| {
+            schema::accepts_at(contract, "#/properties/rows/items", row)
+                && row["recent_s"].as_array().is_some_and(|recent| {
+                    !recent.is_empty() && row["count"].as_u64() == Some(recent.len() as u64)
+                })
+        });
+        let mut seen = BTreeSet::new();
+        if !rows.iter().all(|row| {
+            seen.insert((
+                row["state"].as_str(),
+                row["for"].as_str(),
+                row["unit"].as_str(),
+            ))
+        }) {
             return false;
         }
     }
-    true
+    schema::accepts(contract, value)
 }
 
 /// `value` as its contract has it, with known secrets masked.
 pub fn read(contract: &str, mut value: Value) -> Result<Value, String> {
-    if !accepts(contract, &value) {
+    if !validate(contract, &mut value) {
         return Err(format!("not {contract}"));
     }
     mask_doc(contract, &mut value);
@@ -413,16 +413,53 @@ pub(crate) fn mask(v: &mut Value) {
 }
 
 struct Entry {
-    /// The feed's own count at which it changed.
-    at: u64,
-    /// `None`: it is no longer there.
-    value: Option<Value>,
+    value: Value,
+    summary: Option<Value>,
+}
+
+impl Entry {
+    fn shown(&self, summaries: bool) -> &Value {
+        if summaries {
+            self.summary.as_ref().unwrap_or(&self.value)
+        } else {
+            &self.value
+        }
+    }
+}
+
+/// Keep message identity and delivery state for chat, and the words for a separate read.
+fn summary(value: &Value) -> Value {
+    let mut brief = value.clone();
+    for message in brief
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(fields) = message.as_object_mut()
+            && let Some(Value::String(body)) = fields.remove("body")
+            && (body == "closed" && value["state"] == "closed"
+                || value["decisions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| d["id"].as_str())
+                    .any(|id| body.starts_with(&format!("Decision {id}"))))
+        {
+            fields.insert("record".into(), true.into());
+        }
+    }
+    brief
 }
 
 #[derive(Default)]
 struct State {
     at: u64,
     docs: BTreeMap<String, Entry>,
+    changes: VecDeque<(u64, String)>,
+    /// Readers before this change must start again.
+    discarded: u64,
+    archive: u64,
     /// Each source: `None` once it is read whole and followed, else why not. And the check
     /// of the hub, under what it asks for.
     sources: BTreeMap<&'static str, Option<String>>,
@@ -432,6 +469,42 @@ struct State {
     shown: Settings,
     /// When any of the four fields before this one last changed.
     status_at: u64,
+    tests: Tests,
+    /// The first tests, once every build and run is read: before, a later one can look first.
+    firsts: Option<Vec<First>>,
+    firsts_at: u64,
+}
+
+impl State {
+    fn trim(&mut self) {
+        while self.changes.len() > self.shown.tuning.feed_changes as usize {
+            self.discarded = self.changes.pop_front().unwrap().0;
+        }
+    }
+
+    fn record(&mut self, at: u64, name: String, entry: Option<Entry>) {
+        if let Some(entry) = entry {
+            self.docs.insert(name.clone(), entry);
+        } else {
+            self.docs.remove(&name);
+        }
+        self.changes.push_back((at, name));
+        self.trim();
+    }
+
+    /// Find the first tests again. Whether that changes them.
+    fn find_firsts(&mut self, at: u64) -> bool {
+        let read = |of: &str| self.sources.get(of) == Some(&None);
+        if !(read(first::BUILD) && read(first::RUN)) {
+            return false;
+        }
+        let firsts = Some(self.tests.firsts());
+        let changed = self.firsts != firsts;
+        if changed {
+            (self.firsts, self.firsts_at) = (firsts, at);
+        }
+        changed
+    }
 }
 
 pub struct Feed {
@@ -464,7 +537,14 @@ impl Feed {
 
     /// A document as the pages have it, with secrets masked.
     pub(crate) fn doc(&self, name: &str) -> Option<Value> {
-        self.state().docs.get(name)?.value.clone()
+        Some(self.state().docs.get(name)?.value.clone())
+    }
+
+    pub(crate) fn archive_changed(&self) {
+        self.status(|state| {
+            state.archive += 1;
+            true
+        });
     }
 
     pub fn changes(&self) -> watch::Receiver<u64> {
@@ -493,7 +573,13 @@ impl Feed {
     /// What changed after `from`, a count that this gave before, or all of it for 0; and
     /// the count to ask from next. Several changes of one document are given as the last.
     pub fn since(&self, from: u64, now: Time) -> (u64, Value) {
+        self.update(from, now, true)
+    }
+
+    /// Tabs opened before summaries were introduced still need full messages.
+    pub(crate) fn update(&self, from: u64, now: Time, summaries: bool) -> (u64, Value) {
         let state = self.state();
+        let from = if from < state.discarded { 0 } else { from };
         let mut update = json!({ "now": utc_stamp(now) });
         if from == 0 {
             update["all"] = json!(true);
@@ -501,6 +587,7 @@ impl Feed {
         if state.status_at > from {
             let s = &state.shown;
             update["status"] = json!({
+                "archive": state.archive,
                 "lost": state.lost.map(utc_stamp),
                 "sources": state.sources,
                 "refused": state.refused,
@@ -508,18 +595,53 @@ impl Feed {
                 "pr_url": s.pr_url,
                 "landed_hours": s.tuning.landed_hours,
                 "beat_seconds": s.tuning.beat_seconds,
+                "question_reads": s.tuning.question_reads,
                 "draw_ms": s.tuning.draw_ms,
                 "glide_ms": s.tuning.glide_ms,
                 "weekday_days": s.tuning.weekday_days,
                 "quiet_hours": s.tuning.quiet_hours,
+                "turn_minutes": s.tuning.turn_minutes,
             });
         }
-        let old = now - chrono::Duration::hours(state.shown.tuning.landed_hours.into());
-        let docs: Map<String, Value> = (state.docs.iter())
-            .filter(|(_, e)| e.at > from)
-            .filter(|(_, e)| from > 0 || e.value.as_ref().is_some_and(|v| !over(v, old)))
-            .map(|(name, e)| (name.clone(), e.value.clone().unwrap_or_default()))
-            .collect();
+        if let Some(firsts) = state.firsts.as_ref().filter(|_| state.firsts_at > from) {
+            let old = now - chrono::Duration::days(FIRST_DAYS);
+            let rows = firsts
+                .iter()
+                .filter(|f| f.at.is_none_or(|at| at > old))
+                .map(|f| {
+                    json!({
+                        "repo": mask_key(&f.repo),
+                        "platform": f.platform,
+                        "at": f.at.map(utc_stamp),
+                        "failed": f.failed,
+                    })
+                });
+            update["first_tests"] = rows.collect();
+        }
+        let docs: Map<String, Value> = if from == 0 {
+            let old = now - chrono::Duration::hours(state.shown.tuning.landed_hours.into());
+            state
+                .docs
+                .iter()
+                .filter(|(_, e)| !over(e.shown(summaries), old))
+                .map(|(name, e)| (name.clone(), e.shown(summaries).clone()))
+                .collect()
+        } else {
+            let changed = state.changes.iter().rev().take_while(|(at, _)| *at > from);
+            let names: BTreeSet<_> = changed.map(|(_, name)| name).collect();
+            names
+                .into_iter()
+                .map(|name| {
+                    let value = state
+                        .docs
+                        .get(name)
+                        .map(|e| e.shown(summaries))
+                        .cloned()
+                        .unwrap_or_default();
+                    (name.clone(), value)
+                })
+                .collect()
+        };
         if !docs.is_empty() {
             update["docs"] = docs.into();
         }
@@ -527,8 +649,17 @@ impl Feed {
     }
 
     fn put(&self, source: &Source, doc: Doc) {
-        let read = source.read(doc.value);
+        // Also of one that is over, which `read` leaves unlooked at.
+        let accepted = |value: &Value| schema::accepts(source.contract, value);
+        let fact = first::read(&doc.name, &doc.value, accepted);
+        let read = source.read(doc.value).map(|value| {
+            value.map(|value| Entry {
+                summary: (source.of == ASKED).then(|| summary(&value)),
+                value,
+            })
+        });
         self.change(|state, at| {
+            let found = state.tests.put(&doc.name, fact) && state.find_firsts(at);
             let refused = match &read {
                 Ok(_) => state.refused.remove(&doc.name),
                 Err(why) => {
@@ -542,20 +673,23 @@ impl Feed {
             let value = read.unwrap_or_default();
             // Nothing that a page was told of has changed: it does not hear of a comment
             // on an issue, or of a build that was over before.
-            let told = state.docs.get(&doc.name).and_then(|e| e.value.as_ref());
-            if told == value.as_ref() {
-                return refused;
+            let told = state.docs.get(&doc.name).map(|e| &e.value);
+            if told == value.as_ref().map(|e| &e.value) {
+                return refused || found;
             }
-            state.docs.insert(doc.name, Entry { at, value });
+            state.record(at, doc.name, value);
             true
         });
     }
 
     fn source(&self, source: &Source, why: Option<String>) {
-        self.status(|state| {
+        self.change(|state, at| {
             let changed = state.sources.get(source.of) != Some(&why);
             state.sources.insert(source.of, why);
-            changed
+            if changed {
+                state.status_at = at;
+            }
+            state.find_firsts(at) || changed
         });
     }
 
@@ -584,12 +718,16 @@ impl Feed {
         let mut unread: BTreeSet<String> = names.into_iter().collect();
         // Gone while no watch was open, as from a bucket that was made again.
         self.change(|state, at| {
-            let mut changed = false;
-            for (name, e) in &mut state.docs {
-                if source.holds(name) && e.value.is_some() && !unread.contains(name) {
-                    *e = Entry { at, value: None };
-                    changed = true;
-                }
+            state.tests.keep(source.of, &unread);
+            let gone: Vec<_> = state
+                .docs
+                .keys()
+                .filter(|name| source.holds(name) && !unread.contains(*name))
+                .cloned()
+                .collect();
+            let changed = !gone.is_empty();
+            for name in gone {
+                state.record(at, name, None);
             }
             changed
         });
@@ -628,6 +766,7 @@ impl Feed {
                     || state.shown != settings
                     || state.sources.get(PROBE) != Some(&why);
                 (state.lost, state.shown) = (lost, settings);
+                state.trim();
                 state.sources.insert(PROBE, why);
                 changed
             });
@@ -650,7 +789,7 @@ impl Feed {
             ));
         }
         if wrong.is_empty() {
-            let n = state.docs.values().filter(|e| e.value.is_some()).count();
+            let n = state.docs.len();
             return Check::ok("documents", format!("{n} followed"));
         }
         let fix = "a source comes back by itself; the unit that writes a document corrects it";
@@ -683,6 +822,7 @@ pub async fn thread(hub: &dyn Hub, id: &str) -> Result<Option<(Value, Value)>, H
 /// Read when a page asks for one, and not followed.
 pub const TIMELINE: &str = "doc.state.timeline.v1";
 const THREAD: &str = "doc.state.thread.v2";
+const TURN: &str = "evt.bridge.turn";
 
 /// The rows of a task's timeline, all its parts, in the hub's order. `key` is the task's
 /// key as in `doc.state.task.<key>`. `None`: there is none.
@@ -699,6 +839,118 @@ pub async fn reviews(hub: &dyn Hub, key: &str) -> Result<Vec<Value>, HubError> {
     Ok((reviews.iter().flatten())
         .map(|r| pick(r, &shown))
         .collect())
+}
+
+/// How many events are asked of the hub at a time.
+const READS: usize = 16;
+
+/// How many events are kept as read. For one more, the one that was read first goes.
+const KEPT: usize = 20_000;
+
+/// What the events of turns say. An event does not change, so each is read once while kept.
+#[derive(Default)]
+pub struct Turns(Mutex<Kept>);
+
+/// An event's place and ID.
+type At = (u64, String);
+
+#[derive(Default)]
+struct Kept {
+    ends: HashMap<At, Option<Ended>>,
+    /// The keys of `ends`, in the order in which they came.
+    order: VecDeque<At>,
+}
+
+impl Kept {
+    /// Two pages can have read the same event at a time: it is kept once.
+    fn keep(&mut self, at: At, end: Option<Ended>, most: usize) {
+        if self.ends.insert(at.clone(), end).is_some() {
+            return;
+        }
+        self.order.push_back(at);
+        while self.order.len() > most {
+            let Some(first) = self.order.pop_front() else {
+                return;
+            };
+            self.ends.remove(&first);
+        }
+    }
+}
+
+/// The end of a turn in which a model ran.
+#[derive(Clone)]
+struct Ended {
+    turn: String,
+    /// The time limit ended it.
+    limited: bool,
+}
+
+impl Ended {
+    fn of(turn: &Value) -> Option<Self> {
+        let over = matches!(turn["phase"].as_str(), Some("ended" | "failed"));
+        let ending = &turn["ending"];
+        (over && turn["family"].is_string()).then(|| Self {
+            turn: turn["id"].as_str().unwrap_or_default().to_owned(),
+            limited: ending["kind"] == "limit" && ending["limit"] == "time",
+        })
+    }
+}
+
+impl Turns {
+    fn kept(&self) -> MutexGuard<'_, Kept> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many turns of the task with the timeline `rows` ended, and how many of them at
+    /// their time limit. Each is known by its ID, so an event that came twice counts once. A
+    /// turn in which no model ran is none. `unread`: the events that the hub does not give.
+    /// These are asked for again the next time, and so is what a failed read left over.
+    pub async fn count(&self, hub: &dyn Hub, rows: &[Value]) -> Result<Value, HubError> {
+        let named: BTreeSet<At> = (rows.iter())
+            .filter(|r| r["kind"] == TURN)
+            .map(|r| {
+                let id = r["id"].as_str().unwrap_or_default().to_owned();
+                (r["place"].as_u64().unwrap_or_default(), id)
+            })
+            .collect();
+        let (mut ends, mut new) = (Vec::new(), Vec::new());
+        {
+            let kept = self.kept();
+            for at in named {
+                match kept.ends.get(&at) {
+                    Some(end) => ends.push(end.clone()),
+                    None => new.push(at),
+                }
+            }
+        }
+        let events = new.into_iter().map(|(seq, id)| async move {
+            let found = hub.read_at(&Place::new(EVENTS, seq)).await?;
+            // The stream can have been made again, with another event at that place.
+            let found = found.filter(|m| {
+                m.env.id == id
+                    && m.env.kind == TURN
+                    && schema::accepts(&format!("{TURN}.v{}", m.env.v), &m.body)
+            });
+            Ok::<_, HubError>(found.map(|m| ((seq, id), Ended::of(&m.body))))
+        });
+        let mut events = futures::stream::iter(events).buffered(READS);
+        let mut unread = 0;
+        while let Some(event) = events.next().await {
+            let Some((at, end)) = event? else {
+                unread += 1;
+                continue;
+            };
+            ends.push(end.clone());
+            self.kept().keep(at, end, KEPT);
+        }
+        let ids = |limited: bool| -> BTreeSet<&str> {
+            (ends.iter().flatten())
+                .filter(|e| e.limited || !limited)
+                .map(|e| e.turn.as_str())
+                .collect()
+        };
+        Ok(json!({ "ended": ids(false).len(), "limited": ids(true).len(), "unread": unread }))
+    }
 }
 
 /// The list `field` of a document that can have several parts, over all of them.
@@ -743,4 +995,65 @@ pub async fn run(feed: Arc<Feed>, hub: Arc<dyn Hub>, live: Arc<Live>) {
         futures::future::join_all(sources),
         feed.check_hub(hub.as_ref(), &live)
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_store_of_events_gives_up_the_first_ones_alone() {
+        let at = |n: u64| (n, format!("e-{n}"));
+        let mut kept = Kept::default();
+        // The one that came twice takes one place.
+        for n in [1, 2, 2, 3, 4] {
+            kept.keep(at(n), None, 3);
+        }
+        let mut left: Vec<u64> = kept.ends.keys().map(|(n, _)| *n).collect();
+        left.sort_unstable();
+        assert_eq!((left, kept.order.len()), (vec![2, 3, 4], 3));
+    }
+
+    #[test]
+    fn ended_builds_leave_only_a_change_for_existing_readers() {
+        let feed = Feed::default();
+        let source = sources().find(|s| s.of == first::BUILD).unwrap();
+        let now = parse_stamp("20261218T170000Z").unwrap();
+        let inputs: BTreeMap<String, String> =
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/contracts.json")))
+                .unwrap();
+        let running = &inputs["builder/doc.builder.build.v2.examples/ok/running-handed-off.json"];
+        let name = format!("{}one", source.of);
+        let put = |value| {
+            feed.put(
+                &source,
+                Doc {
+                    name: name.clone(),
+                    value,
+                    revision: hgl_ai_kit::Revision(1),
+                    created: now,
+                },
+            )
+        };
+        put(serde_json::from_str(running).unwrap());
+        let (at, all) = feed.since(0, now);
+        assert!(all["docs"][&name].is_object());
+        put(json!({"status":"done"}));
+        assert_eq!(feed.since(at, now).1["docs"].get(&name), Some(&Value::Null));
+        assert!(feed.state().docs.is_empty());
+
+        // Only the latest name fits. A reader that missed the deletion starts over.
+        feed.state().shown.tuning.feed_changes = 1;
+        let after = feed.since(at, now).0;
+        put(serde_json::from_str(running).unwrap());
+        assert_eq!(feed.state().changes.len(), 1);
+        let (latest, reset) = feed.since(at, now);
+        assert_eq!(reset["all"], true);
+        assert_eq!(reset["docs"], all["docs"]);
+        assert!(reset["status"].is_object());
+        let delta = feed.since(after, now).1;
+        assert!(delta.get("all").is_none());
+        assert_eq!(delta["docs"], all["docs"]);
+        assert!(feed.since(latest, now).1.get("docs").is_none());
+    }
 }

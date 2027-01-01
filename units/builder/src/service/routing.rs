@@ -1,16 +1,25 @@
-//! Read-only placement. The kit pins the first decision. At the
+//! Placement. The kit pins the first decision. At the
 //! destination only eligibility matters, even if the load has changed, and
 //! for an artifact whether another builder has more of its packages by now.
 use super::*;
+pub(super) mod ready;
 use crate::{
     lane::{Peer, Settings, reserved_check},
     placement::{BuilderRecord, ChangeSlot, choose_serving, sdk},
 };
 
 const NOT_ELIGIBLE: &str = "builder no longer eligible: ask for a new build";
+pub(super) const NO_PAIR: &str = "no eligible Ready builder and tester";
 
 enum Target<'a> {
     Request(Option<&'a str>),
+    // Local admission or retry, with the request that elected this host
+    // and its live envelope when the election is new.
+    Delivery(&'a str, &'a Value, Option<&'a Message>),
+    // A build that moves, as a request, with what its former attempt chose from main.
+    Moved(Option<&'a str>, &'a Value),
+    // A Ready on this host alone, by the recipe that is installed there.
+    Pair(&'a str, &'a Value, &'a crate::Recipe),
     // An election is provisional until the owner commits the submission.
     Claim(&'a str),
     // The kit passed the request to this builder. It stays unless another has more packages.
@@ -19,6 +28,19 @@ enum Target<'a> {
     Later,
     // The builder of this host alone, as if the operator had resumed it and it were up.
     Resumed(&'a str),
+}
+
+/// The kit keeps its pass marker private and off the wire. Only a passed
+/// copy keeps the shared request's reply binding when it names a host
+/// (kit/src/hub.rs, `saved_reply_target_keeps_the_original_binding_after_a_pass`).
+fn passed_copy(request: &Message) -> Result<bool> {
+    let mut copy = request.clone();
+    // reply_target requires a subject, but Envelope::fixed omits it from
+    // the binding. The placeholder stays on this local copy.
+    copy.env.reply.get_or_insert_with(String::new);
+    let addressed = copy.reply_target()?;
+    copy.env.host = None;
+    Ok(addressed == copy.reply_target()?)
 }
 
 // A request may have a perfectly good destination even when the
@@ -35,6 +57,21 @@ pub(super) enum Placement {
 }
 
 impl Placement {
+    fn invalid_steps(
+        rows: &[BuilderRecord],
+        addressed: impl Fn(&BuilderRecord) -> bool,
+        reason: impl FnOnce(usize) -> String,
+    ) -> Self {
+        let destination = rows.iter().position(|r| r.reachable && addressed(r));
+        if destination.is_none() && rows.iter().any(|r| r.reachable) {
+            return Self::Unsupported;
+        }
+        Self::InvalidSteps(
+            destination.map(|d| rows[d].label.clone()),
+            reason(destination.unwrap_or(0)),
+        )
+    }
+
     pub(super) fn host(self) -> Option<String> {
         match self {
             Self::Run(host) | Self::MissingInputs(host) | Self::AwaitingPackages(host) => {
@@ -72,6 +109,14 @@ fn prefer_able(rows: &mut Vec<BuilderRecord>, refusing: &BTreeSet<String>, passe
         let equal = |r: &BuilderRecord| r.platform == row.platform && r.arch == row.arch;
         !refuses(row) || passed == Some(row.label.as_str()) || !able.iter().any(equal)
     });
+}
+
+/// Whether a step that `recipe` has for the builder `row` takes a name that is reserved for
+/// the generated checks. The checkout refuses it.
+fn takes_reserved(recipe: &crate::Recipe, row: &BuilderRecord) -> bool {
+    recipe.steps.iter().any(|step| {
+        reserved_check(step) && step.applies(row.platform) && step.on_arch(row.arch.as_deref())
+    })
 }
 
 /// The state that the operator gave the builder of `host`.
@@ -125,6 +170,7 @@ impl Worker {
         let mut builders = Vec::new();
         let mut why = HashMap::new();
         let mut refusing = BTreeSet::new();
+        let peer_slots = lane.operating.read().peer_slots.clone();
         for (host, peer) in lane.cfg.peers.iter().chain([(&lane.cfg.host, &local)]) {
             if matches!(target, Target::Resumed(only) if only != host) {
                 continue;
@@ -168,7 +214,7 @@ impl Worker {
             builders.push(serde_json::from_value(json!({
                 "label":host, "platform":peer.platform, "arch":peer.arch, "sdks":peer.sdks,
                 "executor":"local", "state":state, "reachable":alive, "measurement_jobs":true,
-                "busy":0, "slots":peer.slots.max(1)
+                "busy":0, "slots":peer_slots.get(host).copied().unwrap_or(peer.slots).max(1)
             }))?);
         }
         Ok((builders, why, refusing))
@@ -201,6 +247,78 @@ impl Worker {
                 other => other.host(),
             },
         )
+    }
+
+    /// The preferred builder beside the worker, where the ask names no platform or CPU.
+    fn own_builder<'a>(&self, b: &Value, sender: Option<&'a str>) -> Option<&'a str> {
+        let own = sender?.strip_prefix("bridge.")?;
+        let cfg = &self.lane.cfg;
+        (b["platform"].is_null()
+            && b["arch"].is_null()
+            && (own == cfg.host || cfg.peers.contains_key(own)))
+        .then_some(own)
+    }
+
+    /// The builder to take over the build `r`, whose own is away: the best one, or `here` if
+    /// that is fit for it. `None`: none is, or what was asked ties the build to its host.
+    /// A build placed on the asking worker's sibling uses normal placement. Other
+    /// builds keep the platform and CPU of their previous placement.
+    pub(super) async fn takeover(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        here: Option<&str>,
+    ) -> Result<Option<String>> {
+        let mut b = asked_body(&r["asked"]).clone();
+        let sender = r["asked"]["request"]["env"]["sender"].as_str();
+        let own = self.own_builder(&b, sender);
+        if own.is_none_or(|own| r["host"] != own) {
+            for k in ["platform", "arch"] {
+                b[k] = r[k].clone();
+            }
+        }
+        if let Some(here) = here {
+            // Without a TEST slot here it would never start. The rules can ask for one and
+            // not be in force.
+            if here == self.lane.cfg.host
+                && let Some(repo) = queue::test_repo(r)
+                && self.slots.test_slots(repo) == 0
+            {
+                return Ok(None);
+            }
+            self.refresh_inputs(h, &b).await?;
+            // A new request without the list of packages leaves the choice to the checkout.
+            // This build has a builder already, which can have them all.
+            if b["unit"] == "release" && !self.has_inputs(h, &b, r).await? {
+                return Ok(None);
+            }
+        }
+        let resolved = absent::resolved(r);
+        let (target, without) = (Target::Moved(here, &resolved), r["without"].as_str());
+        let plan = self.select_plan(h, &b, sender, target, without, task_issue(r));
+        Ok(match plan.await? {
+            Placement::Run(host) => Some(host),
+            _ => None,
+        })
+    }
+
+    /// Whether every package that the release `r` with the ask `b` needs is known and here.
+    async fn has_inputs(&self, h: &dyn Hub, b: &Value, r: &Value) -> Result<bool> {
+        let resolved = absent::resolved(r);
+        let packages = self
+            .placement_data_at(h, b, &resolved, None)
+            .await?
+            .packages;
+        let platform = format!("{}-{}", self.lane.exec.platform().as_str(), self.lane.arch);
+        let Some(required) = packages[platform].as_object() else {
+            return Ok(false);
+        };
+        let history = self.history(h).await?;
+        let rows = values(&history);
+        Ok(required.iter().all(|(unit, version)| {
+            let version = version.as_str();
+            version.is_some_and(|version| self.package(&rows, r, unit, version).is_some())
+        }))
     }
 
     pub(super) async fn recheck_claim(
@@ -248,14 +366,11 @@ impl Worker {
             );
             require(field(&source.value, "host")?)?;
         }
-        if pin.is_none()
-            && b["platform"].is_null()
-            && b["arch"].is_null()
-            && let Some(own) = sender.and_then(|s| s.strip_prefix("bridge."))
-            && (own == self.lane.cfg.host || self.lane.cfg.peers.contains_key(own))
-        {
-            pin = Some(own.into());
-        }
+        let own = if pin.is_none() {
+            self.own_builder(b, sender)
+        } else {
+            None
+        };
         let (mut rows, why, refusing) = self.inventory(h, &target).await?;
         rows.retain(|r| {
             pin.as_ref().is_none_or(|p| *p == r.label)
@@ -267,26 +382,65 @@ impl Worker {
                     .is_none_or(|a| Some(a) == r.arch.as_deref())
         });
         let addressed = |row: &BuilderRecord| match target {
-            Target::Request(Some(host)) => row.label == host,
+            Target::Request(Some(host))
+            | Target::Delivery(host, ..)
+            | Target::Moved(Some(host), _)
+            | Target::Pair(host, ..) => row.label == host,
             _ => true,
         };
         let live = |row: &BuilderRecord| row.reachable;
-        let destination = rows.iter().position(|r| live(r) && addressed(r));
-        // With none up, what the rows could do still decides: one that is away and could
-        // not run it either is no builder for it.
-        if rows.is_empty() || destination.is_none() && rows.iter().any(live) {
+        if rows.is_empty() {
             return Ok(Placement::Unsupported);
         }
+        let (resolved, installed) = match target {
+            Target::Moved(_, resolved) => (resolved, None),
+            Target::Pair(_, resolved, recipe) => (resolved, Some(recipe)),
+            _ => (&Value::Null, None),
+        };
         let inventory::PlacementData {
             mut recipe,
             packages,
             pending_omissions,
-        } = self.placement_data(h, b).await?;
+            mut release_cut,
+        } = self.placement_data_at(h, b, resolved, installed).await?;
+        // A shared request can have been placed by a peer without the
+        // candidate tree. Let that provisional host reach checkout even
+        // when its own comparison already picks the other trigger.
+        if release_cut.is_some()
+            && crate::lane::compile::kept_repository(b)
+            && let Target::Delivery(_, request, delivery) = target
+            && delivery
+                .filter(|m| m.env.host.is_some())
+                .map(passed_copy)
+                .transpose()?
+                .unwrap_or(true)
+            && !ready::pinned(h, request).await?
+        {
+            release_cut = None;
+        }
         let trigger = request::trigger(b);
         let steps: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
-        let checks = b["repo"] == "hgl-ai";
+        let checks = b["repo"] == crate::unit::HOME;
         let mut generated_checks = Vec::new();
+        let mut alternate = None;
         if let Some(recipe) = &mut recipe {
+            if b["compile_only"].is_object()
+                && let Some(platform) = b["platform"].as_str()
+            {
+                if let Some(arch) = b["arch"].as_str() {
+                    recipe.steps.retain(|s| s.on_arch(Some(arch)));
+                }
+                alternate =
+                    match crate::lane::compile::select(recipe, b, platform.parse()?, release_cut) {
+                        Ok(alternate) => alternate,
+                        Err(error) if error.is::<crate::lane::InvalidSteps>() => {
+                            return Ok(Placement::invalid_steps(&rows, addressed, |_| {
+                                error.to_string()
+                            }));
+                        }
+                        Err(error) => return Err(error),
+                    };
+            }
             // Like Lane::prepare, the unit runs without path filtering.
             for step in &mut recipe.steps {
                 step.paths = None;
@@ -294,6 +448,9 @@ impl Worker {
             if checks {
                 for check in crate::lane::generated_checks(field(b, "purpose")?) {
                     let name = format!("checks-{check}");
+                    if b["compile_only"].is_object() && !crate::lane::compile::requested(b, &name) {
+                        continue;
+                    }
                     if trigger != crate::build::Trigger::Manual
                         || steps.as_ref().is_none_or(|only| only.contains(&name))
                     {
@@ -303,6 +460,7 @@ impl Worker {
             }
         }
         let mut plan = sdk::Plan {
+            purpose: field(b, "purpose")?.into(),
             generated_checks,
             pending_omissions,
             trigger,
@@ -312,6 +470,36 @@ impl Worker {
             arch: b["arch"].as_str().map(String::from),
             without: without.map(String::from),
         };
+        // The passer may have ruled out the sibling using its own snapshot.
+        // Defer to checkout only for a recorded pass to this host.
+        let defer_affinity = if let Target::Delivery(here, request, delivery) = target
+            && recipe.is_none()
+            && own.is_some_and(|host| host != here)
+            && request["env"]["host"] == here
+        {
+            // A retry on the saved host has only the original request on
+            // disk. For a new election check the live envelope as well.
+            delivery.map(passed_copy).transpose()?.unwrap_or(true)
+                && !ready::pinned(h, request).await?
+        } else {
+            false
+        };
+        // An away sibling can still serve the recipe when it comes back.
+        let can_serve = |row: &BuilderRecord| {
+            recipe
+                .as_ref()
+                .is_none_or(|recipe| sdk::can_serve(recipe, &plan, row))
+                || alternate
+                    .as_ref()
+                    .is_some_and(|r| sdk::can_serve(r, &plan, row))
+        };
+        if let Some(own) = own
+            && !defer_affinity
+            && rows.iter().any(|r| r.label == own && can_serve(r))
+        {
+            rows.retain(|r| r.label == own);
+            pin = Some(own.to_owned());
+        }
         if let Some(recipe) = &recipe {
             if plan.steps.is_some() {
                 // Reject the selection only if no candidate matches it.
@@ -329,13 +517,13 @@ impl Worker {
                     })
                     .collect::<Option<Vec<_>>>();
                 if let Some(errors) = errors {
-                    return Ok(Placement::InvalidSteps(
-                        destination.map(|d| rows[d].label.clone()),
-                        errors[destination.unwrap_or(0)].clone(),
-                    ));
+                    return Ok(Placement::invalid_steps(&rows, addressed, |d| {
+                        errors[d].clone()
+                    }));
                 }
             }
-            rows.retain(|r| sdk::can_serve(recipe, &plan, r));
+            // A live peer that cannot run the recipe must not hide an away reason.
+            rows.retain(can_serve);
         }
         if let (Target::Later | Target::Resumed(_), Some(row)) = (&target, rows.first()) {
             return Ok(Placement::Run(row.label.clone()));
@@ -347,16 +535,8 @@ impl Worker {
         // Prefer a conflict-free plan only among eligible hosts. If none
         // is clean, checkout reports the reserved name. A delivery address
         // must not change that choice during admission or retry.
-        let conflicts = |row: &BuilderRecord| {
-            checks
-                && recipe.as_ref().is_some_and(|r| {
-                    r.steps.iter().any(|step| {
-                        reserved_check(step)
-                            && step.applies(row.platform)
-                            && step.on_arch(row.arch.as_deref())
-                    })
-                })
-        };
+        let conflicts =
+            |row: &BuilderRecord| checks && recipe.as_ref().is_some_and(|r| takes_reserved(r, row));
         let all_conflict = rows.iter().all(conflicts);
         rows.retain(|row| addressed(row) && (all_conflict || !conflicts(row)));
         if rows.is_empty() {
@@ -400,7 +580,8 @@ impl Worker {
         // Only a choice among several candidates needs the saved load
         // and slot history. In particular, named validation is local.
         if rows.len() > 1 || b["unit"] == "release" {
-            let saved = records(h).await?;
+            let history = self.history(h).await?;
+            let saved = values(&history);
             let none = BTreeSet::new();
             // A release is packed where its inputs are. Do not start one that
             // must fail while the only builder with all of them is away.
@@ -443,22 +624,47 @@ impl Worker {
                 }
                 return Ok(Placement::Run(owner.to_owned()));
             }
-            for r in saved {
+            // Prefer a host with room for this repository. The host rechecks
+            // its live limit under the same lock that grants the checkout.
+            if rows.len() > 1
+                && b["purpose"] == "iterate"
+                && let Some(doc) = h.doc_get("doc.rules.rules").await?
+            {
+                let limits = &doc.value["builder"]["test_slots"];
+                let repo = field(b, "repo")?;
+                let rank = |row: &BuilderRecord| {
+                    let limit = limits[&row.label][repo].as_u64().unwrap_or(0);
+                    let used = saved
+                        .iter()
+                        .filter(|r| {
+                            r["host"] == row.label
+                                && queue::test_repo(r) == Some(repo)
+                                && pending(r)
+                        })
+                        .count();
+                    (limit > 0, limit > used as u64)
+                };
+                if let Some(best) = rows.iter().map(rank).max() {
+                    rows.retain(|row| rank(row) == best);
+                }
+            }
+            for r in saved.into_iter().filter(|r| !accepted::is_unplaced(r)) {
                 let Some(row) = rows.iter_mut().find(|row| r["host"] == row.label) else {
                     continue;
                 };
-                if pending(&r) {
+                if pending(r) {
                     row.busy = row.busy.saturating_add(1);
                 }
                 if r["gone"] != true
-                    && (pending(&r) || judged(&r))
+                    && (pending(r) || judged(r))
                     && let (Some(repo), Some(head)) = (r["repo"].as_str(), r["head"].as_str())
                 {
                     row.change_slots
-                        .push(ChangeSlot::of(repo, task_issue(&r).unwrap_or(0), head));
+                        .push(ChangeSlot::of(repo, task_issue(r).unwrap_or(0), head));
                 }
             }
             if rows.len() > 1 {
+                let peer_slots = self.lane.operating.read().peer_slots.clone();
                 for row in &mut rows {
                     row.load = resources::load(h, &row.label).await;
                     if row.label == self.lane.cfg.host {
@@ -475,13 +681,31 @@ impl Worker {
                     {
                         let v = doc.value;
                         if let Some(slots) = v["in_force"]["figures"]["slots"].as_u64() {
-                            row.slots = slots.clamp(1, u32::MAX.into()) as u32;
+                            let reported = slots.clamp(1, u32::MAX.into()) as u32;
+                            row.slots = peer_slots
+                                .get(&row.label)
+                                .map_or(reported, |limit| reported.min((*limit).max(1)));
                         }
                         if let Some(used) = v["used"].as_u64() {
                             row.busy = used.min(u32::MAX.into()) as u32;
                         }
                     }
                 }
+            }
+        }
+        // Prefer coverage of both plans. Otherwise place the ordinary PR
+        // provisionally, falling back to nightly if only that plan fits.
+        // Checkout rechecks the actual plan before any step can execute.
+        if let (Some(pr), Some(night)) = (&recipe, alternate) {
+            let both =
+                |r: &BuilderRecord| sdk::eligible(pr, &plan, r) && sdk::eligible(&night, &plan, r);
+            let ordinary = |r: &BuilderRecord| sdk::can_serve(pr, &plan, r);
+            if rows.iter().any(both) {
+                rows.retain(both);
+            } else if rows.iter().any(ordinary) {
+                rows.retain(ordinary);
+            } else {
+                recipe = Some(night);
             }
         }
         let Some(first) = rows.first() else {
@@ -515,6 +739,58 @@ impl Worker {
         })
     }
 
+    /// The checkout has already resolved release paths and step triggers.
+    /// Ignore receipt-only rows and keep the current host whenever it fits.
+    pub(super) async fn checked_compile_host(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        recipe: &crate::Recipe,
+        steps: &BTreeMap<String, crate::selection::StepPlan>,
+    ) -> Result<Option<String>> {
+        let b = asked_body(&r["asked"]);
+        let mut actual = recipe.clone();
+        actual
+            .steps
+            .retain(|s| steps.get(&s.name).is_none_or(|p| !p.is_skipped()));
+        for step in &mut actual.steps {
+            step.on = None;
+            step.paths = None;
+        }
+        // Compile selection already rejected any omitted producer.
+        actual.left_out.clear();
+        let plan = sdk::Plan {
+            purpose: "gate".into(),
+            trigger: request::trigger(b),
+            arch: Some(self.lane.arch.clone()),
+            without: r["without"].as_str().map(String::from),
+            ..Default::default()
+        };
+        let platform = self.lane.exec.platform();
+        let needs = sdk::sdk_needs(&actual, platform, &plan);
+        let local: BTreeSet<_> = self.lane.exec.sdk_names().into_iter().collect();
+        if needs.hard.is_subset(&local) {
+            return Ok(None);
+        }
+        ensure!(
+            b["for"].is_null() && !ready::pinned(h, &r["asked"]["request"]).await?,
+            "pinned builder lacks SDKs for the checked-out gate plan"
+        );
+        let (mut rows, _, refusing) = self.inventory(h, &Target::Request(None)).await?;
+        rows.retain(|row| {
+            row.reachable
+                && row.platform == platform
+                && row.label != self.lane.cfg.host
+                && !absent::sdk_mismatch(r, &row.label)
+                && sdk::eligible(&actual, &plan, row)
+        });
+        prefer_able(&mut rows, &refusing, None);
+        let host = choose_serving(&rows, platform, None, None, &needs)
+            .map_err(anyhow::Error::msg)?
+            .context("no builder has the SDKs for the checked-out gate plan")?;
+        Ok(Some(host.label))
+    }
+
     /// Keep the rows with the most of the packages. `coming`: the pending builds of other
     /// commits that make one of them. Their builder counts as having it, so that one host
     /// has all the packages of consecutive commits for the release. `affinity`: of rows with
@@ -523,7 +799,7 @@ impl Worker {
         &self,
         b: &Value,
         rows: &mut Vec<BuilderRecord>,
-        saved: &[Value],
+        saved: &[&Value],
         packages: &Value,
         coming: &BTreeSet<String>,
         affinity: bool,
@@ -552,7 +828,7 @@ impl Worker {
                 }
                 if required
                     .is_none_or(|m| v["version"].is_string() && m.get(unit) == Some(&v["version"]))
-                    && package_available(saved, v, b, &row.label, os, arch)
+                    && package_available(saved.iter().copied(), v, b, &row.label, os, arch)
                     && (if row.label == self.lane.cfg.host {
                         self.has_package(work(v))
                     } else {
@@ -605,11 +881,23 @@ impl Worker {
 
     pub(super) async fn route(&self, h: &dyn Hub, m: &Message) -> Result<Option<String>> {
         self.check_identity(h)?;
+        if matches!(
+            m.env.kind.as_str(),
+            "req.builder.release-pack" | "req.builder.gate"
+        ) {
+            return Ok(m.env.host.clone());
+        }
         let id = field(&m.body, "id")?;
         crate::build::check_build_id(id)?;
         if m.env.kind == "req.builder.run" {
             if let Some(existing) = h.doc_get(&key(id)).await? {
-                return Ok(Some(field(&existing.value, "host")?.into()));
+                // Every builder can answer for one without a place.
+                let host = field(&existing.value, "host")?;
+                return Ok((!accepted::is_unplaced(&existing.value)).then(|| host.into()));
+            }
+            // Accepted here and placed later ([`Worker::accept_ready`]).
+            if self.place_ready(h, m, &m.to_json()).await? {
+                return Ok(None);
             }
             let task = m
                 .env
@@ -629,13 +917,21 @@ impl Worker {
                 .map(Placement::host);
         }
         if m.env.kind == "req.builder.again" {
-            let retry = next_id(m, "again");
+            let first = first_asked(h, m).await?;
+            let retry = next_id(first.as_ref().unwrap_or(m), "again");
             if let Some(existing) = h.doc_get(&key(&retry)).await? {
-                return Ok(Some(field(&existing.value, "host")?.into()));
+                let host = field(&existing.value, "host")?;
+                return Ok((!accepted::is_unplaced(&existing.value)).then(|| host.into()));
             }
             let old = get(h, id).await?.value;
+            if old["replaced"]["ready_run"].is_string() {
+                return Ok(None);
+            }
             if self.placed_anew(h, &old).await? {
                 let ask = &old["asked"];
+                if self.place_ready(h, m, &ask["request"]).await? {
+                    return Ok(None);
+                }
                 return self
                     .select_plan(
                         h,
@@ -650,7 +946,8 @@ impl Worker {
             }
         }
         // Its builder cannot answer: refuse it here, with the reason.
-        if self.owner_away(h, id).await?.is_some() {
+        let reads = alive::only_reads(&m.env.kind);
+        if self.owner_away(h, id, reads).await?.is_some() {
             return Ok(None);
         }
         Ok(Some(saved_host(h, id, true).await?))
@@ -669,7 +966,7 @@ impl Worker {
                 h,
                 &m.body,
                 Some(&m.env.sender),
-                Target::Request(Some(here)),
+                Target::Delivery(here, &r["asked"]["request"], Some(m)),
                 None,
                 None,
             )
@@ -756,7 +1053,7 @@ impl Worker {
             }
         }
         unsupported(h, r);
-        r["reason"] = crate::redact::single_line(&why, 240).into();
+        r["reason"] = crate::build::not_run_reason(&why).into();
         Ok(())
     }
 
@@ -765,15 +1062,18 @@ impl Worker {
         h: &dyn Hub,
         asked: &Value,
         without: Option<&str>,
+        retry: Option<&Message>,
     ) -> Result<()> {
         if let Some(here) = h.host() {
             self.refresh_inputs(h, asked_body(asked)).await?;
+            let delivery = retry.map(Message::to_json);
+            let request = delivery.as_ref().unwrap_or(&asked["request"]);
             let selected = self
                 .select_plan(
                     h,
                     asked_body(asked),
                     asked["request"]["env"]["sender"].as_str(),
-                    Target::Request(Some(here)),
+                    Target::Delivery(here, request, retry),
                     without,
                     None,
                 )

@@ -986,6 +986,37 @@ async fn contracts_and_release(
     Ok((fleet, hub, idle, ask_35))
 }
 
+/// [contracts_and_release] with both asked for, #34 in this life of its task, and #34 read.
+async fn asked_pair(at: &str, work: Work, life: Option<u64>) -> Result<Run> {
+    let lease = 3 * RETRY;
+    let figures = format!(
+        "retry_seconds={RETRY}\nask_seconds={RETRY}\nlease_seconds={lease}\n\
+         gates_ahead=6\nstack_ahead=3"
+    );
+    let (fleet, hub, idle, ask_35) = contracts_and_release(at, work, &figures).await?;
+    let mut ask_34 = fleet.landing();
+    if let Some(life) = life {
+        ask_34.body["life"] = json!(life);
+    }
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    for ask in [ask_34, ask_35] {
+        let reply = fleet.ask("coordinator", ask).await?;
+        assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    }
+    let run = Run {
+        fleet,
+        hub,
+        idle,
+        lander,
+        running,
+    };
+    designers(&run.fleet, &["designer"]).await?;
+    let trigger = run.fleet.hub("lander").events_tail().await?.seq;
+    ask_read(&run.fleet, trigger).await?;
+    read(&run.fleet).await?;
+    Ok(run)
+}
+
 /// With `stack_ahead > 0`, a fresh `contracts` gate (#34) has both builds recorded while
 /// both replies are lost, followed in the same round by a `release` ask (#35, no packed
 /// inputs). `ask_gates` accounts for #34's recorded builds before advancing to #35's
@@ -1381,33 +1412,7 @@ async fn legacy_retried_contracts_gate_recovers_after_upgrade_past_hours() -> Re
 /// the stale `untaken` marker so #35 does not land first and void #34's running gate.
 #[tokio::test]
 async fn delayed_admission_for_contracts_gate_keeps_order_ahead_of_release() -> Result<()> {
-    let lease = 3 * RETRY;
-    let (fleet, hub, idle, ask_35) = contracts_and_release(
-        "20261218T020000Z",
-        Work::DelayedRecord("contracts"),
-        &format!(
-            "retry_seconds={RETRY}\nask_seconds={RETRY}\nlease_seconds={lease}\n\
-             gates_ahead=6\nstack_ahead=3"
-        ),
-    )
-    .await?;
-
-    let (lander, running) = fleet.start(fleet.site()).await?;
-    for ask in [fleet.landing(), ask_35] {
-        let reply = fleet.ask("coordinator", ask).await?;
-        assert_eq!(reply.state, Said::Accepted, "{reply:?}");
-    }
-    let run = Run {
-        fleet,
-        hub,
-        idle,
-        lander,
-        running,
-    };
-    designers(&run.fleet, &["designer"]).await?;
-    let trigger = run.fleet.hub("lander").events_tail().await?.seq;
-    ask_read(&run.fleet, trigger).await?;
-    read(&run.fleet).await?;
+    let run = asked_pair("20261218T020000Z", Work::DelayedRecord("contracts"), None).await?;
 
     let held_35 = |hub: &MemoryHub| {
         told(hub, 35)
@@ -1459,33 +1464,12 @@ async fn wait_for(run: &Run, done: impl Fn(&MemoryHub) -> bool) -> Result<()> {
 /// rows in place ahead of #35 so #35 holds behind #34 even if #35 finishes first.
 #[tokio::test]
 async fn pending_contracts_confirmed_by_retry_reply_keeps_order_ahead_of_release() -> Result<()> {
-    let lease = 3 * RETRY;
-    let (fleet, hub, idle, ask_35) = contracts_and_release(
+    let run = asked_pair(
         "20261218T020000Z",
         Work::DelayedReply("contracts", "release"),
-        &format!(
-            "retry_seconds={RETRY}\nask_seconds={RETRY}\nlease_seconds={lease}\n\
-             gates_ahead=6\nstack_ahead=3"
-        ),
+        None,
     )
     .await?;
-
-    let (lander, running) = fleet.start(fleet.site()).await?;
-    for ask in [fleet.landing(), ask_35] {
-        let reply = fleet.ask("coordinator", ask).await?;
-        assert_eq!(reply.state, Said::Accepted, "{reply:?}");
-    }
-    let run = Run {
-        fleet,
-        hub,
-        idle,
-        lander,
-        running,
-    };
-    designers(&run.fleet, &["designer"]).await?;
-    let trigger = run.fleet.hub("lander").events_tail().await?.seq;
-    ask_read(&run.fleet, trigger).await?;
-    read(&run.fleet).await?;
 
     let promoted_34 = |hub: &MemoryHub| {
         hub.writes()
@@ -1551,33 +1535,12 @@ async fn pending_contracts_confirmed_by_retry_reply_keeps_order_ahead_of_release
 /// `lane.wide_idle` as well as `lane.untaken` so #35 holds behind #34 and lands second.
 #[tokio::test]
 async fn delayed_admission_after_window_close_clears_wide_idle_ahead_of_release() -> Result<()> {
-    let lease = 3 * RETRY;
-    let (fleet, hub, idle, ask_35) = contracts_and_release(
+    let run = asked_pair(
         "20261218T065930Z",
         Work::SilentAndSlow("contracts", "release"),
-        &format!(
-            "retry_seconds={RETRY}\nask_seconds={RETRY}\nlease_seconds={lease}\n\
-             gates_ahead=6\nstack_ahead=3"
-        ),
+        None,
     )
     .await?;
-
-    let (lander, running) = fleet.start(fleet.site()).await?;
-    for ask in [fleet.landing(), ask_35] {
-        let reply = fleet.ask("coordinator", ask).await?;
-        assert_eq!(reply.state, Said::Accepted, "{reply:?}");
-    }
-    let run = Run {
-        fleet,
-        hub,
-        idle,
-        lander,
-        running,
-    };
-    designers(&run.fleet, &["designer"]).await?;
-    let trigger = run.fleet.hub("lander").events_tail().await?.seq;
-    ask_read(&run.fleet, trigger).await?;
-    read(&run.fleet).await?;
 
     let deferred_34 = |hub: &MemoryHub| {
         let building = |m: &Message| row(m, 5).1.contains("build ");
@@ -1638,6 +1601,316 @@ async fn delayed_admission_after_window_close_clears_wide_idle_ahead_of_release(
         ended = run.lander.work() => panic!("{ended:?}"),
     }
     assert_eq!(landings(&run.hub), [34, 35]);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5795: as above, but the retry of #34 is accepted for Linux and late for macOS. The
+/// running Linux build keeps #34 ahead of #35, in one run and after a restart alike.
+#[tokio::test]
+async fn pending_contracts_mixed_replies_keep_release_behind_running_linux_across_restart()
+-> Result<()> {
+    for restart in [false, true] {
+        let work = Work::DelayedMixed("contracts", "release");
+        let mut run = asked_pair("20261218T020000Z", work, None).await?;
+
+        // The first saved row of each, once #34 is no longer `pending`.
+        let promoted = |hub: &MemoryHub| {
+            let saved = hub.writes().into_iter().rfind(|w| w.name == KEY);
+            let gates = saved.and_then(|w| w.value["gates"].as_array().cloned());
+            let gates = gates.unwrap_or_default();
+            let at = |ask: &str| gates.iter().position(|row| row["request"] == ask);
+            let (first, then) = (at("land-34"), at("land-35"));
+            first.is_some_and(|at| gates[at]["pending"].is_null())
+                && then.is_some_and(|then| first < Some(then))
+        };
+        let held_35 = |hub: &MemoryHub| {
+            told(hub, 35)
+                .iter()
+                .any(|m| row(m, 1).1.contains("#34 is ahead") && row(m, 5).0 == "holds")
+        };
+        if restart {
+            run.until(promoted).await?;
+            run = run.restarted().await?;
+        }
+        let act = async {
+            wait_for(&run, promoted).await?;
+            finish_unit(&run, 35, "release").await?;
+            wait_for(&run, |hub| held_35(hub) || !landings(hub).is_empty()).await?;
+            assert!(landings(&run.hub).is_empty(), "restart={restart}");
+            // macOS goes on being late, and #35 goes on waiting.
+            let before = gates_of(&run.hub, 34);
+            wait_for(&run, |hub| gates_of(hub, 34) > before + 1).await
+        };
+        tokio::select! {
+            biased;
+            ended = act => ended?,
+            ended = run.lander.work() => panic!("{ended:?}"),
+        }
+        assert!(landings(&run.hub).is_empty(), "restart={restart}");
+        assert!(promoted(&run.hub), "restart={restart}");
+        assert!(stated(&run.hub, REFUSED).is_empty(), "restart={restart}");
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+/// hgl-ai#5194: Linux records the build of life 42 after the time-out, and 57 joins. After a
+/// restart that build keeps #34 ahead of #35, whose gate has passed: from the `pending` rows,
+/// and from rows that the lander before it promoted.
+#[tokio::test]
+async fn a_gate_of_an_earlier_life_keeps_release_behind_across_restart() -> Result<()> {
+    let row_34 = |hub: &MemoryHub, pending: bool| {
+        let saved = hub.writes().into_iter().rfind(|w| w.name == KEY);
+        let gates = saved.and_then(|w| w.value["gates"].as_array().cloned());
+        gates.is_some_and(|gates| {
+            let of = |row: &&Value| row["request"] == "land-34";
+            let own: Vec<_> = gates.iter().filter(of).collect();
+            !own.is_empty() && own.iter().all(|row| (row["pending"] == true) == pending)
+        })
+    };
+    for promoted in [false, true] {
+        let work = Work::SilentAndSlow("contracts", "release");
+        let run = asked_pair("20261218T020000Z", work, Some(42)).await?;
+        run.until(|hub| row_34(hub, true) && gates_of(hub, 35) > 0)
+            .await?;
+        let of_42 = stated(&run.hub, GATE).into_iter().find(|m| {
+            m.body["unit"] == "contracts" && m.body["platform"] == "linux" && m.body["life"] == 42
+        });
+        let of_42 = of_42.unwrap();
+        let mut ask = run.fleet.landing().id("land-34-57");
+        ask.body["life"] = json!(57);
+        let reply = run.fleet.ask("coordinator", ask).await?;
+        assert_eq!(reply.value.unwrap()["request"], "land-34");
+        let id = of_42.body["id"].as_str().unwrap();
+        let key = format!("doc.builder.build.{id}");
+        let queued = json!({"id":id,"status":"queued","asked":{"request":of_42.to_json()}});
+        run.fleet.hub("builder").doc_create(&key, queued).await?;
+        if promoted {
+            run.until(|hub| row_34(hub, false)).await?;
+        }
+        finish_unit(&run, 35, "release").await?;
+        let run = run.restarted().await?;
+        let before = told(&run.hub, 35).len();
+        let held_35 = |hub: &MemoryHub| {
+            told(hub, 35)[before..]
+                .iter()
+                .any(|m| row(m, 1).1.contains("#34 is ahead") && row(m, 5).0 == "holds")
+        };
+        run.until(|hub| held_35(hub) || !landings(hub).is_empty())
+            .await?;
+        assert!(landings(&run.hub).is_empty(), "promoted={promoted}");
+        assert!(row_34(&run.hub, false), "promoted={promoted}");
+
+        finish_unit(&run, 34, "contracts").await?;
+        run.until(|hub| landings(hub).len() == 2).await?;
+        assert_eq!(landings(&run.hub), [34, 35], "promoted={promoted}");
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+/// hgl-ai#5194: the gate of an ordinary unit. Its first requests were late, and the builder
+/// recorded a retry. A restarted lander sends that again, not the first one.
+#[tokio::test]
+async fn a_restart_replays_the_recorded_retry_of_a_unit_gate() -> Result<()> {
+    let files = ["units/demo/src/a"];
+    let wide = "at_once=1\nhours='01:00-07:00'";
+    let work = Work::LateThenLost("demo");
+    let (run, _) = start_wide("20261218T020000Z", work, &files, wide, "").await?;
+    let mut ask = run.fleet.landing().id("land-34-57");
+    ask.body["life"] = json!(57);
+    let reply = run.fleet.ask("coordinator", ask).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    let recorded = |hub: &MemoryHub| -> std::collections::BTreeSet<String> {
+        let writes = hub.writes().into_iter();
+        writes
+            .filter_map(|w| w.name.strip_prefix("doc.builder.build.").map(str::to_owned))
+            .collect()
+    };
+    run.until(|hub| !recorded(hub).is_empty()).await?;
+    let retries = recorded(&run.hub);
+    // No look lists the whole bucket for an ask.
+    let listing = run.hub.gate("keys:doc.builder.build.20261218-020000-");
+    let run = run.restarted().await?;
+    let before = stated(&run.hub, GATE).len();
+    tokio::select! {
+        biased;
+        () = listing.reached() => panic!("a listing of the builds for one ask"),
+        done = run.until(|hub| stated(hub, GATE).len() > before) => done?,
+    }
+    for m in &stated(&run.hub, GATE)[before..] {
+        assert_eq!(m.body["life"], 57);
+        assert!(retries.contains(m.body["id"].as_str().unwrap()), "{m:?}");
+    }
+    assert_eq!(recorded(&run.hub), retries);
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5798: a new head B with the same tree replaces the head A of #34 while the builder
+/// still admits the gate of A, or (the control) has just recorded it. Each build of A is
+/// stopped before the new visit is saved, also by a lander that did not send the requests. So
+/// the pass of A, which comes first, starts no tests, and B lands on builds that reuse it.
+#[tokio::test]
+async fn a_gate_admitted_after_head_replacement_cannot_start_tests() -> Result<()> {
+    for recorded in [false, true] {
+        let files = ["contracts/a.json"];
+        let wide = "at_once=1\nhours='01:00-07:00'";
+        let work = Work::Replaced("contracts", recorded);
+        let (run, facts) = start_wide("20261218T020000Z", work, &files, wide, "").await?;
+        let lease = 3 * RETRY;
+        run.fleet.figures(&format!(
+            "retry_seconds={RETRY}\nask_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead=6"
+        ))?;
+        designers(&run.fleet, &["designer"]).await?;
+        let trigger = run.fleet.hub("lander").events_tail().await?.seq;
+        ask_read(&run.fleet, trigger).await?;
+        read(&run.fleet).await?;
+        let asked = |hub: &MemoryHub| {
+            let saved = hub.writes().into_iter().rfind(|w| w.name == KEY);
+            saved.is_some_and(|w| {
+                let row = &w.value["gates"][0];
+                row.is_object() && (row["pending"] == true) != recorded
+            })
+        };
+        run.until(asked).await?;
+        let old: std::collections::BTreeSet<String> = stated(&run.hub, GATE)
+            .iter()
+            .map(|m| m.body["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(old.len(), 2);
+
+        let ws = &run.fleet.rig.primary;
+        let staged = &run.fleet.rig.staged;
+        let tree = ws.tree_of(&staged.head).await?;
+        let who = CommitIdentity {
+            name: "test".into(),
+            email: "test@example.invalid".into(),
+        };
+        let next = ws
+            .commit_tree(&tree, &[&staged.main], "again", &who, Time::UNIX_EPOCH)
+            .await?;
+        let visit = commit(ws, &[&run.fleet.rig.visit], "visit-2").await?;
+        for (name, to) in [
+            (SOURCE, &next),
+            ("refs/pull/34/head", &next),
+            (VISIT, &visit),
+        ] {
+            ws.run_checked(&["update-ref", name, to], None, None)
+                .await?;
+        }
+        // The entry of the old head is gone before the lander has seen the push.
+        let ask = run.fleet.landing_of("land-34-again", 34, &next);
+        let reply = run.fleet.ask("coordinator", ask).await?;
+        assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+        let mut pushed = for_other(&facts, &staged.head, &next, 0);
+        let opened = |m: &&mut Message| m.body["kind"] == "pull-request-opened";
+        let push = pushed.iter_mut().find(opened).unwrap();
+        push.body["kind"] = json!("pull-request-synchronized");
+        push.body["push"] = json!(1001);
+        run.fleet.publish(std::slice::from_ref(push)).await?;
+        let run = run.restarted().await?;
+        let named = json!(visit_of(&visit, 34));
+        let seen =
+            |name: &str, value: &Value| name == VISITS && value["seen"]["34"]["visit"] == named;
+        run.until(|hub| hub.writes().iter().any(|w| seen(&w.name, &w.value)))
+            .await?;
+        // What B has to prove comes after its visit.
+        pushed.retain(|m| m.body["kind"] != "pull-request-synchronized");
+        for turn in pushed
+            .iter_mut()
+            .filter(|m| m.env.kind == "evt.bridge.turn")
+        {
+            let id = turn.body["id"].as_str().unwrap();
+            turn.body["id"] = json!(format!("{}2", &id[..id.len() - 1]));
+            turn.body["start_head"] = json!(run.fleet.rig.staged.head);
+        }
+        run.fleet.publish(&pushed).await?;
+        let trigger = run.fleet.hub("lander").events_tail().await?.seq;
+        contract_read_for(&run.fleet, trigger, 34, 12, &next).await?;
+        run.until(|hub| landings(hub) == [34]).await?;
+
+        let writes = run.hub.writes();
+        let saved = writes.iter().position(|w| seen(&w.name, &w.value)).unwrap();
+        let stopped: std::collections::BTreeSet<String> = writes[..saved]
+            .iter()
+            .filter_map(|w| w.name.strip_prefix("doc.lander.cancel.").map(str::to_owned))
+            .collect();
+        assert_eq!(stopped, old, "recorded={recorded}");
+        let last = |prefix: &str| -> Vec<Value> {
+            let mut docs = std::collections::BTreeMap::new();
+            for w in writes.iter().filter(|w| w.name.starts_with(prefix)) {
+                docs.insert(&w.name, w.value.clone());
+            }
+            docs.into_values().collect()
+        };
+        let reason = json!(format!("ended: replaced by {next}"));
+        let stops = last("doc.lander.cancel.");
+        assert!(stops.iter().all(|stop| stop["reason"] == reason));
+        let (of_old, of_new): (Vec<_>, Vec<_>) = last("doc.builder.build.")
+            .into_iter()
+            .partition(|b| old.contains(b["id"].as_str().unwrap()));
+        assert_eq!((of_old.len(), of_new.len()), (2, 2));
+        assert!(of_old.iter().all(|b| b["status"] == "pass"));
+        let reused: std::collections::BTreeSet<_> = of_new
+            .iter()
+            .map(|b| b["reused"]["from"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(reused, old);
+        let runs = last("doc.tester.run.");
+        assert_eq!(runs.len(), 2, "recorded={recorded}");
+        assert!(runs.iter().all(|run| run["head"] == json!(next)));
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+/// hgl-ai#5194: 57 and then 42 join while the gate without a life runs. After a restart past
+/// `wide.hours` the gate of 57 is asked for, as the ask has begun, and nothing names 42. The
+/// pass of the first gate still counts.
+#[tokio::test]
+async fn joined_asks_give_each_new_gate_the_greatest_life() -> Result<()> {
+    let files = ["contracts/a.json"];
+    let wide = "at_once=1\nhours='01:00-07:00'";
+    let work = Work::Slow("contracts");
+    let (run, _) = start_wide("20261218T020000Z", work, &files, wide, "").await?;
+    designers(&run.fleet, &["designer"]).await?;
+    let trigger = run.fleet.hub("lander").events_tail().await?.seq;
+    ask_read(&run.fleet, trigger).await?;
+    read(&run.fleet).await?;
+    run.until(|hub| says_line5(hub, 34, "linux-x86_64: build "))
+        .await?;
+    assert_eq!(gates_of(&run.hub, 34), 2);
+    for life in [57, 42] {
+        let mut ask = run.fleet.landing().id(format!("land-34-{life}"));
+        ask.body["life"] = json!(life);
+        let reply = run.fleet.ask("coordinator", ask).await?;
+        assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+        assert_eq!(reply.value.unwrap()["request"], "land-34");
+    }
+    run.fleet.clock.set(stamp("20261218T073000Z"));
+    let run = run.restarted().await?;
+    run.until(|hub| gates_of(hub, 34) == 4).await?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut gates = stated(&run.hub, GATE);
+    gates.retain(|m| seen.insert(m.env.id.clone()));
+    let (first, later): (Vec<_>, Vec<_>) = gates
+        .into_iter()
+        .partition(|m| m.body.get("life").is_none());
+    assert_eq!((first.len(), later.len()), (2, 2));
+    assert!(later.iter().all(|m| m.body["life"] == 57));
+
+    let (builder, tester) = (run.fleet.hub("builder"), run.fleet.hub("tester"));
+    for m in &first {
+        let [id, base, head] = ["id", "base", "head"].map(|k| m.body[k].as_str().unwrap());
+        let tree = run.fleet.rig.primary.merge_tree(base, head).await?.unwrap();
+        answer_gate(builder.as_ref(), tester.as_ref(), Work::Pass, m, id, &tree).await?;
+    }
+    run.until(|hub| landings(hub) == [34]).await?;
+    assert_eq!(gates_of(&run.hub, 34), 4);
     assert!(stated(&run.hub, REFUSED).is_empty());
     run.running.stop().await?;
     Ok(())

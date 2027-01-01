@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The value of a done reply to req.coordinator.ready-placement (hgl-ai#6509). An example is the value. No v2 reply. The choice applies to this snapshot only.",
+  "type": "object",
+  "required": ["host", "reason"],
+  "properties": {
+    "host": {
+      "description": "A candidate from the request that satisfies its platform constraint.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,23}$"
+    },
+    "reason": {
+      "description": "Why this host won, for a person. The builder records it when applying the choice.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    }
+  }
+}

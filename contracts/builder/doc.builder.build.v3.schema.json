@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. doc.builder.build.<id>, the value. Keep v2's RunRecord. Copy compile_only from the original gate request through placement and retry. Record the same proof, tree and base_sha as the event on success only. The reader checks the copied options and base against the request. An ordinary build keeps v2's meaning.",
+  "$ref": "doc.builder.build.v2.schema.json",
+  "type": "object",
+  "properties": {
+    "proof": {"$ref": "evt.builder.built.v3.schema.json#/properties/proof"},
+    "compile_only": {"$ref": "req.builder.run.v3.schema.json#/properties/compile_only"},
+    "handoff": {
+      "properties": {
+        "job": {"$ref": "req.builder.run.v3.schema.json"}
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "proof": {"type": "null"},
+        "compile_only": {"type": "null"},
+        "asked": {
+          "properties": {
+            "request": {
+              "properties": {
+                "body": {
+                  "properties": {
+                    "compile_only": {"enum": []}
+                  }
+                }
+              }
+            },
+            "event": {
+              "properties": {
+                "body": {
+                  "properties": {
+                    "compile_only": {"enum": []}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "required": [
+        "compile_only",
+        "purpose"
+      ],
+      "properties": {
+        "purpose": {"const": "gate"},
+        "asked": {
+          "required": [
+            "request"
+          ],
+          "properties": {
+            "request": {
+              "properties": {
+                "body": {
+                  "$ref": "req.builder.run.v3.schema.json",
+                  "required": [
+                    "compile_only"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "test": {"enum": []},
+        "tests": {"enum": []},
+        "test_plan": {"enum": []},
+        "verdict": {"enum": []}
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "status": {
+              "enum": [
+                "queued",
+                "paused",
+                "running",
+                "fail",
+                "not-run",
+                "stopped"
+              ]
+            },
+            "proof": {"type": "null"}
+          }
+        },
+        {
+          "$ref": "evt.builder.built.v3.schema.json",
+          "properties": {
+            "status": {"const": "pass"}
+          }
+        }
+      ]
+    }
+  ]
+}

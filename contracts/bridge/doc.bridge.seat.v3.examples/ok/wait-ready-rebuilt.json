@@ -1,0 +1,30 @@
+{
+  "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 72},
+  "repo": "demo",
+  "issue": 72,
+  "bindings": [
+    {
+      "number": 1,
+      "host": "host-a",
+      "account": "worker-a",
+      "model": "vendor/model-1",
+      "session": "vendor/model-1-[impl-demo#72]"
+    }
+  ],
+  "asks": [
+    {
+      "id": "ask-ready-rebuild",
+      "kind": "build",
+      "ref": "20261228-052000-6509bc",
+      "turn": "20261228T050900Z-host-a-impl-demo-72-1-2",
+      "head": "f7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d",
+      "purpose": "ready",
+      "platform": "linux",
+      "arch": "x86_64",
+      "ready_alternatives": [
+        {"platform": "macos", "arch": "aarch64"}
+      ]
+    }
+  ],
+  "handoff": {"revision": 2, "turn": "20261228T050900Z-host-a-impl-demo-72-1-2"}
+}

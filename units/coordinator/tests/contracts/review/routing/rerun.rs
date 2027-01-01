@@ -11,7 +11,7 @@ const SEAT: &str = "doc.state.seat.worker.impl.demo.12";
 const TIMES: [&str; 5] = ["100100", "100200", "100300", "100400", "100500"];
 
 /// The build or the run of this try, and what a worker waits for.
-pub(super) struct Work {
+pub(in crate::review::routing) struct Work {
     pub test: bool,
 }
 const WORKS: [Work; 2] = [Work { test: false }, Work { test: true }];
@@ -183,6 +183,47 @@ pub(super) fn runs(work: &Work, n: usize) -> Reply {
     let mut reply = Reply::accepted();
     reply.value = Some(json!({"id":work.id(n)}));
     reply
+}
+
+#[tokio::test]
+async fn a_fenced_ready_test_is_left_for_the_builder_to_replace() {
+    let work = Work { test: true };
+    let (p, unit, ctx, a) = answered(&work, runs(&work, 1)).await;
+    let mut run = example("tester/doc.tester.run.v2.examples/ok/ready-fenced-after-absence.json");
+    let m = work
+        .ends(&p, 0, |m| {
+            m.body["status"] = json!("not-run");
+            m.body["kind"] = json!("release");
+            m.body["build"] = run["build"].clone();
+            m.body.as_object_mut().unwrap().remove("not_run_cause");
+        })
+        .await;
+    run["id"] = m.body["id"].clone();
+    run["head"] = m.body["head"].clone();
+    run["asked"]["event"]["ask"] = json!("ask-1");
+    run["asked"]["event"]["notify_parts"] = worker().unwrap();
+    run["notify_parts"] = worker().unwrap();
+    p.connect(&p.identity("tester"))
+        .doc_create(&format!("doc.tester.run.{}", work.id(0)), run)
+        .await
+        .unwrap();
+    play(&ctx, &m).await;
+    after(&p, &ctx, 60, false).await;
+    assert!(work.asked(&p).is_empty());
+    // A later build's own retry survives a delayed copy of this fence.
+    let newer = work.ends(&p, 1, |_| ()).await;
+    play(&ctx, &newer).await;
+    let mut late = m;
+    late.env.id = "late-fence".into();
+    inject(&p, &mut late);
+    play(&ctx, &late).await;
+    after(&p, &ctx, 60, false).await;
+    let retries = work.asked(&p);
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0].body["id"], work.id(1));
+    assert!(told(&p).is_empty());
+    assert!(a.findings().is_empty(), "{:?}", a.findings());
+    assert_eq!(p.refused_reads(&unit), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -638,6 +679,14 @@ pub(super) fn unfit(m: &mut Message) {
     m.body["reason"] = json!(REFUSAL);
 }
 
+/// The same for a Ready of another ask.
+fn unfit_of(n: usize) -> impl FnOnce(&mut Message) {
+    move |m| {
+        m.env.about.as_mut().unwrap().ask = Some(format!("ask-{n}"));
+        unfit(m);
+    }
+}
+
 /// Its implementor alone is told, once for each refused Ready.
 fn back(p: &Player, times: usize) {
     let steps = decisions(p, "assign");
@@ -890,6 +939,141 @@ async fn the_third_refused_ready_in_a_row_goes_to_the_controller() {
     }
 }
 
+/// A Ready of a later EVT passed since, below the place of the last refusal or
+/// right before it, so that the next one is the first in a row.
+#[tokio::test]
+async fn a_ready_of_a_later_evt_starts_the_count_of_refused_ones_anew() {
+    use super::super::landing::restored::{remake, unmark};
+    let work = Work { test: false };
+    for case in 0..4 {
+        let (lower, marked) = (case < 2, case % 2 == 0);
+        let (p, _, ctx) = coding().await;
+        upgrade(&p, 60);
+        let mut last = 0;
+        for n in 0..2 {
+            let m = work.ends(&p, n, unfit_of(n)).await;
+            last = m.place.seq;
+            play(&ctx, &m).await;
+            back(&p, n + 1);
+            over(&p, all(&p, "note.assign").last().unwrap()).await;
+        }
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        upgrade(&p, if lower { 20 } else { last - 3 });
+        let mut passed = ready(0, HEAD, None);
+        passed.env.id = "ready-passed".into();
+        inject(&p, &mut passed);
+        let next = work.ends(&p, 2, unfit_of(2)).await;
+        assert_eq!(next.place.seq == last, !lower);
+        for m in [&passed, &next, &next] {
+            play(&ctx, m).await;
+        }
+        // The decisions of the EVT before have gone with it, and no note has.
+        let notes = all(&p, "note.assign");
+        assert_eq!(notes.len(), 3, "{lower} {marked}");
+        let ids: BTreeSet<_> = notes.iter().map(|m| &m.env.id).collect();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(decisions(&p, "assign").len(), 1, "{lower} {marked}");
+        assert!(told(&p).is_empty(), "{lower} {marked}");
+    }
+}
+
+/// The refusal of another ask is late: a newer one has gone to the worker.
+#[tokio::test]
+async fn a_late_refusal_of_another_ask_neither_counts_nor_replaces_a_newer_one() {
+    let work = Work { test: false };
+    let (p, _, ctx) = coding().await;
+    let mut refused = Vec::new();
+    for n in 0..3 {
+        refused.push(work.ends(&p, n, unfit_of(n)).await);
+    }
+    for (n, times, newest) in [(0, 1, 0), (2, 2, 2), (1, 2, 2), (1, 2, 2)] {
+        play(&ctx, &refused[n]).await;
+        back(&p, times);
+        let last = all(&p, "note.assign").pop().unwrap();
+        let text = last.body["text"].as_str().unwrap();
+        assert!(text.contains(&work.id(newest)), "{n}: {text}");
+        if n != 1 {
+            over(&p, &last).await;
+        }
+    }
+    assert!(told(&p).is_empty());
+}
+
+/// NOTES keeps the first of two notes to the controller, each of the third
+/// refusal in a row and at one place.
+#[tokio::test]
+async fn the_controller_is_told_of_the_same_place_in_each_evt() {
+    use super::super::landing::restored::remake;
+    let work = Work { test: false };
+    let (p, _, ctx) = coding().await;
+    let mut place = 0;
+    for round in 0..2 {
+        upgrade(&p, 20);
+        if round == 1 {
+            let mut passed = ready(0, HEAD, None);
+            passed.env.id = "ready-passed".into();
+            inject(&p, &mut passed);
+            play(&ctx, &passed).await;
+        }
+        for n in 0..3 {
+            if n == 2 {
+                upgrade(&p, if round == 0 { 80 } else { place - 2 });
+            }
+            let edit = |m: &mut Message| {
+                unfit(m);
+                m.body["id"] = json!(format!("2026122{round}-10010{n}-ab0007"));
+                m.env.about.as_mut().unwrap().ask = Some(format!("ask-{round}-{n}"));
+            };
+            let m = work.ends(&p, n, edit).await;
+            for _ in 0..2 {
+                play(&ctx, &m).await;
+            }
+            if n < 2 {
+                over(&p, all(&p, "note.assign").last().unwrap()).await;
+            } else if round == 0 {
+                place = m.place.seq;
+            } else {
+                assert_eq!(m.place.seq, place);
+            }
+        }
+        assert_eq!(told(&p).len(), 1, "{round}");
+        let notes = all(&p, "note.escalate");
+        assert_eq!(notes.len(), round + 1);
+        let ids: BTreeSet<_> = notes.iter().map(|m| &m.env.id).collect();
+        assert_eq!(ids.len(), round + 1);
+        remake(&p);
+    }
+}
+
+/// The refusal still waits for the end of a turn as the next Ready passes.
+#[tokio::test]
+async fn a_ready_of_a_later_evt_takes_back_a_kept_refusal() {
+    use super::super::landing::restored::{remake, unmark};
+    let work = Work { test: false };
+    for marked in [true, false] {
+        let (p, _, ctx) = coding().await;
+        upgrade(&p, 60);
+        in_turn(&p, Some("one")).await;
+        play(&ctx, &work.ends(&p, 0, unfit).await).await;
+        back(&p, 0);
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        upgrade(&p, 20);
+        let mut passed = ready(0, HEAD, None);
+        passed.env.id = "ready-passed".into();
+        inject(&p, &mut passed);
+        play(&ctx, &passed).await;
+        in_turn(&p, None).await;
+        play(&ctx, &turn(&p, "ended", "one", |_| ())).await;
+        back(&p, 0);
+    }
+}
+
 #[tokio::test]
 async fn a_cut_at_any_write_tells_of_a_refused_ready_once() {
     let work = Work { test: false };
@@ -1116,4 +1300,189 @@ async fn work_that_was_not_run_waits_while_its_repository_is_followed() {
         assert_eq!(work.asked(&p).len(), 1);
         assert!(a.findings().is_empty(), "{:?}", a.findings());
     }
+}
+
+#[tokio::test]
+async fn due_retries_skip_unrelated_attempts() {
+    use crate::review::routing::{
+        altered::{counted, looks},
+        sendbacks::tested::{build, run_doc},
+    };
+    let work = Work { test: true };
+    let late = Reply::refused("late: received after its until");
+    let (p, _, ctx, _a) = answered(&work, late).await;
+    let unrelated = work.id(2);
+    build(&p, &unrelated, |b| {
+        b["asked"]["request"]["env"]["id"] = json!("other")
+    })
+    .await;
+    run_doc(&p, &unrelated, |r| {
+        r["asked"]["event"]["ask"] = json!("other")
+    })
+    .await;
+    play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+    let (counting, calls) = counted(&ctx);
+    let d = played(false);
+    let prefixes = ["doc.builder.build.", "doc.tester.run."];
+    // The first lookup populates both holds. The second uses those same
+    // snapshots. Each try checks freshness before and after its intent.
+    for (seconds, opened) in [(60, 1), (300, 0)] {
+        p.clock.advance(chrono::Duration::seconds(seconds));
+        let m = passing(&p);
+        let (done, refreshes) = looks(&p, prefixes, d.handle(&counting, &m)).await;
+        assert_eq!(done, Handled::Done);
+        assert_eq!(refreshes, [2, 2]);
+        let calls = std::mem::take(&mut *calls.lock().unwrap());
+        for prefix in prefixes {
+            let hold = format!("doc_hold {prefix}");
+            assert_eq!(calls.iter().filter(|c| **c == hold).count(), opened);
+            assert!(!calls.contains(&format!("doc_keys {prefix}")));
+            assert!(!calls.contains(&format!("doc_get {prefix}{unrelated}")));
+        }
+    }
+    stalled(run_health(&ctx).await, "late");
+}
+
+#[tokio::test]
+async fn a_missing_seat_fold_is_visible_until_the_retry_can_run() {
+    let work = Work { test: true };
+    let (p, _, ctx, _a) = answered(&work, runs(&work, 1)).await;
+    let m = work.ends(&p, 0, |_| ()).await;
+    shows(&p, m.place.seq - 1, None).await;
+    play(&ctx, &m).await;
+    after(&p, &ctx, 60, true).await;
+    after(&p, &ctx, 300, true).await;
+    assert!(work.asked(&p).is_empty());
+    let check = run_health(&ctx).await;
+    work.ends(&p, 0, |_| ()).await;
+    after(&p, &ctx, 300, true).await;
+    assert_eq!(work.asked(&p).len(), 1);
+    assert_eq!(run_health(&ctx).await.0, Level::Ok);
+    stalled(check, "fold");
+}
+
+async fn run_health(ctx: &Ctx) -> (Level, String) {
+    let check = played(false)
+        .checks(ctx)
+        .await
+        .into_iter()
+        .find(|c| c.name == "run-asks")
+        .unwrap();
+    (check.level, check.detail)
+}
+
+fn stalled((level, detail): (Level, String), cause: &str) {
+    assert_eq!(level, Level::Warn, "{detail}");
+    for word in ["demo#12", "300s", cause] {
+        assert!(detail.contains(word), "{detail}");
+    }
+}
+
+#[tokio::test]
+async fn repeated_late_producer_replies_keep_the_request_and_show_the_wait() {
+    let work = Work { test: false };
+    let late = Reply::refused("late: received after its until");
+    let (p, _, ctx, _a) = answered(&work, late).await;
+    play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+    after(&p, &ctx, 60, true).await;
+    after(&p, &ctx, 300, true).await;
+    let ids: Vec<_> = p
+        .hub
+        .sent_calls()
+        .into_iter()
+        .filter(|(s, _)| s.starts_with("req.builder.again"))
+        .map(|(_, id)| id)
+        .collect();
+    assert_eq!(ids, vec![format!("again-{}", work.id(0)); 2]);
+    assert!(told(&p).is_empty());
+    stalled(run_health(&ctx).await, "late");
+}
+
+#[tokio::test]
+async fn a_replacement_while_saving_the_retry_intent_stops_the_send() {
+    let work = Work { test: false };
+    let (p, _, ctx, _a) = answered(&work, runs(&work, 2)).await;
+    allow(&p, 1).await;
+    play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+    let builder = p.connect(&p.identity("builder"));
+    let id = work.id(1);
+    let key = format!("doc.builder.build.{id}");
+    let mut doc = example("builder/doc.builder.build.v2.examples/ok/ready-worker.json");
+    doc["id"] = json!(id);
+    doc["asked"]["request"]["env"]["id"] = json!("ask-1");
+    let replacement = async move {
+        builder.doc_create(&key, doc).await.unwrap();
+    };
+    let race = during(&ctx, saving_intent, Box::pin(replacement));
+    after(&p, &race, 60, true).await;
+    assert!(
+        ctx.hub
+            .doc_get(&format!("doc.builder.build.{id}"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(work.asked(&p).is_empty());
+    // The replacement did not run either. Its one allowed try remains.
+    play(&ctx, &work.ends(&p, 1, |_| ()).await).await;
+    after(&p, &ctx, 60, false).await;
+    assert!(told(&p).is_empty());
+    let tries = work.asked(&p);
+    assert_eq!(tries.len(), 1);
+    assert_eq!(tries[0].body["id"], id);
+}
+
+fn saving_intent(name: &str, pool: &Value) -> bool {
+    name == "doc.coordinator.pool" && pool["row"]["reruns"][0]["sent"] == true
+}
+
+#[tokio::test]
+async fn a_fold_lost_while_saving_the_intent_leaves_the_retry_subject_to_limits() {
+    let work = Work { test: true };
+    let (p, _, ctx, _a) = answered(&work, runs(&work, 1)).await;
+    let event = work.ends(&p, 0, |_| ()).await;
+    play(&ctx, &event).await;
+    let state = p.connect("state");
+    let mut seat = state.doc_get(SEAT).await.unwrap().unwrap();
+    let visible = seat.value.clone();
+    seat.value["folded"]["place"] = json!(event.place.seq - 1);
+    let hide = async move {
+        state
+            .doc_update(SEAT, seat.value, seat.revision)
+            .await
+            .unwrap();
+    };
+    let race = during(&ctx, saving_intent, Box::pin(hide));
+    after(&p, &race, 60, true).await;
+    assert!(work.asked(&p).is_empty());
+    allow(&p, 0).await;
+    revise(&p, "state", SEAT, |seat| *seat = visible).await;
+    after(&p, &ctx, 300, false).await;
+    assert!(work.asked(&p).is_empty());
+    assert_eq!(told(&p).len(), 1);
+}
+
+#[tokio::test]
+async fn an_earlier_wake_does_not_hide_another_requests_late_replies() {
+    let work = Work { test: false };
+    let late = Reply::refused("late: received after its until");
+    let (p, _, ctx, _a) = answered(&work, late).await;
+    play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+    after(&p, &ctx, 60, true).await;
+    assert_eq!(run_health(&ctx).await.0, Level::Ok);
+    p.clock.advance(chrono::Duration::seconds(300));
+    play(&ctx, &work.ends(&p, 1, second).await).await;
+    stalled(run_health(&ctx).await, "late");
+    let timers = ctx
+        .hub
+        .doc_get("doc.coordinator.reruns")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        timers.value["asks"][0]["at"],
+        json!(p.clock.now() + chrono::Duration::seconds(60))
+    );
+    after(&p, &ctx, 60, true).await;
+    assert!(work.asked(&p).iter().any(|m| m.body["id"] == work.id(1)));
 }

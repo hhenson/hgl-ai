@@ -22,7 +22,7 @@ Without the variable, the version line stays unchanged and the field is absent.
 
 ## Service identities
 
-Copy [the install profile](../crates/config/examples/install.toml) to
+Copy the install profile (`crates/config/examples/install.toml`, gone with v2) to
 `/etc/hgl-ai/install.toml` to set this host's launchd namespace, service
 accounts, and local Git authors. Keep it root-owned and readable by the
 service accounts, with the file and its parent directories writable only
@@ -539,9 +539,21 @@ file or a mount of a single inode can retain revoked keys. Registry writes
 invalidate the view before updating the private file. A pending install
 leaves it empty and revocations exclude affected users.
 
-Set `fleet.bridge_hosts` from the authoritative seat roster. Each host name
-must match its registered seat user. This includes the ordinary controller
-bridge. A dedicated controller user also qualifies when issued for that
+Register new reviewers with `hgl-ai seat add ... --review-config FILE`.
+Repeat the option for each trusted verifier configuration you manage in that
+command. If a registration fails, correct the reported problem and rerun the
+same command to finish. For an existing reviewer use
+`hgl-ai --config FILE seat register-review SEAT --host HOST` as the operator
+who manages that verifier. The command records the placement in
+`[fleet.bridge_hosts]` using the existing, unrevoked seat user named `HOST`.
+Use an absolute `fleet.review_registry`, or set an explicit absolute
+`paths.data_dir` for a verifier running a user-authenticated hub.
+Use `hgl-ai server user add --role seat HOST` on the hub host when that
+bridge user has yet to be issued.
+
+Load the updated configuration in services that keep it open. `land check`
+reads it on each invocation. The ordinary controller bridge also needs its
+placement. A dedicated controller user qualifies when issued for that
 controller seat. Older entries without a recorded seat and unbound operator
 credentials supply no dedicated authority. For a distinct coordinator set
 `fleet.review_coordinator_user` to its registered coordinator user name.
@@ -558,10 +570,10 @@ refuse the field, so upgrade before adding it and remove it before a rollback.
 Missing or ambiguous bindings block shared verification. Restricted intake
 and existing reviewer keys retain their own checks.
 
-For hgl-ai on Forgejo use the [landing gate](../examples/forge-landing.toml)
+For hgl-ai on Forgejo use the landing gate (`examples/forge-landing.toml`, gone with v2)
 in all three configurations. Keep the train and coordinator landing off.
 Follow the [lander service handover](#lander-service) for Land asks.
-The [recipe](../recipes/hgl-ai.toml) supplies this FORGE-5 coverage.
+The recipe (`recipes/hgl-ai.toml`, gone with v2) supplies this FORGE-5 coverage.
 
 | Required check | Builder verdicts | Recipe steps |
 | --- | --- | --- |
@@ -1890,7 +1902,7 @@ Supply `--builder-token-file` with a separate builder-role NKey to include the
 builder. The installer creates `~/.hgl-ai-single-user` with mode 0700. Place
 the following files beneath it with mode 0600, then rerun the command.
 The Codex and Kimi homes in this table are their native directories under
-`cli-home`. The directory names come from the [native account paths](../crates/config/examples/account-paths.toml).
+`cli-home`. The directory names come from the native account paths (`crates/config/examples/account-paths.toml`, gone with v2).
 
 | File | Used for |
 | --- | --- |
@@ -2513,7 +2525,7 @@ real Git (its credential helper is written, not run).
 
 ## Console (hub host)
 
-The [installation network profile](../crates/config/examples/install-network.toml)
+The installation network profile (`crates/config/examples/install-network.toml`, gone with v2)
 lists the defaults. On macOS the seat profile uses the port in `hub.url`.
 Builder steps deny the local `egress.proxy_port`. Doctor uses
 `egress.registry_probe_host` for the fetch reachability check on TCP 443.

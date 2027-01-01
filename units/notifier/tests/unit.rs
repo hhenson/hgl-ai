@@ -156,13 +156,18 @@ impl Fleet {
     }
 
     async fn decision(&self, id: &str, action: &str, reason: &str) {
+        self.decision_with_rule(id, action, "review-first", reason)
+            .await;
+    }
+
+    async fn decision_with_rule(&self, id: &str, action: &str, rule: &str, reason: &str) {
         let about = About {
             repo: Some("demo".into()),
             issue: Some(12),
             ..About::default()
         };
         let body = json!({ "trigger": 1, "candidates": [], "state": "applied", "to": null,
-            "rule": "review-first", "action": action, "reason": reason });
+            "rule": rule, "action": action, "reason": reason });
         self.publish("coordinator", "evt.coordinator.decision", id, about, body)
             .await;
     }
@@ -276,6 +281,19 @@ async fn an_escalation_is_sent_at_once() {
         })
     );
     assert_eq!(fleet.check("delivery").await.0, Level::Ok);
+}
+
+#[tokio::test]
+async fn a_seat_recovery_is_sent_as_an_urgent_notice() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    fleet
+        .decision_with_rule("recovery", "escalate", "seat-recovered", "worker is back")
+        .await;
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(sent.title, "demo#12 seat recovered: worker is back");
+    assert_eq!(sent.priority, Priority::Urgent);
+    fleet.settled("recovery", "sent", "").await;
 }
 
 /// v2's `notification_policy`: what no row makes urgent sends nothing.
@@ -654,6 +672,58 @@ async fn a_release_shows_headlines_up_to_the_limit_and_counts_the_rest() {
         sent.title,
         "Release 2026.12.12 is out\nNew:\n- One\n- Two lines\nand 3 more"
     );
+}
+
+#[tokio::test]
+async fn running_notifier_applies_and_removes_delivery_overrides() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let rules = fleet.bus.connect("rules");
+    let mut release = release("published");
+    let entry = release["body"]["manifest"]["entries"][0].clone();
+    let mut second = entry.clone();
+    second["title"] = json!("Second headline");
+    release["body"]["manifest"]["entries"] = json!([entry, second]);
+
+    for (id, section, expected, level) in [
+        (
+            "live-1",
+            json!({ "release_headlines": 1 }),
+            "and 1 more",
+            Level::Ok,
+        ),
+        (
+            "live-2",
+            json!({ "release_headlines": 2 }),
+            "- Second headline",
+            Level::Ok,
+        ),
+        (
+            "live-3",
+            json!({ "release_headlines": 0 }),
+            "- Second headline",
+            Level::Warn,
+        ),
+        (
+            "live-4",
+            json!({ "release_headlines": 1 }),
+            "and 1 more",
+            Level::Ok,
+        ),
+        ("live-5", json!({}), "- Second headline", Level::Ok),
+    ] {
+        let doc = rules.doc_get(RULES).await.unwrap().unwrap();
+        let mut value = doc.value;
+        value["notifier"] = section;
+        rules.doc_update(RULES, value, doc.revision).await.unwrap();
+        release["env"]["id"] = json!(id);
+        fleet.published(&release);
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        let sent = fleet.attempts.recv().await.unwrap();
+        assert!(sent.title.ends_with(expected), "{}", sent.title);
+        assert_eq!(fleet.check("operating settings").await.0, level);
+    }
+    up.stop().await;
 }
 
 /// An ntfy server refuses more than 4096 bytes, and the item would be tried for ever.

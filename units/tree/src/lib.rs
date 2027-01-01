@@ -15,6 +15,7 @@ mod work_locks;
 pub use model::*;
 pub mod clean;
 pub mod git;
+mod git_remote;
 pub mod layout;
 mod remove;
 mod restore;
@@ -136,6 +137,10 @@ pub enum Refresh {
 
 enum ImplementBranch<'a> {
     Named(&'a str),
+    Exact {
+        branch: &'a str,
+        head: &'a str,
+    },
     #[cfg(all(test, feature = "integration"))]
     Fixture(Naming<'a>),
     PullRequest {
@@ -264,8 +269,24 @@ impl Trees {
                 return Err(TreeError::Exists(dir));
             }
             let mut file = read_task(&dir)?;
-            // A git killed in an earlier turn may have left its lock behind.
-            clear_stale_index_lock(&dir.join("src"));
+            if let ImplementBranch::Exact { head, .. } = source {
+                self.verify_checkout(&dir, &task.repo)?;
+                clear_stale_index_lock(&dir.join("src"));
+                let clone = self.ensure_clone(&task.repo)?;
+                self.take_exact_head(&clone, &dir, &task.repo, head)?;
+                let (current, old) = self.exact_move_source(&clone, &dir, &file)?;
+                let local = file
+                    .local()
+                    .ok_or_else(|| place::invalid("missing writable branch"))?;
+                let local_ref = format!("refs/heads/{local}");
+                let src = dir.join("src");
+                if current != head || self.head_ref(&src)?.as_deref() != Some(local_ref.as_str()) {
+                    self.restore_tip(&src, &local_ref, old.as_deref(), &current, head)?;
+                }
+            } else {
+                // A git killed in an earlier turn may have left its lock behind.
+                clear_stale_index_lock(&dir.join("src"));
+            }
             if let Some((clone, branch, tracking, pushed)) = &pr {
                 self.refresh_supplied_branch(clone, &dir, &mut file, branch, tracking, pushed)?;
             }
@@ -283,8 +304,12 @@ impl Trees {
             None => self.ensure_clone(&task.repo)?,
         };
         if let Some(file) = &converting {
-            let (_, tips) = self.pushed_heads(&clone, &task.repo, "")?;
-            self.safe_to_move(&dir, file, &tips)?;
+            if matches!(source, ImplementBranch::Exact { .. }) {
+                self.exact_move_source(&clone, &dir, file)?;
+            } else {
+                let (_, tips) = self.pushed_heads(&clone, &task.repo, "")?;
+                self.safe_to_move(&dir, file, &tips)?;
+            }
         } else {
             if dir.join(REMOVING_FILE).is_file() {
                 // A removal that stopped part way (hgl-ai#89): the directory is no tree, and its
@@ -387,12 +412,18 @@ impl Trees {
                 name.to_string(),
                 self.remote_heads(clone)?.iter().any(|b| b == name),
             ),
+            ImplementBranch::Exact { branch, .. } => (branch.to_string(), false),
             #[cfg(all(test, feature = "integration"))]
             ImplementBranch::Fixture(naming) => self.fixture_branch(clone, task, naming)?,
             ImplementBranch::PullRequest { branch, .. } => (branch.to_string(), true),
         };
         let src = dir.join("src");
-        let base_ref = self.resolve_base(clone, base)?;
+        let base_ref = if let ImplementBranch::Exact { head, .. } = source {
+            self.take_exact_head(clone, dir, &task.repo, head)?;
+            head.to_owned()
+        } else {
+            self.resolve_base(clone, base)?
+        };
         // TREE-START (hgl-ai#89): the tree starts at the task head fetched now, else at the
         // base. Local state names its ref only: `<branch>`, or `<branch>@<seat>` while a live
         // tree of this host has that (hgl-ai#55), so neither moves the other's HEAD.
@@ -403,15 +434,7 @@ impl Trees {
             pushed
         } else if on_remote {
             // A fetch that fails fails the create: the note is held (hgl-ai#89).
-            self.git.run(
-                clone,
-                [
-                    "fetch",
-                    "--quiet",
-                    "origin",
-                    &format!("+refs/heads/{branch}:{tracking}"),
-                ],
-            )?;
+            self.fetch_origin(clone, Some(&format!("+refs/heads/{branch}:{tracking}")))?;
             tracking.as_str()
         } else {
             base_ref.as_str()
@@ -484,7 +507,10 @@ impl Trees {
                 .run(&src, ["branch", &format!("--set-upstream-to={tracking}")])?;
         }
         let local_branch = (own != branch).then_some(own);
-        let start = self.rev(&src, "HEAD")?;
+        let start = match source {
+            ImplementBranch::Exact { head, .. } => head.to_owned(),
+            _ => self.rev(&src, "HEAD")?,
+        };
         let main = self.rev(clone, &base_ref).ok();
         Ok(TaskFile {
             seat: seat.clone(),
@@ -546,16 +572,7 @@ impl Trees {
 
     fn fetch_pr_tip(&self, clone: &Path, branch: &str) -> Result<(String, String)> {
         let tracking = format!("refs/remotes/origin/{branch}");
-        self.git
-            .run(
-                clone,
-                [
-                    "fetch",
-                    "--quiet",
-                    "origin",
-                    &format!("+refs/heads/{branch}:{tracking}"),
-                ],
-            )
+        self.fetch_origin(clone, Some(&format!("+refs/heads/{branch}:{tracking}")))
             .map_err(|_| {
                 TreeError::Invalid("could not fetch the PR head branch from origin".into())
             })?;
@@ -642,22 +659,24 @@ impl Trees {
         } = review;
         crate::check_head(head).map_err(|e| TreeError::Invalid(e.to_string()))?;
         let src = dir.join("src");
-        if !self.has_commit(clone, head)? {
-            let pr_ref = format!(
-                "+refs/pull/{}/head:refs/remotes/origin/pr/{}",
-                task.issue, task.issue
-            );
-            let _ = self
-                .git
-                .output(clone, ["fetch", "--quiet", "origin", &pr_ref])?;
-            if !self.has_commit(clone, head)? {
-                let _ = self
-                    .git
-                    .output(clone, ["fetch", "--quiet", "origin", head])?;
+        let pr_ref = format!(
+            "+refs/pull/{}/head:refs/remotes/origin/pr/{}",
+            task.issue, task.issue
+        );
+        let mut present = self.has_commit(clone, head)?;
+        for spec in [pr_ref.as_str(), head] {
+            if present {
+                break;
             }
-            if !self.has_commit(clone, head)? {
-                return Err(TreeError::MissingCommit(head.to_string()));
+            // A missing PR ref can still leave the commit available by id.
+            match self.fetch_origin(clone, Some(spec)) {
+                Ok(()) | Err(TreeError::Git { .. }) => {}
+                Err(error) => return Err(error),
             }
+            present = self.has_commit(clone, head)?;
+        }
+        if !present {
+            return Err(TreeError::MissingCommit(head.to_string()));
         }
         let earlier_fetched = stamp
             .and_then(|stamp| stamp.earlier.as_deref())
@@ -790,9 +809,7 @@ impl Trees {
             return false;
         }
         if !self.has_commit(clone, earlier).unwrap_or(false) {
-            let _ = self
-                .git
-                .output(clone, ["fetch", "--quiet", "origin", earlier]);
+            let _ = self.fetch_origin(clone, Some(earlier));
         }
         self.has_commit(clone, earlier).unwrap_or(false)
     }
@@ -1714,15 +1731,7 @@ impl Trees {
         {
             return Ok(Refresh::Current);
         }
-        self.git.run(
-            &clone,
-            [
-                "fetch",
-                "--quiet",
-                "origin",
-                &format!("+{heads}:{tracking}"),
-            ],
-        )?;
+        self.fetch_origin(&clone, Some(&format!("+{heads}:{tracking}")))?;
         self.refresh_to(&src, local, branch, &self.rev(&src, &tracking)?)
     }
 
@@ -1929,8 +1938,29 @@ impl Trees {
         }
         // No `--prune`: a merged branch deleted upstream keeps its tracking ref, so its
         // pushed commits do not look unpushed at removal.
-        self.git.run(&clone, ["fetch", "--quiet", "origin"])?;
+        self.fetch_origin(&clone, None)?;
         Ok(clone)
+    }
+
+    /// A worktree can fetch or push outside the clone lock, which a sandboxed turn cannot take.
+    /// Git runs with LC_ALL=C and reports a ref moved or locked by the other command on
+    /// stderr alone: its exit code and `--porcelain` give no reason.
+    fn fetch_origin(&self, clone: &Path, refspec: Option<&str>) -> Result<()> {
+        let mut retries = 3;
+        loop {
+            let args = ["fetch", "--quiet", "origin"].into_iter().chain(refspec);
+            match self.git.run(clone, args) {
+                Ok(_) => return Ok(()),
+                Err(TreeError::Git { stderr, .. })
+                    if retries > 0 && stderr.lines().any(ref_contended) =>
+                {
+                    retries -= 1;
+                    #[cfg(not(test))]
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     fn remote_heads(&self, clone: &Path) -> Result<Vec<String>> {
@@ -2030,6 +2060,15 @@ impl Trees {
     }
 }
 
+/// Whether this line of a fetch says that another command moved or holds a ref here. The
+/// wording depends on Git's version. A line of the remote starts with `remote: ` and is no match.
+fn ref_contended(line: &str) -> bool {
+    line.starts_with("error: cannot lock ref ")
+        || line.starts_with("fatal: cannot lock ref ")
+        || (line.starts_with("error: fetching ref ")
+            && line.ends_with(" failed: incorrect old value provided"))
+}
+
 /// Explicit unlock also releases the lock when a child inherited the open file description.
 struct CloneLock(std::fs::File);
 
@@ -2113,14 +2152,15 @@ pub fn clear_stale_index_lock(src: &Path) -> bool {
     clear_stale_lock(&lock)
 }
 
-/// Remove a git lock file no running process holds open (a killed git left it).
+/// Remove a Git lock when the probe finds no holder, or when the probe is
+/// inconclusive and the lock has reached the age guard.
 pub(crate) fn clear_stale_lock(lock: &Path) -> bool {
     let lock = lock.to_path_buf();
     let Ok(meta) = std::fs::metadata(&lock) else {
         return false;
     };
     if held_open(&lock, &meta) {
-        tracing::info!(lock = %lock.display(), "a git lock is held by a running process; left");
+        tracing::info!(lock = %lock.display(), "kept a git lock that may still be held");
         return false;
     }
     match std::fs::remove_file(&lock) {
@@ -2139,28 +2179,13 @@ pub(crate) fn clear_stale_lock(lock: &Path) -> bool {
 /// counts as held unless the file is older than an hour.
 fn held_open(path: &Path, meta: &std::fs::Metadata) -> bool {
     #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let id = (meta.dev(), meta.ino());
-        let Ok(procs) = std::fs::read_dir("/proc") else {
-            return true;
-        };
-        for p in procs.flatten() {
-            let Ok(fds) = std::fs::read_dir(p.path().join("fd")) else {
-                continue;
-            };
-            if fds
-                .flatten()
-                .any(|fd| std::fs::metadata(fd.path()).is_ok_and(|m| (m.dev(), m.ino()) == id))
-            {
-                return true;
-            }
-        }
+    let state = {
         let _ = path;
-        false
-    }
+        command::probe_linux_git_lock(meta)
+    };
     #[cfg(not(target_os = "linux"))]
-    {
+    let state = {
+        use command::GitLockState;
         let run = |program: &str| {
             std::process::Command::new(program)
                 .arg("-t")
@@ -2181,13 +2206,23 @@ fn held_open(path: &Path, meta: &std::fs::Metadata) -> bool {
                 run("lsof")
             }
         };
-        held_open_or_age(probe(), meta.modified().ok().and_then(|t| t.elapsed().ok()))
-    }
+        match probe() {
+            Ok(true) => GitLockState::Held,
+            Ok(false) => GitLockState::Stale,
+            Err(_) => GitLockState::Unknown,
+        }
+    };
+    held_open_or_age(state, meta.modified().ok().and_then(|t| t.elapsed().ok()))
 }
 
-#[cfg(any(test, not(target_os = "linux")))]
-fn held_open_or_age(probe: std::io::Result<bool>, age: Option<std::time::Duration>) -> bool {
-    probe.unwrap_or_else(|_| age.is_none_or(|age| age < std::time::Duration::from_secs(3600)))
+const GIT_LOCK_AGE_GUARD: std::time::Duration = std::time::Duration::from_secs(3600);
+
+fn held_open_or_age(state: command::GitLockState, age: Option<std::time::Duration>) -> bool {
+    match state {
+        command::GitLockState::Held => true,
+        command::GitLockState::Stale => false,
+        command::GitLockState::Unknown => age.is_none_or(|age| age < GIT_LOCK_AGE_GUARD),
+    }
 }
 
 pub fn read_task(dir: &Path) -> Result<TaskFile> {
@@ -2398,6 +2433,8 @@ mod legacy_fixture;
 use legacy_fixture::Naming;
 
 #[cfg(test)]
+mod openings;
+#[cfg(test)]
 mod scripted;
 
 #[cfg(test)]
@@ -2405,14 +2442,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_lock_probe_uses_age_fallback() {
-        use std::time::Duration;
-        let failed = || Err(std::io::Error::other("spawn failed"));
-        assert!(held_open_or_age(failed(), None));
-        assert!(held_open_or_age(failed(), Some(Duration::from_secs(3599))));
-        assert!(!held_open_or_age(failed(), Some(Duration::from_secs(3600))));
-        assert!(held_open_or_age(Ok(true), Some(Duration::from_secs(3600))));
-        assert!(!held_open_or_age(Ok(false), None));
+    fn unknown_lock_probe_keeps_lock_when_age_is_unavailable() {
+        assert!(held_open_or_age(command::GitLockState::Unknown, None));
     }
 }
 

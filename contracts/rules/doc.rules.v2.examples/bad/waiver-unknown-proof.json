@@ -1,0 +1,17 @@
+{
+  "waivers": {
+    "restore": {
+      "repo": "demo",
+      "issue": 691,
+      "head": "bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc",
+      "proof": "benchmarked",
+      "until": "20261230T120000Z",
+      "set": {
+        "rev": 42,
+        "at": "20261229T120000Z",
+        "by": "operator",
+        "reason": "Restore service while the reviewer is offline"
+      }
+    }
+  }
+}

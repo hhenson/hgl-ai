@@ -32,3 +32,7 @@ senders = ["bridge", "operator"]
 [[request]]
 name = "req.tester.cancel"
 senders = ["lander"]
+
+[[request]]
+name = "req.tester.programs"
+senders = ["lander"]

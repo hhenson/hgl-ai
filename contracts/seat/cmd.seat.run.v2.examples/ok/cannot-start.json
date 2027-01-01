@@ -1,0 +1,30 @@
+{
+  "args": [
+    "--account",
+    "claude-a",
+    "--serves",
+    "impl-demo#14",
+    "--binding",
+    "binding.json",
+    "--cwd",
+    "src",
+    "--model",
+    "claude-opus-5-5"
+  ],
+  "env": {
+    "HGL_AI_SEAT": "impl-demo#14",
+    "HGL_AI_ROLE": "implementor",
+    "HGL_AI_TASK_DIR": "work/demo-14",
+    "HGL_AI_NOTE_KIND": "note.assign"
+  },
+  "exit": 1,
+  "lines": [],
+  "result": {
+    "line": "result",
+    "result_ok": null,
+    "ended": {
+      "kind": "cannot-start",
+      "why": "the login of claude-a is not signed in"
+    }
+  }
+}

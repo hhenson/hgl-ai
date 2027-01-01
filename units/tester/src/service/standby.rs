@@ -5,7 +5,7 @@ use crate::lane::Lane;
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use hgl_ai_kit::{
-    Answer, Clock, Deliveries, Doc, Draft, Hub, Message, Place, Revision, Revisions, Seat,
+    Answer, Clock, Deliveries, Doc, Draft, Held, Hub, Message, Place, Revision, Revisions, Seat,
     SendReceipt, Time, hub::Result,
 };
 use serde_json::Value;
@@ -127,6 +127,9 @@ impl Hub for Standby {
     }
     async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
         self.hub.doc_watch_all(prefix).await
+    }
+    async fn doc_hold(&self, prefix: &str) -> Result<Held> {
+        self.hub.doc_hold(prefix).await
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await

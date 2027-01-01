@@ -191,7 +191,7 @@ pub fn write_line(out: &mut dyn Write, line: &Value) -> anyhow::Result<()> {
 /// Read up to `limit` bytes of UTF-8: v2's `read_bounded`.
 pub fn read_bounded(r: impl Read, what: &str, limit: usize) -> anyhow::Result<String> {
     let mut buf = Vec::new();
-    r.take(limit as u64 + 1)
+    r.take((limit as u64).saturating_add(1))
         .read_to_end(&mut buf)
         .with_context(|| format!("reading {what}"))?;
     if buf.len() > limit {
@@ -267,11 +267,14 @@ pub fn parse(args: &[String], stdin: &mut dyn Read) -> anyhow::Result<Ctx> {
 }
 
 /// Like [parse], with the process environment that [main] gives the command.
+/// Omits `NOTIFY_SOCKET` from [Ctx::env]. To remove it from the process environment
+/// too, call [crate::service::take_socket] at single-threaded startup.
 /// Give it the full request stream. For `--request -` it reads up to
 /// [MAX_REQUEST_BYTES] plus one byte to detect overflow.
 pub fn parse_process(args: &[String], stdin: &mut dyn Read) -> anyhow::Result<Ctx> {
     let mut ctx = parse(args, stdin)?;
     ctx.env = std::env::vars_os().collect();
+    crate::service::omit_socket(&mut ctx.env);
     if let Some(path) = &ctx.host_file {
         settings::name_process_path(path);
     }
@@ -371,7 +374,19 @@ pub fn run_parsed(
     match printed {
         // By the final write the command has already succeeded or failed.
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => code,
-        Err(_) => EXIT_FAIL,
+        Err(e) => {
+            let outcome = if code == EXIT_OK {
+                "succeeded"
+            } else {
+                "failed"
+            };
+            drop(writeln!(
+                err,
+                "{}: command {outcome}, writing its result failed: {e}",
+                cmd.unit()
+            ));
+            EXIT_FAIL
+        }
         Ok(()) => code,
     }
 }
@@ -393,19 +408,20 @@ fn health(cmd: &dyn Command, ctx: &Ctx) -> anyhow::Result<Done> {
 /// output. Call it before the program starts a thread: it takes `NOTIFY_SOCKET` out of the
 /// environment, so that only this process's service speaks to systemd.
 pub fn main(cmd: &dyn Command) -> std::process::ExitCode {
-    crate::service::take_socket();
+    // SAFETY: this entry point runs before the program starts any other thread.
+    unsafe { crate::service::take_socket() };
     crate::log::init("warn");
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut stdin = io::stdin().lock();
+    // Other threads of a serving command may use any of the three streams.
+    let mut stdin = io::stdin();
     let parsed = parse_process(&args, &mut stdin);
-    // Neither output is locked: a command that serves runs until its process stops, and a
-    // log line of any other thread would wait for the lock all that time (hgl-ai#3740).
+    // Let run_parsed distinguish a closed pipeline mid-command from a failed final result.
     let code = run_parsed(
         cmd,
         &args,
         parsed,
         &mut stdin,
-        &mut stdout(),
+        &mut raw_stdout(),
         &mut io::stderr(),
     );
     std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))
@@ -566,11 +582,12 @@ mod tests {
     fn health() {
         let (code, out, _) = call(&["health", "--json"], "");
         assert_eq!(code, 0);
-        assert_eq!(
-            serde_json::from_str::<Value>(&out).unwrap(),
-            json!({ "unit": "echo", "version": "v1",
-                "checks": [{ "name": "store", "level": "ok", "detail": "here" }] })
-        );
+        let mut expected = json!({ "unit": "echo", "version": "v1",
+            "checks": [{ "name": "store", "level": "ok", "detail": "here" }] });
+        if let Some(commit) = crate::service::BUILD_COMMIT {
+            expected["running_commit"] = json!(commit);
+        }
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), expected);
         assert_eq!(call(&["health"], "").1, "echo v1\nok   store: here\n");
         // Without `--json`, a failed health still shows which check failed and its fix.
         let (code, out, err) = call(&["health", "broken"], "");
@@ -591,6 +608,7 @@ mod tests {
         let exact = "x".repeat(8);
         assert_eq!(read_bounded(exact.as_bytes(), "f", 8).unwrap(), exact);
         assert_eq!(read_bounded(&b"abc"[..], "f", 8).unwrap(), "abc");
+        assert_eq!(read_bounded(&b"ok"[..], "f", usize::MAX).unwrap(), "ok");
         let over = read_bounded("x".repeat(9).as_bytes(), "f", 8).unwrap_err();
         assert!(over.to_string().contains("over the 8 byte limit"), "{over}");
         let bad = read_bounded(&[0xff, 0xfe][..], "f", 8).unwrap_err();
@@ -641,8 +659,44 @@ mod tests {
         tokio::task::spawn_blocking(run).await.unwrap()
     }
 
+    /// A relay that cannot be used, and turns with no relay, given a turn's `env`.
+    async fn assert_only_a_named_relay(env: BTreeMap<OsString, OsString>) {
+        // One that cannot be used is an error, and never the hub.
+        let mut broken = env.clone();
+        broken.insert("HGL_AI_RELAY".into(), "hub:4222".into());
+        let (code, _, err) = reads(broken).await;
+        assert_eq!(code, EXIT_FAIL);
+        assert!(err.contains("HGL_AI_RELAY"), "{err}");
+
+        // Without it, also in a turn of v2, the settings name the hub.
+        let mut v2 = env;
+        let address = v2.remove(&OsString::from("HGL_AI_RELAY")).unwrap();
+        v2.insert("HGL_AI_NOTE_ENDPOINT".into(), address);
+        v2.insert("HGL_AI_TURN".into(), "t".into());
+        for env in [v2, BTreeMap::new()] {
+            let (code, _, err) = reads(env).await;
+            assert_eq!((code, &*err), (EXIT_FAIL, "reads: the settings are read\n"));
+        }
+    }
+
     #[tokio::test]
     async fn a_command_in_a_turn_has_the_relay_and_reads_no_setting() {
+        let env = BTreeMap::from([
+            ("HGL_AI_RELAY".into(), "127.0.0.1:9".into()),
+            ("HGL_AI_NOTE_TOKEN".into(), "t".into()),
+        ]);
+        let mut ctx = parse(&[], &mut io::empty()).unwrap();
+        ctx.env = env.clone();
+        // The relay connects at its first call, and there is none here.
+        let relay = hub(&ctx, || bail!("the settings are read")).await.unwrap();
+        assert_eq!(relay.identity(), crate::hub::relay::IDENTITY);
+        assert_only_a_named_relay(env).await;
+    }
+
+    /// The played relay has a real socket, so in the integration tier.
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn a_command_in_a_turn_reads_through_the_relay() {
         let (memory, _clock) = crate::hub::memory::MemoryHub::scripted();
         let rules = memory.connect("rules");
         rules.doc_create("doc.rules.a", json!(7)).await.unwrap();
@@ -651,23 +705,7 @@ mod tests {
             crate::testing::relay::PlayedRelay::serve(bridge, "desk", "controller", &[]).await;
         let relay = relay.unwrap();
         assert_eq!(reads(relay.env()).await, (0, "7\n".into(), String::new()));
-
-        // One that cannot be used is an error, and never the hub.
-        let mut broken = relay.env();
-        broken.insert("HGL_AI_RELAY".into(), "hub:4222".into());
-        let (code, _, err) = reads(broken).await;
-        assert_eq!(code, EXIT_FAIL);
-        assert!(err.contains("HGL_AI_RELAY"), "{err}");
-
-        // Without it, also in a turn of v2, the settings name the hub.
-        let mut v2 = relay.env();
-        let address = v2.remove(&OsString::from("HGL_AI_RELAY")).unwrap();
-        v2.insert("HGL_AI_NOTE_ENDPOINT".into(), address);
-        v2.insert("HGL_AI_TURN".into(), "t".into());
-        for env in [v2, BTreeMap::new()] {
-            let (code, _, err) = reads(env).await;
-            assert_eq!((code, &*err), (EXIT_FAIL, "reads: the settings are read\n"));
-        }
+        assert_only_a_named_relay(relay.env()).await;
         assert_eq!(relay.exchanges().len(), 1);
     }
 }

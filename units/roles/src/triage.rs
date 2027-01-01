@@ -136,7 +136,7 @@ pub async fn turn(
     if let Some((why, ending)) = control.ended() {
         let mut result = json!({"messages":[]});
         fail(j, &mut result, &why, Some(ending));
-        result["record"] = draft.finish(j, &result, "", &cwd, None);
+        draft.finish(j, &mut result, "", &cwd, None);
         return Ok(result);
     }
     let commit = match main {
@@ -144,7 +144,7 @@ pub async fn turn(
         Err(e) => {
             let mut result = json!({"outcome":"prep-failed","messages":[]});
             result["why"] = json!(single_line(&format!("{e:#}"), 512));
-            result["record"] = draft.finish(j, &result, "", &cwd, None);
+            draft.finish(j, &mut result, "", &cwd, None);
             return Ok(result);
         }
     };
@@ -170,7 +170,7 @@ pub async fn turn(
         tracing::warn!("the session of the pass is not forgotten: {e:#}");
     }
     let ran = run.launched.then_some(&run);
-    result["record"] = draft.finish(j, &result, "", &cwd, ran);
+    draft.finish(j, &mut result, "", &cwd, ran);
     Ok(result)
 }
 
@@ -184,7 +184,7 @@ async fn forget(env: &Env, j: &Job, stop: &Stop) -> Result<()> {
 
 /// The host's shared clone of `repo`, which tree makes and keeps: `clones/<repo>` under the
 /// `work_root` of `[tree]`.
-fn shared_clone(env: &Env, repo: &str) -> Result<PathBuf> {
+pub(crate) fn shared_clone(env: &Env, repo: &str) -> Result<PathBuf> {
     let table = host_table(env, "tree").map_err(anyhow::Error::msg)?;
     let root = table
         .get("work_root")

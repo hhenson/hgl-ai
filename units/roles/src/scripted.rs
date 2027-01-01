@@ -8,6 +8,9 @@ use std::{
 
 type Reply = (String, i32, String);
 
+/// In place of an exit status: the command does not end by itself.
+const SILENT: i32 = -1;
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Script(Arc<Mutex<VecDeque<Reply>>>);
 
@@ -31,6 +34,20 @@ impl Script {
             stdout: out.into(),
             stderr: vec![],
         }
+    }
+
+    /// Whether this call gets no answer, as [`Script::expect_silence`] has it.
+    pub(crate) fn silent(&self, args: &[std::ffi::OsString]) -> bool {
+        let silent = matches!(self.0.lock().unwrap().front(), Some((_, SILENT, _)));
+        if silent {
+            self.next(args);
+        }
+        silent
+    }
+
+    /// The next call is `cmd`, and its forge takes the connection and never answers.
+    pub(crate) fn expect_silence(&self, cmd: &str) {
+        self.expect(&[(cmd, SILENT, "")]);
     }
 
     pub(crate) fn expect(&self, steps: &[(&str, i32, &str)]) {

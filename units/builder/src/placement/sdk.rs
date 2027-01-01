@@ -10,6 +10,7 @@ use crate::{
 #[derive(Default, Clone)]
 pub struct Plan {
     pub trigger: Trigger,
+    pub purpose: crate::client::selection::Purpose,
     pub steps: Option<Vec<String>>,
     pub measurement: bool,
     pub arch: Option<String>,
@@ -98,7 +99,7 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
             let include_pending = job.pending_omissions && paths == StepSelection::Matched;
             // Match driver::drive. Dependencies have already selected
             // their prerequisites when an omission takes effect.
-            crate::client::selection::plan_by(steps.clone(), trigger, |_| paths)
+            crate::client::selection::plan_for(steps.clone(), trigger, job.purpose, |_| paths)
                 .into_iter()
                 .filter(|(s, plan)| {
                     !plan.is_skipped()
@@ -169,7 +170,9 @@ pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
         .into_iter()
         .filter(|s| s.on_arch(b.arch.as_deref()))
         .collect();
-    let plan = crate::client::selection::plan_by(steps, &trigger, |_| StepSelection::Matched);
+    let plan = crate::client::selection::plan_for(steps, &trigger, job.purpose, |_| {
+        StepSelection::Matched
+    });
     for (step, selected) in plan {
         if selected.is_skipped() || job.skips(step) {
             continue;
@@ -192,10 +195,27 @@ pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Coverage {
+pub(super) enum Coverage {
     All,
     Hard,
     Unknown,
+}
+
+/// How much `b` covers of the keys `hard` and of `all`, the [`SdkNeeds::all`] with them;
+/// `None` for a builder known to lack a hard key.
+pub(super) fn classify(
+    b: &BuilderRecord,
+    hard: &BTreeSet<String>,
+    all: &BTreeSet<String>,
+) -> Option<Coverage> {
+    if all.is_empty() || serves(b, all) == Some(true) {
+        return Some(Coverage::All);
+    }
+    match serves(b, hard) {
+        Some(true) => Some(Coverage::Hard),
+        None => Some(Coverage::Unknown),
+        Some(false) => None,
+    }
 }
 
 fn coverage(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> Option<Coverage> {
@@ -205,15 +225,7 @@ fn coverage(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> Option<Coverage> 
     let mut plan = job.clone();
     plan.arch.clone_from(&b.arch);
     let needs = sdk_needs(recipe, b.platform, &plan);
-    let all = needs.all();
-    if all.is_empty() || serves(b, &all) == Some(true) {
-        return Some(Coverage::All);
-    }
-    match serves(b, &needs.hard) {
-        Some(true) => Some(Coverage::Hard),
-        None => Some(Coverage::Unknown),
-        Some(false) => None,
-    }
+    classify(b, &needs.hard, &needs.all())
 }
 
 /// Only re-offer a queued request to a peer known to cover all its SDKs.

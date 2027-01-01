@@ -4,7 +4,7 @@
 //! goes on. The kit still decides whether a request is taken. A delivery is acknowledged
 //! only once it is answered: after a stop the hub gives it again.
 use super::due::{Due, Job, Trouble};
-use super::{Ingress, live, risk, write};
+use super::{Ingress, live, risk, standby, write};
 use futures::stream::{FuturesUnordered, StreamExt};
 use hgl_ai_kit::{
     Answer, Clock, Deliveries, Delivery, Doc, Draft, EventStep, Hub, HubError, Message, NoteInbox,
@@ -281,17 +281,72 @@ impl Drop for LaterAck {
     }
 }
 
-/// The hub that the kit's service has. It differs only in the requests that the unit
-/// answers later: the kit's own answer to one is not sent.
-pub(super) struct LaterHub {
-    ingress: Arc<Ingress>,
-    hub: Arc<dyn Hub>,
+/// A service can hold replies. Startup retries only reads, including those
+/// deep inside a recorder that converts hub errors to HTTP statuses.
+pub(super) type LaterHub = ServiceHub<'static>;
+
+enum Mode<'a> {
+    Serving(Arc<Ingress>),
+    Startup(&'a Ingress, Mutex<Option<String>>),
 }
 
-impl LaterHub {
+pub(super) struct ServiceHub<'a> {
+    mode: Mode<'a>,
+    hub: Arc<dyn Hub>,
+    /// The service is a standby's, which takes no request but health.
+    standby: bool,
+}
+
+impl<'a> ServiceHub<'a> {
+    pub(super) fn startup(ingress: &'a Ingress) -> Self {
+        Self {
+            mode: Mode::Startup(ingress, Mutex::default()),
+            hub: ingress.hub.clone(),
+            standby: false,
+        }
+    }
+
+    pub(super) fn failure(&self, fallback: impl ToString) -> crate::Error {
+        if let Mode::Startup(_, reason) = &self.mode
+            && let Some(detail) = reason.lock().unwrap().take()
+        {
+            return crate::invalid(detail);
+        }
+        crate::invalid(fallback.to_string())
+    }
+
+    async fn read<T, F: Future<Output = Result<T>>>(
+        &self,
+        op: &str,
+        key: &str,
+        mut run: impl FnMut() -> F,
+    ) -> Result<T> {
+        let Mode::Startup(ingress, reason) = &self.mode else {
+            return run().await;
+        };
+        ingress.recover(op, key, run).await.map_err(|err| {
+            let detail = err.to_string();
+            *reason.lock().unwrap() = Some(detail.clone());
+            HubError::Invalid(detail)
+        })
+    }
+}
+
+impl ServiceHub<'static> {
     pub fn new(ingress: Arc<Ingress>) -> Self {
         let hub = ingress.hub.clone();
-        Self { ingress, hub }
+        Self {
+            mode: Mode::Serving(ingress),
+            hub,
+            standby: false,
+        }
+    }
+
+    pub fn standby(ingress: Arc<Ingress>) -> Self {
+        Self {
+            standby: true,
+            ..Self::new(ingress)
+        }
     }
 }
 
@@ -314,17 +369,25 @@ pub(super) fn wrapped(ingress: &Arc<Ingress>, d: Delivery) -> Delivery {
 }
 
 #[async_trait::async_trait]
-impl Hub for LaterHub {
+impl Hub for ServiceHub<'_> {
     async fn requests(&self, unit: &str) -> Result<Deliveries> {
-        let ingress = self.ingress.clone();
         let requests = self.hub.requests(unit).await?;
+        let Mode::Serving(ingress) = &self.mode else {
+            return Ok(requests);
+        };
+        let ingress = ingress.clone();
+        if self.standby {
+            return Ok(standby::only_health(ingress, requests));
+        }
         Ok(requests
             .map(move |d| d.map(|d| wrapped(&ingress, d)))
             .boxed())
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        if self.ingress.later.holds(&request.place) {
+        if let Mode::Serving(ingress) = &self.mode
+            && ingress.later.holds(&request.place)
+        {
             return Ok(());
         }
         self.hub.answer(request, body).await
@@ -375,19 +438,24 @@ impl Hub for LaterHub {
     }
 
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
-        self.hub.fetch(id).await
+        self.read("fetch message", id, || self.hub.fetch(id)).await
     }
 
     async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
-        self.hub.read_at(place).await
+        self.read("read message", &format!("{place:?}"), || {
+            self.hub.read_at(place)
+        })
+        .await
     }
 
     async fn events_tail(&self) -> Result<Place> {
-        self.hub.events_tail().await
+        self.read("read tail", "events", || self.hub.events_tail())
+            .await
     }
 
     async fn stream_state(&self, of: &str) -> Result<StreamState> {
-        self.hub.stream_state(of).await
+        self.read("read stream", of, || self.hub.stream_state(of))
+            .await
     }
 
     async fn event_next(
@@ -404,11 +472,17 @@ impl Hub for LaterHub {
     }
 
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
-        self.hub.doc_get(name).await
+        self.read("read document", name, || self.hub.doc_get(name))
+            .await
     }
 
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
-        self.hub.doc_get_at(name, revision).await
+        self.read(
+            "read document revision",
+            &format!("{name}@{revision:?}"),
+            || self.hub.doc_get_at(name, revision),
+        )
+        .await
     }
 
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
@@ -423,6 +497,10 @@ impl Hub for LaterHub {
         self.hub.doc_delete(name, revision).await
     }
 
+    async fn doc_purge_before(&self, name: &str, keep: Revision, created: Time) -> Result<()> {
+        self.hub.doc_purge_before(name, keep, created).await
+    }
+
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
         self.hub.doc_watch(name).await
     }
@@ -432,6 +510,7 @@ impl Hub for LaterHub {
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        self.hub.doc_keys(prefix).await
+        self.read("list documents", prefix, || self.hub.doc_keys(prefix))
+            .await
     }
 }

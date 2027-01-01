@@ -197,6 +197,7 @@ fn seven_pending_plus_a_draft_block_the_ninth_but_allow_followups() {
         f.snapshot.pending.insert(
             task(n).worker("impl"),
             Binding {
+                effort: None,
                 number: 1,
                 host: "a".into(),
                 account: Some("a".into()),
@@ -297,6 +298,7 @@ fn a_blocked_review_leaves_another_task_room_to_land() {
                 role: role.into(),
                 class: Complexity::Complex,
                 models: vec![Offer {
+                    effort: None,
                     model: model.into(),
                     accounts: vec![login.into()],
                 }],
@@ -355,6 +357,7 @@ fn review_failover_counts_the_slot_it_is_about_to_free() {
             class,
             role: role.into(),
             models: vec![Offer {
+                effort: None,
                 model: model.into(),
                 accounts: vec![login.into()],
             }],
@@ -592,6 +595,7 @@ fn a_control_takes_a_place_only_with_a_worker_bound_or_about_to_be() {
     assert!(f.select(9, "impl").is_ok());
     // A reviewer that is about to be bound is a worker of the task too.
     let reviewer = Binding {
+        effort: None,
         number: 1,
         host: "c".into(),
         account: Some("c".into()),
@@ -662,6 +666,7 @@ fn a_task_that_waits_for_the_owner_holds_no_place_until_its_answer_is_taken() {
 
     // Another worker of the task is about to work.
     let reviewer = Binding {
+        effort: None,
         number: 1,
         host: "c".into(),
         account: Some("c".into()),
@@ -708,6 +713,42 @@ fn only_a_task_with_a_place_has_a_review_place_kept() {
         work.class = Some(CLASS);
     }
     assert!(f.select(9, "impl").is_ok());
+}
+
+/// The state is in the reason, which `why` shows (#7194).
+#[test]
+fn a_parked_task_keeps_no_review_place_until_it_goes_on() {
+    let mut f = fixtures();
+    f.rules.mix.truncate(2);
+    f.rules.mix[0].models.truncate(1);
+    f.rules.mix[1].models[0].accounts = vec!["c".into()];
+    f.rules.tasks_in_hand = Some(9);
+    f.limit("a", 9);
+    f.limit("c", 2);
+    f.bound(1, "impl", "a", "balanced");
+    f.bound(2, "impl", "a", "balanced");
+    let stands = |f: &mut Fixture, one, two| {
+        f.snapshot.stands = [(task(1), one), (task(2), two)].into();
+    };
+
+    stands(&mut f, Stand::Works, Stand::Asked);
+    let why = f.select(9, "impl").unwrap_err();
+    assert!(
+        why.contains("held for demo#1 review (in work), demo#2 review (review asked for)"),
+        "{why}"
+    );
+
+    stands(&mut f, Stand::Parked, Stand::Asked);
+    assert!(f.select(9, "impl").is_ok());
+    // It has its place in `tasks_in_hand` still, and its own review is picked.
+    assert!(f.snapshot.in_hand().contains(&task(1)));
+    assert_eq!(f.select(1, "review").unwrap().host, "c");
+
+    // Others took the room meanwhile. It waits as they do.
+    f.bound(3, "review", "c", "frontier");
+    f.bound(4, "review", "c", "frontier");
+    let why = f.select(1, "review").unwrap_err();
+    assert!(why.contains("account limit: 2 of 2 workers"), "{why}");
 }
 
 #[test]
@@ -985,6 +1026,7 @@ fn a_class_upgrade_follows_the_new_mix_even_when_the_old_model_is_available() {
     f.snapshot.pending.insert(
         reviewer.clone(),
         Binding {
+            effort: None,
             number: 2,
             host: "b".into(),
             account: Some("b".into()),
@@ -1258,6 +1300,9 @@ fn a_later_superseded_record_cannot_hide_the_current_login() {
 fn missing_and_stale_readings_count_as_over_the_limit() {
     let mut f = fixtures();
     f.rotation();
+    // The other logins have their own vendor accounts.
+    f.usage[1].account = "bbbbbbbbbbbb".into();
+    f.usage[2].account = "cccccccccccc".into();
     for (stamp, ok) in [
         ("20261214T173000Z", true),
         ("20261214T172959Z", false),
@@ -1277,20 +1322,133 @@ fn missing_and_stale_readings_count_as_over_the_limit() {
 }
 
 #[test]
-fn profile_identity_is_per_serving_host() {
-    let mut f = fixtures();
-    for field in ["host", "user", "login", "account"] {
-        f.rotation();
+fn without_a_vendor_account_profile_identity_is_per_serving_host() {
+    let mut f = cause::alone(&["a"]);
+    f.rules.usage_dispatch = serde_json::from_value(json!({"guards":{"a":{
+        "runtime":"codex","profile":"a","model":"balanced","max_age_s":1800,
+        "limits":[{"scope":"all","window":"week"}]
+    }}}))
+    .unwrap();
+    assert!(f.select(1, "impl").is_ok());
+    for field in ["host", "user", "login"] {
         let mut wrong = record("a", "a", 10., NOW, NOW);
         match field {
             "host" => wrong.host = "other".into(),
             "user" => wrong.user = Some("other".into()),
-            "login" => wrong.login = Some("other".into()),
-            _ => wrong.account = "bbbbbbbbbbbb".into(),
+            _ => wrong.login = Some("other".into()),
         }
         f.usage[0] = wrong;
         assert!(f.select(1, "impl").is_err());
     }
+}
+
+#[test]
+fn either_host_can_collect_for_both_logins_of_one_vendor_account() {
+    let mut f = cause::alone(&["a", "b"]);
+    let guard = |login| {
+        json!({
+            "runtime":"codex","profile":login,"model":"balanced","account":"0123456789ab",
+            "max_age_s":1800,"limits":[{"scope":"all","window":"week","stop_at_pct":85}]
+        })
+    };
+    f.rules.usage_dispatch = serde_json::from_value(json!({
+        "guards":{"a":guard("a"),"b":guard("b")}
+    }))
+    .unwrap();
+    for writer in ["a", "b"] {
+        f.usage = vec![record(writer, writer, 50., NOW, NOW)];
+        let mut pool = f.pool();
+        let open = json!(pool.accounts());
+        pool.now += chrono::Duration::seconds(1801);
+        let stale = json!(pool.accounts());
+        for login in ["a", "b"] {
+            assert_eq!(open[login]["open"], true);
+            assert_eq!(open[login]["usage"], "codex.0123456789ab");
+            assert_eq!(stale[login]["open"], false);
+            assert_eq!(stale[login]["detail"], "usage reading is stale");
+        }
+    }
+}
+
+#[test]
+fn only_a_current_reading_of_the_guarded_runtime_and_account_counts() {
+    let mut f = cause::alone(&["a"]);
+    f.rotation();
+    f.usage = vec![record("b", "b", 50., NOW, NOW)];
+    assert!(f.select(1, "impl").is_ok());
+    let mut stopped = record("c", "c", 85., NOW, NOW);
+    stopped.place = 2;
+    f.usage.insert(0, stopped);
+    assert!(f.select(1, "impl").unwrap_err().contains("rotation limit"));
+    f.usage.remove(0);
+    f.usage[0].runtime = "claude".into();
+    assert!(f.select(1, "impl").is_err());
+    f.usage[0].runtime = "codex".into();
+    f.usage[0].replaced_by = Some("bbbbbbbbbbbb".into());
+    assert!(f.select(1, "impl").is_err());
+    f.usage[0].replaced_by = None;
+    f.usage[0].account = "bbbbbbbbbbbb".into();
+    assert!(f.select(1, "impl").is_err());
+    f.usage[0].login = Some("a".into());
+    f.usage[0].host = "a".into();
+    let mut matching = record("b", "b", 50., NOW, NOW);
+    matching.place = 2;
+    f.usage.push(matching);
+    assert!(f.select(1, "impl").is_err());
+    let state = json!(f.pool().accounts());
+    assert_eq!(state["a"]["cause"], "unread");
+    assert!(state["a"].get("usage").is_none());
+}
+
+#[test]
+fn all_guards_of_a_login_must_agree_before_sharing_a_reading() {
+    let mut f = cause::alone(&["a"]);
+    f.rules.mix[0]
+        .models
+        .push(serde_json::from_value(offer("frontier", &["a"])).unwrap());
+    f.usage = vec![record("b", "b", 50., NOW, NOW)];
+    let guard = |model, age| {
+        json!({
+            "runtime":"codex","profile":"a","model":model,"max_age_s":age,
+            "limits":[{"scope":"all","window":"week"}]
+        })
+    };
+    let mut first = guard("balanced", 1800);
+    first["account"] = json!("0123456789ab");
+    let mut other = guard("frontier", 60);
+    other["account"] = json!("bbbbbbbbbbbb");
+    for second in [&other, &guard("balanced", 60)] {
+        f.rules.usage_dispatch = serde_json::from_value(json!({
+            "guards":{"first":first,"second":second}
+        }))
+        .unwrap();
+        for elapsed in [0, 61] {
+            let mut pool = f.pool();
+            pool.now += chrono::Duration::seconds(elapsed);
+            assert!(
+                pool.recommend(&task(1).worker("impl"), CLASS, Request::Bind, None)
+                    .is_err()
+            );
+            let state = json!(pool.accounts());
+            assert_eq!(state["a"]["cause"], "unread");
+            assert!(state["a"].get("usage").is_none());
+        }
+    }
+    // Identity is shared, but each model keeps its own age limit.
+    other["account"] = first["account"].clone();
+    f.rules.usage_dispatch = serde_json::from_value(json!({
+        "guards":{"first":first,"second":other}
+    }))
+    .unwrap();
+    let mut pool = f.pool();
+    pool.now += chrono::Duration::seconds(61);
+    let state = json!(pool.accounts());
+    assert_eq!(state["a"]["usage"], "codex.0123456789ab");
+    assert_eq!(state["a"]["models"]["balanced"]["open"], true);
+    assert_eq!(
+        state["a"]["models"]["frontier"]["detail"],
+        "usage reading is stale"
+    );
 }
 
 #[test]
@@ -1583,6 +1741,363 @@ fn a_row_of_the_mix_without_a_stage_holds_no_change_up_once_the_writer_may_revie
         let f = Fixture::one_family(json!([rule]));
         assert_eq!(f.select(1, "impl").is_ok(), admits);
     }
+}
+
+fn five_accounts(d_workers: usize) -> Fixture {
+    let mut f = fixtures();
+    f.rules.tasks_in_hand = Some(3);
+    for (name, workers) in [("d", d_workers), ("e", 2)] {
+        f.rules.accounts.insert(
+            name.into(),
+            serde_json::from_value(json!({
+                "host":name,"user":"user","runtime":"codex","workers":workers
+            }))
+            .unwrap(),
+        );
+        f.usage.push(record(name, name, 50., NOW, NOW));
+    }
+    f.limit("b", 1);
+    f.rules.mix[0].models.truncate(1);
+    f.rules.mix[1].models[0].accounts = vec!["c".into()];
+    f
+}
+
+fn add_complex_pair(f: &mut Fixture, writer: &str, reviewer: &str) {
+    f.rules.mix.extend([
+        Row {
+            role: "impl".into(),
+            class: Complexity::Complex,
+            models: vec![serde_json::from_value(offer("balanced", &[writer])).unwrap()],
+        },
+        Row {
+            role: "review".into(),
+            class: Complexity::Complex,
+            models: vec![serde_json::from_value(offer("frontier", &[reviewer])).unwrap()],
+        },
+    ]);
+}
+
+fn add_complex_fallback(f: &mut Fixture, writer: &str, preferred: &str, fallback: &str) {
+    add_complex_pair(f, writer, preferred);
+    f.rules
+        .mix
+        .last_mut()
+        .unwrap()
+        .models
+        .push(serde_json::from_value(offer("frontier", &[fallback])).unwrap());
+}
+
+fn pick_complex(f: &Fixture, issue: u64, role: &str) -> String {
+    let worker = task(issue).worker(role);
+    f.pool()
+        .recommend(&worker, Complexity::Complex, Request::Bind, None)
+        .unwrap()
+        .binding
+        .host
+}
+
+fn bind_complex(f: &mut Fixture, issue: u64, role: &str, host: &str, model: &str) {
+    f.bound(issue, role, host, model);
+    f.snapshot.tasks.get_mut(&task(issue)).unwrap().class = Some(Complexity::Complex);
+}
+
+#[test]
+fn a_task_waiting_for_an_account_only_holds_work_needing_that_account() {
+    for mode in ["spent", "stop", "hold"] {
+        let mut f = five_accounts(2);
+        add_complex_pair(&mut f, "d", "e");
+        f.rules.mix.push(Row {
+            role: "review-final".into(),
+            class: Complexity::Complex,
+            models: vec![serde_json::from_value(offer("final", &["e"])).unwrap()],
+        });
+        f.bound(1, "impl", "a", "balanced");
+        match mode {
+            "spent" => f.usage[1].limit_reached = Some("primary".into()),
+            "stop" => {
+                f.rules.usage_dispatch = serde_json::from_value(json!({"guards":{"b":{
+                    "runtime":"codex","profile":"b","model":"final","account":"0123456789ab",
+                    "max_age_s":1800,
+                    "limits":[{"scope":"all","window":"week","stop_at_pct":85}]
+                }}}))
+                .unwrap();
+                f.usage[1].buckets[0].used_pct = 90.;
+            }
+            "hold" => f
+                .rules
+                .dispatch_hold
+                .holds
+                .push(json!({"covers":{"kind":"account","account":"b"}})),
+            _ => unreachable!(),
+        }
+
+        // Disjoint accounts (d, e) start even while task 1 waits for b.
+        let disjoint = f
+            .pool()
+            .recommend(
+                &task(2).worker("impl"),
+                Complexity::Complex,
+                Request::Bind,
+                None,
+            )
+            .unwrap();
+        assert_eq!(disjoint.binding.host, "d", "{mode}");
+
+        // A task that needs b itself parks with its own reason, not task 1's.
+        let overlapping = f
+            .pool()
+            .recommend(&task(3).worker("impl"), CLASS, Request::Bind, None)
+            .unwrap_err();
+        let want = if mode == "hold" {
+            For::Hold
+        } else {
+            For::Allowance
+        };
+        assert_eq!(overlapping.word(), Some(want), "{mode}: {overlapping:?}");
+        assert!(
+            overlapping.why.contains("demo#3 review-final"),
+            "{mode}: {overlapping:?}"
+        );
+        assert!(
+            !overlapping.why.contains("demo#1"),
+            "{mode}: {overlapping:?}"
+        );
+    }
+}
+
+#[test]
+fn a_task_without_an_open_final_reviewer_does_not_reserve_either_account() {
+    let mut f = five_accounts(1);
+    f.rules.mix[2].models[0].accounts = vec!["b".into(), "d".into()];
+    f.bound(1, "impl", "a", "balanced");
+    f.bound(1, "review", "c", "frontier");
+    for (idx, account) in [(1, "b"), (3, "d")] {
+        spend(&mut f, idx, "final");
+        wait_offer(&mut f, 1, "review-final", account, "final");
+    }
+
+    let waiting = f
+        .pool()
+        .recommend(&task(1).worker("review-final"), CLASS, Request::Bind, None)
+        .unwrap_err();
+    assert_eq!(waiting.word(), Some(For::Allowance), "{waiting:?}");
+    assert!(
+        waiting.why.starts_with("demo#1 review-final"),
+        "{waiting:?}"
+    );
+    assert!(waiting.why.contains("account spent"), "{waiting:?}");
+
+    // Both accounts still take other models. Task 2 can use them for its
+    // implementor and reviewer while task 1 waits for the final model.
+    add_complex_pair(&mut f, "b", "d");
+    assert_eq!(pick_complex(&f, 2, "impl"), "b");
+
+    // Once b reopens for the final model, task 1 can claim that slot.
+    f.usage[1].exhaustion.clear();
+    let held = f
+        .pool()
+        .recommend(
+            &task(2).worker("impl"),
+            Complexity::Complex,
+            Request::Bind,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(held.word(), Some(For::Room), "{held:?}");
+    assert!(
+        held.why.contains("held for demo#1 review-final"),
+        "{held:?}"
+    );
+}
+
+fn spend(f: &mut Fixture, idx: usize, scope: &str) {
+    let raw = json!([{"scope":scope,"resets_at":"20261215T000000Z"}]);
+    f.usage[idx].exhaustion = serde_json::from_value(raw).unwrap();
+}
+
+fn wait_offer(f: &mut Fixture, issue: u64, role: &str, account: &str, model: &str) {
+    f.snapshot
+        .waiting_offers
+        .entry(task(issue))
+        .or_default()
+        .entry(role.into())
+        .or_default()
+        .insert(Offered {
+            account: account.into(),
+            model: model.into(),
+        });
+}
+
+#[test]
+fn a_subsequent_review_pick_protects_the_older_tasks_claim_after_reset() {
+    for reset_before_bind in [false, true] {
+        let mut f = five_accounts(2);
+        f.bound(1, "impl", "a", "balanced");
+        f.bound(1, "review", "c", "frontier");
+        spend(&mut f, 1, "final");
+        wait_offer(&mut f, 1, "review-final", "b", "final");
+        // Task 2 prefers b (usable for frontier) over e for its review.
+        add_complex_fallback(&mut f, "d", "b", "e");
+        assert_eq!(pick_complex(&f, 2, "impl"), "d", "{reset_before_bind}");
+        bind_complex(&mut f, 2, "impl", "d", "balanced");
+
+        // Cover both binding before reset and binding during the reset-to-bind
+        // interval while task 1's final review is still unbound.
+        if reset_before_bind {
+            f.usage[1].exhaustion.clear();
+        }
+        let expected = if reset_before_bind { "e" } else { "b" };
+        assert_eq!(
+            pick_complex(&f, 2, "review"),
+            expected,
+            "{reset_before_bind}"
+        );
+    }
+}
+
+#[test]
+fn a_subsequent_review_pick_preserves_a_joint_placement_through_reset() {
+    let mut f = five_accounts(1);
+    // Task 1 has both stages unbound: fixed review on b and flexible final on
+    // b or d (one slot each), with only d spent for final.
+    f.rules.mix[1].models[0].accounts = vec!["b".into()];
+    f.rules.mix[2].models[0].accounts = vec!["b".into(), "d".into()];
+    f.bound(1, "impl", "a", "balanced");
+    spend(&mut f, 3, "final");
+    wait_offer(&mut f, 1, "review-final", "b", "final");
+    wait_offer(&mut f, 1, "review-final", "d", "final");
+
+    // Task 2 starts on c and its review prefers d (on frontier) over free e.
+    add_complex_fallback(&mut f, "c", "d", "e");
+    assert_eq!(pick_complex(&f, 2, "impl"), "c");
+    bind_complex(&mut f, 2, "impl", "c", "balanced");
+
+    // d resets while both of task 1's review stages are still unbound. Task 2
+    // must keep task 1's joint (b, d) placement intact and pick e.
+    f.usage[3].exhaustion.clear();
+    assert_eq!(pick_complex(&f, 2, "review"), "e");
+    bind_complex(&mut f, 2, "review", "e", "frontier");
+
+    let first = f.select(1, "review").unwrap();
+    assert_eq!(first.host, "b");
+    f.bound(1, "review", "b", "frontier");
+    let final_review = f.select(1, "review-final").unwrap();
+    assert_eq!(final_review.host, "d");
+}
+
+#[test]
+fn an_unrelated_exhausted_model_does_not_divert_another_tasks_review() {
+    let mut f = five_accounts(1);
+    f.limit("e", 1);
+    // Task 1 waits on b for review-final; its review is usable on e, while an
+    // unrelated model on e is exhausted.
+    f.rules.mix[1].models[0].accounts = vec!["e".into()];
+    f.bound(1, "impl", "a", "balanced");
+    spend(&mut f, 1, "final");
+    spend(&mut f, 4, "final");
+    wait_offer(&mut f, 1, "review-final", "b", "final");
+
+    // Task 2 prefers e (usable for frontier) over c. Because task 1 never
+    // waited for e, task 2 takes its preferred e.
+    add_complex_fallback(&mut f, "d", "e", "c");
+    bind_complex(&mut f, 2, "impl", "d", "balanced");
+    assert_eq!(pick_complex(&f, 2, "review"), "e");
+}
+
+#[test]
+fn a_task_whose_reviews_cannot_fit_together_reserves_no_slots() {
+    for (flexible_final, scope) in [(false, "frontier"), (true, "final")] {
+        let mut f = five_accounts(1);
+        if flexible_final {
+            f.rules.mix[1].models[0].accounts = vec!["b".into()];
+            f.rules.mix[2].models[0].accounts = vec!["b".into(), "d".into()];
+        } else {
+            f.rules.mix[1].models[0].accounts = vec!["b".into(), "d".into()];
+        }
+        f.bound(1, "impl", "a", "balanced");
+        spend(&mut f, 3, scope);
+        add_complex_pair(&mut f, "b", "e");
+        assert_eq!(pick_complex(&f, 2, "impl"), "b");
+    }
+}
+
+#[test]
+fn a_family_blocked_task_does_not_hold_another_stages_account() {
+    let mut f = five_accounts(2);
+    f.bound(1, "impl", "a", "balanced");
+    // Task 1 also wrote with family "two", barring its entire `review` mix,
+    // while `review-final` (family "three") still offers b (1 slot).
+    f.wrote("two");
+    let waiting = f
+        .pool()
+        .recommend(&task(1).worker("review"), CLASS, Request::Bind, None)
+        .unwrap_err();
+    assert_eq!(waiting.word(), Some(For::Family), "{waiting:?}");
+    assert!(waiting.why.starts_with("demo#1 review"), "{waiting:?}");
+    assert!(
+        waiting.why.contains("family two wrote the change"),
+        "{waiting:?}"
+    );
+
+    add_complex_pair(&mut f, "b", "e");
+    let pick = f
+        .pool()
+        .recommend(
+            &task(2).worker("impl"),
+            Complexity::Complex,
+            Request::Bind,
+            None,
+        )
+        .unwrap();
+    assert_eq!(pick.binding.host, "b");
+}
+
+#[test]
+fn a_task_without_an_implementor_cannot_claim_an_account_for_a_future_review() {
+    let mut f = five_accounts(1);
+    f.bound(1, "review", "c", "frontier");
+    f.snapshot.tasks.get_mut(&task(1)).unwrap().control = Some("ctl".into());
+    assert!(f.snapshot.in_hand().contains(&task(1)));
+
+    add_complex_pair(&mut f, "b", "e");
+    assert_eq!(pick_complex(&f, 2, "impl"), "b");
+}
+
+#[test]
+fn a_full_account_refusal_names_bound_and_pending_holders() {
+    let mut f = five_accounts(2);
+    f.limit("a", 1);
+    f.bound(1, "impl", "a", "balanced");
+    let bound_err = f.select(2, "impl").unwrap_err();
+    assert!(
+        bound_err.contains("account limit: 1 of 1 workers (held for demo#1 impl)"),
+        "{bound_err}"
+    );
+
+    let mut f = five_accounts(2);
+    f.limit("b", 2);
+    f.rules
+        .accounts
+        .get_mut("a")
+        .unwrap()
+        .models
+        .insert("balanced".into(), Limit { workers: 1 });
+    f.snapshot.pending.insert(
+        task(1).worker("impl"),
+        Binding {
+            effort: None,
+            number: 1,
+            host: "a".into(),
+            account: Some("a".into()),
+            model: Some("balanced".into()),
+        },
+    );
+    f.snapshot.tasks.entry(task(1)).or_default().class = Some(CLASS);
+    let pending_err = f.select(2, "impl").unwrap_err();
+    assert!(
+        pending_err.contains("model limit for balanced: 1 of 1 workers (held for demo#1 impl)"),
+        "{pending_err}"
+    );
 }
 
 include!("../../../ci/v3-unit.rs");

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::hub::{EnvelopeSeat, is_seat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What the turn is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,26 +242,605 @@ pub struct Scope {
     branch: Option<String>,
 }
 
-/// File names for the prompt, all of them and escaped. [`fits`] bounds the whole.
+/// File names for the prompt, all of them and escaped. [`Scope::append_diff`] bounds the whole.
 fn listed(names: &[String]) -> String {
     use crate::redact::{escape, redact};
     let out: Vec<_> = names.iter().map(|n| escape(&redact(n))).collect();
     out.join(", ")
 }
 
-/// The seat adaptor accepts up to 16 MiB on stdin.
-fn fits(patch: u64, prompt: &str) -> Result<()> {
+/// The adaptors bound stdin independently of a runtime's own limit.
+const MAX_PROMPT: u64 = 16 << 20;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct PromptLimit {
+    bytes: u64,
+    chars: Option<u64>,
+}
+
+impl PromptLimit {
+    fn default_for(runtime: &str) -> Self {
+        Self {
+            bytes: MAX_PROMPT,
+            chars: (runtime == "codex").then_some(1 << 20),
+        }
+    }
+
+    fn accepts(self, size: PromptSize) -> bool {
+        size.bytes <= self.bytes && self.chars.is_none_or(|limit| size.chars <= limit)
+    }
+}
+
+impl std::fmt::Display for PromptLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes", self.bytes)?;
+        if let Some(chars) = self.chars {
+            write!(f, " and {chars} characters")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PromptSize {
+    bytes: u64,
+    chars: u64,
+}
+
+impl PromptSize {
+    fn of(text: &str) -> Self {
+        Self {
+            bytes: text.len() as u64,
+            chars: text.chars().count() as u64,
+        }
+    }
+}
+
+impl std::fmt::Display for PromptSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes and {} characters", self.bytes, self.chars)
+    }
+}
+
+pub(crate) fn prompt_limit(env: &crate::Env, runtime: &str) -> Result<PromptLimit> {
+    let unit = format!("seat-{runtime}");
+    let table = crate::limits::host_table(env, &unit).map_err(anyhow::Error::msg)?;
+    let setting = |key: &str, default, measure| {
+        let Some(value) = table.get(key) else {
+            return Ok(default);
+        };
+        value
+            .as_u64()
+            .filter(|n| (1..=MAX_PROMPT).contains(n))
+            .with_context(|| format!("[{unit}] {key} must be between 1 and {MAX_PROMPT} {measure}"))
+    };
+    let defaults = PromptLimit::default_for(runtime);
+    Ok(PromptLimit {
+        bytes: setting("max_prompt", defaults.bytes, "bytes")?,
+        chars: defaults
+            .chars
+            .map(|n| setting("max_prompt_chars", n, "characters"))
+            .transpose()?,
+    })
+}
+
+#[derive(Default)]
+struct Offers {
+    limits: BTreeSet<PromptLimit>,
+    invalid: BTreeSet<String>,
+    families: BTreeSet<(String, PromptLimit)>,
+}
+
+struct StageOffers {
+    role: String,
+    id: String,
+    excludes_stages: Vec<String>,
+    offers: Offers,
+}
+
+#[derive(Default)]
+pub(crate) struct ReviewLimits {
+    paths: Vec<Vec<StageOffers>>,
+}
+
+pub(crate) struct ReviewTask<'a> {
+    pub repo: &'a str,
+    pub issue: u64,
+    pub class: Option<&'a str>,
+    pub author_family: &'a str,
+    pub labels: Option<&'a [Value]>,
+}
+
+fn matches_any(patterns: &Value, text: &str) -> bool {
+    patterns
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|pattern| hgl_ai_kit::glob(pattern, text))
+}
+
+/// Keep the first matching rule and earlier rules that might match. The
+/// coordinator has the complete author history when it assigns reviewers.
+fn review_paths<'a>(rules: &'a Value, task: &ReviewTask<'_>) -> Result<Option<Vec<&'a [Value]>>> {
+    let ReviewTask {
+        repo,
+        class,
+        labels,
+        ..
+    } = *task;
+    let Some(policy) = rules.get("review") else {
+        return Ok(None);
+    };
+    let rows = policy["rule"]
+        .as_array()
+        .context("review policy has no rules")?;
+    let risk = labels.and_then(|labels| {
+        let mut grades = labels.iter().filter_map(|label| {
+            let (scope, grade) = label.as_str()?.split_once(':')?;
+            scope.eq_ignore_ascii_case("risk").then_some(grade)
+        });
+        let grade = grades.next()?;
+        (["low", "ordinary", "sensitive"]
+            .iter()
+            .any(|v| grade.eq_ignore_ascii_case(v))
+            && grades.all(|other| grade.eq_ignore_ascii_case(other)))
+        .then(|| grade.to_ascii_lowercase())
+    });
+    let mut paths = Vec::new();
+    'rows: for row in rows {
+        let when = &row["when"];
+        let mut uncertain =
+            when.get("authors_within").is_some() || when.get("authors_include").is_some();
+        for (key, fact) in [
+            ("repo", Some(repo)),
+            ("class", class),
+            ("risk", risk.as_deref()),
+        ] {
+            if let Some(patterns) = when.get(key) {
+                match fact {
+                    Some(text) if !matches_any(patterns, text) => continue 'rows,
+                    Some(_) => {}
+                    None if key == "risk" && labels.is_none() => uncertain = true,
+                    None => {
+                        uncertain |= !patterns
+                            .as_array()
+                            .is_some_and(|p| p.iter().any(|v| v == "unknown"))
+                    }
+                }
+            }
+        }
+        if let Some(patterns) = when.get("labels") {
+            match labels {
+                Some(labels)
+                    if !labels
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|l| matches_any(patterns, l)) =>
+                {
+                    continue 'rows;
+                }
+                Some(_) => {}
+                None => uncertain = true,
+            }
+        }
+        for path in row["path"].as_array().context("review rule has no paths")? {
+            let stages = path["stage"]
+                .as_array()
+                .context("review path has no stages")?;
+            ensure!(!stages.is_empty(), "review path has no stages");
+            paths.push(stages.as_slice());
+        }
+        if !uncertain {
+            break;
+        }
+    }
     ensure!(
-        patch + prompt.len() as u64 <= 16 << 20,
-        "review prompt with diff is too large: over 16 MiB. Make the change smaller, or the \
-         operator lands it with `hgl-ai land override merge REPO#PR HEAD --reason TEXT`"
+        !paths.is_empty(),
+        "no review policy path applies to the task"
+    );
+    Ok(Some(paths))
+}
+
+pub(crate) fn needs_review_labels(rules: &Value) -> bool {
+    rules["review"]["rule"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|rule| {
+            let when = &rule["when"];
+            when.get("labels").is_some() || when.get("risk").is_some()
+        })
+}
+
+/// Ready precedes the coordinator's choice of binding. A path fits if every
+/// stage has an offer meeting both limits on that same seat.
+pub(crate) fn ready_limits(
+    env: &crate::Env,
+    rules: &Value,
+    host: &str,
+    task: &ReviewTask<'_>,
+) -> Result<ReviewLimits> {
+    ensure!(
+        rules.is_object(),
+        "the rules document is missing or invalid"
+    );
+    let paths = review_paths(rules, task)?;
+    let mix = rules["mix"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut stages = Vec::new();
+    if let Some(paths) = paths {
+        for path in paths {
+            let mut offers = Vec::new();
+            for (index, stage) in path.iter().enumerate() {
+                let id = stage["id"].as_str().context("review stage has no id")?;
+                let role = if index == 0 {
+                    "review".into()
+                } else {
+                    format!("review-{id}")
+                };
+                offers.push(stage_offers(
+                    env,
+                    rules,
+                    mix,
+                    host,
+                    task,
+                    role,
+                    Some(stage),
+                )?);
+            }
+            stages.push(offers);
+        }
+    } else {
+        let roles: BTreeSet<_> = mix
+            .iter()
+            .filter(|row| task.class.is_none_or(|class| row["class"] == class))
+            .filter_map(|row| row["role"].as_str())
+            .filter(|role| *role == "review" || role.starts_with("review-"))
+            .collect();
+        if !roles.is_empty() {
+            stages.push(
+                roles
+                    .into_iter()
+                    .map(|role| stage_offers(env, rules, mix, host, task, role.into(), None))
+                    .collect::<Result<_>>()?,
+            );
+        }
+    }
+    Ok(ReviewLimits { paths: stages })
+}
+
+fn stage_offers(
+    env: &crate::Env,
+    rules: &Value,
+    mix: &[Value],
+    host: &str,
+    task: &ReviewTask<'_>,
+    role: String,
+    stage: Option<&Value>,
+) -> Result<StageOffers> {
+    let seat = hgl_ai_kit::hub::Seat::Worker {
+        repo: task.repo.into(),
+        issue: task.issue,
+        role: role.clone(),
+    }
+    .key()
+    .map_err(anyhow::Error::msg)?;
+    let selector = stage
+        .and_then(|stage| stage.get("reviewer"))
+        .map(|who| match who.as_str() {
+            Some(name) => &rules["review"]["reviewers"][name],
+            None => who,
+        });
+    ensure!(
+        selector.is_none_or(Value::is_object),
+        "invalid reviewer selector for {role}"
+    );
+    let exclusions = stage.and_then(|s| s["family_not_in"].as_array());
+    let excludes_author = stage.is_some_and(|s| s["writer_family_counts"] != true)
+        || exclusions
+            .into_iter()
+            .flatten()
+            .any(|e| e == "authors" || e == "contributors");
+    let mut offers = Offers::default();
+    // Routing judges an offer as a prospective Bridge receipt with unknown runtime.
+    let bridge_proof = stage.and_then(|s| s.get("proof")).is_none_or(|kinds| {
+        kinds
+            .as_array()
+            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bridge"))
+    });
+    if bridge_proof && selector.is_none_or(|who| who.get("runtime").is_none()) {
+        for row in mix
+            .iter()
+            .filter(|row| row["role"] == role && task.class.is_none_or(|c| row["class"] == c))
+        {
+            for offer in row["models"].as_array().into_iter().flatten() {
+                let model = offer["model"].as_str();
+                let family = model.and_then(|m| rules["models"][m]["family"].as_str());
+                if excludes_author && family == Some(task.author_family) {
+                    continue;
+                }
+                for account in offer["accounts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    let account = &rules["accounts"][account];
+                    let Some(runtime) = account["runtime"].as_str() else {
+                        continue;
+                    };
+                    if let Some(selector) = selector {
+                        let fields = [
+                            ("seat", Some(seat.as_str())),
+                            ("family", family),
+                            ("model", model),
+                            ("effort", offer["effort"].as_str()),
+                        ];
+                        if !fields.into_iter().all(|(key, value)| {
+                            selector.get(key).is_none_or(|patterns| {
+                                value.is_some_and(|v| matches_any(patterns, v))
+                            })
+                        }) {
+                            continue;
+                        }
+                    }
+                    let limit = if account["host"] == host {
+                        prompt_limit(env, runtime)
+                    } else {
+                        Ok(PromptLimit::default_for(runtime))
+                    };
+                    match limit {
+                        Ok(limit) => {
+                            offers.limits.insert(limit);
+                            offers
+                                .families
+                                .insert((family.unwrap_or_default().into(), limit));
+                        }
+                        Err(e) => {
+                            offers.invalid.insert(e.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(StageOffers {
+        id: stage.and_then(|s| s["id"].as_str()).unwrap_or(&role).into(),
+        role,
+        excludes_stages: exclusions
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|text| text.strip_prefix("stage:").map(str::to_owned))
+            .collect(),
+        offers,
+    })
+}
+
+struct FamilyChoices<'a> {
+    stage: &'a StageOffers,
+    families: BTreeSet<&'a str>,
+}
+
+fn families_fit(
+    path: &[StageOffers],
+    size: Option<PromptSize>,
+    budget: &mut usize,
+) -> Result<bool> {
+    // Independent stages already passed their own size checks. Only families
+    // participating in an exclusion can affect the rest of the assignment.
+    let mut choices = path
+        .iter()
+        .filter(|stage| {
+            !stage.excludes_stages.is_empty()
+                || path
+                    .iter()
+                    .any(|other| other.excludes_stages.contains(&stage.id))
+        })
+        .map(|stage| FamilyChoices {
+            stage,
+            families: stage
+                .offers
+                .families
+                .iter()
+                .filter(|(_, limit)| size.is_none_or(|size| limit.accepts(size)))
+                .map(|(family, _)| family.as_str())
+                .collect(),
+        })
+        .collect::<Vec<_>>();
+    choices.sort_by_key(|choice| choice.families.len());
+    assign_families(&choices, &mut Vec::new(), budget)
+}
+
+fn assign_families<'a>(
+    choices: &[FamilyChoices<'a>],
+    selected: &mut Vec<(&'a StageOffers, &'a str)>,
+    budget: &mut usize,
+) -> Result<bool> {
+    let Some((choice, rest)) = choices.split_first() else {
+        return Ok(true);
+    };
+    for &family in &choice.families {
+        ensure!(
+            *budget > 0,
+            "Ready could not verify the review path within the family assignment search limit."
+        );
+        *budget -= 1;
+        let stage = choice.stage;
+        if !family.is_empty()
+            && selected.iter().any(|(prior, prior_family)| {
+                *prior_family == family
+                    && (stage.excludes_stages.contains(&prior.id)
+                        || prior.excludes_stages.contains(&stage.id))
+            })
+        {
+            continue;
+        }
+        selected.push((stage, family));
+        let fits = assign_families(rest, selected, budget)?;
+        selected.pop();
+        if fits {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+const REVIEW_FAMILY_CONFLICT: &str = "The configured review offers cannot meet the path's family exclusions at any diff size. Adjust the review offers or policy.";
+
+impl ReviewLimits {
+    fn check(
+        &self,
+        actual: Option<PromptSize>,
+        description: &impl std::fmt::Display,
+    ) -> Result<()> {
+        const SEARCH_LIMIT: usize = 100_000;
+        let mut failures = BTreeSet::new();
+        let mut rejected = Vec::new();
+        for path in &self.paths {
+            let too_small = path.iter().find(|stage| {
+                !actual
+                    .is_some_and(|size| stage.offers.limits.iter().any(|limit| limit.accepts(size)))
+            });
+            if too_small.is_some() {
+                rejected.push((path, too_small));
+                continue;
+            }
+            // Use the coordinator's default budget for each alternative.
+            let mut path_budget = SEARCH_LIMIT;
+            match families_fit(path, actual, &mut path_budget) {
+                Ok(true) => return Ok(()),
+                Ok(false) => rejected.push((path, None)),
+                Err(why) => {
+                    failures.insert(why.to_string());
+                }
+            }
+        }
+
+        // Size-independent searches explain refusals after all paths have had a
+        // chance to fit. Use a separate budget for these diagnostics.
+        let mut diagnostic_budget = SEARCH_LIMIT;
+        for (path, too_small) in rejected {
+            if path.iter().all(|stage| !stage.offers.limits.is_empty()) {
+                match families_fit(path, None, &mut diagnostic_budget) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        failures.insert(REVIEW_FAMILY_CONFLICT.into());
+                        continue;
+                    }
+                    Err(why) => {
+                        failures.insert(why.to_string());
+                        continue;
+                    }
+                }
+            }
+
+            let why = if let Some(StageOffers { role, offers, .. }) = too_small {
+                let mut why = if offers.limits.is_empty() {
+                    format!("No usable review seat is offered for {role} in the task class.")
+                } else {
+                    diff_too_large(description, role, &offers.limits).to_string()
+                };
+                if let Some(error) = offers.invalid.first() {
+                    why.push_str(&format!(" Local seat configuration: {error}"));
+                }
+                why
+            } else {
+                format!(
+                    "The review diff is {description}. The seats that fit cannot meet the path's family exclusions. Split the change before Ready."
+                )
+            };
+            failures.insert(why);
+        }
+        ensure!(
+            failures.is_empty(),
+            "{}",
+            failures.into_iter().collect::<Vec<_>>().join(" ")
+        );
+        Ok(())
+    }
+}
+
+pub(crate) async fn check_review_size(
+    trees: &Trees,
+    head: &str,
+    limits: Result<ReviewLimits>,
+    control: &mut crate::soft_limit::Control<'_>,
+) -> Result<()> {
+    let limits = limits?;
+    if limits.paths.is_empty() {
+        return Ok(());
+    }
+    ensure!(control.ended().is_none(), "ended before Ready");
+    let main = control.step(trees.main_tip()).await?;
+    ensure!(control.ended().is_none(), "ended before Ready");
+    let merged = Scope::merged_tree(trees, &main, head)?;
+    let to = merged.as_ref().map_or(head, |(tree, _)| tree);
+    let patch = diff(trees, &main, to, merged.is_none())?;
+    let bytes = patch.as_file().metadata()?.len();
+    if bytes > MAX_PROMPT {
+        return limits.check(None, &format_args!("at least {bytes} bytes"));
+    }
+    let patch = std::fs::read(patch.path())?;
+    let size = PromptSize::of(&String::from_utf8_lossy(&patch));
+    limits.check(Some(size), &size)
+}
+
+fn diff_too_large(
+    size: &impl std::fmt::Display,
+    role: &str,
+    offers: &BTreeSet<PromptLimit>,
+) -> anyhow::Error {
+    let limits = offers
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" or ");
+    anyhow::anyhow!(
+        "The review diff is {size}. The reviewing seat for {role} accepts up to {limits}. Split the change before Ready."
+    )
+}
+
+fn diff(trees: &Trees, from: &str, to: &str, merge_base: bool) -> Result<tempfile::NamedTempFile> {
+    let file = tempfile::NamedTempFile::new()?;
+    let mut output = std::ffi::OsString::from("--output=");
+    output.push(file.path());
+    let args = [
+        "--no-replace-objects",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--ignore-submodules=none",
+        "--submodule=short",
+        "--binary",
+    ];
+    let mut argv: Vec<_> = args.into_iter().map(std::ffi::OsStr::new).collect();
+    if merge_base {
+        argv.push("--merge-base".as_ref());
+    }
+    argv.extend([
+        output.as_os_str(),
+        from.as_ref(),
+        to.as_ref(),
+        "--".as_ref(),
+    ]);
+    trees.git.run(&trees.checkout, argv)?;
+    Ok(file)
+}
+
+fn check_prompt(prompt: &str, limit: PromptLimit) -> Result<()> {
+    let size = PromptSize::of(prompt);
+    ensure!(
+        limit.accepts(size),
+        "The review prompt with diff is too large at {size}. The reviewing seat accepts up to {limit}. Split the change."
     );
     Ok(())
 }
 
 /// Append the patch. Git writes a text line's bytes as they are, in any encoding, and the
 /// prompt is UTF-8 (hgl-ai#2993).
-fn append_patch(patch: &[u8], prompt: &mut String) -> Result<()> {
+fn append_patch(patch: &[u8], prompt: &mut String) {
     let text = String::from_utf8_lossy(patch);
     if matches!(text, std::borrow::Cow::Owned(_)) {
         prompt.push_str(&format!(
@@ -269,9 +848,7 @@ fn append_patch(patch: &[u8], prompt: &mut String) -> Result<()> {
             listed(&undecoded(patch))
         ));
     }
-    fits(text.len() as u64, prompt)?;
     prompt.push_str(&text);
-    Ok(())
 }
 
 /// The files of a patch with text that is not UTF-8, named as the patch names them.
@@ -362,7 +939,7 @@ impl Scope {
     /// Which changes are read is the coordinator's to say (hgl-ai#5143).
     fn has_change(&self, trees: &Trees, review: &Review) -> Result<()> {
         // The diff from the merge base still shows a change that landed as another commit.
-        let (tree, conflicts) = self.merge(trees, &review.head)?;
+        let (tree, conflicts) = Self::merge(trees, &self.main, &review.head)?;
         let args = [
             "--no-replace-objects",
             "diff",
@@ -383,7 +960,7 @@ impl Scope {
 
     /// Whether the assigned diff has a file of `contracts/`.
     fn touches_contract(&self, trees: &Trees, review: &Review) -> Result<bool> {
-        let merged = self.merged_tree(trees, review)?;
+        let merged = Self::merged_tree(trees, &self.main, &review.head)?;
         let mut args = vec![
             "--no-replace-objects",
             "diff",
@@ -432,7 +1009,7 @@ impl Scope {
         if old == main && bases(earlier)? == bases(head)? {
             return Ok(Some(Delta::Heads));
         }
-        let clean = |head: &str| match self.merge(trees, head) {
+        let clean = |head: &str| match Self::merge(trees, &self.main, head) {
             Ok((tree, None)) => Some(tree),
             _ => None,
         };
@@ -471,7 +1048,13 @@ impl Scope {
     // The confined reviewer can read the checkout, but a linked worktree's
     // objects belong to the shared clone. Supply just the assigned patch on
     // stdin. Never silently truncate the diff or execute project diff drivers.
-    pub fn append_diff(&self, trees: &Trees, review: &Review, prompt: &mut String) -> Result<()> {
+    pub(crate) fn append_diff(
+        &self,
+        trees: &Trees,
+        review: &Review,
+        prompt: &mut String,
+        limit: PromptLimit,
+    ) -> Result<()> {
         let head = &review.head;
         let trees_of = match &self.delta {
             Some(Delta::Merges { from, to, .. }) => Some((from, to)),
@@ -487,37 +1070,14 @@ impl Scope {
         // that merged main once its predecessor landed (hgl-ai#2988). `main...head`
         // would pick one and show landed work as this change's.
         let merged = match delta {
-            None => self.merged_tree(trees, review)?,
+            None => Self::merged_tree(trees, &self.main, head)?,
             Some(_) => None,
         };
-        let file = tempfile::NamedTempFile::new()?;
-        let mut output = std::ffi::OsString::from("--output=");
-        output.push(file.path());
-        let args = [
-            "--no-replace-objects",
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--ignore-submodules=none",
-            "--submodule=short",
-            "--binary",
-        ];
         let to = match trees_of {
             Some((_, to)) => to,
             None => merged.as_ref().map_or(head, |(tree, _)| tree),
         };
-        let mut argv: Vec<_> = args.into_iter().map(std::ffi::OsStr::new).collect();
-        if delta.is_none() && merged.is_none() {
-            argv.push("--merge-base".as_ref());
-        }
-        argv.extend([
-            output.as_os_str(),
-            from.as_ref(),
-            to.as_ref(),
-            "--".as_ref(),
-        ]);
-        trees.git.run(&trees.checkout, argv)?;
+        let file = diff(trees, from, to, delta.is_none() && merged.is_none())?;
         let of = match trees_of {
             Some(_) => "between the two merges".to_owned(),
             None => format!("from {from} to {head}"),
@@ -541,27 +1101,30 @@ impl Scope {
                 None => "It is empty: the author changed nothing.\n",
             });
         }
-        fits(size, prompt)?;
-        append_patch(&std::fs::read(file.path())?, prompt)
+        ensure!(
+            size <= MAX_PROMPT,
+            "The review prompt with diff is too large at a minimum of {size} bytes. The reviewing seat accepts up to {limit}. Split the change."
+        );
+        append_patch(&std::fs::read(file.path())?, prompt);
+        check_prompt(prompt, limit)
     }
 
     /// Where main and the head have several merge bases: the tree of their merge, and the
     /// files that conflict in it.
-    fn merged_tree(&self, trees: &Trees, review: &Review) -> Result<Option<(String, Vec<String>)>> {
-        let (main, head) = (self.main.as_str(), review.head.as_str());
+    fn merged_tree(trees: &Trees, main: &str, head: &str) -> Result<Option<(String, Vec<String>)>> {
         let args = ["--no-replace-objects", "merge-base", "--all", main, head];
         let bases = trees.git.output(&trees.checkout, args)?;
         // No base at all is git diff's own error.
         if bases.stdout.lines().count() < 2 {
             return Ok(None);
         }
-        let (tree, conflicts) = self.merge(trees, head)?;
+        let (tree, conflicts) = Self::merge(trees, main, head)?;
         Ok(Some((tree, conflicts.unwrap_or_default())))
     }
 
     /// The tree of the merge of main and `head`, and the conflicted files if it has any
     /// conflict.
-    fn merge(&self, trees: &Trees, head: &str) -> Result<(String, Option<Vec<String>>)> {
+    fn merge(trees: &Trees, main: &str, head: &str) -> Result<(String, Option<Vec<String>>)> {
         let args = [
             "--no-replace-objects",
             "merge-tree",
@@ -569,7 +1132,7 @@ impl Scope {
             "-z",
             "--name-only",
             "--no-messages",
-            &self.main,
+            main,
             head,
         ];
         let out = trees.git.output(&trees.checkout, args)?;
@@ -794,14 +1357,14 @@ mod tests {
             ["b/new", "a/old", "a/was\u{fffd} b/is\u{fffd}"]
         );
         let mut prompt = String::from("Diff follows.\n");
-        append_patch(patch, &mut prompt).unwrap();
+        append_patch(patch, &mut prompt);
         assert!(
             prompt.contains("as they are, in b/new, a/old, "),
             "{prompt}"
         );
         assert!(prompt.contains("+caf\u{fffd}\n") && prompt.contains("+caf\u{e9}\n"));
         let mut prompt = String::new();
-        append_patch("caf\u{e9}".as_bytes(), &mut prompt).unwrap();
+        append_patch("caf\u{e9}".as_bytes(), &mut prompt);
         assert_eq!(prompt, "caf\u{e9}");
     }
 
@@ -814,12 +1377,346 @@ mod tests {
         assert!(text.ends_with("29\\n"), "{text}");
     }
 
+    fn test_review_task(labels: Option<&[Value]>) -> ReviewTask<'_> {
+        ReviewTask {
+            repo: "demo",
+            issue: 12,
+            class: Some("standard"),
+            author_family: "claude",
+            labels,
+        }
+    }
+
+    #[test]
+    fn ready_keeps_each_offers_limits_together_and_uses_the_task_class() {
+        let host = crate::limits::HostFile::new();
+        std::fs::write(
+            &host.file,
+            "[seat-codex]\nmax_prompt = 10\nmax_prompt_chars = 2000000\n",
+        )
+        .unwrap();
+        let rules = json!({
+            "accounts": {
+                "local":{"runtime":"codex","host":"here"},
+                "remote":{"runtime":"codex","host":"there"},
+                "other":{"runtime":"claude","host":"there"}
+            },
+            "mix":[
+                {"role":"impl","class":"standard","models":[{"accounts":["local"]}]},
+                {"role":"review","class":"standard","models":[{"accounts":["local","remote"]}]},
+                {"role":"review-final","class":"standard","models":[{"accounts":["other"]}]},
+                {"role":"review","class":"complex","models":[{"accounts":["other"]}]}
+            ]
+        });
+        let limits = ready_limits(&host.env, &rules, "here", &test_review_task(None)).unwrap();
+        let limits: BTreeMap<_, _> = limits.paths[0]
+            .iter()
+            .map(|s| (s.role.as_str(), &s.offers))
+            .collect();
+        let local = PromptLimit {
+            bytes: 10,
+            chars: Some(2_000_000),
+        };
+        let remote = PromptLimit {
+            bytes: 16_777_216,
+            chars: Some(1_048_576),
+        };
+        assert_eq!(limits["review"].limits, BTreeSet::from([local, remote]));
+        assert_eq!(
+            limits["review-final"].limits,
+            BTreeSet::from([PromptLimit::default_for("claude")])
+        );
+        let size = PromptSize::of(&"é".repeat(1_048_577));
+        assert!(
+            !limits["review"]
+                .limits
+                .iter()
+                .any(|offer| offer.accepts(size))
+        );
+        assert!(
+            limits["review-final"]
+                .limits
+                .iter()
+                .any(|offer| offer.accepts(size))
+        );
+        let size = PromptSize::of(&"é".repeat(1_048_576));
+        assert!(
+            limits
+                .values()
+                .all(|offers| offers.limits.iter().any(|offer| offer.accepts(size)))
+        );
+        let why = diff_too_large(&size, "review", &limits["review"].limits).to_string();
+        assert!(why.contains("2097152 bytes and 1048576 characters"));
+        assert!(why.contains("10 bytes and 2000000 characters"));
+        assert!(why.contains("16777216 bytes and 1048576 characters"));
+    }
+
+    #[test]
+    fn only_stages_of_a_complete_applicable_path_have_to_fit() {
+        let host = crate::limits::HostFile::new();
+        std::fs::write(&host.file, "[seat-codex]\nmax_prompt = 10\n").unwrap();
+        let mut rules = json!({
+            "accounts": {
+                "small":{"runtime":"codex","host":"here"},
+                "large":{"runtime":"claude","host":"away"}
+            },
+            "mix":[
+                {"role":"review","class":"standard","models":[{"accounts":["large"]}]},
+                {"role":"review-final","class":"standard","models":[{"accounts":["small"]}]}
+            ],
+            "review":{"rule":[
+                {"when":{"repo":["demo"],"risk":["sensitive"]},"path":[
+                    {"stage":[{"id":"review"},{"id":"final"}]}
+                ]},
+                {"path":[{"stage":[{"id":"review"}]}]}
+            ]}
+        });
+        let text = "é".repeat(10);
+        let check = |rules: &Value, labels: &[Value]| {
+            ready_limits(&host.env, rules, "here", &test_review_task(Some(labels)))
+                .unwrap()
+                .check(Some(PromptSize::of(&text)), &"20 bytes")
+        };
+        assert!(check(&rules, &[json!("risk:ordinary")]).is_ok());
+        let why = check(&rules, &[json!("risk:sensitive")])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            why.contains("review-final") && why.contains("10 bytes"),
+            "{why}"
+        );
+        rules["review"]["rule"][0]["path"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"stage":[{"id":"review"}]}));
+        assert!(check(&rules, &[json!("risk:sensitive")]).is_ok());
+    }
+
+    #[test]
+    fn stage_selectors_and_family_exclusions_apply_to_fitting_offers() {
+        let host = crate::limits::HostFile::new();
+        std::fs::write(&host.file, "[seat-codex]\nmax_prompt = 10\n").unwrap();
+        let mut rules = json!({
+            "accounts": {
+                "small":{"runtime":"codex","host":"here"},
+                "large":{"runtime":"codex","host":"away"}
+            },
+            "models":{"gemini":{"family":"gemini"},"gpt":{"family":"gpt"}},
+            "mix":[
+                {"role":"review","class":"standard","models":[
+                    {"model":"gemini","accounts":["small"]},
+                    {"model":"gpt","accounts":["large"]}
+                ]},
+                {"role":"review-final","class":"standard","models":[
+                    {"model":"gemini","accounts":["small"]},
+                    {"model":"gpt","accounts":["large"]}
+                ]}
+            ],
+            "review":{
+                "reviewers":{"gemini":{"family":["gemini"],"seat":["worker.review.*"]}},
+                "rule":[{"path":[{"stage":[{"id":"first","reviewer":"gemini"}]}]}]
+            }
+        });
+        let size = PromptSize::of(&"é".repeat(10));
+        let check = |rules: &Value| {
+            ready_limits(&host.env, rules, "here", &test_review_task(None))
+                .unwrap()
+                .check(Some(size), &size)
+        };
+        let why = check(&rules).unwrap_err().to_string();
+        assert!(
+            why.contains("20 bytes") && why.contains("10 bytes"),
+            "{why}"
+        );
+        rules["review"]["rule"][0]["path"][0]["stage"] = json!([
+            {"id":"first"},
+            {"id":"final","family_not_in":["stage:first"]}
+        ]);
+        assert!(
+            check(&rules)
+                .unwrap_err()
+                .to_string()
+                .contains("family exclusions")
+        );
+        rules["mix"][1]["models"][0]["accounts"] = json!(["large"]);
+        assert!(check(&rules).is_ok());
+    }
+
+    #[test]
+    fn ready_only_counts_offers_the_coordinator_can_route() {
+        let host = crate::limits::HostFile::new();
+        let mut rules = json!({
+            "accounts":{"large":{"runtime":"codex","host":"away"}},
+            "models":{"gpt":{"family":"gpt"}},
+            "mix":[{"role":"review","class":"standard","models":[{"model":"gpt","accounts":["large"]}]}],
+            "review":{"rule":[{"path":[{"stage":[{"id":"first","proof":["bridge"]}]}]}]}
+        });
+        let check = |rules: &Value| {
+            let size = PromptSize::of("diff");
+            ready_limits(&host.env, rules, "here", &test_review_task(None))
+                .unwrap()
+                .check(Some(size), &size)
+        };
+        assert!(check(&rules).is_ok());
+        let stage = &mut rules["review"]["rule"][0]["path"][0]["stage"][0];
+        stage["reviewer"] = json!({"runtime":["codex"]});
+        assert!(check(&rules).is_err());
+        let stage = &mut rules["review"]["rule"][0]["path"][0]["stage"][0];
+        stage.as_object_mut().unwrap().remove("reviewer");
+        stage["proof"] = json!(["sender", "key"]);
+        assert!(check(&rules).is_err());
+    }
+
+    #[test]
+    fn family_search_skips_independent_stages_and_reports_policy_conflicts() {
+        let limit = PromptLimit {
+            bytes: 20,
+            chars: None,
+        };
+        let stages = (0..8)
+            .map(|index| {
+                let id = index.to_string();
+                let mut offers = Offers::default();
+                offers.limits.insert(limit);
+                offers.families.insert(("same".into(), limit));
+                if (1..7).contains(&index) {
+                    offers
+                        .families
+                        .extend((0..10).map(|family| (family.to_string(), limit)));
+                }
+                StageOffers {
+                    role: format!("review-{id}"),
+                    id,
+                    excludes_stages: if index == 7 { vec!["0".into()] } else { vec![] },
+                    offers,
+                }
+            })
+            .collect::<Vec<_>>();
+        let size = PromptSize::of("");
+        let mut budget = 2;
+        assert!(!families_fit(&stages, Some(size), &mut budget).unwrap());
+        assert_eq!(budget, 0);
+        let limits = ReviewLimits {
+            paths: vec![stages],
+        };
+        for size in [size, PromptSize::of(&"x".repeat(21))] {
+            let why = limits.check(Some(size), &size).unwrap_err().to_string();
+            assert!(
+                why.contains("Adjust the review offers or policy") && !why.contains("Split"),
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_later_fitting_path_gets_its_own_search_budget() {
+        let path = |stages: usize, families: usize, bytes: u64| {
+            (0..stages)
+                .map(|index| {
+                    let limit = PromptLimit { bytes, chars: None };
+                    StageOffers {
+                        role: format!("review-{index}"),
+                        id: index.to_string(),
+                        excludes_stages: (0..index).map(|prior| prior.to_string()).collect(),
+                        offers: Offers {
+                            limits: BTreeSet::from([limit]),
+                            families: (0..families)
+                                .map(|family| (family.to_string(), limit))
+                                .collect(),
+                            ..Offers::default()
+                        },
+                    }
+                })
+                .collect()
+        };
+        let size = PromptSize::of("diff");
+        // An oversized path needs no search. A size-fitting path can use
+        // its whole budget without starving a later alternative.
+        let limits = ReviewLimits {
+            paths: vec![path(8, 7, 1), path(8, 7, 1), path(2, 2, 20)],
+        };
+        assert!(limits.check(Some(size), &size).is_ok());
+        let limits = ReviewLimits {
+            paths: vec![
+                path(8, 1, 1),
+                path(8, 7, 20),
+                path(8, 7, 20),
+                path(2, 2, 20),
+            ],
+        };
+        assert!(limits.check(Some(size), &size).is_ok());
+    }
+
+    #[test]
+    fn unavailable_labels_do_not_select_the_unknown_risk_rule() {
+        let rules = json!({"review":{"rule":[
+            {"when":{"risk":["unknown"]},"path":[{"stage":[{"id":"unknown"}]}]},
+            {"path":[{"stage":[{"id":"fallback"}]}]}
+        ]}});
+        let paths = review_paths(&rules, &test_review_task(None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(paths.len(), 2);
+        let paths = review_paths(&rules, &test_review_task(Some(&[])))
+            .unwrap()
+            .unwrap();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0][0]["id"], "unknown");
+    }
+
+    #[test]
+    fn an_invalid_local_offer_matters_only_if_no_other_offer_fits() {
+        let host = crate::limits::HostFile::new();
+        std::fs::write(&host.file, "[seat-codex]\nmax_prompt_chars = 0\n").unwrap();
+        let mut rules = json!({
+            "accounts": {
+                "invalid":{"runtime":"codex","host":"here"},
+                "remote":{"runtime":"claude","host":"away"}
+            },
+            "mix":[{"role":"review","class":"standard","models":[{"accounts":["invalid","remote"]}]}]
+        });
+        let check = |rules: &Value| {
+            ready_limits(&host.env, rules, "here", &test_review_task(None))
+                .unwrap()
+                .check(Some(PromptSize::of("é")), &"2 bytes")
+        };
+        assert!(check(&rules).is_ok());
+        rules["mix"][0]["models"][0]["accounts"] = json!(["invalid"]);
+        let why = check(&rules).unwrap_err().to_string();
+        assert!(
+            why.contains("No usable review seat") && why.contains("max_prompt_chars"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn the_complete_prompt_must_fit_the_selected_runtime() {
+        let limit = PromptLimit {
+            bytes: 5,
+            chars: Some(4),
+        };
+        let mut prompt = String::from("abc");
+        append_patch("é".as_bytes(), &mut prompt);
+        assert_eq!(prompt, "abcé");
+        assert!(check_prompt(&prompt, limit).is_ok());
+
+        let why = check_prompt("abéé", limit).unwrap_err().to_string();
+        assert!(why.contains("6 bytes and 4 characters"));
+        let why = check_prompt("abcde", limit).unwrap_err().to_string();
+        assert!(why.contains("5 bytes and 5 characters"));
+        assert!(why.contains("5 bytes and 4 characters"));
+    }
+
     #[test]
     fn the_prompt_limit_counts_the_converted_patch() {
-        let patch = vec![0xff; 6 << 20];
-        assert!(fits(patch.len() as u64, "").is_ok());
-        let error = append_patch(&patch, &mut String::new()).unwrap_err();
-        assert!(error.to_string().contains("too large"), "{error}");
+        let mut prompt = String::new();
+        append_patch(b"\xff", &mut prompt);
+        let limit = PromptLimit {
+            bytes: prompt.len() as u64 - 1,
+            chars: None,
+        };
+        assert!(check_prompt(&prompt, limit).is_err());
+        assert!(prompt.ends_with('�'));
     }
 
     #[test]
@@ -1222,6 +2119,36 @@ mod tests {
             assert_eq!(told, relay, "{prompt}");
             assert!(!prompt.contains("hgl-ai issue new"), "{prompt}");
         }
+    }
+
+    #[test]
+    fn a_reviewer_is_told_what_is_checked_and_what_is_missing() {
+        let told = |groups: Value| {
+            let job = Job::parse(&request()).unwrap();
+            let _ = job.groups.set(crate::groups::Groups::of(Ok(groups)));
+            let review = job.review.as_ref().unwrap();
+            prompt::review(&job, review, &scope(), None, &Limits::default(), true)
+        };
+        let has = told(json!({"groups":[{"group":"issues"}]}));
+        let lacks = told(json!({"groups":[{"group":"build"}]}));
+        for prompt in [&has, &lacks] {
+            for part in [
+                "Git cannot be used in this turn. The role has checked the head, main and the range",
+                "is a limitation and no finding, unless the change's own rule asks for it",
+            ] {
+                assert!(prompt.contains(part), "{part}: {prompt}");
+            }
+        }
+        // It names no command of the other groups, so it is not told of them.
+        assert!(
+            has.contains("hgl-ai issues show") && !has.contains("Missing in"),
+            "{has}"
+        );
+        assert!(!lacks.contains("hgl-ai issues show"), "{lacks}");
+        assert!(
+            lacks.contains("installed here: `hgl-ai issues`."),
+            "{lacks}"
+        );
     }
 
     #[test]

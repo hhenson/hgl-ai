@@ -90,13 +90,14 @@ impl ShellExecutor {
                 "if [ -d {dir} ]; then set -- \"$@\" --readable \"$(cd {dir} && pwd -P)\"; fi\n"
             ));
         }
+        let scratch = q(step.scratch.as_deref().unwrap_or(&ws.tmp));
         let mut command = format!(
             "{grants}exec {} {}B --profile build --time {}s --kill-after 5s --writable {} --writable {}",
             q(&self.cap),
             step.mem_bytes,
             time.as_millis().div_ceil(1000).max(1),
             q(&ws.build),
-            q(step.scratch.as_deref().unwrap_or(&ws.tmp))
+            scratch
         );
         if !step.address_limit {
             command.push_str(" --no-address-limit");
@@ -110,6 +111,7 @@ impl ShellExecutor {
             child.push(' ');
             child.push_str(&q(&format!("{key}={value}")));
         }
+        child.push_str(&format!(" TMPDIR={scratch} TMP={scratch} TEMP={scratch}"));
         child.push_str(" HGL_AI_RECORD=\"$HGL_AI_RECORD\" /bin/sh -c ");
         child.push_str(&q(&step.script));
         format!("{command} \"$@\" -- /bin/sh -c {}", q(&child))

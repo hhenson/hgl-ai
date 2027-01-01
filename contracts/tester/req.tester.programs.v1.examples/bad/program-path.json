@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "programs-1",
+    "kind": "req.tester.programs",
+    "v": 1,
+    "time": "20261218T165000Z",
+    "sender": "lander",
+    "until": "20261218T170000Z",
+    "reply": "_INBOX.lander.programs1"
+  },
+  "body": {
+    "build": "20261218-164110-a70101",
+    "programs": [
+      "../contract"
+    ]
+  }
+}

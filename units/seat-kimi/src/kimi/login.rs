@@ -1,6 +1,6 @@
 //! Sign the one native Kimi login in remotely with `kimi login` (device code).
-//! Runs with `HOME = cfg.home` and `KIMI_CODE_HOME = <home>/.kimi-code` so the
-//! login's environment matches turns (hgl-ai#605). Bounds, challenge parsing
+//! The CLI runs in a home of its own with no sign-in ([`renewal::Staged`]): with one it
+//! would renew that and ask nobody, so a login could not be signed in anew. Bounds, challenge parsing
 //! and process-group cleanup follow seat-codex and seat-agy (#2804, #2815).
 
 use std::process::Stdio;
@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, BufReader};
 
 use super::child::Cli;
-use super::{Config, KIMI_CODE_HOME, UNATTENDED, auth};
+use super::{Config, KIMI_CODE_HOME, UNATTENDED, auth, renewal};
 use hgl_ai_kit::adaptor::binding::account_ok;
 use hgl_ai_kit::adaptor::unattended;
 
@@ -129,9 +129,15 @@ pub async fn login(
             "select the configured native account and a device code",
         ));
     }
-    cfg.logins
-        .placeable(account)
-        .map_err(|e| local(e.to_string()))?;
+    let login = match cfg.logins.checked(account) {
+        Err(hgl_ai_kit::adaptor::login::LoginError::Missing(_)) => cfg
+            .logins
+            .create(account)
+            .map_err(|e| e.to_string())
+            .and_then(|_| cfg.logins.checked(account).map_err(|e| e.to_string())),
+        login => login.map_err(|e| e.to_string()),
+    }
+    .map_err(local)?;
     let dir = cfg.home.join(auth::NATIVE);
     let creds = dir.join(auth::CREDENTIALS_DIR);
     for path in [&dir, &creds] {
@@ -143,15 +149,11 @@ pub async fn login(
     if !auth::safe_login(&dir) {
         return Err(local("unsafe native login"));
     }
+    let staged = renewal::Staged::new(cfg, &login)
+        .map_err(|e| local(format!("the directory of the sign-in: {e}")))?;
     let cleanup = cfg.cleanup();
-    let mut cmd = unattended::command(&cfg.program, &cfg.env, UNATTENDED)
-        .map_err(|e| local(format!("cannot prepare the CLI: {e}")))?;
-    cmd.current_dir(&cfg.home)
-        .env(KIMI_CODE_HOME, &dir)
-        .arg("login")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let cmd =
+        command(cfg, staged.dir()).map_err(|e| local(format!("cannot prepare the CLI: {e}")))?;
     let mut cli = Cli::spawn(cmd, cleanup).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             failed("not-available", "the CLI is not installed")
@@ -195,10 +197,63 @@ pub async fn login(
         }
     };
     let shown = shown.ok_or_else(|| failed("refused", "the CLI showed no device challenge"))?;
-    if !ok || !auth::safe_login(&dir) || !auth::signed_in(&dir, cfg.managed()) {
+    let signed_in = ok
+        && renewal::signed_in(cfg, &login, &staged)
+            .await
+            .map_err(|e| local(format!("saving the new sign-in: {e}")))?;
+    if !signed_in {
         return Err(failed("refused", "the CLI did not sign the login in"));
     }
     Ok(json!({"account": account, "signed_in": true, "code": shown}))
+}
+
+/// `kimi login` in the CLI's home `home`.
+fn command(cfg: &Config, home: &std::path::Path) -> std::io::Result<std::process::Command> {
+    let mut cmd = unattended::command(&cfg.program, &cfg.env, UNATTENDED)?;
+    cmd.current_dir(home)
+        .env(KIMI_CODE_HOME, home)
+        .arg("login")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(cmd)
+}
+
+/// Have the CLI renew the sign-in in `home`. What came of it is in the files there. Once it
+/// shows a code for a person the vendor has refused, and the CLI is ended.
+pub(super) async fn renew(cfg: &Config, home: &std::path::Path) -> Result<(), String> {
+    let cmd = command(cfg, home).map_err(|e| format!("cannot prepare the CLI: {e}"))?;
+    let mut cli =
+        Cli::spawn(cmd, cfg.cleanup()).map_err(|e| format!("could not start the CLI: {e}"))?;
+    let stdout = cli.child.stdout.take().expect("piped");
+    let stderr = cli.child.stderr.take().expect("piped");
+    let done = {
+        let asked = tokio::sync::Notify::new();
+        let mut shown = None;
+        let mut show = |_: &Value| asked.notify_one();
+        let mut read = std::pin::pin!(read_challenge(stdout, stderr, &mut show, &mut shown));
+        let exited = async {
+            tokio::select! {
+                // Without a code its output just ends, which is no fault here.
+                _ = &mut read => cli.exited().await,
+                exited = cli.exited() => exited,
+            }
+        };
+        tokio::select! {
+            exited = exited => exited.map_err(|e| format!("waiting for the CLI: {e}")),
+            () = asked.notified() => Err("the CLI asked for a new sign-in".into()),
+            () = tokio::time::sleep(cfg.usage_timeout()) => Err("the CLI timed out".into()),
+        }
+    };
+    if done.is_err() {
+        cli.kill().await;
+        return done;
+    }
+    match cli.wait().await {
+        Ok(status) if status.success() => Ok(()),
+        Ok(_) => Err("the CLI failed".into()),
+        Err(e) => Err(format!("waiting for the CLI: {e}")),
+    }
 }
 
 async fn read_challenge(

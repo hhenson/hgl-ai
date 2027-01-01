@@ -44,6 +44,58 @@ fn a_change_to_one_area_passes_against_a_branch_of_the_checkout() {
     assert_output(change(&repo, &["--base", "main"]), 0, &["change: pass"]);
 }
 
+/// Git's own rename is a move, and a second file with the same text is a copy.
+#[test]
+fn a_renamed_file_is_no_copy_and_a_second_one_is() {
+    let repo = repo();
+    let text: String = (0..12)
+        .map(|n| format!("const N{n}: u8 = {n};\n"))
+        .collect();
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("units/tree/src/old.rs", &text);
+    repo.commit();
+    repo.git(&["checkout", "-qB", "change"]);
+    repo.git(&["mv", "units/tree/src/old.rs", "units/tree/src/new.rs"]);
+    assert_output(change(&repo, &["--base", "main"]), 0, &["change: pass"]);
+    repo.write("units/tree/src/second.rs", &text);
+    assert_output(
+        change(&repo, &["--base", "main"]),
+        3,
+        &[
+            "units/tree/src/second.rs:1: new-copy: 12 lines",
+            "units/tree/src/new.rs:1 to 12",
+        ],
+    );
+}
+
+/// Both a native absolute root and the Git-discovered root must report Git names.
+#[test]
+fn checkout_and_contract_paths_with_spaces_keep_git_separators() {
+    let repo = Fixture::with_spaces();
+    repo.init();
+    let file = "contracts/demo/doc.demo.v1.examples/ok/first item.json";
+    repo.write(
+        "contracts/demo/doc.demo.v1.schema.json",
+        r#"{"type":"string"}"#,
+    );
+    repo.write("contracts/demo/doc.demo.v1.examples/bad/one.json", "1");
+    repo.write(file, r#""first""#);
+    repo.commit();
+    repo.git(&["checkout", "-qb", "change"]);
+    repo.write(file, r#""second""#);
+    repo.stage();
+    let args = ["--base", "main", "--json"];
+    let (change, _) = repo.assert_both_forms("change", &args, 0, &[]);
+    let change: serde_json::Value = serde_json::from_str(&change).unwrap();
+    assert_eq!(change["areas"], serde_json::json!(["contracts"]));
+    let direct = repo.assert_both_forms("contracts", &args, 3, &["example-changed"]);
+    let discovered = repo.command().arg("contracts").args(args).output().unwrap();
+
+    assert_eq!(assert_output(discovered, 3, &[]), direct);
+    let report: serde_json::Value = serde_json::from_str(&direct.0).unwrap();
+    assert_eq!(report["files"], serde_json::json!([file]));
+}
+
 #[test]
 fn a_change_that_touches_two_areas_is_refused_with_the_rule_and_the_file() {
     let repo = repo();
@@ -401,11 +453,10 @@ fn a_native_caller_runs_one_served_target() {
             &[("kit/Cargo.toml", None), ("units/tree/Cargo.lock", b)],
             None,
         ),
-        // The recipe row passes and is no native work; one more file is refused.
+        // A recipe and an example cross areas.
         (
             &[
                 ("recipes/a.toml", b),
-                ("crates/build/tests/recipes.rs", b),
                 (
                     "contracts/builder/file.builder.recipe.v1.examples/ok/x.json",
                     b,
@@ -433,17 +484,18 @@ fn a_native_caller_runs_one_served_target() {
 }
 
 #[test]
-fn the_recipe_row_passes_and_one_more_file_does_not() {
+fn a_recipe_and_a_contract_example_touch_two_areas() {
     let repo = repo();
     repo.write("recipes/a.toml", "b\n");
-    repo.write("crates/build/tests/recipes.rs", "b\n");
     repo.write(
         "contracts/builder/file.builder.recipe.v1.examples/ok/x.json",
         "b\n",
     );
-    assert_output(change(&repo, &["--base", "main"]), 0, &["change: pass"]);
-    repo.write("contracts/README.md", "b\n");
-    assert_output(change(&repo, &["--base", "main"]), 3, &["one-area"]);
+    assert_output(
+        change(&repo, &["--base", "main"]),
+        3,
+        &["one-area", "recipes/a.toml", "contracts other"],
+    );
 }
 
 #[test]
@@ -1284,7 +1336,11 @@ fn health_reports_git_one_area_and_schemas_in_both_forms() {
     let direct_text = assert_output(
         repo.command().args(["health"]).output().unwrap(),
         0,
-        &["ok   git:", "ok   one-area:", "ok   schemas:"],
+        &[
+            "ok   git:",
+            "ok   one-area: 0 exception row(s)",
+            "ok   schemas:",
+        ],
     );
     let grouped_text = assert_output(
         repo.command().args(["checks", "health"]).output().unwrap(),

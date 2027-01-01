@@ -403,7 +403,8 @@ impl SeatRt {
         topics::name(&self.cfg.name, msg)
     }
 
-    /// The seat with the binding of the turn that runs.
+    /// The seat with the binding of the turn that runs: a move or a changed row is of the
+    /// next one.
     pub(super) fn bound(&self) -> SeatConfig {
         let binding = self.desk.running.as_ref().unwrap_or(&self.cfg.binding);
         SeatConfig {
@@ -590,6 +591,16 @@ pub(super) fn pay(next: &mut Value, note: &str) -> bool {
         fields.remove("again");
     }
     had
+}
+
+/// Put back the row of a turn that was given back ([`give_back`]), in place of one for the
+/// notes that this turn had no room for.
+pub(super) fn owe_again(next: &mut Value, row: Value) {
+    let notes = list(&row, "notes").iter().chain(row.get("note"));
+    for note in notes.filter_map(Value::as_str) {
+        pay(next, note);
+    }
+    owe(next, row);
 }
 
 /// Note in the turn that the event `id` of it goes out.

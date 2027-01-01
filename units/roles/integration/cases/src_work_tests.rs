@@ -2247,10 +2247,11 @@ fn a_step_outside_the_bridges_pid_namespace_defers() {
     assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
 }
 
-/// hgl-ai#2992: a forge that takes the connection and never answers.
+/// hgl-ai#2992: a push that waits on the forge ends with all that it started. Its limit is
+/// `a_push_with_no_answer_ends_at_its_limit_and_stays_owed`'s, on a paused clock.
 #[cfg(feature = "integration")]
 #[tokio::test]
-async fn a_push_with_no_answer_ends_whole_at_its_limit_and_stays_owed() {
+async fn a_push_that_is_ended_takes_its_whole_group_with_it() {
     use std::io::BufRead as _;
     let e = env();
     for name in ["line", "never"] {
@@ -2267,7 +2268,8 @@ async fn a_push_with_no_answer_ends_whole_at_its_limit_and_stays_owed() {
     );
     e.write("a.txt", "one\n");
     let line = e.root.join("line");
-    let clock = async {
+    let stop = e.trees.git.stop.clone();
+    let end = async {
         let up = tokio::task::spawn_blocking(move || {
             let mut line = std::io::BufReader::new(std::fs::File::open(line).unwrap());
             let mut up = String::new();
@@ -2276,16 +2278,14 @@ async fn a_push_with_no_answer_ends_whole_at_its_limit_and_stays_owed() {
             line
         });
         let line = up.await.unwrap();
-        tokio::time::pause();
-        tokio::time::advance(std::time::Duration::from_secs(600)).await;
+        stop.set(true);
         line
     };
     let rules = rules();
-    let (out, mut line) = tokio::join!(e.trees.work_turn_end(&e.dir, &e.file, &rules), clock);
+    let (out, mut line) = tokio::join!(e.trees.work_turn_end(&e.dir, &e.file, &rules), end);
     let why = out.unwrap_err().to_string();
     assert!(
-        why.contains("push")
-            && why.ends_with("no answer within 600s: [roles] forge_answer is 600s"),
+        why.contains("push") && why.ends_with("stopped by a controller's end"),
         "{why}"
     );
     assert_eq!(line.read_line(&mut String::new()).unwrap(), 0);
@@ -2293,7 +2293,7 @@ async fn a_push_with_no_answer_ends_whole_at_its_limit_and_stays_owed() {
     assert_eq!((rec.pending, rec.pushed), (Some(e.head()), None));
     assert_eq!(e.pushes(), 0);
 
-    tokio::time::resume();
+    stop.set(false);
     let done = e.trees.work_turn_end(&e.dir, &e.file, &rules).await;
     assert!(done.unwrap().unwrap().pushed);
     assert_eq!((e.pushes(), e.record().pending), (1, None));
@@ -3042,4 +3042,149 @@ fn a_journaled_commit_retry_stops_if_a_retained_conflict_original_changed() {
             b"late edit to the original\n"
         );
     });
+}
+
+#[cfg(feature = "integration")]
+fn follow_offer(e: &Env, main: &str) -> follow::Offer {
+    follow::Offer::parse(&json!({"repo":"demo","issue":7,"pr":8,"offer_revision":31,
+        "head":e.head(),"main":main})).unwrap()
+}
+
+#[cfg(feature = "integration")]
+#[test]
+fn follow_cleans_conflicts_and_names_only_changes_to_the_conflicting_path() {
+    let e = env();
+    e.write("both.txt", "ours\n");
+    e.turn_end().unwrap();
+    let cause = commit(&e.git, &e.seed, "both.txt", "theirs\n", "conflict");
+    commit(&e.git, &e.seed, "other.txt", "other\n", "unrelated");
+    let main = e.land(&[]);
+    let before = e.head();
+    let offer = follow_offer(&e, &main);
+    let result = e.trees.follow(&e.dir, &e.file, &offer).now().unwrap();
+    assert_eq!(result, json!({"outcome":"conflict","paths":["both.txt"],"causes":[cause]}));
+    assert_eq!(e.status(), "");
+    assert_eq!(e.head(), before);
+    assert_eq!(e.origin(), Some(before));
+    assert_eq!(e.pushes(), 1);
+    assert!(e.record().merging.is_none());
+    assert!(!e.git_dir().join("MERGE_HEAD").exists());
+}
+
+#[cfg(feature = "integration")]
+fn pruned_follow(e: &Env) -> follow::Offer {
+    e.write("ours.txt", "ours\n");
+    e.turn_end().unwrap();
+    let before = e.head();
+    let current = follow_offer(e, &e.file.start);
+    let run = |offer: &follow::Offer| e.trees.follow(&e.dir, &e.file, offer).now();
+    assert_eq!(run(&current).unwrap(), json!({"outcome":"current","head":before}));
+    commit(&e.git, &e.seed, "other.txt", "other\n", "on main");
+    let main = e.land(&[]);
+    let offer = follow_offer(e, &main);
+    e.flag("push-off", true);
+    assert!(run(&offer).is_err());
+    assert_eq!(e.head(), before);
+    assert_eq!(e.status(), "");
+    assert!(e.record().pending.is_none());
+    let journal = json!(e.record());
+    let saved = journal["follow"]["merge"].as_str().unwrap();
+    let exists = || e.git.output(&e.src(), ["cat-file", "-e", saved]).unwrap().ok;
+    assert!(exists());
+    e.git.run(&e.src(), ["prune"]).unwrap();
+    assert!(!exists());
+    e.flag("push-off", false);
+    offer
+}
+
+#[cfg(feature = "integration")]
+#[test]
+fn follow_reports_a_concurrent_push_after_pruning_the_unpublished_merge() {
+    let e = env();
+    let offer = pruned_follow(&e);
+    let before = e.head();
+    let git = |args: &[&str]| e.git.run(&e.seed, args).unwrap();
+    git(&["fetch", "origin", "topic"]);
+    git(&["checkout", "-qb", "topic", "FETCH_HEAD"]);
+    let other = commit(&e.git, &e.seed, "writer.txt", "another writer\n", "advance");
+    git(&["push", "origin", "topic"]);
+
+    let result = e.trees.follow(&e.dir, &e.file, &offer).now().unwrap();
+    assert_eq!(result, json!({"outcome":"stale_head","head":other}));
+    assert_eq!(e.origin(), Some(other));
+    assert_eq!(e.head(), before);
+    assert_eq!(e.status(), "");
+    assert_eq!(e.pushes(), 1);
+}
+
+#[cfg(feature = "integration")]
+#[test]
+fn follow_retries_an_unpublished_merge_and_recognizes_it_after_push() {
+    let e = env();
+    let offer = pruned_follow(&e);
+    let before = e.head();
+    let main = e.rev(&e.seed, "HEAD");
+    let run = |offer: &follow::Offer| e.trees.follow(&e.dir, &e.file, offer).now();
+    let pushed = run(&offer).unwrap();
+    let merge = e.origin().unwrap();
+    assert_eq!(pushed, json!({"outcome":"pushed","head":merge}));
+    assert_eq!(e.rev(&e.src(), &format!("{merge}^1")), before);
+    assert_eq!(e.rev(&e.src(), &format!("{merge}^2")), main);
+    assert_eq!(run(&offer).unwrap(), pushed);
+    assert_eq!(e.pushes(), 2);
+    let rec = e.record();
+    assert!(rec.merging.is_none() && rec.ready.is_none() && rec.active.is_none());
+}
+
+#[cfg(feature = "integration")]
+#[test]
+fn follow_ignores_replacements_for_current_and_recovered_heads() {
+    let e = env();
+    e.write("ours.txt", "ours\n");
+    e.turn_end().unwrap();
+    let head = e.head();
+    let tracking = "refs/remotes/origin/main";
+    let old = e.rev(&e.src(), tracking);
+    commit(&e.git, &e.seed, "other.txt", "other\n", "on main");
+    let main = e.land(&[]);
+    let offer = follow_offer(&e, &main);
+    let run = || e.trees.follow(&e.dir, &e.file, &offer).now().unwrap();
+    let git = |args: &[&str]| e.git.run(&e.src(), args).unwrap();
+    let child = |parent: &str| {
+        git(&["commit-tree", "HEAD^{tree}", "-p", parent, "-m", "child"])
+            .trim()
+            .to_owned()
+    };
+    // The substitute has main as its parent. The actual head lacks it.
+    git(&["replace", &head, &child(&main)]);
+    let pushed = run();
+    git(&["replace", "-d", &head]);
+    let merge = e.origin().unwrap();
+    assert_eq!(pushed, json!({"outcome":"pushed","head":merge}));
+    assert_eq!(e.rev(&e.src(), tracking), old);
+
+    // A different remote tip looks like a child of the saved merge only
+    // when Git follows local replacements.
+    let other = child(&head);
+    git(&["push", "origin", &format!("+{other}:refs/heads/topic")]);
+    git(&["replace", &other, &child(&merge)]);
+    assert!(e.trees.holds(&e.src(), &other, &merge).unwrap());
+    assert_eq!(run(), json!({"outcome":"stale_head","head":other}));
+}
+
+#[cfg(feature = "integration")]
+#[test]
+fn follow_lease_refuses_even_a_concurrent_rewind_to_an_ancestor() {
+    let e = env();
+    e.write("ours.txt", "ours\n");
+    e.turn_end().unwrap();
+    commit(&e.git, &e.seed, "other.txt", "other\n", "on main");
+    let main = e.land(&[]);
+    let offer = follow_offer(&e, &main);
+    e.at("push", &e.user_git(&format!("push origin +{}:refs/heads/topic", e.file.start)));
+    let result = e.trees.follow(&e.dir, &e.file, &offer).now().unwrap();
+    assert_eq!(result, json!({"outcome":"stale_head","head":e.file.start}));
+    assert_eq!(e.origin().as_deref(), Some(e.file.start.as_str()));
+    assert_eq!(e.status(), "");
+    assert!(e.record().pending.is_none());
 }

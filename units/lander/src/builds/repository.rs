@@ -17,6 +17,12 @@ pub struct Change {
     train_tag: Option<String>,
     /// It touches `recipe.toml` or `tests.toml`.
     recipes: bool,
+    /// The branch of a member touches a path that the builder's comparison does not show.
+    /// It could leave out a step for that path, so the request has to be for all of them.
+    /// Not set for a unit train, whose requests and evidence are always for all steps.
+    hidden: bool,
+    /// The recipe can select the nightly trigger for a release cut.
+    has_release: bool,
     /// The steps that `[release]` asks for, where the change is a release cut.
     release: Option<Vec<String>>,
 }
@@ -66,43 +72,78 @@ impl Release {
     }
 }
 
-fn changes_recipe(paths: &BTreeSet<String>) -> bool {
+pub(crate) fn changes_recipe(paths: &BTreeSet<String>) -> bool {
     paths.contains("recipe.toml") || paths.contains("tests.toml")
 }
 
 impl Change {
-    /// A single comparison can cover a union only while all its paths
-    /// remain visible. Park the member that would hide one from the builder.
-    pub(crate) fn union(
+    /// A unit train asks for full path coverage, even if changes cancel
+    /// out at the tip. The builder still chooses just one trigger there.
+    pub(crate) fn unit_train(
         tests: &str,
-        earlier: &[BTreeSet<String>],
-        next: &BTreeSet<String>,
+        earlier: &[crate::tier::MemberPaths],
+        next: &crate::tier::MemberPaths,
         compared: &BTreeSet<String>,
     ) -> Result<Self> {
-        let members = || earlier.iter().chain([next]);
-        if let Some(path) = members().flatten().find(|path| !compared.contains(*path)) {
+        let sides = || {
+            let members = earlier.iter().chain([next]);
+            members.flat_map(|m| [&m.branch, &m.merged])
+        };
+        // The builder selects one trigger for both recipes at the tip.
+        // A nightly plan can skip PR-only steps even with every path
+        // visible. A recipe edit can change those steps or their selectors.
+        let recipes = sides().any(changes_recipe);
+        if !earlier.is_empty() && recipes {
+            return Err(crate::standing::on(5, "a recipe change needs its own gate"));
+        }
+        let tests = Tests::parse(tests)?;
+        let cut = |paths| tests.release.as_ref().is_some_and(|r| r.cut(paths));
+        let nightly = cut(compared);
+        if sides().any(|paths| cut(paths) != nightly) {
+            return Err(crate::standing::on(
+                5,
+                "release and pull-request triggers need separate gates",
+            ));
+        }
+        let mut change = Self::from_tests(tests, compared)?;
+        // Forge reads the branch too.
+        change.recipes |= recipes;
+        Ok(change)
+    }
+
+    /// A single comparison can cover a union only while every path that a
+    /// merge changes remains visible. Park the member that would hide one
+    /// from the builder. A path of the branch that its merge leaves as it
+    /// was needs no place there: main or an earlier member already holds the
+    /// edit. The gate then runs every step, so none for that path is missing.
+    pub(crate) fn union(
+        tests: &str,
+        earlier: &[crate::tier::MemberPaths],
+        next: &crate::tier::MemberPaths,
+        compared: &BTreeSet<String>,
+    ) -> Result<Self> {
+        // Forge refuses such a member at the push.
+        if next.merged.is_empty() {
+            return Err(crate::standing::on(
+                5,
+                "its merge changes nothing: all its edits are already there",
+            ));
+        }
+        let mut merged = earlier.iter().chain([next]).flat_map(|m| &m.merged);
+        if let Some(path) = merged.find(|path| !compared.contains(*path)) {
             return Err(crate::standing::on(
                 5,
                 format!("the train's comparison with published main omits {path}"),
             ));
         }
-        // The builder selects one trigger for both recipes at the tip.
-        // A nightly plan can skip PR-only steps even with every path
-        // visible. A recipe edit can change those steps or their selectors.
-        if !earlier.is_empty() && changes_recipe(compared) {
-            return Err(crate::standing::on(5, "a recipe change needs its own gate"));
-        }
-        let tests = Tests::parse(tests)?;
-        if let Some(release) = &tests.release {
-            let nightly = release.cut(compared);
-            if members().any(|paths| release.cut(paths) != nightly) {
-                return Err(crate::standing::on(
-                    5,
-                    "release and pull-request triggers need separate gates",
-                ));
-            }
-        }
-        Self::from_tests(tests, compared)
+        let mut change = Self::unit_train(tests, earlier, next, compared)?;
+        let mut members = earlier.iter().chain([next]);
+        change.hidden = !members.all(|m| m.branch.is_subset(compared));
+        Ok(change)
+    }
+
+    pub(crate) fn hides_path(&self) -> bool {
+        self.hidden
     }
 
     pub(crate) fn is_train(&self) -> bool {
@@ -127,11 +168,16 @@ impl Change {
         Self::of(&tests, &paths)
     }
 
-    pub(super) fn of(tests: &str, paths: &BTreeSet<String>) -> Result<Self> {
+    pub(crate) fn nightly(&self) -> bool {
+        self.release.is_some()
+    }
+
+    pub(crate) fn of(tests: &str, paths: &BTreeSet<String>) -> Result<Self> {
         Self::from_tests(Tests::parse(tests)?, paths)
     }
 
     fn from_tests(tests: Tests, paths: &BTreeSet<String>) -> Result<Self> {
+        let has_release = tests.release.is_some();
         let mut release = None;
         if let Some(rule) = tests.release {
             ensure!(
@@ -149,6 +195,8 @@ impl Change {
         Ok(Self {
             train_tag: None,
             recipes: changes_recipe(paths),
+            hidden: false,
+            has_release,
             release,
         })
     }
@@ -223,7 +271,7 @@ pub(super) fn plan_agrees(run: &Value, build: &Value) -> Result<()> {
     let same = |row: &Value| {
         let runs = row["selection"].is_null() && row["trigger_skip"].is_null();
         ran.iter().any(|r| {
-            ["name", "selection", "trigger_skip"]
+            ["name", "selection", "trigger_skip", "left_for"]
                 .iter()
                 .all(|k| r[k] == row[k])
                 && r["status"] == if runs { "pass" } else { "skipped" }
@@ -240,7 +288,7 @@ pub(super) fn plan_agrees(run: &Value, build: &Value) -> Result<()> {
     Ok(())
 }
 
-fn left_out_by_path(build: &Value) -> bool {
+pub(super) fn left_out_by_path(build: &Value) -> bool {
     ["steps", "test_plan"]
         .iter()
         .flat_map(|key| rows(build, key))
@@ -283,11 +331,30 @@ pub(super) fn check(want: &Want<'_>, builds: &[&Value], run: &Value) -> Result<(
             "a path left out a step, and the change touches a recipe file"
         );
         ensure!(
+            !change.hidden,
+            "a path left out a step, and the comparison does not show each path of the change"
+        );
+        ensure!(
             builds.iter().all(|b| b["compared"] == want.target.main),
             "a path left out a step by a comparison with another commit"
         );
     }
     let Some(steps) = &change.release else {
+        if change.has_release {
+            // An unproven comparison may have selected nightly. A generic
+            // trigger mismatch can then hide a step required for this PR.
+            ensure!(
+                builds.iter().all(|build| {
+                    build["compared"] == want.target.main
+                        || !["steps", "test_plan"].iter().any(|key| {
+                            rows(build, key)
+                                .iter()
+                                .any(|row| row["trigger_skip"] == "trigger-mismatch")
+                        })
+                }),
+                "a trigger may have left out a pull-request step without a comparison with staged main"
+            );
+        }
         return Ok(());
     };
     // By its steps, not by `compared` (v2: crates/gh/src/gate/release.rs).

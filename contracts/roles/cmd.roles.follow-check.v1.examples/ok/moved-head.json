@@ -1,0 +1,17 @@
+{
+  "args": [
+    "follow-check"
+  ],
+  "request": {
+    "repo": "demo",
+    "issue": 39,
+    "pr": 40,
+    "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "main": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "exit": 0,
+  "result": {
+    "outcome": "not_pushed",
+    "head": "dddddddddddddddddddddddddddddddddddddddd"
+  }
+}

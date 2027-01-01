@@ -1,0 +1,24 @@
+{
+  "seat": "architect",
+  "role": "architect",
+  "number": 2,
+  "place": {
+    "account": "claude-b",
+    "model": "model-a",
+    "effort": "high",
+    "host": "host-a"
+  },
+  "cause": "margin",
+  "reason": "claude-a: all week is 77% used, stop 80%",
+  "since": "20261231T090000Z",
+  "rules": 41,
+  "from": {
+    "account": "claude-a",
+    "model": "model-a",
+    "effort": "high",
+    "host": "host-a"
+  },
+  "untold": [
+    "moved"
+  ]
+}

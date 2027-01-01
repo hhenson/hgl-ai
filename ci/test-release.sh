@@ -10,7 +10,7 @@ root=$(mktemp -d "$base/release-test.XXXXXX")
 trap 'rm -rf "$root"' EXIT
 export RUNNER_TEMP=$root STUB=$root/github GITHUB_OUTPUT=$root/output
 export VERSION=2026.11.1 GITHUB_REPOSITORY=example/hgl-ai TAP_REPO=example/homebrew-tap
-export RELEASE_TARGETS='x86_64-unknown-linux-musl aarch64-apple-darwin'
+export RELEASE_TARGETS='x86_64-unknown-linux-musl aarch64-apple-darwin aarch64-unknown-linux-musl'
 export RELEASE_COMMIT=0123456789abcdef0123456789abcdef01234567
 export GITHUB_REF_TYPE=tag GITHUB_REF_NAME=$VERSION GITHUB_EVENT_NAME=push GITHUB_RUN_ID=500 GITHUB_RUN_ATTEMPT=1
 export GITHUB_WORKFLOW_REF="$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/$VERSION"
@@ -19,41 +19,30 @@ export GITHUB_SERVER_URL=https://github.example GITHUB_API_URL=https://api.examp
 export GH_TOKEN=repo-token TAP_APP_TOKEN=tap-token
 musl=x86_64-unknown-linux-musl
 darwin=aarch64-apple-darwin
-sha() { sha256sum "$1" | cut -d' ' -f1; }
-export -f sha
+arm=aarch64-unknown-linux-musl
+. ci/sha256.sh
+sha() { sha256 "$1" | cut -d' ' -f1; }
+export -f sha sha256
 
-# The verified packages; the musl archive holds a stub `hgl-ai` with the `gh tap`
-# interface (formula: the version and digests; check: exact, or plus a stanza whose
-# sha256 is the bottle's).
+# The verified packages. No step runs what is in them.
 dist=$root/dist
-mkdir -p "$dist/hgl-ai-$VERSION-$musl"
-bin=$dist/hgl-ai-$VERSION-$musl/hgl-ai
-printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail' \
-  'cmd=$3; shift 3; declare rendered found bottle="" checksums out version template' \
-  'while (($#)); do case $1 in --rendered) rendered=$2;; --found) found=$2;; --bottle) bottle=$2;;' \
-  '  --checksums) checksums=$2;; --out) out=$2;; --version) version=$2;; --template) template=$2;; esac; shift 2; done' \
-  'if [[ $cmd == formula ]]; then [[ -f $template ]]; { echo "formula $version"; cat "$checksums"/*.sha256; } > "$out"; exit; fi' \
-  'if cmp -s "$rendered" "$found"; then echo exact; exit; fi' \
-  '[[ $(sed "/^  bottle do\$/,/^  end\$/d" "$found") == "$(cat "$rendered")" ]] || { echo "other difference" >&2; exit 1; }' \
-  '[[ -n $bottle ]] && grep -Fq "\"$(sha256sum "$bottle" | cut -d" " -f1)\"" "$found" || { echo "stanza does not verify" >&2; exit 1; }' \
-  'echo stanza' > "$bin"
-chmod +x "$bin"
+mkdir "$dist"
 (
   cd "$dist"
-  tar -czf "hgl-ai-$VERSION-$musl.tar.gz" "hgl-ai-$VERSION-$musl"
-  printf 'darwin archive\n' > "hgl-ai-$VERSION-$darwin.tar.gz"
-  for t in $musl $darwin; do sha256sum "hgl-ai-$VERSION-$t.tar.gz" > "hgl-ai-$VERSION-$t.tar.gz.sha256"; done
-  rm -r "hgl-ai-$VERSION-$musl"
+  for t in $musl $darwin $arm; do
+    printf '%s archive\n' "$t" > "hgl-ai-$VERSION-$t.tar.gz"
+    sha256 "hgl-ai-$VERSION-$t.tar.gz" > "hgl-ai-$VERSION-$t.tar.gz.sha256"
+  done
 )
 files=()
-for t in $musl $darwin; do
+for t in $musl $darwin $arm; do
   archive="hgl-ai-$VERSION-$t.tar.gz"
   files+=("$archive" "$archive.sha256" "$archive.sigstore.json")
 done
 # Scripted proof binds the digest and full ref. The last field identifies the build.
 bundles() {
   local t archive
-  for t in $musl $darwin; do
+  for t in $musl $darwin $arm; do
     archive="$dist/hgl-ai-$VERSION-$t.tar.gz"
     printf '%s %s %s\n' "$(sha "$archive")" "$1" "$2" > "$archive.sigstore.json"
   done
@@ -236,9 +225,11 @@ add_run() {
     '.workflow_runs += [{id: $id, head_branch: $tag, head_sha: $sha, status: "completed"}]' <<< "$runs" > "$STUB/runs"
   jq -nc --arg c "${2:-success}" '{jobs: [{name: "plan", run_attempt: 1, conclusion: "success"},
     {name: "build x86_64-unknown-linux-musl", run_attempt: 1, conclusion: $c},
-    {name: "build aarch64-apple-darwin", run_attempt: 1, conclusion: "success"}]}' > "$STUB/jobs-$1"
+    {name: "build aarch64-apple-darwin", run_attempt: 1, conclusion: "success"},
+    {name: "build aarch64-unknown-linux-musl", run_attempt: 1, conclusion: "success"}]}' > "$STUB/jobs-$1"
   jq -nc --argjson expired "${3:-false}" '{artifacts: [{name: "hgl-ai-x86_64-unknown-linux-musl", expired: $expired},
-    {name: "hgl-ai-aarch64-apple-darwin", expired: $expired}, {name: "homebrew-formula", expired: $expired}]}' > "$STUB/artifacts-$1"
+    {name: "hgl-ai-aarch64-apple-darwin", expired: $expired},
+    {name: "hgl-ai-aarch64-unknown-linux-musl", expired: $expired}, {name: "homebrew-formula", expired: $expired}]}' > "$STUB/artifacts-$1"
 }
 
 ## Static checks of the workflow.
@@ -256,12 +247,97 @@ awk '
   END { if (oidc != 1 || grants != 1 || sign != 1 || verify != 1) exit 1 }
 ' .github/workflows/release.yml || die 'unexpected attestation job or permissions'
 pass 'only build can attest and verify checks the downloaded build'
+# The first checkout is that of `version`, which says what the commit is.
+awk '
+  /uses: actions\/checkout@/ { checkouts++ }
+  /^ +ref: \$\{\{ needs.version.outputs.commit \}\}$/ { refs++ }
+  /^  [a-z]+:$/ { job = $1 }
+  job == "build:" && /^      HGL_AI_BUILD_COMMIT: \$\{\{ needs.version.outputs.commit \}\}$/ { stamp++ }
+  END { if (checkouts < 2 || refs != checkouts - 1 || stamp != 1) exit 1 }
+' .github/workflows/release.yml || die 'a job checks out or stamps another commit than the one of the version job'
+pass 'each job after version checks out its commit, and build stamps it into the programs'
+
+## The package (ci/release-package.sh) of a tree of small units, with the tools that build
+## and look at a program stubbed. On the tar and codesign of macOS it proves nothing.
+tree=$root/tree
+stubs=$root/stubs
+mkdir -p "$tree/ci" "$tree/contracts" "$stubs"
+cp ci/release-package.sh ci/sha256.sh ci/unit-platforms.sh "$tree/ci/"
+touch "$tree/LICENSE" "$tree/README.md"
+unit() { mkdir -p "$tree/units/$1"; printf 'name = "%s"\n%s\n' "$1" "$2" > "$tree/units/$1/unit.toml"; }
+stub() { printf '#!/usr/bin/env bash\nset -eu\n%s\n' "$2" > "$stubs/$1"; chmod +x "$stubs/$1"; }
+units() {
+  rm -rf "$tree/units"
+  unit cli 'platforms = ["linux-x86_64", "macos-arm64"]'
+}
+# shellcheck disable=SC2016 # The stubs expand these.
+{
+  stub cargo 'if [[ $1 == metadata ]]; then echo "{\"packages\": [{\"version\": \"$VERSION\"}]}"; exit; fi
+while [[ $1 != --manifest-path ]]; do shift; done
+unit=${2#units/}; program=$STUB_BUILT/hgl-ai-${unit%/Cargo.toml}
+mkdir -p "$STUB_BUILT"
+cat > "$program" <<"END"
+#!/usr/bin/env bash
+case $1 in
+  --version) echo "hgl-ai $VERSION (${HGL_AI_BUILD_COMMIT:0:12})"; exit "${STUB_STATUS:-0}" ;;
+  help) echo "[\"checks\", \"install\", \"tree\", \"bridge\"]" ;;
+esac
+END
+chmod +x "$program"
+jq -nc --arg p "$program" "{reason: \"compiler-artifact\", executable: \$p}"'
+  stub codesign ''
+  stub lipo 'echo arm64'
+  stub tar '[[ $1 != -c* || ${COPYFILE_DISABLE:-} == 1 ]] || { echo "tar keeps the attributes" >&2; exit 1; }
+PATH=${PATH#*:} exec tar "$@"'
+}
+# package STATUS [VARIABLE=VALUE...]: the units of the archive in $packed, the output in $out.
+package() {
+  local want=$1 status=0
+  shift
+  rm -rf "$tree/dist"
+  out=$(env STUB_BUILT="$root/built" HGL_AI_BUILD_COMMIT="$RELEASE_COMMIT" DIST_DIR="$tree/dist" \
+    PATH="$stubs:$PATH" "$@" sh "$tree/ci/release-package.sh" $darwin 2>&1) || status=$?
+  [[ $status == "$want" ]] || die "release-package.sh exited $status, expected $want:"$'\n'"$out"
+  [[ $want == 0 ]] || { [[ -z $(find "$tree/dist" -name '*.tar.gz*') ]] || die 'a failed run left an archive'; return 0; }
+  packed=$(tar -tzf "$tree/dist/hgl-ai-$VERSION-$darwin.tar.gz" | sed -n 's|.*/units/\([a-z]*\)/unit.toml$|\1|p' | sort | paste -sd' ' -)
+}
+units
+unit tree $'# "platforms" of a worker\nplatforms = [ # where it runs\n  "linux-x86_64",\n  "macos-arm64", # the Macs\n]'
+unit hub $'platforms = ["linux-x86_64", "linux-arm64"] # not "macos-arm64"\n# Workers on "macos-arm64" reach it.\nprovides = ["a"]'
+unit late $'platforms = [\n  "linux-x86_64",\n  # "macos-arm64",\n]\n[service]\nplatforms = ["macos-arm64"]'
+package 0
+[[ $packed == 'cli tree' ]] || die "the package holds the units: $packed"
+pass 'a unit is packed for the platforms of its list alone: no comment, later line or table counts'
+for bad in 'job = "none"' 'platforms = ["macos-arm64"' 'platforms = "macos-arm64"' $'[service]\nplatforms = ["macos-arm64"]'; do
+  units; unit tree "$bad"
+  package 1
+  has 'cannot read the platforms of units/tree/unit.toml'
+done
+units; unit tree ''; rm "$tree/units/tree/unit.toml"; ln -s gone "$tree/units/tree/unit.toml"
+package 1
+has 'cannot read the platforms of units/tree/unit.toml'
+pass 'a manifest that cannot be read, or whose list cannot, stops the package'
+units
+package 1 STUB_STATUS=3
+has '--version failed'
+pass 'a front that prints its version and fails stops the package'
+
+## A host without sha256sum: a PATH with the tools that tap-formula.sh uses, and shasum.
+mkdir "$root/mac"
+for tool in bash cat cut dirname grep sed sort; do ln -s "$(type -P $tool)" "$root/mac/$tool"; done
+sum=$(type -P sha256sum || type -P shasum)
+stub shasum '[[ "$1 $2" == "-a 256" ]] || exit 1
+case '"$sum"' in *sha256sum) shift 2 ;; esac
+exec '"$sum"' "$@"'
+sed "1s|.*|#!$(type -P bash)|" "$stubs/shasum" > "$root/mac/shasum"
+rm "$stubs/shasum"
+chmod +x "$root/mac/shasum"
 
 ## Verification, including adoption of a run on a same-named branch.
 reset
 bundles "refs/heads/$VERSION" 401
 GITHUB_REF="refs/heads/$VERSION" run verify-release.sh
-[[ $(grep -c '^attestation verify ' "$STUB/calls") == 2 ]] || die 'did not verify both targets'
+[[ $(grep -c '^attestation verify ' "$STUB/calls") == 3 ]] || die 'did not verify every target'
 pass 'a manual branch build verifies against its branch'
 reset
 BUILD_RUN=401 run verify-release.sh 1
@@ -275,7 +351,7 @@ bundles "$GITHUB_REF" 401
 cp "$dist/${files[1]}" "$dist/${files[4]}"
 run verify-release.sh 1
 has "Checksum verification failed for ${files[3]}"
-(cd "$dist" && sha256sum "${files[3]}" > "${files[4]}")
+(cd "$dist" && sha256 "${files[3]}" > "${files[4]}")
 pass 'a sidecar naming another valid archive cannot verify this one'
 cp "$dist/${files[2]}" "$dist/${files[5]}"
 BUILD_RUN=401 run verify-release.sh 1
@@ -293,7 +369,7 @@ bundles "$GITHUB_REF" 401
 BUILD_RUN=401 run verify-release.sh
 VERIFIED_MANIFEST=$(sed '1d;$d' "$GITHUB_OUTPUT")
 export VERIFIED_MANIFEST
-[[ $VERIFIED_MANIFEST == "$(cd "$dist" && sha256sum "${files[@]}")" ]] || die 'wrong verified files'
+[[ $VERIFIED_MANIFEST == "$(cd "$dist" && sha256 "${files[@]}")" ]] || die 'wrong verified files'
 pass 'a tag verifies all three files per target from the adopted run'
 
 ## Publish (ci/publish-release.sh): the preflight changes nothing unless all passes.
@@ -329,7 +405,7 @@ plan_is false false 401
 publish
 log_is "release upload ${files[5]}
 release edit --draft=false"
-cmp -s "$STUB/blobs/105" "$dist/${files[5]}" || die 'lost the adopted bundle'
+cmp -s "$STUB/blobs/108" "$dist/${files[5]}" || die 'lost the adopted bundle'
 pass 'a draft with archives and sidecars is finished with just the missing bundle from run 401'
 
 published_all empty
@@ -497,8 +573,18 @@ tap_ready() {
   published_all "$tap_bundle"
   put_asset "$bottle_name" "$root/bottle"
 }
-rendered() { { echo "formula $VERSION"; cat "$dist"/*.sha256; } > "$1"; }
-stanza() { rendered "$1"; printf '  bottle do\n    sha256 arm64_tahoe: "%s"\n  end\n' "$2" >> "$1"; }
+rendered() {
+  bash ci/tap-formula.sh formula --version "$VERSION" --checksums "$dist" --repo "$GITHUB_REPOSITORY" --out "$1"
+}
+# stanza FILE DIGEST [ROOT_URL [EXTRA_LINE]]: the formula as the bottle run leaves it.
+stanza() {
+  local url=${3:-https://github.com/$GITHUB_REPOSITORY/releases/download/$VERSION}
+  rendered "$1.plain"
+  awk -v url="$url" -v sum="$2" -v extra="${4:-}" '{ print } /^  license/ {
+    print "\n  bottle do"; if (extra != "") print extra
+    print "    root_url \"" url "\""
+    print "    sha256 cellar: :any_skip_relocation, arm64_tahoe: \"" sum "\"\n  end" }' "$1.plain" > "$1"
+}
 # pr NUMBER MERGED(true|false) HEAD_FILE FIRST_FILE [MERGE_FILE]
 pr() {
   local head=3333333333333333333333333333333333333333 first=4444444444444444444444444444444444444444
@@ -514,6 +600,33 @@ t=repos/$TAP_REPO
 rendered "$root/exact.rb"
 stanza "$root/stanza.rb" "$(sha "$root/bottle")"
 stanza "$root/bad-stanza.rb" "$(sha "$root/other")"
+for want in "url \"https://github.com/$GITHUB_REPOSITORY/releases/download/$VERSION/hgl-ai-$VERSION-$arm.tar.gz\"" \
+  "sha256 \"$(sha "$dist/hgl-ai-$VERSION-$arm.tar.gz")\""; do
+  grep -Fq "$want" "$root/exact.rb" || die "the formula lacks $want"
+done
+! grep -Fq '{{' "$root/exact.rb" || die 'the formula holds a placeholder'
+pass 'the formula names each archive and its published digest'
+check() { bash ci/tap-formula.sh check --rendered "$root/exact.rb" --found "$1" --bottle "$root/bottle" 2>/dev/null; }
+[[ $(check "$root/stanza.rb") == stanza ]] || die 'the stanza does not verify'
+[[ $(PATH=$root/mac check "$root/stanza.rb") == stanza ]] || die 'the stanza does not verify with shasum'
+pass 'a host with shasum and no sha256sum verifies the stanza'
+cp "$dist/${files[4]}" "$root/sidecar"
+sed "s|$darwin|$musl|" "$root/sidecar" > "$dist/${files[4]}"
+! wrong=$(rendered "$root/x" 2>&1) || die 'a sidecar of another archive is taken'
+[[ $wrong == *"${files[3]}.sha256 is of '${files[0]}'"* ]] || die "$wrong"
+sed 's|  | *|' "$root/sidecar" > "$dist/${files[4]}"
+rendered "$root/x"
+cp "$root/sidecar" "$dist/${files[4]}"
+pass 'the formula takes a digest from a sidecar that names its archive alone'
+stanza "$root/other.rb" "$(sha "$root/bottle")" 'https://github.com/other-example/hgl-ai/releases/download/2026.11.1'
+stanza "$root/extra.rb" "$(sha "$root/bottle")" '' '    extra_call'
+sed 's/^    sha256 cellar/    # sha256 cellar/' "$root/stanza.rb" > "$root/comment.rb"
+for bad in other extra comment; do ! check "$root/$bad.rb" >/dev/null || die "$bad.rb passed"; done
+for version in latest v2026.11.1 2026.13.1 2026.11.0 2026.11.01; do
+  ! bash ci/tap-formula.sh formula --version "$version" --checksums "$dist" --repo o/r --out "$root/x" 2>/dev/null ||
+    die "$version passed"
+done
+pass 'a stanza with another source, a further line or its digest in a comment does not verify, nor does another version form'
 { cat "$root/exact.rb"; echo '  # edited'; } > "$root/edited.rb"
 { echo 'formula changed'; } > "$root/changed.rb"
 

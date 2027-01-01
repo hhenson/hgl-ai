@@ -17,6 +17,10 @@ The shared half lives in `kit/src/adaptor/` (`hgl_ai_kit::adaptor`, #2604). The 
 frame follows `units/seat-claude/` after #2605, adapted for Kimi's single native login
 (as in `seat-agy`) and device sign-in (as in `seat-codex`).
 
+The facts about the CLI here are those of Kimi Code 2.8.1, by its published source
+(`MoonshotAI/kimi-code`, tag `@moonshot-ai/kimi-code@2.8.1`) and manual. What only a run of
+the real program can settle is under "Open".
+
 ## One native login
 
 v2 gives Kimi no separate login directory (`supported` of `crates/config/src/login.rs`
@@ -25,9 +29,9 @@ fault (decision 15). Set `account` in `[seat-kimi]` of the host file to the one 
 account served by this OS user; any other account is refused.
 
 The native login lives under `<home>/.kimi-code/` (`config.toml` and
-`credentials/kimi-code*.json`). `seat-kimi login` runs `kimi login` with
-`HOME = <home>` and `KIMI_CODE_HOME = <home>/.kimi-code` so the sign-in environment
-matches turns (hgl-ai#605).
+`credentials/kimi-code*.json`). `seat-kimi login` runs `kimi login` in a directory of its
+own, `<login>/sign-in.<id>`, and then installs what it wrote there: with a sign-in present
+the CLI would renew that and show no code. The next login removes what a stopped one left.
 
 Optional settings in `[seat-kimi]`:
 
@@ -57,20 +61,54 @@ lowercase binding key (with `~<mask>` hex suffix for mixed-case repositories, #2
 `sessions/.forgotten/<binding>`.
 
 Each binding runs Kimi with `HOME = <binding>` and `KIMI_CODE_HOME = <binding>/.kimi-code`.
-`where` and `run` symlink `<home>/.kimi-code/config.toml` and the active credential file
-into the binding without following links. If the CLI writes a regular file over a link in
-the binding during a token refresh, the native login under `<home>/.kimi-code/` survives
-untouched (#605, #2794), and the next `where` or `run` restores the link.
 
 `run` passes `--output-format stream-json -m MODEL [--session=ID] [--add-dir DIR]... --prompt=PROMPT`
-with closed stdin, `NO_COLOR=1`, optional `KIMI_MODEL_THINKING_EFFORT`, and Cargo's bin
-directory on `PATH` (#2802). Prompts over 100 KiB or containing NUL are refused as
+with closed stdin, `NO_COLOR=1`, no update and no telemetry, optional
+`KIMI_MODEL_THINKING_EFFORT`, and Cargo's bin directory on `PATH` (#2802). Not `--auto`: the
+CLI refuses it beside `--prompt`, which already asks nobody. No inherited `KIMI_*` or
+`MOONSHOT_*` reaches the CLI. Prompts over 100 KiB or containing NUL are refused as
 `cannot-start` before launch.
 
-`export` and `import` transfer `<binding>/.kimi-code/sessions/<id>.jsonl`. `accepts`
-returns `["task-only"]` alone until #2450 proves handover levels on the real CLI.
-`forget` moves `<id>.jsonl` transcripts to `sessions/.ended/<binding>.<utc>/` until
-`keep_transcripts` expires them, marks the session forgotten, and removes the binding.
+The CLI keeps a session as `sessions/<workspace>/<id>/`, with `state.json` and
+`agents/<name>/wire.jsonl`. It names the session at the end of a turn that succeeded, and
+not otherwise. It goes on with one only in the directory that `state.json` names, so
+`--resume` sets that to the run's first.
+
+`export` writes all files of the session but links and logs into one file of JSON lines, and
+`import` reads that (`src/kimi/session/bundle.rs`); `kimi export` makes a ZIP for a bug
+report that no command reads. `replay` keeps what the user and the assistant said, in the
+form in which the CLI writes sessions that it imports. `accepts` returns `["task-only"]`
+alone until #2450 proves handover levels on the real CLI.
+`forget` moves `sessions/` in one step to `sessions/.ended/<binding>.<utc>/` until
+`keep_transcripts` expires it, marks the session forgotten, and removes the binding.
+
+## One sign-in for all bindings
+
+The CLI renews a sign-in when half its life is over, by a new file renamed over the old. In a
+binding that would replace a link, and the login's own refresh token can be used up by it
+(#605). `cap` grants this adaptor no read of the native login either. So, after seat-claude
+(hgl-ai#3797), in `src/kimi/renewal.rs`:
+
+- A binding holds copies of `config.toml` and the credential. The copy says that its sign-in
+  has no life, so that a worker's CLI renews it only in the last 5 minutes.
+- `where`, `usage` and `forget`, and `run` where it has no sandbox, renew a login once half of
+  its life is over, at the latest 20 minutes before its end, and give it to every binding. A
+  running CLI reads its file again before each request.
+- A newer sign-in in a binding is only an offer, since a worker can write there. The vendor
+  renews it outside the sandbox (`kimi login`, which asks nobody while it has one) and names
+  its account (`/me` of `[seat-kimi.usage]`). That of another account is refused. Without an
+  answer it stays, also when its binding is forgotten.
+- `.renewal.account` binds the login to its account. A person may also sign in by hand with
+  `kimi login` in the native place: the login is then bound anew.
+
+## Known limits
+
+- The CLI loads `AGENTS.md` of the checkout by itself and 2.8.1 has no switch for it, so a
+  session whose layer comes from **roles** reads it twice, as with seat-agy (#5119).
+- MCP servers of a checkout do not start: the CLI takes them only from a folder that a person
+  trusted, and a binding has no such record.
+- `cap` lets a run read `.local/bin` of the home, not `.kimi-code/bin`: install the program
+  there, or set `program` to a place that `cap` grants.
 
 ## Health
 
@@ -127,3 +165,30 @@ The command frame changes from `seat-claude` are:
 The Kimi-specific device login, binding setup, transcript transfer and retention
 are new because the v2 adaptor has no implementation of those v3 commands. The
 usage transport connects the moved v2 usage mapping to the standalone command.
+
+## Taken over from the other adaptors since 27 December
+
+- One sign-in for all bindings, offers, the bound account, the staged sign-in (seat-claude).
+- One step for the kept transcript, and locks and records that are no regular file are
+  refused at once: #7900 points 1 and 3. A retried `forget` adds no line twice: #7900 and
+  #7901 point 6. A retention setting is read again under its lock: #7901 point 2.
+- Not applicable: the keychain on macOS (this CLI keeps a file), the CLI's log scans (#7900
+  point 7, #7496 point 8: usage comes from the vendor's address), the denied tools and hooks
+  of Claude Code, and the kit's `forgotten` record, which needs the login's lock in a run.
+
+## Open
+
+For a run of the real program, each an assumption of this adaptor:
+
+1. `kimi login` in an empty `KIMI_CODE_HOME` shows its address and code without a terminal,
+   and its two files work when moved to the native place.
+2. `kimi login` with a credential whose `expires_at` is 1 renews it and ends with exit 0.
+3. The life of a sign-in (`expires_in`). At 20 minutes or less two workers can renew one
+   token at the same time, and the slower is refused: then allow one worker.
+4. A turn in `cap` signs in with its binding's copy, and the next `usage` takes over what the
+   CLI renewed.
+5. A spent allowance ends with `provider.rate_limit` on stderr, and not with HTTP 403.
+6. `-S ID` finds a session after `state.json` was given another `cwd`.
+7. `KIMI_MODEL_THINKING_EFFORT` is taken for each model of the account.
+8. `/me` gives `user_id`, and `/usages` the four windows.
+9. For #2450: a session imported with `full` and with `replay` goes on.

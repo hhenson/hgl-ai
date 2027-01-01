@@ -1,8 +1,9 @@
 //! The unit's figures: `[coordinator.tuning]` of the host file, each with a
 //! default and a range. The file is read again for each message and each
 //! health check, so a change needs no restart. A bad value keeps the last
-//! good one of its own key, and the health check names both.
-use crate::Settings;
+//! good one of its own key, and the health check names both. The landing file
+//! that it names is read again with it, as the lander does at each check.
+use crate::{LandingSettings, Settings};
 use hgl_ai_kit::{
     Check, command,
     settings::{self, ConfigError},
@@ -27,6 +28,8 @@ pub struct Tuning {
     /// Bytes of an escalation's reason in its decision and note, and of the
     /// reason a pin update's send-back waits for.
     pub escalation_bytes: usize,
+    /// Author correction rounds allowed per read or sign-off on a pull request.
+    pub contract_rounds: usize,
     /// Bytes of a seat, model or other value, or a list of them, in the
     /// judge's text.
     pub review_value_bytes: usize,
@@ -60,8 +63,17 @@ pub struct Tuning {
     pub not_run_tries: usize,
     /// How often in a row a worker's failed turn is run again.
     pub failed_turn_tries: usize,
-    /// Seconds from one look at the accounts' state to the next, at least.
+    /// Consecutive failing turns before the operator is told.
+    pub seat_failure_threshold: usize,
+    /// Seconds before a failed triage pass is tried once more.
+    pub triage_retry_seconds: usize,
+    /// Paths of one task in hand that a request for more work names, at most.
+    pub refill_files: usize,
+    /// Seconds between retries of failed watches and between looks at the accounts' state.
     pub accounts_look_seconds: usize,
+    /// Seconds that an implementor's note may still wait for its account. Where the
+    /// stated end is further off, the worker goes to another account.
+    pub account_wait_seconds: usize,
     /// 1 if the forge adaptor states that a head does not merge only once the
     /// forge has checked it. Such a statement then sends work back by itself.
     pub forge_conflicts: usize,
@@ -73,12 +85,17 @@ pub struct Tuning {
     /// Seconds before work that was not run is first asked for again, where
     /// the rules name no wait.
     pub not_run_wait_seconds: usize,
+    /// Seconds from a worker stop escalation to its one reminder.
+    pub worker_stop_reminder_seconds: usize,
     /// Seconds that the command `override` waits for its answer, without
     /// `--wait`.
     pub override_request_seconds: usize,
     /// Seconds that the command `again` waits for its answer. In a turn the
     /// bridge sets the request's own deadline, and this ends only the command.
     pub again_request_seconds: usize,
+    /// Relative shares for ready builds eligible to run on either OS.
+    pub ready_linux_weight: usize,
+    pub ready_macos_weight: usize,
 }
 
 /// The part of the unit's table that a command needs. The host file of an
@@ -95,6 +112,7 @@ impl Default for Tuning {
             review_search_limit: 100_000,
             round_evidence_bytes: 1200,
             escalation_bytes: 1024,
+            contract_rounds: 4,
             review_value_bytes: 128,
             review_reason_bytes: 256,
             policy_id_bytes: 80,
@@ -110,13 +128,20 @@ impl Default for Tuning {
             step_reason_bytes: 4096,
             not_run_tries: 3,
             failed_turn_tries: 3,
+            seat_failure_threshold: 3,
+            triage_retry_seconds: 600,
+            refill_files: 200,
             accounts_look_seconds: 5,
+            account_wait_seconds: 1800,
             forge_conflicts: 0,
             seat_repeat_s: 300,
             document_reads: 64,
             not_run_wait_seconds: 60,
+            worker_stop_reminder_seconds: 86_400,
             override_request_seconds: 300,
             again_request_seconds: 70,
+            ready_linux_weight: 1,
+            ready_macos_weight: 1,
         }
     }
 }
@@ -127,7 +152,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut usize,
 }
 
-const KEYS: [Key; 26] = [
+const KEYS: [Key; 34] = [
     Key {
         name: "history_reads",
         range: 1..=1024,
@@ -148,6 +173,11 @@ const KEYS: [Key; 26] = [
         name: "escalation_bytes",
         range: 64..=16_384,
         slot: |t| &mut t.escalation_bytes,
+    },
+    Key {
+        name: "contract_rounds",
+        range: 0..=1024,
+        slot: |t| &mut t.contract_rounds,
     },
     Key {
         name: "review_value_bytes",
@@ -255,6 +285,11 @@ const KEYS: [Key; 26] = [
         slot: |t| &mut t.not_run_wait_seconds,
     },
     Key {
+        name: "worker_stop_reminder_seconds",
+        range: 1..=86_400,
+        slot: |t| &mut t.worker_stop_reminder_seconds,
+    },
+    Key {
         name: "override_request_seconds",
         range: 1..=86_400,
         slot: |t| &mut t.override_request_seconds,
@@ -263,6 +298,37 @@ const KEYS: [Key; 26] = [
         name: "again_request_seconds",
         range: 1..=3600,
         slot: |t| &mut t.again_request_seconds,
+    },
+    Key {
+        name: "ready_linux_weight",
+        range: 1..=1000,
+        slot: |t| &mut t.ready_linux_weight,
+    },
+    Key {
+        name: "ready_macos_weight",
+        range: 1..=1000,
+        slot: |t| &mut t.ready_macos_weight,
+    },
+    Key {
+        name: "seat_failure_threshold",
+        range: 1..=10_000,
+        slot: |t| &mut t.seat_failure_threshold,
+    },
+    Key {
+        name: "triage_retry_seconds",
+        range: 1..=86_400,
+        slot: |t| &mut t.triage_retry_seconds,
+    },
+    Key {
+        name: "refill_files",
+        range: 0..=10_000,
+        slot: |t| &mut t.refill_files,
+    },
+    Key {
+        name: "account_wait_seconds",
+        // The longest window of an account is a week.
+        range: 60..=604_800,
+        slot: |t| &mut t.account_wait_seconds,
     },
 ];
 
@@ -380,8 +446,12 @@ pub struct Live {
 
 #[derive(Default)]
 struct InForce {
+    follow: std::collections::BTreeMap<String, crate::Follow>,
     tuning: Tuning,
     bad: Vec<String>,
+    /// The last that could be read whole.
+    landing: Option<LandingSettings>,
+    landing_unread: bool,
 }
 
 impl Live {
@@ -398,18 +468,47 @@ impl Live {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(crate) fn follow(&self) -> std::collections::BTreeMap<String, crate::Follow> {
+        self.state().follow.clone()
+    }
+
     pub fn get(&self) -> Tuning {
         self.state().tuning
     }
 
-    /// Read the file again. One that cannot be read whole, such as one half
-    /// written, changes nothing.
+    /// The landing settings in force. None: they were never read here.
+    pub(crate) fn landing(&self) -> Option<LandingSettings> {
+        self.state().landing.clone()
+    }
+
+    /// Whether the landing file could not be read at the last look.
+    pub(crate) fn landing_unread(&self) -> bool {
+        self.state().landing_unread
+    }
+
+    /// Read both files again. One that cannot be read or parsed changes nothing.
+    /// A landing file cut between two rows can still parse. The owner's command
+    /// puts a new one in place whole, and the lander relies on that too.
     pub fn refresh(&self) {
         let Some(path) = &self.path else { return };
-        let read = settings::load_from::<Settings>(path, "coordinator");
+        // Held over the reading, so that no older one is kept over a newer one.
         let mut state = self.state();
+        let read = settings::load_from::<Settings>(path, "coordinator");
+        let landing = read.as_ref().ok().map(|s| {
+            let text = std::fs::read_to_string(&s.landing).ok()?;
+            toml::from_str::<LandingSettings>(&text).ok()
+        });
+        if let Some(landing) = landing {
+            state.landing_unread = landing.is_none();
+            if landing.is_some() {
+                state.landing = landing;
+            }
+        }
         state.bad = match read {
-            Ok(s) => state.tuning.apply(s.tuning.as_ref()),
+            Ok(s) => {
+                state.follow = s.follow;
+                state.tuning.apply(s.tuning.as_ref())
+            }
             // The parser's error can quote the file, so it is not shown.
             Err(_) => vec!["the host file does not hold valid coordinator settings".into()],
         };
@@ -445,14 +544,18 @@ mod tests {
                     not_run_tries = 1\nfailed_turn_tries = 2\n\
                     accounts_look_seconds = 9\nforge_conflicts = 1\n\
                     seat_repeat_s = 60\ndocument_reads = 16\n\
-                    not_run_wait_seconds = 20\noverride_request_seconds = 40\n\
-                    again_request_seconds = 50";
+                    not_run_wait_seconds = 20\nworker_stop_reminder_seconds = 3600\n\
+                    override_request_seconds = 40\n\
+                    again_request_seconds = 50\n\
+                    ready_linux_weight = 3\nready_macos_weight = 2\n\
+                    account_wait_seconds = 900";
         assert!(t.apply(Some(&table(good))).is_empty());
         let first = Tuning {
             history_reads: 8,
             review_search_limit: 500_000,
             round_evidence_bytes: 400,
             escalation_bytes: 2048,
+            contract_rounds: 4,
             review_value_bytes: 300,
             review_reason_bytes: 700,
             policy_id_bytes: 90,
@@ -468,13 +571,20 @@ mod tests {
             step_reason_bytes: 500,
             not_run_tries: 1,
             failed_turn_tries: 2,
+            seat_failure_threshold: 3,
+            triage_retry_seconds: 600,
+            refill_files: 200,
             accounts_look_seconds: 9,
+            account_wait_seconds: 900,
             forge_conflicts: 1,
             seat_repeat_s: 60,
             document_reads: 16,
             not_run_wait_seconds: 20,
+            worker_stop_reminder_seconds: 3600,
             override_request_seconds: 40,
             again_request_seconds: 50,
+            ready_linux_weight: 3,
+            ready_macos_weight: 2,
         };
         assert_eq!(t, first);
 
@@ -490,13 +600,17 @@ mod tests {
                      not_run_tries = 21\nfailed_turn_tries = 21\n\
                      accounts_look_seconds = 0\nforge_conflicts = 2\n\
                      seat_repeat_s = 86401\ndocument_reads = 0\n\
-                     not_run_wait_seconds = 0\noverride_request_seconds = 0\n\
-                     again_request_seconds = 3601\nother = 1";
+                     not_run_wait_seconds = 0\nworker_stop_reminder_seconds = 0\n\
+                     override_request_seconds = 0\n\
+                     again_request_seconds = 3601\n\
+                     ready_linux_weight = 0\nready_macos_weight = 4\n\
+                     account_wait_seconds = 59\nother = 1";
         let bad = t.apply(Some(&table(mixed)));
         assert_eq!(
             t,
             Tuning {
                 escalation_bytes: 512,
+                ready_macos_weight: 4,
                 ..first
             }
         );
@@ -526,8 +640,11 @@ mod tests {
                 "seat_repeat_s is 86401, not an integer from 0 to 86400",
                 "document_reads is 0, not an integer from 1 to 1024",
                 "not_run_wait_seconds is 0, not an integer from 1 to 86400",
+                "worker_stop_reminder_seconds is 0, not an integer from 1 to 86400",
                 "override_request_seconds is 0, not an integer from 1 to 86400",
                 "again_request_seconds is 3601, not an integer from 1 to 3600",
+                "ready_linux_weight is 0, not an integer from 1 to 1000",
+                "account_wait_seconds is 59, not an integer from 60 to 604800",
                 "unknown key other",
             ]
         );

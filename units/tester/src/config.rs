@@ -13,6 +13,12 @@ pub struct Builder {
     pub concurrency: u32,
     /// Live override. Without it, use at least one place even on a serial lane.
     pub slots: Option<u32>,
+    /// Extra places for short runs alone, used when every ordinary one is taken. 0: none.
+    pub short_slots: Option<u32>,
+    /// The longest usual time, in minutes, of a run that may take one.
+    pub short_minutes: Option<u32>,
+    /// Warn a waiting gate after this many seconds when all places are full. 0: off.
+    pub short_wait_seconds: Option<u32>,
     pub step_pool_gib: Option<u32>,
     pub step_reserve_gib: Option<u32>,
     pub step_backfill_seconds: Option<u32>,
@@ -22,6 +28,8 @@ pub struct Builder {
     pub step_jobs: Option<u32>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub jobs_by_step: std::collections::BTreeMap<String, u32>,
+    pub step_count_percent: Option<u32>,
+    pub step_small_mib: Option<u32>,
     pub step_peak_runs: Option<u32>,
     pub step_peak_margin_percent: Option<u32>,
     pub step_peak_margin_mib: Option<u32>,
@@ -61,9 +69,10 @@ impl std::fmt::Display for Peer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Failed {
-    /// How many failed tests of a step have the end of their output beside their name.
+    /// How many failed tests of a step have their reason and last lines beside their name.
     pub failed_tests: u32,
-    /// How many of its last lines each one has, and a step whose failed tests are not known.
+    /// How many lines each one has, and a step whose failed tests are not known. A quarter
+    /// are its last ones, or all where no reason is found.
     pub failed_lines: u32,
     /// How much of each line.
     pub failed_line_bytes: u32,
@@ -158,11 +167,17 @@ impl std::fmt::Display for AfterFailure {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Figures {
+    /// Concurrent diagnostic runs on this host (applied at startup).
+    pub program_slots: u32,
+    /// Maximum number of programs in one diagnostic request.
+    pub program_names: u32,
     /// How long the builder may take to answer one read of an artifact.
     pub artifact_wait_seconds: u32,
     /// How often one read of an artifact is asked for, each time for that long. A builder
     /// whose answer the hub had no room for is there again after it.
     pub artifact_tries: u32,
+    /// Ordinary progress events per minute for each run.
+    pub progress_per_minute: u32,
     /// How long a run that has ended waits for its last progress events.
     pub progress_wait_seconds: u32,
     /// What the files that one test step leaves may take together. 0: no limit. The
@@ -187,6 +202,11 @@ pub struct Figures {
     /// What a result shows of its failed tests.
     #[serde(flatten)]
     pub failed: Failed,
+    /// The CPU weight of all steps together, where any other slice has 100. Without slices,
+    /// as on macOS, a nice value for each new step.
+    pub cpu_weight: u32,
+    /// Extra hub seconds after a peer falls silent before taking its claims.
+    pub peer_grace_seconds: u32,
     /// The testers on the other hosts, by the host in their hub identity.
     /// They count only where this tester's own identity names its host.
     pub peers: BTreeMap<String, Peer>,
@@ -194,8 +214,11 @@ pub struct Figures {
 impl Default for Figures {
     fn default() -> Self {
         Self {
+            program_slots: 2,
+            program_names: 32,
             artifact_wait_seconds: 300,
             artifact_tries: 3,
+            progress_per_minute: 4,
             progress_wait_seconds: 5,
             step_artifacts_mib: 256,
             build_artifacts_gib: 16,
@@ -206,17 +229,28 @@ impl Default for Figures {
             step_env: vec![RUSTUP_HOME.into()],
             rustup_home: None,
             failed: Failed::default(),
+            cpu_weight: 100,
+            peer_grace_seconds: 300,
             peers: BTreeMap::new(),
         }
     }
 }
 impl Figures {
     pub fn check(&self) -> Result<(), String> {
+        if !(1..=16).contains(&self.program_slots) {
+            return Err("program_slots is not 1 to 16".into());
+        }
+        if !(1..=256).contains(&self.program_names) {
+            return Err("program_names is not 1 to 256".into());
+        }
         if !(1..=3600).contains(&self.artifact_wait_seconds) {
             return Err("artifact_wait_seconds is not 1 to 3600".into());
         }
         if !(1..=100).contains(&self.artifact_tries) {
             return Err("artifact_tries is not 1 to 100".into());
+        }
+        if self.progress_per_minute == 0 {
+            return Err("progress_per_minute must be positive".into());
         }
         if self.progress_wait_seconds > 600 {
             return Err("progress_wait_seconds is not 0 to 600".into());
@@ -256,14 +290,21 @@ impl Figures {
             return Err("rustup_home is not an absolute path".into());
         }
         self.failed.check()?;
+        if !(1..=10000).contains(&self.cpu_weight) {
+            return Err("cpu_weight is not 1 to 10000".into());
+        }
+        if !(1..=86400).contains(&self.peer_grace_seconds) {
+            return Err("peer_grace_seconds is not 1 to 86400".into());
+        }
         for (host, peer) in &self.peers {
             if !hgl_ai_kit::hub::is_host(host) {
                 return Err("peers has an invalid host".into());
             }
             // A name that no build has would leave its artifacts untested.
-            if !matches!(peer.platform.as_str(), "linux" | "macos")
-                || !matches!(peer.arch.as_str(), "x86_64" | "aarch64")
-            {
+            if !matches!(
+                (peer.platform.as_str(), peer.arch.as_str()),
+                ("linux" | "macos", "x86_64" | "aarch64") | ("windows", "x86_64")
+            ) {
                 return Err(format!("peers.{host} has an unknown platform or arch"));
             }
         }
@@ -334,8 +375,11 @@ impl Figures {
 impl std::fmt::Display for Figures {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
+            program_slots,
+            program_names,
             artifact_wait_seconds: artifact,
             artifact_tries: tries,
+            progress_per_minute,
             progress_wait_seconds: progress,
             step_artifacts_mib: step,
             build_artifacts_gib: build,
@@ -346,6 +390,8 @@ impl std::fmt::Display for Figures {
             step_env,
             rustup_home,
             failed,
+            cpu_weight,
+            peer_grace_seconds,
             peers,
         } = self;
         let Failed {
@@ -358,10 +404,11 @@ impl std::fmt::Display for Figures {
         let rustup_home = rustup_home.as_ref().map_or("unset", |_| "set");
         write!(
             f,
-            "artifact_wait_seconds={artifact} artifact_tries={tries} \
-             progress_wait_seconds={progress} \
+            "program_slots={program_slots} program_names={program_names} artifact_wait_seconds={artifact} artifact_tries={tries} \
+             progress_per_minute={progress_per_minute} progress_wait_seconds={progress} \
              step_artifacts_mib={step} build_artifacts_gib={build} \
              standby_return_seconds={standby} rules_retry_seconds={rules} \
+             cpu_weight={cpu_weight} peer_grace_seconds={peer_grace_seconds} \
              after_failure={after_failure} after_failure_minutes={after_failure_minutes} \
              step_env={step_env} \
              rustup_home={rustup_home} failed_tests={tests} \
@@ -411,17 +458,28 @@ fn the_limits_and_waits_are_settings() {
             .contains(" step_artifacts_mib=256 build_artifacts_gib=16 standby_return_seconds=2")
     );
     let shown = |text| read(text).to_string();
+    assert!(shown("").contains(" cpu_weight=100 "));
+    read("cpu_weight=10000").check().unwrap();
     let default = " failed_tests=10 failed_lines=40 failed_line_bytes=300";
     assert!(shown("").ends_with(default), "{}", shown(""));
     let text = "failed_tests=20\nfailed_lines=1\nfailed_line_bytes=4096";
     read(text).check().unwrap();
     assert!(shown(text).ends_with(" failed_tests=20 failed_lines=1 failed_line_bytes=4096"));
     for (text, name) in [
+        ("program_slots=0", "program_slots"),
+        ("program_slots=17", "program_slots"),
+        ("program_names=0", "program_names"),
+        ("program_names=257", "program_names"),
         ("step_artifacts_mib=1048577", "step_artifacts_mib"),
         ("build_artifacts_gib=0", "build_artifacts_gib"),
         ("build_artifacts_gib=1025", "build_artifacts_gib"),
         ("standby_return_seconds=0", "standby_return_seconds"),
         ("standby_return_seconds=301", "standby_return_seconds"),
+        ("cpu_weight=0", "cpu_weight"),
+        ("cpu_weight=10001", "cpu_weight"),
+        ("progress_per_minute=0", "progress_per_minute"),
+        ("peer_grace_seconds=0", "peer_grace_seconds"),
+        ("peer_grace_seconds=86401", "peer_grace_seconds"),
         ("rules_retry_seconds=0", "rules_retry_seconds"),
         ("rules_retry_seconds=3601", "rules_retry_seconds"),
         ("failed_tests=0", "failed_tests"),
@@ -464,6 +522,7 @@ fn the_limits_and_waits_are_settings() {
     assert!(toml::from_str::<Figures>("after_failure='keep-going'").is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_step_takes_over_only_the_variables_that_the_settings_name() {
     let read = |text: &str| toml::from_str::<Figures>(text).unwrap();
@@ -564,7 +623,9 @@ fn a_peer_has_a_host_a_platform_and_a_processor_that_builds_name() {
     assert!(!read("").unwrap().contains("peers"));
     let good = read("[peers.test-b]\nplatform='macos'\narch='aarch64'\n").unwrap();
     assert!(good.ends_with(" peers.test-b=macos-aarch64"), "{good}");
+    assert!(read("[peers.test-b]\nplatform='windows'\narch='x86_64'\n").is_ok());
     for bad in [
+        "[peers.test-b]\nplatform='windows'\narch='aarch64'\n",
         "[peers.test-b]\nplatform='darwin'\narch='aarch64'\n",
         "[peers.test-b]\nplatform='macos'\narch='arm64'\n",
         "[peers.\"test.b\"]\nplatform='macos'\narch='aarch64'\n",

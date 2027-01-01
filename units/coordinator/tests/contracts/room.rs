@@ -202,6 +202,239 @@ async fn lends_its_place(own: bool) {
     assert!(answering.findings().is_empty());
 }
 
+/// The first task has its worker, and one review at a time has room. The author is
+/// of one family, and the only reviewer's account of the other.
+async fn one_review_place() -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, m) = setup().await;
+    roomy(&p, 9).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        let codex = json!([{"model":"gpt-6.2-sol","accounts":["codex-b"]}]);
+        for row in r["mix"].as_array_mut().unwrap() {
+            if row["role"] == "impl" {
+                row["models"].as_array_mut().unwrap().truncate(1);
+            } else {
+                row["models"] = codex.clone();
+            }
+        }
+        // The designer's seat has the other one.
+        r["accounts"]["codex-b"]["workers"] = json!(2);
+    })
+    .await;
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST]);
+    assert!(answering.findings().is_empty());
+    (p, unit, ctx, m)
+}
+
+/// The bridge's document of the first task's worker, with this put in.
+async fn first_seat(p: &Player, with: Value) {
+    let mut binding = bind_requests(p)[0].body.clone();
+    binding.as_object_mut().unwrap().remove("worker");
+    seat_doc(p, FIRST, json!([binding]), with).await;
+}
+
+fn first_turn_over(seq: u64) -> Message {
+    let mut over = example("bridge/evt.bridge.turn.v2.examples/ok/ended.json");
+    over["body"]["seat"]["repo"] = json!("hgl-ai");
+    over["body"]["seat"]["issue"] = json!(FIRST);
+    over["body"]["task"] = json!({"repo":"hgl-ai","issue":FIRST});
+    over["env"]["about"] = over["body"]["task"].clone();
+    let over = serde_json::to_vec(&over).unwrap();
+    Message::decode(&over, Place::new("EVT", seq)).unwrap()
+}
+
+fn last_park(p: &Player) -> String {
+    let mut sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    let last = sent.rfind(|m| m.body["action"] == "park").unwrap();
+    last.body["reason"].as_str().unwrap().to_owned()
+}
+
+/// A turn that leaves nothing asked for parks its task, and the room that was kept
+/// for its review goes to the task that waits (#7194).
+#[tokio::test]
+async fn a_task_keeps_a_review_place_only_until_it_is_parked() {
+    let (p, unit, ctx, m) = one_review_place().await;
+    let running = example("bridge/doc.bridge.seat.v2.examples/ok/worker-running.json");
+    first_seat(&p, json!({"turn":running["turn"]})).await;
+    assign_over(&p).await;
+    let answering = p.answer_requests(&unit).await;
+    let next = label(&p, &m, 2, ("hgl-ai", 77)).await;
+    assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST]);
+    let why = last_park(&p);
+    assert!(
+        why.contains("held for hgl-ai#2385 review-final (in work)"),
+        "{why}"
+    );
+
+    revise(&p, "bridge.host-a", IMPL_DOC, |d| {
+        d.as_object_mut().unwrap().remove("turn");
+    })
+    .await;
+    let over = first_turn_over(9);
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &over).await, Handled::Done);
+        assert_eq!(assigned(&p), [FIRST, 77]);
+    }
+    assert!(answering.findings().is_empty());
+}
+
+/// Its author is idle in each case.
+#[tokio::test]
+async fn an_idle_author_keeps_a_review_place_for_a_note_or_a_ready() {
+    for (ready, held, want) in [
+        (false, false, Some("(in work)")),
+        // A hold keeps the turn of its note from starting.
+        (false, true, None),
+        (true, false, Some("(review asked for)")),
+    ] {
+        let (p, unit, ctx, m) = one_review_place().await;
+        first_seat(&p, json!({})).await;
+        let answering = p.answer_requests(&unit).await;
+        if ready {
+            let mut m = example("roles/evt.roles.ready.v1.examples/ok/v3-no-authors.json");
+            m["env"]["about"] = json!({"repo":"hgl-ai","issue":FIRST,
+                "head":"0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"});
+            let m = serde_json::to_vec(&m).unwrap();
+            let m = Message::decode(&m, Place::new("EVT", 2)).unwrap();
+            assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+        }
+        if held {
+            revise(&p, "rules", "doc.rules.rules", |r| {
+                r["dispatch_hold"]["holds"] = json!([{"covers":
+                    {"kind":"task","task":{"repo":"hgl-ai","issue":FIRST}}}]);
+            })
+            .await;
+        }
+        let next = label(&p, &m, 3, ("hgl-ai", 77)).await;
+        assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
+        if let Some(want) = want {
+            assert_eq!(assigned(&p), [FIRST]);
+            let why = last_park(&p);
+            let want = format!("held for hgl-ai#2385 review-final {want}");
+            assert!(why.contains(&want), "{why}");
+        } else {
+            assert_eq!(assigned(&p), [FIRST, 77]);
+        }
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// The first task's assign was taken up by a turn.
+async fn assign_over(p: &Player) {
+    let mut note = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    let note = note.find(|m| m.env.kind == "note.assign");
+    super::step::over(p, &note.unwrap()).await;
+}
+
+/// The bridge writes the turn in the seat's document, and then the end of its note.
+/// Both come after the seats were read, and before the note is.
+#[tokio::test]
+async fn a_turn_that_starts_while_the_places_are_read_keeps_its_review_place() {
+    let (p, unit, ctx, m) = one_review_place().await;
+    first_seat(&p, json!({})).await;
+    let next = label(&p, &m, 2, ("hgl-ai", 77)).await;
+    let answering = p.answer_requests(&unit).await;
+    let p = std::sync::Arc::new(p);
+    let starts = {
+        let p = p.clone();
+        async move {
+            let running = example("bridge/doc.bridge.seat.v2.examples/ok/worker-running.json");
+            revise(&p, "bridge.host-a", IMPL_DOC, |d| {
+                d["turn"] = running["turn"].clone();
+            })
+            .await;
+            assign_over(&p).await;
+        }
+    };
+    let ctx = super::review::routing::altered::during(
+        &ctx,
+        |name, read| name.starts_with("doc.bridge.note.") && read.is_null(),
+        Box::pin(starts),
+    );
+    assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST]);
+    let why = last_park(&p);
+    assert!(why.contains("review-final (in work)"), "{why}");
+    assert!(answering.findings().is_empty());
+}
+
+/// The end of a turn sees the hold on the next note as an admission does.
+#[tokio::test]
+async fn a_turn_that_ends_under_a_hold_gives_its_review_place_away() {
+    let (p, unit, ctx, m) = one_review_place().await;
+    first_seat(&p, json!({})).await;
+    let answering = p.answer_requests(&unit).await;
+    let next = label(&p, &m, 2, ("hgl-ai", 77)).await;
+    assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST]);
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["dispatch_hold"]["holds"] = json!([{"covers":
+            {"kind":"task","task":{"repo":"hgl-ai","issue":FIRST}}}]);
+    })
+    .await;
+    assert_eq!(
+        dispatch().handle(&ctx, &first_turn_over(9)).await,
+        Handled::Done
+    );
+    assert_eq!(assigned(&p), [FIRST, 77]);
+    assert!(answering.findings().is_empty());
+}
+
+/// The first task's pull request at this head.
+fn first_pull(seq: u64, kind: &str, head: &str, push: Option<u64>) -> Message {
+    let mut m = example(&format!("forge/evt.forge.pr.v1.examples/ok/{kind}.json"));
+    m["env"]["id"] = json!(format!("pull-{seq}"));
+    m["env"]["about"] = json!({"repo":"hgl-ai","issue":FIRST,"pr":40,"head":head});
+    if let Some(push) = push {
+        m["body"]["push"] = json!(push);
+    }
+    let m = serde_json::to_vec(&m).unwrap();
+    Message::decode(&m, Place::new("EVT", seq)).unwrap()
+}
+
+/// A Ready can come before the forge states its push. One that the pull request has
+/// moved on from asks for nothing, also where an update of the old head comes late.
+#[tokio::test]
+async fn a_ready_keeps_its_review_place_until_the_forge_states_its_push() {
+    const OLD: &str = "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f";
+    const NEW: &str = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b";
+    for (moved_on, late) in [(false, false), (true, false), (true, true)] {
+        let (p, unit, ctx, m) = one_review_place().await;
+        first_seat(&p, json!({})).await;
+        assign_over(&p).await;
+        let answering = p.answer_requests(&unit).await;
+        let mut ready = example("roles/evt.roles.ready.v1.examples/ok/v3-no-authors.json");
+        let head = if moved_on { OLD } else { NEW };
+        ready["env"]["about"] = json!({"repo":"hgl-ai","issue":FIRST,"pr":40,"head":head});
+        let ready = serde_json::to_vec(&ready).unwrap();
+        let mut events = vec![
+            first_pull(2, "opened", OLD, None),
+            Message::decode(&ready, Place::new("EVT", 3)).unwrap(),
+        ];
+        if moved_on {
+            events.push(first_pull(4, "synchronized", NEW, Some(9)));
+        }
+        if late {
+            events.push(first_pull(5, "synchronized", OLD, Some(8)));
+        }
+        for m in &events {
+            assert_eq!(dispatch().handle(&ctx, m).await, Handled::Done);
+        }
+        let next = label(&p, &m, 6, ("hgl-ai", 77)).await;
+        assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
+        if moved_on {
+            assert_eq!(assigned(&p), [FIRST, 77], "{late}");
+        } else {
+            assert_eq!(assigned(&p), [FIRST]);
+            let why = last_park(&p);
+            assert!(why.contains("review-final (review asked for)"), "{why}");
+        }
+        assert!(answering.findings().is_empty());
+    }
+}
+
 /// The first refusal says `room`, which keeps the task from the owner. Once
 /// that is not what it waits for, it must say so (#3886).
 #[tokio::test]
@@ -1171,6 +1404,10 @@ async fn recheck_and_rules_share_one_resume_even_on_a_refused_bind() {
                 .iter()
                 .any(|m| m.body["cause"] == "progress" && m.body["state"] == "open")
         );
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["tasks_in_hand"] = json!(2);
+        })
+        .await;
         let next = work_events(&p, "evt.coordinator.decision").remove(1);
         assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
         assert_eq!(bind_requests(&p).len(), 2);
@@ -1356,8 +1593,163 @@ async fn recheck_retires_capacity_when_the_bridge_refuses_a_free_place() {
 }
 
 #[tokio::test]
+async fn an_effort_offer_fits_the_bridge_and_a_refusal_tries_the_next_effort() {
+    effort_fallback(LoginHistory::None).await;
+}
+
+#[tokio::test]
+async fn a_legacy_refusal_still_tries_the_next_effort_for_an_unchanged_login() {
+    effort_fallback(LoginHistory::SameStream).await;
+}
+
+#[tokio::test]
+async fn a_legacy_refusal_can_reference_a_login_change_in_an_earlier_evt() {
+    effort_fallback(LoginHistory::EarlierStream).await;
+}
+
+enum LoginHistory {
+    None,
+    SameStream,
+    EarlierStream,
+}
+
+async fn effort_fallback(history: LoginHistory) {
+    let (mut p, unit, ctx, mut m) = setup().await;
+    let legacy = !matches!(history, LoginHistory::None);
+    if legacy {
+        inject(&p, &mut read_login(1, "host-a", "claude-a", true));
+        ctx.hub
+            .doc_create(
+                "doc.coordinator.allowances",
+                json!({"waits":[],"logins":[
+                    {"host":"host-a","login":"claude-a","signed_in":true,"at":1}
+                ]}),
+            )
+            .await
+            .unwrap();
+        if matches!(history, LoginHistory::EarlierStream) {
+            p.clock.advance(chrono::Duration::seconds(1));
+            p.hub.remake_stream("EVT");
+            super::review::routing::upgrade(&p, 1);
+        }
+    }
+    inject(&p, &mut m);
+    fold(&p, &m).await;
+    let expected = example("bridge/req.bridge.bind.v1.examples/ok/effort.json");
+    let expected = &expected["body"];
+    let rules_example = example("rules/doc.rules.v2.examples/ok/mix-effort.json");
+    let efforts = &rules_example["mix"][0]["models"];
+    let offers: Vec<_> = [0, 1]
+        .into_iter()
+        .map(|i| {
+            json!({
+                "model": expected["model"],
+                "accounts": [expected["account"]],
+                "effort": efforts[i]["effort"],
+            })
+        })
+        .collect();
+    revise(&p, "rules", "doc.rules.rules", |rules| {
+        rules["mix"][0]["models"] = json!(offers);
+    })
+    .await;
+    p.fixtures = p
+        .fixtures
+        .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+    let answering = p.answer_requests(&unit).await;
+    let result = dispatch().handle(&ctx, &m).await;
+    assert_eq!(
+        result,
+        Handled::Refused("tree in use (requested effort xhigh)".into())
+    );
+    if legacy {
+        revise(&p, "coordinator", "doc.coordinator.pool", |pool| {
+            let revision = &mut pool["row"]["refused_offers"][0]["revision"];
+            assert_eq!(revision[1], 1);
+            revision.as_array_mut().unwrap().truncate(2);
+        })
+        .await;
+    }
+    let first = bind_requests(&p).remove(0).body;
+    for field in ["number", "account", "model", "host", "effort"] {
+        assert_eq!(first[field], expected[field], "{field}");
+    }
+    assert_eq!(first["worker"]["role"], expected["worker"]["role"]);
+    assert!(answering.findings().is_empty());
+    drop(answering);
+
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
+    let answering = p.answer_requests(&unit).await;
+    let refused = p
+        .hub
+        .stored()
+        .into_iter()
+        .map(|s| s.decode().unwrap())
+        .find(|m| m.body["rule"] == "queue-bind-refused")
+        .unwrap();
+    assert_eq!(
+        refused.body["reason"],
+        "bind refused: tree in use (requested effort xhigh)"
+    );
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &refused).await, Handled::Done);
+    }
+    let requests = bind_requests(&p);
+    assert_eq!(requests.len(), 2);
+    let second = &requests[1].body;
+    assert_eq!(second["account"], first["account"]);
+    assert_eq!(second["model"], first["model"]);
+    assert_eq!(second["effort"], efforts[1]["effort"]);
+    assert_eq!(assigned(&p), [FIRST]);
+    assert!(answering.findings().is_empty());
+    assert!(p.check_published(&unit).is_empty());
+}
+
+#[tokio::test]
+async fn replay_of_a_parked_fallback_does_not_bind_when_room_opens() {
+    let (mut p, unit, ctx, mut m) = setup().await;
+    inject(&p, &mut m);
+    fold(&p, &m).await;
+    p.fixtures = p
+        .fixtures
+        .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+    let answering = p.answer_requests(&unit).await;
+    assert!(matches!(
+        dispatch().handle(&ctx, &m).await,
+        Handled::Refused(_)
+    ));
+    drop(answering);
+    let refused = p
+        .hub
+        .stored()
+        .into_iter()
+        .map(|s| s.decode().unwrap())
+        .find(|m| m.body["rule"] == "queue-bind-refused")
+        .unwrap();
+    roomy(&p, 0).await;
+    assert_eq!(dispatch().handle(&ctx, &refused).await, Handled::Done);
+    assert_eq!(waits_for(&p), [Value::Null, json!("hold")]);
+
+    roomy(&p, 1).await;
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(dispatch().handle(&ctx, &refused).await, Handled::Done);
+    assert_eq!(bind_requests(&p).len(), 1);
+    assert!(assigned(&p).is_empty());
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
 async fn repeated_bind_refusals_are_no_progress() {
     let (mut p, unit, ctx, m) = setup().await;
+    revise(&p, "rules", "doc.rules.rules", |rules| {
+        rules["mix"][0]["models"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        rules["mix"][0]["models"][0]["accounts"] = json!(["claude-a"]);
+    })
+    .await;
     p.fixtures = p
         .fixtures
         .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
@@ -1376,9 +1768,53 @@ async fn repeated_bind_refusals_are_no_progress() {
         revise(&p, "state", "doc.state.task.ready", |_| ()).await;
         p.clock.advance(chrono::Duration::seconds(60));
     }
-    assert!(refused_offers(&p).len() > 1);
+    assert!(!refused_offers(&p).is_empty());
+    let mut seen = std::collections::BTreeSet::new();
+    for request in bind_requests(&p) {
+        let body = request.body;
+        assert!(seen.insert((
+            body["host"].to_string(),
+            body["account"].to_string(),
+            body["model"].to_string(),
+            body["effort"].to_string(),
+        )));
+    }
     let alerts = work_events(&p, "evt.coordinator.alert");
     assert_eq!(alerts.len(), 1, "{alerts:?}");
     assert_eq!(alerts[0].body["cause"], "progress");
     assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_wait_first_seen_with_an_offer_under_way_counts_from_then() {
+    let (mut p, unit, ctx, m) = setup().await;
+    // One account alone, so that the bind has no other to go to.
+    revise(&p, "rules", "doc.rules.rules", |rules| {
+        let models = &mut rules["mix"][0]["models"];
+        models.as_array_mut().unwrap().truncate(1);
+        models[0]["accounts"] = json!(["claude-a"]);
+    })
+    .await;
+    p.fixtures = p
+        .fixtures
+        .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+    let _answering = p.answer_requests(&unit).await;
+    let first = dispatch().handle(&ctx, &m).await;
+    assert_eq!(first, Handled::Refused("tree in use".into()));
+    let mut monitor = Monitor::default();
+    let pool = "doc.coordinator.pool";
+    revise(&p, "coordinator", pool, |d| d["row"]["awaits"] = json!(1)).await;
+    check_queue(&mut monitor, &ctx).await;
+    p.clock.advance(chrono::Duration::seconds(200));
+    // The offer is refused, which writes the task document again.
+    revise(&p, "coordinator", pool, |d| {
+        d["row"].as_object_mut().unwrap().remove("awaits");
+    })
+    .await;
+    revise(&p, "state", "doc.state.task.ready", |_| ()).await;
+    p.clock.advance(chrono::Duration::seconds(120));
+    check_queue(&mut monitor, &ctx).await;
+    let alerts = work_events(&p, "evt.coordinator.alert");
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert_eq!(alerts[0].body["cause"], "progress");
 }

@@ -91,8 +91,10 @@ pub fn hand_over(
         hub::apart(&host.home, name)? == Some(key),
         "root has not kept this key as the one of {name}"
     );
+    // One that is pending began before this held the host, and is in no list yet.
+    let _pending = crate::logins::no_sign_in_of(host, &given.login)?;
     if host.tables.contains_key("install") {
-        let logins = host.settings()?.logins;
+        let logins = crate::logins::read(host, &host.settings()?.logins)?.whole()?;
         let agent = logins.iter().find(|(_, login)| login.user == given.login);
         ensure!(
             agent.is_none(),
@@ -125,7 +127,7 @@ fn settings(home: &Path, given: &Files) -> Result<toml::Table> {
         Ok(path.to_str().context("a path is not UTF-8")?.into())
     };
     let mut table = given.settings.clone();
-    // Its key is the one that may ask, once it is let (`hub::ASK_NOTHING`).
+    // Its key may send the requests named for the console in the contracts.
     let users = table.get("sign_in").and_then(|s| s.get("users"));
     let email = |user: &toml::Value| Some(user.get("email")?.as_str()?.to_owned());
     ensure!(
@@ -218,10 +220,12 @@ pub fn user_of(unit: &str) -> Option<String> {
     user.map(str::to_owned)
 }
 
-pub fn no_agent(user: &str) -> Result<()> {
+/// The service names its login, and before there is one, root's file does. `home` is of the hub.
+pub fn no_agent(home: &Path, user: &str) -> Result<()> {
     for name in hub::APART {
+        let own = [login(name)?, hub::login_apart(home, name)?];
         ensure!(
-            login(name)?.as_deref() != Some(user),
+            !own.iter().flatten().any(|own| own == user),
             "{user} is the own login of {name}: no agent may run under it (hgl-ai#3931)"
         );
     }

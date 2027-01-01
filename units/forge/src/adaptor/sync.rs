@@ -10,7 +10,7 @@ use super::super::{ForgejoForge, MAX_JSON};
 use super::normalize::id;
 
 mod creation;
-pub(super) use creation::{activity_position, opening_head, reopen_boundary};
+pub(super) use creation::{activity_position, local_head, opening_head, reopen_boundary};
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UPSTREAM: StatusCode = StatusCode::BAD_GATEWAY;
@@ -36,6 +36,8 @@ pub(super) struct Hole {
 pub(super) enum Unplaced {
     Status(StatusCode),
     Hole(Hole),
+    /// Both histories were read, and they do not show how the branch came to its head.
+    Unproved,
 }
 
 impl From<StatusCode> for Unplaced {
@@ -49,7 +51,7 @@ impl From<Unplaced> for StatusCode {
     fn from(why: Unplaced) -> Self {
         match why {
             Unplaced::Status(status) => status,
-            Unplaced::Hole(_) => UPSTREAM,
+            Unplaced::Hole(_) | Unplaced::Unproved => UPSTREAM,
         }
     }
 }
@@ -62,7 +64,7 @@ struct Push {
 
 async fn timeline(repo: &ForgejoForge, api: &str, pr: u64) -> Result<Value, StatusCode> {
     let rows = repo.timeline(&format!("{api}/issues/{pr}")).await;
-    rows.map(Value::Array).map_err(|_| UPSTREAM)
+    rows.map(Value::Array).map_err(super::read::provider_error)
 }
 
 /// Every record that the forge shows of the pull request.
@@ -135,7 +137,7 @@ pub(super) async fn close_id(
         let current = repo
             .pr_value(&repo.repo, pr, MAX_JSON)
             .await
-            .map_err(|_| UPSTREAM)?;
+            .map_err(super::read::provider_error)?;
         if current["number"] != pr
             || current["state"] != "closed"
             || current["merged"] == true
@@ -170,6 +172,14 @@ pub(super) async fn observe(
     )
     .await
     .map(|rows| rows.exact)
+    .map_err(StatusCode::from)
+}
+
+/// Forgejo orders activities by whole creation second, then by ID.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub(super) struct Activity {
+    created: Option<i64>,
+    activity: u64,
 }
 
 /// A verified place in the repository's activity feed. A later read stops
@@ -177,13 +187,17 @@ pub(super) async fn observe(
 /// of the PR.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct Anchor {
-    /// Every row of the branch up to this activity ID is accounted for.
-    activity: u64,
+    #[serde(flatten)]
+    place: Activity,
     /// The branch tip, the number of its updates since the opening and the
     /// last timeline push that they explain, all at that place.
     head: String,
     updates: u64,
     push: u64,
+    /// Close and reopen comment IDs with their reopen activity. The feed
+    /// can pass a reopen before the timeline prefix includes its next push.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reopens: Vec<((u64, u64), Activity)>,
 }
 
 /// What is known of the opening apart from the feed, and where to stop.
@@ -196,7 +210,7 @@ pub(super) struct Origin {
 }
 
 /// The current push, if any, and the branch updates at the live head.
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Position {
     pub push: Option<u64>,
     pub updates: u64,
@@ -240,7 +254,7 @@ pub(super) struct Progress {
     /// Timeline comment and matching reopen action in the activity feed.
     /// Legacy reopen_boundary stored an unproved tip and is ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reopen_action: Option<(u64, u64)>,
+    pub reopen_action: Option<(u64, Activity)>,
     /// Feed length at the last live read, possibly ahead of that head.
     #[serde(default)]
     pub activity_length: u64,
@@ -298,7 +312,6 @@ struct Target {
     before: Option<String>,
     head: Option<String>,
     created: DateTime<FixedOffset>,
-    title_change: Option<DateTime<FixedOffset>>,
     /// Timeline close and reopen comments preceding the first push.
     reopen: Option<(u64, u64)>,
 }
@@ -306,7 +319,11 @@ struct Target {
 enum Source {
     Hook(i64),
     Snapshot,
-    Current { moved: bool, signed: Option<u64> },
+    Current {
+        moved: bool,
+        signed: Option<u64>,
+        preserve_visits: bool,
+    },
 }
 
 #[derive(Default)]
@@ -314,8 +331,6 @@ struct PushRows {
     exact: Vec<(u64, String)>,
     updates: u64,
     anchor: Option<Anchor>,
-    /// The rest is empty then.
-    hole: Option<Hole>,
 }
 
 // An ordinary scan may retire earlier deliveries only before a gap.
@@ -344,20 +359,45 @@ pub(super) async fn current_position(
     moved: bool,
     signed: Option<u64>,
 ) -> Result<Position, Unplaced> {
-    let mut found = pushes(repo, pr, pull, Source::Current { moved, signed }, progress).await;
-    if let Some(hole) = found.as_mut().ok().and_then(|rows| rows.hole.take()) {
-        return Err(Unplaced::Hole(hole));
+    let mut rows = pushes(
+        repo,
+        pr,
+        pull,
+        Source::Current {
+            moved,
+            signed,
+            preserve_visits: false,
+        },
+        progress,
+    )
+    .await?;
+    // Both histories can still lack a return, so only a signed push ends this.
+    if signed.is_none() && progress.needs_sync {
+        return Err(Unplaced::Unproved);
     }
-    // Only a signed push ends this wait, but a hole is named before it.
-    if progress.needs_sync && signed.is_none() {
-        return Err(UPSTREAM.into());
-    }
-    let mut rows = found?;
     Ok(Position {
         push: rows.exact.pop().map(|(id, _)| id),
         updates: rows.updates,
         anchor: rows.anchor,
     })
+}
+
+// A background read publishes nothing. Keep all pending visits available
+// to the Ready or signed hook that will have to prove them again.
+pub(super) async fn background_anchor(
+    repo: &ForgejoForge,
+    pr: u64,
+    pull: &Value,
+    progress: &Progress,
+    moved: bool,
+    observed: bool,
+) -> Result<Option<Anchor>, Unplaced> {
+    let source = Source::Current {
+        moved,
+        signed: None,
+        preserve_visits: moved || observed || progress.has_gap() || progress.needs_sync,
+    };
+    Ok(pushes(repo, pr, pull, source, progress).await?.anchor)
 }
 
 async fn pushes(
@@ -366,7 +406,7 @@ async fn pushes(
     pull: &Value,
     source: Source,
     progress: &Progress,
-) -> Result<PushRows, StatusCode> {
+) -> Result<PushRows, Unplaced> {
     let revision = date(&pull["updated_at"]).ok_or(BAD)?;
     let head = sha(&pull["head"]["sha"]).ok_or(BAD)?;
     let opener = actor(&pull["user"]).ok_or(BAD)?;
@@ -377,7 +417,6 @@ async fn pushes(
     let mut ids = BTreeSet::new();
     let mut exact = Vec::new();
     let mut targets = Vec::new();
-    let mut title_change = None;
     let mut close = None;
     let mut reopen = None;
     let mut first_by_opener = None;
@@ -402,17 +441,12 @@ async fn pushes(
                     reopen = Some(((prior, status), at));
                 }
             }
-            if row["type"] == "change_title"
-                && let (Ok(id), Some(at)) = (id(&row["id"]), date(&row["created_at"]))
-            {
-                title_change = Some((id, at));
-            }
             continue;
         }
         let row_id = id(&row["id"]).map_err(|_| UPSTREAM)?;
         let first = ids.is_empty();
         if !ids.insert(row_id) {
-            return Err(UPSTREAM);
+            return Err(UPSTREAM.into());
         }
         let author = actor(&row["user"]).ok_or(UPSTREAM)?;
         let created = date(&row["created_at"]).ok_or(UPSTREAM)?;
@@ -428,15 +462,18 @@ async fn pushes(
             if author != sender || created > revision {
                 continue;
             }
-        } else if created > revision || ids.last() != Some(&row_id) {
+        } else if ids.last() != Some(&row_id) {
+            // Another push does not put an older row in its place.
+            return Err(UPSTREAM.into());
+        } else if created > revision {
             // Ready needs the latest push. Retry on a newer timeline
-            // than the live read or an out-of-order push history.
-            return Err(UPSTREAM);
+            // than the live read.
+            return Err(Unplaced::Unproved);
         }
         let body = row["body"].as_str().ok_or(UPSTREAM)?;
         let push: Push = serde_json::from_str(body).map_err(|_| UPSTREAM)?;
         if push.is_force_push && push.commit_ids.len() != 2 {
-            return Err(UPSTREAM);
+            return Err(UPSTREAM.into());
         }
         if matches!(source, Source::Current { .. }) {
             targets.push(Target {
@@ -445,10 +482,6 @@ async fn pushes(
                 head: push.commit_ids.last().cloned(),
                 created,
                 reopen: preceding_reopen,
-                title_change: title_change
-                    .take()
-                    .filter(|(id, _)| *id > progress.through && *id < row_id)
-                    .map(|(_, at)| at),
             });
         }
         latest = Some((
@@ -469,67 +502,65 @@ async fn pushes(
                 }
             }
             Some(commit) if exact_commit(commit) => {}
-            Some(_) => return Err(UPSTREAM),
+            Some(_) => return Err(UPSTREAM.into()),
             None => latest_omitted = latest_omitted.max(Some(created)),
         }
     }
 
-    if let Source::Current { moved, signed } = source {
+    if let Source::Current {
+        moved,
+        signed,
+        preserve_visits,
+    } = source
+    {
         // The timeline may have regressed since webhook normalization.
         // Retry without spending the signed push if it disappeared.
         if let Some(push) = signed
             && !exact.iter().any(|(id, _)| *id == push)
         {
-            return Err(UPSTREAM);
+            return Err(Unplaced::Unproved);
         }
-        let feed = creation::Feed::new(repo, pr, pull)?;
-        let proof = match feed.prove_current(&timeline, &targets, progress).await {
-            Err(Unplaced::Hole(hole)) => {
-                return Ok(PushRows {
-                    hole: Some(hole),
-                    ..PushRows::default()
-                });
-            }
-            proof => proof?,
-        };
-        let Some((updates, anchor)) = proof.filter(|(count, _)| {
-            *count > progress.updates || (!moved && *count == progress.updates)
+        let mut feed = creation::Feed::new(repo, pr, pull)?;
+        let proof = feed
+            .prove_current(&timeline, &targets, progress, preserve_visits)
+            .await?;
+        let Some(proof) = proof.filter(|proof| {
+            proof.updates > progress.updates || (!moved && proof.updates == progress.updates)
         }) else {
             if signed.is_some() {
                 // Incomplete or ambiguous evidence cannot resolve the gap.
                 return Ok(PushRows::default());
             }
-            return Err(UPSTREAM);
+            return Err(Unplaced::Unproved);
         };
         match latest {
-            None if updates == 0 && progress.through == 0 => {}
+            None if proof.updates == 0 && progress.through == 0 => {}
             Some((id, true)) if id > progress.through || (!moved && id == progress.through) => {}
-            _ => return Err(UPSTREAM),
+            _ => return Err(Unplaced::Unproved),
         }
         return Ok(PushRows {
             exact,
-            updates,
-            anchor: Some(anchor),
-            hole: None,
+            updates: proof.updates,
+            anchor: Some(proof.anchor),
         });
     }
     let Some((last, true)) = latest else {
-        return Err(UPSTREAM);
+        return Err(UPSTREAM.into());
     };
     if last <= progress.through || progress.has_gap() {
-        return Err(UPSTREAM);
+        return Err(UPSTREAM.into());
     }
     // An empty range carries no target. A signed hook uses a live branch
     // lookup and could refer to another push in the same second.
     if matches!(source, Source::Hook(_)) && latest_omitted >= latest_exact {
-        return Err(UPSTREAM);
+        return Err(UPSTREAM.into());
     }
     if let Some((id, after_reopen)) = first_by_opener
         && id == last
     {
         // Opening snapshots and genuine first pushes have the same timeline
         // shape. Corroborate a real ref update using the repository feed.
-        let feed = creation::Feed::new(repo, pr, pull)?;
+        let mut feed = creation::Feed::new(repo, pr, pull)?;
         feed.prove_first_push(&timeline, progress.origin(), after_reopen)
             .await?;
         exact.push((last, head.to_owned()));

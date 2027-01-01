@@ -1,8 +1,16 @@
 //! One binding is one CLI home (`HOME = <binding>`, `KIMI_CODE_HOME = <binding>/.kimi-code`).
-//! Only the selected session travels. The vendor file layout and handover levels await
-//! #2450 on the real CLI.
+//! Only the selected session travels.
+//!
+//! Kimi Code 2.8.1 keeps a session as a directory, `sessions/<workspace>/<id>/`, with its
+//! metadata in `state.json` and each agent's record in `agents/<name>/wire.jsonl`
+//! (`packages/agent-core-v2`). It finds a session by its id in any workspace, and goes on
+//! with it only in the working directory that `state.json` names ([`resume`]). Its indexes
+//! (`session_index.jsonl`, `database/`) are derived and stay behind.
+//!
+//! The levels of a handover await #2450 on the real CLI.
 
-mod transaction;
+mod bundle;
+pub(super) mod transaction;
 
 use super::{auth, kept};
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -12,7 +20,7 @@ use hgl_ai_kit::adaptor::{
     stamp::sha256_hex,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     fs,
     io::{self, BufRead, Read, Write},
@@ -38,7 +46,10 @@ pub(super) const MAX_TAG: u64 = 4096;
 pub const MAX_BUNDLE: u64 = 256 << 20;
 
 const SESSIONS: &str = ".kimi-code/sessions";
-const EXT: &str = "jsonl";
+/// The most of a session's metadata read.
+const MAX_STATE: u64 = 16 << 20;
+/// A session's metadata: without it the CLI knows no session.
+const STATE: &str = "state.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tag {
@@ -271,13 +282,7 @@ impl Lock {
 }
 
 pub(super) fn open_lock(file: &Path) -> io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(file)
+    super::renewal::lock_file(file, true)
 }
 
 impl Drop for Lock {
@@ -407,15 +412,7 @@ pub fn prepare(login: &Path, b: &Binding) -> io::Result<Held> {
     ready(claim(login, b)?.make()?)
 }
 
-/// A login name in the binding, never followed.
-enum Entry {
-    Absent,
-    Link(PathBuf),
-    /// A regular file the CLI wrote over or beside a link, as a token refresh
-    /// does (#2794, #605). Turn-written: never replaces the native login.
-    Written,
-}
-
+/// The directory `relative` of a binding, opened without following a link.
 fn open_dir_chain(dir: &Path, relative: &Path) -> io::Result<Option<OwnedFd>> {
     use rustix::{
         fs::{CWD, Mode, openat},
@@ -439,63 +436,67 @@ fn open_dir_chain(dir: &Path, relative: &Path) -> io::Result<Option<OwnedFd>> {
     Ok(fd)
 }
 
-fn binding_entry(at: Option<&OwnedFd>, expected_target: &Path, name: &str) -> io::Result<Entry> {
-    use rustix::{
-        fs::{AtFlags, FileType, readlinkat, statat},
-        io::Errno,
-    };
-    use std::os::unix::ffi::OsStrExt as _;
-    let Some(at) = at else {
-        return Ok(Entry::Absent);
-    };
-    let unexpected = || io::Error::other("unexpected login in binding");
-    let mode = match statat(at, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Err(Errno::NOENT) => return Ok(Entry::Absent),
-        Err(e) => return Err(e.into()),
-        Ok(st) => FileType::from_raw_mode(st.st_mode as _),
-    };
-    match mode {
-        FileType::RegularFile => Ok(Entry::Written),
-        FileType::Symlink => match readlinkat(at, name, Vec::new()) {
-            Ok(link) if link.as_bytes() == expected_target.as_os_str().as_bytes() => Ok(
-                Entry::Link(PathBuf::from(std::ffi::OsStr::from_bytes(link.as_bytes()))),
-            ),
-            _ => Err(unexpected()),
-        },
-        _ => Err(unexpected()),
+fn credentials(dir: &Path) -> io::Result<Option<OwnedFd>> {
+    open_dir_chain(dir, &Path::new(auth::NATIVE).join(auth::CREDENTIALS_DIR))
+}
+
+/// The binding's copy of the credential `file`. A turn can have put anything there.
+pub(super) fn read_credential(dir: &Path, file: &str) -> Option<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags, openat};
+    const MOST: u64 = 256 * 1024;
+    let at = credentials(dir).ok()??;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let opened = fs::File::from(openat(&at, file, flags, Mode::empty()).ok()?);
+    let meta = opened.metadata().ok()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() > MOST {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    opened.take(MOST).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// Write `name` in the directory `at` in one step, over whatever a turn put there.
+fn put_at(at: &OwnedFd, name: &str, bytes: &[u8]) -> io::Result<()> {
+    match write_at(at, name, bytes) {
+        Err(e) if e.kind() == io::ErrorKind::IsADirectory => {
+            let aside = format!("{name}.{}", uuid::Uuid::new_v4());
+            rustix::fs::renameat(at, name, at, aside)?;
+            write_at(at, name, bytes)
+        }
+        written => written,
     }
 }
 
-/// Link the native `.kimi-code/config.toml` and active credential file into the
-/// binding's `.kimi-code/` without following symlinks, keeping the native login
-/// untouched across turns (#605, #2794). Pass `None` to unlink stale links when
-/// signed out (#2806).
-pub fn link_login(home: &Path, dir: &Path, cred_file: Option<&str>) -> io::Result<()> {
-    use rustix::fs::{AtFlags, Dir, symlinkat, unlinkat};
-    let native = home.join(auth::NATIVE);
-    if cred_file.is_some() && !auth::safe_login(&native) {
-        return Err(io::Error::other("unsafe native login"));
+/// Give a binding, which a CLI may be using, a new copy of the credential `file`.
+pub(super) fn place_credential(dir: &Path, file: &str, bytes: &[u8]) -> io::Result<()> {
+    if read_credential(dir, file).is_some_and(|now| now == bytes) {
+        return Ok(());
     }
-    let kimi_fd = open_dir_chain(dir, Path::new(auth::NATIVE))?;
-    let creds_rel = Path::new(auth::NATIVE).join(auth::CREDENTIALS_DIR);
-    let creds_fd = open_dir_chain(dir, &creds_rel)?;
+    match credentials(dir)? {
+        Some(at) => put_at(&at, file, bytes),
+        None => Ok(()),
+    }
+}
 
-    let native_cfg = native.join(auth::CONFIG_FILE);
-    relink_one(
-        kimi_fd.as_ref(),
-        &native_cfg,
-        auth::CONFIG_FILE,
-        cred_file.is_some(),
-    )?;
-
-    if let Some(at) = creds_fd.as_ref() {
+/// Give a binding its copy of the login: the configuration, the credential's name and the
+/// credential. No other credential stays there, and with `None` no configuration either
+/// (#2806). A file that the CLI wrote in their place goes (#2794), a link is not followed.
+pub(super) fn place_login(dir: &Held, login: Option<(&[u8], &str, &[u8])>) -> io::Result<()> {
+    use rustix::{
+        fs::{AtFlags, Dir, unlinkat},
+        io::Errno,
+    };
+    let kimi = open_dir_chain(dir, Path::new(auth::NATIVE))?;
+    let credentials = credentials(dir)?;
+    if let Some(at) = &credentials {
         let mut stale = Vec::new();
         for entry in Dir::read_from(at)? {
             let entry = entry?;
             let Ok(name) = entry.file_name().to_str() else {
                 continue;
             };
-            if name.ends_with(".json") && Some(name) != cred_file {
+            if name.ends_with(".json") && login.is_none_or(|(_, file, _)| name != file) {
                 stale.push(name.to_owned());
             }
         }
@@ -503,45 +504,21 @@ pub fn link_login(home: &Path, dir: &Path, cred_file: Option<&str>) -> io::Resul
             unlinkat(at, &name, AtFlags::empty())?;
         }
     }
-
-    if let Some(name) = cred_file {
-        let native_cred = native.join(auth::CREDENTIALS_DIR).join(name);
-        if !native_cred.symlink_metadata()?.is_file() {
-            return Err(io::Error::other("unsafe login file"));
+    let missing = || io::Error::from(io::ErrorKind::NotFound);
+    match login {
+        Some((config, file, credential)) => {
+            put_at(credentials.as_ref().ok_or_else(missing)?, file, credential)?;
+            put_at(
+                kimi.as_ref().ok_or_else(missing)?,
+                auth::CONFIG_FILE,
+                config,
+            )
         }
-        match binding_entry(creds_fd.as_ref(), &native_cred, name)? {
-            Entry::Link(old) if old == native_cred => {}
-            Entry::Absent => {
-                let at = creds_fd
-                    .as_ref()
-                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-                symlinkat(&native_cred, at, name)?;
-            }
-            Entry::Link(_) | Entry::Written => {
-                let at = creds_fd.as_ref().unwrap();
-                unlinkat(at, name, AtFlags::empty())?;
-                symlinkat(&native_cred, at, name)?;
-            }
-        }
+        None => match kimi.map(|at| unlinkat(&at, auth::CONFIG_FILE, AtFlags::empty())) {
+            None | Some(Ok(()) | Err(Errno::NOENT)) => Ok(()),
+            Some(Err(e)) => Err(e.into()),
+        },
     }
-    Ok(())
-}
-
-fn relink_one(at: Option<&OwnedFd>, src: &Path, name: &str, wanted: bool) -> io::Result<()> {
-    use rustix::fs::{AtFlags, symlinkat, unlinkat};
-    if wanted && !src.symlink_metadata()?.is_file() {
-        return Err(io::Error::other("unsafe login file"));
-    }
-    match binding_entry(at, src, name)? {
-        Entry::Absent => {}
-        Entry::Link(old) if wanted && old == src => return Ok(()),
-        Entry::Link(_) | Entry::Written => unlinkat(at.unwrap(), name, AtFlags::empty())?,
-    }
-    if wanted {
-        let at = at.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        symlinkat(src, at, name)?;
-    }
-    Ok(())
 }
 
 fn open_session_file(file: &Path) -> io::Result<fs::File> {
@@ -602,23 +579,51 @@ fn encode_tag(tag: &Tag) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn session_file(dir: &Path, id: &str) -> io::Result<PathBuf> {
-    if !id_ok(id) {
+/// A workspace's directory name as the CLI writes it: `wd_<slug>_<hash>` or `wm_<uuid>`.
+fn workspace_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+
+/// The directory of a session at `place`, `<workspace>/<id>`.
+fn session_dir(dir: &Path, place: &str) -> io::Result<PathBuf> {
+    let ok = place
+        .split_once('/')
+        .is_some_and(|(workspace, id)| workspace_ok(workspace) && id_ok(id));
+    if !ok {
         return Err(io::Error::other("invalid session id"));
     }
-    Ok(local(dir, Path::new(SESSIONS))?.join(format!("{id}.{EXT}")))
+    local(&local(dir, Path::new(SESSIONS))?, Path::new(place))
+}
+
+/// The places of session `id` in the binding, in order.
+fn places(dir: &Path, id: &str) -> Vec<String> {
+    let found = local(dir, Path::new(SESSIONS)).and_then(fs::read_dir);
+    let mut places: Vec<_> = found
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| Some(format!("{}/{id}", entry.file_name().to_str()?)))
+        .filter(|place| {
+            session_dir(dir, place).is_ok_and(|p| {
+                p.join(STATE)
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && m.nlink() == 1 && m.len() > 0)
+            })
+        })
+        .collect();
+    places.sort();
+    places
 }
 
 fn selected(dir: &Path, b: &Binding, session: &str) -> Result<Tag, Refusal> {
     transaction::check(dir).map_err(|e| Refusal::io("session", e))?;
     read_tag(&dir.join(TAG), b)
-        .filter(|t| {
-            (t.id == session || t.name == session)
-                && session_file(dir, &t.id).is_ok_and(|p| {
-                    p.symlink_metadata()
-                        .is_ok_and(|m| m.is_file() && m.nlink() == 1 && m.len() > 0)
-                })
-        })
+        .filter(|t| (t.id == session || t.name == session) && !places(dir, &t.id).is_empty())
         .ok_or_else(|| Refusal::new("no-session", "not a session of this binding"))
 }
 
@@ -646,7 +651,8 @@ fn is_forgotten(login: &Path, b: &Binding, dir: Option<&Held>, session: &str) ->
     if dir.is_some_and(|dir| dir.is_saved(session)) {
         return false;
     }
-    let record = binding_path(login, login::forgotten_mark(login, b)).and_then(fs::File::open);
+    let record = binding_path(login, login::forgotten_mark(login, b))
+        .and_then(|mark| open_session_file(&mark));
     match (record, dir) {
         (Ok(record), _) => has_line(record, session).unwrap_or(false),
         (Err(e), Some(dir)) if e.kind() == io::ErrorKind::PermissionDenied => {
@@ -682,7 +688,10 @@ fn has_line(text: impl Read, wanted: &str) -> io::Result<bool> {
 }
 
 fn read_record(login: &Path, b: &Binding) -> io::Result<String> {
-    fs::read_to_string(binding_path(login, login::forgotten_mark(login, b))?)
+    io::read_to_string(open_session_file(&binding_path(
+        login,
+        login::forgotten_mark(login, b),
+    )?)?)
 }
 
 pub fn carry_forgotten(login: &Path, b: &Binding, dir: &Held) {
@@ -708,18 +717,61 @@ pub fn carry_settings(dir: &Held, root: &Path) {
     }
 }
 
-/// The held binding and the id of its `session`, to continue it.
+/// The held binding and the id of its `session`, to continue it in `cwd`. The CLI refuses
+/// one whose metadata names another directory, so that is set to `cwd` first.
 pub fn resume(
     login: &Path,
     b: &Binding,
     session: &str,
     model: &str,
+    cwd: &Path,
 ) -> Result<(Held, String), Refusal> {
     let (held, tag) = hold_session(login, b, session)?;
     if tag.model != model {
         return Err(Refusal::new("no-session", "wrong model for this binding"));
     }
+    for place in places(&held, &tag.id) {
+        session_dir(&held, &place)
+            .and_then(|dir| move_to(&dir, cwd))
+            .map_err(|e| Refusal::io("the session's directory", e))?;
+    }
     Ok((held, tag.id))
+}
+
+/// Have the metadata of the session in `dir` name `cwd` and the places of its agents.
+fn move_to(dir: &Path, cwd: &Path) -> io::Result<()> {
+    let file = dir.join(STATE);
+    let old = read(&file, MAX_STATE)?;
+    let mut state: Value = serde_json::from_slice(&old)?;
+    let Some(fields) = state.as_object_mut() else {
+        return Err(io::Error::other("the session's metadata is no object"));
+    };
+    let mut changed = false;
+    let mut set = |at: &mut Value, to: Value| {
+        changed |= *at != to;
+        *at = to;
+    };
+    // Earlier forms of the metadata have the directory under this name.
+    let key = if fields.contains_key("cwd") || !fields.contains_key("workDir") {
+        "cwd"
+    } else {
+        "workDir"
+    };
+    set(
+        fields.entry(key).or_insert(Value::Null),
+        cwd.to_string_lossy().into(),
+    );
+    if let Some(agents) = fields.get_mut("agents").and_then(Value::as_object_mut) {
+        for (name, agent) in agents {
+            if let Some(home) = agent.get_mut("homedir") {
+                set(home, dir.join("agents").join(name).to_string_lossy().into());
+            }
+        }
+    }
+    if changed {
+        write(&file, &serde_json::to_vec_pretty(&state)?)?;
+    }
+    Ok(())
 }
 
 pub struct Exported {
@@ -729,15 +781,17 @@ pub struct Exported {
     pub sha256: String,
 }
 
-/// Write the binding's session JSONL to `out`. Nothing of the session changes.
+/// Write the binding's session to `out`, its files in one ([`bundle`]). Nothing of the
+/// session changes.
 pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Exported, Refusal> {
     let (dir, tag) = hold_session(login, b, session)?;
-    let bytes = session_file(&dir, &tag.id)
-        .and_then(|p| read(&p, MAX_BUNDLE))
+    let place = places(&dir, &tag.id)
+        .into_iter()
+        .next()
+        .ok_or_else(|| Refusal::new("no-session", "not a session of this binding"))?;
+    let bytes = session_dir(&dir, &place)
+        .and_then(|from| bundle::pack(&from, &place))
         .map_err(|e| Refusal::io("reading session", e))?;
-    if bytes.is_empty() {
-        return Err(Refusal::new("no-session", "empty session"));
-    }
     publish_bundle(out, bytes.as_slice()).map_err(|e| Refusal::io("writing bundle", e))?;
     Ok(Exported {
         runtime_version: tag
@@ -758,67 +812,6 @@ pub enum Level {
     Replay,
 }
 
-/// Parse a Kimi JSONL bundle into its entries and single session id.
-fn entries(bytes: &[u8]) -> Result<(Vec<Value>, String), Refusal> {
-    let bad = |why: &str| Refusal::new("bad-bundle", why.to_string());
-    let text = std::str::from_utf8(bytes).map_err(|_| bad("the bundle is not UTF-8"))?;
-    let mut out = Vec::new();
-    let mut id: Option<String> = None;
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let v: Value =
-            serde_json::from_str(line).map_err(|_| bad("a line of the bundle is not JSON"))?;
-        if !v.is_object() {
-            return Err(bad("a line of the bundle is not a JSON object"));
-        }
-        if let Some(s) = v["session_id"].as_str() {
-            match &id {
-                None => id = Some(s.to_owned()),
-                Some(first) if first != s => return Err(bad("the bundle holds two sessions")),
-                Some(_) => {}
-            }
-        }
-        out.push(v);
-    }
-    let id = id.ok_or_else(|| bad("the bundle names no session"))?;
-    if !id_ok(&id) {
-        return Err(bad("the bundle's session id is not an id"));
-    }
-    Ok((out, id))
-}
-
-/// Build a replay JSONL holding only user and assistant text content, dropping
-/// reasoning, tool calls, tool outputs, and prior metadata.
-fn replay(lines: &[Value], id: &str) -> String {
-    let mut out = String::new();
-    let mut count = 0usize;
-    for v in lines {
-        let Some(role) = v["role"].as_str() else {
-            continue;
-        };
-        if !matches!(role, "user" | "assistant") {
-            continue;
-        }
-        let Some(content) = v["content"].as_str().filter(|c| !c.trim().is_empty()) else {
-            continue;
-        };
-        let entry = json!({ "role": role, "content": content });
-        out.push_str(&entry.to_string());
-        out.push('\n');
-        count += 1;
-    }
-    if count == 0 {
-        return String::new();
-    }
-    let hint = json!({
-        "role": "meta",
-        "type": "session.resume_hint",
-        "session_id": id,
-    });
-    out.push_str(&hint.to_string());
-    out.push('\n');
-    out
-}
-
 /// Import the bundle `bytes`, exported under `tags_model` and `version`, into
 /// the binding's directory under `login`, at `level`, for `model`.
 pub fn import(
@@ -830,25 +823,20 @@ pub fn import(
     version: &str,
     model: &str,
 ) -> Result<Tag, Refusal> {
-    let (lines, id) = entries(bytes)?;
-    let (id, data) = match level {
+    let bad = |why: String| Refusal::new("bad-bundle", why);
+    let old = bundle::unpack(bytes).map_err(bad)?;
+    let (id, new) = match level {
         Level::Full if model != tags_model => {
             return Err(Refusal::new(
                 "not-accepted",
                 "full keeps the session's model; another model is a replay",
             ));
         }
-        Level::Full => (id, bytes.to_vec()),
+        Level::Full => (old.id().to_owned(), old),
         Level::Replay => {
-            let new_id = uuid::Uuid::new_v4().to_string();
-            let text = replay(&lines, &new_id);
-            if text.is_empty() {
-                return Err(Refusal::new(
-                    "bad-bundle",
-                    "the bundle holds no text of a user or an assistant to replay",
-                ));
-            }
-            (new_id, text.into_bytes())
+            let id = format!("session_{}", uuid::Uuid::new_v4());
+            let new = old.replay(&id, Utc::now()).map_err(bad)?;
+            (id, new)
         }
     };
     let tag = Tag {
@@ -866,11 +854,28 @@ pub fn import(
     let mark = updated_record(login, b, |entry| tag.is(entry))
         .map_err(|e| Refusal::io("the forgotten mark", e))?;
     let record = mark.as_ref().map_or(&[][..], |(_, text)| text.as_bytes());
-    transaction::install(&dir, &tag.id, &data, &encoded, record, |flag| match &mark {
-        Some((path, _)) => fs::rename(flag, path),
-        None => fs::remove_file(flag),
-    })
+    let older = places(&dir, &tag.id);
+    let staged = tempfile::tempdir_in(&*dir).map_err(saving)?;
+    let session = staged.path().join("session");
+    new.write_to(&session).map_err(saving)?;
+    transaction::install(
+        &dir,
+        &new.place,
+        &session,
+        &encoded,
+        record,
+        |flag| match &mark {
+            Some((path, _)) => fs::rename(flag, path),
+            None => fs::remove_file(flag),
+        },
+    )
     .map_err(saving)?;
+    // One copy of a session in a binding.
+    for place in older.iter().filter(|place| **place != new.place) {
+        if let Err(e) = session_dir(&dir, place).and_then(|old| transaction::remove(&old)) {
+            tracing::warn!("an older copy of the session: {e}");
+        }
+    }
     Ok(tag)
 }
 
@@ -917,7 +922,7 @@ fn updated_record(
     saved: impl Fn(&str) -> bool,
 ) -> io::Result<Option<(PathBuf, String)>> {
     let mark = binding_path(login, login::forgotten_mark(login, b))?;
-    let text = match fs::read_to_string(&mark) {
+    let text = match open_session_file(&mark).and_then(io::read_to_string) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -982,72 +987,82 @@ fn open_up_at(at: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<()> {
     }
 }
 
-fn open_sessions(dir: &Held) -> io::Result<Option<OwnedFd>> {
+/// The CLI's directory of a held binding, whose permissions a turn can have taken.
+fn open_native(dir: &Held) -> io::Result<Option<OwnedFd>> {
     use rustix::{
         fs::{Mode, fchmod, openat},
         io::Errno,
     };
-    let mut at = dir.lock.0.as_fd().try_clone_to_owned()?;
-    for name in Path::new(SESSIONS) {
-        let open = || openat(&at, name, DIR, Mode::empty());
-        let opened = match open() {
-            Err(Errno::ACCESS) => {
-                if let Err(e) = open_up_at(&at, name) {
-                    tracing::warn!("the permissions of the sessions: {e}");
-                }
-                open()
-            }
-            opened => opened,
-        };
-        let next = match opened {
-            Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => return Ok(None),
-            opened => opened?,
-        };
-        fchmod(&next, Mode::RWXU)?;
-        at = next;
+    let at = &dir.lock.0;
+    let open = || openat(at, auth::NATIVE, DIR, Mode::empty());
+    let opened = match open() {
+        Err(Errno::ACCESS) => {
+            open_up_at(&at.as_fd().try_clone_to_owned()?, auth::NATIVE.as_ref())?;
+            open()
+        }
+        opened => opened,
+    };
+    match opened {
+        Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => Ok(None),
+        opened => {
+            let opened = opened?;
+            fchmod(&opened, Mode::RWXU)?;
+            Ok(Some(opened))
+        }
     }
-    Ok(Some(at))
 }
 
+/// Move the CLI's sessions out of the binding, all in one step, so that a stopped command
+/// leaves none of them in two places.
 fn keep(login: &Path, dir: &Held, now: DateTime<Utc>) -> io::Result<()> {
-    use rustix::fs::{AtFlags, Dir, FileType, renameat, statat};
-    let Some(from) = open_sessions(dir)? else {
+    use rustix::{
+        fs::{CWD, renameat},
+        io::Errno,
+    };
+    const KEPT: &str = "sessions";
+    let Some(from) = open_native(dir)? else {
         return Ok(());
     };
-    let mut files = Vec::new();
-    for entry in Dir::read_from(&from)? {
-        let entry = entry?;
-        let Ok(name) = entry.file_name().to_str() else {
-            continue;
-        };
-        let form = name.split_once('.');
-        if !form.is_some_and(|(id, ext)| id_ok(id) && ext == EXT) {
-            continue;
-        }
-        let stat = statat(&from, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        if FileType::from_raw_mode(stat.st_mode as _) == FileType::RegularFile && stat.st_nlink == 1
-        {
-            files.push(name.to_owned());
-        }
-    }
-    if files.is_empty() {
-        return Ok(());
-    }
     let name = dir.file_name().unwrap().to_string_lossy();
     let _lock = lock_ended(login)?;
     let to = new_ended(login, &name, now)?;
-    for name in files {
-        let kept = to.join(&name);
-        renameat(&from, &name, rustix::fs::CWD, &kept)?;
-        let meta = kept.symlink_metadata()?;
-        if meta.is_file() && meta.nlink() == 1 {
-            fs::set_permissions(&kept, fs::Permissions::from_mode(0o600))?;
-        } else {
-            transaction::remove(&kept)?;
+    let kept = to.join(KEPT);
+    // A directory without its owner's permissions cannot be moved.
+    let _ = open_up_at(&from, KEPT.as_ref());
+    match renameat(&from, KEPT, CWD, &kept) {
+        Ok(()) => {
+            // No turn can write there. A link could lead a reader to what it must not see.
+            if !kept.symlink_metadata()?.is_dir() || !only_files(&kept)? {
+                transaction::remove(&kept)?;
+            }
+        }
+        Err(Errno::NOENT) => {}
+        Err(e) => {
+            let _ = fs::remove_dir(&to);
+            return Err(e.into());
         }
     }
     let _ = fs::remove_dir(&to);
     Ok(())
+}
+
+/// Remove what is neither a directory nor a file with this one name. Whether any is left.
+fn only_files(dir: &Path) -> io::Result<bool> {
+    let mut any = false;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let meta = path.symlink_metadata()?;
+        if meta.is_dir() {
+            any |= only_files(&path)?;
+        } else if meta.is_file() && meta.nlink() == 1 {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            any = true;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(any)
 }
 
 pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> io::Result<()> {
@@ -1124,11 +1139,20 @@ pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> io::Result<bool>
         private_dir(parent)?;
     }
     if let Some(tag) = &tag {
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&mark)?;
-        writeln!(f, "{}\n{}", tag.name, tag.id)?;
+        // Only what is missing, or each retry after a failed cleanup adds it (#7901).
+        let mut text = match open_session_file(&mark).and_then(io::read_to_string) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            text => text?,
+        };
+        let had = text.len();
+        for entry in [&tag.name, &tag.id] {
+            if !text.lines().any(|line| line == entry) {
+                text.push_str(&format!("{entry}\n"));
+            }
+        }
+        if text.len() != had {
+            write(&mark, text.as_bytes())?;
+        }
     }
     keep(login, &dir, now)?;
     transaction::remove(&dir)?;
@@ -1138,8 +1162,9 @@ pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> io::Result<bool>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
-    fn at(s: i64) -> DateTime<Utc> {
+    fn at_(s: i64) -> DateTime<Utc> {
         let day = DateTime::parse_from_rfc3339("2026-12-23T00:00:00Z").unwrap();
         day.with_timezone(&Utc) + chrono::Duration::seconds(s)
     }
@@ -1152,18 +1177,43 @@ mod tests {
         .unwrap()
     }
 
+    /// A session as the CLI keeps it, in the binding `dir`.
+    fn session(dir: &Path, id: &str) -> PathBuf {
+        let at = dir.join(SESSIONS).join("wd_src_0123456789ab").join(id);
+        private_dir(&at.join("agents/main")).unwrap();
+        private_dir(&at.join("logs")).unwrap();
+        fs::write(at.join("logs/kimi-code.log"), "diagnostics").unwrap();
+        fs::write(at.join("image.bin"), [0xff, 0x00, 0x10]).unwrap();
+        let state = json!({"id": id, "version": 2, "cwd": "/old/src", "title": "a task",
+                           "agents": {"main": {"homedir": "/old/home", "type": "main"}}});
+        fs::write(at.join(STATE), state.to_string()).unwrap();
+        let text = |text: &str| json!([{"type": "text", "text": text}]);
+        let part = |part: Value| {
+            json!({"type": "context.append_loop_event", "agentId": "main",
+                   "event": {"type": "content.part", "part": part}})
+        };
+        let wire = [
+            json!({"type": "metadata", "protocol_version": "1.5", "created_at": 1}),
+            json!({"type": "context.append_message", "message":
+                   {"role": "user", "content": text("a reminder"), "toolCalls": [],
+                    "origin": {"kind": "injection"}}}),
+            json!({"type": "context.append_message", "message":
+                   {"role": "user", "content": text("fix it"), "toolCalls": [],
+                    "origin": {"kind": "user"}}}),
+            part(json!({"type": "think", "think": "private"})),
+            json!({"type": "context.append_loop_event", "agentId": "main",
+                   "event": {"type": "tool.result", "output": "tool output"}}),
+            part(json!({"type": "text", "text": "done"})),
+        ];
+        let wire: String = wire.iter().map(|line| format!("{line}\n")).collect();
+        fs::write(at.join("agents/main/wire.jsonl"), wire).unwrap();
+        at
+    }
+
     fn sample_bundle(id: &str) -> Vec<u8> {
-        format!(
-            concat!(
-                "{{\"role\":\"user\",\"content\":\"fix it\"}}\n",
-                "{{\"role\":\"assistant\",\"reasoning_content\":\"private\",\"tool_calls\":[{{\"type\":\"function\",\"function\":{{\"name\":\"Bash\",\"arguments\":\"{{}}\"}}}}]}}\n",
-                "{{\"role\":\"tool\",\"content\":\"tool output\"}}\n",
-                "{{\"role\":\"assistant\",\"content\":\"done\"}}\n",
-                "{{\"role\":\"meta\",\"type\":\"session.resume_hint\",\"session_id\":\"{id}\"}}\n"
-            ),
-            id = id
-        )
-        .into_bytes()
+        let root = tempfile::tempdir().unwrap();
+        let at = session(root.path(), id);
+        bundle::pack(&at, &format!("wd_src_0123456789ab/{id}")).unwrap()
     }
 
     #[test]
@@ -1181,11 +1231,7 @@ mod tests {
             model: "kimi-code/k3.1-pro".into(),
             runtime_version: Some("2.8.1".into()),
         };
-        fs::write(
-            session_file(&dir, &tag.id).unwrap(),
-            sample_bundle("sess_1"),
-        )
-        .unwrap();
+        let source = session(&dir, "sess_1");
         save(login, &b1, &dir, &tag).unwrap();
         drop(dir);
 
@@ -1193,6 +1239,7 @@ mod tests {
         let exp = export(login, &b1, &tag.name, &bundle).unwrap();
         assert_eq!(exp.runtime_version, "2.8.1");
         let bytes = fs::read(&bundle).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("diagnostics"));
         assert_eq!(exp.sha256, sha256_hex(&bytes));
 
         // Full import refuses a different model, accepts the same model.
@@ -1222,10 +1269,33 @@ mod tests {
         .unwrap();
         assert_eq!(full.id, "sess_1");
         assert_eq!(
-            resume(login, &b2, &full.name, "kimi-code/k3.1-pro")
-                .unwrap()
-                .1,
+            resume(
+                login,
+                &b2,
+                &full.name,
+                "kimi-code/k3.1-pro",
+                Path::new("/new/src")
+            )
+            .unwrap()
+            .1,
             "sess_1"
+        );
+
+        let dir2 = directory(login, &b2).unwrap();
+        let moved = session_dir(&dir2, &places(&dir2, "sess_1")[0]).unwrap();
+        for file in ["agents/main/wire.jsonl", "image.bin"] {
+            assert_eq!(
+                fs::read(moved.join(file)).unwrap(),
+                fs::read(source.join(file)).unwrap()
+            );
+        }
+        // The CLI goes on with a session only where its metadata says that it is.
+        let state: Value = serde_json::from_slice(&fs::read(moved.join(STATE)).unwrap()).unwrap();
+        assert_eq!(state["cwd"], "/new/src");
+        assert_eq!(state["title"], "a task");
+        assert_eq!(
+            state["agents"]["main"]["homedir"],
+            moved.join("agents/main").to_str().unwrap()
         );
 
         // Item 12 of #2416: replay to another model on the same account.
@@ -1241,24 +1311,38 @@ mod tests {
         .unwrap();
         assert_ne!(rep.id, "sess_1");
         assert_eq!(rep.model, "kimi-code/k3");
-        let replayed =
-            fs::read_to_string(session_file(&directory(login, &b3).unwrap(), &rep.id).unwrap())
-                .unwrap();
+        let dir3 = directory(login, &b3).unwrap();
+        let replayed = fs::read_to_string(
+            session_dir(&dir3, &places(&dir3, &rep.id)[0])
+                .unwrap()
+                .join("agents/main/wire.jsonl"),
+        )
+        .unwrap();
         assert!(replayed.contains("\"fix it\"") && replayed.contains("\"done\""));
-        assert!(!replayed.contains("private") && !replayed.contains("tool output"));
+        for left_out in ["private", "tool output", "a reminder"] {
+            assert!(!replayed.contains(left_out), "{left_out}");
+        }
         assert_eq!(
-            resume(login, &b3, &rep.name, "kimi-code/k3").unwrap().1,
+            resume(login, &b3, &rep.name, "kimi-code/k3", Path::new("/new/src"))
+                .unwrap()
+                .1,
             rep.id
         );
 
         // Forget keeps the transcript under .ended and blocks resume/export.
-        assert!(forget(login, &b1, at(0)).unwrap());
-        assert!(!forget(login, &b1, at(1)).unwrap());
+        assert!(forget(login, &b1, at_(0)).unwrap());
+        assert!(!forget(login, &b1, at_(1)).unwrap());
         assert_eq!(
-            resume(login, &b1, "sess_1", "kimi-code/k3.1-pro")
-                .err()
-                .unwrap()
-                .code,
+            resume(
+                login,
+                &b1,
+                "sess_1",
+                "kimi-code/k3.1-pro",
+                Path::new("/new/src")
+            )
+            .err()
+            .unwrap()
+            .code,
             Some("forgotten")
         );
         assert_eq!(
@@ -1268,53 +1352,177 @@ mod tests {
                 .code,
             Some("forgotten")
         );
+        let ended: Vec<_> = ended_dir(login).unwrap().read_dir().unwrap().collect();
+        assert_eq!(ended.len(), 1);
+        let kept = ended[0].as_ref().unwrap().path();
+        let place = "sessions/wd_src_0123456789ab/sess_1/agents/main/wire.jsonl";
+        assert!(kept.join(place).is_file());
+        expire(login, Duration::from_secs(10), at_(5)).unwrap();
         assert!(ended_dir(login).unwrap().read_dir().unwrap().count() == 1);
-        expire(login, Duration::from_secs(10), at(5)).unwrap();
-        assert!(ended_dir(login).unwrap().read_dir().unwrap().count() == 1);
-        expire(login, Duration::from_secs(10), at(10)).unwrap();
+        expire(login, Duration::from_secs(10), at_(10)).unwrap();
         assert!(ended_dir(login).unwrap().read_dir().unwrap().count() == 0);
     }
 
-    /// #605 / #2794: native login survives a turn overwriting the binding's credential file.
+    /// A binding's copy of the login takes the place of whatever a turn left there, also of
+    /// a link out of the binding (#2794), and goes when the login is signed out (#2806).
     #[test]
-    fn link_login_replaces_turn_written_file_without_touching_native_login() {
+    fn a_login_is_placed_over_what_a_turn_wrote() {
         let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("home");
-        let native = home.join(auth::NATIVE);
-        let creds = native.join(auth::CREDENTIALS_DIR);
-        private_dir(&creds).unwrap();
-        let cfg = native.join(auth::CONFIG_FILE);
-        fs::write(
-            &cfg,
-            "[providers.\"managed:kimi-code\".oauth]\nstorage = \"file\"\nkey = \"oauth/kimi-code\"\n",
-        )
-        .unwrap();
-        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
-        let cred = creds.join("kimi-code.json");
-        fs::write(&cred, r#"{"access_token":"native-token"}"#).unwrap();
-        fs::set_permissions(&cred, fs::Permissions::from_mode(0o600)).unwrap();
-
+        let outside = root.path().join("outside");
+        fs::write(&outside, "another's").unwrap();
         let login = root.path().join("login");
-        let b = worker(1);
-        let dir = prepare(&login, &b).unwrap();
-        link_login(&home, &dir, Some("kimi-code.json")).unwrap();
-        let link = dir.join(".kimi-code/credentials/kimi-code.json");
-        assert!(link.symlink_metadata().unwrap().is_symlink());
+        let dir = prepare(&login, &worker(1)).unwrap();
+        let credential = dir.join(".kimi-code/credentials/kimi-code.json");
+        let config = dir.join(".kimi-code/config.toml");
+        std::os::unix::fs::symlink(&outside, &credential).unwrap();
+        private_dir(&config).unwrap();
+        fs::write(dir.join(".kimi-code/credentials/old.json"), "{}").unwrap();
 
-        // Simulate a CLI refresh writing a regular file in the binding.
-        fs::remove_file(&link).unwrap();
-        fs::write(&link, r#"{"access_token":"turn-copy"}"#).unwrap();
-        link_login(&home, &dir, Some("kimi-code.json")).unwrap();
-        assert!(link.symlink_metadata().unwrap().is_symlink());
+        place_login(&dir, Some((b"config", "kimi-code.json", b"copy"))).unwrap();
+        assert!(credential.symlink_metadata().unwrap().is_file());
+        assert_eq!(fs::read(&credential).unwrap(), b"copy");
         assert_eq!(
-            fs::read_to_string(&cred).unwrap(),
-            r#"{"access_token":"native-token"}"#
+            read_credential(&dir, "kimi-code.json").unwrap(),
+            b"copy".to_vec()
         );
+        assert_eq!(fs::read(&config).unwrap(), b"config");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "another's");
+        assert!(!dir.join(".kimi-code/credentials/old.json").exists());
 
-        // Signed out unlinks both config and credential in the binding.
-        link_login(&home, &dir, None).unwrap();
-        assert!(!link.exists());
-        assert!(!dir.join(".kimi-code/config.toml").exists());
+        place_login(&dir, None).unwrap();
+        assert!(!credential.exists() && !config.exists());
+    }
+
+    /// A turn can link its session to another's files: neither a bundle nor the kept
+    /// transcript holds them.
+    #[test]
+    fn links_in_a_session_are_neither_exported_nor_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let secret = login.join("secret");
+        fs::write(&secret, "not for a reader").unwrap();
+        let b = worker(1);
+        let dir = prepare(login, &b).unwrap();
+        let at = session(&dir, "sess_1");
+        std::os::unix::fs::symlink(&secret, at.join("link")).unwrap();
+        fs::hard_link(&secret, at.join("second-name")).unwrap();
+        let bundle = bundle::pack(&at, "wd_src_0123456789ab/sess_1").unwrap();
+        assert!(!String::from_utf8_lossy(&bundle).contains("not for a reader"));
+        drop(dir);
+        assert!(forget(login, &b, at_(0)).unwrap());
+        let kept = ended_dir(login)
+            .unwrap()
+            .read_dir()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join("sessions/wd_src_0123456789ab/sess_1");
+        assert!(kept.join(STATE).is_file());
+        for name in ["link", "second-name"] {
+            assert!(kept.join(name).symlink_metadata().is_err(), "{name}");
+        }
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "not for a reader");
+    }
+
+    #[test]
+    fn a_bundle_with_a_path_out_of_the_session_is_refused() {
+        let good = String::from_utf8(sample_bundle("sess_1")).unwrap();
+        assert!(bundle::unpack(good.as_bytes()).is_ok());
+        for path in ["../x", "/x", "a/../../x", "", "state.json", "state.json/x"] {
+            let bad = format!("{good}{}\n", json!({"path": path, "text": "x"}));
+            assert!(bundle::unpack(bad.as_bytes()).is_err(), "{path}");
+        }
+        for (from, to) in [
+            ("\"sess_1\"", "\"../sess\""),
+            ("wd_src_0123456789ab", "../.."),
+            ("state.json", "other.json"),
+            ("wire.jsonl", "other.jsonl"),
+            ("\"kimi_session\":1", "\"kimi_session\":2"),
+        ] {
+            let bad = good.replacen(from, to, 1);
+            assert_ne!(bad, good, "{from}");
+            assert!(bundle::unpack(bad.as_bytes()).is_err(), "{from}");
+        }
+    }
+
+    /// A refused import leaves the session that was there.
+    #[test]
+    fn a_failed_import_restores_the_session_before_it() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = worker(1);
+        let model = "kimi-code/k3";
+        let import = |id| {
+            let bytes = sample_bundle(id);
+            import(login, &b, &bytes, Level::Full, model, "2.8.1", model)
+        };
+        import("sess_1").unwrap();
+        let dir = prepare(login, &b).unwrap();
+        let staged = dir.join("staged");
+        private_dir(&staged).unwrap();
+        fs::write(staged.join(STATE), "new").unwrap();
+        let place = places(&dir, "sess_1").remove(0);
+        let failed = transaction::install(&dir, &place, &staged, b"{}", b"", |_| {
+            Err(io::Error::other("no space"))
+        });
+        assert!(failed.is_err());
+        transaction::check(&dir).unwrap();
+        let state = fs::read_to_string(session_dir(&dir, &place).unwrap().join(STATE)).unwrap();
+        assert!(state.contains("a task"), "{state}");
+        drop(dir);
+        import("sess_1").unwrap();
+        assert!(resume(login, &b, "sess_1", model, Path::new("/new/src")).is_ok());
+    }
+
+    /// #7901: a forget that cannot finish notes its session once, however often it is tried.
+    #[test]
+    fn a_retried_forget_does_not_grow_its_record() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = worker(1);
+        let dir = prepare(login, &b).unwrap();
+        session(&dir, "sess_1");
+        let tag = Tag {
+            name: b.session_name("kimi-code/k3"),
+            id: "sess_1".into(),
+            model: "kimi-code/k3".into(),
+            runtime_version: None,
+        };
+        save(login, &b, &dir, &tag).unwrap();
+        drop(dir);
+        // A file where the directory of the ended tasks would be.
+        fs::write(login.join("sessions/.ended"), "").unwrap();
+        for _ in 0..3 {
+            assert!(forget(login, &b, at_(0)).is_err());
+        }
+        let record = fs::read_to_string(login::forgotten_mark(login, &b)).unwrap();
+        assert_eq!(record, format!("{}\nsess_1\n", tag.name));
+        fs::remove_file(login.join("sessions/.ended")).unwrap();
+        assert!(forget(login, &b, at_(0)).unwrap());
+    }
+
+    /// #7900: what is no regular file in a lock's or the record's place is refused at once.
+    #[test]
+    fn a_fifo_in_the_place_of_a_lock_blocks_nobody() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = worker(1);
+        let fifo = |path: &Path| {
+            private_dir(path.parent().unwrap()).unwrap();
+            let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: the name is a valid C string.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        };
+        let lock = login.join("sessions/.locks").join(b.key());
+        fifo(&lock);
+        assert!(claim(login, &b).is_err());
+        fs::remove_file(&lock).unwrap();
+        drop(prepare(login, &b).unwrap());
+        fifo(&login::forgotten_mark(login, &b));
+        assert!(!is_forgotten(login, &b, None, "sess_1"));
+        assert!(updated_record(login, &b, |_| true).is_err());
     }
 
     /// #2735: oversized tag is refused before mutating the binding.

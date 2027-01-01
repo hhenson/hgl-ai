@@ -48,7 +48,15 @@ impl History {
         self.n += 1;
         let version = format!("{:040x}", self.n);
         let id = |k: u64| format!("20261217-{:06}-{:06x}", self.n, k);
-        self.landed["body"]["merge"]["resulting_main"] = json!(version);
+        let merge = &mut self.landed["body"]["merge"];
+        // The one before it, in this history.
+        merge["previous_main"] = match self.n {
+            1 => json!(MAIN),
+            _ => merge["resulting_main"].take(),
+        };
+        for key in ["merge_commit", "resulting_main"] {
+            merge[key] = json!(version);
+        }
         self.landed["body"]["units"] = json!([{"unit":unit,"platforms":["linux-x86_64"]}]);
         Self::feed(p, &self.landed);
         for m in [&mut self.built, &mut self.missing] {
@@ -131,6 +139,7 @@ async fn checks(f: &Fleet) -> Vec<hgl_ai_kit::Check> {
         hub: String::new(),
         credential: PathBuf::new(),
         agent: None,
+        held: false,
         signer: None,
         installer: std::env::current_exe().ok(),
         file: None,
@@ -158,10 +167,13 @@ pub(super) async fn land_next(f: &Fleet, unit: &str, build: &str, run: &str) {
     .unwrap();
     let mut landed = example("lander/evt.lander.landed.v1.examples/ok/by-rules");
     landed["body"]["merge"]["resulting_main"] = json!(NEXT);
+    landed["body"]["merge"]["merge_commit"] = json!(NEXT);
+    landed["body"]["merge"]["previous_main"] = json!(MAIN);
     landed["body"]["units"] = json!([{"unit":unit,"platforms":["linux-x86_64"]}]);
     f.hub("lander")
         .publish(
             Draft::new("evt.lander.landed", landed["body"].clone())
+                .id(LANDED_NEXT)
                 .about(serde_json::from_value(landed["env"]["about"].clone()).unwrap()),
         )
         .await
@@ -234,10 +246,10 @@ async fn the_kept_prior_version_and_a_packed_input_outlive_their_successors() {
     history.run(&f, "tester", 400).await;
     let p = f.tick().await;
     assert!(p.flight.is_none(), "{:?}", p.flight);
-    // Those in use, and the two that landed last.
+    // Those in use, the two that landed last, and what the installed release can pack.
     let landed = &p.landed["tester"];
-    assert!(landed.contains_key(MAIN) && landed.contains_key(NEXT));
-    assert!(landed.len() == 4, "{landed:?}");
+    assert!([OLD, MAIN, NEXT].iter().all(|v| landed.contains_key(*v)));
+    assert!(landed.len() == 5, "{landed:?}");
 
     // The package still packs tester@MAIN, with that build's own tests.
     f.pin(&["deploy"]).await;
@@ -613,6 +625,7 @@ pub(super) async fn start(f: &Fleet, key: &Credential) -> hgl_ai_kit::Running {
         hub: String::new(),
         credential: PathBuf::new(),
         agent: None,
+        held: false,
         signer: None,
         installer: None,
         file: f.opts.file.clone(),
@@ -933,6 +946,7 @@ async fn a_running_agent_takes_new_limits_and_keeps_the_last_good_ones() {
     f.opts.agent = Some(hgl_ai_deploy::local::Config {
         platform: "linux-x86_64".into(),
         units: Default::default(),
+        observed: Default::default(),
         reboot: PathBuf::from("disabled"),
         lock: f.dir.path().join("agent.lock"),
     });

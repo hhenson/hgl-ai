@@ -4,8 +4,10 @@
 //! `evt.bridge.seat.v1` and states `evt.usage.cost.v1` ([`crate::task`]). Keeps
 //! `doc.usage.seat.control.<name>` from those runs and `evt.bridge.turn`, v2 and v3
 //! ([`crate::seat`]), publishes `evt.usage.spent.v1` on allowance-spent turns
-//! ([`crate::spent`]), and folds `doc.usage.cost.<repo>.<pr>` per pull request from
-//! turns, runs, receipts, escaped defects, landings, and forge PR events ([`crate::cost`]).
+//! ([`crate::spent`]), folds `doc.usage.cost.<repo>.<pr>` per pull request from turns,
+//! runs, receipts, escaped defects, landings, and forge PR events ([`crate::cost`]), and
+//! folds `doc.usage.model.<account>.<model>` and `doc.usage.host.<host>` from EVT
+//! ([`crate::rollup`]).
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -25,7 +27,8 @@ use crate::fold::{
     AccountReading, FoldOutcome, advance_override_place, apply_rewrite, fold_reading,
     parse_override_item,
 };
-use crate::record::{UsageBucket, rewrite_doc_name, usage_doc_name};
+use crate::record::{UsageBucket, UsageRecord, rewrite_doc_name, usage_doc_name};
+use crate::rollup;
 use crate::schema;
 use crate::seat;
 use crate::spent;
@@ -53,9 +56,12 @@ enum RewriteJournal {
     },
 }
 
-/// Single-writer usage service over `hgl_ai_kit::Hub`.
+/// The usage service over `hgl_ai_kit::Hub`. One instance does one thing at a time; what
+/// another one writes meanwhile is met by revision (hgl-ai#7296).
 pub struct UsageService {
     write_lock: Mutex<()>,
+    publisher: Option<spent::Publisher>,
+    done: Mutex<rollup::DoneCache>,
     /// How many days `doc.usage.seat` shows.
     seat_days: NonZeroUsize,
 }
@@ -75,13 +81,30 @@ pub async fn start(hub: Arc<dyn Hub>) -> hub::Result<Running> {
 /// subsequent reading or rewrite can erase their recovery evidence, and counting the runs
 /// and turns from before usage first read them.
 pub async fn start_with(hub: Arc<dyn Hub>, seat_days: NonZeroUsize) -> hub::Result<Running> {
-    let svc = UsageService::with_seat_days(seat_days);
+    start_cached(
+        hub,
+        seat_days,
+        rollup::MAX_PUBLIC_BYTES,
+        spent::default_retry(),
+    )
+    .await
+}
+
+pub(crate) async fn start_cached(
+    hub: Arc<dyn Hub>,
+    seat_days: NonZeroUsize,
+    cache_bytes: usize,
+    spent_retry_s: std::num::NonZeroU32,
+) -> hub::Result<Running> {
+    let mut svc = UsageService::with_cache(seat_days, cache_bytes);
     let ready = async {
         svc.settle_all_pending(hub.as_ref()).await?;
         cost::settle_pending(hub.as_ref()).await?;
+        spent::migrate(hub.as_ref()).await?;
         task::count_history(hub.as_ref()).await?;
         seat::count_history(hub.as_ref(), seat_days).await?;
-        cost::count_history(hub.as_ref()).await
+        cost::count_history(hub.as_ref()).await?;
+        rollup::count_history(hub.as_ref()).await
     };
     if let Err(err) = ready.await {
         return Err(match err.downcast::<HubError>() {
@@ -89,6 +112,7 @@ pub async fn start_with(hub: Arc<dyn Hub>, seat_days: NonZeroUsize) -> hub::Resu
             Err(other) => HubError::Invalid(other.to_string()),
         });
     }
+    svc.publisher = Some(spent::Publisher::start(hub.clone(), spent_retry_s));
     Service::new("usage", env!("CARGO_PKG_VERSION"), hub)
         .consume(&[
             "evt.bridge.account",
@@ -100,6 +124,7 @@ pub async fn start_with(hub: Arc<dyn Hub>, seat_days: NonZeroUsize) -> hub::Resu
             cost::ESCAPED,
             cost::LANDED,
             cost::PR,
+            rollup::ISSUE,
         ])
         .ways(&[REWRITE_WAY])
         .start(svc)
@@ -113,53 +138,92 @@ fn is_retryable(err: &HubError) -> bool {
     )
 }
 
-async fn read_journal_opt(
-    hub: &dyn Hub,
-    key: &str,
-    retry_hub: bool,
-) -> Result<Option<(Revision, RewriteJournal)>> {
-    loop {
-        match hub.doc_get(key).await {
-            Ok(Some(doc)) => {
-                let journal =
-                    serde_json::from_value(doc.value).with_context(|| format!("reading {key}"))?;
-                return Ok(Some((doc.revision, journal)));
-            }
-            Ok(None) => return Ok(None),
-            Err(e) if retry_hub && is_retryable(&e) => {
-                tokio::task::yield_now().await;
-            }
+async fn read_journal_opt(hub: &dyn Hub, key: &str) -> Result<Option<(Revision, RewriteJournal)>> {
+    let Some(doc) = hub
+        .doc_get(key)
+        .await
+        .with_context(|| format!("reading {key}"))?
+    else {
+        return Ok(None);
+    };
+    let journal = serde_json::from_value(doc.value).with_context(|| format!("reading {key}"))?;
+    Ok(Some((doc.revision, journal)))
+}
+
+const PENDING: &str = "doc.usage.rewrite-pending.";
+
+fn pending_prefix(target: &str) -> String {
+    format!("{PENDING}{target}.")
+}
+
+async fn clear_pending(hub: &dyn Hub, name: &str) -> Result<()> {
+    if let Some(doc) = hub.doc_get(name).await? {
+        match hub.doc_delete(name, doc.revision).await {
+            Ok(()) | Err(HubError::Conflict { .. }) => {}
             Err(e) => return Err(e.into()),
         }
     }
+    Ok(())
 }
 
-async fn read_journal(
-    hub: &dyn Hub,
-    key: &str,
-    retry_hub: bool,
-) -> Result<(Revision, RewriteJournal)> {
-    read_journal_opt(hub, key, retry_hub)
-        .await?
-        .with_context(|| format!("journal {key} disappeared"))
+/// The hold proves the account write even if its writer lost the acknowledgement
+/// or predates the pending index. Record that proof before replacing any window.
+/// A caller that saw pending work must reload before using its snapshot.
+async fn settle_observed(hub: &dyn Hub, record: &UsageRecord, revision: Revision) -> Result<bool> {
+    for id in store::held_requests(record) {
+        let key = rewrite_doc_name(id);
+        let Some((
+            rev,
+            RewriteJournal::Pending {
+                target,
+                request_id,
+                before,
+                after,
+                ..
+            },
+        )) = read_journal_opt(hub, &key).await?
+        else {
+            continue;
+        };
+        anyhow::ensure!(
+            target == record.doc_name() && request_id == *id,
+            "mismatched rewrite journal {key}"
+        );
+        let done = RewriteJournal::Done {
+            changed: Changed {
+                before: Some(before),
+                after: Some(after),
+                revision: Some(revision.0),
+                ..Changed::default()
+            },
+        };
+        match hub.doc_update(&key, serde_json::to_value(done)?, rev).await {
+            Ok(_) => clear_pending(hub, &format!("{}{id}", pending_prefix(&target))).await?,
+            Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 impl UsageService {
     pub fn with_seat_days(seat_days: NonZeroUsize) -> Self {
+        Self::with_cache(seat_days, rollup::MAX_PUBLIC_BYTES)
+    }
+
+    fn with_cache(seat_days: NonZeroUsize, cache_bytes: usize) -> Self {
         Self {
             write_lock: Mutex::default(),
+            publisher: None,
+            done: Mutex::new(rollup::DoneCache::new(cache_bytes)),
             seat_days,
         }
     }
 
     async fn settle_all_pending(&self, hub: &dyn Hub) -> Result<()> {
         let _guard = self.write_lock.lock().await;
-        self.settle_pending(hub, None).await
-    }
-
-    /// Settle pending rewrite journals (all, or those for `target`). Caller holds `write_lock`.
-    /// Unreadable journals are logged and passed over so one bad entry cannot stall other accounts.
-    async fn settle_pending(&self, hub: &dyn Hub, target_filter: Option<&str>) -> Result<()> {
+        // Include old journals and a stop between creating Pending and indexing it.
         for key in hub.doc_keys(store::REWRITE_PREFIX).await? {
             let Some(doc) = hub.doc_get(&key).await? else {
                 continue;
@@ -168,11 +232,28 @@ impl UsageService {
                 tracing::warn!(key, "skipping an unreadable rewrite journal");
                 continue;
             };
-            if let RewriteJournal::Pending { ref target, .. } = journal
-                && target_filter.is_none_or(|wanted| wanted == target)
-            {
-                self.finish_journal(hub, &key, doc.revision, journal, false)
+            if matches!(journal, RewriteJournal::Pending { .. }) {
+                self.finish_journal(hub, &key, doc.revision, journal)
                     .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn settle_pending(&self, hub: &dyn Hub, target: &str) -> Result<()> {
+        let prefix = pending_prefix(target);
+        for name in hub.doc_keys(&prefix).await? {
+            let Some(id) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let key = rewrite_doc_name(id);
+            let (rev, journal) = read_journal_opt(hub, &key)
+                .await?
+                .with_context(|| format!("journal {key} disappeared"))?;
+            if matches!(journal, RewriteJournal::Pending { .. }) {
+                self.finish_journal(hub, &key, rev, journal).await?;
+            } else {
+                clear_pending(hub, &name).await?;
             }
         }
         Ok(())
@@ -198,9 +279,20 @@ impl UsageService {
         place: u64,
     ) -> Result<Handled> {
         let name = usage_doc_name(reading.runtime, &reading.account);
-        self.settle_pending(hub, Some(&name)).await?;
+        self.settle_pending(hub, &name).await?;
         let (outcome, written_record) = loop {
             let current = store::load_record(hub, &name).await?;
+            // Another instance can have made a rewrite since and stopped before its journal
+            // says so. This reading may end its hold, the only other sign that it was made
+            // (hgl-ai#7296).
+            if let Some((record, revision)) = &current
+                && record.operator.is_some()
+            {
+                self.settle_pending(hub, &name).await?;
+                if settle_observed(hub, record, *revision).await? {
+                    continue;
+                }
+            }
             let forgotten = store::read_forgotten_for(hub, &reading.account).await?;
             let is_prev_forgotten = current
                 .as_ref()
@@ -250,7 +342,7 @@ impl UsageService {
         };
         // Held to the event's end, so that no older figure is stated after a newer one.
         let _guard = self.write_lock.lock().await;
-        match task::count(hub, &task, &change).await {
+        match task::count(hub, &task, &change, &msg.env.id).await {
             Ok(Ok(())) => Handled::Done,
             Ok(Err(why)) => Handled::Refused(why),
             Err(e) => Handled::Stuck(format!("{e:#}")),
@@ -272,14 +364,22 @@ impl UsageService {
         }
     }
 
-    async fn handle_cost(&self, hub: &dyn Hub, msg: &Message) -> Handled {
-        let change = match cost::read(msg) {
-            Ok(Some(change)) => change,
+    async fn handle_projection<T, F>(
+        &self,
+        msg: &Message,
+        read: impl Fn(&Message) -> Result<Option<T>, String>,
+        count: impl FnOnce(T) -> F,
+    ) -> Handled
+    where
+        F: Future<Output = Result<Result<(), String>>> + Send,
+    {
+        let event = match read(msg) {
+            Ok(Some(event)) => event,
             Ok(None) => return Handled::Done,
             Err(why) => return Handled::Refused(why),
         };
         let _guard = self.write_lock.lock().await;
-        match cost::count(hub, &change).await {
+        match count(event).await {
             Ok(Ok(())) => Handled::Done,
             Ok(Err(why)) => Handled::Refused(why),
             Err(e) => Handled::Stuck(format!("{e:#}")),
@@ -288,11 +388,18 @@ impl UsageService {
 
     async fn handle_spent(&self, hub: &dyn Hub, msg: &Message) -> Handled {
         let _guard = self.write_lock.lock().await;
-        match spent::publish_if_spent(hub, msg).await {
-            Ok(_) => Handled::Done,
+        let result = if self.publisher.is_some() {
+            spent::enqueue(hub, msg).await
+        } else {
+            // A standalone handler has no background worker.
+            spent::publish_if_spent(hub, msg).await.map(drop)
+        };
+        match result {
+            Ok(()) => Handled::Done,
             Err(e) => Handled::Stuck(format!("{e:#}")),
         }
     }
+
     async fn handle_override(&self, hub: &dyn Hub, msg: &Message) -> Handled {
         if msg.env.v != 1 {
             return Handled::Refused(format!("unsupported evt.usage.override v{}", msg.env.v));
@@ -329,7 +436,7 @@ impl UsageService {
         request_id: &str,
         evt_place: u64,
     ) -> Result<()> {
-        self.settle_pending(hub, Some(name)).await?;
+        self.settle_pending(hub, name).await?;
         loop {
             let Some(doc) = hub.doc_get(name).await? else {
                 return Ok(());
@@ -380,19 +487,18 @@ impl UsageService {
         let journal_key = rewrite_doc_name(&req.env.id);
         let _guard = self.write_lock.lock().await;
 
-        // Finish this request's own journal with hub-error retries before settling others.
-        if let Some((jrev, journal)) = read_journal_opt(hub, &journal_key, true).await? {
-            return self
-                .finish_journal(hub, &journal_key, jrev, journal, true)
-                .await;
+        // Finish this request's own journal before settling others.
+        if let Some((jrev, journal)) = read_journal_opt(hub, &journal_key).await? {
+            if !matches!(journal, RewriteJournal::Pending { .. }) {
+                clear_pending(hub, &format!("{}{}", pending_prefix(&target), req.env.id)).await?;
+            }
+            return self.finish_journal(hub, &journal_key, jrev, journal).await;
         }
-        self.settle_pending(hub, Some(&target)).await?;
+        self.settle_pending(hub, &target).await?;
 
         loop {
-            if let Some((jrev, journal)) = read_journal_opt(hub, &journal_key, true).await? {
-                return self
-                    .finish_journal(hub, &journal_key, jrev, journal, true)
-                    .await;
+            if let Some((jrev, journal)) = read_journal_opt(hub, &journal_key).await? {
+                return self.finish_journal(hub, &journal_key, jrev, journal).await;
             }
 
             let Some(doc) = hub.doc_get(&target).await? else {
@@ -409,6 +515,10 @@ impl UsageService {
                     Err(e) => return Err(e.into()),
                 }
             };
+            // As for a reading, settle a hold that arrived since the first check.
+            if doc.value.get("operator").is_some_and(|op| !op.is_null()) {
+                self.settle_pending(hub, &target).await?;
+            }
             let before_val = doc.value.clone();
             let after = store::rewrite_start(hub, &target, &before_val, &buckets)
                 .await?
@@ -445,23 +555,9 @@ impl UsageService {
                 .await
             {
                 Ok(jrev) => {
-                    return self
-                        .finish_journal(hub, &journal_key, jrev, pending, true)
-                        .await;
+                    return self.finish_journal(hub, &journal_key, jrev, pending).await;
                 }
                 Err(HubError::Conflict { .. }) => continue,
-                Err(HubError::Unreachable { .. }) => {
-                    // The journal create may have committed before its ack was lost:
-                    // retry reading until found (finish it) or known absent (create again).
-                    tokio::task::yield_now().await;
-                    if let Some((jrev, journal)) = read_journal_opt(hub, &journal_key, true).await?
-                    {
-                        return self
-                            .finish_journal(hub, &journal_key, jrev, journal, true)
-                            .await;
-                    }
-                    continue;
-                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -473,12 +569,26 @@ impl UsageService {
         journal_key: &str,
         mut journal_rev: Revision,
         mut journal: RewriteJournal,
-        retry_hub: bool,
     ) -> Result<WayOutcome> {
-        loop {
-            match journal {
-                RewriteJournal::Done { changed } => return Ok(WayOutcome::Done(changed)),
-                RewriteJournal::Refused { reason } => return Ok(WayOutcome::Refused(reason)),
+        // The journal is permanent. Its target index must exist before any account
+        // write and can only be removed once the journal is terminal.
+        let marker = if let RewriteJournal::Pending {
+            target, request_id, ..
+        } = &journal
+        {
+            let name = format!("{}{request_id}", pending_prefix(target));
+            match hub.doc_create(&name, Value::Bool(true)).await {
+                Ok(_) | Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+            Some(name)
+        } else {
+            None
+        };
+        let outcome = loop {
+            let (target, request_id, buckets, before_rev, before, after) = match journal {
+                RewriteJournal::Done { changed } => break WayOutcome::Done(changed),
+                RewriteJournal::Refused { reason } => break WayOutcome::Refused(reason),
                 RewriteJournal::Pending {
                     target,
                     request_id,
@@ -486,215 +596,92 @@ impl UsageService {
                     before_rev,
                     before,
                     after,
-                } => {
-                    let pending_copy = || RewriteJournal::Pending {
-                        target: target.clone(),
-                        request_id: request_id.clone(),
-                        buckets: buckets.clone(),
-                        before_rev,
-                        before: before.clone(),
-                        after: after.clone(),
-                    };
-                    let doc = match hub.doc_get(&target).await {
-                        Ok(Some(doc)) => doc,
-                        Ok(None) => {
-                            let reason = format!("target {target} disappeared before rewrite");
-                            let refused = RewriteJournal::Refused {
-                                reason: reason.clone(),
-                            };
-                            match hub
-                                .doc_update(
-                                    journal_key,
-                                    serde_json::to_value(&refused)?,
-                                    journal_rev,
-                                )
-                                .await
-                            {
-                                Ok(_) => return Ok(WayOutcome::Refused(reason)),
-                                Err(e)
-                                    if matches!(e, HubError::Conflict { .. })
-                                        || (retry_hub && is_retryable(&e)) =>
-                                {
-                                    tokio::task::yield_now().await;
-                                    (journal_rev, journal) =
-                                        read_journal(hub, journal_key, retry_hub).await?;
-                                    continue;
-                                }
-                                Err(e) => return Err(e.into()),
-                            }
-                        }
-                        Err(e) if retry_hub && is_retryable(&e) => {
-                            tokio::task::yield_now().await;
-                            (journal_rev, journal) =
-                                read_journal(hub, journal_key, retry_hub).await?;
-                            continue;
-                        }
-                        Err(e) => return Err(e.into()),
-                    };
-
-                    if doc.revision.0 == before_rev {
+                } => (target, request_id, buckets, before_rev, before, after),
+            };
+            let next = if let Some(doc) = hub.doc_get(&target).await? {
+                let observed = store::parse_record(&target, doc.value.clone()).ok();
+                let applied = observed
+                    .as_ref()
+                    .is_some_and(|record| store::held_requests(record).any(|id| id == &request_id));
+                // Even the original snapshot may contain an unindexed hold. A
+                // failed account CAS can also reveal a newer, competing rewrite.
+                if !applied
+                    && let Some(record) = &observed
+                    && settle_observed(hub, record, doc.revision).await?
+                {
+                    (journal_rev, journal) = read_journal_opt(hub, journal_key)
+                        .await?
+                        .with_context(|| format!("journal {journal_key} disappeared"))?;
+                    continue;
+                }
+                if doc.revision.0 == before_rev || applied {
+                    // A lost acknowledgement leaves Pending intact. On redelivery
+                    // the hold proves the write even if a label changed since.
+                    let rev = if applied {
+                        doc.revision
+                    } else {
                         match hub.doc_update(&target, after.clone(), doc.revision).await {
-                            Ok(new_rev) => {
-                                let changed = Changed {
-                                    before: Some(before),
-                                    after: Some(after),
-                                    revision: Some(new_rev.0),
-                                    ..Changed::default()
-                                };
-                                let done = RewriteJournal::Done {
-                                    changed: changed.clone(),
-                                };
-                                match hub
-                                    .doc_update(
-                                        journal_key,
-                                        serde_json::to_value(&done)?,
-                                        journal_rev,
-                                    )
-                                    .await
-                                {
-                                    Ok(_) => return Ok(WayOutcome::Done(changed)),
-                                    Err(e)
-                                        if matches!(e, HubError::Conflict { .. })
-                                            || (retry_hub && is_retryable(&e)) =>
-                                    {
-                                        tokio::task::yield_now().await;
-                                        (journal_rev, journal) =
-                                            read_journal(hub, journal_key, retry_hub).await?;
-                                        continue;
-                                    }
-                                    Err(e) => return Err(e.into()),
-                                }
-                            }
+                            Ok(rev) => rev,
                             Err(HubError::Conflict { .. }) => {
-                                journal = pending_copy();
-                                continue;
-                            }
-                            Err(e) if retry_hub && is_retryable(&e) => {
-                                tokio::task::yield_now().await;
                                 (journal_rev, journal) =
-                                    read_journal(hub, journal_key, retry_hub).await?;
+                                    read_journal_opt(hub, journal_key).await?.with_context(
+                                        || format!("journal {journal_key} disappeared"),
+                                    )?;
                                 continue;
                             }
                             Err(e) => return Err(e.into()),
                         }
-                    }
-
-                    // Target moved since the journal was recorded: either our previous
-                    // attempt committed right before a crash/lost ack, or another writer
-                    // (e.g. `usage label`) updated it before our write ran.
-                    // One that cannot be read holds no rewrite.
-                    let already_applied = store::parse_record(&target, doc.value.clone())
-                        .ok()
-                        .and_then(|current| current.operator)
-                        .is_some_and(|op| op.windows.iter().any(|w| w.request == request_id));
-                    if already_applied {
-                        let changed = Changed {
+                    };
+                    RewriteJournal::Done {
+                        changed: Changed {
                             before: Some(before),
                             after: Some(after),
-                            revision: Some(doc.revision.0),
+                            revision: Some(rev.0),
                             ..Changed::default()
-                        };
-                        let done = RewriteJournal::Done {
-                            changed: changed.clone(),
-                        };
-                        match hub
-                            .doc_update(journal_key, serde_json::to_value(&done)?, journal_rev)
-                            .await
-                        {
-                            Ok(_) => return Ok(WayOutcome::Done(changed)),
-                            Err(e)
-                                if matches!(e, HubError::Conflict { .. })
-                                    || (retry_hub && is_retryable(&e)) =>
-                            {
-                                tokio::task::yield_now().await;
-                                (journal_rev, journal) =
-                                    read_journal(hub, journal_key, retry_hub).await?;
-                                continue;
-                            }
-                            Err(e) => return Err(e.into()),
-                        }
+                        },
                     }
-
-                    // Another writer changed the target before our update ran: recompute
-                    // against the current record and update the pending journal entry.
-                    let start = match store::rewrite_start(hub, &target, &doc.value, &buckets).await
-                    {
-                        Ok(start) => start,
-                        Err(e)
-                            if retry_hub
-                                && e.downcast_ref::<HubError>().is_some_and(is_retryable) =>
-                        {
-                            tokio::task::yield_now().await;
-                            (journal_rev, journal) =
-                                read_journal(hub, journal_key, retry_hub).await?;
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    let next = start.and_then(|base| {
-                        apply_rewrite(&base, &request_id, &buckets).map_err(|e| e.to_string())
-                    });
-                    let next_rec = match next {
-                        Ok(r) => r,
-                        Err(reason) => {
-                            let refused = RewriteJournal::Refused {
-                                reason: reason.clone(),
-                            };
-                            match hub
-                                .doc_update(
-                                    journal_key,
-                                    serde_json::to_value(&refused)?,
-                                    journal_rev,
-                                )
-                                .await
-                            {
-                                Ok(_) => return Ok(WayOutcome::Refused(reason)),
-                                Err(e)
-                                    if matches!(e, HubError::Conflict { .. })
-                                        || (retry_hub && is_retryable(&e)) =>
-                                {
-                                    tokio::task::yield_now().await;
-                                    (journal_rev, journal) =
-                                        read_journal(hub, journal_key, retry_hub).await?;
-                                    continue;
-                                }
-                                Err(e) => return Err(e.into()),
-                            }
-                        }
-                    };
-                    let updated_pending = RewriteJournal::Pending {
-                        target,
-                        request_id,
-                        buckets,
-                        before_rev: doc.revision.0,
-                        before: doc.value,
-                        after: serde_json::to_value(&next_rec)?,
-                    };
-                    match hub
-                        .doc_update(
-                            journal_key,
-                            serde_json::to_value(&updated_pending)?,
-                            journal_rev,
-                        )
-                        .await
-                    {
-                        Ok(new_jrev) => {
-                            journal_rev = new_jrev;
-                            journal = updated_pending;
-                        }
-                        Err(e)
-                            if matches!(e, HubError::Conflict { .. })
-                                || (retry_hub && is_retryable(&e)) =>
-                        {
-                            tokio::task::yield_now().await;
-                            (journal_rev, journal) =
-                                read_journal(hub, journal_key, retry_hub).await?;
-                        }
-                        Err(e) => return Err(e.into()),
+                } else {
+                    match store::rewrite_start(hub, &target, &doc.value, &buckets)
+                        .await?
+                        .and_then(|base| {
+                            apply_rewrite(&base, &request_id, &buckets).map_err(|e| e.to_string())
+                        }) {
+                        Ok(rec) => RewriteJournal::Pending {
+                            target,
+                            request_id,
+                            buckets,
+                            before_rev: doc.revision.0,
+                            before: doc.value,
+                            after: serde_json::to_value(rec)?,
+                        },
+                        Err(reason) => RewriteJournal::Refused { reason },
                     }
                 }
+            } else {
+                RewriteJournal::Refused {
+                    reason: format!("target {target} disappeared before rewrite"),
+                }
+            };
+            match hub
+                .doc_update(journal_key, serde_json::to_value(&next)?, journal_rev)
+                .await
+            {
+                Ok(rev) => {
+                    journal_rev = rev;
+                    journal = next;
+                }
+                Err(HubError::Conflict { .. }) => {
+                    (journal_rev, journal) = read_journal_opt(hub, journal_key)
+                        .await?
+                        .with_context(|| format!("journal {journal_key} disappeared"))?;
+                }
+                Err(e) => return Err(e.into()),
             }
+        };
+        if let Some(name) = marker {
+            clear_pending(hub, &name).await?;
         }
+        Ok(outcome)
     }
 }
 
@@ -709,55 +696,106 @@ fn merge_handled(first: Handled, second: Handled) -> Handled {
 #[async_trait]
 impl Unit for UsageService {
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
+        let hub = ctx.hub.as_ref();
+        let count_cost = |change| async move { cost::count(hub, &change).await };
+        let count_rollup = |event| async move {
+            let mut cache = self.done.lock().await;
+            rollup::count_cached(&mut cache, hub, &event).await
+        };
         match msg.env.kind.as_str() {
-            "evt.bridge.account" => self.handle_account(ctx.hub.as_ref(), msg).await,
-            "evt.usage.override" => self.handle_override(ctx.hub.as_ref(), msg).await,
-            task::SEAT => self.handle_task(ctx.hub.as_ref(), msg).await,
-            // A run is of a task or of a control seat, never of both. Each projection validates
-            // the message on its own, so a refusal in task or seat (e.g., an out-of-order sum
-            // overflow) still lets cost resolve its own EVT-order state.
-            task::RUN => {
-                let first = self.handle_task(ctx.hub.as_ref(), msg).await;
+            "evt.bridge.account" => self.handle_account(hub, msg).await,
+            "evt.usage.override" => self.handle_override(hub, msg).await,
+            task::SEAT => {
+                let first = self.handle_task(hub, msg).await;
                 if matches!(first, Handled::Stuck(_)) {
                     return first;
                 }
-                let second = self.handle_seat(ctx.hub.as_ref(), msg).await;
+                let second = self
+                    .handle_projection(msg, rollup::read, count_rollup)
+                    .await;
+                merge_handled(first, second)
+            }
+            // A run is of a task or of a control seat, never of both. Each projection validates
+            // the message on its own, so a refusal in task or seat (e.g., an out-of-order sum
+            // overflow) still lets cost and rollup resolve their own EVT-order state.
+            task::RUN => {
+                let first = self.handle_task(hub, msg).await;
+                if matches!(first, Handled::Stuck(_)) {
+                    return first;
+                }
+                let second = self.handle_seat(hub, msg).await;
                 if matches!(second, Handled::Stuck(_)) {
                     return second;
                 }
-                let third = self.handle_cost(ctx.hub.as_ref(), msg).await;
-                merge_handled(merge_handled(first, second), third)
+                let third = self.handle_projection(msg, cost::read, count_cost).await;
+                if matches!(third, Handled::Stuck(_)) {
+                    return third;
+                }
+                let fourth = self
+                    .handle_projection(msg, rollup::read, count_rollup)
+                    .await;
+                merge_handled(merge_handled(merge_handled(first, second), third), fourth)
             }
             seat::TURN => {
-                let first = self.handle_seat(ctx.hub.as_ref(), msg).await;
+                let first = self.handle_seat(hub, msg).await;
                 if matches!(first, Handled::Stuck(_)) {
                     return first;
                 }
                 if first == Handled::Done {
-                    let spent = self.handle_spent(ctx.hub.as_ref(), msg).await;
+                    let spent = self.handle_spent(hub, msg).await;
                     if !matches!(spent, Handled::Done) {
                         return spent;
                     }
                 }
-                let second = self.handle_cost(ctx.hub.as_ref(), msg).await;
+                let second = self.handle_projection(msg, cost::read, count_cost).await;
+                if matches!(second, Handled::Stuck(_)) {
+                    return second;
+                }
+                let third = self
+                    .handle_projection(msg, rollup::read, count_rollup)
+                    .await;
+                merge_handled(merge_handled(first, second), third)
+            }
+            cost::RECEIPT | cost::ESCAPED | cost::LANDED => {
+                let first = self.handle_projection(msg, cost::read, count_cost).await;
+                if matches!(first, Handled::Stuck(_)) {
+                    return first;
+                }
+                let second = self
+                    .handle_projection(msg, rollup::read, count_rollup)
+                    .await;
                 merge_handled(first, second)
             }
-            cost::RECEIPT | cost::ESCAPED | cost::LANDED | cost::PR => {
-                self.handle_cost(ctx.hub.as_ref(), msg).await
+            cost::PR => self.handle_projection(msg, cost::read, count_cost).await,
+            rollup::ISSUE => {
+                self.handle_projection(msg, rollup::read, count_rollup)
+                    .await
             }
             other => Handled::Refused(format!("{other} is not read by usage")),
         }
     }
 
     async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
+        self.way_or_later(ctx, req, ov).await.unwrap_or_else(|| {
+            WayOutcome::Refused("rewrite outcome unknown, retry with the same request id".into())
+        })
+    }
+
+    async fn way_or_later(&self, ctx: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
         if ov.way != REWRITE_WAY {
-            return WayOutcome::Refused(format!("{} is not a way of usage", ov.way));
+            return Some(WayOutcome::Refused(format!(
+                "{} is not a way of usage",
+                ov.way
+            )));
         }
         match self.rewrite(ctx.hub.as_ref(), req, ov).await {
-            Ok(outcome) => outcome,
-            Err(e) => WayOutcome::Refused(format!(
-                "rewrite failed: {e:#}; ask again without --id, as a new request"
-            )),
+            Ok(outcome) => Some(outcome),
+            Err(e) if e.downcast_ref::<HubError>().is_some_and(is_retryable) => {
+                tracing::warn!(request = %req.env.id, key = %rewrite_doc_name(&req.env.id),
+                    error = %format_args!("{e:#}"), "deferring rewrite");
+                None
+            }
+            Err(e) => Some(WayOutcome::Refused(format!("rewrite failed: {e:#}"))),
         }
     }
 }

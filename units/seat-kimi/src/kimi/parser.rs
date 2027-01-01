@@ -71,16 +71,32 @@ fn is_refusal_code(code: Option<&str>) -> bool {
                 | "provider.invalid_model"
                 | "auth.unauthorized"
                 | "auth.unauthenticated"
+                // The codes of 2.8.1 (`packages/agent-core-v2/src/errors.ts`).
+                | "provider.auth_error"
+                | "provider.filtered"
+                | "provider.not_found"
+                | "auth.login_required"
+                | "auth.provisioning_required"
+                | "auth.token_missing"
+                | "auth.token_unauthorized"
+                | "auth.model_not_resolved"
         )
     )
 }
 
-fn is_refusal_stderr(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("error: failed to run prompt: ") else {
-        return false;
-    };
-    let code = rest.split(':').next().map(str::trim);
-    is_refusal_code(code)
+/// Terminal errors that the CLI (2.8.1) prints without their code.
+const REFUSALS: [&str; 5] = [
+    "Provider safety policy blocked the response.",
+    "No model configured.",
+    "Run /login to authenticate",
+    "was rejected; re-login required",
+    "has no refresh_token; re-login required",
+];
+
+/// The code of a terminal error, `<code>: <message>`, where it has one.
+fn code_of(error: &str) -> Option<&str> {
+    let code = error.split(':').next().map(str::trim)?;
+    (code.contains('.') && !code.contains(char::is_whitespace)).then_some(code)
 }
 
 pub(crate) fn event(
@@ -155,19 +171,33 @@ pub(crate) fn finish(p: &mut Parsed, exited_ok: bool, stderr: &str, quota_retry:
         return;
     }
     // Kimi prints terminal provider errors on stderr. Match the CLI's diagnostic
-    // and its log trailer, never text from a retry, tool, or ordinary log line.
+    // and its log trailer, never text from a retry, tool, or ordinary log line. The
+    // message itself can have several lines, and comes last.
     let mut tail = stderr.lines().rev().filter(|line| !line.is_empty());
     let has_log = tail.next().is_some_and(|l| l.starts_with("See log: "));
-    let diag = tail.next();
-    if has_log && p.result_ok.is_none() && !exited_ok {
-        if diag.is_some_and(|l| l.starts_with("error: failed to run prompt: provider.rate_limit:"))
-            && (!p.activity || quota_retry)
-        {
+    let diag = tail
+        .find(|line| line.starts_with("error: "))
+        .and_then(|line| line.strip_prefix("error: failed to run prompt: "));
+    if has_log
+        && p.result_ok.is_none()
+        && !exited_ok
+        && let Some(error) = diag
+    {
+        let code = code_of(error);
+        if code == Some("provider.rate_limit") && (!p.activity || quota_retry) {
             p.quota = true;
             p.rate_limit = true;
             p.refused = false;
             p.error = Some("Kimi quota refusal".into());
-        } else if diag.is_some_and(is_refusal_stderr) && !p.activity {
+        } else if matches!(
+            code,
+            Some("provider.connection_error" | "provider.overloaded")
+        ) {
+            p.network = true;
+        } else if !p.activity
+            && (is_refusal_code(code)
+                || code.is_none() && REFUSALS.iter().any(|known| error.contains(known)))
+        {
             p.refused = true;
             p.error = Some("Kimi turn refused".into());
         }
@@ -267,6 +297,27 @@ mod tests {
         );
         assert!(stderr_refusal.refused && !stderr_refusal.quota);
         assert_eq!(stderr_refusal.error.as_deref(), Some("Kimi turn refused"));
+
+        // As 2.8.1 prints them: its own codes, a message of several lines, or no code.
+        for refusal in [
+            "provider.auth_error: 401 secret",
+            "auth.token_unauthorized: secret",
+            "provider.auth_error: secret\nsecond line",
+            "Provider safety policy blocked the response.",
+            "No token for \"kimi-code\". Run /login to authenticate.",
+        ] {
+            let text = format!("error: failed to run prompt: {refusal}\nSee log: hidden\n");
+            let p = parse("", false, &text);
+            assert!(p.refused && !p.quota && !p.network, "{refusal}");
+            assert_eq!(p.error.as_deref(), Some("Kimi turn refused"));
+        }
+        for passing in ["provider.connection_error: x", "provider.overloaded: x"] {
+            let text = format!("error: failed to run prompt: {passing}\nSee log: hidden\n");
+            let p = parse("", false, &text);
+            assert!(p.network && !p.refused && !p.quota, "{passing}");
+        }
+        let long = "error: failed to run prompt: provider.rate_limit: a\nb\nSee log: x\n";
+        assert!(parse("", false, long).quota);
 
         let crash = parse("", false, "panic at main.rs:429\n");
         assert!(!crash.refused && !crash.quota && !crash.success(false));

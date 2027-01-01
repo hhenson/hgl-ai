@@ -186,6 +186,39 @@ fn git_metadata_is_not_a_repository_record() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn a_windows_checkout_only_reads_plain_git_paths() {
+    use hgl_ai_checks::source::{Checkout, Source};
+
+    let repo = Fixture::new();
+    repo.init();
+    repo.write("docs/item.md", "record");
+    // A junction needs no permission to create symbolic links.
+    let junction = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J", "alias", "docs"])
+        .current_dir(repo.root())
+        .output()
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+    let tree = Checkout(repo.root().to_owned());
+    assert_eq!(
+        tree.read("docs/item.md").unwrap().as_deref(),
+        Some("record")
+    );
+    assert!(tree.exists("docs/item.md").unwrap());
+    for path in [
+        "alias/item.md",
+        r"docs\item.md",
+        r".git\HEAD",
+        ".git./HEAD",
+        "docs/item.md::$DATA",
+    ] {
+        assert_eq!(tree.read_bytes(path).unwrap(), None, "{path}");
+        assert!(!tree.exists(path).unwrap(), "{path}");
+    }
+}
+
 #[test]
 fn invalid_utf8_layer_file_is_refused_without_inflating_tokens() {
     let repo = Fixture::new();
@@ -233,6 +266,10 @@ fn rev_exists_checks_committed_files_and_dirs_without_git_metadata() {
     let repo = Fixture::new();
     repo.init();
     repo.write("docs/roles.md", "# Roles\n");
+    // A literal pathspec on every filesystem. NTFS reserves the colon.
+    repo.write("[ab]", "literal\n");
+    repo.write("a", "other\n");
+    #[cfg(unix)]
     repo.write(":name", "colon\n");
     repo.commit();
     let rev = Rev {
@@ -242,11 +279,19 @@ fn rev_exists_checks_committed_files_and_dirs_without_git_metadata() {
     assert!(rev.exists("docs/roles.md").unwrap());
     assert!(rev.exists("docs").unwrap());
     assert!(rev.exists("docs/").unwrap());
-    assert!(rev.exists(":name").unwrap());
+    assert!(rev.exists("[ab]").unwrap());
     assert_eq!(
-        rev.read_bytes(":name").unwrap().as_deref(),
-        Some(&b"colon\n"[..])
+        rev.read_bytes("[ab]").unwrap().as_deref(),
+        Some(&b"literal\n"[..])
     );
+    #[cfg(unix)]
+    {
+        assert!(rev.exists(":name").unwrap());
+        assert_eq!(
+            rev.read_bytes(":name").unwrap().as_deref(),
+            Some(&b"colon\n"[..])
+        );
+    }
     assert!(!rev.exists("docs/roles.md/").unwrap());
     assert!(!rev.exists("docs/missing.md").unwrap());
     assert!(!rev.exists(".git/HEAD").unwrap());

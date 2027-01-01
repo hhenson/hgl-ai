@@ -602,6 +602,155 @@ fn a_wake_writes_in_the_thread_of_its_event_or_in_the_one_that_it_found() {
     assert_eq!(result, quiet);
 }
 
+/// The thread that the contract's example of a wake names for a subject without one.
+const NAMED: &str = "c-d775fe92";
+
+/// That wake, with a title as the notifier makes it.
+fn wake_naming() -> Value {
+    let mut v = wake("subject-thread");
+    v["notes"][0]["note"]["body"]["event"]["title"] = json!("demo#12 needs a decision: why");
+    v
+}
+
+#[test]
+fn a_wake_whose_subject_has_no_thread_writes_in_the_one_that_it_names() {
+    let message = json!({"type":"message","text":"Nothing to do.","thread_only":true,
+        "links":[{"to":"demo#12"}]});
+    let other = "c-39470002";
+    let j = Job::parse(&wake_naming()).unwrap();
+    assert_eq!((thread(&j), fallback(&j)), (None, Some(NAMED)));
+    let mut out = Outbox::default();
+    assert_eq!(refusal(&j, &out, Some(NAMED), &message), None);
+    let why = refusal(&j, &out, Some(other), &message).unwrap();
+    for part in ["hgl-ai thread find demo#12", "write in c-d775fe92"] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    let why = refusal(&j, &out, None, &json!({"type":"ask"})).unwrap();
+    assert!(why.contains("ask reply c-d775fe92"), "{why}");
+    // The owner's own conversation on the subject comes first where a search found it.
+    out.found.insert(other.into());
+    assert_eq!(refusal(&j, &out, Some(other), &message), None);
+    out.messages
+        .push(json!({"kind":KIND,"about":{"ask":NAMED},"body":message}));
+    let why = refusal(&j, &out, Some(other), &message).unwrap();
+    assert!(why.contains("one message"), "{why}");
+
+    // An event whose title names no subject leaves the named thread alone.
+    let mut v = wake_naming();
+    v["notes"][0]["note"]["body"]["event"]["kind"] = json!("evt.roles.question");
+    let bare = Job::parse(&v).unwrap();
+    assert!(subject(&bare).is_none());
+    let none = Outbox::default();
+    assert_eq!(refusal(&bare, &none, Some(NAMED), &message), None);
+    let why = refusal(&bare, &none, Some(other), &message).unwrap();
+    assert!(why.contains("writes in c-d775fe92 alone"), "{why}");
+
+    // The event's own thread is the only one, and the owner's words name theirs.
+    let mut linked = wake_naming();
+    linked["notes"][0]["note"]["body"]["event"]["link"] =
+        json!(format!("https://console.example/t/{THREAD}"));
+    let linked = Job::parse(&linked).unwrap();
+    assert_eq!((thread(&linked), fallback(&linked)), (Some(THREAD), None));
+    assert!(fallback(&Job::parse(&request()).unwrap()).is_none());
+    let mut bad = wake_naming();
+    bad["notes"][0]["note"]["env"]["about"]["ask"] = json!("elsewhere");
+    assert!(fallback(&Job::parse(&bad).unwrap()).is_none());
+}
+
+#[test]
+fn a_wake_proposes_in_the_thread_of_its_note_after_its_message_there() {
+    let said = |thread: &str| {
+        let mut out = Outbox::default();
+        let body = json!({"type":"message","text":"Look."});
+        out.messages
+            .push(json!({"kind":KIND,"about":{"ask":thread},"body":body}));
+        out
+    };
+    let none = Outbox::default();
+    let j = Job::parse(&wake_naming()).unwrap();
+    assert_eq!(noted(&j), Some(NAMED));
+    let why = unproposed(&j, &none).unwrap();
+    assert!(why.contains("only after its message there"), "{why}");
+    // The message went to the owner's own conversation on the subject.
+    let why = unproposed(&j, &said(THREAD)).unwrap();
+    assert!(why.contains("for another thread"), "{why}");
+    assert_eq!(unproposed(&j, &said(NAMED)), None);
+
+    // The event's own thread, which the notifier names in the note too.
+    let mut v = wake_in_thread("event-thread");
+    let j = Job::parse(&v).unwrap();
+    assert_eq!((thread(&j), noted(&j)), (Some(THREAD), Some(THREAD)));
+    assert_eq!(unproposed(&j, &said(THREAD)), None);
+    v["notes"][0]["note"]["env"]["about"]["ask"] = json!(NAMED);
+    let why = unproposed(&Job::parse(&v).unwrap(), &none).unwrap();
+    assert!(why.contains("for another thread"), "{why}");
+
+    // The owner's words need no message first.
+    let j = Job::parse(&request()).unwrap();
+    assert_eq!((noted(&j), unproposed(&j, &none)), (Some(THREAD), None));
+}
+
+#[test]
+fn a_wake_is_told_of_acts_only_where_it_can_propose_one() {
+    let refused = "`hgl-ai act` is refused in this turn too";
+    for (v, own) in [
+        (wake_naming(), NAMED),
+        (wake_in_thread("event-thread"), THREAD),
+    ] {
+        let s = told(&v, None, true);
+        let head = format!("Propose an act in the thread {own}\n");
+        let order = [
+            "What matters in it for the owner?",
+            head.as_str(),
+            "only after your message there",
+            "Each act is `hgl-ai act ACT",
+        ];
+        let at = order.map(|part| s.find(part).unwrap_or_else(|| panic!("{part}: {s}")));
+        assert!(at.is_sorted(), "{at:?} {s}");
+        assert!(!s.contains(refused), "{s}");
+    }
+    let mut apart = wake_in_thread("event-thread");
+    apart["notes"][0]["note"]["env"]["about"]["ask"] = json!(NAMED);
+    for v in [wake("beside"), wake_in_thread("beside"), apart] {
+        let s = told(&v, None, true);
+        assert!(s.contains(refused) && !s.contains("Each act is"), "{s}");
+    }
+}
+
+#[test]
+fn a_wake_takes_the_record_of_the_thread_that_it_names() {
+    let mut v = wake_naming();
+    let mut kept = request()["owner_thread"].take();
+    v["owner_thread"] = kept.clone();
+    assert!(Job::parse(&v).is_err(), "the record is of another thread");
+    kept["record"]["id"] = json!(NAMED);
+    v["owner_thread"] = kept;
+    let s = told(&v, None, true);
+    assert!(s.contains("Its record is below.") && s.contains("The thread's record, at revision"));
+}
+
+#[test]
+fn a_wake_is_told_to_search_first_and_then_where_its_message_opens_a_thread() {
+    let s = told(&wake_naming(), None, true);
+    let order = [
+        "Its subject is demo#12",
+        "hgl-ai thread find demo#12`",
+        "If no thread is of that subject, write in the thread c-d775fe92",
+        "hgl-ai ask reply c-d775fe92`",
+        "your message opens it",
+    ];
+    let at = order.map(|part| s.find(part).unwrap_or_else(|| panic!("{part}: {s}")));
+    assert!(at.is_sorted(), "{at:?} {s}");
+    assert!(!s.contains("write in none"), "{s}");
+    // Without a relay it cannot search.
+    let s = told(&wake_naming(), None, false);
+    assert!(
+        s.contains("Write there: `hgl-ai ask reply c-d775fe92 --link"),
+        "{s}"
+    );
+    assert!(!s.contains("thread find demo#12"), "{s}");
+}
+
 #[test]
 fn an_event_gets_one_message_in_a_linked_thread_and_in_a_found_one() {
     let message = json!({"type":"message","text":"Nothing to do.","thread_only":true,

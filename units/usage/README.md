@@ -1,20 +1,23 @@
 # Usage
 
-Five slices of `hgl-ai#2398`: the **account availability** row read by
+Six slices of `hgl-ai#2398`: the **account availability** row read by
 `coordinator/src/rotation.rs` (`#2636`), the **tokens of a task** so far, by worker
 and binding, that state shows in the task's row (`#2979`), the **turns of a control
 seat** by day, cause and model (`#3991`), the **cost of a pull request**
-(`#2398`, `#2449`, `#5369`), and **quota refusals** (`evt.usage.spent.v1`) on
-allowance-spent turns.
+(`#2398`, `#2449`, `#5369`), **quota refusals** (`evt.usage.spent.v1`) on
+allowance-spent turns, and the **per-model and per-host usage records**
+(`doc.usage.model.v1`, `doc.usage.host.v1`, `#5368`).
 
 - Provides: `doc.usage.account.v1` (`doc.usage.account.<runtime>.<account>`),
   `override.usage.v1` (way `rewrite`, plus the kit's `skip` and `unskip`),
   `evt.usage.cost.v1`, `doc.usage.seat.v1` (`doc.usage.seat.control.<name>`),
-  `doc.usage.cost.v1` (`doc.usage.cost.<repo>.<pr>`), `evt.usage.spent.v1`.
+  `doc.usage.cost.v1` (`doc.usage.cost.<repo>.<pr>`), `evt.usage.spent.v1`,
+  `doc.usage.model.v1` (`doc.usage.model.<account>.<model>`),
+  `doc.usage.host.v1` (`doc.usage.host.<host>`).
 - Consumes: `up.v1`, `override-record.v1`, `evt.bridge.account.v1`, `evt.roles.run.v2`,
   `evt.bridge.seat.v1`, `evt.bridge.turn.v2` and `.v3`, `evt.roles.receipt.v2`,
-  `evt.roles.escaped.v1`, `evt.lander.landed.v1`, `evt.forge.pr.v1` (and its own
-  `evt.usage.override` via `override-record.v1`).
+  `evt.roles.escaped.v1`, `evt.lander.landed.v1`, `evt.forge.pr.v1`, `evt.forge.issue.v1`
+  (and its own `evt.usage.override` via `override-record.v1`).
 - Commands: `hgl-ai usage serve`, `health [--json]`,
   `show [--all] [--runtime RUNTIME] [--host HOST]`, `seats [SEAT|--runtime RUNTIME]`,
   `task REPO#N`, `pr REPO#PR`, `costs [--repo REPO] [--limit N]`,
@@ -145,7 +148,9 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   each with its runs; `doc.usage.turn-days.<seat>.<YYYYMM>` has the sums of each such day,
   and `doc.usage.turn-months.<seat>` the totals of each month. A late event corrects each.
 - `seat_days` in `[usage]` of the host file is how many days it shows, by default 92, at
-  most 366. Only days with a turn count. A change shows at the seat's next event.
+  most 366. Only days with a turn count. The service loads the setting at startup.
+  For an already initialized seat, the new limit takes effect in its published
+  history when the next event for that seat republishes it.
 - A run joins its turn by `turn` alone. One without it counts in the sums at the top, and
   the turn counts as `unknown`.
 - The model is the end's or, where it names none, the one stamped on the turn's first run.
@@ -183,6 +188,11 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   (never the bridge login), roles absent from `doc.usage.cost.v1` are omitted, and models
   over 128 characters are cut with a SHA-256 suffix as in `doc.usage.seat.v1`.
 - The first start counts what the hub still has; `doc.usage.cost-history` marks it done.
+- Last-link changes and concurrent creates keep separate `doc.usage.cost-pending.*`
+  markers. Startup clears settled markers even when the output is absent.
+  To catch delayed creates and older writers without markers, startup compares public
+  names with `doc.usage.cost-permanent.*` and reads private state for candidates.
+  Only irreversible links or events can establish that a PR cannot become empty.
 
 ## Quota refusals
 
@@ -204,7 +214,135 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   12-hex account fingerprint) cannot be determined, usage logs a warning and skips
   publication rather than emitting an invalid event.
 - The event id is `allowance-spent-<24 hex>` (SHA-256 of `<turn_id>\0<ended_at>`),
-  checked against the hub before publishing so restarts and replays never emit duplicates.
+  recorded in `doc.usage.spent-receipt.<id>` with the event stream creation time.
+  The service saves the resolved refusal in `doc.usage.spent-pending.<id>`
+  before acknowledging the turn. A separate publisher watches these documents,
+  including those left by a stop. Redelivery reuses the saved refusal without
+  resolving the login again. A lost publication slot leaves that refusal for
+  retry while the watch continues. In `[usage]`, `spent_retry_s` (positive,
+  default 30 seconds) sets the delay for each failed delivery and for
+  reopening a failed watch.
+- Startup and the publisher import spent events since the saved stream position
+  to cover older writers during a roll. Every send requires the verified tail.
+  If traffic wins that place or the reply is lost, the publisher checks the
+  uncertain range before retrying, even past the duplicate window. Account
+  readings can proceed during this check.
+
+## Operating limits
+
+The usage service reads its startup settings from `[usage]`. It has no read
+grant for `doc.rules.rules`, and the operator's rewrite command does not
+consult that record. The `usage` section of `doc.rules.v2` therefore has no
+effect on this unit (#7631).
+
+| Setting | Effective value |
+| --- | --- |
+| Seat history shown | `seat_days`, 92 days by default, within 1–366 |
+| Branch summary and completed task row cache | `done_cache_bytes`, 900,000 bytes by default for serialized entries including keys, with 0 disabling the cache |
+| Spent publication and watch retry | `spent_retry_s`, 30 seconds by default |
+| Public rollup | 900,000 bytes. At the 7,500-row threshold, rendering can skip reads of older branches |
+| Private rollup leaf page | 128 KiB target when splitting a large leaf |
+| Model names in seat reports | 128 characters |
+| Rewrite reply wait | 5 minutes |
+
+Seat adaptors apply the 20-line collection limit for unparsed readings.
+Usage validates incoming and stored lines against the 240-character limit
+in the published contract.
+
+## Per-model and per-host records
+
+- `done_cache_bytes` in `[usage]` bounds the serialized size of cached branch
+  summaries and completed rows including keys. It defaults to the public record
+  budget (900,000 bytes). Zero disables caching. A hit requires the same bucket
+  lifetime, target, document and revision.
+
+- `doc.usage.model.<account>.<model>` (`doc.usage.model.v1`) and
+  `doc.usage.host.<host>` (`doc.usage.host.v1`) conform to `record.v1` (`cost`,
+  `findings`, `failures`, `by` per-`(role, class)` done task rows, and `folded`
+  place/id), with each key part encoded in `key-token.v1`.
+- Folded from idempotent, revision-fenced private documents
+  (`doc.usage.record-task.<repo>.<issue>`, `doc.usage.record-head.<repo>.<head>`,
+  `doc.usage.record-control.<seat>.<YYYYMMDD>`, fixed-hash leaves
+  `doc.usage.record-mleaf.*` / `doc.usage.record-hleaf.*` with bounded immutable overflow
+  pages in `doc.usage.record-leaf-page.*`, bounded 256-entry branch
+  summaries `doc.usage.record-mbranch.*` / `doc.usage.record-hbranch.*`, and bounded
+  256-entry root summaries `doc.usage.record-model.<account>.<model>` /
+  `doc.usage.record-host.<host>`) so duplicates, out-of-order deliveries, concurrent
+  writers and restarts converge to the exact same totals and outlive evicted timelines.
+  An overflow page belongs to one leaf and the revision that it was written over. Each
+  publication of the leaf, and each replay on it, deletes the pages that the live
+  snapshot has superseded; a reader that misses one reads the newer snapshot. A leaf is
+  marked `paged` before its first page is written and stays so, so that this holds also
+  once it fits its document again. Pages named before this rule (`record-leaf-page.<id>`)
+  can be shared between leaves and stay.
+  When `by` grows past the KV value budget, the public document keeps the newest
+  completed task rows while preserving exact all-time `cost`, `findings` and `failures`.
+- Worker runs use the binding's host, login account and model from `evt.bridge.seat`
+  (`bound`), never the run's fingerprint or model; unknown token readings (`null`) add
+  nothing to `cost`. Worker and topic bindings are keyed apart by seat kind. Pin workers
+  have no account/model and count only in `doc.usage.host.<host>`.
+- A model whose encoded key part exceeds 300 bytes or a role that does not fit the
+  32-character pattern keeps a readable prefix and a SHA-256 suffix, with the same
+  shortening applied to literal names that already match the suffix pattern.
+  The document keeps the original name in `model` or the shortened row's `full_role`.
+- `failures` counts failed turns (`evt.bridge.turn` v2/v3 `phase == "failed"`,
+  including `allowance-spent` and `refused`).
+- `findings` counts review findings (`evt.roles.receipt.v2` with `verdict == "findings"`)
+  and traced post-landing defects (`evt.roles.escaped.v1` matched by PR head or merge
+  commit aliases, in any order) attributed to the writer binding that actually moved the
+  head (`start_head != end_head`, or the task's latest `impl` binding when none moved
+  it). Reviewer `rounds` are attributed per reviewer target using the bridge-stamped
+  envelope account/model/host.
+- Done tasks appear in `by` once landed (`evt.lander.landed.v1`) or closed
+  (`evt.forge.issue.v1` `issue-closed`, unless reopened) and classified by a
+  `complexity:{simple,standard,complex}` label (`evt.forge.issue.v1` `issue-labelled`).
+  `done_at` and `time_s` use hub `accepted_at` times. The fold marker comes from
+  the contributions supported by the events, including reopens that remove completed rows.
+  A temporary record created by out-of-order delivery disappears if no contribution remains.
+- The first start counts what the hub still holds; `doc.usage.record-history` marks it
+  done.
+
+## Two instances at once
+
+In a roll the next instance starts beside the last one (`hgl-ai#7296`). The hub then has what
+one instance alone would leave:
+
+- Stopped at any write, an instance leaves its event, or its `rewrite`, to the next one. An
+  event that both are given counts once, and a `rewrite` is made and recorded once.
+- Each document is written by its revision, and made anew from what was read where another
+  instance wrote first.
+- Readers take the last `evt.usage.cost` of a task as the whole. So
+  `doc.usage.task-cost.<repo>.<issue>`, private, has the place of the task's last statement,
+  and each one that is being made, by its event. An instance that finds that its older figures
+  came last states the recorded ones once more. Until then, which is a moment or, after a
+  stop, until its event is given again, the older ones are last. Should an instance do so with
+  an event that another one has finished, and stop there, they are last until the task's next
+  change.
+- A statement reads no event of the stream, and only a change of the same task makes it try
+  again: neither a busy hub nor a long history holds it up. Runs that two instances count at
+  the same time can share one.
+- An event given again states nothing again, however late, where the task's last statement is
+  written down. Else the same figures can be stated twice, with the recorded ones last:
+  - past the hub's duplicate window of a day, where an instance was held for that long before
+    it published a statement, or stopped after it was stored and before that was written down,
+    and the event is given again only then;
+  - for a task whose last statement is from before `hgl-ai#7296`.
+- A place counts only in the stream that gave it. Where the hub's events are made again and
+  the documents stay, a task's figures are stated in the new stream at its next event.
+- A rewrite indexes its journal under `doc.usage.rewrite-pending.<target>.<id>`
+  before writing the account. Readings and competing rewrites also settle the
+  request IDs in the observed hold before replacing it, even for older writers.
+  Startup recovers journals left before indexing. The kit retries a
+  deferred rewrite with the same request ID after a hub failure.
+- A quota refusal counts by the account that is known when its turn is read. The hub gives
+  the instances one event at a time, so the readings before it are in.
+- An instance from before `hgl-ai#7296` does not write its statements down: beside it, older
+  figures of a task can come last until the task's next run.
+
+`tests/unit/pairs.rs` holds or stops an instance at each write and acknowledgement of each
+kind of event, and at the answer to a `rewrite`, in memory. An exchange of the program on a
+live hub is not tested yet.
+
 ## Behaviour and limits of account availability
 
 - `evt.bridge.account.v1` readings with `signed_in: false` succeed without
@@ -237,7 +375,7 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   rewrite. `coordinator` reads `doc.usage.account.*`
   directly and does not consult `doc.usage.forgotten.*` until kit delete
   support or a contract mark is added.
-- Deferred to later slices of `#2398`: `doc.usage.model.*`, `doc.usage.host.*`,
-  prices, forecast calculation, and review-record folding.
+- Deferred to later slices of `#2398`: prices, forecast calculation, and
+  review-record folding.
 
 Run `sh ci/v3-gate.sh --hub usage` on Linux.

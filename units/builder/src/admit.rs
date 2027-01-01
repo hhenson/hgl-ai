@@ -1,5 +1,5 @@
-//! BUILD-26. Equality is of the inputs and the selected build plan. The
-//! request, seat and purpose are attributes of an answer, never of its work.
+//! BUILD-26. Equality is of the inputs and the selected build plan.
+//! TEST work stays separate even when only the tester's selection differs.
 use crate::build::{ReuseKind, Reused, Summary};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -39,17 +39,20 @@ impl Identity {
         packed: &Value,
     ) -> Self {
         let trigger = crate::request::trigger(body);
+        let purpose = body["purpose"].as_str().unwrap_or_default().into();
         let skipped: Vec<_> = recipe
             .steps
             .iter()
             .filter(|s| {
-                trigger != crate::build::Trigger::Manual && s.trigger_skip(&trigger).is_some()
+                trigger != crate::build::Trigger::Manual
+                    && s.trigger_skip_for(&trigger, purpose).is_some()
             })
             .map(|s| &s.name)
             .collect();
         let text = json!({
             "skipped":skipped,
-            "v":3,"repo":body["repo"],"unit":body["unit"],"inputs":inputs,
+            "v":4,"iterate":body["purpose"] == "iterate",
+            "repo":body["repo"],"unit":body["unit"],"inputs":inputs,
             "recipe":recipe,"steps":body["steps"],"without":without,"packed":packed,
             "keep_going":body["keep_going"].as_bool().unwrap_or(false),
             "for":body["for"],"host":lane.label,"platform":lane.platform,"arch":lane.arch,
@@ -79,12 +82,14 @@ pub fn answer(mut own: Summary, leader: &Summary, how: ReuseKind, now: DateTime<
     own.slot_reason.clone_from(&leader.slot_reason);
     own.log_dir = leader.log_dir.clone();
     own.steps = leader.steps.clone();
+    own.resources.clone_from(&leader.resources);
     own.total_steps = leader.total_steps;
     own.errors = leader.errors.clone();
     own.errors_total = leader.errors_total;
     own.tests = leader.tests.clone();
     own.warnings_total = leader.warnings_total;
     own.warnings = leader.warnings.clone();
+    own.cxx_cache_unsaved.clone_from(&leader.cxx_cache_unsaved);
     own.reused = Some(Reused {
         from: leader.id.clone(),
         host: leader.host.clone(),

@@ -1,13 +1,13 @@
 //! Preparation, execution and parsing of an individual recipe step.
-#[cfg(all(test, feature = "integration"))]
+#[cfg(all(unix, test, feature = "integration"))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use super::{Options, read_log};
+use super::{Options, read_log, test_retry};
 use crate::build::{FailedAttempt, StepStatus, StepSummary};
 use crate::exec::{
-    ArtifactVersions, Cancel, Executor, HostError, StepRun, StepSpec, Workspace, expand_vars,
+    ArtifactVersions, Cancel, Executor, HostError, StepRun, StepSpec, Workspace, step_value,
 };
 use crate::parse::{self, Parsed, Reports};
 use crate::recipe::{Need, Recipe, Step, sdk_var};
@@ -309,22 +309,48 @@ impl StepContext<'_> {
         let scratch = crate::exec::step_tmp(&self.scratch_root, index);
         let paths = [
             ("TMPDIR".to_owned(), scratch.clone()),
+            ("TMP".to_owned(), scratch.clone()),
+            ("TEMP".to_owned(), scratch.clone()),
             ("HOME".to_owned(), crate::exec::step_home(&scratch)),
         ];
         let reserved = |key: &str| paths.iter().any(|(k, _)| key.eq_ignore_ascii_case(k));
         let mut env = self.build_env.clone();
-        env.retain(|(key, _)| !reserved(key));
+        let resource = |key: &str| key.starts_with("HGL_AI_RESOURCE_");
+        env.retain(|(key, _)| !reserved(key) && !resource(key));
         env.extend_from_slice(&paths);
+        #[cfg(unix)]
+        {
+            use crate::lane::reuse::VAR;
+            env.retain(|(k, _)| k != VAR);
+            if self.opts.reuse.is_some()
+                && step
+                    .env
+                    .values()
+                    .any(|v| matches!(v.as_str(), "$HGL_AI_REUSE_DIR" | "${HGL_AI_REUSE_DIR}"))
+            {
+                env.push((VAR.into(), format!("{scratch}/reuse")));
+            }
+        }
         for n in exec.sdk_names() {
             if let Some(p) = exec.sdk(&n) {
                 env.push((sdk_var(&n), p));
             }
         }
+        let mut resources = Vec::new();
         let mut sdks = Vec::new();
         let mut tools = Vec::new();
         for need in step.needs() {
             match &need {
                 Need::Step(_) => {} // The coordinator checks planned prerequisites.
+                Need::Resource(name, _) => {
+                    let var = format!("HGL_AI_RESOURCE_{}", name.to_ascii_uppercase());
+                    if let Some(item) = self.opts.resources.get(&need.to_string()) {
+                        if let Some(dir) = &item.directory {
+                            env.push((var, dir.path().display().to_string()));
+                        }
+                        resources.push(item.clone());
+                    }
+                }
                 Need::Sdk(n) => match exec.sdk(n) {
                     Some(p) => {
                         env.push((sdk_var(n), p));
@@ -354,11 +380,14 @@ impl StepContext<'_> {
             if matches!(k.as_str(), "HGL_AI_BUILD_COLD" | "HGL_AI_RECORD") {
                 continue;
             }
-            if reserved(k) {
+            if reserved(k) || resource(k) || k == "HGL_AI_REUSE_DIR" {
                 continue;
             }
-            let v = expand_vars(v, &env);
-            env.push((k.clone(), v));
+            if let Some(v) = step_value(v, &env) {
+                env.push((k.clone(), v));
+            } else {
+                env.retain(|(key, _)| key != k);
+            }
         }
         let named = named_compilers(step, &env);
         tools.extend(named.map(|(name, tool)| (format!("{name}={tool}"), tool.to_owned())));
@@ -367,6 +396,14 @@ impl StepContext<'_> {
             .expect("planned steps run here")
             .to_owned();
         Ok(StepSpec {
+            #[cfg(unix)]
+            reuse: None,
+            #[cfg(unix)]
+            final_output_only: self
+                .opts
+                .program_ids
+                .as_ref()
+                .is_some_and(|ids| ids.contains_key(&step.name)),
             log_budget: crate::exec::launch::PIPED_LOG_BYTES,
             slice: Default::default(),
             limit_slice: self
@@ -389,6 +426,7 @@ impl StepContext<'_> {
             sockets: step.sockets,
             terminal: step.terminal,
             sdks,
+            resources,
             macos_debug: step.macos_debug.unwrap_or(false),
         })
     }
@@ -432,12 +470,40 @@ impl StepContext<'_> {
         cancel: &Cancel,
         retrying: impl FnOnce(),
     ) -> Completion {
+        let mut spec = spec;
+        spec.env
+            .retain(|(k, _)| !k.eq_ignore_ascii_case(test_retry::IDS));
+        if let Some([id]) = self
+            .opts
+            .program_ids
+            .as_ref()
+            .and_then(|ids| ids.get(&step.name))
+            .map(Vec::as_slice)
+            .filter(|_| step.env.get(test_retry::MODE).is_some_and(|v| v == "1"))
+        {
+            spec.env
+                .push((test_retry::IDS.into(), serde_json::json!([id]).to_string()));
+        }
+        #[cfg(unix)]
+        if let Some(store) = &self.opts.reuse
+            && let Some(scratch) = &spec.scratch
+            && spec.env.iter().any(|(k, _)| k == crate::lane::reuse::VAR)
+        {
+            spec.reuse = Some(std::sync::Arc::new(store.view(
+                PathBuf::from(scratch).join("reuse"),
+                std::time::SystemTime::now(),
+            )));
+        }
         let mut done = self.attempts(step, &spec, st, cancel, retrying);
         if done.summary.status == StepStatus::Fail {
             super::failed::tell(self.opts, &self.log(step), &mut done);
         }
         // Without proof that the attempt ended, its workspace is still in use.
         if !done.unreachable {
+            #[cfg(unix)]
+            if let Some(view) = &spec.reuse {
+                view.finish(done.summary.status == StepStatus::Pass, cancel);
+            }
             let needed = Need::Step(step.name.clone());
             let keep = done.summary.status == StepStatus::Pass
                 && self
@@ -484,7 +550,38 @@ impl StepContext<'_> {
             Err(run) => (Attempt::shared(self.ws, spec), *run),
         };
         let absent = run.absent;
+        let final_missing = run.packed_final_missing;
         let mut first = self.finish(step, &at, st.clone(), cancel, &mut versions, run, 1);
+        if let Some(ids) = &self.opts.program_ids {
+            if absent || (final_missing && ids.contains_key(&step.name)) {
+                first.summary.status = StepStatus::NotRun;
+            } else if let Some(names) = ids.get(&step.name)
+                && step.env.get(test_retry::MODE).is_some_and(|v| v == "1")
+            {
+                // A report can only establish the exact ID sent to this runner.
+                let [id] = names.as_slice() else {
+                    first.summary.status = StepStatus::NotRun;
+                    return first;
+                };
+                let log = read_log(&self.log(step));
+                let report = first
+                    .child_ranges
+                    .first()
+                    .filter(|_| !first.output_incomplete)
+                    .and_then(|range| log.get(..range.end as usize))
+                    .and_then(test_retry::report)
+                    .filter(|results| results.len() == 1);
+                first.summary.status = match (
+                    first.summary.status,
+                    report.and_then(|r| r.get(id).copied()),
+                ) {
+                    (StepStatus::Pass, Some(true)) => StepStatus::Pass,
+                    (StepStatus::Fail, Some(false)) => StepStatus::Fail,
+                    _ => StepStatus::NotRun,
+                };
+            }
+            return first;
+        }
         if absent {
             return first;
         }
@@ -619,6 +716,30 @@ impl StepContext<'_> {
         {
             return first;
         }
+        let mut retry_spec = spec.clone();
+        let mut selected = None;
+        if step.env.get(test_retry::MODE).is_some_and(|v| v == "1") {
+            let log = read_log(&self.log(step));
+            let ids = (!first.output_incomplete && first.summary.exit.is_some_and(|n| n != 0))
+                .then(|| first.child_ranges.first())
+                .flatten()
+                .and_then(|range| log.get(..range.end as usize))
+                .and_then(test_retry::failures);
+            let Some(ids) = ids else {
+                first.no_retry("incomplete failed test program evidence");
+                return first;
+            };
+            let Ok(value) = serde_json::to_string(&ids) else {
+                first.no_retry("could not encode failed test programs");
+                return first;
+            };
+            if value.len() > 8192 {
+                first.no_retry("too many failed test programs to select");
+                return first;
+            }
+            retry_spec.env.push((test_retry::IDS.into(), value));
+            selected = Some(ids);
+        }
         // Verification and the second execution share a fresh attempt budget.
         retrying();
         if cancel.is_cancelled() {
@@ -644,7 +765,7 @@ impl StepContext<'_> {
             return first;
         }
         // The first attempt has its result and reports. Its workspace goes.
-        let clean = self.attempt(spec, cancel).and_then(|at| {
+        let clean = self.attempt(&retry_spec, cancel).and_then(|at| {
             let seen = self.inherited(step, &at, cancel).map_err(|e| StepRun {
                 error: Some(format!("could not list the reports before a retry: {e}")),
                 ..Default::default()
@@ -696,7 +817,22 @@ impl StepContext<'_> {
         // A stopped retry has no result, even where cap reports its exit. Nor has a launch
         // refused after rotation.
         let stopped = run.stopped && !run.unreachable;
-        if stopped || run.exit.is_none() && run.limit.is_some() {
+        let unproven_pass = selected.as_ref().is_some_and(|expected| {
+            if run.exit != Some(0) || run.unreachable {
+                return false;
+            }
+            let log = self.log(step);
+            let bytes = read_log(&log);
+            let end = run.parsed_bytes.unwrap_or(bytes.len() as u64);
+            run.output_incomplete
+                || std::fs::metadata(&log).map_or(true, |m| m.len() != bytes.len() as u64)
+                || bytes
+                    .get(..end as usize)
+                    .is_none_or(|child| !test_retry::covers(child, expected))
+        });
+        let refused = selected.is_some() && run.exit.is_none() && !run.unreachable;
+        let capped = run.limit.is_some() && (selected.is_some() || run.exit.is_none());
+        if stopped || capped || unproven_pass || refused {
             // The first attempt is the step's result, so STEP.log is its log again.
             if saved && let Err(e) = std::fs::rename(&earlier, self.log(step)) {
                 return first.rotation_failed(
@@ -711,9 +847,16 @@ impl StepContext<'_> {
             }
             let result = &mut first.summary;
             result.limit = run.limit.map(String::from);
-            if stopped {
+            if stopped || capped || unproven_pass {
                 result.wall_ms = result.wall_ms.saturating_add(run.wall.as_millis() as u64);
+            }
+            if stopped {
                 first.retry_stopped(self.build_stop.is_cancelled());
+            }
+            if unproven_pass {
+                first.no_retry("the repeat did not report all selected programs passing");
+            } else if refused && !stopped && run.limit.is_none() {
+                first.no_retry("the repeat could not run");
             }
             self.append_retry_stop(step, spec, &run, &mut first);
             return first;
@@ -888,7 +1031,12 @@ impl StepContext<'_> {
             for (p, size) in collected.files {
                 let rel = p
                     .strip_prefix(log_dir)
-                    .map(|r| r.display().to_string())
+                    .map(|r| {
+                        r.components()
+                            .map(|c| c.as_os_str().to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    })
                     .unwrap_or_else(|_| p.display().to_string());
                 if uses_xml && rel.ends_with(".xml") {
                     match read_report(&p, size) {
@@ -977,13 +1125,13 @@ impl StepContext<'_> {
 }
 
 crate::integration_items! {
-    #[cfg(all(test, feature = "integration"))]
+    #[cfg(all(unix, test, feature = "integration"))]
     #[path = "../../integration/repeats.rs"]
     mod repeats;
 }
 
 crate::integration_items! {
-    #[cfg(all(test, feature = "integration"))]
+    #[cfg(all(unix, test, feature = "integration"))]
     #[path = "../../integration/inherited.rs"]
     mod inherited;
 }
@@ -1063,7 +1211,7 @@ fn unreadable_or_short_report_is_incomplete() {
     assert!(read_report(&path, 42).is_err());
 }
 
-#[cfg(all(test, feature = "integration"))]
+#[cfg(all(unix, test, feature = "integration"))]
 fn packed_suite(
     root: PathBuf,
     recipe: &Recipe,
@@ -1074,7 +1222,7 @@ fn packed_suite(
     packed_completion(root, recipe, script, times, budget).summary
 }
 
-#[cfg(all(test, feature = "integration"))]
+#[cfg(all(unix, test, feature = "integration"))]
 fn packed_completion(
     root: PathBuf,
     recipe: &Recipe,
@@ -1085,7 +1233,7 @@ fn packed_completion(
     packed_selected(root, recipe, script, times, budget, None)
 }
 
-#[cfg(all(test, feature = "integration"))]
+#[cfg(all(unix, test, feature = "integration"))]
 fn packed_fixture(
     root: &Path,
     script: &str,
@@ -1124,7 +1272,7 @@ fn packed_fixture(
 }
 
 /// [`packed_completion`] of a run that selects steps, as `only` names them.
-#[cfg(all(test, feature = "integration"))]
+#[cfg(all(unix, test, feature = "integration"))]
 fn packed_selected(
     root: PathBuf,
     recipe: &Recipe,
@@ -1133,18 +1281,29 @@ fn packed_selected(
     budget: u64,
     only: Option<Vec<String>>,
 ) -> Completion {
+    let opts = Options {
+        release: true,
+        times,
+        only,
+        ..Default::default()
+    };
+    packed_with_options(root, recipe, script, budget, opts)
+}
+
+#[cfg(all(unix, test, feature = "integration"))]
+fn packed_with_options(
+    root: PathBuf,
+    recipe: &Recipe,
+    script: &str,
+    budget: u64,
+    mut opts: Options,
+) -> Completion {
     let step = &recipe.steps[0];
     let marks = root.join("marks");
     std::fs::create_dir_all(&marks).unwrap();
     let mark = marks.join("mark").display().to_string();
     let (ws, exec) = packed_fixture(&root, script, &marks);
-    let opts = Options {
-        release: true,
-        times,
-        only,
-        log_dir: root,
-        ..Default::default()
-    };
+    opts.log_dir = root;
     let cancel = Cancel::default();
     let ctx = StepContext {
         started: Instant::now(),

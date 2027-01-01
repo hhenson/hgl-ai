@@ -1,13 +1,23 @@
 //! Deploy service and host agent. The set revision selects at most one order
 //! for the fleet. The host revision fences every local state transition.
+//!
+//! Of Unix alone. The program of Windows (`src/bin/hgl-ai-deploy-windows.rs`) is of this package
+//! and takes only the files that it shares: `image`, `pair`, `slots` and `windows`.
+#![cfg(unix)]
+
 pub mod agent;
 mod end;
 mod files;
 pub mod health;
+mod held;
+mod image;
 pub mod limits;
+pub mod line;
 pub mod local;
 pub mod mac;
 mod marker;
+mod observe;
+pub mod pair;
 mod proof;
 pub mod proto;
 mod prune;
@@ -20,9 +30,13 @@ pub mod slots;
 pub mod status;
 pub mod upgrade;
 mod ways;
+pub mod windows;
 use anyhow::{Context, Result, bail, ensure};
+pub use held::{Hold, Would};
 use hgl_ai_kit::testing::player::Contracts;
 use hgl_ai_kit::{Answer, Draft, Hub, HubError, Message, Reply, Revision, clock::utc_stamp};
+use image::build_id;
+pub use observe::{Observed, Observer};
 pub use proof::{Entry, Plan, Release};
 use proto::{DeployRecord, DeployState as State, Operation, Order, SignedOrder};
 pub use requests::Requests;
@@ -39,12 +53,6 @@ use std::time::Duration;
 
 const SET: &str = "doc.deploy.set";
 const RULES: &str = "doc.rules.rules";
-
-fn build_id(id: &str) -> bool {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$").unwrap())
-        .is_match(id)
-}
 
 fn string(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
@@ -103,17 +111,26 @@ async fn ask_wait(h: &dyn Hub) -> Duration {
 
 /// `wait` is `ask_seconds` of the limits in force.
 async fn request_reply(h: &dyn Hub, wait: Duration, draft: Draft) -> Result<Reply> {
+    Ok(request_with_id(h, wait, draft).await?.1)
+}
+
+/// The reply, and the ID of the request that it answers.
+async fn request_with_id(h: &dyn Hub, wait: Duration, draft: Draft) -> Result<(String, Reply)> {
     let kind = draft.kind.clone();
     let Answer::Reply(msg) = h.request(draft, h.clock().now() + wait).await? else {
         return Err(NoAnswer(kind).into());
     };
-    let (_, reply) = Reply::of(&msg.body).context("invalid reply")?;
-    Ok(reply)
+    Reply::of(&msg.body).context("invalid reply")
 }
 
 async fn ask(h: &dyn Hub, wait: Duration, draft: Draft) -> Result<Value> {
+    Ok(ask_with_id(h, wait, draft).await?.1)
+}
+
+/// The value of the answer, and the ID of the request that it answers.
+async fn ask_with_id(h: &dyn Hub, wait: Duration, draft: Draft) -> Result<(String, Value)> {
     let kind = draft.kind.clone();
-    let reply = request_reply(h, wait, draft).await?;
+    let (id, reply) = request_with_id(h, wait, draft).await?;
     if reply.state == hgl_ai_kit::State::Refused {
         let why = reply.reason.unwrap_or_else(|| "no reason".into());
         return Err(Refusal(kind, why).into());
@@ -124,7 +141,7 @@ async fn ask(h: &dyn Hub, wait: Duration, draft: Draft) -> Result<Value> {
     {
         return Err(Refusal(kind, "rules revision changed".into()).into());
     }
-    Ok(value)
+    Ok((id, value))
 }
 
 // The contracts that this program was built with, and the IDs in `common` that every
@@ -158,6 +175,16 @@ impl Schemas {
         self.check(id, &d.value)?;
         Ok(d)
     }
+
+    async fn order_rules(&self, h: &dyn Hub) -> Result<hgl_ai_kit::Doc> {
+        let mut doc = h.doc_get(RULES).await?.context("missing rules")?;
+        // The limits reader validates and reports on the deploy section independently.
+        if let Some(rules) = doc.value.as_object_mut() {
+            rules.remove("deploy");
+        }
+        self.check("doc.rules.v2", &doc.value)?;
+        Ok(doc)
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -180,6 +207,10 @@ pub struct Host {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_id: Option<String>,
     pub units: Map<String, Record>,
+    /// Units that another hand installs here. `Proof::host` leaves only those that `units`
+    /// does not have.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub observed: Map<String, Observed>,
     #[serde(default)]
     pub services: Set<String>,
     #[serde(default)]
@@ -261,6 +292,10 @@ pub struct Record {
     /// deploy's own roll is still to be removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancelling: Option<String>,
+    /// Path-free helper failure for the current order while its install
+    /// reservation can still outlive the command. Only inspection decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_failure: Option<String>,
     #[serde(default)]
     pub switch_seq: u64,
     /// When the helper last said that work goes on in a roll-back, Unix microseconds. The

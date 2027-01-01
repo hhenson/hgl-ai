@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.usage.model.<account>.<model>: the record of a model on an account (usage card; #2445, #2449), each part of the key in key-token.v1. Its counts are record.v1's. The model mix is set by these figures, and a trial of two models on one class of task is read from them. v2 has no such document. It holds no state of a task or of a worker: it is a sum over tasks, and outlives them.",
+  "description": "doc.usage.model.<account>.<model>: the record of a model on an account (usage card; #2445, #2449), each part of the key in key-token.v1. If encoding the model would exceed the 300-byte token limit, the writer encodes a shortened name with a readable prefix, a hyphen and the first 16 lowercase hexadecimal digits of the original name's SHA-256 digest. Literal names already ending in that suffix pattern are shortened too. Its counts are record.v1's. The model mix is set by these figures, and a trial of two models on one class of task is read from them. v2 has no such document. It holds no state of a task or of a worker: it is a sum over tasks, and outlives them.",
   "$ref": "./record.v1.schema.json",
   "type": "object",
   "properties": {
@@ -12,7 +12,7 @@
     "model": {
       "type": "string",
       "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
-      "description": "The model."
+      "description": "The original model name, including when its key uses a shortened name."
     },
     "folded": {
       "type": "object",

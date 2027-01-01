@@ -4,17 +4,6 @@ use serde_json::json;
 
 mod repository;
 
-macro_rules! fixture {
-    ($path:literal) => {
-        serde_json::from_str::<Value>(include_str!(concat!(
-            "../../../../contracts/",
-            $path,
-            ".json"
-        )))
-        .unwrap()
-    };
-}
-
 /// The contract's row of a step that the landed recipe leaves out, as step `name`.
 fn left_out(name: &str) -> Value {
     let build =
@@ -191,13 +180,102 @@ async fn a_statement_counts_from_its_unit_on_the_host_that_it_states() {
             "{wrong}"
         );
     }
-    // The statement names its sender's host and the record another.
-    let mut g = sent("builder.build-b", test);
-    g.built.body["host"] = json!("build-b");
-    assert!(g.pass().await.is_err());
+    // The run still names the exact build statement, but the build record has
+    // moved to a different host since that statement was made.
+    let mut g = sent(build, test);
+    g.build["host"] = json!("build-b");
+    assert_eq!(error(g).await, "event differs from record");
     let mut g = sent(build, "tester.test-b");
     g.verdict.body["host"] = json!("test-b");
     assert!(g.pass().await.is_err());
+}
+
+#[tokio::test]
+async fn the_gate_passes_with_the_replacement_build_and_test() -> Result<()> {
+    use crate::{landing::Staged, plan, queue::LandAsk};
+
+    let mut g = Gate::new();
+    g.direct();
+    g.built.env.sender = "builder.build-a".into();
+    g.verdict.env.sender = "tester.test-a".into();
+    let old_build = g.built.clone();
+    g.run["builder"] = json!("build-b");
+    g.verdict.body["builder"] = json!("build-b");
+    let mut late_test = g.verdict.clone();
+    late_test.place.seq = 7;
+    let hub = g.hub().await;
+    hub.unit("builder", "builder", true);
+    hub.unit("tester", "tester", true);
+    let lander = hub.connect("lander");
+
+    g.built.env.sender = "builder.build-b".into();
+    g.built.env.id = "replacement-build".into();
+    g.built.place.seq = 5;
+    g.verdict.env.sender = "tester.test-b".into();
+    g.verdict.env.id = "replacement-verdict".into();
+    g.verdict.place.seq = 6;
+    for row in [&mut g.build, &mut g.built.body] {
+        row["host"] = json!("build-b");
+    }
+    for row in [&mut g.run, &mut g.verdict.body] {
+        row["host"] = json!("test-b");
+        row["builder"] = json!("build-b");
+    }
+    g.run["asked"]["event"]["id"] = json!(g.built.env.id);
+    for (owner, kind, row) in [
+        ("builder.build-b", BUILD, &g.build),
+        ("tester.test-b", RUN, &g.run),
+    ] {
+        let key = format!("{kind}.{}", string(&row["id"]));
+        let revision = lander.doc_get(&key).await?.unwrap().revision;
+        hub.connect(owner)
+            .doc_update(&key, row.clone(), revision)
+            .await?;
+    }
+
+    let ask: LandAsk = serde_json::from_value(json!({
+        "repo":"demo","pr":11,"issue":7,"head":g.build["head"],
+        "asked_at":"20261218T000000Z","request":"land-11","revision":1
+    }))?;
+    let staged = Staged {
+        pr: ask.pr,
+        head: ask.head.clone(),
+        main: string(&g.build["base_sha"]).into(),
+        tree: string(&g.build["tree"]).into(),
+        merge: "d".repeat(40),
+    };
+    let mut gate = plan::Gate {
+        ask: &ask,
+        life: None,
+        staged: &staged,
+        unit: g.unit,
+        test_recipe: 7,
+        change: None,
+        originals: &[],
+        after: 0,
+        visit: None,
+        moved: None,
+        asked: &plan::Asked::new(),
+        past: None,
+        recorded: None,
+    };
+    let stale_build = [&old_build, &g.verdict];
+    gate.originals = &stale_build;
+    assert!(gate.decided(&lander, "linux-x86_64").await?.is_none());
+    let stale_test = [&g.built, &late_test];
+    gate.originals = &stale_test;
+    assert!(gate.decided(&lander, "linux-x86_64").await?.is_none());
+
+    let history = [&old_build, &g.built, &g.verdict, &late_test];
+    gate.originals = &history;
+    let plan::State::Pass(work) = gate.state(&lander, "linux-x86_64").await? else {
+        panic!("the original ask did not advance with the replacement evidence");
+    };
+    assert_eq!(
+        (work.build, work.verdict),
+        (g.built.place.seq, g.verdict.place.seq)
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -236,7 +314,7 @@ async fn producer_must_have_run_the_stated_steps_including_skips() {
     let job = &mut g.maker["asked"]["request"]["body"];
     job["worktree_trigger"] = json!("full");
     job.as_object_mut().unwrap().remove("steps");
-    check_build_scope(&g.maker).unwrap();
+    assert!(check_build_scope(&g.maker).is_err());
 }
 
 #[tokio::test]
@@ -336,6 +414,7 @@ async fn role_reuse_follows_the_asking_seat_and_ask_id() {
         assert!(g.pass().await.is_err());
     }
     for change in [
+        |g: &mut Gate| g.maker["notify"] = json!("impl-demo-7"),
         |g: &mut Gate| g.maker["notify_parts"]["issue"] = json!(8),
         |g: &mut Gate| g.maker["asked"]["request"]["env"]["seat_parts"]["issue"] = json!(8),
         |g: &mut Gate| g.maker["asked"]["request"]["body"]["notify"] = json!("impl-demo-7"),
@@ -488,7 +567,7 @@ async fn a_reused_release_run_must_execute_every_test_step() {
             .unwrap();
         assert!(
             DispatchPass::default()
-                .read(&hub.connect("lander"), RUN, id)
+                .read(&hub.connect("lander"), RUN, id, false)
                 .await
                 .is_err()
         );
@@ -528,74 +607,29 @@ fn iterate_producer() -> Gate {
     g
 }
 
+/// #6137. A stored gate can name an iterate producer from before the
+/// builder separated the keys. Even identical work cannot supply that gate.
 #[tokio::test]
-async fn default_iterate_can_supply_an_identical_complete_plan() {
+async fn a_stored_iterate_producer_cannot_supply_a_gate() {
     let mut g = iterate_producer();
-    g.pass().await.unwrap();
-    g.maker["asked"]["request"]["body"]["steps"] = json!(["compile"]);
-    assert!(g.pass().await.is_err());
-}
-
-#[tokio::test]
-async fn an_explicit_pull_request_trigger_can_match_the_gate_plan() {
-    let mut g = iterate_producer();
-    g.maker["asked"]["request"]["body"]["worktree_trigger"] =
-        json!({"pull_request":{"full":false}});
-    g.pass().await.unwrap();
-    g.maker["asked"]["request"]["body"]["steps"] = json!(["compile"]);
-    assert!(g.pass().await.is_err());
-}
-
-#[tokio::test]
-async fn unnamed_iterate_triggers_can_produce_the_same_gate_work() {
-    let mut refused = Vec::new();
-    for trigger in ["workflow_dispatch", "nightly", "release_tag"] {
-        let mut g = iterate_producer();
-        g.maker["asked"]["request"]["body"]["worktree_trigger"] = json!(trigger);
-        if let Err(error) = g.pass().await {
-            refused.push((trigger, error));
-        }
-        g.maker["asked"]["request"]["body"]["steps"] = json!(["compile"]);
-        assert!(g.pass().await.is_err(), "{trigger} named build subset");
-        g.maker["asked"]["request"]["body"]
-            .as_object_mut()
-            .unwrap()
-            .remove("steps");
-        g.run["asked"]["event"]["steps"] = json!(["unit"]);
-        assert!(g.pass().await.is_err(), "{trigger} partial release tests");
-    }
-    assert!(refused.is_empty(), "{refused:?}");
-}
-
-#[tokio::test]
-async fn iterate_reuse_requires_the_same_trigger_exclusions() {
-    for trigger in ["workflow_dispatch", "nightly", "release_tag"] {
-        let mut g = iterate_producer();
-        g.maker["asked"]["request"]["body"]["worktree_trigger"] = json!(trigger);
-        for d in [&mut g.build, &mut g.built.body, &mut g.maker] {
-            d["steps"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({"name":"publish","status":"skipped","trigger_skip":"main-only"}));
-        }
-        g.pass().await.unwrap();
-        g.maker["steps"][1] = json!({"name":"publish","status":"pass"});
-        assert!(g.pass().await.is_err(), "{trigger} ran an excluded step");
-        g.maker["steps"][1] =
-            json!({"name":"publish","status":"skipped","trigger_skip":"trigger-mismatch"});
-        assert!(g.pass().await.is_err(), "{trigger} changed the exclusion");
-    }
-}
-
-#[tokio::test]
-async fn iterate_test_handoff_does_not_select_build_steps_or_replace_release_tests() {
-    let mut g = iterate_producer();
+    let refused = async |g: &Gate| {
+        assert!(accepts("doc.builder.build.v2", &g.maker));
+        assert_eq!(g.pass().await.unwrap_err().to_string(), "wrong build scope");
+    };
+    refused(&g).await;
     let handoff = json!({"steps":["unit"],"times":3});
     g.maker["asked"]["request"]["body"]["test"] = handoff.clone();
     g.maker["test"] = handoff;
-    g.pass().await.unwrap();
-    g.run["asked"]["event"]["steps"] = json!(["unit"]);
-    assert!(g.pass().await.is_err());
+    refused(&g).await;
+    for trigger in [
+        json!({"pull_request":{"full":false}}),
+        json!("workflow_dispatch"),
+        json!("nightly"),
+        json!("release_tag"),
+    ] {
+        g.maker["asked"]["request"]["body"]["worktree_trigger"] = trigger;
+        refused(&g).await;
+    }
 }
 
 #[tokio::test]

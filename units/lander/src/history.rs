@@ -26,9 +26,10 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+mod decisions;
 mod index;
 mod mend;
-use index::{Changes, Index, Lately, Old, Ref};
+use index::{Changes, Index, Lately, Nodes, Ref};
 
 /// Every document of the lander.
 const OWN: &str = "doc.lander.";
@@ -65,9 +66,9 @@ const READS: [&str; 3] = ["evt.roles.done", OBJECTION, DECISION];
 /// The word of a designer or an architect against a change.
 const OBJECTION: &str = "evt.roles.blocked";
 const DECISION: &str = "evt.coordinator.decision";
-/// The rule of the request for the designer's read. That and each request for a
-/// review are the decisions that are facts. The others follow what the lander
-/// says, and would wake it for nothing.
+/// The rule of the request for the designer's read. That, each request for a
+/// review and operator steps to land or set aside a writer line are facts. The
+/// others follow what the lander says, and would wake it for nothing.
 pub(crate) const READ_RULE: &str = "contract-read";
 
 /// The kinds that a landing rests on, each a subject of EVT. `read`: it
@@ -79,10 +80,20 @@ pub(crate) fn kinds(read: bool, bar: bool) -> impl Iterator<Item = &'static str>
     FACTS.into_iter().chain([NOT_RUN]).chain(reads)
 }
 
+fn writer_decision(m: &Message) -> bool {
+    m.env.kind == DECISION
+        && m.body["action"] == "superseded"
+        && m.body["detached_writer_head"].is_string()
+}
+
 pub fn is_fact(m: &Message) -> bool {
     let kind = m.env.kind.as_str();
     if kind == DECISION {
-        return m.body["rule"] == READ_RULE || m.body["action"] == "review";
+        let b = &m.body;
+        return b["rule"] == READ_RULE
+            || b["action"] == "review"
+            || writer_decision(m)
+            || (b["action"] == "land" && b["override"].is_object());
     }
     FACTS.contains(&kind) || kind == NOT_RUN || READS.contains(&kind)
 }
@@ -144,6 +155,10 @@ fn names(m: &Message) -> (Option<&str>, Vec<(Option<String>, u64)>) {
     for key in ["task", "seat"] {
         name(b[key]["repo"].as_str().or(home), b[key]["issue"].as_u64());
     }
+    if m.env.kind == "evt.bridge.turn" {
+        let target = &b["target"];
+        name(target["repo"].as_str().or(home), target["issue"].as_u64());
+    }
     if let Some(hub::Seat::Worker { repo, issue, .. } | hub::Seat::Topic { repo, issue, .. }) =
         m.env.from_seat()
     {
@@ -182,12 +197,23 @@ fn number(key: &str, before: char) -> Result<u64> {
     last.context("invalid evidence index")
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SUBJECT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Where a fact is found: under one of these for each change that it
 /// [concerns], and for an issue's event under that issue.
 fn subjects(m: &Message) -> Vec<String> {
+    #[cfg(test)]
+    SUBJECT_CALLS.set(SUBJECT_CALLS.get() + 1);
     let (home, named) = names(m);
     if named.is_empty() {
-        return vec![subject(home, None)];
+        return if UNNAMED.contains(&m.env.kind.as_str()) {
+            vec![subject(home, None)]
+        } else {
+            vec!["archive".into()]
+        };
     }
     let named = named.iter();
     named
@@ -229,6 +255,12 @@ struct Head {
     through: u64,
     /// Places passed without a delivery, as inclusive ranges.
     missing: Vec<(u64, u64)>,
+    /// Older readers counted detached writer decisions as passed places.
+    #[serde(default)]
+    writer_decisions: bool,
+    /// Non-news is kept under fact!archive! for repair only.
+    #[serde(default)]
+    archived: bool,
     /// The index of the facts in all earlier pages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root: Option<Ref>,
@@ -258,6 +290,8 @@ impl Head {
             made,
             through: 0,
             missing: Vec::new(),
+            writer_decisions: true,
+            archived: true,
             root: None,
             pages: Vec::new(),
             facts: 0,
@@ -568,16 +602,48 @@ async fn begun(hub: &dyn Hub) -> Result<bool> {
     }
 }
 
+/// The last committed evidence state. Health reads it even while a deferred
+/// scan holds the history lock.
+#[derive(Clone)]
+pub(crate) struct EvidenceHealth {
+    pub(crate) progress: (Time, u64, Option<Lost>),
+    pub(crate) pending: bool,
+}
+
+/// The same keys as the persistent index, for the pages still named by the head.
+#[derive(Default)]
+struct RecentLookup {
+    subjects: BTreeMap<String, BTreeSet<u64>>,
+    pulls: BTreeMap<Name, Pull>,
+}
+
+impl RecentLookup {
+    fn add(&mut self, m: &Message) {
+        for key in subjects(m) {
+            self.subjects.entry(key).or_default().insert(m.place.seq);
+        }
+        if let Some((name, pull)) = Pull::of(m) {
+            self.pulls.entry(name).or_default().add(&pull);
+        }
+    }
+}
+
 pub struct History {
+    health: Option<tokio::sync::watch::Sender<EvidenceHealth>>,
     hub: Arc<dyn Hub>,
     head: Head,
     head_revision: Revision,
     index: Index,
-    /// How many pages the head names itself before they move into the index.
-    listed: usize,
+    figures: Figures,
+    verify_index: bool,
+    recovery: decisions::Recovery,
     /// The facts of the pages that the head names, each with its page.
     recent: BTreeMap<u64, (String, Message)>,
-    /// The last page: its revision and its rows.
+    lookup: RecentLookup,
+    page_size: usize,
+    #[cfg(test)]
+    page_reads: usize,
+    /// The appendable tail. A page with unpublished rows is sealed.
     page_revision: Option<Revision>,
     page: Vec<Value>,
     /// Earlier pages read lately.
@@ -587,7 +653,11 @@ pub struct History {
 }
 
 fn row(m: &Message) -> Value {
-    json!({"seq": m.place.seq, "message": m.to_json()})
+    let mut row = json!({"seq": m.place.seq, "message": m.to_json()});
+    if let Some(at) = m.accepted_at() {
+        row["accepted_at"] = json!(at);
+    }
+    row
 }
 
 fn place(row: &Value) -> Result<u64> {
@@ -597,8 +667,11 @@ fn place(row: &Value) -> Result<u64> {
 fn fact(row: &Value) -> Result<Message> {
     let seq = place(row)?;
     let bytes = serde_json::to_vec(&row["message"])?;
-    Message::decode(&bytes, Place::new(hub::EVENTS, seq))
-        .map_err(|_| anyhow::anyhow!("invalid evidence at EVT {seq}"))
+    let mut place = Place::new(hub::EVENTS, seq);
+    if let Some(at) = row.get("accepted_at") {
+        place = place.with_accepted_at(serde_json::from_value(at.clone())?);
+    }
+    Message::decode(&bytes, place).map_err(|_| anyhow::anyhow!("invalid evidence at EVT {seq}"))
 }
 
 /// A page of the copy of the EVT made at `made`. A repair tells by that time whose places
@@ -609,9 +682,11 @@ fn page_of(made: Time, rows: &[Value]) -> Value {
 
 async fn rows(hub: &dyn Hub, id: &str) -> Result<(Vec<Value>, Revision)> {
     let doc = hub.doc_get(&format!("{PAGES}{id}")).await?;
-    let doc = doc.with_context(|| format!("lost evidence page {id}"))?;
-    let rows = doc.value["facts"].as_array();
-    Ok((rows.context("invalid evidence page")?.clone(), doc.revision))
+    let mut doc = doc.with_context(|| format!("lost evidence page {id}"))?;
+    let Some(Value::Array(rows)) = doc.value.get_mut("facts").map(Value::take) else {
+        anyhow::bail!("invalid evidence page");
+    };
+    Ok((rows, doc.revision))
 }
 
 fn pulls<'a>(facts: impl Iterator<Item = &'a Message>) -> BTreeMap<Name, Pull> {
@@ -622,12 +697,16 @@ fn pulls<'a>(facts: impl Iterator<Item = &'a Message>) -> BTreeMap<Name, Pull> {
     pulls
 }
 
+fn fact_key(subject: &str, seq: u64) -> String {
+    format!("{FACT}{subject}!{seq:020}")
+}
+
 /// The rows of the index for these facts, each with its page.
 fn fact_rows<'a>(facts: impl Iterator<Item = (&'a str, &'a Message)>) -> Changes {
     let mut changes = Changes::new();
     for (page, m) in facts {
         for subject in subjects(m) {
-            let key = format!("{FACT}{subject}!{:020}", m.place.seq);
+            let key = fact_key(&subject, m.place.seq);
             changes.insert(key, Some(json!(page)));
         }
     }
@@ -643,9 +722,28 @@ fn pull_rows(changes: &mut Changes, (repo, pr): &Name, pull: &Pull) {
 }
 
 impl History {
+    fn snapshot(&self) -> EvidenceHealth {
+        EvidenceHealth {
+            progress: (self.made(), self.through(), self.lost()),
+            pending: self.recovery_pending(),
+        }
+    }
+
+    pub(crate) fn observe(&mut self) -> tokio::sync::watch::Receiver<EvidenceHealth> {
+        let (send, receive) = tokio::sync::watch::channel(self.snapshot());
+        self.health = Some(send);
+        receive
+    }
+
+    fn report_health(&self) {
+        if let Some(health) = &self.health {
+            health.send_replace(self.snapshot());
+        }
+    }
+
     /// Apply live figure updates for inline head pages, index fanout and caches.
     pub fn configure(&mut self, figures: &Figures) {
-        self.listed = figures.evidence_head_pages.max(1);
+        self.figures.clone_from(figures);
         self.index
             .configure(figures.evidence_index_rows, figures.evidence_index_cache);
         self.read.resize(figures.evidence_page_cache);
@@ -698,11 +796,13 @@ impl History {
         }
     }
 
-    /// [Self::load], where each part of the index is there and unchanged too. Without one,
-    /// no later page can be put away.
+    /// [Self::saved], where each part of the index is there and unchanged too. Without one,
+    /// no later page can be put away. A transient read error or repeated
+    /// rotation leaves verification pending for the next maintenance pass.
     async fn whole(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
+        let mut remaining = figures.decision_recovery_tries.max(1);
         loop {
-            let mut history = Self::load(hub.clone(), figures).await?;
+            let mut history = Self::saved(hub.clone(), figures).await?;
             let root = history.head.root.clone();
             let Err(e) = history.index.check(root.as_ref()).await else {
                 return Ok(history);
@@ -711,6 +811,7 @@ impl History {
                 // It shows no fault of the index. What rests on that part fails by itself.
                 let why = crate::redact::redact(&e.to_string());
                 tracing::warn!(%why, "the evidence index is not checked");
+                history.verify_index = true;
                 return Ok(history);
             }
             // Another instance can have made a new root since, and taken the old parts away.
@@ -718,13 +819,31 @@ impl History {
             if now.is_some_and(|doc| doc.revision == history.head_revision) {
                 return Err(e);
             }
+            remaining -= 1;
+            if remaining == 0 {
+                // The old root is gone. Take a fresh readable head and pages
+                // without starting another traversal before readiness.
+                let mut latest = Self::saved(hub, figures).await?;
+                latest.verify_index = true;
+                tracing::warn!("evidence index keeps changing, verification deferred");
+                return Ok(latest);
+            }
         }
     }
 
     /// [Self::load], where a head that cannot be read, or a page or a part of the index
     /// that it rests on, is made anew first.
     pub async fn reload(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
+        let mut history = Self::checked(hub, figures).await?;
+        if !history.verify_index {
+            history.try_recovery().await?;
+        }
+        Ok(history)
+    }
+
+    async fn checked(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
         let why = match Self::whole(hub.clone(), figures).await {
+            Err(e) if e.is::<Remade>() => return Err(e),
             Err(why) if unread::is_unreadable(&why) => why,
             loaded => return loaded,
         };
@@ -734,7 +853,9 @@ impl History {
             Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => None,
             Err(e) => return Err(e.context(format!("{why:#}, and it is not rebuilt"))),
         };
-        let mut history = Self::load(hub, figures).await?;
+        let mut history = Self::saved(hub, figures).await?;
+        // A competing write does not prove that its index was repaired.
+        history.verify_index = mended.is_none();
         history.mended = mended;
         Ok(history)
     }
@@ -744,10 +865,45 @@ impl History {
         self.mended.as_deref().map(|how| (HEAD, how))
     }
 
+    pub(crate) fn report_mend(&mut self, registry: &unread::Mended) {
+        if let Some((name, how)) = self.mended() {
+            registry.add(name, how);
+            self.mended = None;
+        }
+    }
+
     /// A page is written before the head that counts it. A row the head does
     /// not count yet is delivered again. A counted one that is gone is an
     /// error: its place would read as passed.
     pub async fn load(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
+        let mut history = Self::saved(hub, figures).await?;
+        history.try_recovery().await?;
+        Ok(history)
+    }
+
+    /// A racing delivery also reloads the copy. Keep the retained read across
+    /// that replacement, just as for a conflict on the marker itself.
+    pub(crate) async fn refresh(&mut self, figures: &Figures) -> Result<()> {
+        let saved = Self::checked(self.hub.clone(), figures).await?;
+        self.adopt(saved)?;
+        if !self.verify_index {
+            self.try_recovery().await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn maintain(&mut self, figures: &Figures) -> Result<()> {
+        if self.verify_index {
+            return self.refresh(figures).await;
+        }
+        if self.recovery_pending() || !self.head.archived {
+            self.configure(figures);
+            self.try_recovery().await?;
+        }
+        Ok(())
+    }
+
+    async fn saved(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
         let saved = hub.doc_get(HEAD).await?.context("lost evidence head")?;
         let head = Head::read(saved.value)?;
         // Without the root no fact in the index is found, and its place would read as passed.
@@ -761,11 +917,14 @@ impl History {
         // earlier one. It counts in the later.
         let mut recent = BTreeMap::<u64, (String, Message)>::new();
         let (mut page_revision, mut page) = (None, Vec::new());
+        let mut lookup = RecentLookup::default();
         for id in &head.pages {
             let (rows, revision) = rows(hub.as_ref(), id).await?;
+            let mut appendable = true;
             for row in &rows {
                 let seq = place(row)?;
                 if head.lacks(seq) {
+                    appendable = false;
                     continue;
                 }
                 let m = fact(row)?;
@@ -773,7 +932,16 @@ impl History {
                     ensure!(old == m, "conflicting evidence at EVT {seq}");
                 }
             }
-            (page_revision, page) = (Some(revision), rows);
+            // Another writer can publish these extra rows without changing
+            // the page revision. Never overwrite them under a stale head.
+            (page_revision, page) = if appendable {
+                (Some(revision), rows)
+            } else {
+                (None, Vec::new())
+            };
+        }
+        for (_, m) in recent.values() {
+            lookup.add(m);
         }
         ensure!(
             head.indexed + recent.len() as u64 == head.facts,
@@ -788,9 +956,16 @@ impl History {
                 figures.evidence_index_rows,
                 figures.evidence_index_cache,
             ),
-            listed: figures.evidence_head_pages.max(1),
+            figures: figures.clone(),
+            health: None,
+            verify_index: false,
+            recovery: Default::default(),
             hub,
+            #[cfg(test)]
+            page_reads: 0,
+            page_size: serde_json::to_vec(&page_of(head.made, &page))?.len(),
             head,
+            lookup,
             head_revision: saved.revision,
             recent,
             page_revision,
@@ -805,6 +980,10 @@ impl History {
     async fn page(&mut self, id: &str) -> Result<Arc<BTreeMap<u64, Message>>> {
         if let Some(known) = self.read.get(id) {
             return Ok(known);
+        }
+        #[cfg(test)]
+        {
+            self.page_reads += 1;
         }
         let (rows, _) = rows(self.hub.as_ref(), id).await?;
         let mut facts = BTreeMap::new();
@@ -841,9 +1020,13 @@ impl History {
                 found.insert(seq, m.clone());
             }
         }
-        for (seq, (_, m)) in &self.recent {
-            if subjects(m).iter().any(|s| wanted.contains(s)) {
-                found.insert(*seq, m.clone());
+        for subject in wanted {
+            if let Some(places) = self.lookup.subjects.get(subject) {
+                for seq in places {
+                    found
+                        .entry(*seq)
+                        .or_insert_with(|| self.recent[seq].1.clone());
+                }
             }
         }
         Ok(found)
@@ -856,15 +1039,11 @@ impl History {
         Ok(known.context("invalid evidence index")?.unwrap_or_default())
     }
 
-    fn recent_pulls(&self) -> BTreeMap<Name, Pull> {
-        pulls(self.recent.values().map(|(_, m)| m))
-    }
-
     /// The pull requests of a repository that Forge has told of, each with the
     /// newest place that told of its head. `None`: it is over. That is said of
     /// `known` ones and of those told of lately.
     pub async fn told(&mut self, repo: &str, known: &[u64]) -> Result<BTreeMap<u64, Option<u64>>> {
-        let recent = self.recent_pulls();
+        let recent = &self.lookup.pulls;
         let mut prs: BTreeSet<u64> = known.iter().copied().collect();
         prs.extend(recent.keys().filter(|(r, _)| r == repo).map(|(_, pr)| *pr));
         let open = pull_key(OPEN, repo, None);
@@ -874,7 +1053,7 @@ impl History {
         let mut told = BTreeMap::new();
         for pr in prs {
             let mut pull = self.indexed_pull(repo, pr).await?;
-            if let Some(new) = recent.get(&(repo.to_owned(), pr)) {
+            if let Some(new) = self.lookup.pulls.get(&(repo.to_owned(), pr)) {
                 pull.add(new);
             }
             if let Some(at) = pull.told() {
@@ -887,10 +1066,15 @@ impl History {
     /// The task that Forge last named for this pull request.
     pub async fn task_of(&mut self, repo: &str, pr: u64) -> Result<Option<u64>> {
         let mut pull = self.indexed_pull(repo, pr).await?;
-        if let Some(new) = self.recent_pulls().get(&(repo.to_owned(), pr)) {
+        if let Some(new) = self.lookup.pulls.get(&(repo.to_owned(), pr)) {
             pull.add(new);
         }
         Ok(pull.task())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_counts(&self) -> (usize, usize) {
+        (self.page_reads, self.index.reads)
     }
 
     pub fn through(&self) -> u64 {
@@ -986,48 +1170,111 @@ impl History {
         } else {
             head.fill(seq);
         }
-        let fact = is_fact(m);
-        if fact {
-            let mut rows = self.page.clone();
-            // One written before an interruption that lost the head.
-            rows.retain(|r| r["seq"] != seq);
-            rows.push(row(m));
-            let mut value = page_of(head.made, &rows);
-            let fits = rows.len() == 1 || serde_json::to_vec(&value)?.len() <= figures.page_bytes;
-            let mut revision = self.page_revision;
-            let mut away = BTreeSet::new();
-            let mut old = Old::new();
-            if head.pages.is_empty() || !fits {
-                if head.pages.len() >= self.listed {
-                    (away, old) = self.put_away(&mut head).await?;
+        // Only read ahead at the frontier. An unreadable place stays for the
+        // normal delivery path. The kit still handles and acks each message.
+        let mut facts = Vec::new();
+        let mut added = Vec::new();
+        let mut size = self.page_size;
+        let mut fresh = self.page_revision.is_none();
+        let mut next = None;
+        for i in 0..figures.evidence_batch.max(1) {
+            let current = next.as_ref().unwrap_or(m);
+            if is_fact(current) {
+                let value = row(current);
+                let bytes = serde_json::to_vec(&value)?.len();
+                let comma = usize::from(!added.is_empty() || !self.page.is_empty());
+                if size + comma + bytes > figures.page_bytes {
+                    if !added.is_empty() {
+                        break;
+                    }
+                    fresh = true;
+                    size = serde_json::to_vec(&page_of(head.made, &[]))?.len() + bytes;
+                } else {
+                    size += comma + bytes;
                 }
-                // Under a new id, so that two readers never write one page
-                // from different heads. The head decides whose counts.
-                head.pages.push(hub::new_id());
-                rows = vec![row(m)];
-                value = page_of(head.made, &rows);
-                revision = None;
+                facts.push(current.clone());
+                added.push(value);
             }
-            head.facts += 1;
-            let id = head.pages.last().expect("page").clone();
-            let name = format!("{PAGES}{id}");
-            let written = write(self.hub.as_ref(), &name, value, revision).await?;
-            self.save_head(head).await?;
-            self.page_revision = Some(written);
-            self.page = rows;
-            self.recent.retain(|_, (page, _)| !away.contains(page));
-            self.recent.insert(seq, (id, m.clone()));
-            self.index.forget(old).await;
-            return Ok(true);
+            if seq <= self.head.through {
+                break;
+            }
+            head.through = current.place.seq;
+            if i + 1 >= figures.evidence_batch || head.through == u64::MAX {
+                break;
+            }
+            let at = Place::new(hub::EVENTS, head.through + 1);
+            let Ok(Some(event)) = self.hub.read_at(&at).await else {
+                break;
+            };
+            ensure!(event.place == at, "wrong EVT place");
+            next = Some(event);
         }
-        self.save_head(head).await?;
-        Ok(false)
+        if head.through > seq && seq > self.head.through {
+            same_evt(self.hub.as_ref(), head.made).await?;
+        }
+        if added.is_empty() {
+            self.save_head(head).await?;
+            return Ok(false);
+        }
+
+        let mut away = BTreeSet::new();
+        let mut old = Nodes::new();
+        let mut created = Nodes::new();
+        if fresh {
+            if head.pages.len() >= self.figures.evidence_head_pages.max(1) {
+                (away, old) = self.put_away(&mut head, &mut created).await?;
+            }
+            head.pages.push(hub::new_id());
+        }
+        head.facts += facts.len() as u64;
+        let id = head.pages.last().expect("page").clone();
+        let revision = if fresh { None } else { self.page_revision };
+        let mut rows = if fresh { Vec::new() } else { self.page.clone() };
+        rows.extend(added.iter().cloned());
+        let mut value = page_of(head.made, &[]);
+        value["facts"] = Value::Array(rows);
+        let name = format!("{PAGES}{id}");
+        let written = match write(self.hub.as_ref(), &name, value, revision).await {
+            Ok(revision) => revision,
+            Err(e) => {
+                self.index.forget(created).await;
+                return Err(e.into());
+            }
+        };
+        self.publish_index(head, created).await?;
+        self.page_revision = Some(written);
+        self.page_size = size;
+        if fresh {
+            self.page.clear();
+        }
+        if !away.is_empty() {
+            self.recent.retain(|_, (page, _)| !away.contains(page));
+            self.lookup = RecentLookup::default();
+            for (_, m) in self.recent.values() {
+                self.lookup.add(m);
+            }
+        }
+        self.page.extend(added);
+        for fact in facts {
+            self.lookup.add(&fact);
+            self.recent.insert(fact.place.seq, (id.clone(), fact));
+        }
+        self.index.forget(old).await;
+        Ok(is_fact(m))
     }
 
     /// Move the first pages that this next head names into its index. A head
     /// from before there was one can name many: some go each time.
-    async fn put_away(&mut self, head: &mut Head) -> Result<(BTreeSet<String>, Old)> {
-        let count = self.listed.min(head.pages.len());
+    async fn put_away(
+        &mut self,
+        head: &mut Head,
+        created: &mut Nodes,
+    ) -> Result<(BTreeSet<String>, Nodes)> {
+        let count = self
+            .figures
+            .evidence_head_pages
+            .max(1)
+            .min(head.pages.len());
         let away: BTreeSet<String> = head.pages.drain(..count).collect();
         let of = |(page, _): &&(String, Message)| away.contains(page);
         let facts = self.recent.values().filter(of);
@@ -1039,9 +1286,103 @@ impl History {
             pull.add(&new);
             pull_rows(&mut changes, &name, &pull);
         }
-        let (root, old) = self.index.update(head.root.as_ref(), changes).await?;
-        head.root = root;
+        let old = self.stage_index(head, changes, created).await?;
         Ok((away, old))
+    }
+
+    async fn stage_index(
+        &mut self,
+        head: &mut Head,
+        changes: Changes,
+        created: &mut Nodes,
+    ) -> Result<Nodes> {
+        match self.index.stage(head.root.as_ref(), changes, created).await {
+            Ok((root, old)) => {
+                head.root = root;
+                Ok(old)
+            }
+            Err(e) => {
+                self.index.forget(std::mem::take(created)).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn publish_index(&mut self, head: Head, created: Nodes) -> Result<()> {
+        if let Err(e) = self.save_head(head).await {
+            // A lost acknowledgement can mean the new root is already live.
+            if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) {
+                self.index.forget(created).await;
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Older writers put non-news under a repository or global wildcard.
+    /// Preserve every page reference for mend, including unnamed gate evidence.
+    async fn archive_controls(&mut self) -> Result<()> {
+        let mut head = self.head.clone();
+        let mut changes = Changes::new();
+        let wildcard = self
+            .index
+            .walk(head.root.as_ref(), FACT, true, |key| key.contains("#*!"))
+            .await?;
+        let mut pages = BTreeMap::<&str, Vec<&str>>::new();
+        for (key, page) in &wildcard {
+            let id = page.as_str().context("invalid evidence index")?;
+            pages.entry(id).or_default().push(key);
+        }
+        for (id, keys) in pages {
+            let facts = self.page(id).await?;
+            for key in keys {
+                let seq = number(key, '!')?;
+                let fact = facts
+                    .get(&seq)
+                    .with_context(|| format!("lost evidence at EVT {seq}"))?;
+                if !is_news(fact) {
+                    changes.insert(key.into(), None);
+                    changes.insert(fact_key("archive", seq), Some(Value::from(id)));
+                }
+            }
+        }
+        let mut created = Nodes::new();
+        let old = if changes.is_empty() {
+            Nodes::new()
+        } else {
+            self.stage_index(&mut head, changes, &mut created).await?
+        };
+        // A scan can outlast many appends. Those appends do not affect
+        // the migration if they still refer to the very same index.
+        // Rebase before publication, keeping the latest tail and gaps.
+        if let Err(e) = self.refresh_append().await {
+            self.index.forget(created).await;
+            return Err(e);
+        }
+        let root = head.root;
+        head = self.head.clone();
+        head.root = root;
+        head.archived = true;
+        self.publish_index(head, created).await?;
+        self.index.forget(old).await;
+        Ok(())
+    }
+
+    async fn refresh_append(&mut self) -> Result<()> {
+        let latest = self
+            .hub
+            .doc_get(HEAD)
+            .await?
+            .context("lost evidence head")?;
+        if latest.revision != self.head_revision {
+            let saved = Self::saved(self.hub.clone(), &self.figures).await?;
+            ensure!(
+                saved.head.root == self.head.root && saved.head.indexed == self.head.indexed,
+                "evidence index changed during control turn migration"
+            );
+            self.adopt(saved)?;
+        }
+        Ok(())
     }
 
     /// When the EVT that this is a copy of was made.
@@ -1054,12 +1395,16 @@ impl History {
         let at = Some(self.head_revision);
         self.head_revision = write(self.hub.as_ref(), HEAD, value, at).await?;
         self.head = head;
+        self.report_health();
         Ok(())
     }
 
     /// `issues`: what the forge's risk evidence names beside the task. Their
     /// own events count too, in any repository.
     pub async fn view(&mut self, t: Target<'_>, issues: Issues) -> Result<View> {
+        if !self.head.writer_decisions {
+            Box::pin(self.recover_decisions()).await?;
+        }
         let mut wanted: BTreeSet<_> = issues
             .iter()
             .map(|(repo, n)| subject(Some(repo), Some(*n)))
@@ -1149,6 +1494,26 @@ pub struct View {
     pub unproved: Option<String>,
 }
 
+impl View {
+    /// Old evidence pages omit storage times. Recover them from the original
+    /// EVT record where it is still retained, and verify its stream and body.
+    pub(crate) async fn restore_visit_times(&mut self, hub: &dyn Hub, made: Time) -> Result<()> {
+        let missing = |m: &Message| m.accepted_at().is_none() && crate::evidence::visit_evidence(m);
+        if !self.events.iter().any(missing) {
+            return Ok(());
+        }
+        same_evt(hub, made).await?;
+        for m in self.events.iter_mut().filter(|m| missing(m)) {
+            if let Some(live) = hub.read_at(&m.place).await?
+                && live == *m
+            {
+                m.place = live.place;
+            }
+        }
+        same_evt(hub, made).await
+    }
+}
+
 fn names_one(m: &Message, issues: &Issues) -> bool {
     let repo = m.env.about.as_ref().and_then(|a| a.repo.as_deref());
     m.env.kind == "evt.forge.issue"
@@ -1184,5 +1549,7 @@ impl View {
     }
 }
 
+#[cfg(test)]
+pub(crate) use tests::READS_AFTER;
 #[cfg(test)]
 mod tests;

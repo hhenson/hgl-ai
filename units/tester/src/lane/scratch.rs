@@ -8,7 +8,6 @@ use hgl_ai_kit::Check;
 use std::{
     fs,
     io::ErrorKind,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
         LazyLock, Mutex,
@@ -48,9 +47,31 @@ enum Found {
 pub struct Place {
     pub(super) dir: PathBuf,
     /// The tester's root, which no SDK may hold.
+    #[cfg(unix)]
     pub(crate) root: PathBuf,
 }
 
+#[cfg(windows)]
+fn free(dir: &Path) -> std::io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let dir: Vec<_> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut bytes = 0;
+    // SAFETY: terminated directory name and valid output pointer.
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            dir.as_ptr(),
+            &mut bytes,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(bytes)
+}
+#[cfg(unix)]
 fn free(dir: &Path) -> std::io::Result<u64> {
     let fs = rustix::fs::statvfs(dir)?;
     Ok(fs.f_bavail.saturating_mul(fs.f_frsize))
@@ -61,7 +82,7 @@ impl Scratch {
     pub fn new(cfg: &Settings, root: &Path) -> Option<Self> {
         Some(Self {
             dir: cfg.scratch.clone()?,
-            own: format!("t-{:016x}", digest(root.as_os_str().as_bytes())),
+            own: format!("t-{:016x}", digest(root.as_os_str().as_encoded_bytes())),
             least: u64::from(cfg.scratch_free_gib) << 30,
             told: AtomicBool::new(false),
             seen: Mutex::default(),
@@ -76,6 +97,10 @@ impl Scratch {
     }
 
     fn look(&self) -> Found {
+        #[cfg(windows)]
+        let Ok(_pin) = hgl_ai_kit::windows::Directory::open(&self.dir, false) else {
+            return Found::Unusable("is not a plain directory");
+        };
         let Ok(dir) = self.dir.canonicalize() else {
             return Found::Unusable("is missing");
         };
@@ -128,6 +153,8 @@ impl Scratch {
     /// Make the place of the run `id`. `None`: the directory cannot be used, and the run
     /// has the default.
     pub fn place(&self, id: &str, root: &Path) -> Result<Option<Place>> {
+        #[cfg(windows)]
+        let _ = root;
         let dir = match self.look() {
             Found::Good { dir, .. } => dir,
             Found::Full(free) => bail!(self.full(free)),
@@ -149,12 +176,15 @@ impl Scratch {
             }
             _ => {}
         }
+        #[cfg(windows)]
+        let _pin = hgl_ai_kit::windows::Directory::open(&own, false)?;
         let real = own.symlink_metadata()?.is_dir();
         ensure!(real, "invalid scratch directory");
         let dir = own.join(id);
         fs::create_dir(&dir).context("cannot make the scratch directory of the run")?;
         Ok(Some(Place {
             dir,
+            #[cfg(unix)]
             root: root.to_owned(),
         }))
     }
@@ -162,6 +192,10 @@ impl Scratch {
     /// Remove what the run `id` has there, or with `None` what every run left. Only for
     /// runs whose commands have ended.
     pub fn clear(&self, id: Option<&str>) {
+        #[cfg(windows)]
+        let Ok(_pin) = hgl_ai_kit::windows::Directory::open(&self.dir, false) else {
+            return;
+        };
         let Ok(dir) = self.dir.canonicalize() else {
             return;
         };
@@ -178,7 +212,7 @@ impl Scratch {
 }
 
 impl Place {
-    #[cfg(all(test, feature = "integration"))]
+    #[cfg(all(test, unix, feature = "integration"))]
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
@@ -198,7 +232,7 @@ impl Place {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::super::Lane;
     use super::*;

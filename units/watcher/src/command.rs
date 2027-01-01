@@ -4,11 +4,12 @@ use std::fmt::Write as _;
 
 use anyhow::{Result, anyhow};
 use hgl_ai_kit::Hub;
-use hgl_ai_kit::command::{Done, Usage, WithValue};
+use hgl_ai_kit::command::{self, Command, Ctx, Done, Usage, WithValue};
 use serde_json::{Value, json};
 
-use crate::disk::{self, LARGEST};
-use crate::{schema, service};
+use crate::disk;
+use crate::readers::{self, Placements};
+use crate::{schema, service, stall};
 
 pub const USAGE: &str = "usage: hgl-ai watcher <serve|check|health|override>";
 
@@ -27,27 +28,68 @@ pub fn parse(args: &[&str]) -> Result<Action> {
     }
 }
 
+/// `hgl-ai watcher health`: what the kit's own `health` gives for `cmd`, as its result. The
+/// kit's `main` has read the arguments, and it prints this.
+pub fn grouped_health(cmd: &dyn Command, ctx: &Ctx) -> Result<Done> {
+    if ctx.request.is_some() {
+        return Err(Usage("watcher takes no --request".into()).into());
+    }
+    let args: Vec<String> = ctx.json.then(|| "--json".to_owned()).into_iter().collect();
+    let mut bare = ctx.clone();
+    bare.args = vec!["health".into()];
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let stdin = &mut std::io::empty();
+    let code = command::run_parsed(cmd, &args, Ok(bare), stdin, &mut out, &mut err);
+    let text = String::from_utf8(out)?;
+    let value = match ctx.json {
+        true => serde_json::from_str(&text)?,
+        false => json!({}),
+    };
+    if code == command::EXIT_OK {
+        return Ok(Done::new(value, text));
+    }
+    let err = String::from_utf8(err)?;
+    let why = err.trim_end();
+    let why = why
+        .strip_prefix(&format!("{}: ", cmd.unit()))
+        .unwrap_or(why);
+    Err(WithValue::new(anyhow!("{why}"), value).text(text).into())
+}
+
 /// `hgl-ai watcher check`: run every check once and print what a tick would publish,
 /// without publishing anything or touching the ledger.
 pub async fn run_check(hub: &dyn Hub) -> Result<Done> {
-    let (stalls, picture) = service::check_once(hub).await?;
+    run_check_with_placements(hub, &Placements::new()).await
+}
+
+pub async fn run_check_with_placements(hub: &dyn Hub, fallback: &Placements) -> Result<Done> {
+    let (stalls, picture) = service::check_once_with_placements(hub, fallback).await?;
     let bodies: Vec<Value> = stalls.iter().map(|s| s.body.clone()).collect();
-    if let Some(stall) = stalls
-        .iter()
-        .find(|stall| !schema::accepts("evt.watcher.stall.v2", &stall.body))
-    {
-        return Err(anyhow!("{}: invalid evt.watcher.stall.v2", stall.key));
+    for stall in &stalls {
+        let (id, _) = stall::contract(&stall.body);
+        if !schema::accepts(id, &stall.body) {
+            return Err(anyhow!("{}: invalid {id}", stall.key));
+        }
     }
+    let incomplete = if picture.rules.limits().reader_stopped.is_some()
+        && readers::placements_missing(&picture.rules.watcher.placements)
+    {
+        Some(readers::MISSING_PLACEMENTS.to_owned())
+    } else {
+        picture.readers.incomplete()
+    };
     let mut text = String::new();
-    if stalls.is_empty() {
+    let warnings: Vec<_> = picture.warnings().collect();
+    if stalls.is_empty() && incomplete.is_none() && warnings.is_empty() {
         text.push_str("fleet healthy\n");
     }
     for stall in &stalls {
         writeln!(text, "{}", stall.summary).expect("string write");
     }
+    let count = picture.rules.watcher.largest as usize;
     let trees = picture.tree_sizes();
     if let Some(budget_gb) = picture.rules.limits().target_budget_gb.filter(|&b| b > 0) {
-        let over = disk::over_budget(&trees, budget_gb, LARGEST);
+        let over = disk::over_budget(&trees, budget_gb, count);
         if !over.is_empty() {
             let list: Vec<String> = over
                 .iter()
@@ -61,13 +103,34 @@ pub async fn run_check(hub: &dyn Hub) -> Result<Done> {
             .expect("string write");
         }
     }
-    let largest = disk::largest(&trees, LARGEST);
+    let largest = disk::largest(&trees, count);
     if !largest.is_empty() && stalls.iter().any(|s| s.body["kind"] == "disk") {
         let list: Vec<String> = largest
             .iter()
             .map(|(name, bytes)| format!("{name} {}", disk::human_bytes(*bytes)))
             .collect();
         writeln!(text, "largest trees: {}", list.join(", ")).expect("string write");
+    }
+    if !warnings.is_empty() {
+        let mut value = json!({"stalls": bodies, "state_errors": warnings});
+        if let Some(reason) = incomplete {
+            value["reader_check_error"] = json!(reason);
+            writeln!(text, "reader stall check incomplete: {reason}").expect("string write");
+        }
+        return Err(
+            WithValue::new(anyhow!("incomplete state: {}", warnings.join(", ")), value)
+                .text(text)
+                .into(),
+        );
+    }
+    if let Some(reason) = incomplete {
+        let err = anyhow!("reader stall check incomplete: {reason}");
+        return Err(WithValue::new(
+            err,
+            json!({ "stalls": bodies, "reader_check_error": reason }),
+        )
+        .text(text)
+        .into());
     }
     if stalls.is_empty() {
         return Ok(Done::new(json!(bodies), text));

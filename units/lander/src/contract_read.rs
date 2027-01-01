@@ -86,7 +86,7 @@ fn took(m: &Message, is: impl Fn(&Value) -> bool) -> bool {
 }
 
 /// A step that the coordinator took for this change at this head.
-fn decided(m: &Message, t: Target<'_>, action: &str) -> bool {
+pub(crate) fn decided(m: &Message, t: Target<'_>, action: &str) -> bool {
     let b = &m.body;
     m.place.stream == hub::EVENTS
         && m.env.kind == "evt.coordinator.decision"
@@ -102,6 +102,11 @@ fn decided(m: &Message, t: Target<'_>, action: &str) -> bool {
                 && about.pr == Some(t.pr)
                 && about.head.as_deref() == Some(t.head)
         })
+}
+
+/// The operator's step that asks for the landing of this head again.
+pub(crate) fn by_operator(m: &Message, t: Target<'_>) -> bool {
+    m.body["override"].is_object() && decided(m, t, "land")
 }
 
 /// The coordinator's request for the read of this change at this head. Its id
@@ -882,6 +887,8 @@ mod tests {
             facts: "f".repeat(64),
             issues: vec![],
             after,
+            trail: Vec::new(),
+            moved: None,
             began: if first { 0 } else { after + 1 },
         };
         let run = |p| check(t, &originals, p, Some("designer"), true, |_, _| false);

@@ -11,9 +11,11 @@ const MOVES: &str = "cd ../../../other; echo 2 >theirs; \
 const LATER: &str = "20261219T110000Z-host-a-impl-demo-12-1-2";
 
 impl Fixture {
-    /// Main and the branch with these files in common, and the branch pushed.
+    /// Main and the branch with these files in common, and the branch pushed. The task
+    /// starts there.
     fn shared(&self, files: &[(&str, &str)]) {
         self.commit_files(files);
+        fs::write(self.root.join("task-main"), self.head()).unwrap();
         self.at(&["push", "-q", "origin", "HEAD:main", "q12-fix"]);
     }
     fn commit_files(&self, files: &[(&str, &str)]) {
@@ -543,14 +545,15 @@ impl Fixture {
 fn a_role_killed_around_a_merge_leaves_one_merge_and_all_the_work() {
     // At the start: in the merge, and at its commit after the run. At the round end: in the
     // second merge, and at its commit. A commit in the journal is the dead writer's, before
-    // and after the branch moves to it (hgl-ai#3824).
+    // and after the branch moves to it (hgl-ai#3824). The first `commit-tree` is the look of
+    // the Ready at the merge that waits.
     for (at, nth, instead, worked, owes) in [
         ("--no-commit", 1, DONE, false, 0),
-        ("commit-tree", 1, DONE, true, 1),
+        ("commit-tree", 2, DONE, true, 1),
         (MOVE, 1, NOT_DONE, true, 1),
         (MOVE, 1, DONE, true, 1),
         ("--no-commit", 2, DONE, true, 1),
-        ("commit-tree", 2, DONE, true, 1),
+        ("commit-tree", 3, DONE, true, 1),
         (MOVE, 2, NOT_DONE, true, 2),
         (MOVE, 2, DONE, true, 2),
     ] {
@@ -809,5 +812,455 @@ fn a_merged_pin_stays_while_the_submodule_s_directory_is_behind_it() {
         next["turn_id"] = LATER.replace("-1-2", "-1-3").into();
         f.pushed(&f.turn(&next));
         assert_eq!(f.rev("HEAD:dep"), Some(own));
+    }
+}
+
+#[test]
+fn ready_refuses_a_merge_that_lost_the_tail_of_a_page() {
+    let f = Fixture::new();
+    let path = "docs/cheat-sheet.md";
+    let tail: String = (2..=440).map(|n| format!("Page line {n}\n")).collect();
+    let base = format!("Original title\n{tail}");
+    let branch_text = format!("Branch title\n{tail}");
+    let main_text = format!("Main title\n{tail}");
+    f.shared(&[(path, &base)]);
+    f.commit_files(&[(path, &branch_text)]);
+    let branch = f.head();
+    let main = f.land(&[(path, &main_text)]);
+    f.at(&["fetch", "-q", "origin", "main"]);
+    let cut = main_text.lines().take(159).collect::<Vec<_>>().join("\n") + "\n";
+    fs::write(f.src.join(path), cut).unwrap();
+    let merge = push_resolution(&f, &branch, &main);
+
+    // A noisy merge driver must not prevent the replay from returning the conflict.
+    f.git_at(
+        "merge-tree",
+        1,
+        r#"head -c 131072 /dev/zero >&2; exec "$real" "$@""#,
+    );
+    let why = refused_in_turn(&f, &assign());
+    for expected in [path, "lost 281 lines", "first lost main line 160"] {
+        assert!(why.contains(expected), "{expected}: {why}");
+    }
+
+    let declaration = format!(
+        "Intentional merge deletion {merge} \"{path}\": Move the reference tables out of this page."
+    );
+    f.model(&format!("hgl-ai note send --kind ready --headline 'Shorten the reference page.' --body '{declaration}' --json >../../../ack"));
+    let mut again = assign();
+    again["turn_id"] = LATER.into();
+    let asked = f.turn(&again);
+    let build = find(&asked, "req.builder.run").expect("Ready build for the stated deletion");
+    let passed = f.turn(&f.ready_pass(&asked["handoff"], &build["body"]["id"]));
+    let ready = find(&passed, "evt.roles.ready").expect("Ready after the release pass");
+    assert!(
+        ready["body"]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&declaration)
+    );
+}
+
+/// What a Ready that is refused inside the turn is told. It leaves no build to ask for.
+fn refused_in_turn(f: &Fixture, req: &Value) -> String {
+    f.model(&format!("if {READY} 2>../../../refusal; then exit 1; fi"));
+    let r = f.turn(req);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert!(find(&r, "req.builder.run").is_none(), "{r}");
+    fs::read_to_string(f.root.join("refusal")).unwrap()
+}
+
+/// A page that both sides changed, so that the turn begins with a conflict in it. The text
+/// that settles it without a loss is in `whole`. Gives main.
+fn conflicting_page(f: &Fixture) -> String {
+    let tail: String = (2..=120).map(|n| format!("Page line {n:03}\n")).collect();
+    f.shared(&[("page", &format!("Base title\n{tail}"))]);
+    f.commit_files(&[("page", &format!("Branch title\n{tail}"))]);
+    f.at(&["push", "-q", "origin", "q12-fix"]);
+    fs::write(f.root.join("whole"), format!("Settled title\n{tail}")).unwrap();
+    f.land(&[("page", &format!("Main title\n{tail}"))])
+}
+
+const CUT: &str = "head -n 23 ../../../whole >page";
+
+/// hgl-ai#6611
+#[test]
+fn a_loss_in_the_merge_that_waits_is_refused_at_once_and_mended_in_that_turn() {
+    let f = Fixture::new();
+    let main = conflicting_page(&f);
+    f.model(&format!(
+        "{CUT}; if {READY} 2>../../../refusal; then exit 1; fi; \
+         cp ../../../whole page; {READY}"
+    ));
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let refusal = fs::read_to_string(f.root.join("refusal")).unwrap();
+    for part in [
+        "Ready refused: ",
+        "page",
+        "lost 98 lines",
+        &format!("merge of main {main}"),
+        &format!("Intentional merge deletion {main} "),
+    ] {
+        assert!(refusal.contains(part), "{part}: {refusal}");
+    }
+    let build = find(&r, "req.builder.run").unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(build["body"]["head"], json!(f.head()));
+    assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
+}
+
+#[test]
+fn a_loss_declared_while_the_merge_waits_holds_to_the_ready() {
+    let f = Fixture::new();
+    let main = conflicting_page(&f);
+    // As an author does it: the line of the refusal, with a reason for its last word.
+    f.model(&format!(
+        "{CUT}; if {READY} 2>../../../refusal; then exit 1; fi; \
+         sed -n 's/.*include `\\(.*\\)REASON`.*/\\1It moved./p' ../../../refusal >../../../body; \
+         hgl-ai note send --kind ready --headline Shorter. --body-file ../../../body --json >../../../ack"
+    ));
+    let asked = f.turn(&assign());
+    let declared = fs::read_to_string(f.root.join("body")).unwrap();
+    let start = format!("Intentional merge deletion {main} ");
+    assert!(declared.starts_with(&start), "{declared}");
+    assert_eq!(f.rev("HEAD^2"), Some(main));
+    assert_ready_remark(&f, &asked, declared.trim());
+}
+
+#[test]
+fn a_loss_made_after_the_ready_was_taken_is_refused_at_the_round_end() {
+    let f = Fixture::new();
+    let main = conflicting_page(&f);
+    f.model(&format!("cp ../../../whole page; {READY}; {CUT}"));
+    let r = f.turn(&assign());
+    assert!(find(&r, "req.builder.run").is_none(), "{r}");
+    let why = r["failure"]["why"].as_str().unwrap();
+    let merge = f.head();
+    assert_eq!(f.rev("HEAD^2"), Some(main));
+    for part in ["lost 98 lines", &format!("in merge {merge} ")] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    refused_ready(&f, &r, "lost 98 lines");
+}
+
+/// Install a resolution tree with the same parents a real merge would have.
+fn push_resolution(f: &Fixture, branch: &str, main: &str) -> String {
+    let merge = resolution_commit(f, branch, main);
+    f.at(&["reset", "--hard", &merge]);
+    f.at(&["push", "-q", "origin", "q12-fix"]);
+    merge
+}
+
+fn resolution_commit(f: &Fixture, first: &str, second: &str) -> String {
+    f.at(&["add", "--all"]);
+    let tree = f.at(&["write-tree"]);
+    f.at(&[
+        "commit-tree",
+        tree.trim(),
+        "-p",
+        first,
+        "-p",
+        second,
+        "-m",
+        "merge",
+    ])
+    .trim()
+    .to_owned()
+}
+
+#[test]
+fn ready_counts_text_lost_to_a_binary_resolution() {
+    let f = Fixture::new();
+    let tail: String = (2..=30).map(|n| format!("Page line {n:03}\n")).collect();
+    f.shared(&[("page", &format!("Base title\n{tail}"))]);
+    f.commit_files(&[("page", &format!("Branch title\n{tail}"))]);
+    let branch = f.head();
+    let main = f.land(&[("page", &format!("Main title\n{tail}"))]);
+    f.at(&["fetch", "-q", "origin", "main"]);
+    fs::write(f.src.join("page"), b"\0binary replacement").unwrap();
+    push_resolution(&f, &branch, &main);
+    let why = refused_in_turn(&f, &assign());
+    assert!(
+        why.contains("lost 30 lines") && why.contains("first lost main line 1"),
+        "{why}"
+    );
+}
+
+#[test]
+fn ready_remarks_when_a_shortened_file_may_have_been_renamed() {
+    let f = Fixture::new();
+    let lines = |last| {
+        (2..=last)
+            .map(|n| format!("Page line {n:03}\n"))
+            .collect::<String>()
+    };
+    f.shared(&[("page", &format!("Base title\n{}", lines(200)))]);
+    fs::remove_file(f.src.join("page")).unwrap();
+    f.commit_files(&[("moved", &format!("Base title\n{}", lines(80)))]);
+    let branch = f.head();
+    let main = f.land(&[("page", &format!("Main title\n{}", lines(200)))]);
+    f.at(&["fetch", "-q", "origin", "main"]);
+    fs::write(f.src.join("moved"), format!("Main title\n{}", lines(40))).unwrap();
+    push_resolution(&f, &branch, &main);
+    f.model(READY);
+    let asked = f.turn(&assign());
+    assert_ready_remark(&f, &asked, "file correspondence is unclear");
+}
+
+#[test]
+fn ready_remarks_when_a_merge_has_no_unique_base() {
+    let f = Fixture::new();
+    f.shared(&[("page", "Title\n"), ("other", "before\n")]);
+    let root = f.head();
+    let block: String = (1..=30).map(|n| format!("Page line {n:03}\n")).collect();
+    f.commit_files(&[("page", &format!("Title\n{block}"))]);
+    let left = f.head();
+    f.at(&["reset", "--hard", &root]);
+    f.commit_files(&[("other", "after\n")]);
+    let right = f.head();
+
+    f.commit_files(&[("page", "Branch title\n")]);
+    let branch = resolution_commit(&f, &left, &right);
+    f.commit_files(&[("page", &format!("Title\n{block}"))]);
+    let main = resolution_commit(&f, &right, &left);
+    f.at(&["push", "-q", "origin", &format!("{main}:main")]);
+    f.at(&["reset", "--hard", &branch]);
+    fs::write(f.src.join("page"), "Branch title\n").unwrap();
+    push_resolution(&f, &branch, &main);
+
+    f.model(READY);
+    let asked = f.turn(&assign());
+    assert_ready_remark(&f, &asked, "has no unique merge base");
+}
+
+#[test]
+fn a_topic_landed_off_the_mainline_does_not_reclassify_a_task_merge() {
+    let f = Fixture::new();
+    let tail: String = (2..=30).map(|n| format!("Page line {n:03}\n")).collect();
+    f.shared(&[("page", &format!("Base title\n{tail}"))]);
+    let root = f.head();
+    f.commit_files(&[("page", &format!("Topic title\n{tail}"))]);
+    let topic = f.head();
+    let landed = resolution_commit(&f, &root, &topic);
+    f.at(&["push", "-q", "origin", &format!("{landed}:main")]);
+
+    f.at(&["reset", "--hard", &root]);
+    f.commit_files(&[("page", &format!("Branch title\n{tail}"))]);
+    let branch = f.head();
+    fs::write(f.src.join("page"), "Branch title\n").unwrap();
+    push_resolution(&f, &branch, &topic);
+    // Keep the historical topic merge as the head under examination.
+    f.settings("[roles]\nmerge_main = false\n");
+    f.model(READY);
+    let result = f.set_turn(&assign());
+    assert!(find(&result, "req.builder.run").is_some(), "{result}");
+}
+
+#[test]
+fn a_pin_with_merge_loss_reports_the_pushed_head_for_an_implementor() {
+    let f = Fixture::pinned();
+    let tail: String = (2..=30).map(|n| format!("Page line {n:03}\n")).collect();
+    f.shared(&[("page", &format!("Base title\n{tail}"))]);
+    f.commit_files(&[("page", &format!("Branch title\n{tail}"))]);
+    let branch = f.head();
+    let main = f.land(&[("page", &format!("Main title\n{tail}"))]);
+    f.at(&["fetch", "-q", "origin", "main"]);
+    fs::write(f.src.join("page"), "Main title\n").unwrap();
+    push_resolution(&f, &branch, &main);
+
+    let result = f.turn(&super::pin::pin());
+    assert_eq!(result["outcome"], "blocked", "{result}");
+    let why = result["why"].as_str().unwrap();
+    assert!(why.contains("lost 29 lines"), "{result}");
+    assert_eq!(result["round_end"]["pushed"], true, "{result}");
+    assert!(find(&result, "evt.roles.ready").is_none(), "{result}");
+    let blocked = find(&result, "evt.roles.blocked").unwrap();
+    assert_eq!(blocked["about"]["head"], result["round_end"]["head"]);
+    assert!(
+        blocked["body"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Assign an implementor")
+    );
+}
+
+fn assert_ready_remark(f: &Fixture, asked: &Value, expected: &str) {
+    let build = find(asked, "req.builder.run").unwrap_or_else(|| panic!("{asked}"));
+    let passed = f.turn(&f.ready_pass(&asked["handoff"], &build["body"]["id"]));
+    let ready = find(&passed, "evt.roles.ready").unwrap_or_else(|| panic!("{passed}"));
+    let text = ready["body"]["text"].as_str().unwrap();
+    assert!(text.contains(expected), "{text}");
+}
+
+#[test]
+fn ready_checks_only_resolutions_shorter_than_both_parents() {
+    let f = Fixture::new();
+    let lines = |last| {
+        (2..=last)
+            .map(|n| format!("Page line {n:03}\n"))
+            .collect::<String>()
+    };
+    f.shared(&[("page", &format!("Base title\n{}", lines(80)))]);
+    f.commit_files(&[("page", "Branch title\n")]);
+    let branch = f.head();
+    let main = f.land(&[(
+        "page",
+        &format!("Main title\n{}{}", lines(80), "New main line\n".repeat(30)),
+    )]);
+    f.at(&["fetch", "-q", "origin", "main"]);
+    fs::write(f.src.join("page"), "Main title\n").unwrap();
+    push_resolution(&f, &branch, &main);
+    f.model(READY);
+    let asked = f.turn(&assign());
+    assert!(find(&asked, "req.builder.run").is_some(), "{asked}");
+}
+
+#[test]
+fn ready_remarks_when_main_may_have_renamed_a_shortened_file() {
+    let f = Fixture::new();
+    let lines = |last| {
+        (2..=last)
+            .map(|n| format!("Page line {n:03}\n"))
+            .collect::<String>()
+    };
+    f.shared(&[("page", &format!("Base title\n{}", lines(200)))]);
+    f.commit_files(&[("page", &format!("Branch title\n{}", lines(200)))]);
+    let branch = f.head();
+    let other = f.root.join("other");
+    f.git
+        .run(&f.root, ["clone", "-q", "forge.git", "other"])
+        .unwrap();
+    fs::remove_file(other.join("page")).unwrap();
+    fs::write(other.join("moved"), format!("Base title\n{}", lines(80))).unwrap();
+    f.git.run(&other, ["add", "--all"]).unwrap();
+    f.git
+        .run(&other, ["commit", "-qm", "rename and shorten on main"])
+        .unwrap();
+    f.git
+        .run(&other, ["push", "-q", "origin", "HEAD:main"])
+        .unwrap();
+    f.at(&["fetch", "-q", "origin", "main"]);
+    let main = f.at(&["rev-parse", "FETCH_HEAD"]);
+    fs::remove_file(f.src.join("page")).unwrap();
+    fs::write(f.src.join("moved"), format!("Base title\n{}", lines(40))).unwrap();
+    push_resolution(&f, &branch, main.trim());
+    f.model(READY);
+    assert_ready_remark(&f, &f.turn(&assign()), "file correspondence is unclear");
+}
+
+#[test]
+fn an_oversized_blob_does_not_hide_loss_in_the_next_file() {
+    let f = Fixture::new();
+    let large = "x".repeat(8 * 1024 * 1024);
+    let tail: String = (2..=30).map(|n| format!("Page line {n:03}\n")).collect();
+    f.shared(&[
+        ("a-large", &format!("Base title\n{large}\n")),
+        ("z-page", &format!("Base title\n{tail}")),
+    ]);
+    f.commit_files(&[
+        ("a-large", &format!("Branch title\n{large}\n")),
+        ("z-page", &format!("Branch title\n{tail}")),
+    ]);
+    let branch = f.head();
+    let main = f.land(&[
+        ("a-large", &format!("Main title\n{large}\n")),
+        ("z-page", &format!("Main title\n{tail}")),
+    ]);
+    f.at(&["fetch", "-q", "origin", "main"]);
+    fs::write(f.src.join("a-large"), "Main title\n").unwrap();
+    fs::write(f.src.join("z-page"), "Main title\n").unwrap();
+    let merge = push_resolution(&f, &branch, &main);
+    let why = refused_in_turn(&f, &assign());
+    assert!(
+        why.contains("z-page") && why.contains("lost 29 lines"),
+        "{why}"
+    );
+
+    let declaration =
+        format!("Intentional merge deletion {merge} \"z-page\": Retire the old page.");
+    f.model(&format!(
+        "hgl-ai note send --kind ready --headline 'Retire the old page.' --body '{declaration}' --json >../../../ack"
+    ));
+    let mut again = assign();
+    again["turn_id"] = LATER.into();
+    let asked = f.turn(&again);
+    assert_ready_remark(&f, &asked, r#"a-large\" skipped: Git output exceeds"#);
+}
+
+#[test]
+fn follow_recovers_on_either_side_of_push_without_a_turn_or_ready() {
+    use std::os::unix::process::ExitStatusExt;
+
+    for crash in [NOT_DONE, DONE] {
+        let f = Fixture::new();
+        f.shared(&[("common", "base\n")]);
+        f.commit_files(&[("ours", "topic\n")]);
+        f.at(&["push", "-q", "origin", "q12-fix"]);
+        let head = f.head();
+        let main = f.land(&[("theirs", "main\n")]);
+        let request = json!({"repo":"demo","issue":12,"pr":15,"head":head,
+            "main":main,"offer_revision":13});
+        let place = f.root.join("work/demo-12");
+        let mut made =
+            contract("tree/cmd.tree.make.v1.examples/ok/implement.json")["result"].clone();
+        made["dir"] = json!(place);
+        made["reused"] = json!(true);
+        made["file"]["start"] = json!(head);
+        fs::write(f.root.join("detached"), made.to_string()).unwrap();
+        let rows = json!([{
+            "host":"host-a", "task":{"repo":"demo","issue":12},
+            "key":made["key"], "kind":"task", "branch":made["file"]["branch"],
+            "path":made["dir"], "created_at":made["file"]["created_at"],
+            "review":false, "life":0, "age_secs":0
+        }]);
+        fs::write(f.root.join("list-answer"), rows.to_string()).unwrap();
+        f.git_at("push", 1, crash);
+        let child = f.root.join("bin/hgl-ai");
+        fs::rename(&child, child.with_extension("player")).unwrap();
+        script(
+            &child,
+            r#"
+[ "$HGL_AI_HOST_FILE" = explicit.toml ] || exit 1
+exec "$0.player" "$@""#,
+        );
+        fs::write(f.root.join("explicit.toml"), "[roles]\n").unwrap();
+        let run = || {
+            f.role_command("follow", &request)
+                .env("HGL_AI_HOST_FILE", "env.toml")
+                .args(["--host-file", "explicit.toml"])
+                .output()
+                .unwrap()
+        };
+        let interrupted = run();
+        assert_eq!(
+            interrupted.status.signal(),
+            Some(libc::SIGKILL),
+            "{interrupted:?}"
+        );
+        // The Git shim inherits the claim and can outlive the killed Roles process.
+        {
+            let path = f.root.join("state/hgl-ai/roles/host-a=demo=12.lock");
+            let claim = fs::File::open(path).unwrap();
+            claim.lock().unwrap();
+        }
+        let remote_before_retry = f.git.run(&f.forge, ["rev-parse", "q12-fix"]).unwrap();
+        assert_eq!(remote_before_retry.trim() == head, crash == NOT_DONE);
+        let output = run();
+        assert!(output.status.success(), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let remote = f.git.run(&f.forge, ["rev-parse", "q12-fix"]).unwrap();
+        assert_eq!(result, json!({"outcome":"pushed","head":remote.trim()}));
+        assert_eq!(
+            fs::read_to_string(f.root.join("hits"))
+                .unwrap()
+                .lines()
+                .count(),
+            if crash == DONE { 1 } else { 2 }
+        );
+        assert!(f.run.runs().is_empty() && f.cap.runs().is_empty());
+        assert_eq!(f.free.runs().len(), 1);
+        assert_eq!(f.at(&["status", "--porcelain"]), "");
+        let work = read(place.join("work.json"));
+        assert!(work["active"].is_null() && work["ready"].is_null() && work["pending"].is_null());
     }
 }

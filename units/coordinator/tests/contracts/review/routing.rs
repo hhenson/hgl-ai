@@ -43,7 +43,7 @@ fn asks(p: &Player) -> Vec<Message> {
 // The upgrade follows every event slice 2 saw: move the hub's own EVT
 // places past the test's chosen places, so the migration decision the
 // next load publishes lands after them.
-fn upgrade(p: &Player, through: u64) {
+pub(crate) fn upgrade(p: &Player, through: u64) {
     let last = || {
         p.hub
             .stored()
@@ -286,8 +286,16 @@ async fn final_history(p: &Player, bindings: Value) {
         .unwrap();
 }
 
+/// The binding of this event as the bridge's document has it. The event has the
+/// effort beside it.
+fn stored(event: &Message) -> Value {
+    let mut binding = event.body["binding"].clone();
+    binding["effort"] = event.body["effort"].clone();
+    binding
+}
+
 async fn bound_astra(p: &Player) {
-    final_history(p, json!([effort(42, "high").body["binding"]])).await
+    final_history(p, json!([stored(&effort(42, "high"))])).await
 }
 
 // Independently assemble the #2410 inputs at the receipt boundary. Compare
@@ -302,6 +310,7 @@ fn agreed(
     };
     let author: Seat = serde_json::from_value(writer(3).body["seat"].clone()).unwrap();
     let change = Change {
+        labels: None,
         repo: Known("demo".into()),
         authors: Known(vec!["gpt".into()]),
         contributors: Known(vec![author.key().unwrap()]),
@@ -487,7 +496,7 @@ async fn constrained_final_requires_consistent_effort_on_the_current_binding() {
         let answering = p.answer_requests(&unit).await;
         play(&ctx, &m).await;
         let mut event = effort(40, "high");
-        let mut b = event.body["binding"].clone();
+        let mut b = stored(&event);
         match case {
             "cold" | "proposed" => (),
             "stale" => {
@@ -539,9 +548,12 @@ async fn constrained_final_requires_consistent_effort_on_the_current_binding() {
             bound_astra(&p).await;
         }
         play(&ctx, &receipt(&asks(&p)[0], 41, SOL, "clean")).await;
-        assert_eq!(asks(&p).len(), 1, "{case}");
+        // The bridge's document alone serves, whatever is said of another binding.
+        let served = matches!(case, "proposed" | "stale" | "host" | "rebound");
+        assert_eq!(asks(&p).len(), 1 + usize::from(served), "{case}");
         assert_eq!(all(&p, "req.bridge.bind").len(), 1, "{case}");
-        assert_eq!(decisions(&p, "escalate").len(), 1, "{case}");
+        let escalated = decisions(&p, "escalate").len();
+        assert_eq!(escalated, usize::from(!served), "{case}");
         assert!(answering.findings().is_empty());
     }
 }
@@ -552,7 +564,7 @@ async fn seat_effort_cannot_fill_in_a_missing_or_low_receipt_effort() {
         let (p, unit, ctx, m) = setup_route(14, false, false).await;
         let answering = p.answer_requests(&unit).await;
         play(&ctx, &m).await;
-        bound_astra(&p).await;
+        final_history(&p, json!([stored(&effort(40, "xhigh"))])).await;
         play(&ctx, &effort(40, "xhigh")).await;
         play(&ctx, &receipt(&asks(&p)[0], 41, SOL, "clean")).await;
         let mut final_reply = receipt(&asks(&p)[1], 42, ASTRA, "clean");
@@ -637,7 +649,8 @@ async fn changing_effort_diagnostics_keep_one_escalation_until_the_stage_changes
         let (p, unit, ctx, m) = setup_route(14, false, false).await;
         let answering = p.answer_requests(&unit).await;
         play(&ctx, &m).await;
-        bound_astra(&p).await;
+        // A binding from before the bridge kept the effort.
+        final_history(&p, json!([effort(42, "high").body["binding"]])).await;
         let sol = receipt(&asks(&p)[0], 41, SOL, "clean");
         for event in [sol, effort(42, "low"), effort(43, "high")] {
             for _ in 0..2 {
@@ -677,10 +690,7 @@ async fn changing_effort_diagnostics_keep_one_escalation_until_the_stage_changes
             "bridge.host-b",
             &format!("doc.bridge.seat.{}", worker.key().unwrap()),
             |d| {
-                d["bindings"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(high.body["binding"].clone());
+                d["bindings"].as_array_mut().unwrap().push(stored(&high));
             },
         )
         .await;
@@ -954,7 +964,7 @@ async fn a_revision_retires_a_pending_final_and_uses_the_new_policy() {
     let mut carbon = next.body["binding"].clone();
     carbon["number"] = json!(1);
     carbon["model"] = json!(CARBON);
-    final_history(&p, json!([carbon, next.body["binding"]])).await;
+    final_history(&p, json!([carbon, stored(&next)])).await;
     revise(&p, "rules", "doc.rules.rules", |r| r["review"] = policy(14)).await;
     play(&ctx, &next).await;
     play(&ctx, &changed(43)).await;
@@ -1100,6 +1110,44 @@ async fn bridge_wrote(p: &Player, request: &Message) {
         .doc_create(&key, json!({"seat":worker,"repo":worker["repo"],"issue":worker["issue"],"bindings":[binding]}))
         .await
         .unwrap();
+}
+
+/// Deliver the writer turn and pull-request events for a task, returning its
+/// Ready event separately so callers can advance time before delivery.
+async fn prepare_pr(p: &Player, ctx: &Ctx, issue: u64, pull: u64) -> Message {
+    prepare_pr_in(p, ctx, "demo", issue, pull).await
+}
+
+async fn prepare_pr_in(p: &Player, ctx: &Ctx, repo: &str, issue: u64, pull: u64) -> Message {
+    let mut wrote = writer(0);
+    wrote.body["family"] = json!("gpt");
+    wrote.body["id"] = json!(format!("20261220T090000Z-w{issue}"));
+    for key in ["seat", "task"] {
+        wrote.body[key]["repo"] = json!(repo);
+        wrote.body[key]["issue"] = json!(issue);
+    }
+    wrote.env.about = None;
+    let mut unlabelled = pr(0, "unlabelled", HEAD, None);
+    let mut opened = pr(0, "opened-with-files", HEAD, Some(issue));
+    let mut main = pr(0, "read", HEAD, Some(issue));
+    for m in [&mut unlabelled, &mut opened, &mut main] {
+        m.env.about.as_mut().unwrap().repo = Some(repo.into());
+        m.env.about.as_mut().unwrap().pr = Some(pull);
+    }
+    for (n, m) in [&mut wrote, &mut unlabelled, &mut opened, &mut main]
+        .into_iter()
+        .enumerate()
+    {
+        m.env.id = format!("{issue}-{n}");
+        inject(p, m);
+        landing::give(ctx, m).await;
+    }
+    let mut asks = ready(0, HEAD, Some(pull));
+    asks.env.about.as_mut().unwrap().repo = Some(repo.into());
+    asks.env.about.as_mut().unwrap().issue = Some(issue);
+    asks.body = json!({"text": "Ready"});
+    asks.env.id = format!("{issue}-4");
+    asks
 }
 
 #[tokio::test]
@@ -1367,6 +1415,9 @@ use altered::{Altered, counted, during, expire, keeping};
 #[path = "routing/recovery.rs"]
 mod recovery;
 
+#[path = "routing/refill.rs"]
+mod refill;
+
 #[path = "routing/seats.rs"]
 mod seats;
 
@@ -1411,3 +1462,238 @@ mod text_edits;
 
 #[path = "routing/contract_read.rs"]
 mod contract_read;
+
+#[path = "routing/effort.rs"]
+mod effort_offers;
+
+#[path = "routing/watch_faults.rs"]
+mod watch_faults;
+
+async fn sixty_waiting(p: &Player, ctx: &Ctx, d: &Dispatch, risk: &str) {
+    for n in 0..60 {
+        let issue = 100 + n;
+        let base = 10 + 6 * n;
+        labels(p, ctx, base, "demo", issue, risk).await;
+        let mut end = writer(base + 1);
+        for key in ["seat", "task"] {
+            end.body[key]["issue"] = json!(issue);
+        }
+        let mut r = ready(base + 2, HEAD, None);
+        r.body = json!({"text":"Ready"});
+        for mut m in [
+            end,
+            r,
+            pr(base + 3, "unlabelled", HEAD, None),
+            pr(base + 4, "read", HEAD, None),
+            pr(base + 5, "opened-with-files", HEAD, Some(issue)),
+        ] {
+            let a = m.env.about.as_mut().unwrap();
+            if a.issue.is_some() {
+                a.issue = Some(issue);
+            }
+            if a.pr.is_some() {
+                a.pr = Some(200 + n);
+            }
+            assert_eq!(d.handle(ctx, &m).await, Handled::Done);
+        }
+    }
+    assert_eq!(inputs(ctx).await.len(), 60);
+}
+
+#[tokio::test]
+async fn five_moves_for_sixty_waiting_changes() {
+    let (p, _, ctx, _answering) = answered().await;
+    let d = service();
+    sixty_waiting(&p, &ctx, &d, "ordinary").await;
+    let mut backlog = Vec::new();
+    for tip in 1..=5 {
+        for n in 0..60 {
+            let mut m = status(1000 + tip * 60 + n, &format!("{tip:040x}"));
+            m.env.about.as_mut().unwrap().pr = Some(200 + n);
+            m.body["pr"] = json!(200 + n);
+            m.body["request"] = json!(format!("land-{n}"));
+            inject(&p, &mut m);
+            backlog.push(m);
+        }
+    }
+    let (counting, calls) = altered::counted(&ctx);
+    // One read prepares the main write. Each routed task reads main again.
+    let main_reads = |calls: &[String]| {
+        calls
+            .iter()
+            .filter(|c| *c == "doc_get doc.coordinator.main.demo")
+            .count()
+    };
+    let mut total = 0;
+    for (index, m) in backlog.iter().enumerate() {
+        assert_eq!(d.handle(&counting, m).await, Handled::Done);
+        let calls = std::mem::take(&mut *calls.lock().unwrap());
+        assert!(!calls.iter().any(|c| c == "doc_keys doc.coordinator.task."));
+        match index {
+            0..240 => assert_eq!(main_reads(&calls), 1),
+            240 => assert_eq!(main_reads(&calls), 61),
+            _ => assert_eq!(main_reads(&calls), 2),
+        }
+        total += calls.len();
+    }
+    // Includes writes, lookahead and one repository pass. The first two
+    // events alone used to cost 1,517 reads each, without an archive scan.
+    assert!(total < 12_000, "{total}");
+    let main = ctx
+        .hub
+        .doc_get("doc.coordinator.main.demo")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(main.value["at"], backlog.last().unwrap().place.seq);
+    assert_eq!(main.value["main"], format!("{:040x}", 5));
+    assert!(main.value.get("reviews_due").is_none());
+    let pool = ctx
+        .hub
+        .doc_get("doc.coordinator.pool")
+        .await
+        .unwrap()
+        .unwrap();
+    for (n, m) in backlog[240..].iter().enumerate() {
+        let issue = 100 + n;
+        let key = format!("doc.coordinator.task.demo.{issue}");
+        let doc = if pool.value["row"]["task"]["issue"] == issue {
+            &pool
+        } else {
+            &ctx.hub.doc_get(&key).await.unwrap().unwrap()
+        };
+        let heard = &doc.value["row"]["refusals"]["heard"];
+        assert_eq!(heard[format!("land-{n}")]["seq"], m.place.seq);
+    }
+
+    // A fresh statement in the same words routes just its own PR.
+    let mut again = backlog.last().unwrap().clone();
+    again.env.id = "another-status".into();
+    inject(&p, &mut again);
+    assert_eq!(d.handle(&counting, &again).await, Handled::Done);
+    assert_eq!(main_reads(&std::mem::take(&mut *calls.lock().unwrap())), 2);
+
+    // Even after restart the record alone settles an old delivery.
+    assert_eq!(
+        service().handle(&counting, &backlog[0]).await,
+        Handled::Done
+    );
+    let reads = calls.lock().unwrap();
+    assert_eq!(main_reads(&reads), 1);
+    assert!(!reads.iter().any(|c| c == "event_next evt.lander.status"));
+}
+
+#[tokio::test]
+async fn a_main_change_still_needs_its_pass_after_a_cut() {
+    let (p, _, ctx, _a) = answered().await;
+    let mut first = status(10, MAIN);
+    inject(&p, &mut first);
+    let mut invalid = status(11, NEXT);
+    invalid.body["main"] = json!("bad");
+    inject(&p, &mut invalid);
+    p.hub.cut("doc.coordinator.main.demo", 1);
+    assert!(matches!(
+        service().handle(&ctx, &first).await,
+        Handled::Stuck(_)
+    ));
+    let saved = async || {
+        ctx.hub
+            .doc_get("doc.coordinator.main.demo")
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+    };
+    assert_eq!(saved().await["reviews_due"], true);
+    play(&ctx, &first).await;
+    assert!(saved().await.get("reviews_due").is_none());
+    assert_eq!(saved().await["main"], MAIN);
+}
+
+#[tokio::test]
+async fn live_rules_during_sixty_reviews() {
+    for edit in ["builder", "stall", "review"] {
+        let review = edit == "review";
+        let (p, _, ctx, _answering) = answered().await;
+        let d = service();
+        sixty_waiting(&p, &ctx, &d, "sensitive").await;
+        // A miss names both the policy revision and its rule in the decision.
+        let key = "doc.rules.rules";
+        revise(&p, "rules", key, |r| {
+            let mut rows = policy(19);
+            rows["rule"].as_array_mut().unwrap().truncate(1);
+            rows["rule"][0]["id"] = json!("before");
+            rows["rule"][0]["when"] = json!({"risk":["ordinary"]});
+            r["review"] = rows;
+        })
+        .await;
+        let old = ctx.hub.doc_get(key).await.unwrap().unwrap().revision.0;
+        let prior = decisions(&p, "escalate").len();
+        let (counting, calls) = altered::counted(&ctx);
+        let mut m = status(1000, MAIN);
+        m.env.about.as_mut().unwrap().pr = Some(200);
+        m.body["pr"] = json!(200);
+        inject(&p, &mut m);
+        // The first main read prepares the write. Task 31 has its rules
+        // in hand when its main read starts.
+        let gates: Vec<_> = (0..32)
+            .map(|_| p.hub.gate("get:doc.coordinator.main.demo"))
+            .collect();
+        let edit = async {
+            for (i, gate) in gates.into_iter().enumerate() {
+                gate.reached().await;
+                if i == 31 {
+                    revise(&p, "rules", key, |r| {
+                        if review {
+                            r["review"]["rule"][0]["id"] = json!("after");
+                        } else if edit == "stall" {
+                            r["stall_limits"]["turn_timeout"] = json!("3h");
+                            r["stall_limits"]["min_free_gb"] = json!(12);
+                        } else {
+                            r["builder"]["slots"]["host-a"] = json!(7);
+                        }
+                    })
+                    .await;
+                }
+                gate.open();
+            }
+        };
+        let pass = d.handle(&counting, &m);
+        tokio::pin!(pass);
+        tokio::select! {
+            result = &mut pass => panic!("pass ended before the edit: {result:?}"),
+            () = edit => {}
+        }
+        assert_eq!(pass.await, Handled::Done);
+        let new = ctx.hub.doc_get(key).await.unwrap().unwrap().revision.0;
+        let attempts = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == "doc_get doc.coordinator.main.demo")
+            .count();
+        assert_eq!(attempts, 61 + usize::from(review));
+        let all = decisions(&p, "escalate");
+        let pass = &all[prior..];
+        assert_eq!(pass.len(), 60);
+        let mut issues = std::collections::BTreeSet::new();
+        for (i, decision) in pass.iter().enumerate() {
+            assert!(issues.insert(decision.env.about.as_ref().unwrap().issue.unwrap()));
+            let revision = if i < 30 || (!review && i == 30) {
+                old
+            } else {
+                new
+            };
+            let rule = if review && i >= 30 { "after" } else { "before" };
+            let reason = decision.body["reason"].as_str().unwrap();
+            assert!(
+                reason.starts_with(&format!("rules r{revision}:")),
+                "{reason}"
+            );
+            assert!(
+                reason.contains(&format!("policy r{revision}: no rule matches; {rule}:")),
+                "{reason}"
+            );
+        }
+    }
+}

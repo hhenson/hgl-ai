@@ -1,0 +1,11 @@
+# Starts v3-nightly.service at 02:00 of the host's local time (hgl-ai#6719). A night on which
+# the host was off is left out: a late run would take the morning's builds their machine.
+[Unit]
+Description=Nightly integration tests of v3, at 02:00
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

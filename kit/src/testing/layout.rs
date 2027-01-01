@@ -530,8 +530,9 @@ impl Layout {
         Ok(self)
     }
 
-    /// What `account` reads, as filters of `evt.`, `note.` and `doc.`: its own names, what
-    /// it consumes, and what its `access` rows add. `None`: every read is open to it.
+    /// What `account` reads: its own names, what it consumes, and what its `access`
+    /// rows add. Keep metadata and canary marks separate from subject filters.
+    /// `None`: every read is open to it.
     pub fn reads_of(&self, account: &str) -> Option<Vec<String>> {
         let consumed = self.consumed.as_ref()?;
         let unit = self.units.iter().find(|u| u.unit == account)?;
@@ -553,10 +554,12 @@ impl Layout {
                     out.extend(of.flat_map(|s| s.subjects.iter().cloned()));
                 }
                 Target::LastForSubject { subject, .. } => out.push(subject.clone()),
-                Target::AccountInfo {}
-                | Target::StreamInfo { .. }
-                | Target::Subjects { .. }
-                | Target::Canary { .. } => {}
+                Target::StreamInfo { stream } => out.push(format!("info.{stream}")),
+                Target::Canary { bucket } => {
+                    out.push(format!("info.KV_{bucket}"));
+                    out.push(format!("canary.{bucket}"));
+                }
+                Target::AccountInfo {} | Target::Subjects { .. } => {}
             }
         }
         out.sort();
@@ -1151,6 +1154,8 @@ mod tests {
         for never in [
             "req.lander.land",
             "JS.HUB.API.$KV.doc_coordinator.>",
+            "JS.HUB.API.STREAM.PURGE.KV_doc_coordinator",
+            "JS.HUB.API.STREAM.PURGE.KV_doc_lander",
             "JS.HUB.API.CONSUMER.CREATE.REQ.>",
             "JS.HUB.API.CONSUMER.CREATE.REQ",
         ] {
@@ -1410,12 +1415,13 @@ mod tests {
             .render_accounts(&["UADMIN".into()], &[("rules".into(), "URULES".into())])
             .unwrap();
         let conf = render_conf("127.0.0.1", 4222, Path::new("/srv/hub"), &accounts);
-        assert!(conf.starts_with(
+        let pid_sep = if cfg!(windows) { r"\\" } else { "/" };
+        assert!(conf.starts_with(&format!(
             "# hgl-ai hub, written by the kit's layout; writing it again replaces it.\n\
-             host: \"127.0.0.1\"\nport: 4222\nmax_payload: 4MB\npid_file: \"/srv/hub/nats.pid\"\n\n\
-             jetstream {\n  store_dir: \"/srv/hub\"\n}\n\naccounts {\n  HUB {\n    jetstream: enabled\n\
-             \x20   users: [\n      { nkey: \"UADMIN\" }  # administrator\n"
-        ), "{conf}");
+             host: \"127.0.0.1\"\nport: 4222\nmax_payload: 4MB\npid_file: \"/srv/hub{pid_sep}nats.pid\"\n\n\
+             jetstream {{\n  store_dir: \"/srv/hub\"\n}}\n\naccounts {{\n  HUB {{\n    jetstream: enabled\n\
+             \x20   users: [\n      {{ nkey: \"UADMIN\" }}  # administrator\n"
+        )), "{conf}");
         assert!(
             conf.contains("{ service: \"evt.rules.>\", accounts: [\"rules\"] }"),
             "{conf}"

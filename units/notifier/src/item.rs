@@ -26,7 +26,7 @@ pub(crate) const QUESTION: &str = "evt.roles.question";
 pub(crate) const ANSWER: &str = "evt.owner.answer";
 pub(crate) const THREAD_PREFIX: &str = "doc.owner.thread.";
 /// The most bytes of the deputy's message that go out. All of it is in its thread.
-const SAID_BYTES: usize = 1500;
+pub(crate) const SAID_BYTES: usize = 1500;
 /// A message is not cut to fewer bytes than this: it is left out.
 const SAID_LEAST: usize = 100;
 
@@ -193,11 +193,13 @@ impl Item {
         } else if msg.env.kind == stall::KIND {
             let target = stall::about(msg);
             let on = about(target.as_ref());
-            let title = shown(
-                &stall::title(&on, &msg.body, repeat),
-                settings.tuning.title_chars as usize,
-            );
-            let link = settings.link(target.as_ref());
+            let mut link = settings.link(target.as_ref());
+            // As in a digest: the tasks and the deputy's message have to fit beside it.
+            if stall::is_told_once(&msg.body) && link.len() > release::LINK_BYTES {
+                link.clear();
+            }
+            let max = settings.tuning.title_chars as usize;
+            let title = stall::message(&on, &msg.body, repeat, max, &link);
             (title, Priority::Urgent, link)
         } else {
             let title = title(msg, settings.tuning.title_chars as usize);
@@ -399,7 +401,8 @@ pub struct Row {
     when: BTreeMap<String, Vec<String>>,
 }
 
-/// The longest text, or row as JSON, that the record of wakes keeps as it is, in bytes.
+/// The longest subject of a wake, or key of a stall, that is kept as it is, in bytes. Rows have
+/// the setting `wake_row_bytes`.
 const LONG: usize = 1024;
 
 /// Canonical representation of a field name or scalar value for bounded stall matching:
@@ -413,22 +416,48 @@ pub fn canonical_token(raw: &str) -> String {
     }
 }
 
+fn digest(text: &str) -> String {
+    format!("sha256:{}", sha256_hex(text.as_bytes()))
+}
+
 /// `text`, or its digest where it is long: the same text always gives the same.
 pub(crate) fn short(text: String) -> String {
     match text.len() <= LONG {
         true => text,
-        false => format!("sha256:{}", sha256_hex(text.as_bytes())),
+        false => digest(&text),
     }
 }
 
 impl Row {
     /// The row as the record of wakes names it: itself, or its event and a digest where it
-    /// is long, since the rules can give one row nearly a whole document.
-    pub(crate) fn kept(&self) -> Self {
+    /// has more than `most` bytes, since the rules can give one row nearly a whole document.
+    pub(crate) fn kept(&self, most: usize) -> Self {
         let whole = serde_json::to_string(self).expect("a row is JSON");
-        match whole.len() <= LONG {
+        match whole.len() <= most || self.is_own() {
             true => self.clone(),
-            false => Self::named(&self.event, "(row)", short(whole)),
+            false => self.named_by(&whole),
+        }
+    }
+
+    /// The row as its event and a digest, however short it is.
+    pub(crate) fn digested(&self) -> Self {
+        self.named_by(&serde_json::to_string(self).expect("a row is JSON"))
+    }
+
+    fn named_by(&self, whole: &str) -> Self {
+        Self::named(&self.event, "(row)", digest(whole))
+    }
+
+    /// Whether the record made this row: a digest of it would name another row.
+    fn is_own(&self) -> bool {
+        let mut fields = self.when.iter();
+        let (Some((field, values)), None) = (fields.next(), fields.next()) else {
+            return false;
+        };
+        match (field.as_str(), &values[..]) {
+            ("(row)", [value]) => value.starts_with("sha256:") && value.len() == 71,
+            ("(rows)", [value]) => value == "others",
+            _ => false,
         }
     }
 
@@ -687,6 +716,9 @@ fn title(msg: &Message, max: usize) -> String {
             _ => format!("{on}: a question withdrawn. {}", text("reason")),
         },
         "evt.coordinator.decision" => match text("action") {
+            "escalate" if text("rule") == "seat-recovered" => {
+                format!("{on} seat recovered: {}", text("reason"))
+            }
             "escalate" => format!("{on} needs a decision: {}", text("reason")),
             action => format!("{on} {action}: {}", text("reason")),
         },

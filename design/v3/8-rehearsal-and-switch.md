@@ -1,4 +1,4 @@
-# 8. The rehearsal, v3's hub and the switch
+# 8. v3's hub and the switch
 
 Status: the designer's design, 2026-12-18 (hgl-ai#2413), with the architect's read of it
 (hgl-ai#2417, reviews 10819, 10843 and 10861) and the answers to the reviewer's (reviews
@@ -16,392 +16,13 @@ place of the one of hgl-ai#2413, comment 85424: one that leaves v2 completely. N
 changes one of the four choices. v2 keeps its seats until it goes, so what this page says
 of a seat of v2 is said of a standing seat.
 
-The pages before this one leave three things open: how the rehearsal works and what its
-fake seats are, where v3's hub runs while v2 serves the fleet, and how the fleet moves from
+A third, of 2026-12-20, took the rehearsal out of this page (hgl-ai#2636).
+A roll has release tests and an automatic way back (V11, [page 2](2-architecture.md)).
+The way back acts only when a new version fails its health check.
+Two units that misunderstand each other while both look healthy show it in live work, and a person rolls back with one command.
+
+The pages before this one leave two things open: where v3's hub runs while v2 serves the fleet, and how the fleet moves from
 v2 to v3. This page settles them. "v2" is the system that runs today.
-
-## The rehearsal
-
-The units of v3 are built side by side and each is proven alone, against examples. The
-rehearsal is the one place where they run together (V11). It has to exist early. A
-mismatch between two units that shows only when all 27 are written costs weeks. One that
-shows on the night the second unit lands costs a day.
-
-### What it is
-
-One story, run from start to end by real programs, with no model. In the first story a
-task goes from an issue to a landed change and a rolled version.
-
-| Part | What it is | Where it lives |
-| --- | --- | --- |
-| The story | An ordered list of what must be seen on the hub, each line by its contract. | `units/deploy/rehearsal.toml` |
-| The runner | Plays what is not built, checks each line of the story, and checks every message on the run's hub. | The kit, beside its player. Deploy's test program calls it. |
-| The fake seat | A seat adaptor that runs no model and does what a script says. | `units/seat-fake/` |
-| The demo repository | A small repository with one unit that builds and tests in seconds. | `units/deploy/rehearsal/demo/`, pushed to the forge at the start of a run |
-| The hub of a run | A server started for the run and thrown away after it, with v3's layout applied. | The kit's hub for tests |
-| The forge of a run | The fleet's own forge. A run makes a repository of its own there, named by the run's id, with a webhook to the run's own forge adaptor. It removes both at its end. | In an organisation that only the rehearsal writes, made once at install |
-
-Every unit in the run is the real program, as the builder packed it. A service runs under
-its own hub identity. A unit that is a command (roles, a seat adaptor, tree, cap) has
-none, and is run by the unit that runs it in the fleet. So a command is real in a run
-only where a unit that runs it is real: roles under a real bridge, a seat adaptor under
-real roles, which run its `run`, or under a real bridge, which runs its other commands
-but `login`, tree and cap under real roles, a real builder or a real tester. The runner
-refuses any other set. A seat adaptor's `login` is run by neither: install runs it, at
-the operator's word, and in a run the runner stands for the operator (below).
-The forge is the real product and git is real git. The only things
-that are not real are the model and the work it would do.
-
-A run is one story. A pass of several stories is as many runs, and each has its own hub,
-its own repository and its own webhook. So two runs at one time, one of a night and one
-before a roll, share nothing that changes. A run that died leaves its repository under
-its id, and that disturbs no later run.
-
-### The story
-
-A line of the story names one thing on the hub, by its contract.
-
-```toml
-[[line]]
-id    = "build-asked"
-is    = "req.builder.run.v1"      # the contract
-by    = "bridge"                  # a request names its sender
-after = ["turn-started"]          # the lines that must be seen first
-with  = { repo = "demo", head = "$head", purpose = "ready" }
-act   = "push"                    # done outside the hub when the line is played
-
-[[line]]
-id    = "ready"
-is    = "evt.roles.ready.v1"
-after = ["release-tests-passed"]
-with  = { repo = "demo", issue = "$issue", head = "$head" }
-
-[[line]]
-id    = "implementor-bind"
-is    = "req.bridge.bind.v1"      # a worker is bound in the run
-by    = "coordinator"
-after = ["issue-ready"]
-[line.with]                       # this worker and no other, by its parts
-worker  = { kind = "worker", role = "impl", repo = "demo", issue = "$issue" }
-number  = 1
-account = "fake-a"
-step    = "$step"                 # the decision that binds, named before it is published
-
-[[line]]
-id    = "implementor-bound"
-is    = "reply.v1"                # the answer to that request, and to no other
-to    = "implementor-bind"
-with  = { state = "done" }
-
-[[line]]
-id    = "assign-decided"
-is    = "evt.coordinator.decision.v2"
-after = ["implementor-bound"]     # on the answer, under the id that the bind named
-[line.with]                       # acted on, and it binds the worker that was asked for
-id      = "$step"
-action  = "assign"
-state   = "applied"
-[line.with.binding]
-worker  = { kind = "worker", role = "impl", repo = "demo", issue = "$issue" }
-number  = 1
-account = "fake-a"
-
-[[line]]
-id    = "assigned"
-is    = "note.assign.v1"
-by    = "coordinator"             # a note names its sender too
-after = ["assign-decided"]        # and the seat that it goes to, by its parts
-seat  = { kind = "worker", role = "impl", repo = "demo", issue = "$issue" }
-with  = { repo = "demo", issue = "$issue", step = "$step" }
-```
-
-- **The unit in the contract's name owes the line.** `evt.roles.ready` is owed by roles.
-  The name of a request or a note does not say who sends it: `note.assign.v1` and
-  `note.test.v1` name kinds (hgl-ai#2386). So a request line and a note line name the
-  sender (`by`), which owes the line. A note line also names its seat (`seat`), by its
-  parts, as every contract names one
-  ([page 3](3-contracts.md#what-holds-for-every-contract), point 8): a worker by its role
-  and its task, a control seat by its name. The note goes to that seat's subject. So a
-  played coordinator starts a turn at a real bridge, and a played tester wakes it.
-- **A name that starts with `$` is a value that the run makes,** such as a head, a pull
-  request number or a build id. It is bound by the first message or act that carries it,
-  and every later line must carry the same value. The accounts of a run and its control
-  seats are no such values. They are rows of the run's rules document, and a line names
-  them as they are. With the rules unit played, the runner puts that document before the
-  first message. With it real, a row that names an account is written only after the
-  bridge has reported the login, as in the fleet, so the story has lines for the report
-  (`evt.bridge.account`) and for the rows that are set after it (`req.rules.set`,
-  `by = "operator"`). A worker is in no row: the coordinator binds it in the run, and the
-  story has a line for the bind.
-- **The lines of one step are tied by its id.** The coordinator names its decision before
-  it asks for the bind, and the bind, the decision and the note all carry that id: the
-  bind by its contract (`req.bridge.bind`, `step`), and the note as
-  [page 4](4-workflows.md) has it (workflow 1). In the story it is one value, `$step`: the
-  bind's `step`, the decision's own id, and the step that the note is about. The bind's
-  line names its worker by its parts, with the run's `$issue`, so a bind of another worker
-  does not count for it. Its reply is a line of its own, which counts only as the answer
-  to that request and only where it says done. The decision's line names more than the id.
-  A decision that was not acted on carries an id and an action too, and nothing was bound
-  for it (`state = "not-acted"`, `evt.coordinator.decision`). So the line names the
-  state, applied, and the binding, by the worker, the number and the account of the bind.
-  The decision comes after the reply and the note after the decision. So a note that
-  follows a refused bind or a decision that was not acted on, or that comes before its
-  decision, is no line of the story, and the run fails.
-- **A line of a real unit is expected.** The runner waits for a message of that contract
-  that is valid under its schema, carries the values of `with`, and comes from the
-  identity of the unit that owes the line, as the layout allows it for that contract. For
-  an event of a service that is the unit's own identity. For a request or a note it is
-  the unit in `by`, and a note must be on the subject of its seat. For `evt.roles.*` it
-  is a bridge, since roles is a command ([page 3](3-contracts.md), "What holds for every
-  contract"). A message counts for a line only when the lines in `after` were seen
-  before it.
-- **A line of a unit that is not in the run is played.** The runner sends it under the
-  identity that the layout allows that unit, once the lines in `after` are seen. What it
-  sends is an `ok` example of the contract, with the values of `with` put over it, value
-  by value, so that inside an object, such as a binding, what the line does not name
-  stays the example's:
-  `story.json`, or the one that the line names (`example`) where a story uses a contract
-  at more than one step.
-
-**What a role says has one publisher in each run.** roles holds no hub identity. Its
-events, and a request that it sends (`by = "bridge"`), are published by the bridge that
-ran it. So the bridge decides who owes a role's lines.
-
-| The bridge | roles | A role's lines |
-| --- | --- | --- |
-| Real | Real | Expected. The role forms each message and the bridge publishes it. |
-| Real | A stand-in | Expected. The stand-in's answer is the turn result of that step, with the role's messages in it, and the bridge publishes them as it does the real role's. The runner plays none of them. |
-| Played | Not in the run | Played by the runner, under a bridge's identity. |
-
-Real roles under a played bridge is no run: nothing there starts a turn.
-
-Units also meet in four ways that are not "an event was seen". The story has a word for
-each.
-
-| Where units meet | In the story |
-| --- | --- |
-| Outside the hub: a pushed head, a pull request, a merge on `main`, an artifact | A played line can name one act (`act`). The runner does it before it sends the message. The acts are a fixed list of the runner: `push` (the demo change is pushed, and `$head` is bound), `pull-request` (it is opened on the run's forge), `merge` (`main` of the demo repository takes the head), `artifact` (the demo unit's ready-made artifact is put where the played event says it is), `tree` (the task's tree is made, with the demo change committed). A real unit does the thing itself, so the act of an expected line is not done. So a real unit that follows a played one finds what the played one would have left. |
-| A request and its reply | A request is a line whose `by` names the sender. Its reply is a line of its own that names the request's line (`to`). A played reply answers that one request, as it was seen. `by = "operator"` is a request that the runner sends as the operator does, such as an override. |
-| A document | A line with the document's contract and its key. Played: the runner puts the document under its owner's identity. Expected: the runner watches the document's key and takes each revision as an event, until one is valid and carries `with`. It does not poll (hgl-ai#1941). A document with no line in `after` is put before the first message, as the rules and the usage must be before a bridge starts a turn. |
-| A command that a real unit runs (`roles turn`, a seat adaptor's commands, `tree`, `cap`) | Where the command is not in the run, the runner puts a stand-in program in its place. The story has a line for each call that the stand-in answers, by the command's contract (`cmd.roles.turn.v2`). The stand-in answers the call that fits the line with the line's example, as a played line has it, with the run's values put over it. So a stand-in roles gives one turn result for the turn that pushes and asks for the build, and another for the turn that says Ready. A stand-in leaves nothing outside the hub by itself, so its line can name an act, which the stand-in asks the runner to do before it answers: with a real bridge, a stand-in roles and a real builder, the head is pushed and the tree is there. Where the command is real, its line is not checked: a command's call is not on the hub. |
-
-**The run's logins are set up before its bridge starts.** A real bridge reports a login
-that its host's set-up names and that is signed in, and the rules unit writes an account's
-row only after that report. In the fleet the set-up is install's: `hgl-ai install login`
-writes the login there, makes its directory and runs the adaptor's `login` in it
-([page 3](3-contracts.md), install), and the operator types it. In a run the runner does
-that, before it starts a real bridge, for each account that the run's rules document
-names, under the run's own root and the user that the run has. Where install is in the
-set, the runner runs install's command as the operator would, and the command runs the
-fake seat's `login`. Where it is not, the runner writes the set-up in install's form,
-makes the directories and runs the fake seat's `login` in each: the one command of a seat
-adaptor that the runner runs itself. This is no act of a line: the runner does it before
-the first message, as it puts a document that has no line in `after`. The fake seat's
-`login` signs in at once: its script has no person and no code to wait for. With the
-bridge played nothing reads a login, and none is set up.
-
-**A worker is bound in the run, and the story has the lines.** The run's rules document
-names the accounts that the story needs, each a login on the run's host. A story with one
-implementor and one reviewer needs two, whose models are of two families, so that the
-reviewer is of a family that wrote none of the change, as the rules ask. The story that
-binds a worker again needs one more for each handover that it plays, as
-[the fake seat](#the-fake-seat) has it.
-The bind is a request with its reply (`req.bridge.bind`,
-`by = "coordinator"`), the binding is a document (`doc.bridge.seat.<seat>`), and
-`evt.bridge.seat` says that the worker is bound. Each is owed as the words above have it.
-
-| The coordinator | The bridge | The lines of a binding |
-| --- | --- | --- |
-| Real | Real | All expected. |
-| Played | Real | The runner sends the bind as the coordinator, for the account that the line names and the model that the run's rules document gives that account. The reply, the document and the event are expected. Then the runner plays the decision, with the binding as the bridge wrote it, and the note. |
-| Real | Played | The bind is expected. The runner answers it and puts the worker's document under a bridge's identity: the coordinator counts N and the limits from those documents. |
-
-A worker that is bound again has the same lines with the next number, and between them
-those of the handover ([page 4](4-workflows.md#12-a-worker-is-bound-again)): the bundle is
-a document (`doc.bridge.bundle`), and the event that says bound names the level at which
-the session was carried. The end of a task has lines as well: each worker's `landed` note,
-and `evt.bridge.seat` for each worker that is cleared.
-
-**Every message on the run's hub is checked, not only the lines.** The hub is the run's
-own, so the runner reads all of it. The run fails, and names the message and its sender,
-on any of these:
-
-- a message that is not valid under its contract;
-- a message on a subject that no contract names;
-- a message that a unit set aside (`doc.<unit>.aside.<id>`, [page 3](3-contracts.md)).
-
-So a mismatch between two real units shows where it starts, and not as a later line that
-never comes. A real unit may still publish more than the story names. The story is the
-least that must happen, so a unit can gain a message without a change here.
-
-**Time in a story is a tick.** No line has a time of its own (the owner, 2026-12-12,
-hgl-ai#1941: a test waits on events or uses scripted time). Every timer of v3 is a
-schedule of the scheduler, so a story that needs time to pass has a line for the tick.
-With the scheduler played, the runner sends the tick. With the scheduler real, the runner
-asks for it with `req.scheduler.trigger`, as the operator, and the tick is expected. The
-stall story sets its stall limit in the run's rules document and then fires the watcher's
-tick. One clock is left: the bound of the whole step. When it is hit, the run fails and
-names the first line that was not seen.
-
-The story file has a contract, `file.deploy.rehearsal.v1`, as every file that two units
-read does. It lists the acts.
-
-The first story, "a change lands and is rolled", in the order of [page 4](4-workflows.md):
-an issue is opened on the demo repository, by the runner; the coordinator binds the task's
-implementor at the run's bridge and assigns the task to it; the bridge starts a turn; the
-fake implementor commits a change and says that the work is done; the role's round end
-pushes the head, and the role asks for the `ready` build; the builder builds and the
-tester passes the release tests; the role says Ready; the forge adaptor opens the pull
-request; the coordinator binds the task's reviewer, on the account of the other family,
-and asks for a review; the fake reviewer approves, in the task's one tree; the lander asks
-for the gate, lands the change and publishes it; each worker gets its `landed` note and is
-cleared; the builder makes the artifact; deploy rolls the demo unit on the run's own host.
-
-Four more stories follow, each a file beside the first: a review that sends the change
-back once, where the task's one reviewer takes both rounds; a question to the owner that
-is answered through the owner unit; a stall that the watcher reports and an override ends;
-and an account that runs out in a turn, after which the implementor is bound again on
-another account and its state is handed over. That story has a script for each level of
-a handover, and a pass runs it once with each.
-A build that an agent asks for before it is done (`iterate`) is a
-move of a later story's script. `rehearsal.toml` lists the stories that a pass needs.
-
-**Inside a story the runner answers the rehearsal that deploy asks for.** Deploy asks
-for a rehearsal before it rolls, inside a run as well. The run's caller starts deploy
-with a first set, as the install unit leaves one on a host: the demo unit, and deploy
-itself by the build that the run was given. So the request can name the set and the
-build of deploy that carries the recipe. One of the tester's instances takes each run,
-one that has what the tests ask for, and what a test step may use, such as a real hub,
-is the tester's settings ([page 3](3-contracts.md), tester). A rehearsal's steps use a
-real hub and the forge. The settings of a run's tester name two instances: the real one,
-which may use neither, and a second, which may, and which the settings give to rehearsals
-only. The runner plays the second. A release test of the demo unit needs neither a hub
-nor the forge, so without that word the second could be given one, and the runner runs no
-test. So the real tester runs the release tests of every build, as in the fleet, and the
-rehearsal's request is the second instance's. One instance can take it, so the tester
-does not say that it was not run. The runner answers once, as the tester would. It first
-puts the record of the run, `doc.tester.run.<id>`, under the tester's identity. Then it
-publishes a played verdict that names that run, the set and the build of deploy of that
-request. Deploy reads the record of the run under each proof before it rolls
-([page 3](3-contracts.md), deploy), and a verdict with no record would be no proof. These
-are the one document and the one line of a real unit that the runner plays. Nothing in
-the request marks a run, and a rehearsal never starts another, also with deploy and the
-tester both real.
-
-### The fake seat
-
-`units/seat-fake/` is one more seat adaptor. It offers the same commands as every
-vendor's, under the same contracts, so the bridge and the roles cannot tell it from a real
-one: `run` and `usage`; `describe` and `login`, since an account of a run is a login as
-any other ([page 2](2-architecture.md#an-account-is-a-login)); and `export`, `accepts`,
-`import`, `where` and `forget`, which carry a worker's session in a handover
-([page 2](2-architecture.md#the-handover)).
-
-It is no runtime of its own. In a run it is installed in the place of the adaptor of each
-runtime that the run's logins name, and it declares that runtime. So the contracts' list
-of runtimes gains no name, a real bridge's report of a run's login is valid as any other,
-and a story has a handover to another runtime by naming two.
-
-It runs no model. It reads the role and the kind of the turn's note from the environment
-of the run, and does what the story's script says for that pair. The `run` contract names
-that environment: `HGL_AI_SEAT`, `HGL_AI_ROLE` and `HGL_AI_TASK_DIR`, which v2 sets today
-(`crates/roles/src/turn.rs`), and `HGL_AI_NOTE_KIND`, which the contract added.
-It never reads the
-prompt, which is the role's own text and may change. Which seat it serves, and under which
-binding, it takes from the binding that the run is given (`--binding`): the seat's parts
-and the binding's number. It reads no seat out of `HGL_AI_SEAT`, which holds a written
-name.
-
-| Role and note | What the fake seat does |
-| --- | --- |
-| implementor, `assign` | Writes one file in the task's tree, commits, and says that the work is done. The role then pushes and asks for the `ready` build, and no turn waits on it ([page 4](4-workflows.md), workflow 2). |
-| reviewer, `review` | Sends a receipt that approves, and writes nothing in the task's tree. In the second story the pair has two moves: a receipt with one finding, then a receipt that approves. Both are the task's one reviewer's, in one session. |
-| implementor, `sendback` | Commits a fix and says that the work is done. |
-| architect, `signoff` | Signs off at the head. |
-| triage, a new issue | Labels it ready. |
-| Any role, a probe turn of a handover, which has no note | Answers from its session with the note of its last run, or with another where the script says that the probe fails. |
-
-The script is data, and it belongs to the story: each story has its script for the fake
-seat in a file beside it, and the run puts that file where the fake seat reads it. The
-file is deploy's and the fake seat reads it, so it has a contract,
-`file.seat-fake.script.v1`. Its entries are moves. `act` stays the runner's word, for
-what it does outside the hub. A move can also be "the allowance is spent", "the vendor
-refused" or "the program crashed", so the stories of failure need no new code.
-
-A pair can have several moves, in order. The adaptor is started anew for each turn, so the
-fake seat keeps its place: for each note kind, the moves that it has finished. The place
-is the fake seat's session. It is kept where every adaptor keeps a binding's copy of a
-session, in the binding's own directory under the login (`where`), and nowhere else. So it
-is state of the model's level ([page 2](2-architecture.md#the-two-levels-of-state)), as a
-vendor's session is: `export` writes it out, `import` takes it under the new login,
-`forget` removes one binding's copy, and the clearing of a worker leaves none. A move is
-finished when its last step is done, and the fake seat writes that down before it ends. A
-call takes the first move that is not finished, and after the last move that one repeats.
-So a call that was cut short gives the same move again. A failure that the script asks for
-is finished as any move is, so the call after it goes on. A turn that fails by a fault
-after its move was finished takes the next move when it is run again. The run had a fault,
-and it fails and names its line.
-
-**A worker that is bound again goes on as a model would.** The script says which levels
-the fake seat declares and accepts (`describe`, `accepts`), so a story can play each
-level, and a probe that fails at one. At `full` and at `replay` the place comes with the
-session, and the new binding's first call takes the next move. At `task-only` the new
-binding has no session and so no place, as a model there has no memory. A model then reads
-the task's text. The fake seat reads no text, so the script says what such a binding does:
-an entry of the script can name a binding's number, and a call under that binding takes
-its moves from that entry, from the first. For the probe the fake seat keeps the note of
-each run in its session. So the `run` environment gains one value more, the id of the
-turn's note, which the contract does not have yet.
-
-The story that binds a worker again has the implementor's account run out in its first
-turn. Its second account is of the same model for `full`, of another model of that family
-and runtime for `replay`, and of another runtime for `task-only`, where the script also
-has the fake seat accept no better. In each the second account is of the implementor's
-family, so the reviewer's is left to review.
-
-The fake seat reaches the hub only as a real agent does: through the commands that the
-role gives it in the turn. So the role's checks, the bridge, the tree and the cap all run
-as they do for a model, and so does the role's round end, which commits and pushes what a
-move left.
-
-### It runs from the first day
-
-A run takes a release set, as every rehearsal does. A unit that is not in the set is
-played. So the rehearsal does not wait for the units:
-
-1. **With no unit built,** every line is played. That run proves the story against the
-   contracts: each message is valid, and the hub lets each unit publish what the story says
-   it publishes. It is a check of the contracts as a whole, before any unit exists.
-2. **As each unit lands,** the nightly run takes it in as the real program. Its lines turn
-   from played to expected. Where it follows a played unit, the played line's act has left
-   what it needs: the head, the pull request, the merge or the artifact. A command that
-   lands before any unit that runs it stays a stand-in in the nightly run until one has
-   landed.
-3. **A failure names one thing.** For a line that was not seen: its contract, the unit
-   that owed it and the line before it. For a message: the message, its sender, and
-   whether it was not valid, on no contract's subject, or set aside. The fix is in one
-   unit, or it is a missing example in `contracts/` ([page 5](5-build-and-change.md)).
-
-### Where it runs
-
-Until v3's own builder, tester and deploy exist, the rehearsal is one more step of v2's
-recipe, `v3-rehearsal`: nightly, on Linux, not part of any gate. It builds the units that
-`main` holds and runs the stories. A failed night reaches the controller as any failed
-nightly does today.
-
-When the three units exist, the rehearsal runs as [page 4](4-workflows.md) has it: deploy
-asks the tester, and the tester runs the recipe from deploy's artifact. The story, the
-runner and the fake seat do not change.
-
-### What it does not prove
-
-- **What a model does.** The fake seat follows a script.
-- **A vendor's program, or that a vendor's session can be carried.** Each seat adaptor
-  proves those alone: its program against a stand-in, and each level of a handover by a
-  probe of its runtime. The fake seat declares the levels that its script says.
-- **macOS and Windows.** The stories run on Linux. The units that run on a work host are
-  each gated on their platforms, alone. A second run on a macOS builder is a later task.
-- **Load.** One task at a time.
 
 ## v3's hub
 
@@ -418,8 +39,8 @@ could give it a hub of its own.
 
 **Decided: a second server** (the owner, 2026-12-18). v2 is frozen but for stalls, and the
 second column needs a change to it. The server's configuration is made from the contracts'
-`hub.toml` files by the kit's layout code, the same code that makes the hub of a
-rehearsal. The install unit writes it and starts the service. That is one root step on the
+`hub.toml` files by the kit's layout code, the same code that makes the kit's
+hub for tests. The install unit writes it and starts the service. That is one root step on the
 hub host, in the install unit's one reviewed script.
 
 ### v3 beside v2 on a host
@@ -435,9 +56,9 @@ hub host, in the install unit's one reviewed script.
   one stack, never both. The services that serve no seat can run for both stacks on one
   host, as on the hub host in the pilot: each speaks only to its own hub.
 - **The skills.** v2 installs its skill as `hgl-ai` in each vendor's directory of the seat
-  user's home (`crates/install/src/skill.rs`), and v3's skills say other things: no agent
-  builds or tests in its turn. Every seat of a host reads that one directory. So the seats
-  of a host change stack together. v3's skills are written there when v3's bridge starts
+  user's home (`crates/install/src/skill.rs`). In v3 only the implementor may build and
+  test its change with Cargo in its turn. All seats on a host read the same directory
+  and change stack together. v3's skills are written there when v3's bridge starts
   on the host, and v2's are written back on a return. A v3 service that serves no seat
   writes none: on the hub host in the pilot v2's seats keep v2's skills. The pilot's host
   is no host of both stacks: it leaves v2 completely before v3 is installed on it, both in
@@ -467,8 +88,7 @@ Three facts shape it.
 
 ### What must be true first
 
-- Every unit's done test has passed on `main`, and the rehearsal has passed on three nights
-  running with every unit real.
+- Every unit's done test has passed on `main`.
 - v3 is installed on every host but the pilot's, stopped, and its hub runs. The pilot's
   host builds for v2 until the pilot's step 3. It leaves v2 there, v3 is installed on it
   then, and that step checks that v3 is installed there and stopped.
@@ -812,7 +432,7 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
 - **The pilot's workers run on one host, which leaves v2 completely.** The host serves v2
   as a builder only, and v2 has no seat on it. v2's builder there is dropped and the host
   is set up again for v3 alone (the owner, 2026-12-19, hgl-ai#2434). It leaves when the
-  pilot is ready to install, after the rehearsal, and builds for v2 until then. So v2 lets
+  pilot is ready to install, and builds for v2 until then. So v2 lets
   go of no seat, and no user of the host serves both stacks. The host first named stays
   whole in v2 until the switch.
 - **The pilot's other roles are control seats of v3's own.** What no rule fits goes to the
@@ -834,8 +454,7 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
   host cannot build the unit. Here the role does: it reads the platforms of the unit's
   recipe, and where its host is none of them it names the first that the recipe lists,
   for every build that it asks for. So the same tree gives the same build. The builder
-  there builds the pushed head in a tree of its own. The rehearsal's stories run on Linux
-  too. So the pilot is the first time that v3's bridge, roles and seat adaptors run
+  there builds the pushed head in a tree of its own. The pilot is the first time that v3's bridge, roles and seat adaptors run
   together on a Mac, and deploy's roll on the pilot's host is its first on one.
 - **v3 serves the work end to end,** with real models: its own bridge, roles, builder, tester,
   lander and deploy.
@@ -858,7 +477,7 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
   stays: a `req.forge.write` that opens an issue, which is how a fault that v3 finds in
   one of its own units reaches the fleet that serves the repository. From the lander's
   event workflow 6 runs with no hand: the builder builds the artifact of each unit that
-  the merge touched, the tester runs its release tests, and deploy rehearses the set and
+  the merge touched, the tester runs its release tests, and deploy
   rolls. That build and those tests are the first proof in v3, as they are after an
   override. By their cards the lander owns `main` of every repository and the forge
   adaptor records each event. A followed repository is the one case apart for both, for
@@ -1006,7 +625,7 @@ pilot is live on v3 by then, so each step covers both stacks.
    hold that names no seat leaves it out, and v2 lands nothing once it is held. A
    landing of these two steps still sets workflow 6 going. So the step is over when no
    turn runs on any host, no ask is open, and deploy waits for nothing: no artifact
-   build, no test, no rehearsal and no roll is under way or still to come for a version
+   build, no test and no roll is under way or still to come for a version
    that landed.
    For v2, "no ask is open" is checked by v2's hand-over of a landing, as at the pilot's
    step 2, for each repository and while v2 still lists it: every ask is finished or
@@ -1116,8 +735,8 @@ pilot is live on v3 by then, so each step covers both stacks.
    has each answer that still waits for its seat. Such an answer must be on its task's
    issue, and it is written there where it is not: the worker that takes the task up in v3
    is given the issue with its thread, and is not the seat that asked.
-5. **One set.** Deploy's set is the one that the pilot ended on, and the rehearsal
-   passed on it. Step 2 left deploy with nothing to do, and nothing lands under the hold,
+5. **One set.** Deploy's set is the one that the pilot ended on, and each unit
+   in it passed its release tests. Step 2 left deploy with nothing to do, and nothing lands under the hold,
    so the set does not move. The install unit brings every stopped host to it. So every
    host starts one set.
 6. **Stop.** v2's services stop on every host. v2's hub and its trees stay as they are.
@@ -1789,7 +1408,7 @@ repository's two files, and v2 reads its own. For the seven days a task that cha
 repository's recipe changes v2's file too. The controller's text says so, and nothing
 checks that the two say the same.
 
-This is not rehearsed: it can only be run by making the switch. It rests on v2 starting
+This is not tried beforehand: it can only be run by making the switch. It rests on v2 starting
 again after a stop, which it does at every upgrade. A stop of days has not been tried.
 
 ### When v2 goes
@@ -1833,21 +1452,14 @@ The owner decided the four choices of this page on 2026-12-18 (hgl-ai#2413, comm
 
 ## The tasks that follow
 
-Each is filed against hgl-ai#2379. The first five build the rehearsal and can start before
-any unit is done.
+Each is filed against hgl-ai#2379.
 
 | Task | Where | Waits for |
 | --- | --- | --- |
-| hgl-ai#2421: the contracts of a story and of the fake seat's script, a `story` example for each contract the first story names, and the id of a turn's note in the environment of a seat adaptor's `run` | `contracts/` | The four contract tasks |
-| hgl-ai#2422: the runner, a story played and expected on a hub | `kit/` | The kit's two tasks |
-| hgl-ai#2423: the fake seat | `units/seat-fake/` | The work hosts' contracts, the kit |
-| hgl-ai#2424: the first story and the demo repository | `units/deploy/` | The three above |
-| hgl-ai#2425: the nightly step `v3-rehearsal` | `recipes/`, `ci/` | The first story |
 | hgl-ai#2426: v3's hub and v3 beside v2 on a host | The install unit | The install unit |
 | hgl-ai#2427: the converter of a v2 recipe | The builder unit | The contracts of the two files, and how the builder packs a unit's test programs |
 | The two files in each served repository, from the revision in force on v2's hub | Each repository, through v2 | The converter |
 | The pilot repository's five steps placed, and the two that a tester cannot run from the artifacts (`gradle`, `documentation-fixture`) settled and proven | The pilot repository | The builder and the tester |
-| The other four stories | `units/deploy/` | The first story |
 | The rules document filled from v2, and again at the switch: the accounts, the model mix, the control seats, N and the limits from v2's seats and caps | The rules unit | The rules unit |
 | The owner's open questions and undelivered answers carried from v2 | The owner unit | The owner unit |
 | The carried step: an admission, which sets aside the count, the mix, the order and the repository's cap, and keeps the limit and the check of the reviews; its form for a control seat's task (`--seat`), with the head and the families in the decision, from which the bridge stamps the topic's first turn; and `--wrote` with one family at least | `contracts/`, the coordinator, the bridge | The coordinator's and the bridge's contracts |

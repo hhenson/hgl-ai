@@ -12,17 +12,20 @@ use std::sync::Arc;
 use hgl_ai_kit::{Hub, SendReceipt};
 
 use crate::engine::{
-    DesiredSchedule, DueOutcome, PendingTick, ScheduleState, build_hb, next_wakeup,
-    reconcile_schedule, step_accepted_trigger, step_due, step_manual_trigger,
+    DesiredSchedule, DueOutcome, PendingTick, ScheduleState, TickSource, allocate_tick, build_hb,
+    next_wakeup, reconcile_schedule, step_accepted_trigger, step_due, step_manual_trigger,
 };
 use crate::rules::{ScheduleDefsSnapshot, desired_from_def};
 use crate::schedule::Secs;
 use crate::schema;
 use crate::store::{
     QueuedTrigger, Result, StoreError, TimerStore, delete_trigger_if_same, list_triggers,
-    read_rules_schedules, record_trigger_group, trigger_group_taken,
+    manual_outcome, read_rules_schedules, record_manual_outcome, record_trigger_group,
+    trigger_group_taken,
 };
-use crate::wire::{Created, HB_EVERY, Hb, LEASE_REFRESH_EVERY, TimerName, TriggerRequest};
+use crate::wire::{
+    Attribution, Created, HB_EVERY, Hb, LEASE_REFRESH_EVERY, TimerName, TriggerRequest,
+};
 
 /// Summary of one deterministic [`SchedulerEngine::step`] invocation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -90,6 +93,89 @@ impl HubSchedulerBackend {
     pub fn hub(&self) -> &Arc<dyn Hub> {
         &self.hub
     }
+
+    /// Only the named registration. Leave other timers, requests and the service
+    /// heartbeat alone, even when they are overdue.
+    async fn tick_named(
+        &mut self,
+        name: &TimerName,
+        now: Secs,
+        audit: Attribution,
+    ) -> Result<SendReceipt> {
+        let def = self
+            .list_schedules()
+            .await?
+            .valid
+            .into_iter()
+            .find(|def| def.name == *name)
+            .ok_or_else(|| StoreError::Invalid(format!("no such schedule `{name}`")))?;
+        let mut existing = self.store.state(name);
+        // A repeat must not flush an unrelated pending tick. If only our own
+        // final state write failed, finish it without another publish.
+        if let Some(receipt) = manual_outcome(self.hub.as_ref(), &audit.manual_id).await? {
+            if let Some(st) = &mut existing
+                && st.pending_tick.as_ref().is_some_and(|p| p.id == receipt.id)
+            {
+                st.pending_tick = None;
+                self.put_state(st).await?;
+            }
+            return Ok(receipt);
+        }
+        if let Some(st) = &mut existing
+            && let Some(tick) = st.pending_tick.take()
+        {
+            // Finish the original commit with its own attribution and id.
+            let receipt = self.publish_tick(name, &tick).await?;
+            self.put_state(st).await?;
+            if tick.operator.as_ref() == Some(&audit) {
+                return Ok(receipt);
+            }
+        }
+        let want = desired_from_def(&def);
+        let (mut st, _) = reconcile_schedule(existing, &want, self.next_generation(), now);
+        let tick = allocate_tick(
+            &mut st,
+            self.timers_identity(),
+            now,
+            TickSource::Operator(audit),
+        );
+        publish_allocated(self, &mut st, &tick).await
+    }
+}
+
+/// Take one turn as generator. A live service or another operator keeps its lease.
+pub(crate) async fn tick_once(
+    hub: Arc<dyn Hub>,
+    name: &TimerName,
+    now: Secs,
+    audit: Attribution,
+) -> Result<SendReceipt> {
+    let store = TimerStore::try_acquire(hub.clone(), &crate::default_instance()).await?;
+    let mut backend = HubSchedulerBackend::new(hub, store);
+    let result = backend.tick_named(name, now, audit).await;
+    let release = backend.into_store().release().await;
+    let tick = result?;
+    release?;
+    Ok(tick)
+}
+
+/// Commit before publishing so recovery reuses the same id and body.
+async fn publish_allocated<B: SchedulerBackend>(
+    backend: &mut B,
+    st: &mut ScheduleState,
+    tick: &PendingTick,
+) -> Result<SendReceipt> {
+    backend.put_state(st).await?;
+    let receipt = backend.publish_tick(&st.name, tick).await?;
+    if receipt.duplicate {
+        return Err(StoreError::Invalid(format!(
+            "fresh tick {} unexpectedly deduplicated by broker",
+            tick.id
+        )));
+    }
+    st.pending_tick = None;
+    backend.put_state(st).await?;
+    Ok(receipt)
 }
 
 impl SchedulerBackend for HubSchedulerBackend {
@@ -155,6 +241,16 @@ impl SchedulerBackend for HubSchedulerBackend {
                 "tick {} failed evt.scheduler.tick.v1 schema",
                 tick.id
             )));
+        }
+        // A recovering service can also finish an interrupted operator call.
+        // Record the receipt before the fenced write clears pending_tick.
+        if let Some(audit) = &tick.operator {
+            if let Some(receipt) = manual_outcome(self.hub.as_ref(), &audit.manual_id).await? {
+                return Ok(receipt);
+            }
+            let receipt = self.hub.publish(draft).await?;
+            record_manual_outcome(self.hub.as_ref(), &audit.manual_id, &receipt).await?;
+            return Ok(receipt);
         }
         Ok(self.hub.publish(draft).await?)
     }
@@ -285,18 +381,7 @@ impl SchedulerEngine {
                     summary.missed_slots += missed;
                 }
                 DueOutcome::TickAllocated { tick, missed } => {
-                    // Durable commit BEFORE publish so a crash never loses the tick and
-                    // uses the exact same `tick.id` on restart (deduped by JetStream).
-                    backend.put_state(st).await?;
-                    let receipt = backend.publish_tick(&st.name, &tick).await?;
-                    if receipt.duplicate {
-                        return Err(StoreError::Invalid(format!(
-                            "fresh tick {} unexpectedly deduplicated by broker",
-                            tick.id
-                        )));
-                    }
-                    st.pending_tick = None;
-                    backend.put_state(st).await?;
+                    publish_allocated(backend, st, &tick).await?;
                     summary.ticks_published += 1;
                     summary.missed_slots += missed;
                 }

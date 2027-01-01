@@ -9,7 +9,9 @@
 //! `unit`, `left_out`, and a step's `arch`, `target` and `package`; `release` (hgl-ai#2441)
 //! is v2's, with its checks, and `Step::applies` is carried (private) for them;
 //! a step takes an exact `jobs` count or the older `min_jobs` spelling with an estimate.
-//! `tests.toml` is read as `file.tester.tests.v1`: the same, with `unit` and none of
+//! Both readers accept the `train` step trigger from `step.v2`.
+//! Both readers accept the optional `compile` role from `step.v1`.
+//! `tests.toml` is read as `file.tester.tests.v2`: the same, with `unit` and none of
 //! `inert`, `source`, `git`, `generated`, `release` and `left_out`. Not carried: what
 //! plans or runs a build (`plan`, `time_limit`, `budget`, `memcap_bytes`,
 //! `job_bytes`, `named_patterns`, `unnamed_files_args`, `hgraph_repo`'s use by the
@@ -474,6 +476,7 @@ pub enum StepTrigger {
     PullRequest,
     WorkflowDispatch,
     Nightly,
+    Train,
 }
 
 /// Optional ccache archive and namespace. Direct drivers invoke CXX themselves.
@@ -486,11 +489,37 @@ pub struct CxxCache {
     pub direct: bool,
 }
 
+/// The compile-ahead role declared by a recipe step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompileKind {
+    Check,
+    Build,
+    Suites,
+}
+
+impl<'de> Deserialize<'de> for CompileKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let role = String::deserialize(deserializer)?;
+        match role.as_str() {
+            "check" => Ok(Self::Check),
+            "build" => Ok(Self::Build),
+            "suites" => Ok(Self::Suites),
+            _ => Err(serde::de::Error::unknown_variant(
+                &role,
+                &["check", "build", "suites"],
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
     pub name: String,
     pub run: Run,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile: Option<CompileKind>,
     #[serde(default = "dot")]
     pub cwd: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -684,7 +713,7 @@ impl Recipe {
         self.env.get("HGL_HGRAPH_REPO").map(String::as_str)
     }
 
-    /// A `tests.toml`, read as `file.tester.tests.v1`: a recipe with a `unit`, and none of
+    /// A `tests.toml`, read as `file.tester.tests.v2`: a recipe with a `unit`, and none of
     /// the fields that name what a checkout and a build read (`inert`, `source`, `git`,
     /// `generated`), what gates a release (`release`) or `left_out`: the tester compiles
     /// nothing and cuts no release.
@@ -1026,6 +1055,42 @@ impl Recipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const COMPILE_RECIPE: &str = "repo = 'demo'\n[[step]]\nname = 'build'\nrun = 'make'\n";
+
+    #[test]
+    fn parse_optional_compile_role() {
+        let recipe = Recipe::parse(COMPILE_RECIPE).unwrap();
+        assert_eq!(recipe.steps[0].compile, None);
+
+        for (role, kind) in [
+            ("check", CompileKind::Check),
+            ("build", CompileKind::Build),
+            ("suites", CompileKind::Suites),
+        ] {
+            let recipe = Recipe::parse(&format!("{COMPILE_RECIPE}compile = '{role}'")).unwrap();
+            assert_eq!(recipe.steps[0].compile, Some(kind));
+        }
+    }
+
+    #[test]
+    fn refuse_invalid_compile_roles_and_unknown_step_fields() {
+        for field in [
+            "compile = ''",
+            "compile = 'unknown'",
+            "compile = ['check']",
+            "compile = { check = {} }",
+            "unknown = 'check'",
+        ] {
+            assert!(
+                matches!(
+                    Recipe::parse(&format!("{COMPILE_RECIPE}{field}")),
+                    Err(RecipeError::Parse(_))
+                ),
+                "{field}"
+            );
+        }
+    }
 
     #[test]
     fn integration_recipe_expands_the_same_targets_for_pack_and_run() {
@@ -1489,6 +1554,67 @@ on = ["main", "release"]
                 .unwrap_err()
                 .to_string();
         assert!(bogus.contains("unknown variant"), "{bogus}");
+    }
+
+    #[test]
+    fn parses_train_trigger_in_build_and_test_recipes() {
+        // TOML versions of the builder and tester contracts' step-for-the-train examples.
+        let build = r#"
+repo = "hgl-compiler"
+unit = "repository"
+[[step]]
+name = "compile"
+run = "sh ci/build.sh"
+[[step]]
+name = "compile-sanitize"
+run = "sh ci/build.sh --sanitize"
+needs = ["step:compile"]
+on = ["train"]
+"#;
+        let tests = r#"
+repo = "hgl-compiler"
+unit = "repository"
+[[step]]
+name = "sdk-plain"
+run = "tests/sdk"
+[[step]]
+name = "sdk-sanitize"
+run = "tests/sdk --sanitize"
+platforms = ["linux"]
+on = ["train", "nightly"]
+paths = ["src/**"]
+memcap_gb = 15
+time = "60m"
+"#;
+        type Reader = fn(&str) -> Result<Recipe, RecipeError>;
+        let readers: [(Reader, &str, &[StepTrigger]); 2] = [
+            (Recipe::parse, build, &[StepTrigger::Train]),
+            (
+                Recipe::parse_tests,
+                tests,
+                &[StepTrigger::Train, StepTrigger::Nightly],
+            ),
+        ];
+        for (parse, text, triggers) in readers {
+            let recipe = parse(text).unwrap();
+            assert_eq!(recipe.steps[0].on, None);
+            assert_eq!(recipe.steps[1].on.as_deref(), Some(triggers));
+            assert_eq!(parse(&toml::to_string(&recipe).unwrap()).unwrap(), recipe);
+
+            let train_only = text.replace("\"train\", \"nightly\"", "\"train\"");
+            let train = parse(&train_only).unwrap();
+            assert_eq!(
+                train.steps[1].on.as_deref(),
+                Some(&[StepTrigger::Train][..])
+            );
+            let pr = parse(&train_only.replace("\"train\"", "\"pull-request\"")).unwrap();
+            assert_eq!(
+                pr.steps[1].on.as_deref(),
+                Some(&[StepTrigger::PullRequest][..])
+            );
+            let error = parse(&train_only.replace("\"train\"", "\"trian\"")).unwrap_err();
+            assert!(error.to_string().contains("unknown variant"), "{error}");
+        }
     }
 
     fn left_out(fields: &str) -> Result<Recipe, RecipeError> {

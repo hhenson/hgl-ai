@@ -15,6 +15,7 @@ const LOAD = "doc.bridge.load.";
 const OPEN = "doc.coordinator.accounts";
 const CARDS = "doc.owner.acts";
 const SEAT = "doc.usage.seat.control.";
+const WORKER = "doc.state.seat.worker.";
 export const COUNTS = "doc.notifier.wakes";
 
 /** The documents under a prefix, each with the rest of its name. */
@@ -103,11 +104,11 @@ export function step(name, reason) {
   return STEPS[name] ?? name ?? "";
 }
 
-/**
- * Whether all that state says is that a seat reported a block: not why, and not whether other
- * work or a person ends it. The coordinator's words replace this one where it could escalate.
- */
-const reported = ({ state }) => state?.name === "WAITING" && state.for === "owner" && state.detail === "blocked";
+const labelledBlocked = (t) => t.labels?.some((l) => l.toLowerCase() === "blocked");
+
+/** A label can also accompany a coordinator decision. Only the marker identifies a report. */
+const reported = (t) => t.state?.name === "WAITING" && t.state.for === "owner"
+  && t.state.detail === "blocked";
 
 /**
  * The task's state, with a reported block by a word of its own. `asked`: a question about the
@@ -261,8 +262,53 @@ function usualFor(docs, t, unit) {
   return typeof matched?.usual_s === "number" && matched.usual_s >= 0 ? matched.usual_s : null;
 }
 
-/** `title` is the issue's, from the task's thread. `asked`: a question about it is open. */
-export function row(key, t, status, title = "", asked = false, locale = [], docs = null, now = null) {
+/** The turns that run now, by the key of their task, the longest first. A seat's name is its role and its task. */
+export function turning(docs) {
+  const of = new Map();
+  for (const [seat, { turn }] of under(docs, WORKER)) {
+    const [by, key] = [seat.slice(0, seat.indexOf(".")), seat.slice(seat.indexOf(".") + 1)];
+    if (time(turn?.started_at) === null) continue;
+    of.set(key, [...(of.get(key) ?? []), { by, since: turn.started_at }].sort((a, b) => time(a.since) - time(b.since)));
+  }
+  return of;
+}
+
+/**
+ * Each turn with how long it has run. `most` is the limit of its model's run as the console's
+ * setting has it. That run begins after the turn, so the two are not one clock.
+ */
+const lasting = (turns, { turn_minutes: most }, now) => (now === null ? [] : turns).map(({ by, since: at }) => ({
+  who: role(by),
+  since: at,
+  says: ago(at, now),
+  most: most ? length(most * 60_000) : "",
+}));
+
+/**
+ * What to hold while the turns of a task are counted, or `null`: `held` still stands. The count
+ * is asked for again when `rows` names other turn events, and some time after it failed.
+ */
+export function recount(held, key, rows, now) {
+  // A timeline that was made again can differ before its last event too.
+  const events = rows.filter((r) => r.kind === "evt.bridge.turn").map((r) => `${r.place} ${r.id}`).join("\n");
+  const same = held?.key === key;
+  if (same && held.events === events && !(held.why && now > held.again)) return null;
+  return { key, events, told: same ? held.told : undefined };
+}
+
+/** How many of the task's turns ended at the time limit, from what is held of its count. */
+export function limited(key, held) {
+  if (held?.key !== key) return null;
+  if (held.why) return { says: "not known", bad: false, more: held.why };
+  if (!held.told) return null;
+  const { ended, limited: n, unread } = held.told;
+  const more = unread ? `${unread} ${unread === 1 ? "record of a turn" : "records of turns"} cannot be read` : "";
+  if (!ended) return { says: unread ? "not known" : "0, no turn has ended yet", bad: false, more };
+  return { says: `${n} of ${unread ? `the ${ended} that can be read` : ended}`, bad: n > 0, more };
+}
+
+/** `title` is the issue's, from the task's thread. `asked`: a question about it is open. `busy`: `turning`. */
+export function row(key, t, status, title = "", asked = false, locale = [], docs = null, now = null, busy = new Map()) {
   const name = `${t.repo}#${t.issue}`;
   const { area, says } = sentence(title);
   const state = stateOf(t, asked);
@@ -271,7 +317,9 @@ export function row(key, t, status, title = "", asked = false, locale = [], docs
   const landed = t.landed && stateName === "DONE";
   // The title of a fault says what was wrong, so alone it reads as if that had landed.
   const fixed = landed && PRIORITY.test(title) ? "Fixed: " : "";
-  const usualSec = docs && !t.closed_at && activeTask(stateName, state?.for) ? usualFor(docs, t, area) : null;
+  const stopped = t.state?.for === "owner" || (labelledBlocked(t) && !busy.has(key));
+  const usualSec = docs && !stopped && !t.closed_at && activeTask(stateName, state?.for)
+    ? usualFor(docs, t, area) : null;
   const usualMs = usualSec === null ? null : usualSec * 1000;
   // Eligibility can change without a change of state.
   const since = stateName === "QUEUED" ? null : state?.since ?? null;
@@ -298,6 +346,7 @@ export function row(key, t, status, title = "", asked = false, locale = [], docs
     usual: usualMs === null ? "" : length(usualMs),
     usualMs,
     late: Boolean(usualMs !== null && started !== null && now !== null && now - started > usualMs),
+    turns: stateName === "DONE" ? [] : lasting(busy.get(key) ?? [], status, now),
     workers: workers(t, locale),
     cost: figure(t.cost, locale),
     round: t.round || null,
@@ -316,11 +365,12 @@ export function tasks(docs, status, now, locale = []) {
   let unready = 0;
   const named = new Map();
   const asked = asking(docs);
+  const busy = turning(docs);
   for (const [key, t] of under(docs, TASK)) {
     const id = group(t, now, status.landed_hours, asked.has(key));
     if (id === "unready") unready += 1;
     if (!of[id]) continue;
-    named.set(t, row(key, t, status, titled(docs, key), asked.has(key), locale, docs, now));
+    named.set(t, row(key, t, status, titled(docs, key), asked.has(key), locale, docs, now, busy));
     of[id].push(t);
   }
   const [first, place] = [(t) => named.get(t).person, (t) => named.get(t).part ?? -1];
@@ -329,6 +379,70 @@ export function tasks(docs, status, now, locale = []) {
   of.queue = inOrder(of.queue, docs[RULES]?.queue_priority ?? []);
   const rows = Object.fromEntries(Object.entries(of).map(([id, list]) => [id, list.map((t) => named.get(t))]));
   return { ...rows, unready };
+}
+
+/** The label that puts an issue in a theme has this before the id of the theme. */
+const THEME = "theme:";
+/** The hours for which a landing counts for its theme: a week, and the last day of it. */
+const [WEEK, LAST_DAY] = [168, 24];
+
+/** The id of the task's theme, the first by name of several; `null` without one. */
+const themeOf = (t) =>
+  (t.labels ?? []).filter((l) => l.startsWith(THEME) && l.length > THEME.length).sort(text)[0]?.slice(THEME.length) ?? null;
+
+/** An id as words: `rust-runtime` is `Rust runtime`. */
+function worded(id) {
+  const words = id.replace(/[-_]+/g, " ").trim() || id;
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/**
+ * What is in work, landed, in the queue and not started, by repository and theme. The repositories
+ * are in the order of their newest landing, as on the page "Landed", then by name, with those that
+ * the rules name. In each, first the themes with nobody on them, then those with the most in work,
+ * and last (`id` is `null`) what has no theme. `hours`: how far back a landing counts, less than a
+ * week where the page is told less. Then nobody can say on which themes there is nobody: `nobody`
+ * of a repository is `null`. So is `lately` of a theme where the page is told less than a day.
+ */
+export function themes(docs, status, now, locale = []) {
+  const hours = Math.min(WEEK, status.landed_hours);
+  const { active, queue, landed } = tasks(docs, status, now, locale);
+  const asked = asking(docs);
+  // A record without labels says nothing about its issue, which may have been closed long ago.
+  const open = under(docs, TASK)
+    .filter(([key, t]) => t.labels && group(t, now, hours, asked.has(key)) === "unready")
+    // In one repository the lower number is the older issue.
+    .sort(([, a], [, b]) => a.issue - b.issue)
+    .map(([key, t]) => ({
+      ...row(key, t, status, titled(docs, key), asked.has(key), locale, docs, now),
+      stopped: labelledBlocked(t),
+    }));
+  const within = (r, most) => now - time(r.since) < most * 3_600_000;
+  const told = landed.filter((r) => within(r, WEEK)).map((r) => ({ ...r, title: docs[TASK + r.key].headline ?? r.title }));
+
+  const repos = new Map(landed.map((r) => [r.repo, new Map()]));
+  for (const repo of [...(docs[RULES]?.repos ?? []), ...[...active, ...queue, ...open].map((r) => r.repo)].sort(text)) {
+    if (!repos.has(repo)) repos.set(repo, new Map());
+  }
+  for (const [part, rows] of Object.entries({ active, landed: told, queue, open })) {
+    for (const r of rows) {
+      const [of, id] = [repos.get(r.repo), themeOf(docs[TASK + r.key])];
+      if (!of.has(id)) of.set(id, { id, name: id === null ? "No theme yet" : worded(id), active: [], landed: [], queue: [], open: [] });
+      of.get(id)[part].push(r);
+    }
+  }
+  return {
+    hours,
+    repos: [...repos].map(([repo, of]) => {
+      const rows = [...of.values()].map((x) => ({
+        ...x,
+        blocked: x.open.filter((r) => r.stopped).length,
+        lately: hours < LAST_DAY ? null : x.landed.filter((r) => within(r, LAST_DAY)).length,
+        nobody: hours === WEEK && x.id !== null && x.open.length > 0 && !x.active.length && !x.queue.length && !x.landed.length,
+      })).sort((a, b) => (a.id === null) - (b.id === null) || b.nobody - a.nobody || b.active.length - a.active.length || text(a.id, b.id));
+      return { repo, themes: rows, working: rows.reduce((n, x) => n + x.active.length, 0), nobody: hours < WEEK ? null : rows.filter((x) => x.nobody).length };
+    }),
+  };
 }
 
 /** How many of each, the most first: `[["builder", 3], ["lander", 1]]`. */
@@ -377,7 +491,7 @@ export function days(rows, now, locale = []) {
 
 export const task = (docs, key, status, locale = [], now = null) => {
   const t = docs[TASK + key];
-  return t ? row(key, t, status, titled(docs, key), asking(docs).has(key), locale, docs, now) : null;
+  return t ? row(key, t, status, titled(docs, key), asking(docs).has(key), locale, docs, now, turning(docs)) : null;
 };
 
 /** The place in the hub of the last event folded into a task: its timeline has it too. */
@@ -469,7 +583,7 @@ function became({ answer, messages = [] }) {
   else if (answer.dropped) out.push({ at: null, says: `Nobody takes it: ${answer.dropped}`, bad: true });
   else out.push({ at: null, says: "Still on its way to who asked" });
   const came = messages.findLast((m) => m.outcome);
-  if (came) out.push({ at: time(came.at), says: came.body });
+  if (came) out.push({ at: time(came.at), says: came.body ?? "See the thread for the outcome." });
   return out;
 }
 
@@ -501,7 +615,7 @@ export function questions(docs, status) {
       answer: q.answer ? answered(q) : "",
       became: q.answer ? became(q) : [],
       ended: ENDED[q.state] ?? "",
-      messages: (q.messages ?? []).map((m) => ({ who: m.sender === "owner" ? "You" : m.sender, at: time(m.at), says: m.body })),
+      messages: (q.messages ?? []).map((m) => ({ who: m.sender === "owner" ? "You" : m.sender, at: time(m.at), says: m.body ?? "" })),
       older: q.older ?? 0,
     };
   });
@@ -671,18 +785,18 @@ function cost(rows, locale) {
 /** A part of a document's name, as `key_token` of kit/src/hub/seat.rs writes a seat's. */
 export const token = (name) => name.replace(/[^A-Za-z0-9-]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
 
-/** The longest that notifier gathers events or has one wait, whatever the rules say
- *  (units/notifier/src/wake.rs). */
-const MOST_MINUTES = 24 * 60;
+/** The longest that notifier gathers events or has one wait, in minutes, whatever the rules say:
+ *  its setting, as its record states it. */
+const mostMinutes = (docs) => docs[COUNTS]?.most_minutes ?? 1440;
 
 /** Another row can have the note of a wake, so none is promised for each. */
 const notes = (r) => `Can send the deputy a note for a wake, at most ${some(r.per_day, "note")} a day.`;
 
-/** What a row of `wakes` does with its event. */
+/** What a row of `wakes` does with its event. `most`: the longest wait. */
 const WAKES = {
   count: () => "Counts its wakes only: it starts nothing.",
   beside: (r) => `${notes(r)} You get the event as without this row.`,
-  instead: (r) => `${notes(r)} Where it sends the note, an event that goes to you waits up to ${Math.min(r.minutes, MOST_MINUTES)} min for the deputy's message, but one of priority P1 never waits.`,
+  instead: (r, most) => `${notes(r)} Where it sends the note, an event that goes to you waits up to ${Math.min(r.minutes, most)} min for the deputy's message, but one of priority P1 never waits.`,
 };
 
 /** The `when` of a row in words. Each value is quoted: one can have " or " in it. */
@@ -730,6 +844,7 @@ export function deputy(docs, locale = []) {
   const { powers, wakes, deputy: section } = docs[RULES] ?? {};
   const { name = "deputy", limits = {} } = section ?? {};
   const counted = docs[CARDS]?.rows;
+  const most = mostMinutes(docs);
   const acts = [...new Set([...Object.keys(POWERS), ...Object.keys(powers ?? {})])].map((act) => {
     const [row, cards] = [powers?.[act], counted?.find((r) => r.act === act)];
     const columns = [row?.asked, row?.alone];
@@ -753,7 +868,7 @@ export function deputy(docs, locale = []) {
     powers: Boolean(powers),
     there: Boolean(section),
     asks: Boolean(section) && ["at_once", "tap"].includes(powers?.rule?.asked),
-    gather: Math.min(wakes?.gather_minutes ?? 5, MOST_MINUTES),
+    gather: Math.min(wakes?.gather_minutes ?? 5, most),
     days: [...new Set(rows.map((r) => r.day))].sort((a, b) => text(b, a)).map((day) => {
       const its = rows.filter((r) => r.day === day);
       const [said, woken, all] = [turns(its.filter((r) => r.for === "said")), turns(its.filter((r) => r.for === "wake")), turns(its)];
@@ -763,7 +878,7 @@ export function deputy(docs, locale = []) {
       key: `${i} ${r.event}`,
       event: r.event,
       when: where(r.when),
-      does: WAKES[r.stage]?.(r) ?? r.stage,
+      does: WAKES[r.stage]?.(r, most) ?? r.stage,
     })),
   };
 }
@@ -887,6 +1002,7 @@ export function proposals(docs, status, now) {
       since: p.at,
       at: time(p.at),
       ended: time(p.ended_at),
+      needsWords: p.act === "pass" && t.messages?.some((m) => m.id === p.message && m.body === undefined),
       facts: facts(p, t, docs, status),
       became: outcome(p, t, status),
       // It changes what the deputy may do.
@@ -1094,7 +1210,7 @@ export function story(rows, reviews, now, current = null) {
 // ---- Health ---------------------------------------------------------------------------
 
 const PURPOSES = {
-  iterate: "to try a change",
+  iterate: "TEST",
   ready: "for a review",
   gate: "to land",
   custom: "as asked by a role",
@@ -1117,6 +1233,28 @@ function progress(docs) {
 }
 
 const leftOut = (row) => row.selection === "unrelated" || Boolean(row.trigger_skip);
+
+/**
+ * How many first tests of a task failed: a line for each repository, with its platforms. `rows`
+ * are the first tests, as the console found them; `null`: it has not read them all yet. One
+ * whose record states no end is in neither span and is counted as `undated`.
+ */
+export function firstTests(rows, now) {
+  const spans = [["day", now - DAY, now], ["before", now - 8 * DAY, now - DAY]];
+  const share = (of) => Object.fromEntries(spans.map(([name, from, to]) => {
+    const ended = of.filter((r) => time(r.at) > from && time(r.at) <= to);
+    const failed = ended.filter((r) => r.failed).length;
+    return [name, { failed, ended: ended.length, share: ended.length ? `${Math.round((100 * failed) / ended.length)}%` : "" }];
+  }));
+  const by = (of, field) => [...new Set(of.map((r) => r[field]))].sort(text).map((name) => [name, of.filter((r) => r[field] === name)]);
+  const shown = (rows ?? []).filter((r) => !r.at || (time(r.at) > now - 8 * DAY && time(r.at) <= now));
+  return by(shown, "repo").map(([repo, all]) => [repo, all, all.filter((r) => r.at)]).map(([repo, all, of]) => ({
+    repo,
+    ...share(of),
+    undated: all.length - of.length,
+    platforms: by(of, "platform").map(([platform, on]) => ({ platform, ...share(on) })),
+  }));
+}
 
 /** Each build and test run that has not ended, the longest first. */
 export function runs(docs, status) {
@@ -1185,10 +1323,14 @@ function unitSays(u, up, alive) {
   return ["", "Installed"];
 }
 
+/** Whether a record that is written each `every_s` is so old that its writer is silent. The writer
+ *  states after how many times; three where it does not. */
+const overdue = ({ at, every_s, silent_after = 3 }, now) => now - time(at) > 1000 * silent_after * every_s;
+
 /**
  * Each unit on each host, those that need a look first. A service whose last sign of life is
- * older than three of its beats is `silent`, since that sign: it has stopped, or cannot
- * reach the hub.
+ * older than `silent_after` of its beats is `silent`, since that sign: it has stopped, or
+ * cannot reach the hub.
  */
 export function services(docs, now) {
   const rows = new Map();
@@ -1205,7 +1347,7 @@ export function services(docs, now) {
   }
   for (const [name, a] of Object.entries(docs)) {
     if (!/^doc\.[^.]+\.alive\./.test(name)) continue;
-    at(a.host, a.unit).alive = { ...a, silent: now - time(a.at) > 3000 * a.every_s };
+    at(a.host, a.unit).alive = { ...a, silent: overdue(a, now) };
   }
   const first = { bad: 0, work: 1 };
   return [...rows.values()].map(({ unit, host, deployed: u, up, alive }) => {
@@ -1323,56 +1465,70 @@ export function accounts(docs) {
   const allUsage = under(docs, ACCOUNT);
   const usageDocs = allUsage.filter(([, a]) => !a.replaced_by);
   const coordEntries = Object.entries(docs[OPEN]?.accounts ?? {});
+  const sharedByLogin = new Map();
+  const sharedIds = new Set();
+  // A usage key named by multiple logins identifies their shared vendor reading.
+  for (const [name, c] of coordEntries) {
+    if (!c.usage || !coordEntries.some(([other, o]) =>
+      other !== name && o.usage === c.usage && o.runtime === c.runtime)) continue;
+    const hit = usageDocs.find(([id, a]) => id === c.usage && a.runtime === c.runtime)
+      ?? usageDocs.find(([, a]) => `${a.runtime}.${a.account}` === c.usage && a.runtime === c.runtime);
+    if (!hit) continue;
+    sharedByLogin.set(name, hit);
+    sharedIds.add(hit[0]);
+  }
   const byUsageId = new Map();
   const matched = new Set();
   const pair = (id, name, c) => { byUsageId.set(id, [name, c]); matched.add(name); };
-  // Pair only where the coordinator names a reading (`usage`) and the reading still belongs
+  // For a single reference, pair where the coordinator names a reading and it still belongs
   // to the same login, host and runtime (units/coordinator/src/rotation.rs). Absent `usage`
   // means no reading was used; conflicting or unreferenced readings stay separate.
   const sameAccount = (a, name, c) => a.login === name && a.host === c.host && a.runtime === c.runtime;
   for (const [name, c] of coordEntries) {
-    if (!c.usage) continue;
+    if (!c.usage || sharedByLogin.has(name)) continue;
     const hit = usageDocs.find(([id, a]) => id === c.usage && !byUsageId.has(id) && sameAccount(a, name, c));
     if (hit) pair(hit[0], name, c);
   }
   for (const [name, c] of coordEntries) {
-    if (matched.has(name) || !c.usage) continue;
+    if (matched.has(name) || !c.usage || sharedByLogin.has(name)) continue;
     const hit = usageDocs.find(([id, a]) => `${a.runtime}.${a.account}` === c.usage && !byUsageId.has(id) && sameAccount(a, name, c));
     if (hit) pair(hit[0], name, c);
   }
   const usedIds = new Set(allUsage.map(([id]) => id));
-  const rows = usageDocs.map(([id, a]) => {
+  const reading = (usageId, a) => ({
+    usageId,
+    plan: a.plan ?? "",
+    read: a.observed_at,
+    limit: a.limit_reached ?? "",
+    windows: a.buckets.map((b) => ({
+      name: windowName(b.window, b.scope),
+      used: b.used_pct,
+      resets: b.resets_at ?? null,
+      spent: a.forecast?.find((f) => f.scope === b.scope && f.window === b.window)?.spent_at ?? null,
+    })),
+  });
+  const rows = usageDocs.filter(([id]) => !sharedIds.has(id) || byUsageId.has(id)).map(([id, a]) => {
     const coord = byUsageId.get(id);
     return {
       id,
+      ...reading(id, a),
       name: a.label ?? a.login ?? a.account,
       login: a.label && a.login && a.label !== a.login ? a.login : "",
       runtime: a.runtime,
-      plan: a.plan ?? "",
       host: a.host,
-      read: a.observed_at,
-      limit: a.limit_reached ?? "",
-      windows: a.buckets.map((b) => ({
-        name: windowName(b.window, b.scope),
-        used: b.used_pct,
-        resets: b.resets_at ?? null,
-        spent: a.forecast?.find((f) => f.scope === b.scope && f.window === b.window)?.spent_at ?? null,
-      })),
       work: coord ? workOf(coord[0], coord[1]) : null,
     };
   });
   for (const [name, c] of coordEntries) {
     if (matched.has(name)) continue;
+    const shared = sharedByLogin.get(name);
     rows.push({
       id: usedIds.has(name) ? `coordinator.${name}` : name,
+      ...(shared ? reading(...shared) : { usageId: null, plan: "", read: null, limit: "", windows: [] }),
       name,
       login: "",
       runtime: c.runtime ?? "",
-      plan: "",
       host: c.host ?? "",
-      read: null,
-      limit: "",
-      windows: [],
       work: workOf(name, c),
     });
   }
@@ -1398,7 +1554,7 @@ export function allowances(docs, now) {
     for (const w of t.workers ?? []) if (w.account) bound.set(w.account, (bound.get(w.account) ?? 0) + 1);
   }
   return accounts(docs).map((x) => {
-    const a = x.read !== null ? docs[ACCOUNT + x.id] : null;
+    const a = x.usageId !== null ? docs[ACCOUNT + x.usageId] : null;
     const windows = (a?.buckets ?? []).map((b, i) => ({ ...x.windows[i], scope: b.scope, long: span(b.window) }));
     const all = windows.filter((w) => w.scope === "all");
     const [main = null] = [...(all.length ? all : windows)].sort((p, q) => (q.long ?? Infinity) - (p.long ?? Infinity));
@@ -1506,7 +1662,7 @@ export function machines(docs, now) {
   }
   return Array.from(hosts.values(), (load) => {
     const n = load.now ?? {};
-    const silent = !load.at || now - time(load.at) > 3000 * load.every_s;
+    const silent = !load.at || overdue(load, now);
     const part = (used, all) => (used === undefined || !all ? null : { share: Math.min(100, (100 * used) / all), says: bytes(used, all) });
     const volumes = n.volumes?.length ? n.volumes
       : [{ name: "Disk", used_bytes: n.disk_used_bytes, total_bytes: n.disk_total_bytes, busy_pct: n.disk_busy_pct, bytes_per_s: n.disk_bytes_per_s }];

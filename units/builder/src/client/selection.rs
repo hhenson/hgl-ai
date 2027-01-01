@@ -1,15 +1,35 @@
 //! Step selection shared by submission and execution.
-use crate::build::{StepSelection as Selection, TriggerSkip};
+use crate::build::{LeftFor, StepSelection as Selection, TriggerSkip};
 use crate::recipe::{Need, Step, StepTrigger};
 use std::collections::BTreeSet;
 
 pub use crate::build::Trigger;
+
+/// A pull-request trigger alone does not distinguish a gate from a worktree run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Purpose {
+    Ready,
+    Gate,
+    #[default]
+    Other,
+}
+
+impl From<&str> for Purpose {
+    fn from(value: &str) -> Self {
+        match value {
+            "ready" => Self::Ready,
+            "gate" => Self::Gate,
+            _ => Self::Other,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StepPlan {
     pub omitted: bool,
     pub selection: Option<Selection>,
     pub trigger_skip: Option<TriggerSkip>,
+    pub left_for: Option<LeftFor>,
     /// A strict base marker skipped because the build has no comparison base
     /// (hgl-ai#2913, #5687). No trigger excluded it, so the build did not run in full.
     pub unbased: bool,
@@ -24,15 +44,20 @@ impl StepPlan {
     }
 }
 
-fn trigger_matches(on: &[StepTrigger], trigger: &Trigger) -> bool {
+fn trigger_matches(on: &[StepTrigger], trigger: &Trigger, purpose: Purpose) -> bool {
     on.iter().any(|t| {
         matches!(
-            (t, trigger),
-            (StepTrigger::Main, Trigger::Full)
-                | (StepTrigger::Release, Trigger::ReleaseTag)
-                | (StepTrigger::PullRequest, Trigger::PullRequest { .. })
-                | (StepTrigger::WorkflowDispatch, Trigger::WorkflowDispatch)
-                | (StepTrigger::Nightly, Trigger::Nightly)
+            (t, trigger, purpose),
+            (StepTrigger::Main, Trigger::Full, _)
+                | (StepTrigger::Release, Trigger::ReleaseTag, _)
+                | (StepTrigger::PullRequest, Trigger::PullRequest { .. }, _)
+                | (
+                    StepTrigger::Train,
+                    Trigger::PullRequest { .. },
+                    Purpose::Gate
+                )
+                | (StepTrigger::WorkflowDispatch, Trigger::WorkflowDispatch, _)
+                | (StepTrigger::Nightly, Trigger::Nightly, _)
         )
     })
 }
@@ -56,11 +81,25 @@ fn trigger_skip_reason(on: &[StepTrigger]) -> TriggerSkip {
 }
 
 impl Step {
+    pub(crate) fn train_only(&self) -> bool {
+        self.on.as_ref().is_some_and(|on| {
+            on.contains(&StepTrigger::Train) && !on.contains(&StepTrigger::PullRequest)
+        })
+    }
+
     /// An exclusion by `on` is the only permitted skip in a full release build.
     pub fn trigger_skip(&self, trigger: &Trigger) -> Option<TriggerSkip> {
+        self.trigger_skip_for(trigger, Purpose::Other)
+    }
+
+    pub(crate) fn trigger_skip_for(
+        &self,
+        trigger: &Trigger,
+        purpose: Purpose,
+    ) -> Option<TriggerSkip> {
         self.on
             .as_deref()
-            .filter(|on| !trigger_matches(on, trigger))
+            .filter(|on| !trigger_matches(on, trigger, purpose))
             .map(trigger_skip_reason)
     }
 }
@@ -71,6 +110,15 @@ impl Step {
 pub fn plan_by<'a>(
     steps: Vec<&'a Step>,
     trigger: &Trigger,
+    compare: impl FnMut(&[String]) -> Selection,
+) -> Vec<(&'a Step, StepPlan)> {
+    plan_for(steps, trigger, Purpose::Other, compare)
+}
+
+pub fn plan_for<'a>(
+    steps: Vec<&'a Step>,
+    trigger: &Trigger,
+    purpose: Purpose,
     mut compare: impl FnMut(&[String]) -> Selection,
 ) -> Vec<(&'a Step, StepPlan)> {
     // A selected step can require any earlier step in the plan, including one
@@ -81,12 +129,16 @@ pub fn plan_by<'a>(
     let mut plan = Vec::with_capacity(steps.len());
     for step in steps.into_iter().rev() {
         let mut planned = if *trigger != Trigger::Manual
-            && let Some(reason) = step.trigger_skip(trigger)
+            && let Some(reason) = step.trigger_skip_for(trigger, purpose)
         {
             StepPlan {
                 omitted: false,
                 selection: None,
                 trigger_skip: Some(reason),
+                left_for: (purpose == Purpose::Ready
+                    && matches!(trigger, Trigger::PullRequest { .. })
+                    && step.train_only())
+                .then_some(LeftFor::Train),
                 unbased: false,
             }
         } else {
@@ -103,6 +155,7 @@ pub fn plan_by<'a>(
                 omitted: false,
                 selection,
                 trigger_skip: None,
+                left_for: None,
                 unbased: false,
             }
         };

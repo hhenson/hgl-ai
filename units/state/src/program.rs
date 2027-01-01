@@ -1,6 +1,6 @@
 //! The program: the service with `serve`, else one command of `command.rs`.
-use crate::redact::single_line;
-use anyhow::Result;
+use crate::{BesideReads, Projector, Shown, redact::single_line};
+use anyhow::{Context, Result};
 use hgl_ai_kit::{
     Check, UtcClock,
     command::{Command, Ctx, Done, Usage, WithValue, hub},
@@ -17,6 +17,43 @@ const BUILT_SCHEMAS: &str = include_str!(concat!(env!("OUT_DIR"), "/schemas.json
 #[derive(serde::Deserialize)]
 struct Settings {
     hub: HubSettings,
+    /// As it stands in the file: only the service and the health look at it, so a
+    /// bad one stops no command.
+    usual_durations: Option<Value>,
+    /// The same.
+    beside_reads_per_second: Option<Value>,
+    rebuild_attempts: Option<Value>,
+}
+impl Settings {
+    fn load(ctx: &Ctx) -> Result<Self> {
+        Ok(settings::load_from(&ctx.host_file()?, "state")?)
+    }
+    fn shown(&self) -> Result<Shown> {
+        number(&self.usual_durations, "usual_durations", Shown::new)
+    }
+    fn attempts(&self) -> Result<crate::rebuild::Attempts> {
+        number(
+            &self.rebuild_attempts,
+            "rebuild_attempts",
+            crate::rebuild::Attempts::new,
+        )
+    }
+    fn beside(&self) -> Result<BesideReads> {
+        let name = "beside_reads_per_second";
+        number(&self.beside_reads_per_second, name, BesideReads::new)
+    }
+}
+fn number<T: Default>(
+    given: &Option<Value>,
+    name: &str,
+    new: impl Fn(i64) -> Result<T>,
+) -> Result<T> {
+    let Some(given) = given else {
+        return Ok(T::default());
+    };
+    let number = given.as_i64();
+    new(number.with_context(|| format!("[state]: {name} is not a whole number"))?)
+        .context("[state]")
 }
 
 pub struct Program;
@@ -30,10 +67,23 @@ impl Command for Program {
     }
     fn checks(&self, ctx: &Ctx) -> Vec<Check> {
         let mut checks = Vec::with_capacity(3);
-        match load_hub_settings(ctx) {
-            Ok(hub) => {
-                checks.push(Check::ok("settings", "[state.hub] loaded"));
-                checks.push(check_credential(&hub));
+        match load_settings(ctx) {
+            Ok(settings) => {
+                checks.push(
+                    match settings
+                        .shown()
+                        .and_then(|_| settings.beside())
+                        .and_then(|_| settings.attempts())
+                    {
+                        Ok(_) => Check::ok("settings", "[state.hub] loaded"),
+                        Err(error) => Check::fail(
+                            "settings",
+                            single_line(&format!("{error:#}"), 256),
+                            "correct that key in [state] of the host file, or take it out",
+                        ),
+                    },
+                );
+                checks.push(check_credential(&settings.hub));
             }
             Err(error) => {
                 checks.push(Check::fail(
@@ -63,19 +113,22 @@ impl Command for Program {
             return Ok(done);
         }
         crate::command::check_args(&ctx.args)?;
-        let settings = || -> Result<HubSettings> {
-            Ok(settings::load_from::<Settings>(&ctx.host_file()?, "state")?.hub)
-        };
+        let settings = || -> Result<HubSettings> { Ok(Settings::load(ctx)?.hub) };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
             .block_on(async {
                 // The service connects as itself, never by a turn's relay.
                 if ctx.args.is_empty() || ctx.args == ["serve"] {
-                    let cfg = settings()?;
+                    let settings = Settings::load(ctx)?;
+                    let cfg = &settings.hub;
+                    let (shown, beside) = (settings.shown()?, settings.beside()?);
+                    let attempts = settings.attempts()?;
                     let clock = Arc::new(UtcClock);
                     let hub = NatsHub::connect(&cfg.url, &cfg.credential_path()?, clock).await?;
-                    crate::start(Arc::new(hub)).await?.join().await?;
+                    let projector = Projector::configured_with_attempts(shown, beside, attempts);
+                    let running = crate::start_with(Arc::new(hub), projector).await?;
+                    running.join().await?;
                     return Ok(Done::new(Value::Null, ""));
                 }
                 // In a control seat's turn there may be no host file: it is read only
@@ -99,10 +152,11 @@ fn run_health(cmd: &dyn Command, ctx: &Ctx) -> Result<Done> {
     Ok(Done::new(value, text))
 }
 
-fn load_hub_settings(ctx: &Ctx) -> Result<HubSettings> {
-    let hub = settings::load_from::<Settings>(&ctx.host_file()?, "state")?.hub;
-    anyhow::ensure!(!hub.url.trim().is_empty(), "[state.hub] url is empty");
-    Ok(hub)
+fn load_settings(ctx: &Ctx) -> Result<Settings> {
+    let settings = Settings::load(ctx)?;
+    let url = settings.hub.url.trim();
+    anyhow::ensure!(!url.is_empty(), "[state.hub] url is empty");
+    Ok(settings)
 }
 
 fn check_credential(hub: &HubSettings) -> Check {
@@ -244,6 +298,53 @@ mod tests {
             assert_eq!(check.level, Level::Fail, "{bad}: {check:?}");
             assert!(check.fix.is_some(), "{bad}: {check:?}");
         }
+    }
+
+    /// `good` is a value that `key` takes and what it is then.
+    fn only_the_service_reads<T: Default + PartialEq + std::fmt::Debug>(
+        key: &str,
+        value: impl Fn(&Settings) -> Result<T>,
+        good: (i64, T),
+        bad: &[&str],
+    ) {
+        let read = |line: &str| {
+            let table =
+                format!("[state]\n{line}\n[state.hub]\nurl = \"hub\"\ncredential = \"key\"\n");
+            let path = std::path::Path::new("host.toml");
+            settings::parse_at::<Settings>(&table, path, "state").unwrap()
+        };
+        assert_eq!(value(&read("")).unwrap(), T::default());
+        let given = read(&format!("{key} = {}", good.0));
+        assert_eq!(value(&given).unwrap(), good.1);
+        for bad in bad {
+            // A command takes the hub from the same table.
+            let settings = read(&format!("{key} = {bad}"));
+            assert_eq!(settings.hub.url, "hub", "{bad}");
+            let why = format!("{:#}", value(&settings).unwrap_err());
+            assert!(why.contains(key), "{bad}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_command_ignores_what_only_the_service_reads() {
+        only_the_service_reads(
+            "usual_durations",
+            Settings::shown,
+            (7, Shown::new(7).unwrap()),
+            &["0", "-3", "51", "1.5", "\"many\"", "[]"],
+        );
+        only_the_service_reads(
+            "rebuild_attempts",
+            Settings::attempts,
+            (3, crate::rebuild::Attempts::new(3).unwrap()),
+            &["0", "-3", "256", "1.5", "\"many\"", "[]"],
+        );
+        only_the_service_reads(
+            "beside_reads_per_second",
+            Settings::beside,
+            (40, BesideReads::new(40).unwrap()),
+            &["0", "-3", "10001", "1.5", "\"many\"", "[]"],
+        );
     }
 
     #[test]

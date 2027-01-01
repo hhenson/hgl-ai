@@ -27,7 +27,9 @@ mod isolation;
 mod limits;
 mod linux;
 mod login;
+mod logins;
 mod mac_pairs;
+mod maintenance;
 mod managed;
 mod owner;
 mod pair;
@@ -44,6 +46,8 @@ mod store;
 pub mod sys;
 mod tools;
 mod tty;
+mod weight;
+mod window;
 mod worker;
 
 use anyhow::{Context, Result, ensure};
@@ -405,11 +409,14 @@ fn single_user(args: &[&str]) -> Result<()> {
         ["install", "login", account, "--runtime", runtime, rest @ ..]
             if rest.iter().all(|a| matches!(*a, "--pasted" | "--reauth")) =>
         {
-            let mut host = login.open()?;
+            let host = login.open_to_read()?;
             let user = host.settings()?.user;
             let pasted = rest.contains(&"--pasted") || *runtime == "claude";
             let reauth = rest.contains(&"--reauth");
-            login::install(&mut host, account, runtime, &user, pasted, reauth)
+            login::install(&host, account, runtime, &user, pasted, reauth)
+        }
+        ["install", "login", account, "--remove"] => {
+            whole(login::remove(&login.open_to_read()?, account))
         }
         _ => anyhow::bail!("--single-user does not go with this command, see help install"),
     }
@@ -417,6 +424,8 @@ fn single_user(args: &[&str]) -> Result<()> {
 
 async fn install(args: &[&str]) -> Result<()> {
     let mode = match args {
+        ["install", "programs", rest @ ..] => return whole(client::programs::run(rest)),
+        ["install", "deploy-setup", rest @ ..] => return whole(client::deploy_setup::run(rest)),
         ["install", "check-forge", root] => return forge::adopt::check(root.as_ref(), input()?),
         ["install", "check-rights"] => return forge::check(input()?),
         ["install", "backup", src, dst] => {
@@ -476,6 +485,31 @@ async fn install(args: &[&str]) -> Result<()> {
             owner::stop_by_signals();
             return whole(owner.release(file.as_ref()));
         }
+        ["install", "window", file, rest @ ..] => {
+            let words = window::Words::read(rest)?;
+            let owner = owner::Owner {
+                sys: &sys::RealSystem,
+                uid: 0,
+                base: "/".into(),
+                installer: std::env::current_exe()?,
+            };
+            owner::stop_by_signals();
+            return whole(owner.window(file.as_ref(), words));
+        }
+        // Its parts: two as the v3 user, and two as the forge's.
+        ["install", "window-lander"] => {
+            return whole(window::lander(&client::Host::open()?, &request()?).await);
+        }
+        ["install", "window-landed"] => {
+            let started = tokio::time::Instant::now();
+            let host = client::Host::open()?;
+            return whole(window::landed(started, &host, &request()?).await);
+        }
+        ["install", "window-guard"] => return whole(receiver::guards(&request()?)),
+        ["install", "window-forge"] => {
+            let request: access::window::Request = request()?;
+            return whole(request.run(&request.door.limits.system()));
+        }
         ["install", "pairs", file] => {
             let owner = owner::Owner {
                 sys: &sys::RealSystem,
@@ -495,7 +529,13 @@ async fn install(args: &[&str]) -> Result<()> {
             if rest == ["--back"] {
                 return whole(pair::back(root, &mut host, unit, &io));
             }
-            return whole(pair::switch(root, &host, unit, rest.get(1).copied(), &io));
+            return whole(pair::switch(
+                root,
+                &mut host,
+                unit,
+                rest.get(1).copied(),
+                &io,
+            ));
         }
         // The parts of `release` that `console` has not: as its login, or as the forge's user.
         ["install", "release-check"] => return whole(release::check(&home()?, &request()?)),
@@ -573,7 +613,19 @@ async fn install(args: &[&str]) -> Result<()> {
             let js = plan::admin(&plan::profile(&home)?.1).await?;
             return start::first_event_is_there(&js).await;
         }
+        [
+            "install",
+            "maintain",
+            "--coordinated",
+            seconds,
+            records,
+            units @ ..,
+        ] => {
+            return maintenance::run(&home()?, seconds.parse()?, records.parse()?, units).await;
+        }
+        ["install", "hold-bucket", unit] => return maintenance::manual(&home()?, unit).await,
         ["install", "clear-reads"] => {
+            let _held = maintenance::shared(&home()?)?;
             let js = plan::admin(&plan::profile(&home()?)?.1).await?;
             // Not `whole`, which would lose the exit code of an unreachable hub.
             return reads::run(&js).await;
@@ -692,7 +744,26 @@ async fn install(args: &[&str]) -> Result<()> {
             host.check_first(&stage).await?;
             return host.stage(stage);
         }
-        ["install", "root", bridge, user] => return login::root_script(bridge, user),
+        ["install", "root", bridge, user] => return login::root_script(&home()?, bridge, user),
+        ["install", "mac-budget", stage, headroom, share, jobs] => {
+            return client::mac_budget::run(stage.as_ref(), headroom, share, jobs);
+        }
+        ["install", "mac-retired", lane, pid] => {
+            use hgl_ai_kit::{Clock, UtcClock};
+            return client::mac_host::retired(lane, pid, &read_input()?, UtcClock.now());
+        }
+        ["install", "mac-host"] => {
+            let script = client::mac_host::script(input()?)?;
+            report!("{}", script.trim_end());
+            return Ok(());
+        }
+        ["install", "mac-build-check"] => return client::mac_host::build_check(),
+        ["install", "mac-seat-check"] => return client::mac_host::seat_check(),
+        ["install", "mac-pairs", "--build"] => {
+            let part = mac_pairs::build_part(&client::Host::open()?)?;
+            report!("{}", part.trim_end());
+            return Ok(());
+        }
         ["install", "mac-pairs"] => {
             let host = client::Host::open()?;
             let script = mac_pairs::script(&host, &input()?)?;
@@ -713,9 +784,9 @@ async fn install(args: &[&str]) -> Result<()> {
             [] | ["--pasted"] | ["--reauth"] | ["--pasted", "--reauth"] | ["--reauth", "--pasted"]
         ) =>
         {
-            let mut host = client::Host::open()?;
+            let host = client::Host::open_to_read()?;
             return login::install(
-                &mut host,
+                &host,
                 account,
                 runtime,
                 user,
@@ -723,9 +794,19 @@ async fn install(args: &[&str]) -> Result<()> {
                 rest.contains(&"--reauth"),
             );
         }
+        ["install", "login", account, "--remove"] => {
+            return whole(login::remove(&client::Host::open_to_read()?, account));
+        }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
+            report!("install programs [--root DIR] [--contracts] [--replace] [ROLE...]");
             report!(
-                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall mac-pairs < FILE\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall release FILE (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall start [--wait DUR] NAMES...\ninstall rights < request\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall clear-reads\ninstall switch --quiesced --effects-settled < profile\ninstall prepare|stage|apply|stop --single-user (a person's own Mac: stage < FILE, apply [--bridge-exit-seconds N], stop [SERVICE...])\ninstall login ACCOUNT --runtime RUNTIME [--pasted] [--reauth] --single-user\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256 [--replace]\ninstall prune-backups DIR --keep COUNT\ndoctor [--single-user] [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--verify-restore DIR] [--json]"
+                "install deploy-setup [--units A,B|none] [--observe C,D|none] [--repo NAME] [--root DIR] [--places DIR]"
+            );
+            report!(
+                "install deploy-setup [--repo NAME] [--key KEY] [--build FILE] [--root DIR] (in the seat home of a Mac)"
+            );
+            report!(
+                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall login ACCOUNT --remove [--single-user]\ninstall root BRIDGE USER\ninstall mac-budget BUILD_STAGE HEADROOM_GIB V2_GIB V3_JOBS < V2_CONFIG\ninstall mac-host < PROFILE\ninstall mac-pairs < FILE\ninstall mac-pairs --build (in the build home, for that FILE)\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall release FILE (as root)\ninstall window FILE [--to v2|v3|none [--reconciled COMMIT] [--despite REASON]] (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall start [--wait DUR] NAMES...\ninstall rights < request\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall clear-reads\ninstall maintain --coordinated SECONDS RECORDS UNIT...\ninstall hold-bucket UNIT\ninstall switch --quiesced --effects-settled < profile\ninstall prepare|stage|apply|stop --single-user (a person's own Mac: stage < FILE, apply [--bridge-exit-seconds N], stop [SERVICE...])\ninstall login ACCOUNT --runtime RUNTIME [--pasted] [--reauth] --single-user\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256 [--replace]\ninstall prune-backups DIR --keep COUNT\ndoctor [--single-user] [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--verify-restore DIR] [--json]"
             );
             return Ok(());
         }

@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use crate::build::{
-    AdmissionWait, BuildStatus, SlotUse, StepSelection, StepStatus, Summary, TriggerSkip,
+    AdmissionWait, BuildStatus, LeftFor, SlotUse, StepSelection, StepStatus, Summary, TriggerSkip,
 };
 
 /// Errors and failing tests shown in the text and kept on the hub.
@@ -39,7 +39,8 @@ fn size(bytes: u64) -> String {
     crate::cap::format_size(bytes)
 }
 
-fn cut(s: &str, width: usize) -> String {
+/// One line of at most `width` bytes: newlines become ` | `.
+pub(crate) fn cut(s: &str, width: usize) -> String {
     let flat: String = s
         .lines()
         .map(str::trim)
@@ -230,6 +231,10 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
     if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));
     }
+    // Before the steps: a long list of them is cut at its end.
+    if let Some(why) = &s.cxx_cache_unsaved {
+        let _ = writeln!(o, "  C++ cache not saved: {}", cut(why, width));
+    }
     if !s.steps.is_empty() {
         let (passed, failed, skipped) = step_counts(s);
         let _ = writeln!(
@@ -320,7 +325,9 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
             }
             let _ = write!(line, " in {})", ms(first.wall_ms));
         }
-        if let Some(skip) = st.trigger_skip {
+        if st.left_for == Some(LeftFor::Train) {
+            line.push_str(" (left for the train)");
+        } else if let Some(skip) = st.trigger_skip {
             let _ = write!(line, " ({})", skip.reason());
         } else if let Some(selection) = st.selection {
             let _ = write!(line, " ({})", selection.reason());
@@ -440,7 +447,7 @@ const RESOURCE_COLUMNS: [(&str, bool); 9] = [
     ("STATUS", false),
 ];
 
-const WAITS_COLUMNS: [(&str, bool); 2] = [("WAIT", false), ("DURATION", false)];
+const WAITS_COLUMNS: [(&str, bool); 2] = [("WAIT", false), ("VALUE", false)];
 
 /// One group's summary row for the human-readable `build speed` table.
 #[derive(Debug, Clone, PartialEq)]
@@ -519,6 +526,95 @@ pub fn resources(rows: &[Value]) -> String {
         })
         .collect();
     format_table(&RESOURCE_COLUMNS, &cells)
+}
+
+const LEFT_COLUMNS: [(&str, bool); 5] = [
+    ("HOST", false),
+    ("PLACES", true),
+    ("SIZE", true),
+    ("OLDEST", false),
+    ("REASON", false),
+];
+
+const PLACE_COLUMNS: [(&str, bool); 5] = [
+    ("PLACE", false),
+    ("SIZE", true),
+    ("SINCE", false),
+    ("IN USE", false),
+    ("REASON", false),
+];
+
+/// The size of all left places of a host, and how many of them have none yet.
+pub(crate) fn left_size(host: &Value) -> String {
+    let known = size(host["size_bytes"].as_u64().unwrap_or(0));
+    match host["unmeasured"].as_u64().unwrap_or(0) {
+        0 => known,
+        n => format!("{known} and {n} not measured"),
+    }
+}
+
+/// `build status` alone: the places that each builder has left, one line a host.
+pub fn left_hosts(rows: &[Value]) -> String {
+    if rows.is_empty() {
+        return "no builder has told of left places\n".into();
+    }
+    let cells: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let reasons = row["reasons"].as_object().into_iter().flatten();
+            let reasons: Vec<_> = reasons
+                .map(|(why, n)| format!("{n}: {}", clean(why, 120)))
+                .collect();
+            [
+                clean(row["host"].as_str().unwrap_or("-"), 80),
+                row["count"].as_u64().unwrap_or(0).to_string(),
+                left_size(row),
+                row["oldest"].as_str().unwrap_or("-").to_owned(),
+                match reasons.is_empty() {
+                    true => "-".into(),
+                    false => reasons.join("; "),
+                },
+            ]
+        })
+        .collect();
+    let mut out = String::from("places of finished tasks that no end removes\n");
+    out.push_str(&format_table(&LEFT_COLUMNS, &cells));
+    out.push_str(&left_ways(rows));
+    out
+}
+
+/// `build left`: each left place, the oldest of a host first.
+pub fn left(rows: &[Value]) -> String {
+    let places = rows.iter().flat_map(|row| row["places"].as_array());
+    let cells: Vec<_> = places
+        .flatten()
+        .map(|place| {
+            let text = |k: &str| place[k].as_str().unwrap_or("-").to_owned();
+            [
+                clean(&text("place"), 160),
+                place["size_bytes"].as_u64().map_or("-".into(), size),
+                text("since"),
+                if place["in_use"] == true { "yes" } else { "no" }.into(),
+                clean(&text("reason"), 160),
+            ]
+        })
+        .collect();
+    if cells.is_empty() {
+        return "no left places\n".into();
+    }
+    format_table(&PLACE_COLUMNS, &cells) + &left_ways(rows)
+}
+
+fn left_ways(rows: &[Value]) -> String {
+    let left = rows.iter().filter(|row| row["count"].as_u64() > Some(0));
+    left.filter_map(|row| row["host"].as_str())
+        .map(|host| {
+            format!(
+                "remove those of {host}: {}\n",
+                crate::service::left::way_out(host)
+            )
+        })
+        .collect()
 }
 
 fn resource_status(row: &Value, has_in_force: bool) -> String {
@@ -629,9 +725,9 @@ pub fn list(rows: &[Value]) -> String {
         v => crate::redact::single_line(&v.to_string(), 100),
     };
     let head = [
-        "ID", "STATUS", "REPO", "UNIT", "PLATFORM", "HOST", "PURPOSE", "STARTED",
+        "ID", "STATUS", "REPO", "UNIT", "PLATFORM", "HOST", "PURPOSE", "STARTED", "QUEUE",
     ];
-    let lines: Vec<[String; 8]> = rows
+    let lines: Vec<[String; 9]> = rows
         .iter()
         .map(|r| {
             [
@@ -641,8 +737,19 @@ pub fn list(rows: &[Value]) -> String {
                 cell(&r["unit"]),
                 cell(&r["platform"]),
                 cell(&r["host"]),
-                cell(&r["purpose"]),
+                if r["purpose"] == "iterate" {
+                    "TEST".into()
+                } else {
+                    cell(&r["purpose"])
+                },
                 cell(&r["started_at"]),
+                match (r["status"].as_str(), r["queue_position"].as_u64()) {
+                    (Some("queued"), Some(n)) => format!(
+                        "#{n} {}",
+                        clean(r["reason"].as_str().unwrap_or_default(), 240)
+                    ),
+                    _ => String::new(),
+                },
             ]
         })
         .collect();
@@ -718,6 +825,11 @@ pub fn status(row: &Value) -> String {
         .and_then(Value::as_u64)
         .or_else(|| asked_body(row)?.get("issue")?.as_u64());
     if let Some(purpose) = opt_str(row, "purpose") {
+        let purpose = if purpose == "iterate" {
+            "TEST"
+        } else {
+            purpose
+        };
         let _ = write!(out, "purpose:  {}", clean(purpose, 60));
         if let Some(issue) = issue {
             let _ = write!(out, " (#{issue})");
@@ -854,6 +966,45 @@ fn status_meta(out: &mut String, row: &Value, raw_status: Option<&str>) {
     }
     if !details.is_empty() {
         let _ = writeln!(out, "details:  {}", details.join(", "));
+    }
+    if row["proof"] == "compiled" {
+        out.push_str("proof:    compiled (no tests run)\n");
+    }
+    if let Some(stack) = row["compile_only"]["keep"]["stack"].as_str() {
+        let until = opt_str(&row["compile_only"]["keep"], "until").unwrap_or("-");
+        let size = row["pack_bytes"].as_u64().map_or_else(
+            || {
+                if matches!(row["status"].as_str(), Some("queued" | "running"))
+                    && row["reservation_ended"].is_null()
+                {
+                    "pending".to_owned()
+                } else {
+                    "not reserved".to_owned()
+                }
+            },
+            |n| format!("{n} bytes"),
+        );
+        let _ = writeln!(
+            out,
+            "pack:     stack generation {} until {} ({size})",
+            clean(stack, 160),
+            clean(until, 32)
+        );
+        if let Some(reason) = row["reservation_ended"]["reason"].as_str() {
+            let _ = writeln!(out, "ended:    {}", clean(reason, 32));
+        }
+    }
+    if let Some(run) = row["gate"]["run"].as_str() {
+        let request = &row["gate"]["request"];
+        let env = &request["env"];
+        let _ = writeln!(
+            out,
+            "gate:     run {} asked by {} ({})",
+            clean(run, 64),
+            clean(env["sender"].as_str().unwrap_or("-"), 80),
+            clean(env["id"].as_str().unwrap_or("-"), 160)
+        );
+        let _ = writeln!(out, "scope:    {} {}", env["about"], request["body"]);
     }
     if let Some(reused) = row.get("reused").and_then(Value::as_object) {
         let how = reused
@@ -1083,7 +1234,9 @@ fn status_step_line(
         }
         out.push(')');
     }
-    if let Some(skip) = st.get("trigger_skip") {
+    if st.get("left_for").and_then(Value::as_str) == Some("train") {
+        out.push_str("  (left for the train)");
+    } else if let Some(skip) = st.get("trigger_skip") {
         let why = serde_json::from_value::<TriggerSkip>(skip.clone())
             .map(|s| s.reason().to_owned())
             .ok()
@@ -1229,6 +1382,25 @@ fn status_warnings(out: &mut String, row: &Value) {
 }
 
 fn status_extras(out: &mut String, row: &Value) {
+    for resource in row
+        .get("resources")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let field = |key| clean(opt_str(resource, key).unwrap_or_default(), 64);
+        let _ = writeln!(
+            out,
+            "resource {}/{} {} {}",
+            field("name"),
+            field("mode"),
+            field("status"),
+            field("key")
+        );
+    }
+    if let Some(why) = opt_str(row, "cxx_cache_unsaved") {
+        let _ = writeln!(out, "C++ cache not saved: {}", clean(why, 240));
+    }
     if let Some(plan) = row.get("test_plan").and_then(Value::as_array)
         && !plan.is_empty()
     {
@@ -1316,7 +1488,22 @@ pub fn waits(host: &str, doc: &Value) -> String {
         out.push_str("no waits in force\n");
         return out;
     };
-    let mut entries: Vec<_> = in_force.iter().collect();
+    if let Some(enabled) = in_force.get("ready_placement").and_then(Value::as_bool) {
+        let _ = writeln!(out, "ready_placement = {enabled}");
+    }
+    if let Some(modes) = in_force.get("ready_mode").and_then(Value::as_object) {
+        let mut repos: Vec<_> = modes.keys().collect();
+        repos.sort_unstable();
+        for repo in repos {
+            if let Some(mode) = modes[repo].as_str() {
+                let _ = writeln!(out, "ready_mode.{} = {}", clean(repo, 100), clean(mode, 16));
+            }
+        }
+    }
+    let mut entries: Vec<_> = in_force
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "ready_placement" | "ready_mode"))
+        .collect();
     entries.sort_by_key(|(k, _)| k.as_str());
     let cells: Vec<[String; 2]> = entries
         .into_iter()
@@ -1329,13 +1516,36 @@ pub fn waits(host: &str, doc: &Value) -> String {
             [key, wait_duration_cell(v)]
         })
         .collect();
-    out.push_str(&format_table(&WAITS_COLUMNS, &cells));
+    if !cells.is_empty() {
+        out.push_str(&format_table(&WAITS_COLUMNS, &cells));
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
     use crate::build::{BuildStatus, Summary};
+
+    #[test]
+    fn a_step_left_for_the_train_is_named_in_both_texts() {
+        let row = serde_json::json!({
+            "v": 1, "id": "20261221-124032-5d415f", "repo": "demo", "host": "lab1",
+            "platform": "linux", "executor": "local", "status": "pass",
+            "started_at": "20261221T124201Z", "log_dir": "",
+            "steps": [{
+                "name": "test-slow", "status": "skipped",
+                "trigger_skip": "trigger-mismatch", "left_for": "train"
+            }]
+        });
+        let summary: Summary = serde_json::from_value(row.clone()).unwrap();
+        for text in [super::render(&summary), super::status(&row)] {
+            let step = text
+                .lines()
+                .find(|line| line.contains("test-slow"))
+                .unwrap();
+            assert!(step.ends_with("(left for the train)"), "{step}");
+        }
+    }
 
     #[test]
     fn a_running_build_names_what_holds_its_next_step() {
@@ -1852,25 +2062,40 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
         doc["owner"] = json!(1_734_540_000_000_000_000i64);
         let want = "\
 waits on host-a (owner 1734540000000000000)
-WAIT            DURATION
-alive_every     30s
-alive_for       2m
-artifact_copy   1m
-artifact_retry  5s
-build_limit     0s
-cap_grace       25s
-fault_known     7d
-fetch_main      10m
-kept_retry      30s
-look_retry      30s
-owner_retry     30s
-remote_grace    10s
-reply_kept      30s
-reread          30s
-result_retry    15s
-rules_retry     30s
-standby_return  2s
-step_output     5s
+ready_placement = false
+WAIT                 VALUE
+absent_for           45m
+alive_every          30s
+alive_for            2m
+artifact_cache       16
+artifact_copy        1m
+artifact_retry       5s
+build_limit          0s
+cap_grace            25s
+claim_late           1h
+claim_look           2m
+fault_known          7d
+fetch_main           10m
+keep_limit           1d
+keep_sweep           1m
+kept_bytes           68719476736
+kept_retry           30s
+left_look            10m
+left_measure         6h
+look_retry           30s
+owner_retry          30s
+progress_per_minute  4
+ready_ask            30s
+remote_grace         10s
+reply_kept           30s
+reply_refusals       5
+reply_sweep_floor    1000
+reread               30s
+result_retry         15s
+rules_retry          30s
+standby_return       2s
+step_output          5s
+transfer_idle        5m
 ";
         assert_eq!(super::waits("host-a", &doc), want);
 
@@ -1886,12 +2111,27 @@ step_output     5s
         let want = "\
 waits on host-b (owner 7)
 refused: waits.kept_retry is not from 1s to 3600s
-WAIT           DURATION
+WAIT           VALUE
 artifact_copy  0s
 fetch_main     1h
 kept_retry     90s
 ";
         assert_eq!(super::waits("host-b", &refused), want);
+    }
+
+    #[test]
+    fn ready_modes_render_by_repository_outside_wait_durations() {
+        let repo = "long-repository-name-".repeat(4);
+        let mut doc = serde_json::json!({"in_force":{"ready_mode":{"demo":"head"}}});
+        doc["in_force"]["ready_mode"][&repo] = "merged".into();
+        let modes =
+            format!("waits on host-a\nready_mode.demo = head\nready_mode.{repo} = merged\n");
+        assert_eq!(super::waits("host-a", &doc), modes);
+        doc["in_force"]["reread"] = "30s".into();
+        let out = super::waits("host-a", &doc);
+        let table = out.strip_prefix(&modes).unwrap();
+        assert!(table.starts_with("WAIT") && table.contains("reread"));
+        assert!(!table.contains("ready_mode"));
     }
 
     #[test]

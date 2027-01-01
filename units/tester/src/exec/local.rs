@@ -3,21 +3,31 @@ use super::{
     ARTIFACT_FILES, ArtifactLimit, Cancel, Executor, HostError, StepRun, StepSpec, Workspace,
     expand_vars, launch::Launcher, wildcard,
 };
-use crate::{build::Platform, cap::CapSpec};
+use crate::build::Platform;
+#[cfg(unix)]
+use crate::cap::CapSpec;
+#[cfg(unix)]
+use std::{os::fd::OwnedFd as ArtifactDir, process::Command};
+#[cfg(windows)]
+mod windows;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    process::Command,
 };
+#[cfg(windows)]
+use windows::{ArtifactDir, artifact_directory};
 mod state;
+#[cfg(unix)]
 type Identities = Vec<(u64, u64, u32)>;
 
 /// The supervisor owns the work directory above the writable pack. Start
 /// there so a confined tester never needs to open its host ancestors.
 pub struct Input {
     digest: [u8; 32],
+    #[cfg(unix)]
     chain: Identities,
 }
+#[cfg(unix)]
 impl Input {
     fn open(root: &Path, path: &Path) -> std::io::Result<(std::fs::File, Identities)> {
         use rustix::fs::{Mode, OFlags, open, openat};
@@ -74,15 +84,55 @@ pub struct Local {
     /// The host's rustup home, which each step may read. Never one that a recipe names.
     pub rustup_home: Option<PathBuf>,
     /// Apple's compiler, which each step of a Mac may read.
+    #[cfg(unix)]
     pub apple: std::sync::Arc<super::apple::Host>,
     pub states: state::States,
 }
 
+/// What [`packed_command`] accepts. The README lists the same forms.
+#[cfg(unix)]
+const FORMS: &str = "accepted, joined by `&&`: `cd DIR`, `tar -xf artifacts/PATH`, \
+    a program with a slash in its name; the last is a program; paths are relative, no `..`";
+
+/// A part of `run` for a reason, which can go into the message of a failed test: without
+/// credentials and absolute paths. Each reader escapes the reason again, so nothing here
+/// needs that and the text does not grow. The forms have to fit behind it where it is cut.
+///
+/// Where an absolute path starts in a script, an option or a URL is not guessed. An argument
+/// with a slash has to be a plain relative path, or the part has no excerpt.
+#[cfg(unix)]
+fn excerpt(args: &[String]) -> Option<String> {
+    let name = |c: char| c.is_ascii_alphanumeric() || "._-/".contains(c);
+    let relative = |arg: &String| !arg.starts_with(['/', '-']) && arg.chars().all(name);
+    if !args.iter().all(|arg| !arg.contains('/') || relative(arg)) {
+        return None;
+    }
+    let plain = |c: char| match c {
+        '\'' | '"' => '`',
+        '\\' => '?',
+        c if c.is_whitespace() => ' ',
+        c if !crate::redact::is_plain(c.encode_utf8(&mut [0; 4])) => '?',
+        c => c,
+    };
+    let text = crate::redact::redact(&args.join(" "));
+    let text: String = text.chars().map(plain).collect();
+    Some(crate::redact::shared(&text, &[], 50))
+}
+
 // Run packed entry points with literal arguments. Some packs first unpack a
 // declared tar file and change directory before running several suites.
-pub(super) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> {
-    let invalid = || std::io::Error::other("expected a packed test program");
-    let words = shlex::split(script).ok_or_else(invalid)?;
+// The driver asks this of each step that is due before the first one starts.
+#[cfg(unix)]
+pub(crate) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> {
+    let invalid = |why: &str| std::io::Error::other(format!("{why}; {FORMS}"));
+    let mut lexer = shlex::Shlex::new(script);
+    let words: Vec<String> = lexer.by_ref().collect();
+    if lexer.had_error {
+        // The words before the open one are whole.
+        let part = 1 + words.iter().filter(|word| *word == "&&").count();
+        let why = format!("a quote or an escape in part {part} of `run` is not closed");
+        return Err(invalid(&why));
+    }
     let directory = |s: &str| {
         !s.is_empty()
             // `cd -` and `cd -P` are no names. A path is joined to where the step is.
@@ -98,7 +148,7 @@ pub(super) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> 
     let relative = |s: &str| s.contains('/') && directory(s);
     let mut commands = Vec::new();
     let mut program = false;
-    for args in words.split(|s| s == "&&") {
+    for (index, args) in words.split(|s| s == "&&").enumerate() {
         program = match args {
             [cd, path] if cd == "cd" && directory(path) => false,
             [tar, flags, path]
@@ -110,18 +160,28 @@ pub(super) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> 
                 false
             }
             [path, ..] if relative(path) => true,
-            _ => return Err(invalid()),
+            [] => return Err(invalid(&format!("part {} of `run` is empty", index + 1))),
+            _ => {
+                let part = match excerpt(args) {
+                    Some(text) => format!("`{text}`"),
+                    None => format!("part {} of `run`", index + 1),
+                };
+                return Err(invalid(&format!("{part} is not accepted")));
+            }
         };
         commands.push(args.to_vec());
     }
     if !program {
-        return Err(invalid());
+        let last = commands.last().and_then(|args| excerpt(args));
+        let last = last.map(|text| format!(" `{text}`")).unwrap_or_default();
+        return Err(invalid(&format!("the last part{last} is no program")));
     }
     Ok(commands)
 }
 /// The directory of an SDK that a step may read whole. One that holds one of
 /// `kept`, a run's directory or the tester's root, would show the step what other runs keep
 /// there.
+#[cfg(unix)]
 fn sdk_directory(configured: Option<&String>, kept: &[&Path]) -> std::io::Result<PathBuf> {
     let refused = |why: &str| Err(std::io::Error::other(why));
     let Some(dir) = configured.map(Path::new) else {
@@ -137,6 +197,7 @@ fn sdk_directory(configured: Option<&String>, kept: &[&Path]) -> std::io::Result
     }
     Ok(dir)
 }
+#[cfg(unix)]
 impl Local {
     fn step_roots(&self, ws: &Workspace, step: &StepSpec) -> std::io::Result<Vec<PathBuf>> {
         let mut roots = vec![PathBuf::from(&ws.src), PathBuf::from(&ws.build)];
@@ -158,6 +219,11 @@ impl Local {
         let roots = self.step_roots(ws, step)?;
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
         let mut launch = self.launcher.start("step", &roots)?;
+        launch.temp = Some(
+            tempfile::Builder::new()
+                .prefix(".step-runner-")
+                .tempdir_in(Path::new(&ws.tmp).canonicalize()?)?,
+        );
         launch.registration = step.slice.clone();
         launch.log_budget = step.log_budget;
         launch.packed = true;
@@ -168,6 +234,18 @@ impl Local {
                 .map_err(|e| std::io::Error::other(format!("needs sdk:{name}: {e}")))?;
             launch.readable.push(dir);
         }
+        for resource in &step.resources {
+            if let Some(dir) = &resource.directory {
+                launch.readable.push(dir.path().to_owned());
+            }
+            let row = &resource.record;
+            let name = &row.name;
+            let mode = row.mode.as_ref().map_or(String::new(), |m| format!("/{m}"));
+            let result = row.reason.as_deref().unwrap_or("taken");
+            launch
+                .resource_notes
+                .push(format!("resource:{name}{mode} {result}"));
+        }
         launch.readable.extend(self.rustup_home.clone());
         if step.sockets {
             launch.sockets = step.scratch.as_ref().map(PathBuf::from);
@@ -177,6 +255,7 @@ impl Local {
         Ok(launch.run_piped(&cmd, spec, log, cancel))
     }
 }
+#[cfg(unix)]
 fn artifact_directory(ws: &Workspace, dir: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
     use rustix::fs::{Mode, OFlags, open, openat};
     let (root, rel) = [&ws.src, &ws.build, &ws.tmp]
@@ -194,6 +273,7 @@ fn artifact_directory(ws: &Workspace, dir: &Path) -> std::io::Result<std::os::fd
     Ok(fd)
 }
 
+#[cfg(unix)]
 pub fn run_capped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
     match Launcher::unrecorded().start("step", &[]) {
         Ok(launch) => launch.run_piped(cmd, spec, log, cancel),
@@ -207,6 +287,7 @@ pub fn run_capped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> 
 /// Whether `tool` is a program to run: one in a directory of `path`. A packed step
 /// unpacks its tests with `tar` at its own place and never looks for it, so for that
 /// tool it is `tar` that must be there (hgl-ai#3630).
+#[cfg(unix)]
 fn has_program(tool: &str, path: &std::ffi::OsStr, tar: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let runs = |p: &Path| {
@@ -220,6 +301,7 @@ fn has_program(tool: &str, path: &std::ffi::OsStr, tar: &Path) -> bool {
 }
 
 /// The variables of a step. The step's own, a recipe's among them, win.
+#[cfg(unix)]
 fn step_env(
     own: &[(String, String)],
     path: Option<String>,
@@ -256,6 +338,11 @@ impl Executor for Local {
     fn sdk_names(&self) -> Vec<String> {
         self.sdk.keys().cloned().collect()
     }
+    #[cfg(windows)]
+    fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
+        Ok(windows::has_tool(tool))
+    }
+    #[cfg(unix)]
     fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
         let mut path = std::env::var_os("PATH").unwrap_or_default();
         match self.apple.tools() {
@@ -271,6 +358,7 @@ impl Executor for Local {
         ))
     }
     /// `/usr/bin/cc` is there without a compiler, and then only says so.
+    #[cfg(unix)]
     fn tool_blocked(
         &self,
         tool: &str,
@@ -297,7 +385,12 @@ impl Executor for Local {
     }
     fn prepare_step_dirs(&self, ws: &Workspace, indices: &[usize]) -> Result<String, HostError> {
         let create = || -> std::io::Result<String> {
+            #[cfg(unix)]
             let root = Path::new(&ws.tmp).canonicalize()?;
+            #[cfg(windows)]
+            let pin = ArtifactDir::open(Path::new(&ws.tmp), false)?;
+            #[cfg(windows)]
+            let root = pin.path();
             for index in indices {
                 let dir = root.join(format!("s{index}"));
                 match std::fs::create_dir(&dir) {
@@ -327,6 +420,16 @@ impl Executor for Local {
         self.states.settle(&step.name, keep);
     }
 
+    #[cfg(unix)]
+    fn check_command(&self, script: &str) -> Result<(), String> {
+        packed_command(script).map(drop).map_err(|e| e.to_string())
+    }
+
+    #[cfg(windows)]
+    fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
+        self.launcher.run(ws, step, log, cancel)
+    }
+    #[cfg(unix)]
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
@@ -351,8 +454,17 @@ impl Executor for Local {
                     return Err(std::io::Error::other("invalid working directory"));
                 }
                 let env = step_env(&step.env, std::env::var("PATH").ok(), apple.as_ref())?;
+                let program = self.launcher.program()?;
                 launch.readable.extend(apple.map(|tools| tools.root));
-                super::launch::packed::command_in(&root, &cwd, &step.script, &env, &needs)
+                super::launch::packed::command_in(
+                    &program,
+                    &root,
+                    &cwd,
+                    &step.script,
+                    &env,
+                    &needs,
+                    step.final_output_only,
+                )
             },
             spec,
             log,
@@ -368,6 +480,14 @@ impl Executor for Local {
         {
             let repair = super::apple::REPAIR;
             run.error = Some(format!("needs {need}: {why}. Repair: {repair}"));
+        }
+        // The path comes last: a long one is cut.
+        if let Some((path, cause)) = &run.unfit
+            && let Some(by) = self.states.left_by(ws, path)
+        {
+            let why = format!("{cause}, left by the step {by}: {}", path.display());
+            let why = crate::redact::single_line(&why, 240);
+            run.error = Some(format!("test command could not start: {why}"));
         }
         run
     }
@@ -412,7 +532,11 @@ impl Executor for Local {
                     continue;
                 }
             };
-            let Ok(entries) = rustix::fs::Dir::read_from(&directory) else {
+            #[cfg(unix)]
+            let entries = rustix::fs::Dir::read_from(&directory);
+            #[cfg(windows)]
+            let entries = std::fs::read_dir(directory.path());
+            let Ok(entries) = entries else {
                 unread = true;
                 out.reports_incomplete |= selects_xml;
                 continue;
@@ -425,6 +549,16 @@ impl Executor for Local {
                     continue;
                 };
                 let name = entry.file_name();
+                #[cfg(windows)]
+                match name.to_str() {
+                    Some(n) if wildcard(&pat, n) => names.push(n.to_owned()),
+                    Some(_) => (),
+                    None => {
+                        unread = true;
+                        out.reports_incomplete |= selects_xml;
+                    }
+                }
+                #[cfg(unix)]
                 if let Ok(n) = name.to_str() {
                     if n != "." && n != ".." && wildcard(&pat, n) {
                         names.push(n.to_owned());
@@ -590,6 +724,7 @@ impl super::Seen {
     }
 }
 
+#[cfg(unix)]
 fn file_version(meta: &std::fs::Metadata) -> super::FileVersion {
     use std::os::unix::fs::MetadataExt;
     (
@@ -603,7 +738,7 @@ fn file_version(meta: &std::fs::Metadata) -> super::FileVersion {
 
 /// Ok(None) is a previously seen version, not a missing report.
 fn copy_artifact(
-    directory: &std::os::fd::OwnedFd,
+    directory: &ArtifactDir,
     dir: &Path,
     name: &str,
     dest: &Path,
@@ -612,11 +747,16 @@ fn copy_artifact(
     (limit, used): (ArtifactLimit, u64),
 ) -> std::io::Result<Option<(PathBuf, u64)>> {
     use super::Others;
+    #[cfg(unix)]
     use rustix::fs::{Mode, OFlags, openat};
     use std::collections::btree_map::Entry;
     use std::io::Read;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let report = name.ends_with(".xml");
+    #[cfg(windows)]
+    let mut file = directory.read(name)?;
+    #[cfg(unix)]
     let mut file = std::fs::File::from(openat(
         directory,
         name,
@@ -625,6 +765,9 @@ fn copy_artifact(
     )?);
     let meta = file.metadata()?;
     let refused = refusal(&meta, count, limit, used).map(std::io::Error::other);
+    #[cfg(windows)]
+    let version = windows::version(&file)?;
+    #[cfg(unix)]
     let version = file_version(&meta);
     // Inventory every version even at the limit, so retries
     // continue to exclude unchanged first-attempt reports.
@@ -683,6 +826,7 @@ fn copy_artifact(
         seen.digest = Some(digest);
     }
     let to = dest.join(name);
+    #[cfg(unix)]
     tmp.as_file()
         .set_permissions(std::fs::Permissions::from_mode(
             meta.permissions().mode() & 0o777,
@@ -691,6 +835,44 @@ fn copy_artifact(
     Ok(Some((to, bytes)))
 }
 
+/// The tester's own directories are canonical, which on Windows is the `\\?\` form.
+#[cfg(windows)]
+#[test]
+fn a_report_below_the_output_directory_is_found_from_canonical_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    assert!(root.to_str().unwrap().starts_with(r"\\?\"));
+    let [pack, out, tmp, kept] = ["pack", "output", "scratch", "kept"].map(|name| {
+        let path = root.join(name);
+        std::fs::create_dir(&path).unwrap();
+        path
+    });
+    std::fs::create_dir(out.join("sub")).unwrap();
+    std::fs::write(out.join("sub").join("x.xml"), "<testsuite/>").unwrap();
+    let ws = Workspace::of(&pack, &out, &tmp);
+    let local = Local {
+        launcher: Launcher::default(),
+        input_root: root.clone(),
+        inputs: Default::default(),
+        place: None,
+        sdk: Default::default(),
+        rustup_home: None,
+        states: Default::default(),
+    };
+    let env = [("HGL_AI_BUILD_DIR".to_owned(), ws.build.clone())];
+    let target = super::ArtifactTarget {
+        before: false,
+        dir: &kept,
+        seen: &mut Default::default(),
+        limit: Default::default(),
+    };
+    let patterns = ["$HGL_AI_BUILD_DIR/sub/*.xml".to_owned()];
+    let found = local.collect(&ws, "", &patterns, &env, target, &Cancel::default());
+    let files: Vec<_> = found.files.into_iter().map(|(path, _)| path).collect();
+    assert_eq!(files, [kept.join("0").join("x.xml")]);
+}
+
+#[cfg(unix)]
 #[test]
 fn the_names_of_an_unchanged_file_are_compared_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -737,6 +919,7 @@ fn the_names_of_an_unchanged_file_are_compared_once() {
     assert!(!collect("b.xml", false));
 }
 
+#[cfg(unix)]
 #[test]
 fn only_packed_programs_are_test_commands() {
     assert!(packed_command("cargo test").is_err());
@@ -748,6 +931,97 @@ fn only_packed_programs_are_test_commands() {
     );
 }
 
+/// hgl-ai#7140: the author of a step could not see which part was wrong, nor what is right.
+#[cfg(unix)]
+#[test]
+fn a_refused_command_names_its_part_and_the_accepted_forms() {
+    let long = format!("cargo {}", "x".repeat(400));
+    let controls = format!("cargo '{}'", "\u{1b}".repeat(50));
+    let quotes = format!("cargo '{}'", "\"".repeat(50));
+    let long_cd = format!("cd {}", "x".repeat(400));
+    let members = "`tar -xf artifacts/x/x.tar.gz one two` is not accepted; ";
+    for (script, part) in [
+        (
+            "tar -xf artifacts/x/x.tar.gz one two && tests/check",
+            members,
+        ),
+        ("tar -xf artifacts/x/x.tar.gz one two", members),
+        (
+            "tar -xf build/x.tar && tests/check",
+            "`tar -xf build/x.tar` is not accepted; ",
+        ),
+        (
+            "tests/check && cd .. && tests/more",
+            "`cd ..` is not accepted; ",
+        ),
+        (
+            "tests/check && cd units",
+            "the last part `cd units` is no program; ",
+        ),
+        ("tests/check &&", "part 2 of `run` is empty; "),
+        ("", "part 1 of `run` is empty; "),
+        (
+            "tests/first && tests/second 'arg && more",
+            "a quote or an escape in part 2 of `run` is not closed; ",
+        ),
+        (
+            "tests/check one\\",
+            "a quote or an escape in part 1 of `run` is not closed; ",
+        ),
+        // Quotes do not keep `&&` in an argument.
+        ("tests/check '&&'", "part 2 of `run` is empty; "),
+        (long.as_str(), "`cargo xxx"),
+        (controls.as_str(), "`cargo ????"),
+        (quotes.as_str(), "`cargo ````"),
+        (long_cd.as_str(), "the last part `cd xxx"),
+        ("cd 'an example/x'", "the last part is no program; "),
+        (
+            "cargo test units/a ../b",
+            "`cargo test units/a ../b` is not accepted; ",
+        ),
+        // The message of a failed test keeps other paths, so a part that can have an absolute
+        // one is told by its number.
+        (
+            "/srv/example/../check --all",
+            "part 1 of `run` is not accepted; ",
+        ),
+        (
+            "tests/a && //srv/example/check",
+            "part 2 of `run` is not accepted; ",
+        ),
+        (
+            "'///srv/an example/check' --all",
+            "part 1 of `run` is not accepted; ",
+        ),
+        (
+            "cargo --root=//srv/example",
+            "part 1 of `run` is not accepted; ",
+        ),
+        ("cargo -I/srv/example", "part 1 of `run` is not accepted; "),
+        (
+            "cargo '\"/srv/example\"'",
+            "part 1 of `run` is not accepted; ",
+        ),
+        (
+            "tests/a && sh -c 'case x in x)//srv/example;; esac'",
+            "part 2 of `run` is not accepted; ",
+        ),
+    ] {
+        let why = packed_command(script).unwrap_err().to_string();
+        assert!(why.starts_with(part), "{script}: {why}");
+        assert!(why.ends_with(FORMS), "{script}: {why}");
+        assert!(!why.contains("srv"), "{script}: {why}");
+        // The launcher cuts it twice, and the hub's copy again behind the longer of the two
+        // starts. Nothing is lost or escaped on the way.
+        let launcher = crate::redact::single_line(&why, 240);
+        assert_eq!(crate::redact::single_line(&launcher, 240), why);
+        let reason = format!("test command could not start: {why}");
+        assert_eq!(crate::redact::shared(&reason, &[], 300), reason);
+        assert_eq!(crate::redact::shared_lines(&reason, &[]), reason);
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn a_packed_suite_directory_can_be_one_name_but_its_program_cannot() {
     for dir in ["units", "./units", "units/demo", ".", "-suite/demo", "./-P"] {
@@ -764,6 +1038,7 @@ fn a_packed_suite_directory_can_be_one_name_but_its_program_cannot() {
     assert!(packed_command("cd units").is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn an_sdk_is_an_absolute_directory_that_does_not_hold_the_testers_root() {
     let dir = tempfile::tempdir().unwrap();
@@ -796,6 +1071,7 @@ fn an_sdk_is_an_absolute_directory_that_does_not_hold_the_testers_root() {
     assert!(sdk_directory(None, &[&work]).is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn retry_refuses_a_replaced_parent_even_with_identical_file_bytes() {
     use sha2::{Digest, Sha256};
@@ -819,9 +1095,11 @@ fn retry_refuses_a_replaced_parent_even_with_identical_file_bytes() {
     assert!(!input.unchanged(&root, &path));
 }
 
+#[cfg(unix)]
 #[test]
 fn verification_needs_only_search_access_above_the_work_directory() {
     use sha2::{Digest, Sha256};
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let parent = dir.path().join("restricted");
@@ -837,6 +1115,7 @@ fn verification_needs_only_search_access_above_the_work_directory() {
 }
 
 /// hgl-ai#3630: `tool:tar` is about the `tar` that unpacks a packed step.
+#[cfg(unix)]
 #[test]
 fn the_tar_tool_is_the_one_that_a_packed_step_unpacks_with() {
     use std::os::unix::fs::PermissionsExt;
@@ -863,6 +1142,7 @@ fn the_tar_tool_is_the_one_that_a_packed_step_unpacks_with() {
 
 /// hgl-ai#6124: a step finds Apple's real compiler before `/usr/bin/cc`, and a recipe can
 /// still name another SDK.
+#[cfg(unix)]
 #[test]
 fn a_step_has_the_real_compiler_and_its_sdk() {
     use std::os::unix::fs::PermissionsExt;
@@ -896,6 +1176,7 @@ fn a_step_has_the_real_compiler_and_its_sdk() {
 
 /// hgl-ai#6124: the compiler is looked for where the step looks, and one that is missing
 /// stops only its own step.
+#[cfg(unix)]
 #[test]
 fn a_step_without_a_compiler_is_blocked_unless_its_own_path_has_one() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};

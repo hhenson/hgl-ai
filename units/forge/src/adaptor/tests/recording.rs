@@ -31,6 +31,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         find,
         later: Default::default(),
         writes: write::Writes::new(WriteFigures::default(), crate::http::TIMEOUT_S, None),
+        standby: figures::Source::new(StandbyFigures::default(), None, |cfg| cfg.standby.valid()),
         rows: ready::Rows::new(Default::default(), None),
         refusals: ready::Refusals::new(RefusedFigures::default(), None),
         comparison: Comparison::new(ComparisonFigures::default(), None),
@@ -52,11 +53,15 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         ]
         .map(String::from)
         .into(),
+        rules: Arc::default(),
         review_bot: "advisory".into(),
         repos,
         hub,
         order: std::array::from_fn(|_| Mutex::new(())),
         deferred: Default::default(),
+        snapshots: Default::default(),
+        anchors: Default::default(),
+        kept: Default::default(),
         stats: Arc::default(),
     })
 }
@@ -212,6 +217,8 @@ async fn contracts_for_signed_facts_and_read() {
                 decisions::DECIDED,
                 decisions::ANSWER,
                 receipts::SUBJECT,
+                receipts::BLOCKED,
+                receipts::DONE,
             ])
             .ways(&["read"])
             .start(read::Reader(ingress))

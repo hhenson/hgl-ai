@@ -2,7 +2,7 @@
 //! views read the published documents, so they agree with other readers.
 use super::*;
 use crate::redact::{escape_json, single_line};
-use crate::tasks::HELD_ASSIGN;
+use crate::tasks::{HELD_ASSIGN, LANDING_CONFLICT};
 use anyhow::bail;
 use hgl_ai_kit::{
     Answer, Draft, Reply, State,
@@ -78,23 +78,6 @@ pub async fn rules(hub: &dyn Hub, name: &str) -> Result<Option<Value>> {
     Ok(Some(doc.value))
 }
 
-/// How many seconds the rules keep a timeline after its task ends.
-fn kept(rules: &Value) -> i64 {
-    let s = text(&rules["timeline_kept"]).trim();
-    let (n, scale) = match s.as_bytes().last() {
-        Some(b's') => (&s[..s.len() - 1], 1),
-        Some(b'm') => (&s[..s.len() - 1], 60),
-        Some(b'h') => (&s[..s.len() - 1], 3600),
-        Some(b'd') => (&s[..s.len() - 1], 86400),
-        _ => (s, 1),
-    };
-    if n.is_empty() {
-        0
-    } else {
-        n.parse::<i64>().unwrap_or(i64::MAX).saturating_mul(scale)
-    }
-}
-
 fn check_unit_part(first: &Value, part: &Value, n: u64) -> Result<()> {
     ensure!(
         first["withdrawn"] != true
@@ -143,7 +126,7 @@ async fn later_part(hub: &dyn Hub, name: &str) -> Result<Option<String>> {
 /// Whether the rules no longer keep the timeline whose first part is `first`.
 fn past_keeping(first: &Value, rules: &Value, now: hgl_ai_kit::Time) -> bool {
     parse_stamp(text(&first["done_at"]))
-        .is_some_and(|done| (now - done).num_seconds() >= kept(rules))
+        .is_some_and(|done| done.timestamp() <= timeline::cutoff(rules, now))
 }
 
 /// Why an ended task's timeline is no longer shown, in words for a person.
@@ -172,6 +155,27 @@ pub(crate) async fn expired(hub: &dyn Hub, first: &Value) -> Result<Option<Strin
         first["issue"],
         text(&first["done_at"]),
     )))
+}
+
+// After removal the task still gives the time it entered DONE.
+async fn removed(hub: &dyn Hub, name: &str) -> Result<Option<String>> {
+    let Some(task) = name.strip_prefix("timeline.") else {
+        return Ok(None);
+    };
+    let task = if is_later_part(name) {
+        task.rsplit_once('.').unwrap().0
+    } else {
+        task
+    };
+    let Some(doc) = hub.doc_get(&format!("doc.state.task.{task}")).await? else {
+        return Ok(None);
+    };
+    if doc.value["withdrawn"] == true || doc.value["state"]["name"] != "DONE" {
+        return Ok(None);
+    }
+    let mut first = pick(&doc.value, &["repo", "issue"]);
+    first["done_at"] = doc.value["state"]["since"].clone();
+    expired(hub, &first).await
 }
 
 async fn get(hub: &dyn Hub, key: &str) -> Result<hgl_ai_kit::Doc> {
@@ -214,6 +218,9 @@ async fn read(hub: &dyn Hub, key: &str) -> Result<(hgl_ai_kit::Doc, Option<hgl_a
     let count = |first: &Value| first["parts"].as_u64().unwrap_or(1);
     let stored = hub.doc_get(&format!("doc.state.{name}")).await?;
     let Some(doc) = stored.filter(|d| d.value["withdrawn"] != true) else {
+        if let Some(why) = removed(hub, name).await? {
+            bail!(why);
+        }
         // Its other parts can tell that it should be there.
         if (unit_part || task_part)
             && let Some((root, n)) = name.rsplit_once('.')
@@ -267,8 +274,12 @@ fn prioritise(tasks: &mut [Value], first: &[Value]) {
     });
 }
 async fn all(hub: &dyn Hub, kind: &str) -> Result<Vec<Value>> {
+    under(hub, kind, "").await
+}
+
+async fn under(hub: &dyn Hub, kind: &str, prefix: &str) -> Result<Vec<Value>> {
     let mut values = Vec::new();
-    for name in hub.doc_keys(&format!("doc.state.{kind}.")).await? {
+    for name in hub.doc_keys(&format!("doc.state.{kind}.{prefix}")).await? {
         if kind == "unit" && name.split('.').count() != 4 {
             continue;
         }
@@ -377,10 +388,22 @@ async fn list(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
         None
     };
     let under = format!("doc.state.{kind}.");
+    // Only whole KV tokens belong in the hub filter. The last token
+    // can match several keys, and arbitrary text stays a literal prefix.
+    let mut scope = under.clone();
+    for part in prefix.split_inclusive('.') {
+        let Some(token) = part.strip_suffix('.') else {
+            break;
+        };
+        if hgl_ai_kit::hub::check_kv_key(token).is_err() {
+            break;
+        }
+        scope.push_str(part);
+    }
     let mut listed = Vec::new();
     let mut lines = String::new();
     let mut matching = 0_usize;
-    for name in hub.doc_keys(&under).await? {
+    for name in hub.doc_keys(&scope).await? {
         if limit.is_some_and(|limit| matching >= limit) {
             break;
         }
@@ -423,6 +446,8 @@ pub fn ways(args: &[String]) -> Option<Done> {
         Done::new(json!(ways), ways.join("\n"))
     })
 }
+
+const OVERRIDE_SUBJECT: &str = "req.state.override";
 
 // A way names one document by its key or one message by its id. The key may
 // omit `doc.state.`, as for `state get`.
@@ -482,7 +507,7 @@ fn override_request(args: &[&str]) -> Result<Draft> {
         "{} is no document that state can rebuild{other}",
         single_line(&id, 256)
     );
-    let draft = Draft::new("req.state.override", body).v(version.unwrap_or(1));
+    let draft = Draft::new(OVERRIDE_SUBJECT, body).v(version.unwrap_or(1));
     Ok(match request {
         Some(id) => draft.id(id),
         None => draft,
@@ -492,18 +517,42 @@ fn override_request(args: &[&str]) -> Result<Draft> {
 // The hub takes this request from the operator's identity alone.
 async fn send_override(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
     let until = hub.clock().now() + chrono::Duration::minutes(5);
-    let reply = match hub.request(override_request(args)?, until).await? {
-        Answer::Reply(m) => m.body,
-        // State may still act. Only the same id asks about the same request.
-        Answer::NoAnswer { id } => {
+    let mut draft = override_request(args)?;
+    // The bridge assigns its own ID and reports a refusal or an uncertain
+    // send itself. The draft ID is only a retry handle on a direct hub.
+    let relay = hub.identity() == hgl_ai_kit::hub::relay::IDENTITY;
+    let id = draft.id.get_or_insert_with(hgl_ai_kit::hub::new_id).clone();
+    let unknown = |cause: anyhow::Error| {
+        let value = json!({"id":id, "outcome":"unknown", "cause":cause.to_string()});
+        let why = format!("the outcome is unknown; ask again with --id {id}");
+        WithValue::new(cause.context(why), value)
+    };
+    let reply = match hub.request(draft, until).await {
+        Ok(Answer::Reply(m)) => m.body,
+        Ok(Answer::NoAnswer { id }) => {
             return Err(WithValue::new(
                 anyhow::anyhow!("no answer, so the outcome is unknown; ask again with --id {id}"),
-                json!({"id":id}),
+                json!({"id":id, "outcome":"unknown", "cause":"no answer"}),
             )
             .into());
         }
+        Err(e) => {
+            // Denial of the reply reader can follow a successful send.
+            let refused = match &e {
+                HubError::Denied { subject, .. } | HubError::NoRoute(subject) => {
+                    subject == OVERRIDE_SUBJECT
+                }
+                _ => false,
+            };
+            if relay || refused {
+                return Err(e.into());
+            }
+            return Err(unknown(e.into()).into());
+        }
     };
-    let (id, answer) = Reply::of(&reply).context("invalid reply")?;
+    let (id, answer) = Reply::of(&reply)
+        .filter(|(request, _)| relay || request == &id)
+        .ok_or_else(|| unknown(anyhow::anyhow!("invalid reply")))?;
     if answer.state == State::Refused {
         let reason = answer.with_reason().reason.unwrap_or_default();
         let why = format!("refused {id}: {}", single_line(&reason, 1024));
@@ -552,8 +601,8 @@ impl Filter {
                 }
                 "--for" if filter.wait.is_none() => {
                     let name = value.to_ascii_lowercase();
-                    if !WAITS.contains(&name.as_str()) {
-                        let waits = WAITS.join(", ");
+                    if name != "conflict" && !WAITS.contains(&name.as_str()) {
+                        let waits = format!("{}, conflict", WAITS.join(", "));
                         let shown = single_line(value, 128);
                         return Err(Usage(format!(
                             "\"{shown}\" is no wait cause; the wait causes: {waits}"
@@ -579,9 +628,12 @@ impl Filter {
         let is = |wanted: &Option<String>, found: &Value| {
             wanted.as_deref().is_none_or(|w| found.as_str() == Some(w))
         };
-        is(&self.repo, &task["repo"])
-            && is(&self.state, &task["state"]["name"])
-            && is(&self.wait, &task["state"]["for"])
+        let wait_matches = if self.wait.as_deref() == Some("conflict") {
+            landing_conflict(task).is_some()
+        } else {
+            is(&self.wait, &task["state"]["for"])
+        };
+        is(&self.repo, &task["repo"]) && is(&self.state, &task["state"]["name"]) && wait_matches
     }
 }
 
@@ -1235,6 +1287,24 @@ fn wait_name(task: &Value) -> &str {
     }
 }
 
+fn landing_conflict(task: &Value) -> Option<&str> {
+    let detail = task["state"]["detail"].as_str()?;
+    let pr = detail.strip_prefix(LANDING_CONFLICT)?;
+    (task["state"]["for"] == "change" && !pr.is_empty() && pr.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(detail)
+}
+
+fn wait_text(task: &Value) -> String {
+    if let Some(conflict) = landing_conflict(task) {
+        return conflict.to_owned();
+    }
+    let name = wait_name(task);
+    match (name, task["state"]["detail"].as_str()) {
+        ("change", Some(detail)) => format!("{name} ({detail})"),
+        _ => name.to_owned(),
+    }
+}
+
 /// One line on the task from its own document.
 fn summary(task: &Value) -> String {
     let mut line = format!("{}#{}", text(&task["repo"]), task["issue"]);
@@ -1244,7 +1314,7 @@ fn summary(task: &Value) -> String {
         }
     }
     if task["state"]["name"] == "WAITING" {
-        line += &format!(" {}", wait_name(task));
+        line += &format!(" {}", wait_text(task));
     }
     if let Some(pr) = task["pr"]["number"].as_u64() {
         line += &format!(" PR #{pr}");
@@ -1282,9 +1352,16 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
         ["status", task] if !task.starts_with("--") => {
             let (repo, issue) = task.rsplit_once('#').context("expected REPO#N")?;
             let key = format!("timeline.{}.{}", token(repo), issue.parse::<u64>()?);
-            let first = read(hub, &key).await?.0.value;
+            let first = hub
+                .doc_get(&format!("doc.state.{key}"))
+                .await?
+                .filter(|d| d.value["withdrawn"] != true);
+            let why = match &first {
+                Some(doc) => expired(hub, &doc.value).await?,
+                None => removed(hub, &key).await?,
+            };
             // The timeline is no record, but the task's own document stays.
-            if let Some(why) = expired(hub, &first).await? {
+            if let Some(why) = why {
                 let mut task = read(hub, &key.replacen("timeline", "task", 1))
                     .await?
                     .0
@@ -1296,6 +1373,10 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
                     format!("{line}\n{why}\n"),
                 ));
             }
+            let first = match first {
+                Some(doc) => doc.value,
+                None => read(hub, &key).await?.0.value,
+            };
             let mut history = rows(&first["rows"]).to_vec();
             for p in 2..=first["parts"].as_u64().unwrap_or(1) {
                 history.extend_from_slice(rows(
@@ -1325,7 +1406,12 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
         }
         ["status", options @ ..] => {
             let filter = Filter::read(options)?;
-            let mut tasks = all(hub, "task").await?;
+            let prefix = filter
+                .repo
+                .as_deref()
+                .map(|repo| format!("{}.", token(repo)))
+                .unwrap_or_default();
+            let mut tasks = under(hub, "task", &prefix).await?;
             tasks.retain(|t| filter.takes(t));
             let rules = hub.doc_get("doc.rules.rules").await?;
             let first = rules
@@ -1371,7 +1457,7 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
                     t["issue"],
                     text(&t["state"]["name"]),
                     text(&t["state"]["since"]),
-                    wait_name(t),
+                    wait_text(t),
                     if held { " (assign waits)" } else { "" },
                     single_line(&workers, 1024)
                 )?;

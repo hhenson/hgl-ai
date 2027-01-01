@@ -1,0 +1,6 @@
+{
+  "why": "the event breaks the chain from the base",
+  "in": "evt.lander.landed.v1",
+  "at": "/body/merge/previous_main",
+  "value": "9999999999999999999999999999999999999999"
+}

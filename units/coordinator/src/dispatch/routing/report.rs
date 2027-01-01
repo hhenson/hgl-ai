@@ -1,7 +1,7 @@
 //! A bound worker that stands still (#3643): its turn ended with nothing open
 //! and no Ready in hand, a reviewer's with no receipt for its review (#3713),
 //! its turn failed and is not run again (failed.rs), or it says that it is
-//! blocked. No later event starts it again, so the controller is told once for each event.
+//! blocked. The operator is told, with one follow-up if the stop persists.
 //!
 //! What to say is saved in the task's row with the event, under IDs made from
 //! the event's place. A cut one is finished and never made twice.
@@ -10,19 +10,28 @@ use super::sendback::{Item, fit};
 use super::unserved::ESCALATION;
 use super::*;
 use crate::{events::COMMIT_REFUSED, redact::quoted};
-use hgl_ai_kit::clock::parse_stamp;
+use hgl_ai_kit::{Time, clock::parse_stamp};
 
-/// Kept until its note is out, or the worker's next turn starts.
+/// Kept through delivery and any follow-up.
 #[derive(Serialize, Deserialize)]
 pub(in crate::dispatch) struct Report {
     /// The event's EVT place.
     trigger: u64,
+    /// The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger_in: Option<Origin>,
+    /// What tells its IDs from those of an event at the same place of another
+    /// EVT. One that an earlier version saved keeps the IDs that it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mark: Option<String>,
     rule: String,
     worker: Worker,
     head: Option<String>,
     /// None if the rules name no controller.
     to: Option<Seat>,
     reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message_reason: Option<String>,
     text: String,
     /// Its decision is out; its note was held before #3677.
     decided: bool,
@@ -33,6 +42,24 @@ pub(in crate::dispatch) struct Report {
     /// It is told once this turn's end gives the head that it is judged at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     held: Option<Held>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin: Option<Box<pin::Block>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remind_at: Option<Time>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reminder_seconds: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<u64>,
+    /// The note that led to the stop is not a response to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ask: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) review_note: Option<String>,
+    // Keep the bound stable if the reminder is published again after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason_bytes: Option<usize>,
 }
 
 /// The turn in which a worker said that it is blocked.
@@ -69,7 +96,7 @@ enum Halt {
         /// How often its request went out again before this turn.
         tries: usize,
     },
-    /// A reviewer's turn failed for the same reason again, and does not go out
+    /// Its turn failed for the same reason again, and does not go out
     /// again (#5302).
     Repeated {
         /// How many failed turns had this reason since the last clean turn.
@@ -82,6 +109,17 @@ enum Halt {
         /// How many: `prep-failed` in a row, `busy` since the last clean turn.
         times: usize,
         /// What the task waits for now, if this turn left anything open.
+        next: Option<String>,
+    },
+    /// Its turn had the release pass of a Ready build and sent no Ready (#6593).
+    Unready {
+        /// The head that passed.
+        head: String,
+        /// How many such turns since its last Ready.
+        times: usize,
+        /// The request of its worker goes out again.
+        again: bool,
+        /// What the task waits for, if it does not.
         next: Option<String>,
     },
     /// A person or the controller ended its turn.
@@ -157,6 +195,14 @@ fn turn_at(doc: &Value, m: &Message) -> Option<String> {
 }
 
 impl Row {
+    pub(super) fn current_binding(&self, worker: &Worker, doc: &Value) -> Result<Option<u64>> {
+        let mut seats = Snapshot::default();
+        seats.seat(doc.clone())?;
+        seats.set_aside(&self.task, &self.work.prior, self.reopened());
+        let bound = seats.workers.get(worker).filter(|h| !h.cleared);
+        Ok(bound.and_then(|h| Some(h.current.as_ref()?.number)))
+    }
+
     /// Whether the implementor's Ready at this head waits for review, signoff
     /// or landing. One that was sent back does not.
     pub(super) fn in_hand(&self, head: Option<&str>) -> bool {
@@ -174,14 +220,23 @@ impl Row {
         });
         // One that went to the controller is still reviewed if its PR is open.
         let refused = self.refused_ready.as_ref().is_some_and(|r| {
-            r.at >= at && (r.to_worker || self.review.visit().is_none_or(|now| now.head != head))
+            !at.newer(&r.ready())
+                && (r.to_worker || self.review.visit().is_none_or(|now| now.head != head))
         });
         !back && !refused
     }
 
+    /// The same at the head of the open pull request, or of the newest Ready where
+    /// the forge has yet to state its push.
+    pub(in crate::dispatch) fn waits_for_review(&self) -> bool {
+        let now = self.review.visit().map(|v| v.head);
+        let ready = self.review.unstated_ready();
+        self.in_hand(now.as_deref()) || ready.is_some_and(|head| self.in_hand(Some(head)))
+    }
+
     /// Judge what waits for the end of this turn, which gives the head. A later
     /// turn does as well: the end was lost.
-    fn judge_held(&mut self, m: &Message, served: bool, tuning: &Tuning) {
+    fn judge_held(&mut self, m: &Message, at: At, served: bool, tuning: &Tuning) {
         let b = &m.body;
         for i in 0..self.reports.len() {
             let r = &self.reports[i];
@@ -189,19 +244,18 @@ impl Row {
                 continue;
             };
             let same = b["id"] == held.turn.as_str();
+            let later = !same && at.newer(&r.place()) && b["seat"] == json!(r.worker.seat());
             let over = match b["phase"].as_str() {
-                Some("ended" | "failed") => same,
-                Some("started") => {
-                    !same && r.trigger < m.place.seq && b["seat"] == json!(r.worker.seat())
-                }
+                Some("ended" | "failed") => same || later,
+                Some("started") => later,
                 _ => false,
             };
             if !over {
                 continue;
             }
-            let (trigger, worker, to) = (r.trigger, r.worker.clone(), r.to.clone());
+            let (told, worker, to) = ((r.id(), r.place()), r.worker.clone(), r.to.clone());
             let of = (held.binding, Some(held.turn.clone()));
-            let decides = self.stalled(trigger, &worker, of, to, served);
+            let decides = self.stalled(told, &worker, of, to, served);
             let r = &mut self.reports[i];
             r.held = None;
             if let Decides::Owner = decides {
@@ -274,19 +328,27 @@ impl Row {
 
 /// A worker that nothing starts again, and what is said of it.
 pub(super) struct Halted {
-    pub trigger: u64,
+    /// The event's EVT place.
+    pub at: At,
     pub rule: &'static str,
     pub worker: Worker,
     pub head: Option<String>,
     pub what: String,
     pub said: Vec<(String, String)>,
+    pub message: Option<String>,
 }
 
 impl Halted {
-    fn read(m: &Message, worker: Worker, halt: Halt, doc: &Value) -> Self {
+    fn read((m, at): (&Message, At), worker: Worker, halt: Halt, doc: &Value) -> Self {
         let b = &m.body;
         let name = worker.seat().written();
         let turn = b["id"].as_str().unwrap_or_default();
+        let message = match halt {
+            Halt::Blocked => b["text"].as_str().map(str::to_owned),
+            Halt::Refused => None,
+            _ => crate::redact::turn_summary(b),
+        }
+        .filter(|text| !text.trim().is_empty());
         let mut head = b["end_head"].as_str().map(str::to_owned);
         let (rule, what, said) = match halt {
             Halt::Idle { refused, owed } => {
@@ -309,6 +371,36 @@ impl Halted {
                     what += &format!(", and {next}");
                 }
                 ("turn-failed", what, failure(b))
+            }
+            Halt::Unready {
+                head: passed,
+                times,
+                again,
+                next,
+            } => {
+                let outcome = b["outcome"].as_str().unwrap_or_default();
+                let mut what = format!(
+                    "the release tests passed at {passed}, but turn {turn} of {name}, which was \
+                     to send the Ready, failed, outcome {outcome}: no Ready of that head went out"
+                );
+                if times > 1 {
+                    what += &format!(", {times} times since its last Ready");
+                }
+                what += if again {
+                    ". The worker gets its last request again, with this reason"
+                } else {
+                    ", and it is not run again"
+                };
+                if let Some(next) = next {
+                    what += &format!(". Repair the cause first, then {next}");
+                }
+                head = Some(passed);
+                let rule = if again {
+                    "turn-failed-retrying"
+                } else {
+                    "turn-failed"
+                };
+                (rule, what, failure(b))
             }
             Halt::Unprepared { times, next } => {
                 let outcome = b["outcome"].as_str().unwrap_or_default();
@@ -355,11 +447,10 @@ impl Halted {
                     Some(turn) => format!("in turn {turn}"),
                     None => "in a turn that the bridge no longer shows".into(),
                 };
-                let words = b["text"].as_str().unwrap_or_default().to_owned();
                 (
                     "worker-blocked",
                     format!("{name} says {turn} that it is blocked"),
-                    vec![("its words".to_owned(), words)],
+                    Vec::new(),
                 )
             }
             Halt::Refused => {
@@ -373,12 +464,13 @@ impl Halted {
             }
         };
         Self {
-            trigger: m.place.seq,
+            at,
             rule,
             worker,
             head,
             what,
             said,
+            message,
         }
     }
 }
@@ -386,18 +478,26 @@ impl Halted {
 impl Report {
     pub(super) fn new(halted: Halted, decides: Decides, tuning: &Tuning) -> Self {
         let Halted {
-            trigger,
+            at: place,
             rule,
             worker,
             head,
             what,
             said,
+            message,
         } = halted;
+        let trigger = place.seq;
         let Task { repo, issue } = &worker.task;
         // Mask and cut each as a lander's line is.
         let said: Vec<_> = said
             .into_iter()
-            .map(|(k, v)| (k, single_line(&v, tuning.lander_text_bytes)))
+            .map(|(k, v)| {
+                let first = v
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or_default();
+                (k, single_line(first, tuning.lander_text_bytes))
+            })
             .collect();
         let at = head.as_ref().map(|h| format!(" at {h}"));
         let mut title = format!(
@@ -408,11 +508,11 @@ impl Report {
             title += &format!(
                 "\n`hgl-ai coordinator again {} --reason TEXT` gives this worker one more turn, \
                  once at this head.\n",
-                id(&worker.task, trigger)
+                id(&worker.task, place)
             );
         }
         let what = single_line(&what, tuning.escalation_bytes);
-        let item = Item {
+        let mut item = Item {
             seq: trigger,
             head: format!("\nAt EVT {trigger} {what}.\n"),
             parts: said
@@ -421,12 +521,20 @@ impl Report {
                 .collect(),
         };
         let owner = matches!(decides, Decides::Owner);
+        let message_reason = message
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| excerpt(&text, tuning.escalation_bytes));
+        if let Some(message) = &message_reason {
+            item.parts.insert(0, format!("\n{message}"));
+        }
         let mut reason = what;
         for (k, v) in &said {
             reason += &format!("; {k}: {v}");
         }
         let mut report = Self {
             trigger,
+            trigger_in: place.origin,
+            mark: place.mark(),
             rule: rule.into(),
             head,
             to: match decides {
@@ -436,8 +544,17 @@ impl Report {
             },
             owner: false,
             held: None,
+            pin: None,
+            remind_at: None,
+            reminder_seconds: None,
+            binding: None,
+            prior_note: None,
+            ask: None,
+            review_note: None,
+            reason_bytes: Some(tuning.escalation_bytes),
             // Masked above. Its escapes must not be escaped again.
             reason: crate::redact::bound(reason, tuning.escalation_bytes),
+            message_reason,
             text: fit(title, &[item], tuning.sendback_note_bytes.min(ESCALATION)),
             worker,
             decided: false,
@@ -457,7 +574,102 @@ impl Report {
     }
 
     pub(super) fn id(&self) -> String {
-        id(&self.worker.task, self.trigger)
+        id_of(&self.worker.task, self.trigger, self.mark.as_deref())
+    }
+
+    pub(super) fn place(&self) -> At {
+        At::of(self.trigger, self.trigger_in)
+    }
+
+    fn due(&self, now: Time) -> bool {
+        self.remind_at.is_some_and(|at| now >= at)
+    }
+
+    fn follows_up(&self) -> bool {
+        WORKER_RULES.contains(&self.rule.as_str())
+    }
+
+    pub(in crate::dispatch) fn awaiting_reminder(&self) -> bool {
+        self.remind_at.is_some()
+    }
+
+    pub(super) fn at_stop(&mut self, row: &Row, binding: u64) {
+        self.binding = Some(binding);
+        if self.worker.role == "impl" {
+            self.prior_note = row.last_note.clone();
+        }
+    }
+
+    pub(in crate::dispatch) fn resolved_by_ready(&self, at: At) -> bool {
+        self.awaiting_reminder()
+            && matches!(self.worker.role.as_str(), "impl" | "pin")
+            && at.newer(&self.place())
+    }
+
+    /// Find the EVT of its event if an earlier version saved it without.
+    pub(in crate::dispatch) async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        saved: Option<Time>,
+    ) -> Result<()> {
+        if self.trigger_in.is_none() {
+            self.trigger_in = Origin::left(hub, self.trigger, saved).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether what it says is on record.
+    pub(super) async fn told(&self, hub: &dyn Hub) -> Result<bool> {
+        told(hub, &self.worker.task, self.place()).await
+    }
+
+    async fn stop_stands(&self, hub: &dyn Hub, row: &Row) -> Result<bool> {
+        // Ready can be folded before a held or queued stop gets its deadline.
+        // Older versions also kept pin reminders after Ready.
+        if row
+            .review
+            .newest_ready()
+            .is_some_and(|(at, _)| self.resolved_by_ready(at))
+        {
+            return Ok(false);
+        }
+        if let Some(ask) = &self.ask
+            && hub
+                .doc_get(&format!("doc.owner.thread.{ask}"))
+                .await?
+                .is_some_and(|doc| !crate::question::is_open(&doc.value))
+        {
+            return Ok(false);
+        }
+        let Some(doc) = closing::worker_doc(hub, &self.worker).await? else {
+            return Ok(false);
+        };
+        let Some(binding) = row.current_binding(&self.worker, &doc)? else {
+            return Ok(false);
+        };
+        if self.binding.is_some_and(|old| old != binding) {
+            return Ok(false);
+        }
+        if self.worker.role == "impl" {
+            // Both again and step assign record the new note before the
+            // bridge can be expected to start a turn. Older reports lack
+            // the binding and note snapshot.
+            return Ok(if self.binding.is_some() {
+                row.last_note == self.prior_note
+            } else {
+                row.open_note(hub, &doc).await?.is_none()
+            });
+        }
+        if !crate::worker::review(&self.worker.role) {
+            return Ok(true);
+        }
+        let Some(order) = row.requests_of(&self.worker).next() else {
+            return Ok(false);
+        };
+        Ok(
+            self.review_note.as_ref() == Some(&order.note_id())
+                && !row.answered(hub, order).await?,
+        )
     }
 
     fn about(&self) -> About {
@@ -469,7 +681,7 @@ impl Report {
         }
     }
 
-    fn decision(&self) -> Draft {
+    fn decision(&self, reminder: bool) -> Draft {
         if self.rule == COMMIT_REFUSED {
             // The task waits for a change of the files, not for a person's word.
             let body = json!({"trigger":self.trigger,"rule":self.rule,"action":"park",
@@ -481,21 +693,112 @@ impl Report {
                 .about(self.about());
         }
         let to = match &self.to {
-            Some(Seat::Control { name }) => Some(name),
+            Some(Seat::Control { name }) if !reminder => Some(name),
             _ => None,
         };
-        let body = json!({"trigger":self.trigger,"rule":self.rule,"action":"escalate","to":to,
-            "reason":self.reason,"candidates":[],
-            "state":if to.is_some() || self.owner {"applied"} else {"not-acted"}});
+        let id = self.id();
+        let (id, rule, reason) = if reminder {
+            let wait = match self.reminder_seconds {
+                None | Some(86_400) => "a day".to_owned(),
+                Some(1) => "1 second".to_owned(),
+                Some(n) => format!("{n} seconds"),
+            };
+            let mut summary = format!("Still waiting after {wait}. {}", self.reason);
+            if let Some(first) = self.message_reason.as_deref().and_then(|text| {
+                text.lines().find_map(|line| {
+                    line.strip_prefix("> ")
+                        .filter(|text| !text.trim().is_empty())
+                })
+            }) {
+                summary += " — ";
+                summary += first;
+            }
+            (
+                format!("reminder-{id}"),
+                "worker-stop-reminder",
+                crate::redact::bound(
+                    summary,
+                    self.reason_bytes
+                        .unwrap_or_else(|| Tuning::default().escalation_bytes),
+                ),
+            )
+        } else {
+            (id, self.rule.as_str(), self.reason.clone())
+        };
+        let reason = if reminder {
+            reason
+        } else if let Some(message) = self
+            .message_reason
+            .as_deref()
+            .filter(|text| !text.is_empty())
+        {
+            // Keep the reason's existing bound, including its heading.
+            let limit = self
+                .reason_bytes
+                .unwrap_or_else(|| Tuning::default().escalation_bytes);
+            let room = limit.saturating_sub(reason.len() + 2);
+            if room < super::sendback::CUT.len() && message.len() > room {
+                let keep = limit.saturating_sub(super::sendback::CUT.len() + 2);
+                format!(
+                    "{}\n\n{}",
+                    crate::redact::bound(reason, keep),
+                    super::sendback::CUT
+                )
+            } else {
+                format!("{reason}\n\n{}", bound_quote(message, room))
+            }
+        } else {
+            reason
+        };
+        let body = json!({"trigger":self.trigger,"rule":rule,"action":"escalate","to":to,
+            "reason":reason,"candidates":[],
+            "state":if to.is_some() || self.owner || self.follows_up() {"applied"} else {"not-acted"}});
         Draft::new("evt.coordinator.decision", body)
             .v(2)
-            .id(self.id())
+            .id(id)
             .about(self.about())
     }
 }
 
-pub(super) fn id(task: &Task, trigger: u64) -> String {
-    format!("halted-{trigger}-{}", crate::review::scope(task))
+fn excerpt(message: &str, limit: usize) -> String {
+    bound_quote(&quoted(message, usize::MAX), limit)
+}
+
+fn bound_quote(message: &str, limit: usize) -> String {
+    if message.len() <= limit {
+        return message.to_owned();
+    }
+    let cut = super::sendback::CUT;
+    let mut end = limit.saturating_sub(cut.len() + 1);
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    let kept = message[..end].trim_end();
+    let kept = kept.strip_suffix("\n>").unwrap_or(kept);
+    if kept.is_empty() || kept == ">" {
+        cut.to_owned()
+    } else {
+        format!("{kept}\n{cut}")
+    }
+}
+
+fn id_of(task: &Task, trigger: u64, mark: Option<&str>) -> String {
+    let scope = crate::review::scope(task);
+    match mark {
+        Some(mark) => format!("halted-{trigger}-{mark}-{scope}"),
+        None => format!("halted-{trigger}-{scope}"),
+    }
+}
+
+/// The ID of what is told of the event at this place.
+pub(super) fn id(task: &Task, at: At) -> String {
+    id_of(task, at.seq, at.mark().as_deref())
+}
+
+/// Whether it is on record, also under the ID that an earlier version gave it.
+pub(super) async fn told(hub: &dyn Hub, task: &Task, at: At) -> Result<bool> {
+    let before = id_of(task, at.seq, None);
+    Ok(hub.fetch(&id(task, at)).await?.is_some() || hub.fetch(&before).await?.is_some())
 }
 
 impl Handling<'_> {
@@ -507,57 +810,73 @@ impl Handling<'_> {
         row: &mut Row,
         m: &Message,
     ) -> Result<()> {
-        let trigger = m.place.seq;
+        let at = At::read(hub, m).await?;
         let tuning = self.tuning.get();
         let served = !self.landing.followed(&row.task.repo);
         let started = m.body["phase"] == "started";
         if started {
-            row.judge_held(m, served, &tuning);
-            // It goes on, so a note that is still kept back says nothing new.
+            row.judge_held(m, at, served, &tuning);
+            // A round end alone does not resume the stopped work.
+            let resumes = !quota::round_end_alone(&m.body);
             row.reports.retain(|r| {
-                !r.decided || r.trigger > trigger || json!(r.worker.seat()) != m.body["seat"]
+                !r.decided
+                    || r.place().newer(&at)
+                    || json!(r.worker.seat()) != m.body["seat"]
+                    || (r.awaiting_reminder() && !resumes)
             });
-            row.drop_unserved_escalations(hub, trigger, &m.body["seat"])
+            row.drop_unserved_escalations(hub, at, &m.body["seat"])
                 .await?;
         }
-        row.one_more.observe(&row.task, m);
+        row.one_more.observe(&row.task, m, at);
         if !started {
-            row.judge_held(m, served, &tuning);
+            row.judge_held(m, at, served, &tuning);
         }
-        row.ended_clean(m)?;
+        row.ended_clean(m, at)?;
         let Some((worker, mut halt)) = halt(m).filter(|(w, _)| w.task == row.task) else {
             return Ok(());
         };
         let Some(doc) = closing::worker_doc(hub, &worker).await? else {
             return Ok(());
         };
-        let mut seats = Snapshot::default();
-        seats.seat(doc.clone())?;
-        seats.set_aside(&row.task, &row.work.prior, row.reopened());
-        let bound = seats.workers.get(&worker).filter(|h| !h.cleared);
-        let Some(binding) = bound.and_then(|h| Some(h.current.as_ref()?.number)) else {
+        let Some(binding) = row.current_binding(&worker, &doc)? else {
             return Ok(());
         };
         if matches!(halt, Halt::Blocked)
             && worker.role == "impl"
             && m.body["commit_refused"].is_object()
         {
-            match self.refused_commit(hub, row, m, &doc).await? {
+            match self.refused_commit(hub, row, m, &doc, at).await? {
                 Next::Handled => return Ok(()),
                 Next::Park => halt = Halt::Refused,
                 Next::Tell => (),
             }
         }
         if let Halt::Failed { tries } = &mut halt {
-            if Box::pin(self.turn_again(hub, row, m, &worker)).await? {
+            let again = Box::pin(self.turn_again(hub, row, m, &worker, at)).await?;
+            let last = row.failures.get(&worker.role);
+            let unready = match last.and_then(|f| f.unready_at(at)) {
+                Some(times) => {
+                    let head = self.without_ready(hub, row, &m.body, &worker).await?;
+                    head.map(|head| (head, times))
+                }
+                None => None,
+            };
+            if again && unready.is_none() {
                 return Ok(());
             }
-            let last = row.failures.get(&worker.role);
             *tries = last.map_or(0, |f| f.tries);
-            let repeated = last.and_then(|f| failed::repeated(f, &m.body));
+            let repeated = row.repeated(&worker, &m.body);
             let prep_again = failed::prep_failed(&m.body)
                 && last.is_some_and(|f| f.unprepared >= failed::UNPREPARED);
-            if failed::not_run(&m.body)
+            if let Some((head, times)) = unready {
+                let next = row.next_step(hub, &worker, &m.body).await?;
+                halt = Halt::Unready {
+                    head,
+                    times,
+                    again,
+                    next: next.filter(|_| !again),
+                };
+            } else if failed::not_run(&m.body)
                 && (failed::busy(&m.body) || prep_again || repeated.is_none())
             {
                 let times = last.map_or(0, |f| {
@@ -603,9 +922,7 @@ impl Handling<'_> {
                 return Ok(());
             }
         }
-        if row.reports.iter().any(|r| r.trigger == trigger)
-            || hub.fetch(&id(&row.task, trigger)).await?.is_some()
-        {
+        if row.reports.iter().any(|r| r.place().is(&at)) || told(hub, &row.task, at).await? {
             return Ok(());
         }
         let mut held = None;
@@ -619,7 +936,7 @@ impl Handling<'_> {
             let to = control(&rules(hub).await?, "controller");
             // The turn can still move the head.
             let waits = matches!(halt, Halt::Blocked);
-            if waits && row.one_more.waits_for_head(&worker, trigger) {
+            if waits && row.one_more.waits_for_head(&worker, at) {
                 held = turn.clone().map(|turn| Held { turn, binding });
             }
             // A failed checkout belongs to the note it took. A queued replacement
@@ -630,18 +947,69 @@ impl Handling<'_> {
                     .owed_review(hub, &worker, &m.body["notes"])
                     .await?
                     .is_none();
+            // It goes on by itself, so there is no turn for the controller to give.
+            let goes_on = matches!(halt, Halt::Unready { again: true, .. });
             match to {
-                to if replaced_checkout => Decides::Control(to),
+                to if replaced_checkout || goes_on => Decides::Control(to),
                 Some(to) if held.is_some() && served => Decides::Again(to),
                 to if held.is_some() => Decides::Control(to),
-                to => row.stalled(trigger, &worker, (binding, turn), to, served),
+                to => {
+                    let told = (id(&row.task, at), at);
+                    row.stalled(told, &worker, (binding, turn), to, served)
+                }
             }
         };
-        let halted = Halted::read(m, worker, halt, &doc);
-        row.reports.push(Report {
+        let review_note = if crate::worker::review(&worker.role) {
+            let order = if matches!(halt, Halt::Blocked) {
+                row.requests_of(&worker).next()
+            } else {
+                row.owed_review(hub, &worker, &m.body["notes"]).await?
+            };
+            order.map(Order::note_id)
+        } else {
+            None
+        };
+        let pin = if served && matches!(halt, Halt::Blocked) && worker.role == "pin" {
+            turn_at(&doc, m).and_then(|turn| pin::Block::read(m, at, turn, binding))
+        } else {
+            None
+        };
+        if pin.is_some() && row.routing.pin.as_ref().is_some_and(|p| !at.newer(&p.at)) {
+            return Ok(());
+        }
+        let halted = Halted::read((m, at), worker, halt, &doc);
+        let mut report = Report {
             held,
+            pin: pin.map(Box::new),
+            review_note,
+            ask: m.env.about.as_ref().and_then(|a| a.ask.clone()),
             ..Report::new(halted, decides, &tuning)
-        });
+        };
+        report.at_stop(row, binding);
+        row.reports.push(report);
+        Ok(())
+    }
+
+    pub(in crate::dispatch) async fn remind_controller(&self, hub: &dyn Hub) -> Result<()> {
+        let Some((rows, _)) = self.reading.rows(hub).await? else {
+            return Ok(());
+        };
+        let now = hub.clock().now();
+        for row in rows {
+            if row.work.ended || !row.reports.iter().any(|r| r.due(now)) {
+                continue;
+            }
+            let (mut j, rev) = Journal::load(
+                hub,
+                &self.reading,
+                &row.task,
+                None,
+                self.tuning.get().history_reads,
+            )
+            .await?;
+            let mut rev = rev.context("missing task pool")?;
+            self.tell_controller(hub, &mut j, &mut rev).await?;
+        }
         Ok(())
     }
 
@@ -656,21 +1024,54 @@ impl Handling<'_> {
         while at < j.row.reports.len() {
             let report = &j.row.reports[at];
             let over = j.row.work.ended;
+            if !over && let Some(pin) = &report.pin {
+                match pin.proof(hub, &j.row).await? {
+                    pin::Proof::Running => {
+                        at += 1;
+                        continue;
+                    }
+                    proof @ (pin::Proof::Pushed | pin::Proof::Superseded) => {
+                        let report = j.row.reports.remove(at);
+                        if matches!(proof, pin::Proof::Pushed) {
+                            j.row.routing.pin = report.pin;
+                        }
+                        *rev = j.save(hub, Some(*rev)).await?;
+                        continue;
+                    }
+                    pin::Proof::Missing => (),
+                }
+            }
+            let reminder = report.remind_at.is_some();
+            if reminder && !report.due(hub.clock().now()) && !over {
+                at += 1;
+                continue;
+            }
             if (report.held.is_some() || (report.decided && !j.row.unjudged.is_empty())) && !over {
                 at += 1;
                 continue;
             }
+            if reminder {
+                if !over && report.stop_stands(hub, &j.row).await? {
+                    let decision = report.decision(true);
+                    if published(hub, &decision, None).await?.is_none() {
+                        hub.publish(decision).await?;
+                    }
+                }
+                j.row.reports.remove(at);
+                *rev = j.save(hub, Some(*rev)).await?;
+                continue;
+            }
             if !report.decided {
-                let decision = report.decision();
+                let decision = report.decision(false);
                 if !over && published(hub, &decision, None).await?.is_none() {
                     hub.publish(decision).await?;
                 }
             }
-            let body = json!({"text":report.text});
             let to = report.to.as_ref().filter(|_| !over);
             if let Some(to) = to
                 && control(&rules(hub).await?, "controller").as_ref() == Some(to)
             {
+                let body = json!({"text":report.text});
                 match self.notes.escalation(body) {
                     Some(note) => {
                         let id = report.id();
@@ -694,9 +1095,37 @@ impl Handling<'_> {
                     }
                 }
             }
-            j.row.reports.remove(at);
+            if !over && report.follows_up() {
+                let report = &mut j.row.reports[at];
+                report.decided = true;
+                let seconds = self.tuning.get().worker_stop_reminder_seconds;
+                report.reminder_seconds = Some(seconds);
+                report.remind_at =
+                    Some(hub.clock().now() + chrono::Duration::seconds(seconds as i64));
+                at += 1;
+            } else {
+                j.row.reports.remove(at);
+            }
             *rev = j.save(hub, Some(*rev)).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod quote_tests {
+    use super::*;
+
+    #[test]
+    fn cuts_never_leave_a_bare_quote_prefix() {
+        let quote = format!("> First\n> \n> {}\n", "word ".repeat(32));
+        let cut = super::super::sendback::CUT;
+        for end in [1, 2, 8, 9, 10, 11, 12, 13] {
+            let limit = cut.len() + 1 + end;
+            let shown = bound_quote(&quote, limit);
+            assert!(shown.len() <= limit);
+            assert!(shown.ends_with(cut));
+            assert!(shown.lines().all(|line| line.starts_with("> ")), "{shown}");
+        }
     }
 }

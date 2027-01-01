@@ -206,6 +206,7 @@ pub(super) fn asked(binding: &Value, request: &Value) -> bool {
     ["number", "host", "account", "model"]
         .iter()
         .all(|key| binding[*key] == request[*key])
+        && binding.get("effort") == request.get("effort")
         && request
             .get("life")
             .is_none_or(|life| binding["life"] == *life)
@@ -284,8 +285,8 @@ pub(super) fn bind(
         if !over || runs_on == Some(host) {
             return refused(format!("turn {turn_id} is running"));
         }
+        give_back::take(&mut next)?;
         let fields = next.as_object_mut().unwrap();
-        fields.remove("turn");
         if admitted {
             let end = completion::displaced(turn, now)?;
             let Value::Array(turns) = fields.entry("turns").or_insert(json!([])) else {
@@ -313,7 +314,7 @@ pub(super) fn bind(
         }
         binding["left_work"] = json!(owes);
     }
-    for key in ["account", "model", "carried", "wrote", "life"] {
+    for key in ["account", "model", "effort", "carried", "wrote", "life"] {
         if let Some(value) = request.get(key) {
             binding[key] = value.clone();
         }
@@ -357,7 +358,7 @@ pub(super) fn append(value: &mut Value, mut binding: Value) -> Result<()> {
 pub(super) fn fits(rules: &Value, request: &Value, host: &str) -> std::result::Result<(), String> {
     let role = &request["worker"]["role"];
     if role == "pin" {
-        if ["account", "model", "session"]
+        if ["account", "model", "effort", "session"]
             .iter()
             .any(|key| request.get(*key).is_some())
         {
@@ -380,9 +381,16 @@ pub(super) fn fits(rules: &Value, request: &Value, host: &str) -> std::result::R
         .filter(|row| row["role"] == *role)
         .flat_map(|row| list(row, "models"))
         .any(|offer| {
-            offer["model"] == model && list(offer, "accounts").iter().any(|a| a == account)
+            offer["model"] == model
+                && offer.get("effort") == request.get("effort")
+                && list(offer, "accounts").iter().any(|a| a == account)
         });
     if !offered {
+        if let Some(effort) = request["effort"].as_str() {
+            return Err(format!(
+                "the mix gives {role} no {model} at effort {effort} on {account}"
+            ));
+        }
         return Err(format!("the mix gives {role} no {model} on {account}"));
     }
     Ok(())
@@ -420,6 +428,29 @@ mod tests {
             Bind::Refused(why) => why,
             _ => panic!("not refused"),
         }
+    }
+
+    #[test]
+    fn an_offer_matches_its_own_effort_including_omission() {
+        let rules: Value = serde_json::from_str(include_str!(
+            "../../../contracts/rules/doc.rules.v2.examples/ok/mix-effort.json"
+        ))
+        .unwrap();
+        let mut request = json!({"worker":{"role":"review-final"},
+            "account":"codex-b","model":"gpt-6.2-sol","effort":"high"});
+        assert!(fits(&rules, &request, "host-b").is_ok());
+        request["effort"] = json!("xhigh");
+        assert!(fits(&rules, &request, "host-b").is_ok());
+        request["effort"] = json!("medium");
+        assert!(fits(&rules, &request, "host-b").is_err());
+        request.as_object_mut().unwrap().remove("effort");
+        assert!(fits(&rules, &request, "host-b").is_err());
+
+        request["account"] = json!("claude-a");
+        request["model"] = json!("claude-opus-5-5");
+        assert!(fits(&rules, &request, "host-a").is_ok());
+        request["effort"] = json!("high");
+        assert!(fits(&rules, &request, "host-a").is_err());
     }
 
     /// Bound to `one`, proven, with a push owed there.
@@ -465,6 +496,28 @@ mod tests {
         doc["ended"] = json!({"seq":1});
         assert_eq!(releasable(&doc, "one").count(), 2);
         assert!(refusal(&doc, &request(3, "one")).contains("over"));
+    }
+
+    /// hgl-ai#7576: the turn never ran, so the bind over it states no end, and the worker waits
+    /// again for what its note ended.
+    #[test]
+    fn a_bind_over_a_turn_that_is_given_back_gives_it_back() {
+        let mut doc = write(None, &request(1, "one"));
+        doc["turn"] = json!({"id":"t1","notes":["n-1"],"start":{"host":"one"}});
+        let undo = give_back::Undo {
+            asks: vec![json!({"id":"ask-a","kind":"build"})],
+            ..Default::default()
+        };
+        give_back::mark(&mut doc, &undo);
+        let mut over = request(2, "two");
+        over["over"] = json!(true);
+        let Bind::Write(next) = bind(Some(&doc), &over, "r-2", "two", false, now()).unwrap() else {
+            panic!("not written")
+        };
+        assert_eq!(next["asks"], json!(undo.asks));
+        assert!(next.get("turn").is_none());
+        assert_eq!(list(&next, "turns").len(), 0);
+        assert!(next["bindings"][1].get("over").is_none());
     }
 
     #[test]

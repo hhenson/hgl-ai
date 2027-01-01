@@ -8,12 +8,30 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::link::is_link;
+
+/// An embedded key uses Git separators, even when Cargo reads the file on Windows.
+pub fn name(root: &Path, path: &Path) -> io::Result<String> {
+    let relative = path.strip_prefix(root).map_err(io::Error::other)?;
+    let text = relative
+        .to_str()
+        .ok_or_else(|| io::Error::other(format!("{}: not UTF-8", path.display())))?;
+    Ok(text.replace(std::path::MAIN_SEPARATOR, "/"))
+}
+
 fn sorted(dir: &Path) -> io::Result<Vec<fs::DirEntry>> {
-    if !fs::symlink_metadata(dir)?.is_dir() {
+    let meta = fs::symlink_metadata(dir)?;
+    if is_link(&meta) || !meta.is_dir() {
         return Err(not_regular(dir));
     }
     let mut entries = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
+    #[cfg(windows)]
+    for entry in &entries {
+        if is_link(&entry.metadata()?) {
+            return Err(not_regular(&entry.path()));
+        }
+    }
     Ok(entries)
 }
 
@@ -77,7 +95,9 @@ pub fn test_sources(dir: &Path) -> io::Result<Vec<String>> {
         if ty.is_dir() {
             let main = e.path().join("main.rs");
             match fs::symlink_metadata(&main) {
-                Ok(meta) if meta.is_file() => out.push(format!("tests/{name}/main.rs")),
+                Ok(meta) if !is_link(&meta) && meta.is_file() => {
+                    out.push(format!("tests/{name}/main.rs"))
+                }
                 Ok(_) => return Err(not_regular(&main)),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err),
@@ -107,10 +127,7 @@ mod tests {
     }
 
     fn names(root: &Path, files: Vec<PathBuf>) -> Vec<String> {
-        files
-            .iter()
-            .map(|f| f.strip_prefix(root).unwrap().display().to_string())
-            .collect()
+        files.iter().map(|f| name(root, f).unwrap()).collect()
     }
 
     #[test]
@@ -176,7 +193,7 @@ mod tests {
     fn a_directory_with_an_inputs_name_is_an_error_that_names_it() {
         for (dir, recurse) in [("a/b/extra.json", true), ("extra.toml", false)] {
             let tree = tree();
-            let path = tree.path().join(dir);
+            let path = tree.path().join(dir.split('/').collect::<PathBuf>());
             fs::create_dir_all(&path).unwrap();
             fs::write(path.join("README.md"), "").unwrap();
             let err = data_files(tree.path(), &["json", "toml"], recurse).unwrap_err();

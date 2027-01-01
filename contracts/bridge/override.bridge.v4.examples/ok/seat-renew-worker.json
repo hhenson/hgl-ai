@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "v4-renew-worker-1",
+    "kind": "req.bridge.override",
+    "v": 4,
+    "time": "20261226T052900Z",
+    "sender": "operator",
+    "host": "host-a",
+    "until": "20261226T053400Z",
+    "reply": "_INBOX.operator.v4-renew-worker-1"
+  },
+  "body": {
+    "way": "seat-renew",
+    "item": {
+      "id": "worker.impl.demo.12",
+      "at": 7,
+      "host": "host-a"
+    },
+    "reason": "The seat document cannot be read."
+  }
+}

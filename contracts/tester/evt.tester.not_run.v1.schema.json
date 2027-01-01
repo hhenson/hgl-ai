@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.tester.not_run: a run that could not run, or that `end` or a restart ended (tester card). No verdict and no note. The body is v2's `Summary` (`summary.v1`) as the `not-run` event carries it (`NotRunCause`), filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`. `tests.toml` whole, in `kind`, is every line of it but those whose `on` is `nightly` alone. A line whose `on` names `nightly` beside another trigger runs in it and at night, and one with no `on` never at night.",
+  "description": "evt.tester.not_run: a run that could not run, or that `end` or a restart ended (tester card). No verdict, and no note but note.test.v2, to an implementor whose own `iterate` build passed and whose planned test run ended as `not-run` (hgl-ai#7373). The body is v2's `Summary` (`summary.v1`) as the `not-run` event carries it (`NotRunCause`), filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`. `tests.toml` whole, in `kind`, is what `file.tester.tests.v2` says in \"Which steps a run has\".",
   "$ref": "../builder/summary.v1.schema.json",
   "type": "object",
   "properties": {
@@ -72,7 +72,7 @@
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
     },
     "notify_parts": {
-      "description": "The asking worker or topic. Readers refuse both forms together, a target without a seat or a target that differs from the original ask. For a seat, carry the original request envelope id in `env.about.ask` for retry. No note follows.",
+      "description": "The asking worker or topic. Readers refuse both forms together, a target without a seat or a target that differs from the original ask. For a seat, carry the original request envelope id in `env.about.ask` for retry and for note.test.v2.",
       "$ref": "../bridge/seat-parts.v1.schema.json",
       "properties": {"kind": {"enum": ["worker", "topic"]}, "issue": {"maximum": 18446744073709551615}}
     },

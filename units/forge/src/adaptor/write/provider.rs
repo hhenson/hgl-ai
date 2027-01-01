@@ -2,7 +2,7 @@
 //! the two of a dependency, which v2 only reads, and the close with its reason.
 use super::asked::{Asked, Op};
 use super::{Record, Sent, Stop};
-use crate::adaptor::ForgejoForge;
+use crate::adaptor::{ForgejoForge, closes::Bounds};
 use crate::{
     Error, MAX_JSON, MAX_LIST, PAGE_LIMIT, Result,
     fact::timestamp,
@@ -51,6 +51,9 @@ impl Plan {
 pub(super) enum Sending {
     /// The forge took it. Its answer, or null.
     Made(Value),
+    /// The forge took it, and it can still be to come. So it is looked for and never sent
+    /// again: both could be done.
+    Accepted,
     /// A comment that this account may not make.
     Declined,
     /// No answer, or one that can follow a write.
@@ -62,6 +65,8 @@ pub(super) struct Target<'a> {
     pub asked: &'a Asked,
     /// The account of the adaptor's token.
     pub writer: u64,
+    /// Timeline bounds for confirming an earlier close by this key.
+    pub close_bounds: Bounds,
     /// When this attempt began: before it sends anything.
     pub begun: Time,
     /// Clock-skew lookback subtracted from `?since=` timestamps.
@@ -103,7 +108,7 @@ fn is_label(row: &Value, label: &str, added: bool) -> bool {
 
 impl Target<'_> {
     // A little before, whatever the clocks say.
-    fn before(&self, at: Time) -> Time {
+    pub(super) fn before(&self, at: Time) -> Time {
         at - self.skew
     }
 
@@ -649,7 +654,7 @@ impl Target<'_> {
                 };
                 last = last.max(id);
                 let later = sent.is_some_and(|sent| id > sent.after);
-                if later && self.is_change(row) {
+                if later && self.is_change(row) && self.close_bounds.contains(row) {
                     if row["user"]["id"] == writer
                         || legacy_close && sent.is_some_and(|s| s.answered)
                     {
@@ -695,11 +700,21 @@ impl Target<'_> {
     }
 
     /// An error: nothing was written.
-    pub async fn send(&self, plan: &Plan) -> std::result::Result<Sending, Stop> {
+    pub async fn send(
+        &self,
+        plan: &Plan,
+        end: hgl_ai_kit::Time,
+    ) -> std::result::Result<Sending, Stop> {
         let url = self.repo.url(&plan.path);
         let authorization = self.repo.read_authorization();
         let body = plan.body.as_ref();
         let write = Request::write(plan.method, &url, body, Some(&authorization), MAX_JSON);
+        if self.hub.clock().now() >= end {
+            return Err(Stop::Refused(format!(
+                "write not confirmed in time. {}",
+                super::AGAIN
+            )));
+        }
         // Only a 201 has a body that is read. The rest is read back.
         let reply = match self.repo.transport.send_create(write).await {
             Ok(reply) => reply,
@@ -710,6 +725,7 @@ impl Target<'_> {
         };
         let comment = matches!(self.asked.op, Op::Comment { .. });
         match reply.status {
+            202 => Ok(Sending::Accepted),
             200..=299 => Ok(Sending::Made(
                 serde_json::from_str(&reply.body).unwrap_or_default(),
             )),
@@ -722,16 +738,7 @@ impl Target<'_> {
                 "the forge put the write off (HTTP {status})"
             ))),
             // As for a new pull request: these alone are proof that nothing was written.
-            status @ (400..=407
-            | 409..=415
-            | 417
-            | 422..=424
-            | 426
-            | 428
-            | 431
-            | 451
-            | 501
-            | 505) => {
+            status if http::unwritten(status) => {
                 let mut why = format!("the forge refused the write (HTTP {status})");
                 if matches!(self.asked.op, Op::Close { .. }) && plan.method == Method::Patch {
                     let waits = match status {

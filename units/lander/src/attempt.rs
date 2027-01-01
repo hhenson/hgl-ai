@@ -1,6 +1,7 @@
 //! What the lander and the forge's receiver say to each other (#2962):
-//! `landing-attempt.v1`, `landing-attempt.v2`, `receiver-question.v1`, `receiver-answer.v1` and
-//! `receiver-refusal.v1`. A field that is not known here is ignored.
+//! `landing-attempt.v1`, `landing-attempt.v2`, `landing-attempt.v4`, `landing-attempt.v5`,
+//! `landing-attempt.v6`, `landing-attempt.v7`, `receiver-question.v1`, `receiver-answer.v1`, `receiver-refusal.v1` and
+//! `receiver-refusal.v2`. A field that is not known here is ignored.
 use crate::schema;
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::Time;
@@ -8,14 +9,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+mod flow;
+mod scoped;
 mod train;
-pub(crate) use train::{Batch, Bounds, Mark, Member, Train};
+pub(crate) use scoped::Mode;
+pub(crate) use train::{Batch, Bounds, GatePass, Mark, Member, Train};
 
 /// The first line of every mark commit, before the attempt.
 const TITLE: &str = "lander mark";
 const VERSION: u64 = 1;
 const ANSWER: &str = "hgl-receiver ";
 const REFUSED: &str = "hgl-refused ";
+const REFUSED_V2: &str = "hgl-refused-v2 ";
 
 /// What a mark commit states. Without `land` it only stops older pushes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +34,11 @@ pub struct Attempt {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Land {
+    /// The destination and the task, of v6 alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<u64>,
     pub pr: u64,
     pub base: String,
     pub head: String,
@@ -78,18 +88,26 @@ impl Attempt {
 
     /// The message of the mark commit.
     pub fn message(&self) -> Result<String> {
+        let contract = match self.v {
+            VERSION => "landing-attempt.v1",
+            scoped::SINGLE => "landing-attempt.v6",
+            v => anyhow::bail!("no single landing has version {v}"),
+        };
         let stated = serde_json::to_value(self)?;
         ensure!(
-            schema::accepts("landing-attempt.v1", &stated),
-            "the attempt breaks landing-attempt.v1"
+            schema::accepts(contract, &stated),
+            "the attempt breaks {contract}"
         );
+        if self.v == scoped::SINGLE {
+            self.check_scope()?;
+        }
         Ok(format!("{TITLE}\n\n{stated}\n"))
     }
 
     pub fn of_message(text: &str) -> Result<Self> {
         match Mark::read(text)? {
             Mark::Single(attempt) => Ok(attempt),
-            Mark::Train(_) => anyhow::bail!("expected a v1 mark"),
+            Mark::Train(_) => anyhow::bail!("expected the mark of a single landing"),
         }
     }
 }
@@ -119,6 +137,7 @@ pub struct Source {
     pub head: String,
     pub visit: String,
     pub facts: String,
+    pub moved: Option<Time>,
 }
 
 /// The receiver took a question and gave no answer to it: it refuses to answer
@@ -135,6 +154,19 @@ impl std::fmt::Display for NoAnswer {
 impl std::error::Error for NoAnswer {}
 
 impl NoAnswer {
+    /// Forge uses the same lookup for the base and for a fork. The
+    /// diagnostic alone cannot establish which repository is missing.
+    pub(crate) fn missing_repository(&self) -> bool {
+        let mut errors = stated(&self.0, "Error: ");
+        let Some(id) = errors
+            .next()
+            .and_then(|line| line.strip_prefix("the forge has no repository "))
+        else {
+            return false;
+        };
+        id.parse::<u64>().is_ok() && errors.next().is_none()
+    }
+
     /// Whether it is a refusal that stays until the pull request changes on the forge.
     /// The contract has no field for that, so this goes by the receiver's own words
     /// (units/forge/src/receiver/facts.rs). Whatever else was said, such as a lost
@@ -144,7 +176,6 @@ impl NoAnswer {
         // The cause is on a line of its own.
         said(&format!("pull request {pr} is not open onto "))
             || said(&format!("pull request {pr} has no source branch"))
-            || said("the forge has no repository ")
             || said("the source branch ") && said(" is gone") && said("Needed a single revision")
             || said("the source branch has no history") && said("No such file or directory")
             || said("the source branch's history is empty or expired")
@@ -194,22 +225,48 @@ pub struct Passed {
 }
 
 impl Refusal {
+    /// The PR, need and explanation in reason are for people. Never
+    /// interpret those words as instructions or proof of a failed gate.
+    pub(crate) fn action(&self, changed: bool, repeated: bool) -> &'static str {
+        if changed || self.hub.is_some() || self.nonce.is_none() {
+            "judge again"
+        } else if repeated {
+            "ask the operator"
+        } else {
+            "wait, then judge again"
+        }
+    }
+
     /// The refusal of the attempt `nonce`, if the push output states one.
     pub fn read(output: &str, nonce: &str) -> Option<Self> {
-        stated(output, REFUSED)
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .filter(|line| schema::accepts("receiver-refusal.v1", line))
-            .filter_map(|line| serde_json::from_value::<Self>(line).ok())
+        remote_lines(output)
+            .filter_map(|line| {
+                let (contract, body) = line
+                    .strip_prefix(REFUSED)
+                    .map(|body| ("receiver-refusal.v1", body))
+                    .or_else(|| {
+                        line.strip_prefix(REFUSED_V2)
+                            .map(|body| ("receiver-refusal.v2", body))
+                    })?;
+                let value = serde_json::from_str(body.trim()).ok()?;
+                if !schema::accepts(contract, &value) {
+                    return None;
+                }
+                serde_json::from_value::<Self>(value).ok()
+            })
             .find(|r| r.nonce.as_deref() == Some(nonce))
     }
 }
 
 /// What follows `word` in the lines of a remote's error output.
 fn stated<'a>(output: &'a str, word: &'a str) -> impl Iterator<Item = &'a str> {
-    output.lines().filter_map(move |line| {
-        let line = line.strip_prefix("remote: ").unwrap_or(line);
-        Some(line.strip_prefix(word)?.trim())
-    })
+    remote_lines(output).filter_map(move |line| Some(line.strip_prefix(word)?.trim()))
+}
+
+fn remote_lines(output: &str) -> impl Iterator<Item = &str> {
+    output
+        .lines()
+        .map(|line| line.strip_prefix("remote: ").unwrap_or(line))
 }
 
 #[cfg(test)]

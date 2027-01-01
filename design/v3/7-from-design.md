@@ -35,8 +35,8 @@ feature is cited as its page and number, such as "bridge 5".
   unit **owner** carries out what the owner allows. It is the tenth matter
   [below](#the-chat).
 - **Added:** what `design/` does not have. A unit is also the unit of build, test and
-  deploy. A boundary is a schema with examples. One change touches one unit. The whole is
-  proven at a rehearsal.
+  deploy. A boundary is a schema with examples. One change touches one unit. A roll
+  has release tests and an automatic way back.
 - **Corrected on this pass:** the first draft of v3 was drawn from the code, and in
   thirteen places it had left `design/` without a reason. v3 now follows `design/` there.
   They are listed [below](#what-this-pass-changed-in-v3).
@@ -95,16 +95,18 @@ The twelve rules of v3 trace as follows.
 | V8 a unit deploys alone. | O2. |
 | V9 fleet rules are data. | O4: the owner decides at little effort. O6: nothing fixed in the code. |
 | V10 every unit is operated the same way. | O5 and O8. |
-| V11 the whole is proven at the rehearsal. | O3, with the tension below. |
+| V11 a roll has release tests and an automatic way back. | O2 and O3, with the tension below. |
 | V12 a unit that can stall work offers a way out. | O2: work does not stop. O4: the owner decides at little effort. O5: each use is on the record. |
 
 Six tensions with the objectives. Each is a decision of the owner or a stated cost, not a
 silent change.
 
 1. **O3 and V11.** O3 is met when "every `main` builds and passes its tests on each
-   platform it supports". In v3 every unit does, for each change. The units together are
-   proven before a deploy and every night, not for each change. The owner decided this on
-   2026-12-18 ([README](README.md#decided-by-the-owner), 4).
+   platform it supports". In v3 every unit does, for each change. No test of the
+   units together comes before a roll.
+   The way back acts only when a new version fails its health check.
+   Two units that misunderstand each other while both look healthy show it in live work, and a person rolls back with one command.
+   The owner decided this on 2026-12-20 ([README](README.md#decided-by-the-owner), 4).
 2. **O3, O6 and the platforms of a unit.** A unit that runs only on the hub host is gated
    on that host's platform. That leaves a platform out, so by requirement 7 it is the
    owner's recorded choice. The record is in the unit's recipe, with who decided, when and
@@ -138,7 +140,7 @@ silent change.
 | Only the owner channel carries the owner's words. | Kept: **owner** states them, from a face or from the operator marked as relayed. No way out writes them. |
 | Only a builder states a build result. Only a reviewer of another family states a review result. | Kept for a build. Testing has left the builder (the owner, 2026-12-18), so a test result is stated only by the **tester**, in the same way. Builder 7 is drawn again in that part. No way out states a result or turns one: it sets the need for it aside. |
 | `main` moves only through the landing gate, or by the owner's own hand. | Kept, with one more way through the lander, which the owner asked for on 2026-12-18. The operator's override lands one named head past the gate's evidence, and is recorded as that. `main` is still moved only by the lander or by the owner's own hand. The forge gives the right to push `main` to the lander's identity and to the owner. |
-| Every receipt and every verdict is about one exact commit. | Kept for a receipt and for a unit's verdict. A rehearsal's verdict is about one release set, and a set can span commits. It names each unit at its one exact commit, by the build that was run, and the recipe by the build of deploy that it came from. |
+| Every receipt and every verdict is about one exact commit. | Kept. |
 | Nothing that decides a matter lives only on the hub. | Kept, with one gap that is stated. The current rules document is on the hub and every revision is recorded on the forge, but a change takes effect at once and is recorded just after. See owner channel 6 below. A record that the forge adaptor set aside by a way out (`skip`) is in the same gap: it is on the hub, whole, and shows as not recorded until it is given again. |
 | A part that publishes an event knows nothing of who listens. | Kept. |
 
@@ -248,10 +250,10 @@ published has a number: the next one after the last tag, or the one in the repos
 version file, whose change lands first, as any other. The owner decided on 2026-12-24 that
 a release with every proof there needs no yes (hgl-ai#4341).
 
-**What a gate runs (builder 2 and 9; requirement 3).** `design/`: one recipe for each
-repository; the changed paths choose the steps.
-v3: one short recipe for each unit of hgl-ai; the changed unit chooses; a unit's
-integration tier runs when that unit changes.
+**What a gate runs (builder 2 and 9; requirement 3).** `design/` gives each repository
+one recipe. Changed paths choose the gate steps. In v3 each changed unit of hgl-ai has
+its own short recipe. In both designs hgl-ai runs integration tests outside the gate,
+nightly, for releases and on request. Other repositories keep their path rules.
 Why: the path lists select most steps for most changes and still miss tests (page 1;
 hgl-ai#2356). Given up: choosing steps inside a unit. A repository that is one unit keeps
 its one recipe and its path lists. Requirement 2 holds: an integration step covers one
@@ -273,8 +275,9 @@ A probe is compiled by the builder and run by the tester.
 Why, in the owner's words: "Testing and building, whilst related are not the same thing.
 We should split the responsibility." And of the tree: "this should cache its builds so as
 we iterate builds can use natural compiler caching of the build."
-What holds in each: no role builds or tests code itself, and all building goes through a
-builder (builder 1, roles 9). Ready follows a pass at that commit (roles 5). A gate's
+In v3 an implementor may also build and test its own change with Cargo in its turn
+(hgl-ai#6517). Only the builder and tester supply proof for Ready and landing.
+In both designs Ready follows a pass at that commit (roles 5). A gate's
 evidence is about one commit merged onto one `main`, and the same work is never done
 twice (builder 6). No agent can state a result (builder 7). A reviewer does not build,
 and its challenge code runs on top of the exact commit, for it alone, with no verdict
@@ -465,7 +468,7 @@ The plan to bring the code to `design/` is hgl-ai#999. 53 of its slices were ope
 | --- | --- | --- |
 | Only the forge adaptor writes to the forge (forge 9). | The adaptor is a command with no service. Policy code holds the forge interface: 61 read and 19 write methods, 158 uses in `gh` (page 1). | Kept. |
 | The role commits, pushes and publishes Ready (roles 5). | The agent does these itself, by commands (hgl-ai#497, open). | Kept, but for who states the pass, which is drawn again. |
-| No role builds or tests code itself (builder 1, roles 9). | An agent formats, lints and tests in its own turn, under a cap (`skill/SKILL.md`). | Drawn again in part: no role does either, the **builder** builds and the **tester** tests. |
+| No role builds or tests code itself (builder 1, roles 9). | An agent formats, lints and tests in its own turn, under a cap (`skill/SKILL.md`). | Only an implementor may build and test its change in its turn. The **builder** and **tester** still supply the proof. |
 | One shared picture, built by the state projector (hub 3 and 8). | The projector's name is reserved and no service builds the picture. Three crates write the shared state (page 1). | Kept. |
 | The routine flow runs by rule, with no model turn (coordinator 3). | The coordinator service runs. The controller seat, a model, still sends each review request and send-back and asks for each landing (the decision log of that day). | Kept. |
 | The watcher publishes stalls (coordinator 15). | Stalls are not events yet (hgl-ai#1019, open). | Kept. |
@@ -492,12 +495,12 @@ v3 keeps the words of `design/README.md`. These change or are new.
 | Lander | Runs the train and publishes the gate status. The forge merges. | Moves `main`: checks the evidence and merges. |
 | Train | The ordered line of approved changes, each built on those ahead. | Not used. A queue, one landing at a time. |
 | Gate | The forge's checks, and one status from the lander for the rest. | The lander's check of the evidence. |
-| Verdict | Pass, fail or not run for a build and its tests, for one commit on one `main` under one recipe. The builder states it. | The **tester**'s statement about the release tests of one build, or about the rehearsal of one release set. That it built is the **builder**'s result. A gate's pass is both. Not run is an event of its own, the builder's or the tester's. |
+| Verdict | Pass, fail or not run for a build and its tests, for one commit on one `main` under one recipe. The builder states it. | The **tester**'s statement about the release tests of one build. That it built is the **builder**'s result. A gate's pass is both. Not run is an event of its own, the builder's or the tester's. |
 | Recipe | The steps that build and test a repository. | Two for a unit: the build recipe and the release test recipe. |
 | Probe | A role's own test code on top of a commit, run by a builder. | A custom test: the builder compiles it and the tester runs it. The probe branch keeps its name. |
 | Override | Under Never, in the normal flow. | A way out: the operator's typed step for one named item, on the record. The landing override is the first. |
 | Responder | A part that does one job when an event arrives. | Any unit that reads an event. |
-| Contract, document, kit, face, rehearsal, release set, task's tree, test writer, way out, binding, a task's place, round end, level of state, handover, handoff record, context layer, topic | Not used. | [Page 3](3-contracts.md) and [page 5](5-build-and-change.md). |
+| Contract, document, kit, face, release set, task's tree, test writer, way out, binding, a task's place, round end, level of state, handover, handoff record, context layer, topic | Not used. | [Page 3](3-contracts.md) and [page 5](5-build-and-change.md). |
 
 ## Method and limits
 

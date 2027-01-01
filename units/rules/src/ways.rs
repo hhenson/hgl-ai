@@ -21,8 +21,9 @@ static EVENTS: LazyLock<BTreeMap<String, BTreeSet<String>>> = LazyLock::new(|| {
     serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/events.json"))).unwrap()
 });
 
-/// A line's id as `cmd.roles.turn.v2` takes it: `^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$`.
-fn is_id(s: &str) -> bool {
+/// A line's id as `cmd.roles.turn.v2` takes it, and the name of a row of the deputy's
+/// menu: `^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$`.
+pub(crate) fn is_id(s: &str) -> bool {
     s.len() <= 100
         && !s.is_empty()
         && !s.starts_with(['.', '='])
@@ -39,15 +40,16 @@ fn one_line(s: &str) -> bool {
 /// stays until it is corrected or removed, and blocks no other change. This goes before
 /// the check of the shape, which gives no reason.
 pub fn check(doc: &Value, old: &Value) -> Result<()> {
-    ways(&doc["ways"], &old["ways"])?;
+    let max_ways = crate::operating::count(doc, "max_ways", MAX_WAYS);
+    ways(&doc["ways"], &old["ways"], max_ways)?;
     wakes(&doc["wakes"], &old["wakes"])
 }
 
-fn ways(new: &Value, old: &Value) -> Result<()> {
+fn ways(new: &Value, old: &Value, max_ways: usize) -> Result<()> {
     let count = map(new).count();
     ensure!(
-        count <= MAX_WAYS.max(map(old).count()),
-        "at most {MAX_WAYS} ways of working, not {count}: take one back first"
+        count <= max_ways.max(map(old).count()),
+        "at most {max_ways} ways of working, not {count}: take one back first"
     );
     let roles = &schema::sections()["ways"]["additionalProperties"]["properties"]["roles"];
     for (id, way) in map(new).filter(|(id, way)| old.get(id.as_str()) != Some(*way)) {

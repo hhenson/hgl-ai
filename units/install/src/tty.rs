@@ -81,6 +81,16 @@ pub fn read_secret(prompt: &str, adaptor: libc::c_int) -> io::Result<Option<Stri
     Ok(Some(line.trim_end_matches(['\n', '\r']).to_string()))
 }
 
+/// The adaptor answered or ended before it had the code.
+pub fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, "adaptor cancelled login")
+}
+
+/// Whether `e` is [`cancelled`]: no read of a terminal or a pipe ends in its kind.
+pub fn is_cancelled(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::ConnectionAborted
+}
+
 // Wait for input and the adaptor together. An early reply or EOF cancels
 // even a partial paste. Do not leave a reader behind consuming later input.
 pub fn paste(input: libc::c_int, adaptor: libc::c_int) -> io::Result<String> {
@@ -101,7 +111,7 @@ pub fn paste(input: libc::c_int, adaptor: libc::c_int) -> io::Result<String> {
             return Err(e);
         }
         if fds[1].revents != 0 {
-            return Err(io::Error::other("adaptor cancelled login"));
+            return Err(cancelled());
         }
         let mut byte = 0u8;
         // SAFETY: input is borrowed from the caller and byte has one writable byte.

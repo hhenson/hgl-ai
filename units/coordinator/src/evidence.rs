@@ -2,7 +2,7 @@
 //! archive and staging document owns its parts. Only its current manifest
 //! can lend a part to the next revision.
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Hub, HubError, Revision, hub::nats::MAX_DOC_BYTES};
+use hgl_ai_kit::{Hub, HubError, Revision, Time, hub::nats::MAX_DOC_BYTES};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -29,11 +29,19 @@ impl Manifest {
         self.parts.iter().chain(&self.comparisons)
     }
 
-    async fn read<T: DeserializeOwned>(self, hub: &dyn Hub) -> Result<T> {
-        let mut record = match self.inline {
-            Some(record) => record,
-            None => read_parts(hub, &self.parts).await?,
-        };
+    async fn metadata(&mut self, hub: &dyn Hub) -> Result<Value> {
+        match self.inline.take() {
+            Some(record) => Ok(record),
+            None => read_parts(hub, &self.parts).await,
+        }
+    }
+
+    async fn read<T: DeserializeOwned>(mut self, hub: &dyn Hub) -> Result<T> {
+        let record = self.metadata(hub).await?;
+        self.complete(hub, record).await
+    }
+
+    async fn complete<T: DeserializeOwned>(self, hub: &dyn Hub, mut record: Value) -> Result<T> {
         if !self.comparisons.is_empty() {
             *comparisons(&mut record).context("missing comparison slot")? =
                 read_parts(hub, &self.comparisons).await?;
@@ -44,6 +52,28 @@ impl Manifest {
 
 fn prefix(key: &str) -> String {
     format!("doc.coordinator.evidence.{:x}.", Sha256::digest(key))
+}
+
+/// Says that parts of this record can be there. It is written before the first of
+/// them, since most records never have one, and to list them costs the hub far more
+/// than to read this (hgl-ai#7592).
+fn mark(key: &str) -> String {
+    format!("doc.coordinator.staged.{:x}", Sha256::digest(key))
+}
+
+async fn set_mark(hub: &dyn Hub, key: &str, base: u64) -> Result<()> {
+    let name = mark(key);
+    let value = json!({"base": base});
+    let written = match hub.doc_get(&name).await? {
+        Some(doc) if doc.value == value => return Ok(()),
+        Some(doc) => hub.doc_update(&name, value, doc.revision).await,
+        None => hub.doc_create(&name, value).await,
+    };
+    match written {
+        // Another writer of the same record has just set it.
+        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 // Stage holds a pull directly. Pool and archive hold it in the task row.
@@ -108,6 +138,31 @@ async fn read_parts(hub: &dyn Hub, names: &[String]) -> Result<Value> {
     Ok(serde_json::from_str(&text)?)
 }
 
+/// The owning record without its separately stored file comparison.
+/// Backfilling ownership must not require another task's comparison.
+pub(crate) async fn metadata(hub: &dyn Hub, value: Value) -> Result<Value> {
+    Manifest::load(value)?.metadata(hub).await
+}
+
+/// A lost stage CAS can leave a candidate for a different task. Check
+/// ownership before collecting parts or loading the comparison.
+pub(crate) async fn recover_if<T: DeserializeOwned>(
+    hub: &dyn Hub,
+    key: &str,
+    belongs: impl FnOnce(&Value) -> bool,
+) -> Result<Option<T>> {
+    let Some(doc) = hub.doc_get(key).await? else {
+        return Ok(None);
+    };
+    let mut live = Manifest::load(doc.value)?;
+    let record = live.metadata(hub).await?;
+    if !belongs(&record) {
+        return Ok(None);
+    }
+    collect(hub, key, doc.revision, &live).await?;
+    live.complete(hub, record).await.map(Some)
+}
+
 pub(crate) async fn decode<T: DeserializeOwned>(hub: &dyn Hub, value: Value) -> Result<T> {
     Manifest::load(value)?.read(hub).await
 }
@@ -119,25 +174,43 @@ pub(crate) async fn recover<T: DeserializeOwned>(
     hub: &dyn Hub,
     key: &str,
 ) -> Result<Option<(T, Revision)>> {
+    let found = recover_dated(hub, key).await?;
+    Ok(found.map(|(record, revision, _)| (record, revision)))
+}
+
+/// The same, with the time when the record was saved.
+pub(crate) async fn recover_dated<T: DeserializeOwned>(
+    hub: &dyn Hub,
+    key: &str,
+) -> Result<Option<(T, Revision, Time)>> {
     let Some(doc) = hub.doc_get(key).await? else {
         return Ok(None);
     };
     let live = Manifest::load(doc.value)?;
-    collect(hub, &prefix(key), doc.revision, &live).await?;
-    Ok(Some((live.read(hub).await?, doc.revision)))
+    collect(hub, key, doc.revision, &live).await?;
+    Ok(Some((live.read(hub).await?, doc.revision, doc.created)))
 }
 
 // The CAS winner at R can collect unused parts staged against revisions
 // below R, including abandoned writes. Later writers either inherit a live
 // reference or use a fresh key based on R or higher. Never resurrect an
 // unreferenced key, even for identical content.
-async fn collect(hub: &dyn Hub, prefix: &str, revision: Revision, live: &Manifest) -> Result<()> {
-    for name in hub.doc_keys(prefix).await? {
+async fn collect(hub: &dyn Hub, key: &str, revision: Revision, live: &Manifest) -> Result<()> {
+    let name = mark(key);
+    let marked = hub.doc_get(&name).await?;
+    let bare = live.names().next().is_none();
+    if bare && marked.is_none() {
+        return Ok(());
+    }
+    let prefix = prefix(key);
+    let mut newer = false;
+    for name in hub.doc_keys(&prefix).await? {
         let base = name
-            .strip_prefix(prefix)
+            .strip_prefix(&prefix)
             .and_then(|s| s.split_once('.'))
             .and_then(|(n, _)| n.parse::<u64>().ok())
             .context("invalid evidence generation")?;
+        newer |= base >= revision.0;
         if base >= revision.0 || live.names().any(|s| s == &name) {
             continue;
         }
@@ -146,6 +219,15 @@ async fn collect(hub: &dyn Hub, prefix: &str, revision: Revision, live: &Manifes
                 Ok(()) | Err(HubError::Conflict { .. }) => (),
                 Err(e) => return Err(e.into()),
             }
+        }
+    }
+    // A writer on this revision or a later one has set it again for its own parts.
+    if let Some(doc) = marked.filter(|_| bare && !newer)
+        && doc.value["base"].as_u64().is_some_and(|b| b < revision.0)
+    {
+        match hub.doc_delete(&name, doc.revision).await {
+            Ok(()) | Err(HubError::Conflict { .. }) => (),
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(())
@@ -157,7 +239,6 @@ pub(crate) async fn save(
     expected: Option<Revision>,
     mut value: Value,
 ) -> Result<Revision> {
-    let prefix = prefix(key);
     let mut live = Manifest::default();
     if serde_json::to_vec(&value)?.len() > MAX_DOC_BYTES / 2 {
         let mut previous = Manifest::default();
@@ -168,7 +249,9 @@ pub(crate) async fn save(
                 previous = serde_json::from_value(doc.value)?;
             }
         }
-        let generation = format!("{prefix}{}", expected.map_or(0, |r| r.0));
+        let base = expected.map_or(0, |r| r.0);
+        set_mark(hub, key, base).await?;
+        let generation = format!("{}{base}", prefix(key));
         if let Some(files) = comparisons(&mut value) {
             let text = serde_json::to_string(files)?;
             if text.len() > MAX_DOC_BYTES / 4 {
@@ -192,6 +275,76 @@ pub(crate) async fn save(
         None => hub.doc_create(key, value).await?,
         Some(r) => hub.doc_update(key, value, r).await?,
     };
-    collect(hub, &prefix, revision, &live).await?;
+    collect(hub, key, revision, &live).await?;
     Ok(revision)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn only_the_matching_task_resumes_collection_on_a_frozen_stage() {
+    let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let hub = memory.connect("coordinator");
+    let key = "doc.coordinator.pull.demo.40";
+    let large = json!({"pull":{"number":40,"files":["x".repeat(MAX_DOC_BYTES / 2)]}});
+    let first = save(&hub, key, None, large).await.unwrap();
+    let parts = prefix(key);
+    let old = hub.doc_keys(&parts).await.unwrap();
+    memory.cut(&old[0], 0);
+    let bound = json!({"issue":12,"pull":{"number":40,"files":[]}});
+    assert!(save(&hub, key, Some(first), bound.clone()).await.is_err());
+
+    // A stale candidate must leave the owner's interrupted cleanup alone.
+    let other = recover_if::<Value>(&hub, key, |s| s["issue"] == 13)
+        .await
+        .unwrap();
+    assert!(other.is_none());
+    assert!(hub.doc_get(&old[0]).await.unwrap().is_some());
+    assert!(hub.doc_get(&mark(key)).await.unwrap().is_some());
+
+    let found = recover_if::<Value>(&hub, key, |s| s["issue"] == 12)
+        .await
+        .unwrap();
+    assert_eq!(found, Some(bound));
+    assert!(hub.doc_keys(&parts).await.unwrap().is_empty());
+    assert!(hub.doc_get(&mark(key)).await.unwrap().is_none());
+}
+
+/// Most records never have a part, and each is read and saved many times for one event.
+/// So neither may ask the hub for a list, which costs it far more than a read.
+#[cfg(test)]
+#[tokio::test]
+async fn only_a_record_that_had_parts_is_searched_for_them() {
+    use hgl_ai_kit::hub::memory::MemoryHub;
+    let (memory, _) = MemoryHub::scripted();
+    let hub = memory.connect("coordinator");
+    let key = "doc.coordinator.pool";
+    let parts = || hub.doc_keys("doc.coordinator.evidence.");
+    let marked = || hub.doc_keys("doc.coordinator.staged.");
+    let small = json!({"pull": {"files": ["a"]}});
+    let large = json!({"pull": {"files": ["x".repeat(600_000)]}});
+
+    let first = save(&hub, key, None, small.clone()).await.unwrap();
+    assert!(marked().await.unwrap().is_empty());
+
+    // Its parts are written, and the record itself is not.
+    memory.cut(key, 0);
+    assert!(save(&hub, key, Some(first), large.clone()).await.is_err());
+    assert!(!parts().await.unwrap().is_empty());
+    assert_eq!(marked().await.unwrap().len(), 1);
+
+    // They belong to a write on this revision, which can still come.
+    let (read, at) = recover::<Value>(&hub, key).await.unwrap().unwrap();
+    assert_eq!((read, at), (small.clone(), first));
+    assert!(!parts().await.unwrap().is_empty());
+
+    let second = save(&hub, key, Some(first), large.clone()).await.unwrap();
+    let (read, _) = recover::<Value>(&hub, key).await.unwrap().unwrap();
+    assert_eq!(read, large);
+    assert_eq!(marked().await.unwrap().len(), 1);
+
+    save(&hub, key, Some(second), small.clone()).await.unwrap();
+    assert!(parts().await.unwrap().is_empty());
+    assert!(marked().await.unwrap().is_empty());
+    let (read, _) = recover::<Value>(&hub, key).await.unwrap().unwrap();
+    assert_eq!(read, small);
 }

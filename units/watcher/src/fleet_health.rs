@@ -893,53 +893,40 @@ pub fn check_bridges(
                 }
             }
         }
-        if let Some(drain_limit) = limits.drain_limit {
-            for (record, last_heartbeat) in host_records {
-                if let Some(bridge) = &record.bridge
-                    && let Some(since) = bridge.draining_since.as_deref().and_then(parse_stamp)
-                    && since <= *last_heartbeat
-                    && now - since > drain_limit
-                {
-                    findings.push(Finding::StuckBridge {
-                        host: host.clone(),
-                        instance: bridge.id.clone(),
-                        upgrading: bridge.upgrading,
-                        since,
-                        last_heartbeat: *last_heartbeat,
-                        unserved_seats: unserved(),
-                    });
-                }
-            }
-        }
     }
-    // In v3, a draining bridge in `doc.state.host` is still reported even without bridge_hosts.
-    if let Some(drain_limit) = limits.drain_limit {
-        for (host, host_records) in &by_host {
-            if policy.bridge_hosts.contains_key(*host) {
+    let Some(drain_limit) = limits.drain_limit else {
+        return;
+    };
+    // In v3, a draining bridge in `doc.state.host` is reported even without bridge_hosts:
+    // its own seats are then the ones expected.
+    for (host, host_records) in &by_host {
+        let expected = policy.bridge_hosts.get(*host);
+        for (record, last_heartbeat) in host_records {
+            let Some(bridge) = &record.bridge else {
+                continue;
+            };
+            let Some(since) = bridge.draining_since.as_deref().and_then(parse_stamp) else {
+                continue;
+            };
+            if since > *last_heartbeat || now - since <= drain_limit {
                 continue;
             }
-            for (record, last_heartbeat) in host_records {
-                if let Some(bridge) = &record.bridge
-                    && let Some(since) = bridge.draining_since.as_deref().and_then(parse_stamp)
-                    && since <= *last_heartbeat
-                    && now - since > drain_limit
-                {
-                    let unserved = record
-                        .seats
-                        .iter()
-                        .filter(|s| !serving.contains(s.seat.as_str()))
-                        .map(|s| s.seat.clone())
-                        .collect();
-                    findings.push(Finding::StuckBridge {
-                        host: (*host).to_owned(),
-                        instance: bridge.id.clone(),
-                        upgrading: bridge.upgrading,
-                        since,
-                        last_heartbeat: *last_heartbeat,
-                        unserved_seats: unserved,
-                    });
-                }
-            }
+            let seats: Vec<&String> = match expected {
+                Some(seats) => seats.iter().collect(),
+                None => record.seats.iter().map(|s| &s.seat).collect(),
+            };
+            findings.push(Finding::StuckBridge {
+                host: (*host).to_owned(),
+                instance: bridge.id.clone(),
+                upgrading: bridge.upgrading,
+                since,
+                last_heartbeat: *last_heartbeat,
+                unserved_seats: seats
+                    .into_iter()
+                    .filter(|s| !serving.contains(s.as_str()))
+                    .cloned()
+                    .collect(),
+            });
         }
     }
 }

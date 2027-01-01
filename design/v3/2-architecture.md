@@ -36,7 +36,7 @@ Every other page follows from these. Each is short enough to check by looking.
 | **V8. A unit deploys alone.** | Its version is rolled out and only it restarts. |
 | **V9. Fleet rules are data.** | What the owner adjusts lives in one rules document on the hub and changes by one command. No unit keeps a fleet rule in its code or in a host file. |
 | **V10. Every unit is operated the same way.** | One way to start, stop, see the health and the version of any unit. The owner and the operator use one command, `hgl-ai`, and one status table. |
-| **V11. The whole is proven at the rehearsal.** | The units run together, at the versions about to be deployed, before a deploy and every night. Not on every change. |
+| **V11. A roll has release tests and an automatic way back.** | A version is rolled once it has passed its release tests. No test of the units together comes before it. A version that fails its health check is replaced by the one before, with no person in it. The way back does not catch two units that misunderstand each other while both look healthy. That shows in live work, and a person rolls back with one command. |
 | **V12. A unit that can stall work offers a way out.** | A unit that owns a record or a control which can hold work back offers one step past it: for one named item, by the operator under the owner's direction, on the record. All of them have one shape. |
 
 ## The system
@@ -638,8 +638,9 @@ This is v3 only. v2 keeps its seats until the switch
 
 Building, testing and debugging are skills as well: text that **roles** gives a seat, so
 that its model knows how to ask for a build, how to write and run a custom test, and how
-to debug. No role compiles or tests in its own turn. A build goes through the **builder**
-and a test through the **tester**. A debugger and a test writer are workers in the
+to debug. Only the implementor may use Cargo in its turn to build and test what it
+changed ([workflow 2](4-workflows.md#2-a-turn)). The **builder** and **tester** still
+supply the proof for Ready and landing. A debugger and a test writer work in the
 task's debug tree and its test tree. v3 only names the three skills, which the owner accepted on
 2026-12-18: their text is written as part of the implementation design.
 
@@ -669,7 +670,7 @@ the shapes that the way out has for every unit.
 | tester needs the builder's artifacts. | A test runs what was built. It does not need the source. |
 | bridge runs roles, roles runs a seat adaptor, the adaptor runs a vendor CLI. | A turn is three jobs: deliver, do the role's work, run the model. Each is a command contract, so each can change alone. The account and the model come with each run, so an adaptor keeps nothing of a seat. |
 | roles reads the context layers from git: the wrapper, the task's repository and the place of the role's layer. | A session starts from text that is the same for every account, model and runtime. |
-| deploy needs the builder's artifact and the tester's verdicts on it and on the rehearsal. | Only a version that built, passed its release tests and was rehearsed is installed. Deploy's way out is the stated exception. |
+| deploy needs the builder's artifact and the tester's verdict on it. | Only a version that built and passed its release tests is installed. Deploy's way out is the stated exception. |
 
 A unit that is down holds back only what reads its contracts. The hub keeps its messages
 until it is back.
@@ -706,7 +707,7 @@ This table is against the code, not against `design/`. The code has not converge
 | 61 forge methods are visible to policy code. | Only the forge adaptor sees the forge API. The rest read events and documents. |
 | Every command lives in one crate that links 23 others. | Each unit owns its command group. |
 | One recipe of 74 steps. | One short recipe for each unit, in two parts: how it is built, and its release tests. |
-| An agent may compile and test in its own turn, under a cap (`skill/SKILL.md`). The builder builds and tests in one job. | No agent compiles or tests. **builder** builds, in the task's own tree. **tester** tests what was built, with its own resources. |
+| An agent may compile and test in its own turn, under a cap (`skill/SKILL.md`). The builder builds and tests in one job. | Only the implementor may build and test its change in its turn. **builder** builds the pushed head in the task's tree. **tester** tests the artifacts with its own resources. |
 | A feature is one change across 3.1 crates on average. | A feature is one change for each unit, in order. |
 | Named seats stand on a host, each tied to one account and model, whether there is work or not. A reviewer starts fresh each round. | Control seats stand. A worker is bound to its task, on the account and model that the rules choose for it, and is cleared with the task. One reviewer keeps its context for a pull request. |
 | A task's tree, its build directories and its logs are named by the seat or the builder that made them. A reviewer has a checkout of its own. | Everything of a task on a host is in one place, named by the task and cleared with it. One tree, which the task's workers take in turn, and a tree apart for a debug and for tests that change code. |

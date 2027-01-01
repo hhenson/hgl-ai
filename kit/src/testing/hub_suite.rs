@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::TimeDelta;
 use futures::StreamExt;
 use serde_json::{Value, json};
 
@@ -18,7 +19,7 @@ use crate::hub::{
 use crate::testing::layout::DUPLICATE_WINDOW;
 use crate::{
     Clock, Ctx, EventStep, Message, Place, Reply, Running, ScriptedClock, Seat, SeatKind, Service,
-    Unit,
+    Status, Unit,
 };
 
 /// A hub to run the suite on. Its identities have the rights that follow the names, and
@@ -41,6 +42,9 @@ pub trait Fixture: Send + Sync {
     async fn window(&self, stream: &str) -> Duration;
     /// Check the first delivery against the hub before advancing the clock.
     async fn check_request_time(&self, message: &Message);
+    /// Retire each of the note readers `durables` of `reader` and return once the hub has
+    /// ended them all, no sooner than `after` from now.
+    async fn end_note_readers(&self, reader: &dyn Hub, durables: &[&str], after: Duration);
     /// The clock that the hub's connections wait on.
     fn clock(&self) -> &ScriptedClock;
 }
@@ -102,6 +106,14 @@ impl Fixture for Memory {
         assert_eq!(message.accepted_at(), Some(self.clock.now()));
     }
 
+    async fn end_note_readers(&self, reader: &dyn Hub, durables: &[&str], after: Duration) {
+        for durable in durables {
+            let retired = reader.retire_note_reader(durable, after, false).await;
+            assert!(retired.unwrap(), "{durable}");
+        }
+        self.clock.advance(TimeDelta::from_std(after).unwrap());
+    }
+
     fn clock(&self) -> &ScriptedClock {
         &self.clock
     }
@@ -125,6 +137,7 @@ pub async fn run(f: &dyn Fixture) {
     Box::pin(answer_past_held_notes(f)).await;
     Box::pin(control_inbox_reads_past_held_notes(f)).await;
     control_inbox_keeps_to_its_seat(f).await;
+    Box::pin(retires_note_readers(f)).await;
     delivers_a_note_to_its_seat(f).await;
     refuses_a_misaddressed_note(f).await;
     checks_explicit_control_recipients(f).await;
@@ -135,6 +148,7 @@ pub async fn run(f: &dyn Fixture) {
     Box::pin(saved_reply_targets_outlive_their_requests(f)).await;
     Box::pin(keeps_request_intake(f)).await;
     Box::pin(requests_by_host(f)).await;
+    Box::pin(leaves_shared_requests_to_the_others(f)).await;
     Box::pin(moves_a_request_from_a_host_that_is_away(f)).await;
     Box::pin(answers_what_it_did_when_given_again_late(f)).await;
     a_request_with_no_answer_is_asked_again(f).await;
@@ -148,6 +162,7 @@ pub async fn run(f: &dyn Fixture) {
     Box::pin(holds_what_was_written_before_it_was_asked(f)).await;
     Box::pin(holds_a_bucket_made_again(f)).await;
     deletes_only_the_current_revision(f).await;
+    a_purge_cannot_cross_bucket_replacement(f).await;
     refuses_what_the_names_do_not_grant(f).await;
     refuses_what_no_reader_reads(f).await;
     keeps_a_deadline_in_whole_seconds(f).await;
@@ -160,6 +175,133 @@ async fn next(d: &mut Deliveries) -> Delivery {
 
 fn event(kind: &str, n: u64) -> Draft {
     Draft::new(kind, json!({ "n": n }))
+}
+
+/// On a fresh EVT stream, observe State while idle, working, absent and replaced.
+pub async fn observes_a_reader(f: &dyn Fixture, remove: impl AsyncFnOnce()) {
+    let state = f.connect("state").await;
+    let watcher = f.connect("watcher").await;
+    let observe = async || {
+        watcher
+            .reader_state("state", "state", crate::hub::EVENTS)
+            .await
+            .unwrap()
+    };
+    let filters = ["evt.state.work".into()];
+    assert_eq!(observe().await, None);
+    let mut deliveries = state.consume("state", &filters).await.unwrap();
+    let publish = async |n| state.publish(event("evt.state.work", n)).await.unwrap();
+    for n in 1..=20 {
+        assert_eq!(publish(n).await.place.seq, n);
+        next(&mut deliveries).await.ack().await.unwrap();
+    }
+    let start = observe().await.unwrap();
+    assert_eq!((start.settled, start.waiting), (20, 0));
+    for n in 21..=32 {
+        publish(n).await;
+    }
+    // A later record on a different subject must not enter the waiting count.
+    state.publish(event("evt.state.other", 1)).await.unwrap();
+    let idle = crate::ReaderState {
+        waiting: 12,
+        ..start
+    };
+    assert_eq!(observe().await, Some(idle));
+    assert_eq!(observe().await, Some(idle));
+    let last = publish(33).await.place;
+    state.publish(event("evt.state.other", 2)).await.unwrap();
+    let more = crate::ReaderState {
+        waiting: 13,
+        ..start
+    };
+    assert_eq!(observe().await, Some(more));
+    let one = next(&mut deliveries).await;
+    assert_eq!((one.place().seq, one.delivered), (21, 1));
+    assert_eq!(observe().await, Some(more));
+    one.ack().await.unwrap();
+    assert_eq!(
+        observe().await,
+        Some(crate::ReaderState {
+            settled: 21,
+            ..idle
+        })
+    );
+    for _ in 0..12 {
+        next(&mut deliveries).await.ack().await.unwrap();
+    }
+    assert_eq!(
+        observe().await,
+        Some(crate::ReaderState {
+            settled: last.seq,
+            ..start
+        })
+    );
+    drop(deliveries);
+    remove().await;
+    assert_eq!(observe().await, None);
+    assert_eq!(observe().await, None);
+    drop(state.consume("state", &filters).await.unwrap());
+    let new = observe().await.unwrap();
+    assert_ne!(new.created, start.created);
+    assert_eq!((new.settled, new.waiting), (0, 33));
+}
+
+/// On a fresh EVT stream, a wider filter cannot replay skipped work. A new
+/// reader after retention starts immediately before the first retained event.
+pub async fn observes_reader_cursors(f: &dyn Fixture) {
+    let state = f.connect("state").await;
+    let watcher = f.connect("watcher").await;
+    let observe = async |durable: &str| {
+        watcher
+            .reader_state("state", durable, crate::hub::EVENTS)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let a = "evt.state.a";
+    let b = "evt.state.b";
+    let first = state.publish(event(a, 1)).await.unwrap().place;
+    let second = state.publish(event(b, 2)).await.unwrap().place;
+    assert_eq!((first.seq, second.seq), (1, 2));
+    let mut narrow = state.consume("state", &[b.into()]).await.unwrap();
+    let delivery = next(&mut narrow).await;
+    assert_eq!(delivery.place(), &second);
+    delivery.ack().await.unwrap();
+    drop(narrow);
+    let before = observe("state").await;
+    assert_eq!((before.settled, before.waiting), (2, 0));
+    let both = [a.into(), b.into()];
+    let mut wide = state.consume("state", &both).await.unwrap();
+    assert_eq!(observe("state").await, before);
+    let third = state.publish(event(a, 3)).await.unwrap().place;
+    let delivery = next(&mut wide).await;
+    assert_eq!(delivery.place(), &third);
+    delivery.ack().await.unwrap();
+
+    f.remove(&first).await;
+    let mut fresh = state.consume("fresh", &both).await.unwrap();
+    let initial = observe("fresh").await;
+    assert_eq!((initial.settled, initial.waiting), (1, 2));
+    let delivery = next(&mut fresh).await;
+    assert_eq!(delivery.place(), &second);
+    delivery.ack().await.unwrap();
+    assert_eq!(observe("fresh").await.settled, 2);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn observes_reader_cursors_in_memory() {
+    observes_reader_cursors(&Memory::default()).await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn observes_state_in_memory() {
+    let f = Memory::default();
+    observes_a_reader(&f, async || {
+        f.hub.remove_reader("state", "state", crate::hub::EVENTS)
+    })
+    .await;
 }
 
 pub async fn stamps_the_envelope(f: &dyn Fixture) {
@@ -359,6 +501,15 @@ impl Hub for SlowHub {
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
         self.hub.consume(durable, filters).await
     }
+    async fn reader_state(
+        &self,
+        identity: &str,
+        durable: &str,
+        stream: &str,
+    ) -> Result<Option<crate::ReaderState>> {
+        self.hub.reader_state(identity, durable, stream).await
+    }
+
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.hub.settled(identity, durable, place).await
     }
@@ -373,6 +524,17 @@ impl Hub for SlowHub {
     }
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
         self.hub.doc_get_at(name, revision).await
+    }
+    async fn stream_state(&self, of: &str) -> Result<crate::StreamState> {
+        self.hub.stream_state(of).await
+    }
+    async fn doc_purge_before(
+        &self,
+        name: &str,
+        keep: Revision,
+        created: crate::Time,
+    ) -> Result<()> {
+        self.hub.doc_purge_before(name, keep, created).await
     }
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
         self.hub.doc_create(name, value).await
@@ -918,6 +1080,123 @@ pub async fn control_inbox_keeps_to_its_seat(f: &dyn Fixture) {
         let got = inbox.deliveries.next().await.expect("a delivery");
         invalid(got.map(drop));
         assert!(inbox.deliveries.next().await.is_none());
+    }
+}
+
+/// An inactivity limit is set in place, a retired reader goes a little later, and one that
+/// is opened again before that stays. No note is lost by either, and no reader of another
+/// identity is listed or retired.
+pub async fn retires_note_readers(f: &dyn Fixture) {
+    const LONG: Duration = Duration::from_secs(14 * 86_400);
+    let sender = f.connect("noter").await;
+    let reader = f.connect("seat-host").await;
+    let other = f.connect("watcher").await;
+    let seat = |n: u8| Seat::from_key(&format!("worker.impl.retire.{n}")).unwrap();
+    let (kept, spent) = (seat(1), seat(2));
+    let send = async |to: &Seat| {
+        let sent = sender.send_note_to(to, Draft::new("note.note", json!({})));
+        sent.await.unwrap().place
+    };
+    let state = async |durable: &str| {
+        let state = reader.reader_state("seat-host", durable, crate::hub::NOTES);
+        state.await.unwrap()
+    };
+    let filters = async |hub: &dyn Hub, durable: &str| {
+        let all = hub.note_readers().await.unwrap();
+        all.into_iter().find(|(name, _)| name == durable)
+    };
+    let retire = async |hub: &dyn Hub, durable: &str, empty_only: bool| {
+        let after = Duration::from_secs(10);
+        let retired = hub.retire_note_reader(durable, after, empty_only).await;
+        retired.unwrap()
+    };
+
+    // A reader with no limit, one note unanswered and one waiting, is given one. The notes
+    // are there before their readers: the hub answers a write before it counts it.
+    let [unanswered, waiting] = [send(&kept).await, send(&kept).await];
+    let untold = send(&spent).await;
+    let mut inbox = reader.note_inbox("kept", &kept).await.unwrap();
+    let held = next(&mut inbox.deliveries).await;
+    assert_eq!(held.place(), &unanswered);
+    let held = held.into_acker();
+    drop(inbox);
+    let before = state("kept").await.unwrap();
+    assert_eq!(before.waiting, 2);
+    let inbox = reader.expiring_note_inbox("kept", &kept, LONG).await;
+    let inbox = inbox.unwrap();
+    assert_eq!(
+        (inbox.opened_pending, inbox.opened_through),
+        (1, unanswered.seq)
+    );
+    drop(inbox);
+    assert_eq!(state("kept").await, Some(before));
+    held.ack().await.unwrap();
+    assert!(!retire(&*reader, "kept", true).await);
+
+    // It is its own identity's alone, also under a name that both use.
+    let own = Some(("kept".to_owned(), kept.note_filters().unwrap()));
+    assert_eq!(filters(&*reader, "kept").await, own);
+    assert_eq!(filters(&*other, "kept").await, None);
+    assert!(!retire(&*other, "kept", false).await);
+    let theirs = other.expiring_note_inbox("kept", &spent, LONG).await;
+    drop(theirs.unwrap());
+    let own_of_other = Some(("kept".to_owned(), spent.note_filters().unwrap()));
+    assert_eq!(filters(&*other, "kept").await, own_of_other);
+    assert_eq!(filters(&*reader, "kept").await, own);
+
+    let control = reader.expiring_control_inbox("ends", "retire", LONG).await;
+    drop(control.unwrap());
+    let topics = crate::hub::control_inbox_filters("retire").unwrap();
+    assert_eq!(
+        filters(&*reader, "ends").await,
+        Some(("ends".into(), topics))
+    );
+    for none in [
+        reader
+            .retire_note_reader("ends", Duration::ZERO, false)
+            .await,
+        (reader
+            .expiring_note_inbox("kept", &kept, Duration::ZERO)
+            .await)
+            .map(|_| true),
+    ] {
+        assert!(matches!(none, Err(HubError::Invalid(_))), "{none:?}");
+    }
+
+    // Two are retired and opened again in time, with a limit and with none. Two more go,
+    // by when the first two would have gone.
+    drop(reader.note_inbox("plain", &kept).await.unwrap());
+    let made = [state("kept").await, state("plain").await].map(|s| s.unwrap().created);
+    assert!(retire(&*reader, "kept", false).await);
+    assert!(retire(&*reader, "plain", false).await);
+    let again = reader.expiring_note_inbox("kept", &kept, LONG).await;
+    drop(again.unwrap());
+    drop(reader.note_inbox("plain", &kept).await.unwrap());
+    let inbox = reader.expiring_note_inbox("spent", &spent, LONG).await;
+    drop(inbox.unwrap());
+    // Later than the first two by more than the second that the hub may add to a limit.
+    let ended = ["ends", "spent"];
+    f.end_note_readers(&*reader, &ended, Duration::from_secs(12))
+        .await;
+    for gone in ended {
+        assert_eq!(state(gone).await, None, "{gone}");
+        assert_eq!(filters(&*reader, gone).await, None, "{gone}");
+        assert!(!retire(&*reader, gone, false).await, "{gone}");
+    }
+    let still = [state("kept").await, state("plain").await].map(|s| s.unwrap().created);
+    assert_eq!(still, made);
+    assert_eq!(filters(&*other, "kept").await, own_of_other);
+
+    // The one that stayed goes on where it was. The one made again tells the note.
+    for (durable, seat, place) in [("kept", &kept, &waiting), ("spent", &spent, &untold)] {
+        let inbox = reader.expiring_note_inbox(durable, seat, LONG).await;
+        let mut notes = inbox.unwrap().deliveries;
+        let note = next(&mut notes).await;
+        assert_eq!((note.place(), note.delivered), (place, 1), "{durable}");
+        assert!(!retire(&*reader, durable, true).await, "{durable}");
+        note.ack().await.unwrap();
+        drop(notes);
+        assert!(retire(&*reader, durable, true).await, "{durable}");
     }
 }
 
@@ -1652,6 +1931,68 @@ pub async fn requests_by_host(f: &dyn Fixture) {
     c.stop().await.unwrap();
 }
 
+/// C takes only what names it. A shared request is stored first and C, the only one up,
+/// never has it: B then gets it as a first delivery.
+pub async fn leaves_shared_requests_to_the_others(f: &dyn Fixture) {
+    let single = f.connect("answerer").await;
+    assert!(matches!(
+        single.addressed_requests("answerer").await,
+        Err(HubError::Invalid(_))
+    ));
+    let asker = f.connect("asker").await;
+    let clock = f.clock();
+    clock.set(crate::clock::whole_second_up(clock.now()));
+    let until = clock.now() + chrono::Duration::seconds(30);
+    let mut c = Service::new("per-host", "v1", f.connect("per-host.host-c").await)
+        .boot(clock.now(), Some("Machine-Name"))
+        .started(clock.now())
+        .addressed_only()
+        .start(Worker)
+        .await
+        .unwrap();
+    let work = |id: &str| Draft::new("req.per-host.work.item", json!({})).id(id);
+    // The immediate deadline ends the wait once the hub has stored the request.
+    let shared = asker.request(work("left-shared"), clock.now()).await;
+    let id = "left-shared".to_owned();
+    assert_eq!(shared.unwrap(), Answer::NoAnswer { id });
+    for named in [
+        Draft::new("req.per-host.health", json!({})).id("left-health"),
+        work("left-named"),
+    ] {
+        let answer = reply(asker.request(named.host("host-c"), until).await);
+        assert_eq!(answer.env.sender, "per-host.host-c");
+        assert_eq!(answer.body["state"], "done");
+    }
+    let b = f.connect("per-host.host-b").await;
+    let mut requests = b.requests("per-host").await.unwrap();
+    let left = async {
+        loop {
+            let got = next(&mut requests).await;
+            if got.message.as_ref().unwrap().env.id == "left-shared" {
+                break got;
+            }
+            // The original of an earlier check, whose passed copy was answered.
+            got.ack().await.unwrap();
+        }
+    };
+    // Where C settled it, as late by now, it never comes to B.
+    let taken = |s: &Status| s.settled.len() > 2 || !s.passed.is_empty() || !s.deferred.is_empty();
+    let got = tokio::select! {
+        did = c.wait(taken) => panic!("C had the shared request, or ended: {did:?}"),
+        got = left => got,
+    };
+    assert_eq!(got.delivered, 1, "another instance had it");
+    let m = got.message.as_ref().unwrap();
+    b.answer(m, Reply::done().body(&m.env.id)).await.unwrap();
+    got.ack().await.unwrap();
+    let answer = reply(asker.request(work("left-shared"), until).await);
+    assert_eq!(answer.env.sender, "per-host.host-b");
+    let did = c.wait(|s| s.settled.len() == 2).await;
+    assert_eq!(did.answered, ["left-health", "left-named"]);
+    assert!(did.passed.is_empty() && did.deferred.is_empty(), "{did:?}");
+    c.stop().await.unwrap();
+}
+
 /// A unit on each host that chooses by a list, one entry for each choice, and stays with the
 /// last. It says which host did what.
 #[derive(Clone, Default)]
@@ -1734,6 +2075,7 @@ async fn silence(f: &dyn Fixture, host: &str) {
         started_at: utc_stamp(f.clock().now()),
         at: utc_stamp(f.clock().now()),
         every_s: 0,
+        silent_after: crate::Alive::SILENT_AFTER,
     })
     .unwrap();
     match hub.doc_get(&sign).await.unwrap() {
@@ -2172,9 +2514,23 @@ pub fn units_that_fetch() -> (Files, Files) {
         );
     let units = [
         ("teller", writes.clone(), ""),
-        ("sender", writes.clone(), "\"evt.teller.said.v1\""),
+        (
+            "sender",
+            writes.clone()
+                + &row("kind = \"stream-info\", stream = \"KV_doc_teller\"", "r")
+                + &row(
+                    "kind = \"direct-keys\", bucket = \"doc_teller\", keys = \"b.>\"",
+                    "r",
+                ),
+            "\"evt.teller.said.v1\"",
+        ),
         ("asker", writes + &reads, "\"evt.teller.said.v1\""),
-        ("reader", String::new(), "\"evt.teller.said.v1\""),
+        (
+            "reader",
+            row("kind = \"canary\", bucket = \"doc_teller\"", "rw")
+                + &row("kind = \"stream-info\", stream = \"EVT\"", "r"),
+            "\"evt.teller.said.v1\"",
+        ),
     ];
     let hub = |(unit, rows, _): &(&str, String, &str)| {
         let text = format!("unit = \"{unit}\"\nidentity = \"{unit}\"\n{rows}");
@@ -2205,6 +2561,30 @@ pub async fn fetches_by_the_reads_of_its_unit(
     let asker = connect("asker").await;
     let sender = connect("sender").await;
     let reader = connect("reader").await;
+    // Consumer information follows the stream grant, even when subject reads differ.
+    drop(
+        teller
+            .consume("observe", &["evt.teller.other".into()])
+            .await
+            .unwrap(),
+    );
+    let info = reader
+        .reader_state("teller", "observe", "EVT")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.waiting, 1);
+    assert_eq!(
+        asker
+            .reader_state("teller", "observe", "NOTE")
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(matches!(
+        sender.reader_state("teller", "observe", "NOTE").await,
+        Err(HubError::Denied { .. })
+    ));
     // The event that each consumes; first, so that each has read the events once.
     for hub in [&asker, &sender, &reader] {
         assert!(hub.fetch("said").await.unwrap().is_some());
@@ -2234,7 +2614,8 @@ pub async fn fetches_by_the_reads_of_its_unit(
     for id in ["sent", "none"] {
         assert_eq!(reader.fetch(id).await.unwrap(), None, "{id}");
     }
-    // An event that it does not consume is refused, and not passed off as none.
+    // Metadata does not grant the event.
+    reader.stream_state("evt.>").await.unwrap();
     let refused = reader.fetch("other").await;
     assert!(matches!(refused, Err(HubError::Denied { .. })));
     // An event that the hub no longer holds is as one that it never had, also to who had it.
@@ -2268,7 +2649,29 @@ pub async fn fetches_by_the_reads_of_its_unit(
     let held = asker.doc_hold("doc.teller.a.").await.unwrap();
     assert!(held.newest().await.unwrap().contains_key(name));
     asker.stream_state("doc.teller.>").await.unwrap();
+    // Stream info lets a direct-keys reader open the bucket, still only for its keys.
+    sender.stream_state("doc.teller.>").await.unwrap();
+    let allowed = "doc.teller.b.x";
+    teller.doc_create(allowed, json!(3)).await.unwrap();
+    assert_eq!(
+        sender.doc_get(allowed).await.unwrap().unwrap().value,
+        json!(3)
+    );
     let refused = sender.doc_get(name).await;
+    assert!(matches!(refused, Err(HubError::Denied { .. })));
+    // A canary gives both gets but no reader. The sequence alone is not a key.
+    reader.stream_state("doc.teller.>").await.unwrap();
+    assert_eq!(
+        reader.doc_get(name).await.unwrap().unwrap().revision,
+        second
+    );
+    let old = reader.doc_get_at(name, first).await.unwrap().unwrap();
+    assert_eq!(old.value, json!(1));
+    assert_eq!(
+        reader.doc_get_at("doc.teller.other", first).await.unwrap(),
+        None
+    );
+    let refused = reader.doc_keys("doc.teller.").await;
     assert!(matches!(refused, Err(HubError::Denied { .. })));
 }
 
@@ -2446,6 +2849,40 @@ pub async fn reads_events_to_a_fixed_place(f: &dyn Fixture) {
         "{tail:?}"
     );
 
+    // Stop between batches and resume from just the returned place. Two
+    // matching filters must give the same record once.
+    let filters = ["evt.bounds.y".into(), "evt.*.y".into()];
+    let limit = std::num::NonZeroUsize::new(3).unwrap();
+    let batch = hub
+        .event_batch(&filters, &start, &through, limit)
+        .await
+        .unwrap();
+    assert_eq!(batch, read[..3]);
+    let at = batch.last().unwrap().place().unwrap();
+    assert_eq!(
+        hub.event_batch(&filters, at, &through, limit)
+            .await
+            .unwrap(),
+        read[3..]
+    );
+    assert!(
+        hub.event_batch(&filters, &through, &through, limit)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        hub.event_batch(&filters, &sent[3], &later, limit)
+            .await
+            .unwrap(),
+        tail
+    );
+    assert!(
+        hub.event_batch(&["note.>".into()], &start, &through, limit)
+            .await
+            .is_err()
+    );
+
     // The durable reader is where it was: one done, one in hand.
     assert_eq!((held.place(), held.delivered), (&sent[1], 1));
     assert!(hub.settled("bounds", "held", &sent[0]).await.unwrap());
@@ -2466,6 +2903,18 @@ pub async fn reads_events_to_a_fixed_place(f: &dyn Fixture) {
         (&read[0], &read[2], &read[4]),
         (&gap(0), &gap(2), &gap(4)),
         "{read:?}"
+    );
+    let sparse = hub
+        .event_batch(
+            &["evt.bounds.z".into()],
+            &start,
+            &through,
+            std::num::NonZeroUsize::new(5).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(&sparse[..], [EventStep::Gap { .. }, EventStep::Passed(p), EventStep::Gap { .. }, EventStep::Event(m), EventStep::Gap { .. }] if p == &sent[1] && m.place == sent[3])
     );
     // One done stays done once its record is gone.
     assert!(hub.settled("bounds", "held", &sent[0]).await.unwrap());
@@ -2522,6 +2971,10 @@ pub async fn keeps_documents_at_revisions(f: &dyn Fixture) {
     assert_eq!(then.value, json!({ "n": 1 }));
     hub.doc_create("doc.docs.item.b", json!(1)).await.unwrap();
     hub.doc_create("doc.docs.other", json!(1)).await.unwrap();
+    let listed = hub.doc_list("doc.docs.item.", 4).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0], hub.doc_get(name).await.unwrap().unwrap());
+    assert_eq!(listed[1].name, "doc.docs.item.b");
     assert_eq!(
         hub.doc_keys("doc.docs.item.").await.unwrap(),
         ["doc.docs.item.a", "doc.docs.item.b"]
@@ -2529,6 +2982,18 @@ pub async fn keeps_documents_at_revisions(f: &dyn Fixture) {
     assert_eq!(
         hub.doc_get_at(name, Revision(r2.0 + 99)).await.unwrap(),
         None
+    );
+    // Other keys do not consume this key's history. Only its sixth put evicts r1.
+    let mut last = r2;
+    for n in 3..=5 {
+        last = hub.doc_update(name, json!(n), last).await.unwrap();
+    }
+    assert_eq!(hub.doc_get_at(name, r1).await.unwrap(), Some(then));
+    hub.doc_update(name, json!(6), last).await.unwrap();
+    assert_eq!(hub.doc_get_at(name, r1).await.unwrap(), None);
+    assert_eq!(
+        hub.doc_get_at(name, r2).await.unwrap().unwrap().revision,
+        r2
     );
 }
 
@@ -2640,6 +3105,8 @@ pub async fn holds_a_set_of_documents(f: &dyn Fixture) {
     let reader = f.connect("rights").await;
     let (a, b, c) = ("doc.shelf.held.a", "doc.shelf.held.b.2", "doc.shelf.held.c");
     let held = reader.doc_hold("doc.shelf.held.").await.unwrap();
+    let keys = reader.doc_hold_keys("doc.shelf.held.").await.unwrap();
+    assert!(keys.newest().await.unwrap().is_empty());
     assert_eq!(newest(&held).await, []);
     hub.doc_create("doc.shelf.heldover", json!(0))
         .await
@@ -2652,6 +3119,8 @@ pub async fn holds_a_set_of_documents(f: &dyn Fixture) {
     let was = held.newest().await.unwrap();
     assert_eq!(*was[a], hub.doc_get(a).await.unwrap().unwrap());
     assert_eq!(was[c].revision, rc, "a stored null is a document");
+    let before = keys.newest().await.unwrap();
+    assert_eq!(before.iter().collect::<Vec<_>>(), [a, b, c]);
 
     // What was not written is the same value, and the answer before stays as it was.
     ra = hub.doc_update(a, json!(1), ra).await.unwrap();
@@ -2665,14 +3134,24 @@ pub async fn holds_a_set_of_documents(f: &dyn Fixture) {
         ra = hub.doc_update(a, json!(n), ra).await.unwrap();
     }
     hub.doc_delete(c, rc).await.unwrap();
+    assert_eq!(
+        keys.newest().await.unwrap().iter().collect::<Vec<_>>(),
+        [a, b]
+    );
+    assert!(before.contains(c));
     let is = held.newest().await.unwrap();
     assert_eq!(is.keys().collect::<Vec<_>>(), [a, b]);
     assert_eq!((&is[a].value, is[a].revision), (&json!(10), ra));
 
     hub.doc_delete(b, rb).await.unwrap();
+    assert!(!keys.newest().await.unwrap().contains(b));
     let rb = hub.doc_create(b, json!(2)).await.unwrap();
     let rc = hub.doc_create(c, json!(3)).await.unwrap();
     hub.doc_delete(c, rc).await.unwrap();
+    assert_eq!(
+        keys.newest().await.unwrap().iter().collect::<Vec<_>>(),
+        [a, b]
+    );
     let want = [(a.into(), json!(10), ra), (b.into(), json!(2), rb)];
     assert_eq!(newest(&held).await, want);
     // Two that ask at once, and one that begins now.
@@ -2683,6 +3162,7 @@ pub async fn holds_a_set_of_documents(f: &dyn Fixture) {
 
     hub.doc_delete(a, ra).await.unwrap();
     hub.doc_delete(b, rb).await.unwrap();
+    assert!(keys.newest().await.unwrap().is_empty());
     assert_eq!(newest(&held).await, []);
 
     // More than one read of them, by a set that has read some and by one that has not.
@@ -2693,10 +3173,19 @@ pub async fn holds_a_set_of_documents(f: &dyn Fixture) {
         many.push((name, json!(n), r));
     }
     assert_eq!(newest(&held).await, many);
+    assert!(
+        keys.newest()
+            .await
+            .unwrap()
+            .iter()
+            .eq(many.iter().map(|m| &m.0))
+    );
     let fresh = reader.doc_hold("doc.shelf.held.").await.unwrap();
     assert_eq!(newest(&fresh).await, many);
 
     for not in ["doc.shelf.held", "doc.shelf", "doc.", "", "evt.shelf."] {
+        let refused = hub.doc_hold_keys(not).await.map(drop);
+        assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
         let refused = hub.doc_hold(not).await.map(drop);
         assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
     }
@@ -2743,15 +3232,18 @@ pub async fn holds_a_bucket_made_again(f: &dyn Fixture) {
     for past in [None, Some(-1), Some(0), Some(1)] {
         f.remake("KV_doc_shelf").await;
         let held = hub.doc_hold("doc.shelf.made.").await.unwrap();
+        let keys = hub.doc_hold_keys("doc.shelf.made.").await.unwrap();
         hub.doc_create("doc.shelf.made.older", json!(0))
             .await
             .unwrap();
         hub.doc_create("doc.shelf.other", json!(0)).await.unwrap();
         let last = hub.doc_create(old, json!("old")).await.unwrap();
         assert_eq!(newest(&held).await.len(), 2);
+        assert!(keys.newest().await.unwrap().contains(old));
         f.remake("KV_doc_shelf").await;
         let Some(past) = past else {
             assert_eq!(newest(&held).await, []);
+            assert!(keys.newest().await.unwrap().is_empty());
             continue;
         };
         let mut at = hub.doc_create(new, json!(0)).await.unwrap();
@@ -2759,9 +3251,103 @@ pub async fn holds_a_bucket_made_again(f: &dyn Fixture) {
             at = hub.doc_update(new, json!(at.0), at).await.unwrap();
         }
         let docs = newest(&held).await;
+        assert_eq!(
+            keys.newest().await.unwrap().iter().collect::<Vec<_>>(),
+            [new]
+        );
         assert_eq!(docs.len(), 1, "{past}: {docs:?}");
         assert_eq!((docs[0].0.as_str(), docs[0].2), (new, at), "{past}");
     }
+}
+
+async fn a_purge_cannot_cross_bucket_replacement(f: &dyn Fixture) {
+    let hub = f.connect("shelf").await;
+    let name = "doc.shelf.stuck.one";
+    f.remake("KV_doc_shelf").await;
+    let old = hub.doc_create(name, json!("trying")).await.unwrap();
+    let past = hub.doc_update(name, json!("past"), old).await.unwrap();
+    let created = hub.stream_state(name).await.unwrap().created;
+    assert_eq!(
+        hub.doc_get_at(name, past).await.unwrap().unwrap().value,
+        "past"
+    );
+    f.remake("KV_doc_shelf").await;
+    let new = hub.doc_create(name, json!("stuck")).await.unwrap();
+    assert!(hub.doc_purge_before(name, past, created).await.is_err());
+    assert_eq!(hub.doc_get(name).await.unwrap().unwrap().revision, new);
+    // Even the same sequence at the same key is a different boundary.
+    let second = hub.doc_update(name, json!("trying"), new).await.unwrap();
+    assert_eq!(second, past);
+    assert!(hub.doc_purge_before(name, past, created).await.is_err());
+    assert_eq!(
+        hub.doc_get_at(name, new).await.unwrap().unwrap().value,
+        "stuck"
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_wrapped_service_trims_after_recovery() {
+    let f = Memory::default();
+    let hub = f.connect("aside").await;
+    let wrapped = Arc::new(SlowHub {
+        hub: hub.clone(),
+        made: Default::default(),
+        apply: Default::default(),
+    });
+    let sent = hub.publish(event("evt.aside.jam", 1)).await.unwrap();
+    let name = format!("doc.aside.stuck.{}", sent.id);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut service = Service::new("aside", "v1", wrapped)
+        .boot(f.clock.now(), None)
+        .started(f.clock.now())
+        .consume(&["evt.aside.jam"])
+        .start(Jams(tx, true.into()))
+        .await
+        .unwrap();
+    service.wait(|s| s.stuck.is_some()).await;
+    let stuck = hub.doc_get(&name).await.unwrap().unwrap();
+    f.clock.advance(chrono::Duration::seconds(30));
+    service.wait(|s| !s.handled.is_empty()).await;
+    assert_eq!(
+        hub.doc_get(&name).await.unwrap().unwrap().value["hold"],
+        "past"
+    );
+    assert!(
+        hub.doc_get_at(&name, stuck.revision)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    service.stop().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn purges_only_earlier_revisions_of_one_key() {
+    let f = Memory::default();
+    let hub = f.connect("docs").await;
+    let name = "doc.docs.history.one";
+    let other = "doc.docs.history.two";
+    let old = hub.doc_create(name, json!(1)).await.unwrap();
+    let neighbor = hub.doc_create(other, json!(2)).await.unwrap();
+    let past = hub.doc_update(name, json!(3), old).await.unwrap();
+    let newer = hub.doc_update(name, json!(4), past).await.unwrap();
+    let created = hub.stream_state(name).await.unwrap().created;
+    hub.doc_purge_before(name, neighbor, created).await.unwrap();
+    assert!(hub.doc_get_at(name, old).await.unwrap().is_some());
+    hub.doc_purge_before(name, past, created).await.unwrap();
+    assert!(hub.doc_get_at(name, old).await.unwrap().is_none());
+    assert_eq!(
+        hub.doc_get_at(other, neighbor)
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        2
+    );
+    assert_eq!(hub.doc_get_at(name, past).await.unwrap().unwrap().value, 3);
+    assert_eq!(hub.doc_get(name).await.unwrap().unwrap().revision, newer);
 }
 
 pub async fn deletes_only_the_current_revision(f: &dyn Fixture) {

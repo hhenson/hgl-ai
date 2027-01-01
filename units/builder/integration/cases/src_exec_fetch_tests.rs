@@ -271,7 +271,7 @@ fn a_real_fetch_runs_no_project_code() {
     };
     assert!(tools.cargo.is_some(), "cargo is not on PATH");
     let cancel = Cancel::default();
-    let fetches = plan(&f.paths, &tools).unwrap();
+    let fetches = plan(&f.paths, &tools, &[], &f.logs).unwrap();
     let result = run(
         fetches,
         &f.paths,
@@ -328,7 +328,7 @@ fn a_planted_step_config_is_ignored_by_the_next_fetch() {
         npm: None,
     };
     let cancel = Cancel::default();
-    let result = plan(&f.paths, &tools).and_then(|fetches| {
+    let result = plan(&f.paths, &tools, &[], &f.logs).and_then(|fetches| {
         run(
             fetches,
             &f.paths,
@@ -417,7 +417,7 @@ fn a_real_npm_fetch_stages_local_tarballs_and_no_project_config() {
         npm: Some(npm),
     };
     let cancel = Cancel::default();
-    let result = plan(&f.paths, &tools).and_then(|fetches| {
+    let result = plan(&f.paths, &tools, &[], &f.logs).and_then(|fetches| {
         run(
             fetches,
             &f.paths,
@@ -538,7 +538,7 @@ fn a_real_npm_fetch_skips_ineligible_optional_children_and_keeps_reachable_ones(
         npm: Some(npm.clone()),
     };
     let cancel = Cancel::default();
-    let fetches = plan(&f.paths, &tools).unwrap();
+    let fetches = plan(&f.paths, &tools, &[], &f.logs).unwrap();
     run(
         fetches,
         &f.paths,
@@ -633,7 +633,7 @@ fn a_real_npm_fetch_discovers_shrinkwrap_without_package_lock() {
         npm: Some(npm),
     };
     let cancel = Cancel::default();
-    let fetches = plan(&f.paths, &tools).unwrap();
+    let fetches = plan(&f.paths, &tools, &[], &f.logs).unwrap();
     assert_eq!(fetches.len(), 1);
     run(
         fetches,
@@ -709,7 +709,7 @@ fn a_real_npm_fetch_stages_local_dependency_symlinks() {
         npm: Some(npm),
     };
     let cancel = Cancel::default();
-    let fetches = plan(&f.paths, &tools).unwrap();
+    let fetches = plan(&f.paths, &tools, &[], &f.logs).unwrap();
     run(
         fetches,
         &f.paths,
@@ -720,6 +720,30 @@ fn a_real_npm_fetch_stages_local_dependency_symlinks() {
     )
     .unwrap_or_else(|e| panic!("{e}: {:?}", logs(&f)));
     assert!(!marker.exists(), "the checkout's .npmrc was read");
+}
+
+/// Seed Cargo's sparse index and return the registry directory for the archive.
+pub(crate) fn sparse_index(
+    registry: &Path,
+    path: &str,
+    version: &str,
+    entry: &str,
+    download: &str,
+) -> &'static str {
+    let name = "index.crates.io-1949cf8c6b5b557f";
+    let dir = registry.join("index").join(name);
+    let dst = dir.join(".cache").join(path);
+    fs::create_dir_all(dst.parent().unwrap()).unwrap();
+    // Cache version 3, index version 2, then NUL-terminated tag and release.
+    let mut index = b"\x03\x02\0\0\0".to_vec();
+    index.extend(format!("etag: \"own\"\0{version}\0{entry}\0").bytes());
+    fs::write(dst, index).unwrap();
+    fs::write(
+        dir.join("config.json"),
+        serde_json::json!({"dl":download}).to_string(),
+    )
+    .unwrap();
+    name
 }
 
 /// Real Cargo (`fetch-integration`, hgl-ai#572): when a locked registry `.crate` is
@@ -734,7 +758,6 @@ fn a_real_cargo_fetch_repairs_corrupt_locked_archive() {
     let mut f = fixture();
     with_rustup(&mut f);
     let real_cargo = crate::exec::local::find_on_path("cargo").expect("cargo on PATH");
-    let reg_name = "index.crates.io-1949cf8c6b5b557f";
     // A crate and its index entry of the test's own: a step of the tester has no
     // registry cache of its host.
     let own = f.dir.path().join("itoa-1.0.19");
@@ -758,21 +781,15 @@ fn a_real_cargo_fetch_repairs_corrupt_locked_archive() {
     // Seed the fetch Cargo home with the index cache, unpacked src (so real `cargo
     // fetch` exits 0 even with a damaged `.crate`), and a damaged `.crate`.
     let fetch_cargo = &f.paths.layout.cargo;
-    let dst_index_dir = fetch_cargo.join("registry/index").join(reg_name);
-    let dst_index = dst_index_dir.join(".cache/it/oa/itoa");
-    fs::create_dir_all(dst_index.parent().unwrap()).unwrap();
-    // Cargo's index cache: its version 3, the index's version 2, then text that ends
-    // with NUL: the server's tag, and each release with its entry.
     let entry = serde_json::json!({"name":"itoa","vers":"1.0.19","deps":[],
         "cksum":sum(&good_bytes),"features":{},"yanked":false});
-    let mut index = b"\x03\x02\0\0\0".to_vec();
-    index.extend(format!("etag: \"own\"\01.0.19\0{entry}\0").bytes());
-    fs::write(&dst_index, index).unwrap();
-    fs::write(
-        dst_index_dir.join("config.json"),
-        r#"{"dl":"https://static.crates.io/crates","api":"https://crates.io"}"#,
-    )
-    .unwrap();
+    let reg_name = sparse_index(
+        &fetch_cargo.join("registry"),
+        "it/oa/itoa",
+        "1.0.19",
+        &entry.to_string(),
+        "https://static.crates.io/crates",
+    );
     let dst_src = fetch_cargo.join("registry/src").join(reg_name);
     fs::create_dir_all(&dst_src).unwrap();
     let unpacked = Command::new("tar")
@@ -859,7 +876,7 @@ fn a_real_cargo_fetch_repairs_corrupt_locked_archive() {
         npm: None,
     };
     let cancel = Cancel::default();
-    let fetches = plan(&f.paths, &tools).unwrap();
+    let fetches = plan(&f.paths, &tools, &[], &f.logs).unwrap();
     let seen_cmds = RefCell::new(Vec::new());
     let mut runner = real_runner(&cancel);
     run(

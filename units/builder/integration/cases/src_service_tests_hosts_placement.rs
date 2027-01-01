@@ -13,6 +13,9 @@ mod git_cases {
         let mut ask = gate();
         ask.body = ready(FIRST).body;
         ask.body["purpose"] = "iterate".into();
+        site.worker
+            .slots
+            .resize(1, BTreeMap::from([("demo".into(), 1)]));
         ask.body["steps"] = json!(["unknown"]);
         ask.body["head"] = head.clone().into();
         ask.env.about.as_mut().unwrap().head = Some(head);
@@ -39,6 +42,9 @@ mod git_cases {
             let mut ask = gate();
             ask.body = ready(id).body;
             ask.body["purpose"] = "iterate".into();
+            site.worker
+                .slots
+                .resize(1, BTreeMap::from([("demo".into(), 1)]));
             ask.body["test"] = json!({"steps":tests});
             ask.body["head"] = head.clone().into();
             ask.env.about.as_mut().unwrap().head = Some(head.clone());
@@ -207,7 +213,7 @@ mod git_cases {
                     .await
                     .unwrap()
                     .unwrap()
-                    .value["builds"],
+                    .value["landings"][0]["builds"],
                 json!([id])
             );
         }
@@ -248,6 +254,7 @@ mod git_cases {
                 )
                 .unwrap();
             }
+            worker.slots.resize(1, BTreeMap::from([("demo".into(), 1)]));
             for (purpose, id) in [("ready", FIRST), ("iterate", SECOND), ("custom", THIRD)] {
                 let mut ask = role_request(id);
                 ask.body["purpose"] = purpose.into();
@@ -406,10 +413,9 @@ mod git_cases {
         let producer = next_id(&evt, "demo-linux-x86_64");
         let pack = next_id(&evt, "release-linux-x86_64");
         worker.handle(site.h.clone(), &evt).await.unwrap();
-        worker
-            .record_landing(h, "demo", 1007, json!({"ended":true}))
-            .await
-            .unwrap();
+        had_place(h, LINUX, "demo", 1007).await;
+        let end = ended(h, evt.place.seq).await;
+        worker.record_landing(h, "demo", 1007, end).await.unwrap();
         assert_eq!(get(h, &producer).await.unwrap().value["status"], "queued");
         assert!(h.doc_get(&key(&pack)).await.unwrap().is_none());
         assert!(!site.root.path().join("removed").exists());
@@ -467,7 +473,7 @@ mod git_cases {
         let before = objects();
         assert!(
             worker
-                .validate_local(h, &json!({"request":ask.to_json()}), None)
+                .validate_local(h, &json!({"request":ask.to_json()}), None, None)
                 .await
                 .is_err()
         );

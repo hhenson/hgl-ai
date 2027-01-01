@@ -10,6 +10,8 @@ pub mod http;
 mod merge_event;
 mod private_text;
 pub mod program;
+/// Git's hook on the forge's host. It holds processes and files by calls that Linux alone has.
+#[cfg(target_os = "linux")]
 pub mod receiver;
 mod schema;
 mod text;
@@ -399,3 +401,25 @@ fn provider(script: Arc<http::scripted::Scripted>) -> ForgejoForge {
 }
 
 include!("../../../ci/v3-unit.rs");
+
+/// Run the Ready file comparison against the forge used by the integration suite.
+#[cfg(feature = "integration")]
+pub async fn integration_compare_files(
+    api_base: String,
+    owner: &str,
+    repo: &str,
+    token: String,
+    base: &str,
+    head: &str,
+) -> Result<Vec<String>> {
+    let forge = ForgejoForge {
+        owner: owner.into(),
+        repo: repo.into(),
+        api_base,
+        transport: Arc::new(http::Http::new()?),
+        token,
+    };
+    forge
+        .compare_files(repo, base, head, comparison::Figures::default())
+        .await
+}

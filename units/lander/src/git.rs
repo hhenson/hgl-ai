@@ -9,7 +9,7 @@ use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::standing::fails;
@@ -48,6 +48,10 @@ pub(crate) const MOST_TREE: usize = 4 << 20;
 
 /// Largest combined batch of files read together in [GitWorkspace::texts].
 const MOST_BATCH: usize = 8 << 20;
+
+/// As many files as [GitWorkspace::texts] always reads together, whatever their sizes.
+/// What is left of [MOST_BATCH] is for the headers.
+pub(crate) const SURE_BATCH: usize = MOST_BATCH / MOST_BYTES as usize - 1;
 
 /// Safety limit on stdout of any other Git command.
 const MOST_STDOUT: usize = 64 << 20;
@@ -104,8 +108,18 @@ pub struct Pushed {
     pub taken: bool,
     /// Git saw another old value and sent nothing.
     pub stale: bool,
-    /// The error output, with the lines of the remote's hooks.
+    /// Only a safe diagnostic may be displayed.
     pub output: String,
+    /// Untrusted stderr, for receiver protocol parsing only.
+    pub(crate) receiver: String,
+}
+
+#[cfg(feature = "integration")]
+impl Pushed {
+    /// The structured refusal for this attempt, if the receiver sent one.
+    pub fn refusal(&self, nonce: &str) -> Option<crate::attempt::Refusal> {
+        crate::attempt::Refusal::read(&self.receiver, nonce)
+    }
 }
 
 pub(super) enum PushStatus {
@@ -162,6 +176,75 @@ pub struct GitEndpoint {
     pub auth: GitAuth,
 }
 
+fn remote_cause(stderr: &[u8]) -> &'static str {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    for (cause, patterns) in [
+        (
+            "name resolution failed",
+            &[
+                "could not resolve host",
+                "could not resolve hostname",
+                "name or service not known",
+            ][..],
+        ),
+        (
+            "authentication failed",
+            &[
+                "authentication failed",
+                "could not read username",
+                "returned error: 401",
+                "permission denied (publickey)",
+            ],
+        ),
+        (
+            "access denied",
+            &["returned error: 403", "permission denied"],
+        ),
+        (
+            "certificate check failed",
+            &["certificate verify failed", "ssl certificate problem"],
+        ),
+        (
+            "connection failed",
+            &[
+                "connection refused",
+                "failed to connect",
+                "connection timed out",
+            ],
+        ),
+        (
+            "repository unavailable",
+            &[
+                "repository not found",
+                "does not appear to be a git repository",
+            ],
+        ),
+    ] {
+        if patterns.iter().any(|&pattern| text.contains(pattern)) {
+            return cause;
+        }
+    }
+    "unknown remote failure"
+}
+
+#[cfg(test)]
+#[test]
+fn only_known_git_causes_leave_the_process() {
+    for (stderr, cause) in [
+        (
+            "fatal: Authentication failed for 'private'",
+            "authentication failed",
+        ),
+        (
+            "fatal: Could not resolve host: private",
+            "name resolution failed",
+        ),
+        ("remote: private", "unknown remote failure"),
+    ] {
+        assert_eq!(remote_cause(stderr.as_bytes()), cause);
+    }
+}
+
 impl GitEndpoint {
     pub fn unauthenticated(url: impl Into<String>) -> Self {
         Self {
@@ -174,7 +257,7 @@ impl GitEndpoint {
 /// Isolated bare Git workspace used for forge landings and release-back Git operations.
 pub struct GitWorkspace {
     dir: tempfile::TempDir,
-    disable_authenticated_redirects: bool,
+    landing_urls: Option<(String, String)>,
     timeout: Duration,
     /// See [Self::was_cut].
     cut: AtomicBool,
@@ -187,7 +270,7 @@ impl GitWorkspace {
             tempfile::tempdir().map_err(|_| invalid("cannot create temporary Git workspace"))?;
         let ws = Self {
             dir,
-            disable_authenticated_redirects: false,
+            landing_urls: None,
             timeout: GIT_TIMEOUT,
             cut: AtomicBool::new(false),
         };
@@ -198,10 +281,28 @@ impl GitWorkspace {
 
     /// The primary must stay at the checked repository, even on the same origin.
     /// The unauthenticated staging mirror retains normal Git transport behavior.
-    pub(super) async fn for_landing() -> Result<Self> {
+    pub(super) async fn for_landing(forge: &GitEndpoint, mirror: &GitEndpoint) -> Result<Self> {
         let mut ws = Self::new().await?;
-        ws.disable_authenticated_redirects = true;
+        ws.landing_urls = Some((forge.url.clone(), mirror.url.clone()));
         Ok(ws)
+    }
+
+    fn failure(&self, endpoint: &GitEndpoint, command: &str, out: &Output) -> anyhow::Error {
+        let role = match &self.landing_urls {
+            Some((forge, _)) if *forge == endpoint.url => "forge",
+            Some((_, mirror)) if *mirror == endpoint.url => "mirror",
+            _ => "remote",
+        };
+        let verb = match command {
+            "ls-remote" | "push" | "fetch" => command,
+            _ => "command",
+        };
+        invalid(format!(
+            "git {verb} failed on {} ({}, {})",
+            role,
+            out.status,
+            remote_cause(&out.stderr)
+        ))
     }
 
     /// How long each command has from now on.
@@ -311,6 +412,11 @@ impl GitWorkspace {
         if !self.commit_exists(ancestor).await? || !self.commit_exists(descendant).await? {
             return Ok(false);
         }
+        self.known_ancestor(ancestor, descendant).await
+    }
+
+    /// For verified commits, missing objects are errors, never cacheable negatives.
+    pub(crate) async fn known_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
         let out = self
             .run_raw(
                 &["merge-base", "--is-ancestor", ancestor, descendant],
@@ -326,6 +432,8 @@ impl GitWorkspace {
     }
 
     /// Create a commit directly from `tree` and `parents` with `message` and `identity` (FORGE-6).
+    /// Its date is `timestamp`, or its newest parent's where that is later: Git walks a range
+    /// by date, and stops too early at a commit older than its parents (#6223).
     pub async fn commit_tree(
         &self,
         tree: &str,
@@ -341,7 +449,19 @@ impl GitWorkspace {
             args.push("-p");
             args.push(p);
         }
-        let stamp = timestamp.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let mut timestamp = timestamp;
+        if !parents.is_empty() {
+            let mut dates = vec!["show", "-s", "--no-notes", "--format=%ct"];
+            dates.extend(parents);
+            dates.push("--");
+            for date in self.run_checked(&dates, None, None).await?.lines() {
+                let date = date.parse().ok();
+                let date = date.and_then(|date| DateTime::from_timestamp(date, 0));
+                timestamp = timestamp.max(date.ok_or_else(|| invalid("invalid commit date"))?);
+            }
+        }
+        // Git refuses to read a later year than 2099, though it takes a parent that has one.
+        let stamp = format!("@{} +0000", timestamp.timestamp());
         let out = self
             .run_commit_tree(&args, message, identity, &stamp)
             .await?;
@@ -459,7 +579,7 @@ impl GitWorkspace {
         } else if out.status.code() == Some(1) && rejected(&out.stdout, &refspec) {
             Ok(PushStatus::Rejected)
         } else {
-            Err(invalid("git push failed"))
+            Err(self.failure(endpoint, "push", &out))
         }
     }
 
@@ -494,7 +614,12 @@ impl GitWorkspace {
         Ok(Pushed {
             taken: out.status.success(),
             stale: String::from_utf8_lossy(&out.stdout).contains("\t[rejected] (stale info)"),
-            output: String::from_utf8_lossy(&out.stderr).into_owned(),
+            output: if out.status.success() {
+                String::new()
+            } else {
+                self.failure(endpoint, "push", &out).to_string()
+            },
+            receiver: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
     }
 
@@ -567,7 +692,7 @@ impl GitWorkspace {
         let range = format!("{base}..{head}");
         let log = self
             .run_raw_limited(
-                &["log", "-z", "--format=%H%n%B", &range],
+                &["log", "--topo-order", "-z", "--format=%H%n%B", &range],
                 "the change's commit log",
                 MOST_LIST,
             )
@@ -801,10 +926,11 @@ impl GitWorkspace {
     ) -> Result<String> {
         let out = self.run_raw(args, endpoint, stdin).await?;
         if !out.status.success() {
-            return Err(invalid(format!(
-                "git {} failed",
-                args.first().copied().unwrap_or("command")
-            )));
+            let command = args.first().copied().unwrap_or("command");
+            if let Some(remote) = endpoint {
+                return Err(self.failure(remote, command, &out));
+            }
+            return Err(invalid(format!("git {command} failed")));
         }
         String::from_utf8(out.stdout).map_err(|_| invalid("git produced non-UTF-8 output"))
     }
@@ -816,6 +942,9 @@ impl GitWorkspace {
         stdin: Option<&[u8]>,
     ) -> Result<Output> {
         let mut cmd = self.base_command(endpoint)?;
+        if endpoint.is_some() {
+            cmd.env("LC_ALL", "C");
+        }
         cmd.args(args);
         let name = args.first().copied().unwrap_or("command");
         self.exec(cmd, stdin, name).await
@@ -861,6 +990,9 @@ impl GitWorkspace {
                 "credential.helper=",
                 "-c",
                 "commit.gpgSign=false",
+                // With it `--topo-order` walks a range right whatever the dates (#6223).
+                "-c",
+                "fetch.writeCommitGraph=true",
             ])
             .env_remove("GIT_DIR")
             .env_remove("GIT_COMMON_DIR")
@@ -890,7 +1022,7 @@ impl GitWorkspace {
             && let GitAuth::HttpAuthHeader(header) = &ep.auth
             && let Some(origin) = http_origin(&ep.url)?
         {
-            if self.disable_authenticated_redirects {
+            if self.landing_urls.is_some() {
                 cmd.args(["-c", "http.followRedirects=false"]);
             }
             cmd.env("GIT_CONFIG_COUNT", "1")
@@ -1012,6 +1144,8 @@ fn a_file_that_is_too_large_is_refused_by_its_size() {
     assert!(e.is::<crate::standing::Unmet>());
     let why = "the batch of files exceeds 8388608 bytes, and the lander reads 8388608 at most";
     assert_eq!(e.to_string(), why);
+    let sure = format!("blob {MOST_BYTES}\n").repeat(SURE_BATCH);
+    check_sizes(&sure, &many[..SURE_BATCH]).unwrap();
 }
 
 /// The answer of `cat-file --batch` with a type and a size in each header.

@@ -1,0 +1,58 @@
+{
+  "env": {
+    "id": "silent-20261226T051100Z-host-a-impl-demo-12-1-1-2",
+    "kind": "evt.roles.silent",
+    "v": 1,
+    "time": "20261226T054000Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "seat_parts": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "implementor",
+    "account": "claude-a",
+    "model": "claude-opus-5-5"
+  },
+  "body": {
+    "turn": "20261226T051100Z-host-a-impl-demo-12-1-1",
+    "host": "host-a",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "alert": 2,
+    "silent_minutes": 10,
+    "last_event_at": "20261226T053000Z",
+    "truncated": true,
+    "processes": [
+      {
+        "name": "claude",
+        "pid": 5200,
+        "ppid": 5150,
+        "killable": false
+      },
+      {
+        "name": "bash",
+        "pid": 5210,
+        "ppid": 5200,
+        "start": 123456789,
+        "killable": true
+      },
+      {
+        "name": "ssh",
+        "pid": 5215,
+        "ppid": 5210,
+        "start": 123456890,
+        "killable": true
+      }
+    ]
+  }
+}

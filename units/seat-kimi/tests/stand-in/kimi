@@ -1,10 +1,13 @@
 #!/bin/sh
 # Disposable Kimi Code CLI double for the integration tier.
-# Only the fixture's selected OAuth file login can authenticate.
+# Only the fixture's selected OAuth file login can authenticate. What it prints, where it
+# keeps a session and how it renews a sign-in follow the published source of 2.8.1.
 set -eu
 umask 077
 test "${NO_COLOR:-}" = 1
 test -z "${KIMI_API_KEY:-}${MOONSHOT_API_KEY:-}${HGL_AI_HUB_CREDENTIAL:-}"
+test -z "${KIMI_CODE_TRUST_WORKSPACE+x}${KIMI_CODE_OAUTH_HOST+x}${KIMI_MODEL_NAME+x}"
+test "${KIMI_CODE_NO_AUTO_UPDATE:-}${KIMI_DISABLE_TELEMETRY:-}" = 11
 test -z "${CARGO_HOME+x}${GIT_CONFIG_GLOBAL+x}${GH_CONFIG_DIR+x}"
 
 dir=${KIMI_CODE_HOME:-$HOME/.kimi-code}
@@ -19,32 +22,53 @@ case "${1:-}" in
     exit 0
     ;;
   login)
-    test "$KIMI_CODE_HOME" = "$HOME/.kimi-code"
+    cred=$dir/credentials/kimi-code.json
+    # A sign-in that is there is renewed, and nobody is asked.
+    if grep -q '"refresh_token":"disposable-' "$cred" 2>/dev/null; then
+      grep -q '"expires_at":1[,}]' "$cred" || exit 0
+      printf '%s\n' '{"access_token":"renewed-token","refresh_token":"disposable-renewed","expires_at":4102444800,"expires_in":3600}' > "$cred.tmp"
+      mv "$cred.tmp" "$cred"
+      echo "Logged in to managed:kimi-code." >&2
+      exit 0
+    fi
+    test ! -e "$cred"
     if test -f "$HOME/silent-login"; then
       exit 0
     fi
-    echo "Open https://login.example/device"
-    echo "Enter code: ABCD-EFGH"
-    if ! test -f "$HOME/unchanged-login"; then
-      mkdir -p "$dir/credentials"
-      cat > "$dir/config.toml" <<'EOF'
+    address=https://login.example/device?user_code=ABCD-EFGH
+    # The vendor can give an address without the code.
+    test ! -f "$HOME/plain-address" || address=https://login.example/device
+    {
+      echo
+      echo "Opening browser for Kimi device login: $address"
+      echo "If the browser did not open, paste the URL above and enter code: ABCD-EFGH"
+      echo "Code expires in 900s."
+      echo "Waiting for authorization to complete…"
+    } >&2
+    if test -f "$HOME/unchanged-login"; then
+      echo "Login failed: fixture secret" >&2
+      exit 1
+    fi
+    mkdir -p "$dir/credentials"
+    cat > "$dir/config.toml" <<'EOF'
 [providers."managed:kimi-code".oauth]
 storage = "file"
 key = "oauth/kimi-code"
 EOF
-      chmod 0600 "$dir/config.toml"
-      printf '%s\n' '{"access_token":"disposable-token","refresh_token":"disposable-refresh"}' > "$dir/credentials/kimi-code.json"
-      chmod 0600 "$dir/credentials/kimi-code.json"
-    fi
+    chmod 0600 "$dir/config.toml"
+    printf '%s\n' '{"access_token":"disposable-token","refresh_token":"disposable-refresh","expires_at":4102444000,"expires_in":3600}' > "$cred"
+    chmod 0600 "$cred"
     exit 0
     ;;
 esac
 
 # Headless print-mode turn.
 test "$KIMI_CODE_HOME" = "$HOME/.kimi-code"
-test -L "$dir/config.toml"
-test -L "$dir/credentials/kimi-code.json"
-test -s "$dir/credentials/kimi-code.json"
+for file in "$dir/config.toml" "$dir/credentials/kimi-code.json"; do
+  test -s "$file"
+  test ! -L "$file"
+done
+grep -q '"access_token":"[^"]' "$dir/credentials/kimi-code.json"
 
 # Print mode takes --prompt=... and reads nothing from stdin.
 stdin_bytes=$(cat)
@@ -58,6 +82,7 @@ test -n "$model"
 shift 4
 
 id=session_fixture
+session=
 resumed=0
 prompt=
 while [ "$#" -gt 0 ]; do
@@ -65,7 +90,19 @@ while [ "$#" -gt 0 ]; do
     --session=*)
       id=${1#--session=}
       resumed=1
-      test -s "$dir/sessions/$id.jsonl"
+      for found in "$dir/sessions"/*/"$id"; do
+        test ! -s "$found/state.json" || session=$found
+      done
+      if test -z "$session"; then
+        echo "error: failed to run prompt: Session \"$id\" not found." >&2
+        echo "See log: hidden" >&2
+        exit 1
+      fi
+      if ! grep -q "\"cwd\": *\"$(pwd -P)\"" "$session/state.json"; then
+        echo "error: failed to run prompt: Session \"$id\" was created under a different directory." >&2
+        echo "See log: hidden" >&2
+        exit 1
+      fi
       shift
       ;;
     --add-dir)
@@ -106,7 +143,8 @@ case "$prompt" in
     exit 1
     ;;
   *refusal*)
-    printf '%s\n' '{"role":"meta","type":"error","code":"provider.permission_denied","message":"fixture secret"}'
+    printf '%s\n' '{"role":"meta","type":"system.version","version":"2.8.1"}'
+    printf '%s\n' 'error: failed to run prompt: provider.auth_error: 401 fixture secret' 'See log: hidden' >&2
     exit 1
     ;;
   *crash*)
@@ -116,21 +154,25 @@ case "$prompt" in
 esac
 
 if test "$resumed" = 0; then
-  mkdir -p "$dir/sessions"
-  cat > "$dir/sessions/$id.jsonl" <<EOF
-{"role":"user","content":"first"}
-{"role":"assistant","reasoning_content":"private","tool_calls":[{"type":"function","function":{"name":"Bash","arguments":"{\\"command\\":\\"ls\\"}"}}]}
-{"role":"tool","content":"hidden"}
-{"role":"assistant","content":"answer"}
-{"role":"meta","type":"session.resume_hint","session_id":"$id"}
+  session=$dir/sessions/wd_src_0123456789ab/$id
+  mkdir -p "$session/agents/main"
+  printf '{"id":"%s","version":2,"cwd":"%s","agents":{"main":{"homedir":"%s","type":"main"}}}\n' \
+    "$id" "$(pwd -P)" "$session/agents/main" > "$session/state.json"
+  cat > "$session/agents/main/wire.jsonl" <<'EOF'
+{"type":"metadata","protocol_version":"1.5","created_at":1}
+{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"first"}],"toolCalls":[],"origin":{"kind":"user"}}}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"content.part","part":{"type":"think","think":"private"}}}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"tool.result","output":"hidden"}}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"content.part","part":{"type":"text","text":"answer"}}}
 EOF
 fi
 
 case "$prompt" in
   *refresh-login*)
-    # Simulate a CLI token refresh replacing the binding symlink (#605, #2794).
-    rm -f "$dir/credentials/kimi-code.json"
-    printf '%s\n' '{"access_token":"refreshed-copy"}' > "$dir/credentials/kimi-code.json"
+    # The CLI renews its sign-in by a new file renamed into place (#605, #2794).
+    cred=$dir/credentials/kimi-code.json
+    printf '%s\n' '{"access_token":"turn-token","refresh_token":"disposable-turn","expires_at":4102444400,"expires_in":3600}' > "$cred.tmp"
+    mv "$cred.tmp" "$cred"
     ;;
 esac
 

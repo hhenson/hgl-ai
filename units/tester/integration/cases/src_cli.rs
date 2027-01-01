@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod in_a_turn {
     use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use hgl_ai_kit::{
         ScriptedClock,
         hub::memory::{MemoryClient, MemoryHub},

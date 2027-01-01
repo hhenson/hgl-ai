@@ -12,9 +12,12 @@ mod close;
 mod debug;
 mod deputy;
 mod distil;
+mod elsewhere;
 mod endpoint;
 mod escalate;
 mod git;
+mod git_patch;
+mod groups;
 pub mod health;
 #[cfg(test)]
 #[path = "../tests/support/inputs.rs"]
@@ -26,6 +29,7 @@ mod limits;
 mod lines;
 mod links;
 mod merge_again;
+mod merge_loss;
 mod note_checks;
 mod note_send;
 mod open;
@@ -37,6 +41,7 @@ mod record;
 mod relay;
 mod replies;
 mod review;
+mod run_build;
 mod run_lock;
 mod said;
 #[cfg(test)]
@@ -47,6 +52,7 @@ mod service;
 mod soft_limit;
 mod target;
 mod test_writer;
+mod texts;
 mod triage;
 mod turn;
 mod way;
@@ -86,8 +92,11 @@ impl TaskFile {
     }
 }
 
+type UnitCache = std::sync::Arc<std::sync::Mutex<Option<(String, Vec<String>)>>>;
+
 #[derive(Debug, Clone)]
 pub struct Trees {
+    units: UnitCache,
     git: git::TreeGit,
     checkout: PathBuf,
 }
@@ -96,6 +105,7 @@ impl Trees {
     pub fn new(checkout: PathBuf, git: Git) -> Self {
         Self {
             checkout,
+            units: Default::default(),
             git: git::TreeGit {
                 git,
                 stop: child::Stop::new(&Env::new()),
@@ -247,6 +257,18 @@ pub struct Roles<'a> {
     pub input_fd: Option<std::os::fd::BorrowedFd<'a>>,
 }
 
+fn parse_turn(
+    request: &serde_json::Value,
+) -> anyhow::Result<(Option<close::Closing>, Option<job::Job>)> {
+    replies::check_matches(request)?;
+    // A worker's closing note never reaches a model's turn.
+    if close::is_closing(request) {
+        Ok((Some(close::Closing::parse(request)?), None))
+    } else {
+        Ok((None, Some(job::Job::parse(request)?)))
+    }
+}
+
 impl hgl_ai_kit::command::Command for Roles<'_> {
     fn unit(&self) -> &str {
         "roles"
@@ -264,7 +286,8 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
     }
     fn words(&self, id: &str) -> Vec<String> {
         match id {
-            "cmd.roles.turn.v2" => vec!["roles".into(), "turn".into()],
+            "cmd.roles.follow.v1" | "cmd.roles.follow-check.v1" => vec!["roles".into()],
+            "cmd.roles.turn.v3" => vec!["roles".into(), "turn".into()],
             "cmd.roles.note-send.v1" => vec!["note".into(), "send".into()],
             "cmd.roles.ask.v1" => vec!["ask".into()],
             "cmd.roles.ask-reply.v1" => vec!["ask".into(), "reply".into()],
@@ -300,25 +323,29 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             Some((last, words)) if last == prepared::FLAG => (words, true),
             _ => (args, false),
         };
+        // The kit consumed --host-file. Give tree and the other children
+        // the same override, ahead of the inherited file and XDG defaults.
+        let mut host_env = std::borrow::Cow::Borrowed(env);
+        if let Some(path) = &ctx.host_file {
+            host_env.to_mut().insert(
+                hgl_ai_kit::settings::HOST_FILE_ENV.into(),
+                path.as_os_str().to_owned(),
+            );
+        }
+        if args == ["roles", "follow"] || args == ["follow"] {
+            let request = ctx.request.as_ref().context("missing request")?;
+            let result = rt.block_on(turn::follow::run(&host_env, request))?;
+            return Ok(hgl_ai_kit::command::Done::new(result, ""));
+        }
+        if args == ["roles", "follow-check"] || args == ["follow-check"] {
+            let request = ctx.request.as_ref().context("missing request")?;
+            let result = rt.block_on(turn::follow::check(&host_env, request))?;
+            return Ok(hgl_ai_kit::command::Done::new(result, ""));
+        }
         if words == ["roles", "turn"] || words == ["turn"] {
             let request = ctx.request.as_ref().context("missing request")?;
-            // A worker's closing note never reaches a model's turn.
-            let closing = close::is_closing(request)
-                .then(|| close::Closing::parse(request))
-                .transpose()?;
-            let j = closing
-                .is_none()
-                .then(|| job::Job::parse(request))
-                .transpose()?;
-            // The kit consumed --host-file. Give each child the same
-            // override, ahead of the inherited host file and XDG defaults.
-            let mut env = std::borrow::Cow::Borrowed(env);
-            if let Some(path) = &ctx.host_file {
-                env.to_mut().insert(
-                    hgl_ai_kit::settings::HOST_FILE_ENV.into(),
-                    path.as_os_str().to_owned(),
-                );
-            }
+            let (closing, j) = parse_turn(request)?;
+            let env = host_env;
             // The bridge gives its flag to a bound turn alone. A triage turn is not one, and
             // prepares nothing, but all that it does goes through its bridge.
             let relayed = j.as_ref().is_some_and(|j| j.triage.is_some());
@@ -356,7 +383,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             });
             Ok(hgl_ai_kit::command::Done::new(result, ""))
         } else if args.starts_with(&["note".into(), "send".into()]) {
-            rt.block_on(note_send::send_in_turn(env, &args[2..], input))
+            rt.block_on(note_send::send_in_turn(env, &args[2..], ctx.json, input))
         } else if args.first().is_some_and(|word| word == "ask") {
             rt.block_on(ask::send_in_turn(env, &args[1..], input))
         } else if args.first().is_some_and(|word| word == "act") {
@@ -376,11 +403,15 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
         } else if let Some(at) = args.iter().take(2).position(|word| word == "run-build")
             && args[..at].iter().all(|word| word == "roles")
         {
-            rt.block_on(debug::build_in_turn(env, &args[at + 1..]))
+            rt.block_on(run_build::send_in_turn(env, &args[at + 1..]))
+        } else if let Some(at) = args.iter().take(2).position(|word| word == "text")
+            && args[..at].iter().all(|word| word == "roles")
+        {
+            rt.block_on(texts::send_in_turn(env, &args[at + 1..]))
         } else {
             anyhow::bail!(
-                "expected roles turn, roles health, roles merge-again, roles run-tests, roles \
-                 run-build, note send, ask, act, issue new or record"
+                "expected roles turn, roles follow, roles health, roles merge-again, roles run-tests, roles \
+                 run-build, roles text, note send, ask, act, issue new or record"
             )
         }
     }

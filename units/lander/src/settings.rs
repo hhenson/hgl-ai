@@ -9,8 +9,12 @@ use chrono::{NaiveTime, Timelike};
 use hgl_ai_kit::clock::Time;
 use hgl_ai_kit::settings::{HubSettings, expand, load_from};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+mod rules;
+use rules::Operating;
 
 /// A Git host. `{repo}` in the URL is the repository's name.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -66,7 +70,7 @@ fn secret(path: &Path) -> Result<String> {
     Ok(value.into())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Figures {
     /// How long the dispatch lease outlives a lander that stops.
@@ -75,7 +79,9 @@ pub struct Figures {
     pub lease_refreshes: u32,
     /// How often an ask is tried again under a new lease.
     pub lease_retries: u32,
-    /// The wait after a failed read or push.
+    /// The wait after a push refused by the forge.
+    pub refusal_retry_seconds: u32,
+    /// The wait after other errors.
     pub retry_seconds: u32,
     /// The longest wait between two looks at an open ask.
     pub recheck_seconds: u32,
@@ -83,10 +89,19 @@ pub struct Figures {
     pub ask_seconds: u32,
     /// How many asks have a gate under way at once. 1: only the first in line.
     pub gates_ahead: u32,
-    /// How many changes a gate of a repository-only project may cover. 0: no new gate.
+    /// Maximum changes in a shared train. Zero pauses admission and drains shared trains.
     pub batch: u32,
     /// Maximum number of repository trains with a gate in flight.
     pub trains: u32,
+    /// A root recipe edit can wait behind this many other ready changes.
+    pub recipe_min_others: u32,
+    /// How many trains may land ahead of that edit.
+    pub recipe_max_trains: u32,
+    /// How long a landed train gives its remaining members to qualify on the new main.
+    pub train_recheck_seconds: u32,
+    /// How many extra builds a red train may cost on one `main`. What does not fit is not sent,
+    /// and a person is told. 0: a person drops the member.
+    pub red_builds: u32,
     /// How many changes a gate may stand on that are to land first. 0: each gate is on
     /// `main` alone.
     pub stack_ahead: u32,
@@ -106,8 +121,12 @@ pub struct Figures {
     pub override_merge_tries: u32,
     /// The size at which an evidence page or `queue-renew` plan page is full.
     pub page_bytes: usize,
+    /// Attempts to save the writer decision marker before deferring recovery.
+    pub decision_recovery_tries: usize,
     /// How many pages the evidence head names itself before they move into the index.
     pub evidence_head_pages: usize,
+    /// Maximum consecutive EVT places to save together, including the delivery.
+    pub evidence_batch: usize,
     /// How many earlier evidence pages stay in memory after a read.
     pub evidence_page_cache: usize,
     /// The most rows or child references in one evidence index document.
@@ -158,11 +177,16 @@ impl Default for Figures {
             lease_refreshes: 3,
             lease_retries: 1,
             retry_seconds: 30,
+            refusal_retry_seconds: 3,
             recheck_seconds: 60,
             ask_seconds: 30,
             gates_ahead: 6,
             batch: 16,
             trains: 4,
+            recipe_min_others: 4,
+            recipe_max_trains: 2,
+            train_recheck_seconds: 180,
+            red_builds: 24,
             stack_ahead: 0,
             risk_seconds: 60,
             git_seconds: 60,
@@ -171,7 +195,9 @@ impl Default for Figures {
             override_late_seconds: 600,
             override_merge_tries: 3,
             page_bytes: 128 << 10,
+            decision_recovery_tries: 3,
             evidence_head_pages: 16,
+            evidence_batch: 1,
             evidence_page_cache: 32,
             evidence_index_rows: 256,
             evidence_index_cache: 64,
@@ -227,10 +253,25 @@ impl Figures {
         }
     }
 
+    pub async fn for_command(self, hub: &dyn hgl_ai_kit::hub::Hub) -> Self {
+        let read = async {
+            let doc = hub.doc_get(crate::review_policy::PolicyDoc::RULES).await?;
+            Operating::read(doc.as_ref().map(|d| &d.value))?.figures(self.clone())
+        };
+        match read.await {
+            Ok(figures) => figures,
+            Err(error) => {
+                tracing::warn!(%error, "cannot use lander rules, the command uses the file figures");
+                self
+            }
+        }
+    }
+
     fn check(&self) -> Result<()> {
         for (name, value) in [
             ("lease_seconds", self.lease_seconds),
             ("retry_seconds", self.retry_seconds),
+            ("refusal_retry_seconds", self.refusal_retry_seconds),
             ("recheck_seconds", self.recheck_seconds),
             ("ask_seconds", self.ask_seconds),
             ("gates_ahead", self.gates_ahead),
@@ -245,7 +286,9 @@ impl Figures {
             ensure!(value > 0, "{name} is zero");
         }
         for (name, value) in [
+            ("decision_recovery_tries", self.decision_recovery_tries),
             ("evidence_head_pages", self.evidence_head_pages),
+            ("evidence_batch", self.evidence_batch),
             ("evidence_missing_ranges", self.evidence_missing_ranges),
             ("dispatch_compact_batch", self.dispatch_compact_batch),
             ("renew_listed_bytes", self.renew_listed_bytes),
@@ -333,11 +376,13 @@ impl Figures {
     fn line(&self) -> String {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
-             recheck_seconds {}, ask_seconds {}, gates_ahead {}, batch {}, trains {}, stack_ahead {}, \
+             refusal_retry_seconds {}, \
+             recheck_seconds {}, ask_seconds {}, gates_ahead {}, batch {}, trains {}, red_builds {}, \
+             recipe_min_others {}, recipe_max_trains {}, train_recheck_seconds {}, stack_ahead {}, \
              risk_seconds {}, \
              git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, \
-             override_late_seconds {}, override_merge_tries {}, page_bytes {}, \
-             evidence_head_pages {}, evidence_page_cache {}, evidence_index_rows {}, \
+             override_late_seconds {}, override_merge_tries {}, page_bytes {}, decision_recovery_tries {}, \
+             evidence_head_pages {}, evidence_batch {}, evidence_page_cache {}, evidence_index_rows {}, \
              evidence_index_cache {}, evidence_missing_ranges {}, dispatch_compact_batch {}, \
              renew_listed_bytes {}, renew_listed_line_chars {}, receiver_error_chars {}, \
              attempts_counted {}, attempts_reason_chars {}, \
@@ -348,11 +393,16 @@ impl Figures {
             self.lease_refreshes,
             self.lease_retries,
             self.retry_seconds,
+            self.refusal_retry_seconds,
             self.recheck_seconds,
             self.ask_seconds,
             self.gates_ahead,
             self.batch,
             self.trains,
+            self.red_builds,
+            self.recipe_min_others,
+            self.recipe_max_trains,
+            self.train_recheck_seconds,
             self.stack_ahead,
             self.risk_seconds,
             self.git_seconds,
@@ -361,7 +411,9 @@ impl Figures {
             self.override_late_seconds,
             self.override_merge_tries,
             self.page_bytes,
+            self.decision_recovery_tries,
             self.evidence_head_pages,
+            self.evidence_batch,
             self.evidence_page_cache,
             self.evidence_index_rows,
             self.evidence_index_cache,
@@ -494,10 +546,49 @@ impl Default for Gate {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecipeWait {
+    pub min_others: Option<u32>,
+    pub max_trains: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct CompileAhead {
+    pub checks: bool,
+    pub at_once: usize,
+    pub length: usize,
+    pub keep_seconds: u32,
+    pub timeout_seconds: u32,
+}
+
+impl Default for CompileAhead {
+    fn default() -> Self {
+        Self {
+            checks: false,
+            at_once: 1,
+            length: 16,
+            keep_seconds: 21600,
+            timeout_seconds: 3600,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    /// Explicit opt-in. Only repositories with the sole target `repository`.
+    #[serde(default)]
+    pub(crate) compile_ahead: BTreeMap<String, CompileAhead>,
+    #[serde(default)]
+    pub write_v5: bool,
+    /// Write `landing-attempt.v6` and v7. Only once every reader of them runs.
+    #[serde(default)]
+    pub write_scoped: bool,
+    #[serde(default)]
+    pub recipe_wait: BTreeMap<String, RecipeWait>,
+    /// Opt-in for shared repository trains (sole `repository` target) or unit trains.
+    /// Unit trains also require the coordinated Forge receiver setting.
     #[serde(default)]
     pub train_repositories: std::collections::BTreeSet<String>,
     #[serde(default)]
@@ -532,7 +623,23 @@ impl Settings {
     fn read(path: &Path) -> Result<Self> {
         let settings: Self = load_from(path, "lander")?;
         settings.wide.check()?;
+        for (repo, c) in &settings.compile_ahead {
+            ensure!(
+                settings.train_repositories.contains(repo)
+                    && c.length > 0
+                    && (1..=86400).contains(&c.keep_seconds)
+                    && c.timeout_seconds > 0,
+                "invalid compile_ahead settings for {repo}"
+            );
+        }
         settings.figures.check()?;
+        ensure!(
+            settings
+                .recipe_wait
+                .keys()
+                .all(|r| hgl_ai_kit::hub::is_repo(r)),
+            "invalid name in recipe_wait"
+        );
         ensure!(
             settings
                 .train_repositories
@@ -553,9 +660,9 @@ impl Settings {
             settings.checks.as_ref().is_none_or(|p| p.is_absolute()),
             "checks is not an absolute path"
         );
-        // Other names can be set, but no setting lets a held change land.
+        // An empty list cannot prove no-hold, including for legacy repositories.
         ensure!(
-            !settings.hold_labels.is_empty()
+            (settings.write_v5 || !settings.hold_labels.is_empty())
                 && settings.hold_labels.iter().all(|l| !l.trim().is_empty()),
             "hold_labels is empty or has an empty label"
         );
@@ -566,35 +673,129 @@ impl Settings {
     pub fn full(&self, repo: &str) -> String {
         self.full_name.replace("{repo}", repo).to_ascii_lowercase()
     }
+
+    pub(crate) fn recipe_limits(&self, repo: &str) -> (usize, u32) {
+        let local = self.recipe_wait.get(repo);
+        let others = local
+            .and_then(|r| r.min_others)
+            .unwrap_or(self.figures.recipe_min_others);
+        let trains = local
+            .and_then(|r| r.max_trains)
+            .unwrap_or(self.figures.recipe_max_trains);
+        (others as usize, trains)
+    }
 }
 
 pub struct Live {
     path: PathBuf,
-    state: Mutex<(Settings, Option<String>)>,
+    state: Mutex<State>,
+    refresh: tokio::sync::Mutex<()>,
+}
+
+struct State {
+    host: Settings,
+    effective: Settings,
+    rules: Operating,
+    file_error: Option<String>,
+    rules_error: Option<String>,
 }
 
 impl Live {
     /// The first read has no last good value to keep.
     pub fn open(path: &Path) -> Result<Self> {
+        let host = Settings::read(path)?;
         Ok(Self {
             path: path.into(),
-            state: Mutex::new((Settings::read(path)?, None)),
+            state: Mutex::new(State {
+                effective: host.clone(),
+                host,
+                rules: Operating::default(),
+                file_error: None,
+                rules_error: None,
+            }),
+            refresh: tokio::sync::Mutex::new(()),
         })
     }
 
-    pub fn current(&self) -> Settings {
+    /// Refresh from the same record used for batch and flow. A failed read or
+    /// invalid combination keeps the last good operating rules.
+    pub(crate) async fn refresh_rules(
+        &self,
+        hub: &dyn hgl_ai_kit::hub::Hub,
+    ) -> Result<Option<hgl_ai_kit::hub::Doc>> {
+        let _refresh = self.refresh.lock().await;
+        let read = hub.doc_get(crate::review_policy::PolicyDoc::RULES).await;
+        let candidate = match &read {
+            Ok(doc) => Operating::read(doc.as_ref().map(|d| &d.value)),
+            Err(_) => Err(anyhow::anyhow!("cannot read lander operating rules")),
+        };
         let mut state = self.state.lock().expect("settings");
-        match Settings::read(&self.path) {
-            Ok(settings) => *state = (settings, None),
+        let result = candidate.and_then(|rules| {
+            let file = Settings::read(&self.path);
+            let host = file.as_ref().unwrap_or(&state.host);
+            let effective = rules.effective(host.clone())?;
+            state.effective = effective;
+            if let Ok(host) = file {
+                state.host = host;
+                state.file_error = None;
+            }
+            state.rules = rules;
+            Ok(())
+        });
+        state.rules_error = result.as_ref().err().map(|e| format!("{e:#}"));
+        read.map_err(Into::into)
+    }
+
+    pub fn current(&self) -> Settings {
+        self.snapshot(None)
+    }
+
+    pub(crate) fn for_repo(&self, repo: &str) -> Settings {
+        self.snapshot(Some(repo))
+    }
+
+    fn snapshot(&self, repo: Option<&str>) -> Settings {
+        let mut state = self.state.lock().expect("settings");
+        match Settings::read(&self.path).and_then(|host| {
+            if host != state.host {
+                state.effective = state.rules.effective(host.clone())?;
+                state.host = host;
+            }
+            Ok(())
+        }) {
+            Ok(()) => state.file_error = None,
             Err(e) => {
                 let why = crate::redact::redact(&format!("{e:#}"));
-                if state.1.as_ref() != Some(&why) {
+                if state.file_error.as_ref() != Some(&why) {
                     tracing::warn!(%why, "invalid settings, the last good ones stay in force");
                 }
-                state.1 = Some(why);
+                state.file_error = Some(why);
             }
         }
-        state.0.clone()
+        let mut settings = state.effective.clone();
+        if let Some(repo) = repo {
+            state.rules.apply_repo(&mut settings, repo);
+        }
+        settings
+    }
+
+    pub(crate) fn rules_shown(&self) -> (String, Option<String>) {
+        let state = self.state.lock().expect("settings");
+        let rows = state.rules.repositories().into_iter().map(|repo| {
+            let mut s = state.effective.clone();
+            state.rules.apply_repo(&mut s, repo);
+            format!(
+                "{repo}: {}, gate.stop_on_failure {}, recipe_wait {:?}, hold_labels {:?}, write_version_five {}, train {}",
+                s.wide.line(), s.gate.stop_on_failure, s.recipe_limits(repo), s.hold_labels,
+                s.write_v5, s.train_repositories.contains(repo)
+            )
+        }).collect::<Vec<_>>();
+        let line = if rows.is_empty() {
+            "service defaults for repository policy".into()
+        } else {
+            rows.join(", ")
+        };
+        (line, state.rules_error.clone())
     }
 
     /// What is in force, and why the file is not where it differs.
@@ -602,13 +803,28 @@ impl Live {
         let settings = self.current();
         let labels = settings.hold_labels.join(", ");
         let line = format!(
-            "{}, {}, gate.stop_on_failure {}, train_repositories {:?}, hold_labels [{labels}]",
+            "{}, {}, gate.stop_on_failure {}, train_repositories {:?}, recipe_wait {:?}, compile_ahead {:?}, hold_labels [{labels}]",
             settings.figures.line(),
             settings.wide.line(),
             settings.gate.stop_on_failure,
-            settings.train_repositories
+            settings.train_repositories,
+            settings.recipe_wait,
+            settings.compile_ahead
         );
-        (line, self.state.lock().expect("settings").1.clone())
+        let line = if settings.write_v5 {
+            format!("{line}, write_v5 true")
+        } else {
+            line
+        };
+        let line = if settings.write_scoped {
+            format!("{line}, write_scoped true")
+        } else {
+            line
+        };
+        (
+            line,
+            self.state.lock().expect("settings").file_error.clone(),
+        )
     }
 }
 
@@ -619,6 +835,164 @@ mod tests {
     const FILE: &str = "[lander]\nlanding='landing.toml'\nfull_name='Acme/{repo}'\n\
         hub={url='nats://hub',credential='seed'}\n\
         forge={url='https://forge/{repo}.git'}\nmirror={url='https://second/{repo}.git'}\n";
+
+    #[tokio::test]
+    async fn operating_rules_change_and_revert_live() -> Result<()> {
+        use hgl_ai_kit::hub::{Hub, memory::MemoryHub};
+        use serde_json::json;
+
+        let (hub, _) = MemoryHub::scripted();
+        let lander = hub.connect("lander");
+        let writer = hub.connect("rules");
+        let key = crate::review_policy::PolicyDoc::RULES;
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            file.path(),
+            format!(
+                "{FILE}train_repositories=['other']\n[lander.recipe_wait.demo]\nmin_others=7\n[lander.figures]\nreview_search_limit=500\n"
+            ),
+        )?;
+        let live = Live::open(file.path())?;
+        live.refresh_rules(&lander).await?;
+        assert_eq!(live.for_repo("demo").recipe_limits("demo"), (7, 2));
+        assert!(!live.for_repo("demo").train_repositories.contains("demo"));
+
+        assert_eq!(live.current().figures.review().search, 500);
+        let saved = writer
+            .doc_create(
+                key,
+                json!({
+                    "coordinator": {"review_search_limit": 700}
+                }),
+            )
+            .await?;
+        live.refresh_rules(&lander).await?;
+        assert_eq!(live.current().figures.review().search, 700);
+
+        let bad = json!({"coordinator": {"review_search_limit": 0}});
+        let saved = writer.doc_update(key, bad, saved).await?;
+        live.refresh_rules(&lander).await?;
+        assert_eq!(live.current().figures.review().search, 700);
+        assert!(
+            live.rules_shown()
+                .1
+                .unwrap()
+                .contains("review_search_limit")
+        );
+
+        // Seed the reader directly. The writer needs the lander responder to
+        // accept publishing a train membership change.
+        let doc = json!({"lander": {
+            "figures": {"ask_seconds": 11, "batch": 0, "overdue_seconds": 20, "review_search_limit": 900},
+            "batch": {"demo": 9},
+            "wide": {"demo": {"at_once": 0, "hours": "23:00-02:00"}},
+            "gate": {"demo": {"stop_on_failure": false}},
+            "recipe_wait": {"demo": {"max_trains": 3}},
+            "write_version_five": {"demo": true},
+            "hold_labels": {"demo": []},
+            "train_repositories": {"demo": true, "other": false}
+        }});
+        let saved = writer.doc_update(key, doc.clone(), saved).await?;
+        live.refresh_rules(&lander).await?;
+        let demo = live.for_repo("demo");
+        assert_eq!(demo.figures.ask_seconds, 11);
+        assert_eq!(demo.figures.review().search, 500);
+        assert_eq!(demo.figures.batch, 16);
+        assert_eq!(demo.recipe_limits("demo"), (7, 3));
+        assert_eq!(demo.wide.at_once, 0);
+        assert_eq!(demo.wide.hours, "23:00-02:00");
+        assert!(!demo.gate.stop_on_failure);
+        assert!(demo.write_v5 && demo.hold_labels.is_empty());
+        assert!(demo.train_repositories.contains("demo"));
+        assert!(!live.for_repo("other").train_repositories.contains("other"));
+        assert_eq!(live.for_repo("other").wide, Wide::default());
+        assert_eq!(
+            Figures::default()
+                .for_command(&lander)
+                .await
+                .overdue_seconds,
+            20
+        );
+
+        let mut bad = doc;
+        bad["lander"]["figures"]["ask_seconds"] = json!(0);
+        let saved = writer.doc_update(key, bad, saved).await?;
+        live.refresh_rules(&lander).await?;
+        assert_eq!(live.for_repo("demo"), demo);
+        assert!(live.rules_shown().1.is_some());
+
+        let bad = json!({"lander": {"hold_labels": {"demo": []}}});
+        let saved = writer.doc_update(key, bad, saved).await?;
+        live.refresh_rules(&lander).await?;
+        assert_eq!(live.for_repo("demo"), demo);
+        assert!(live.rules_shown().1.unwrap().contains("hold_labels"));
+
+        writer.doc_update(key, json!({}), saved).await?;
+        live.refresh_rules(&lander).await?;
+        let demo = live.for_repo("demo");
+        assert_eq!(demo.wide, Wide::default());
+        assert_eq!(
+            demo.figures,
+            Figures {
+                review_search_limit: 500,
+                ..Figures::default()
+            }
+        );
+        assert_eq!(demo.recipe_limits("demo"), (7, 2));
+        assert!(demo.gate.stop_on_failure && !demo.write_v5);
+        assert_eq!(demo.hold_labels, hold_labels());
+        assert!(!demo.train_repositories.contains("demo"));
+        assert!(demo.train_repositories.contains("other"));
+        assert!(live.rules_shown().1.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn compile_limits_are_live_and_opt_in() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), FILE)?;
+        let live = Live::open(file.path())?;
+        assert!(live.current().compile_ahead.is_empty());
+        let write = |n, keep| {
+            std::fs::write(
+                file.path(),
+                format!(
+                    "{FILE}train_repositories=['demo']\n[lander.compile_ahead.demo]\nat_once={n}\nlength=4\nkeep_seconds={keep}\n"
+                ),
+            )
+        };
+        write(3, 86400)?;
+        assert_eq!(live.current().compile_ahead["demo"].at_once, 3);
+        write(0, 3600)?;
+        assert_eq!(live.current().compile_ahead["demo"].at_once, 0);
+        write(1, 86401)?;
+        assert_eq!(live.current().compile_ahead["demo"].at_once, 0);
+        assert!(live.shown().1.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn recipe_limits_are_live_with_independent_repository_overrides() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), FILE)?;
+        let live = Live::open(file.path())?;
+        assert_eq!(live.current().recipe_limits("demo"), (4, 2));
+        std::fs::write(
+            file.path(),
+            format!(
+                "{FILE}[lander.figures]\nrecipe_min_others=6\nrecipe_max_trains=3\n[lander.recipe_wait.demo]\nmax_trains=0\n"
+            ),
+        )?;
+        assert_eq!(live.current().recipe_limits("demo"), (6, 0));
+        assert_eq!(live.current().recipe_limits("other"), (6, 3));
+        std::fs::write(
+            file.path(),
+            format!("{FILE}[lander.recipe_wait.demo]\nmin_others=-1\n"),
+        )?;
+        assert_eq!(live.current().recipe_limits("demo"), (6, 0));
+        assert!(live.shown().1.is_some());
+        Ok(())
+    }
 
     #[test]
     fn a_change_is_live_and_a_bad_value_keeps_the_last_good_one() -> Result<()> {
@@ -637,17 +1011,22 @@ mod tests {
         assert!(live.current().gate.stop_on_failure);
         write("[lander.figures]\nretry_seconds=7\n")?;
         assert_eq!(live.current().figures.retry_seconds, 7);
+        assert_eq!(live.current().figures.refusal_retry_seconds, 3);
         assert_eq!(live.current().figures.batch, 16);
         assert_eq!(live.current().figures.trains, 4);
+        assert_eq!(live.current().figures.red_builds, 24);
+        assert_eq!(live.current().figures.train_recheck_seconds, 180);
         assert!(live.current().train_repositories.is_empty());
         assert_eq!(live.current().figures.stack_ahead, 0);
         assert!(live.shown().1.is_none());
-        write("[lander.figures]\nretry_seconds=7\nbatch=0\n")?;
+        write("[lander.figures]\nretry_seconds=7\nbatch=0\ntrain_recheck_seconds=0\n")?;
         assert_eq!(live.current().figures.batch, 0);
+        assert_eq!(live.current().figures.train_recheck_seconds, 0);
         let (line, error) = live.shown();
         assert!(line.contains("batch 0") && error.is_none());
         for bad in [
             "retry_seconds=0",
+            "refusal_retry_seconds=0",
             "retry_seconds='x'",
             "retry=5",
             "page_bytes=0",
@@ -655,6 +1034,7 @@ mod tests {
             "gates_ahead=0",
             "batch=-1",
             "trains=-1",
+            "red_builds=-1",
             "stack_ahead=-1",
             "page_bytes=100000000",
             "lease_refreshes=1",
@@ -673,7 +1053,8 @@ mod tests {
             assert!(line.contains("retry_seconds 7"), "{line}");
             assert!(why.is_some(), "{bad}");
         }
-        write("[lander.figures]\nretry_seconds=9\n")?;
+        write("[lander.figures]\nretry_seconds=9\nrefusal_retry_seconds=5\n")?;
+        assert_eq!(live.current().figures.refusal_retry_seconds, 5);
         assert_eq!(live.current().figures.retry_seconds, 9);
         assert!(live.shown().1.is_none());
         Ok(())
@@ -716,7 +1097,9 @@ mod tests {
         let live = Live::open(file.path())?;
         let d = live.current().figures;
         assert_eq!(d.override_merge_tries, 3);
+        assert_eq!(d.decision_recovery_tries, 3);
         assert_eq!(d.evidence_head_pages, 16);
+        assert_eq!(d.evidence_batch, 1);
         assert_eq!(d.evidence_page_cache, 32);
         assert_eq!(d.evidence_index_rows, 256);
         assert_eq!(d.evidence_index_cache, 64);
@@ -728,7 +1111,9 @@ mod tests {
 
         let set = "[lander.figures]\n\
             override_merge_tries=5\n\
+            decision_recovery_tries=2\n\
             evidence_head_pages=8\n\
+            evidence_batch=32\n\
             evidence_page_cache=0\n\
             evidence_index_rows=2\n\
             evidence_index_cache=0\n\
@@ -740,7 +1125,9 @@ mod tests {
         write(set)?;
         let f = live.current().figures;
         assert_eq!(f.override_merge_tries, 5);
+        assert_eq!(f.decision_recovery_tries, 2);
         assert_eq!(f.evidence_head_pages, 8);
+        assert_eq!(f.evidence_batch, 32);
         assert_eq!(f.evidence_page_cache, 0);
         assert_eq!(f.evidence_index_rows, 2);
         assert_eq!(f.evidence_index_cache, 0);
@@ -753,7 +1140,9 @@ mod tests {
         assert!(why.is_none(), "{why:?}");
         for expected in [
             "override_merge_tries 5",
+            "decision_recovery_tries 2",
             "evidence_head_pages 8",
+            "evidence_batch 32",
             "evidence_page_cache 0",
             "evidence_index_rows 2",
             "evidence_index_cache 0",
@@ -772,7 +1161,9 @@ mod tests {
 
         for bad in [
             "override_merge_tries=0",
+            "decision_recovery_tries=0",
             "evidence_head_pages=0",
+            "evidence_batch=0",
             "evidence_page_cache=-1",
             "evidence_index_rows=0",
             "evidence_index_rows=1",
@@ -855,6 +1246,30 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn scoped_marks_are_written_only_where_the_host_says_so() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), FILE)?;
+        let live = Live::open(file.path())?;
+        assert!(!live.current().write_scoped);
+        assert!(!live.shown().0.contains("write_scoped"));
+        std::fs::write(file.path(), format!("{FILE}write_scoped=true\n"))?;
+        assert!(live.current().write_scoped);
+        assert!(live.shown().0.ends_with(", write_scoped true"));
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_hold_list_requires_flow_mode() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            file.path(),
+            format!("{FILE}write_v5=true\nhold_labels=[]\n"),
+        )?;
+        let settings = Settings::read(file.path())?;
+        assert!(settings.write_v5 && settings.hold_labels.is_empty());
+        Ok(())
+    }
     #[test]
     fn the_hold_labels_can_be_renamed_but_not_turned_off() -> Result<()> {
         let file = tempfile::NamedTempFile::new()?;

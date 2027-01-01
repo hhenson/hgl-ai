@@ -1,0 +1,19 @@
+{
+  "id": "check-missing-result",
+  "state": "done",
+  "value": {
+    "scope": [
+      "demo",
+      "tools"
+    ],
+    "repositories": [
+      {
+        "repo": "demo",
+        "existing": [],
+        "introduced": [],
+        "resolved": [],
+        "unavailable": []
+      }
+    ]
+  }
+}

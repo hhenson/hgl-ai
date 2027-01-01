@@ -205,6 +205,12 @@ impl TriggerSkip {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LeftFor {
+    Train,
+}
+
 /// Per-step ccache outcomes, independent of Cargo freshness.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CxxStats {
@@ -243,9 +249,24 @@ pub struct FailedAttempt {
     pub artifacts: Vec<String>,
 }
 
+/// What the step received. Local directory names stay on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceUse {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// One step of a run. Status and diagnostics describe the final attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepSummary {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<ResourceUse>,
     pub name: String,
     pub status: StepStatus,
     /// Per-attempt timeout from the dispatched command, including file recipes.
@@ -302,6 +323,8 @@ pub struct StepSummary {
     /// Why the trigger selector (`on`) omitted this step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_skip: Option<TriggerSkip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_for: Option<LeftFor>,
     /// How many changed paths an iteration build gave the step to choose its own tests
     /// from (hgl-ai#1698). Never on a gate build; a summary with one is no verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -325,6 +348,7 @@ pub const HOST_OOM: &str = "host out of memory";
 impl StepSummary {
     pub fn new(name: impl Into<String>, status: StepStatus) -> Self {
         StepSummary {
+            resources: Vec::new(),
             name: name.into(),
             status,
             time_limit_secs: None,
@@ -347,6 +371,7 @@ impl StepSummary {
             reason: None,
             selection: None,
             trigger_skip: None,
+            left_for: None,
             changed_paths: None,
             log: None,
             log_bytes: 0,
@@ -442,6 +467,21 @@ impl SlotUse {
     }
 }
 
+/// The first ready step waiting at the pool (summary.v1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Admission {
+    pub step: String,
+    pub reason: String,
+    pub request_bytes: u64,
+    pub pool_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_free_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ahead_bytes: Option<u64>,
+}
+
 /// What a build reports (BUILD-4): in `summary.json`, a `receipt` body and `run.<id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
@@ -527,6 +567,8 @@ pub struct Summary {
     /// Jobs held at admission, keyed by run ID and step name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub held_jobs: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<Admission>,
     /// Planned steps for this build's platform (`planned.len()` in the driver).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_steps: Option<u32>,

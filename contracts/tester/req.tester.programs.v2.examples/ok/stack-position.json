@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "programs-stack-42",
+    "kind": "req.tester.programs",
+    "v": 2,
+    "time": "20261218T165000Z",
+    "sender": "lander",
+    "until": "20261218T170000Z",
+    "reply": "_INBOX.lander.programs1"
+  },
+  "body": {
+    "build": "20261218-164114-a70105",
+    "programs": [
+      "contract",
+      "crate:lists",
+      "missing"
+    ],
+    "tree": "1a2b3c4d1a2b3c4d1a2b3c4d1a2b3c4d1a2b3c4d",
+    "stack": "stack-42"
+  }
+}

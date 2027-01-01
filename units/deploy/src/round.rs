@@ -150,7 +150,21 @@ impl<'h> Store<'h> {
     }
     // Save at once: what follows can fail, and a bad file can come next.
     async fn refresh(&mut self, options: &Options) -> Result<()> {
-        let changed = take_limits(&mut self.host, options, &self.live);
+        let changed = take_limits(self.hub, &mut self.host, options, &self.live).await;
+        if changed {
+            self.save().await?;
+        }
+        Ok(())
+    }
+    /// Look at the observed units with the effective limits. No save comes
+    /// between the two, as it would give the last look a new time.
+    async fn observe(
+        &mut self,
+        options: &Options,
+        look: impl AsyncFnOnce(limits::Limits) -> Map<String, Observed>,
+    ) -> Result<()> {
+        let changed = take_limits(self.hub, &mut self.host, options, &self.live).await;
+        self.host.observed = look(self.host.limits.values).await;
         if changed {
             self.save().await?;
         }
@@ -180,10 +194,12 @@ impl<'h> Store<'h> {
     }
 }
 
-/// Read the host file again, and put its figures in force in this process. True means
+/// Refresh the effective limits in this process. True means
 /// that the report no longer shows them.
-fn take_limits(host: &mut Host, options: &Options, live: &Live) -> bool {
-    let changed = host.limits.refresh(options.file.as_deref());
+async fn take_limits(h: &dyn Hub, host: &mut Host, options: &Options, live: &Live) -> bool {
+    let changed = host
+        .limits
+        .refresh(options.file.as_deref(), h.doc_get(RULES).await);
     let values = host.limits.values;
     live.set(values);
     for local in options.agent.iter().flat_map(|agent| agent.units.values()) {
@@ -282,6 +298,7 @@ impl Host {
 }
 
 pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> Result<()> {
+    let began = tokio::time::Instant::now();
     ensure!(h.identity() == "deploy", "requires deploy identity");
     let cfg = options
         .agent
@@ -299,11 +316,16 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
     let (plan, _) = Plan::load(h.as_ref()).await?;
     // Before the first call of a helper. The save below stores them.
     let live = Live::default();
-    take_limits(&mut host, options, &live);
+    take_limits(h.as_ref(), &mut host, options, &live).await;
     let units = cfg.units.iter();
     let units = units.map(|(unit, l)| (unit.as_str(), (l.service, l as &dyn Helper)));
     host.take_units(&units.collect(), &options.host, &plan)
         .await?;
+    // Before the first save: another program can have come while no agent ran, and a unit
+    // that left `units` above can be observed from now on.
+    let mut observer = Observer::default();
+    let most = observe::first_look(began, &host.limits);
+    host.observed = observer.look(cfg, &plan, &schemas, most).await;
     // An older agent leaves the marker, and a crash of this one must not go by it.
     let marker = Marker::beside(&cfg.lock);
     if host.own_is_idle() {
@@ -346,6 +368,11 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
         // Each turn without an order for this host saves the report.
         let held = |unit: &str| cfg.units.contains_key(unit);
         store.host.forget_left(held, &options.host, &p);
+        let look = async |limits: limits::Limits| {
+            let most = limits.command_health();
+            observer.look(cfg, &p, &schemas, most).await
+        };
+        store.observe(options, look).await?;
         let turn = store.turn(&p, options, &schemas, |unit| {
             cfg.units.get(unit).map(|local| local as &dyn Helper)
         });
@@ -534,12 +561,7 @@ impl Deployer<'_, '_> {
             .await?;
         if f.force.is_none() {
             p.restore_attempts(self.proof.hub, self.proof.repo).await?;
-            let rules = self
-                .proof
-                .schemas
-                .doc(self.proof.hub, RULES, "doc.rules.v2")
-                .await?
-                .value;
+            let rules = self.proof.schemas.order_rules(self.proof.hub).await?.value;
             service::allowed(op, &self.record, &rules, &stamp(self.proof.hub))?;
             let signed = f
                 .request
@@ -750,6 +772,7 @@ impl Deployer<'_, '_> {
         self.record.withdrawn = false;
         self.record.work = Some(main.version.clone());
         self.record.reason = None;
+        self.record.install_failure = None;
         self.enter(State::Checking).await?;
         if interrupted {
             // The privileged journal survived a lost report. Only repair
@@ -766,7 +789,7 @@ impl Deployer<'_, '_> {
             if self.store.lost {
                 return Err(e);
             }
-            return self.cancel("check refused", passing(&e)).await;
+            return self.cancel(&local::check_refused(&e), passing(&e)).await;
         }
         self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
         self.enter(State::Installing).await?;
@@ -788,7 +811,9 @@ impl Deployer<'_, '_> {
                 .cancel(&format!("cannot note the roll: {e}"), false)
                 .await;
         }
-        let _ = self.local.install().await;
+        if let Err(error) = self.local.install().await {
+            self.record.install_failure = local::switch_cause("install", &error);
+        }
         self.reconcile(true).await
     }
 
@@ -901,6 +926,7 @@ impl Deployer<'_, '_> {
         let Ok((installed, previous)) = found else {
             return self.save().await;
         };
+        self.record.install_failure = None;
         let (main, _) = self.change();
         let main_in = installed == main;
         let fell_back = self.fell_back();
@@ -1022,6 +1048,9 @@ impl Deployer<'_, '_> {
         let (main, base) = self.change();
         if self.record.state == State::Installing && self.local.install_in_flight()? {
             if self.in_stage() < self.install_limit() {
+                if just_invoked && self.record.install_failure.is_some() {
+                    return self.save().await;
+                }
                 return Ok(());
             }
             // Broken, the operator can end the order once the helper is done or gone.
@@ -1036,6 +1065,7 @@ impl Deployer<'_, '_> {
             }
             return self.halt("install status unavailable").await;
         };
+        let install_failure = self.record.install_failure.take();
         match status {
             Inspection::Incomplete { candidate, prior } if candidate == main && prior == base => {
                 self.record.installed = None;
@@ -1154,16 +1184,12 @@ impl Deployer<'_, '_> {
                 } else {
                     self.note_images(installed, previous);
                 }
-                return self
-                    .cancel(
-                        if just_invoked {
-                            "install did not commit"
-                        } else {
-                            "interrupted ticket"
-                        },
-                        !just_invoked,
-                    )
-                    .await;
+                let reason = match install_failure {
+                    Some(cause) => format!("install did not commit: {cause}"),
+                    None if just_invoked => "install did not commit".into(),
+                    None => "interrupted ticket".into(),
+                };
+                return self.cancel(&reason, !just_invoked).await;
             }
             _ => {
                 self.record.installed = None;
@@ -1177,6 +1203,7 @@ impl Deployer<'_, '_> {
 
     async fn restore(&mut self, already_restored: bool) -> Result<()> {
         let (main, base) = self.change();
+        let mut rollback = Ok(());
         if !already_restored {
             if self.record.state != State::RollingBack {
                 self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
@@ -1189,7 +1216,7 @@ impl Deployer<'_, '_> {
                 self.enter(State::RollingBack).await?;
             }
             self.before_wait().await?;
-            let _ = self.local.rollback().await;
+            rollback = self.local.rollback().await;
         }
         let Some(Inspection::Complete {
             installed,
@@ -1197,10 +1224,12 @@ impl Deployer<'_, '_> {
         }) = self.inspect().await?
         else {
             self.record.installed = None;
-            return self.halt("rollback status failed").await;
+            let reason = local::switch_reason("rollback", "rollback status failed", rollback);
+            return self.halt(&reason).await;
         };
         if installed != base || previous.as_ref() != Some(&main) {
-            return self.halt("rollback failed").await;
+            let reason = local::switch_reason("rollback", "rollback failed", rollback);
+            return self.halt(&reason).await;
         }
         if self.record.state != State::Restoring {
             if self.record.build != base.build {
@@ -1447,7 +1476,7 @@ impl Deployer<'_, '_> {
         use service::RollbackPin;
         let unit = &self.flight.op().unit;
         let h = self.proof.hub;
-        let rules = self.proof.schemas.doc(h, RULES, "doc.rules.v2").await?;
+        let rules = self.proof.schemas.order_rules(h).await?;
         let pin = match service::rollback_pin(&rules.value, self.flight, &self.record, &stamp(h))? {
             RollbackPin::Confirmed => return Ok(true),
             RollbackPin::Conflict => return Ok(false),
@@ -1471,7 +1500,7 @@ impl Deployer<'_, '_> {
             && let Some(rev) = answer["revision"].as_u64()
             && rev > 0
         {
-            let current = self.proof.schemas.doc(h, RULES, "doc.rules.v2").await?;
+            let current = self.proof.schemas.order_rules(h).await?;
             if current.revision.0 >= rev && current.value["pins"][unit] == pin {
                 return Ok(true);
             }
@@ -1573,6 +1602,80 @@ mod tests {
             assert_eq!(body["started_at"], started_at);
             assert_eq!(body["running_version"], env!("CARGO_PKG_VERSION"));
             assert_eq!(body.get("running_commit"), commit.map(Value::from).as_ref());
+        }
+    }
+    /// The look has the figures of the file as it is now, and the one save after it has
+    /// both.
+    #[tokio::test(start_paused = true)]
+    async fn observed_units_are_looked_at_by_the_new_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let mut options: Options = serde_json::from_value(json!({
+            "repo": "hgl-ai", "host": "demo", "hub": "", "credential": "",
+        }))
+        .unwrap();
+        options.file = Some(file.clone());
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let rules_writer = hub.connect("rules");
+        let hub = hub.connect("deploy");
+        let seen = |version: &str| {
+            let (version, place) = (version.repeat(40), "program hgl-ai-roles".into());
+            Map::from([("roles".to_owned(), Observed { version, place })])
+        };
+        let host = Host {
+            observed: seen("1"),
+            ..Host::default()
+        };
+        let key = host_key("demo");
+        let first = hub.doc_create(&key, json!(host)).await.unwrap();
+        let mut store = Store::load(&hub, "demo").await.unwrap();
+        let limits = "[deploy]\nhost = 'demo'\n[deploy.limits]\ncommand_health_seconds = 77\n";
+        std::fs::write(&file, limits).unwrap();
+        let look = async |limits: limits::Limits| {
+            assert_eq!(limits.command_health_seconds, 77);
+            // Nothing was saved before it.
+            let doc = hub.doc_get(&key).await.unwrap().unwrap();
+            assert_eq!(doc.revision, first);
+            seen("2")
+        };
+        store.observe(&options, look).await.unwrap();
+        let report = hub.doc_get(&key).await.unwrap().unwrap().value;
+        assert_eq!(report["limits"]["command_health_seconds"], 77);
+        assert_eq!(report["observed"], json!(seen("2")));
+        let mut revision = rules_writer.doc_create(RULES, json!({})).await.unwrap();
+        for (rules, expected, refused) in [
+            (
+                json!({"deploy": {"limits": {"command_health_seconds": 88}}}),
+                88,
+                false,
+            ),
+            (
+                json!({"deploy": {"limits": {"command_health_seconds": 99}}}),
+                99,
+                false,
+            ),
+            (
+                json!({"deploy": {"limits": {"command_health_seconds": 601}}}),
+                99,
+                true,
+            ),
+            (json!({}), 77, false),
+        ] {
+            revision = rules_writer
+                .doc_update(RULES, rules, revision)
+                .await
+                .unwrap();
+            store
+                .observe(&options, async |limits| {
+                    assert_eq!(limits.command_health_seconds, expected);
+                    seen("2")
+                })
+                .await
+                .unwrap();
+            let report = hub.doc_get(&key).await.unwrap().unwrap().value;
+            assert_eq!(report["limits"]["command_health_seconds"], expected);
+            assert_eq!(report["limits"].get("refused").is_some(), refused);
+            assert_eq!(store.live.get().command_health_seconds, expected);
         }
     }
     #[test]

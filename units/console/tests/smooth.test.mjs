@@ -332,7 +332,7 @@ test("a reader without a sign-in sees the card and no button", options, async (t
 });
 
 test("each page takes a burst and keeps its rows", options, async (t) => {
-  for (const address of ["#questions", "#active", "#queue", "#landed", "#health", "#accounts", "#rules", "#ways"]) {
+  for (const address of ["#themes", "#questions", "#active", "#queue", "#landed", "#health", "#accounts", "#rules", "#ways"]) {
     const page = await shown(t, { draw_ms: 0 });
     page.say(update(question("q-1", 9), question("q-3", 8), {
       "doc.rules.rules": {
@@ -381,6 +381,15 @@ async function howYouWork(t, lines, settings = {}) {
   });
   return page;
 }
+
+test("the archive catches up after the live ways", options, async (t) => {
+  let lines = { tables: PAST.tables };
+  const page = await howYouWork(t, { short: SHORT }, { past: () => [200, { lines }] });
+  lines = PAST;
+  const { now, status } = whole({ draw_ms: 0, archive: 1 });
+  page.say({ now, status });
+  await page.run(() => until(() => document.querySelector('[data-row="short"] details')));
+});
 
 test("a line is corrected, and one that somebody else changed is shown again first", options, async (t) => {
   const page = await howYouWork(t, { short: SHORT });
@@ -651,6 +660,45 @@ test("an active task shows its usual step duration and marks late tasks", option
   assert.doesNotMatch(await textOf("demo.3"), /late/);
   assert.equal(await isOverdue("demo.6"), true);
   assert.match(await textOf("demo.6"), /▲.*late, usually 40 min/);
+});
+
+test("the themes are read on a phone, and a row that is open stays so", options, async (t) => {
+  const page = await shown(t, { draw_ms: 0 }, { width: 390, height: 844 });
+  const at = "20261223T110000Z";
+  const labelled = (issue, name, labels, more = {}) => ({ [`doc.state.task.demo.${issue}`]: { repo: "demo", issue, labels, state: { name, since: at }, ...more } });
+  page.say(update(
+    labelled(61, "QUEUED", ["theme:rust-runtime"]),
+    labelled(62, "QUEUED", ["blocked", "theme:rust-runtime"]),
+    labelled(1, "CODING", ["theme:feature-a"]),
+    labelled(41, "DONE", ["theme:feature-a"], { landed: { place: 41 }, headline: "A lost host no longer loses its log." }),
+  ));
+  await page.run(async () => {
+    location.hash = "#themes";
+    await until(() => rowAt(".themes", "theme:rust-runtime"));
+  });
+  assert.equal(await page.run(() => document.querySelector("nav [aria-current]").textContent), "Themes");
+  assert.deepEqual(await page.run(() => rowsOf(".themes")), ["theme:rust-runtime", "theme:feature-a", "none"]);
+  assert.match(await page.run(() => rowAt(".themes", "theme:rust-runtime").querySelector("summary").textContent), /^Rust runtime Nobody on it.*2 not started1 blocked/);
+  // A count of zero is said, too.
+  assert.match(await page.run(() => rowAt(".themes", "theme:feature-a").querySelector("summary").textContent), /0 not started0 blocked1 landed in 7 days1 in 24 hours/);
+  const fits = () => page.run(() => document.documentElement.scrollWidth <= innerWidth);
+  assert.ok(await fits());
+  const parts = await page.run(async () => {
+    window.row = rowAt(".themes", "theme:feature-a");
+    const details = row.querySelector("details");
+    const opened = new Promise((done) => { details.addEventListener("toggle", done, { once: true }); });
+    row.querySelector("summary").click();
+    await opened;
+    await rest();
+    return [...row.querySelectorAll("[data-part]")].map((e) => [e.dataset.part, e.getBoundingClientRect().height > 0, e.textContent]);
+  });
+  assert.deepEqual(parts.map(([part, seen]) => [part, seen]), [["active", true], ["landed", true]]);
+  assert.match(parts[0][2], /Writing the change/);
+  assert.match(parts[1][2], /A lost host no longer loses its log\./);
+  assert.ok(await fits());
+  page.say(update(labelled(2, "CODING", ["theme:feature-a"])));
+  await page.run(() => until(() => row.querySelectorAll(".tasks > [data-row]").length === 2));
+  assert.deepEqual(await page.run(() => [row.isConnected, row.querySelector("details").open]), [true, true]);
 });
 
 test("the page of the deputy fits in light, in dark and on a phone", options, async (t) => {

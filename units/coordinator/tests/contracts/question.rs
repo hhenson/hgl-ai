@@ -383,7 +383,9 @@ async fn why_names_each_question_that_holds_the_task() {
         repo: "hgl-ai".into(),
         issue: 2385,
     };
-    let (done, beside) = why::why(ctx.hub.as_ref(), &task, 64).await.unwrap();
+    let (done, beside) = why::why(ctx.hub.as_ref(), &task, &Default::default())
+        .await
+        .unwrap();
     assert!(beside.is_empty(), "{beside:?}");
     let said = done.value["decisions"][0]["reason"].as_str().unwrap();
     assert!(

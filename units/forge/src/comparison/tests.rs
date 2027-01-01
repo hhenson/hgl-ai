@@ -140,15 +140,6 @@ async fn comparisons_use_the_merge_base_and_exact_trees() {
         "the old branch point is not the merge base"
     );
 
-    // A criss-cross (two best common ancestors) is not a complete comparison.
-    let cross = forgejo(
-        script()
-            .page(&range_url(MAIN, head), &range.to_string(), 3, None)
-            .counted(&old, &merged_main, 2)
-            .counted(&merged_main, &old, 7),
-    );
-    assert!(cross.compare(MAIN, head).await.is_err());
-
     // `head` already on `main`: nothing changed, no tree read.
     let on_main = forgejo(script().page(&range_url(MAIN, head), "[]", 0, None));
     assert!(on_main.compare(MAIN, head).await.unwrap().is_empty());
@@ -411,7 +402,7 @@ async fn a_branch_that_merged_main_forty_times_has_a_complete_comparison() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_branch_with_two_real_merge_bases_is_refused() {
+async fn multiple_merge_bases_require_a_best_candidate_on_the_first_parent_line() {
     let (old1, old2, side_a, side_b, newer) = (sha('1'), sha('2'), sha('3'), sha('4'), sha('5'));
     let (w1, w2, w3, w4) = (sha('6'), sha('7'), sha('8'), sha('9'));
     let is_anc = |from: &str, not: &str| -> bool {
@@ -428,6 +419,7 @@ async fn a_branch_with_two_real_merge_bases_is_refused() {
         commit(&w2, &[&w1, &old2]),
         commit(&w1, &[&old1]),
     ]);
+    let (root, old, a, b) = (old1.clone(), old2.clone(), side_a.clone(), side_b.clone());
     let handler = Scripted::handler("https://forge.example/api/v1", move |req| {
         if req.url.contains("/commits?") && req.url.contains("&limit=1&") {
             let from = query_param(req.url, "sha=").unwrap();
@@ -444,6 +436,15 @@ async fn a_branch_with_two_real_merge_bases_is_refused() {
             let reply = Reply::new(200, range_two.to_string()).with_header("x-total-count", "4");
             return Ok(reply);
         }
+        if req.url.contains(&format!("/git/commits/{MAIN}?")) {
+            return Ok(Reply::new(200, commit(MAIN, &[&old, &a, &b]).to_string()));
+        }
+        if req.url.contains(&format!("/git/commits/{old}?")) {
+            return Ok(Reply::new(200, commit(&old, &[&root]).to_string()));
+        }
+        if req.url.contains(&format!("/git/commits/{root}?")) {
+            return Ok(Reply::new(200, commit(&root, &[]).to_string()));
+        }
         panic!("unexpected URL: {}", req.url);
     });
     let fx = forgejo(handler);
@@ -451,7 +452,12 @@ async fn a_branch_with_two_real_merge_bases_is_refused() {
     let crate::Error::IncompleteComparison(msg) = err else {
         panic!("expected incomplete comparison, got {err:?}");
     };
-    assert!(msg.contains("no unique merge base"), "{msg}");
+    assert!(msg.contains("first-parent history"), "{msg}");
+    assert!(
+        msg.contains(&format!("best candidates: {side_a}, {side_b}")),
+        "{msg}"
+    );
+    assert!(msg.contains("send Ready again"), "{msg}");
 
     // When a newer commit dominates both incomparable sides (even placed last in the range),
     // the unique merge base is still found and proven.
@@ -640,4 +646,103 @@ async fn configurable_comparison_limits_are_enforced_and_reject_zero() {
     };
     let files = fx.compare_with(MAIN, HEAD, enough_page).await.unwrap();
     assert_eq!(files, ["a.rs"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn train_comparison_keeps_changes_from_both_branch_versions() {
+    let (main_before_train, v1, author_merge) = (sha('1'), sha('2'), sha('3'));
+    let range = json!([
+        commit(HEAD, &[&author_merge]),
+        commit(&author_merge, &[&v1, &main_before_train]),
+    ]);
+    let fx = forgejo(
+        script()
+            .page(&range_url(MAIN, HEAD), &range.to_string(), 2, None)
+            .counted(&v1, &main_before_train, 1)
+            .counted(&main_before_train, &v1, 1)
+            .counted(&main_before_train, &v1, 1)
+            .ok(
+                &format!("{R}/git/commits/{MAIN}?{Q}"),
+                &commit(MAIN, &[&main_before_train, &v1]).to_string(),
+            )
+            .ok(
+                &tree_url(&main_before_train, 1, true),
+                &tree(&main_before_train, 1, 0, &[]),
+            )
+            .ok(
+                &tree_url(HEAD, 1, true),
+                &tree(
+                    HEAD,
+                    1,
+                    2,
+                    &[
+                        ("landed", "100644", "blob", &sha('4')),
+                        ("later", "100644", "blob", &sha('5')),
+                    ],
+                ),
+            ),
+    );
+    assert_eq!(fx.compare(MAIN, HEAD).await.unwrap(), ["landed", "later"]);
+    assert_eq!(count_calls(&fx), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_parent_walk_limits_keep_the_candidates_and_recovery_advice() {
+    let (a, b, parent) = (sha('1'), sha('2'), sha('3'));
+    let row = commit(MAIN, &[&parent, &a, &b]).to_string();
+    let defaults = Figures::default();
+    for (field, limits) in [
+        (
+            "max_pages",
+            Figures {
+                max_pages: 1,
+                ..defaults
+            },
+        ),
+        (
+            "max_page_bytes",
+            Figures {
+                max_page_bytes: row.len() - 1,
+                ..defaults
+            },
+        ),
+        (
+            "max_bytes",
+            Figures {
+                max_bytes: row.len() - 1,
+                ..defaults
+            },
+        ),
+    ] {
+        let fx = forgejo(script().ok(&format!("{R}/git/commits/{MAIN}?{Q}"), &row));
+        let err =
+            fx.f.first_parent_merge_base(R, MAIN, &[&a, &b], limits)
+                .await
+                .unwrap_err();
+        let crate::Error::IncompleteComparison(why) = err else {
+            panic!("expected incomplete comparison, got {err:?}");
+        };
+        assert!(why.contains(field), "{why}");
+        assert!(why.contains("send Ready again"), "{why}");
+        assert!(
+            why.contains(&format!("boundary candidates: {a}, {b}")),
+            "{why}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_first_parent_commit_parents_are_retryable() {
+    let (a, b) = (sha('1'), sha('2'));
+    for row in [
+        json!({"sha": MAIN}),
+        json!({"sha": MAIN, "parents": [null]}),
+    ] {
+        let fx = forgejo(script().ok(&format!("{R}/git/commits/{MAIN}?{Q}"), &row.to_string()));
+        assert!(matches!(
+            fx.f.first_parent_merge_base(R, MAIN, &[&a, &b], Figures::default())
+                .await,
+            Err(crate::Error::Response { .. })
+        ));
+    }
 }

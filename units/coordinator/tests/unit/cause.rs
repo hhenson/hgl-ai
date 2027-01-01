@@ -150,7 +150,7 @@ fn each_refusal_of_an_account_has_its_word() {
         ),
         // Two causes on one account: both must end.
         (
-            "account limit: 1 of 1 workers and account spent",
+            "account spent and account limit: 1 of 1 workers",
             |f| {
                 f.full("a");
                 f.spend("a");
@@ -436,4 +436,22 @@ fn a_pin_waits_for_a_hold_only_where_the_hold_rules_the_hosts_out() {
     assert_eq!(pin(&f), Some(For::Hold));
     f.rules.accounts.clear();
     assert_eq!(pin(&f), Some(For::Owner));
+}
+
+#[test]
+fn a_full_and_spent_final_reviewer_names_the_allowance_first() {
+    let mut f = reviewed();
+    f.bound(1, "impl", "a", "balanced");
+    f.full("b");
+    f.spend("b");
+    let why = f
+        .pool()
+        .recommend(&task(1).worker("review-final"), CLASS, Request::Bind, None)
+        .unwrap_err();
+    assert_eq!(why.word(), Some(For::Allowance), "{why:?}");
+    assert!(
+        why.why
+            .starts_with("demo#1 review-final Standard: b: account spent and account limit"),
+        "{why:?}"
+    );
 }

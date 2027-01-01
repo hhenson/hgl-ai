@@ -1,7 +1,26 @@
+#[cfg(unix)]
 pub mod apple;
+mod diagnostic;
+#[cfg_attr(windows, path = "windows.rs")]
 pub mod launch;
 pub mod local;
+#[cfg(unix)]
+pub mod own;
+#[cfg(windows)]
+pub mod own {
+    pub fn running() -> std::io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        std::fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(std::env::current_exe()?)
+    }
+}
+#[cfg(unix)]
 pub mod record;
+#[cfg(unix)]
+pub mod share;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -128,7 +147,28 @@ pub struct Workspace {
     pub tmp: String,
 }
 
+/// `path` as a step gets it. Windows gives a canonical path as `\\?\C:\...`, in which `/` is
+/// no separator, so nothing could be joined to it as recipes and most programs do. A program
+/// that takes long paths takes them in the plain form too, as the tester itself does.
+pub(crate) fn step_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(p)) = path.components().next()
+        && matches!(p.kind(), std::path::Prefix::VerbatimDisk(_))
+    {
+        return text[r"\\?\".len()..].to_owned();
+    }
+    text
+}
+
 impl Workspace {
+    pub(crate) fn of(src: &Path, build: &Path, tmp: &Path) -> Self {
+        Self {
+            src: step_path(src),
+            build: step_path(build),
+            tmp: step_path(tmp),
+        }
+    }
     /// `text` with every path below this workspace moved to the same place in `to`.
     pub(crate) fn rebase(&self, to: &Self, text: &str) -> String {
         let mut out = text.to_owned();
@@ -152,15 +192,51 @@ impl Workspace {
 
 /// Short, unique within this plan, including on case-insensitive hosts.
 pub(crate) fn step_tmp(root: &str, index: usize) -> String {
-    format!("{root}/s{index}")
+    Path::new(root)
+        .join(format!("s{index}"))
+        .display()
+        .to_string()
 }
 /// The `HOME` of the step whose `TMPDIR` is `scratch`: beside it, so both start empty.
 pub(crate) fn step_home(scratch: &str) -> String {
     format!("{scratch}.home")
 }
+/// If supervision is lost, cleanup waits for takeover to prove the cap ended.
+#[derive(Debug)]
+pub struct ResourceDir {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) fenced: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ResourceDir {
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for ResourceDir {
+    fn drop(&mut self) {
+        if self.fenced.load(std::sync::atomic::Ordering::Acquire) {
+            self.dir.disable_cleanup(true);
+        }
+    }
+}
+
+/// Clones keep the directory alive through repetitions and retries.
+#[derive(Debug, Clone)]
+pub struct Resource {
+    pub record: crate::build::ResourceUse,
+    pub directory: Option<Arc<ResourceDir>>,
+}
+
 /// One step to run.
 #[derive(Debug, Clone)]
 pub struct StepSpec {
+    /// The last packed command alone supplies a named finding's parser input.
+    #[cfg(unix)]
+    pub(crate) final_output_only: bool,
+    #[cfg(unix)]
+    pub(crate) reuse: Option<std::sync::Arc<crate::lane::reuse::View>>,
     /// Remaining bytes in this suite’s retained output.
     pub log_budget: u64,
     /// Apply the kill limit to the recorded step slice and its nested scopes.
@@ -193,6 +269,7 @@ pub struct StepSpec {
     pub terminal: bool,
     /// The SDKs that the step needs, by name: it may read them.
     pub sdks: Vec<String>,
+    pub resources: Vec<Resource>,
     /// Allow debugging within the same sandbox for a profiled macOS step.
     pub macos_debug: bool,
 }
@@ -219,9 +296,15 @@ pub struct StepRun {
     pub unreachable: bool,
     /// It could not start.
     pub error: Option<String>,
+    /// It could not start because of this path of its workspace, relative to the pack, and
+    /// the cause.
+    pub unfit: Option<(PathBuf, String)>,
     /// It could not start because `run` names what the pack does not have. That is the
     /// change's own fault, and the same on every host and at every try.
     pub absent: bool,
+    /// The packed launcher did not confirm starting the last command.
+    /// Earlier commands can still have an exit status for ordinary runs.
+    pub packed_final_missing: bool,
     /// It did not start because this host lacks a program that it needs, which `error`
     /// names. As with a blocked tool, that stops no other step.
     pub blocked: bool,
@@ -345,6 +428,10 @@ pub trait Executor: Send + Sync {
     /// The last attempt of `step` is over. `keep` its changes for a step that
     /// builds on it.
     fn settle(&self, _step: &StepSpec, _keep: bool) {}
+    /// Why no host can start `script`, the `run` of a step, whatever the pack has.
+    fn check_command(&self, _script: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// Run one step, its stdout and stderr together in `log` (a local file).
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun;
     /// Copy the files matching `patterns` (relative to the step's `cwd`; `$VAR` from
@@ -363,6 +450,14 @@ pub trait Executor: Send + Sync {
     }
 }
 pub fn expand_vars(s: &str, env: &[(String, String)]) -> String {
+    expand(s, env, false).unwrap()
+}
+
+pub(crate) fn step_value(s: &str, env: &[(String, String)]) -> Option<String> {
+    expand(s, env, true)
+}
+
+fn expand(s: &str, env: &[(String, String)], step: bool) -> Option<String> {
     let get = |k: &str| {
         env.iter()
             .rev()
@@ -390,6 +485,7 @@ pub fn expand_vars(s: &str, env: &[(String, String)]) -> String {
                 out.push_str(&v);
                 rest = &after[used..];
             }
+            (_, None) if step && name.starts_with("HGL_AI_RESOURCE_") => return None,
             _ => {
                 out.push('$');
                 rest = after;
@@ -397,7 +493,7 @@ pub fn expand_vars(s: &str, env: &[(String, String)]) -> String {
         }
     }
     out.push_str(rest);
-    out
+    Some(out)
 }
 
 /// `*` and `?` within one path segment.
@@ -438,6 +534,24 @@ mod tests {
         assert!(wildcard("*.xml", "ctest.xml"));
         assert!(wildcard("t?st-*.xml", "test-1.xml"));
         assert!(!wildcard("*.xml", "ctest.xml.bak"));
+    }
+
+    #[test]
+    fn unset_resources_omit_the_whole_entry_only_for_step_values() {
+        let env = vec![("HGL_AI_RESOURCE_LIB".into(), "kept".into())];
+        assert_eq!(
+            step_value("${HGL_AI_RESOURCE_LIB}/$OTHER", &env).unwrap(),
+            "kept/$OTHER"
+        );
+        assert_eq!(
+            step_value("$HGL_AI_RESOURCE_LIB:$HGL_AI_RESOURCE_X", &env),
+            None
+        );
+        assert_eq!(step_value("${HGL_AI_RESOURCE_X}", &env), None);
+        assert_eq!(
+            expand_vars("$HGL_AI_RESOURCE_X", &env),
+            "$HGL_AI_RESOURCE_X"
+        );
     }
 
     #[test]

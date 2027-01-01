@@ -17,7 +17,7 @@ lock files, locks with unknown status, or leftover temporary directories under
 a running process are not flagged as stale), rejecting extra arguments or
 `--request` before reading any request payload with usage exit 2.
 `list [--local] [--stale] [--repo REPO] [--seat SEAT]
-[--kind task|review|test|debug|gate|main] [--limit N] [--json]` is local;
+[--kind task|review|test|debug|gate|main] [--limit N] [--no-size] [--json]` is local;
 staleness uses age only. `--repo` matches the repository of task, review and
 main trees; `--seat` matches a legacy tree's seat or the seat of the turn
 holding a v3 tree (written name or seat key); `--kind` selects primary task
@@ -31,16 +31,48 @@ escaped table (`KEY`, `KIND`, `REPO`, `BRANCH`, `USER`, `SIZE`, `PATH`) or
 JSON row has `size_bytes` and `build_bytes`, the size of the tree's own `build`
 directory (`null` if absent or a link), and for a task's trees `life`, the
 place's current life (absent where unknown, or for a main or legacy tree). Both
-sizes are measured after the place lock is released.
+sizes are measured after the place lock is released. The walk lists every
+directory of each tree and reads the metadata of each entry for its length, so on a
+host with many trees it takes minutes. `--no-size` leaves out the walk and both
+fields, for a caller that reads only keys, paths and users (hgl-ai#6569); the table
+then has `-` under `SIZE`.
 
-Under the work root, `.tasks/<repo>#N` holds the primary tree and its
-`-test`, `-debug` and `-gate` siblings. Each directory has `src`, `build`
+Tree reads its host file on each invocation and has no hub identity or rules
+reader. The host file controls the work root and authenticated clone destination.
+For hgl-ai#7630, entries in `doc.rules.v2` do not affect these settings:
+
+| Setting | Effective value |
+| --- | --- |
+| Stale age | Host file's `stale_after`, default 3 days |
+| Open directory depth during removal | 32 levels |
+| Git traversal depth for health | 32 levels |
+| Lock and workspace findings for health | 64 retained, 5 sampled |
+| Evidence file, place and names budgets | 10 MiB, 50 MiB and 4 MiB |
+| Reopen reason | 4,096 characters |
+| Restore tip batch | 1,024 tips |
+| Retirement copy details | 64 KiB |
+| Issue slug | 40 characters |
+
+Under the work root, `.tasks/<repo>-N` holds the primary tree and its
+`-test`, `-debug` and `-gate` siblings. A path of a build has no `#`: Java and the
+makefiles of GCC stop at one. A task that ever had a place as `<repo>#N` keeps
+that name: removals leave their records under it. Each directory has `src`, `build`
 and `tmp`. The first copy seeds its build directory from the idle build
-output of the primary tree. Main builds use `.main/<repo>`. One bare clone
+output of the primary tree, and takes along the builder's record of the roots
+of that output (`tmp/build-generation`). CMake and Ninja files can name the
+primary tree's sources. The copy drops directories at any depth that contain
+`CMakeCache.txt` or `.ninja_deps` and skips symlinks during the walk. If `build`
+itself has either marker, the copy starts with an empty `build` and no roots record.
+Main builds use `.main/<repo>`. One bare clone
 serves the repository. Legacy seat directories still list, rebind and remove.
 
 A stable lock serializes changes to the place. `make` and `copy` leave the
 tree's user in `user.json` until a matching `free`. A reviewer needs `at`.
+
+`tree verify-head --request FILE --json` takes `repo` and a full lowercase
+commit ID in `head`. It checks that the configured origin serves the exact
+commit and fetches it into the shared clone under lock. It returns `repo` and
+`head` without opening a task checkout or taking a user claim.
 
 With `recover`, a turn that first does the round end an earlier turn of its seat owes
 takes the tree over that turn's claim, or takes a free one (hgl-ai#3088). Every other
@@ -136,7 +168,7 @@ loses its branch during a review, test or debug turn can still go. The
 next commit in a clean tree also needs no more than that proof, so a review
 follows a rebased branch. A build still needs its commit on the forge.
 
-`remove KEY [--salvage] [--life N] [--id ID]` checks every claim and reports
+`remove KEY [--salvage] [--life N | --opening OPENING] [--id ID]` checks every claim and reports
 unpublished commits and edits in each worker tree as `not-on-forge`. With `--id`,
 a removal already on record under that id (including across later lives, claims
 or main recreations) removes nothing and answers exit 0 with its recorded result
@@ -144,10 +176,12 @@ and `repeated: true` (finishing a cut-short removal first). With `--life N` (for
 a task's place), a standing place of a later life is refused as `later-life`
 whether or not it is in use; a place of life `<= N` is removed and the mark ends
 life `N`; where no place stands the answer is `gone` and the mark ends life `N`
-unless it already ends a later one or is unknown. A refused request records no
-id. The result names `life` (for a task whose life is known) and `id` when
-supplied. `remove` accepts the exact head kept by `free` even after branch
-deletion. It still checks for edits and verifies any separate local branch tip
+unless it already ends a later one or is unknown. With `--opening OPENING` (for a task's
+place, never with `--life`) only the place in that opening goes. Under another one, or
+with none on record, it stays with its mark, in use or not: `other-opening`. Where no
+place stands the answer is `gone`, and nothing is marked. A refused request records no
+id. The result names `life` and `opening` (for a task, where each is known) and `id`
+when supplied. `remove` accepts the exact head kept by `free` even after branch deletion. It still checks for edits and verifies any separate local branch tip
 against the forge. A failed forge lookup returns `not-clean` so the caller can
 retry, also one for a commit by its id: only the forge's refusal of that id
 counts as work not on the forge. For an override, `remove KEY --salvage` saves
@@ -166,6 +200,11 @@ that of a main tree. Where no removal is on record, `--salvage` answers `no-plac
 plain remove says `gone` there too: at a task's end no place is what the caller wants.
 Either form still marks a task whose place was never made.
 
+Each remote Git command has a deadline of 600 seconds. Set
+`HGL_TREE_GIT_TIMEOUT_SECS` to a positive number of seconds to change it.
+On expiry tree kills the process group and reaps Git. A failed forge lookup
+at `free` warns and clears the proof before releasing the user.
+
 Files directly in the place, or directly in a task, test or debug tree beside
 `src`, are in no Git. A removal copies them to `salvage/files-<task>-*` unless
 the task's work landed, that is, `main` on the forge has both the commit that
@@ -179,6 +218,10 @@ is absent if there was no such file or the work landed. Where it takes more than
 Git is lost with the place: files that are `left`, `tmp`, `build`, other
 directories and the gate tree. The removal of a legacy tree copies none.
 
+Copies stay temporary until the place is renamed. Before deletion a retry
+checks each copy against the name and byte count in the journal. A missing
+or truncated copy stops deletion. Use `--salvage` to keep the retired place.
+
 The mark refuses `make` and `copy` for that task from then on. It keeps the
 life of the task that ended: `life` in the request, the place in EVT at which
 the issue was opened again (hgl-ai#4418). A greater `life` makes the place
@@ -189,6 +232,16 @@ earlier one or none is refused as `removed`. While a later life has the place, a
 turn of an earlier one is refused too. A build or test run without a `life`
 takes the place as it stands. `life.json` beside the trees keeps the life and
 each opening, and the next mark takes them over.
+
+`opening` in the result of `make` and `copy` is the id of the place's present opening
+(hgl-ai#6656), one for all of its trees. Tree draws one when the place is first made, and
+another when it is opened again, by a later life or by hand, and when a later life takes
+over a place that stands. `life.json` has it in one record with the life. A first life has
+no such file, since that says that the place was opened again, and keeps the id in
+`opening.json`. A place from before openings gets one at its next `make` or `copy`. A file
+of the task with that name, that is, one that differs in anything from what tree writes,
+moves to `opening.json.<n>` then, and a removal copies it as any other. Where `life.json`
+is lost, damaged or no regular file, no opening is on record.
 
 `reopen KEY --reason TEXT` is the way out by hand. It opens a removed place in
 the life that it ended with and records the time, the reason and what the mark

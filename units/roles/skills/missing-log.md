@@ -1,0 +1,1 @@
+- Where such a log is all that you lack, do not end the turn as blocked. `hgl-ai note send --kind blocked --build BUILD --body-file -`, or the same with `--run RUN`, gives you the log in this turn and sends no note. Name one of the two. A blocked note without an ID goes to the coordinator.

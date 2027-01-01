@@ -191,6 +191,14 @@ impl StepContext<'_> {
                         )));
                     }
                 }
+                Need::Resource(name, mode) => {
+                    if let Some(path) = self.opts.resources.get(&(name.clone(), mode.clone())) {
+                        env.push((
+                            format!("HGL_AI_RESOURCE_{}", name.to_ascii_uppercase()),
+                            path.clone(),
+                        ));
+                    }
+                }
                 Need::Git(n) => {
                     let var = crate::recipe::git_var(n);
                     if let Some(path) = self.mirrors.get(&var) {
@@ -217,7 +225,10 @@ impl StepContext<'_> {
                 continue;
             }
             let own = [super::STAMP_ENV, super::known::CHECKS_ENV];
-            if reserved(k) || own.iter().any(|own| k.eq_ignore_ascii_case(own)) {
+            if k.starts_with("HGL_AI_RESOURCE_")
+                || reserved(k)
+                || own.iter().any(|own| k.eq_ignore_ascii_case(own))
+            {
                 continue;
             }
             let v = expand_vars(v, &env);
@@ -270,6 +281,11 @@ impl StepContext<'_> {
                 &scratch,
                 &mut env,
             );
+            if exec.platform() == crate::build::Platform::Linux
+                && let Some((tag, commit)) = &self.selected_sdk
+            {
+                ccache::key_sdk(&mut env, tag, commit);
+            }
         }
         Ok(StepSpec {
             cxx_seed,
@@ -637,6 +653,14 @@ impl StepContext<'_> {
             }
         }
         let bytes = read_log(&log);
+        if step.parser == crate::ParserKind::Cargo && st.status == StepStatus::Pass {
+            st.cargo_pack_empty = std::fs::metadata(&log)
+                .is_ok_and(|m| m.len() == bytes.len() as u64)
+                && !bytes.split(|&b| b == b'\n').any(|line| {
+                    serde_json::from_slice::<serde_json::Value>(line)
+                        .is_ok_and(|v| crate::pack::cargo_executable(&v).is_some())
+                });
+        }
         let parsed = parse::parse(
             step.parser,
             &bytes,
@@ -648,6 +672,36 @@ impl StepContext<'_> {
                     .collect(),
             },
         );
+        #[cfg(target_os = "linux")]
+        let parsed = {
+            let mut parsed = parsed;
+            // An unlaunched step has no guest diagnostics. Finishing a
+            // failed mount trial must not run a second trial.
+            if r.launched.is_some()
+                && ws.job.is_some()
+                && exec.kind() == "local"
+                && exec.platform() == crate::build::Platform::Linux
+                && let Ok(mounts) = crate::exec::mounts::Mounts::for_job(ws, exec)
+            {
+                if let Some(reason) = &mut st.reason {
+                    mounts.restore(reason);
+                }
+                for item in parsed.errors.iter_mut().chain(&mut parsed.warnings) {
+                    if item.source.is_some() {
+                        mounts.restore(&mut item.message);
+                        if let Some(file) = &mut item.file {
+                            mounts.restore(file);
+                        }
+                    }
+                }
+                for test in &mut parsed.tests {
+                    if test.source.is_some() {
+                        mounts.restore(&mut test.message);
+                    }
+                }
+            }
+            parsed
+        };
         st.cache = parsed.cache.map(String::from);
         if let Some(config) = &step.cxx_cache
             && self.cxx_tools.contains_key(&config.source)

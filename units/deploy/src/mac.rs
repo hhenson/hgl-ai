@@ -7,9 +7,13 @@
 //! journal with both complete sets before the program changes. Until that transaction is
 //! complete, only `rollback` can repair it.
 mod files;
+#[cfg(any(test, all(feature = "integration", target_os = "macos")))]
+mod fixture;
 pub mod guard;
 mod launchd;
 pub mod reboot;
+#[cfg(all(feature = "integration", target_os = "macos"))]
+pub mod rehearsal;
 pub mod supervise;
 #[cfg(test)]
 mod tests;
@@ -79,6 +83,10 @@ impl Call {
 
 /// What the helper needs of the system besides files.
 trait System {
+    /// Only the unprivileged integration fixture has a login domain.
+    fn domain(&self) -> &str {
+        "system"
+    }
     /// Run a tool of the system by its absolute path, for at most `most`.
     fn run(&self, program: &str, args: &[&str], most: Duration) -> Result<Output>;
     /// Have a tool of the system begin what goes on after its own end. What it prints is not
@@ -302,6 +310,23 @@ fn keep<T>(failed: &mut Option<anyhow::Error>, result: Result<T>) -> Option<T> {
     }
 }
 
+/// Older journals append transactions. Two tickets and the longest verb
+/// leave room for the preceding newline, so a partial line is never used.
+fn last_transaction(path: &Path) -> Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = File::open(path)?;
+    let tail = 2 * TICKET_BYTES + b"bootstrap  over ".len() as u64;
+    let start = file.metadata()?.len().saturating_sub(tail);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(tail).read_to_end(&mut bytes)?;
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let mut lines = bytes.rsplit(|&b| b == b'\n');
+    let line = lines.next().context("bad journal")?;
+    ensure!(start == 0 || lines.next().is_some(), "bad journal");
+    Ok(std::str::from_utf8(line)?.to_owned())
+}
+
 /// The unit under the helper's lock, with its journal as it was found.
 struct Unit<'a> {
     place: &'a Place,
@@ -335,8 +360,7 @@ impl<'a> Unit<'a> {
             Some("b") => (state.join("b"), state.join("a")),
             _ => bail!("invalid slot"),
         };
-        let journal = text(&live.join("journal"))?;
-        let line = journal.lines().last().context("bad journal")?.to_owned();
+        let line = last_transaction(&live.join("journal"))?;
         let words: Vec<_> = line.split(' ').map(String::from).collect();
         let [action, installed, over, previous] =
             <[String; 4]>::try_from(words).ok().context("bad journal")?;
@@ -536,7 +560,7 @@ impl<'a> Unit<'a> {
             if self.profile.hands_over {
                 files::native(&new.join(&self.profile.name))?;
                 self.begin_images(&new)?;
-                self.known(&pair, slot)?;
+                self.publish_client(slot, self.client_pid(&pair, slot)?)?;
             }
         }
         self.matches(Some(&new), &new)?;
@@ -547,12 +571,7 @@ impl<'a> Unit<'a> {
         }
         self.matches(Some(&old), &self.active)?;
         let candidate = text(&self.next.join("commit"))?;
-        let journal = format!(
-            "{}install {} over {}\n",
-            text(&self.live.join("journal"))?,
-            candidate.trim_end(),
-            self.installed
-        );
+        let journal = format!("install {} over {}\n", candidate.trim_end(), self.installed);
         self.sync_set(&old)?;
         self.sync_set(&new)?;
         self.publish(&self.next.join("journal"), journal.as_bytes(), 0o600)?;
@@ -601,12 +620,7 @@ impl<'a> Unit<'a> {
         self.publish_phase(&self.live, "rollback")?;
         self.replace(&old)?;
         let path = self.live.join("journal");
-        let journal = format!(
-            "{}rollback {} over {}\n",
-            text(&path)?,
-            self.previous,
-            self.installed
-        );
+        let journal = format!("rollback {} over {}\n", self.previous, self.installed);
         self.publish(&path, journal.as_bytes(), 0o600)?;
         self.finish(&self.live, &old)
     }
@@ -648,7 +662,10 @@ impl<'a> Unit<'a> {
     fn selection(&self) -> Result<(String, Selection)> {
         ensure!(self.profile.paired, "not a service");
         let text = text(&self.state.join("slot"))?.trim_end().to_owned();
-        let selection = Selection::parse(&text).context("bad selection")?;
+        // `fail` is a word of the Windows pair alone.
+        let selection = Selection::parse(&text)
+            .filter(|selection| !matches!(selection, Selection::Failed(_)))
+            .context("bad selection")?;
         Ok((text, selection))
     }
 
@@ -706,7 +723,13 @@ impl<'a> Unit<'a> {
             );
             old
         };
+        if self.profile.hands_over {
+            ensure!(self.client_pid(&pair, stays)? == proved, "stale proof");
+        }
         self.select("switch ", stays)?;
+        if self.profile.hands_over {
+            self.publish_client(stays, proved)?;
+        }
         pair.retire(stays.other())?;
         self.select("", stays)
     }
@@ -738,7 +761,7 @@ impl<'a> Unit<'a> {
             // the switch. The new slot starts again below, from the version put back.
             Selection::Switching(incoming) => incoming,
             Selection::Active(slot) => slot,
-            Selection::Legacy => bail!("bad selection"),
+            Selection::Legacy | Selection::Failed(_) => bail!("bad selection"),
         };
         let other = slot.other();
         let slots = [slot, other];
@@ -809,6 +832,9 @@ impl<'a> Unit<'a> {
         if starts && keep(&mut failed, pair.up(slot)).is_some() {
             ending.retain(|left| *left != slot);
             self.note_ending(&ending)?;
+            if self.profile.hands_over && failed.is_none() {
+                self.publish_client(slot, self.client_pid(&pair, slot)?)?;
+            }
         }
         match failed {
             Some(e) => Err(e),
@@ -947,14 +973,43 @@ impl<'a> Unit<'a> {
             .map(|(_, program)| program))
     }
 
-    /// The running process has the installed version. Else no roll-back could judge it.
-    fn known(&self, pair: &Pair, slot: Slot) -> Result<()> {
+    /// After rollback the running file can differ from the restored one by inode, but
+    /// never by digest. Check launchd again in case the process exited during lsof.
+    fn client_pid(&self, pair: &Pair, slot: Slot) -> Result<i32> {
+        self.matches(None, &self.active)?;
         let pid = pair.pid(slot)?.context("the service stopped")?;
-        let runs = self.version_of(pair, pid)?;
         ensure!(
-            runs == Some(self.program(&self.active)?),
+            self.version_of(pair, pid)? == Some(self.program(&self.active)?),
             "the running service does not run the installed program"
         );
-        Ok(())
+        ensure!(pair.pid(slot)? == Some(pid), "the service restarted");
+        Ok(pid)
+    }
+
+    /// Keep a public name for the serving program when install replaces its launch path.
+    /// The launcher checks the boot and PID again on every invocation.
+    fn publish_client(&self, slot: Slot, pid: i32) -> Result<()> {
+        let boot = self.boot()?;
+        let binary = &self.profile.binary;
+        let bin = binary.parent().context("invalid binary")?;
+        let letter = slot.letter();
+        let client = bin.join(format!("client-{letter}"));
+        let new = files::with(&client, ".new");
+        let identity = files::with(&client, ".pid");
+
+        // Renaming between two names of the same inode would leave the temporary
+        // name behind on a retry. Invalidate the old identity before reusing a slot.
+        if files::identity(&client).ok() != Some(files::identity(binary)?) {
+            self.sys.step()?;
+            files::remove(&new)?;
+            fs::hard_link(binary, &new)?;
+            files::remove(&identity)?;
+            fs::rename(&new, &client)?;
+            sync_dir(bin)?;
+        }
+        let record = format!("{boot} {pid}\n");
+        self.publish(&identity, record.as_bytes(), 0o644)?;
+        let selected = format!("{letter}\n");
+        self.publish(&bin.join("client-slot"), selected.as_bytes(), 0o644)
     }
 }

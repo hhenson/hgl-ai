@@ -107,7 +107,7 @@ fn a_removal_of_an_absent_place_ends_its_life_without_lowering_a_later_mark() {
     );
 
     // A mark that does not say which life ended stays unknown.
-    let mark = f.root.join("work/.tasks/.removed-demo#12");
+    let mark = f.root.join("work/.tasks/.removed-demo-12");
     let mut record: Value = serde_json::from_slice(&fs::read(&mark).unwrap()).unwrap();
     record.as_object_mut().unwrap().remove("life");
     fs::write(&mark, record.to_string()).unwrap();
@@ -256,7 +256,7 @@ fn a_cut_short_removal_finishes_on_retry_by_id_and_respects_life() {
     f.free(KEY, turn("impl"));
     let reference = f.root.join("work/clones/demo/refs/heads/q12-fix");
     let blocked = reference.with_extension("lock");
-    let retired = f.root.join("work/.tasks/.retired-demo#12");
+    let retired = f.root.join("work/.tasks/.retired-demo-12");
     fs::write(&blocked, "held").unwrap();
     f.err(
         &["remove", KEY, "--life", "0", "--id", "req-cut"],
@@ -287,7 +287,7 @@ fn a_cut_short_removal_finishes_on_retry_by_id_and_respects_life() {
     f.free(KEY, turn("impl"));
     let reference = f.root.join("work/clones/demo/refs/heads/q12-fix");
     let blocked = reference.with_extension("lock");
-    let retired = f.root.join("work/.tasks/.retired-demo#12");
+    let retired = f.root.join("work/.tasks/.retired-demo-12");
     fs::write(&blocked, "held").unwrap();
     f.err(&["remove", KEY, "--life", "0"], Value::Null, "tree");
     assert!(retired.is_dir());
@@ -303,7 +303,7 @@ fn a_cut_short_removal_finishes_on_retry_by_id_and_respects_life() {
     f.free(KEY, turn("impl"));
     let reference = f.root.join("work/clones/demo/refs/heads/q12-fix");
     let blocked = reference.with_extension("lock");
-    let retired = f.root.join("work/.tasks/.retired-demo#12");
+    let retired = f.root.join("work/.tasks/.retired-demo-12");
     fs::write(&blocked, "held").unwrap();
     f.err(&["remove", KEY, "--life", "70"], Value::Null, "tree");
     assert!(retired.is_dir());
@@ -373,6 +373,9 @@ fn invalid_remove_arguments_are_refused() {
         &["remove", KEY, "--id", ""][..],
         &["remove", KEY, "--id", "bad id"][..],
         &["remove", KEY, "--id", "a.b"][..],
+        &["remove", KEY, "--opening", ""][..],
+        &["remove", KEY, "--opening", "a.b"][..],
+        &["remove", "host-a=demo", "--opening", "a"][..],
     ] {
         f.err(bad, Value::Null, "bad-request");
     }
@@ -381,6 +384,8 @@ fn invalid_remove_arguments_are_refused() {
         &["remove", KEY, "--id"][..],
         &["remove", KEY, "--life", "0", "--life", "1"][..],
         &["remove", KEY, "--id", "a", "--id", "b"][..],
+        &["remove", KEY, "--opening"][..],
+        &["remove", KEY, "--life", "0", "--opening", "a"][..],
         &["remove", KEY, "--salvage", "--salvage"][..],
         &["remove", KEY, "--unknown"][..],
         &["remove", "worker", "demo", "12", "--life", "0"][..],
@@ -492,7 +497,7 @@ fn recovery_after_a_lost_patch_preserves_the_recorded_ended_life() {
     f.free(KEY, turn("impl"));
     let reference = f.root.join("work/clones/demo/refs/heads/q12-fix");
     let blocked = reference.with_extension("lock");
-    let retired = f.root.join("work/.tasks/.retired-demo#12");
+    let retired = f.root.join("work/.tasks/.retired-demo-12");
     fs::write(&blocked, "held").unwrap();
     f.err(
         &["remove", KEY, "--salvage", "--life", "80", "--id", "req-80"],
@@ -502,7 +507,7 @@ fn recovery_after_a_lost_patch_preserves_the_recorded_ended_life() {
     assert!(retired.is_dir());
 
     // Move the patch away so `is_whole` fails, then clear the ref lock.
-    let mark_path = f.root.join("work/.tasks/.removed-demo#12");
+    let mark_path = f.root.join("work/.tasks/.removed-demo-12");
     let mark: Value = serde_json::from_slice(&fs::read(&mark_path).unwrap()).unwrap();
     let patch = PathBuf::from(mark["result"]["salvage"].as_str().unwrap());
     fs::rename(&patch, f.root.join("moved.patch")).unwrap();
@@ -629,7 +634,7 @@ fn replaying_id_across_later_lives_keeps_small_kept_files() {
         &["remove", KEY, "--life", "0", "--id", "req-kept"],
         Value::Null,
     );
-    assert_eq!(first["kept"]["files"], json!(["demo#12/measured.txt"]));
+    assert_eq!(first["kept"]["files"], json!(["demo-12/measured.txt"]));
     assert_eq!(first["kept"]["left"], json!([]));
     let immediate = f.ok(
         &["remove", KEY, "--life", "0", "--id", "req-kept"],
@@ -650,4 +655,150 @@ fn replaying_id_across_later_lives_keeps_small_kept_files() {
         Value::Null,
     );
     assert_eq!(later, immediate);
+}
+
+/// hgl-ai#6657: a removal names the opening that its caller had. Neither an opening by hand
+/// in the same life nor a later life that takes the place over leaves it to a late request.
+#[test]
+fn a_late_removal_by_opening_leaves_a_place_that_was_opened_since() {
+    let f = Fixture::new();
+    let id = |made: &Value| made["opening"].as_str().unwrap().to_owned();
+    let made = f.ok(&["make"], of(20));
+    let (worker, first) = (dir(&made), id(&made));
+    f.free(KEY, turn("impl"));
+    assert_eq!(id(&f.ok(&["make"], of(20))), first);
+    assert_eq!(id(&f.ok(&["copy"], f.gate())), first);
+    f.free(&format!("{KEY}=gate"), build());
+    f.free(KEY, turn("impl"));
+
+    // Another caller removes it.
+    assert_eq!(f.ok(&["remove", KEY], Value::Null)["opening"], first);
+    let mark = f.root.join("work/.tasks/.removed-demo-12");
+    let marked = fs::read(&mark).unwrap();
+    let late = ["remove", KEY, "--opening", &first];
+    f.err(&late, Value::Null, "gone");
+    assert_eq!(fs::read(&mark).unwrap(), marked);
+
+    // Opened by hand in life 20, then taken over in life 22: in use and idle.
+    f.ok(&["reopen", KEY, "--reason", "again"], Value::Null);
+    f.err(&late, Value::Null, "other-opening");
+    let mut seen = vec![first.clone()];
+    for life in [20, 22] {
+        let made = f.ok(&["make"], of(life));
+        assert_eq!(dir(&made), worker);
+        assert!(!seen.contains(&id(&made)), "{made}");
+        seen.push(id(&made));
+        f.err(&late, Value::Null, "other-opening");
+        f.free(KEY, turn("impl"));
+        for old in &seen[..seen.len() - 1] {
+            let ask = ["remove", KEY, "--opening", old, "--id", "end-1"];
+            f.err(&ask, Value::Null, "other-opening");
+        }
+        assert!(worker.join("src/README").is_file());
+        assert_eq!(fs::read(&mark).unwrap(), marked);
+    }
+
+    let ask = ["remove", KEY, "--opening", &seen[2], "--id", "end-1"];
+    let gone = f.ok(&ask, Value::Null);
+    assert_eq!(
+        (&gone["life"], &gone["opening"]),
+        (&json!(22), &json!(seen[2]))
+    );
+    assert!(!worker.exists());
+    // Asked again, also once the place was opened again.
+    f.ok(&["make"], of(23));
+    let again = f.ok(&ask, Value::Null);
+    assert_eq!(
+        (&again["repeated"], &again["opening"]),
+        (&json!(true), &gone["opening"])
+    );
+    assert!(worker.join("src/README").is_file());
+}
+
+#[test]
+fn a_removal_by_opening_is_otherwise_as_one_without() {
+    let f = Fixture::new();
+    let made = f.ok(&["make"], make());
+    let worker = dir(&made);
+    // It would say that the place was opened again.
+    assert!(!worker.with_file_name("life.json").exists());
+    let ask = [
+        "remove",
+        KEY,
+        "--opening",
+        made["opening"].as_str().unwrap(),
+    ];
+    f.err(&ask, Value::Null, "in-use");
+    f.free(KEY, turn("impl"));
+    fs::write(worker.join("src/draft"), "draft").unwrap();
+    f.err(&ask, Value::Null, "not-on-forge");
+    fs::remove_file(worker.join("src/draft")).unwrap();
+
+    let blocked = f.root.join("work/clones/demo/refs/heads/q12-fix.lock");
+    let retired = f.root.join("work/.tasks/.retired-demo-12");
+    fs::write(&blocked, "held").unwrap();
+    f.err(&ask, Value::Null, "tree");
+    fs::remove_file(&blocked).unwrap();
+    // Another opening is gone, and the removal that was cut short is left alone.
+    f.err(&["remove", KEY, "--opening", "x"], Value::Null, "gone");
+    assert!(retired.is_dir());
+    let gone = f.ok(&ask, Value::Null);
+    assert_eq!(
+        (&gone["life"], &gone["opening"]),
+        (&json!(0), &made["opening"])
+    );
+    assert!(gone.get("kept").is_none(), "{gone}");
+    assert!(!retired.exists());
+    f.err(&["make"], make(), "removed");
+}
+
+/// The operator keeps a place whole that tree cannot save as patches.
+#[test]
+fn a_place_that_is_kept_whole_goes_by_its_opening() {
+    let f = Fixture::new();
+    let made = f.ok(&["make"], make());
+    f.free(KEY, turn("impl"));
+    fs::write(dir(&made).join("task.json"), "{").unwrap();
+    let id = made["opening"].as_str().unwrap();
+    let gone = f.ok(&["remove", KEY, "--salvage", "--opening", id], Value::Null);
+    assert_eq!(gone["opening"], id);
+    assert!(Path::new(gone["salvage"].as_str().unwrap()).is_dir());
+}
+
+/// Review of #6672: a place from before openings can hold a file of the task at the name of
+/// the record. Neither a removal nor the next make loses it.
+#[test]
+fn a_file_of_the_task_at_the_name_of_the_record_is_kept() {
+    let same_key = json!({"key":KEY,"opening":"x","notes":"only copy"});
+    let more = json!({"record":"tree.opening.v1","key":KEY,"opening":"x","notes":"only copy"});
+    let texts = [
+        r#"{"id":"x"}"#.to_owned(),
+        same_key.to_string(),
+        more.to_string(),
+    ];
+    for (notes, made_again) in texts.iter().flat_map(|text| [(text, false), (text, true)]) {
+        let f = Fixture::new();
+        let worker = dir(&f.ok(&["make"], make()));
+        f.free(KEY, turn("impl"));
+        let record = worker.with_file_name("opening.json");
+        fs::write(&record, notes).unwrap();
+        f.err(
+            &["remove", KEY, "--opening", "x"],
+            Value::Null,
+            "other-opening",
+        );
+        let name = if made_again {
+            f.ok(&["make"], make());
+            f.free(KEY, turn("impl"));
+            "opening.json.1"
+        } else {
+            "opening.json"
+        };
+        let gone = f.ok(&["remove", KEY], Value::Null);
+        assert_eq!(gone["kept"]["files"], json!([name]));
+        assert_eq!(
+            fs::read_to_string(dir(&gone["kept"]).join(name)).unwrap(),
+            *notes
+        );
+    }
 }

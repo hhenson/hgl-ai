@@ -12,14 +12,21 @@ use std::time::Duration;
 /// The limit of a step without `memcap_gb`.
 const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
 pub(super) const MOST_PEAK_RUNS: u32 = 1000;
+pub(crate) const SHORT_SLOTS: u32 = 1;
+pub(crate) const SHORT_MINUTES: u32 = 6;
+pub(crate) const SHORT_WAIT_SECONDS: u32 = 180;
 
 /// Each figure that the rules document can set, with its lowest and highest value there.
-pub(crate) const FIGURES: [(&str, u32, u32); 9] = [
+pub(crate) const FIGURES: [(&str, u32, u32); 13] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
     ("step_backfill_seconds", 0, u32::MAX),
     ("slots", 1, u32::MAX),
+    ("short_slots", 0, 1024),
+    ("short_minutes", 0, 1440),
     ("step_jobs", 1, 1024),
+    ("step_count_percent", 1, 100),
+    ("step_small_mib", 0, 1 << 20),
     ("step_peak_runs", 0, MOST_PEAK_RUNS),
     // The contract allows more, and leaves this limit to the tester.
     ("step_peak_margin_percent", 0, 1000),
@@ -28,9 +35,11 @@ pub(crate) const FIGURES: [(&str, u32, u32); 9] = [
     ("step_unmeasured_gib", 1, LIMIT_GIB),
 ];
 
-/// The builder's figures that `tester` of doc.rules.v2 does not have: the host file alone
-/// sets them.
-const HOST_FIGURES: [(&str, u32, u32); 1] = [("step_poll_ms", 100, 60_000)];
+/// Figures set only by the tester host file.
+const HOST_FIGURES: [(&str, u32, u32); 2] = [
+    ("short_wait_seconds", 0, 86_400),
+    ("step_poll_ms", 100, 60_000),
+];
 
 fn all() -> impl Iterator<Item = (&'static str, u32, u32)> {
     FIGURES.into_iter().chain(HOST_FIGURES)
@@ -49,7 +58,13 @@ pub(crate) struct Rules {
     /// Default job count when the recipe omits it.
     pub jobs: usize,
     pub slots: u32,
+    /// Extra places for runs that usually take at most `short_minutes`.
+    pub short_slots: u32,
+    pub short_minutes: u32,
+    pub short_wait_seconds: u32,
     pub jobs_by_step: std::sync::Arc<std::collections::BTreeMap<String, u32>>,
+    pub count_percent: u32,
+    pub small: u64,
     /// How many of a step's last measured runs count.
     pub peak_runs: u32,
     /// Added to the highest peak of those runs, in percent of it.
@@ -72,7 +87,12 @@ impl Rules {
             backfill: Duration::from_secs(120),
             jobs: 8,
             slots: 1,
+            short_slots: SHORT_SLOTS,
+            short_minutes: SHORT_MINUTES,
+            short_wait_seconds: SHORT_WAIT_SECONDS,
             jobs_by_step: Default::default(),
+            count_percent: 100,
+            small: 1024 << 20,
             peak_runs: 10,
             margin: 10,
             least_margin: 256 << 20,
@@ -106,7 +126,12 @@ impl Rules {
             },
             jobs_by_step: cfg.jobs_by_step.clone().into(),
             slots: cfg.slots.unwrap_or(cfg.concurrency.max(1)),
+            short_slots: cfg.short_slots.unwrap_or(was.short_slots),
+            short_minutes: cfg.short_minutes.unwrap_or(was.short_minutes),
+            short_wait_seconds: cfg.short_wait_seconds.unwrap_or(was.short_wait_seconds),
             jobs: cfg.step_jobs.map_or(was.jobs, |n| n as usize),
+            count_percent: cfg.step_count_percent.unwrap_or(was.count_percent),
+            small: cfg.step_small_mib.map_or(was.small, |n| u64::from(n) << 20),
             peak_runs: cfg.step_peak_runs.unwrap_or(was.peak_runs),
             margin: cfg.step_peak_margin_percent.unwrap_or(was.margin),
             least_margin: (cfg.step_peak_margin_mib)
@@ -127,7 +152,8 @@ impl Rules {
     /// A measured `peak` with its margin.
     pub fn above(&self, peak: u64) -> u64 {
         let share = peak.saturating_mul(self.margin.into()).div_ceil(100);
-        peak.saturating_add(share.max(self.least_margin))
+        let padded = peak.saturating_add(share.max(self.least_margin));
+        (u128::from(padded) * u128::from(self.count_percent)).div_ceil(100) as u64
     }
 
     /// What `step` reserves before its first measured run.
@@ -153,7 +179,12 @@ impl Rules {
             "step_reserve_gib": gib(self.reserve),
             "step_backfill_seconds": backfill,
             "slots": self.slots,
+            "short_slots": self.short_slots,
+            "short_minutes": self.short_minutes,
+            "short_wait_seconds": self.short_wait_seconds,
             "step_jobs": self.jobs,
+            "step_count_percent": self.count_percent,
+            "step_small_mib": self.small >> 20,
             "step_peak_runs": self.peak_runs,
             "step_peak_margin_percent": self.margin,
             "step_peak_margin_mib": self.least_margin >> 20,
@@ -406,9 +437,9 @@ mod tests {
             rules.to_string(),
             format!(
                 "step_pool_gib=0 step_reserve_gib={reserve} step_backfill_seconds=120 \
-                 slots=1 step_jobs=8 step_peak_runs=10 step_peak_margin_percent=10 \
+                 slots=1 short_slots=1 short_minutes=6 step_jobs=8 step_count_percent=100 step_small_mib=1024 step_peak_runs=10 step_peak_margin_percent=10 \
                  step_peak_margin_mib=256 step_unmeasured_gib=32 \
-                 step_poll_ms=1000"
+                 short_wait_seconds=180 step_poll_ms=1000"
             )
         );
         // A misspelt one is refused, as in the builder's host file.
@@ -427,6 +458,10 @@ mod tests {
         // The contract can add settings before this reader implements them.
         // Check the bounds of every figure we consume.
         for (name, low, high) in FIGURES {
+            // The contract gets these two in a change of its own (hgl-ai#6528).
+            if matches!(name, "short_slots" | "short_minutes") && !rows.contains_key(name) {
+                continue;
+            }
             let row = &rows[name]["additionalProperties"];
             assert_eq!(row["minimum"], low, "{name}");
             match name {
@@ -451,7 +486,14 @@ mod tests {
             assert_eq!(entry["maximum"], MAX_AFTER_FAILURE_MINUTES);
         }
         for (name, low, high) in HOST_FIGURES {
-            assert!(!rows.contains_key(name), "the document sets {name} now");
+            if let Some(prop) = rows.get(name) {
+                let row = &prop["additionalProperties"];
+                assert_eq!(row["minimum"], low, "tester.{name}");
+                assert_eq!(row["maximum"], high, "tester.{name}");
+            }
+            if name == "short_wait_seconds" {
+                continue;
+            }
             let row = &schema["properties"]["builder"]["properties"][name];
             let row = &row["additionalProperties"];
             assert_eq!(
@@ -515,7 +557,10 @@ mod tests {
                 let rules = Rules::new(&read(&format!("{name}={value}")), RAM).unwrap();
                 assert_eq!(rules.report()[name], value, "{name}");
             }
-            for bad in [low - 1, high + 1] {
+            for bad in [low.checked_sub(1), high.checked_add(1)]
+                .into_iter()
+                .flatten()
+            {
                 let why = Rules::new(&read(&format!("{name}={bad}")), RAM).unwrap_err();
                 assert!(why.starts_with(name), "{why}");
             }

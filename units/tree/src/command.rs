@@ -26,6 +26,23 @@ const HEALTH_MAX_GIT_DEPTH: usize = 32;
 /// before `hgl_ai_kit::command::parse` reads and decodes any request payload, so
 /// malformed JSON or an open stdin still returns `Usage` (exit 2) without blocking.
 pub fn health_usage_error(args: &[String]) -> Option<Usage> {
+    let (words, has_request) = tree_words(args);
+    let rest = match words.as_slice() {
+        ["tree", "health", rest @ ..] | ["health", rest @ ..] => rest,
+        _ => return None,
+    };
+    if let Some(extra) = rest.first() {
+        let msg = format!("unexpected argument {extra:?}; {HEALTH_USAGE}");
+        return Some(Usage(msg));
+    }
+    if has_request {
+        let msg = format!("health takes no --request; {HEALTH_USAGE}");
+        return Some(Usage(msg));
+    }
+    None
+}
+
+fn tree_words(args: &[String]) -> (Vec<&str>, bool) {
     let mut words = Vec::new();
     let mut has_request = false;
     let mut it = args.iter();
@@ -49,23 +66,23 @@ pub fn health_usage_error(args: &[String]) -> Option<Usage> {
             _ => words.push(arg.as_str()),
         }
     }
-    let rest = match words.as_slice() {
-        ["tree", "health", rest @ ..] | ["health", rest @ ..] => rest,
-        _ => return None,
-    };
-    if let Some(extra) = rest.first() {
-        let msg = format!("unexpected argument {extra:?}; {HEALTH_USAGE}");
-        return Some(Usage(msg));
-    }
-    if has_request {
-        let msg = format!("health takes no --request; {HEALTH_USAGE}");
-        return Some(Usage(msg));
-    }
-    None
+    (words, has_request)
 }
 
-/// Dispatch CLI arguments while rejecting invalid `health` invocations before decoding
-/// any `--request` payload.
+pub fn is_verify_head(args: &[String]) -> bool {
+    matches!(tree_words(args).0.as_slice(), ["tree", "verify-head", ..])
+}
+
+fn verify_error(code: &str, error: impl std::fmt::Display) -> anyhow::Error {
+    let message = single_line(&error.to_string(), 1024);
+    WithValue::new(
+        anyhow::anyhow!("{message}"),
+        json!({"code": code, "error": message}),
+    )
+    .into()
+}
+
+/// Validate health arguments before reading input and report verify-head request errors as JSON.
 pub fn run_args(
     args: &[String],
     parse: impl FnOnce(&[String], &mut dyn std::io::Read) -> anyhow::Result<Ctx>,
@@ -75,13 +92,20 @@ pub fn run_args(
 ) -> i32 {
     let parsed = match health_usage_error(args) {
         Some(usage) => Err(usage.into()),
-        None => parse(args, stdin),
+        None => parse(args, stdin).map_err(|error| {
+            if is_verify_head(args) && !error.is::<Usage>() {
+                verify_error("bad-request", error)
+            } else {
+                error
+            }
+        }),
     };
     hgl_ai_kit::command::run_parsed(&Tree, args, parsed, stdin, out, err)
 }
 
 const LIST_USAGE: &str = "usage: tree list [--local] [--stale] [--repo REPO] [--seat SEAT] \
-                          [--kind task|review|test|debug|gate|main] [--limit N] [--json]";
+                          [--kind task|review|test|debug|gate|main] [--limit N] [--no-size] \
+                          [--json]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ListKind {
@@ -119,6 +143,7 @@ pub(crate) struct ListAsk<'a> {
     pub stale: bool,
     pub filter: ListFilter<'a>,
     pub limit: Option<usize>,
+    pub no_size: bool,
 }
 
 fn list_usage(detail: impl std::fmt::Display) -> Usage {
@@ -214,6 +239,15 @@ impl<'a> ListAsk<'a> {
                     }
                     ask.stale = true;
                 }
+                "--no-size" => {
+                    if inline.is_some() {
+                        return Err(list_usage("--no-size takes no value"));
+                    }
+                    if ask.no_size {
+                        return Err(list_usage("duplicate --no-size"));
+                    }
+                    ask.no_size = true;
+                }
                 "--repo" => {
                     if ask.filter.repo.is_some() {
                         return Err(list_usage("duplicate --repo"));
@@ -265,6 +299,54 @@ struct Settings {
     #[serde(flatten)]
     remote: Remote,
     stale_after: Option<String>,
+}
+
+impl Settings {
+    fn trees(&self) -> anyhow::Result<Trees> {
+        anyhow::ensure!(
+            valid_name(&self.host, false) && self.remote.clone_url.contains("{repo}"),
+            "invalid tree host or clone_url"
+        );
+        Ok(Trees::with(
+            Layout::new(settings::expand(&self.work_root)?)?,
+            &self.host,
+            &self.remote,
+            Git::default(),
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+struct VerifyHead {
+    repo: String,
+    head: String,
+}
+
+fn verify_head(ctx: &Ctx) -> anyhow::Result<Done> {
+    let request: VerifyHead = ctx
+        .request
+        .as_ref()
+        .ok_or_else(|| verify_error("bad-request", "verify-head requires a request"))
+        .and_then(|value| place::parse(value).map_err(|e| verify_error("bad-request", e)))?;
+    check_task_repo(&request.repo).map_err(|e| verify_error("bad-request", e))?;
+    check_head(&request.head).map_err(|e| verify_error("bad-request", e))?;
+    let trees = ctx
+        .host_file()
+        .and_then(|path| settings::load_from::<Settings>(&path, "tree").map_err(Into::into))
+        .and_then(|config| config.trees())
+        .map_err(|e| verify_error("not-clean", e))?;
+    trees
+        .verify_head(&request.repo, &request.head)
+        .map_err(|e| {
+            let code = match &e {
+                TreeError::Refused(code, _) => *code,
+                _ => "not-clean",
+            };
+            verify_error(code, e)
+        })?;
+    let value = json!({"repo": request.repo, "head": request.head});
+    let text = value.to_string();
+    Ok(Done::new(value, text))
 }
 
 impl Command for Tree {
@@ -345,8 +427,9 @@ impl Tree {
             Usage(
                 "usage: tree make|copy|free|remove|reopen|set-branch [arguments] --json, \
                  tree list [--local] [--stale] [--repo REPO] [--seat SEAT] \
-                 [--kind task|review|test|debug|gate|main] [--limit N] [--json], \
+                 [--kind task|review|test|debug|gate|main] [--limit N] [--no-size] [--json], \
                  tree health [--json], \
+                 tree verify-head --request FILE --json, \
                  or tree override release KEY --at ID --reason TEXT --json"
                     .into(),
             )
@@ -356,6 +439,9 @@ impl Tree {
         };
         if *cmd == "health" {
             return self.run_health_with(ctx, args, probe_default_git, &probe_git_lock);
+        }
+        if *cmd == "verify-head" && args.is_empty() {
+            return verify_head(ctx);
         }
         let legacy_remove = |args: &[&str]| {
             matches!(
@@ -376,16 +462,7 @@ impl Tree {
             _ => return Err(usage().into()),
         };
         let config: Settings = settings::load_from(&ctx.host_file()?, "tree")?;
-        anyhow::ensure!(
-            valid_name(&config.host, false) && config.remote.clone_url.contains("{repo}"),
-            "invalid tree host or clone_url"
-        );
-        let trees = Trees::with(
-            Layout::new(settings::expand(&config.work_root)?)?,
-            &config.host,
-            &config.remote,
-            Git::default(),
-        );
+        let trees = config.trees()?;
         let request = ctx.request.as_ref().unwrap_or(&Value::Null);
         let result = match (*cmd, args) {
             ("list", _) => {
@@ -394,7 +471,7 @@ impl Tree {
                     .ok_or_else(|| anyhow::anyhow!("invalid stale_after"))?;
                 let stale = ask.stale.then_some(after);
                 let filter = ask.filter;
-                trees.rows_with_clock(clock, stale, filter, ask.limit, tree_sizes)
+                trees.rows_with_clock(clock, stale, filter, ask.limit, ask.no_size, tree_sizes)
             }
             ("make" | "copy", _) => trees.take(request, *cmd == "copy"),
             ("free", _) => trees.free(request),
@@ -785,7 +862,7 @@ fn check_git(
 
 /// Status of a Git `.lock` file inspected read-only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GitLockState {
+pub(super) enum GitLockState {
     /// A live process currently holds the lock file open.
     Held,
     /// No live process was found holding the lock file open.
@@ -832,6 +909,27 @@ fn proc_mount_unrestricted(mountinfo: &str) -> bool {
 type ProcFdRead = std::io::Result<(Vec<PathBuf>, bool)>;
 
 #[cfg(any(target_os = "linux", test))]
+fn proc_workers_may_hold_fds(process: &Path) -> bool {
+    // An exited group leader can expose an empty fd directory while its workers
+    // still have files open. The thread count remains available in status.
+    // The process name can contain bytes that are invalid UTF-8.
+    match std::fs::read(process.join("status")) {
+        Ok(status) => {
+            status
+                .split(|byte| *byte == b'\n')
+                .find_map(|line| line.strip_prefix(b"Threads:"))
+                .and_then(|count| std::str::from_utf8(count.trim_ascii()).ok())
+                .and_then(|count| count.parse::<u32>().ok())
+                != Some(1)
+        }
+        Err(error) if is_vanished(&error) => {
+            !std::fs::metadata(process).is_err_and(|error| is_vanished(&error))
+        }
+        Err(_) => true,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn scan_proc_lock(
     proc_root: &Path,
     target_id: (u64, u64),
@@ -857,10 +955,13 @@ fn scan_proc_lock(
         if pid == own_pid {
             saw_own = true;
         }
-        let fd_dir = entry.path().join("fd");
-        let (fds, partial_err) = match read_fds(&fd_dir) {
+        let process = entry.path();
+        let (fds, partial_err) = match read_fds(&process.join("fd")) {
             Ok(res) => res,
-            Err(e) if is_vanished(&e) => continue,
+            Err(e) if is_vanished(&e) => {
+                incomplete |= proc_workers_may_hold_fds(&process);
+                continue;
+            }
             Err(_) => {
                 incomplete = true;
                 continue;
@@ -869,13 +970,17 @@ fn scan_proc_lock(
         if partial_err {
             incomplete = true;
         }
+        let mut fd_view_lost = fds.is_empty();
         for fd in fds {
             match stat_fd(&fd) {
                 Ok(id) if id == target_id => return GitLockState::Held,
                 Ok(_) => {}
-                Err(e) if is_vanished(&e) => {}
+                Err(e) if is_vanished(&e) => fd_view_lost = true,
                 Err(_) => incomplete = true,
             }
+        }
+        if fd_view_lost {
+            incomplete |= proc_workers_may_hold_fds(&process);
         }
     }
     if incomplete || !saw_own {
@@ -883,6 +988,37 @@ fn scan_proc_lock(
     } else {
         GitLockState::Stale
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn probe_linux_git_lock(meta: &std::fs::Metadata) -> GitLockState {
+    use std::os::unix::fs::MetadataExt as _;
+    const HOST_PIDS: &str = "pid:[4026531836]";
+    let ns = std::fs::read_link("/proc/self/ns/pid");
+    let in_host_pid_ns = ns.is_ok_and(|n| n.as_os_str() == HOST_PIDS);
+    let mount_ok = std::fs::read_to_string("/proc/self/mountinfo")
+        .is_ok_and(|text| proc_mount_unrestricted(&text));
+    let full_visibility = in_host_pid_ns && mount_ok;
+    let own_pid = std::process::id();
+    let id = (meta.dev(), meta.ino());
+    let read_fds = |dir: &Path| -> ProcFdRead {
+        let mut out = Vec::new();
+        let mut partial_err = false;
+        for entry in std::fs::read_dir(dir)? {
+            match entry {
+                Ok(e) => out.push(e.path()),
+                Err(e) if is_vanished(&e) => {}
+                Err(_) => partial_err = true,
+            }
+        }
+        Ok((out, partial_err))
+    };
+    let stat_fd = |fd: &Path| -> std::io::Result<(u64, u64)> {
+        let m = std::fs::metadata(fd)?;
+        Ok((m.dev(), m.ino()))
+    };
+    let proc = Path::new("/proc");
+    scan_proc_lock(proc, id, own_pid, full_visibility, read_fds, stat_fd)
 }
 
 /// Inspect whether some running process has `path` open, without modifying it.
@@ -895,33 +1031,7 @@ fn probe_git_lock(path: &Path) -> GitLockState {
     }
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::MetadataExt as _;
-        const HOST_PIDS: &str = "pid:[4026531836]";
-        let ns = std::fs::read_link("/proc/self/ns/pid");
-        let in_host_pid_ns = ns.is_ok_and(|n| n.as_os_str() == HOST_PIDS);
-        let mount_ok = std::fs::read_to_string("/proc/self/mountinfo")
-            .is_ok_and(|text| proc_mount_unrestricted(&text));
-        let full_visibility = in_host_pid_ns && mount_ok;
-        let own_pid = std::process::id();
-        let id = (meta.dev(), meta.ino());
-        let read_fds = |dir: &Path| -> ProcFdRead {
-            let mut out = Vec::new();
-            let mut partial_err = false;
-            for entry in std::fs::read_dir(dir)? {
-                match entry {
-                    Ok(e) => out.push(e.path()),
-                    Err(e) if is_vanished(&e) => {}
-                    Err(_) => partial_err = true,
-                }
-            }
-            Ok((out, partial_err))
-        };
-        let stat_fd = |fd: &Path| -> std::io::Result<(u64, u64)> {
-            let m = std::fs::metadata(fd)?;
-            Ok((m.dev(), m.ino()))
-        };
-        let proc = Path::new("/proc");
-        scan_proc_lock(proc, id, own_pid, full_visibility, read_fds, stat_fd)
+        probe_linux_git_lock(&meta)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1900,20 +2010,22 @@ impl Trees {
     ) -> Result<Value> {
         let now = chrono::Utc::now;
         let filter = ListFilter::default();
-        self.rows_with_clock(now, stale, filter, None, measure)
+        self.rows_with_clock(now, stale, filter, None, false, measure)
     }
 
     /// Rows and users are read under each place's lock. Filtered-out rows are
     /// dropped before measurement, `clock` is sampled once after row collection,
     /// and remaining trees are measured after the lock's release (stopping once
     /// `limit` surviving rows are collected in key order), so no command waits
-    /// for a walk (#3892).
+    /// for a walk (#3892). With `no_size` nothing is measured, and no row has
+    /// a size.
     pub(crate) fn rows_with_clock(
         &self,
         clock: impl FnOnce() -> chrono::DateTime<chrono::Utc>,
         stale: Option<std::time::Duration>,
         filter: ListFilter<'_>,
         limit: Option<usize>,
+        no_size: bool,
         mut measure: impl FnMut(&Path) -> (u64, Option<u64>),
     ) -> Result<Value> {
         let mut found = Vec::new();
@@ -2043,14 +2155,19 @@ impl Trees {
                 }
                 row["stale"] = "old".into();
             }
-            let (size, build) = measure(&dir);
+            let sizes = (!no_size).then(|| measure(&dir));
             // Asked after the walk: one that a removal cut short is no figure.
             if matches!(dir.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
             {
                 continue;
             }
-            row["size_bytes"] = size.into();
-            row["build_bytes"] = build.into();
+            if let Some((size, build)) = sizes {
+                row["size_bytes"] = size.into();
+                row["build_bytes"] = build.into();
+            } else if let Some(row) = row.as_object_mut() {
+                // The record's own is a placeholder.
+                row.remove("size_bytes");
+            }
             rows.push(row);
         }
         Ok(Value::Array(rows))
@@ -2283,8 +2400,17 @@ mod tests {
         assert_eq!(ListAsk::read(&["--local"]).unwrap(), ListAsk::default());
         assert_eq!(
             ListAsk::read(&[
-                "--local", "--stale", "--repo", "demo", "--seat", "w1", "--kind", "review",
-                "--limit", "5",
+                "--local",
+                "--stale",
+                "--repo",
+                "demo",
+                "--seat",
+                "w1",
+                "--kind",
+                "review",
+                "--limit",
+                "5",
+                "--no-size",
             ])
             .unwrap(),
             ListAsk {
@@ -2295,6 +2421,7 @@ mod tests {
                     kind: Some(ListKind::Review),
                 },
                 limit: Some(5),
+                no_size: true,
             }
         );
         for (args, expected) in [
@@ -2397,6 +2524,8 @@ mod tests {
             &["--limit", "99999999999999999999999999999"],
             &["--limit", "1", "--limit", "2"],
             &["--limit=1", "--limit=2"],
+            &["--no-size", "--no-size"],
+            &["--no-size=1"],
         ];
         for args in invalid {
             let err = ListAsk::read(args).unwrap_err();
@@ -2420,8 +2549,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn list_filters_across_v3_and_legacy_and_skips_unmatched_measurement() {
+    /// An empty work root and its trees. The root goes with the first value.
+    fn list_fixture() -> (tempfile::TempDir, PathBuf, Trees) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let work = root.join("work");
@@ -2435,6 +2564,12 @@ mod tests {
             &remote,
             Git::default(),
         );
+        (temp, work, trees)
+    }
+
+    #[test]
+    fn list_filters_across_v3_and_legacy_and_skips_unmatched_measurement() {
+        let (_temp, work, trees) = list_fixture();
 
         let old = "20261220T000000Z";
         let fresh = "20261225T113000Z";
@@ -2537,6 +2672,7 @@ mod tests {
                     stale,
                     filter,
                     lim,
+                    false,
                     |dir| {
                         measured.push(dir.to_path_buf());
                         (100, None)
@@ -2768,19 +2904,7 @@ mod tests {
 
     #[test]
     fn list_samples_clock_after_collection_and_place_lock_release() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let work = root.join("work");
-        let remote = Remote {
-            clone_url: format!("{}/{{repo}}.git", root.display()),
-            branch_prefix: String::new(),
-        };
-        let trees = Trees::with(
-            Layout::new(work.clone()).unwrap(),
-            "host-a",
-            &remote,
-            Git::default(),
-        );
+        let (_temp, work, trees) = list_fixture();
         let stamp = "20261225T120000Z";
         let now = parse_stamp(stamp).unwrap();
         let dir = work.join(".tasks/alpha#1/alpha#1");
@@ -2799,6 +2923,7 @@ mod tests {
                 None,
                 ListFilter::default(),
                 None,
+                false,
                 |_| {
                     assert_eq!(clock_calls.get(), 1);
                     (10, None)
@@ -2855,6 +2980,78 @@ mod tests {
         let limited_stale = run_list(&host, now, &["--stale", "--repo=alpha", "--limit=1"]);
         assert_eq!(row_keys(&limited_stale), ["host-a.w1.alpha-10"]);
         assert_eq!(limited_stale[0]["stale"], "old");
+
+        for args in [&[][..], &["--stale", "--repo=alpha", "--limit=1"]] {
+            let sized = run_list(&host, now, args);
+            let bare = run_list(&host, now, &[args, &["--no-size"]].concat());
+            assert_eq!(bare, without_sizes(&sized), "{args:?}");
+        }
+    }
+
+    /// The rows less both sizes, which each of them must have.
+    fn without_sizes(rows: &Value) -> Value {
+        let mut rows = rows.clone();
+        for row in rows.as_array_mut().unwrap() {
+            let row = row.as_object_mut().unwrap();
+            for field in ["size_bytes", "build_bytes"] {
+                assert!(row.remove(field).is_some(), "{field}: {row:?}");
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn list_no_size_measures_nothing_and_drops_a_vanished_tree() {
+        let (_temp, work, trees) = list_fixture();
+        let stamp = "20261225T110000Z";
+        let now = parse_stamp("20261225T120000Z").unwrap();
+        write_legacy_tree(&work, "w1", "alpha", 10, false, stamp);
+        std::fs::create_dir_all(work.join(".main/alpha/src")).unwrap();
+        for issue in [1, 2] {
+            let dir = work.join(format!(".tasks/alpha#{issue}/alpha#{issue}"));
+            write_v3_tree(&dir, "alpha", issue, false, stamp, None);
+        }
+        write_legacy_tree(&work, "w1", "beta", 12, false, stamp);
+
+        let calls = std::cell::Cell::new(0usize);
+        let list = |limit, no_size, gone: Option<&Path>| {
+            calls.set(0);
+            let filter = ListFilter {
+                repo: Some("alpha"),
+                ..ListFilter::default()
+            };
+            // The clock is read between the rows and the sizes.
+            let clock = || {
+                if let Some(dir) = gone {
+                    std::fs::remove_dir_all(dir).unwrap();
+                }
+                now
+            };
+            let measure = |_: &Path| {
+                calls.set(calls.get() + 1);
+                (100, Some(40))
+            };
+            trees
+                .rows_with_clock(clock, None, filter, limit, no_size, measure)
+                .unwrap()
+        };
+
+        for (limit, count) in [(None, 4), (Some(3), 3)] {
+            let sized = list(limit, false, None);
+            assert_eq!(calls.get(), count);
+            assert_eq!(row_keys(&sized).len(), count);
+            let bare = list(limit, true, None);
+            assert_eq!(calls.get(), 0);
+            assert_eq!(bare, without_sizes(&sized));
+        }
+
+        let gone = work.join(".tasks/alpha#1/alpha#1");
+        let rows = list(None, true, Some(&gone));
+        assert_eq!(calls.get(), 0);
+        assert_eq!(
+            row_keys(&rows),
+            ["host-a.w1.alpha-10", "host-a=alpha", "host-a=alpha=2"]
+        );
     }
 
     #[test]
@@ -3853,17 +4050,25 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let proc = temp.path();
-        std::fs::create_dir(proc.join("10")).unwrap();
-        std::fs::create_dir(proc.join("20")).unwrap();
-        std::fs::create_dir(proc.join("30")).unwrap();
+        for pid in ["10", "20", "30"] {
+            std::fs::create_dir(proc.join(pid)).unwrap();
+            std::fs::write(proc.join(pid).join("status"), "Threads:\t1\n").unwrap();
+        }
         let target = (7, 42);
         let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         let gone = || std::io::Error::from(std::io::ErrorKind::NotFound);
         let empty = |_: &Path| Ok((vec![], false));
 
+        // A single-threaded zombie with a non-UTF-8 name cannot hide a holder.
+        std::fs::write(
+            proc.join("20/status"),
+            b"Name:\tworker\xff\nState:\tZ (zombie)\nThreads:\t1\n",
+        )
+        .unwrap();
         // All readable, own PID listed, no match -> Stale.
         let state = scan_proc_lock(proc, target, 10, true, empty, |_| Ok((1, 1)));
         assert_eq!(state, GitLockState::Stale);
+        assert!(!held_open_or_age(state, Some(std::time::Duration::ZERO)));
 
         // Own PID missing from /proc -> Unknown.
         let state = scan_proc_lock(proc, target, 99, true, empty, |_| Ok((1, 1)));
@@ -3877,6 +4082,7 @@ mod tests {
             true,
             |d| {
                 if d.parent().unwrap().ends_with("20") {
+                    std::fs::remove_dir_all(proc.join("20")).unwrap();
                     Err(gone())
                 } else {
                     Ok((vec![], false))
@@ -3885,6 +4091,8 @@ mod tests {
             |_| Ok((1, 1)),
         );
         assert_eq!(state, GitLockState::Stale);
+        std::fs::create_dir(proc.join("20")).unwrap();
+        std::fs::write(proc.join("20/status"), "Threads:\t1\n").unwrap();
 
         // Denied fd directory with no match -> Unknown (never Stale).
         let state = scan_proc_lock(
@@ -3902,6 +4110,11 @@ mod tests {
             |_| Ok((1, 1)),
         );
         assert_eq!(state, GitLockState::Unknown);
+        assert!(held_open_or_age(
+            state,
+            Some(GIT_LOCK_AGE_GUARD - std::time::Duration::from_secs(1))
+        ));
+        assert!(!held_open_or_age(state, Some(GIT_LOCK_AGE_GUARD)));
 
         // Partial fd iteration error: earlier matching fd still wins (Held),
         // while non-matching partial listing returns Unknown.
@@ -3972,6 +4185,7 @@ mod tests {
             },
         );
         assert_eq!(state, GitLockState::Held);
+        assert!(held_open_or_age(state, Some(GIT_LOCK_AGE_GUARD * 2)));
 
         // Restricted visibility (e.g. hidepid=2 or non-host PID namespace):
         // Unknown on no match, Held on positive match.
@@ -3986,6 +4200,38 @@ mod tests {
             |_| Ok(target),
         );
         assert_eq!(state, GitLockState::Held);
+    }
+
+    #[test]
+    fn proc_lock_scan_is_incomplete_when_leader_fds_are_unavailable_with_workers() {
+        let temp = tempfile::tempdir().unwrap();
+        let proc = temp.path();
+        for (pid, threads) in [("10", 1), ("20", 2)] {
+            std::fs::create_dir(proc.join(pid)).unwrap();
+            std::fs::write(
+                proc.join(pid).join("status"),
+                format!("Threads:\t{threads}\n"),
+            )
+            .unwrap();
+        }
+
+        for missing in [false, true] {
+            let state = scan_proc_lock(
+                proc,
+                (7, 42),
+                10,
+                true,
+                |dir| {
+                    if missing && dir.ends_with("20/fd") {
+                        return Err(std::io::ErrorKind::NotFound.into());
+                    }
+                    Ok((vec![], false))
+                },
+                |_| Ok((1, 1)),
+            );
+            assert_eq!(state, GitLockState::Unknown);
+            assert!(held_open_or_age(state, Some(std::time::Duration::ZERO)));
+        }
     }
 
     #[test]

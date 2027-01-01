@@ -1,0 +1,13 @@
+{
+  "args": [
+    "512M",
+    "--slice-record",
+    "runs/demo/slice.json",
+    "--",
+    "echo",
+    "ran"
+  ],
+  "exit": 1,
+  "lines": [],
+  "error": "hgl-ai cap: the scope failed before the command started; the command did not run"
+}

@@ -6,7 +6,10 @@ use crate::{
     visits::Pull,
 };
 use anyhow::Result;
-use hgl_ai_kit::{Message, hub};
+use hgl_ai_kit::{
+    Message, hub,
+    landing::{Change, Transition, Visit},
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl Remotes {
@@ -47,7 +50,7 @@ impl Remotes {
             return Ok(None);
         }
         let range = format!("{base}..{main}");
-        let args = ["rev-list", "--merges", "--parents", &range];
+        let args = ["rev-list", "--topo-order", "--merges", "--parents", &range];
         let merges = self.ws.run_checked(&args, None, None).await?;
         let merge = merge_of(&merges, base, head).map(str::to_owned);
         Ok(merge.map(|merge| (Mark::Single(attempt), merge)))
@@ -153,53 +156,36 @@ impl Told {
     /// Keep task evidence only from the events that establish this visit.
     /// A late push cannot contribute a binding even when it names the same SHA.
     pub(super) fn visit<'a>(all: impl IntoIterator<Item = &'a Self>) -> (Option<&'a str>, Pull) {
-        let mut visit = Some(Pull::default());
-        let (mut head, mut last) = (None::<&str>, 0_u64);
-        let (mut left, mut seen) = (BTreeSet::<&str>::new(), BTreeSet::<&str>::new());
-        let mut shut = false;
+        let mut visit = Visit::default();
+        let mut seen = BTreeSet::new();
+        let mut proof = None;
         for told in all {
             if !seen.insert(told.id.as_str()) {
                 continue;
             }
-            let (to, push) = match &told.what {
-                What::Merged => return (head, Pull::default()),
-                What::Closed => {
-                    visit = None;
-                    shut = true;
-                    continue;
-                }
-                What::Opened(to) if shut => {
-                    shut = false;
-                    left.extend(head);
-                    left.remove(to.as_str());
-                    head = Some(to);
-                    visit = Some(told.pull.clone());
-                    continue;
-                }
-                _ if shut => continue,
-                What::Opened(to) | What::Shown(to) => (to.as_str(), None),
-                What::Pushed(to, push) => (to.as_str(), Some(*push)),
+            let change = match &told.what {
+                What::Opened(to) => Change::Opened(to),
+                What::Pushed(to, push) => Change::Pushed(to, *push),
+                What::Shown(to) => Change::Shown(to),
+                What::Closed => Change::Closed,
+                What::Merged => Change::Merged,
             };
-            let moves = head != Some(to);
-            let late = |push: u64| push < last || (moves && push == last);
-            if push.is_some_and(late) || (push.is_none() && moves && left.contains(to)) {
-                continue;
+            match visit.observe(change) {
+                Transition::Start => proof = Some(told.pull.clone()),
+                Transition::Supplement => {
+                    // A conflict invalidates the proof until a new visit starts.
+                    if let Some(current) = &mut proof
+                        && !current.supplement(&told.pull)
+                    {
+                        proof = None;
+                    }
+                }
+                Transition::Ignore => {}
+                Transition::Closed => proof = None,
+                Transition::Merged => return (visit.head(), Pull::default()),
             }
-            if moves {
-                left.extend(head);
-                left.remove(to);
-                head = Some(to);
-            }
-            if moves || push.is_some_and(|n| n > last) {
-                visit = Some(told.pull.clone());
-            } else if let Some(proof) = &mut visit
-                && !proof.supplement(&told.pull)
-            {
-                visit = None;
-            }
-            last = push.unwrap_or(last);
         }
-        (head, visit.unwrap_or_default())
+        (visit.head(), proof.unwrap_or_default())
     }
 }
 
@@ -260,10 +246,10 @@ mod tests {
     #[tokio::test]
     async fn an_unbound_return_cannot_borrow_a_task_from_the_same_sha() -> Result<()> {
         let mut events = told(&[
-            (11, "b", Some(14)),
-            (12, "a", Some(13)),
-            (13, "b", None),
-            (10, "b", Some(15)),
+            (pushed("b", 11), Some(14)),
+            (pushed("a", 12), Some(13)),
+            (pushed("b", 13), None),
+            (pushed("b", 10), Some(15)),
         ])
         .await?;
         assert_eq!(Told::visit(&events[..1]).1.visit_task(), Some(14));
@@ -277,12 +263,12 @@ mod tests {
     #[tokio::test]
     async fn same_push_keeps_only_an_unambiguous_task() -> Result<()> {
         let events = told(&[
-            (11, "b", Some(14)),
-            (11, "b", None),
-            (11, "b", Some(15)),
-            (11, "b", Some(14)),
-            (12, "b", None),
-            (12, "b", Some(15)),
+            (pushed("b", 11), Some(14)),
+            (pushed("b", 11), None),
+            (pushed("b", 11), Some(15)),
+            (pushed("b", 11), Some(14)),
+            (pushed("b", 12), None),
+            (pushed("b", 12), Some(15)),
         ])
         .await?;
         let task = |n| Told::visit(&events[..n]).1.visit_task();
@@ -294,7 +280,39 @@ mod tests {
         Ok(())
     }
 
-    async fn told(rows: &[(u64, &str, Option<u64>)]) -> Result<Vec<Told>> {
+    #[tokio::test]
+    async fn only_the_current_open_visit_can_bind_a_task() -> Result<()> {
+        let events = told(&[
+            (opened("a"), Some(13)),
+            (pushed("b", 11), None),
+            (pushed("a", 10), Some(13)),
+            (shown("a"), Some(13)),
+            (shown("b"), Some(14)),
+            (pushed("b", 12), None),
+            (shown("b"), Some(15)),
+            (What::Closed, None),
+            (shown("b"), Some(15)),
+            (opened("a"), Some(16)),
+            (What::Merged, None),
+            (opened("b"), Some(17)),
+        ])
+        .await?;
+        let task = |n| Told::visit(&events[..n]).1.visit_task();
+        assert_eq!(task(3), None);
+        assert_eq!(task(4), None);
+        assert_eq!(task(5), Some(14));
+        assert_eq!(task(6), None);
+        assert_eq!(task(7), Some(15));
+        assert_eq!(task(8), None);
+        assert_eq!(task(9), None);
+        assert_eq!(task(10), Some(16));
+        let (head, proof) = Told::visit(&events);
+        assert_eq!(head, Some("a".repeat(40).as_str()));
+        assert_eq!(proof.visit_task(), None);
+        Ok(())
+    }
+
+    async fn told(rows: &[(What, Option<u64>)]) -> Result<Vec<Told>> {
         use hgl_ai_kit::{About, Draft, Hub, hub::memory::MemoryHub};
         use serde_json::json;
 
@@ -302,16 +320,22 @@ mod tests {
         let forge = hub.connect("forge");
         let lander = hub.connect("lander");
         let mut events = Vec::new();
-        for &(n, sha, issue) in rows {
-            let event = Draft::new(
-                "evt.forge.pr",
-                json!({"kind":"pull-request-synchronized","push":n}),
-            )
-            .about(About {
+        for (what, issue) in rows {
+            let (head, body) = match what {
+                What::Opened(h) => (Some(h), json!({"kind":"pull-request-opened"})),
+                What::Pushed(h, n) => {
+                    let body = json!({"kind":"pull-request-synchronized","push":n});
+                    (Some(h), body)
+                }
+                What::Shown(h) => (Some(h), json!({"kind":"pull-request-read"})),
+                What::Closed => (None, json!({"kind":"pull-request-closed"})),
+                What::Merged => (None, json!({"kind":"pull-request-merged"})),
+            };
+            let event = Draft::new("evt.forge.pr", body).about(About {
                 repo: Some("demo".into()),
                 pr: Some(35),
-                head: Some(sha.repeat(40)),
-                issue,
+                head: head.map(|sha| sha.repeat(40)),
+                issue: *issue,
                 ..Default::default()
             });
             let place = forge.publish(event).await?.place;

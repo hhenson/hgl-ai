@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hgl_ai_kit::{Doc, Hub};
+use hgl_ai_kit::{Doc, Hub, Revision};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -99,6 +99,8 @@ pub enum ReviewerRef {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct When {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Vec<String>>,
     /// Globs over the repository name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<Vec<String>>,
@@ -121,6 +123,7 @@ impl When {
     pub fn keys(&self) -> impl Iterator<Item = (&'static str, &[String])> {
         [
             ("repo", &self.repo),
+            ("labels", &self.labels),
             ("authors_within", &self.authors_within),
             ("authors_include", &self.authors_include),
             ("class", &self.class),
@@ -351,7 +354,7 @@ pub(crate) fn check_id(what: &str, id: &str) -> Result<(), Fault> {
     }
 }
 
-fn check_globs(at: &str, key: &str, globs: &[String]) -> Result<(), String> {
+pub(crate) fn check_globs(at: &str, key: &str, globs: &[String]) -> Result<(), String> {
     if globs.is_empty() || globs.len() > MAX_GLOBS {
         return Err(format!("{at}: {key} lists 1 to {MAX_GLOBS} values"));
     }
@@ -557,6 +560,18 @@ impl Policy {
             ReviewerRef::Named(n) => self.reviewers.get(n),
             ReviewerRef::Inline(r) => Some(r),
         }
+    }
+
+    /// Whether this stage takes a receipt by its effort.
+    pub fn needs_effort(&self, stage: &Stage) -> bool {
+        self.reviewer(stage).is_some_and(|r| r.effort.is_some())
+    }
+
+    /// Whether some stage that a worker of this role reviews does.
+    pub fn role_needs_effort(&self, role: &str) -> bool {
+        let paths = self.rule.iter().flat_map(|r| &r.path);
+        let mut stages = paths.flat_map(|p| p.stage.iter().enumerate());
+        stages.any(|(n, stage)| stage.role(n) == role && self.needs_effort(stage))
     }
 }
 
@@ -936,11 +951,24 @@ impl PolicyDoc {
             .await
             .map_err(|_| "rules unavailable")?
             .ok_or("no rules")?;
-        let kept = hub.doc_get_at(Self::RULES, current.revision).await;
-        Ok(Self::retained(
-            &current,
-            kept.as_ref().ok().and_then(Option::as_ref),
-        ))
+        Self::verified(hub, &current).await
+    }
+
+    pub(crate) async fn verified(hub: &dyn Hub, current: &Doc) -> Result<Self, String> {
+        let kept = Self::revision_doc(hub, current.revision).await?;
+        Ok(Self::retained(current, kept.as_ref()))
+    }
+
+    async fn revision_doc(hub: &dyn Hub, revision: Revision) -> Result<Option<Doc>, String> {
+        hub.doc_get_at(Self::RULES, revision)
+            .await
+            .map_err(|e| format!("{} revision {}: {e}", Self::RULES, revision.0))
+    }
+
+    /// The rules as they were at this revision, if the hub still gives them.
+    pub async fn read_at(hub: &dyn Hub, revision: Revision) -> Result<Option<Self>, String> {
+        let kept = Self::revision_doc(hub, revision).await?;
+        Ok(kept.map(|doc| Self::retained(&doc, Some(&doc))))
     }
 
     fn retained(current: &Doc, kept: Option<&Doc>) -> Self {
@@ -1000,6 +1028,7 @@ mod retained_tests {
 
     fn rejected(doc: &PolicyDoc) {
         let change = Change {
+            labels: None,
             repo: Fact::Known("demo".into()),
             authors: Fact::Known(vec!["gpt".into()]),
             contributors: Fact::Known(vec!["author".into()]),

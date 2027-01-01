@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "rs-batch",
+    "kind": "req.rules.set",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "operator",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.operator.rs-batch"
+  },
+  "body": {
+    "key": "lander.batch.hgl-compiler",
+    "value": 5,
+    "reason": "small stacks while one run in four fails",
+    "by": "operator"
+  }
+}

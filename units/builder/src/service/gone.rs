@@ -10,6 +10,8 @@ struct Reserved<'a> {
     id: String,
 }
 
+const STOPS: &str = "this builder stops, and another process of its host runs the build: ask again";
+
 impl Drop for Reserved<'_> {
     fn drop(&mut self) {
         self.worker.active.lock().unwrap().remove(&self.id);
@@ -46,10 +48,12 @@ impl Worker {
     /// Whether `again` places the ended build `r` as a new ask: no builder had it, or the
     /// one that had it is gone.
     pub(super) async fn placed_anew(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
-        Ok(
-            place_retry(r)
-                || r["status"] == "not-run" && self.is_gone(h, field(r, "host")?).await?,
-        )
+        Ok(place_retry(r)
+            || (r["status"] == "not-run"
+                && r["purpose"] == "ready"
+                && self.lane.cfg.waits.get().ready_placement
+                && !routing::ready::pinned(h, &r["asked"]["request"]).await?)
+            || r["status"] == "not-run" && self.is_gone(h, field(r, "host")?).await?)
     }
 
     /// Refuse to act for the builder of `host` unless it is gone.
@@ -101,8 +105,8 @@ impl Worker {
             .await
     }
 
-    async fn try_publish_ended(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
-        publish(h, &get(h, id).await?.value).await?;
+    pub(super) async fn try_publish_ended(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+        publish(h, &get(h, id).await?.value, &self.lane).await?;
         self.artifact_ended(h, id).await?;
         get(h, id).await
     }
@@ -131,13 +135,19 @@ impl Worker {
         };
         // While another process of this host runs it, only that one may end it. If it puts
         // the build back in the queue, the reservation keeps it from starting here.
+        let beside = self.held_beside(id);
+        if beside {
+            tokio::select! {
+                asked = self.insist(h, id, || self.ask_end(h, id)) => asked?,
+                () = self.ended_running() => bail!(STOPS),
+            }
+        }
         while self.held_beside(id) {
-            ensure!(
-                self.follows_beside(),
-                "this builder stops, and another process of its host runs the build: ask again"
-            );
+            ensure!(self.follows_beside(), STOPS);
             tokio::select! {
                 changed = finished.changed() => changed?,
+                // A second stop waits neither for the hub nor for the other process.
+                () = self.ended_running() => bail!(STOPS),
                 () = cancelled(&self.fenced) => bail!("successor took over"),
             }
         }
@@ -148,7 +158,7 @@ impl Worker {
             let mut d = get(h, id).await?;
             if !pending(&d.value) {
                 self.keep(h, &d.value).await;
-                return publish(h, &d.value).await;
+                return publish(h, &d.value, &self.lane).await;
             }
             self.check_owner(&d.value)?;
             cut_short(&mut d.value);
@@ -163,6 +173,9 @@ impl Worker {
             ended => ended?,
         }
         // It has ended, so a hub that is away now must not refuse it.
+        if beside {
+            self.insist(h, id, || self.forget_end(h, id)).await?;
+        }
         let d = self.insist(h, id, || get(h, id)).await?;
         if d.value["taking_tree"] == true {
             self.free_kept(h, Some(&owner::place(&d.value))).await;
@@ -203,7 +216,7 @@ impl Worker {
                     "ended before a builder took it",
                     Some("ended"),
                 );
-                claim.value["host"] = self.lane.cfg.host.clone().into();
+                landing::assign(&mut claim, &self.lane.cfg.host);
                 claim.value["unsupported"] = true.into();
                 claim.value["submission"] = r;
                 match h.doc_update(&name, claim.value, claim.revision).await {

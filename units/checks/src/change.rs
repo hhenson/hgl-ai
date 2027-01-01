@@ -19,6 +19,7 @@ use serde_json::json;
 
 use crate::{
     batch::{self, Batch},
+    copies,
     diff::Diff,
     finding::{Finding, Report},
     options::Options,
@@ -70,20 +71,24 @@ fn kit_dependency(path: &str) -> bool {
     matches!(path, "kit/Cargo.toml" | "kit/Cargo.lock")
 }
 
-/// A unit's own lock file: `units/<unit>/Cargo.lock`.
-fn unit_lock(path: &str) -> bool {
+/// The lock file of a unit or of a repository-wide test: `units/<unit>/Cargo.lock`,
+/// `integration/<test>/Cargo.lock`. Each names what the kit depends on.
+fn lock(path: &str) -> bool {
     path.strip_prefix("units/")
+        .or_else(|| path.strip_prefix("integration/"))
         .and_then(|rest| rest.strip_suffix("/Cargo.lock"))
         .is_some_and(|unit| !unit.is_empty() && !unit.contains('/'))
 }
 
+pub(crate) const ONE_AREA_TSV: &str = include_str!("../one-area.tsv");
+
 /// A policy row permits its first path to change with any of its companions.
-fn allowed_together(touched: &BTreeSet<&str>) -> bool {
+fn allowed_together(touched: &BTreeSet<&str>, table: &str) -> bool {
     fn matches(path: &str, entry: &str) -> bool {
         path == entry || (entry.ends_with('/') && path.starts_with(entry))
     }
 
-    include_str!("../one-area.tsv")
+    table
         .lines()
         .filter(|row| !row.starts_with('#'))
         .any(|row| {
@@ -118,9 +123,9 @@ fn crossing(diff: &Diff) -> Option<(String, String)> {
         && touched.iter().all(|p| {
             diff.modified.contains(*p)
                 && !diff.irregular.contains(*p)
-                && (kit_dependency(p) || unit_lock(p))
+                && (kit_dependency(p) || lock(p))
         });
-    if only_dependencies || allowed_together(&touched) {
+    if only_dependencies || allowed_together(&touched, ONE_AREA_TSV) {
         return None;
     }
     let names: Vec<&str> = areas.keys().map(String::as_str).collect();
@@ -168,6 +173,7 @@ pub fn check(input: &Input) -> Result<Report> {
     let areas = areas(&touched);
     let mut report = Report::new("change");
     report.set("areas", json!(areas.keys().collect::<Vec<_>>()));
+    crate::release_workflow::check_removal(&diff, &mut report);
     for (file, message) in misnamed(&diff, &input.head.units()?) {
         report.push(Finding::new("unit-name", file, message));
     }
@@ -179,6 +185,9 @@ pub fn check(input: &Input) -> Result<Report> {
             &diff,
         )?);
         report.extend(test_time::check(input.head.as_ref(), base.as_ref(), &diff)?);
+        report.extend(copies::check(input.head.as_ref(), base.as_ref(), &diff)?);
+        report.note(copies::SCOPE);
+        report.set("reads", json!({ "new-copy": ["rust"] }));
     }
     // A batch may cross areas where each member alone keeps the rule (hgl-ai#3075), and
     // each must keep it, also where the members' sum does. A request gives trees and no
@@ -244,6 +253,23 @@ pub fn check(input: &Input) -> Result<Report> {
         report.push(Finding::new("one-area", file, message));
     }
     Ok(report)
+}
+
+/// The findings of one rule on the change from `base` to `head`, for the tests of each rule.
+#[cfg(test)]
+pub(crate) fn found(
+    rule: &str,
+    base: crate::source::Mem,
+    head: crate::source::Mem,
+) -> Vec<Finding> {
+    let input = Input {
+        head: Box::new(head),
+        base: Some(Box::new(base)),
+        git: None,
+    };
+    let report = check(&input).unwrap();
+    let findings = report.findings().iter();
+    findings.filter(|f| f.rule == rule).cloned().collect()
 }
 
 #[cfg(test)]
@@ -349,54 +375,45 @@ mod tests {
     }
 
     #[test]
-    fn recipes_can_change_with_their_pin_tests_and_contract_examples() {
-        let example = "contracts/builder/file.builder.recipe.v1.examples/ok/v2-hgl-std.json";
-        let tests = "crates/build/tests/recipes.rs";
-        let recipe = "recipes/hgl_std.toml";
-        let pins = ["recipes/hgl_core.toml", recipe, tests, example];
-        assert!(check(&change(&pins)).unwrap().findings().is_empty());
-        let bad = "contracts/builder/file.builder.recipe.v1.examples/bad/no-repo.json";
-        assert!(
-            check(&change(&[recipe, bad]))
-                .unwrap()
-                .findings()
-                .is_empty()
-        );
+    fn a_row_requires_its_first_entry_and_covers_every_path() {
+        let table = "assets/\tunits/demo/tests/assets.rs\tcontracts/demo/examples/";
+        let asset = "assets/a.txt";
+        let tests = "units/demo/tests/assets.rs";
+        let example = "contracts/demo/examples/ok/a.json";
+        let files = BTreeSet::from([asset, "assets/b.txt", tests, example]);
+        assert!(allowed_together(&files, table));
+        assert!(allowed_together(&BTreeSet::from([asset, example]), table));
+        assert!(!allowed_together(&BTreeSet::from([tests, example]), table));
 
-        for contract in [
-            "contracts/builder/file.builder.recipe.v1.schema.json",
-            "contracts/builder/step.v1.examples/ok/one.json",
-            "contracts/builder/file.builder.recipe.v1.examples-old/ok/one.json",
-        ] {
-            let report = check(&change(&[recipe, tests, contract])).unwrap();
-            assert_eq!(rules(&report), [("one-area", tests)], "{contract}");
-        }
         for extra in [
             "contracts/README.md",
-            "crates/build/tests/recipes.rs.bak",
+            "contracts/demo/examples-old/ok/a.json",
+            "units/demo/tests/assets.rs.bak",
             "units/tree/src/lib.rs",
             "kit/src/lib.rs",
         ] {
-            let mut files = pins.to_vec();
-            files.push(extra);
-            let report = check(&change(&files)).unwrap();
-            assert!(
-                matches!(rules(&report).as_slice(), [("one-area", _)]),
-                "{extra}"
-            );
+            let mut touched = files.clone();
+            touched.insert(extra);
+            assert!(!allowed_together(&touched, table), "{extra}");
         }
-        // Without a recipe change, the example still belongs to contracts.
-        let report = check(&change(&[tests, example])).unwrap();
-        assert_eq!(rules(&report), [("one-area", tests)]);
+    }
+
+    #[test]
+    fn a_recipe_and_a_contract_example_touch_two_areas() {
+        let recipe = "recipes/a.toml";
+        let example = "contracts/builder/file.builder.recipe.v1.examples/ok/x.json";
+        let report = check(&change(&[recipe, example])).unwrap();
+        assert_eq!(rules(&report), [("one-area", recipe)]);
         assert_eq!(owner(example), "contracts");
     }
 
     #[test]
-    fn only_the_kits_dependencies_may_refresh_each_units_lock() {
+    fn only_the_kits_dependencies_may_refresh_the_lock_files() {
         let refresh = [
             "kit/Cargo.toml",
             "units/tree/Cargo.lock",
             "units/rules/Cargo.lock",
+            "integration/landing/Cargo.lock",
         ];
         assert!(check(&change(&refresh)).unwrap().findings().is_empty());
         assert!(
@@ -411,6 +428,7 @@ mod tests {
             ["kit/Cargo.toml", "units/tree/src/lib.rs"],
             ["kit/Cargo.toml", "units/tree/Cargo.toml"],
             ["kit/Cargo.toml", "units/tree/sub/Cargo.lock"],
+            ["kit/Cargo.toml", "integration/landing/src/lib.rs"],
         ] {
             let found = rules(&check(&change(&second)).unwrap()).len();
             assert_eq!(found, 1, "{second:?}");

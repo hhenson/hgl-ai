@@ -1,0 +1,8 @@
+{
+  "name": "sdk-plain",
+  "run": "sh ci/sdk.sh",
+  "on": [
+    "pull-request",
+    "train"
+  ]
+}

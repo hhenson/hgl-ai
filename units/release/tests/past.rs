@@ -66,8 +66,7 @@ fn asked<'a>(id: &'a str, act: Act<'a>) -> Asked<'a> {
 }
 
 async fn does(bench: &Bench, id: &str, act: Act<'_>) {
-    let went = bench.preparer().act(&asked(id, act)).await;
-    assert_eq!(went.unwrap(), Started::Yes, "{id}");
+    bench.act(id, "hgraph", act).await;
 }
 
 async fn refuses(bench: &Bench, asked: &Asked<'_>) -> String {
@@ -878,6 +877,26 @@ async fn a_word_on_a_tag_that_was_moved_counts_no_more() {
     assert_eq!(stop["command"], "hgl-ai release withdraw hgraph");
 }
 
+#[tokio::test]
+async fn a_completed_version_step_does_not_hide_a_move_of_the_base_tag() {
+    let bench = hgraph();
+    let first = bench.world.land("hgraph", "First (#4)", &[]);
+    let middle = bench.world.land("hgraph", "Middle (#5)", &[]);
+    let last = bench.world.land("hgraph", "Last (#6)", &[]);
+    bench
+        .world
+        .publish("hgraph", "0.9.42", &middle, bench.now());
+    let run = bench.prepare("hgraph", "ask-1").await;
+    assert_eq!(landings(&run), [&last]);
+    assert_eq!(step(&run, "version")["state"], "done");
+    bench.preparer().advance_all().await;
+    assert!(bench.run("hgraph").await["stop"].is_null());
+    bench.world.move_tag("hgraph", "0.9.42", &first);
+    bench.preparer().advance_all().await;
+    let run = bench.run("hgraph").await;
+    assert_eq!(run["stop"]["command"], "hgl-ai release withdraw hgraph");
+}
+
 /// A word can be put right before a run starts. An earlier request that comes again, done or
 /// not, changes nothing of the later one.
 #[tokio::test]
@@ -974,6 +993,14 @@ async fn a_run_counts_from_the_same_landing_to_its_end() {
 async fn a_word_and_a_start_beside_each_other_do_not_both_count() {
     for run_is_held in [true, false] {
         let (bench, [first, second, third]) = unknown(false);
+        let hub = bench.unit();
+        let row = "doc.release.landing.hgraph.3";
+        let index = "doc.release.asked.hgraph.800";
+        let asked = json!({ "commit": second, "issue": 800 });
+        hub.doc_create(row, json!({ "asked": asked }))
+            .await
+            .unwrap();
+        hub.doc_create(index, json!({ "row": row })).await.unwrap();
         let wrong = word("say-1", 1, &second, "0.9.41");
         assert_eq!(says(&bench, &wrong).await, Ok(()));
         // It has seen no run, and is about to write.
@@ -999,9 +1026,19 @@ async fn a_word_and_a_start_beside_each_other_do_not_both_count() {
         } else {
             assert_eq!(went, Ok(()));
             assert_eq!(run["stop"]["command"], "hgl-ai release withdraw hgraph");
+            let kept = hub.doc_get(row).await.unwrap().unwrap();
+            let mapping = hub.doc_get(index).await.unwrap().unwrap();
+            assert_eq!(kept.value["asked"], asked);
+            assert_eq!(mapping.value["row"], row);
             does(&bench, "end-1", Act::Withdraw).await;
             let next = bench.prepare("hgraph", "ask-2").await;
             assert_eq!(landings(&next), [&second, &third]);
+            use hgl_ai_release::{reviews, revoked::Revoked, sources::Forge};
+            let line = bench.world.line("hgraph", &third).await.unwrap();
+            let landing = line.iter().find(|l| l.commit == second).unwrap();
+            let revoked = Revoked::Unknown;
+            let review = reviews::review(&hub, "hgraph", Some(3), landing, &revoked);
+            assert_eq!(review.await.unwrap().issue, Some(800));
         }
     }
 }
@@ -1478,6 +1515,38 @@ fn the_words_of_the_ways() {
             .to_string();
         assert!(refused.contains(why), "{refused}");
     }
+    let longest = u64::MAX.to_string();
+    for row in ["4", &*longest, &*head] {
+        let renew = parse(&format!(
+            "override review-renew hgraph {row} --at 17 --reason late"
+        ));
+        let order = Order {
+            body: json!({
+                "way": "review-renew", "reason": "late",
+                "item": { "repo": "hgraph", "row": row, "at": 17 },
+            }),
+            id: None,
+            wait: Duration::minutes(5),
+        };
+        assert_eq!(renew.unwrap(), Cmd::Override(order));
+    }
+    let long = format!("hgraph 4 --at 17 --id {}", "a".repeat(101));
+    for (bad, why) in [
+        ("hgraph", "needs a repository and a row"),
+        ("a/b 4 --at 17", "not a repository"),
+        ("hgraph 0 --at 17", "is neither"),
+        ("hgraph 18446744073709551616 --at 17", "is neither"),
+        ("hgraph 89abcdef --at 17", "is neither"),
+        ("hgraph 4", "needs --at"),
+        ("hgraph 4 --at 0", "not a revision"),
+        ("hgraph 4 --at none", "not a revision"),
+        (&*long, "at most 100"),
+    ] {
+        let refused = parse(&format!("override review-renew {bad} --reason late"))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains(why), "{refused}");
+    }
     let later = parse("override publish hgraph 0123 --reason late");
     assert!(later.unwrap_err().to_string().contains("hgl-ai#4357"));
     for bad in [
@@ -1495,6 +1564,7 @@ fn the_words_of_the_ways() {
         "override skip m-1 --reason late --thread here",
         "override skip m-1 --reason late --wait 0s",
         "override drop m-1 --reason late",
+        "override skip m-1 --at 17 --reason late",
     ] {
         assert!(parse(bad).is_err(), "{bad}");
     }

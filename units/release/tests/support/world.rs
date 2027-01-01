@@ -12,24 +12,29 @@ use std::{
 use async_trait::async_trait;
 use chrono::Duration;
 use hgl_ai_kit::{
-    Ctx, Hub, Message, Reply, Running, Service, Time, Unit,
+    Clock as _, Ctx, Hub, Message, Reply, Running, Service, Time, Unit,
+    adaptor::stamp::sha256_hex,
     clock::ScriptedClock,
     hub::memory::{MemoryClient, MemoryHub},
     testing::hub_process::OwnedDir,
 };
 use hgl_ai_release::{
     List,
+    assets::Asset,
     figures::Live,
     installed::Installed,
     intake::Intake,
-    prepare::{Preparer, Started},
+    list::Entry,
+    prepare::{Act, Asked, Preparer, Started},
+    published::{self, IndexFile, Indexed, Page, PageFile, Sum},
     revoked::Rules,
     run, schema, service,
     sources::{
-        Answered, At, Extra, Foreign, Forge, Github, Landing, Opened, Pin, Seen, Tagged,
-        Unanswered, WorkflowRun, wrong_by,
+        Answered, At, Extra, Foreign, Forge, Github, Landing, Opened, Pin, Publisher, Seen, Tagged,
+        Unanswered, WorkflowRun, wrong, wrong_by,
     },
     sync::Syncer,
+    tap::{Changed, Checked, Pull},
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
@@ -47,6 +52,8 @@ struct Commit {
 struct Repo {
     line: Vec<Commit>,
     tags: Vec<String>,
+    /// The commit of each tag of the forge that was put there with it.
+    forge_tags: BTreeMap<String, String>,
     public: BTreeMap<String, Tagged>,
     /// The commits that GitHub's `main` has.
     pushed: BTreeSet<String>,
@@ -73,8 +80,23 @@ struct Repo {
     bare: bool,
     gate: Option<Arc<Gate>>,
     rehearsals: Rehearsals,
+    out: Out,
     /// What the public has open on GitHub.
     opened: Vec<Opened>,
+}
+
+impl Repo {
+    /// GitHub gets the tag, on this commit of the forge.
+    fn tag(&mut self, tag: &str, commit: &str, at: Time) {
+        let on = self.line.iter().find(|c| c.landing.commit == commit);
+        let tagged = Tagged {
+            commit: commit.into(),
+            tree: on.unwrap().landing.tree.clone(),
+            parents: Vec::new(),
+            at,
+        };
+        self.public.insert(tag.into(), tagged);
+    }
 }
 
 /// Holds each push of a sync until it is let on.
@@ -115,6 +137,107 @@ pub struct Rehearsals {
     pub drops: bool,
     /// How often one was asked to start.
     pub asked: usize,
+}
+
+/// One run of a workflow on a tag. Its place in the list is its number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnTag {
+    pub workflow: String,
+    pub event: &'static str,
+    pub tag: String,
+    pub commit: String,
+    pub attempt: u64,
+    /// `None`: it goes on.
+    pub ends: Option<&'static str>,
+}
+
+/// What a release does on GitHub once it was let out.
+#[derive(Default)]
+pub struct Out {
+    /// Each change that was asked for and came to GitHub, in order.
+    pub calls: Vec<String>,
+    /// The workflow that a tag (`push`) or a release page (`release`) starts by itself.
+    pub starts: Option<(&'static str, &'static str)>,
+    /// How the next attempts end, in order. Without one it goes on.
+    pub ends: Vec<&'static str>,
+    pub runs: Vec<OnTag>,
+    /// The release pages by their tag: the commit, the title and the note.
+    pub pages: BTreeMap<String, (String, String, String)>,
+    /// GitHub takes no change and says this, while there is one.
+    pub refuses: Option<&'static str>,
+    /// The answer to the next change is lost, though it is done.
+    pub loses: bool,
+    /// The next look at a workflow takes so long.
+    pub slow: Option<(ScriptedClock, Duration)>,
+    /// What comes before the next request to a workflow takes so long.
+    pub slow_ask: Option<(ScriptedClock, Duration)>,
+    /// The runs that GitHub has no more.
+    pub deleted: BTreeSet<u64>,
+    /// The next start, or the next run of failed jobs, is taken and nothing comes of it.
+    pub drops: bool,
+    /// The files of the release page by their name: the text of each, and whether GitHub gives
+    /// another checksum for it than that of the text.
+    pub files: BTreeMap<String, (String, bool)>,
+    /// The package index by package, for any version: the name and the text of each file.
+    pub index: BTreeMap<String, Vec<(String, String)>>,
+    /// The versions that the Marketplace has.
+    pub market: BTreeSet<String>,
+    /// Of a tap: its pull requests, the files that each changes, the text of each file by the
+    /// commit, or `main`, and its path, and the checks.
+    pub pulls: Vec<Pull>,
+    pub changed: Vec<Changed>,
+    /// The first commit of each pull request. `None`: its head.
+    pub first_commit: Option<String>,
+    pub texts: BTreeMap<(String, String), String>,
+    pub checks: Vec<Checked>,
+    /// At the look at the release page after so many more, the tap of this name gets this check.
+    pub starts_at_page: Option<(usize, &'static str, Checked)>,
+    /// After so many more looks at the tag GitHub has it no more.
+    pub tag_goes: Option<usize>,
+}
+
+impl Out {
+    /// A change comes to GitHub.
+    fn takes(&mut self, call: String) -> anyhow::Result<()> {
+        if let Some(why) = self.refuses {
+            anyhow::bail!("{why}");
+        }
+        self.calls.push(call);
+        Ok(())
+    }
+
+    /// The next attempt's end.
+    fn end(&mut self) -> Option<&'static str> {
+        (!self.ends.is_empty()).then(|| self.ends.remove(0))
+    }
+
+    fn run(&mut self, workflow: &str, event: &'static str, tag: &str, commit: &str) {
+        let ends = self.end();
+        self.runs.push(OnTag {
+            workflow: workflow.into(),
+            event,
+            tag: tag.into(),
+            commit: commit.into(),
+            attempt: 1,
+            ends,
+        });
+    }
+
+    /// What `event` starts by itself.
+    fn starts(&mut self, event: &str, tag: &str, commit: &str) {
+        if let Some((by, workflow)) = self.starts
+            && by == event
+        {
+            self.run(workflow, by, tag, commit);
+        }
+    }
+
+    fn answers(&mut self) -> anyhow::Result<()> {
+        match std::mem::take(&mut self.loses) {
+            true => Err(anyhow::anyhow!("it broke off").context(Unanswered)),
+            false => Ok(()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -192,16 +315,7 @@ impl World {
     pub fn publish(&self, repo: &str, tag: &str, commit: &str, at: Time) {
         let mut state = self.lock();
         let repo = state.repos.get_mut(repo).unwrap();
-        let on = repo.line.iter().find(|c| c.landing.commit == commit);
-        let tree = on.unwrap().landing.tree.clone();
-        let commit = commit.into();
-        let tagged = Tagged {
-            commit,
-            tree,
-            at,
-            parents: Vec::new(),
-        };
-        repo.public.insert(tag.into(), tagged);
+        repo.tag(tag, commit, at);
     }
 
     /// The forge never had the commit.
@@ -256,6 +370,14 @@ impl World {
         let mut state = self.lock();
         let repo = state.repos.entry(repo.into()).or_default();
         repo.tags.push(tag.into());
+    }
+
+    /// The forge has the tag on this commit.
+    pub fn forge_tag_at(&self, repo: &str, tag: &str, commit: &str) {
+        self.forge_tag(repo, tag);
+        let mut state = self.lock();
+        let tags = &mut state.repos.get_mut(repo).unwrap().forge_tags;
+        tags.insert(tag.into(), commit.into());
     }
 
     /// GitHub's `main` gets the commit.
@@ -369,6 +491,19 @@ impl World {
         with(&mut self.lock().repos.get_mut(repo).unwrap().rehearsals)
     }
 
+    /// Whether a request is sent before its limit, after what comes before it.
+    fn in_time(&self, repo: &str, until: Option<Time>) -> anyhow::Result<()> {
+        if let Some((clock, by)) = self.out(repo, |out| out.slow_ask.take()) {
+            clock.advance(by);
+            anyhow::ensure!(until.is_none_or(|until| clock.now() < until), "too late");
+        }
+        Ok(())
+    }
+
+    pub fn out<T>(&self, repo: &str, with: impl FnOnce(&mut Out) -> T) -> T {
+        with(&mut self.lock().repos.get_mut(repo).unwrap().out)
+    }
+
     /// What was synced since the last time.
     pub fn synced(&self) -> Vec<String> {
         std::mem::take(&mut self.lock().synced)
@@ -445,6 +580,7 @@ impl Forge for World {
         repo: &str,
         files: &[(&str, &str)],
     ) -> anyhow::Result<Vec<Option<String>>> {
+        self.copied(repo)?;
         self.of(repo, |r| {
             let text = |(at, path): &(&str, &str)| {
                 let commit = r.line.iter().find(|c| c.landing.commit == *at);
@@ -459,6 +595,21 @@ impl Forge for World {
             let at = r.line.iter().find(|c| c.landing.commit == commit);
             at.unwrap().pins.clone()
         })
+    }
+    async fn own_tag(&self, repo: &str, tag: &str) -> anyhow::Result<Option<String>> {
+        self.of(repo, |r| r.forge_tags.get(tag).cloned())
+    }
+    async fn push_tag(&self, repo: &str, tag: &str, commit: &str) -> anyhow::Result<()> {
+        self.up(repo)?;
+        let mut state = self.lock();
+        let of = state.repos.get_mut(repo).unwrap();
+        let old = of.forge_tags.insert(tag.into(), commit.into());
+        assert!(old.is_none(), "a tag on the forge was pushed over");
+        of.tags.push(tag.into());
+        let answer = of.out.answers();
+        // In the order of all that came to the forge.
+        state.synced.push(format!("{repo} {tag} {commit}"));
+        answer
     }
     async fn title(&self, repo: &str, pr: u64) -> anyhow::Result<String> {
         let title = self.of(repo, |r| r.titles.get(&pr).cloned())?;
@@ -563,6 +714,7 @@ impl Github for World {
             };
             let run = |id: usize, ends: Option<&str>| WorkflowRun {
                 id: id as u64,
+                attempt: 1,
                 url: format!("https://pages.example/runs/{id}"),
                 over: ends.map(|ends| match ends {
                     "success" => Ok(()),
@@ -606,6 +758,259 @@ impl Github for World {
         let mut opened = self.of(repo, |r| r.opened.clone())?;
         opened.retain(|item| item.at >= from);
         Ok(opened)
+    }
+}
+
+#[async_trait]
+impl Publisher for World {
+    async fn tag_at(&self, repo: &str, tag: &str) -> anyhow::Result<Option<String>> {
+        self.of(repo, |_| ())?;
+        let is_gone = self.out(repo, |out| {
+            let is_gone = out.tag_goes == Some(0);
+            out.tag_goes = out.tag_goes.map(|looks| looks.saturating_sub(1));
+            is_gone
+        });
+        if is_gone {
+            return Ok(None);
+        }
+        self.of(repo, |r| r.public.get(tag).map(|t| t.commit.clone()))
+    }
+    async fn put_tag(&self, repo: &str, tag: &str, commit: &str) -> anyhow::Result<()> {
+        self.copied(repo)?;
+        let mut state = self.lock();
+        let of = state.repos.get_mut(repo).unwrap();
+        if let Some(held) = of.public.get(tag) {
+            return match held.commit == commit {
+                true => Ok(()),
+                false => Err(wrong("the tag is at another commit")),
+            };
+        }
+        of.out.takes(format!("tag {tag} {commit}"))?;
+        of.tag(tag, commit, Time::UNIX_EPOCH);
+        of.out.starts("push", tag, commit);
+        of.out.answers()
+    }
+    async fn has_page(&self, repo: &str, tag: &str, commit: &str) -> anyhow::Result<bool> {
+        match self.of(repo, |r| r.out.pages.get(tag).cloned())? {
+            Some((at, ..)) if at != commit => Err(wrong("the release page is for another commit")),
+            page => Ok(page.is_some()),
+        }
+    }
+    async fn make_page(
+        &self,
+        repo: &str,
+        tag: &str,
+        commit: &str,
+        title: &str,
+        note: &str,
+    ) -> anyhow::Result<()> {
+        self.of(repo, |_| ())?;
+        self.out(repo, |out| {
+            out.takes(format!("page {tag}"))?;
+            let page = (commit.to_owned(), title.to_owned(), note.to_owned());
+            assert!(out.pages.insert(tag.into(), page).is_none(), "made twice");
+            out.starts("release", tag, commit);
+            out.answers()
+        })
+    }
+    async fn run_of(
+        &self,
+        repo: &str,
+        workflow: &str,
+        event: &str,
+        tag: &str,
+        commit: &str,
+    ) -> anyhow::Result<Option<WorkflowRun>> {
+        if let Some((clock, by)) = self.out(repo, |out| out.slow.take()) {
+            clock.advance(by);
+        }
+        self.of(repo, |r| {
+            let mut all = r.out.runs.iter().enumerate();
+            let its = |(at, run): &(usize, &OnTag)| {
+                !r.out.deleted.contains(&(*at as u64 + 1))
+                    && (run.workflow.as_str(), run.event) == (workflow, event)
+                    && (run.tag.as_str(), run.commit.as_str()) == (tag, commit)
+            };
+            all.rfind(its).map(|(at, run)| WorkflowRun {
+                id: at as u64 + 1,
+                attempt: run.attempt,
+                url: format!("https://pages.example/runs/{}", at + 1),
+                over: run.ends.map(|ends| match ends {
+                    "success" => Ok(()),
+                    _ => Err(format!("the workflow {workflow} ended with {ends}")),
+                }),
+            })
+        })
+    }
+    async fn has_run(&self, repo: &str, run: u64) -> anyhow::Result<bool> {
+        self.of(repo, |r| {
+            run as usize <= r.out.runs.len() && !r.out.deleted.contains(&run)
+        })
+    }
+    async fn start_on_tag(
+        &self,
+        repo: &str,
+        workflow: &str,
+        tag: &str,
+        until: Option<Time>,
+    ) -> anyhow::Result<()> {
+        self.in_time(repo, until)?;
+        let commit = self.tag_at(repo, tag).await?.expect("the tag is there");
+        self.out(repo, |out| {
+            out.takes(format!("start {workflow}"))?;
+            if !std::mem::take(&mut out.drops) {
+                out.run(workflow, "workflow_dispatch", tag, &commit);
+            }
+            out.answers()
+        })
+    }
+    async fn rerun_failed(&self, repo: &str, run: u64, until: Option<Time>) -> anyhow::Result<()> {
+        self.in_time(repo, until)?;
+        self.of(repo, |_| ())?;
+        self.out(repo, |out| {
+            out.takes(format!("rerun {run}"))?;
+            if !std::mem::take(&mut out.drops) {
+                let ends = out.end();
+                let run = &mut out.runs[run as usize - 1];
+                assert!(
+                    run.ends.is_some_and(|e| e != "success"),
+                    "it has not failed"
+                );
+                (run.attempt, run.ends) = (run.attempt + 1, ends);
+            }
+            out.answers()
+        })
+    }
+    fn can_check(&self, r: &Entry) -> anyhow::Result<()> {
+        published::can_check(r)
+    }
+    async fn released(&self, repo: &str, tag: &str) -> anyhow::Result<Option<Page>> {
+        self.of(repo, |_| ())?;
+        match self.out(repo, |out| out.starts_at_page.take()) {
+            Some((0, tap, check)) => self.out(tap, |out| out.checks.push(check)),
+            Some((looks, tap, check)) => self.out(repo, |out| {
+                out.starts_at_page = Some((looks - 1, tap, check));
+            }),
+            None => {}
+        }
+        self.of(repo, |r| {
+            let files = r.out.files.iter().enumerate();
+            let files = files.map(|(at, (name, (text, is_other)))| {
+                let sum = match is_other {
+                    true => sha256_hex(b"another"),
+                    false => sha256_hex(text.as_bytes()),
+                };
+                PageFile {
+                    asset: Asset {
+                        id: at as u64 + 1,
+                        name: name.clone(),
+                        state: "uploaded".into(),
+                        size: text.len() as u64,
+                        digest: Some(format!("sha256:{sum}")),
+                    },
+                    url: format!(
+                        "https://pages.example/some/{repo}/releases/download/{tag}/{name}"
+                    ),
+                }
+            });
+            let files: Vec<_> = files.collect();
+            let is_there = !files.is_empty() || r.out.pages.contains_key(tag);
+            is_there.then(|| Page {
+                url: format!("https://pages.example/some/{repo}/releases/tag/{tag}"),
+                slug: format!("some/{repo}"),
+                files,
+            })
+        })
+    }
+    async fn file(&self, repo: &str, id: u64) -> anyhow::Result<Sum> {
+        self.of(repo, |r| {
+            let text = r.out.files.values().nth(id as usize - 1);
+            sum(&text.unwrap().0)
+        })
+    }
+    async fn indexed(&self, package: &str, version: &str) -> anyhow::Result<Option<Indexed>> {
+        let files = self.of("hgraph", |r| r.out.index.get(package).cloned())?;
+        Ok(files.map(|files| Indexed {
+            page: format!("https://index.example/{package}/{version}"),
+            files: files
+                .into_iter()
+                .map(|(name, text)| IndexFile {
+                    url: format!("https://files.example/{package}/{name}"),
+                    name,
+                    size: text.len() as u64,
+                    sha256: sha256_hex(text.as_bytes()),
+                    yanked: false,
+                })
+                .collect(),
+        }))
+    }
+    async fn index_file(&self, file: &IndexFile) -> anyhow::Result<Sum> {
+        self.of("hgraph", |r| {
+            let mut all = r.out.index.values().flatten();
+            sum(&all.find(|(name, _)| *name == file.name).unwrap().1)
+        })
+    }
+    async fn marketed(&self, plugin: &str, version: &str) -> anyhow::Result<Option<String>> {
+        self.of("hgl_jetbrains_plugin", |r| {
+            let has = r.out.market.contains(version);
+            has.then(|| format!("https://market.example/plugin/{plugin}"))
+        })
+    }
+    async fn pulls(&self, tap: &str, _: &str) -> anyhow::Result<Vec<Pull>> {
+        self.of(tap, |r| r.out.pulls.clone())
+    }
+    async fn changed(&self, tap: &str, _: &Pull) -> anyhow::Result<Vec<Changed>> {
+        self.of(tap, |r| r.out.changed.clone())
+    }
+    async fn first_commit(&self, tap: &str, number: u64) -> anyhow::Result<String> {
+        self.of(tap, |r| {
+            let pull = r.out.pulls.iter().find(|p| p.number == number).unwrap();
+            let first = r.out.first_commit.as_ref();
+            first.unwrap_or(&pull.head).clone()
+        })
+    }
+    async fn text(&self, tap: &str, path: &str, at: &str) -> anyhow::Result<Option<String>> {
+        let key = (at.to_owned(), path.to_owned());
+        self.of(tap, |r| r.out.texts.get(&key).cloned())
+    }
+    async fn checked(&self, tap: &str, _: &str) -> anyhow::Result<Vec<Checked>> {
+        self.of(tap, |r| r.out.checks.clone())
+    }
+    async fn merge(&self, tap: &str, number: u64, head: &str) -> anyhow::Result<()> {
+        self.of(tap, |_| ())?;
+        let mut state = self.lock();
+        let of = state.repos.get_mut(tap).unwrap();
+        let out = &mut of.out;
+        let at = out.pulls.iter().position(|p| p.number == number).unwrap();
+        if out.pulls[at].merged.is_some() {
+            return Ok(());
+        }
+        if out.pulls[at].head != head {
+            return Err(wrong("the pull request is at another head"));
+        }
+        out.takes(format!("merge {number} {head}"))?;
+        let merge = "e".repeat(40);
+        out.pulls[at].merged = Some(merge.clone());
+        for ((at, path), text) in out.texts.clone() {
+            if at == head {
+                out.texts
+                    .insert((merge.clone(), path.clone()), text.clone());
+                out.texts.insert(("main".into(), path), text);
+            }
+        }
+        let answer = out.answers();
+        of.first = Some(merge.clone());
+        of.pushed.insert(merge);
+        answer
+    }
+}
+
+/// What the unit finds when it reads a file with this text.
+fn sum(text: &str) -> Sum {
+    Sum {
+        sha256: sha256_hex(text.as_bytes()),
+        size: text.len() as u64,
+        text: Some(text.into()),
     }
 }
 
@@ -900,6 +1305,11 @@ impl Bench {
         )
     }
 
+    /// The same, which may tag and publish.
+    pub fn publisher(&self) -> Preparer {
+        self.preparer().publishing(Arc::new(self.world.clone()))
+    }
+
     /// The sync as it is after a start.
     pub fn syncer(&self) -> Syncer {
         Syncer::new(
@@ -971,6 +1381,20 @@ impl Bench {
         assert_eq!(started, Started::Yes);
         unit.advance_all().await;
         self.run(repo).await
+    }
+
+    /// The operator's request `id` on the open run, which is done.
+    pub async fn act(&self, id: &str, repo: &str, act: Act<'_>) {
+        let asked = Asked {
+            id,
+            repo,
+            run: None,
+            version: None,
+            reason: Some("by the test"),
+            act,
+        };
+        let went = self.preparer().act(&asked).await.unwrap();
+        assert_eq!(went, Started::Yes, "{id}");
     }
 
     /// Why the operator's `prepare` starts nothing.

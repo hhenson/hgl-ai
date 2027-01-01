@@ -8,22 +8,46 @@
 extern crate self as hgl_ai_kit;
 
 pub mod adaptor;
+pub mod admission;
+#[cfg(unix)]
+pub mod apple;
 pub mod clock;
 pub mod command;
+pub mod command_path;
+#[cfg(any(windows, test))]
+mod drain;
+pub mod failure_log;
+pub mod gate_order;
+mod glob;
 pub mod hub;
+pub mod kept_gate;
+pub mod landing;
 pub mod lease;
 pub mod log;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod nofile;
+pub mod powershell;
+pub mod ready;
 pub mod redact;
 pub mod service;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod session;
 pub mod settings;
+#[cfg(target_os = "linux")]
+pub mod slice_record;
 pub mod testing;
+pub mod tuning;
 pub mod way;
+#[cfg(windows)]
+pub mod windows;
 
 pub use clock::{Clock, ScriptedClock, Time, UtcClock};
+pub use glob::glob;
+pub use hub::HeldKeys;
 pub use hub::{
     About, Answer, Deliveries, Delivery, Doc, Draft, Envelope, EnvelopeSeat, EventStep, Held,
-    HeldDocs, Hub, HubError, Malformed, Message, NoteInbox, Place, Revision, Revisions, Seat,
-    SeatKind, SendReceipt, StreamState, key_token, read_key_token,
+    HeldDocs, Hub, HubError, Malformed, Message, NoteInbox, Place, ReaderState, Revision,
+    Revisions, Seat, SeatKind, SendReceipt, StartBack, StreamState, key_token, read_key_token,
 };
 pub use lease::{
     Lease, LeaseError, LockRecord, fenced_write, lock_acquire, lock_get, lock_take_over,

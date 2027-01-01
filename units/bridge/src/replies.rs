@@ -62,12 +62,23 @@ async fn looking<T>(bus: &Bus, msg: &Message, last: bool, look: impl Future<Outp
     LOOK.scope(this, look).await
 }
 
-/// Whether a first look for `msg` has to wait: its last one has asked for the records, and
-/// till they are there each try would only write and withdraw the claim.
+/// A pending first or last look wakes the loop when its proof arrives.
 fn too_early(bus: &Bus, msg: &Message) -> bool {
     let last = LOOK.try_with(|look| look.last).unwrap_or_default();
-    !last && bus.bound.kin.awaits(&msg.env.id, true)
+    !last && bus.bound.kin.awaits(&msg.env.id, false)
 }
+
+/// A normal wait for the follower. Callers must defer even a moved note.
+#[derive(Debug)]
+pub(super) struct Pending;
+
+impl std::fmt::Display for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("waiting for the record index")
+    }
+}
+
+impl std::error::Error for Pending {}
 
 /// Which request or event each record of the builder and the tester is of. A record
 /// states it from its first write on and never changes it. A bridge that serves seats
@@ -127,6 +138,8 @@ struct Index {
     through: u64,
     /// Counts the looks that found too little.
     asks: u64,
+    /// A failed watch waits for the next interested look to reopen it.
+    retry: bool,
     /// What those need, by the count at the first of them.
     awaited: BTreeMap<Need, u64>,
     /// Every record from before the need was stated is here. With the last such proof for
@@ -172,11 +185,16 @@ impl Kin {
         change(known.of.entry(of.into()).or_default())
     }
 
-    /// Whether a look for `note`, or its last one, waits for the follower. That is told
-    /// again, for it can wait for a look itself.
+    /// Only a failed watch needs another signal while a look waits.
     pub fn awaits(&self, note: &str, last: bool) -> bool {
-        let waits = self.known.lock().unwrap().awaits(note, last);
-        if waits {
+        let mut known = self.known.lock().unwrap();
+        let waits = known.awaits(note, last);
+        if waits
+            && known
+                .of
+                .values_mut()
+                .any(|index| std::mem::take(&mut index.retry))
+        {
             self.looks.send_modify(|n| *n += 1);
         }
         waits
@@ -227,10 +245,14 @@ impl Kin {
     /// time that this look asked. An error: that is not known. The follower then finds it
     /// out, and wakes the loop for another look ([`Self::moved`]).
     async fn followed(&self, bus: &Bus, of: &str, kin: &str) -> Result<Vec<String>> {
-        let state = bus.hub.stream_state(&format!("{of}>")).await?;
-        let now = bus.hub.clock().now();
         let look = LOOK.try_with(|look| (look.note.clone(), look.last));
         let (note, last) = look.unwrap_or_else(|_| (kin.to_owned(), false));
+        if self.awaits(&note, last) {
+            let _ = LOOK.try_with(|look| look.lacked.set(true));
+            return Err(Pending.into());
+        }
+        let state = bus.hub.stream_state(&format!("{of}>")).await?;
+        let now = bus.hub.clock().now();
         let names = {
             let mut known = self.known.lock().unwrap();
             let waits = known.awaits(&note, false);
@@ -267,7 +289,7 @@ impl Kin {
             let _ = LOOK.try_with(|look| look.lacked.set(true));
             self.looks.send_modify(|n| *n += 1);
         }
-        names.with_context(|| format!("the records under {of} are not known to be all"))
+        names.ok_or_else(|| Pending.into())
     }
 
     /// [`Self::followed`] for a reader that follows nothing. Each record is read once for it.
@@ -318,6 +340,7 @@ async fn keep(bus: &Bus, of: &str) {
         let (old, waits) = kin.change(of, |index| {
             let none = Index {
                 asks: index.asks,
+                retry: index.created.is_none(),
                 awaited: std::mem::take(&mut index.awaited),
                 ..Default::default()
             };
@@ -508,7 +531,16 @@ pub(super) fn plan(row: &mut Value, ask: &str, body: &Value) {
     };
     match ask {
         "build" => {
-            let scope = ["head", "purpose", "platform", "arch", "for", "unit", "host"];
+            let scope = [
+                "head",
+                "purpose",
+                "platform",
+                "arch",
+                "ready_alternatives",
+                "for",
+                "unit",
+                "host",
+            ];
             copy(row, &scope);
             row["expected"] = json!(expected(body));
         }
@@ -546,13 +578,32 @@ fn expected(body: &Value) -> &'static str {
     }
 }
 
-/// Each requested platform and CPU is stated and equal. A head is stated by
+/// A Ready may offer additional complete pairs alongside its default.
+fn platform(ask: &Value, body: &Value) -> bool {
+    let same = |pair: &Value| {
+        ["platform", "arch"]
+            .iter()
+            .all(|k| pair[k].is_string() && pair[k] == body[k])
+    };
+    let Some(pairs) = ask.get("ready_alternatives") else {
+        return ["platform", "arch"]
+            .iter()
+            .all(|k| ask[k].is_null() || body[k] == ask[k]);
+    };
+    ask["purpose"] == "ready"
+        && ask["host"].is_null()
+        && ask["platform"].is_string()
+        && ask["arch"].is_string()
+        && pairs
+            .as_array()
+            .is_some_and(|others| same(ask) || others.iter().any(same))
+}
+
+/// A head is stated by
 /// every pass, and a purpose where the summary names one is the one asked.
 fn scope(ask: &Value, body: &Value) -> bool {
-    let requested = |key: &str| ask[key].is_null() || body[key] == ask[key];
     let stated = |key: &str| ask[key].is_null() || body.get(key).is_none_or(|v| *v == ask[key]);
-    requested("platform")
-        && requested("arch")
+    platform(ask, body)
         && stated("purpose")
         && stated("head")
         && (ask["head"].is_null() || body["status"] != "pass" || body.get("head").is_some())
@@ -768,17 +819,31 @@ pub(super) fn candidate(by: &Senders, value: &Value, ask: &Value, msg: &Message)
 fn public(ask: &Value) -> Value {
     let mut row = json!({});
     for key in [
-        "id", "kind", "ref", "ref_kind", "turn", "head", "purpose", "platform", "arch",
+        "id",
+        "kind",
+        "ref",
+        "ref_kind",
+        "turn",
+        "head",
+        "purpose",
+        "platform",
+        "arch",
+        "ready_alternatives",
     ] {
         if let Some(value) = ask.get(key) {
             row[key] = value.clone();
         }
     }
+    if matches!(ask["kind"].as_str(), Some("build" | "test"))
+        && let Some(result) = ask.get("result")
+    {
+        row["result"] = result.clone();
+    }
     row
 }
 
-/// The match of a reply: the public snapshot of the wait that it ends. None:
-/// the reply is not proven and the wait stays.
+/// The match of a reply: the wait's public fields and its private Ready flow.
+/// None: the reply is not proven and the wait stays.
 pub(super) async fn prove(
     bus: &Bus,
     value: &Value,
@@ -792,13 +857,19 @@ pub(super) async fn prove(
         Some("question") => Some(ask.clone()),
         Some("debug" | "tests") => helped(bus, value, ask, msg).await?,
         Some("build" | "test") => {
-            ensure!(!too_early(bus, msg), "its last look waits for the records");
+            ensure!(!too_early(bus, msg), Pending);
             let look = Box::pin(worked(bus, value, ask, msg));
             looking(bus, msg, false, look).await?
         }
         _ => None,
     };
-    Ok(row.as_ref().map(public))
+    Ok(row.map(|row| {
+        let mut matched = public(&row);
+        if let Some(flow) = row.get("ready_flow") {
+            matched["ready_flow"] = flow.clone();
+        }
+        matched
+    }))
 }
 
 /// Whether `from` is the seat of `value`.
@@ -1039,6 +1110,9 @@ async fn follows(bus: &Bus, of: &str, origin: &Value, work: &Value) -> Result<bo
         let Some(fresh) = record(bus, of, by).await? else {
             continue;
         };
+        if needs_fence(of, &at, &replaced) && !ready_successor(bus, &at, &fresh).await? {
+            return Ok(false);
+        }
         if fresh["asked"] == work["asked"] {
             next.push(fresh);
             continue;
@@ -1090,7 +1164,11 @@ async fn replacement(bus: &Bus, of: &str, work: &Value) -> Result<Option<Value>>
         return Ok(None);
     };
     let source = record(bus, of, from).await?;
-    Ok(source.and_then(|source| source.get("replaced").cloned()))
+    // A fenced release supersedes only its own ask, never the work
+    // borrowed by another build. An override still replaces that work.
+    Ok(source
+        .and_then(|source| source.get("replaced").cloned())
+        .filter(|link| of != BUILDS || link["ready_run"].is_null()))
 }
 
 /// The request, or the ask and the build of the event, that `record` is of.
@@ -1122,6 +1200,13 @@ async fn kindred(bus: &Bus, of: &str, work: &Value) -> Result<Vec<Value>> {
     Ok(found)
 }
 
+/// Whether the tester fenced a run of the ask and the build of `run`. That can be another
+/// retry than `run`, and it comes before the builder publishes a link.
+async fn fenced(bus: &Bus, run: &Value) -> Result<bool> {
+    let tries = kindred(bus, RUNS, run).await?;
+    Ok(tries.iter().any(|r| r["ready_rebuild"] == true))
+}
+
 /// Whether no other finished attempt at what `work` was asked is in force with a
 /// result of its own. Two retries of one stopped attempt leave neither current,
 /// whichever note comes first, and so do two runs of one event. Each attempt that was
@@ -1132,6 +1217,11 @@ async fn sole(bus: &Bus, of: &str, work: &Value) -> Result<bool> {
         id.map(str::to_owned)
     };
     let others = kindred(bus, of, work).await?;
+    // A retry can have a different run id. A fence voids every result
+    // for this ask and build, including before Builder publishes the link.
+    if of == RUNS && others.iter().any(|r| r["ready_rebuild"] == true) {
+        return Ok(false);
+    }
     for other in others.iter().filter(|r| r["asked"] == work["asked"]) {
         if replacement(bus, of, other).await?.is_some() && !follows(bus, of, other, work).await? {
             return Ok(false);
@@ -1146,7 +1236,9 @@ async fn sole(bus: &Bus, of: &str, work: &Value) -> Result<bool> {
     Ok(true)
 }
 
-/// Neither the work nor the work that it states the result of is replaced.
+/// Neither the work nor the work that it states the result of is replaced. A fence of a
+/// build is of its own ask alone: what another ask made from it stands, and a rebuild
+/// under the same ask cannot be made from it.
 async fn in_force(bus: &Bus, of: &str, work: &Value) -> Result<bool> {
     if work.get("replaced").is_some() {
         return Ok(false);
@@ -1154,9 +1246,13 @@ async fn in_force(bus: &Bus, of: &str, work: &Value) -> Result<bool> {
     let Some(from) = work["reused"]["from"].as_str() else {
         return Ok(true);
     };
-    Ok(record(bus, of, from)
-        .await?
-        .is_some_and(|from| from.get("replaced").is_none()))
+    Ok(record(bus, of, from).await?.is_some_and(|from| {
+        from.get("replaced").is_none()
+            || (of == BUILDS
+                && from["replaced"]["ready_run"].is_string()
+                && from["replaced"]["override"].is_null()
+                && kin_of(&from) != kin_of(work))
+    }))
 }
 
 /// The ids of the build and test waits that the `assign` `msg` ends, which are
@@ -1196,6 +1292,7 @@ pub(super) async fn still_given_up(bus: &Bus, value: &Value, msg: &Message, ids:
 pub(super) async fn fruitless(bus: &Bus, value: &Value, ask: &Value) -> bool {
     match over_without_result(bus, value, ask).await {
         Ok(over) => over,
+        Err(error) if error.is::<Pending>() => false,
         Err(error) => {
             tracing::warn!("the work of an ask is not known to be over: {error:#}");
             false
@@ -1235,7 +1332,10 @@ async fn over_without_result(bus: &Bus, value: &Value, ask: &Value) -> Result<bo
         event["ask"] == ask["id"] && event["build"] == id
     };
     let runs = attempts(bus, RUNS, &tested, ours).await?;
-    Ok(!runs.is_empty() && runs.iter().all(without_result))
+    Ok(!runs.is_empty()
+        && runs
+            .iter()
+            .all(|r| without_result(r) && r["ready_rebuild"] != true))
 }
 
 /// The records of what `work` was asked that `ours` takes, less those that a
@@ -1252,7 +1352,20 @@ async fn attempts(
     let (mut current, mut gone) = (Vec::new(), Vec::new());
     for r in &found {
         match replacement(bus, of, r).await? {
-            Some(replaced) => gone.push((&r["id"], replaced)),
+            Some(replaced) => {
+                if needs_fence(of, r, &replaced) {
+                    let Some(by) = replaced["by"].as_str() else {
+                        return Ok(Vec::new());
+                    };
+                    let Some(next) = record(bus, of, by).await? else {
+                        return Ok(Vec::new());
+                    };
+                    if !ready_successor(bus, r, &next).await? {
+                        return Ok(Vec::new());
+                    }
+                }
+                gone.push((&r["id"], replaced));
+            }
             None => current.push(r.clone()),
         }
     }
@@ -1379,11 +1492,63 @@ fn frozen(event: &Value, request: &Value, build: &Value) -> bool {
 /// Whether `build` is of the target that `request` names. A `note.build` states no unit
 /// and no purpose, so only the record can show another one at the same head.
 fn on_target(build: &Value, request: &Value) -> bool {
-    [
-        "repo", "head", "purpose", "unit", "platform", "arch", "host",
-    ]
-    .iter()
-    .all(|key| request.get(*key).is_none_or(|asked| build[*key] == *asked))
+    platform(request, build)
+        && (request.get("ready_alternatives").is_none()
+            || build["ready_placement"].is_string()
+            || (build["platform"] == request["platform"] && build["arch"] == request["arch"]))
+        && ["repo", "head", "purpose", "unit", "host"]
+            .iter()
+            .all(|key| request.get(*key).is_none_or(|asked| build[*key] == *asked))
+}
+
+fn needs_fence(of: &str, old: &Value, replaced: &Value) -> bool {
+    of == BUILDS
+        && (replaced.get("ready_run").is_some()
+            || (old["purpose"] == "ready"
+                && old["status"] == "pass"
+                && old["ready_placement"].is_string()
+                && replaced["override"].is_null()))
+}
+
+/// Builder may publish the link before the new record. Follow it only
+/// after proving both directions and the tester's irrevocable fence.
+async fn ready_successor(bus: &Bus, old: &Value, next: &Value) -> Result<bool> {
+    let Some(id) = old["replaced"]["ready_run"].as_str() else {
+        return Ok(false);
+    };
+    let Some(run) = record(bus, RUNS, id).await? else {
+        return Ok(false);
+    };
+    let request = &old["asked"]["request"];
+    let event = &run["asked"]["event"];
+    Ok(old["purpose"] == "ready"
+        && [old, next, &run, event].iter().all(|r| {
+            r["notify"] == request["env"]["seat"]
+                && r["notify_parts"] == request["env"]["seat_parts"]
+        })
+        && old["status"] == "pass"
+        && old["ready_placement"].is_string()
+        && next["ready_placement"].is_string()
+        && old["asked"] == next["asked"]
+        && next["replaces"] == old["id"]
+        && old["replaced"]["by"] == next["id"]
+        && old["replaced"]["override"].is_null()
+        && on_target(old, &request["body"])
+        && on_target(next, &request["body"])
+        && run["ready_rebuild"] == true
+        && run["status"] == "not-run"
+        && run["kind"] == "release"
+        && run["host"] == old["host"]
+        && run["builder"] == old["host"]
+        && run["build"] == old["id"]
+        && event["build"] == old["id"]
+        && event["kind"] == "evt.builder.built"
+        && event["ask"] == request["env"]["id"]
+        && frozen(event, &request["body"], old)
+        && restates(&run, event, old)
+        && ["notify", "notify_parts"]
+            .iter()
+            .all(|k| run[k] == old[k] && event[k] == old[k]))
 }
 
 /// Whether `request`, as a record of the work keeps it, is what the seat asked for: the
@@ -1404,9 +1569,10 @@ fn as_asked(ask: &Value, request: &Value) -> bool {
     let ours = !task.is_object()
         || (request["repo"] == task["repo"]
             && (ask["kind"] != "build" || request["issue"] == task["issue"]));
-    ours && ask
-        .get("request")
-        .is_none_or(|draft| draft["body"] == *request)
+    ours && ask.get("ready_alternatives") == asked.get("ready_alternatives")
+        && ask
+            .get("request")
+            .is_none_or(|draft| draft["body"] == *request)
         && scope
             .iter()
             .all(|key| ask.get(*key).is_none_or(|kept| asked[*key] == *kept))
@@ -1521,6 +1687,68 @@ async fn origin(
     Ok(Some(origin))
 }
 
+/// A lost acceptance needs only the builder's first record. The result and
+/// any successors still have to pass the usual note checks in `worked`.
+pub(super) async fn ready_recorded(bus: &Bus, seat: &Value, ask: &Value) -> Result<bool> {
+    let Some(id) = ask["ref"].as_str() else {
+        return Ok(false);
+    };
+    let Some(build) = record(bus, BUILDS, id).await? else {
+        return Ok(false);
+    };
+    let request = &build["asked"]["request"];
+    Ok(asked_by(&build, BUILDS, seat, ask, None)
+        && request["env"]["sender"] == ask["request"]["sender"]
+        && as_asked(ask, &request["body"])
+        && on_target(&build, &request["body"])
+        && targets(&build, seat))
+}
+
+/// The display fields of a verified build or test record. What the record does not state
+/// is absent.
+fn result_fields(record: &Value) -> Value {
+    let mut fields = accounts::picked(
+        record,
+        &[
+            "id", "head", "tree", "base_sha", "platform", "arch", "host", "status", "wall_ms",
+        ],
+    );
+    if let Some(steps) = record["steps"].as_array() {
+        let rows = steps
+            .iter()
+            .map(|step| {
+                let mut row = accounts::picked(
+                    step,
+                    &[
+                        "name",
+                        "status",
+                        "wall_ms",
+                        "selection",
+                        "trigger_skip",
+                        "left_for",
+                    ],
+                );
+                // Free-form diagnostics can contain artifact names and private data.
+                if matches!(
+                    step["reason"].as_str(),
+                    Some(
+                        "left out by the landed recipe"
+                            | "left out by the override (without)"
+                            | "stopped before it started"
+                            | "iteration build has no comparison base"
+                            | "build has no comparison base"
+                    )
+                ) {
+                    row["reason"] = step["reason"].clone();
+                }
+                row
+            })
+            .collect::<Vec<_>>();
+        fields["steps"] = Value::Array(rows);
+    }
+    fields
+}
+
 /// The builder's or the tester's reply against the records of the work: the
 /// row as verified, with the work that is in force. None: not proven.
 async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<Option<Value>> {
@@ -1547,7 +1775,8 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
         let Some(run) = record(bus, RUNS, named).await? else {
             return Ok(None);
         };
-        if !agrees(&run, body)
+        if run["ready_rebuild"] == true
+            || !agrees(&run, body)
             || (release && !clean(&run))
             || run["build"] != build_id
             || !targets(&run, value)
@@ -1605,6 +1834,46 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
         let request = &first["asked"]["request"]["body"];
         if !succeeds(bus, BUILDS, &first, &build).await? || !on_target(&build, request) {
             return Ok(None);
+        }
+        // The source of a reused pass can be fenced whatever this build and its request say.
+        if let Some(id) = run.as_ref().and_then(|r| r["reused"]["from"].as_str()) {
+            let Some(source) = record(bus, RUNS, id).await? else {
+                return Ok(None);
+            };
+            if fenced(bus, &source).await? {
+                return Ok(None);
+            }
+        }
+        let placed = build["ready_placement"].is_string();
+        if (placed || request.get("ready_alternatives").is_some())
+            && ["platform", "arch"]
+                .iter()
+                .any(|k| body[k] != build[k] || run.as_ref().is_some_and(|r| r[k] != build[k]))
+        {
+            return Ok(None);
+        }
+        if placed
+            && (body["host"] != build["host"]
+                || run.as_ref().is_some_and(|r| r["host"] != build["host"]))
+        {
+            return Ok(None);
+        }
+        if placed || request.get("ready_alternatives").is_some() {
+            for (of, row) in [(BUILDS, Some(&build)), (RUNS, run.as_ref())] {
+                let Some(id) = row.and_then(|row| row["reused"]["from"].as_str()) else {
+                    continue;
+                };
+                let Some(source) = record(bus, of, id).await? else {
+                    return Ok(None);
+                };
+                // A placed Ready stays on one host, with the work of that host alone.
+                let away = row.is_some_and(|row| row["reused"]["host"] != build["host"])
+                    || source["host"] != build["host"]
+                    || source["reused"].is_object();
+                if (placed && away) || ["platform", "arch"].iter().any(|k| source[k] != build[k]) {
+                    return Ok(None);
+                }
+            }
         }
         (first, build_id)
     };
@@ -1701,6 +1970,10 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
         plan(&mut row, ask["kind"].as_str().unwrap_or_default(), &request);
     }
     row["ref"] = json!(work);
+    row["result"] = json!({"build":result_fields(&build)});
+    if let Some(run) = &run {
+        row["result"]["test"] = result_fields(run);
+    }
     Ok(candidate(&bus.senders, value, &row, msg).then_some(row))
 }
 
@@ -1735,6 +2008,7 @@ pub(super) async fn admit(
                     })));
                 }
                 Ok(None) => held |= dispatch::waiting(ask) || cites(ask, msg),
+                Err(error) if error.is::<Pending>() => held = true,
                 // What cannot be read proves nothing: the reply waits for
                 // another look, and the other seats go on.
                 Err(error) => {
@@ -1791,9 +2065,31 @@ pub(super) fn ends(name: &str, value: &Value, msg: &Message, found: Option<&Matc
 }
 
 /// The private reservation of a match by the turn that admits `note`.
-pub(super) fn claim(turn: &mut Value, note: &str, at: Option<Revision>, found: &Match) {
-    turn["claim"] = json!({"note":note,"at":at.map(|r| r.0),"match":found.ask,
+pub(super) fn claim(
+    name: &str,
+    value: &mut Value,
+    note: &str,
+    at: Option<Revision>,
+    found: &Match,
+) -> Result<()> {
+    value["turn"]["claim"] = json!({"note":note,"at":at.map(|r| r.0),"match":found.ask,
         "source":found.source});
+    if found.ask.get("result").is_some() {
+        let limit = Revision(u64::MAX);
+        let fits = recovery::seat_write_fits(value, limit)?;
+        // A topic temporarily keeps both its claim and its committed match.
+        let fits = if fits && found.source != name {
+            let mut settled = value.clone();
+            commit(name, &mut settled);
+            recovery::seat_write_fits(&settled, limit)?
+        } else {
+            fits
+        };
+        if !fits && let Some(matched) = value["turn"]["claim"]["match"].as_object_mut() {
+            matched.remove("result");
+        }
+    }
+    Ok(())
 }
 
 /// The claim is proven: keep its snapshot, and retire the waits of this
@@ -1805,7 +2101,7 @@ pub(super) fn commit(name: &str, value: &mut Value) {
         if claim["match"]["kind"] != "question"
             && let Some(note) = claim["note"].as_str()
         {
-            value["turn"]["matched"][note] = claim["match"].clone();
+            value["turn"]["matched"][note] = public(&claim["match"]);
         }
         if claim["source"] == name
             && let Some(turn) = value["turn"].as_object_mut()
@@ -2439,6 +2735,297 @@ mod tests {
         )
     }
 
+    struct WorkerAdmission<'a> {
+        bus: &'a Bus,
+        doc: Document,
+        rules: u64,
+    }
+
+    impl<'a> WorkerAdmission<'a> {
+        async fn new(rig: &Rig, bus: &'a Bus, name: &str) -> Self {
+            let rules = rig
+                .memory
+                .connect("rules")
+                .doc_create(RULES, json!({}))
+                .await
+                .unwrap()
+                .0;
+            let doc = Arc::new(tokio::sync::Mutex::new(Record::unknown(name)));
+            Self { bus, doc, rules }
+        }
+
+        async fn begin(&self, msg: &Message, flow: Option<&Value>) -> (work::Begun, Job) {
+            let id = "20261218T000000Z-one-impl-demo-12-1-2";
+            let mut job = Job {
+                id: id.into(),
+                turn: json!({"id":id,"binding":1,"started_at":"20261218T000000Z",
+                    "notes":[msg.env.id],"end_id":"end-result"}),
+                request: json!({"notes":[{"note":msg.to_json()}]}),
+                delivered: false,
+                ready: false,
+                read: None,
+                tree: None,
+                undo: Default::default(),
+            };
+            if let Some(flow) = flow {
+                job.turn["flow"] = flow.clone();
+                job.request["flow"] = flow.clone();
+            }
+            let begun = work::begin(
+                self.bus,
+                &self.doc,
+                &mut job,
+                Some(msg),
+                self.rules,
+                None,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+            (begun, job)
+        }
+    }
+
+    async fn worker_handoff(prefix: &str, kind: &str, unit: &str, mut result: Value) {
+        let rig = Rig::new();
+        if prefix == RUNS {
+            rig.put(BUILDS, &build(FIRST, "iterate")).await;
+        }
+        let name = "worker.impl.demo.12";
+        let key = seat::document(name);
+        let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+        let id = result["id"].clone();
+        let ask = json!({"id":"ask-a","kind":kind,"ref":id});
+        let card = json!({"seat":worker,"repo":"demo","issue":12,"asks":[ask],
+            "bindings":[{"number":1,"host":"one","account":"login","model":"model-a"}]});
+        rig.bus.hub.doc_create(&key, card.clone()).await.unwrap();
+
+        result.as_object_mut().unwrap().remove("notify");
+        result["notify_parts"] = worker.clone();
+        let request = &mut result["asked"]["request"]["env"];
+        request.as_object_mut().unwrap().remove("seat");
+        request["seat_parts"] = worker.clone();
+        request["role"] = json!("implementor");
+        let note = |record: &Value, note_id: &str| {
+            sent(&of(record), |m| {
+                m["env"]["id"] = json!(note_id);
+                m["env"]["sender"] = json!(format!("{unit}.{}", record["host"].as_str().unwrap()));
+                m["env"].as_object_mut().unwrap().remove("to");
+                m["env"]["to_parts"] = worker.clone();
+            })
+        };
+        let late = note(&result, "late-result");
+        let running = changed(&result, |r| {
+            r["status"] = json!("running");
+            r["steps"] = json!([]);
+        });
+        rig.put(prefix, &running).await;
+        // The service transfers the same record, preserving its original request and work ID.
+        let moved = changed(&running, |r| r["host"] = json!("new-host"));
+        rig.put(prefix, &moved).await;
+        result["host"] = moved["host"].clone();
+        rig.put(prefix, &result).await;
+        let current = note(&result, "current-result");
+
+        // Restart with an empty seat record and empty bridge indexes on the same hub.
+        let bus = Bus {
+            bound: Default::default(),
+            publications: Default::default(),
+            senders: layout(true),
+            ..rig.bus.clone()
+        };
+        let admission = WorkerAdmission::new(&rig, &bus, name).await;
+        let begin = async |msg: &Message| admission.begin(msg, None).await;
+        assert!(matches!(begin(&late).await.0, work::Begun::Not));
+        assert_eq!(bus.hub.doc_get(&key).await.unwrap().unwrap().value, card);
+        assert!(
+            bus.hub
+                .doc_get(&dispatch::note_key(&late.env.id))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let (begun, job) = begin(&current).await;
+        assert!(matches!(begun, work::Begun::Started));
+        let admitted = bus.hub.doc_get(&key).await.unwrap().unwrap();
+        assert!(outstanding(&admitted.value).as_array().unwrap().is_empty());
+        assert_eq!(admitted.value["turn"]["answers"], json!(["ask-a"]));
+        let matched = &job.request["notes"][0]["matched"];
+        assert_eq!(matched["id"], "ask-a");
+        assert_eq!(matched["ref"], id);
+        assert_eq!(matched["result"]["build"]["steps"][0]["name"], "compile");
+        if kind == "test" {
+            assert_eq!(matched["result"]["test"]["steps"][0]["name"], "unit");
+        } else {
+            assert!(matched["result"].get("test").is_none());
+        }
+        assert_eq!(
+            &admitted.value["turn"]["matched"]["current-result"],
+            matched
+        );
+
+        // Simulate the seat after the turn ends, keeping the note's durable end.
+        let mut idle = admitted.value;
+        idle.as_object_mut().unwrap().remove("turn");
+        let rev = bus
+            .hub
+            .doc_update(&key, idle.clone(), admitted.revision)
+            .await
+            .unwrap();
+        assert!(matches!(begin(&current).await.0, work::Begun::Over));
+        let newer = changed(&ask, |a| a["id"] = json!("ask-b"));
+        idle["asks"] = json!([newer]);
+        bus.hub.doc_update(&key, idle.clone(), rev).await.unwrap();
+        assert!(matches!(begin(&current).await.0, work::Begun::Unproven));
+        assert_eq!(bus.hub.doc_get(&key).await.unwrap().unwrap().value, idle);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_original_build_wait_accepts_the_current_host_after_handoff() {
+        worker_handoff(BUILDS, "build", "builder", build(FIRST, "iterate")).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_original_test_wait_accepts_the_current_host_after_handoff() {
+        worker_handoff(RUNS, "test", "tester", direct(LATER, LATER)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_release_uses_the_originating_flow_in_its_request_and_saved_turn() {
+        let rule = json!({"id":"demo","rev":17,"needs":["tested-alone"]});
+        for (snapshot, current, expected) in [
+            (Some(&rule), None, Some(&rule)),
+            (Some(&Value::Null), Some(&rule), None),
+            (None, Some(&rule), None),
+        ] {
+            let rig = Rig::new();
+            let name = "worker.impl.demo.12";
+            let key = seat::document(name);
+            let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+            let target = |record: &mut Value| {
+                record.as_object_mut().unwrap().remove("notify");
+                record["notify_parts"] = worker.clone();
+            };
+            let mut build = ready_build();
+            target(&mut build);
+            let request = &mut build["asked"]["request"]["env"];
+            request.as_object_mut().unwrap().remove("seat");
+            request["seat_parts"] = worker.clone();
+            request["role"] = json!("implementor");
+            rig.put(BUILDS, &build).await;
+            let mut run = release(LATER);
+            target(&mut run);
+            target(&mut run["asked"]["event"]);
+            rig.put(RUNS, &run).await;
+            let msg = sent(&of(&run), |m| {
+                m["env"].as_object_mut().unwrap().remove("to");
+                m["env"]["to_parts"] = worker.clone();
+            });
+            let mut ask = json!({"id":"ask-a","kind":"build","ref":FIRST,"purpose":"ready",
+                "expected":"release","head":H1,"role":"implementor"});
+            if let Some(snapshot) = snapshot {
+                ask["ready_flow"] = snapshot.clone();
+            }
+            let card = json!({"seat":worker,"repo":"demo","issue":12,"asks":[ask],
+                "bindings":[{"number":1,"host":"one","account":"login","model":"model-a"}]});
+            let bus = &rig.bus;
+            bus.hub.doc_create(&key, card.clone()).await.unwrap();
+            let admission = WorkerAdmission::new(&rig, bus, name).await;
+            // The bridge stops before the command runs, and its hub goes at any write of what
+            // follows: the wait and its pass are as before (hgl-ai#7576).
+            let of_note = dispatch::note_key(&msg.env.id);
+            let note = async || bus.hub.doc_get(&of_note).await.unwrap().unwrap().value;
+            for (cut, writes) in [(&key, 0), (&of_note, 0), (&key, 1)] {
+                let (begun, job) = admission.begin(&msg, current).await;
+                assert!(matches!(begun, work::Begun::Started));
+                let id = (job.id.as_str(), job.id.as_str());
+                let out = TurnOut::unstarted(job.undo);
+                rig.memory.cut(cut, writes);
+                let finish = async || work::finish(bus, &admission.doc, id, &out, false).await;
+                assert!(finish().await.is_err(), "{cut} {writes}");
+                // The worker waits again before the note is open.
+                let left = bus.hub.doc_get(&key).await.unwrap().unwrap().value;
+                let open = note().await.get("end").is_none();
+                assert_eq!(open, writes == 1, "{cut} {writes}");
+                assert_eq!(left["asks"] == card["asks"], cut != &key || open);
+                // The last one comes with the turn gone, as where only the answer was lost.
+                for _ in 0..2 {
+                    assert!(finish().await.unwrap(), "{cut} {writes}");
+                    let left = bus.hub.doc_get(&key).await.unwrap().unwrap().value;
+                    assert_eq!(left, card, "{cut} {writes}");
+                    assert!(note().await.get("end").is_none(), "{cut} {writes}");
+                }
+            }
+            // The open note is moved before the last write, which ends the wait: it stays so.
+            let (_, job) = admission.begin(&msg, current).await;
+            let id = (job.id.as_str(), job.id.as_str());
+            let out = TurnOut::unstarted(job.undo);
+            rig.memory.cut(&key, 1);
+            let finish = async || work::finish(bus, &admission.doc, id, &out, false).await;
+            assert!(finish().await.is_err());
+            let live = bus.hub.doc_get(&key).await.unwrap().unwrap();
+            let moved = changed(&live.value, |v| v["asks"] = json!([]));
+            bus.hub
+                .doc_update(&key, moved, live.revision)
+                .await
+                .unwrap();
+            assert!(finish().await.unwrap());
+            let live = bus.hub.doc_get(&key).await.unwrap().unwrap();
+            assert_eq!(live.value, changed(&card, |v| v["asks"] = json!([])));
+            let again = bus.hub.doc_update(&key, card.clone(), live.revision).await;
+            again.unwrap();
+
+            // The next bridge finds it decided, and goes on with it.
+            let (_, job) = admission.begin(&msg, current).await;
+            let mut doc = Record::unknown(name);
+            seat::read(bus, &mut doc).await.unwrap();
+            let decided = give_back::decide(bus, &mut doc, &job.id, &job.undo).await;
+            assert!(decided.unwrap());
+            work::recover(bus, &admission.doc, &json!({}))
+                .await
+                .unwrap();
+            let left = bus.hub.doc_get(&key).await.unwrap().unwrap().value;
+            assert_eq!(left, card);
+            let kinds = rig.memory.stored().into_iter();
+            let mut kinds = kinds.map(|stored| stored.subject);
+            assert!(kinds.all(|kind| kind != "evt.bridge.turn"));
+
+            // A bind takes the turn first: its note is over, and nothing waits for it again.
+            let (_, job) = admission.begin(&msg, current).await;
+            let id = (job.id.as_str(), job.id.as_str());
+            let live = bus.hub.doc_get(&key).await.unwrap().unwrap();
+            let taken = changed(&live.value, |v| {
+                v.as_object_mut().unwrap().remove("turn");
+            });
+            let at = bus.hub.doc_update(&key, taken.clone(), live.revision).await;
+            let out = TurnOut::unstarted(job.undo);
+            let back = work::finish(bus, &admission.doc, id, &out, false).await;
+            assert!(!back.unwrap());
+            assert_eq!(bus.hub.doc_get(&key).await.unwrap().unwrap().value, taken);
+            assert_eq!(note().await["end"]["turn"], id.0);
+            bus.hub.doc_update(&key, card, at.unwrap()).await.unwrap();
+            let live = bus.hub.doc_get(&of_note).await.unwrap().unwrap();
+            let open = changed(&live.value, |v| {
+                v.as_object_mut().unwrap().remove("end");
+            });
+            bus.hub
+                .doc_update(&of_note, open, live.revision)
+                .await
+                .unwrap();
+
+            let (begun, job) = admission.begin(&msg, current).await;
+            assert!(matches!(begun, work::Begun::Started));
+            let saved = bus.hub.doc_get(&key).await.unwrap().unwrap().value;
+            assert_eq!(saved["turn"].get("flow"), expected);
+            assert_eq!(job.turn.get("flow"), expected);
+            assert_eq!(job.request.get("flow"), expected);
+            let matched = &job.request["notes"][0]["matched"];
+            assert_eq!(matched["id"], "ask-a");
+            assert!(matched.get("ready_flow").is_none());
+        }
+    }
+
     /// The tester's retry keeps the request, with the id of the first run in it. A wait
     /// that names the retry ends by it, but only where the first run gave no result.
     #[tokio::test(start_paused = true)]
@@ -2569,6 +3156,428 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_placed_ready_keeps_whole_pairs_through_admission_and_replay() {
+        let rig = Rig::new();
+        let mut made = ready_build();
+        let body = &mut made["asked"]["request"]["body"];
+        body["platform"] = json!("linux");
+        body["arch"] = json!("x86_64");
+        body["ready_alternatives"] = json!([{"platform":"macos","arch":"aarch64"}]);
+        let mut ask = json!({"id":"ask-a","kind":"build","ref":FIRST});
+        plan(&mut ask, "build", body);
+        let mut good = release(LATER);
+        good["host"] = made["host"].clone();
+        let pair = |v: &mut Value| {
+            v["platform"] = json!("macos");
+            v["arch"] = json!("aarch64");
+        };
+        pair(&mut made);
+        pair(&mut good);
+        rig.put(BUILDS, &made).await;
+        rig.put(RUNS, &good).await;
+        assert!(rig.proves(&ask, &of(&good)).await.is_none());
+        made["ready_placement"] = json!("room for both queues");
+        rig.put(BUILDS, &made).await;
+        let matched = prove(&rig.bus, &desk(), &ask, &of(&good))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(matched["platform"], "linux");
+        assert_eq!(
+            matched["ready_alternatives"],
+            json!([{"platform":"macos","arch":"aarch64"}])
+        );
+        assert_eq!(rig.proves(&matched, &of(&good)).await, Some(json!(FIRST)));
+        let mut changed_scope = ask.clone();
+        changed_scope["ready_alternatives"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"platform":"linux","arch":"aarch64"}));
+        assert!(rig.proves(&changed_scope, &of(&good)).await.is_none());
+        let mixed = changed(&good, |r| r["platform"] = json!("linux"));
+        assert!(!scope(&ask, &mixed));
+        let mut pin = ask.clone();
+        pin.as_object_mut().unwrap().remove("ready_alternatives");
+        assert!(!scope(&pin, &good));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_placed_ready_rejects_an_indirect_pack_and_a_fenced_run_source() {
+        for of_records in [BUILDS, RUNS] {
+            let rig = Rig::new();
+            let mut made = ready_build();
+            made["ready_placement"] = "room".into();
+            let mut good = release(LATER);
+            good["host"] = "build-a".into();
+            let ask = json!({"id":"ask-a","kind":"build","ref":FIRST,"purpose":"ready","expected":"release","head":H1});
+            let row = if of_records == BUILDS {
+                &mut made
+            } else {
+                &mut good
+            };
+            let mut source = row.clone();
+            source["id"] = STRAY.into();
+            if of_records == RUNS {
+                source["asked"]["event"]["ask"] = "other".into();
+            } else {
+                source["asked"]["request"]["env"]["id"] = "other".into();
+            }
+            row["reused"] = json!({"from":STRAY,"host":"build-a","how":"pass"});
+            rig.put(BUILDS, &made).await;
+            rig.put(RUNS, &good).await;
+            rig.put(of_records, &source).await;
+            let msg = of(&good);
+            assert!(rig.proves(&ask, &msg).await.is_some(), "{of_records}");
+            if of_records == BUILDS {
+                source["reused"] =
+                    json!({"from":"20261217-030000-dddddd","host":"other","how":"pass"});
+            } else {
+                source["ready_rebuild"] = true.into();
+                source["status"] = "not-run".into();
+                source.as_object_mut().unwrap().remove("tests");
+            }
+            rig.put(of_records, &source).await;
+            assert!(rig.proves(&ask, &msg).await.is_none(), "{of_records}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_placed_ready_fences_other_retries_before_a_replacement_exists() {
+        let rig = Rig::new();
+        let mut made = ready_build();
+        made["ready_placement"] = "room".into();
+        rig.put(BUILDS, &made).await;
+        let ask = json!({"id":"ask-a","kind":"build","ref":FIRST,"purpose":"ready","expected":"release","head":H1});
+        let mut a = release(LATER);
+        a["host"] = "build-a".into();
+        a["status"] = "not-run".into();
+        a["steps"] = json!([]);
+        a.as_object_mut().unwrap().remove("tests");
+        rig.put(RUNS, &a).await;
+        let mut c = release(STRAY);
+        c["host"] = "build-a".into();
+        c["retry_of"] = LATER.into();
+        rig.put(RUNS, &c).await;
+        let msg = of(&c);
+        let matched = prove(&rig.bus, &desk(), &ask, &msg).await.unwrap().unwrap();
+        let mut b = a;
+        b["id"] = "20261217-030000-dddddd".into();
+        b["retry_of"] = LATER.into();
+        b["ready_rebuild"] = true.into();
+        rig.put(RUNS, &b).await;
+        for wait in [ask, matched] {
+            assert!(rig.proves(&wait, &msg).await.is_none());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_placed_ready_checks_the_actual_pair_even_with_the_switch_off() {
+        let rig = Rig::new();
+        let mut made = ready_build();
+        let b = &mut made["asked"]["request"]["body"];
+        b["platform"] = "linux".into();
+        b["arch"] = "x86_64".into();
+        b["ready_alternatives"] = json!([{"platform":"linux","arch":"aarch64"}]);
+        let mut ask = json!({"id":"ask-a","kind":"build","ref":FIRST});
+        plan(&mut ask, "build", b);
+        rig.put(BUILDS, &made).await;
+        let mut good = release(LATER);
+        rig.put(RUNS, &good).await;
+        assert!(rig.proves(&ask, &of(&good)).await.is_some());
+        let mut missing = good.clone();
+        missing.as_object_mut().unwrap().remove("arch");
+        rig.put(RUNS, &missing).await;
+        good["arch"] = "aarch64".into();
+        assert!(rig.proves(&ask, &of(&good)).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_placed_ready_only_follows_a_verified_rebuild_after_tester_loss() {
+        let rig = Rig::new();
+        let mut made = ready_build();
+        made["ready_placement"] = json!("build and test here");
+        let rule = json!({"id":"demo","rev":17,"needs":["tested-alone"]});
+        let ask = json!({"id":"ask-a","kind":"build","ref":FIRST,"purpose":"ready",
+            "expected":"release","head":H1,"ready_flow":rule});
+        let mut old = release(LATER);
+        old["host"] = made["host"].clone();
+        let late = of(&old);
+        old["status"] = json!("not-run");
+        old["ready_rebuild"] = json!(true);
+        old["steps"] = json!([]);
+        old.as_object_mut().unwrap().remove("tests");
+        rig.put(BUILDS, &made).await;
+        rig.put(RUNS, &old).await;
+        assert!(!over_without_result(&rig.bus, &desk(), &ask).await.unwrap());
+        let mut next = made.clone();
+        next["id"] = json!(STRAY);
+        next["host"] = json!("build-b");
+        next["replaces"] = json!(FIRST);
+        made["replaced"] = json!({"by":STRAY,"ready_run":LATER});
+        rig.put(BUILDS, &made).await;
+        let mut result = release("20261217-030000-dddddd");
+        result["host"] = next["host"].clone();
+        result["builder"] = next["host"].clone();
+        result["build"] = json!(STRAY);
+        result["asked"]["event"]["build"] = json!(STRAY);
+        result["asked"]["event"]["id"] = json!("built-again");
+        rig.put(RUNS, &result).await;
+        let msg = of(&result);
+        assert!(rig.proves(&ask, &msg).await.is_none());
+        rig.put(BUILDS, &next).await;
+        let matched = prove(&rig.bus, &desk(), &ask, &msg).await.unwrap().unwrap();
+        assert_eq!(matched["ref"], STRAY);
+        assert_eq!(matched["ready_flow"], rule);
+        assert!(rig.proves(&ask, &late).await.is_none());
+        let advanced = changed(&ask, |a| a["ref"] = json!(STRAY));
+        assert_eq!(rig.proves(&advanced, &msg).await, Some(json!(STRAY)));
+        assert!(rig.proves(&advanced, &late).await.is_none());
+        let wrong = changed(&next, |b| b["replaces"] = json!(LATER));
+        rig.put(BUILDS, &wrong).await;
+        assert!(rig.proves(&ask, &msg).await.is_none());
+        let stopped = changed(&wrong, |b| b["status"] = "stopped".into());
+        rig.put(BUILDS, &stopped).await;
+        assert!(!over_without_result(&rig.bus, &desk(), &ask).await.unwrap());
+        rig.put(BUILDS, &next).await;
+        let no_fence = changed(&made, |b| b["replaced"] = json!({"by":STRAY}));
+        rig.put(BUILDS, &no_fence).await;
+        assert!(rig.proves(&ask, &msg).await.is_none());
+        let foreign = changed(&made, |b| b["notify"] = "other".into());
+        let other = changed(&old, |r| {
+            r["notify"] = "other".into();
+            r["asked"]["event"]["notify"] = "other".into();
+        });
+        rig.put(BUILDS, &foreign).await;
+        rig.put(RUNS, &other).await;
+        assert!(rig.proves(&ask, &msg).await.is_none());
+        rig.put(BUILDS, &made).await;
+        old.as_object_mut().unwrap().remove("ready_rebuild");
+        rig.put(RUNS, &old).await;
+        assert!(rig.proves(&ask, &msg).await.is_none());
+    }
+
+    /// A placed Ready build of `ask`, and its release run, on one host.
+    fn placed(id: &str, run: &str, host: &str) -> (Value, Value) {
+        let made = changed(&ready_build(), |b| {
+            b["id"] = id.into();
+            b["host"] = host.into();
+            b["ready_placement"] = "room".into();
+        });
+        let run = changed(&release(run), |r| {
+            for key in ["host", "builder"] {
+                r[key] = host.into();
+            }
+            r["build"] = id.into();
+            r["asked"]["event"]["build"] = id.into();
+            r["asked"]["event"]["id"] = format!("built-{id}").into();
+        });
+        (made, run)
+    }
+
+    /// The tester was lost: `run` is fenced, and the build `by` takes the place of `made`.
+    fn rebuilt(made: &mut Value, run: &mut Value, next: &mut Value) {
+        run["status"] = "not-run".into();
+        run["ready_rebuild"] = true.into();
+        run["steps"] = json!([]);
+        run.as_object_mut().unwrap().remove("tests");
+        made["replaced"] = json!({"by":next["id"],"ready_run":run["id"]});
+        next["replaces"] = made["id"].clone();
+    }
+
+    fn placed_wait() -> Value {
+        json!({"id":"ask-a","kind":"build","ref":FIRST,"purpose":"ready",
+            "expected":"release","head":H1})
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rebuilt_ready_never_reuses_a_fenced_build_of_its_own_ask() {
+        const THIRD: &str = "20261217-030000-dddddd";
+        const OTHER: &str = "20261217-040000-eeeeee";
+        let rig = Rig::new();
+        let runs = ["20261217-050000-aaaaa1", "20261217-050000-aaaaa2", LATER];
+        // The first host came back, and has the pack of the fenced build.
+        let (mut one, mut lost) = placed(FIRST, runs[0], "build-a");
+        let (mut two, mut again) = placed(STRAY, runs[1], "build-a");
+        let (mut three, last) = placed(THIRD, runs[2], "build-a");
+        rebuilt(&mut one, &mut lost, &mut two);
+        let independent = changed(&one, |b| {
+            b["id"] = OTHER.into();
+            b["asked"]["request"]["env"]["id"] = "other".into();
+            b.as_object_mut().unwrap().remove("replaced");
+        });
+        for row in [&one, &two, &independent] {
+            rig.put(BUILDS, row).await;
+        }
+        for row in [&lost, &again] {
+            rig.put(RUNS, row).await;
+        }
+        let from = |b: &Value, id: &str| {
+            let reused = json!({"from":id,"host":"build-a","how":"pass"});
+            changed(b, |b| b["reused"] = reused)
+        };
+        let wait = placed_wait();
+        let matched = prove(&rig.bus, &desk(), &wait, &of(&again)).await;
+        let matched = matched.unwrap().unwrap();
+        for (source, taken) in [(FIRST, false), (OTHER, true)] {
+            rig.put(BUILDS, &from(&two, source)).await;
+            for wait in [&wait, &matched] {
+                let found = rig.proves(wait, &of(&again)).await;
+                assert_eq!(found.is_some(), taken, "{source}");
+            }
+        }
+        // Nor does a later one of the same ask.
+        rebuilt(&mut two, &mut again, &mut three);
+        rig.put(BUILDS, &two).await;
+        rig.put(RUNS, &again).await;
+        rig.put(RUNS, &last).await;
+        for (source, taken) in [(FIRST, false), (STRAY, false), (OTHER, true)] {
+            rig.put(BUILDS, &from(&three, source)).await;
+            let found = rig.proves(&wait, &of(&last)).await;
+            assert_eq!(found.is_some(), taken, "{source}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_takes_no_result_beside_a_fence_of_its_source() {
+        const OTHER: &str = "20261217-040000-eeeeee";
+        // The source is of a placed build in both. The borrower need not be.
+        for borrower_placed in [true, false] {
+            let rig = Rig::new();
+            let (mut made, mut good) = placed(FIRST, LATER, "build-a");
+            if !borrower_placed {
+                made.as_object_mut().unwrap().remove("ready_placement");
+            }
+            good["reused"] = json!({"from":STRAY,"host":"build-a","how":"pass"});
+            // The source is of another ask, and its retry was fenced.
+            let (mut lent, mut source) = placed(OTHER, STRAY, "build-a");
+            lent["asked"]["request"]["env"]["id"] = "other".into();
+            source["asked"]["event"]["ask"] = "other".into();
+            for row in [&made, &lent] {
+                rig.put(BUILDS, row).await;
+            }
+            for row in [&good, &source] {
+                rig.put(RUNS, row).await;
+            }
+            let wait = placed_wait();
+            let found = prove(&rig.bus, &desk(), &wait, &of(&good)).await;
+            let matched = found.unwrap().unwrap();
+            let mut sibling = changed(&source, |r| {
+                r["id"] = "20261217-030000-dddddd".into();
+                r["status"] = "not-run".into();
+                r["steps"] = json!([]);
+                r.as_object_mut().unwrap().remove("tests");
+            });
+            rig.put(RUNS, &sibling).await;
+            for wait in [&wait, &matched] {
+                let found = rig.proves(wait, &of(&good)).await;
+                assert!(found.is_some(), "placed: {borrower_placed}");
+            }
+            // No replacement of the lent build exists yet.
+            sibling["ready_rebuild"] = true.into();
+            rig.put(RUNS, &sibling).await;
+            for wait in [&wait, &matched] {
+                let found = rig.proves(wait, &of(&good)).await;
+                assert!(found.is_none(), "placed: {borrower_placed}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_with_alternatives_checks_the_pair_of_reused_work_with_the_switch_off() {
+        for of_records in [BUILDS, RUNS] {
+            let rig = Rig::new();
+            let mut made = ready_build();
+            let body = &mut made["asked"]["request"]["body"];
+            body["platform"] = "linux".into();
+            body["arch"] = "x86_64".into();
+            body["ready_alternatives"] = json!([{"platform":"linux","arch":"aarch64"}]);
+            let mut ask = json!({"id":"ask-a","kind":"build","ref":FIRST});
+            plan(&mut ask, "build", body);
+            let mut good = release(LATER);
+            let row = match of_records {
+                BUILDS => &mut made,
+                _ => &mut good,
+            };
+            // Without placement the work of any host can be reused.
+            let mut source = changed(row, |r| {
+                r["id"] = STRAY.into();
+                r["host"] = "build-c".into();
+            });
+            match of_records {
+                BUILDS => source["asked"]["request"]["env"]["id"] = "other".into(),
+                _ => source["asked"]["event"]["ask"] = "other".into(),
+            }
+            row["reused"] = json!({"from":STRAY,"host":"build-c","how":"pass"});
+            rig.put(BUILDS, &made).await;
+            rig.put(RUNS, &good).await;
+            rig.put(of_records, &source).await;
+            let found = rig.proves(&ask, &of(&good)).await;
+            assert!(found.is_some(), "{of_records}");
+            source["arch"] = "aarch64".into();
+            rig.put(of_records, &source).await;
+            let found = rig.proves(&ask, &of(&good)).await;
+            assert!(found.is_none(), "{of_records}");
+        }
+    }
+
+    #[test]
+    fn result_rows_keep_public_reasons_and_omit_private_diagnostics() {
+        let record = json!({"steps":[
+            {"name":"compile","status":"fail",
+                "reason":"artifact left out: report.xml exceeds the limit","log_path":"build.log"},
+            {"name":"check","status":"fail","reason":"token=private-value"},
+            {"name":"slow","status":"skipped","reason":"left out by the landed recipe",
+                "trigger_skip":"trigger-mismatch","left_for":"train"}
+        ]});
+        assert_eq!(
+            result_fields(&record)["steps"],
+            json!([
+                {"name":"compile","status":"fail"},
+                {"name":"check","status":"fail"},
+                {"name":"slow","status":"skipped","reason":"left out by the landed recipe",
+                    "trigger_skip":"trigger-mismatch","left_for":"train"}
+            ])
+        );
+    }
+
+    #[test]
+    fn oversized_result_does_not_prevent_claiming_and_retiring_the_wait() {
+        let limit = kit::hub::nats::MAX_DOC_BYTES;
+        let ask = json!({"id":"ask-a","kind":"build","ref":FIRST});
+        let result = json!({"build":{"steps":[{"name":"compile","status":"pass"}]},
+            "test":{"steps":[{"name":"suite".repeat(limit / 8),"status":"pass"}]}});
+        let found = Match {
+            ask: changed(&ask, |ask| ask["result"] = result.clone()),
+            source: "source".into(),
+        };
+        for (destination, existing, keep) in [
+            ("source", 0, true),
+            ("source", limit / 2, false),
+            ("topic", 0, false),
+        ] {
+            let mut seat = json!({
+                "asks":[ask],"existing":"x".repeat(existing),
+                "turn":{"id":"turn-a","answers":[]}
+            });
+            if destination == found.source {
+                seat["turn"]["answers"] = json!(["ask-a"]);
+            }
+            claim(destination, &mut seat, "note-a", None, &found).unwrap();
+            assert_eq!(seat["turn"]["claim"]["match"]["ref"], FIRST);
+            assert_eq!(seat["turn"]["claim"]["match"].get("result").is_some(), keep);
+            assert!(recovery::seat_write_fits(&seat, Revision(u64::MAX)).unwrap());
+            commit(destination, &mut seat);
+            let matched = &seat["turn"]["matched"]["note-a"];
+            assert_eq!(matched["id"], "ask-a");
+            assert_eq!(matched.get("result").is_some(), keep);
+            assert!(recovery::seat_write_fits(&seat, Revision(u64::MAX)).unwrap());
+            if destination == found.source {
+                assert_eq!(seat["asks"], json!([]));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_release_pass_agrees_with_its_run_and_its_build() {
         let rig = Rig::new();
         let ask = json!({"id":"ask-a","kind":"build","ref":FIRST,"purpose":"ready",
@@ -2577,6 +3586,57 @@ mod tests {
         rig.put(BUILDS, &made).await;
         rig.put(RUNS, &good).await;
         assert_eq!(rig.proves(&ask, &of(&good)).await, Some(json!(FIRST)));
+        let matched = prove(&rig.bus, &desk(), &ask, &of(&good))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            matched["result"]["build"],
+            json!({"id":FIRST,"head":H1,"host":"build-a","platform":"linux","arch":"x86_64",
+                "status":"pass","steps":[{"name":"compile","status":"pass"}]})
+        );
+        assert_eq!(
+            matched["result"]["test"],
+            json!({"id":LATER,"head":H1,"host":"tester-a","platform":"linux","arch":"x86_64",
+                "status":"pass","steps":[{"name":"unit","status":"pass"}]})
+        );
+        // The times, the tree and the base are there where the record states them.
+        let (tree, base) = ("a".repeat(40), "b".repeat(40));
+        let timed = |record: &Value, ms: u64| {
+            changed(record, |r| {
+                r["base_sha"] = json!(base);
+                r["wall_ms"] = json!(ms);
+                r["steps"][0]["wall_ms"] = json!(ms - 1);
+            })
+        };
+        let timed_build = changed(&timed(&made, 61_000), |b| b["tree"] = json!(tree));
+        let timed_run = timed(&good, 8_000);
+        rig.put(BUILDS, &timed_build).await;
+        rig.put(RUNS, &timed_run).await;
+        let matched = prove(&rig.bus, &desk(), &ask, &of(&timed_run))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            matched["result"],
+            json!({
+                "build":{"id":FIRST,"head":H1,"tree":tree,"base_sha":base,"host":"build-a",
+                    "platform":"linux","arch":"x86_64","status":"pass","wall_ms":61_000,
+                    "steps":[{"name":"compile","status":"pass","wall_ms":60_999}]},
+                "test":{"id":LATER,"head":H1,"base_sha":base,"host":"tester-a",
+                    "platform":"linux","arch":"x86_64","status":"pass","wall_ms":8_000,
+                    "steps":[{"name":"unit","status":"pass","wall_ms":7_999}]}
+            })
+        );
+        rig.put(BUILDS, &made).await;
+        rig.put(RUNS, &good).await;
+        for steps in [
+            json!([]),
+            json!([{"name":"other","status":"pass","exit":0}]),
+        ] {
+            let said = changed(&good, |r| r["steps"] = steps);
+            assert_eq!(rig.proves(&ask, &of(&said)).await, None);
+        }
         for (key, other) in [
             ("builder", json!("build-b")),
             ("notify", json!("other")),
@@ -2745,7 +3805,12 @@ mod tests {
             found.unwrap().flatten()
         };
         assert!(first().await.is_none(), "nothing is read yet");
-        rig.bus.bound.kin.moved().await;
+        let kin = &rig.bus.bound.kin;
+        let requests = *kin.looks.borrow();
+        assert!(first().await.is_none());
+        assert_eq!(*kin.looks.borrow(), requests);
+        assert_eq!(kin.change(BUILDS, |index| index.asks), 1);
+        kin.moved().await;
         let found = first().await.unwrap();
         // The watch has not given it yet.
         rig.put(BUILDS, &build(STRAY, "iterate")).await;

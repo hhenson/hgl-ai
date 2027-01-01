@@ -1,0 +1,8 @@
+{
+  "lander": {
+    "batch": {
+      "hgl-compiler": 5,
+      "hgl-ai": 0
+    }
+  }
+}

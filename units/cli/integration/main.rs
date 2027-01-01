@@ -1,4 +1,4 @@
-//! The built front with an isolated install root. No hub or other unit is linked.
+//! The built front with an isolated install root and a live JetStream health case.
 
 mod closed_stdout;
 mod non_utf8_args;
@@ -54,6 +54,28 @@ fn script(path: &Path, body: &str) {
 
 fn copy(from: &Path, path: &Path) {
     program(path, r#"cp "$1" "$2""#, from);
+}
+
+#[test]
+fn managed_worker_dispatch_preserves_the_seat_wrapper() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("seat");
+    let root = home.join(".local/bin/v3");
+    fs::create_dir_all(home.join("queue-bridge")).unwrap();
+    let owner = install(&root, "builder", &["build"]);
+    script(
+        &owner,
+        r#"echo 'Only status and log are available on this seat' >&2; exit 2"#,
+    );
+    let pair = dir.path().join("units/builder/bin");
+    fs::create_dir_all(&pair).unwrap();
+    script(&pair.join("builder"), "exit 0");
+    let output = cli(&root).args(["build", "run"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        output.stderr,
+        b"Only status and log are available on this seat\n"
+    );
 }
 
 #[test]
@@ -123,6 +145,25 @@ fn the_binary_discovers_a_new_unit_beside_its_bin_directory() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(3));
+}
+
+/// As deploy asks a version that it has just put in its place.
+#[test]
+fn the_binary_answers_health_where_deploy_starts_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("cli/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let path = bin.join("cli");
+    copy(&binary(), &path);
+    let output = Command::new(path)
+        .env_clear()
+        .args(["--json", "health"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let health: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(health["unit"], "cli");
+    assert_eq!(health["checks"][0]["level"], "ok");
 }
 
 #[test]
@@ -204,4 +245,70 @@ fn unreachable_hub_is_status_10() {
         assert_eq!(o.status.code(), Some(10), "{err}");
         assert!(err.contains("hub unreachable"), "{err}");
     }
+}
+
+#[tokio::test]
+async fn operator_health_counts_retained_jetstream_events() {
+    use std::sync::Arc;
+
+    use hgl_ai_kit::testing::layout::{LaidOut, Layout};
+    use hgl_ai_kit::{Draft, Hub, UtcClock};
+
+    let layout = Layout::built().unwrap();
+    let live = LaidOut::start(&layout, &["builder.test", "operator"]).await;
+    let writer = live
+        .connect("builder.test", Arc::new(UtcClock))
+        .await
+        .unwrap();
+    for kind in [
+        "evt.builder.progress",
+        "evt.builder.built",
+        "evt.builder.progress",
+    ] {
+        writer.publish(Draft::new(kind, json!({}))).await.unwrap();
+    }
+    let root = tempfile::tempdir().unwrap();
+    let credential = root.path().join("operator.cred");
+    fs::write(&credential, live.credential("operator").render()).unwrap();
+    let settings = root.path().join("operator.toml");
+    fs::write(
+        &settings,
+        toml::to_string(&json!({
+            "hub": {"url": live.url(), "credential": credential}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let output = cli(root.path())
+        .env("HGL_AI_HOST_FILE", &settings)
+        .env_remove("HGL_AI_NOTE_ENDPOINT")
+        .env_remove("HGL_AI_RELAY")
+        .args(["health", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["checks"][1]["level"], "ok", "{report}");
+    let minutes = report["events_per_minute"].as_array().unwrap();
+    assert_eq!(minutes.len(), 10);
+    for (kind, expected) in [("evt.builder.progress", 2), ("evt.builder.built", 1)] {
+        let count: u64 = minutes
+            .iter()
+            .filter_map(|minute| minute["counts"][kind].as_u64())
+            .sum();
+        assert_eq!(count, expected);
+    }
+
+    let output = cli(root.path())
+        .env("HGL_AI_HOST_FILE", settings)
+        .env_remove("HGL_AI_NOTE_ENDPOINT")
+        .env("HGL_AI_RELAY", "127.0.0.1:9")
+        .args(["health", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["checks"].as_array().unwrap().len(), 1);
+    assert!(report.get("events_per_minute").is_none());
 }

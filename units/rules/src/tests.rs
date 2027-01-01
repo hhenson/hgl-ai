@@ -2,6 +2,7 @@
 mod deputy;
 #[path = "../tests/support/fault.rs"]
 mod fault;
+mod flow;
 mod health;
 #[path = "../tests/support/inputs.rs"]
 mod inputs;
@@ -17,6 +18,7 @@ mod repos;
 mod review;
 mod show_diff;
 mod tap;
+mod waiver;
 mod ways;
 
 use super::*;
@@ -81,6 +83,70 @@ fn fleet() -> Value {
         "../../../contracts/rules/doc.rules.v2.examples/ok/fleet.json"
     ))
     .unwrap()
+}
+
+#[tokio::test]
+async fn roles_figures_are_edited_per_host() {
+    let (_, ctx) = fixture();
+    ctx.hub.doc_create(RULES, json!({})).await.unwrap();
+    let jobs = "roles.cargo_build_jobs.linux192";
+    for (id, key, count) in [
+        ("jobs", jobs, 2),
+        ("threads", "roles.rust_test_threads.linux192", 7),
+        ("other-jobs", "roles.cargo_build_jobs.mac192", 1),
+    ] {
+        ok(&ctx, &set(id, key, json!(count))).await;
+    }
+    let mut expected = json!({"roles":{
+        "cargo_build_jobs":{"linux192":2,"mac192":1},
+        "rust_test_threads":{"linux192":7},
+    }});
+    assert_eq!(current(&ctx).await, expected);
+
+    ok(&ctx, &set("max-jobs", jobs, json!(256))).await;
+    expected["roles"]["cargo_build_jobs"]["linux192"] = json!(256);
+    assert_eq!(current(&ctx).await, expected);
+
+    ok(&ctx, &set("clear-jobs", jobs, Value::Null)).await;
+    expected["roles"]["cargo_build_jobs"] = json!({"mac192":1});
+    assert_eq!(current(&ctx).await, expected);
+
+    for figure in ["cargo_build_jobs", "rust_test_threads"] {
+        for (i, (host, value)) in [
+            ("linux192", json!(0)),
+            ("linux192", json!(257)),
+            ("linux192", json!(1.5)),
+            ("bad_host", json!(2)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = format!("roles.{figure}.{host}");
+            refuse(
+                &ctx,
+                &set(&format!("{figure}-{i}-entry"), &key, value.clone()),
+            )
+            .await;
+            let whole = json!({(figure):{(host):value}});
+            refuse(&ctx, &set(&format!("{figure}-{i}-section"), "roles", whole)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stored_bad_roles_host_can_be_removed_and_blocks_no_other_edit() {
+    let (_, ctx) = fixture();
+    let stored = json!({"roles":{"cargo_build_jobs":{"bad_host":2,"host-a":3}}});
+    ctx.hub.doc_create(RULES, stored.clone()).await.unwrap();
+
+    let kept = ok(&ctx, &set("other", "tasks_in_hand", json!(2))).await;
+    assert_eq!(current(&ctx).await["roles"], stored["roles"]);
+    let key = "roles.cargo_build_jobs.bad_host";
+    refuse(&ctx, &set("change", key, json!(4))).await;
+    ok(&ctx, &set("clear", key, Value::Null)).await;
+    let expected = json!({"cargo_build_jobs":{"host-a":3}});
+    assert_eq!(current(&ctx).await["roles"], expected);
+    refuse(&ctx, &revert("restore", &kept["revision"])).await;
 }
 
 #[tokio::test]
@@ -450,6 +516,41 @@ async fn the_step_peaks_kept_are_set_by_host_up_to_their_bound() {
     assert_eq!(
         current(&ctx).await["builder"],
         json!({"step_peaks_kept":{"build-1":1000}})
+    );
+}
+
+#[tokio::test]
+async fn test_slots_edit_one_repository_on_one_host() {
+    let (_, ctx) = fixture();
+    let key = "builder.test_slots.build-1.demo.lib";
+    ok(&ctx, &set("one", key, json!(2))).await;
+    ok(
+        &ctx,
+        &set("two", "builder.test_slots.build-1.demo", json!(0)),
+    )
+    .await;
+    refuse(&ctx, &controller(set("denied", key, json!(3)))).await;
+    refuse(&ctx, &set("negative", key, json!(-1))).await;
+    refuse(
+        &ctx,
+        &set("host", "builder.test_slots.bad_host.demo", json!(1)),
+    )
+    .await;
+    refuse(
+        &ctx,
+        &set("missing", "builder.test_slots.build-1", json!(1)),
+    )
+    .await;
+    let invalid = json!({"test_slots":{"build-1":{"bad/repo":1}}});
+    refuse(&ctx, &set("section", "builder", invalid)).await;
+    assert_eq!(
+        current(&ctx).await["builder"]["test_slots"],
+        json!({"build-1":{"demo.lib":2,"demo":0}})
+    );
+    ok(&ctx, &set("clear", key, Value::Null)).await;
+    assert_eq!(
+        current(&ctx).await["builder"]["test_slots"],
+        json!({"build-1":{"demo":0}})
     );
 }
 
@@ -1597,6 +1698,144 @@ async fn mix_checks_model_and_account_on_every_change() {
         refuse(&ctx, &set(&format!("delete-{key}"), key, Value::Null)).await;
     }
 }
+/// A guard of the login `profile` for `model`, with one limit of `scope`.
+fn usage_guard(profile: &str, model: &str, scope: &str) -> Value {
+    json!({"runtime":"claude","profile":profile,"model":model,"account":"0123456789ab",
+        "max_age_s":120,"limits":[{"scope":scope,"window":"week","stop_at_pct":50}]})
+}
+fn usage(guards: &[&Value]) -> Value {
+    let mut policy = json!({"guards":{},"reservations":[]});
+    for (i, guard) in guards.iter().enumerate() {
+        policy["guards"][format!("g{i}")] = (*guard).clone();
+    }
+    policy
+}
+fn offers(models: &[&str]) -> Value {
+    let offer = |model: &&str| json!({"model":model,"accounts":["a"]});
+    let models: Vec<_> = models.iter().map(offer).collect();
+    json!([{"role":"impl","class":"complex","models":models}])
+}
+const N_UNGUARDED: &str = "the mix offers account a with model n: no usage guard";
+async fn with_two_models() -> Ctx {
+    let ctx = with_model().await;
+    ok(&ctx, &set("n", "models.n", json!({"family":"gpt"}))).await;
+    ctx
+}
+#[tokio::test]
+async fn a_mix_that_adds_an_unguarded_model_is_stored_with_a_warning() {
+    let ctx = with_two_models().await;
+    let narrow = usage(&[&usage_guard("a", "m", "fable")]);
+    let done = ok(&ctx, &set("guard", "usage_dispatch", narrow)).await;
+    assert_eq!(done.get("warnings"), None);
+    let done = ok(&ctx, &set("covered", "mix", offers(&["m"]))).await;
+    assert_eq!(done.get("warnings"), None);
+
+    let add = set("add", "mix", offers(&["m", "n"]));
+    let done = ok(&ctx, &add).await;
+    assert_eq!(done["state"], "changed");
+    assert_eq!(done["warnings"], json!([N_UNGUARDED]));
+    assert_eq!(current(&ctx).await["mix"], offers(&["m", "n"]));
+    // The same request again has the same answer. An edit of another key warns of nothing.
+    let again = Rules.request(&ctx, &add).await;
+    assert!(again.repeated);
+    assert_eq!(again.value, Some(done));
+    // A new request for what is stored already changes nothing and still warns.
+    let same = set("same", "mix", offers(&["m", "n"]));
+    let done = ok(&ctx, &same).await;
+    assert_eq!(done["state"], "unchanged");
+    assert_eq!(done["warnings"], json!([N_UNGUARDED]));
+    assert_eq!(Rules.request(&ctx, &same).await.value, Some(done));
+    let done = ok(&ctx, &set("other", "tasks_in_hand", json!(3))).await;
+    assert_eq!(done.get("warnings"), None);
+}
+#[tokio::test]
+async fn a_usage_policy_that_uncovers_a_model_is_stored_with_a_warning() {
+    let ctx = with_two_models().await;
+    let m = usage_guard("a", "m", "fable");
+    let both = usage(&[&m, &usage_guard("a", "n", "opus")]);
+    ok(&ctx, &set("both", "usage_dispatch", both)).await;
+    let done = ok(&ctx, &set("mix", "mix", offers(&["m", "n"]))).await;
+    assert_eq!(done.get("warnings"), None);
+
+    let left = usage(&[&m]);
+    let done = ok(&ctx, &set("drop", "usage_dispatch", left.clone())).await;
+    assert_eq!(done["state"], "changed");
+    assert_eq!(done["warnings"], json!([N_UNGUARDED]));
+    assert_eq!(current(&ctx).await["usage_dispatch"], left);
+    // So does an edit of one guard or of the account that changes nothing.
+    let account = current(&ctx).await["accounts"]["a"].clone();
+    for (key, value) in [
+        ("usage_dispatch", left),
+        ("usage_dispatch.guards.g0", m.clone()),
+        ("accounts.a", account),
+    ] {
+        let done = ok(&ctx, &set(&format!("same-{key}"), key, value)).await;
+        assert_eq!(done["state"], "unchanged", "{key}");
+        assert_eq!(done["warnings"], json!([N_UNGUARDED]), "{key}");
+    }
+
+    // A guard of another account does not cover this one, whatever its scope.
+    let peer = usage(&[&m, &usage_guard("b", "n", "all")]);
+    let done = ok(&ctx, &set("peer", "usage_dispatch", peer)).await;
+    assert_eq!(done["warnings"], json!([N_UNGUARDED]));
+    // A limit of all models does, though its guard names the other model.
+    let all = usage(&[&usage_guard("a", "m", "all")]);
+    let done = ok(&ctx, &set("all", "usage_dispatch", all)).await;
+    assert_eq!(done.get("warnings"), None);
+}
+/// Without its warnings the plan just fits the journal, so they may take no room there.
+#[tokio::test]
+async fn many_warnings_are_cut_and_refuse_no_edit_for_its_size() {
+    let (_, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let names: Vec<_> = (0..100).map(|i| format!("m{i:03}")).collect();
+    let models: Vec<_> = names.iter().map(String::as_str).collect();
+    let mut doc = json!({
+        "accounts":{"a":{"host":"host-a","runtime":"claude","user":"hgl-v3"}},
+        "models":{},
+        "mix":offers(&models),
+        "usage_dispatch":usage(&[&usage_guard("a", "m000", "all")]),
+        "pins":{"other":fleet()["pins"]["bridge"]},
+    });
+    for name in &names {
+        doc["models"][name] = json!({"family":"gpt"});
+    }
+    let used = serde_json::to_vec(&doc).unwrap().len();
+    let room = hub::nats::MAX_MESSAGE_BYTES - used - 1024;
+    doc["pins"]["other"]["reason"] = json!("x".repeat(room));
+    h.doc_create(RULES, doc).await.unwrap();
+
+    let drop = set("drop", "usage_dispatch", Value::Null);
+    let done = ok(&ctx, &drop).await;
+    assert_eq!(done["state"], "changed");
+    let lines = done["warnings"].as_array().unwrap();
+    assert_eq!(lines.len(), 21);
+    assert_eq!(
+        lines[0],
+        "the mix offers account a with model m000: no usage guard"
+    );
+    assert_eq!(lines[20], "80 more offers of the mix have no usage guard");
+    assert_eq!(Rules.request(&ctx, &drop).await.value, Some(done));
+}
+#[tokio::test]
+async fn the_set_command_shows_the_operator_the_warning() {
+    let (bus, ctx) = fixture();
+    bus.only("req.rules.set", &["operator"]);
+    let service = start(Arc::new(bus.connect("rules"))).await.unwrap();
+    let account = login("a", 1, true);
+    assert_eq!(Rules.handle(&ctx, &account).await, Handled::Done);
+    let row = json!({"host":"host-a","runtime":"claude","user":account.body["user"]});
+    ok(&ctx, &set("account", "accounts.a", row)).await;
+    ok(&ctx, &set("n", "models.n", json!({"family":"gpt"}))).await;
+    let mix = offers(&["n"]).to_string();
+    let args = ["rules", "set", "mix", &mix, "--reason", "more"].map(String::from);
+    let done = command::run(&bus.connect("operator"), &args, None)
+        .await
+        .unwrap();
+    assert_eq!(done.value["warnings"], json!([N_UNGUARDED]));
+    assert!(done.text.contains(N_UNGUARDED), "{}", done.text);
+    service.stop().await.unwrap();
+}
 #[tokio::test]
 async fn seat_cost_and_qualities_round_trip_and_validate() {
     let ctx = with_model().await;
@@ -2162,4 +2401,196 @@ fn every_mix_example_is_accepted_but_the_one_without_models() {
     assert_eq!(refused(&old), "missing model or mismatched family");
     old.as_object_mut().unwrap().remove("seat").unwrap();
     assert_eq!(refused(&old), "unknown mix model");
+}
+
+#[tokio::test]
+async fn stuck_account_report_names_the_failed_read() {
+    let (_, mut ctx) = fixture();
+    let cut = fault::FailOnce::new(ctx.hub);
+    ctx.hub = cut.clone();
+    cut.arm("get:doc.rules.login.", 0, false);
+    let report = login("a", 1, true);
+    let Handled::Stuck(why) = Rules.handle(&ctx, &report).await else {
+        panic!("failed read must hold the report");
+    };
+    assert!(cut.fired());
+    assert!(why.contains("failed at get:doc.rules.login."), "{why}");
+    assert_eq!(Rules.handle(&ctx, &report).await, Handled::Done);
+}
+
+#[test]
+fn stuck_detail_keeps_context_and_masks_the_cause() {
+    let err = anyhow::anyhow!("read failed\ntoken=fixture end").context("loading journal");
+    assert_eq!(
+        stuck(&err),
+        Handled::Stuck(
+            r"rules change incomplete: loading journal: read failed\n[redacted] end".into()
+        )
+    );
+}
+
+#[tokio::test]
+async fn live_rules_limits_apply_on_set_and_clear() {
+    let ctx = with_two_models().await;
+    let mix = offers(&["m", "n"]);
+    let old = ok(&ctx, &set("first-mix", "mix", mix.clone())).await;
+    assert_eq!(old["warnings"].as_array().unwrap().len(), 2);
+
+    let tuned = ok(
+        &ctx,
+        &set("operating", "rules", json!({
+            "attempts": 1, "max_warnings": 1, "max_ways": 1, "max_preview_bytes": 4, "max_log_keys": 1
+        })),
+    ).await;
+    assert_eq!(operating::attempts(ctx.hub.as_ref()).await.unwrap(), 1);
+    let live = ok(&ctx, &set("live-mix", "mix", mix.clone())).await;
+    assert_eq!(
+        live["warnings"][1],
+        "1 more offers of the mix have no usage guard"
+    );
+
+    let way = json!({"text":"Keep it short.","roles":["all"]});
+    ok(&ctx, &set("first-way", "ways.first", way.clone())).await;
+    refuse(&ctx, &set("too-many-ways", "ways.second", way.clone())).await;
+    refuse(&ctx, &set("zero-attempts", "rules.attempts", json!(0))).await;
+    refuse(
+        &ctx,
+        &set("over-ceiling", "rules.max_preview_bytes", json!(201)),
+    )
+    .await;
+    refuse(
+        &ctx,
+        &controller(set("controller", "rules.max_warnings", json!(2))),
+    )
+    .await;
+
+    let args = [
+        "rules",
+        "diff",
+        &old["revision"].to_string(),
+        &tuned["revision"].to_string(),
+    ]
+    .map(str::to_owned);
+    let small = command::run(ctx.hub.as_ref(), &args, None).await.unwrap();
+    assert!(small.text.contains("+ rules: {…"), "{}", small.text);
+
+    ok(&ctx, &set("clear-operating", "rules", Value::Null)).await;
+    assert_eq!(operating::attempts(ctx.hub.as_ref()).await.unwrap(), 8);
+    let restored = ok(&ctx, &set("restored-mix", "mix", mix)).await;
+    assert_eq!(restored["warnings"].as_array().unwrap().len(), 2);
+    assert_ne!(restored["warnings"][1], live["warnings"][1]);
+    ok(&ctx, &set("second-way", "ways.second", way)).await;
+    let full = command::run(ctx.hub.as_ref(), &args, None).await.unwrap();
+    assert!(
+        full.text.contains("\"max_preview_bytes\":4"),
+        "{}",
+        full.text
+    );
+    assert_eq!(small.value, full.value);
+}
+
+#[tokio::test]
+async fn operating_edits_refuse_document_conflicts() {
+    let (_, ctx) = fixture();
+    ok(&ctx, &set("lease", "scheduler.lease_ttl", json!(30))).await;
+    for (id, key, value) in [
+        ("refresh", "scheduler.lease_refresh_every", json!(30)),
+        ("host", "kit.alive_every.bad_host", json!(1)),
+        (
+            "repo",
+            "coordinator.follow",
+            json!({".demo":{"enabled":false}}),
+        ),
+        (
+            "notifier",
+            "notifier",
+            json!({"retry_min_seconds":2,"retry_max_seconds":1}),
+        ),
+        (
+            "thresholds",
+            "install.client.host-a",
+            json!({"store_warn_percent":90,"store_fail_percent":80}),
+        ),
+    ] {
+        refuse(&ctx, &set(id, key, value)).await;
+    }
+    ok(
+        &ctx,
+        &set("valid-refresh", "scheduler.lease_refresh_every", json!(29)),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn schedules_follow_the_live_minimum_period() {
+    let (_, ctx) = fixture();
+    let mut row = fleet()["schedules"]["watch"].clone();
+    row["spec"]["schedule"] = json!({"every":{"period":10,"offset":0}});
+    ok(
+        &ctx,
+        &set("original-schedule", "schedules.watch", row.clone()),
+    )
+    .await;
+    refuse(
+        &ctx,
+        &set("conflicting-floor", "scheduler.min_period", json!(11)),
+    )
+    .await;
+    ok(
+        &ctx,
+        &set("remove-schedule", "schedules.watch", Value::Null),
+    )
+    .await;
+    ok(&ctx, &set("raise-floor", "scheduler.min_period", json!(11))).await;
+    refuse(&ctx, &set("short-period", "schedules.watch", row.clone())).await;
+    ok(
+        &ctx,
+        &set("clear-floor", "scheduler.min_period", Value::Null),
+    )
+    .await;
+    ok(&ctx, &set("restored-period", "schedules.watch", row)).await;
+}
+
+#[tokio::test]
+async fn new_operating_edits_reject_typos_and_impossible_partial_limits() {
+    let (_, ctx) = fixture();
+    ok(&ctx, &set("warnings", "rules.max_warnings", json!(1))).await;
+    ok(
+        &ctx,
+        &set("cadence", "bridge.usage_every_s.host-a", json!(600)),
+    )
+    .await;
+    for (id, key, value) in [
+        ("typo", "rules", json!({"max_warning": 2})),
+        ("nested-typo", "deploy.limits", json!({"health_second": 5})),
+        ("admission", "deploy.limits", json!({"pressure": 1})),
+        (
+            "recovery",
+            "deploy.limits",
+            json!({"helper_seconds":600,"missing_round_seconds":300}),
+        ),
+        (
+            "inherited-recovery",
+            "deploy.limits.helper_seconds",
+            json!(86400),
+        ),
+        (
+            "inherited-renewal",
+            "seat_claude.usage_timeout.host-b",
+            json!(14400),
+        ),
+        ("renewal", "seat_claude.renew_before.host-a", json!(600)),
+    ] {
+        refuse(&ctx, &set(id, key, value)).await;
+    }
+    assert_eq!(current(&ctx).await["rules"]["max_warnings"], 1);
+    ok(
+        &ctx,
+        &set(
+            "renewal-fits",
+            "seat_claude.renew_before.host-a",
+            json!(1000),
+        ),
+    )
+    .await;
 }

@@ -1,7 +1,9 @@
 //! v2's real-process tests of the process start (`crates/seats/src/proc.rs`, the
 //! `integration-tests` feature), on the shared half. Each waits on the run's end.
-#![cfg(feature = "integration")]
+#![cfg(all(unix, feature = "integration"))]
 
+#[cfg(target_os = "macos")]
+use hgl_ai_kit::adaptor::proc::testing::alive_when_lookup_is_denied as unseen;
 use hgl_ai_kit::adaptor::proc::testing::{limits, marker, pids, sh};
 use hgl_ai_kit::adaptor::proc::{
     CmdSpec, Ended, Masker, NOTE_TOKEN_ENV, alive, launch_masker, run,
@@ -100,28 +102,120 @@ async fn helpers_left_after_a_clean_exit_are_reaped() {
     );
     let r = run_plain(&sh(&script, d.path())).await;
     assert!(r.ended.success() && r.reaped, "{r:?}");
-    assert!(!alive(pids(&f)[0]));
+    let pid = pids(&f)[0];
+    assert!(!alive(pid), "{}", seen(pid));
+}
+
+/// What the system says of `pid`, for the message of a failed check.
+fn seen(pid: i32) -> String {
+    #[cfg(target_os = "macos")]
+    let lookup = hgl_ai_kit::adaptor::proc::testing::lookup(pid);
+    #[cfg(not(target_os = "macos"))]
+    let lookup = "not made";
+    // SAFETY: getpgid(2) only returns a number.
+    let group = match unsafe { libc::getpgid(pid) } {
+        -1 => Err(std::io::Error::last_os_error()),
+        group => Ok(group),
+    };
+    format!("{pid}: lookup {lookup}, group {group:?}")
+}
+
+/// A child that runs until its stdin closes.
+fn running_cat() -> std::process::Child {
+    std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// End a [`running_cat`] and wait until it has ended. It is left to be collected by the
+/// caller.
+fn end_uncollected(child: &mut std::process::Child) {
+    drop(child.stdin.take());
+    loop {
+        // SAFETY: a zeroed siginfo_t is valid and waitid only writes it.
+        let ended = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let flags = libc::WEXITED | libc::WNOWAIT;
+            libc::waitid(libc::P_PID, child.id(), &mut info, flags)
+        };
+        if ended == 0 {
+            return;
+        }
+        // Only a signal that interrupted the wait makes it again.
+        let e = std::io::Error::last_os_error();
+        assert_eq!(e.kind(), std::io::ErrorKind::Interrupted, "{e}");
+    }
+}
+
+const PARENT: &str = "KIT_PROC_PARENT";
+
+/// Not a test: with [`PARENT`] set, the parent of a `cat`, which it ends on the first line
+/// of its stdin and collects on the second. It tells each step on stderr, where the test
+/// harness writes nothing.
+#[test]
+fn parent_that_collects_late() {
+    if std::env::var_os(PARENT).is_none() {
+        return;
+    }
+    let mut told = std::io::stdin().lines();
+    let mut child = running_cat();
+    tell_test(&child.id().to_string());
+    told.next();
+    end_uncollected(&mut child);
+    tell_test("ended");
+    told.next();
+    child.wait().unwrap();
+}
+
+/// A line on stderr, past the capture of the test harness.
+fn tell_test(line: &str) {
+    use std::io::Write as _;
+    let mut stderr = std::io::stderr();
+    writeln!(stderr, "{line}").unwrap();
+}
+
+/// hgl-ai#6130: a helper that a run ended is no child of this process, and it answers signal
+/// 0 until init collects it. It is not alive, also where the lookup is refused; while it
+/// runs it is.
+#[test]
+fn one_that_another_process_has_not_collected_is_not_alive() {
+    use std::io::{BufRead as _, Write as _};
+    let mut parent = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["parent_that_collects_late", "--exact"])
+        .env(PARENT, "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut tell = parent.stdin.take().unwrap();
+    let mut says = std::io::BufReader::new(parent.stderr.take().unwrap()).lines();
+    let pid: i32 = says.next().unwrap().unwrap().parse().unwrap();
+    assert!(alive(pid), "{}", seen(pid));
+    #[cfg(target_os = "macos")]
+    assert!(unseen(pid), "{}", seen(pid));
+
+    writeln!(tell).unwrap();
+    assert_eq!(says.next().unwrap().unwrap(), "ended");
+    // SAFETY: signal 0 checks existence only.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+    assert!(!alive(pid), "{}", seen(pid));
+    #[cfg(target_os = "macos")]
+    assert!(!unseen(pid), "{}", seen(pid));
+
+    writeln!(tell).unwrap();
+    assert!(parent.wait().unwrap().success());
 }
 
 /// A helper that a run ended is a zombie until init collects it, and it answers signal 0
 /// until then (hgl-ai#3479).
 #[test]
 fn one_that_ended_and_is_not_collected_is_not_alive() {
-    let mut child = std::process::Command::new("cat")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = running_cat();
     let pid = i32::try_from(child.id()).unwrap();
     assert!(alive(pid));
-    drop(child.stdin.take());
-    // SAFETY: a zeroed siginfo_t is valid and waitid only writes it; WNOWAIT leaves the
-    // child to be collected below.
-    let ended = unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        let flags = libc::WEXITED | libc::WNOWAIT;
-        libc::waitid(libc::P_PID, child.id(), &mut info, flags)
-    };
-    assert_eq!(ended, 0);
+    end_uncollected(&mut child);
     // SAFETY: signal 0 checks existence only.
     assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
     assert!(!alive(pid));
@@ -130,43 +224,29 @@ fn one_that_ended_and_is_not_collected_is_not_alive() {
 
 /// hgl-ai#3618: where libproc refuses the lookup (the single-user Seatbelt profile), the
 /// answer to signal 0 alone is not an end: a running child is alive, an ended one that is
-/// not collected is not, and what is no child of this process is taken to run. The lookup
-/// itself tells a running one, a zombie and a vanished PID apart where it is allowed. Where it is
-/// refused, the test accepts `denied` from it and goes by the other two alone.
+/// not collected is not, and what is no child of this process runs while it has a group.
+/// The lookup itself tells a running one, a zombie and a vanished PID apart where it is
+/// allowed. Where it is refused, the test accepts `denied` from it and goes by the other
+/// calls alone.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_denied_lookup_is_not_an_ended_process() {
-    use hgl_ai_kit::adaptor::proc::testing::{alive_when_lookup_is_denied as unseen, lookup};
-    let mut child = std::process::Command::new("cat")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    use hgl_ai_kit::adaptor::proc::testing::lookup;
+    let mut child = running_cat();
     let pid = i32::try_from(child.id()).unwrap();
     // Under the single-user Seatbelt profile the lookup says `denied` of every process: what
-    // it says is then no part of the test, which goes by signal 0 and `waitid` alone.
+    // it says is then no part of the test, which goes by the other calls alone.
     let says = |what: &str| {
         let seen = lookup(pid);
         assert!(seen == what || seen == "denied", "{seen} for {what}");
     };
     says("running");
     assert!(unseen(pid));
-    // Not a child of this process, so nothing tells it ended: still there.
+    // Not a child of this process, and it has a group: still there.
     assert!(unseen(
         i32::try_from(std::os::unix::process::parent_id()).unwrap()
     ));
-    drop(child.stdin.take());
-    // SAFETY: a zeroed siginfo_t is valid and waitid only writes it; WNOWAIT leaves the
-    // child to be collected below.
-    let ended = unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        libc::waitid(
-            libc::P_PID,
-            child.id(),
-            &mut info,
-            libc::WEXITED | libc::WNOWAIT,
-        )
-    };
-    assert_eq!(ended, 0);
+    end_uncollected(&mut child);
     says("zombie");
     assert!(!unseen(pid) && !alive(pid));
     child.wait().unwrap();
@@ -222,13 +302,21 @@ mod unreadable {
         let Some(ready) = std::env::var_os(READY) else {
             return;
         };
-        // SAFETY: each call changes only this process.
-        unsafe {
-            assert_eq!(libc::prctl(libc::PR_SET_DUMPABLE, 0), 0);
-            std::fs::write(ready, std::process::id().to_string()).unwrap();
-            loop {
-                libc::pause();
-            }
+        // SAFETY: changes only this process.
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) }, 0);
+        std::fs::write(ready, std::process::id().to_string()).unwrap();
+        if std::env::var_os("KIT_PROC_CHECK_PIPE").is_some() {
+            use std::io::Write as _;
+            // The test releases us only once run has returned, while we still hold stderr.
+            std::fs::read("probe").unwrap();
+            let closed = std::io::stderr()
+                .write_all(b"probe")
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe);
+            std::fs::write("result", closed.to_string()).unwrap();
+        }
+        loop {
+            // SAFETY: waits for a signal in this helper.
+            unsafe { libc::pause() };
         }
     }
 
@@ -268,12 +356,13 @@ mod unreadable {
         let _alone = HELPER.write().await;
         let d = OwnedDir::new("kit-proc").unwrap();
         // The shell reads the pid from the pipe, so the run ends once the helper is closed.
-        let script = "mkfifo ready; setsid \"$@\" </dev/null >/dev/null 2>&1 & \
+        let script = "mkfifo ready probe result; setsid \"$@\" </dev/null >/dev/null & \
             read -r pid <ready; echo \"$pid\"";
         let mut spec = sh(script, d.path());
         spec.args.push("sh".into());
         spec.args.extend(command());
         spec.env.push((READY.into(), "ready".into()));
+        spec.env.push(("KIT_PROC_CHECK_PIPE".into(), "yes".into()));
         let mut pid = None;
         let limits = Limits {
             kill_grace: Duration::ZERO,
@@ -287,6 +376,12 @@ mod unreadable {
         let helper = Helper(pid.expect("the helper's pid"));
         assert!(r.ended.success() && alive(helper.0), "{r:?}");
         assert!(!r.reaped);
+        std::fs::write(d.path().join("probe"), b"check").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("result")).unwrap(),
+            "true",
+            "the stderr reader survived cleanup"
+        );
     }
 
     /// One that was there before the run is not of it, also where both started in one tick.
@@ -410,5 +505,94 @@ mod ready {
             ended = service.wait() => panic!("the service ended first: {ended:?}"),
         }
         service.kill().await.unwrap();
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn session_leader_with_another_group() {
+    use std::os::unix::process::CommandExt;
+    if std::env::var_os("KIT_SESSION_LEADER").is_none() {
+        return;
+    }
+    // Both processes stay alive until signalled or the test closes stdin.
+    let mut child = std::process::Command::new("cat")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    tell_test(&child.id().to_string());
+    child.wait().unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn cleanup_and_cancellation_reach_another_group() {
+    use hgl_ai_kit::session::{Process, Session};
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::process::CommandExt,
+        process::{Command, Stdio},
+        time::Duration,
+    };
+    let _alone = HELPER.write().await;
+    enum Cleanup {
+        Explicit,
+        Cancel,
+        #[cfg(target_os = "macos")]
+        Unreaped,
+    }
+    for cleanup in [
+        Cleanup::Explicit,
+        Cleanup::Cancel,
+        #[cfg(target_os = "macos")]
+        Cleanup::Unreaped,
+    ] {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["session_leader_with_another_group", "--exact"])
+            .env("KIT_SESSION_LEADER", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: setsid is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let input = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let worker: i32 = lines.next().unwrap().unwrap().parse().unwrap();
+        // SAFETY: getpgid only returns the process group.
+        assert_eq!(unsafe { libc::getpgid(worker) }, worker);
+        assert_eq!(
+            Process::open(worker as u32).unwrap().session().unwrap(),
+            child.id()
+        );
+        let wait = Duration::from_secs(5);
+        let grace = Duration::from_secs(1);
+        let pin = || Session::pin(Process::open(child.id()).unwrap(), wait).unwrap();
+        match cleanup {
+            Cleanup::Explicit => pin().cleanup(grace).unwrap(),
+            Cleanup::Cancel => drop(pin()),
+            #[cfg(target_os = "macos")]
+            Cleanup::Unreaped => {
+                assert!(
+                    Session::cleanup_unreaped(child.id(), Duration::ZERO, Duration::ZERO).is_err()
+                );
+                child.kill().unwrap();
+                end_uncollected(&mut child);
+                assert!(alive(worker));
+                Session::cleanup_unreaped(child.id(), grace, wait).unwrap();
+            }
+        }
+        assert!(!alive(worker), "{}", seen(worker));
+        assert!(!alive(child.id() as i32));
+        drop(input);
+        child.wait().unwrap();
     }
 }

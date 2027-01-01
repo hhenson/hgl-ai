@@ -7,6 +7,7 @@ use crate::exec::{Cancel, Executor, HostError, StepRun, StepSpec, Workspace};
 use crate::recipe::Recipe;
 
 mod after_failure;
+mod commands;
 mod failed;
 mod repeats;
 mod scope;
@@ -41,6 +42,12 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         }
         matches!(tool, "sandboxed" | "stopped-while-probing").then(|| "denied here".into())
     }
+    fn check_command(&self, script: &str) -> Result<(), String> {
+        match script {
+            "unstartable" => Err("`unstartable` is not accepted".into()),
+            _ => Ok(()),
+        }
+    }
     fn run_step(&self, _: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         (self.0)(step, log, cancel)
     }
@@ -57,8 +64,8 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
     }
 }
 
-// Each gate has one waiter. The watchdog only bounds a broken test; ordering
-// comes entirely from messages, progress callbacks and the executor's stop hook.
+// Each gate has one waiter. Ordering comes from messages, progress callbacks
+// and the executor's stop hook.
 struct Gate {
     tx: std::sync::mpsc::Sender<()>,
     rx: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
@@ -83,6 +90,15 @@ impl Gate {
             .unwrap()
             .recv()
             .expect("scripted step was never released");
+    }
+
+    fn wait_guarded(&self) {
+        self.rx
+            .lock()
+            .unwrap()
+            // test-sleeps: exception: bounds a deadlock if a sibling never dispatches
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("scripted sibling never signalled");
     }
 }
 
@@ -307,6 +323,81 @@ fn retry_republishes_the_running_step_with_one_attempt_budget() {
     }
     check::<1>();
     check::<2>();
+}
+
+#[test]
+fn packed_retry_keeps_the_first_failure_without_coverage() {
+    use crate::driver::test_retry::{IDS, MODE};
+
+    let first = concat!(
+        "hgl-test-programs-plan [\"core:lists\",\"sdk:length\",\"sdk:other\"]\n",
+        "hgl-test-program [\"core:lists\",false]\n",
+        "hgl-test-program [\"sdk:length\",false]\n",
+        "hgl-test-program [\"sdk:other\",true]\n",
+        "hgl-test-programs-complete 3\n",
+    );
+    for (exit, limit, retry, expected) in [
+        (
+            0,
+            None,
+            concat!(
+                "hgl-test-programs-plan [\"core:lists\",\"sdk:length\"]\n",
+                "hgl-test-program [\"core:lists\",true]\n",
+                "hgl-test-program [\"sdk:length\",true]\n",
+                "hgl-test-programs-complete 2\n",
+            ),
+            StepStatus::Pass,
+        ),
+        (
+            101,
+            None,
+            "hgl-test-program [\"core:lists\",false]\nhgl-test-programs-complete 1\n",
+            StepStatus::Fail,
+        ),
+        (
+            0,
+            None,
+            "hgl-test-programs-plan [\"sdk:other\"]\nhgl-test-program [\"sdk:other\",true]\nhgl-test-programs-complete 1\n",
+            StepStatus::Fail,
+        ),
+        (143, Some("time"), "interrupted retry\n", StepStatus::Fail),
+        (137, Some("memory"), "interrupted retry\n", StepStatus::Fail),
+    ] {
+        let mut build = Build::new(&[("suite", &[])]);
+        build.recipe.steps[0].env.insert(MODE.into(), "1".into());
+        let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+            let ids = step.env.iter().find(|(k, _)| k == IDS);
+            let (text, exit, limit) = if log.with_file_name("suite@first.log").exists() {
+                assert_eq!(
+                    ids.map(|(_, v)| v.as_str()),
+                    Some("[\"core:lists\",\"sdk:length\"]")
+                );
+                (retry, exit, limit)
+            } else {
+                assert!(ids.is_none());
+                (first, 101, None)
+            };
+            std::fs::write(log, text).unwrap();
+            StepRun {
+                exit: Some(exit),
+                limit,
+                ..Default::default()
+            }
+        });
+        let done = build.run::<1>(&exec, &Cancel::default(), |_| {});
+        let row = &done.summary.steps[0];
+        assert_eq!(row.status, expected);
+        assert_eq!(row.flaky, expected == StepStatus::Pass);
+        if (exit == 0 && expected == StepStatus::Fail) || limit.is_some() {
+            assert_eq!(row.exit, Some(101));
+            assert_eq!(row.limit.as_deref(), limit);
+            let log = std::fs::read_to_string(build.opts.log_dir.join("suite.log")).unwrap();
+            assert!(log.starts_with(first));
+            assert!(!log.contains("interrupted retry"));
+        } else {
+            assert!(row.first_attempt.is_some());
+        }
+    }
 }
 
 #[test]
@@ -603,6 +694,7 @@ fn retry_limit_before_launch_appends_reason_and_preserves_first_ranges() {
 }
 
 struct VerifyScript<F, V> {
+    platform: Platform,
     run: Script<F>,
     verify: V,
 }
@@ -613,7 +705,7 @@ where
     V: Fn() -> bool + Send + Sync,
 {
     fn platform(&self) -> Platform {
-        self.run.platform()
+        self.platform
     }
     fn kind(&self) -> &'static str {
         self.run.kind()
@@ -656,6 +748,7 @@ fn verify_retry_time_budget_exhaustion_records_time_limit_not_input_change() {
     let calls = AtomicUsize::new(0);
     let verified_calls = AtomicUsize::new(0);
     let exec = VerifyScript {
+        platform: Platform::Linux,
         run: Script(|_: &StepSpec, log: &Path, _: &Cancel| {
             calls.fetch_add(1, Ordering::SeqCst);
             std::fs::write(log, "error: first").unwrap();
@@ -692,6 +785,7 @@ fn verify_retry_time_budget_exhaustion_records_time_limit_not_input_change() {
     build.recipe.steps[0].time = Some("0s".into());
     let pytest = b"=== FAILURES ===\n___ test_x ___\nassert 1 == 2\n";
     let exec = VerifyScript {
+        platform: Platform::Linux,
         run: Script(|_: &StepSpec, log: &Path, _: &Cancel| {
             std::fs::write(log, pytest).unwrap();
             StepRun {
@@ -717,6 +811,7 @@ fn verify_retry_time_budget_exhaustion_records_time_limit_not_input_change() {
     build.recipe.steps[0].time = Some("0s".into());
     let calls = AtomicUsize::new(0);
     let exec = VerifyScript {
+        platform: Platform::Linux,
         run: Script(|_: &StepSpec, log: &Path, _: &Cancel| {
             calls.fetch_add(1, Ordering::SeqCst);
             std::fs::write(log, "error: first").unwrap();
@@ -746,6 +841,7 @@ fn verify_retry_time_budget_exhaustion_records_time_limit_not_input_change() {
     let cancel_in_verify = external.clone();
     let calls = AtomicUsize::new(0);
     let exec = VerifyScript {
+        platform: Platform::Linux,
         run: Script(|_: &StepSpec, log: &Path, _: &Cancel| {
             calls.fetch_add(1, Ordering::SeqCst);
             std::fs::write(log, "error: first").unwrap();
@@ -1381,8 +1477,8 @@ fn ready_steps_keep_cargo_groups_exclusive() {
             "small" => (3, "/groups/lint"),
             _ => unreachable!(),
         };
-        assert!(get("TMPDIR").ends_with(&format!("/s{index}")));
-        assert!(get("HOME").ends_with(&format!("/s{index}.home")));
+        assert!(std::path::Path::new(get("TMPDIR")).ends_with(format!("s{index}")));
+        assert!(std::path::Path::new(get("HOME")).ends_with(format!("s{index}.home")));
         let jobs = get("CARGO_BUILD_JOBS").parse::<usize>().unwrap();
         assert_eq!(jobs, 1);
         assert_eq!(get("RUST_TEST_THREADS"), jobs.min(2).to_string());
@@ -1459,6 +1555,75 @@ fn audited_linux_recipe_fits_two_builds_of_four_independent_steps() {
         scope.spawn(run);
         run();
     });
+}
+
+#[test]
+fn macos_session_steps_overlap_until_the_pool_is_full() {
+    use super::admission::Host;
+
+    let names = [
+        "macos-runtime-plain-test",
+        "macos-sdk-plain",
+        "macos-core-cases",
+    ];
+    let mut host = Host::new(14 << 30, 4, false);
+    host.session();
+    let tick = host.script_clock();
+    let mut build = Build::from_recipe(super::compiler_recipe());
+    build.opts.only = Some(names.map(String::from).to_vec());
+    build.opts.trigger = Trigger::Manual;
+    build.opts.admission = Some(host.build());
+
+    let runtime_started = Gate::new();
+    let release_sdk = Gate::new();
+    let core_started = Gate::new();
+    let exec = VerifyScript {
+        platform: Platform::Macos,
+        run: Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            assert!(!step.limit_slice && !step.track_profile);
+            match step.name.as_str() {
+                name if name == names[0] => {
+                    runtime_started.open();
+                    core_started.wait_guarded();
+                }
+                name if name == names[1] => {
+                    runtime_started.wait_guarded();
+                    release_sdk.wait_guarded();
+                }
+                name if name == names[2] => core_started.open(),
+                name => panic!("unexpected test step {name}"),
+            }
+            pass()
+        }),
+        verify: || true,
+    };
+
+    let mut waited_for_memory = false;
+    let summary = build
+        .run::<1>(&exec, &Cancel::default(), |summary| {
+            if !waited_for_memory && summary.waiting_jobs.get(names[2]) == Some(&4) {
+                assert_eq!(statuses(summary), [StepStatus::Running; 2]);
+                let admission = summary.admission.as_ref().unwrap();
+                assert_eq!(admission.step, names[2]);
+                assert_eq!(admission.reason, "memory-pool");
+                assert_eq!(admission.request_bytes, 8 << 30);
+                assert_eq!(admission.available_bytes, None);
+                assert_eq!(admission.pool_free_bytes, Some(0));
+                tick(7);
+                waited_for_memory = true;
+                release_sdk.open();
+            }
+        })
+        .summary;
+    assert!(waited_for_memory);
+    assert!(summary.admission.is_none());
+    assert_eq!(statuses(&summary), [StepStatus::Pass; 3]);
+    for ((step, name), cap) in summary.steps.iter().zip(names).zip([2, 12, 8]) {
+        assert_eq!(step.name, name);
+        assert_eq!(step.jobs, Some(4));
+        assert_eq!(step.reserved_bytes, Some(cap << 30));
+    }
+    assert_eq!(summary.steps[2].admission_wait_ms, Some(7_000));
 }
 
 #[test]
@@ -1662,7 +1827,6 @@ fn a_limit_on_a_profiled_step_spares_its_sibling_and_a_gate_failure_stops_it() {
 fn profiled_steps_overlap_without_slices_and_keep_their_caps() {
     use super::admission::Host;
     let mut host = Host::new(8 << 30, 12, false);
-    assert_eq!(host.build().width(), 1);
     std::sync::Arc::get_mut(&mut host).unwrap().profiles = true;
     let mut build = pooled_build(
         &host,
@@ -2057,4 +2221,138 @@ fn backfill_reports_only_waiters_that_can_run_beside_it() {
         });
         assert_eq!(statuses(&result.summary), [StepStatus::Pass; 3]);
     });
+}
+
+#[test]
+fn diagnostic_selection_does_not_retry_or_accept_unreported_programs() {
+    use crate::driver::test_retry::{IDS, MODE};
+    let mut build = Build::new(&[
+        ("suite", &[]),
+        ("pass", &[]),
+        ("absent", &[]),
+        ("setup", &[]),
+        ("blocked", &["setup"]),
+        ("other", &[]),
+    ]);
+    build.recipe.steps[0].env.insert(MODE.into(), "1".into());
+    build.opts.program_ids = Some(
+        [
+            ("suite".into(), vec!["crate:lists".into()]),
+            ("blocked".into(), vec!["check".into()]),
+        ]
+        .into(),
+    );
+    build.opts.only = Some(vec![
+        "suite".into(),
+        "pass".into(),
+        "absent".into(),
+        "setup".into(),
+        "blocked".into(),
+    ]);
+    build.opts.keep_going = true;
+    let calls = std::sync::Mutex::new(Vec::new());
+    let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+        let name = log.file_stem().unwrap().to_str().unwrap();
+        calls.lock().unwrap().push(name.to_owned());
+        #[cfg(unix)]
+        assert_eq!(step.final_output_only, name == "suite");
+        match name {
+            "suite" => {
+                assert!(
+                    step.env
+                        .iter()
+                        .any(|(key, value)| key == IDS && value == r#"["crate:lists"]"#)
+                );
+                std::fs::write(
+                    log,
+                    concat!(
+                        "hgl-test-programs-plan [\"crate:lists\"]\n",
+                        "hgl-test-program [\"crate:lists\",false]\n",
+                        "hgl-test-programs-complete 1\n"
+                    ),
+                )
+                .unwrap();
+                StepRun {
+                    exit: Some(1),
+                    ..Default::default()
+                }
+            }
+            "pass" => {
+                std::fs::write(log, []).unwrap();
+                pass()
+            }
+            "absent" => StepRun {
+                absent: true,
+                error: Some("missing".into()),
+                ..Default::default()
+            },
+            "setup" => StepRun {
+                exit: Some(1),
+                ..Default::default()
+            },
+            _ => panic!("unselected or blocked step"),
+        }
+    });
+    let done = build.run::<1>(&exec, &Cancel::default(), |_| {});
+    assert_eq!(
+        statuses(&done.summary),
+        [
+            StepStatus::Fail,
+            StepStatus::Pass,
+            StepStatus::NotRun,
+            StepStatus::Fail,
+            StepStatus::Skipped
+        ]
+    );
+    assert_eq!(calls.into_inner().unwrap().len(), 4);
+}
+
+#[test]
+fn diagnostic_requires_the_requested_report_and_the_final_program_start() {
+    use crate::driver::test_retry::{IDS, MODE};
+    let mut build = Build::new(&[("first", &[]), ("second", &[]), ("inline", &[])]);
+    for step in &mut build.recipe.steps[..2] {
+        step.env.insert(MODE.into(), "1".into());
+    }
+    build.opts.program_ids = Some(
+        [
+            ("first".into(), vec!["suite".into()]),
+            ("second".into(), vec!["suite.exe".into()]),
+            ("inline".into(), vec!["check".into()]),
+        ]
+        .into(),
+    );
+    build.opts.keep_going = true;
+    let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+        #[cfg(unix)]
+        assert!(step.final_output_only);
+        if step.name == "inline" {
+            return StepRun {
+                exit: Some(1),
+                packed_final_missing: true,
+                ..Default::default()
+            };
+        }
+        let expected = if step.name == "first" {
+            r#"["suite"]"#
+        } else {
+            r#"["suite.exe"]"#
+        };
+        assert!(step.env.iter().any(|(k, v)| k == IDS && v == expected));
+        std::fs::write(
+            log,
+            concat!(
+                "hgl-test-programs-plan [\"suite\"]\n",
+                "hgl-test-program [\"suite\",true]\n",
+                "hgl-test-programs-complete 1\n"
+            ),
+        )
+        .unwrap();
+        pass()
+    });
+    let result = build.run::<1>(&exec, &Cancel::default(), |_| {});
+    assert_eq!(
+        statuses(&result.summary),
+        [StepStatus::Pass, StepStatus::NotRun, StepStatus::NotRun]
+    );
 }

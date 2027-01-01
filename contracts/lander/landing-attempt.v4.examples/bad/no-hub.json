@@ -1,0 +1,21 @@
+{
+  "v": 4,
+  "receiver": "454349e422f05297191ead13e21d3db5",
+  "nonce": "unit-train-2",
+  "land": {
+    "by": "rules",
+    "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "tip": "cccccccccccccccccccccccccccccccccccccccc",
+    "tree": "ffffffffffffffffffffffffffffffffffffffff",
+    "members": [
+      {"pr": 12, "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "visit": "1111111111111111111111111111111111111111111111111111111111111111", "merge": "cccccccccccccccccccccccccccccccccccccccc", "issues": [7], "facts": "2222222222222222222222222222222222222222222222222222222222222222"}
+    ],
+    "gate": [
+      {"unit": "alpha", "platform": "linux-x86_64", "build": 4001, "verdict": 4002},
+      {"unit": "alpha", "platform": "macos-arm64", "build": 4003, "verdict": 4004}
+    ],
+    "evidence": {
+      "settings": "5555555555555555555555555555555555555555555555555555555555555555"
+    }
+  }
+}

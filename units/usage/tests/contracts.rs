@@ -117,6 +117,21 @@ fn doc_usage_seat_examples_are_judged_as_marked() {
     }
 }
 
+/// `record.v1`, `doc.usage.model.v1`, and `doc.usage.host.v1` examples match the built-in schemas.
+#[test]
+fn doc_usage_model_host_and_record_examples_are_judged_as_marked() {
+    for id in ["record.v1", "doc.usage.model.v1", "doc.usage.host.v1"] {
+        for (dir, fits) in [("ok", true), ("bad", false)] {
+            let mut count = 0;
+            for (name, val) in examples(&format!("usage/{id}.examples/{dir}/")) {
+                assert_eq!(schema::accepts(id, &val), fits, "{id} {name}");
+                count += 1;
+            }
+            assert!(count > 0, "{id} {dir}");
+        }
+    }
+}
+
 #[test]
 fn doc_usage_cost_examples_are_judged_as_marked() {
     for (dir, fits) in [("ok", true), ("bad", false)] {
@@ -210,6 +225,7 @@ async fn published_evt_usage_spent_matches_contract_schema() {
     let body_errors = schemas.validate(&body_schema, &wire["body"]);
     assert!(body_errors.is_empty(), "{body_errors:?}");
 }
+
 /// hgl-ai#2986: what `hgl-ai usage override` sends for each way matches the contract that
 /// names it, with the reason, the thread and the id as typed.
 #[tokio::test]

@@ -244,6 +244,16 @@ impl Rules {
                 }
             }
         }
+        // Without usable places the run starts all the same, with no grant for them.
+        if opts.home_tools()
+            && let Some(places) =
+                crate::settings::unit_places(hgl_ai_kit::settings::default_path().ok().as_deref())
+            && let Ok(programs) = super::places::programs(&places)
+        {
+            for bin in &programs {
+                rules.grant_fd(bin, READ)?;
+            }
+        }
         for path in &opts.read {
             if opts.pinned_cwds.iter().any(|root| root.path == *path) {
                 continue;
@@ -293,10 +303,11 @@ impl Rules {
                     }
                 }
                 let direct = direct_git.zip(view.direct_shim);
+                let current = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
                 let path = view
                     .bin_dir
                     .as_deref()
-                    .map(super::git::prepend_path)
+                    .map(|dir| super::git::prepend_path(dir, &current))
                     .transpose()?;
                 rules.git_view = Some(GitView {
                     _dir: view_tmp,

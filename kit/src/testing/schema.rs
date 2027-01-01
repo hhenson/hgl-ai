@@ -543,6 +543,18 @@ mod tests {
         let b = root.join("b.schema.json");
         std::fs::write(&b, "{").unwrap();
         assert_eq!(schemas.validate(&b, &json!("x")).len(), 1);
+        std::fs::write(&b, r#"{"type":"string"}"#).unwrap();
+        assert!(schemas.validate(&b, &json!("x")).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_file_replaced_by_a_link_is_checked_again() {
+        let root = crate::testing::hub_process::OwnedDir::new("kit-schema").unwrap();
+        let mut schemas = Schemas::new(&[root.path().to_owned()]);
+        let b = root.path().join("b.schema.json");
+        std::fs::write(&b, "{").unwrap();
+        assert_eq!(schemas.validate(&b, &json!("x")).len(), 1);
         let outside = dir(&[("b.schema.json", json!({"type": "string"}))]);
         std::fs::remove_file(&b).unwrap();
         std::os::unix::fs::symlink(outside.join("b.schema.json"), &b).unwrap();
@@ -555,6 +567,7 @@ mod tests {
 
     /// A link that was read once is followed again, and what a schema refers to beside it is
     /// kept.
+    #[cfg(unix)]
     #[test]
     fn a_name_that_leads_through_a_link_is_not_kept() {
         let text = json!({"type": "string"});
@@ -581,6 +594,7 @@ mod tests {
         assert!(schemas.validate(&b, &json!("x")).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_name_that_leaves_a_linked_directory_again_is_not_kept() {
         let text = json!({"type": "string"});

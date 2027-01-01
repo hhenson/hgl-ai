@@ -1,0 +1,86 @@
+## Compiler cache
+
+Native Linux jobs use a private user and mount namespace for each recipe
+step. The checkout appears at `/mnt/hgl/src`, the output at `/mnt/hgl/build`
+and each installed SDK directory at `/mnt/hgl/HGL_SDK_<NAME>`. The checkout's
+Cargo home stays under the build directory at `/mnt/hgl/build/cargo-home`. Later steps
+see the same names, including in CMake files. The lane needs a non-root
+account, unprivileged user namespaces and an existing `/mnt` directory.
+Keep job and SDK roots and their resolved targets outside `/mnt`, which
+the child covers with a private tmpfs. The builder checks these paths
+before setup. Aliases to supported directories work.
+
+The builder first tries private mounts in a child process. If the host
+refuses them, the builder warns once and remembers the refusal for the
+life of the process. Jobs then use host paths. The C++ cache does not
+depend on the mounts (see below). Other trial errors stop the step and leave the next job free to
+try again. After a successful trial, a failure setting up a step's mounts
+stops that step before the recipe runs.
+
+The supervisor keeps the real paths for grants, collection and cleanup.
+It translates the names in logs and parsed failures back to those paths.
+On Linux the cache key includes the selected SDK tag and commit. Native
+jobs also key on each installed SDK directory's guest name and resolved
+host path, so changing a target invalidates reuse across jobs. Precompiled
+headers retain their existing bypass. Foreground checkouts and macOS keep
+their host paths.
+
+Rust steps have no compiler cache. The builder ignores a former `sccache`
+setting and passes no `RUSTC_WRAPPER` or `SCCACHE_*` of its own environment to
+a step.
+
+A C++ step can opt into ccache. Each call is keyed on its preprocessed source, so a hit
+still runs the preprocessor. The key holds:
+
+- the preprocessed source, with the paths of its files, and the compiler's options;
+- the content of the compiler, and on Linux of its `cc1plus` and `as`;
+- the repository and the step's mode, on Linux the SDK's tag and commit and the installed
+  SDK directories, and on macOS the content of Apple's `clang++`.
+
+The job's folder carries the task's name, so the key has the paths below it in another form
+(#7522). `CCACHE_BASEDIR` is that folder, which holds the checkout and the build folder.
+ccache makes the source file, the include directories and the files that they lead to
+relative to the working directory, such as `../../src/a.cpp`. It does not change the value of
+a `-D`: a call that defines a path of the job as a macro has the task's name in its key, and
+misses in each new job. With private mounts the base folder matches no path, and the paths
+are the same in each job without it.
+
+On a miss ccache compiles with the relative paths, so `__FILE__`, the debug information and
+the dependency file have them. A hit returns the object and the dependency file of such a
+compile. A call that bypasses the cache, and a build without it, keeps the paths that the
+build system gave. A program that opens a file next to `__FILE__` from another directory
+than the one it was compiled in would so fail only with the cache. Compile such a source
+with `-DHGL_AI_ABSOLUTE_PATHS`, in one word, for example as a compile definition of its CMake
+target. The launcher then leaves the base folder out for that call, and the program has the
+paths that the build system gave, with and without the cache. Where these hold the job's
+folder, the call misses in each new job. With private mounts they do not, and it can hit.
+
+An unpacked source lies below the build folder at
+`hgl-ai-sources/b-<digest prefix>-<n>/<digest>`. `n` is 0 where no live claim in that folder
+has the name, as in a job, which has its build folder to itself. Another live build in the
+same folder gets the next number, and its calls miss. A profiled macOS builder has the
+sources at one place outside the job.
+
+A build never waits for a lock of the store of seeds: while
+another build has it, this one goes on without a seed, or keeps no candidate. A passing
+`gate`, `ready`, `artifact` or `release` build on the unmodified landed recipe publishes
+its cache as a candidate; the next build whose fetched `main` first-parent history holds
+that tree promotes it to the lane's seed (#5707). Each seed lives sealed read-only under
+`<work_root>/.builder/cxx-store/entry-<nonce>/cache`, outside every job and checkout, and `cap` grants
+later steps read-only access to that directory alone (`--readable`, never `--writable`,
+under Landlock on Linux and Seatbelt on macOS). `<work_root>` is tree's. A build's cache
+gets there by a rename, which cannot cross a mount, so the store is not in the builder's
+own root (#6257). A link in place of `.builder` or `cxx-store` there is not followed: such a
+builder saves no cache. Where the cache of such a build cannot be saved, its summary and
+`build status` say `C++ cache not saved: <reason>`.
+
+Operator rule (#3101, #3894): on a builder host, or anywhere its steps can
+reach, run no server that starts programs for a client it does not
+authenticate. An sccache server is the example: it starts the compiler that a
+step names, outside the step's sandbox, grants and limits. The rule holds for
+every transport: a Unix socket, a TCP port on loopback (sccache's default is
+4226) or a TCP port on another address. The sandbox does not stop a step from
+reaching such a server over TCP.
+
+A server that the step starts itself is fine: it runs inside the step's sandbox
+and limits.

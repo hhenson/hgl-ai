@@ -1,0 +1,35 @@
+{
+  "seat": "architect",
+  "role": "architect",
+  "number": 3,
+  "place": {
+    "account": "codex-b",
+    "model": "model-b",
+    "host": "host-b"
+  },
+  "cause": "spent",
+  "reason": "claude-b: 5h is spent",
+  "since": "20261231T110000Z",
+  "rules": 41,
+  "from": {
+    "account": "claude-b",
+    "model": "model-a",
+    "effort": "high",
+    "host": "host-a"
+  },
+  "wait": 1,
+  "waited": {
+    "since": "20261231T120000Z",
+    "ended": "20261231T130000Z",
+    "reason": "codex-b: a new reading has room"
+  },
+  "waits": {
+    "since": "20261231T120000Z",
+    "reason": "claude-a is at its stop, claude-b and codex-b are spent",
+    "first": {
+      "account": "claude-b",
+      "model": "model-a",
+      "until": "20261231T160000Z"
+    }
+  }
+}

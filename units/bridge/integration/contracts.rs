@@ -4,4 +4,5 @@ macro_rules! integration_items {
     ($($items:item)*) => { $($items)* };
 }
 pub(crate) use integration_items;
+include!("alone.rs");
 include!("../tests/contracts.rs");

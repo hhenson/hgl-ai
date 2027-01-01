@@ -9,7 +9,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::list::{
-    AdapterTargetKind, Cut, Entry, From, How, List, Names, Next, Prepare, Rehearsal, Sync, Target,
+    AdapterTargetKind, Cut, Entry, From, How, List, Names, Next, Prepare, Rehearsal, SHA256, Sync,
+    Target,
 };
 
 /// One step of a run, by its name in `doc.release.run.v1`.
@@ -75,29 +76,35 @@ pub fn before(r: &Entry) -> Vec<Step> {
     steps
 }
 
-/// The steps that publish, once every proof holds (and after the owner's yes where asked),
-/// with no further question.
-pub fn after(r: &Entry) -> Vec<Step> {
+/// The steps from the tag to the end of the workflows, each with what it is. The run takes them in
+/// this order too.
+pub fn on_tag(r: &Entry) -> Vec<(&'static str, String)> {
     let workflows = r.how.workflows();
-    let mut steps = vec![
-        step(
-            "recheck",
-            "checked again before the tag: the cut is on main, the proofs and reviews are in \
-             force, no open P1 bug or release-blocker, the version is free",
-        ),
-        step("tag", format!("{} on GitHub, on the cut", r.how.tag())),
-    ];
+    let mut steps = vec![("tag", format!("{} on GitHub, on the cut", r.how.tag()))];
     if r.rehearsal == Rehearsal::Tag {
         let what = format!("{} on the tag, which publishes nothing", all(&workflows));
-        steps.push(step("rehearsal", what));
+        steps.push(("rehearsal", what));
     }
     if r.github_release {
-        steps.push(step("github-release", "made on GitHub, with the note"));
+        steps.push(("github-release", "made on GitHub, with the note".into()));
     }
     if !workflows.is_empty() {
         let what = format!("{} ends well for this tag and commit", all(&workflows));
-        steps.push(step("workflow", what));
+        steps.push(("workflow", what));
     }
+    steps
+}
+
+/// The steps that publish, once every proof holds (and after the owner's yes where asked),
+/// with no further question.
+pub fn after(r: &Entry) -> Vec<Step> {
+    let mut steps = vec![step(
+        "recheck",
+        "checked again before the tag: the cut is on main, the proofs and reviews are in \
+         force, no open P1 bug or release-blocker, the version is free",
+    )];
+    let on_tag = on_tag(r).into_iter();
+    steps.extend(on_tag.map(|(name, what)| step(name, what)));
     let (taps, others): (Vec<_>, Vec<_>) = targets(r).into_iter().partition(|t| t.tap.is_some());
     steps.extend(others.into_iter().map(Published::check));
     if !r.pypi.is_empty() {
@@ -225,21 +232,15 @@ fn targets(r: &Entry) -> Vec<Published<'_>> {
 fn target(target: &Target) -> Published<'_> {
     let name = target.name();
     match target {
-        Target::GithubRelease {
-            assets,
-            companions,
-            targets,
-            ..
-        } => {
-            let mut files = Vec::new();
-            for asset in assets {
-                match asset.contains("{target}") {
-                    true => files.extend(targets.iter().map(|t| asset.replace("{target}", t))),
-                    false => files.push(asset.clone()),
-                }
-            }
-            let mut beside = vec!["its checksum".to_owned()];
-            beside.extend(companions.iter().map(|c| format!("its .{c}")));
+        Target::GithubRelease { .. } => {
+            let archives = target.archives();
+            let files: Vec<_> = archives.iter().map(|archive| &*archive.name).collect();
+            let beside = archives.iter().take(1).flat_map(|archive| &archive.beside);
+            let beside = beside.map(|extension| match extension.as_str() {
+                SHA256 => "its checksum".to_owned(),
+                other => format!("its .{other}"),
+            });
+            let beside: Vec<_> = beside.collect();
             let what = format!(
                 "on the GitHub release, each with {}: {}",
                 all(&beside),

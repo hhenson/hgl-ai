@@ -471,34 +471,9 @@ async fn reviewed(p: &Player, ctx: &Ctx, issue: u64, pull: u64) {
     let from = p.hub.stored().len() as u64;
     labels(p, ctx, from, "demo", issue, "sensitive").await;
     implementor(p, issue).await;
-    let mut wrote = writer(0);
-    wrote.body["family"] = json!("gpt");
-    wrote.body["id"] = json!(format!("20261220T090000Z-w{issue}"));
-    for key in ["seat", "task"] {
-        wrote.body[key]["issue"] = json!(issue);
-    }
-    let mut unlabelled = pr(0, "unlabelled", HEAD, None);
-    let mut opened = pr(0, "opened-with-files", HEAD, Some(issue));
-    let mut main = pr(0, "read", HEAD, Some(issue));
-    let mut asks = ready(0, HEAD, Some(pull));
-    for m in [&mut unlabelled, &mut opened, &mut main] {
-        m.env.about.as_mut().unwrap().pr = Some(pull);
-    }
-    asks.env.about.as_mut().unwrap().issue = Some(issue);
-    asks.body = json!({"text":"Ready"});
-    wrote.env.about = None;
-    let events = [
-        &mut wrote,
-        &mut unlabelled,
-        &mut opened,
-        &mut main,
-        &mut asks,
-    ];
-    for (n, m) in events.into_iter().enumerate() {
-        m.env.id = format!("{issue}-{n}");
-        inject(p, m);
-        landing::give(ctx, m).await;
-    }
+    let mut asks = prepare_pr(p, ctx, issue, pull).await;
+    inject(p, &mut asks);
+    landing::give(ctx, &asks).await;
     bridge_wrote(p, all(p, "req.bridge.bind").last().unwrap()).await;
 }
 

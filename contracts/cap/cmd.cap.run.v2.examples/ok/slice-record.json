@@ -1,0 +1,23 @@
+{
+  "args": [
+    "512M",
+    "--slice-record",
+    "runs/demo/slice.json",
+    "--",
+    "echo",
+    "ran"
+  ],
+  "exit": 0,
+  "lines": [],
+  "result": {
+    "cap": "result",
+    "status": 0,
+    "command_status": 0,
+    "method": "scope",
+    "memory_limit": false,
+    "time_limit": false,
+    "stopped": false,
+    "mem_bytes": 536870912,
+    "started": true
+  }
+}

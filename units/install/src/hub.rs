@@ -60,15 +60,13 @@ pub const APPLICATIONS: &[&str] = &[
     "deploy-agent",
     "notifier",
     "console",
+    SCHEDULER,
+    "watcher",
+    "owner",
 ];
 
-/// Services that send no request yet, whatever the contracts let them ask. The console
-/// stays here until the corrections to its sign-in are read again (hgl-ai#3931).
-const ASK_NOTHING: &[&str] = &["console"];
-
-pub fn asks_nothing(unit: &str) -> bool {
-    ASK_NOTHING.contains(&unit)
-}
+/// One generator for the fleet, wherever the operator stages it.
+pub const SCHEDULER: &str = "scheduler";
 
 /// Services with a login of their own, under which no agent runs, and which alone holds
 /// their key (`install console`, hgl-ai#3931). Root keeps the public half. While the hub's
@@ -103,25 +101,29 @@ pub fn kept(text: &str) -> Result<Kept> {
     toml::from_str(text).map_err(|e| anyhow!("not a kept key: {}", e.message()))
 }
 
-/// Root's directory for v3, and who root is. In a test both are the test's own.
-fn by_root(_home: &Path) -> (std::path::PathBuf, u32) {
-    #[cfg(test)]
-    return (_home.join("by-root"), unsafe { libc::geteuid() });
-    #[cfg(not(test))]
-    ("/etc/hgl-v3".into(), 0)
+/// The fixture uses the same ownership checks with its own directory and user.
+fn fixture_root(home: &Path) -> (std::path::PathBuf, u32) {
+    (home.join("by-root"), unsafe { libc::geteuid() })
 }
 
-/// The public key of `principal` for the hub of this home, if the key itself is with a login
-/// of its own: as root keeps it, and from no file that the hub's login, and so an agent,
-/// could write. An earlier key that an interrupted handover left here is then nobody's: the
-/// hub is told this one.
-pub fn apart(home: &Path, principal: &str) -> Result<Option<String>> {
-    use std::os::unix::fs::MetadataExt;
-    if !APART.contains(&principal) {
-        return Ok(None);
+/// Root's directory for v3, and who root is.
+fn by_root(home: &Path) -> (std::path::PathBuf, u32) {
+    #[cfg(test)]
+    return fixture_root(home);
+    #[cfg(not(test))]
+    if crate::FIXTURE_KEPT_KEYS {
+        fixture_root(home)
+    } else {
+        ("/etc/hgl-v3".into(), 0)
     }
+}
+
+/// The text of the file `name` that `install {principal}` keeps in root's directory, if it is
+/// there: from no file that another could have written.
+fn from_root(home: &Path, principal: &str, name: &str) -> Result<Option<String>> {
+    use std::os::unix::fs::MetadataExt;
     let (dir, root) = by_root(home);
-    let file = dir.join(kept_file(principal));
+    let file = dir.join(name);
     let state = match file.symlink_metadata() {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -139,8 +141,37 @@ pub fn apart(home: &Path, principal: &str) -> Result<Option<String>> {
          again",
         file.display()
     );
-    let kept = kept(&std::fs::read_to_string(&file)?)
-        .with_context(|| format!("cannot read {}", file.display()))?;
+    let text = std::fs::read_to_string(&file);
+    Ok(Some(text.with_context(|| {
+        format!("cannot read {}", file.display())
+    })?))
+}
+
+/// Root's file with the login of `principal`. It is there before the handover, and so before
+/// the service that names the login too.
+pub fn login_file(principal: &str) -> String {
+    format!("{principal}-login")
+}
+
+/// The login that root has set apart for `principal`.
+pub fn login_apart(home: &Path, principal: &str) -> Result<Option<String>> {
+    let text = from_root(home, principal, &login_file(principal))?;
+    Ok(text.map(|text| text.trim_end().to_owned()))
+}
+
+/// The public key of `principal` for the hub of this home, if the key itself is with a login
+/// of its own: as root keeps it, and from no file that the hub's login, and so an agent,
+/// could write. An earlier key that an interrupted handover left here is then nobody's: the
+/// hub is told this one.
+pub fn apart(home: &Path, principal: &str) -> Result<Option<String>> {
+    if !APART.contains(&principal) {
+        return Ok(None);
+    }
+    let file = kept_file(principal);
+    let Some(text) = from_root(home, principal, &file)? else {
+        return Ok(None);
+    };
+    let kept = kept(&text).with_context(|| format!("cannot read {file}"))?;
     if kept.home != home {
         return Ok(None);
     }
@@ -262,17 +293,23 @@ pub struct Keys {
 }
 
 impl Keys {
+    /// Every registered host has a bridge key, including hosts without a bridge process.
+    pub fn host_registration(&self, host: &str) -> Option<String> {
+        let id = format!("bridge.{host}");
+        self.users
+            .iter()
+            .find(|key| key.identity == id)
+            .map(Credential::public_key)
+    }
+
     // v2 render_conf_ws without a console, with a private monitor and server-wide limits.
     pub fn render(&self, layout: &Layout, profile: &Profile, root: &Path) -> Result<String> {
         let accounts = self.accounts(layout)?;
         let body = self.body(profile, root, &accounts);
         Ok(format!("server_name: {}\n{body}", generation(&body)))
     }
+    /// The accounts, with request sending disabled for keys of [`APART`] still held here.
     pub fn accounts(&self, layout: &Layout) -> Result<String> {
-        self.accounts_but(layout, ASK_NOTHING)
-    }
-    /// The accounts, where `mute` and a key of [`APART`] that is still here ask nothing.
-    fn accounts_but(&self, layout: &Layout, mute: &[&str]) -> Result<String> {
         let users = self
             .users
             .iter()
@@ -295,15 +332,14 @@ impl Keys {
         // as in the contracts, so such a key too joins a running hub by a reload.
         let mut less = layout.clone();
         for request in &mut less.requests {
-            let asks = |s: &String| !APART.contains(&s.as_str()) && !mute.contains(&s.as_str());
-            request.senders.retain(asks);
+            request.senders.retain(|s| !APART.contains(&s.as_str()));
         }
         let less = render(&less)?;
         let narrow = |line: &str| {
             let (_, id) = line.split_once(MARK)?;
             let own = |l: &&str| l.split_once(MARK).is_some_and(|(_, of)| of == id);
             let held = APART.contains(&id) && self.users.iter().any(|c| c.identity == id);
-            let line = (held || mute.contains(&id)).then(|| less.lines().find(own));
+            let line = held.then(|| less.lines().find(own));
             line.flatten().map(str::to_owned)
         };
         let full = render(layout)?;
@@ -670,6 +706,7 @@ fn absent(e: &jetstream::context::GetStreamError) -> bool {
 /// The bucket of a unit as `Layout::apply` makes it. That call also brings
 /// every other stream to the layout, which an established hub must not get.
 async fn add_bucket(js: &jetstream::Context, unit: &str) -> Result<()> {
+    let lock = nats::maintenance::BucketMaintenance::acquire(js, unit).await?;
     js.create_key_value(jetstream::kv::Config {
         bucket: nats::bucket(unit),
         history: nats::HISTORY,
@@ -679,6 +716,7 @@ async fn add_bucket(js: &jetstream::Context, unit: &str) -> Result<()> {
     })
     .await
     .with_context(|| format!("cannot make the bucket of {unit}"))?;
+    lock.finish().await?;
     report!("made the empty bucket of the new identity {unit}");
     Ok(())
 }
@@ -715,7 +753,9 @@ pub async fn provision(
 ) -> Result<Duration> {
     if matches!(missing, Missing::Create) {
         let mut made = 0;
-        layout
+        let mut streams = layout.clone();
+        streams.units.clear();
+        streams
             .apply(js, |_| made += 1)
             .await
             .map_err(anyhow::Error::msg)?;
@@ -773,10 +813,12 @@ pub async fn provision(
     }
     let mut to_make = vec![];
     for u in layout.units.iter().filter(|u| u.identity.is_some()) {
-        if let Missing::Allow(new) | Missing::Add(new) = &missing
-            && new.contains(&u.unit)
-            && let Err(e) = js.get_stream(format!("KV_{}", nats::bucket(&u.unit))).await
-        {
+        let may_create = match &missing {
+            Missing::Create => true,
+            Missing::Allow(new) | Missing::Add(new) => new.contains(&u.unit),
+            Missing::Refuse => false,
+        };
+        if may_create && let Err(e) = js.get_stream(format!("KV_{}", nats::bucket(&u.unit))).await {
             if !absent(&e) {
                 return Err(e.into());
             }
@@ -786,7 +828,7 @@ pub async fn provision(
         check_bucket(js, &u.unit).await?;
     }
     // Only once everything older is there and as it should be.
-    if matches!(missing, Missing::Add(_)) {
+    if matches!(missing, Missing::Create | Missing::Add(_)) {
         for unit in to_make {
             add_bucket(js, unit).await?;
             check_bucket(js, unit).await?;
@@ -907,7 +949,7 @@ mod tests {
         assert!(remote_agents(&layout, &["../two".into()]).is_err());
     }
 
-    /// hgl-ai#3931: which key of the console may ask, now and once `ASK_NOTHING` lets it.
+    /// hgl-ai#3931: only the console key held under its own login may ask.
     #[test]
     fn the_console_asks_only_once_it_is_let_and_only_with_a_key_of_its_own_login() {
         let layout = contracts().unwrap();
@@ -926,14 +968,44 @@ mod tests {
             users: vec![],
             apart: vec![(id, public)],
         };
-        let asks = |keys: &Keys, mute: &[&str]| {
-            let conf = keys.accounts_but(&layout, mute).unwrap();
-            let line = conf.lines().find(|l| l.ends_with("  # console")).unwrap();
-            line.contains("req.owner.answer")
+        let local = ours.accounts(&layout).unwrap();
+        let separate = theirs.accounts(&layout).unwrap();
+        let contract = layout
+            .render_accounts(&[ours.admin.public_key()], &theirs.apart)
+            .unwrap();
+        let console_line = |conf: &str| {
+            conf.lines()
+                .find(|line| line.ends_with("  # console"))
+                .unwrap()
+                .to_owned()
         };
-        assert!(!asks(&ours, ASK_NOTHING) && !asks(&theirs, ASK_NOTHING));
-        assert!(!asks(&ours, &[]) && asks(&theirs, &[]));
-        let conf = theirs.accounts(&layout).unwrap();
-        assert_eq!(conf, theirs.accounts_but(&layout, &["console"]).unwrap());
+        assert!(console_line(&contract).contains("req.owner.answer"));
+        assert_eq!(console_line(&separate), console_line(&contract));
+        let local_user = crate::conf::parse(&format!("user: {}", console_line(&local))).unwrap();
+        let publish = local_user
+            .get("user")
+            .and_then(|user| user.get("permissions"))
+            .and_then(|permissions| permissions.get("publish"))
+            .and_then(|publish| publish.get("allow"))
+            .unwrap()
+            .items();
+        for request in layout
+            .requests
+            .iter()
+            .filter(|request| request.senders.iter().any(|sender| sender == "console"))
+        {
+            assert!(
+                !publish.iter().any(|allow| {
+                    let allow = allow.as_str().unwrap();
+                    covers(allow, &request.name) || covers(&request.name, allow)
+                }),
+                "hub-held console key can send {}",
+                request.name
+            );
+        }
+        assert_eq!(
+            local.replace(&console_line(&local), &console_line(&separate)),
+            separate
+        );
     }
 }

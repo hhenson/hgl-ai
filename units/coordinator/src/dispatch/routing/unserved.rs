@@ -7,8 +7,10 @@
 //! refusal's place, so a cut hand-back is finished and never made twice.
 use super::sendback::{Item, fit};
 use super::*;
-use crate::{dispatch::step::noted, events::Unserved, redact::quoted};
-use hgl_ai_kit::{Place, hub::NOTES};
+use crate::{dispatch::step::noted, events::Unserved, evt::step_at, redact::quoted};
+use hgl_ai_kit::{EventStep, Place, Time, hub::NOTES};
+
+const REFUSED: &str = "evt.forge.refused";
 
 const RULE: &str = "ready-refused";
 /// What `note.escalate.v1` allows for its text.
@@ -19,9 +21,22 @@ pub(super) const ESCALATION: usize = 8192;
 pub(in crate::dispatch) struct HandBack {
     /// The refusal's EVT place.
     trigger: u64,
+    /// The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger_in: Option<Origin>,
+    /// What tells its IDs from those of a refusal at the same place of another
+    /// EVT. One that an earlier version saved keeps the IDs that it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mark: Option<String>,
     /// The refused Ready's EVT place.
     ready: u64,
+    /// The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ready_in: Option<Origin>,
     head: String,
+    /// None if an earlier version saved it and EVT no longer holds the refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cause: Option<String>,
     pr: Option<u64>,
     /// The implementor or the controller. None if the rules name no controller.
     to: Option<Seat>,
@@ -29,18 +44,37 @@ pub(in crate::dispatch) struct HandBack {
     text: String,
 }
 
-fn id(task: &Task, trigger: u64) -> String {
-    format!("unserved-{trigger}-{}", crate::review::scope(task))
+/// The decision's ID. An earlier version gave it no `mark`.
+fn id(task: &Task, trigger: u64, mark: Option<&str>) -> String {
+    let scope = crate::review::scope(task);
+    match mark {
+        Some(mark) => format!("unserved-{trigger}-{mark}-{scope}"),
+        None => format!("unserved-{trigger}-{scope}"),
+    }
+}
+
+/// The IDs that the forge adaptor gives the refusals of the Ready with this ID: the
+/// only one or the worker's, and the operator's where both are told (`event_id` and
+/// `operators_id` in `units/forge/src/adaptor/ready/refused.rs`).
+fn refusal_ids(ready: &str) -> [String; 2] {
+    [json!(ready), json!([ready, "operator"])]
+        .map(|of| format!("refused-{:x}", Sha256::digest(of.to_string())))
+}
+
+/// How the note names a refusal: its Ready, its cause and its own place.
+fn stated(ready: u64, cause: &str, trigger: u64) -> String {
+    format!("The forge adaptor refused the Ready at EVT {ready}, cause {cause} (EVT {trigger}):")
 }
 
 impl HandBack {
     fn new(
         task: &Task,
-        (trigger, ready): (u64, u64),
+        (place, ready): (At, At),
         r: &Unserved,
         (to, again): (Option<Seat>, bool),
         tuning: &Tuning,
     ) -> Self {
+        let trigger = place.seq;
         let shown = |s: &str| quoted(&single_line(s, tuning.lander_text_bytes), usize::MAX);
         let mut parts = vec![format!("\n{}", shown(&r.line))];
         if !r.paths.is_empty() {
@@ -49,10 +83,7 @@ impl HandBack {
         }
         let item = Item {
             seq: trigger,
-            head: format!(
-                "\nThe forge adaptor refused the Ready at EVT {ready}, cause {} (EVT {trigger}):\n",
-                r.cause
-            ),
+            head: format!("\n{}\n", stated(ready.seq, &r.cause, trigger)),
             parts,
         };
         let Task { repo, issue } = task;
@@ -80,13 +111,125 @@ impl HandBack {
         let reason = format!("the forge refused the Ready, {}{who}: {}", r.cause, r.line);
         Self {
             trigger,
-            ready,
+            trigger_in: place.origin,
+            mark: place.mark(),
+            ready: ready.seq,
+            ready_in: ready.origin,
             head: r.head.clone(),
+            cause: Some(r.cause.clone()),
             pr: r.pr,
             to,
             reason: single_line(&reason, tuning.escalation_bytes),
             text: fit(title, &[item], room),
         }
+    }
+
+    fn ready(&self) -> At {
+        At {
+            seq: self.ready,
+            origin: self.ready_in,
+        }
+    }
+
+    /// The place of the refusal.
+    fn place(&self) -> At {
+        At {
+            seq: self.trigger,
+            origin: self.trigger_in,
+        }
+    }
+
+    /// The refusal itself, if today's EVT holds it.
+    async fn refusal(&self, hub: &dyn Hub) -> Result<Option<Box<Message>>> {
+        let EventStep::Event(m) = step_at(hub, REFUSED, self.trigger).await? else {
+            return Ok(None);
+        };
+        let head = m.env.about.as_ref().and_then(|a| a.head.as_ref());
+        let same = head == Some(&self.head) && At::read(hub, &m).await?.is(&self.place());
+        Ok(same.then_some(m))
+    }
+
+    /// The causes of its Ready that a controller has a note of, by the other
+    /// refusals of it in EVT: an earlier version did not keep them.
+    async fn escalated_already(&self, hub: &dyn Hub, task: &Task) -> Result<Vec<(String, Seat)>> {
+        let mut found = Vec::new();
+        let Some(own) = self.refusal(hub).await? else {
+            return Ok(found);
+        };
+        let Some(ready) = own.body["ready"].as_str() else {
+            return Ok(found);
+        };
+        // By their IDs, so it does not matter how far apart the two are.
+        for other in refusal_ids(ready) {
+            let Some(m) = hub.fetch(&other).await? else {
+                continue;
+            };
+            if m.env.kind != REFUSED || m.body["ready"] != ready || m.place.seq == self.trigger {
+                continue;
+            }
+            if let Some(cause) = m.body["cause"].as_str()
+                && let Some(to) = self.escalated_to(hub, task, &m, cause).await?
+            {
+                found.push((cause.to_owned(), to));
+            }
+        }
+        Ok(found)
+    }
+
+    /// The controller that has the note of this refusal `m` of the same Ready.
+    async fn escalated_to(
+        &self,
+        hub: &dyn Hub,
+        task: &Task,
+        m: &Message,
+        cause: &str,
+    ) -> Result<Option<Seat>> {
+        let at = At::read(hub, m).await?;
+        let mark = at.mark();
+        for mark in [mark.as_deref(), None] {
+            let id = format!("note-{}", id(task, at.seq, mark));
+            let Some(note) = hub.fetch(&id).await? else {
+                continue;
+            };
+            // Without a mark it can be of a refusal at this place of an EVT that
+            // has gone.
+            let named = stated(self.ready, cause, at.seq);
+            let own = mark.is_some()
+                || at
+                    .origin
+                    .zip(note.accepted_at())
+                    .is_some_and(|(o, t)| o.can_answer_at(t))
+                    && note.env.about.as_ref().and_then(|a| a.head.as_ref()) == Some(&self.head)
+                    && note.body["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains(&named));
+            if let Some(to @ Seat::Control { .. }) = note.env.recipient().filter(|_| own) {
+                return Ok(Some(to));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Find the EVT of its Ready if an earlier version saved it without, and
+    /// that of the refusal as far as can be told. Its cause is read there.
+    pub(in crate::dispatch) async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        history: &History,
+        saved: Option<Time>,
+    ) -> Result<()> {
+        if self.ready_in.is_none() {
+            self.ready_in = history.ready_origin(hub, &self.head, self.ready).await?;
+        }
+        if self.trigger_in.is_none() {
+            self.trigger_in = Origin::left(hub, self.trigger, saved).await?;
+        }
+        if self.cause.is_none()
+            && let Some(m) = self.refusal(hub).await?
+        {
+            self.cause = m.body["cause"].as_str().map(str::to_owned);
+        }
+        Ok(())
     }
 
     fn worker(&self) -> Option<&Seat> {
@@ -105,13 +248,17 @@ impl HandBack {
         }
     }
 
+    fn id(&self, task: &Task) -> String {
+        id(task, self.trigger, self.mark.as_deref())
+    }
+
     fn note_id(&self, task: &Task) -> String {
-        format!("note-{}", id(task, self.trigger))
+        format!("note-{}", self.id(task))
     }
 
     fn addressed(&self, task: &Task, note: Draft) -> Draft {
         note.id(self.note_id(task)).about(About {
-            step: Some(id(task, self.trigger)),
+            step: Some(self.id(task)),
             ..self.about(task)
         })
     }
@@ -132,7 +279,7 @@ impl HandBack {
         }
         Draft::new("evt.coordinator.decision", body)
             .v(2)
-            .id(id(task, self.trigger))
+            .id(self.id(task))
             .about(self.about(task))
     }
 }
@@ -140,7 +287,10 @@ impl HandBack {
 /// The newest Ready that the forge refused, and whether its worker was told.
 #[derive(Serialize, Deserialize)]
 pub(in crate::dispatch) struct RefusedReady {
-    pub at: u64,
+    at: u64,
+    /// The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
     pub to_worker: bool,
     #[serde(default)]
     head: String,
@@ -149,10 +299,64 @@ pub(in crate::dispatch) struct RefusedReady {
     /// The causes at this head whose note the worker has.
     #[serde(default)]
     causes: BTreeSet<String>,
+    /// The causes of this one Ready that a controller has a note of, each with
+    /// its seat. The forge can state one refusal to both seats (#7358). None if
+    /// an earlier version saved it: then the hub tells.
+    #[serde(default)]
+    escalated: Option<Vec<(String, Seat)>>,
+    /// The refusals of this Ready that made no note since the controller had one.
+    /// Given again, they are not judged anew, whoever is bound then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    settled: Vec<At>,
+}
+
+impl RefusedReady {
+    /// The place of the Ready.
+    pub(super) fn ready(&self) -> At {
+        At {
+            seq: self.at,
+            origin: self.origin,
+        }
+    }
+
+    /// Whether the controller that this is for has a note of the same refusal.
+    fn has_told(&self, back: &HandBack) -> bool {
+        let mut told = self.escalated.iter().flatten();
+        self.ready().is(&back.ready())
+            && told.any(|(c, to)| back.cause.as_ref() == Some(c) && back.to.as_ref() == Some(to))
+    }
+
+    /// Its seat has the note.
+    fn told(&mut self, back: &HandBack) {
+        let Some(cause) = back.cause.clone() else {
+            return;
+        };
+        if !self.ready().is(&back.ready()) || self.has_told(back) {
+            return;
+        }
+        if back.worker().is_some() {
+            self.causes.insert(cause);
+        } else if let (Some(told), Some(to)) = (&mut self.escalated, &back.to) {
+            told.push((cause, to.clone()));
+        }
+    }
+
+    /// Find the EVT of its Ready if an earlier version saved it without. A row
+    /// that names no head either is compared by the place.
+    pub(in crate::dispatch) async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        history: &History,
+    ) -> Result<()> {
+        if self.origin.is_none() && !self.head.is_empty() {
+            self.origin = history.ready_origin(hub, &self.head, self.at).await?;
+        }
+        Ok(())
+    }
 }
 
 enum Handed {
-    /// Nothing is left to do. True if the implementor has the note.
+    /// Nothing is left to do. True if its seat has the note.
     Over(bool),
     /// It would go out, but by an old reading of what holds the task.
     Unsure,
@@ -161,13 +365,78 @@ enum Handed {
     Waits,
 }
 
+/// The head that the forge has of the worker's branch, by the last turn that
+/// proves its push. A turn that cannot write can be a probe on its own branch.
+fn pushed(doc: &Value) -> Option<&str> {
+    let turns = doc["turns"].as_array()?.iter().rev();
+    turns
+        .filter(|turn| turn["body"]["can_write"] == true)
+        .find_map(pin::pushed_head)
+}
+
 impl Row {
+    /// Whether this refusal is of a head that the branch has left (`moved`), and
+    /// the present head has a Ready build or its release run that is open or has
+    /// passed. Its answer moves the task on, and a turn for the refusal would
+    /// only move the head again (#7316).
+    async fn moved_on(
+        &self,
+        hub: &dyn Hub,
+        back: &HandBack,
+        sets: &crate::dispatch::held::Sets,
+    ) -> Result<bool> {
+        let refused = self.refused_ready.as_ref();
+        if !refused.is_some_and(|r| r.cause == "moved" && r.ready().is(&back.ready())) {
+            return Ok(false);
+        }
+        let worker = self.task.worker("impl");
+        let Some(doc) = closing::worker_doc(hub, &worker).await? else {
+            return Ok(false);
+        };
+        let now = pushed(&doc);
+        for ask in doc["asks"].as_array().into_iter().flatten() {
+            if ask["kind"] == "build"
+                && ask["purpose"] == "ready"
+                && self
+                    .builds_now(hub, &doc, ask, (now, &back.head), sets)
+                    .await?
+            {
+                return Ok(true);
+            }
+        }
+        let Some(now) = now.filter(|now| *now != back.head) else {
+            return Ok(false);
+        };
+        // The running turn took in the pass, and its Ready is still to come.
+        let matched = doc["turn"]["matched"].as_object();
+        let matched = matched.into_iter().flat_map(|m| m.values());
+        let admitted: Vec<_> = matched.filter(|ask| ask["purpose"] == "ready").collect();
+        tested::passed_at(hub, &self.routing.tested, &admitted, now, sets).await
+    }
+
+    /// Whether this open ask is for the present head and still gets an answer.
+    async fn builds_now(
+        &self,
+        hub: &dyn Hub,
+        doc: &Value,
+        ask: &Value,
+        (now, refused): (Option<&str>, &str),
+        sets: &crate::dispatch::held::Sets,
+    ) -> Result<bool> {
+        let Some(head) = rerun::builds_at(hub, ask, &self.reruns, sets).await? else {
+            return Ok(false);
+        };
+        // A turn asks at the head that it pushed, before its own end is on record.
+        let running = ask["turn"].is_string() && ask["turn"] == doc["turn"]["id"];
+        Ok(head != refused && (running || now == Some(head.as_str())))
+    }
+
     /// Drop any pending refused-Ready escalation whose decision is already out
     /// once a later turn of the implementor has started.
     pub(super) async fn drop_unserved_escalations(
         &mut self,
         hub: &dyn Hub,
-        trigger: u64,
+        started: At,
         seat: &Value,
     ) -> Result<()> {
         if *seat != json!(self.task.worker("impl").seat()) {
@@ -176,41 +445,45 @@ impl Row {
         let mut keep = Vec::with_capacity(self.unserved.len());
         for back in std::mem::take(&mut self.unserved) {
             let pending = back.worker().is_none()
-                && back.trigger <= trigger
-                && hub.fetch(&id(&self.task, back.trigger)).await?.is_some();
+                && !back.place().newer(&started)
+                && hub.fetch(&back.id(&self.task)).await?.is_some();
             if !pending {
                 keep.push(back);
+                continue;
+            }
+            // The answer to its note can have been lost.
+            let note = hub.fetch(&back.note_id(&self.task)).await?;
+            if note.is_some_and(|n| n.env.recipient() == back.to)
+                && let Some(refused) = &mut self.refused_ready
+            {
+                refused.told(&back);
             }
         }
         self.unserved = keep;
         Ok(())
     }
 
-    /// Whether a later turn of the implementor started after `trigger`, across
+    /// Whether a later turn of the implementor started after this place, across
     /// both newly folded turns and persisted pre-#3677 rows.
-    async fn impl_started_after(&self, hub: &dyn Hub, trigger: u64) -> Result<bool> {
+    async fn impl_started_after(&self, hub: &dyn Hub, place: At) -> Result<bool> {
         if self
             .one_more
-            .impl_started_after(trigger, |id| self.review.writers.has_ended(id))
+            .impl_started_after(place, |id| self.review.writers.has_ended(id))
         {
             return Ok(true);
         }
         let worker = self.task.worker("impl");
         let seat = json!(worker.seat());
-        if self
-            .review
-            .writers
-            .started_after(hub, &seat, trigger)
-            .await?
-        {
+        if self.review.writers.started_after(hub, &seat, place).await? {
             return Ok(true);
         }
         let (rows, _) = crate::timeline::events(hub, &self.task, "evt.bridge.turn").await?;
         for (id, at) in rows {
-            if at > trigger
-                && let Some(m) = hub.fetch(&id).await?
+            if let Some(m) = hub.fetch(&id).await?
+                && m.place.seq == at
                 && m.body["phase"] == "started"
                 && m.body["seat"] == seat
+                && At::read(hub, &m).await?.newer(&place)
             {
                 return Ok(true);
             }
@@ -226,7 +499,7 @@ impl Handling<'_> {
         &self,
         hub: &dyn Hub,
         j: &mut Journal,
-        trigger: u64,
+        place: At,
         r: &Unserved,
     ) -> Result<Option<&'static str>> {
         let task = j.row.task.clone();
@@ -238,20 +511,30 @@ impl Handling<'_> {
                 if !own || head != Some(&r.head) {
                     return Ok(Some("refusal of another task's or head's Ready"));
                 }
-                ready.place.seq
+                At::read(hub, &ready).await?
             }
-            // EVT has dropped it. The row still knows the head of the newest.
+            // EVT has dropped it. The row still knows the head of the newest, which
+            // is another Ready if it came after this refusal.
             None => match newest {
-                Some((at, head)) if head == r.head => at,
+                Some((at, head)) if head == r.head && place.newer(&at) => at,
                 _ => return Ok(None),
             },
         };
         if j.row.closing.stale(at, &Fact::Other)
-            || newest.is_some_and(|(newest, _)| newest > at)
-            || j.row.unserved.iter().any(|h| h.trigger == trigger)
-            || hub.fetch(&id(&task, trigger)).await?.is_some()
+            || newest.is_some_and(|(newest, _)| newest.newer(&at))
+            || j.row.unserved.iter().any(|h| h.place().is(&place))
         {
             return Ok(None);
+        }
+        let refused = j.row.refused_ready.as_ref();
+        if refused.is_some_and(|r| r.settled.iter().any(|at| at.is(&place))) {
+            return Ok(None);
+        }
+        let mark = place.mark();
+        for mark in [mark.as_deref(), None] {
+            if hub.fetch(&id(&task, place.seq, mark)).await?.is_some() {
+                return Ok(None);
+            }
         }
         let worker = task.worker("impl");
         let bound = r.worker
@@ -263,7 +546,13 @@ impl Handling<'_> {
         // A new Ready at the same head that fails the same way would go back
         // and forth for good.
         let old = j.row.refused_ready.take().filter(|old| old.head == r.head);
-        let causes = old.map(|old| old.causes).unwrap_or_default();
+        let (causes, escalated, settled) = match old {
+            Some(old) if old.ready().is(&at) => (old.causes, old.escalated, old.settled),
+            old => {
+                let causes = old.map(|old| old.causes).unwrap_or_default();
+                (causes, Some(Vec::new()), Vec::new())
+            }
+        };
         let again = r.worker && causes.contains(&r.cause);
         let to_worker = bound && !again;
         let to = if to_worker {
@@ -272,20 +561,24 @@ impl Handling<'_> {
             control(&rules(hub).await?, "controller")
         };
         let to = (to, again);
-        let back = HandBack::new(&task, (trigger, at), r, to, &self.tuning.get());
+        let back = HandBack::new(&task, (place, at), r, to, &self.tuning.get());
         j.row.refused_ready = Some(RefusedReady {
-            at,
+            at: at.seq,
+            origin: at.origin,
             to_worker,
             head: r.head.clone(),
             cause: r.cause.clone(),
             causes,
+            escalated,
+            settled,
         });
         j.row.unserved.push(back);
         Ok(None)
     }
 
-    /// Send what is kept. A newer Ready or the task's end takes back what did
-    /// not go out; a note that did still gets its decision.
+    /// Send what is kept. A newer Ready, the task's end or, for a Ready that the
+    /// branch has left, the Ready work of its present head takes back what did not
+    /// go out; a note that did still gets its decision.
     pub(in crate::dispatch) async fn hand_back(
         &self,
         hub: &dyn Hub,
@@ -296,8 +589,27 @@ impl Handling<'_> {
         let mut at = 0;
         while let Some(back) = j.row.unserved.get(at).cloned() {
             let newest = j.row.review.newest_ready();
-            let current = !j.row.work.ended && newest.is_none_or(|(at, _)| at <= back.ready);
             let held = self.landing.followed(&j.row.task.repo) || j.row.held;
+            let mut current =
+                !j.row.work.ended && newest.is_none_or(|(at, _)| !at.newer(&back.ready()));
+            // While it is held nothing goes out, and this is asked again after.
+            if current && !held {
+                current = !Box::pin(j.row.moved_on(hub, &back, &self.kept.sets)).await?;
+            }
+            let refused = j.row.refused_ready.as_mut();
+            if let Some(r) = refused.filter(|r| r.ready().is(&back.ready())) {
+                if r.escalated.is_none() && current && !held && back.worker().is_none() {
+                    let already = back.escalated_already(hub, &j.row.task).await?;
+                    r.escalated = Some(already);
+                }
+                // The other event of this refusal has told the controller.
+                if r.has_told(&back) {
+                    r.settled.push(back.place());
+                    j.row.unserved.remove(at);
+                    *rev = j.save(hub, Some(*rev)).await?;
+                    continue;
+                }
+            }
             match self.hand(hub, j, &back, current, held).await? {
                 Handed::Unsure => {
                     self.held_now(hub, j, rev, trigger).await?;
@@ -308,10 +620,11 @@ impl Handling<'_> {
                 }
                 Handed::Over(told) => {
                     if told {
-                        j.row.last_note = Some(back.note_id(&j.row.task));
-                        let refused = j.row.refused_ready.as_mut();
-                        if let Some(r) = refused.filter(|r| r.at == back.ready) {
-                            r.causes.insert(r.cause.clone());
+                        if back.worker().is_some() {
+                            j.row.last_note = Some(back.note_id(&j.row.task));
+                        }
+                        if let Some(refused) = &mut j.row.refused_ready {
+                            refused.told(&back);
                         }
                     }
                     j.row.unserved.remove(at);
@@ -365,22 +678,24 @@ impl Handling<'_> {
         let Some(to) = back.to.as_ref().filter(|_| current) else {
             return Ok(Handed::Over(false));
         };
-        if decided && j.row.impl_started_after(hub, back.trigger).await? {
+        let note = self.notes.escalation(json!({"text":back.text}));
+        let note = note.map(|note| back.addressed(task, note));
+        // It can be out from before a cut.
+        if let Some(note) = &note
+            && published(hub, note, Some(to)).await?.is_some()
+        {
+            return Ok(Handed::Over(true));
+        }
+        if decided && j.row.impl_started_after(hub, back.place()).await? {
             return Ok(Handed::Over(false));
         }
         if control(&rules(hub).await?, "controller").as_ref() != Some(to) {
             return Ok(Handed::Over(false));
         }
-        let Some(note) = self.notes.escalation(json!({"text":back.text})) else {
+        let Some(note) = note.filter(|_| !held) else {
             return Ok(Handed::Waits);
         };
-        let note = back.addressed(task, note);
-        if published(hub, &note, Some(to)).await?.is_none() {
-            if held {
-                return Ok(Handed::Waits);
-            }
-            self.notes.send(hub, to, note).await?;
-        }
-        Ok(Handed::Over(false))
+        self.notes.send(hub, to, note).await?;
+        Ok(Handed::Over(true))
     }
 }

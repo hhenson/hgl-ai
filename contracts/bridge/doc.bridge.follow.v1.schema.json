@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Value of doc.bridge.follow.<repo>.<pr> (#6812). New in v3. Level: the task's. Encode repo with key-token.v1 and use the canonical positive decimal PR number. Bridge records the settled outcome for the input head and main and retains it across restarts. Use cmd.roles.follow-check.v1 to settle an uncertain attempt before retrying. For not_pushed, write no outcome here. Save the conflict paths and causes from cmd.roles.follow.v1 with the outcome before attempting delivery. Use the saved details on restart and retain a stable delivery ID per repo, PR and main across retries and head changes. Send one note.sendback.v1 to the author ahead of fresh work. Set conflict.base to this document's main and name the saved paths and causing main commits in text. For a successful merge with a valid Ready, project its provenance through evt.roles.ready.v1 without scheduling work. Carry requires the existing review policy and lander proof. A clean merge alone proves no equivalence and never carries an exact-tree gate.",
+  "type": "object",
+  "required": [
+    "issue",
+    "head",
+    "main",
+    "conflict",
+    "result",
+    "last_push"
+  ],
+  "properties": {
+    "issue": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "head": {
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40,
+      "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+      "description": "Expected remote head before following main."
+    },
+    "main": {
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40,
+      "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+      "description": "Exact main from the offer."
+    },
+    "conflict": {
+      "type": "boolean"
+    },
+    "result": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 40,
+      "maxLength": 40,
+      "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+      "description": "New head after a successful push, the input head if already current, or null for a conflict."
+    },
+    "last_push": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Unix seconds of the last successful tool push for this PR, or null if none. Preserve this value across later checks that do not push."
+    },
+    "paths": {
+      "$ref": "../roles/cmd.roles.follow.v1.schema.json#/oneOf/0/properties/result/oneOf/2/properties/paths"
+    },
+    "causes": {
+      "$ref": "../roles/cmd.roles.follow.v1.schema.json#/oneOf/0/properties/result/oneOf/2/properties/causes"
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "conflict": {
+          "const": false
+        },
+        "result": {
+          "type": "string",
+          "minLength": 40,
+          "maxLength": 40,
+          "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$"
+        },
+        "paths": {
+          "enum": []
+        },
+        "causes": {
+          "enum": []
+        }
+      }
+    },
+    {
+      "properties": {
+        "conflict": {
+          "const": true
+        },
+        "result": {
+          "type": "null"
+        }
+      },
+      "required": [
+        "paths",
+        "causes"
+      ]
+    }
+  ]
+}

@@ -16,12 +16,12 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Read, Write as _};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::unattended;
@@ -29,8 +29,7 @@ use super::unattended;
 /// The environment marker of a turn's processes.
 pub const MARKER: &str = "HGL_AI_TURN";
 
-/// Environment variable for the per-turn bridge note credential.
-pub const NOTE_TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
+pub use crate::hub::relay::NOTE_TOKEN_ENV;
 
 /// Values under this many bytes are never secrets (v2 `MIN_SECRET_BYTES`, hgl-ai#1129).
 pub const MIN_SECRET_BYTES: usize = 8;
@@ -237,7 +236,9 @@ pub async fn run(
         pgid: None,
     };
     let before = imp::pids();
-    let mut child = match cmd.spawn() {
+    // Tokio registers all three pipes for cancellable I/O. A detached helper
+    // may keep any of them open after the CLI exits.
+    let mut child = match tokio::process::Command::from(cmd).spawn() {
         Ok(c) => c,
         Err(e) => {
             let msg = format!("{}: {e}", spec.program.display());
@@ -253,26 +254,27 @@ pub async fn run(
         }
     };
     // The CLI leads its own session, and so its process group.
-    tree.pgid = i32::try_from(child.id()).ok();
+    tree.pgid = child.id().and_then(|id| i32::try_from(id).ok());
     // Read before it is waited for, so its pid is still its own.
     let since = tree.pgid.and_then(started);
     let since = since.map(|tick| Since { tick, before });
     let mut guard = Guard { tree: tree.clone() };
-    if let Some(mut w) = child.stdin.take() {
-        let input = spec.input.clone();
-        // Ends with the command at the latest (`EPIPE`), if it never reads its stdin.
-        tokio::task::spawn_blocking(move || {
-            let _ = w.write_all(&input);
-        });
-    }
-    let stderr_masker = masker.clone();
+    let mut stdin = child.stdin.take().expect("piped");
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
+    let mut io = tokio::task::JoinSet::new();
+    let input = spec.input.clone();
+    io.spawn(async move {
+        let _ = stdin.write_all(&input).await;
+    });
+    let stderr_masker = masker.clone();
     let (ltx, mut lrx) = mpsc::channel::<Line>(64);
     let max = limits.max_line;
-    let _reader = tokio::task::spawn_blocking(move || read_lines(stdout, max, ltx));
-    let err_task = tokio::task::spawn_blocking(move || read_tail(stderr, &stderr_masker));
-    let mut waiter = tokio::task::spawn_blocking(move || child.wait());
+    io.spawn(read_lines(stdout, max, ltx));
+    let (send_tail, tail) = oneshot::channel();
+    io.spawn(async move {
+        let _ = send_tail.send(read_tail(stderr, &stderr_masker).await);
+    });
 
     let mut out_open = true;
     let mut long_lines = 0;
@@ -293,7 +295,7 @@ pub async fn run(
                 Some(l) => on(l),
                 None => out_open = false,
             },
-            r = &mut waiter => break r,
+            r = child.wait() => break r,
         }
     };
     // The rest of stdout; a helper still holding the pipe cannot hold the run.
@@ -311,13 +313,13 @@ pub async fn run(
     if reaped {
         guard.disarm();
     }
-    let stderr_tail = match tokio::time::timeout(DRAIN, err_task).await {
+    let stderr_tail = match tokio::time::timeout(DRAIN, tail).await {
         Ok(Ok(s)) => s,
         _ => String::new(),
     };
+    io.shutdown().await;
     let ended = match waited {
-        Ok(Ok(status)) => Ended::Exited(exit_status(status)),
-        Ok(Err(e)) => Ended::SpawnFailed(format!("waiting: {e}")),
+        Ok(status) => Ended::Exited(exit_status(status)),
         Err(e) => Ended::SpawnFailed(format!("waiting: {e}")),
     };
     Run {
@@ -746,8 +748,8 @@ mod imp {
     }
 
     /// Whether `pid`, which answers signal 0, is a zombie. A refused lookup is not an end:
-    /// of a child of this process `waitid` tells a zombie, and what no call can tell is
-    /// taken to run.
+    /// of a child of this process `waitid` tells a zombie, of any other `getpgid` does, and
+    /// what no call can tell is taken to run.
     pub(super) fn ended(pid: i32) -> bool {
         match lookup(pid) {
             Lookup::Found { zombie } => zombie,
@@ -758,7 +760,17 @@ mod imp {
 
     /// [`ended`] where the lookup is refused.
     pub(super) fn ended_unseen(pid: i32) -> bool {
-        uncollected_child(pid).unwrap_or(false)
+        uncollected_child(pid).unwrap_or_else(|| has_no_group(pid))
+    }
+
+    /// Whether the kernel finds no process `pid` to tell the group of. On macOS `getpgid`
+    /// passes over a zombie, as `killpg` does and signal 0 to a PID does not. So a helper
+    /// that a run ended, and that launchd has not collected yet, has ended here as it has
+    /// for [`listing`] (hgl-ai#6130). Any other error says nothing of the process.
+    fn has_no_group(pid: i32) -> bool {
+        // SAFETY: getpgid(2) only returns a number.
+        let group = unsafe { libc::getpgid(pid) };
+        group == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
 
     pub fn signal(t: &TreeId, sig: libc::c_int) {
@@ -768,10 +780,18 @@ mod imp {
 
 /// Whether `pid` is a live process, not a zombie: what the tests check after a reap.
 pub fn alive(pid: i32) -> bool {
+    alive_with(pid, imp::ended)
+}
+
+fn alive_with(pid: i32, ended: fn(i32) -> bool) -> bool {
+    // Zero and negative arguments to kill select groups of processes.
+    if pid <= 0 {
+        return false;
+    }
     // SAFETY: signal 0 checks existence only.
     let answers = unsafe { libc::kill(pid, 0) } == 0;
     // A zombie answers too, until its parent collects it.
-    answers && !imp::ended(pid)
+    answers && !ended(pid)
 }
 
 enum Line {
@@ -781,13 +801,13 @@ enum Line {
 }
 
 /// Send stdout lines of at most `max` bytes; memory stays bounded whatever the agent
-/// prints. Runs on a blocking thread until EOF or until the receiver is gone.
-fn read_lines(r: impl Read, max: usize, tx: mpsc::Sender<Line>) {
+/// prints. Ends at EOF, on cancellation or when the receiver is gone.
+async fn read_lines(r: impl AsyncRead + Unpin, max: usize, tx: mpsc::Sender<Line>) {
     let mut r = BufReader::with_capacity(64 * 1024, r);
     let mut buf: Vec<u8> = Vec::new();
     let mut over: Option<usize> = None;
     loop {
-        let avail = match r.fill_buf() {
+        let avail = match r.fill_buf().await {
             Ok(a) => a,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
@@ -811,7 +831,7 @@ fn read_lines(r: impl Read, max: usize, tx: mpsc::Sender<Line>) {
                 Some(skipped) => Line::TooLong(skipped),
                 None => Line::Text(String::from_utf8_lossy(&std::mem::take(&mut buf)).into_owned()),
             };
-            if tx.blocking_send(line).is_err() {
+            if tx.send(line).await.is_err() {
                 return;
             }
         }
@@ -822,18 +842,18 @@ fn read_lines(r: impl Read, max: usize, tx: mpsc::Sender<Line>) {
         None => None,
     };
     if let Some(l) = last {
-        let _ = tx.blocking_send(l);
+        let _ = tx.send(l).await;
     }
 }
 
 /// The masked tail of stderr. v2 also wrote it to the bridge's turn log; the adaptor
 /// keeps no log of its own.
-fn read_tail(mut r: impl Read, masker: &Masker) -> String {
+async fn read_tail(mut r: impl AsyncRead + Unpin, masker: &Masker) -> String {
     let mut tail: Vec<u8> = Vec::new();
     let mut pending = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
-        let n = match r.read(&mut buf) {
+        let n = match r.read(&mut buf).await {
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => 0,
@@ -872,12 +892,11 @@ pub mod testing {
     }
 
     /// [`super::alive`] as it is where the lookup is refused (the single-user Seatbelt
-    /// profile): signal 0, and for a child of this process `waitid`.
+    /// profile): signal 0, for a child of this process `waitid`, and for any other
+    /// `getpgid`.
     #[cfg(target_os = "macos")]
     pub fn alive_when_lookup_is_denied(pid: i32) -> bool {
-        // SAFETY: signal 0 checks existence only.
-        let answers = unsafe { libc::kill(pid, 0) } == 0;
-        answers && !super::imp::ended_unseen(pid)
+        super::alive_with(pid, super::imp::ended_unseen)
     }
 
     /// A value of `HGL_AI_TURN` unique per process and per call: `reap` kills every
@@ -919,6 +938,15 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_group_is_never_a_live_pid() {
+        for pid in [0, -1, -42, i32::MIN] {
+            assert!(!alive(pid));
+            #[cfg(target_os = "macos")]
+            assert!(!testing::alive_when_lookup_is_denied(pid));
+        }
+    }
 
     const LOGIN: LoginEnv<'static> = LoginEnv {
         exclude: &["LOGIN_DIR", "LOGIN_TOKEN"],
@@ -1027,20 +1055,18 @@ mod tests {
     }
 
     /// v2's `stderr_masks_split_reads_before_log_and_tail`, the tail half (no log).
-    #[test]
-    fn stderr_masks_split_reads_before_the_tail() {
-        struct Chunks(&'static [u8]);
-        impl std::io::Read for Chunks {
-            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-                let n = self.0.len().min(out.len()).min(3);
-                out[..n].copy_from_slice(&self.0[..n]);
-                self.0 = &self.0[n..];
-                Ok(n)
-            }
-        }
+    #[tokio::test]
+    async fn stderr_masks_split_reads_before_the_tail() {
+        let (mut writer, reader) = tokio::io::duplex(3);
+        let write = async move {
+            writer
+                .write_all(b"before secret-token after")
+                .await
+                .unwrap();
+        };
         let mut masker = Masker::default();
         masker.add(b"secret-token");
-        let tail = read_tail(Chunks(b"before secret-token after"), &masker);
+        let ((), tail) = tokio::join!(write, read_tail(reader, &masker));
         assert_eq!(tail, "before [redacted] after");
     }
 

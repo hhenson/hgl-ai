@@ -13,20 +13,21 @@ use crate::{
     job::{Item, Job, build_id, id, matches, turn_id},
     launch::{self, Run},
     limits::Limits,
-    note_send::{TurnHandler, TurnSend, new_build_id},
+    note_send::{TurnHandler, new_build_id},
     pin, prepared,
     prepared::Bridge,
     prompt, record,
     redact::single_line,
+    run_build::Wanted,
     run_lock::{Idle, RunLock},
     soft_limit::Control,
-    test_writer::{Tested, check_steps},
+    test_writer::Tested,
     turn::{claim_lock, fail, probe, session, state_dir},
     way,
     work::WorkRecord,
 };
 use anyhow::{Context as _, Result, bail, ensure};
-use hgl_ai_kit::{command::Done, hub::Seat};
+use hgl_ai_kit::hub::Seat;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -40,7 +41,6 @@ pub const REPORT_ALONE: &str = "a debugger's turn sends one report and nothing e
      `hgl-ai note send --kind report --body-file -`. What you could not find goes in it too";
 const ONE_END: &str =
     "this turn has its answer already: a turn ends with one build or with one report";
-const BUILD_USAGE: &str = "usage: hgl-ai roles run-build [--tests A,B [--times N] [--custom]]";
 
 /// What the turn was asked.
 #[derive(Debug, PartialEq)]
@@ -644,7 +644,7 @@ pub async fn turn(
         })?;
         draft.round_end(&end, end.get("committed").is_some());
         result["handoff"] = handoff(j, &tree, &end, j.asked());
-        result["record"] = draft.finish(j, &result, "", &tree.file, None);
+        draft.finish(j, &mut result, "", &tree.file, None);
         return Ok(result);
     }
 
@@ -784,7 +784,7 @@ pub async fn turn(
         base.state(env, j, &mut result, &run);
     }
     let ran = run.launched.then_some(&run);
-    result["record"] = draft.finish(j, &result, &start, &tree.file, ran);
+    draft.finish(j, &mut result, &start, &tree.file, ran);
     Ok(result)
 }
 
@@ -973,6 +973,7 @@ async fn run_in(
         job: j,
         trees: &trees,
         dir: &root,
+        start: None,
         scope: None,
         kept: &kept,
         tests: None,
@@ -1047,64 +1048,14 @@ impl Work {
     }
 }
 
-/// `hgl-ai roles run-build`, as the run gives it to the role.
-#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Wanted {
-    /// The steps of `tests.toml` to run once it has built.
-    tests: Vec<String>,
-    times: Option<u64>,
-    /// Compile the tests alone, against the build whose test run failed.
-    custom: bool,
-}
-
-pub async fn build_in_turn(env: &Env, args: &[String]) -> Result<Done> {
-    let turn = TurnSend::detect(env, "roles run-build")?;
-    let sent = turn.submit("run_build", &Wanted::parse(args)?).await?;
-    let text = "Build deferred to the round end, after the push. This is no result: it starts a \
-                later turn.";
-    Ok(Done::new(sent, text))
-}
-
 impl Wanted {
-    fn parse(args: &[String]) -> Result<Self> {
-        let mut wanted = Self::default();
-        let mut args = args.iter();
-        while let Some(arg) = args.next() {
-            let (name, mut given) = match arg.split_once('=') {
-                Some((name, value)) => (name, Some(value)),
-                None => (arg.as_str(), None),
-            };
-            if name == "--custom" {
-                ensure!(given.is_none() && !wanted.custom, BUILD_USAGE);
-                wanted.custom = true;
-                continue;
-            }
-            if given.is_none() {
-                given = args.next().map(String::as_str);
-            }
-            let value = given.context(BUILD_USAGE)?;
-            match name {
-                "--tests" if wanted.tests.is_empty() => {
-                    wanted.tests = value.split(',').map(str::to_owned).collect();
-                }
-                "--times" if wanted.times.is_none() => {
-                    wanted.times = Some(value.parse().context(BUILD_USAGE)?);
-                }
-                _ => bail!(BUILD_USAGE),
-            }
-        }
-        Ok(wanted)
-    }
-
     fn check(&self, asked: &Asked) -> Result<()> {
-        if self.tests.is_empty() {
-            ensure!(self.times.is_none() && !self.custom, BUILD_USAGE);
-            return Ok(());
-        }
-        check_steps(&self.tests)?;
-        let times = self.times.unwrap_or(1);
-        ensure!((1..=1000).contains(&times), "--times is from 1 to 1000");
+        ensure!(
+            self.unit.is_none() && self.platform.is_none(),
+            "a debugger's build is of the unit and the platform of the build that failed: leave \
+             out --unit and --platform"
+        );
+        self.check_tests()?;
         ensure!(
             !self.custom || asked.field == "run",
             "--custom compiles tests against a build that passed, and the build of this ask \
@@ -1122,8 +1073,8 @@ impl Wanted {
         if self.custom {
             body["for"] = work.at["from_build"].clone();
         }
-        if !self.tests.is_empty() {
-            body["test"] = json!({"steps":self.tests,"times":self.times.unwrap_or(1)});
+        if let Some(test) = self.test() {
+            body["test"] = test;
         }
         for (key, value) in [("platform", &tested.platform), ("arch", &tested.arch)] {
             if let Some(value) = value {
@@ -1135,14 +1086,8 @@ impl Wanted {
 }
 
 impl TurnHandler<'_> {
-    pub fn run_build(&self, wanted: Wanted) -> Result<Value, String> {
-        self.defer_build(wanted).map_err(|e| e.to_string())
-    }
-
-    fn defer_build(&self, wanted: Wanted) -> Result<Value> {
-        let asked = self
-            .debug
-            .context("only a debugger's turn builds edits of its own")?;
+    /// The build of a debugger's edits, for the ask that it works on.
+    pub(crate) fn debug_build(&self, wanted: Wanted, asked: &Asked) -> Result<Value> {
         wanted.check(asked)?;
         let mut out = self.out.borrow_mut();
         ensure!(out.build.is_none() && out.messages.is_empty(), ONE_END);

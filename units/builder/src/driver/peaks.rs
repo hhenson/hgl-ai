@@ -127,7 +127,7 @@ fn measured(step: &StepSummary, own: bool, at: i64) -> Option<Measured> {
 impl Peaks {
     /// Take the peaks in the records of the builds that `host` made. A step that this
     /// version cannot read counts for nothing.
-    pub fn learn(&mut self, builds: &[Value], host: &str) {
+    pub fn learn<'a>(&mut self, builds: impl IntoIterator<Item = &'a Value>, host: &str) {
         for build in builds {
             let Some(id) = build["id"].as_str() else {
                 continue;
@@ -279,14 +279,30 @@ impl Peaks {
     /// The step's last `runs` measured runs, newest first: the peak and the jobs of each.
     pub fn recent(&self, scope: &str, step: &str, runs: usize) -> Vec<(u64, usize)> {
         let known = self.saved.get(scope).and_then(|steps| steps.get(step));
-        let mut newest: Vec<_> = known
+        let mut newest = Vec::new();
+        if let Some(known) = known.filter(|m| !m.is_empty()) {
+            newest.extend(known);
+        } else {
+            // Scopes are compact JSON arrays. Bound the search to the same
+            // repository and unit, then take one recent window across purposes.
+            let Ok([repo, unit, _]) = serde_json::from_str::<[Value; 3]>(scope) else {
+                return Vec::new();
+            };
+            let prefix = format!("[{repo},{unit},");
+            newest.extend(
+                self.saved
+                    .range(prefix.clone()..)
+                    .take_while(|(key, _)| key.starts_with(&prefix))
+                    .filter_map(|(_, steps)| steps.get(step))
+                    .flatten(),
+            );
+        }
+        newest.sort_unstable_by_key(|&(id, run)| std::cmp::Reverse((run.last.at, id)));
+        newest
             .into_iter()
-            .flatten()
-            .map(|(id, run)| (run.last.at, id, run.highest()))
-            .collect();
-        newest.sort_unstable_by(|a, b| b.cmp(a));
-        newest.truncate(runs);
-        newest.iter().map(|&(.., highest)| highest).collect()
+            .take(runs)
+            .map(|(_, run)| run.highest())
+            .collect()
     }
 
     #[cfg(test)]

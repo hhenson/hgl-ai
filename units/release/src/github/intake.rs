@@ -17,9 +17,10 @@ struct Row {
     body: Option<String>,
     created_at: Time,
     /// `None`: the account is gone.
+    #[serde(deserialize_with = "Option::deserialize")]
     user: Option<User>,
     /// What the account is to the repository, by GitHub.
-    author_association: Option<String>,
+    author_association: String,
     /// It is a pull request.
     pull_request: Option<Value>,
 }
@@ -28,7 +29,7 @@ struct Row {
 struct User {
     login: String,
     #[serde(rename = "type")]
-    kind: Option<String>,
+    kind: String,
 }
 
 impl Row {
@@ -36,10 +37,10 @@ impl Row {
     /// its owner, nor a bot.
     fn is_public(&self) -> bool {
         let own = matches!(
-            self.author_association.as_deref(),
-            Some("OWNER" | "MEMBER" | "COLLABORATOR")
+            self.author_association.as_str(),
+            "OWNER" | "MEMBER" | "COLLABORATOR"
         );
-        let kind = self.user.as_ref().and_then(|user| user.kind.as_deref());
+        let kind = self.user.as_ref().map(|user| user.kind.as_str());
         !own && kind != Some("Bot")
     }
 }

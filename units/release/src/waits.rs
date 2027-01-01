@@ -10,7 +10,7 @@ use hgl_ai_kit::{Hub, hub::Revision, key_token};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::{run::Run, sources::wrong};
+use crate::{published::Compared, run::Run, sources::wrong};
 
 const PREFIX: &str = "doc.release.waits.";
 const ISSUES_PREFIX: &str = "doc.release.issues.";
@@ -98,6 +98,21 @@ pub struct Waits {
     /// The rehearsal on GitHub, once every check held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rehearsal: Option<Rehearsal>,
+    /// The workflows that the release waits for once its tag is there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaited: Vec<Awaited>,
+    /// The files of the release page that were read whole and compared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<Compared>,
+    /// The head of the tap's pull request whose checks are waited for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tap: Option<TapHead>,
+    /// Where each package is to be seen that a check found, for the event of the release.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
+    /// The event that says that the release is out, so a restart sends the same one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published: Option<Announced>,
     /// The question of this run that was asked of the owner, so a restart sends it under the
     /// same id and withdraws it once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,6 +122,28 @@ pub struct Waits {
     /// one is closed before the tag, it is promoted to a closed blocker cause (#4524 point A).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unverified_blockers: BTreeSet<u64>,
+}
+
+/// A head of the tap's pull request, and since when its checks are waited for.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct TapHead {
+    pub head: String,
+    pub since: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Link {
+    /// The step that found it.
+    pub step: String,
+    pub name: String,
+    pub url: String,
+}
+
+/// `evt.release.published`, written before it goes out.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Announced {
+    pub event: String,
+    pub body: serde_json::Value,
 }
 
 /// The question that this run asked, written before its event goes out and after it.
@@ -158,6 +195,50 @@ pub struct Flow {
     pub url: Option<String>,
 }
 
+/// What GitHub said last, and until when it is asked again, from the first refusal on.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Refusal {
+    pub why: String,
+    pub until: String,
+}
+
+/// One workflow on the tag of a release: its dry run there, or the one that publishes.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Awaited {
+    /// `rehearsal` or `workflow`.
+    pub step: String,
+    pub workflow: String,
+    /// Its limit counts from here.
+    pub since: String,
+    pub passed: bool,
+    /// When the unit last asked GitHub to start it or its failed jobs, written before it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
+    /// The run that counts, the last attempt of it that GitHub showed, and its page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+    #[serde(default)]
+    pub attempt: u64,
+    /// `again` came, and no run was taken since. The one above only says which are older. If GitHub
+    /// has it no more, the unit can start another.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
+    /// Another was asked for in its place, so only a newer one counts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replaced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// How often the unit had its failed jobs run again, since `again` if there was one.
+    #[serde(default)]
+    pub reruns: u64,
+    /// GitHub refuses what the unit asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<Refusal>,
+    /// The attempt whose failed jobs it asked for last. A later one is their run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun_of: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
@@ -200,6 +281,9 @@ pub struct Cause {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Asked {
+    /// The head named in the original review instructions, even on a later retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
     pub key: String,
     pub title: String,
     pub body: String,

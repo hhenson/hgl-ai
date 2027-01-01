@@ -25,7 +25,7 @@
           "role": {
             "type": "string",
             "pattern": "^[a-z][a-z0-9-]{0,31}$",
-            "description": "A worker's role as seat-parts.v1 names it (`impl`, `review-final`), or a control role."
+            "description": "A worker's role as seat-parts.v1 names it (`impl`, `review-final`), or a control role. If the role fails the 32-character pattern or already ends in a hyphen and eight lowercase hexadecimal digits, the writer fits it with a readable prefix, a hyphen and the first eight lowercase hexadecimal digits of the original name's SHA-256 digest. The shortened row keeps the original name in `full_role`."
           },
           "class": {
             "type": "string",

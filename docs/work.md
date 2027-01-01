@@ -55,7 +55,8 @@ preserve label history. If both names exist, resolve the collision before applyi
    unsupported cases does not grow. Run local builds in the foreground, never background
    them in the shell; wait for and report their summaries before ending the turn.
    Use scripted or virtual time in unit tests. Put real-time and real-process tests
-   in the path-gated integration tier (hgl-ai#305). Fix flakes by moving the test or
+   in hgl-ai's periodic integration tier (hgl-ai#1942, hgl-ai#5807). Other repositories
+   keep their path-gated tier (hgl-ai#305) until their switch. Fix flakes by moving the test or
    fixing its race without widening the timeout (HPH, 2026-11-29, "I dislike realtime
    tests in unit testing ... split these kinds of tests into an integration test
    that we can run when we explicitly touch that code", hgl-ai#342).

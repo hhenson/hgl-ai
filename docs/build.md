@@ -198,8 +198,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   GitHub `v*` tags, `workflow_dispatch`, and nightly (`schedule`), even when given
   `--pr-base`.
 - The summary records why a path-filtered step was selected or omitted. For example,
-  the summary can show `integration skipped - (no changed paths matched)` and its
-  passing gate verdict can include `skipped: integration`. A missing tool or SDK for a
+  the summary can show `example-check skipped - (no changed paths matched)` and its
+  passing gate verdict can include `skipped: example-check`. A missing tool or SDK for a
   selected step reports `not-run` with the prerequisite and blocks the gate.
 - `needs`: `sdk:NAME` is met by `[builder.sdk] NAME = PREFIX` on the builder's host (steps
   see `HGL_SDK_NAME`); `tool:NAME` by a command on `PATH`; `step:NAME` by that earlier step
@@ -319,6 +319,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   Only active-recipe builds qualify. A worktree or `--recipe-rev` run,
   including a review import, cannot contribute a candidate.
   A cache the supervisor does not take stays in the job for ordinary slot cleanup.
+  If a passing v3 build's cache was to be saved and could not be, the summary says
+  `C++ cache not saved: <reason>`. In v2, publication errors are logged.
 
   Before steps start, the supervisor fetches forge `main` through the lane's
   checkout transport. A matching tree on its first-parent history advances
@@ -328,7 +330,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   in the fresh cache too. A failed lookup leaves ordinary compilation available.
   Eviction starts with the oldest candidates and skips all active readers.
 
-  The supervisor keeps `builder/cxx-store` across lane takeovers. An
+  The supervisor keeps the store across lane takeovers. A v3 builder has it at
+  `<work_root>/.builder/cxx-store`, beside the checkouts, since a rename into it
+  crosses no mount there (hgl-ai#6257). It empties the former `cxx-store` in its
+  own root. An
   incompatible index starts empty. An unindexed entry that is still in
   use or cannot be removed consumes the whole collection budget until a
   sweep reclaims it. Existing seeds remain readable. A profiled macOS step
@@ -1921,7 +1926,7 @@ label, which holds the same label and the same delivery sequence:
   - Startup order: lease, epochs (BUILD-16), the custody decision for results on disk,
     executor takeover, owed records, recovery of runs, cleanup, then jobs.
 - **BUILD-20 — Tests.** Scripted time in unit tests; real processes and lease expiry in
-  the path-gated integration tier (hgl-ai#305).
+  the periodic integration tier (hgl-ai#1942).
   - **The acceptance case** (live NATS JetStream, real processes, `locks_max_age` of
     seconds). Builder P serves label L and runs job J with a live child. `SIGSTOP` P. The
     lease expires. S, on another work root and host id, takes L: its epochs are written,
@@ -2103,20 +2108,19 @@ that `sdk-full` (`macos-sdk-full` on macOS) replaces the plain SDK sample.
 The macOS SDK steps run one case per admitted job, up to 12 plain or 10
 sanitized cases, with one native build job per case. Older checkouts
 already run the full suite without the new flags. On PRs touching native
-inputs, the runtime sanitizer build and ctest run alongside the SDK
-sanitizer sample from `gate.txt`. Nightly and release builds replace that
-sample with `sdk-sanitize-full` (`macos-sdk-sanitize-full` on macOS).
-Sanitized macOS Core runs on PR changes to native generation or Core inputs,
-including parser sources, and on all other triggers. Check a runtime change,
-a gate list edit and a parser-only change against the PR base when verifying
-rollout.
+inputs the only sanitizer steps are the runtime's build and its ctest. The
+sanitized SDK cases (`sdk-sanitize-full`, `macos-sdk-sanitize-full` on macOS)
+and sanitized macOS Core (`macos-core-cases-sanitize`) run only on nightly and
+release builds (the compiler's issue 3783). Check a runtime change and a parser-only
+change against the PR base when verifying rollout.
 
 A pull request whose landing tree changes a path under the recipe's `[release]` `paths`
 (the release note's directory) is a release cut (hgl-ai#2441). The delta is the merge of
 the head onto the base against that base, as the builder compares it, and a same-head
 rerun counts. The builder plans the gate build as the nightly: `test-full`, `sdk-full`
-and `sdk-sanitize-full` (the `macos-` steps on macOS) replace `test` and the plain SDK
-sample. Placement keeps as hard only the SDKs both plans need. A recipe with steps
+and `sdk-sanitize-full` (the `macos-` steps on macOS, with `macos-core-cases-sanitize`)
+replace `test` and the plain SDK sample. Placement keeps as hard only the SDKs both
+plans need. A recipe with steps
 for a platform and no `[release]` step there, on any trigger, is refused. When every `[release]` `steps`
 of its platform passed, the builder writes `scope=release` in its verdict (after
 `scope=full`); that protected value, never the run record, is the evidence. A recipe it

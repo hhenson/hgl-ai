@@ -334,25 +334,82 @@ pub(super) async fn serve_replays(bus: Bus) -> Result<()> {
     }
 }
 
-async fn replay(bus: &Bus, record: &Document, seat: &str, id: &str) -> Result<()> {
-    let (draft, sender) = {
+async fn recorded_ready(
+    bus: &Bus,
+    record: &Document,
+    id: &str,
+    ready: Option<&(Value, Value)>,
+) -> Result<bool> {
+    let Some((seat, ask)) = ready else {
+        return Ok(false);
+    };
+    if !replies::ready_recorded(bus, seat, ask).await? {
+        return Ok(false);
+    }
+    // Acceptance is proven independently of this cleanup. If the draft
+    // remains, the next replay checks the same record before sending.
+    if let Err(e) = resolve(bus, record, id, false).await {
+        tracing::warn!("could not clear accepted Ready draft {id}: {e}");
+    }
+    Ok(true)
+}
+
+/// A live Ready gets one immediate recovery before the turn ends. After
+/// restart the same lookup precedes replay, even if the seat has moved.
+pub(super) async fn replay(
+    bus: &Bus,
+    record: &Document,
+    seat: &str,
+    id: &str,
+    turn: Option<&str>,
+) -> Result<Option<Value>> {
+    let (draft, sender, ready) = {
         let doc = bus.record(record).await?;
         let Some(ask) = doc.value["asks"]
             .as_array()
             .into_iter()
             .flatten()
-            .find(|a| a["id"] == id && a.get("request").is_some())
+            .find(|a| a["id"] == id)
         else {
-            // A cancellation won before the replay started.
-            return Ok(());
+            // A cancellation can win before background replay. A live turn
+            // must not hide an uncertain initial save with no durable wait.
+            ensure!(turn.is_none(), Unknown(id.into()));
+            return Ok(None);
         };
+        if let Some(turn) = turn {
+            ensure!(
+                doc.value["turn"]["id"] == turn && ask["turn"] == turn,
+                "turn ended"
+            );
+        }
+        // Even the write that cleared the draft can lose its acknowledgement.
+        if ask.get("request").is_none() {
+            return Ok(None);
+        }
+        let ready = (ask["kind"] == "build"
+            && ask["purpose"] == "ready"
+            && doc.value["seat"]["kind"] == "worker")
+            .then(|| (json!({"seat":doc.value["seat"]}), ask.clone()));
         let sender = ask["request"]["sender"]
             .as_str()
             .context("missing sender")?;
-        (draft_for(bus, seat, ask)?, sender.to_owned())
+        (draft_for(bus, seat, ask)?, sender.to_owned(), ready)
     };
+    if recorded_ready(bus, record, id, ready.as_ref()).await? {
+        return Ok(None);
+    }
     if sender == bus.hub.identity() {
-        submit(bus, record, draft, true).await?;
+        let sent = submit(bus, record, draft, true).await;
+        // The retry may have reached the builder without an answer. Only
+        // proven acceptance can end this turn cleanly: a later refusal in
+        // background replay cannot report idle for an already ended turn.
+        if turn.is_some()
+            && sent.as_ref().is_err_and(|e| e.is::<Unknown>())
+            && recorded_ready(bus, record, id, ready.as_ref()).await?
+        {
+            return Ok(None);
+        }
+        sent.map(Some)
     } else {
         let reply = exchange(bus, &sender, seat, json!({"id":id}))
             .await
@@ -366,9 +423,9 @@ async fn replay(bus: &Bus, record: &Document, seat: &str, id: &str) -> Result<()
             true,
             Ok(kit::Answer::Reply(Box::new(message))),
         )
-        .await?;
+        .await
+        .map(Some)
     }
-    Ok(())
 }
 
 impl SeatRt {
@@ -434,14 +491,14 @@ pub(super) async fn resume(
         let id = ask["id"].as_str().context("missing request id")?.to_owned();
         let (bus, record, seat) = (bus.direct(), record.clone(), seat.to_owned());
         replays.spawn(async move {
-            match replay(&bus, &record, &seat, &id).await {
+            match replay(&bus, &record, &seat, &id, None).await {
                 // A bind can move a worker while its draft is sent again. An
                 // outage leaves the draft, and a beat sends it again.
                 Err(e) if e.is::<Unknown>() || outage::away(&e) || seat::is_bound(&seat) => {
                     tracing::warn!("{e}");
                     Ok(())
                 }
-                other => other,
+                other => other.map(|_| ()),
             }
         });
     }

@@ -20,11 +20,13 @@ use std::{
 
 mod attempt;
 mod facts;
+mod flow;
 mod hold;
 pub mod hub;
 mod record;
 mod report;
 mod train;
+mod unique;
 
 use report::What;
 use train::Mark;
@@ -56,6 +58,9 @@ pub struct Config {
     source_wait: String,
     #[serde(default = "two_seconds")]
     hub_wait: String,
+    /// Number of unit/platform pairs whose evidence is read together.
+    #[serde(default = "gate_parallelism")]
+    gate_parallelism: std::num::NonZeroUsize,
     /// How long the whole check may take, with the locks that it takes. Once it
     /// has passed only Git's own commit is left, and nothing interrupts that.
     /// A question waits no longer than this for a branch that moves.
@@ -64,6 +69,18 @@ pub struct Config {
     /// After Git's commit: how long each lock may take to say that it was kept.
     #[serde(default = "two_seconds")]
     answer_wait: String,
+    /// The repositories where a rules landing requires a v4 proof.
+    #[serde(default)]
+    unit_train_repositories: Vec<String>,
+    /// The repository for which Builder injects the gate judge.
+    judge_repository: Option<String>,
+    /// Per-read ceilings for unit train inputs, in bytes.
+    #[serde(default = "one_mib")]
+    max_gate_file_bytes: usize,
+    #[serde(default = "one_mib")]
+    max_gate_diff_bytes: usize,
+    #[serde(default = "four_mib")]
+    max_gate_tree_bytes: usize,
     /// The root-owned landing settings, where they are on this host.
     #[serde(default)]
     landing_settings: Option<PathBuf>,
@@ -85,6 +102,15 @@ fn main_branch() -> String {
 }
 fn schema() -> Vec<i64> {
     vec![305]
+}
+fn gate_parallelism() -> std::num::NonZeroUsize {
+    std::num::NonZeroUsize::new(8).unwrap()
+}
+fn one_mib() -> usize {
+    1 << 20
+}
+fn four_mib() -> usize {
+    4 << 20
 }
 fn two_seconds() -> String {
     "2s".into()
@@ -112,8 +138,26 @@ impl Config {
         ] {
             wait(figure)?;
         }
+        let mut named = std::collections::BTreeSet::new();
+        ensure!(
+            cfg.unit_train_repositories
+                .iter()
+                .all(|name| hgl_ai_kit::hub::is_repo(name)
+                    && named.insert(name.to_ascii_lowercase())),
+            "invalid or repeated unit train repository"
+        );
+        ensure!(
+            cfg.judge_repository.as_deref().map_or(
+                cfg.unit_train_repositories.is_empty(),
+                hgl_ai_kit::hub::is_repo
+            ),
+            "unit trains require the builder's judge repository"
+        );
         ensure!(
             cfg.lander > 0
+                && cfg.max_gate_file_bytes > 0
+                && cfg.max_gate_diff_bytes > 0
+                && cfg.max_gate_tree_bytes > 0
                 && !cfg.main.is_empty()
                 && !cfg.schema.is_empty()
                 && cfg.repositories.is_absolute()
@@ -170,7 +214,7 @@ pub struct Place {
     /// The Git process that runs the hook and waits for it.
     push: u32,
     /// The nonce of the attempt that this push states, once it has been read.
-    nonce: Arc<OnceLock<String>>,
+    nonce: Arc<OnceLock<(String, bool)>>,
 }
 
 impl Place {
@@ -257,12 +301,20 @@ impl Place {
     }
 }
 
-/// Without the file on this host the lander's own read stands.
-fn settings_unchanged(settings: &str, cfg: &Config) -> Result<()> {
+fn checked_settings(settings: &str, file: &Path) -> Result<Vec<u8>> {
     use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(file)?;
+    ensure!(
+        hex::encode(Sha256::digest(&bytes)) == settings,
+        "the landing settings changed"
+    );
+    Ok(bytes)
+}
+
+/// Only the older versions can rely on the lander's own read.
+fn settings_unchanged(settings: &str, cfg: &Config) -> Result<()> {
     if let Some(file) = &cfg.landing_settings {
-        let now = hex::encode(Sha256::digest(std::fs::read(file)?));
-        ensure!(now == settings, "the landing settings changed");
+        checked_settings(settings, file)?;
     }
     Ok(())
 }
@@ -399,8 +451,8 @@ fn attempt(place: &Place, mark: &str) -> Result<Mark> {
         mark,
         "--",
     ])?;
-    Mark::read(&text, |nonce| {
-        let _ = place.nonce.set(nonce.into());
+    Mark::read(&text, |nonce, scoped| {
+        let _ = place.nonce.set((nonce.into(), scoped));
     })
 }
 
@@ -468,7 +520,7 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
         all.len() == 1 + usize::from(to_main.is_some()) && !none(&mark.new),
         "the lander moves main and its mark, and nothing else"
     );
-    let stated = stated?;
+    let mut stated = stated?;
     let previous = parents(&mark.new)?;
     ensure!(
         if none(&mark.old) {
@@ -494,13 +546,18 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
             "the attempt binds no events"
         );
     }
-    land.verify(main)?;
+    if let Some(tasks) = &mut stated.tasks {
+        tasks.history = place.state.join("forge-history-v2.sqlite");
+        tasks.destination(&dir, cfg, main, &land)?;
+    }
+    land.verify_for(main, &dir, cfg, stated.tasks.as_ref())?;
     let cfg = cfg.clone();
     Ok(Some(hold::Request {
         cfg,
         dir,
         repo,
         receiver: stated.receiver,
+        tasks: stated.tasks,
         land,
         all: all.to_vec(),
     }))
@@ -673,7 +730,7 @@ fn pre_receive(place: &Place, all: &[Update]) -> Result<()> {
                 let runtime = hub::runtime()?;
                 hub::within(&runtime, wait(&cfg.hub_wait)?, async {
                     let reader = hub::Reader::open(&cfg).await?;
-                    reader.unchanged(hub).await
+                    reader.finish(hub, ask.tasks.as_ref(), &ask.dir).await
                 })?;
             }
         }
@@ -682,14 +739,20 @@ fn pre_receive(place: &Place, all: &[Update]) -> Result<()> {
 }
 
 /// A refused push that states an attempt gives its reason as a
-/// `receiver-refusal.v1` too. The early check's reaches the lander. The one in
+/// `receiver-refusal.v1` or v2 too. The early check's reaches the lander. The one in
 /// the transaction is certain only in the forge's log.
 fn state_refusal(place: &Place, all: &[Update], result: Result<()>) -> Result<()> {
     if let Err(err) = &result
         && all.iter().any(|u| u.name == MARK)
     {
-        let refusal = Refusal::of(err).stated(place.nonce.get());
-        eprintln!("hgl-refused {}", serde_json::to_string(&refusal)?);
+        let named = place.nonce.get();
+        let refusal = Refusal::of(err).stated(named.map(|(nonce, _)| nonce));
+        let prefix = if named.is_some_and(|(_, scoped)| *scoped) {
+            "hgl-refused-v2"
+        } else {
+            "hgl-refused"
+        };
+        eprintln!("{prefix} {}", serde_json::to_string(&refusal)?);
     }
     result
 }

@@ -1,0 +1,6 @@
+{
+  "why": "the event leaves out proof that was waived, and does not say so",
+  "in": "evt.lander.landed.v1",
+  "at": "/body/override/unmet/0/record",
+  "value": "waived: repository linux-x86_64 lacks build"
+}

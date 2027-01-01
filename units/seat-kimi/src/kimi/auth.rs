@@ -64,9 +64,10 @@ pub fn check_dirs(dir: &Path) -> Result<(), LoginError> {
     }
 }
 
-fn safe_regular_or_missing(path: &Path, uid: u32) -> bool {
+/// `others`: the permissions of group and others that make the file unsafe.
+fn safe_regular_or_missing(path: &Path, uid: u32, others: u32) -> bool {
     match path.symlink_metadata() {
-        Ok(m) => m.is_file() && m.uid() == uid && m.nlink() == 1 && m.mode() & 0o022 == 0,
+        Ok(m) => m.is_file() && m.uid() == uid && m.nlink() == 1 && m.mode() & others == 0,
         Err(e) => e.kind() == io::ErrorKind::NotFound,
     }
 }
@@ -79,13 +80,13 @@ fn safe_dir_or_missing(path: &Path, uid: u32) -> bool {
 }
 
 /// Check that the native `.kimi-code` directory, its `config.toml` and its
-/// `credentials/` directory (and active credential file, if present) are owned
-/// by this user, private to group/others, and contain no symlinks or hardlinks.
+/// `credentials/` directory are this user's, that no one else can write them or
+/// read a credential, and that none of them is a link.
 pub fn safe_login(dir: &Path) -> bool {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     if check_dirs(dir).is_err()
-        || !safe_regular_or_missing(&dir.join(CONFIG_FILE), uid)
+        || !safe_regular_or_missing(&dir.join(CONFIG_FILE), uid, 0o022)
         || !safe_dir_or_missing(&dir.join(CREDENTIALS_DIR), uid)
     {
         return false;
@@ -98,7 +99,7 @@ pub fn safe_login(dir: &Path) -> bool {
             };
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) == Some("json")
-                && !safe_regular_or_missing(&path, uid)
+                && !safe_regular_or_missing(&path, uid, 0o077)
             {
                 return false;
             }
@@ -126,14 +127,19 @@ pub fn credential_file_name(provider: &Provider) -> Option<String> {
     Some(format!("{key}.json"))
 }
 
+/// The managed provider of a `config.toml`.
+pub fn provider(config: &[u8], managed: &str) -> Option<Provider> {
+    let mut config: Config = toml::from_str(std::str::from_utf8(config).ok()?).ok()?;
+    config.providers.remove(managed)?.try_into().ok()
+}
+
 /// Parse `config.toml` and load the referenced credential file through `read`.
 pub fn parse_oauth(
     config: &[u8],
     read: impl FnOnce(&str) -> Option<Vec<u8>>,
     managed: &str,
 ) -> Option<(Provider, String, Credential)> {
-    let mut config: Config = toml::from_str(std::str::from_utf8(config).ok()?).ok()?;
-    let provider: Provider = config.providers.remove(managed)?.try_into().ok()?;
+    let provider = provider(config, managed)?;
     let file = credential_file_name(&provider)?;
     let credential: Credential = serde_json::from_slice(&read(&file)?).ok()?;
     Some((provider, file, credential))

@@ -663,6 +663,45 @@ mod tests {
     }
 
     #[test]
+    fn resource_grants_and_commits_follow_the_same_verified_tags() {
+        let (tmp, c) = fixture();
+        tools(&c);
+        write(&c, &c.sdk(TAG));
+        let local = Local::new(
+            tmp.path().into(),
+            [
+                ("hgraph-sdks".into(), c.root.display().to_string()),
+                ("hgraph-deps".into(), c.deps.display().to_string()),
+            ]
+            .into(),
+            Default::default(),
+        );
+        Cache::configured(&local).unwrap().startup().unwrap();
+        fs::create_dir(c.sdk("9.9.9")).unwrap();
+        let inputs = local.resource_sdks().unwrap();
+        assert_eq!(inputs.commits, local.hgraph_inventory());
+        assert_eq!(inputs.commits.as_ref().unwrap()[TAG], SHA);
+        assert_eq!(inputs.readable, [c.deps.clone(), c.sdk(TAG)]);
+        assert_eq!(inputs.prefixes["hgraph-sdks"], c.root.display().to_string());
+        assert_eq!(inputs.prefixes["hgraph-deps"], c.deps.display().to_string());
+
+        // A replacement at the same prefix and tag must change the key.
+        let file = c.sdk(TAG).join("hgl-sdk.txt");
+        let changed = "f".repeat(40);
+        let stamp = fs::read_to_string(&file).unwrap().replace(SHA, &changed);
+        fs::write(file, stamp).unwrap();
+        let unverified = local.resource_sdks().unwrap();
+        assert_eq!(unverified.readable, std::slice::from_ref(&c.deps));
+        mark(&c.sdk(TAG), &changed).unwrap();
+        let next = local.resource_sdks().unwrap();
+        assert_eq!(inputs.readable, next.readable);
+        assert_ne!(
+            serde_json::to_vec(&inputs).unwrap(),
+            serde_json::to_vec(&next).unwrap()
+        );
+    }
+
+    #[test]
     fn probes_allow_aliased_parents_but_never_linked_prefixes() {
         let (tmp, c) = fixture();
         let alias = tmp.path().join("alias");
@@ -866,6 +905,38 @@ mod tests {
             slot: false,
         };
         (local, ws)
+    }
+
+    /// hgl-ai#7522: a compiler cache keys on the path of an unpacked source, so it may not
+    /// depend on whether this build also made the SDK from that source.
+    #[test]
+    fn a_source_of_the_sdk_leaves_its_path_to_the_steps() {
+        let (tmp, c) = fixture();
+        tools(&c);
+        write(&c, &c.sdk(TAG));
+        c.startup().unwrap();
+        fs::write(tmp.path().join("HGRAPH_TAG"), TAG).unwrap();
+        let (local, mut ws) = step_fixture(&tmp, &c);
+        ws.build = tmp.path().join("build").display().to_string();
+        let digest = "a".repeat(64);
+        let claim = |build: &str| {
+            let base = Path::new(build).join("hgl-ai-sources");
+            let claim = crate::exec::source::claim(&base, &digest, &Cancel::default()).unwrap();
+            let mut source_ws = ws.clone();
+            source_ws.build = build.into();
+            local.keep_sources(&source_ws, vec![claim.hold], None);
+            claim.dir
+        };
+        let other = tmp.path().join("other").display().to_string();
+        let (of_sdk, of_other) = (claim(&ws.build), claim(&other));
+        let recipe =
+            crate::Recipe::parse("repo = 'demo'\n[[step]]\nname = 'sdk'\nrun = 'true'").unwrap();
+        let (opts, cancel) = (Default::default(), Cancel::default());
+        local
+            .provision_hgraph_sdk(&ws, &recipe, &opts, None, &cancel, &mut |_| ())
+            .unwrap();
+        assert_eq!(claim(&ws.build), of_sdk);
+        assert_ne!(claim(&other), of_other, "another build keeps its claim");
     }
 
     #[test]

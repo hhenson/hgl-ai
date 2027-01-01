@@ -1,0 +1,7 @@
+{
+  "builder": {
+    "build_cpu_weight": {
+      "build-1": 10001
+    }
+  }
+}

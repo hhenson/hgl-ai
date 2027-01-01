@@ -2,6 +2,7 @@
 //! of an operator's step (override.coordinator.v2), as v2's and the other units'
 //! override commands send theirs. The service decides it (dispatch/step.rs).
 //! `override skip|unskip MESSAGE` is every service's, and the kit decides it.
+//! `override pin-seat|release-seat SEAT` (v3) are of a standing role (place/asks.rs).
 use crate::{Tuning, redact::single_line, why::named};
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
@@ -17,10 +18,14 @@ pub const USAGE: &str = "usage: hgl-ai coordinator override step REPO#N assign -
     [--wait SECONDS] \
     | hgl-ai coordinator override step REPO#N closed --reason TEXT [--thread ID] [--id ID] \
     [--wait SECONDS] \
-    | hgl-ai coordinator override step REPO#N review --pr N --head HEAD --reason TEXT \
+    | hgl-ai coordinator override step REPO#N review --pr N --head HEAD --reason TEXT [--set-aside COMMIT] \
     [--thread ID] [--id ID] [--wait SECONDS] \
     | hgl-ai coordinator override skip|unskip MESSAGE --reason TEXT [--thread ID] [--id ID] \
-    [--wait SECONDS]; without --wait it is override_request_seconds of [coordinator.tuning], \
+    [--wait SECONDS] \
+    | hgl-ai coordinator override pin-seat SEAT --account ACCOUNT --model MODEL --reason TEXT \
+    [--thread ID] [--id ID] [--wait SECONDS] \
+    | hgl-ai coordinator override release-seat SEAT --at REVISION --reason TEXT \
+    [--thread ID] [--id ID] [--wait SECONDS]; without --wait it is override_request_seconds of [coordinator.tuning], \
     300 by default";
 
 /// A step to ask for, and the seconds to wait for its answer, if `--wait` gave
@@ -46,8 +51,12 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
     if let [way @ ("skip" | "unskip"), message, options @ ..] = rest {
         return on_message(way, message, options).map(Some).map_err(usage);
     }
+    if let [way @ ("pin-seat" | "release-seat"), seat, options @ ..] = rest {
+        return on_seat(way, seat, options).map(Some).map_err(usage);
+    }
     let ["step", task, step, options @ ..] = rest else {
-        return Err(usage("the ways served are step, skip and unskip".into()));
+        let ways = "the ways served are step, skip, unskip, pin-seat and release-seat";
+        return Err(usage(ways.into()));
     };
     if !matches!(*step, "assign" | "land" | "review" | "closed") {
         return Err(usage(format!("the step {step:?} is not served yet")));
@@ -94,6 +103,10 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
                     .unwrap()
                     .insert("pr".into(), json!(number))
             }
+            "--set-aside" if review && hgl_ai_kit::hub::is_head(text) => value
+                .as_object_mut()
+                .unwrap()
+                .insert("set_aside".into(), json!(text)),
             "--head" if review => {
                 if !hgl_ai_kit::hub::is_head(text) {
                     return Err(usage(format!("--head {text:?} is no full commit")));
@@ -161,7 +174,54 @@ fn on_message(way: &str, message: &str, options: &[&str]) -> Result<Asked, Strin
     if !is_id(message) {
         return Err(format!("{message:?} is no message id"));
     }
-    let mut body = json!({"way":way,"item":{"id":message}});
+    let body = json!({"way":way,"item":{"id":message}});
+    with_options(way, body, 1, options)
+}
+
+/// Pin a standing role to one place of its list, or end the pin that the operator read.
+fn on_seat(way: &str, seat: &str, options: &[&str]) -> Result<Asked, String> {
+    let mut body = json!({"way":way,"item":{"id":seat}});
+    let mut common = Vec::new();
+    let (pairs, rest) = options.as_chunks::<2>();
+    for [option, text] in pairs {
+        let (part, field, value) = match (way, *option) {
+            ("pin-seat", "--account") => ("value", "account", json!(text)),
+            ("pin-seat", "--model") => ("value", "model", json!(text)),
+            ("release-seat", "--at") => {
+                let at = text.parse::<u64>().ok().filter(|n| *n > 0);
+                let at = at.ok_or_else(|| format!("--at {text:?} is no revision"))?;
+                ("item", "at", json!(at))
+            }
+            _ => {
+                common.extend([*option, *text]);
+                continue;
+            }
+        };
+        if body[part].get(field).is_some() {
+            return Err(format!("{option} is given twice"));
+        }
+        body[part][field] = value;
+    }
+    common.extend(rest);
+    let asked = with_options(way, body, 3, &common)?;
+    if !crate::schema::accepts("override.coordinator.v3", &asked.request.body) {
+        return Err(match way {
+            "pin-seat" => "pin-seat needs a seat, --account ACCOUNT and --model MODEL",
+            _ => "release-seat needs a seat and --at REVISION, as `why --seat` shows it",
+        }
+        .into());
+    }
+    Ok(asked)
+}
+
+/// An override of this version, with the options that each way but a step takes.
+fn with_options(
+    way: &str,
+    mut body: serde_json::Value,
+    version: u32,
+    options: &[&str],
+) -> Result<Asked, String> {
+    use hgl_ai_kit::hub::is_id;
     let (mut id, mut wait) = (None, None);
     let (options, rest) = options.as_chunks::<2>();
     if let [last] = rest {
@@ -193,7 +253,7 @@ fn on_message(way: &str, message: &str, options: &[&str]) -> Result<Asked, Strin
     if body["reason"].as_str().is_none_or(|s| s.trim().is_empty()) {
         return Err(format!("{way} needs --reason TEXT"));
     }
-    let request = Draft::new("req.coordinator.override", body);
+    let request = Draft::new("req.coordinator.override", body).v(version);
     Ok(Asked {
         request: match id {
             Some(id) => request.id(id),

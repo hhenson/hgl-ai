@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use chrono::Duration;
 use hgl_ai_kit::{
     Clock, ScriptedClock, Time,
+    adaptor::stamp::sha256_hex,
     command::{Done, WithValue},
     hub::memory::MemoryHub,
     testing::hub_process::OwnedDir,
@@ -18,7 +19,7 @@ use hgl_ai_release::{
     List,
     figures::Live,
     github::{Client, Put, Step, http::Reply, proof::prove},
-    sources::{Extra, Foreign, Forge, Github, Landing, Pin, Seen, Unanswered, Wrong},
+    sources::{Extra, Foreign, Forge, Github, Landing, Pin, Publisher, Seen, Unanswered, Wrong},
     sync::Syncer,
 };
 use serde_json::{Value, json};
@@ -462,6 +463,193 @@ async fn a_pull_request_is_merged_once_and_only_at_its_head() {
     assert_eq!(merges.count(), 2);
 }
 
+/// The one next answer of GitHub.
+fn next(w: &World, body: Value) {
+    w.hub.state().next = Some(Reply {
+        status: 200,
+        body: body.to_string(),
+        ..Reply::default()
+    });
+}
+
+#[tokio::test]
+async fn a_release_page_is_read_with_its_files() {
+    let w = World::new();
+    assert!(w.client.released(REPO, "1.0").await.unwrap().is_none());
+    let page = |files: Value| {
+        json!({
+            "tag_name": "1.0", "draft": false, "html_url": "https://pages.example/p", "assets": files,
+        })
+    };
+    let file = json!({
+        "id": 5, "name": "a.zip", "state": "uploaded", "size": 3, "digest": "sha256:00",
+        "browser_download_url": "https://pages.example/d/a.zip",
+    });
+    next(&w, page(json!([file])));
+    let read = w.client.released(REPO, "1.0").await.unwrap().unwrap();
+    assert_eq!(read.slug, format!("{OWNER}/{REPO}"));
+    assert_eq!(read.digest("a.zip"), Some("00"));
+    assert_eq!(read.base(), Some("https://pages.example/d"));
+    // One entry that cannot be read is not left out.
+    for bad in [json!([file, { "id": 6 }]), Value::Null] {
+        next(&w, page(bad));
+        assert!(w.client.released(REPO, "1.0").await.is_err());
+    }
+
+    // A file is read with the token, and kept only where it is small.
+    let at = |id: u64| format!("{API}/repos/{OWNER}/{REPO}/releases/assets/{id}");
+    let large = "x".repeat(5000);
+    w.hub.state().places = [
+        (at(5), (200, "one".to_owned())),
+        (at(6), (200, large.clone())),
+    ]
+    .into();
+    let small = w.client.file(REPO, 5).await.unwrap();
+    assert_eq!((small.size, small.text.as_deref()), (3, Some("one")));
+    assert_eq!(small.sha256, sha256_hex(b"one"));
+    let read = w.client.file(REPO, 6).await.unwrap();
+    assert_eq!((read.size, read.text), (5000, None));
+    assert_eq!(read.sha256, sha256_hex(large.as_bytes()));
+    assert!(w.client.file(REPO, 7).await.is_err());
+    let reads = std::mem::take(&mut w.hub.state().reads);
+    assert_eq!(reads, [(at(5), true), (at(6), true), (at(7), true)]);
+    w.public("max_file = 2");
+    assert!(w.client.file(REPO, 5).await.is_err());
+}
+
+/// Neither place gets a credential, and a release that needs one that is not set gets no tag.
+#[tokio::test]
+async fn the_index_and_the_marketplace_are_asked_without_a_token() {
+    let w = World::new();
+    let list = List::own().unwrap();
+    let can = |w: &World| w.client.can_check(list.release(REPO).unwrap());
+    let why = error(can(&w)).to_string();
+    assert!(why.contains("index_base"), "{why}");
+    assert!(w.client.indexed("demo", "1.0").await.is_err());
+    assert!(w.client.marketed("7", "1.0").await.is_err());
+    w.public(
+        "index_base = \"https://index.example/api\"\nmarket_base = \"https://market.example\"",
+    );
+    can(&w).unwrap();
+
+    assert!(w.client.indexed("demo", "1.0").await.unwrap().is_none());
+    let index = "https://index.example/api/demo/1.0/json";
+    let updates = "https://market.example/api/plugins/7/updates";
+    let set = |url: &str, status: u16, text: String| {
+        let mut state = w.hub.state();
+        state.places.insert(url.into(), (status, text));
+    };
+    let file = json!({
+        "filename": "demo-1.0.tar.gz", "url": "https://files.example/1", "size": 3,
+        "digests": { "sha256": sha256_hex(b"one") }, "yanked": false,
+    });
+    let of = |files: Value| {
+        json!({ "info": { "release_url": "https://index.example/p" }, "urls": files }).to_string()
+    };
+    set(index, 200, of(json!([file])));
+    let read = w.client.indexed("demo", "1.0").await.unwrap().unwrap();
+    assert_eq!(read.page, "https://index.example/p");
+    assert_eq!(read.files[0].sha256, sha256_hex(b"one"));
+    set("https://files.example/1", 200, "one".into());
+    let sum = w.client.index_file(&read.files[0]).await.unwrap();
+    assert_eq!((sum.sha256, sum.size), (sha256_hex(b"one"), 3));
+    for (status, text) in [
+        (200, of(json!([file, {}]))),
+        (200, "no JSON".into()),
+        (500, String::new()),
+    ] {
+        set(index, status, text);
+        assert!(w.client.indexed("demo", "1.0").await.is_err());
+    }
+
+    assert!(w.client.marketed("7", "1.0").await.is_err());
+    set(updates, 200, json!([{ "version": "0.9" }]).to_string());
+    assert_eq!(w.client.marketed("7", "1.0").await.unwrap(), None);
+    set(
+        updates,
+        200,
+        json!([{ "version": "1.0" }, { "version": "0.9" }]).to_string(),
+    );
+    let page = w.client.marketed("7", "1.0").await.unwrap();
+    assert_eq!(page.as_deref(), Some("https://market.example/plugin/7"));
+    assert!(w.hub.state().reads.iter().all(|(_, token)| !token));
+}
+
+#[tokio::test]
+async fn the_pull_request_of_the_tap_is_read_whole() {
+    let w = World::new();
+    let (head, merge) = ("a".repeat(40), "b".repeat(40));
+    let pull = |number: u64, state: &str, merged: Option<&str>| {
+        json!({
+            "number": number, "state": state, "merged_at": merged, "merge_commit_sha": merge,
+            "html_url": "https://pages.example/1",
+            "head": { "sha": head, "ref": "codex/x-1" }, "base": { "ref": "main" },
+        })
+    };
+    let merged_at = Some("2026-12-24T06:00:00Z");
+    let all = json!([
+        pull(1, "open", None),
+        pull(2, "closed", None),
+        pull(3, "closed", merged_at)
+    ]);
+    next(&w, all);
+    // One that was closed and not merged is none.
+    let pulls = w.client.pulls(TAP, "codex/x-1").await.unwrap();
+    let read: Vec<_> = pulls.iter().map(|p| (p.number, p.merged.clone())).collect();
+    assert_eq!(read, [(1, None), (3, Some(merge.clone()))]);
+    next(&w, json!([pull(1, "open", None)]));
+    assert!(w.client.pulls(TAP, "another").await.is_err());
+
+    // The files of the head itself, or of what was merged.
+    w.calls();
+    let files = json!([{ "filename": "Formula/x.rb", "status": "modified" }]);
+    next(&w, json!({ "status": "ahead", "files": files }));
+    let changed = w.client.changed(TAP, &pulls[0]).await.unwrap();
+    assert_eq!(
+        (&*changed[0].file, &*changed[0].status),
+        ("Formula/x.rb", "modified")
+    );
+    next(&w, files);
+    assert_eq!(w.client.changed(TAP, &pulls[1]).await.unwrap(), changed);
+    let compared = format!("GET compare/main...{head}");
+    assert_eq!(w.calls(), [compared, "GET pulls/3/files".into()]);
+    for bad in [
+        json!({ "status": "ahead" }),
+        json!({ "files": [] }),
+        json!({ "files": [{ "filename": "x" }] }),
+    ] {
+        next(&w, bad);
+        assert!(w.client.changed(TAP, &pulls[0]).await.is_err());
+    }
+
+    next(&w, json!([{ "sha": merge }, { "sha": head }]));
+    assert_eq!(w.client.first_commit(TAP, 1).await.unwrap(), merge);
+    for bad in [json!([]), json!([{ "sha": "x" }])] {
+        next(&w, bad);
+        assert!(w.client.first_commit(TAP, 1).await.is_err());
+    }
+
+    // GitHub breaks the text of a file into lines.
+    next(
+        &w,
+        json!({ "encoding": "base64", "content": "Y2xh\nc3M=\n" }),
+    );
+    let text = w.client.text(TAP, "Formula/x.rb", &head).await.unwrap();
+    assert_eq!(text.as_deref(), Some("class"));
+    next(&w, json!({ "encoding": "none", "content": "" }));
+    assert!(w.client.text(TAP, "Formula/x.rb", "main").await.is_err());
+
+    let run = json!({
+        "id": 9, "name": "a", "head_sha": head, "status": "completed", "conclusion": "success",
+        "app": { "slug": "github-actions" },
+    });
+    next(&w, json!({ "total_count": 1, "check_runs": [run] }));
+    let checks = w.client.checked(TAP, &head).await.unwrap();
+    assert!(checks[0].is_over && checks[0].app == "github-actions");
+    next(&w, json!({ "check_runs": [{ "name": "a" }] }));
+    assert!(w.client.checked(TAP, &head).await.is_err());
+}
+
 #[tokio::test]
 async fn a_workflow_is_started_once_and_waited_for() {
     let w = World::new();
@@ -590,6 +778,27 @@ async fn a_rehearsal_is_the_newest_run_of_its_workflow_on_its_branch() {
         (FILE.to_owned(), branch.to_owned(), main.clone())
     );
 
+    let row = |id, status: &str, conclusion: Option<&str>| {
+        json!({
+            "id": id, "path": format!(".github/workflows/{FILE}"), "event": "workflow_dispatch",
+            "head_branch": branch, "head_sha": main, "status": status, "conclusion": conclusion,
+            "html_url": format!("{WEB}/runs/{id}"),
+        })
+    };
+    let old = row(11, "completed", Some("success"));
+    let mut latest = row(12, "in_progress", None);
+    w.hub.state().run_rows = Some(vec![old.clone(), latest.clone()]);
+    let running = look().await.unwrap().unwrap();
+    assert_eq!((running.id, running.over), (12, None));
+    latest.as_object_mut().unwrap().remove("head_branch");
+    w.hub.state().run_rows = Some(vec![old.clone(), latest]);
+    assert!(look().await.is_err());
+    w.hub.state().run_rows = Some(vec![old, row(12, "completed", Some("failure"))]);
+    let failed = look().await.unwrap().unwrap();
+    assert_eq!(failed.id, 12);
+    assert!(failed.over.unwrap().is_err());
+    w.hub.state().run_rows = None;
+
     // The branch goes forward with a new cut, and never back.
     let next = w.hub.state().store.commit(&[&main]);
     w.client.branch(REPO, branch, &next).await.unwrap();
@@ -623,6 +832,188 @@ async fn a_rehearsal_is_the_newest_run_of_its_workflow_on_its_branch() {
     let e = error(w.client.rehearse(REPO, name, branch).await).to_string();
     assert!(e.contains(&format!("several workflows `{name}`")), "{e}");
     assert_eq!(w.hub.state().started.len(), 5);
+}
+
+/// A release's own workflow goes by its file, its event, the tag and the commit. A branch can
+/// have the name of the tag, and GitHub shows a run by the name alone.
+#[tokio::test]
+async fn a_run_on_a_tag_is_not_one_of_a_branch_with_its_name() {
+    let w = World::new();
+    let (main, other) = (w.main(), w.beside());
+    let name = "Release bundles";
+    w.hub.state().workflows = vec![(name, FILE, "active")];
+    let row = |id: u64, from: &str, event: &str, tag: &str, at: &str| {
+        json!({
+            "id": id, "path": format!(".github/workflows/{FILE}{from}"), "event": event,
+            "head_branch": tag, "head_sha": at, "status": "completed", "conclusion": "success",
+            "html_url": format!("{WEB}/runs/{id}"), "run_attempt": 2,
+        })
+    };
+    let look = async || w.client.run_of(REPO, name, "push", "1.0", &main).await;
+    w.hub.state().run_rows = Some(vec![
+        row(2, "@refs/heads/1.0", "push", "1.0", &main),
+        row(3, "", "workflow_dispatch", "1.0", &main),
+        row(4, "", "push", "1.1", &main),
+        row(5, "", "push", "1.0", &other),
+    ]);
+    assert_eq!(look().await.unwrap(), None);
+    let its = row(1, "@refs/tags/1.0", "push", "1.0", &main);
+    w.hub.state().run_rows.as_mut().unwrap().push(its);
+    let run = look().await.unwrap().unwrap();
+    assert_eq!((run.id, run.attempt, run.over), (1, 2, Some(Ok(()))));
+    // Another tag's is not it, whatever name it shows.
+    let another = row(6, "@refs/tags/1.1", "push", "1.0", &main);
+    w.hub.state().run_rows = Some(vec![another]);
+    assert_eq!(look().await.unwrap(), None);
+
+    // The branch is gone, and a run that does not say what it is of can be its own.
+    let kept = |of: &str, kind: &str, minute: u32| {
+        json!({
+            "ref": format!("refs/heads/{of}"), "activity_type": kind,
+            "timestamp": format!("2026-12-24T06:{minute:02}:00Z"),
+        })
+    };
+    let made = |minute: u32| {
+        let mut run = row(7, "", "push", "1.0", &main);
+        run["created_at"] = json!(format!("2026-12-24T06:{minute:02}:00Z"));
+        run
+    };
+    let (gone, new) = ("branch_deletion", "branch_creation");
+    let before = kept("main", "push", 1);
+    let on_record = |record: Vec<Value>| w.hub.state().activity = record;
+    on_record(vec![
+        kept("1.0", gone, 20),
+        kept("1.0", new, 10),
+        before.clone(),
+    ]);
+    // An older run that is the tag's own does not take the place of one that can be too.
+    let older = row(1, "@refs/tags/1.0", "push", "1.0", &main);
+    for (minute, is_its) in [(5, true), (10, false), (15, false), (20, false), (25, true)] {
+        w.hub.state().run_rows = Some(vec![older.clone(), made(minute)]);
+        match look().await {
+            Ok(run) => assert!(is_its && run.unwrap().id == 7, "{minute}"),
+            Err(e) => assert!(
+                !is_its && e.to_string().contains("delete it"),
+                "{minute}: {e}"
+            ),
+        }
+    }
+    w.hub.state().run_rows = Some(vec![made(15)]);
+    // It was made anew and taken away again in one second, in whatever order that is shown.
+    for (a, b) in [(gone, new), (new, gone)] {
+        on_record(vec![kept("1.0", a, 20), kept("1.0", b, 20), before.clone()]);
+        assert!(look().await.is_err());
+    }
+    // Another branch says nothing of it, and shows that the record goes back far enough.
+    on_record(vec![kept("main", "push", 20), before.clone()]);
+    assert!(look().await.unwrap().is_some());
+    // Nothing on record, a record that begins later, one out of order, one that cannot be read, and
+    // a run without its time: none of them is evidence.
+    for record in [
+        vec![],
+        vec![kept("main", "push", 15)],
+        vec![
+            kept("main", "push", 16),
+            kept("main", "push", 20),
+            before.clone(),
+        ],
+        // Also where that comes after what would have been enough.
+        vec![before.clone(), kept("1.0", gone, 20)],
+        vec![json!({ "ref": "refs/heads/1.0" }), before.clone()],
+    ] {
+        on_record(record.clone());
+        let e = error(look().await);
+        assert!(e.to_string().contains("cannot be told"), "{record:?}: {e}");
+    }
+    on_record(vec![before.clone()]);
+    w.hub.state().run_rows = Some(vec![row(7, "", "push", "1.0", &main)]);
+    assert!(look().await.is_err());
+    w.hub.state().run_rows = Some(vec![made(15)]);
+    assert!(look().await.unwrap().is_some());
+
+    // While there is such a branch no run counts, and none is started.
+    w.set("refs/tags/1.0", &main);
+    w.set("refs/heads/1.0", &main);
+    let start = async || w.client.start_on_tag(REPO, name, "1.0", None).await;
+    for e in [error(look().await), error(start().await)] {
+        assert!(e.to_string().contains("take the branch away"), "{e}");
+        assert!(!is_wrong(&e) && !e.is::<Unanswered>(), "{e}");
+    }
+    assert!(w.hub.state().started.is_empty());
+}
+
+#[tokio::test]
+async fn a_release_tags_starts_and_runs_again_with_the_token_of_each_step() {
+    let w = World::new();
+    let (main, other) = (w.main(), w.beside());
+    let name = "Marketplace release";
+    w.hub.state().workflows = vec![(name, FILE, "active")];
+    assert_eq!(w.client.tag_at(REPO, "1.0").await.unwrap(), None);
+    for _ in 0..2 {
+        w.client.put_tag(REPO, "1.0", &main).await.unwrap();
+    }
+    assert_eq!(pushes(&w.calls()), 1);
+    let at = w.client.tag_at(REPO, "1.0").await.unwrap();
+    assert_eq!(at.as_ref(), Some(&main));
+    let e = error(w.client.put_tag(REPO, "1.0", &other).await);
+    assert!(is_wrong(&e), "{e}");
+
+    // At its limit nothing is sent, and it is sure that nothing was.
+    let now = Some(w.clock.now());
+    let late = w.client.start_on_tag(REPO, name, "1.0", now).await;
+    let e = error(late);
+    assert!(e.to_string().contains("limit is past"), "{e}");
+    assert!(!e.is::<Unanswered>());
+    assert!(w.client.rerun_failed(REPO, 7, now).await.is_err());
+    assert!(w.hub.state().started.is_empty() && w.hub.state().rerun.is_empty());
+
+    // Each token is near its end when it comes, so the request needs another one, and that one
+    // comes after the limit.
+    let soon = Some(w.clock.now() + Duration::minutes(3));
+    let takes = vec![Duration::zero(), Duration::minutes(5)];
+    w.hub.state().life = Duration::minutes(2);
+    w.hub.state().mint_takes = takes;
+    let given = w.hub.state().minted.len();
+    let e = error(w.client.rerun_failed(REPO, 7, soon).await);
+    assert!(e.to_string().contains("limit is past"), "{e}");
+    assert!(!e.is::<Unanswered>() && w.hub.state().rerun.is_empty());
+    assert_eq!(w.hub.state().minted.len(), given + 2);
+    // In time it goes out with the one that was looked at, and no third is asked for.
+    let soon = Some(w.clock.now() + Duration::minutes(3));
+    w.client.rerun_failed(REPO, 5, soon).await.unwrap();
+    assert_eq!(w.hub.state().minted.len(), given + 4);
+    w.hub.state().rerun.clear();
+    w.hub.state().life = Duration::hours(1);
+
+    let later = Some(w.clock.now() + Duration::minutes(1));
+    let start = w.client.start_on_tag(REPO, name, "1.0", later);
+    start.await.unwrap();
+    let started = (FILE.to_owned(), "1.0".to_owned(), main.clone());
+    assert_eq!(w.hub.state().started, [started]);
+    w.client.rerun_failed(REPO, 7, None).await.unwrap();
+    assert!(w.client.has_run(REPO, 7).await.unwrap());
+    assert!(!w.client.has_run(REPO, 6).await.unwrap());
+    // Its answer can be lost, and the jobs run again all the same.
+    w.hub.state().lose = Some(0);
+    let e = error(w.client.rerun_failed(REPO, 8, None).await);
+    assert!(e.is::<Unanswered>(), "{e}");
+    assert_eq!(w.hub.state().rerun, [7, 8]);
+    w.hub.state().limits = Some("rerun-failed-jobs");
+    let e = error(w.client.rerun_failed(REPO, 9, None).await);
+    assert!(!e.is::<Unanswered>(), "{e}");
+
+    // A page that somebody made by hand counts with any title.
+    let has = async || w.client.has_page(REPO, "1.0", &main).await;
+    assert!(!has().await.unwrap());
+    let page = json!({
+        "id": 1, "tag_name": "1.0", "name": "By hand", "target_commitish": main, "draft": false,
+    });
+    w.hub.state().pages.insert("1.0".into(), page);
+    assert!(has().await.unwrap());
+    w.hub.state().pages.clear();
+    let made = w.client.make_page(REPO, "1.0", &main, "1.0", "Note");
+    made.await.unwrap();
+    assert_eq!(w.hub.state().pages["1.0"]["body"], "Note");
 }
 
 #[tokio::test]
@@ -783,6 +1174,23 @@ async fn what_the_public_has_open_is_read_whole_and_nothing_else() {
     assert_eq!(w.calls(), ["GET issues"; 4]);
     let minted = w.hub.state().minted.clone();
     assert_eq!(minted, [(REPO.to_owned(), Step::Intake.rights())]);
+
+    let complete = w.hub.state().opened.clone();
+    for (at, field) in [(3, "author_association"), (1, "type"), (1, "user")] {
+        let mut rows = complete.clone();
+        let entry = &mut rows[at];
+        let object = match field {
+            "type" => &mut entry["user"],
+            _ => entry,
+        };
+        object.as_object_mut().unwrap().remove(field);
+        w.hub.state().opened = rows;
+        assert!(w.client.opened(REPO, from).await.is_err(), "{field}");
+    }
+    w.hub.state().opened = complete;
+    let restored = w.client.opened(REPO, from).await.unwrap();
+    let again: Vec<_> = restored.iter().map(|i| i.number).collect();
+    assert_eq!(again, numbers);
 }
 
 #[tokio::test]
@@ -1226,6 +1634,12 @@ impl Forge for At {
     }
     async fn push_main(&self, _: &str, _: &str, _: &str) -> Result<()> {
         unreachable!("only the tap is pushed")
+    }
+    async fn own_tag(&self, _: &str, _: &str) -> Result<Option<String>> {
+        unreachable!("only a release asks this")
+    }
+    async fn push_tag(&self, _: &str, _: &str, _: &str) -> Result<()> {
+        unreachable!("only a release is tagged")
     }
 }
 

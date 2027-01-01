@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. landing-attempt.v6 (#6844). One rules landing. An example is the JSON value after 'lander mark' and a blank line. Keep v1's parent, atomic push, merge and receiver checks except for the comparison of later events specified in contracts/README.md, Scoped landing marks. That section governs both v6 and v7, including recovery and deployment. Fences and individual overrides stay v1.",
+  "type": "object",
+  "properties": {
+    "v": {"const": 6},
+    "receiver": {"$ref": "landing-attempt.v2.schema.json#/properties/receiver"},
+    "nonce": {"$ref": "landing-attempt.v2.schema.json#/properties/nonce"},
+    "land": {
+      "type": "object",
+      "properties": {
+        "by": {"const": "rules"},
+        "repo": {
+          "description": "Canonical destination repository of every task and PR, checked against the receiver's binding.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+        },
+        "issue": {
+          "description": "The task used to judge this PR. State the PR number itself when the request named no separate task. Never infer this from the list of issues used for Forge facts.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "pr": {"$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/pr"},
+        "base": {"$ref": "landing-attempt.v2.schema.json#/properties/land/properties/base"},
+        "head": {"$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/head"},
+        "visit": {"$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/visit"},
+        "evidence": {
+          "type": "object",
+          "properties": {
+            "issues": {"$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/issues"},
+            "facts": {"$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/facts"},
+            "settings": {"$ref": "landing-attempt.v2.schema.json#/properties/land/properties/evidence/properties/settings"},
+            "hub": {
+              "description": "Union of all dependencies at the earliest observation per subject. Require the exact evt.bridge.turn bound. Under all locks read every EVT sequence from the first sequence above the earliest EVT bound through one fixed tail inclusive. Apply each bound separately. Only an event that the receiver can prove to be of other work may pass a later match, as Scoped landing marks in contracts/README.md has it: a validated turn disjoint from every member, or such an event of the forge, a role, the coordinator, the builder or the tester. Refuse gaps, ambiguity or lost coverage. All document checks stay strict.",
+              "type": "array",
+              "oneOf": [{"const": []}, {"type": "array"}],
+              "items": {
+                "type": "object",
+                "properties": {
+                  "stream": {"$ref": "landing-attempt.v2.schema.json#/properties/land/properties/evidence/properties/hub/items/properties/stream"},
+                  "subject": {"$ref": "landing-attempt.v2.schema.json#/properties/land/properties/evidence/properties/hub/items/properties/subject"},
+                  "after": {"$ref": "landing-attempt.v2.schema.json#/properties/land/properties/evidence/properties/hub/items/properties/after"},
+                  "created": {"$ref": "landing-attempt.v2.schema.json#/properties/land/properties/evidence/properties/hub/items/properties/created"}
+                },
+                "required": ["stream", "subject", "after", "created"],
+                "oneOf": [
+                  {"type": "object"},
+                  {"properties": {
+                    "stream": {"const": "EVT"},
+                    "subject": {"pattern": "^(>|(evt|\\*)\\.(>|(receiver|\\*)\\..+))$"}
+                  }}
+                ]
+              }
+            }
+          },
+          "required": ["issues", "facts", "settings", "hub"]
+        }
+      },
+      "required": ["by", "repo", "issue", "pr", "base", "head", "visit", "evidence"]
+    }
+  },
+  "required": ["v", "receiver", "nonce", "land"]
+}

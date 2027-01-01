@@ -20,9 +20,10 @@ fn lane(root: &Path) -> Lane {
     Lane::with_method(cfg, hgl_ai_tester::cap::Method::Rlimit).unwrap()
 }
 fn builds_by_id() -> Fixtures {
-    Fixtures::new().key_of("doc.builder.build.v2", |v| {
-        v["id"].as_str().unwrap_or("bad").into()
-    })
+    let key = |v: &Value| v["id"].as_str().unwrap_or("bad").to_owned();
+    Fixtures::new()
+        .key_of("doc.builder.build.v2", key)
+        .key_of("doc.builder.build.v4", key)
 }
 /// The builder's records, with one for each event that answers a role. The
 /// builder writes a build's record first, and the event only restates it.
@@ -37,43 +38,53 @@ fn asked_builds(c: &mut Contracts) -> Fixtures {
     for e in &records {
         all = all.doc(build, e.value["id"].as_str().unwrap(), e.value.clone());
     }
-    for id in ["evt.builder.built.v1", "evt.builder.built.v2"] {
+    for id in [
+        "evt.builder.built.v1",
+        "evt.builder.built.v2",
+        "evt.builder.built.v4",
+    ] {
         for e in c.examples(id).unwrap().0 {
             let (env, body) = (&e.value["env"], &e.value["body"]);
             // No tests follow without `test`, and no seat asked without `ask`.
             if env["about"]["ask"].is_null() || body["test"].is_null() {
                 continue;
             }
-            let mut doc = body.clone();
-            doc["asked"] = asked.clone();
-            let request = &mut doc["asked"]["request"];
-            request["env"]["id"] = env["about"]["ask"].clone();
-            for k in ["repo", "issue", "head"] {
-                match &env["about"][k] {
-                    Value::Null => drop(request["env"]["about"].as_object_mut().unwrap().remove(k)),
-                    v => request["env"]["about"][k] = v.clone(),
-                }
-            }
-            if body["notify_parts"].is_null() {
-                let stamp = request["env"].as_object_mut().unwrap();
-                stamp.remove("seat_parts");
-                stamp.insert("seat".into(), body["notify"].clone());
-            } else {
-                request["env"]["seat_parts"] = body["notify_parts"].clone();
-            }
-            for k in [
-                "id", "repo", "head", "purpose", "unit", "platform", "arch", "test",
-            ] {
-                request["body"][k] = body[k].clone();
-            }
-            request["body"]["issue"] = env["about"]["issue"].clone();
-            if !body["for"].is_null() {
-                request["body"]["for"] = body["for"].clone();
-            }
+            let doc = examples::asked_build(&e.value, &asked);
             all = all.doc(build, body["id"].as_str().unwrap(), doc);
         }
     }
-    all
+    // The two requests for programs see a real packed recipe whose
+    // only suite is unrelated. No process starts in contract playback.
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let kept = "doc.builder.build.v4";
+    let mut doc = c
+        .examples(kept)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|e| e.file.ends_with("compiled-kept.json"))
+        .unwrap()
+        .value;
+    doc["steps"][1]["artifacts"] = json!(["artifacts/pack/tests.toml"]);
+    for (k, v) in [
+        ("platform", std::env::consts::OS),
+        ("arch", std::env::consts::ARCH),
+    ] {
+        doc[k] = v.into();
+        doc["asked"]["request"]["body"][k] = v.into();
+    }
+    for id in ["20261218-164110-a70101", "20261218-164114-a70105"] {
+        doc["id"] = id.into();
+        doc["asked"]["request"]["body"]["id"] = id.into();
+        all = all.doc(kept, id, doc.clone());
+    }
+    let recipe = "repo='demo'\n[[step]]\nname='other'\nrun='tests/other'\n";
+    all.reply(
+        "req.builder.artifact.v1",
+        hgl_ai_kit::Reply::value(json!({
+            "size":recipe.len(),"mode":420,"data":STANDARD.encode(recipe)
+        })),
+    )
 }
 async fn seed(h: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
     let lane = lane(root);
@@ -202,17 +213,22 @@ async fn build_documents() {
 fn recipe() {
     let e = examples::Examples::new();
     let mut c = Contracts::open(&e.roots()).unwrap();
-    let id = "file.tester.tests.v1";
-    let (ok, bad) = c.examples(id).unwrap();
-    for (examples, good) in [(ok, true), (bad, false)] {
-        for ex in examples {
-            let v = if good {
-                c.with_unknown(id, &ex.value)
-            } else {
-                ex.value
-            };
-            let r = hgl_ai_tester::Recipe::parse(&toml::to_string(&v).unwrap());
-            assert_eq!(r.is_ok(), good, "{}: {r:?}", ex.file.display());
+    for id in [
+        "file.tester.tests.v1",
+        "file.tester.tests.v2",
+        "file.tester.tests.v3",
+    ] {
+        let (ok, bad) = c.examples(id).unwrap();
+        for (examples, good) in [(ok, true), (bad, false)] {
+            for ex in examples {
+                let v = if good {
+                    c.with_unknown(id, &ex.value)
+                } else {
+                    ex.value
+                };
+                let r = hgl_ai_tester::Recipe::parse(&toml::to_string(&v).unwrap());
+                assert_eq!(r.is_ok(), good, "{}: {r:?}", ex.file.display());
+            }
         }
     }
 }

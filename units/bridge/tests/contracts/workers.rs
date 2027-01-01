@@ -68,6 +68,9 @@ const SCRIPT: &str = r#"#!/usr/bin/env bash
 cd "DIR" || exit 1
 # A failed test prints it: the bridge drops the stderr of its commands.
 exec 2>> stderr
+if [ "$1" = follow-check ]; then
+  echo check >> recovery
+fi
 IFS= read -r -d '' request < "$3"
 # Each run takes its own slot, created exclusively (O_EXCL) with its input:
 # a directory made at once by two runs can be given to both. Only a slot that is
@@ -89,6 +92,12 @@ turn=$(of "$request" '"turn_id":"([^"]*)"')
 owed=$(of "$request" '"owed":\{[^}]*"turn":"([^"]*)"')
 number=$(of "$request" '"binding":\{[^}]*"number":([0-9]+)')
 start=$(cat "HEAD" 2>/dev/null || echo "H0")
+# A fresh host has only main until Roles takes the requested commit.
+if [ -f main ] && [ ! -f "HEAD" ]; then
+  start=$(of "$request" '"target":\{[^}]*"resume_head":"([0-9a-f]+)"')
+  if [ -z "$start" ]; then start=$(cat main); fi
+  echo "$start" > "HEAD"
+fi
 forge=$(cat "HEAD.forge" 2>/dev/null || echo "H0")
 last=$(cat "HEAD.last" 2>/dev/null)
 from=answer
@@ -96,6 +105,10 @@ if [ -f "answer.$n" ]; then from="answer.$n"; fi
 # A turn of the desk can have an answer of its own: a worker's messages are not its to send.
 if [ -f answer.desk ] && [[ $request == *'"role":"designer"'* ]]; then from=answer.desk; fi
 answer=$(cat "$from")
+if [ "$1" = follow-check ] && [[ $answer == *'"error":'* ]]; then
+  echo "$answer"
+  exit 1
+fi
 owed_end=$(of "$answer" '"owed_end":\{([^}]*)\}')
 committed=$(of "$owed_end" '"committed":"([0-9a-f]*)"')
 fill() {
@@ -285,6 +298,10 @@ impl Script {
     }
     async fn release(&self, hub: &MemoryHub, run: usize) {
         use tokio::io::AsyncWriteExt;
+        let mut stream = self.at_gate(hub, run).await;
+        let _ = stream.write_all(b"\n").await;
+    }
+    async fn at_gate(&self, hub: &MemoryHub, run: usize) -> tokio::net::TcpStream {
         let listener = self
             .1
             .lock()
@@ -294,10 +311,7 @@ impl Script {
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         tokio::select! {
             biased;
-            accepted = listener.accept() => {
-                let (mut stream, _) = accepted.unwrap();
-                let _ = stream.write_all(b"\n").await;
-            }
+            accepted = listener.accept() => accepted.unwrap().0,
             () = hub.until(|h| turn_crashed(h).is_some()) => {
                 panic!("{}", turn_crashed(hub).unwrap());
             }
@@ -500,9 +514,13 @@ impl W {
 
     /// The bridge of the other host, with a `roles` of its own.
     async fn second(&self) -> (Running, Script) {
+        self.second_with_head(self.h.opts.data_dir.join("head"))
+            .await
+    }
+
+    async fn second_with_head(&self, head: PathBuf) -> (Running, Script) {
         let mut opts = on(&self.h.opts, "second");
         opts.data_dir.push("second");
-        let head = self.h.opts.data_dir.join("head");
         let roles = Script::new(opts.data_dir.join("roles"), head, wrote(H2));
         opts.roles = roles.program();
         (self.start_as(opts).await, roles)
@@ -1229,14 +1247,31 @@ async fn retain(w: &W, turn: &Value, head: &Value) {
 
 #[tokio::test(start_paused = true)]
 async fn a_running_worker_with_no_start_is_displaced_by_a_remote_bind() {
+    remote_displacement(None, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_remote_bind_recovers_effort_without_a_start() {
+    remote_displacement(Some("high"), false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_remote_bind_preserves_the_displaced_turns_effort() {
+    remote_displacement(Some("high"), true).await;
+}
+
+async fn remote_displacement(effort: Option<&str>, retained: bool) {
     let mut w = W::new().await;
     let path = contracts().join("bridge/doc.bridge.seat.v2.examples/ok/worker-running.json");
     let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    // Its host is gone. Only the turn's note end says that it ran.
+    // Its host is gone. In both cases its note admits the turn.
     let last = doc["bindings"].as_array().unwrap().len() - 1;
     doc["bindings"][last]["host"] = json!("third");
     doc["bindings"][last]["account"] = json!("login");
     doc["bindings"][last]["model"] = json!("model-a");
+    if let Some(effort) = effort {
+        doc["bindings"][last]["effort"] = json!(effort);
+    }
     doc.as_object_mut().unwrap().remove("handoff");
     let number = doc["bindings"][last]["number"].as_u64().unwrap() + 1;
     let turn = doc["turn"].clone();
@@ -1251,6 +1286,23 @@ async fn a_running_worker_with_no_start_is_displaced_by_a_remote_bind() {
     )
     .await
     .unwrap();
+    if retained {
+        // The original bridge published the start after preparation.
+        let start = json!({"id":turn["id"],"phase":"started","host":"third",
+            "seat":worker("impl"),"role":"implementor","started_at":turn["started_at"],
+            "task":{"repo":"demo","issue":12},"binding":turn["binding"],
+            "account":"login","model":"model-a","runtime":"codex","family":"gpt",
+            "effort":effort.unwrap(),"can_write":false,"start_head":H1,
+            "target":{"kind":"tree","repo":"demo","issue":12},
+            "notes":[{"id":turn["notes"][0]}]});
+        hub.publish(
+            Draft::new("evt.bridge.turn", start)
+                .v(3)
+                .id(turn["id"].as_str().unwrap()),
+        )
+        .await
+        .unwrap();
+    }
     let (second, _theirs) = w.second().await;
     let mut over = there("impl", number);
     over["over"] = json!(true);
@@ -1263,12 +1315,14 @@ async fn a_running_worker_with_no_start_is_displaced_by_a_remote_bind() {
     assert_eq!(end["body"]["outcome"], "displaced");
     let start = &w.turns("started")[0].body;
     assert_eq!(start["id"], turn["id"]);
-    // Nothing shows that it prepared: both halves say that it wrote nothing.
     for half in [start, &end["body"]] {
         assert_eq!(half["host"], "third");
+        assert_eq!(half["binding"], turn["binding"]);
         assert_eq!(half["can_write"], false);
-        assert!(half["family"].is_null());
+        assert_eq!(half["effort"].as_str(), effort);
+        assert_eq!(half["family"].as_str(), retained.then_some("gpt"));
     }
+    assert!(doc["bindings"][last + 1].get("effort").is_none());
     assert!(end.get("owed").is_none());
     second.stop().await.unwrap();
     w.check();
@@ -1605,6 +1659,86 @@ async fn two_readers(control: &str, control_first: bool) {
         assert_eq!(json!(done.env.about), read);
     }
     running.stop().await.unwrap();
+    w.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_effort_stays_with_its_binding_and_turn_across_handover() {
+    const REVIEW: &str = "doc.bridge.seat.worker.review.demo.12";
+    let mut w = W::new().await;
+    let mut rules = worker_rules();
+    let offers = rules["mix"][1]["models"].as_array_mut().unwrap();
+    offers[0]["effort"] = json!("high");
+    offers.push(json!({"model":"model-a","accounts":["login"],"effort":"xhigh"}));
+    w.h.change(rules.clone()).await;
+
+    let running = w.start().await;
+    let mut high = here("review", 1);
+    high["effort"] = json!("high");
+    assert_eq!(w.ask(high.clone()).await["state"], "done");
+    assert_eq!(w.h.doc(REVIEW).await["bindings"][0]["effort"], "high");
+    let mut changed = high.clone();
+    changed["effort"] = json!("xhigh");
+    assert_eq!(w.ask(changed).await["state"], "refused");
+    assert_eq!(w.ask(here("review", 1)).await["state"], "refused");
+    running.stop().await.unwrap();
+
+    // The saved binding stands when its offer disappears before a restart.
+    rules["mix"][1]["models"].as_array_mut().unwrap().remove(0);
+    w.h.change(rules).await;
+    let running = w.start().await;
+    assert_eq!(w.ask(high).await["state"], "done");
+    w.roles.answer(1, quiet());
+    let note = Draft::new(
+        "note.review",
+        json!({"text":"Review asked.","review":{"round":1}}),
+    )
+    .id("look-with-effort")
+    .about(kit::About {
+        pr: Some(40),
+        head: Some(H1.into()),
+        ..demo()
+    });
+    let coordinator = w.h.p.connect("coordinator");
+    let place = coordinator
+        .send_note_to(&worker("review"), note)
+        .await
+        .unwrap()
+        .place;
+    w.h.ack(&place).await;
+    assert_eq!(w.roles.runs()[0]["binding"]["effort"], "high");
+    assert_eq!(w.turns("started")[0].body["effort"], "high");
+    assert_eq!(w.turns("ended")[0].body["effort"], "high");
+
+    let (second, _) = w.second().await;
+    let omitted = there("review", 2);
+    assert_eq!(w.ask(omitted.clone()).await["state"], "done");
+    assert_eq!(w.ask(omitted.clone()).await["state"], "done");
+    let mut added = omitted;
+    added["effort"] = json!("high");
+    assert_eq!(w.ask(added).await["state"], "refused");
+    let doc = w.h.doc(REVIEW).await;
+    assert_eq!(doc["bindings"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["bindings"][0]["effort"], "high");
+    assert!(doc["bindings"][1].get("effort").is_none());
+    assert_eq!(doc["turns"][0]["body"]["effort"], "high");
+    w.h.until(|hub| {
+        messages(hub, "evt.bridge.seat")
+            .iter()
+            .any(|e| e.body["state"] == "bound" && e.body["binding"]["number"] == 2)
+    })
+    .await;
+    let bound = w.seats("bound");
+    let event = |number: u64| {
+        bound
+            .iter()
+            .find(|b| b["binding"]["number"] == number)
+            .unwrap()
+    };
+    assert_eq!(event(1)["effort"], "high");
+    assert!(event(2).get("effort").is_none());
+    running.stop().await.unwrap();
+    second.stop().await.unwrap();
     w.check();
 }
 

@@ -107,6 +107,7 @@ impl Fixture {
         let git = self.other_git();
         let r = self.prepared(&assign(), true);
         assert!(find(&r, "req.builder.run").is_none(), "{r}");
+        assert!(r["failure"].get("ready_refused").is_none(), "{r}");
         assert_eq!(r["round_end"]["pushed"], false);
         (r, git)
     }
@@ -153,10 +154,147 @@ fn the_ready_build_follows_a_round_end_that_is_paid_late() {
     let ready = f.turn(&pass);
     let body = &find(&ready, "evt.roles.ready").unwrap()["body"];
     assert_eq!(body["headline"], "Sooner.");
-    assert!(body["text"].as_str().unwrap().ends_with("\n\ndone"));
+    assert!(body["text"].as_str().unwrap().contains(SAID));
     assert!(!f.journal_has("unsent"));
     f.prepared(&again(&assign(), 5), true);
     assert_eq!(f.run.runs().len(), 2);
+}
+
+impl Fixture {
+    /// The work of the held-up turn is pushed, and the journal keeps its Ready.
+    fn keeps_ready(&self) {
+        let (first, git) = self.held_up();
+        finish(git);
+        assert_eq!(self.unprepared(&alone(&first, 2))["outcome"], "clean");
+        assert!(self.journal_has("unsent"));
+    }
+    /// Where the journal's replacement `name` is written.
+    fn replacement(&self, name: &str) -> PathBuf {
+        let dir = self.src.parent().unwrap();
+        let scratch = Some(dir.join("tmp")).filter(|tmp| tmp.is_dir());
+        let scratch = scratch.unwrap_or(dir.to_path_buf());
+        scratch.join(format!(".work.json.{name}.tmp"))
+    }
+    /// A directory in that place, which no user can write as a file. The journal itself stays
+    /// readable.
+    fn blocks_journal(&self, name: &str) -> PathBuf {
+        let path = self.replacement(name);
+        fs::create_dir(&path).unwrap();
+        path
+    }
+    /// The order comes again as `turn`, and its kept Ready goes out with no run of the model.
+    fn sends_kept(&self, turn: u64) {
+        let r = self.prepared(&again(&assign(), turn), false);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        let build = find(&r, "req.builder.run").expect("a Ready build");
+        assert_eq!(build["body"]["head"], self.head());
+        assert!(!self.journal_has("unsent"));
+        assert_eq!(self.run.runs().len(), 1);
+    }
+}
+
+/// hgl-ai#6699: the build of a kept Ready cannot be asked for, as the journal cannot be
+/// written. The Ready is refused, and the order that comes again goes to the model.
+#[test]
+fn a_refused_kept_ready_is_not_sent_later_where_the_journal_could_not_be_written() {
+    let f = Fixture::new();
+    f.keeps_ready();
+    let mut blocked = None;
+    let request = again(&assign(), 3);
+    let (output, p) = f.asked(&request, |p, role| {
+        blocked = Some(f.blocks_journal(&role.id().to_string()));
+        prepared::accept(p)
+    });
+    let r = f.checked(&request, &prepared::ARGS, output);
+    assert_eq!(p.expect("a request")["writes"], false, "{r}");
+    refused_ready(&f, &r, "File exists");
+    let refused = &r["failure"]["ready_refused"];
+    assert_eq!(refused["reason"], r["failure"]["why"], "{r}");
+    assert!(!f.journal_has("unsent"));
+    assert_eq!(f.run.runs().len(), 1);
+
+    fs::remove_dir(blocked.unwrap()).unwrap();
+    f.prepared(&again(&assign(), 4), true);
+    assert_eq!(f.run.runs().len(), 2);
+}
+
+/// The turn that would send it may not act, so nothing was asked for and nothing refused. No
+/// write is needed to keep it.
+#[test]
+fn a_kept_ready_outlives_a_turn_that_the_bridge_refuses() {
+    let f = Fixture::new();
+    f.keeps_ready();
+    let mut blocked = None;
+    let request = again(&assign(), 3);
+    let (output, p) = f.asked(&request, |p, role| {
+        blocked = Some(f.blocks_journal(&role.id().to_string()));
+        prepared::refuse(p)
+    });
+    let r = f.checked(&request, &prepared::ARGS, output);
+    assert_eq!(p.expect("a request")["writes"], false, "{r}");
+    assert_eq!(r["outcome"], "prep-failed", "{r}");
+    assert!(find(&r, "req.builder.run").is_none(), "{r}");
+    assert!(f.journal_has("unsent"));
+
+    fs::remove_dir(blocked.unwrap()).unwrap();
+    f.sends_kept(4);
+}
+
+#[test]
+fn a_kept_ready_outlives_a_role_that_is_killed_while_it_waits_for_the_bridge() {
+    let f = Fixture::new();
+    f.keeps_ready();
+    let (output, p) = f.asked(&again(&assign(), 3), |_, role| {
+        role.kill();
+        None
+    });
+    assert!(p.is_some() && !output.status.success(), "{output:?}");
+    assert!(f.journal_has("unsent"));
+    f.sends_kept(4);
+}
+
+#[test]
+fn a_kept_ready_that_cannot_be_dropped_is_not_asked_for_and_stays() {
+    let f = Fixture::new();
+    f.keeps_ready();
+    // Before the bridge is asked.
+    let blocked = f.blocks_journal("unsent");
+    let r = f.unprepared(&again(&assign(), 3));
+    assert_eq!(r["outcome"], "prep-failed", "{r}");
+    assert!(r["why"].as_str().unwrap().contains("File exists"), "{r}");
+    assert!(f.journal_has("unsent"));
+    fs::remove_dir(blocked).unwrap();
+
+    // And after it accepted: the replacement is gone, so its rename fails.
+    let (r, p) = f.bound(&again(&assign(), 4), |p| {
+        fs::remove_file(f.replacement("unsent")).unwrap();
+        prepared::accept(p)
+    });
+    assert_eq!(p.expect("a request")["writes"], false, "{r}");
+    assert_eq!(r["outcome"], "prep-failed", "{r}");
+    assert!(r.get("failure").is_none(), "{r}");
+    assert!(find(&r, "req.builder.run").is_none(), "{r}");
+    assert!(f.journal_has("unsent"));
+    f.sends_kept(5);
+}
+
+#[test]
+fn replaying_a_kept_ready_rechecks_the_review_limits() {
+    let f = Fixture::new();
+    f.keeps_ready();
+    f.host_file("[roles]\n[seat-codex]\nmax_prompt_chars = 10\n");
+    let result = f.while_held_with(
+        &again(&assign(), 3),
+        &prepared::ARGS,
+        |bridge| {
+            assert!(prepared::serve(bridge, prepared::accept).is_some());
+            review_rules(bridge, "host-a");
+        },
+        |_| panic!("a model ran"),
+    );
+    refused_ready(&f, &result, "10 characters");
+    assert!(!f.journal_has("unsent"));
+    assert_eq!(f.run.runs().len(), 1);
 }
 
 /// The repeated note can come before the round end was paid: its turn pays, and sends.

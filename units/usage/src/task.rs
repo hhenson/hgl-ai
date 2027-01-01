@@ -9,13 +9,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::hub::EVENTS;
-use hgl_ai_kit::{About, Draft, EventStep, Hub, HubError, Message, Place, Seat, key_token};
+use hgl_ai_kit::{
+    About, Doc, Draft, EventStep, Hub, HubError, Message, Place, Seat, Time, key_token,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::run::{ProviderTurnUsage, RunSeat};
-use crate::schema;
+use crate::{schema, store};
 
 pub const RUN: &str = "evt.roles.run";
 pub const SEAT: &str = "evt.bridge.seat";
@@ -390,24 +392,27 @@ impl TaskUsage {
     }
 }
 
-/// Record `change` and give what the task's figures are with it. The inner `Err` refuses it.
-async fn record(
-    hub: &dyn Hub,
-    task: &Task,
-    change: &Change,
-) -> Result<Result<Option<Value>, String>> {
+/// The record of `task`, empty where there is none.
+async fn load(hub: &dyn Hub, task: &Task) -> Result<(Option<Doc>, TaskUsage)> {
+    let name = task.doc_name()?;
+    let doc = hub.doc_get(&name).await?;
+    let usage = match &doc {
+        Some(doc) => serde_json::from_value(doc.value.clone()).with_context(|| {
+            format!(
+                "{name} cannot be read; `hgl-ai usage override skip MESSAGE --reason REASON` sets one \
+                     event of the task aside"
+            )
+        })?,
+        None => TaskUsage::default(),
+    };
+    Ok((doc, usage))
+}
+
+/// Record `change` and give whether there are figures to state. The inner `Err` refuses it.
+async fn record(hub: &dyn Hub, task: &Task, change: &Change) -> Result<Result<bool, String>> {
     let name = task.doc_name()?;
     loop {
-        let doc = hub.doc_get(&name).await?;
-        let mut usage: TaskUsage = match &doc {
-            Some(doc) => serde_json::from_value(doc.value.clone()).with_context(|| {
-                format!(
-                    "{name} cannot be read; `hgl-ai usage override skip MESSAGE --reason REASON` sets one \
-                         event of the task aside"
-                )
-            })?,
-            None => TaskUsage::default(),
-        };
+        let (doc, mut usage) = load(hub, task).await?;
         let folded = usage
             .apply(change)
             .and_then(|new| Ok((new, usage.statement(task)?)));
@@ -427,36 +432,192 @@ async fn record(
                 Err(e) => return Err(e.into()),
             }
         }
-        return Ok(Ok(body.filter(|_| usage.counts(change))));
+        return Ok(Ok(body.is_some() && usage.counts(change)));
     }
 }
 
-/// State a task's figures. The id is the body's own, so what is stated again after a stop
-/// between the record and the event, or after a second delivery, is the one event.
-async fn state(hub: &dyn Hub, task: &Task, body: Value) -> Result<()> {
+/// The task's figures as recorded now, in the form of [`COST`].
+async fn recorded(hub: &dyn Hub, task: &Task) -> Result<Option<Value>> {
+    let (_, usage) = load(hub, task).await?;
+    let body = usage.statement(task).map_err(anyhow::Error::msg)?;
     ensure!(
-        schema::accepts("evt.usage.cost.v1", &body),
+        body.as_ref()
+            .is_none_or(|body| schema::accepts("evt.usage.cost.v1", body)),
         "the figures of {}#{} do not fit {COST}.v1",
         task.repo,
         task.issue
     );
-    let id = format!("usage-cost-{:x}", Sha256::digest(body.to_string()));
+    Ok(body)
+}
+
+/// `doc.usage.task-cost.<repo>.<issue>`, private: what is known of the task's statements, so
+/// that none has to be looked for on the stream.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Said {
+    /// The statement with the highest place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last: Option<Statement>,
+    /// Those that may be published or not, by the event that each is made for.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    open: BTreeMap<String, Draught>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Statement {
+    place: u64,
+    /// The stream that gave the place, by the time that it was made: a stream made again
+    /// counts from the start, and has none of the statements before.
+    stream: Time,
+    /// [`figures_id`] of its body.
+    figures: String,
+}
+
+/// A statement to be published under `id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Draught {
+    id: String,
+    body: Value,
+}
+
+fn figures_id(body: &Value) -> String {
+    format!("usage-cost-{:x}", Sha256::digest(body.to_string()))
+}
+
+/// The document of the task's statements. One that cannot be read is made anew: it is only
+/// what is known of the stream.
+fn read_said(name: &str, doc: Option<&Doc>) -> Said {
+    let Some(doc) = doc else {
+        return Said::default();
+    };
+    serde_json::from_value(doc.value.clone()).unwrap_or_else(|e| {
+        tracing::warn!(
+            name,
+            "what is known of a task's statements is made anew: {e}"
+        );
+        Said::default()
+    })
+}
+
+async fn say(hub: &dyn Hub, task: &Task, draught: &Draught) -> Result<u64> {
     let about = About {
         repo: Some(task.repo.clone()),
         issue: Some(task.issue),
         ..About::default()
     };
-    hub.publish(Draft::new(COST, body).id(id).about(about))
-        .await?;
-    Ok(())
+    let draft = Draft::new(COST, draught.body.clone())
+        .id(draught.id.clone())
+        .about(about);
+    Ok(hub.publish(draft).await?.place.seq)
+}
+
+/// State a task's figures as recorded now, for `event`.
+///
+/// Readers take the last event as the whole, and another instance can record and state more
+/// in the meantime (hgl-ai#7296). So each statement is written down under its event before it
+/// is published, and its place after. Where older figures have the highest place, whoever put
+/// them there states the recorded ones once more. An instance that stops on the way leaves
+/// its statement open, and its event, given again, publishes it under the same id: the hub's
+/// answer is its place, whether it was there or not.
+///
+/// It reads no event of the stream, and only a change of this task, or a stream made again,
+/// makes it try again.
+async fn state(hub: &dyn Hub, task: &Task, event: &str) -> Result<()> {
+    let name = task
+        .doc_name()?
+        .replacen("doc.usage.task.", "doc.usage.task-cost.", 1);
+    // The figures whose statement is already there, before the last one at this place.
+    let mut passed: Option<(String, u64)> = None;
+    let mut stream = hub.stream_state(COST).await?.created;
+    loop {
+        let doc = hub.doc_get(&name).await?;
+        let mut said = read_said(&name, doc.as_ref());
+        let draught = if let Some(open) = said.open.get(event) {
+            open.clone()
+        } else {
+            let Some(body) = recorded(hub, task).await? else {
+                return Ok(());
+            };
+            let figures = figures_id(&body);
+            let is_said = |last: &Statement| last.stream == stream && last.figures == figures;
+            if said.last.as_ref().is_some_and(is_said) {
+                return Ok(());
+            }
+            let id = match &passed {
+                Some((held, place)) if *held == figures => {
+                    format!("usage-cost-{:x}", Sha256::digest(format!("{body}{place}")))
+                }
+                _ => figures,
+            };
+            let draught = Draught { id, body };
+            said.open.insert(event.to_owned(), draught.clone());
+            let written = store::put_rev(hub, &name, doc.as_ref(), json!(said)).await?;
+            if written.is_none() {
+                continue;
+            }
+            draught
+        };
+        let place = say(hub, task, &draught).await?;
+        let now = hub.stream_state(COST).await?.created;
+        if now != stream {
+            // Which of the two gave the place is not known. It is still open: asked again.
+            stream = now;
+            continue;
+        }
+        let figures = figures_id(&draught.body);
+        // Write the place down. `stream` gave it.
+        loop {
+            passed = None;
+            let doc = hub.doc_get(&name).await?;
+            let held = read_said(&name, doc.as_ref());
+            let mut next = held.clone();
+            if next.open.get(event) == Some(&draught) {
+                next.open.remove(event);
+            }
+            let mut now = stream;
+            let is_last = match &next.last {
+                Some(last) if last.stream == stream => {
+                    passed = (last.place > place).then(|| (figures.clone(), last.place));
+                    passed.is_none()
+                }
+                // One of the two streams is gone. Asked after the document is read: should
+                // another instance write down more since, this write finds it changed.
+                Some(_) => {
+                    now = hub.stream_state(COST).await?.created;
+                    now == stream
+                }
+                None => true,
+            };
+            if is_last {
+                next.last = Some(Statement {
+                    place,
+                    stream,
+                    figures: figures.clone(),
+                });
+            }
+            if next == held
+                || store::put_rev(hub, &name, doc.as_ref(), json!(next))
+                    .await?
+                    .is_some()
+            {
+                stream = now;
+                break;
+            }
+        }
+    }
 }
 
 /// Record `change`, then state the task's figures. Also for a change that is recorded
-/// already: a stop can have come before its event. The inner `Err` refuses it.
-pub async fn count(hub: &dyn Hub, task: &Task, change: &Change) -> Result<Result<(), String>> {
+/// already: a stop can have come before its event. `event` is the id of the one that has it.
+/// The inner `Err` refuses it.
+pub async fn count(
+    hub: &dyn Hub,
+    task: &Task,
+    change: &Change,
+    event: &str,
+) -> Result<Result<(), String>> {
     match record(hub, task, change).await? {
-        Ok(Some(body)) => state(hub, task, body).await.map(Ok),
-        Ok(None) => Ok(Ok(())),
+        Ok(true) => state(hub, task, event).await.map(Ok),
+        Ok(false) => Ok(Ok(())),
         Err(why) => Ok(Err(why)),
     }
 }
@@ -506,13 +667,17 @@ pub(crate) struct Earlier {
 
 impl Earlier {
     pub(crate) async fn open(hub: &dyn Hub, kinds: &[&str]) -> Result<Self> {
-        Ok(Self {
+        Ok(Self::between(kinds, 0, hub.events_tail().await?))
+    }
+
+    pub(crate) fn between(kinds: &[&str], after: u64, tail: Place) -> Self {
+        Self {
             kinds: kinds.iter().map(|kind| (*kind).to_owned()).collect(),
-            at: Place::new(EVENTS, 0),
-            tail: hub.events_tail().await?,
+            at: Place::new(EVENTS, after),
+            tail,
             gone: 0,
             unread: 0,
-        })
+        }
     }
 
     pub(crate) async fn next(&mut self, hub: &dyn Hub) -> Result<Option<Message>> {
@@ -544,7 +709,7 @@ pub async fn count_history(hub: &dyn Hub) -> Result<Option<Missed>> {
     let mut missed = Missed::default();
     let mut stated = BTreeSet::new();
     let mut earlier = Earlier::open(hub, &[RUN, SEAT]).await?;
-    let mut last = BTreeMap::new();
+    let mut counted = BTreeSet::new();
     let mut unreadable = BTreeSet::new();
     while let Some(msg) = earlier.next(hub).await? {
         let (task, change) = match read(&msg) {
@@ -556,7 +721,7 @@ pub async fn count_history(hub: &dyn Hub) -> Result<Option<Missed>> {
             }
         };
         match record(hub, &task, &change).await {
-            Ok(Ok(body)) => {
+            Ok(Ok(states)) => {
                 match change {
                     Change::Run {
                         seat: Seat::Worker { role, .. },
@@ -570,8 +735,8 @@ pub async fn count_history(hub: &dyn Hub) -> Result<Option<Missed>> {
                     }
                     Change::Run { .. } => {}
                 }
-                if let Some(body) = body {
-                    last.insert(task, body);
+                if states {
+                    counted.insert(task);
                 }
             }
             Ok(Err(why)) => tracing::warn!(id = msg.env.id, why, "an earlier event is refused"),
@@ -584,8 +749,8 @@ pub async fn count_history(hub: &dyn Hub) -> Result<Option<Missed>> {
             }
         }
     }
-    for (task, body) in last {
-        match state(hub, &task, body).await {
+    for task in counted {
+        match state(hub, &task, HISTORY).await {
             Err(e) if !e.is::<HubError>() => {
                 tracing::warn!("a task's earlier figures are not stated: {e:#}");
             }

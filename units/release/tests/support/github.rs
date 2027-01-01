@@ -17,7 +17,7 @@ use hgl_ai_release::{
     git::{Git, Refused, Remote},
     github::{
         app::Rights,
-        http::{Method, Reply, Request, Transport},
+        http::{Get, Got, Method, Reply, Request, Transport},
     },
     sources::Extra,
 };
@@ -135,6 +135,8 @@ pub struct State<S> {
     pub bypass: bool,
     /// How a workflow ends. `None`: it goes on.
     pub ends: Option<&'static str>,
+    /// A scripted reply in place of the generated workflow runs.
+    pub run_rows: Option<Vec<Value>>,
     /// How often a new workflow is not known yet.
     pub unknown_for: usize,
     /// The files of the workflows that a tag of the App starts.
@@ -143,6 +145,13 @@ pub struct State<S> {
     pub ends_of: BTreeMap<&'static str, Option<&'static str>>,
     /// Those that were started: the file, the branch and its commit.
     pub started: Vec<(String, String, String)>,
+    /// How long a token lasts, and how long each of the next ones takes to come.
+    pub life: Duration,
+    pub mint_takes: Vec<Duration>,
+    /// Each run whose failed jobs were run again.
+    pub rerun: Vec<u64>,
+    /// What GitHub has recorded of the whole repository, the newest first.
+    pub activity: Vec<Value>,
     pub pages: BTreeMap<String, Value>,
     pub pulls: Vec<Pull>,
     pub issues: Vec<bool>,
@@ -166,6 +175,10 @@ pub struct State<S> {
     pub loose: bool,
     /// A sync commit gets a tree of its own, as a fault of the unit would give it.
     pub another_tree: bool,
+    /// What each address gives that is read as a file: its status and its text.
+    pub places: BTreeMap<String, (u16, String)>,
+    /// Each that was read so, and whether with a token.
+    pub reads: Vec<(String, bool)>,
 }
 
 pub struct GitHub<S = Memory> {
@@ -236,10 +249,15 @@ impl<S: Store> GitHub<S> {
             rules: vec!["pull_request"],
             bypass: true,
             ends: Some("success"),
+            run_rows: None,
             unknown_for: 0,
             tag_starts: vec!["hgl-ai-proof.yml"],
             ends_of: BTreeMap::new(),
             started: Vec::new(),
+            life: Duration::hours(1),
+            mint_takes: Vec::new(),
+            rerun: Vec::new(),
+            activity: Vec::new(),
             pages: BTreeMap::new(),
             pulls: Vec::new(),
             issues: Vec::new(),
@@ -253,6 +271,8 @@ impl<S: Store> GitHub<S> {
             guarded: true,
             loose: false,
             another_tree: false,
+            places: BTreeMap::new(),
+            reads: Vec::new(),
         };
         Self {
             api: api.into(),
@@ -364,8 +384,11 @@ impl<S: Store> GitHub<S> {
         }
         // The App's own statement, and not a token.
         assert_eq!(who.split('.').count(), 3);
-        let now = self.clock.now();
         let mut state = self.state();
+        if mint && !state.mint_takes.is_empty() {
+            self.clock.advance(state.mint_takes.remove(0));
+        }
+        let now = self.clock.now();
         let Some(installed) = state.installed.clone() else {
             return Some(refuse(404, "Not Found"));
         };
@@ -388,7 +411,7 @@ impl<S: Store> GitHub<S> {
             return Some(refuse(422, why));
         }
         let token = format!("scripted-installation-token-{}", state.minted.len());
-        let until = now + Duration::hours(1);
+        let until = now + state.life;
         state.minted.push((repo.clone(), rights.clone()));
         let kept = (repo.clone(), rights.clone(), until);
         state.tokens.insert(token.clone(), kept);
@@ -407,6 +430,9 @@ impl<S: Store> GitHub<S> {
     /// The runs at a commit: those of each tag, and then those that were started.
     fn runs(&self, commit: &str) -> Vec<Value> {
         let state = self.state();
+        if let Some(rows) = &state.run_rows {
+            return rows.clone();
+        }
         let refs = state.store.refs();
         let tags = refs.iter().filter(|(_, at)| *at == commit);
         let tags = tags.filter_map(|(name, _)| name.strip_prefix("refs/tags/"));
@@ -522,6 +548,12 @@ impl<S: Store> GitHub<S> {
                 let tags: Vec<_> = tags.map(|name| json!({ "name": name })).collect();
                 self.part(repo, "tags", &tags, &asked)
             }
+            ("GET", ["activity"]) => {
+                // The next page's address is the fake's own.
+                assert!(asked("page").is_some() || asked("direction").as_deref() == Some("desc"));
+                let all = self.state().activity.clone();
+                self.part(repo, "activity", &all, &asked)
+            }
             ("GET", ["compare", range]) => {
                 let (main, commit) = range.split_once("...").unwrap();
                 match self.state().store.holds(main, commit) {
@@ -541,6 +573,13 @@ impl<S: Store> GitHub<S> {
                     200,
                     json!({ "total_count": runs.len(), "workflow_runs": runs }),
                 )
+            }
+            ("GET", ["actions", "runs", id]) => {
+                let id: u64 = id.parse().unwrap();
+                match self.state().rerun.contains(&id) {
+                    true => answer(200, json!({ "id": id })),
+                    false => none(),
+                }
             }
             ("GET", ["actions", "workflows"]) => {
                 let all = self.state().workflows.clone().into_iter();
@@ -565,9 +604,19 @@ impl<S: Store> GitHub<S> {
             ("POST", ["actions", "workflows", file, "dispatches"]) => {
                 let branch = word("ref");
                 let mut state = self.state();
-                let at = state.store.refs()[&format!("refs/heads/{branch}")].clone();
+                let refs = state.store.refs();
+                let named = ["heads", "tags"].map(|of| format!("refs/{of}/{branch}"));
+                let at = named
+                    .iter()
+                    .find_map(|name| refs.get(name))
+                    .unwrap()
+                    .clone();
                 state.started.push(((*file).to_owned(), branch, at));
                 answer(204, Value::Null)
+            }
+            ("POST", ["actions", "runs", id, "rerun-failed-jobs"]) => {
+                self.state().rerun.push(id.parse().unwrap());
+                answer(201, json!({}))
             }
             ("GET", ["commits", _, "check-runs"]) => {
                 let runs = [json!({ "name": "proof", "conclusion": self.state().ends })];
@@ -610,7 +659,10 @@ impl<S: Store> GitHub<S> {
                 let open = if pull.open { "open" } else { "closed" };
                 answer(
                     200,
-                    json!({ "head": { "sha": pull.head }, "state": open, "merged": pull.merged }),
+                    json!({
+                        "head": { "sha": pull.head }, "base": { "ref": "main" }, "state": open,
+                        "merged": pull.merged,
+                    }),
                 )
             }
             ("PUT", ["pulls", id, "merge"]) => {
@@ -664,6 +716,16 @@ impl<S: Store> Transport for GitHub<S> {
             ..
         } = request;
         self.answer(&method, url, authorization, body)
+    }
+
+    async fn read(&self, get: Get<'_>) -> Result<Got> {
+        let mut state = self.state();
+        let has_token = get.authorization.is_some();
+        state.reads.push((get.url.to_owned(), has_token));
+        let found = state.places.get(get.url).cloned();
+        let (status, text) = found.unwrap_or((404, String::new()));
+        ensure!(text.len() <= get.max, "the file is too large");
+        Ok(Got::of(status, text.as_bytes(), get.keep))
     }
 }
 

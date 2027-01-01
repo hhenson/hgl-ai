@@ -43,6 +43,24 @@ when filtered). `--json` gives the same selection as an array of the whole
 events, as they are stored. A limit of 0, an empty `--key` or `--by`, or a
 `--from` after `--to`, is a usage error.
 
+The operator or tapped owner can set a live operating figure such as
+`rules.max_warnings` with `rules set`. Setting it to `null` restores the
+default. Rules takes write and hold-command retry budgets from the document
+(default 8), and checks activation against its shadow age (7 days) and the
+existing owner ruling. An edit reply names up to 20 unguarded mix offers by
+default, plus a count of any remaining offers. Log lines name up to 8 keys by
+default. Redacted text previews default to 200 bytes and can be shortened.
+The full JSON output is unchanged by preview settings. New ways can grow
+the section to 60 rows by default. A section already above its limit can
+shrink or stay the same size. Fixed-interval schedules must meet
+`scheduler.min_period`, which defaults to 10 seconds.
+
+Rules checks new operating field names, values and combinations visible in
+the document before it publishes a revision. Older revisions remain readable,
+and an unchanged operating conflict does not block unrelated edits. Services
+check overrides against their local settings and installed limits. Rules edits
+grant no hub or receiver permissions.
+
 `rules health [--json]` (and bare `health [--json]`) runs offline without
 connecting to the hub and reports `health.v1` JSON under `--json` or concise
 check lines in plain text: `settings` (`[rules.hub]` loads from the host file
@@ -80,9 +98,26 @@ A changed account, or one that a set names, needs a live login for its whole
 group (host, user, runtime). A revert that leaves an account group as it is
 does not check its logins.
 
+The mix may offer an account with a model that no usage guard covers. Such an edit or
+revert is stored, and its answer names each such account and model under `warnings`,
+which `rules set` and `rules revert` print. An edit of `mix`, of `accounts` or of
+`usage_dispatch` or a key below it is told of all of them, one of `accounts.NAME` of
+that account's, also where the answer is `unchanged`. A revert is told by the sections
+that it changes. The answer names at most 20 and then counts the rest. A guard covers
+its own `model` on the login that its `profile` names, where its `runtime` is that
+account's. One with a limit of the scope `all` covers every model of that login. Where
+nothing is missing the answer has no `warnings`.
+
 The key of a `builder` figure is a host name (`build-1`, not `build_1`).
 Edits and reverts may not add or change another key. A stored one can be
 removed and blocks no other edit.
+
+Set `roles.cargo_build_jobs.HOST` for Cargo jobs or
+`roles.rust_test_threads.HOST` for Rust test threads in an implementor's turn.
+Both take integers from 1 through 256 and use the same host names as builder
+figures. Set an entry to `null` to remove only that host's override. A replacement
+of the `roles` section follows the same host and value rules. A stored invalid
+host key can be removed individually and does not block edits to other entries.
 
 A pin's key is a unit name, a freeze's a repository name. Their reasons are
 one line of 1 to 200 bytes. Their authors, and a schedule's, are one line of 1
@@ -101,8 +136,8 @@ that breaks one of these blocks no other edit, hold expiry or recovery.
 `SETTERS` in `src/edit.rs` is the one table of who may set which key. A key
 without a row is open to the owner, the operator and the controller. The rows
 for the owner and the operator alone are `runbook`, `seat`, `context`,
-`screen_rules`, `review`, `deputy`, `powers`, `ways`, `wakes`, `builder` and
-`tester` (their figures), an account's host, user or runtime,
+`screen_rules`, `review`, `deputy`, `powers`, `ways`, `wakes`, `builder`,
+`tester` and `roles` (their figures), an account's host, user or runtime,
 `fleet.bridge_hosts` and `fleet.owner_only`. To widen one, add the asker to its row. The controller
 may not name those keys. Its field edits, replacements and reverts must
 leave their effective values unchanged. Review rows compare in full because
@@ -133,6 +168,18 @@ pauses of up to a minute, also past its `until`: the write may have landed.
 A refusal is final. `doc.rules.archive.rN` retains the document and event
 beyond the bucket history. Login reports are ordered by event position.
 
+The journal reserves the next event position. The hub checks the position
+when storing the event, even if a retry outlives the duplicate window.
+If another event took that position, the writer checks it before reserving
+another. Older journals without a reservation, expired duplicate windows
+and future-dated archives require an event lookup before retrying.
+If competing writes exhaust the attempts during startup, the writer resumes
+the journal with the same backoff as a request.
+
+While no service reads task waivers, PR events leave no waiver history.
+Before enabling the first proof, define when to remove push receipts,
+heads and bindings.
+
 On rollback keep a refusal-aware rules reader. New refusals use
 `refusal_fingerprint` even in a pending journal outcome. The reader at
 `f3a08bb2` rejects those IDs as already used. Earlier receipts containing
@@ -149,6 +196,7 @@ Resolve discrepancies and verify the pending orders clear. Corrected edits need 
 Null removes it. Every edit and revert checks it against the whole document:
 
 - `default` is a row of its `models`.
+- The name of each row of `models` matches `^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$`.
 - Each model has a row in the top-level `models`, each account one in
   `accounts`, on the deputy's `host`.
 - The accounts that the menu gives one model are all of one runtime. No row

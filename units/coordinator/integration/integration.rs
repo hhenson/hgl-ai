@@ -1083,16 +1083,100 @@ async fn the_built_program_starts_the_task_that_the_operator_names() {
     assert_eq!(stored(&live, NOTES).await, ["note.assign", "note.assign"]);
 }
 
-/// Run `why` with the service's own host file, as the installed front does.
-fn why(settings: &Path, task: &str) -> (Option<i32>, Value) {
+/// Run a reading command with the service's own host file, as the installed
+/// front does.
+fn show(settings: &Path, verb: &str, of: &str) -> (Option<i32>, Value) {
     let out = program()
-        .args(["coordinator", "why", task, "--json", "--host-file"])
+        .args(["coordinator", verb, of, "--json", "--host-file"])
         .arg(settings)
         .output()
         .unwrap();
     let value = serde_json::from_slice(&out.stdout)
-        .unwrap_or_else(|e| panic!("{task}: {e}: {}", String::from_utf8_lossy(&out.stderr)));
+        .unwrap_or_else(|e| panic!("{verb} {of}: {e}: {}", String::from_utf8_lossy(&out.stderr)));
     (out.status.code(), value)
+}
+
+fn why(settings: &Path, task: &str) -> (Option<i32>, Value) {
+    show(settings, "why", task)
+}
+
+/// The bridge of another host stored the parts. The program reads them with
+/// no more than the rights that this unit's `unit.toml` gives it.
+#[tokio::test]
+async fn the_built_program_reads_a_long_message_of_another_host_whole() {
+    let own = fs::read_to_string("unit.toml").unwrap();
+    let layout = Layout::read("../../contracts".as_ref())
+        .unwrap()
+        .with_units(&[("unit.toml".into(), own)])
+        .unwrap();
+    let live = LaidOut::start(&layout, &["coordinator", "bridge.host-b"]).await;
+    let clock = Arc::new(UtcClock);
+    let bridge = live.connect("bridge.host-b", clock).await.unwrap();
+    let dir = OwnedDir::new("coordinator-message").unwrap();
+    let credential = dir.path().join("key");
+    fs::write(&credential, live.credential("coordinator").render()).unwrap();
+    let settings = dir.path().join("settings.toml");
+    let url = live.url();
+    let table = format!("[coordinator.hub]\nurl = {url:?}\ncredential = {credential:?}\n");
+    fs::write(&settings, table).unwrap();
+
+    let e = example("bridge/evt.bridge.turn.v3.examples/ok/ended-with-shared-message");
+    let about: About = serde_json::from_value(e["env"]["about"].clone()).unwrap();
+    let turn = "20261219T083000Z-host-b-impl-demo-12-1-2";
+    let end = async |id: &str, summary: &str, cut: bool| {
+        let mut body = e["body"].clone();
+        body["id"] = json!(turn);
+        body["host"] = json!("host-b");
+        body["summary"] = json!(summary);
+        body["summary_truncated"] = json!(cut);
+        body["last_message_parts"] = json!(2);
+        let event = Draft::new("evt.bridge.turn", body).v(3).id(id);
+        let sent = bridge.publish(event.about(about.clone())).await.unwrap();
+        sent.place.seq.to_string()
+    };
+    let store = async |id: &str, part: usize, text: &str| {
+        let key = format!("doc.bridge.turn-message.{id}.{part}");
+        let value = json!({"end":id,"turn":turn,"part":part,"text":text});
+        bridge.doc_create(&key, value).await.unwrap();
+    };
+
+    // The first part is as long as a part may be.
+    let parts = ["é".repeat(32_768), "\n\nLast paragraph.\n".to_owned()];
+    let text = parts.concat();
+    for (n, part) in parts.iter().enumerate() {
+        store("long-end", n, part).await;
+    }
+    let summary = hgl_ai_kit::redact::single_line(&text, 8192);
+    let place = end("long-end", &summary, true).await;
+    let (code, value) = show(&settings, "turn-message", &place);
+    assert_eq!(code, Some(0), "{}", value["error"]);
+    assert!(value["message"] == text, "the message is not whole");
+
+    // What the hub holds of the second part is no JSON.
+    store("broken-end", 0, "Worked through ").await;
+    let bucket = live.admin().get_key_value("doc_bridge").await.unwrap();
+    bucket
+        .put("turn-message.broken-end.1", "no JSON".into())
+        .await
+        .unwrap();
+    let place = end("broken-end", "Worked through both cases.", false).await;
+    let (code, value) = show(&settings, "turn-message", &place);
+    assert_eq!(code, Some(0), "{value}");
+    assert_eq!(
+        value["message"],
+        "Worked through both cases.\n… (part 2 of 2 of the complete message is invalid; \
+         this is the summary in the turn record)"
+    );
+
+    // A read that the hub fails says nothing of a part.
+    live.admin().delete_stream("KV_doc_bridge").await.unwrap();
+    let (code, value) = show(&settings, "turn-message", &place);
+    assert_ne!(code, Some(0), "{value}");
+    assert!(value.get("message").is_none(), "{value}");
+    assert!(
+        value["error"].as_str().unwrap().contains("doc_bridge"),
+        "{value}"
+    );
 }
 
 #[tokio::test]

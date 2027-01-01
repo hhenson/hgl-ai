@@ -62,6 +62,7 @@ fn main() -> io::Result<()> {
         "forge",
         "lander",
         "owner",
+        "release",
         "roles",
         "rules",
     ] {

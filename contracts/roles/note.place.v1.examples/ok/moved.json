@@ -1,0 +1,15 @@
+{
+  "env": {
+    "id": "note-place-moved-architect-2",
+    "kind": "note.place",
+    "v": 1,
+    "time": "20261231T090000Z",
+    "sender": "coordinator",
+    "to": "controller"
+  },
+  "body": {
+    "text": "architect moved from claude-a (model-a) to claude-b (model-a). claude-a: all week is 77% used, stop 80%.",
+    "event": "place-moved-architect-2",
+    "seat": "architect"
+  }
+}

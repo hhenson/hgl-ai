@@ -8,13 +8,17 @@ use std::time::Duration;
 /// The limit of a step without `memcap_gb`.
 const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
 
+/// The highest CPU weight that systemd takes.
+pub(crate) const MOST_CPU_WEIGHT: u32 = 10_000;
+
 /// Each figure with its lowest and highest value in the rules document.
-pub(crate) const FIGURES: [(&str, u32, u32); 20] = [
+pub(crate) const FIGURES: [(&str, u32, u32); 24] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
     ("step_idle_min_percent", 1, 100),
     ("step_idle_wait_seconds", 1, u32::MAX),
     ("step_backfill_seconds", 0, u32::MAX),
+    ("step_count_percent", 1, 100),
     ("step_small_mib", 0, 1 << 20),
     ("step_small_total_mib", 0, 1 << 20),
     ("step_growth_percent", 0, 100),
@@ -30,8 +34,11 @@ pub(crate) const FIGURES: [(&str, u32, u32); 20] = [
     ("step_max_parallel", 0, 1024),
     // How often to check a peer for released memory.
     ("step_poll_ms", 100, 60_000),
+    ("resource_store_mib", 0, 1 << 20),
     ("step_artifacts_mib", 0, 1 << 20),
     ("step_wait_report_gib", 0, 65_536),
+    ("build_cpu_weight", 1, MOST_CPU_WEIGHT),
+    ("gate_cpu_weight", 1, MOST_CPU_WEIGHT),
 ];
 
 /// The figures in force, as admission uses them.
@@ -48,6 +55,7 @@ pub(crate) struct Rules {
     pub idle_min_percent: u32,
     /// How long smaller requests may pass a waiting one. `MAX`: always.
     pub backfill: Duration,
+    pub count_percent: u32,
     /// A step that asks at most `small` may pass a request that does not fit after
     /// that, while such steps hold at most `passed` together (hgl-ai#3155).
     pub small: u64,
@@ -79,9 +87,14 @@ pub(crate) struct Rules {
     pub poll: Duration,
     /// See [`artifacts`]. Admission does not use it.
     pub artifacts: u64,
+    pub resource_store: u64,
     /// How far a memory figure of the pool, in bytes, moves before a
     /// waiting build shows them again ([`Rules::wait_moved`]).
     pub report_bytes: u64,
+    /// The CPU weights of a build and of a landing's gate ([`super::weights`]). Admission
+    /// does not use them.
+    pub build_cpu_weight: u32,
+    pub gate_cpu_weight: u32,
 }
 
 pub(super) fn above(peak: u64, margin: u32, least_margin: u64) -> u64 {
@@ -99,6 +112,7 @@ impl Rules {
             idle_min_percent: 50,
             idle_wait: Duration::from_secs(30 * 60),
             backfill: Duration::from_secs(120),
+            count_percent: 100,
             small: 1 << 30,
             passed: 4 << 30,
             growth_percent: 25,
@@ -114,7 +128,11 @@ impl Rules {
             parallel: 8,
             poll: Duration::from_secs(1),
             artifacts: ARTIFACT_LIMIT,
+            resource_store: resource_store(&Builder::default()),
             report_bytes: 4 << 30,
+            // systemd's own default. All author runs together have 25 (hgl-ai#6632).
+            build_cpu_weight: 100,
+            gate_cpu_weight: 400,
         }
     }
 
@@ -167,6 +185,7 @@ impl Rules {
                 Some(0) => Duration::MAX,
                 set => set.map_or(was.backfill, |n| Duration::from_secs(n.into())),
             },
+            count_percent: cfg.step_count_percent.unwrap_or(was.count_percent),
             small: mib(cfg.step_small_mib, was.small),
             passed: mib(cfg.step_small_total_mib, was.passed),
             growth_percent: cfg.step_growth_percent.unwrap_or(was.growth_percent),
@@ -182,8 +201,11 @@ impl Rules {
             parallel: most(cfg.step_max_parallel, was.parallel),
             poll: ms(cfg.step_poll_ms, was.poll),
             artifacts: artifacts(cfg)?,
+            resource_store: resource_store(cfg),
             report_bytes: (cfg.step_wait_report_gib)
                 .map_or(was.report_bytes, |n| u64::from(n) << 30),
+            build_cpu_weight: cfg.build_cpu_weight.unwrap_or(was.build_cpu_weight),
+            gate_cpu_weight: cfg.gate_cpu_weight.unwrap_or(was.gate_cpu_weight),
         })
     }
 
@@ -232,6 +254,7 @@ impl Rules {
             "step_idle_min_percent": self.idle_min_percent,
             "step_idle_wait_seconds": self.idle_wait.as_secs(),
             "step_backfill_seconds": backfill,
+            "step_count_percent": self.count_percent,
             "step_small_mib": self.small >> 20,
             "step_small_total_mib": self.passed >> 20,
             "step_growth_percent": self.growth_percent,
@@ -245,8 +268,11 @@ impl Rules {
             "step_jobs": self.jobs,
             "step_max_parallel": off(self.parallel),
             "step_poll_ms": self.poll.as_millis() as u64,
+            "resource_store_mib": artifacts_mib(self.resource_store),
             "step_artifacts_mib": artifacts_mib(self.artifacts),
             "step_wait_report_gib": self.report_bytes >> 30,
+            "build_cpu_weight": self.build_cpu_weight,
+            "gate_cpu_weight": self.gate_cpu_weight,
         });
         if !self.jobs_by_step.is_empty() {
             report["jobs_by_step"] = json!(&*self.jobs_by_step);
@@ -264,6 +290,13 @@ pub(crate) fn artifacts(cfg: &Builder) -> Result<u64, String> {
         Some(0) => u64::MAX,
         Some(mib) => u64::from(mib) << 20,
     })
+}
+
+pub(crate) fn resource_store(cfg: &Builder) -> u64 {
+    match cfg.resource_store_mib.unwrap_or(1024) {
+        0 => u64::MAX,
+        mib => u64::from(mib) << 20,
+    }
 }
 
 /// That limit as its setting has it.
@@ -337,14 +370,19 @@ pub(crate) fn live(
         ));
     }
     for (name, hosts) in section.as_object().into_iter().flatten() {
-        if matches!(
-            name.as_str(),
-            "step_min_jobs"
-                | "step_cpu_sample_ms"
-                | "step_cpu_burst_ms"
-                | "step_wait_report_cores"
-                | "step_sdk_jobs"
-        ) {
+        if crate::operating::NAMES.contains(&name.as_str())
+            || matches!(
+                name.as_str(),
+                "test_slots"
+                    | "queue_order"
+                    | "queue_wait_minutes"
+                    | "step_min_jobs"
+                    | "step_cpu_sample_ms"
+                    | "step_cpu_burst_ms"
+                    | "step_wait_report_cores"
+                    | "step_sdk_jobs"
+            )
+        {
             continue;
         }
         if name == "jobs_by_step" {
@@ -385,8 +423,18 @@ pub(crate) fn of_host(section: &Value, host: &str) -> Value {
         Some(((*name).to_owned(), value.clone()))
     });
     let mut result = Value::Object(set.collect());
-    if let Some(value) = section.get("jobs_by_step").and_then(|v| v.get(host)) {
-        result["jobs_by_step"] = value.clone();
+    for name in [
+        "jobs_by_step",
+        "test_slots",
+        "queue_order",
+        "queue_wait_minutes",
+    ]
+    .into_iter()
+    .chain(crate::operating::NAMES)
+    {
+        if let Some(value) = section.get(name).and_then(|v| v.get(host)) {
+            result[name] = value.clone();
+        }
     }
     result
 }
@@ -469,13 +517,13 @@ mod tests {
         assert_eq!(
             rules.report(),
             json!({"step_pool_gib":0,"step_reserve_gib":reserve,"step_backfill_seconds":120,"step_idle_wait_seconds":1800,"step_idle_min_percent":50,
-                "step_small_mib":1024,"step_small_total_mib":4096,"step_growth_percent":25,
+                "step_count_percent":100,"step_small_mib":1024,"step_small_total_mib":4096,"step_growth_percent":25,
                 "step_growth_largest_percent":100,
                 "step_peak_margin_percent":10,"step_peak_margin_mib":256,"step_unmeasured_gib":32,
                 "step_peak_runs":10,"step_peaks_kept":50,"slots":1,"step_jobs":8,
                 "step_max_parallel":8,
-                "step_poll_ms":1000,"step_artifacts_mib":256,
-                "step_wait_report_gib":4})
+                "step_poll_ms":1000,"step_artifacts_mib":256,"resource_store_mib":1024,
+                "step_wait_report_gib":4,"build_cpu_weight":100,"gate_cpu_weight":400})
         );
     }
 

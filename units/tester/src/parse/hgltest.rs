@@ -36,7 +36,7 @@ static PROBLEM: LazyLock<Regex> = LazyLock::new(|| {
 /// The progress lines of `hgl` (`crates/hgl_cli/src/progress.rs` in hgl-compiler): a
 /// phase that began, goes on or ended, and the summary. Each phase is named here, so a
 /// line of any other shape is still an error.
-static PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
     let time = r"(?:\d+m\d{2}|\d+\.\d{2})s";
     let phase = "reading|checking|lowering|preparing the runtime library|generating|compiling\
                  |linking|running|testing";

@@ -3,7 +3,7 @@
 //! record and what was done since the seat's last turn. It has no tree, no round end and no
 //! handoff. It can only answer in that thread, and propose an act there ([`crate::act`]). An
 //! event that wakes it has a turn of the same kind (hgl-ai#3986), in which it writes in the
-//! thread of the event's subject.
+//! thread of the event's subject, and proposes only in the one that the note names.
 use crate::{
     Env, act,
     ask::{self, KIND},
@@ -45,6 +45,26 @@ pub fn thread(j: &Job) -> Option<&str> {
     let link = j.items()[0].note["body"]["event"]["link"].as_str()?;
     let (_, id) = link.rsplit_once("/t/")?;
     ask::names_thread(id).then_some(id)
+}
+
+/// The thread of the turn's note, the only one in which it proposes an act. The bridge refuses
+/// a proposal in any other. `None`: a wake that names none.
+pub fn noted(j: &Job) -> Option<&str> {
+    if !j.woken() {
+        return crate::said::thread(j);
+    }
+    let id = j.items()[0].note["env"]["about"]["ask"].as_str()?;
+    ask::names_thread(id).then_some(id)
+}
+
+/// The thread that the wake names (`env.about.ask`), for an event whose link names none. The
+/// deputy writes there where it found no other thread of the subject, and its message opens
+/// the thread where it is not there yet (hgl-ai#5249).
+pub fn fallback(j: &Job) -> Option<&str> {
+    if !j.woken() || thread(j).is_some() {
+        return None;
+    }
+    noted(j)
 }
 
 /// Whether `body` is a wake's: an event with its link, at a stage that sends a note.
@@ -108,7 +128,7 @@ pub fn check(j: &Job) -> Result<()> {
     ensure!(
         j.owner_thread
             .as_ref()
-            .is_none_or(|t| t.record["id"].as_str() == thread),
+            .is_none_or(|t| t.record["id"].as_str() == thread.or(fallback(j))),
         "the record is not of the thread that the note names"
     );
     ensure!(
@@ -231,7 +251,7 @@ pub async fn look(
         let out = out.borrow();
         out.searched.contains(*id) && !out.found.contains(*id)
     };
-    if !j.woken() || thread(j).is_some() {
+    if !j.woken() || thread(j).is_some() || (to.is_some() && to == fallback(j)) {
         return Ok(());
     }
     let (Some(id), Some(subject)) = (to.filter(waits), subject(j)) else {
@@ -258,12 +278,42 @@ pub async fn look(
     Ok(())
 }
 
+/// Why a woken run may not propose an act now, if it may not (hgl-ai#5249). The owner did not
+/// ask for it, so the message that says why comes first, in the same thread. That message also
+/// opens the thread where it is not there yet.
+pub fn unproposed(j: &Job, out: &Outbox) -> Option<String> {
+    if !j.woken() {
+        return None;
+    }
+    let Some(own) = noted(j) else {
+        return Some(
+            "the note of this event names no thread to propose in. Say in words what you propose"
+                .into(),
+        );
+    };
+    if ask::replied(&out.messages, own, false) {
+        return None;
+    }
+    let other = thread(j).is_some_and(|id| id != own);
+    Some(if other || out.messages.iter().any(ask::is_words) {
+        format!(
+            "this turn proposes in {own} alone, after a message there, and its one message is \
+             for another thread. What it proposes is said in that message, in words"
+        )
+    } else {
+        format!(
+            "this turn proposes in {own} alone, and only after its message there. If that is the \
+             thread to write in, send the message first and then propose again"
+        )
+    })
+}
+
 /// Why the deputy may not say `body` in `thread`, if it may not. `out`: what the run gave to
 /// send before, and what it found.
 pub fn refusal(j: &Job, out: &Outbox, thread: Option<&str>, body: &Value) -> Option<String> {
     let given = self::thread(j);
     if body["type"] != "message" {
-        let own = given.unwrap_or("ID");
+        let own = given.or(fallback(j)).unwrap_or("ID");
         return Some(format!(
             "the deputy opens and withdraws no question. Ask back in the thread: `hgl-ai ask \
              reply {own} --asks-back --body-file -`"
@@ -276,16 +326,24 @@ pub fn refusal(j: &Job, out: &Outbox, thread: Option<&str>, body: &Value) -> Opt
         Some(own) if thread != Some(own) => {
             return Some(format!("this turn writes in {own} alone"));
         }
-        None if !thread.is_some_and(|id| out.found.contains(id)) => {
-            return Some(match subject(j) {
-                Some(subject) => format!(
+        None if !thread.is_some_and(|id| out.found.contains(id) || Some(id) == fallback(j)) => {
+            return Some(match (subject(j), fallback(j)) {
+                (Some(subject), Some(own)) => format!(
+                    "this turn writes in a thread that it found for the subject of the event, \
+                     and that names {subject} as a word of its own, or else in {own}. Search \
+                     with `hgl-ai thread find {subject}`. If none is found, write in {own}"
+                ),
+                (None, Some(own)) => format!("this turn writes in {own} alone"),
+                (Some(subject), None) => format!(
                     "this turn writes only in a thread that it found for the subject of the \
                      event, and that names {subject} as a word of its own. Search with `hgl-ai \
                      thread find {subject}`. If none is found, write nothing"
                 ),
-                None => "this turn has no thread to write in: the title of the event names no \
+                (None, None) => {
+                    "this turn has no thread to write in: the title of the event names no \
                          subject. Write nothing"
-                    .into(),
+                        .into()
+                }
             });
         }
         _ => {}

@@ -14,6 +14,8 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod live;
+
 const KEPT: &str = "settings.json";
 const LOCK: &str = "settings.lock";
 
@@ -79,6 +81,13 @@ pub const RELAY_ANSWER: Wait = Wait {
     least: 61,
     most: 600,
 };
+/// The longest a toolchain probe or a single Rust source formatting attempt may take.
+pub const FORMAT_ANSWER: Wait = Wait {
+    name: "format_answer",
+    default: 10,
+    least: 1,
+    most: 60,
+};
 /// For another git process in the checkout to end, before the commit of a round end is
 /// given up (hgl-ai#4242). 0 tries once.
 pub const CHECKOUT_GIT: Wait = Wait {
@@ -101,7 +110,29 @@ pub const RECORD_ANSWER: Wait = Wait {
     least: 5,
     most: 600,
 };
-const ALL: [&Wait; 10] = [
+/// For `hgl-ai help` to list the groups, and for each unit of them to be started. Without it
+/// the prompt names less.
+pub const HELP_ANSWER: Wait = Wait {
+    name: "help_answer",
+    default: 10,
+    least: 1,
+    most: 60,
+};
+/// A preparation helper can itself wait on the forge.
+pub const PREPARE_ANSWER: Wait = Wait {
+    name: "prepare_answer",
+    least: 1,
+    ..FORGE_ANSWER
+};
+pub const STATE_SWEEP: Wait = Wait {
+    name: "state_sweep",
+    default: 86400,
+    least: 60,
+    most: 604800,
+};
+const ALL: [&Wait; 14] = [
+    &PREPARE_ANSWER,
+    &STATE_SWEEP,
     &RUN_GRACE,
     &RUN_KILL_WAIT,
     &FORGE_ANSWER,
@@ -109,9 +140,11 @@ const ALL: [&Wait; 10] = [
     &CHILD_KILL_WAIT,
     &BRIDGE_ANSWER,
     &RELAY_ANSWER,
+    &FORMAT_ANSWER,
     &CHECKOUT_GIT,
     &CHECKOUT_GIT_RETRY,
     &RECORD_ANSWER,
+    &HELP_ANSWER,
 ];
 
 /// A number that is no wait.
@@ -180,6 +213,19 @@ pub const TURN_GIB: Count = Count {
     least: 2,
     most: 512,
 };
+/// Parallelism inside the implementor's existing turn cap (#6517).
+pub const CARGO_BUILD_JOBS: Count = Count {
+    name: "cargo_build_jobs",
+    default: 4,
+    least: 1,
+    most: 256,
+};
+pub const RUST_TEST_THREADS: Count = Count {
+    name: "rust_test_threads",
+    default: 4,
+    least: 1,
+    most: 256,
+};
 /// The bytes that `hgl-ai record` prints at most of a file. An agent's tool cuts what a
 /// command prints at about 30,000, and the last line has to be seen.
 pub const RECORD_BYTES: Count = Count {
@@ -188,6 +234,13 @@ pub const RECORD_BYTES: Count = Count {
     least: 1 << 10,
     most: 1 << 20,
 };
+/// The whole skill index in the prompt, including its heading.
+pub const SKILL_BYTES: Count = Count {
+    name: "skill_bytes",
+    default: 4096,
+    least: 0,
+    most: 65536,
+};
 /// The words that a question to the owner (`hgl-ai ask`) has at most (hgl-ai#5351).
 pub const ASK_WORDS: Count = Count {
     name: "ask_words",
@@ -195,7 +248,14 @@ pub const ASK_WORDS: Count = Count {
     least: 10,
     most: 2000,
 };
-const COUNTS: [&Count; 10] = [
+/// Unexpected main lines a merge may remove from one file at Ready.
+pub const MERGE_LOST_LINES: Count = Count {
+    name: "merge_lost_lines",
+    default: 20,
+    least: 0,
+    most: i64::MAX as u64,
+};
+const COUNTS: [&Count; 14] = [
     &BUNDLE_LEAST,
     &BUNDLE_MOST,
     &COMMENT_BYTES,
@@ -204,8 +264,12 @@ const COUNTS: [&Count; 10] = [
     &GIT_BUSY_TRIES,
     &DIAGNOSTIC_BYTES,
     &TURN_GIB,
+    &CARGO_BUILD_JOBS,
+    &RUST_TEST_THREADS,
     &RECORD_BYTES,
+    &SKILL_BYTES,
     &ASK_WORDS,
+    &MERGE_LOST_LINES,
 ];
 
 /// Counts that a kept file of an earlier version may have. The coordinator acts on them now
@@ -220,7 +284,7 @@ pub struct Switch {
 /// The role's own merge of main into the task's branch (hgl-ai#3793).
 pub const MERGE_MAIN: Switch = Switch { name: "merge_main" };
 
-/// Where the forge has a repository, for the context layers (hgl-ai#3433). It has no default.
+/// Where the forge has a repository. Defaults to the address of [tree].
 const CLONE_URL: &str = "clone_url";
 
 /// An address without the repository's place would give one repository's text for every other's.
@@ -240,7 +304,19 @@ fn names_repos(value: &Value) -> bool {
     value.as_array().is_some_and(|repos| repos.iter().all(name))
 }
 
-/// Seconds of a wait, a count, a switch's boolean, the forge's address, or the repositories.
+/// Whether the authors of a repository compile on this host in their own turns, by its name
+/// (hgl-ai#7356). One that is not named does.
+const AUTHOR_CARGO: &str = "author_cargo";
+
+fn by_repo(value: &Value) -> bool {
+    let row = |(repo, on): (&String, &Value)| {
+        crate::job::matches(repo, crate::lines::REPO) && on.is_boolean()
+    };
+    value.as_object().is_some_and(|rows| rows.iter().all(row))
+}
+
+/// Seconds of a wait, a count, a switch's boolean, the forge's address, the repositories, or
+/// a boolean for each of some.
 type Set = BTreeMap<String, Value>;
 
 /// The settings in force now.
@@ -248,29 +324,44 @@ type Set = BTreeMap<String, Value>;
 pub struct Limits {
     set: Set,
     refused: Option<String>,
+    tree_url_error: Option<String>,
 }
 
 impl Limits {
     pub fn read(env: &Env) -> Self {
+        let mut limits = Self::read_host(env);
+        live::apply(&mut limits);
+        limits
+    }
+
+    fn read_host(env: &Env) -> Self {
         let kept = crate::turn::state_dir(env)
             .map_err(io::Error::other)
             .and_then(Kept::open)
             .inspect_err(|e| tracing::warn!("the last good [roles] settings: {e}"))
             .ok();
-        match host_table(env, "roles").and_then(|t| of(&t)) {
-            Ok(set) => {
+        let limits = match host_path(env) {
+            Some(path) => read_host(&path).and_then(|text| match text {
+                Some(text) => effective(&text, &path),
+                None => Ok(Self::default()),
+            }),
+            None => Ok(Self::default()),
+        };
+        match limits {
+            Ok(limits) => {
                 if let Some(kept) = kept
-                    && let Err(e) = kept.keep(&set)
+                    && let Err(e) = kept.keep(&limits.set)
                 {
                     tracing::warn!("keeping the [roles] settings: {e}");
                 }
-                Self { set, refused: None }
+                limits
             }
             Err(why) => {
                 tracing::warn!("[roles] is refused: {why}");
                 Self {
                     set: kept.and_then(|k| k.last()).unwrap_or_default(),
                     refused: Some(why),
+                    tree_url_error: None,
                 }
             }
         }
@@ -285,11 +376,31 @@ impl Limits {
         count.of(&self.set)
     }
 
+    /// The count on `host`: that of `figures`, the rules' `roles`, else the host file's.
+    pub fn count_on(&self, count: &Count, figures: &Value, host: &str) -> u64 {
+        let own = self.count(count);
+        let figure = &figures[count.name][host];
+        if figure.is_null() {
+            return own;
+        }
+        let (name, least, most) = (count.name, count.least, count.most);
+        let figure = figure.as_u64().filter(|n| (least..=most).contains(n));
+        figure.unwrap_or_else(|| {
+            tracing::warn!(
+                "roles.{name}.{host} of the rules is no number from {least} to {most}: {own} holds"
+            );
+            own
+        })
+    }
+
     /// The address of `repo` on the forge, or why there is none.
     pub fn clone_url(&self, repo: &str) -> Result<String, String> {
-        let url = self.set.get(CLONE_URL).and_then(Value::as_str);
-        url.map(|url| url.replace("{repo}", repo))
-            .ok_or_else(|| self.last_good(format!("[roles] {CLONE_URL} is not set")))
+        if let Some(why) = &self.tree_url_error {
+            return Err(why.clone());
+        }
+        self.forge()
+            .map(|url| url.replace("{repo}", repo))
+            .ok_or_else(|| self.last_good(format!("{CLONE_URL} is not set in [roles] or [tree]")))
     }
 
     /// The forge's address, with `{repo}` in the place of a repository.
@@ -301,6 +412,28 @@ impl Limits {
     pub fn record_repos(&self) -> impl Iterator<Item = &str> {
         let repos = self.set.get(RECORD_REPOS).and_then(Value::as_array);
         repos.into_iter().flatten().filter_map(Value::as_str)
+    }
+
+    /// Whether an author of `repo` has Cargo directories of its own.
+    pub fn author_cargo(&self, repo: &str) -> bool {
+        let rows = self.set.get(AUTHOR_CARGO);
+        rows.and_then(|rows| rows.get(repo)?.as_bool())
+            .unwrap_or(true)
+    }
+
+    /// The same on `host`: what `figures`, the rules' `roles`, says, else the host file.
+    pub fn author_cargo_on(&self, figures: &Value, host: &str, repo: &str) -> bool {
+        let own = self.author_cargo(repo);
+        let rule = &figures[AUTHOR_CARGO][host][repo];
+        if rule.is_null() {
+            return own;
+        }
+        rule.as_bool().unwrap_or_else(|| {
+            tracing::warn!(
+                "roles.{AUTHOR_CARGO}.{host}.{repo} of the rules is no boolean: {own} holds"
+            );
+            own
+        })
     }
 
     /// The numbers on bundles in force, for the prompt that has them.
@@ -348,6 +481,12 @@ impl Limits {
             parts.push(format!("{}={}", count.name, self.count(count)));
         }
         parts.push(format!("merge_main={}", self.off(&MERGE_MAIN).is_none()));
+        let rows = self.set.get(AUTHOR_CARGO).and_then(Value::as_object);
+        let off = rows.into_iter().flatten().filter(|(_, on)| **on == false);
+        let off: Vec<_> = off.map(|(repo, _)| repo.as_str()).collect();
+        if !off.is_empty() {
+            parts.push(format!("author_cargo=off:{}", off.join(",")));
+        }
         let clone_url = if self.forge().is_some() {
             "set"
         } else {
@@ -401,40 +540,52 @@ pub(crate) enum SettingsInspect {
     Absent(Limits),
     /// File could not be read, is not a regular file, or `[roles]` failed validation.
     Invalid(String),
+    /// Roles settings are valid, but the inherited forge address is unusable.
+    InvalidTreeUrl(String),
 }
 
 /// Read and validate `[roles]` from `path` without touching kept state or blocking on FIFOs.
 pub(crate) fn inspect_file(path: &Path) -> SettingsInspect {
-    let text = match read_file(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return SettingsInspect::Absent(Limits::default());
-        }
-        Err(source) => {
-            let err = ConfigError::Read {
-                path: path.to_path_buf(),
-                source,
+    match read_host(path) {
+        Ok(Some(text)) => match effective(&text, path) {
+            Ok(mut limits) => match limits.tree_url_error.take() {
+                Some(why) => SettingsInspect::InvalidTreeUrl(why),
+                None => SettingsInspect::Loaded(limits),
+            },
+            Err(why) => SettingsInspect::Invalid(format!("host file {}: {why}", path.display())),
+        },
+        Ok(None) => SettingsInspect::Absent(Limits::default()),
+        Err(why) => SettingsInspect::Invalid(why),
+    }
+}
+
+fn effective(text: &str, path: &Path) -> Result<Limits, String> {
+    let table = parse_table(text, path, "roles")?;
+    let mut limits = Limits {
+        set: of(&table)?,
+        ..Limits::default()
+    };
+    if limits.forge().is_none() {
+        match tree_url(text, path) {
+            Ok(Some(url)) => {
+                limits.set.insert(CLONE_URL.to_owned(), url);
             }
-            .to_string();
-            let first = err.lines().next().unwrap_or_default().to_owned();
-            return SettingsInspect::Invalid(first);
-        }
-    };
-    let table: BTreeMap<String, Value> = match settings::parse_at(&text, path, "roles") {
-        Ok(table) => table,
-        Err(e) => {
-            let err = e.to_string();
-            let first = err.lines().next().unwrap_or_default().to_owned();
-            return SettingsInspect::Invalid(first);
-        }
-    };
-    match of(&table) {
-        Ok(set) => SettingsInspect::Loaded(Limits { set, refused: None }),
-        Err(why) => {
-            let msg = format!("[roles] of {}: {why}", path.display());
-            SettingsInspect::Invalid(msg)
+            Ok(None) => {}
+            Err(why) => limits.tree_url_error = Some(why),
         }
     }
+    Ok(limits)
+}
+
+fn tree_url(text: &str, path: &Path) -> Result<Option<Value>, String> {
+    let mut tree = parse_table(text, path, "tree")?;
+    let url = tree.remove(CLONE_URL);
+    if url.as_ref().is_some_and(|value| !names_repo(value)) {
+        return Err(format!(
+            "[tree] {CLONE_URL} is not an address with {{repo}}"
+        ));
+    }
+    Ok(url)
 }
 
 impl Count {
@@ -455,19 +606,42 @@ fn sizes(set: &Set) -> Result<(), String> {
 
 /// The table `[unit]` of the host file. It is empty where there is none.
 pub fn host_table(env: &Env, unit: &str) -> Result<BTreeMap<String, Value>, String> {
-    let Ok(path) = settings::host_file_from(|key| env.get(OsStr::new(key)).cloned()) else {
-        return Ok(BTreeMap::new());
+    let Some(path) = host_path(env) else {
+        return Ok(Set::new());
     };
-    let table = match read_file(&path) {
-        Ok(text) => settings::parse_at(&text, &path, unit),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(source) => Err(ConfigError::Read { path, source }),
-    };
+    match read_host(&path)? {
+        Some(text) => parse_table(&text, &path, unit),
+        None => Ok(Set::new()),
+    }
+}
+
+fn host_path(env: &Env) -> Option<PathBuf> {
+    settings::host_file_from(|key| env.get(OsStr::new(key)).cloned()).ok()
+}
+
+fn read_host(path: &Path) -> Result<Option<String>, String> {
+    match read_file(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(config_issue(ConfigError::Read {
+            path: path.to_owned(),
+            source,
+        })),
+    }
+}
+
+fn parse_table(text: &str, path: &Path, unit: &str) -> Result<Set, String> {
+    settings::parse_at(text, path, unit).map_err(config_issue)
+}
+
+fn config_issue(error: ConfigError) -> String {
     // Only the first line: the rest of a parse error quotes the file.
-    table.map_err(|e| {
-        let text = e.to_string();
-        text.lines().next().unwrap_or_default().to_owned()
-    })
+    error
+        .to_string()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// The whole file: a part of it could read as a good table that lacks settings. Nothing at
@@ -499,6 +673,15 @@ fn of(table: &BTreeMap<String, Value>) -> Result<Set, String> {
         if key == CLONE_URL {
             if !names_repo(value) {
                 return Err(format!("{key} is not an address with {{repo}}"));
+            }
+            set.insert(key.clone(), value.clone());
+            continue;
+        }
+        if key == AUTHOR_CARGO {
+            if !by_repo(value) {
+                return Err(format!(
+                    "{key} is not a table with true or false for each repository"
+                ));
             }
             set.insert(key.clone(), value.clone());
             continue;
@@ -567,6 +750,7 @@ impl Kept {
                 key == MERGE_MAIN.name && value.is_boolean()
                     || key == CLONE_URL && names_repo(value)
                     || key == RECORD_REPOS && names_repos(value)
+                    || key == AUTHOR_CARGO && by_repo(value)
             }
         };
         (set.iter().all(fits) && sizes(&set).is_ok()).then_some(set)
@@ -583,27 +767,58 @@ impl Kept {
     }
 }
 
+/// A host file of a test, with the state directory that keeps its last good settings.
+#[cfg(test)]
+pub(crate) struct HostFile {
+    pub file: PathBuf,
+    pub env: Env,
+    _dir: tempfile::TempDir,
+}
+
+#[cfg(test)]
+impl HostFile {
+    pub fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let env = [
+            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+        ]
+        .into();
+        Self {
+            file,
+            env,
+            _dir: dir,
+        }
+    }
+
+    /// The settings of the next turn, where `[roles]` has `table`.
+    pub fn roles(&self, table: &str) -> Limits {
+        std::fs::write(&self.file, format!("[roles]\n{table}\n")).unwrap();
+        Limits::read(&self.env)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn a_changed_table_holds_at_the_next_read_and_a_bad_one_changes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("host.toml");
-        let env: Env = [
-            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
-            ("XDG_STATE_HOME".into(), dir.path().into()),
-        ]
-        .into();
+        let HostFile { file, env, .. } = &HostFile::new();
         let grace = |l: &Limits| l.get(&RUN_GRACE).as_secs();
         // No file and no `[roles]` are the defaults.
-        assert_eq!(grace(&Limits::read(&env)), 15);
-        std::fs::write(&file, "[bridge]\n").unwrap();
-        assert_eq!(grace(&Limits::read(&env)), 15);
-        std::fs::write(&file, "[roles]\nrun_grace = \"2m\"\n").unwrap();
+        assert_eq!(grace(&Limits::read(env)), 15);
+        std::fs::write(file, "[bridge]\n").unwrap();
+        assert_eq!(grace(&Limits::read(env)), 15);
+        std::fs::write(
+            file,
+            "[roles]\nrun_grace = \"2m\"\nformat_answer = \"7s\"\n",
+        )
+        .unwrap();
+        assert_eq!(Limits::read(env).get(&FORMAT_ANSWER).as_secs(), 7);
         let shown = "[roles] run_grace is 120s";
-        assert_eq!(Limits::read(&env).shown(&RUN_GRACE), shown);
+        assert_eq!(Limits::read(env).shown(&RUN_GRACE), shown);
         for bad in [
             "run_grace = \"s3cret\"",
             "run_grace = 30",
@@ -612,93 +827,102 @@ mod tests {
             "run_grace = \"30s\"\ns3cret = \"1s\"",
             "run_grace = [\"s3cret",
         ] {
-            std::fs::write(&file, format!("[roles]\n{bad}\n")).unwrap();
+            std::fs::write(file, format!("[roles]\n{bad}\n")).unwrap();
             // Each read is a new turn's: the kept file alone carries the value over.
-            let text = Limits::read(&env).shown(&RUN_GRACE);
+            let text = Limits::read(env).shown(&RUN_GRACE);
             let refused = format!("{shown}, the last good value; the host file is refused: ");
             assert!(text.starts_with(&refused), "{text}");
             assert!(!text.contains('\n') && !text.contains("s3cret"), "{text}");
         }
-        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_file(file).unwrap();
         assert_eq!(
-            Limits::read(&env).shown(&RUN_GRACE),
+            Limits::read(env).shown(&RUN_GRACE),
             "[roles] run_grace is 15s"
         );
-        std::fs::write(&file, "roles = 1\n").unwrap();
-        assert_eq!(grace(&Limits::read(&env)), 15);
+        std::fs::write(file, "roles = 1\n").unwrap();
+        assert_eq!(grace(&Limits::read(env)), 15);
 
         // The switch is on unless the file says no, and a bad value keeps the last answer.
-        let off = || Limits::read(&env).off(&MERGE_MAIN);
+        let off = || Limits::read(env).off(&MERGE_MAIN);
         assert_eq!(off(), None);
-        std::fs::write(&file, "[roles]\nmerge_main = false\n").unwrap();
+        std::fs::write(file, "[roles]\nmerge_main = false\n").unwrap();
         assert_eq!(off().unwrap(), "[roles] merge_main is false");
-        std::fs::write(&file, "[roles]\nmerge_main = \"s3cret\"\n").unwrap();
+        std::fs::write(file, "[roles]\nmerge_main = \"s3cret\"\n").unwrap();
         let why = off().unwrap();
         assert!(why.starts_with("[roles] merge_main is false, the last good value; "));
         assert!(why.ends_with("merge_main is not true or false"), "{why}");
-        std::fs::write(&file, "[roles]\nmerge_main = true\n").unwrap();
+        std::fs::write(file, "[roles]\nmerge_main = true\n").unwrap();
         assert_eq!(off(), None);
     }
 
     #[test]
     fn a_table_behind_a_long_comment_is_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("host.toml");
-        let env: Env = [
-            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
-            ("XDG_STATE_HOME".into(), dir.path().into()),
-        ]
-        .into();
+        let HostFile { file, env, .. } = &HostFile::new();
         let long = format!("# {}\n[roles]\n", "x".repeat(1 << 20));
-        std::fs::write(&file, format!("{long}run_grace = \"2m\"\n")).unwrap();
-        assert_eq!(Limits::read(&env).get(&RUN_GRACE).as_secs(), 120);
-        std::fs::write(&file, format!("{long}run_grace = 1\n")).unwrap();
-        let text = Limits::read(&env).shown(&RUN_GRACE);
+        std::fs::write(file, format!("{long}run_grace = \"2m\"\n")).unwrap();
+        assert_eq!(Limits::read(env).get(&RUN_GRACE).as_secs(), 120);
+        std::fs::write(file, format!("{long}run_grace = 1\n")).unwrap();
+        let text = Limits::read(env).shown(&RUN_GRACE);
         assert!(text.starts_with("[roles] run_grace is 120s, the last good value"));
     }
 
     #[test]
     fn the_forge_s_address_has_a_place_for_the_repository() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("host.toml");
-        let env: Env = [
-            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
-            ("XDG_STATE_HOME".into(), dir.path().into()),
-        ]
-        .into();
+        let HostFile { file, env, .. } = &HostFile::new();
         let now = |text: &str| {
-            std::fs::write(&file, text).unwrap();
-            Limits::read(&env).clone_url("demo")
+            std::fs::write(file, text).unwrap();
+            Limits::read(env).clone_url("demo")
         };
-        let unset = "[roles] clone_url is not set";
-        // Another unit's table is not read.
-        let tree = "[tree]\nclone_url = \"https://s3cret.invalid/{repo}\"\n";
-        assert_eq!(now(tree).unwrap_err(), unset);
+        let unset = "clone_url is not set in [roles] or [tree]";
+        assert_eq!(now("").unwrap_err(), unset);
         let fixed = "[roles]\nclone_url = \"https://s3cret.invalid/other\"\n";
+        assert!(
+            now(fixed)
+                .unwrap_err()
+                .contains("clone_url is not an address with {repo}")
+        );
+        let tree = "[tree]\nclone_url = \"https://s3cret.invalid/{repo}\"\n";
+        assert_eq!(now(tree).unwrap(), "https://s3cret.invalid/demo");
         assert_eq!(
-            now(fixed).unwrap_err(),
-            format!(
-                "{unset}, the last good value; the host file is refused: \
-                 clone_url is not an address with {{repo}}"
-            )
+            now(&format!("{tree}{fixed}")).unwrap(),
+            "https://s3cret.invalid/demo"
         );
         let good = "[roles]\nclone_url = \"https://forge.invalid/{repo}.git\"\n";
-        assert_eq!(now(good).unwrap(), "https://forge.invalid/demo.git");
+        assert_eq!(
+            now(&format!("{tree}{good}")).unwrap(),
+            "https://forge.invalid/demo.git"
+        );
         assert_eq!(now(fixed).unwrap(), "https://forge.invalid/demo.git");
     }
 
     #[test]
+    fn an_invalid_tree_address_does_not_keep_an_old_record_allowlist() {
+        let HostFile { file, env, .. } = &HostFile::new();
+        std::fs::write(
+            file,
+            "[tree]\nclone_url = 'https://forge.invalid/{repo}'\n[roles]\nrecord_repos = ['private']\n",
+        )
+        .unwrap();
+        assert_eq!(Limits::read(env).record_repos().next(), Some("private"));
+
+        std::fs::write(
+            file,
+            "[tree]\nclone_url = 'https://forge.invalid/fixed'\n[roles]\nrecord_repos = []\n",
+        )
+        .unwrap();
+        let limits = Limits::read(env);
+        assert_eq!(limits.record_repos().next(), None);
+        assert_eq!(
+            limits.clone_url("demo").unwrap_err(),
+            "[tree] clone_url is not an address with {repo}"
+        );
+    }
+
+    #[test]
     fn the_repositories_to_read_are_none_or_a_list_of_names() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("host.toml");
-        let env: Env = [
-            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
-            ("XDG_STATE_HOME".into(), dir.path().into()),
-        ]
-        .into();
+        let host = HostFile::new();
         let now = |table: &str| {
-            std::fs::write(&file, format!("[roles]\n{table}\n")).unwrap();
-            let limits = Limits::read(&env);
+            let limits = host.roles(table);
             limits.record_repos().collect::<Vec<_>>().join(" ")
         };
         assert_eq!(now(""), "");
@@ -717,27 +941,55 @@ mod tests {
     }
 
     #[test]
+    fn an_author_compiles_in_its_turn_unless_its_repository_is_switched_off() {
+        let host = HostFile::new();
+        let now = |table: &str| {
+            let limits = host.roles(table);
+            (limits.author_cargo("demo"), limits.author_cargo("other"))
+        };
+        assert_eq!(now(""), (true, true));
+        assert_eq!(now("author_cargo = { demo = false }"), (false, true));
+        assert!(
+            Limits::read(&host.env)
+                .summary()
+                .contains("author_cargo=off:demo")
+        );
+        // The last good table stays in force.
+        for bad in [
+            "false",
+            "{ demo = \"no\" }",
+            "{ \"../demo\" = false }",
+            "[\"demo\"]",
+        ] {
+            assert_eq!(
+                now(&format!("author_cargo = {bad}")),
+                (false, true),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            now("author_cargo = { demo = true, other = false }"),
+            (true, false)
+        );
+        assert_eq!(now(""), (true, true));
+    }
+
+    #[test]
     fn a_kept_file_with_the_counts_that_are_gone_keeps_the_rest() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("host.toml");
-        let env: Env = [
-            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
-            ("XDG_STATE_HOME".into(), dir.path().into()),
-        ]
-        .into();
+        let HostFile { file, env, .. } = &HostFile::new();
         let good = "[roles]\nmerge_main = false\nbundle_least = 3\nbundle_most = 6\n";
-        std::fs::write(&file, good).unwrap();
-        Limits::read(&env);
+        std::fs::write(file, good).unwrap();
+        Limits::read(env);
         // As the version before kept it, whose host file still has the two.
-        let kept = crate::turn::state_dir(&env).unwrap().join(KEPT);
+        let kept = crate::turn::state_dir(env).unwrap().join(KEPT);
         let text = std::fs::read_to_string(&kept).unwrap();
         let mut set: Set = serde_json::from_str(&text).unwrap();
         for (key, n) in GONE.into_iter().zip([2, 20]) {
             set.insert(key.into(), n.into());
         }
         std::fs::write(&kept, serde_json::to_vec(&set).unwrap()).unwrap();
-        std::fs::write(&file, format!("{good}bundle_passes = 2\n")).unwrap();
-        let limits = Limits::read(&env);
+        std::fs::write(file, format!("{good}bundle_passes = 2\n")).unwrap();
+        let limits = Limits::read(env);
         let off = limits.off(&MERGE_MAIN).unwrap();
         assert!(off.starts_with("[roles] merge_main is false, the last good value"));
         assert!(
@@ -749,16 +1001,10 @@ mod tests {
 
     #[test]
     fn a_bad_count_keeps_the_last_good_ones() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("host.toml");
-        let env: Env = [
-            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
-            ("XDG_STATE_HOME".into(), dir.path().into()),
-        ]
-        .into();
+        let HostFile { file, env, .. } = &HostFile::new();
         let now = |table: &str| {
-            std::fs::write(&file, format!("[roles]\n{table}\n")).unwrap();
-            Limits::read(&env).counts()
+            std::fs::write(file, format!("[roles]\n{table}\n")).unwrap();
+            Limits::read(env).counts()
         };
         let text = |least, most| format!("[roles] bundle_least is {least}, bundle_most is {most}");
         assert_eq!(now(""), text(4, 8));
@@ -803,7 +1049,7 @@ mod tests {
             ("comment_bytes = 1023", 2048),
         ] {
             now(set);
-            assert_eq!(Limits::read(&env).count(&COMMENT_BYTES), bytes, "{set}");
+            assert_eq!(Limits::read(env).count(&COMMENT_BYTES), bytes, "{set}");
         }
         for (count, default, good, bad) in [
             (&SINCE_BYTES, 32768, 2048, 1023),
@@ -812,6 +1058,7 @@ mod tests {
             (&DIAGNOSTIC_BYTES, 300, 1000, 4096),
             (&TURN_GIB, 16, 96, 1),
             (&RECORD_BYTES, 24576, 2048, 1023),
+            (&SKILL_BYTES, 4096, 0, 65537),
             (&ASK_WORDS, 150, 80, 9),
         ] {
             let name = count.name;
@@ -821,10 +1068,10 @@ mod tests {
                 (format!("{name} = {bad}"), good),
             ] {
                 now(&set);
-                assert_eq!(Limits::read(&env).count(count), held, "{set}");
+                assert_eq!(Limits::read(env).count(count), held, "{set}");
             }
         }
         now("ask_words = 2001");
-        assert_eq!(Limits::read(&env).count(&ASK_WORDS), 80);
+        assert_eq!(Limits::read(env).count(&ASK_WORDS), 80);
     }
 }

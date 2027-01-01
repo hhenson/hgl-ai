@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{Cancel, Local, Workspace, artifact_directory};
-use crate::exec::local::remove_dir;
+use crate::cache::at;
+use crate::exec::local::{remove_dir, tree};
 use crate::lock::FileLock;
 
 #[cfg(target_os = "macos")]
@@ -29,6 +30,8 @@ fn lock(path: &Path) -> io::Result<FileLock> {
 
 pub struct CxxStore {
     root: PathBuf,
+    /// In tree's work root, where a link in place of its directories is not followed.
+    beside: bool,
     repo: String,
     limit: u64,
     pub(crate) seed: Option<Seed>,
@@ -71,22 +74,44 @@ impl Local {
         let fetch = self.fetch_dir()?;
         // The mirror belongs to this generation. Only supervisors write
         // the store, so a takeover can keep it across generations.
-        let mut store = CxxStore::new(&self.root, repo, self.cxx_cache_bytes);
+        let mut store = self.store_for(ws, repo);
         let mirror = fetch.join(format!("cxx-{:x}.git", Sha256::digest(repo)));
-        match self
-            .main_history(&mirror, url, cancel)
-            .and_then(|history| store.select(&history))
-        {
+        let mut held = None;
+        match store.pages(|from| {
+            if held.is_none() {
+                held = Some(self.fetch_history(&mirror, url, cancel)?);
+            }
+            self.history_page(&mirror, from, cancel)
+        }) {
             Ok(seed) => store.seed = seed,
             Err(error) => tracing::warn!(%error, "building without a C++ seed"),
         }
         Some(store)
     }
 
+    /// The store lies beside the checkouts, in tree's work root: a rename moves a build's
+    /// cache in, and none crosses a mount. The lane's root can be a mount of its own, also
+    /// one of the same disk (hgl-ai#6257).
+    pub(super) fn store_for(&self, ws: &Workspace, repo: &str) -> CxxStore {
+        let former = CxxStore::new(&self.root, repo, self.cxx_cache_bytes);
+        let Some(work) = tree::work_root(Path::new(&ws.src)) else {
+            return former;
+        };
+        let store = CxxStore {
+            beside: true,
+            ..CxxStore::new(&work.join(".builder"), repo, self.cxx_cache_bytes)
+        };
+        let now = store.directory().and_then(|dir| dir.metadata());
+        if let Err(error) = now.and_then(|now| former.retire(&now)) {
+            tracing::warn!(%error, "did not clear the former C++ cache store");
+        }
+        store
+    }
+
     // Neither the checkout nor its refs are evidence of landing. Keep this
     // bare mirror outside the step grants, using only the lane's transport.
-    fn main_history(&self, mirror: &Path, url: &str, cancel: &Cancel) -> io::Result<String> {
-        let _lock = lock(&mirror.with_extension("lock"))?;
+    fn fetch_history(&self, mirror: &Path, url: &str, cancel: &Cancel) -> io::Result<FileLock> {
+        let held = lock(&mirror.with_extension("lock"))?;
         fs::create_dir_all(mirror)?;
         let query = |args: &[&str]| {
             let cmd = self.git_command(mirror, args);
@@ -118,15 +143,42 @@ impl Local {
         if run.stopped || run.exit != Some(0) || run.limit.is_some() || run.error.is_some() {
             return Err(io::Error::other("C++ seed main fetch failed"));
         }
-        query(&[
-            "--no-replace-objects",
-            "log",
-            "--first-parent",
-            "--no-show-signature",
-            "--format=%H %T",
-            "refs/heads/input",
-            "--",
-        ])
+        Ok(held)
+    }
+
+    #[cfg(test)]
+    fn main_history(&self, mirror: &Path, url: &str, cancel: &Cancel) -> io::Result<String> {
+        let _held = self.fetch_history(mirror, url, cancel)?;
+        self.history_page(mirror, "refs/heads/input", cancel)
+    }
+
+    fn history_page(&self, mirror: &Path, from: &str, cancel: &Cancel) -> io::Result<String> {
+        let rows = self
+            .operating
+            .read()
+            .cxx_history_rows
+            .unwrap_or(self.cxx_history_rows);
+        let cmd = self.git_command(
+            mirror,
+            &[
+                "--no-replace-objects",
+                "log",
+                "--first-parent",
+                "--no-show-signature",
+                "--format=%H %T",
+                &format!("--max-count={rows}"),
+                if from == "refs/heads/input" {
+                    "--skip=0"
+                } else {
+                    "--skip=1"
+                },
+                from,
+                "--",
+            ],
+        );
+        self.launcher
+            .start("git", &[mirror], &[])?
+            .capture_small_git(&cmd, INDEX_LIMIT, cancel)
     }
 }
 
@@ -134,6 +186,7 @@ impl CxxStore {
     pub(crate) fn new(parent: &Path, repo: &str, limit: u64) -> Self {
         Self {
             root: parent.join("cxx-store"),
+            beside: false,
             repo: repo.into(),
             limit,
             seed: None,
@@ -144,11 +197,37 @@ impl CxxStore {
         self.root.join(format!("entry-{id}"))
     }
 
-    fn index(&self) -> io::Result<Index> {
-        fs::create_dir_all(&self.root)?;
-        if !self.root.symlink_metadata()?.is_dir() {
-            return Err(io::Error::other("invalid C++ cache root"));
+    /// The store's directory, made where there is none.
+    fn directory(&self) -> io::Result<File> {
+        if !self.beside {
+            fs::create_dir_all(&self.root)?;
+            if !self.root.symlink_metadata()?.is_dir() {
+                return Err(io::Error::other("invalid C++ cache root"));
+            }
+            return File::open(&self.root);
         }
+        let own = |path: &Path| {
+            if let Err(e) = fs::create_dir(path)
+                && e.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(e);
+            }
+            let dir = at::open_pinned(path).map_err(|e| {
+                io::Error::other(format!("no C++ cache store without following a link: {e}"))
+            })?;
+            let dir = File::from(dir);
+            // SAFETY: geteuid has no preconditions.
+            if dir.metadata()?.uid() != unsafe { libc::geteuid() } {
+                return Err(io::Error::other("the C++ cache store is another user's"));
+            }
+            Ok(dir)
+        };
+        own(self.root.parent().unwrap_or(&self.root))?;
+        own(&self.root)
+    }
+
+    fn index(&self) -> io::Result<Index> {
+        self.directory()?;
         let guard = lock(&self.root.join("store.lock"))?;
         let mut records: Vec<Record> = match File::options()
             .read(true)
@@ -243,10 +322,74 @@ impl CxxStore {
             return Err(io::Error::other("C++ cache index too large"));
         }
         tmp.persist(self.root.join("index"))?;
+        // The index is written. What stays of an eviction is for the sweep in `index`.
         for (path, _exclusive) in evicted {
-            discard(&path)?;
+            discard_unindexed(&path);
         }
         Ok(())
+    }
+
+    /// Remove every entry that no build reads, here where the store was before. `now` is the
+    /// store in use. Two paths can lead to one directory, by a link or a bind mount, so the
+    /// directories are compared and not the paths.
+    fn retire(mut self, now: &fs::Metadata) -> io::Result<()> {
+        let here = match fs::metadata(&self.root) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            here => here?,
+        };
+        if (here.dev(), here.ino()) == (now.dev(), now.ino()) {
+            return Ok(());
+        }
+        self.limit = 0;
+        let mut index = self.index()?;
+        self.save(&mut index.records)
+    }
+
+    // Never hold store.lock over a fetch. Keep just the first match and
+    // the evidence that the previous seed is its ancestor. select checks
+    // both again under the lock, including any intervening promotion.
+    fn pages(&self, mut read: impl FnMut(&str) -> io::Result<String>) -> io::Result<Option<Seed>> {
+        let records = self.index()?.records;
+        let mut here = records.iter().filter(|r| r.repo == self.repo);
+        let trees: HashSet<_> = here.clone().map(|r| r.tree.as_str()).collect();
+        if trees.is_empty() {
+            return Ok(None);
+        }
+        let current = here.find_map(|r| r.main.as_deref());
+        let mut from = String::from("refs/heads/input");
+        let mut proof = String::new();
+        loop {
+            let page = read(&from)?;
+            if page.is_empty() {
+                return Ok(None);
+            }
+            for line in page.lines() {
+                let Some((commit, tree)) = line.split_once(' ') else {
+                    return Ok(None);
+                };
+                if crate::check_head(commit).is_err()
+                    || crate::check_head(tree).is_err()
+                    || commit == from
+                {
+                    return Ok(None);
+                }
+                from.clear();
+                from.push_str(commit);
+                if proof.is_empty() && trees.contains(tree) {
+                    proof.push_str(line);
+                    if current.is_none() {
+                        return self.select(&proof);
+                    }
+                }
+                if current == Some(commit) {
+                    if !proof.is_empty() {
+                        proof.push('\n');
+                    }
+                    proof.push_str(line);
+                    return self.select(&proof);
+                }
+            }
+        }
     }
 
     pub(crate) fn select(&self, history: &str) -> io::Result<Option<Seed>> {
@@ -316,12 +459,13 @@ impl CxxStore {
         }))
     }
 
+    /// Take the build's cache as a candidate. `Some` says why the store kept none.
     pub(crate) fn publish(
         mut self,
         ws: &Workspace,
         tree: &str,
         tracked_profiles: bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<&'static str>> {
         self.seed.take();
         let build = artifact_directory(ws, Path::new(&ws.build))?;
         let mut index = self.index()?;
@@ -330,7 +474,7 @@ impl CxxStore {
                 repo = %self.repo,
                 "skipping C++ cache candidate: collection blocked by unindexed entry"
             );
-            return Ok(());
+            return Ok(Some("collection blocked by unindexed entry"));
         }
         // A surviving macOS descendant can retain a pathname grant after
         // the reader lock is gone. Never derive a new path from index state.
@@ -343,6 +487,8 @@ impl CxxStore {
             // cleanup alone cannot rule out a retained writable descriptor.
             let snapshot = cfg!(target_os = "macos") && !tracked_profiles;
             let source = if snapshot { "input" } else { "cache" };
+            #[cfg(test)]
+            tests::same_mount(Path::new(&ws.build), &path)?;
             renameat(&build, "ccache", &dir, source)?;
             let cache = openat(
                 &dir,
@@ -388,16 +534,18 @@ impl CxxStore {
                 bytes,
                 "published C++ cache candidate"
             );
+            Ok(None)
         } else {
+            let reason = "C++ cache evicted on publication";
             tracing::warn!(
                 repo = %self.repo,
                 %tree,
                 bytes,
-                reason = "C++ cache evicted on publication",
+                reason,
                 "skipping C++ cache candidate"
             );
+            Ok(Some(reason))
         }
-        Ok(())
     }
 }
 
@@ -420,6 +568,8 @@ fn discard_unindexed(path: &Path) -> bool {
 }
 
 fn discard(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    tests::removable(path)?;
     remove_dir(path).map_err(|e| io::Error::other(format!("{e:?}")))
 }
 
@@ -498,4 +648,4 @@ fn new_directory(parent: &File, name: &std::ffi::CStr) -> io::Result<File> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

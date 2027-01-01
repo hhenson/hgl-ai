@@ -162,6 +162,9 @@ impl Trees {
         if p.task.is_some() && !life.unknown {
             receipt["life"] = ended_life.into();
         }
+        if let Some(opening) = p.opening().ok().flatten() {
+            receipt["opening"] = opening.into();
+        }
         if let Some(id) = ask.id {
             receipt["id"] = id.into();
         }
@@ -221,6 +224,12 @@ impl Trees {
             why = match self.finish_place(p) {
                 Ok(done) => return self.attach_id(p, done, ask.id),
                 Err(why) => why,
+            };
+            // The second prune can also outlive a saved file. Only the
+            // current journal may authorize put_away to delete the originals.
+            journal = match self.journal(p) {
+                Ok((_, current)) => current,
+                Err(_) => return self.keep_rest(p, None, &why, ask),
             };
         }
         let done = self.leave_rest(p, journal, &why)?;
@@ -292,7 +301,19 @@ impl Trees {
                     let journal: Value = serde_json::from_str(&read_record(path).ok()?).ok()?;
                     let ours = journal["result"]["key"] == p.key && journal["superseded"] != true;
                     let copies = &journal["result"]["kept"];
-                    (ours && copies.is_object()).then(|| copies.clone())
+                    if !ours || !copies.is_object() {
+                        return None;
+                    }
+                    // A damaged copy list cannot promise individual files. The
+                    // originals go with the place, and any remaining copies
+                    // can still be found by directory, as in a long receipt.
+                    if journal["disposal"] == "delete" && !evidence::intact(p, &journal) {
+                        let dir = Path::new(copies["dir"].as_str()?);
+                        return (dir.parent() == Some(p.salvage.as_path())
+                            && real_dir(dir).unwrap_or(false))
+                        .then(|| json!({"dir":dir}));
+                    }
+                    Some(copies.clone())
                 });
                 let earlier_id = [&path, &p.mark()].into_iter().find_map(|path| {
                     let journal: Value = serde_json::from_str(&read_record(path).ok()?).ok()?;
@@ -300,12 +321,16 @@ impl Trees {
                     let id = journal["result"]["id"].as_str()?;
                     (ours && crate::retire::removal_id(id)).then(|| id.to_owned())
                 });
+                let opening = p.retired_opening();
                 keep_unread(&path, &p.retired())?;
                 let mut result = json!({"key":p.key,"dir":p.root,"branch":life.branch,
                     "local_branch":null,"freed_bytes":0,"trees":[],"salvage":null,
                     "deregistered":false,"marked":p.task.is_some()});
                 if p.task.is_some() && !life.unknown {
                     result["life"] = ended_life.into();
+                }
+                if let Some(opening) = opening {
+                    result["opening"] = opening.into();
                 }
                 if let Some(id) = ask.id {
                     result["id"] = id.into();

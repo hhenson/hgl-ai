@@ -1,0 +1,41 @@
+{
+  "start_labels": { "hgl_core": ["v3"] },
+  "review": {
+    "rule": [
+      {
+        "id": "core",
+        "when": { "repo": ["hgl_core"] },
+        "path": [
+          {
+            "id": "astra-high",
+            "stage": [
+              {
+                "id": "review",
+                "reviewer": { "model": ["gpt-*-astra"], "effort": ["high", "xhigh"] },
+                "proof": ["bridge"],
+                "main": "current",
+                "seat_not_in": ["contributors"],
+                "family_not_in": ["authors", "signers"],
+                "after_findings": true
+              }
+            ]
+          },
+          {
+            "id": "carbon-high",
+            "stage": [
+              {
+                "id": "review",
+                "reviewer": { "model": ["gemini-*-carbon*"], "effort": ["high", "xhigh"] },
+                "proof": ["bridge"],
+                "main": "current",
+                "seat_not_in": ["contributors"],
+                "family_not_in": ["authors", "signers"],
+                "after_findings": true
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

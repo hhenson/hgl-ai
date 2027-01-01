@@ -39,6 +39,7 @@ pub fn shared(s: &Summary, roots: &[&Path]) -> Summary {
     if b.status != BuildStatus::Running {
         b.waiting_jobs.clear();
         b.held_jobs.clear();
+        b.admission = None;
     }
     b.errors.truncate(SHOWN);
     let mut of_step = HashMap::<String, usize>::new();
@@ -81,7 +82,8 @@ pub fn shared(s: &Summary, roots: &[&Path]) -> Summary {
     for f in &mut b.tests.failures {
         clean(&mut f.step);
         clean(&mut f.name);
-        f.message = crate::redact::shared_lines(&f.message, roots);
+        // A short root can grow when it becomes [path].
+        f.message = crate::reason::fit(crate::redact::shared_lines(&f.message, roots));
         source(&mut f.source);
     }
     for (mut code, count) in std::mem::take(&mut b.warnings).into_iter().take(SHOWN) {
@@ -124,6 +126,7 @@ fn clean_steps(steps: &mut [StepSummary], roots: &[&Path]) {
 pub fn not_run(mut s: Summary, reason: impl Into<String>) -> Summary {
     s.waiting_jobs.clear();
     s.held_jobs.clear();
+    s.admission = None;
     s.status = BuildStatus::NotRun;
     s.reason = Some(reason.into());
     s.ended_at = Some(utc_now_stamp());

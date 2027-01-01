@@ -1,5 +1,6 @@
 //! A head that the forge says does not merge with `main` goes back before any
 //! lander is asked (hgl-ai#4428).
+use super::super::landing::restored::{remake, unmark};
 use super::*;
 use crate::step::{assign, over, request, set_aside, take};
 
@@ -156,20 +157,26 @@ async fn a_head_that_stays_goes_back_once_for_each_newer_main_it_conflicts_with(
 
 #[tokio::test]
 async fn a_head_that_the_forge_had_not_checked_yet_goes_on_to_its_review() {
-    let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
-    let answering = p.answer_requests(&unit).await;
-    // Forgejo says false also while it checks, then true at the same head.
-    play(&ctx, &stated(7, json!(false))).await;
-    play(&ctx, &ready(8, HEAD, Some(40))).await;
-    sent_back(&p, ["note", "decision"]);
-    assert!(asks(&p).is_empty());
-    for m in [stated(9, json!(true)), changed(10)] {
-        play(&ctx, &m).await;
-        assert_eq!(asks(&p).len(), 1);
+    // EVT can be made again before the second word, which then has a lower place.
+    for (first, remade) in [(7, false), (80, true)] {
+        let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        // Forgejo says false also while it checks, then true at the same head.
+        play(&ctx, &stated(first, json!(false))).await;
+        play(&ctx, &ready(first + 1, HEAD, Some(40))).await;
+        sent_back(&p, ["note", "decision"]);
+        assert!(asks(&p).is_empty());
+        if remade {
+            remake(&p);
+        }
+        for m in [stated(9, json!(true)), changed(10)] {
+            play(&ctx, &m).await;
+            assert_eq!(asks(&p).len(), 1, "{remade}");
+        }
+        assert_eq!(bases(&p), [MAIN]);
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
-    assert_eq!(bases(&p), [MAIN]);
-    assert!(answering.findings().is_empty());
-    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
 /// The adaptor of today passes on what the forge says while it still checks.
@@ -241,6 +248,65 @@ async fn the_operators_assign_takes_the_merge_that_the_forge_alone_knows_of() {
             let about = note.env.about.as_ref().unwrap();
             assert_eq!((about.pr, about.head.as_deref()), (Some(40), Some(HEAD)));
         }
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+/// Sent back for a statement at 80, and once more for the `main` named at 90.
+/// The author has had both notes.
+async fn corrected() -> (Player, UnitToml, Ctx, Answering) {
+    let (p, unit, ctx) = put_off().await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &ready(7, HEAD, Some(40))).await;
+    play(&ctx, &stated(80, json!(false))).await;
+    let (_, note) = sent_back(&p, ["note", "decision"]);
+    over(&p, &note).await;
+    play(&ctx, &status(90, NEXT)).await;
+    play(&ctx, &changed(91)).await;
+    assert_eq!(bases(&p), [MAIN, NEXT]);
+    over(&p, &all(&p, "note.sendback")[1]).await;
+    (p, unit, ctx, answering)
+}
+
+#[tokio::test]
+async fn a_statement_of_an_earlier_evt_corrects_the_base_no_second_time() {
+    let (mut p, unit, ctx, answering) = corrected().await;
+    remake(&p);
+    for m in [status(53, LATER), changed(54)] {
+        play(&ctx, &m).await;
+        assert_eq!(bases(&p), [MAIN, NEXT]);
+    }
+    // The forge says it again, and so names the newer one.
+    play(&ctx, &stated(55, json!(false))).await;
+    assert_eq!(bases(&p), [MAIN, NEXT, LATER]);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_statement_of_todays_evt_is_due_the_main_that_comes_after_it() {
+    for marked in [true, false] {
+        let (mut p, unit, ctx, answering) = corrected().await;
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        // Today's EVT is past the place of the old `main` already. There another
+        // repository has the same one.
+        upgrade(&p, 88);
+        let mut other = status(0, NEXT);
+        other.env.id = "other-main".into();
+        other.env.about.as_mut().unwrap().repo = Some("other".into());
+        other.body["repo"] = json!("other");
+        inject(&p, &mut other);
+        assert_eq!(other.place.seq, 90);
+        upgrade(&p, 100);
+        play(&ctx, &stated(55, json!(false))).await;
+        assert_eq!(bases(&p), [MAIN, NEXT], "{marked}");
+        play(&ctx, &status(60, LATER)).await;
+        play(&ctx, &changed(61)).await;
+        assert_eq!(bases(&p), [MAIN, NEXT, LATER], "{marked}");
         assert!(answering.findings().is_empty());
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }

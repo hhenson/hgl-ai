@@ -1,0 +1,10 @@
+{
+  "builder": {
+    "step_count_percent": {"build-1": 1, "build-2": 100},
+    "step_small_mib": {"build-1": 0, "build-2": 1048576}
+  },
+  "tester": {
+    "step_count_percent": {"test-1": 100, "test-2": 1},
+    "step_small_mib": {"test-1": 1048576, "test-2": 0}
+  }
+}

@@ -79,14 +79,10 @@ impl Ledger {
     }
 
     async fn flush(&mut self, hub: &dyn Hub, rev: Revision) -> Result<Revision> {
-        for (id, body) in &self.pending {
-            let draft = Draft::new("evt.coordinator.alert", body.clone()).id(id);
-            if routing::published(hub, &draft, None).await?.is_none() {
-                hub.publish(draft).await?;
-            }
-        }
-        self.pending.clear();
-        crate::evidence::save(hub, KEY, Some(rev), json!(self)).await
+        let pending = std::mem::take(&mut self.pending)
+            .into_iter()
+            .map(|(id, body)| Draft::new("evt.coordinator.alert", body).id(id));
+        super::super::publish_pending(hub, KEY, Some(rev), pending, json!(self)).await
     }
 }
 

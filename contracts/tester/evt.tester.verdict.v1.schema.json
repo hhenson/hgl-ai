@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.tester.verdict: release tests of one build, or the rehearsal of one release set, passed or failed (tester card). The body is v2's `Summary` (`summary.v1`), filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`; beside it the verdict, from v2's `VerdictValue` and `VerdictWord` (the verdict line at `verdict_key`). Left out of `VerdictValue`: `main` (`base_sha`), `recipe` (the build's), `delivery` and `until` (a stored verdict's; the record has `completion`). A verdict counts only with the build it tested, and while neither record says `replaced`. A verdict judges every test that its scope selects: no step chose its tests by changed path (`changed_paths`, v2's narrowed run, which `VerdictValue::of` refuses as a verdict). `tests.toml` whole, here and below, is every line of it but those whose `on` is `nightly` alone. A line whose `on` names `nightly` beside another trigger runs in it and at night, and one with no `on` never at night. One exception (hgl-ai#3548): on a gate or Ready build of the unit `repository` with a `test_plan`, the run has that plan's rows, one for one. A step that the plan leaves out is `skipped` with the plan's `selection` or `trigger_skip`, and a run in which every step is left out passes. A rehearsal runs for its own request and states no other run's work (no `reused`): redelivery of one request returns its own run. A rehearsal's `set` is also checked by its reader (deploy, before it rolls), as no schema word can: at least one unit; no unit named twice (one version per unit, page 3: one commit per unit); every unit with one build for each platform that any unit of the set has, the same platforms for all, and no platform twice; each build one of that unit, at that version, on that platform and processor, by its record (`doc.builder.build`: `unit`, `version`, `platform`, `arch`); and `deploy` one of the builds of the unit `deploy` in `units`.",
+  "description": "evt.tester.verdict: release tests of one build, or the rehearsal of one release set, passed or failed (tester card). The body is v2's `Summary` (`summary.v1`), filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`; beside it the verdict, from v2's `VerdictValue` and `VerdictWord` (the verdict line at `verdict_key`). Left out of `VerdictValue`: `main` (`base_sha`), `recipe` (the build's), `delivery` and `until` (a stored verdict's; the record has `completion`). A verdict counts only with the build it tested, and while neither record says `replaced`. A verdict judges every test that its scope selects: no step chose its tests by changed path (`changed_paths`, v2's narrowed run, which `VerdictValue::of` refuses as a verdict). `tests.toml` whole, here and below, is what `file.tester.tests.v2` says in \"Which steps a run has\"; the row of a step that a Ready run leaves to the train is `skipped` with `trigger_skip` and `left_for`, and no other run has such a row. One exception (hgl-ai#3548): on a gate or Ready build of the unit `repository` with a `test_plan` or a kept gate handoff, the run has the plan's rows, one for one. A step that the plan leaves out is `skipped` with the plan's `selection` or `trigger_skip`, and its `left_for` where it has one, and a run in which every step is left out passes. For a kept repository gate the plan is the build record's `gate.request.body.plan`. Include the matching results and trigger skips in the verdict and omit `test_plan`. A rehearsal runs for its own request and states no other run's work (no `reused`): redelivery of one request returns its own run. A rehearsal's `set` is also checked by its reader (deploy, before it rolls), as no schema word can: at least one unit; no unit named twice (one version per unit, page 3: one commit per unit); every unit with one build for each platform that any unit of the set has, the same platforms for all, and no platform twice; each build one of that unit, at that version, on that platform and processor, by its record (`doc.builder.build`: `unit`, `version`, `platform`, `arch`); and `deploy` one of the builds of the unit `deploy` in `units`.",
   "$ref": "../builder/summary.v1.schema.json",
   "type": "object",
   "properties": {
@@ -95,7 +95,42 @@
       "enum": ["pass", "fail"]
     },
     "steps": {
-      "items": {"properties": {"changed_paths": {"type": "null"}}}
+      "items": {
+        "properties": {
+          "changed_paths": {"type": "null"},
+          "tests": {
+            "description": "Added (hgl-ai#7201): the cases of this step alone, as its last attempt ended. The summary's `tests` stays the total of the run, and a reader never makes that total from the steps. Absent where the step reported no cases or the tester has no count for it, also on every older verdict or run record: absent is unknown and never zero. The tester writes it in the run's record (doc.tester.run.v2, the same shape) and copies it here unchanged. The coordinator's record of the run in a review request (hgl-ai#7199) has at most 4096 bytes, encoded whole as JSON. The number of steps has no bound, so that writer makes it fit and no limit on names does it alone. It first sets aside room for what always stays: what names the run and the build, the run totals in `tests`, and one line that counts the steps left out. If the rest does not fit, it takes out case names, from the last step up, and adds each to that step's `omitted`. If it still does not fit with no name left, it leaves out whole step rows from the end and counts them in that line. It never cuts a row in the middle, and the run totals still cover the steps left out.",
+            "type": "object",
+            "properties": {
+              "passed": {"type": "integer", "minimum": 0},
+              "failed": {"type": "integer", "minimum": 0},
+              "skipped": {"type": "integer", "minimum": 0},
+              "cases": {
+                "description": "Some of the cases that ran in this step, by name, so that a reader can tell what the step covers. The tester chooses them. Absent where it names none. The schema has no word for three rules, so the tester holds them: at most 8 names for a step; at most 2048 bytes for all `names` lists of one run together, as JSON, which bounds the names alone and not the counts or the rows; and the number of `names` plus `omitted` is `passed` plus `failed`. A reader with less room shows fewer and adds those to `omitted`.",
+                "type": "object",
+                "properties": {
+                  "names": {
+                    "type": "array",
+                    "items": {
+                      "description": "A case's name as the step's report has it, whole. One that is longer, or that has a control character, is not cut but left out and counted in `omitted`. It is untrusted text: escape it before printing.",
+                      "type": "string",
+                      "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                      "maxLength": 160
+                    }
+                  },
+                  "omitted": {
+                    "description": "How many cases ran in this step and are not in `names`. 0 where all are named.",
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": ["names", "omitted"]
+              }
+            },
+            "required": ["passed", "failed", "skipped"]
+          }
+        }
+      }
     },
     "word": {
       "description": "v2 `VerdictWord` (`VerdictWord::of` the status), so it equals `status`: `pass` or `fail`. `not-run` is `evt.tester.not_run`; `running` is no event.",
@@ -109,6 +144,7 @@
       "properties": {
         "kind": {"const": "release"},
         "purpose": {"enum": ["gate", "release", "artifact"]},
+        "steps": {"items": {"properties": {"left_for": {"type": "null"}}}},
         "worktree_trigger": {"enum": ["full", null]}
       },
       "required": ["build", "purpose", "unit", "base_sha"],
@@ -122,6 +158,7 @@
       "properties": {
         "kind": {"const": "release"},
         "purpose": {"const": "ready"},
+        "steps": {"items": {"$ref": "../builder/ready-row.v1.schema.json"}},
         "worktree_trigger": {"enum": ["full", null]},
         "base_sha": {"type": "null"}
       },

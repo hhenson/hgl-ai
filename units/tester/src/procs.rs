@@ -108,6 +108,17 @@ impl Process {
         Ok(token)
     }
 
+    /// The value of `key` in this process's environment, as it was at its exec, where that
+    /// is text. As [`Process::carries`] otherwise.
+    pub fn variable(&self, key: &str) -> io::Result<Option<String>> {
+        let found = imp::environ(self.pid)?.iter().find_map(|e| {
+            let value = e.to_str()?.strip_prefix(key)?.strip_prefix('=')?;
+            Some(value.to_owned())
+        });
+        self.handle.still(self.pid)?;
+        Ok(found)
+    }
+
     /// Whether this process's environment, as it was at its exec, has `key=value`.
     /// macOS withholds another process's environment from a caller that is not root:
     /// there this is `false` for every process but this one. `ESRCH`

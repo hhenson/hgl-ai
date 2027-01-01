@@ -1,0 +1,28 @@
+{
+  "env": {
+    "id": "place-moved-architect-3",
+    "kind": "evt.coordinator.place",
+    "v": 1,
+    "time": "20261231T110000Z",
+    "sender": "coordinator"
+  },
+  "body": {
+    "seat": "architect",
+    "role": "architect",
+    "state": "moved",
+    "number": 3,
+    "from": {
+      "account": "claude-b",
+      "model": "model-a",
+      "effort": "high",
+      "host": "host-a"
+    },
+    "to": {
+      "account": "codex-b",
+      "model": "model-b",
+      "host": "host-b"
+    },
+    "cause": "spent",
+    "reason": "claude-b: 5h is spent"
+  }
+}

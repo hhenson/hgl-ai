@@ -9,8 +9,11 @@ pub(crate) mod fetch;
 pub mod launch;
 pub mod local;
 mod memory;
+#[cfg(target_os = "linux")]
+pub(crate) mod mounts;
 pub use local::ccache::CxxStore;
 pub mod record;
+pub(crate) mod resource;
 pub use crate::cap::remote_helper;
 pub(crate) mod remote_owner;
 pub mod route;
@@ -271,6 +274,7 @@ impl ResourceWait {
 
     #[cfg(test)]
     pub(crate) fn notified(&self) {
+        let _idle = crate::service::suspend_budget();
         self.rx.recv().expect("the wait owns a sender");
     }
 
@@ -292,6 +296,7 @@ impl ResourceWait {
     }
 
     pub fn again(&self) -> Result<(), String> {
+        let _idle = crate::service::suspend_budget();
         let _ = self.rx.recv_timeout(Duration::from_millis(250));
         self.check()
     }
@@ -447,6 +452,14 @@ pub struct StepRun {
 pub struct HgraphInventory {
     pub commits: std::collections::BTreeMap<String, String>,
     pub can_provision: bool,
+}
+
+/// One observation for the producer's environment, cache key and read grants.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ResourceSdks {
+    pub prefixes: std::collections::BTreeMap<String, String>,
+    pub commits: Option<std::collections::BTreeMap<String, String>>,
+    pub readable: Vec<PathBuf>,
 }
 
 /// Health of an executor's host, for its builder record.
@@ -728,15 +741,31 @@ impl ArtifactTarget<'_> {
 }
 
 const INDEX_TREE: &[&str] = &["--no-replace-objects", "write-tree"];
-fn merge_tree_args<'a>(start: &'a str, head: &'a str) -> [&'a str; 6] {
+
+fn conflict_args<'a>(base: &'a str, head: &'a str) -> [&'a str; 8] {
     [
         "--no-replace-objects",
         "merge-tree",
         "--write-tree",
         "--no-messages",
-        start,
+        "--name-only",
+        "-z",
+        base,
         head,
     ]
+}
+
+fn with_merge_tree_args<T>(
+    start: &str,
+    head: &str,
+    attributes: Option<&str>,
+    run: impl FnOnce(&[&str]) -> T,
+) -> T {
+    let attr = attributes.map(|at| format!("--attr-source={at}"));
+    let mut args = vec!["--no-replace-objects"];
+    args.extend(attr.as_deref());
+    args.extend(["merge-tree", "--write-tree", "--no-messages", start, head]);
+    run(&args)
 }
 
 /// The directories to grant for running `program`: where it is and where its link leads.
@@ -755,6 +784,13 @@ const FETCH_MAIN: &[&str] = &[
     "+refs/heads/main:refs/remotes/origin/main",
 ];
 
+/// The recipe inputs needed before its selected steps run.
+#[derive(Default)]
+pub struct FetchInputs<'a> {
+    pub steps: &'a [&'a crate::recipe::Step],
+    pub sources: &'a [crate::recipe::Source],
+}
+
 pub trait Executor: Send + Sync {
     /// `local`, `container` or `ssh`.
     fn kind(&self) -> &'static str;
@@ -771,6 +807,27 @@ pub trait Executor: Send + Sync {
     /// Every SDK configured on the executor's host, by name: steps see them all
     /// (`HGL_SDK_<NAME>`); `needs` only requires one.
     fn sdk_names(&self) -> Vec<String>;
+    fn resource_rust(
+        &self,
+        _checkout: &Path,
+        _locked: Option<(&Path, &Path)>,
+        _log_dir: &Path,
+        _cancel: &Cancel,
+    ) -> Result<crate::cache::fetch_env::Rust, String> {
+        Err("no local Rust toolchain".into())
+    }
+    fn resource_git(
+        &self,
+        _dir: &Path,
+        _args: &[&str],
+        _remote: Option<&Path>,
+        _cancel: &Cancel,
+    ) -> std::io::Result<Out> {
+        Err(std::io::Error::other("no local resource transport"))
+    }
+    fn resource_sdks(&self) -> std::io::Result<ResourceSdks> {
+        Err(std::io::Error::other("no local SDK grants"))
+    }
     fn hgraph_sdks(&self) -> Option<HgraphInventory> {
         None
     }
@@ -809,15 +866,26 @@ pub trait Executor: Send + Sync {
     fn index_tree(&self, src: &str, _repo: &str) -> Result<Out, HostError> {
         self.git(src, INDEX_TREE)
     }
-    /// Compute the expected tree for a checkout merged onto a base.
+    /// Replay a checkout merge, using the first parent's attributes for a Batch member.
     fn merge_tree(
         &self,
         src: &str,
         _repo: &str,
         start: &str,
         head: &str,
+        attributes: Option<&str>,
     ) -> Result<Out, HostError> {
-        self.git(src, &merge_tree_args(start, head))
+        with_merge_tree_args(start, head, attributes, |args| self.git(src, args))
+    }
+    /// Diagnose a refused merge without parsing Git's human-readable messages.
+    fn conflict_paths(
+        &self,
+        src: &str,
+        _repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Out, HostError> {
+        self.git(src, &conflict_args(base, head))
     }
     /// Update origin/main in a checkout registered by tree.
     fn fetch_main(&self, src: &str, _repo: &str, cancel: &Cancel) -> Result<(), HostError> {
@@ -856,8 +924,9 @@ pub trait Executor: Send + Sync {
     /// build scripts, no package scripts, no checkout configuration). Its logs go into
     /// `log_dir`. `Err` says why; the build is then not run, never failed (hgl-ai#555).
     /// `dir` is the unit's directory in the checkout, `.` for the checkout itself. It has
-    /// the lockfiles; its manifests can name packages elsewhere in the checkout.
-    /// It also stages `sources` (hgl-ai#636) and returns each one's variable and
+    /// the default lockfiles. `inputs.steps` are the selected steps, which can name further
+    /// Cargo manifests relative to their working directories.
+    /// It also stages `inputs.sources` (hgl-ai#636) and returns each one's variable and
     /// directory; an executor that does not stage them returns none, and a step that
     /// needs one is not run.
     fn fetch_dependencies(
@@ -865,7 +934,7 @@ pub trait Executor: Send + Sync {
         _ws: &Workspace,
         _dir: &str,
         _cargo: Option<&CargoPaths>,
-        _sources: &[crate::recipe::Source],
+        _inputs: FetchInputs<'_>,
         _log_dir: &Path,
         _cancel: &Cancel,
     ) -> Result<Vec<(String, String)>, String> {
@@ -930,6 +999,10 @@ pub trait Executor: Send + Sync {
     /// `Ok` is proof that none does.
     fn settle(&self, _dir: Option<&str>) -> Result<(), HostError> {
         Ok(())
+    }
+    /// Retry every former command, including those with no writable roots.
+    fn sweep_commands(&self) -> Result<(), HostError> {
+        self.settle(None)
     }
     /// The same for every command that may write outside each of the directories `others`.
     fn settle_outside(&self, _others: &[String]) -> Result<(), HostError> {
@@ -1001,6 +1074,10 @@ pub trait Executor: Send + Sync {
     fn end_left(&self, _owner: u32) -> Result<bool, HostError> {
         Ok(false)
     }
+    /// Sweep retired local roots alongside active builds.
+    fn clean_older(&self, _keep: &std::collections::BTreeSet<String>) -> Result<(), HostError> {
+        Ok(())
+    }
     /// Remove every job directory left by an earlier run of this builder, but those named
     /// in `keep` (an outgoing builder's, hgl-ai#1122).
     fn clean_all(&self, keep: &std::collections::BTreeSet<String>) -> Result<(), HostError>;
@@ -1023,38 +1100,6 @@ pub struct Out {
     pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
-}
-
-/// Held while git works on a shared clone; released when dropped.
-pub(crate) type CloneGuard = Box<dyn std::any::Any + Send>;
-
-/// File and git operations on an executor's host, for [`checkout`] and [`remove_job`].
-pub(crate) trait HostOps: Executor {
-    /// The directory of the shared clones under `root`.
-    fn clones_dir(&self, root: &str) -> String {
-        format!("{root}/clones")
-    }
-    /// The directory of the job directories under `root`.
-    fn jobs_dir(&self, root: &str) -> String {
-        format!("{root}/jobs")
-    }
-    /// Exclusive use of the shared clone `clone` (its config, refs and worktrees) for a
-    /// checkout or a removal.
-    fn lock_clone(&self, clone: &str) -> Result<CloneGuard, HostError>;
-    /// [`Self::lock_clone`] without waiting: `None` while another holds it.
-    fn try_lock_clone(&self, clone: &str) -> Result<Option<CloneGuard>, HostError>;
-    fn exists(&self, path: &str) -> Result<bool, HostError>;
-    /// `path` is a directory itself, not a link to one.
-    fn is_dir(&self, path: &str) -> Result<bool, HostError>;
-    fn mkdirs(&self, path: &str) -> Result<(), HostError>;
-    fn remove(&self, path: &str) -> Result<(), HostError>;
-    /// Check a worktree job's host-local `source` and return what git is handed to read the
-    /// commit object from. Only a local executor has one.
-    fn worktree_source(&self, _source: &str) -> Result<String, HostError> {
-        Err(HostError::Failed(
-            "a worktree build reads a host-local source; this executor has none".into(),
-        ))
-    }
 }
 
 /// Only the objects and a pinned branch enter the workspace. In particular, Git
@@ -1115,11 +1160,7 @@ pub fn job_dir(root: &str, id: &str) -> String {
 
 /// Require Git to report the commit it resolved. An empty successful exit is
 /// insufficient to establish that a remote fetch or worktree has the object.
-fn resolve_commit(
-    h: &(impl Executor + ?Sized),
-    cwd: &str,
-    rev: &str,
-) -> Result<Option<String>, HostError> {
+fn resolve_commit(h: &local::Local, cwd: &str, rev: &str) -> Result<Option<String>, HostError> {
     let out = h.git(
         cwd,
         &[
@@ -1134,7 +1175,7 @@ fn resolve_commit(
     Ok((out.ok && crate::check_head(sha).is_ok()).then(|| sha.to_owned()))
 }
 
-fn resolve_origin_base(h: &dyn HostOps, clone: &str, base: &str) -> Result<String, Prep> {
+fn resolve_origin_base(h: &local::Local, clone: &str, base: &str) -> Result<String, Prep> {
     if let Some(sha) = resolve_commit(h, clone, &format!("refs/remotes/origin/{base}"))? {
         return Ok(sha);
     }
@@ -1145,12 +1186,7 @@ fn resolve_origin_base(h: &dyn HostOps, clone: &str, base: &str) -> Result<Strin
     })
 }
 
-fn fetch_checkout(
-    h: &(impl HostOps + ?Sized),
-    clone: &str,
-    repo: &str,
-    args: &[&str],
-) -> Result<(), Prep> {
+fn fetch_checkout(h: &local::Local, clone: &str, repo: &str, args: &[&str]) -> Result<(), Prep> {
     let out = h.git(clone, args)?;
     if out.ok {
         return Ok(());
@@ -1171,7 +1207,7 @@ fn fetch_checkout(
 }
 
 /// Fetch through the host's configured Git transport, including PR and train pins.
-fn fetch_origin(h: &(impl HostOps + ?Sized), clone: &str, c: &Checkout) -> Result<(), Prep> {
+fn fetch_origin(h: &local::Local, clone: &str, c: &Checkout) -> Result<(), Prep> {
     let origin = h.git(clone, &["remote", "get-url", "origin"])?;
     let set = if origin.ok && origin.stdout.trim() == c.url {
         Out {
@@ -1222,7 +1258,7 @@ fn fetch_origin(h: &(impl HostOps + ?Sized), clone: &str, c: &Checkout) -> Resul
 
 /// Reconstruct the coordinator's clean merges using only commits from origin.
 fn project_base(
-    h: &dyn HostOps,
+    h: &local::Local,
     clone: &str,
     parts: &[String],
     expected: &str,
@@ -1265,12 +1301,12 @@ fn project_base(
 /// Check out `c` under `root`: a bare clone per repository (`clones/<repo>`, fetched),
 /// and `jobs/<id>/src` (or the slot's `src`) a detached worktree at `head`, or at `base`
 /// with `head` merged.
-pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Workspace, Prep> {
-    let clone = format!("{}/{}", h.clones_dir(root), c.repo);
+pub(crate) fn checkout(h: &local::Local, root: &str, c: &Checkout) -> Result<Workspace, Prep> {
+    let clone = format!("{}/{}", h.clones_dir().display(), c.repo);
     let job = match &c.slot {
         Some(slot) => slot.clone(),
         None if c.shell => format!("{root}/shells/{}", c.id),
-        None => format!("{}/{}", h.jobs_dir(root), c.id),
+        None => format!("{}/{}", h.jobs_dir().display(), c.id),
     };
     let src = format!("{job}/src");
     // One checkout or removal at a time on the shared clone: git locks its config and
@@ -1399,7 +1435,7 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
     Ok(ws)
 }
 
-fn prepare_submodules(h: &(impl HostOps + ?Sized), ws: &Workspace) -> Result<(), Prep> {
+fn prepare_submodules(h: &local::Local, ws: &Workspace) -> Result<(), Prep> {
     if h.exists(&format!("{}/.gitmodules", ws.src))? {
         let s = h.git(
             &ws.src,
@@ -1416,20 +1452,15 @@ fn prepare_submodules(h: &(impl HostOps + ?Sized), ws: &Workspace) -> Result<(),
 }
 
 /// Fetch the worktree job's commit object `head` into the shared `clone` from the host-local
-/// `source` (a git directory or a bundle, checked by [`HostOps::worktree_source`]). Git only
+/// `source` (a git directory or a bundle, checked by [`local::worktree_source`]). Git only
 /// reads the source: it writes no ref, no `FETCH_HEAD` and nothing in the requester's
 /// worktree, index or branches, and takes no option from the path (it follows `--`). Only
 /// the `file` transport is allowed, so no path is read as a remote or a helper. A builder of
 /// another OS user needs only read access to the source, a git directory or a bundle: the
 /// fetch runs `upload-pack`, which does not apply the ownership check of `safe.directory`
 /// (tested with a simulated foreign owner).
-fn fetch_worktree(
-    h: &(impl HostOps + ?Sized),
-    clone: &str,
-    source: &str,
-    head: &str,
-) -> Result<(), Prep> {
-    let path = h.worktree_source(source)?;
+fn fetch_worktree(h: &local::Local, clone: &str, source: &str, head: &str) -> Result<(), Prep> {
+    let path = local::worktree_source(source).map_err(HostError::Failed)?;
     let o = h.git(
         clone,
         &[
@@ -1471,7 +1502,7 @@ fn fetch_worktree(
 /// `.git` a step left in a tracked directory, which a later commit can make a
 /// submodule.
 fn update_in_place(
-    h: &dyn HostOps,
+    h: &local::Local,
     clone: &str,
     src: &str,
     next: &[&str],
@@ -1509,7 +1540,7 @@ fn update_in_place(
 }
 
 /// Remove a job's worktree and directory; of a slot, only its `build` and `tmp`.
-pub(crate) fn remove_job(h: &dyn HostOps, ws: &Workspace) -> Result<(), HostError> {
+pub(crate) fn remove_job(h: &local::Local, ws: &Workspace) -> Result<(), HostError> {
     let _guard = match &ws.clone {
         Some(c) => Some(h.lock_clone(c)?),
         None => None,
@@ -1518,7 +1549,7 @@ pub(crate) fn remove_job(h: &dyn HostOps, ws: &Workspace) -> Result<(), HostErro
 }
 
 /// [`remove_job`] with the clone already locked (inside [`checkout`]).
-fn remove_job_locked(h: &dyn HostOps, ws: &Workspace) -> Result<(), HostError> {
+fn remove_job_locked(h: &local::Local, ws: &Workspace) -> Result<(), HostError> {
     let Some(job) = &ws.job else { return Ok(()) };
     if ws.slot {
         // A tree-owned checkout has per-build scratch and keeps its warm
@@ -1547,65 +1578,11 @@ fn remove_job_locked(h: &dyn HostOps, ws: &Workspace) -> Result<(), HostError> {
     Ok(())
 }
 
-/// Expand `$VAR` and `${VAR}` from `env` (others are left as written).
-pub fn expand_vars(s: &str, env: &[(String, String)]) -> String {
-    let get = |k: &str| {
-        env.iter()
-            .rev()
-            .find(|(n, _)| n == k)
-            .map(|(_, v)| v.clone())
-    };
-    let mut out = String::new();
-    let mut rest = s;
-    while let Some(i) = rest.find('$') {
-        out.push_str(&rest[..i]);
-        let after = &rest[i + 1..];
-        let (name, used) = if let Some(b) = after.strip_prefix('{') {
-            match b.find('}') {
-                Some(e) => (&b[..e], e + 2),
-                None => ("", 0),
-            }
-        } else {
-            let e = after
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(after.len());
-            (&after[..e], e)
-        };
-        match (name.is_empty(), get(name)) {
-            (false, Some(v)) => {
-                out.push_str(&v);
-                rest = &after[used..];
-            }
-            _ => {
-                out.push('$');
-                rest = after;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
+pub use crate::recipe::expand_vars;
 
-/// `*` and `?` within one path segment.
-pub fn wildcard(pattern: &str, name: &str) -> bool {
-    fn go(p: &[u8], n: &[u8]) -> bool {
-        match (p.first(), n.first()) {
-            (None, None) => true,
-            (Some(b'*'), _) => go(&p[1..], n) || (!n.is_empty() && go(p, &n[1..])),
-            (Some(b'?'), Some(_)) => go(&p[1..], &n[1..]),
-            (Some(a), Some(b)) if a == b => go(&p[1..], &n[1..]),
-            _ => false,
-        }
-    }
-    go(pattern.as_bytes(), name.as_bytes())
-}
-
-/// The default of `step_artifacts_mib`, in bytes.
-pub const ARTIFACT_LIMIT: u64 = 256 << 20;
+pub use crate::recipe::{ARTIFACT_FILES, ARTIFACT_LIMIT, wildcard};
 /// Why a link, a directory or a device is not kept.
 const NOT_REGULAR: &str = "is not a regular file";
-/// The most artifacts kept of one step.
-pub const ARTIFACT_FILES: usize = 100;
 
 #[cfg(test)]
 mod tests {

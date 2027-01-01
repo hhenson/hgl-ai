@@ -1,0 +1,114 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 1,
+  "request": {
+    "turn_id": "20261228T052500Z-host-a-impl-demo-72-1-3",
+    "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 72},
+    "role": "implementor",
+    "binding": {
+      "runtime": "claude",
+      "family": "claude",
+      "model": "vendor/model-1",
+      "number": 1,
+      "host": "host-a",
+      "account": "worker-a",
+      "session": "vendor/model-1-[impl-demo#72]"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 72
+    },
+    "notes": [
+      {
+        "seq": 120010,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "mixed-ready-result",
+            "kind": "note.test",
+            "v": 1,
+            "time": "20261228T052450Z",
+            "sender": "tester.host-c",
+            "about": {
+              "repo": "demo",
+              "issue": 72,
+              "head": "f7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d",
+              "ask": "ask-ready-rebuild"
+            },
+            "to_parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 72}
+          },
+          "body": {
+            "v": 1,
+            "id": "20261228-052300-6509be",
+            "repo": "demo",
+            "head": "f7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d",
+            "host": "host-c",
+            "platform": "linux",
+            "arch": "aarch64",
+            "executor": "local",
+            "started_at": "20261228T052300Z",
+            "log_dir": "",
+            "status": "pass",
+            "steps": [
+              {
+                "name": "unit",
+                "status": "pass"
+              }
+            ],
+            "tests": {
+              "passed": 1,
+              "failed": 0,
+              "skipped": 0
+            },
+            "build": "20261228-052000-6509bc",
+            "kind": "release",
+            "purpose": "ready",
+            "unit": "demo"
+          }
+        },
+        "matched": {
+          "id": "ask-ready-rebuild",
+          "kind": "build",
+          "ref": "20261228-052000-6509bc",
+          "turn": "20261228T050900Z-host-a-impl-demo-72-1-2",
+          "head": "f7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d",
+          "purpose": "ready",
+          "platform": "linux",
+          "arch": "x86_64",
+          "ready_alternatives": [
+            {"platform": "macos", "arch": "aarch64"}
+          ]
+        }
+      }
+    ],
+    "handoff": {
+      "revision": 2,
+      "record": {
+        "model": {
+          "turn": "20261228T050900Z-host-a-impl-demo-72-1-2",
+          "done": "Fixed drain.",
+          "next": "Check the debug report."
+        },
+        "role": {
+          "turn": "20261228T050900Z-host-a-impl-demo-72-1-2",
+          "head": "f7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d",
+          "commits": [
+            "f7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d"
+          ],
+          "asked": [
+            "ask-ready-rebuild"
+          ]
+        }
+      }
+    }
+  },
+  "result": {
+    "code": "request",
+    "error": "The Ready result combines two different platform pairs."
+  }
+}

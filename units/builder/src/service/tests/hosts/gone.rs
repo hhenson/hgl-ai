@@ -260,7 +260,8 @@ async fn a_peer_ends_a_submission_that_its_builder_never_made_a_build() {
         let packages = json!({"linux-x86_64":{"demo":"a".repeat(40)}});
         // Whether a release waits for this artifact.
         let release_waits = async || {
-            let rows = records(h).await.unwrap();
+            let history = peer.history(h).await.unwrap();
+            let rows = values(&history);
             let waits = peer.awaiting_packages(h, &body, &packages, &rows);
             waits.await.unwrap()
         };

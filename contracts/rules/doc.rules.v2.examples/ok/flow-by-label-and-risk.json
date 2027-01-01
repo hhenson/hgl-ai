@@ -1,0 +1,67 @@
+{
+  "flow": [
+    {
+      "id": "urgent",
+      "when": {
+        "repo": [
+          "hgl-*"
+        ],
+        "labels": [
+          "urgent"
+        ]
+      },
+      "steps": {
+        "ready": {
+          "needs": []
+        },
+        "land": {
+          "needs": [
+            "pull-request",
+            "merges",
+            "tested"
+          ]
+        }
+      }
+    },
+    {
+      "id": "sensitive",
+      "when": {
+        "risk": [
+          "sensitive",
+          "unknown"
+        ]
+      },
+      "steps": {
+        "ready": {
+          "needs": [
+            "tested-alone",
+            "benchmarked"
+          ]
+        },
+        "join": {
+          "needs": [
+            "pull-request",
+            "reviewed",
+            "signed",
+            "no-finding",
+            "merges",
+            "no-hold",
+            "benchmarked"
+          ]
+        },
+        "land": {
+          "needs": [
+            "pull-request",
+            "reviewed",
+            "signed",
+            "no-finding",
+            "merges",
+            "no-hold",
+            "tested",
+            "benchmarked"
+          ]
+        }
+      }
+    }
+  ]
+}

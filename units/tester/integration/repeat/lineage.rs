@@ -3,33 +3,31 @@ use super::*;
 
 #[tokio::test]
 async fn retries_of_a_stopped_fresh_run_keep_the_replaced_verdict_out_of_force() {
-    let e = Examples::new();
-    let manifest = UnitToml::load(&e.manifest()).unwrap();
-    let mut p = Player::new(&e.roots()).unwrap();
-    p.limit_reads(&manifest);
-    let dir = tempfile::tempdir().unwrap();
-    let h = p.connect("tester");
-    let (mut built, server) = pack(&p).await;
-    let (w, mut service) = start(&p, &e, dir.path()).await;
-    deliver_build(&mut p, &mut service, &built).await;
-    w.drained().await;
-    let first = events(&p, "evt.tester.verdict")[0].body["id"].clone();
+    let Passed {
+        e,
+        manifest,
+        mut p,
+        dir,
+        h,
+        mut built,
+        server,
+        w,
+        mut service,
+        first,
+    } = passed_build().await;
     let record = async |id: &Value| {
         let name = format!("doc.tester.run.{}", id.as_str().unwrap());
         h.doc_get(&name).await.unwrap().unwrap().value
     };
-    let read = format!(
-        "get:doc.builder.build.{}",
-        built["body"]["id"].as_str().unwrap()
-    );
 
     // The successor starts, and is ended before it runs a test.
-    let gate = p.hub.gate(&read);
+    let replaced = first.clone();
+    let held = hold_read_after(&p, &built, move |r| r["replaces"] == replaced);
     let mut ov = fixture(&p, "override.tester.v2", "fresh.json");
     ov["body"]["item"]["id"] = first.clone();
-    let reply = ask(&mut p, &mut service, "override.tester.v2", &ov).await;
+    let asked = ask(&mut p, &mut service, "override.tester.v2", &ov);
+    let (gate, reply) = tokio::join!(held, asked);
     assert_eq!(reply, Reply::done());
-    gate.reached().await;
     let fresh = record(&first).await["replaced"]["by"].clone();
     let _hook = w
         .run_cancel(fresh.as_str().unwrap())
@@ -49,11 +47,12 @@ async fn retries_of_a_stopped_fresh_run_keep_the_replaced_verdict_out_of_force()
         req
     };
     let retry = again(&fresh, "again-one");
-    let gate = p.hub.gate(&read);
-    let reply = ask(&mut p, &mut service, "req.tester.again.v1", &retry).await;
+    let retried = fresh.clone();
+    let held = hold_read_after(&p, &built, move |r| r["retry_of"] == retried);
+    let asked = ask(&mut p, &mut service, "req.tester.again.v1", &retry);
+    let (gate, reply) = tokio::join!(held, asked);
     assert_eq!(reply.state, State::Accepted, "{reply:?}");
     let stopped = reply.value.as_ref().unwrap()["id"].clone();
-    gate.reached().await;
     let _hook = w
         .run_cancel(stopped.as_str().unwrap())
         .hook(move || gate.open());

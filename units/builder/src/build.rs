@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub(crate) fn not_run_reason(reason: &str) -> String {
+    crate::redact::single_line(reason, 240)
+}
+
 /// Summary and warm-job format version.
 pub const BUILD_VERSION: u32 = 1;
 /// Longest host-local worktree source path a job may carry.
@@ -205,6 +209,12 @@ impl TriggerSkip {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LeftFor {
+    Train,
+}
+
 /// Per-step ccache outcomes, independent of Cargo freshness.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CxxStats {
@@ -310,6 +320,8 @@ pub struct StepSummary {
     /// Why the trigger selector (`on`) omitted this step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_skip: Option<TriggerSkip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_for: Option<LeftFor>,
     /// How many changed paths an iteration build gave the step to choose its own tests
     /// from (hgl-ai#1698). Never on a gate build; a summary with one is no verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,12 +335,19 @@ pub struct StepSummary {
     pub errors: u64,
     #[serde(default)]
     pub warnings: u64,
+    /// Passed, failed and skipped tests counted for this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_counts: Option<[u64; 3]>,
+    /// The complete Cargo log contained no executables for packing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cargo_pack_empty: bool,
     /// Artifacts kept, relative to the run's log directory.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<String>,
 }
 
 pub const HOST_OOM: &str = "host out of memory";
+pub(crate) const FAIL_FAST_STOP: &str = "stopped after another step failed";
 
 impl StepSummary {
     pub fn new(name: impl Into<String>, status: StepStatus) -> Self {
@@ -357,11 +376,14 @@ impl StepSummary {
             reason: None,
             selection: None,
             trigger_skip: None,
+            left_for: None,
             changed_paths: None,
             log: None,
             log_bytes: 0,
             errors: 0,
             warnings: 0,
+            test_counts: None,
+            cargo_pack_empty: false,
             artifacts: Vec::new(),
         }
     }
@@ -452,6 +474,23 @@ impl SlotUse {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceRow {
+    pub name: String,
+    pub mode: String,
+    pub key: String,
+    #[serde(flatten)]
+    pub result: ResourceResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum ResourceResult {
+    Made { artifact: String, digest: String },
+    Taken { artifact: String, digest: String },
+    Missing,
+}
+
 /// What a build reports (BUILD-4): in `summary.json`, a `receipt` body and `run.<id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
@@ -535,6 +574,8 @@ pub struct Summary {
     /// Directory of the step logs and `summary.json`, on `host` (or `proxy`).
     pub log_dir: String,
     pub steps: Vec<StepSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<ResourceRow>,
     /// Planned steps for this build's platform (`planned.len()` in the driver).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_steps: Option<u32>,
@@ -550,6 +591,10 @@ pub struct Summary {
     /// Warnings counted by kind (a lint, a `-W` flag, a code).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub warnings: BTreeMap<String, u64>,
+    /// Why the builder could not save the C++ cache of a passing build that it saves for
+    /// later ones (hgl-ai#6257). Absent where it did, and where none was to be saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cxx_cache_unsaved: Option<String>,
     /// What a running build's next step waits for at the builder's step pool
     /// (hgl-ai#2904); never on a finished build.
     #[serde(default, skip_serializing_if = "Option::is_none")]

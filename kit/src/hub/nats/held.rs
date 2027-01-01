@@ -14,7 +14,8 @@
 //! The copy goes on from the last message that it was given only where all of this holds,
 //! and is else filled anew:
 //! - the bucket is in the life of which the copy was read, before the read and after it;
-//! - that message is still at its place, with its time, so nothing after it was missed;
+//! - that message is still at its place, with its time, or a later message of its key came;
+//!   retention only drops a revision after a later one of the same key;
 //! - the hub counts as many keys under the prefix as the copy knows, so none was taken out
 //!   with no marker.
 //!
@@ -49,7 +50,12 @@ struct State {
 struct Given {
     at: At,
     name: String,
-    doc: Result<Option<Doc>>,
+    change: Change,
+}
+
+enum Change {
+    Key(bool),
+    Document(Result<Option<Doc>>),
 }
 
 /// How a pull ended.
@@ -68,6 +74,8 @@ enum End {
 #[async_trait]
 trait Bucket: Send {
     async fn state(&mut self) -> Result<State>;
+    /// Distinct subjects under the filter, including deletion markers.
+    async fn count(&mut self) -> Result<u64>;
     /// Make a new reader, of each message from a sequence on, or of the last of each key.
     /// How many it is to give, as the hub counted them in its store.
     async fn open(&mut self, from: Option<u64>) -> Result<u64>;
@@ -88,15 +96,27 @@ struct Following<B> {
     seen: Option<State>,
     /// The last message given: all under the prefix before it was given too, or replaced.
     given: Option<At>,
+    /// An initial fill found no subject. There is no anchor to follow yet.
+    empty: bool,
+    /// The key of the last message given.
+    last_key: String,
+    /// Keys whose missing anchor still needs a later message, across interrupted reads.
+    owed: HashSet<String>,
     /// Each key that was given and has a message still, a deletion's marker too.
     keys: HashSet<String>,
 }
 
 /// A held set of the documents of `unit` whose keys begin with `under`.
-pub(super) fn source(conn: Arc<Conn>, unit: &str, under: &str) -> impl Source + 'static {
+pub(super) fn source(
+    conn: Arc<Conn>,
+    unit: &str,
+    under: &str,
+    keys_only: bool,
+) -> impl Source + 'static {
     let bucket = bucket(unit);
     Following::new(Kept {
         conn,
+        keys_only,
         of: format!("doc.{unit}."),
         stream: format!("KV_{bucket}"),
         stem: format!("$KV.{bucket}."),
@@ -112,6 +132,9 @@ impl<B: Bucket> Following<B> {
             life: None,
             seen: None,
             given: None,
+            empty: false,
+            last_key: String::new(),
+            owed: HashSet::new(),
             keys: HashSet::new(),
         }
     }
@@ -120,14 +143,22 @@ impl<B: Bucket> Following<B> {
     fn forget(&mut self, copy: &mut HeldCopy) {
         *copy = HeldCopy::default();
         self.given = None;
+        self.empty = false;
+        self.last_key.clear();
+        self.owed.clear();
         self.keys.clear();
     }
 
     /// Into the copy as it comes: a read that ends early, or is dropped, is gone on with.
     fn take(&mut self, given: impl IntoIterator<Item = Given>, copy: &mut HeldCopy) {
         for g in given {
-            copy.set(&g.name, g.doc);
+            match g.change {
+                Change::Key(live) => copy.set_key(&g.name, live),
+                Change::Document(doc) => copy.set(&g.name, doc),
+            }
             self.given = Some(g.at);
+            self.owed.remove(&g.name);
+            self.last_key.clone_from(&g.name);
             self.keys.insert(g.name);
         }
     }
@@ -136,10 +167,15 @@ impl<B: Bucket> Following<B> {
     /// else whether the bucket is as `state` says, which is then the copy's own state. `state`
     /// was asked before the read, and is asked again after it.
     async fn read(&mut self, state: &mut State, copy: &mut HeldCopy) -> Result<Option<bool>> {
-        // Counted before the read, which so knows each key that is counted.
-        let counted = self.bucket.open(None).await?;
         let Some(anchor) = self.given else {
-            if counted == 0 {
+            // A filled empty prefix needs no reader after an unrelated write, even
+            // when concurrent writes kept us from remembering a stable state.
+            if self.empty && self.bucket.count().await? == 0 {
+                return self.still(state, copy).await;
+            }
+            let counted = self.bucket.open(None).await?;
+            self.empty = counted == 0;
+            if self.empty {
                 return self.still(state, copy).await;
             }
             let mut read = 0;
@@ -154,6 +190,8 @@ impl<B: Bucket> Following<B> {
             // One replaced before it was given ends such a read too, so the next goes on.
             return Ok(None);
         };
+        // Count before following so the read includes each subject counted.
+        let counted = self.bucket.count().await?;
         let knew = self.keys.len() as u64;
         let Some(all_due) = self.follow(anchor, copy).await? else {
             return Ok(None);
@@ -165,6 +203,11 @@ impl<B: Bucket> Following<B> {
         };
         let still = still && all_due;
         if !still && !(self.tail(copy).await? && self.still(state, copy).await?.is_some()) {
+            return Ok(None);
+        }
+        // Only a complete read can show that no later message replaced a missing anchor.
+        if !self.owed.is_empty() {
+            self.forget(copy);
             return Ok(None);
         }
         let known = self.keys.len() as u64;
@@ -204,7 +247,12 @@ impl<B: Bucket> Following<B> {
                 match given.next() {
                     Some(first) if first.at == anchor => read = 1,
                     None if due > 0 => return Ok(None),
-                    // It was replaced, or taken out.
+                    Some(first) if first.at.0 > anchor.0 => {
+                        self.owed.insert(self.last_key.clone());
+                        self.take([first], copy);
+                        read = 1;
+                    }
+                    // No later message came, or the sequence was reused.
                     _ => {
                         self.forget(copy);
                         return Ok(None);
@@ -276,13 +324,9 @@ impl<B: Bucket> Source for Following<B> {
     }
 }
 
-/// How often the connection was made. It is counted before the new one carries anything.
-fn connects(conn: &Conn) -> u64 {
-    conn.client.statistics().connects.load(Ordering::SeqCst)
-}
-
 /// The bucket on the hub.
 struct Kept {
+    keys_only: bool,
     conn: Arc<Conn>,
     /// `doc.<unit>.`, `KV_<bucket>`, `$KV.<bucket>.` and the filter under it.
     of: String,
@@ -314,6 +358,38 @@ impl Bucket for Kept {
         Err(self.unended("the connection does not last"))
     }
 
+    async fn count(&mut self) -> Result<u64> {
+        use jetstream::response::Response;
+
+        // The filtered total covers all pages. Ask beyond the names so even a page of
+        // 100,000 long subjects need not fit on the wire. Leave room for offset + limit.
+        #[derive(serde::Deserialize)]
+        struct Count {
+            total: u64,
+        }
+        let api = format!("STREAM.INFO.{}", self.stream);
+        let subject = format!("{API_PREFIX}.{api}");
+        let request = serde_json::json!({
+            "subjects_filter": self.filter,
+            "offset": i64::MAX / 2,
+        });
+        self.conn
+            .guarded(&subject, async {
+                let what = format!("counting {}", self.filter);
+                let response: Response<Count> = self
+                    .conn
+                    .js
+                    .request(api, &request)
+                    .await
+                    .map_err(|e| self.conn.failed(&what, e))?;
+                match response {
+                    Response::Ok(count) => Ok(count.total),
+                    Response::Err { error } => Err(self.conn.failed(&what, error)),
+                }
+            })
+            .await
+    }
+
     async fn open(&mut self, from: Option<u64>) -> Result<u64> {
         let config = pull::Config {
             deliver_policy: match from {
@@ -321,6 +397,7 @@ impl Bucket for Kept {
                 Some(start_sequence) => DeliverPolicy::ByStartSequence { start_sequence },
             },
             filter_subject: self.filter.clone(),
+            headers_only: self.keys_only,
             ..Default::default()
         };
         let reader = self.conn.open(&self.stream, config).await?;
@@ -355,9 +432,14 @@ impl Bucket for Kept {
                 let key = m.subject.as_str().strip_prefix(stem).unwrap_or_default();
                 let name = format!("{}{key}", self.of);
                 // Each marker is a deletion, as `doc_get` reads it.
-                let doc = is_put(m.headers.as_ref()).then(|| doc_of(&name, &m.payload, at.0, at.1));
-                let doc = doc.transpose();
-                given.push(Given { at, name, doc });
+                let live = is_put(m.headers.as_ref());
+                let change = if self.keys_only {
+                    Change::Key(live)
+                } else {
+                    let doc = live.then(|| doc_of(&name, &m.payload, at.0, at.1));
+                    Change::Document(doc.transpose())
+                };
+                given.push(Given { at, name, change });
             }
             Ok(given)
         });
@@ -421,6 +503,7 @@ mod tests {
         lost: Option<u64>,
         missed: bool,
         calls: usize,
+        deliveries: usize,
     }
 
     type Older = (BTreeMap<u64, (i64, String, Option<Value>)>, (u64, i64));
@@ -504,7 +587,10 @@ mod tests {
 
         /// The calls of one `newest()`, and what it gives.
         async fn newest(&self, held: &Held) -> (usize, HeldDocs) {
-            self.on(|s| s.calls = 0);
+            self.on(|s| {
+                s.calls = 0;
+                s.deliveries = 0;
+            });
             let docs = held.newest().await.unwrap();
             (self.on(|s| s.calls), docs)
         }
@@ -522,6 +608,17 @@ mod tests {
                     messages: s.messages.len() as u64,
                     bytes: 0,
                 }
+            }))
+        }
+
+        async fn count(&mut self) -> Result<u64> {
+            Ok(self.on(|s| {
+                s.call();
+                s.messages
+                    .values()
+                    .map(|m| &m.1)
+                    .collect::<HashSet<_>>()
+                    .len() as u64
             }))
         }
 
@@ -579,7 +676,7 @@ mod tests {
                     given.push(Given {
                         at: (at, time(written)),
                         name,
-                        doc: if bad { Err(self::bad()) } else { Ok(doc) },
+                        change: Change::Document(if bad { Err(self::bad()) } else { Ok(doc) }),
                     });
                 }
                 let mut got = Vec::new();
@@ -592,6 +689,7 @@ mod tests {
                         got.push(g);
                     }
                 }
+                s.deliveries += got.len();
                 Ok((got, end))
             })
         }
@@ -643,9 +741,73 @@ mod tests {
         let (calls, is) = fake.newest(&held).await;
         assert_eq!((calls, is["a"].value.as_u64()), (5, Some(8)));
         assert!(Arc::ptr_eq(&was["b"], &is["b"]));
-        // The last message given was replaced: the bucket cannot be shown to be the same.
+        // A deletion marker can replace the last message too.
         fake.on(|s| s.put("a", None));
-        assert_eq!(values(&fake.newest(&held).await.1), &values(&was)[1..]);
+        let (calls, is) = fake.newest(&held).await;
+        assert_eq!(calls, 5);
+        assert_eq!(fake.on(|s| s.deliveries), 1);
+        assert_eq!(values(&is), &values(&was)[1..]);
+        assert!(Arc::ptr_eq(&was["b"], &is["b"]));
+    }
+
+    #[tokio::test]
+    async fn a_last_message_that_rolled_off_is_gone_on_from() {
+        for cut in [false, true] {
+            let fake = Fake::default();
+            let held = fake.held();
+            for key in ["a", "b", "z"] {
+                fake.put(key, 1);
+            }
+            let was = held.newest().await.unwrap();
+            if cut {
+                // The first batch advances past the anchor without a replacement.
+                for n in 0..BATCH {
+                    fake.put(&format!("next{n}"), 1);
+                }
+            }
+            for n in 2..=8 {
+                fake.put("z", n);
+            }
+            let last = fake.put("z", 9);
+            if cut {
+                fake.on(|s| s.lost = Some(last - 1));
+                assert!(held.newest().await.is_err());
+                fake.on(|s| s.lost = None);
+            }
+            let (calls, is) = fake.newest(&held).await;
+            assert_eq!(values(&is), [("a", 1), ("b", 1), ("z", 9)], "{cut}");
+            assert!(Arc::ptr_eq(&was["a"], &is["a"]), "{cut}");
+            if !cut {
+                assert_eq!(calls, 5);
+                assert_eq!(fake.on(|s| s.deliveries), KEPT);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_last_message_that_nothing_replaced_is_no_ground() {
+        for cut in [false, true] {
+            let fake = Fake::default();
+            let held = fake.held();
+            fake.put("z", 1);
+            fake.put("b", 1);
+            fake.put("a", 1);
+            let taken = fake.put("z", 2);
+            let was = held.newest().await.unwrap();
+            assert_eq!(values(&was), [("a", 1), ("b", 1), ("z", 2)]);
+            fake.on(|s| s.messages.remove(&taken));
+            fake.put("a", 2);
+            if cut {
+                fake.on(|s| s.flood = true);
+                assert!(held.newest().await.is_err());
+                fake.on(|s| s.flood = false);
+            }
+            let (calls, is) = fake.newest(&held).await;
+            assert_eq!(values(&is), [("a", 2), ("b", 1), ("z", 1)], "{cut}");
+            assert!(!Arc::ptr_eq(&was["b"], &is["b"]), "{cut}");
+            assert!(calls > 5, "{cut}");
+            assert!(fake.on(|s| s.deliveries) >= is.len(), "{cut}");
+        }
     }
 
     /// A key purged with no marker goes, first or last of them, with nothing written since

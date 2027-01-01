@@ -5,12 +5,33 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
-// The median is of the last durations alone, so it follows a change of pace.
+// The fold keeps this many whatever the setting is. So the setting is no part of
+// a saved picture, and a change of it needs no full read. It is also the most that
+// can be shown: the console refuses a document with more in a row (hgl-ai#7157).
 const KEPT: usize = 50;
 // The bound of a document's rows, well below the hub's limit. HEAD is room for
 // the fields beside the rows.
 const BYTES: usize = 512 * 1024;
 const HEAD: usize = 1024;
+
+/// How many of the last durations a document shows, and its median is of:
+/// `usual_durations`. Of few, the median follows a change of pace sooner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shown(usize);
+impl Default for Shown {
+    fn default() -> Self {
+        Self(KEPT)
+    }
+}
+impl Shown {
+    pub fn new(durations: i64) -> Result<Self> {
+        usize::try_from(durations)
+            .ok()
+            .filter(|n| (1..=KEPT).contains(n))
+            .map(Self)
+            .with_context(|| format!("usual_durations is {durations}, and not from 1 to {KEPT}"))
+    }
+}
 
 /// A step that a task has left.
 pub struct Step {
@@ -35,8 +56,10 @@ struct Recent {
 pub struct Usual {
     #[serde(with = "saved::nested")]
     repos: BTreeMap<String, BTreeMap<RowKey, Recent>>,
-    // The last event folded of each repository whose document is behind.
-    changed: BTreeMap<String, Value>,
+    // The last event of each repository that gave a duration.
+    folded: BTreeMap<String, Value>,
+    // The repositories whose document is behind.
+    changed: BTreeSet<String>,
 }
 
 impl Usual {
@@ -52,22 +75,33 @@ impl Usual {
             recent.seconds.push_back(step.seconds);
             recent.place = e.msg.place.seq;
         }
-        self.changed.insert(repo.into(), e.folded.clone());
+        self.folded.insert(repo.into(), e.folded.clone());
+        self.changed.insert(repo.into());
     }
 
     /// The documents that changed since the last call. A replay asks once,
     /// at its end, since each document has every row of its repository.
-    pub fn documents(&mut self) -> Vec<(String, Value)> {
+    pub fn documents(&mut self, shown: Shown) -> Vec<(String, Value)> {
         std::mem::take(&mut self.changed)
-            .into_iter()
-            .map(|(repo, folded)| {
-                let rows = shown(&self.repos[&repo]);
-                (
-                    format!("doc.state.usual.{}", token(&repo)),
-                    json!({"repo":repo,"folded":folded,"rows":rows}),
-                )
-            })
+            .iter()
+            .map(|repo| self.document(repo, shown))
             .collect()
+    }
+
+    /// The document of every repository, changed or not.
+    pub fn all(&self, shown: Shown) -> Vec<(String, Value)> {
+        self.repos
+            .keys()
+            .map(|repo| self.document(repo, shown))
+            .collect()
+    }
+
+    fn document(&self, repo: &str, shown: Shown) -> (String, Value) {
+        let rows = fitting(&self.repos[repo], shown);
+        (
+            format!("doc.state.usual.{}", token(repo)),
+            json!({"repo":repo,"folded":self.folded[repo],"rows":rows}),
+        )
     }
 }
 
@@ -76,11 +110,11 @@ impl Usual {
 /// one for each step alone. Of rows with a duration from the same event, the
 /// first by key goes first. A row left out is kept, and a new duration makes it
 /// one of the newest.
-fn shown(steps: &BTreeMap<RowKey, Recent>) -> Vec<Value> {
+fn fitting(steps: &BTreeMap<RowKey, Recent>, shown: Shown) -> Vec<Value> {
     let rows: Vec<_> = steps
         .iter()
         .map(|(key, recent)| {
-            let row = row((key, &recent.seconds));
+            let row = row(key, &recent.seconds, shown);
             let size = row.to_string().len() + 1;
             (key, recent.place, row, size)
         })
@@ -104,8 +138,10 @@ fn shown(steps: &BTreeMap<RowKey, Recent>) -> Vec<Value> {
         .collect()
 }
 
-fn row(((state, on, unit), recent): (&RowKey, &VecDeque<u64>)) -> Value {
-    let mut row = json!({"state":state,"usual_s":median(recent),
+fn row((state, on, unit): &RowKey, kept: &VecDeque<u64>, shown: Shown) -> Value {
+    let earlier = kept.len().saturating_sub(shown.0);
+    let recent: Vec<_> = kept.iter().copied().skip(earlier).collect();
+    let mut row = json!({"state":state,"usual_s":median(&recent),
         "count":recent.len(),"recent_s":recent});
     if !on.is_empty() {
         row["for"] = json!(on);
@@ -134,8 +170,8 @@ pub fn labelled_units(names: &[Value]) -> BTreeSet<String> {
 }
 
 // Of an even count, the mean of the middle two, in whole seconds.
-fn median(recent: &VecDeque<u64>) -> u64 {
-    let mut sorted: Vec<_> = recent.iter().copied().collect();
+fn median(recent: &[u64]) -> u64 {
+    let mut sorted = recent.to_vec();
     sorted.sort_unstable();
     let n = sorted.len();
     (sorted[(n - 1) / 2] + sorted[n / 2]) / 2
@@ -167,8 +203,10 @@ mod tests {
         let mut usual = Usual::default();
         usual.repos.insert("demo".into(), steps);
         let folded = json!({"id":"e".repeat(160),"place":u64::MAX});
-        usual.changed.insert("demo".into(), folded.clone());
-        let docs = usual.documents();
+        usual.folded.insert("demo".into(), folded);
+        usual.changed.insert("demo".into());
+        let most = Shown(KEPT);
+        let docs = usual.documents(most);
         let [(key, doc)] = docs.as_slice() else {
             panic!("{} documents", docs.len())
         };
@@ -188,13 +226,25 @@ mod tests {
         let steps = usual.repos.get_mut("demo").unwrap();
         assert_eq!(steps.len() as u64, UNITS + 1, "none is forgotten");
         steps.get_mut(&last).unwrap().place = UNITS + 2;
-        usual.changed.insert("demo".into(), folded);
-        let (_, doc) = usual.documents().pop().unwrap();
+        usual.changed.insert("demo".into());
+        let (_, doc) = usual.documents(most).pop().unwrap();
         assert!(
             rows(&doc["rows"])
                 .iter()
                 .any(|r| r["unit"] == unit(UNITS - 1))
         );
         assert!(serde_json::to_vec(&doc).unwrap().len() <= BYTES);
+    }
+
+    #[test]
+    fn the_setting_takes_one_to_what_is_kept() {
+        assert_eq!(Shown::default(), Shown::new(50).unwrap());
+        for good in [1, KEPT as i64] {
+            assert_eq!(Shown::new(good).unwrap(), Shown(good as usize));
+        }
+        for bad in [i64::MIN, -1, 0, KEPT as i64 + 1, i64::MAX] {
+            let why = Shown::new(bad).unwrap_err().to_string();
+            assert!(why.contains("from 1 to 50"), "{why}");
+        }
     }
 }

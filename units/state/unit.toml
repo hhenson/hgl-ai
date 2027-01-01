@@ -9,7 +9,7 @@ provides = [
   "override.state.v1", "override.state.v2",
 ]
 consumes = [
-  "up.v1", "override-record.v1", "doc.rules.v2",
+  "up.v1", "override-record.v1", "doc.rules.v2", "doc.builder.build.v2",
   "evt.bridge.account.v1",
   "evt.bridge.drain.v2",
   "evt.bridge.host.v1",
@@ -19,6 +19,8 @@ consumes = [
   "evt.bridge.turn.v3",
   "evt.builder.built.v1",
   "evt.builder.built.v2",
+  "evt.builder.built.v3",
+  "evt.builder.built.v4",
   "evt.builder.not_run.v1",
   "evt.builder.progress.v1",
   "evt.coordinator.decision.v2",
@@ -53,4 +55,6 @@ consumes = [
   "evt.usage.cost.v1",
   "evt.usage.spent.v1",
   "evt.watcher.stall.v2",
+  "evt.watcher.stall.v4",
+  "evt.watcher.stall.v6",
 ]

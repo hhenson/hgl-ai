@@ -1,0 +1,11 @@
+{
+  "purpose": "ready",
+  "steps": [
+    {"name": "compile", "status": "pass"},
+    {"name": "slow", "status": "skipped", "trigger_skip": "trigger-mismatch", "left_for": "train"}
+  ],
+  "test_plan": [
+    {"name": "test"},
+    {"name": "slow", "trigger_skip": "trigger-mismatch", "left_for": "train"}
+  ]
+}

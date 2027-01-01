@@ -1,18 +1,133 @@
 # Watcher
 
 The v3 watcher unit (`hgl-ai#2399`, card **watcher** in `design/v3/3-contracts.md`): looks
-for what is stuck and publishes `evt.watcher.stall.v2`. It never acts on a stall and keeps
+for what is stuck and publishes `evt.watcher.stall`. It never acts on a stall and keeps
 no limit in its code.
 
-- **Provides:** `evt.watcher.stall.v2`.
+- **Provides:** `evt.watcher.stall.v2` and `evt.watcher.stall.v4`.
 - **Consumes:** `evt.scheduler.tick.v1`, `doc.scheduler.heartbeat.v1`, `doc.rules.v2`,
   `doc.state.task.v1`, `doc.state.pr.v1`, `doc.state.seat.v2`, `doc.state.host.v1`,
-  `doc.state.unit.v1`.
+  `doc.state.unit.v1`, `doc.deploy.host.v1`.
 - **Commands:** `hgl-ai watcher serve`, `hgl-ai watcher check [--json]`,
   `hgl-ai watcher health`, `hgl-ai watcher override <skip|unskip> ...`.
 
 `hgl-ai watcher check` runs the same checks once against the hub and prints what a tick
 would publish without publishing any event or writing the ledger.
+
+`hgl-ai watcher health` prints the service's own checks and fails where one does.
+
+## Partial state
+
+A live check catches up the held host, seat, task and pull request prefixes before
+evaluating them. A tick past `not_after` records its slot and skips the check.
+A row outside its schema is skipped. A failed catch-up, including malformed JSON,
+makes that prefix unavailable until a successful read. Independent checks continue.
+The ledger keeps incidents and observation times where the evidence is incomplete.
+
+Service health warns about the last check's unreadable inputs. The standalone
+`health` and `check` commands read current state. An incomplete `check` returns an
+error and includes `state_errors` alongside `stalls` in JSON.
+
+## A stopped scheduler
+
+A stopped scheduler sends no tick. So the watcher keeps a deadline on
+`doc.scheduler.heartbeat`: its `at` plus `stall_limits.scheduler_stale`, armed again by
+each revision of the heartbeat or the rules (`src/heartbeat.rs`). No tick and no write of
+another unit is needed. A fresh heartbeat clears the incident at once. Where there is no
+heartbeat, the limit counts from when the watcher first missed it, also for a tick and for
+`watcher check`.
+This is a time-out inside a part and no timed job (hgl-ai#999, Q3, option a).
+
+## Operating rules
+
+`watcher.largest` caps each disk list in `watcher check` at five entries by
+default. `watcher.reopen_after` sets the heartbeat watch's delay after an error.
+The delay defaults to 30 seconds. If rules change during a pending retry, the
+watcher uses the new delay from the original failure time. During a rules read
+failure it uses the last validated value it saw.
+`watcher.wait` sets the answer deadline of each new `watcher override` request
+and defaults to 300 seconds. The command reads rules with its operator
+connection, which already has document read access. The rules do not authorize
+override requests. Removing a setting from valid rules restores its default.
+
+## Stopped event readers
+
+Deploy State (#7003) and Notifier (#7004) with v4 support before setting
+`stall_limits.reader_stopped` in `doc.rules.v2`. That setting enables the check.
+Owner notifications also require a matching Notifier urgent rule.
+
+Set `watcher.placements` in `doc.rules.v2` by host and unit. Each value is the
+service's hub identity. Each live entry overrides the corresponding host and unit
+in `[watcher.placements]` in the host file. Omitted entries use the host-file
+values. The default inventory is empty.
+
+```json
+{"watcher": {"placements": {"host-a": {"state": "state", "builder": "builder.host-a"}}}}
+```
+
+Watcher checks the standard EVT durable for each listed service whose deployment
+report records it as installed. Ticks, health and `watcher check` read the current
+inventory. The inventory controls observations only. Deployment, credentials and
+broker permissions stay under their existing controls.
+A backlog starts aging on the first scan that sees it.
+If a report or reader observation is unavailable, Watcher keeps that reader's
+previous wait and continues the other checks.
+Health fails if the rule is enabled and the placement inventory is empty.
+`watcher check` returns an error when it cannot complete the reader check,
+including when run through a relay that cannot inspect readers. It still reports
+other stalls. In JSON, an incomplete result includes `reader_check_error` and
+`stalls`.
+Advancing the acknowledgement floor, draining the backlog, or recreating the durable
+ends that wait. A stall reports the service, the current count of unsettled events,
+and when the wait was first observed.
+
+## Two instances
+
+Two instances may run at once, as when one takes over from another. A tick goes to one of
+them, and to the other if the first ends before it is done. Both keep the deadline on the
+heartbeat. Each round writes the ledger by its revision before it publishes, so one incident
+gives one event. An instance whose write is overtaken starts its round again at once from the
+ledger as it is then, and is not stuck. What one leaves owed the other sends, under the same
+id.
+
+Both need a program that knows the outbox (below). The
+restart at once needs a program with hgl-ai#7298 on both. An older one that is overtaken is
+stuck on its tick, or does not watch the heartbeat, for 30 seconds, and then goes on.
+
+## The ledger
+
+`doc.watcher.ledger` holds the active incidents and an `outbox`: each event whole, with
+its id, from before it is published until the hub has it. After a crash the same event
+goes out under the same id, also where its condition has cleared or changed by then. The
+hub keeps one event for an id for a day.
+
+What is owed goes out before a round reads the rules or writes anything new. All events of
+a round are written before the first of them goes out.
+
+A ledger too large for one document is kept as text in `doc.watcher.ledger.<write>.<n>`,
+and `doc.watcher.ledger` then has `parts`, their names in order. It goes back to one
+document when it fits.
+
+An older program does not know the outbox. In a ledger of one document it ignores what is
+owed, and can lose it. A ledger in parts it refuses: it leaves that as it is and reports
+nothing. So go back to an older program only like this:
+
+1. Stop every running watcher service, and keep them stopped.
+2. Run `hgl-ai watcher health` of this program. Go on only if its `ledger` check is ok and
+   says exactly `0 owed event(s)`. A warning there, or no count, is no zero: put its cause right
+   and run it again. The exit code does not tell, as a warning exits 0 too.
+3. If events are owed, start this program's service to send them, and begin again at step 1.
+   A count taken while a service runs does not hold: it can add events, and one that is
+   sent is owed until the ledger says so.
+4. With the services still stopped, delete `doc.watcher.ledger` if it has `parts`. The older
+   program then starts with an empty ledger and reports the open incidents again.
+5. Start the older program.
+
+A ledger from before the outbox has the id of an unconfirmed event and not its body, which
+is lost. While the incident goes on with the same level and work, the present observation
+goes out under that id as the best replacement: its figures, such as `free_gb` and `since`,
+may differ from the first ones. Where the condition has changed or cleared at the first
+round after the upgrade, the old id is given up, and a changed condition is a new event.
 
 ## Ways out
 
@@ -28,14 +143,14 @@ Copied and adapted from v2 at `main` `96f595fd`:
 | v2 path | v3 path | Change |
 | --- | --- | --- |
 | `crates/build-client/src/fleet_health.rs`, `crates/build-client/src/fleet_health/priority.rs` | `src/fleet_health.rs` | Pure evaluator takes `HealthLimits` from `doc.rules.v2` (no constants in code); reads `doc.state.*`; `Finding` converts to `evt.watcher.stall.v2`. |
-| `crates/gh/src/coord/fleet_health.rs` | `src/ledger.rs`, `src/service.rs` | Tick loop and write-before-publish incident ledger (`doc.watcher.ledger`) move; controller notes go to coordinator. |
+| `crates/gh/src/coord/fleet_health.rs` | `src/ledger.rs`, `src/service.rs` | Tick loop and write-before-publish incident ledger (`doc.watcher.ledger`) move; an event that is not confirmed is kept whole (#5959); controller notes go to coordinator. |
 | `crates/gh/src/fleet_priority.rs` | `src/fleet_health.rs` (`priority_join`, `snapshot_from_state`) | Reads open priority tasks and handoff times from `doc.state.task.*` and holds from `doc.rules.v2`. |
 | `crates/gh/src/coord/idle.rs`, `crates/gh/src/coord/repo_idle.rs` | `src/checks.rs` (`idle`) | Standing-seat idle tracking and repo incident cursor move; notes become `dispatch_idle` stalls; v3 worker stalls (`unbound_work`, `bound_after_task`, `handover_open`, `round_end_owed`) added per `#2445`. |
 | `crates/gh/src/routing/watchdog.rs`, `crates/gh/src/coord/operator.rs` | `src/checks.rs` (`check_ready_stalled`, `operator`) | Reads `doc.state.pr.*` (`waits`, `unread_ready`) for `ready_stalled` (`review` and `landing`). |
 | `crates/gh/src/tasks.rs` (`inbox_watch`) | `src/checks.rs` (`check_unread_inbox`) | Reads `doc.state.seat.*` and `doc.state.task.*`; emits `unread_inbox` stall instead of owner `Status`. |
 | `crates/gh/src/disk_watch.rs`, `crates/watchers/src/host_disk.rs` | `src/disk.rs` | Merged disk level, repeat rule, `largest`, and `over_budget` over `doc.state.host.*` and `doc.rules.v2`. |
 | `crates/gh/src/buildwatch.rs` | `src/checks.rs` (`buildwatch`) | Pure candidate filter kept; triage note delivery goes to coordinator. |
-| `crates/proto/src/timer/engine.rs`, `crates/install/src/doctor.rs` | `src/checks.rs` (`check_scheduler_stale`, `check_schedules_missed`, `scheduler_logic`) | `scheduler_stale` from `doc.scheduler.heartbeat` (checked on ticks and `doc.state.host.*` changes) and `schedule_missed` from `doc.rules.schedules`. |
+| `crates/proto/src/timer/engine.rs`, `crates/install/src/doctor.rs` | `src/heartbeat.rs`, `src/checks.rs` (`check_scheduler_stale`, `check_schedules_missed`, `scheduler_logic`) | `scheduler_stale` from `doc.scheduler.heartbeat` (checked on ticks and at its own deadline) and `schedule_missed` from `doc.rules.schedules`. |
 | `crates/hgl-ai/src/cmd/gh.rs`, `crates/hgl-ai/src/cmd/fleet.rs` | `src/command.rs`, `src/main.rs` | `hgl-ai watcher serve` and `hgl-ai watcher check`. |
 
 Added for v3 contracts: `not_run_wait` (all three targets: `build`, `run`, `gate`, with
@@ -45,7 +160,7 @@ both `seat` and `parts` and gate `ids` reopening), `restart_hold`, `reboot_pendi
 ### Not carried
 
 - Sending notes to seats or owner `Status` posts directly (watcher publishes
-  `evt.watcher.stall.v2` only; coordinator and notifier act on it).
+  `evt.watcher.stall` only; coordinator and notifier act on it).
 - `sweep` (`crates/gh/src/power/reoffer.rs`), nightly/gate-speed tick serving, host
   directory walks (`largest`/`over_budget` read `doc.state.host.trees`), and Forge/Bus
   live tests that exercise v2's `Bus`, `Forge`, `Gh`, `LandLock`, or controller note
@@ -56,10 +171,11 @@ both `seat` and `parts` and gate `ids` reopening), `restart_hold`, `reboot_pendi
 The first unit follows the owner's December 26 scope in #2399, comment 179949.
 
 - #5958 tracks evidence and behavior still needed for B22. Queued moves, builder
-  failures and repeated Ready on watched heads need build and run history.
-  Held inbox tests need unread and admission records. Worker lifecycle, dispatch,
-  PR acknowledgements, reboot transitions, missed slots and disk/idle observations
-  need the source evidence or parity tests described there.
-- #5959 tracks durable pending event payloads, reconnecting host prefix watches,
-  shared kit helpers, and remaining service and restart proofs.
-- #5883 tracks scheduler failure when neither ticks nor host updates arrive.
+  failures and repeated Ready on watched heads need build and run history. No document
+  gives each Ready of a head with its time: `doc.state.pr` has only an unread one, and a
+  row of `doc.state.timeline` names no head. Held inbox tests need unread and admission
+  records. Worker lifecycle, dispatch, PR acknowledgements, reboot transitions, missed
+  slots and disk/idle observations need the source evidence or parity tests described
+  there.
+- #6292 tracks queued tests beside free places. `evt.watcher.stall.v2` has no kind for it,
+  and `doc.tester.resources.v1` does not name `idle_since`.

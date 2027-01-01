@@ -35,10 +35,13 @@ const MAX_BODY_BYTES: usize = 256 * 1024;
 pub struct KimiUsage {
     /// The provider profile Kimi's own CLI writes to its config.toml, for
     /// example `managed:kimi-code`.
+    /// setting: required | file | rights: trusted code or destination
     pub managed: String,
     /// The region used when the saved login names no recognized origin.
+    /// setting: required | file | rights: trusted code or destination
     pub default_region: String,
     /// Trusted regional usage origins, one per region.
+    /// setting: required | file | rights: trusted code or destination
     pub regions: Vec<KimiRegion>,
 }
 
@@ -46,10 +49,13 @@ pub struct KimiUsage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KimiRegion {
+    /// setting: required | file | rights: trusted code or destination
     pub name: String,
     /// The coding API base whose routes the collector calls.
+    /// setting: required | file | rights: trusted code or destination
     pub base: String,
     /// The OAuth host a regional login may carry instead of a base.
+    /// setting: none | file | rights: trusted code or destination
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_host: Option<String>,
 }
@@ -253,11 +259,23 @@ pub fn limits(result: &Value) -> Vec<UsageBucket> {
     .collect()
 }
 
+/// What the vendor says of the sign-in that a request had.
+const UNAUTHORIZED: &str = "Kimi usage request returned HTTP 401";
+
+fn timeout(cfg: &super::Config) -> Duration {
+    cfg.usage_timeout().min(Duration::from_secs(8))
+}
+
 /// Collect Kimi usage from the configured trusted region endpoints (`/me`, `/usages`).
-pub async fn collect(cfg: &super::Config, login: &str) -> Result<UsageRecord, Skipped> {
+/// `refused`: the vendor would not renew the sign-in, so one that it does not take now is
+/// none.
+pub async fn collect(
+    cfg: &super::Config,
+    login: &str,
+    refused: bool,
+) -> Result<UsageRecord, Skipped> {
     let native = cfg.home.join(auth::NATIVE);
-    let managed = cfg.managed().to_owned();
-    let (provider, _, credential) = auth::saved_oauth(&native, &managed)
+    let (provider, _, credential) = auth::saved_oauth(&native, cfg.managed())
         .filter(|(_, _, c)| c.signed_in())
         .ok_or_else(|| Skipped::new("not signed in"))?;
     let kimi = cfg
@@ -268,7 +286,7 @@ pub async fn collect(cfg: &super::Config, login: &str) -> Result<UsageRecord, Sk
     if credential.access_token.trim().is_empty() {
         return Err(Skipped::new("no saved Kimi access token"));
     }
-    let timeout = cfg.usage_timeout().min(Duration::from_secs(8));
+    let timeout = timeout(cfg);
     let token = credential.access_token;
     let get = |route: &'static str| {
         let base = base.clone();
@@ -278,7 +296,23 @@ pub async fn collect(cfg: &super::Config, login: &str) -> Result<UsageRecord, Sk
     };
     collect_with(&cfg.host, login, Utc::now(), get)
         .await
-        .map_err(Skipped::new)
+        .map_err(|why| match why.as_str() {
+            UNAUTHORIZED if refused => Skipped::new("not signed in"),
+            _ => Skipped::new(why),
+        })
+}
+
+/// The fingerprint of the account of `token`, asked where the login with the configuration
+/// `config` belongs.
+pub(super) async fn account_of(
+    cfg: &super::Config,
+    config: &[u8],
+    token: &str,
+) -> Result<String, String> {
+    let kimi = cfg.usage.as_ref().ok_or("no [seat-kimi.usage] regions")?;
+    let provider = auth::provider(config, cfg.managed()).ok_or("no provider of the login")?;
+    let base = usage_base(&provider, kimi)?;
+    account(&tls_get_json(&base, "me", token, timeout(cfg)).await?)
 }
 
 async fn collect_with<F>(

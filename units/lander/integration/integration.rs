@@ -2,6 +2,8 @@
 
 #[path = "live/adaptor.rs"]
 mod adaptor;
+#[path = "live/dates.rs"]
+mod dates;
 #[path = "live/jetstream.rs"]
 mod jetstream;
 #[path = "live/pending.rs"]
@@ -14,7 +16,7 @@ mod service;
 use anyhow::Result;
 use hgl_ai_kit::clock::Time;
 use hgl_ai_lander::{
-    git::{CommitIdentity, GitEndpoint, GitWorkspace},
+    git::{CommitIdentity, GitEndpoint, GitWorkspace, Pushed},
     landing::{MAIN, MARK, Remotes, Staged},
 };
 
@@ -137,48 +139,52 @@ impl Rig {
             facts: "f".repeat(64),
             issues: vec![12],
             after: 0,
+            trail: Vec::new(),
+            moved: None,
             began: 0,
         }
     }
 
     /// The push of an attempt that binds one place, without the journal.
     async fn push(&self, remote: &Remotes, staged: &Staged, mark: &str) -> Result<String> {
-        push(remote, staged, mark, &self.receiver, &self.visit).await
+        let (next, _, pushed) = self.push_attempt(remote, staged, mark).await?;
+        anyhow::ensure!(pushed.taken, "{}", pushed.output);
+        Ok(next)
     }
-}
 
-async fn push(
-    remote: &Remotes,
-    staged: &Staged,
-    mark: &str,
-    receiver: &str,
-    visit: &str,
-) -> Result<String> {
-    let bound = Bound {
-        stream: "EVT".into(),
-        subject: "evt.forge.pr".into(),
-        after: 9,
-        created: Time::UNIX_EPOCH,
-    };
-    let land = Land {
-        pr: staged.pr,
-        base: staged.main.clone(),
-        head: staged.head.clone(),
-        visit: visit_of(visit, 34),
-        by: By::Rules,
-        evidence: Some(Evidence {
-            issues: vec![],
-            facts: "f".repeat(64),
-            hub: vec![bound],
-            settings: "0".repeat(64),
-        }),
-    };
-    remote.ready(staged, mark).await?;
-    let attempt = Attempt::new(receiver, &hgl_ai_kit::hub::new_id(), Some(land));
-    let next = remote.mark(mark, &attempt).await?;
-    let pushed = remote.land(staged, mark, &next).await?;
-    anyhow::ensure!(pushed.taken, "{}", pushed.output);
-    Ok(next)
+    async fn push_attempt(
+        &self,
+        remote: &Remotes,
+        staged: &Staged,
+        mark: &str,
+    ) -> Result<(String, String, Pushed)> {
+        let bound = Bound {
+            stream: "EVT".into(),
+            subject: "evt.forge.pr".into(),
+            after: 9,
+            created: Time::UNIX_EPOCH,
+        };
+        let land = Land {
+            repo: None,
+            issue: None,
+            pr: staged.pr,
+            base: staged.main.clone(),
+            head: staged.head.clone(),
+            visit: visit_of(&self.visit, 34),
+            by: By::Rules,
+            evidence: Some(Evidence {
+                issues: vec![],
+                facts: "f".repeat(64),
+                hub: vec![bound],
+                settings: "0".repeat(64),
+            }),
+        };
+        remote.ready(staged, mark).await?;
+        let attempt = Attempt::new(&self.receiver, &hgl_ai_kit::hub::new_id(), Some(land));
+        let next = remote.mark(mark, &attempt).await?;
+        let pushed = remote.land(staged, mark, &next).await?;
+        Ok((next, attempt.nonce, pushed))
+    }
 }
 
 #[tokio::test]
@@ -340,6 +346,8 @@ impl Peers {
             full_repo: "acme/demo",
             issues: &NO_ISSUES,
             risk_wait: chrono::Duration::seconds(30),
+            write_v5: false,
+            write_scoped: false,
             hold_labels: &|| HOLD_LABELS.to_vec(),
             limits: Limits::default(),
             unit: "demo",

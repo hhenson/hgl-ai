@@ -108,31 +108,10 @@ impl Growth {
     }
 }
 
-/// Return the CMake limit exported to native build scripts.
-pub(super) fn bound_jobs(max: usize, env: &mut Vec<(String, String)>) -> usize {
-    // The processor grant sets Cargo and the test runner. A narrower
-    // CMake limit for native build scripts is reported separately.
-    env.retain(|(key, _)| !matches!(key.as_str(), "CARGO_BUILD_JOBS" | "RUST_TEST_THREADS"));
-    env.push(("CARGO_BUILD_JOBS".into(), max.to_string()));
-    env.push(("RUST_TEST_THREADS".into(), max.to_string()));
-    let name = "CMAKE_BUILD_PARALLEL_LEVEL";
-    let jobs = env
-        .iter()
-        .rev()
-        .find(|(k, _)| k == name)
-        .and_then(|(_, v)| v.parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(max)
-        .min(max);
-    env.retain(|(k, _)| k != name);
-    env.push((name.into(), jobs.to_string()));
-    jobs
-}
-
 /// Service lanes have already resolved the recipe against the host.
 pub(super) fn unpooled(step: &Step, env: &mut Vec<(String, String)>) -> Option<usize> {
     if let Some(jobs) = step.jobs.or(step.min_jobs) {
-        let cmake = bound_jobs(jobs as usize, env);
+        let cmake = crate::step_width::bound_jobs(jobs as usize, env);
         return (cmake < jobs as usize).then_some(cmake);
     } else if let Some(mib) = step.job_budget_mib
         && !env.iter().any(|(k, _)| k == "CMAKE_BUILD_PARALLEL_LEVEL")

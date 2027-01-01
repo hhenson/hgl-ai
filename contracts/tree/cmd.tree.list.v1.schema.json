@@ -19,7 +19,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.list: `hgl-ai tree list [--stale] [--local] --json` (v2 ListArgs, crates/hgl-ai/src/cmd/tree.rs): the trees, one array, each row with the key the other tree commands take. A task's place on a host is named by the task (`hgl-ai#2734`) and by nothing else: not by a seat, an account or the builder; the same name on every host that holds one. In it: the task's one tree, `<host>=<repo>=<issue>` (written `hgl-ai#2734`), and at most one of each of three other trees, `<host>=<repo>=<issue>=<suffix>` (written `hgl-ai#2734-test`, `-debug`, `-gate`); a main tree for builds of `main` is `<host>=<repo>`. Keys are `=`-separated (no host, repository or number holds `=`, and no key holds a `#`). v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]` names a tree v2 made. Level: the task's.",
+  "description": "cmd.tree.list: `hgl-ai tree list [--stale] [--local] [--no-size] --json` (v2 ListArgs, crates/hgl-ai/src/cmd/tree.rs): the trees, one array, each row with the key the other tree commands take. `--no-size` (hgl-ai#6569) measures nothing and leaves `size_bytes` and `build_bytes` out of every row: their absence says nothing about a tree's size or its build directory. A task's place on a host is named by the task (`hgl-ai#2734`) and by nothing else: not by a seat, an account or the builder; the same name on every host that holds one. In it: the task's one tree, `<host>=<repo>=<issue>` (written `hgl-ai#2734`), and at most one of each of three other trees, `<host>=<repo>=<issue>=<suffix>` (written `hgl-ai#2734-test`, `-debug`, `-gate`); a main tree for builds of `main` is `<host>=<repo>`. Keys are `=`-separated (no host, repository or number holds `=`, and no key holds a `#`). v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]` names a tree v2 made. Level: the task's.",
   "oneOf": [
     {
       "properties": {
@@ -104,7 +104,8 @@
               },
               "size_bytes": {
                 "type": "integer",
-                "minimum": 0
+                "minimum": 0,
+                "description": "The size of the tree. Absent: not measured, as with `--no-size`."
               },
               "build_bytes": {
                 "type": [
@@ -112,12 +113,17 @@
                   "null"
                 ],
                 "minimum": 0,
-                "description": "Added (hgl-ai#3892): the size of the tree's own build directory alone, as in the rows of evt.bridge.host. null: the tree has no build directory, or it is a symbolic link. Absent: not stated."
+                "description": "Added (hgl-ai#3892): the size of the tree's own build directory alone, as in the rows of evt.bridge.host. null: the tree has no build directory, or it is a symbolic link. Absent: not stated, as with `--no-size`."
               },
               "life": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Added (hgl-ai#4531): the life of the task that the place is of, as cmd.tree.make `life` numbers it; 0 for the first, or where no request named one. Only the service that carries out an operator's `tree-remove` takes `tree remove --life` from here, once, when it first takes the request. A caller at a task's end never does: the place can be of a later life by then, so it passes the life of the task that it ends, also where there is no row (cmd.tree.remove). Absent: a main tree, v2's, or not stated."
+                "description": "Added (hgl-ai#4531): the life of the task that the place is of, as cmd.tree.make `life` numbers it; 0 for the first, or where no request named one. Only the service that carries out an operator's `tree-remove` takes `tree remove --life` from here, once, when it first takes the request. It passes this life only where it has no opening to pass. A caller at a task's end never does: the place can be of a later life by then, so it passes the life of the task that it ends, also where there is no row (cmd.tree.remove). A listed life does not prove that this life has ended, nor does it with a closed task in doc.state: neither is a reason to remove the place. The builder verifies the event that ended the task and removes by the `opening` that it saved (cmd.tree.remove `--opening`). Absent: a main tree, v2's, or not stated."
+              },
+              "opening": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                "description": "Added (hgl-ai#7391): the present opening of the task's place, as in cmd.tree.make and cmd.tree.copy. Tree gives the same id on every v3 row of that place when it has one on record. Absent for main, v2 and a place from before openings until its next make or copy. An older tree can also leave it out. Only the service carrying out an operator's `tree-remove` takes `--opening` from this list. It keeps the id for retries and prefers it to a build's saved opening. For `--left` the original listing fixes the opening in the request's `ask` prefix. The builder checks that prefix against a fresh listing before removal (cmd.tree.remove). For a direct request the service takes the opening when it first handles the request. At a task's end the caller uses its saved evidence, never this field."
               },
               "families": {
                 "type": "array",

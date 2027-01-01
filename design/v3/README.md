@@ -24,6 +24,10 @@ is read [below](#the-fleet-seen-by-task).
 **Agreed by the owner, 2026-12-25:** unit **integration**, which runs the integration tier
 each night and before a release (hgl-ai#3932, q-d223602b). Pages 2, 3, 4 and 7 have it.
 
+**Changed by the owner, 2026-12-20:** a roll has release tests and an automatic way back, and no rehearsal before it (hgl-ai#2636).
+Pages 2, 3, 4, 5, 7 and 8 are changed to it.
+It is decision 4 [below](#decided-by-the-owner).
+
 **v3 starts from [`design/`](../README.md).** `design/` is the reference: a good starting
 point that is itself not yet agreed. The code is not the design. It is where `design/` has
 not yet been reached. So v3 keeps what holds in `design/`, draws again what does not, and
@@ -67,7 +71,7 @@ The owner asked for this on 2026-12-18:
 6. [The implementation language](6-language.md). Rust, decided.
 7. [v3 against `design/`](7-from-design.md). What is kept, what is drawn again, and where
    the code has not converged.
-8. [The rehearsal, v3's hub and the switch](8-rehearsal-and-switch.md). It followed the
+8. [v3's hub and the switch](8-rehearsal-and-switch.md). It followed the
    agreement. The owner decided its four choices on 2026-12-18 (hgl-ai#2413), and the
    architect read the rest (hgl-ai#2417).
 9. [The chat with the system](9-chat.md). The role that answers the owner, the one gate for
@@ -92,8 +96,8 @@ From hgl-ai#2356, 2026-12-18.
   one gap, all stated), and the thirteen parts of the system diagram. Of the 133 numbered
   features and requirements, 101 hold in v3 as `design/` writes them.
 - **Added.** What `design/` does not have: a unit is also the unit of build, test and
-  deploy; contracts are schemas with examples; one change touches one unit; the whole is
-  proven at a rehearsal. Fourteen units are added. Eleven of them are work that `design/`
+  deploy; contracts are schemas with examples; one change touches one unit; a roll has
+  release tests and an automatic way back. Fourteen units are added. Eleven of them are work that `design/`
   describes inside a component page, and three are new: **kit**, **checks** and
   **integration**.
 - **Drawn again.** Thirty-two features, which are these ten matters:
@@ -119,20 +123,23 @@ choice of a worker for each task. An upgrade is
 
 Where the first draft of v3 had followed the code and not `design/`, it now follows
 `design/`. The watcher and the notifier are units of their own. A role speaks to the hub
-only through its bridge. No turn waits on a build. A question is an event. Each revision of
-the rules document is recorded on the forge. Page 7 lists all of these.
+only through its bridge. An implementor may run Cargo on local edits, fix a failure and
+run again in the same turn. These checks produce no build record or verdict. For a builder
+or tester request the role pushes and ends the turn. A question is an event. Each revision
+of the rules document is recorded on the forge. Page 7 lists all of these.
 
 ## Decided by the owner
 
 The proposal put five choices to the owner. The owner decided all five on 2026-12-18. The
 record is on hgl-ai#2362.
+The owner changed the fourth on 2026-12-20 (hgl-ai#2636).
 
 | | Matter | Decision | Example |
 | --- | --- | --- | --- |
 | 1 | Repositories | One repository, hgl-ai. Each unit is a directory. `checks` enforces the boundary. | A fix to the bridge is a change under `units/bridge/`. |
 | 2 | One change, one unit | Strict. A contract change and its provider are two changes. | A new optional field is one change. The unit that fills it is another. |
 | 3 | Platforms | A unit is gated only on the platforms it runs on. A platform is left out of a unit's gate only where the root-owned landing settings and the record in the unit's recipe both say so, so a change cannot lower its own gate. | The coordinator runs only on the Linux hub host. Its gate has no macOS build. |
-| 4 | Where the whole is proven | At a rehearsal before each roll, and every night. | A builder change passes its own gate and breaks the lander's reading of a build's result. The rehearsal stops it before it is deployed, not before it lands. The fix adds the missing contract example. |
+| 4 | What stands between a landing and live work | Release tests and an automatic way back (the owner, 2026-12-20, in place of a rehearsal before each roll and every night). The way back acts only when a new version fails its health check. | A new builder that fails its health check is replaced by the version before. A builder change that breaks the lander's reading of a build's result, while both look healthy, is not caught: it shows in live work, and a person rolls back with one command. In this example the contract had no example of that result, so the fix adds one. |
 | 5 | Language | Rust, with no trial of another language. See [page 6](6-language.md). | A unit cut out of today's code stays Rust. A new unit is written in Rust. |
 
 On the language the owner said: "Stick with rust for now, hopefully the smaller surface
@@ -148,6 +155,10 @@ On 2026-12-18 the owner added four points to the proposal. The words are on hgl-
 | 2 | An implementor never builds directly. It works through a builder, on its own host unless it says otherwise. A task's tree is also its build tree and keeps its build cache. A builder builds, and then its job is over. Testing is its own job, on the built artifacts, with its own resources: release testing by the required recipes, and custom testing that an implementor or a reviewer asks for. | The [builder](3-contracts.md#builder), [tester](3-contracts.md#tester) and [tree](3-contracts.md#tree) cards. Workflows [2](4-workflows.md#2-a-turn), [4](4-workflows.md#4-build-test-and-gate) and [9](4-workflows.md#9-a-custom-test). [Page 5](5-build-and-change.md#where-a-unit-is-built-and-tested). |
 | 3 | Debugging and testing are skills. Debugging is a seat over a debug tree, and testing by a seat is probably the same. | The [roles](3-contracts.md#roles) card. Workflows [9](4-workflows.md#9-a-custom-test) and [10](4-workflows.md#10-a-debug). |
 | 4 | As for the landing, each component's data needs corrective tooling for what would stall the work: a way out that overrides a constraint, rewrites an envelope or bypasses a control. These belong to the operator, under the owner's direction. | [The way out](3-contracts.md#the-way-out) and the **Way out** row of each card. [Workflow 11](4-workflows.md#11-a-way-out). Rule V12. |
+
+Point 2 now has one exception (hgl-ai#6517). An implementor may build and test its
+change with Cargo in its turn ([roles](3-contracts.md#roles)). The builder and tester
+still supply the proof for Ready and landing.
 
 Where the words left room, v3 reads them as follows. The owner agreed all twelve on
 2026-12-18. They had been put as a to l. Of readings 1 to 8 the owner said: "a-h look
@@ -174,7 +185,8 @@ Agreed by the owner:
 7. **"May make code change and compile code."** A debugger and a test writer change code
    only in a copy of the tree, and the builder compiles it, as for every role. A fix
    reaches the branch through the implementor, as `design/` has it.
-8. **The rehearsal is release testing,** so the tester runs it.
+8. **No longer holds.** It said who runs the rehearsal, which the owner dropped on 2026-12-20 (hgl-ai#2636).
+   A roll has release tests, which the tester runs, and an automatic way back (decision 4 [above](#decided-by-the-owner)).
 9. **"Each component's data-set"** is every unit that owns a record or a control which
    can hold work back. Each has ways of its own, all in one shape. A unit that holds
    nothing has none.
@@ -331,6 +343,8 @@ the owner any that should be the owner's.
     head and the `main` that the result names.
 15. **No state of a tree is recorded for a build.** With the round end, every build of a
     role's tree is of a pushed commit. The `tree record` of the earlier text goes.
+    This decision records the rule at the time. For the current exception for local Cargo
+    checks (hgl-ai#6517), see [page 5](5-build-and-change.md#where-a-unit-is-built-and-tested).
 16. **A debugger or a test writer counts in its account's limit only while an ask of it
     is open.** It stays bound, with its session and its tree, until the task is over
     (decision 9). An idle one takes no room of the limit. Otherwise one debug would cost
@@ -486,9 +500,6 @@ are the owner's are put on hgl-ai#2449.
   saying two things, v3 says which it follows; the pages of `design/` are not edited here.
 - The schemas themselves. The contracts page gives each contract's name, owner and
   guarantees; the fields are written when a unit is cut out.
-- The design of the rehearsal's fake seats. It is on
-  [page 8](8-rehearsal-and-switch.md), which came after the agreement and has its own
-  record.
 - The text of the building, testing and debugging skills. v3 only names them, which the
   owner accepted on 2026-12-18. Their text is written with the implementation design.
 - The text of the context layers. v3 says where each layer lives, how it changes and how

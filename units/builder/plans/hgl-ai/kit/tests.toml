@@ -38,6 +38,12 @@ run = "tests/harness"
 parser = "cargo"
 time = "10m"
 
+# Its own `main`: each case is a fresh process, and the exit code is the result.
+[[step]]
+name = "command-main"
+run = "tests/command_main"
+time = "10m"
+
 [[step]]
 name = "sample-unit"
 run = "tests/sample_unit"

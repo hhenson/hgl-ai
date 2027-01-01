@@ -21,8 +21,42 @@ use hgl_ai_kit::adaptor::login::{LoginError, binding_dir, private_dir};
 use hgl_ai_kit::adaptor::proc::{self, Ended};
 use hgl_ai_kit::adaptor::turn::{Parsed, ended};
 
-/// The longest prompt read from stdin.
+/// The adaptor's allocation bound, independent of the CLI's input limit.
 pub const MAX_PROMPT: usize = 16 << 20;
+/// Codex counts Unicode scalar values in MAX_USER_INPUT_TEXT_CHARS.
+pub const DEFAULT_PROMPT_CHARS: usize = 1 << 20;
+
+pub fn read_prompt(
+    stdin: &mut dyn std::io::BufRead,
+    limit: usize,
+    char_limit: usize,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut prompt = Vec::new();
+    stdin
+        .take(MAX_PROMPT as u64 + 1)
+        .read_to_end(&mut prompt)
+        .map_err(|e| format!("reading the prompt: {e}"))?;
+    if prompt.len() > limit {
+        let bound = if prompt.len() > MAX_PROMPT {
+            "at least "
+        } else {
+            ""
+        };
+        return Err(format!(
+            "Codex prompt is {bound}{} bytes, over the max_prompt limit of {limit} bytes",
+            prompt.len()
+        ));
+    }
+    let text = std::str::from_utf8(&prompt).map_err(|_| "Codex needs a UTF-8 prompt")?;
+    let count = text.chars().count();
+    if count > char_limit {
+        return Err(format!(
+            "Codex prompt is {count} characters, over the max_prompt_chars limit of {char_limit} characters"
+        ));
+    }
+    Ok(prompt)
+}
 
 /// The arguments, as given; what is missing is the refusal's, not a usage error.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -135,7 +169,11 @@ pub fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
         Err(LoginError::Missing(_)) => return Err(format!("no login for the account {account}")),
         Err(e) => return Err(format!("the login of {account}: {e}")),
     };
-    if !super::auth::present(&login).map_err(|e| format!("reading auth.json: {e}"))? {
+    let dir = binding_dir(&login, &binding);
+    let confined = super::auth::login_dir_confined(&login);
+    if !signed_in_with(super::auth::present(&login), confined, &dir)
+        .map_err(|e| format!("reading auth.json: {e}"))?
+    {
         return Err(format!("the login of {account} is not signed in"));
     }
     Ok(Ready {
@@ -147,6 +185,24 @@ pub fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
         resume: a.resume.clone(),
         capture: a.capture,
     })
+}
+
+/// Whether a run in the binding's directory `dir` has a sign-in. Outside OS confinement,
+/// `<login>/auth.json` is authoritative and ordinary permission errors fail closed. Inside
+/// `cap`'s sandbox (`confined == true`), `<login>/auth.json` is denied (`PermissionDenied`),
+/// so the binding's own private copy placed by `where` counts instead.
+fn signed_in_with(
+    login: std::io::Result<bool>,
+    confined: bool,
+    dir: &Path,
+) -> std::io::Result<bool> {
+    match login {
+        Ok(present) => Ok(present),
+        Err(e) if confined && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            super::auth::present(dir)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// The binding of `--binding FILE`, as `where` and `forget` take it.
@@ -192,7 +248,7 @@ pub async fn run(
         },
         None => None,
     };
-    if let Err(e) = session::prepare(&r.login, &r.binding) {
+    if let Err(e) = session::prepare_for_run(&r.login, &r.binding) {
         return (
             false,
             cannot_start(&format!("the binding's directory: {e}")),
@@ -208,7 +264,8 @@ pub async fn run(
     };
     let mut spec = command(&cfg.program, &input, &cfg.env);
     spec.env.push((super::VARIABLE.into(), dir.clone().into()));
-    let masker = proc::launch_masker(&spec, SECRET_KEYS);
+    let mut masker = proc::launch_masker(&spec, SECRET_KEYS);
+    mask_login(&mut masker, &dir);
     let marker = format!("seat-codex-{}", uuid::Uuid::new_v4());
 
     // The tag names the session that this binding continues next. It is written before
@@ -264,7 +321,38 @@ pub async fn run(
     })
     .await;
 
+    let answered = parser.answered();
+    let refusal = parser.refusal_reason();
+    let limit = cfg.max_prompt_chars;
+    // Keep the launch values even if auth.json has since changed or disappeared.
+    mask_login(&mut masker, &dir);
+    let terminal = if !answered && !ran.ended.success() {
+        startup_error(
+            &masker.line(&ran.stderr_tail),
+            &String::from_utf8_lossy(prompt),
+            limit,
+        )
+    } else {
+        None
+    };
+    // Retry classification sees the full masked tail, including failures
+    // after an answer. Only the recognized diagnostic can reach the result.
     let mut parsed = parser.finish(ran.ended.success(), &ran.stderr_tail);
+    if parsed.success(ran.ended.success()) {
+        // A warning that the CLI recovered from is not a terminal error.
+        parsed.error = None;
+    } else {
+        let message = masker.line(parsed.error.as_deref().unwrap_or_default());
+        let structured = structured_error(&parsed, refusal, &message, limit);
+        parsed.error = if parsed.result_ok.is_none() {
+            terminal.or(structured)
+        } else {
+            structured.or(terminal)
+        };
+        if !answered && parsed.error.is_none() {
+            parsed.error = Some("Codex stopped before its first answer".into());
+        }
+    }
     if let Some(e) = tag_error {
         // The CLI ran. Preserve its exit status but give roles no session proof.
         parsed.session_id = None;
@@ -288,6 +376,131 @@ pub async fn run(
         }
     }
     (success, Value::Object(result))
+}
+
+fn mask_login(masker: &mut proc::Masker, dir: &Path) {
+    let Ok(Some(bytes)) = super::auth::credentials(dir) else {
+        return;
+    };
+    let Ok(login) = serde_json::from_slice::<Value>(&bytes) else {
+        return;
+    };
+    for value in [
+        &login["OPENAI_API_KEY"],
+        &login["tokens"]["access_token"],
+        &login["tokens"]["refresh_token"],
+        &login["tokens"]["id_token"],
+        &login["tokens"]["account_id"],
+    ] {
+        if let Some(secret) = value.as_str() {
+            masker.add(secret.as_bytes());
+        }
+    }
+}
+
+/// A terminal error starts with a CLI header. Only the immediately following
+/// causes belong to it. An unrelated log line ends the block, even at EOF.
+fn startup_error(stderr: &str, prompt: &str, limit: usize) -> Option<String> {
+    let mut lines = stderr.lines().map(str::trim).peekable();
+    let mut terminal = None;
+    while let Some(line) = lines.next() {
+        let header = line
+            .strip_prefix("Error: ")
+            .or_else(|| line.strip_prefix("ERROR: "))
+            .or_else(|| line.strip_prefix("error: "));
+        let bare = line == "failed to start turn" && lines.peek() == Some(&"Caused by:");
+        if header.is_none() && !bare {
+            continue;
+        }
+        // A prompt can itself contain a complete error block.
+        if prompt.lines().any(|input| input.trim() == line) {
+            continue;
+        }
+        let mut error = if bare {
+            String::from("failed to start turn")
+        } else {
+            let Some(reason) = header.and_then(|s| runtime_reason(s, limit)) else {
+                continue;
+            };
+            format!("Error: {reason}")
+        };
+        if lines.peek() == Some(&"Caused by:") {
+            lines.next();
+        }
+        for _ in 0..2 {
+            let Some(cause) = lines.peek().and_then(|line| network_cause(line)) else {
+                break;
+            };
+            lines.next();
+            error.push('\n');
+            error.push_str(cause);
+        }
+        terminal = Some(error);
+    }
+    terminal
+}
+
+/// Reconstruct only fixed wording and the independently configured limit.
+/// Never return a substring of stderr or a free-form provider message.
+fn runtime_reason(message: &str, limit: usize) -> Option<String> {
+    let message = message.strip_prefix("turn/start: ").unwrap_or(message);
+    let (start, reason) = match message.strip_prefix("turn/start failed: ") {
+        Some(reason) => ("turn/start failed: ", reason),
+        None => ("", message),
+    };
+    let maximum = format!("Input exceeds the maximum length of {limit} characters.");
+    if reason == maximum {
+        return Some(format!("{start}{maximum}"));
+    }
+    let fixed = match reason {
+        "input rejected" => "input rejected",
+        "failed to start turn" => "failed to start turn",
+        "permission denied" => "permission denied",
+        "model unavailable" => "model unavailable",
+        "stream disconnected" => "stream disconnected",
+        "stream disconnected before completion" => "stream disconnected before completion",
+        "Invalid request." => "Invalid request.",
+        "Request declined." => "Request declined.",
+        _ => super::parser::policy_message(reason).or_else(|| network_cause(reason))?,
+    };
+    Some(format!("{start}{fixed}"))
+}
+
+fn network_cause(line: &str) -> Option<&'static str> {
+    match line {
+        "network error" => Some("network error"),
+        "connection refused" => Some("connection refused"),
+        "connection timed out" => Some("connection timed out"),
+        "connection reset by peer" => Some("connection reset by peer"),
+        "temporary failure in name resolution" => Some("temporary failure in name resolution"),
+        "name or service not known" => Some("name or service not known"),
+        _ if line.starts_with("could not resolve host: ") => Some("could not resolve host"),
+        _ => None,
+    }
+}
+
+fn structured_error(
+    parsed: &Parsed,
+    refusal: Option<&str>,
+    message: &str,
+    limit: usize,
+) -> Option<String> {
+    if parsed.refused
+        && let Some(reason) = refusal
+    {
+        return Some(reason.into());
+    }
+    // The message can echo a prompt. Its numbers cannot establish a retry time.
+    if parsed.rate_limit {
+        return Some("Rate limit reached.".into());
+    }
+    if parsed.quota {
+        return Some("You've hit your usage limit.".into());
+    }
+    if message.starts_with("stream disconnected before completion: error decoding response body") {
+        return Some("stream disconnected before completion: error decoding response body".into());
+    }
+    runtime_reason(message, limit).or_else(|| parsed.network.then(|| "network error".into()))
 }
 
 /// A run whose processes could not be verified to have ended is no success, whatever
@@ -358,6 +571,128 @@ mod tests {
             &Default::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn the_input_limit_counts_bytes_and_includes_the_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = config(root.path());
+        assert_eq!(cfg.max_prompt_chars, 1_048_576);
+        assert_eq!(cfg.max_prompt, MAX_PROMPT);
+        let text = "é".repeat(600_000);
+        assert!(read_prompt(&mut text.as_bytes(), cfg.max_prompt, cfg.max_prompt_chars).is_ok());
+        let text = "é".repeat(cfg.max_prompt_chars);
+        assert!(read_prompt(&mut text.as_bytes(), cfg.max_prompt, cfg.max_prompt_chars).is_ok());
+        let over = format!("{text}!");
+        assert_eq!(
+            read_prompt(&mut over.as_bytes(), cfg.max_prompt, cfg.max_prompt_chars).unwrap_err(),
+            "Codex prompt is 1048577 characters, over the max_prompt_chars limit of 1048576 characters"
+        );
+        let mut at = "é".as_bytes();
+        assert_eq!(read_prompt(&mut at, 2, 1).unwrap(), "é".as_bytes());
+        let mut over = "é!".as_bytes();
+        assert_eq!(
+            read_prompt(&mut over, 2, 1).unwrap_err(),
+            "Codex prompt is 3 bytes, over the max_prompt limit of 2 bytes"
+        );
+    }
+
+    #[test]
+    fn login_masking_keeps_both_generations_and_matches_the_longest_value() {
+        let root = tempfile::tempdir().unwrap();
+        let (cfg, _) = setup(root.path());
+        let login = cfg.logins.checked("codex-a").unwrap();
+        let mut masker = proc::Masker::default();
+        mask_login(&mut masker, &login);
+        std::fs::write(
+            login.join("auth.json"),
+            r#"{"tokens":{"access_token":"a-token-for-tests-new","refresh_token":"another-token"}}"#,
+        ).unwrap();
+        mask_login(&mut masker, &login);
+        assert_eq!(
+            masker.line("a-token-for-tests a-token-for-tests-new another-token"),
+            "[redacted] [redacted] [redacted]"
+        );
+    }
+
+    #[test]
+    fn diagnostics_only_publish_recognized_lines() {
+        for echo in [
+            "Error: invalid input 'confidential-project'",
+            "Error: invalid input 'confidential-proj",
+            r#"Error: invalid input "confidential\u002dproject""#,
+            "Error: permission denied: confidential-project",
+            "Error: turn/start failed: input rejected 'confidential-project'",
+        ] {
+            assert_eq!(
+                startup_error(echo, "confidential-project", DEFAULT_PROMPT_CHARS),
+                None
+            );
+        }
+        let limit =
+            "Error: turn/start failed: Input exceeds the maximum length of 1048576 characters.";
+        assert_eq!(
+            startup_error(limit, "task", DEFAULT_PROMPT_CHARS).as_deref(),
+            Some(limit)
+        );
+        for echo in [
+            "Input exceeds the maximum length of 654321 characters.",
+            "Error: turn/start failed: Input exceeds the maximum length of 654321 characters.",
+            "permission denied",
+            "connection refused",
+            "failed to start turn",
+        ] {
+            assert_eq!(startup_error(echo, "task", DEFAULT_PROMPT_CHARS), None);
+        }
+        assert_eq!(startup_error(limit, limit, DEFAULT_PROMPT_CHARS), None);
+        assert_eq!(
+            startup_error("user\nprivate prompt\nError: failed to start turn\nnetwork error\nconnection refused\ncleanup complete", "private prompt", DEFAULT_PROMPT_CHARS).unwrap(),
+            "Error: failed to start turn\nnetwork error\nconnection refused"
+        );
+    }
+
+    #[test]
+    fn structured_outcomes_keep_the_cause_without_free_form_details() {
+        let outcome = |events: &str| {
+            let mut parser = Parser::new();
+            for line in events.lines() {
+                parser.line(line);
+            }
+            let refusal = parser.refusal_reason();
+            let parsed = parser.finish(false, "");
+            let message = parsed.error.as_deref().unwrap();
+            structured_error(&parsed, refusal, message, DEFAULT_PROMPT_CHARS).unwrap()
+        };
+        assert_eq!(
+            outcome(include_str!("../../fixtures/codex-quota.synthetic.jsonl")),
+            "You've hit your usage limit."
+        );
+        assert_eq!(
+            outcome(
+                r#"{"type":"error","message":"You've hit your usage limit. Try again in 31415 seconds."}"#
+            ),
+            "You've hit your usage limit."
+        );
+        assert_eq!(
+            outcome(r#"{"type":"turn.failed","error":{"message":"Request blocked by policy."}}"#),
+            "Request blocked by policy."
+        );
+        assert_eq!(
+            outcome(include_str!("../../fixtures/codex-crash.synthetic.jsonl")),
+            "stream disconnected before completion: error decoding response body"
+        );
+        assert_eq!(
+            outcome(
+                r#"{"type":"turn.failed","error":{"code":"content_policy_violation","message":"private prompt"}}"#
+            ),
+            "Request blocked by content policy."
+        );
+        assert_eq!(
+            outcome(
+                r#"{"type":"turn.failed","error":{"message":"The prompt was flagged as potentially violating policy. private prompt"}}"#
+            ),
+            "Request blocked by content policy."
+        );
     }
 
     /// A signed-in login and a binding file of `impl-demo#12`, number 1.
@@ -470,6 +805,37 @@ mod tests {
         std::fs::remove_file(cfg.logins.dir("codex-a").join("auth.json")).unwrap();
         let err = check(&cfg, &Args::parse(&full(d.path(), &binding)).unwrap()).unwrap_err();
         assert!(err.contains("not signed in"), "{err}");
+    }
+
+    /// Under OS confinement (`confined == true`), `<login>/auth.json` is denied so the
+    /// binding's private copy authorizes the run. Outside confinement (`confined == false`),
+    /// ordinary permission errors fail closed even when a binding copy exists.
+    #[test]
+    fn a_login_hidden_by_sandbox_runs_on_the_bindings_copy() {
+        use std::io::{Error, ErrorKind};
+
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("binding");
+        std::fs::create_dir(&dir).unwrap();
+        let denied = || Err(Error::from(ErrorKind::PermissionDenied));
+        assert!(!signed_in_with(denied(), true, &dir).unwrap());
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"tokens":{"access_token":"a-token-for-tests"}}"#,
+        )
+        .unwrap();
+        assert!(signed_in_with(denied(), true, &dir).unwrap());
+        assert_eq!(
+            signed_in_with(denied(), false, &dir).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(signed_in_with(Ok(true), false, &dir).unwrap());
+        assert!(!signed_in_with(Ok(false), false, &dir).unwrap());
+        let invalid = Err(Error::new(ErrorKind::InvalidData, "bad"));
+        assert_eq!(
+            signed_in_with(invalid, true, &dir).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
     }
 
     integration_case!();

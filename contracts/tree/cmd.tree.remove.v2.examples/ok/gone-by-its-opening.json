@@ -1,0 +1,13 @@
+{
+  "args": [
+    "host-a=demo=12",
+    "--opening",
+    "01kd9m2v7q4e8r5t6y1w3z0abc",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "host-a=demo=12 is not on this host",
+    "code": "gone"
+  }
+}

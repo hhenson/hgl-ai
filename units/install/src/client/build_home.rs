@@ -91,40 +91,57 @@ impl BuildHome {
     }
 }
 
+/// Whether a directory has a tool: [`has`], or what a test plays.
+type Has<'a> = &'a dyn Fn(&Path, &str) -> bool;
+
+#[cfg(all(test, feature = "integration"))]
+pub(crate) const FIXTURE_GIT: &str = "/played/bootstrap/git-tools";
+
 /// The bootstrap's audited Git directory, as the workers' launchers take it from the
 /// `PATH` of its own launcher (`mac::environment`).
-fn git_dir(host: &Host) -> Option<String> {
-    let text = fs::read_to_string(host.home.parent()?.join("launch-builder")).ok()?;
+fn git_dir(host: &Host, has: Has<'_>) -> Option<String> {
+    let launcher = match host.role {
+        crate::client::Role::Build => "launch-builder",
+        crate::client::Role::Seat => "launch-bridge",
+        _ => return None,
+    };
+    let text = fs::read_to_string(host.home.parent()?.join(launcher)).ok()?;
     let path = text.lines().find_map(|l| l.strip_prefix("service_path="))?;
-    let toolchain = host.home.join("toolchain/bin");
-    let dir = path
-        .strip_prefix(toolchain.to_str()?)?
-        .strip_prefix(':')?
-        .strip_suffix(SYSTEM_PATH)?
-        .strip_suffix(':')?;
+    let path = if host.role == crate::client::Role::Build {
+        let toolchain = host.home.join("toolchain/bin");
+        path.strip_prefix(toolchain.to_str()?)?.strip_prefix(':')?
+    } else {
+        path
+    };
+    let dir = path.strip_suffix(SYSTEM_PATH)?.strip_suffix(':')?;
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"_./@+-".contains(&b);
-    (dir.starts_with('/')
-        && dir != "/usr/bin"
-        && dir.bytes().all(plain)
-        && has(Path::new(dir), "git"))
-    .then(|| dir.to_owned())
+    if !dir.starts_with('/') || dir == "/usr/bin" || !dir.bytes().all(plain) {
+        return None;
+    }
+    // Only the integration fixture maps an audited launcher name to task-local scratch.
+    #[cfg(all(test, feature = "integration"))]
+    if dir == FIXTURE_GIT {
+        let actual = host.home.parent()?.join("git-tools");
+        return has(&actual, "git").then(|| actual.display().to_string());
+    }
+    has(Path::new(dir), "git").then(|| dir.to_owned())
 }
 
 /// The `PATH` that the workers' launchers make.
-fn path(host: &Host) -> String {
+fn path(host: &Host, has: Has<'_>) -> String {
     let path = host.service_path();
-    match git_dir(host) {
+    match git_dir(host, has) {
         Some(dir) => path.replacen(SYSTEM_PATH, &format!("{dir}:{SYSTEM_PATH}"), 1),
         None => path,
     }
 }
 
 /// `program` in the environment of those launchers, with `home` for the home.
-fn launched(host: &Host, program: &str, home: &Path) -> Cmd {
+pub(crate) fn launched(host: &Host, program: &str, home: &Path) -> Cmd {
     Cmd::new(program)
         .cwd(home)
         .env("HOME", home.display().to_string())
-        .env("PATH", path(host))
+        .env("PATH", path(host, &has))
         .env("CARGO_HOME", host.home.join("cargo").display().to_string())
 }
 
@@ -135,6 +152,7 @@ fn stand_ins<'a>(
     tools: &[&'a str],
     dirs: &[PathBuf],
     system: &Path,
+    has: Has<'_>,
 ) -> Vec<&'a str> {
     let mut found = tools.to_vec();
     found.retain(|tool| {
@@ -153,14 +171,20 @@ fn stand_ins<'a>(
 /// Whether each tool is where the workers look for it, and on macOS more than a stand-in.
 pub(super) fn tools(sys: &dyn System, host: &Host, given: &BuildHome) -> Check {
     let system = cfg!(target_os = "macos").then(|| Path::new("/usr/bin"));
-    tools_with(sys, host, given, system)
+    tools_with(sys, host, given, system, &has)
 }
 
 /// `system` is the directory that can have stand-ins.
-fn tools_with(sys: &dyn System, host: &Host, given: &BuildHome, system: Option<&Path>) -> Check {
+fn tools_with(
+    sys: &dyn System,
+    host: &Host,
+    given: &BuildHome,
+    system: Option<&Path>,
+    has: Has<'_>,
+) -> Check {
     let name = "build tools";
     let bin = host.home.join("toolchain/bin");
-    let path = path(host);
+    let path = path(host, has);
     let dirs: Vec<_> = std::env::split_paths(&path).collect();
     let all = given.tools();
     let (rust, others): (Vec<&str>, Vec<&str>) =
@@ -181,7 +205,7 @@ fn tools_with(sys: &dyn System, host: &Host, given: &BuildHome, system: Option<&
         let own = host.home.join(".local/bin");
         fix.push(format!("put {others} in {}", own.display()));
     }
-    let idle = system.map_or(vec![], |system| stand_ins(sys, &all, &dirs, system));
+    let idle = system.map_or(vec![], |system| stand_ins(sys, &all, &dirs, system, has));
     if !idle.is_empty() {
         let idle = idle.join(", ");
         why.push(format!(
@@ -211,14 +235,7 @@ fn in_series(series: &str, release: &str) -> bool {
 }
 
 /// The release of the staged Rust, if it is one that the tree names.
-fn rust(sys: &dyn System, host: &Host) -> Result<String> {
-    mac::toolchain(host)?;
-    let rustc = host.home.join("toolchain/bin/rustc");
-    let cmd = launched(
-        host,
-        rustc.to_str().context("bad toolchain path")?,
-        &host.home,
-    );
+fn rust_release(sys: &dyn System, cmd: Cmd) -> Result<String> {
     let out = sys.run(&cmd.arg("-vV").bounded_output(1 << 16))?;
     ensure!(out.ok(), "rustc in toolchain/bin does not run");
     let release = out.stdout.lines().find_map(|l| l.strip_prefix("release: "));
@@ -231,6 +248,32 @@ fn rust(sys: &dyn System, host: &Host) -> Result<String> {
         "toolchain/bin has Rust {release}, and this release was built with {SERIES}"
     );
     Ok(release.to_owned())
+}
+
+fn rust(sys: &dyn System, host: &Host) -> Result<String> {
+    mac::toolchain(host, &["cargo", "rustc"])?;
+    let rustc = host.home.join("toolchain/bin/rustc");
+    let cmd = launched(
+        host,
+        rustc.to_str().context("bad toolchain path")?,
+        &host.home,
+    );
+    rust_release(sys, cmd)
+}
+
+pub(super) fn seat_formatter(sys: &dyn System, host: &Host) -> Result<()> {
+    mac::toolchain(host, &["rustc", "rustfmt"])?;
+    let command = |tool: &str| -> Result<Cmd> {
+        let path = host.home.join("toolchain/bin").join(tool);
+        Ok(Cmd::new(path.to_str().context("bad toolchain path")?)
+            .cwd(&host.home)
+            .env("HOME", host.home.display().to_string())
+            .env("PATH", host.seat_path()))
+    };
+    rust_release(sys, command("rustc")?)?;
+    let out = sys.run(&command("rustfmt")?.arg("--version").bounded_output(1 << 16))?;
+    ensure!(out.ok(), "rustfmt in toolchain/bin does not run");
+    Ok(())
 }
 
 /// A configuration file with the entries of `git config --show-scope --null --list`, as
@@ -438,8 +481,42 @@ mod tests {
     }
 
     #[test]
+    fn seat_needs_pinned_rustc_and_a_working_rustfmt_without_cargo() -> Result<()> {
+        struct SeatTools(String, Output);
+        impl System for SeatTools {
+            fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+                if cmd.program.ends_with("/toolchain/bin/rustc") {
+                    assert_eq!(cmd.args, ["-vV"]);
+                    return Ok(Output::success(format!("release: {}\n", self.0)));
+                }
+                assert!(cmd.program.ends_with("/toolchain/bin/rustfmt"));
+                assert_eq!(cmd.args, ["--version"]);
+                Ok(self.1.clone())
+            }
+        }
+
+        let home = Home::new(&format!("{SEAT_DIRS} toolchain toolchain/bin"))?;
+        let bin = home.path.join("toolchain/bin");
+        fs::remove_file(bin.join("cargo"))?;
+        let host = home.open()?;
+        let good = SeatTools(format!("{SERIES}.1"), Output::success("rustfmt"));
+        let missing = seat_formatter(&good, &host).unwrap_err();
+        assert!(format!("{missing:#}").contains("no rustfmt"));
+        put(&bin.join("rustfmt"), "", 0o755)?;
+        seat_formatter(&good, &host)?;
+
+        let bad = SeatTools(format!("{SERIES}.1-nightly"), good.1.clone());
+        assert!(seat_formatter(&bad, &host).is_err());
+        let broken = SeatTools(good.0, Output::failure(1, ""));
+        let error = seat_formatter(&broken, &host).unwrap_err();
+        assert_eq!(error.to_string(), "rustfmt in toolchain/bin does not run");
+        Ok(())
+    }
+
+    #[test]
     fn each_missing_tool_is_named_with_what_to_do() -> Result<()> {
-        let home = Home::new(BUILD_DIRS)?;
+        // As in a task's directory (hgl-ai#6570).
+        let home = Home::within("repo#1-mac", BUILD_DIRS)?;
         let host = home.open()?;
         let own = given("tools=['cargo','cargo-clippy','hgl-one','hgl-two']")?;
         let line = || tools(&crate::sys::DryRun, &host, &own).line();
@@ -466,29 +543,36 @@ mod tests {
                  hgl-one in {at}"
             )
         );
-        // The Git directory of the bootstrap is on that path too.
-        let parent = home.path.parent().context("parent")?;
-        let git = parent.join("git-tools");
-        fs::create_dir_all(&git)?;
+        // The Git directory of the bootstrap is on that path too. Its path can have only
+        // plain characters, and that of a test's directory has others, so it is played.
+        let named = "/played/git-tools";
+        let git = home.git_tools(named)?;
+        let played = |dir: &Path, tool: &str| {
+            let dir = if dir == Path::new(named) {
+                git.as_path()
+            } else {
+                dir
+            };
+            has(dir, tool)
+        };
         put(&git.join("hgl-one"), "", 0o755)?;
-        let bin = home.path.join("toolchain/bin");
-        let launcher = format!(
-            "#!/bin/sh -p\nservice_path={}:{}:{SYSTEM_PATH}\n",
-            bin.display(),
-            git.display()
-        );
-        put(&parent.join("launch-builder"), &launcher, 0o755)?;
-        assert_eq!(path(&host), host.service_path(), "it has no git");
+        assert_eq!(path(&host, &played), host.service_path(), "it has no git");
         put(&git.join("git"), "", 0o755)?;
-        let (h, git) = (home.path.display(), git.display());
+        let h = home.path.display();
         assert_eq!(
-            path(&host),
+            path(&host, &played),
             format!(
-                "{h}/.local/bin/v3/bin:{h}/toolchain/bin:{git}:{SYSTEM_PATH}:{h}/.local/bin:{h}/cargo/bin"
+                "{h}/.local/bin/v3/bin:{h}/toolchain/bin:{named}:{SYSTEM_PATH}:{h}/.local/bin:{h}/cargo/bin"
             )
         );
         let all = "ok   build tools: cargo, cargo-clippy, hgl-one, hgl-two (build_home.tools)";
-        assert_eq!(line(), all);
+        let check = tools_with(&crate::sys::DryRun, &host, &own, None, &played);
+        assert_eq!(check.line(), all);
+        // One whose path has another character is left out, whatever it has.
+        for named in ["/repo#1/git-tools", "/a b/git-tools"] {
+            home.git_tools(named)?;
+            assert_eq!(path(&host, &|_, _| true), host.service_path(), "{named}");
+        }
         Ok(())
     }
 
@@ -510,7 +594,7 @@ mod tests {
         put(&system.join("cc"), "", 0o755)?;
         let line = |answer: Option<Output>, own: &str| -> Result<String> {
             let own = given(own)?;
-            Ok(tools_with(&Select(answer), &host, &own, Some(&system)).line())
+            Ok(tools_with(&Select(answer), &host, &own, Some(&system), &has).line())
         };
         let own = "tools=['cargo','cc']";
         let ok = "ok   build tools: cargo, cc (build_home.tools)";

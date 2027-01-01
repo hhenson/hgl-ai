@@ -13,7 +13,8 @@ seat-codex health --json
 
 In the host file, `[seat-codex]` accepts `program` (default `codex`),
 `logins` (default `.config/hgl-ai/seat-codex/logins` under the home directory), `host` (default
-host name), `max_line` (16 MiB), `usage_timeout` (`2m` for the version probe;
+host name), `max_line` (16 MiB), `max_prompt` (16 MiB), `max_prompt_chars` (1,048,576),
+`usage_timeout` (`2m` for the version probe;
 the read of the current limits has 30 s of it at most), `login_timeout` (`15m`, for device
 sign-in), `cleanup_timeout` (`5s`, for the CLI's killed process group to go), `drain_timeout`
 (`2s`, for output still open after the CLI's exit) and `keep_transcripts` (`14d`). A bad or
@@ -22,12 +23,25 @@ the last good value stays in force, kept in `.hgl-settings.json` in the logins r
 `health` warns. A command that updates that file reads the host file again under a lock, so an
 older value never replaces a newer one.
 
+Each invocation reads the host file for its effective settings. The bridge reads
+`doc.rules.v2` for its own decisions, but its adaptor calls supply no rules
+record. The `seat_codex` and `usage` entries in that document therefore have no
+effect on seat-codex. The login directories, program identity and account
+credentials are controlled by the local account and host configuration.
+
 Device sign-in uses a fresh private `CODEX_HOME` under the selected account.
 Only a successful challenge with a new valid file replaces the account's
-`auth.json`. Login, exec and resume select file storage. For a run, `CODEX_HOME`
-is the binding directory returned by `where`, under that login's `sessions/`.
-Its `auth.json` links to the selected login's regular file. Confined runs
-need cap's checked read of that file (#2724). No wider grant or fallback.
+`auth.json`, under a per-login lock (`.auth.lock`), and updates every existing
+binding's copy. Each explicit sign-in records its generation in `.auth.gen` and
+stamps updated bindings in `<binding>/.hgl-auth-gen`; if any binding cannot be
+updated, `.auth.pending` marks incomplete propagation for retry on the next
+`where`, `usage`, or `forget` (or replacement on a subsequent successful
+`login`), `health` warns, and `login` reports the incomplete propagation. Login,
+exec and resume select file storage.
+For a run, `CODEX_HOME` is the binding directory returned by `where`, under
+that login's `sessions/`. Each binding holds its own private (`0600`) regular
+copy of `auth.json` (no symlink to `<login>/auth.json`), so renewing a login
+never invalidates a running turn's Landlock grant (#5692).
 
 cap alone confines a run, on Linux and macOS. The adaptor passes
 `--dangerously-bypass-approvals-and-sandbox`, fresh and resumed, because Codex's own
@@ -47,18 +61,26 @@ Each run, fresh and resumed, passes `-c project_doc_max_bytes=0` (#5112) so the 
 not load `AGENTS.md` from the working directory on top of the project's layer that roles
 gives it. The stand-in refuses a run without it.
 
-A result is `refused`, with the provider's message in `error`, where the provider refused
+The prompt may have up to `max_prompt` UTF-8 bytes and `max_prompt_chars` Unicode
+scalar values. Each setting accepts 1 to 16,777,216. The character default is
+Codex's published limit. Exceeding either gives `cannot-start` with the size and
+limit in that unit. An early failure reports up to three recognized diagnostic
+lines from a CLI error block. Only the configured character limit can appear
+in a length diagnostic. Unknown text gives a generic failure.
+
+A result is `refused`, with the recognized reason in `error`, where the provider refused
 the content, also after work (#3278), or rejected the turn before any work. Another failure
-after work is a crash.
+after work is a crash. Quota messages give a fixed reason. Retry classification
+uses the masked stderr tail even after an answer.
 
 Each binding keeps its own dated rollouts, session tag and captures.
 
 ## The transcript of an ended task
 
 `forget` copies the binding's rollouts to
-`<login>/sessions/.ended/<seat parts>.<number>.<end, UTC>/` and deletes the rest, the link
-to the sign-in too (#4125). A person reads the `.jsonl` files there. No run continues them,
-and links and other files that a turn left among them are not kept: a rollout has its
+`<login>/sessions/.ended/<seat parts>.<number>.<end, UTC>/` and deletes the rest, its
+private copy of `auth.json` too (#4125, #5692). A person reads the `.jsonl` files there.
+No run continues them, and links and other files that a turn left among them are not kept: a rollout has its
 session's id in its name and first line, and its date in both name and directory. `usage`
 still reads the limits in the kept ones.
 
@@ -87,8 +109,11 @@ availability,
 `CODEX_HOME`, `keep_transcripts`, the logins root directory (placement apart from the native
 Codex directory, non-symlink, owner, and no group/other write bits), each valid account
 directory and its `auth.json` via held directory descriptors (failing on symlinks, unsafe
-permissions, or unreadable/oversized/malformed JSON; warning when unsigned), and leftover
-entries under `sessions/.ending/` when no live `forget` holds its lock.
+permissions, or unreadable/oversized/malformed JSON; warning when unsigned), leftover
+entries under `sessions/.ending/` when no live `forget` holds its lock, and `.auth.pending`:
+it warns that bindings may hold older credentials when no live command holds `.auth.lock`.
+While one does, the renewal is still in progress and there is no warning. The check never
+waits for the lock. A lock that cannot be inspected is a warning too.
 
 ## Usage
 

@@ -37,7 +37,8 @@ recorded on it once, and its seat gets the answer as a note. Conversations too.
    no end: the note's next one counts. The first end that is recorded stays.
 
 Where the hub is lost between 2 and 4, the reply is `accepted` and the unit goes on at its next
-message, request, health check or start. The health check `inputs` names what is not finished.
+message, request, health check or start, or as it looks for what is left (below). The health check `inputs` names
+what is not finished.
 
 - A question's notes go to the seat that asked. A conversation's go to the seat that the owner
   names (the deputy, the controller, the architect or a designer), else to the deputy, else,
@@ -55,6 +56,39 @@ message, request, health check or start. The health check `inputs` names what is
   not, since it answers nothing.
 - The operator's request must say `relayed`, and a face's must not. The record, the event and
   the note say it too.
+
+## Two instances at once
+
+While one instance is exchanged for the next, both run (hgl-ai#7297). The hub gives each event and
+request to one of them, and again to the other where the first ends in the middle. The next event
+comes to either only once the one before is settled.
+
+- **Each has one result,** whichever instance has it: one record, one event, one note, one act.
+  Every step has an id made from the first message's, or is written by revision, so a step that both
+  do is done once. The first reply to a request stays, also where the request is given again.
+  It stays for as long as the hub keeps it, a day. The hub takes the same id again as a new request a
+  day after the first, so one that waited long and was then refused as late can be asked again while
+  that refusal is there. It is done, once, but its asker reads the refusal (hgl-ai#7387). So the
+  first time that you ask again after a refusal as late, use a new id. Where the same id was already
+  asked again, look first at what was recorded (`hgl-ai thread show`): another request under a new id
+  can record the words a second time.
+- **What is held in memory follows the hub** (`src/kept.rs`), not this instance's own writes: the
+  texts that a search reads, and the cards that are counted. Of two counts the older one is not
+  written over the newer: `doc.owner.acts` is written anew also where only the records under it are
+  newer.
+- **What the hub no longer has to give** is an input that was answered `accepted`, an act on its way,
+  or a count. Each instance looks for these, and goes on with them; it looks again `act_wait_seconds`
+  after it is through. How long one takes to finish depends on the hub and on the units asked. Only the
+  question whether a tapped rule needed its tap is not asked again; then the row is not offered.
+- **For that time** a health check can name, in `inputs` or `proposals`, what the other instance is
+  at. A search that goes on (`next`) and comes to the other instance is refused, as after a restart,
+  and begins anew.
+- `tests/support/pair.rs` holds one instance before each write of each kind of event and request
+  (documents and their deletion, events, notes, requests and the reply), and before it acknowledges
+  that or its own `evt.owner.answer` or `evt.owner.said`. There it ends, or the other does the same work
+  and it then goes on. The outcome must be that of one instance: each message, and each value of the
+  documents in order, those that a proposal gets from two tasks in any order. The question whether a
+  tapped rule needed its tap is left out, and so is the count of the cards, which has its own tests.
 
 ## The question of a release
 
@@ -239,16 +273,19 @@ nothing: the page may offer a row, and the owner taps.
   unit rules says so, change by change. It says so only of a request without a tap. So with
   each tapped rule, unit rules is also asked for the same change without `tapped`, at a revision that
   is over (the id ends in `-untapped`). It looks at the rights first and then answers `stale`: no rule
-  is changed, and it keeps only its receipt of the request. The rule itself waits for none of this. A
-  card shown again with another value is asked for anew. Where the
+  is changed, and it keeps only its receipt of the request. The rule itself waits for none of this. Its
+  `doc.owner.doing` stays until that question is over, so after a stop the same request goes out again
+  and gets the reply from before the change. One that had not gone out by then stays not known.
+  A refusal names no revision, so it counts only where the rules are still at the one that was read, or
+  where the hub took it before the change; at one and the same time it does not. A card shown again with another value is asked for anew. Where the
   key had the value already the answer is `unchanged`, and that needed none.
 - The document does not say whether the row is at once already: that is in `powers`.
 
 ## Search
 
 `req.owner.find` is answered from memory (`src/index.rs`, `src/find.rs`). The unit reads every
-thread whole at its start, and reads a thread again before the next search where it has written it
-since. It follows the days that unit state writes. A plain scan, no search engine.
+thread whole at its start, and reads a thread again before the next search where its record was
+written since, also by another instance. It follows the days that unit state writes. A plain scan, no search engine.
 
 - **Words:** each one is in the thread, in any order, also inside a longer word; a phrase in
   quotes. Case, accents and line breaks do not count. Searched are the title, the question with its
@@ -475,7 +512,7 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.pending.<request>` | An input that is not finished, and for a decision what its event says and the last event's place before it |
 | `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, the proposal that passed it on, and the last event's place before the message's own event. An answer to unit release has one too, though no note |
 | `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; what its cards are counted by; its last state once the record has dropped it |
-| `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, the last event's place before a decision's event, and what its events said so far |
+| `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, the last event's place before a decision's event, and what its events said so far. That of a tapped rule stays after its end until it is known whether it needed the tap, or that got no answer |
 | `doc.owner.gone.<thread>.<proposal>` | The end that a `close` gave to an act whose proposal is gone or cannot be read, so that it is not asked for anew |
 | `doc.owner.closing.<request>` | The record that a `close` writes, the revision that it writes over, and the seat waiting on an open question that it closes |
 | `doc.owner.closed-over.<request>` | The thread's record before that `close`, as the hub had it |
@@ -572,7 +609,7 @@ shows the values in force.
 | `find_slow_ms` | 500 | 1 to 60000 | The health check `search` warns from here; it gives the slowest search since the last check |
 | `since_lines` | 20 | 1 to 500 | The lines of `thread since`, where it names no `--limit`; it says how many more there are |
 | `days_again_seconds` | 30 | 1 to 3600 | Until the lines of the day are followed again, where the hub ended that |
-| `act_wait_seconds` | 60 | 5 to 3600 | The wait for the reply to an act's request, and until it is asked again |
+| `act_wait_seconds` | 60 | 5 to 3600 | The wait for the reply to an act's request, and until it is asked again; the wait between two looks for what another instance left |
 | `touch_seconds` | 60 | 5 to 600 | The age that a touch of the passkey can have, for a change of `powers` |
 | `acts_cards` | 20 | 1 to 500 | The last cards of an act that `doc.owner.acts` counts, and that are enough for an offer; a change shows with the next write of a thread |
 

@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Every parser against a small real-looking sample (`tests/fixtures/`).
 
 use std::path::Path;

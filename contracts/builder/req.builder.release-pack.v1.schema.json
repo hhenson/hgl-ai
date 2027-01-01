@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. req.builder.release-pack, a whole request. Only the lander asks. End the reservation for this exact build and stack generation. Require env.host to name the owning builder from the build record. Reply using reply.v1. See contracts/README.md.",
+  "type": "object",
+  "properties": {
+    "build": {
+      "$ref": "summary.v1.schema.json#/properties/id"
+    },
+    "stack": {
+      "$ref": "req.builder.run.v3.schema.json#/properties/compile_only/properties/keep/properties/stack"
+    }
+  },
+  "required": [
+    "build",
+    "stack"
+  ]
+}

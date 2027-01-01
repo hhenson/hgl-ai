@@ -1,0 +1,32 @@
+{
+  "task": {
+    "repo": "demo",
+    "issue": 12
+  },
+  "waits_for": [
+    {
+      "issue": {
+        "repo": "demo",
+        "issue": 41
+      }
+    },
+    {
+      "release": {
+        "unit": "kit",
+        "version": "3.2.0"
+      }
+    }
+  ],
+  "since": "20261231T083400Z",
+  "said": {
+    "event": "evt-0022-7c1e",
+    "sender": "bridge.host-a",
+    "seat_parts": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "implementor"
+  }
+}

@@ -1,6 +1,7 @@
 //! What a run's platform, processor and trigger leave out, and what that does
 //! to the steps that remain.
 use super::*;
+use crate::build::NotRunCause;
 use serde_json::json;
 
 const OTHER_ARCH: &str = if cfg!(target_arch = "x86_64") {
@@ -151,14 +152,83 @@ fn a_named_step_that_the_trigger_leaves_out_has_a_row() {
 fn a_named_step_for_another_processor_or_platform_is_refused() {
     let arch = format!("arch = ['{OTHER_ARCH}']");
     let this = std::env::consts::ARCH;
-    for (line, place) in [(arch.as_str(), this), ("platforms = ['macos']", "linux")] {
+    for (line, places) in [
+        (arch.as_str(), format!("not on {this} but on {OTHER_ARCH}")),
+        (
+            "platforms = ['macos', 'windows']",
+            "not on linux but on macos or windows".into(),
+        ),
+    ] {
         let s = named(line, Trigger::Full);
         assert_eq!(s.status, BuildStatus::NotRun);
         assert!(s.steps.is_empty());
-        let reason = s.reason.unwrap();
-        let want = format!("step \"night\" does not run on {place}");
-        assert!(reason.contains(&want), "{reason}");
+        assert_eq!(s.not_run_cause, Some(NotRunCause::InvalidRequest));
+        // `unit` is right, so only the list has it.
+        let want = format!(
+            "asking again with the same names cannot succeed: {places}: night; \
+             steps on linux {this}: unit"
+        );
+        assert_eq!(s.reason.unwrap(), want);
     }
+}
+
+/// hgl-ai#7431: `unit`, `night` by its trigger, `mac` elsewhere, and `names` asked for.
+fn asked(names: &[&str]) -> Summary {
+    let mut build = Build::from_recipe(
+        Recipe::parse(
+            "repo = 'fixture'\n[[step]]\nname = 'unit'\nrun = 'unit'\n\
+             [[step]]\nname = 'night'\nrun = 'night'\non = ['nightly']\n\
+             [[step]]\nname = 'mac'\nrun = 'mac'\nplatforms = ['macos']\n",
+        )
+        .unwrap(),
+    );
+    build.opts.only = Some(names.iter().map(|n| (*n).to_owned()).collect());
+    run(&build)
+}
+
+#[test]
+fn a_run_refuses_wrong_names_by_name_and_for_good() {
+    let here = format!(
+        "steps on linux {}: unit; only on nightly: night",
+        std::env::consts::ARCH
+    );
+    for (names, wrong) in [
+        (&["unti"][..], "no step unti"),
+        (&["mac"], "not on linux but on macos: mac"),
+        (&["unit", "unti"], "no step unti"),
+        (
+            &["unti", "unit", "mac", "nihgt"],
+            "no step unti, nihgt; not on linux but on macos: mac",
+        ),
+        (
+            &["night", "unti"],
+            "no step unti; left out by this run's trigger: night",
+        ),
+        (&["night"], "left out by this run's trigger: night"),
+    ] {
+        let s = asked(names);
+        assert_eq!(s.status, BuildStatus::NotRun, "{names:?}");
+        assert!(s.steps.is_empty(), "{names:?}");
+        assert_eq!(s.not_run_cause, Some(NotRunCause::InvalidRequest));
+        let want = format!("asking again with the same names cannot succeed: {wrong}; {here}");
+        assert_eq!(s.reason.unwrap(), want);
+    }
+    for names in [&["unit"][..], &["unit", "night"]] {
+        let s = asked(names);
+        assert_eq!((s.status, s.not_run_cause), (BuildStatus::Pass, None));
+    }
+}
+
+#[test]
+fn a_run_without_names_that_has_no_step_here_blames_no_request() {
+    let mut build = scoped("platforms = ['macos']");
+    build.recipe.steps.truncate(1);
+    let s = run(&build);
+    assert_eq!((s.status, s.not_run_cause), (BuildStatus::NotRun, None));
+    assert_eq!(
+        s.reason.as_deref(),
+        Some("no matching test plan for this platform")
+    );
 }
 
 #[test]
@@ -211,6 +281,34 @@ fn planned(rows: serde_json::Value) -> Build {
 fn run(build: &Build) -> Summary {
     let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
     build.run::<2>(&exec, &Cancel::default(), |_| {}).summary
+}
+
+#[test]
+fn kept_repository_executes_only_the_admitted_rows() {
+    use crate::examples::{Examples, example};
+    let examples = Examples::new();
+    let player = hgl_ai_kit::testing::player::Player::new(&examples.roots()).unwrap();
+    let b = example(&player, "doc.builder.build.v4", "kept-repository.json");
+    let r = example(&player, "doc.tester.run.v2", "kept-repository.json");
+    let mut build = Build::from_recipe(
+        Recipe::parse(
+            "repo='demo-whole'\nunit='repository'\n[[step]]\nname='unit'\nrun='unit'\n\
+        [[step]]\nname='night'\nrun='night'\non=['nightly']\n",
+        )
+        .unwrap(),
+    );
+    build.opts.train = true;
+    build.opts.release = true;
+    build.opts.plan =
+        Some(serde_json::from_value(crate::plan::test_plan(&r, &b).unwrap().clone()).unwrap());
+    crate::plan::check_pack(&r, &b, &build.recipe, 7, &build.opts).unwrap();
+    let s = run(&build);
+    assert_eq!(s.status, BuildStatus::Pass);
+    assert_eq!(statuses(&s), [StepStatus::Pass, StepStatus::Skipped]);
+    assert_eq!(
+        json!(s.steps[1].trigger_skip),
+        r["steps"][1]["trigger_skip"]
+    );
 }
 
 #[test]
@@ -386,4 +484,67 @@ fn a_step_builds_on_the_steps_that_the_run_makes_it_wait_for() {
     assert_eq!(after(through, None, Some("b")), ["a"]);
     let both = &["step:a", "step:b"][..];
     assert_eq!(after(both, Some(&["a", "c"]), None), ["a"]);
+}
+
+#[test]
+fn ready_records_train_work_and_gate_reports_its_failure() {
+    let mut build = Build::from_recipe(
+        Recipe::parse(
+            "repo = 'fixture'\nunit = 'repository'\n\
+             [[step]]\nname = 'check'\nrun = 'check'\non = ['pull-request']\npaths = ['src/**']\n\
+             [[step]]\nname = 'slow'\nrun = 'slow'\non = ['train']\npaths = ['src/**']\n",
+        )
+        .unwrap(),
+    );
+    build.opts.release = true;
+    build.opts.ready = true;
+    build.opts.trigger = Trigger::Full;
+    build.opts.keep_going = true;
+    let ready = json!([
+        {"name":"check"},
+        {"name":"slow","trigger_skip":"trigger-mismatch","left_for":"train"},
+    ]);
+    let gate = json!([{"name":"check"},{"name":"slow"}]);
+    let exec = Script(
+        |step: &StepSpec, _: &Path, _: &Cancel| match step.name.as_str() {
+            "check" => pass(),
+            "slow" => StepRun {
+                exit: Some(1),
+                ..Default::default()
+            },
+            name => panic!("unexpected step {name}"),
+        },
+    );
+    for plan in [None, Some(ready.clone())] {
+        build.opts.plan = plan.map(|rows| serde_json::from_value(rows).unwrap());
+        let s = build.run::<2>(&exec, &Cancel::default(), |_| {}).summary;
+        assert_eq!(s.status, BuildStatus::Pass);
+        assert_eq!(statuses(&s), [StepStatus::Pass, StepStatus::Skipped]);
+        let row = serde_json::to_value(&s.steps[1]).unwrap();
+        assert_eq!(row["name"], "slow");
+        assert_eq!(row["trigger_skip"], "trigger-mismatch");
+        assert_eq!(row["left_for"], "train");
+    }
+
+    build.opts.ready = false;
+    build.opts.train = true;
+    for plan in [None, Some(gate)] {
+        build.opts.plan = plan.map(|rows| serde_json::from_value(rows).unwrap());
+        let s = build.run::<2>(&exec, &Cancel::default(), |_| {}).summary;
+        assert_eq!(s.status, BuildStatus::Fail);
+        assert_eq!(statuses(&s), [StepStatus::Pass, StepStatus::Fail]);
+        assert!(s.steps.iter().all(|step| step.left_for.is_none()));
+    }
+
+    let mut unmarked = ready.clone();
+    unmarked[1].as_object_mut().unwrap().remove("left_for");
+    for (rows, reason) in [
+        (ready, "invalid left_for"),
+        (unmarked, "leaves out required train step slow"),
+    ] {
+        build.opts.plan = Some(serde_json::from_value(rows).unwrap());
+        let s = run(&build);
+        assert_eq!(s.status, BuildStatus::NotRun);
+        assert!(s.reason.unwrap().contains(reason));
+    }
 }

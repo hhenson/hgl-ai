@@ -1,0 +1,13 @@
+{
+  "name": "support_lib",
+  "paths": [
+    "src/**",
+    "build-support.sh"
+  ],
+  "run": "sh build-support.sh plain",
+  "platforms": [
+    "linux"
+  ],
+  "mode": "plain",
+  "output": "out/support"
+}

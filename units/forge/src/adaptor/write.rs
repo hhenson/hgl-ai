@@ -161,7 +161,7 @@ type Turn = BoxFuture<'static, OwnedMutexGuard<()>>;
 type Lane = Arc<tokio::sync::Mutex<()>>;
 
 pub(super) struct Writes {
-    figures: Source<Figures>,
+    pub(in crate::adaptor) figures: Source<Figures>,
     lanes: Mutex<BTreeMap<String, Lane>>,
     /// The requests that wait for the forge, by their ids: what each asks, and why.
     troubles: Mutex<BTreeMap<String, (String, String)>>,
@@ -267,7 +267,15 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<Waiting
     let figures = ingress.writes.figures.now().0;
     let limit = now + chrono::Duration::seconds(figures.limit_s.into());
     let end = msg.env.until.unwrap_or(limit);
-    bind(hub, &asked, now < end, figures.skew_s).await?;
+    let clock = hub.clock();
+    tokio::select! {
+        biased;
+        result = bind(hub, &asked, end, figures.skew_s) => result?,
+        () = clock.until(end) => {
+            tracing::warn!(key=%asked.document(),"write key lookup expired");
+            return Err(format!("write key not confirmed in time. {AGAIN}"));
+        }
+    }
     let turn = ingress.writes.turn(asked.lane());
     Ok(Waiting { asked, turn, end })
 }
@@ -295,16 +303,16 @@ fn served(ingress: &Ingress, asked: &Asked) -> Result<(), String> {
     Ok(())
 }
 
-async fn bind(hub: &dyn Hub, asked: &Asked, in_time: bool, skew_s: u32) -> Result<(), String> {
+async fn bind(hub: &dyn Hub, asked: &Asked, end: Time, skew_s: u32) -> Result<(), String> {
     const OTHER: &str =
         "the key names another write, or another sender's: a new write takes a new key";
     let name = asked.document();
     loop {
-        let error = match hub.doc_get(&name).await {
+        let (operation, error) = match hub.doc_get(&name).await {
             Ok(Some(doc)) if doc.value["bound"] == asked.bound => return Ok(()),
             Ok(Some(_)) => return Err(OTHER.into()),
             // Given again after a stop, and nothing was begun.
-            Ok(None) if !in_time => {
+            Ok(None) if hub.clock().now() >= end => {
                 return Err("the time of the request is over, and nothing was written".into());
             }
             Ok(None) => {
@@ -321,16 +329,20 @@ async fn bind(hub: &dyn Hub, asked: &Asked, in_time: bool, skew_s: u32) -> Resul
                 };
                 match hub.doc_create(&name, json!(record)).await {
                     Ok(_) => return Ok(()),
-                    Err(HubError::Conflict { .. }) => continue,
-                    Err(error) => error,
+                    Err(HubError::Conflict { .. }) if hub.clock().now() < end => continue,
+                    Err(error) => ("create write key", error),
                 }
             }
-            Err(error) => error,
+            Err(error) => ("read write key", error),
         };
+        tracing::warn!(operation,key=%name,error=%redact(&error.to_string()),"write binding failed");
         if !transient_lookup(&error) {
             return Err(HUB.into());
         }
         backoff(hub).await;
+        if hub.clock().now() >= end {
+            return Err(format!("{operation} not confirmed in time. {AGAIN}"));
+        }
     }
 }
 
@@ -449,6 +461,7 @@ async fn attempt(
         repo,
         asked,
         writer: 0,
+        close_bounds: Default::default(),
         begun: hub.clock().now(),
         skew: chrono::Duration::seconds(skew_s.into()),
         hub,
@@ -463,6 +476,23 @@ async fn attempt(
         return Err(refused(
             "the adaptor's token is not of the writer_id in [[forge.ready]]: correct one of them",
         ));
+    }
+    // Before it looks at the issue: a landing can be closing it now.
+    let turn = match asked.op {
+        Op::Close { number, .. } => Some(
+            ingress
+                .landings
+                .closes
+                .turn(hub, repo, number, ingress.writes.settle_s())
+                .await,
+        ),
+        _ => None,
+    };
+    if let Some(turn) = &turn
+        && saved.record.commented
+        && saved.record.sent.is_some()
+    {
+        target.close_bounds = turn.bounds(&saved.name).await.map_err(Stop::Again)?;
     }
     let clock = hub.clock();
     loop {
@@ -543,6 +573,15 @@ async fn attempt(
             .max(ingress.writes.figures.now().0.skew_s);
         saved.record.skew_s = Some(effective_skew);
         target.skew = chrono::Duration::seconds(effective_skew.into());
+        // Its comment comes first, and needs no claim.
+        let turn = turn.as_ref().filter(|_| saved.record.commented);
+        if let Some(turn) = turn {
+            let seen = Some((plan.after, target.before(target.begun)));
+            let claimed = turn.claim(target.writer, &saved.name, seen).await;
+            claimed.map_err(Stop::Again)?;
+            // This PATCH now has the last claim, including on immediate readback.
+            target.close_bounds = Default::default();
+        }
         let earlier = saved.record.sent.take();
         *dispatched = None;
         saved.record.sent = Some(Sent {
@@ -557,8 +596,15 @@ async fn attempt(
         });
         saved.save().await?;
         let sent_at = clock.now();
-        let answer = match target.send(&plan).await {
+        let sending = target.send(&plan, end).await;
+        if let Some(turn) = turn {
+            // An error says that nothing was written.
+            let done = !matches!(sending, Ok(Sending::Lost | Sending::Accepted));
+            turn.ended(&saved.name, done).await;
+        }
+        let answer = match sending {
             Ok(Sending::Made(answer)) => answer,
+            Ok(Sending::Accepted) => Value::Null,
             Ok(Sending::Declined) => {
                 return saved.settle(asked, json!({"outcome":"declined"})).await;
             }

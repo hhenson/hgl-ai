@@ -5,14 +5,19 @@ use super::*;
 use chrono::Duration;
 use hgl_ai_kit::{Alive, Time};
 
-/// `alive.v1`: a service is silent once its sign is older than so many of its beats.
+/// `alive.v1`: a service is silent once its sign is older than so many of its beats,
+/// where the sign states no `silent_after`.
 const BEATS: i64 = 3;
 
-/// Until when a sign written at `written` holds, for the interval that it states. `None`:
-/// past the end of the calendar.
-fn holds_until(written: Time, every_s: u64) -> Option<Time> {
-    let beats = i64::try_from(every_s).ok()?.checked_mul(BEATS)?;
-    written.checked_add_signed(Duration::try_seconds(beats)?)
+/// Until when `sign`, written at `written`, holds, by the interval and the number of beats
+/// that it states. `None`: past the end of the calendar, or `silent_after` is no count.
+pub(super) fn holds_until(written: Time, sign: &Value) -> Option<Time> {
+    let every_s = i64::try_from(sign["every_s"].as_u64().unwrap_or(0)).ok()?;
+    let beats = match sign.get("silent_after") {
+        None => BEATS,
+        Some(beats) => beats.as_i64().filter(|n| *n > 0)?,
+    };
+    written.checked_add_signed(Duration::try_seconds(every_s.checked_mul(beats)?)?)
 }
 
 /// Whether the request `id` has ended or replaced the run `r` before. A change made is no
@@ -26,7 +31,7 @@ pub(super) async fn committed(h: &dyn Hub, r: &Value, id: &str, way: &str) -> Re
 
 impl Worker {
     /// The hub's time now, from a write of this tester.
-    async fn hub_now(&self, h: &dyn Hub) -> Result<Time> {
+    pub(super) async fn hub_now(&self, h: &dyn Hub) -> Result<Time> {
         let name = format!("doc.tester.mark.{}", self.lane.cfg.host);
         loop {
             let written = match h.doc_get(&name).await? {
@@ -56,7 +61,7 @@ impl Worker {
             return false;
         };
         let every = doc.value["every_s"].as_u64().unwrap_or(0);
-        every > 0 && holds_until(at, every).is_some_and(|end| h.clock().now() <= end)
+        every > 0 && holds_until(at, &doc.value).is_some_and(|end| h.clock().now() <= end)
     }
 
     /// Whether the kit's sign of life of the tester of `host` still holds.
@@ -65,9 +70,8 @@ impl Worker {
         let Some(d) = h.doc_get(&name).await? else {
             return Ok(false);
         };
-        let every_s = d.value["every_s"].as_u64().unwrap_or(0);
         let now = self.hub_now(h).await?;
-        Ok(holds_until(d.created, every_s).is_none_or(|end| now <= end))
+        Ok(holds_until(d.created, &d.value).is_none_or(|end| now <= end))
     }
 
     /// Before an override saves or changes anything of the run `r`. True: its own tester
@@ -105,9 +109,9 @@ impl Worker {
             return Ok(doc);
         }
         if way == "end" {
-            let mut rows = records(h).await?.into_iter();
-            if let Some(old) = rows.find(|r| r["replacement"]["id"] == id) {
-                let run = &old["replacement"];
+            let rows = self.history(h).await?;
+            if let Some(old) = rows.values().find(|d| d.value["replacement"]["id"] == id) {
+                let run = &old.value["replacement"];
                 ensure!(
                     self.acts_for(h, run, way).await?,
                     "this tester queues run {id} itself: end it then"
@@ -131,7 +135,7 @@ impl Worker {
             }
             self.acts_for(h, &d.value, "end").await?;
             let mut r = d.value;
-            line::clear(&mut r);
+            line::clear_finished(&mut r);
             let host = r["host"].as_str().unwrap_or("unknown");
             let why = format!("ended: tester {host} will not come back");
             not_run(&mut r, &why, Some("ended"));
@@ -144,20 +148,29 @@ impl Worker {
             }
         };
         if !judged(&ended) {
-            announce(h, ended).await?;
+            announce(self, h, ended).await?;
         }
         get(h, id).await
     }
 }
 
 #[test]
-fn a_sign_of_life_holds_for_three_of_its_own_beats() {
+fn a_sign_of_life_holds_for_the_beats_that_it_states_and_else_for_three() {
     let at = Time::from_timestamp(1_800_000_000, 0).unwrap();
     for every_s in [1, 60, 3600, 7200, 86_400] {
-        let end = holds_until(at, every_s).unwrap();
-        assert_eq!((end - at).num_seconds(), 3 * every_s as i64);
+        let end = holds_until(at, &json!({"every_s":every_s})).unwrap();
+        assert_eq!((end - at).num_seconds(), 3 * every_s);
+        for beats in [1, 3, 5] {
+            let sign = json!({"every_s":every_s,"silent_after":beats});
+            let end = holds_until(at, &sign).unwrap();
+            assert_eq!((end - at).num_seconds(), beats * every_s);
+        }
     }
     for every_s in [i64::MAX as u64 / 3, u64::MAX] {
-        assert_eq!(holds_until(at, every_s), None);
+        assert_eq!(holds_until(at, &json!({"every_s":every_s})), None);
+    }
+    for beats in [json!(0), json!("5"), json!(null), json!(u64::MAX)] {
+        let sign = json!({"every_s":60,"silent_after":beats});
+        assert_eq!(holds_until(at, &sign), None, "{sign}");
     }
 }

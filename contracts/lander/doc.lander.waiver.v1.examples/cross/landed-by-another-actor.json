@@ -1,0 +1,6 @@
+{
+  "why": "the event names another actor",
+  "in": "evt.lander.landed.v1",
+  "at": "/body/override/by",
+  "value": "owner"
+}

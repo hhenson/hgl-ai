@@ -1,0 +1,16 @@
+{
+  "name": "sdk-sanitize",
+  "run": "sh ci/sdk.sh --sanitize",
+  "platforms": [
+    "linux"
+  ],
+  "on": [
+    "train",
+    "nightly"
+  ],
+  "paths": [
+    "src/**"
+  ],
+  "memcap_gb": 15,
+  "time": "60m"
+}

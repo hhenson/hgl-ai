@@ -140,11 +140,16 @@ sequenceDiagram
 - The bridge acknowledges the note when it has published the turn's end, clean or failed.
   A turn that dies is a failed turn. The coordinator decides, by rule, whether it runs
   again, and nothing else retries it (workflow 7).
-- No agent builds or tests in its turn (the owner, 2026-12-18). Every build goes through
-  a builder and every test through the tester. By default the builder is the one on the
-  seat's own host. An agent that wants another platform or host names it, and the builder
-  there builds the pushed commit. The tester places the tests: on that host, or on one
-  that has what they ask for.
+- Before each Ready the implementor runs the test programs of the crates it changed,
+  the project's list checks and the cases the issue names (hgl-ai#6517). Where the
+  project calls for a selection, it runs the programs that cover the change. It can
+  build and test with Cargo, fix a failure and run again in the same turn. It still
+  hands in if a check is unavailable or it believes a failure is unrelated, naming
+  the check and the reason in Ready.
+- Only the builder and tester supply the build result and verdict for Ready and landing.
+  By default the builder runs on the seat's own host. An agent that wants another
+  platform or host names it, and the builder there builds the pushed commit. The tester
+  runs the tests on that host or one that has what they ask for.
 - The build runs in the task's own tree, the one the agent works in. No second checkout
   is made. The tree keeps its build output from one build to the next, so each build
   compiles only what changed.
@@ -152,7 +157,7 @@ sequenceDiagram
   other turn in that task's tree. A note for that task stays until the note of the build
   or the run has come. The task's own `landed` or `closed` note ends the wait too, and so
   does `req.bridge.run`.
-- No turn waits on a build or a test run. The role pushes, asks for the build and ends
+- No turn waits for the builder or tester. The role pushes, asks for the build and ends
   the turn. A note starts the next turn, as `design/` has it (builder 4): the tester's
   `test` note when the code built, the builder's `build` note when it did not. The
   build's result and the verdict are published as well, for the record.
@@ -161,8 +166,8 @@ sequenceDiagram
 - A build has a purpose. The role asks for a `ready` build when the agent says the work is
   done. On a pass of its release tests the role publishes Ready with no model run. On a
   failure the model gets the summary, the builder's or the tester's.
-- An agent that wants a build before it is done types `hgl-ai build run` and ends its turn
-  the same way. That build is `iterate`, of the head that the round end pushed, so a
+- To ask the builder for a build before the work is done, an agent types `hgl-ai build run`
+  and ends its turn. That build is `iterate`, of the head that the round end pushed, so a
   debug or a test can later be given exactly what was built. `hgl-ai test run` asks
   for tests: named tests of the unit's recipe, or tests of its own (workflow 9). The
   summary goes to the model, to that seat only, and a pass never publishes Ready. Neither
@@ -358,8 +363,12 @@ sequenceDiagram
   `H` waits for a new head (a merge of `main` makes a new head, so it does not limit an
   author who disputes again after `main` moved; each such round costs a build and a review
   of an empty delta). A final round takes the same route: `review-final-<repo>#N` answers
-  a dispute of its own findings. A signer's findings (`evt.roles.signoff`) are not
-  covered; they wait until the sign-off step is sliced.
+  a dispute of its own findings. Under the architect bar, an architect's objection
+  (`evt.roles.blocked` at that head) goes back to the author as findings do. If the
+  send-back quotes some of the objection's own text, the first Ready at the same head
+  disputes it and prompts one new sign-off request. An empty objection or a send-back
+  with only a heading or truncation notice waits for a new head or the architect's
+  sign-off. A second objection goes back once more. Only a new head then enters review.
 - A reviewer takes its turn in the task's one tree and has no checkout of its own (the
   owner, 2026-12-19). The implementor's round end left the tree clean at the pushed
   head, and a review starts only from the head that its note names. So the reviewer
@@ -379,9 +388,10 @@ sequenceDiagram
   rules document. Changing them is workflow 8. What a landing needs for each risk tier is
   a landing setting, which the owner sets and the coordinator and the lander both read.
 - Where the owner's bar for a repository is the architect's (landing 7), the coordinator
-  also sends the architect seat a `signoff` note. The sign-off is `evt.roles.signoff` at
-  that head. The bridge publishes it only for a seat whose role is architect. The
-  designer is a role of its own and states none. The lander needs it and a clean
+  also sends the architect seat a `signoff` note. On a dispute the note names the
+  objection by its EVT place, quotes it and carries the author's Ready text. The sign-off
+  is `evt.roles.signoff` at that head. The bridge publishes it only for a seat whose role
+  is architect. The designer is a role of its own and states none. The lander needs it and a clean
   receipt, both at the head it lands.
 
 ## 4. Build, test and gate
@@ -500,8 +510,8 @@ sequenceDiagram
   by an override, it is recorded with that check among what did not hold, and
   `evt.lander.landed` names every unit that it touches. Each of them is then built and
   proven at the landed commit. That build does not run the check again: it is a check of
-  a change, and an artifact is built of a unit on `main`. They are rehearsed as one set
-  and rolled one at a time (workflow 6).
+  a change, and an artifact is built of a unit on `main`. They are rolled
+  one at a time (workflow 6).
 - What landed by an override is proven before it is installed. Every landed unit is built
   and tested for its artifact at the landed commit, and deploy rolls only a version that
   passed (workflow 6). Only deploy's own way out sets that aside, as a second step with a
@@ -577,8 +587,6 @@ sequenceDiagram
     Bu->>Te: evt.builder.built (the same, with the release tests to follow)
     Te-->>D: evt.tester.verdict (the artifact, at the landed commit)
     opt unit is rolled by deploy (not install or integration)
-        D->>Te: req.tester.run (rehearsal, the release set with the new version, each unit by its build, the build of deploy that carries the recipe)
-        Te-->>D: evt.tester.verdict (the rehearsal)
         D->>I: runs install rights (the files of each version in use)
         I-->>D: the hub has the rights that this version needs
         D->>H: req.deploy.roll (unit, version)
@@ -605,13 +613,13 @@ sequenceDiagram
   commit. After a landing by the rules, the builder and the tester state that from the
   gate's work, in seconds. After an override it is the first proof, and a version that
   fails it is not rolled: `hgl-ai deploy status` says why, and the coordinator passes the
-  failure to the controller seat. Before it asks for a rehearsal and before it rolls,
+  failure to the controller seat. Before it rolls,
   deploy reads the record of the work under each proof. Work that a fresh attempt
   replaced is no proof, also where the fresh result was a gate's: deploy asks again and
   is answered from the fresh work. The landing names each unit that it touched and the
   platforms of that unit's gate, and each artifact is built on each of them. By the rules
-  a landing touches one unit. One by an override can touch more: each is proven so, they
-  are rehearsed together, and they are rolled one at a time.
+  a landing touches one unit. One by an override can touch more: each is proven so, and
+  they are rolled one at a time.
 - Deploy rolls what runs: services and commands, but for **install** and **integration**,
   which a person renews as root (`install integration FILE` for **integration**,
   [install's card](3-contracts.md#install)). A change to **contracts** or the **kit**
@@ -621,19 +629,13 @@ sequenceDiagram
 - A version that stops providing a contract is rolled only when no installed version of
   another unit, and none kept for roll-back, still consumes it. So a pin or a kept version
   holds a retirement back.
-- The rehearsal is the one place where units run together (V11). It is release testing
-  of the whole, so the tester runs it, from the artifacts that the builder keeps. A
-  failure there means a contract lacks an example. The fix adds the example, then fixes
-  the unit.
-- Every rehearsal is run: the one before a roll and the one of each night. The tester
-  uses its earlier work only for a unit's release tests on the same artifacts, never for
-  a rehearsal.
-- The rehearsal's recipe travels as every test does, in an artifact: deploy's. The request
-  names each unit of the set by the builds that made its artifact, one for each platform,
-  and the build of deploy to take the recipe from, which is the version of deploy in the
-  set. The verdict names
-  both. So a test host needs nothing but the request, and a roll of deploy itself is
-  rehearsed under its own new recipe.
+- A roll has release tests and an automatic way back (V11).
+  No test of the units together comes before it.
+- The way back acts only when a new version fails its health check.
+  It does not catch two units that misunderstand each other while both look healthy.
+  That shows in live work, and a person rolls back with one command, `hgl-ai deploy rollback UNIT`.
+  The fix is in the unit that is wrong.
+  Where the contract's examples did not cover the case, the missing example is added first.
 - A change to the rules document is not a deploy.
 
 ### Rights before the version that needs them
@@ -851,9 +853,9 @@ sequenceDiagram
 ```
 
 - Crosses: roles, bridge, builder, tester, cap.
-- Testing is of two kinds (the owner, 2026-12-18). Release testing follows the required
-  recipes and gives the verdicts (workflow 4). Custom testing is what an implementor or a
-  reviewer asks for while a feature is developed. The testing skill teaches the model how,
+- The tester runs two kinds of tests (the owner, 2026-12-18). Release testing follows the
+  required recipes and gives the verdicts (workflow 4). An implementor or reviewer asks
+  for custom tests while developing a feature. The testing skill teaches the model how,
   and `hgl-ai test run` with the tester is the tooling.
 - A custom test is a script, or code compiled against the unit's standard artifacts. The
   builder compiles and packs it, and does not build the unit again. The tester runs it on
@@ -930,19 +932,18 @@ sequenceDiagram
   the worker again, on that host (workflow 12), and a debug tree is made there.
 - Debugging never runs in the task's tree (decision 8). The debug tree is the task's
   own, `<repo>#N-debug`, with build output of its own. It is put at the commit that the
-  failed build names and starts from the build output of the task's tree. Every build
-  of a task's tree is of a pushed commit, so the debugger has exactly what was built,
+  failed build names and starts from the build output of the task's tree. The builder
+  builds a pushed commit there, so the debugger has exactly what was built,
   and it does not matter that a later turn has moved the task's tree on. A gate's build
   is of a merge that is pushed nowhere. Its result names the head and the `main`, and
   **tree** makes that merge again from the two, which the forge holds. A debug of a
   failed test run works over the tree of the build that was tested. The ask, the note and
   the debugger's turn name that run, so where two runs on one build failed, the debugger
   has the tests and the log of the one that was meant. The debugger may change code
-  there and compile it. It compiles through that host's builder and tests through the
-  tester, as every role does, and a build of the debug tree compiles only what the
-  debugger changed. Its round end pushes to a probe branch of the task.
-- Only a debugger runs a built program in its turn: under the platform's debugger and
-  **cap**.
+  there. That host's builder compiles only what the debugger changed, and the tester
+  runs the tests. The round end pushes to a probe branch of the task.
+- Apart from the implementor's checks in workflow 2, only a debugger runs a built
+  program in its turn, under the platform's debugger and **cap**.
 - Nothing it does reaches the task's tree or its branch. Its report names the cause and
   carries the change it proposes. The implementor decides and makes the fix, as `design/`
   has it.

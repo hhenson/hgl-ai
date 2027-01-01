@@ -32,7 +32,7 @@ pub async fn observe(h: &dyn Hub, host: &str, m: &Message) -> Result<()> {
     let key = login_key(host, b["login"].as_str().unwrap());
     let report = json!({"seq":m.place.seq,"signed_in":b["signed_in"],"user":b["user"],"runtime":b["runtime"],
         "separate":b["adaptor"]["runtime"]==b["runtime"] && b["adaptor"]["login_dir"]["available"]==true});
-    for _ in 0..crate::ATTEMPTS {
+    for _ in 0..crate::operating::attempts(h).await? {
         let old = h.doc_get(&key).await?;
         if old
             .as_ref()
@@ -143,6 +143,11 @@ fn deputy_faults(doc: &Value) -> Vec<String> {
     }
     let mut runtimes = BTreeMap::new();
     for (row, offer) in map(&deputy["models"]) {
+        if !ways::is_id(row) {
+            faults.push(format!(
+                "deputy.models has a row with an invalid name: `{row}`"
+            ));
+        }
         let at = format!("deputy.models.{row} names an");
         let model = text(&offer["model"]);
         if doc["models"].get(model).is_none() {
@@ -238,16 +243,76 @@ fn bindings(doc: &Value) -> Result<()> {
     Ok(())
 }
 
-/// A builder reads its figures by its host's name, so no builder uses another key.
-/// A stored one stays until its removal and never blocks another edit. A figure that
-/// this version does not know is left alone.
-fn builder_hosts(doc: &Value, old: &Value) -> Result<()> {
-    for (figure, _) in map(&schema::sections()["builder"]["properties"]) {
-        for (host, v) in map(&doc["builder"][figure]) {
+/// The accounts and models that the mix offers and no usage guard covers, of the accounts
+/// that `asked` takes.
+fn unguarded(doc: &Value, asked: impl Fn(&str) -> bool) -> BTreeSet<(&str, &str)> {
+    let policy: Option<Policy> = doc
+        .get("usage_dispatch")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let mut found = BTreeSet::new();
+    for offer in rows(&doc["mix"]).flat_map(|row| rows(&row["models"])) {
+        let model = text(&offer["model"]);
+        for account in rows(&offer["accounts"]).map(text).filter(|a| asked(a)) {
+            let runtime = text(&doc["accounts"][account]["runtime"]);
+            let covers = |p: &Policy| p.covers(account, runtime, model);
+            if !policy.as_ref().is_some_and(covers) {
+                found.insert((account, model));
+            }
+        }
+    }
+    found
+}
+
+/// The most offers that one answer names.
+const MAX_WARNINGS: usize = 20;
+
+/// What the asker of a valid edit is told, by the keys that it names (hgl-ai#6627). An
+/// edit of the mix or of the usage policy is told of every offer without a guard, one of
+/// an account of that account's. No other key can take a guard from an offer.
+pub fn warnings(doc: &Value, keys: &Value) -> Vec<String> {
+    let keys: Vec<_> = rows(keys).map(text).collect();
+    let whole = keys.iter().any(|key| {
+        *key == "accounts" || matches!(key.split('.').next(), Some("mix" | "usage_dispatch"))
+    });
+    let accounts: BTreeSet<_> = keys
+        .iter()
+        .filter_map(|key| key.strip_prefix("accounts."))
+        .collect();
+    let flow_warnings = crate::flow::warnings(&doc["flow"]);
+    if !whole && accounts.is_empty() {
+        return flow_warnings;
+    }
+    let max_warnings = crate::operating::count(doc, "max_warnings", MAX_WARNINGS);
+    let found = unguarded(doc, |account| whole || accounts.contains(account));
+    let mut lines: Vec<_> = found
+        .iter()
+        .take(max_warnings)
+        .map(|(account, model)| {
+            format!("the mix offers account {account} with model {model}: no usage guard")
+        })
+        .collect();
+    if found.len() > max_warnings {
+        let more = found.len() - max_warnings;
+        lines.push(format!("{more} more offers of the mix have no usage guard"));
+    }
+    lines.extend(flow_warnings);
+    lines
+}
+
+/// Per-host figures are read by host name. A stored invalid host key can be left
+/// in place or removed. Figures this version does not know are left alone.
+fn figure_hosts(section: &str, doc: &Value, old: &Value) -> Result<()> {
+    for (figure, _) in map(&schema::sections()[section]["properties"]) {
+        for (host, v) in map(&doc[section][figure]) {
             ensure!(
-                hub::is_host(host) || old["builder"][figure].get(host) == Some(v),
-                "builder.{figure} needs a host name: 1 to 32 of a-z, 0-9 and -, not - first"
+                hub::is_host(host) || old[section][figure].get(host) == Some(v),
+                "{section}.{figure} needs a host name: 1 to 32 of a-z, 0-9 and -, not - first"
             );
+            if section == "builder" && figure == "test_slots" {
+                for (repo, _) in map(v) {
+                    ensure!(hub::is_repo(repo), "invalid test_slots repository");
+                }
+            }
         }
     }
     Ok(())
@@ -301,7 +366,7 @@ fn known(v: &Value, kept: &Value) -> bool {
 }
 
 /// The checks that earlier versions did not make (hgl-ai#2911). As with
-/// [`builder_hosts`], a stored row that breaks one stays until it is corrected or
+/// [`figure_hosts`], a stored row that breaks one stays until it is corrected or
 /// removed and blocks no other change.
 fn changed_rows(doc: &Value, old: &Value) -> Result<()> {
     fn changed<'a>(
@@ -377,6 +442,7 @@ fn repositories(doc: &Value, old: &Value) -> Result<()> {
 
 /// What every document must hold, a stored or restored one too.
 pub fn typed(doc: &Value) -> Result<()> {
+    crate::flow::check(doc)?;
     ensure!(
         schema::accepts("doc.rules.v2", doc),
         "invalid doc.rules.v2 value"
@@ -413,7 +479,7 @@ pub fn typed(doc: &Value) -> Result<()> {
             "schedule name mismatch: schedules.{name}"
         );
         entry
-            .check()
+            .check_with_min_period(crate::schedule::MIN_PERIOD)
             .map_err(|e| anyhow::anyhow!("{e}: schedules.{name}"))?;
     }
     let mut seen = BTreeSet::new();
@@ -514,6 +580,7 @@ async fn acting(
     rule: &ScreenRule,
     before: Option<&ScreenRule>,
     event: &Value,
+    shadow_days: i64,
 ) -> Result<()> {
     // A revert may bring back a row that was retired: it cannot act.
     if rule.retired_at.is_some() && event.get("reverted_to").is_some() {
@@ -539,8 +606,8 @@ async fn acting(
     let since = defined_at(h, rule).await?;
     let start = parse_stamp(&since).context("invalid archive stamp")?;
     ensure!(
-        h.clock().now() - start >= chrono::Duration::days(SHADOW_DAYS),
-        "a screen rule needs {SHADOW_DAYS} days with its definition before it acts"
+        h.clock().now() - start >= chrono::Duration::days(shadow_days),
+        "a screen rule needs {shadow_days} days with its definition before it acts"
     );
     let thread = h.doc_get(&format!("{}{id}", ruling::THREAD)).await?;
     ruling::check(rule, id, thread.as_ref().map(|d| &d.value), &since)
@@ -549,7 +616,9 @@ async fn acting(
 pub async fn document(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> Result<()> {
     ways::check(doc, old)?;
     typed(doc)?;
-    builder_hosts(doc, old)?;
+    crate::operating::check(doc, old)?;
+    figure_hosts("builder", doc, old)?;
+    figure_hosts("roles", doc, old)?;
     changed_rows(doc, old)?;
     repositories(doc, old)?;
     deputy(doc, old)?;
@@ -558,7 +627,8 @@ pub async fn document(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> R
         let before: Option<ScreenRule> =
             serde_json::from_value(old["screen_rules"][id].clone()).ok();
         if rule.mode == ScreenMode::Act && before.as_ref() != Some(&rule) {
-            acting(h, &rule, before.as_ref(), event).await?;
+            let shadow_days = crate::operating::count(doc, "shadow_days", SHADOW_DAYS as usize);
+            acting(h, &rule, before.as_ref(), event, shadow_days as i64).await?;
         }
     }
     accounts(h, doc, old, event).await

@@ -3,8 +3,8 @@
 //! (`skip`, `unskip`). Keeps `doc.<unit>.aside.<id>`, publishes `evt.<unit>.override`
 //! and records each override once for its id in `doc.<unit>.override.<id>`. Its first
 //! write for an override, before anything is done, is `doc.<unit>.override-claim.<id>`.
-//! While it runs it writes `doc.<unit>.alive.<host>` (`alive`). It tells systemd once it is
-//! ready (`ready`).
+//! While it runs it writes `doc.<unit>.alive.<host>` (`alive`). It tells systemd or the
+//! Windows service control manager once it is ready (`ready`).
 //!
 //! A message that the unit cannot get past stays where it is and is tried again on the
 //! hub's clock, so nothing behind it is lost; `skip` sets it aside (v2's dead-letter
@@ -12,7 +12,7 @@
 //! on. The build stamp, the start time and the stop between units of work are v2's
 //! (`crates/bus/src/upgrade.rs`).
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,12 +35,14 @@ use crate::way::{
     Record, Reply, SKIP, Side, Taken, UNSKIP, Up, WayOutcome, short_refusal, short_way,
 };
 
-mod alive;
+pub(crate) mod alive;
 mod ready;
+#[cfg(any(windows, test))]
+pub mod scm;
 mod stopping;
 
-pub(crate) use ready::take_socket;
-pub use ready::tell_ready;
+pub(crate) use ready::omit_socket;
+pub use ready::{take_socket, tell_ready};
 
 /// Deploy builds supply the full commit. Cargo tracks this input without consulting Git.
 pub const BUILD_COMMIT: Option<&str> = {
@@ -248,8 +250,10 @@ pub struct Service {
     version: String,
     hub: Arc<dyn Hub>,
     filters: Vec<String>,
+    start_back: Option<crate::StartBack>,
     ways: Vec<String>,
     read_only: Vec<String>,
+    addressed_only: bool,
     overrides: Vec<u32>,
     boot: Option<crate::Time>,
     boot_id: Option<String>,
@@ -258,7 +262,7 @@ pub struct Service {
     retry: chrono::Duration,
     history: usize,
     host_file: Option<PathBuf>,
-    notify: Option<OsString>,
+    notify: Option<ready::Target>,
 }
 
 impl Service {
@@ -268,8 +272,10 @@ impl Service {
             version: version.to_owned(),
             hub,
             filters: Vec::new(),
+            start_back: None,
             ways: Vec::new(),
             read_only: Vec::new(),
+            addressed_only: false,
             overrides: vec![V],
             boot: None,
             boot_id: None,
@@ -278,13 +284,20 @@ impl Service {
             retry: chrono::Duration::seconds(30),
             history: 1024,
             host_file: settings::process_path().ok(),
-            notify: ready::socket(),
+            notify: ready::target(),
         }
     }
 
     /// The events and notes the unit reads, under the durable name of the unit.
     pub fn consume(mut self, filters: &[&str]) -> Self {
         self.filters = filters.iter().map(|f| (*f).to_owned()).collect();
+        self
+    }
+
+    /// Bound initial event replay when a configured peer on this platform
+    /// already has a reader. Without this setting a new name reads all events.
+    pub fn start_back(mut self, start: crate::StartBack) -> Self {
+        self.start_back = Some(start);
         self
     }
 
@@ -299,8 +312,20 @@ impl Service {
     /// of it. Taken in time, each delivery goes to [`Unit::request`]. A late delivery goes
     /// to [`Unit::late_request`], including after an earlier in-time delivery. The default
     /// late refusal preserves a reply already stored for the request.
+    /// Reads may finish out of order. Each name has up to sixteen deliveries in flight
+    /// alongside the serial service. Excess deliveries return to the hub for retry
+    /// with at least one second of delay, even when the service retries immediately.
     pub fn read_only(mut self, requests: &[&str]) -> Self {
         self.read_only = requests.iter().map(|r| (*r).to_owned()).collect();
+        self
+    }
+
+    /// Take only the requests that name this host or were passed to it, `health` and
+    /// `override` too. For an instance that cannot do the unit's ordinary work: it neither
+    /// claims nor delays a shared request, which stays at the hub for the others. The hub
+    /// identity must be per host.
+    pub fn addressed_only(mut self) -> Self {
+        self.addressed_only = true;
         self
     }
 
@@ -355,7 +380,7 @@ impl Service {
     /// The socket of the service manager, in place of the process's own `NOTIFY_SOCKET`. It
     /// gets `READY=1` once the service takes its requests and no check of its health fails.
     pub fn notify_socket(mut self, name: &OsStr) -> Self {
-        self.notify = Some(name.to_owned());
+        self.notify = Some(ready::Target::Socket(name.to_owned()));
         self
     }
 
@@ -365,12 +390,19 @@ impl Service {
             unit: self.unit.clone(),
             hub: self.hub.clone(),
         };
-        let requests = self.hub.requests(&self.unit).await?;
+        let requests = match self.addressed_only {
+            true => self.hub.addressed_requests(&self.unit).await?,
+            false => self.hub.requests(&self.unit).await?,
+        };
         let former = Former::default();
         let messages = match self.filters.is_empty() {
             true => futures::stream::pending().boxed(),
             false => {
-                let opened = self.hub.consume(&self.unit, &self.filters);
+                let opened = self.hub.consume_with_start(
+                    &self.unit,
+                    &self.filters,
+                    self.start_back.as_ref(),
+                );
                 former.of(opened).await?
             }
         };
@@ -434,7 +466,7 @@ impl Service {
             gate: gate.clone(),
             alive: trouble,
             not_ready,
-            former,
+            former: former.clone(),
             stop_for: stop_for.clone(),
         };
         let task = tokio::spawn(async move {
@@ -476,7 +508,8 @@ impl Service {
                     ended = until_stopped(&gate, work, sent(stopped)) => ended,
                 }
             };
-            let ended = returns.of(work).await;
+            // A standby may open its consumer on the first pull, after start returns.
+            let ended = returns.of(former.of(work)).await;
             // The readers are dropped, and the process may end once this task has. Each
             // return bounds its own waits.
             returns.done().await;
@@ -548,8 +581,7 @@ impl Running {
             biased;
             ended = self.ended() => Some(ended),
             () = end => {
-                self.task.abort();
-                drop((&mut self.task).await);
+                self.abort().await;
                 None
             }
         }
@@ -558,25 +590,62 @@ impl Running {
     /// Stop as [`stop`](Self::stop) does, but the running unit of work has only
     /// `[kit] stop_for` to finish: then it is ended where it is, and the hub has its message
     /// back at once. For a program that listens for SIGTERM itself (hgl-ai#5062).
-    pub async fn stop_in_time(mut self) -> Result<()> {
+    pub async fn stop_in_time(self) -> Result<()> {
+        self.stop_in_time_on(std::future::ready(())).await
+    }
+
+    /// Stop as [`stop_in_time`](Self::stop_in_time) does; but where `end` comes first, as
+    /// where a lease is lost, end the service there: the running unit of work, or the wait
+    /// for what goes back to the hub. `None`: so ended. For a program that has to keep
+    /// something while it stops (hgl-ai#7449).
+    pub async fn stop_in_time_unless(
+        mut self,
+        end: impl Future<Output = ()>,
+    ) -> Option<Result<()>> {
+        tokio::select! {
+            biased;
+            ended = self.drain(std::future::ready(())) => Some(ended),
+            () = end => {
+                self.abort().await;
+                None
+            }
+        }
+    }
+
+    /// Stop now as [`stop`](Self::stop) does, with no limit until `signal` arrives.
+    /// From that signal the running work has `[kit] stop_for` to finish. A program
+    /// replacing its binary can keep listening for SIGTERM during the stop.
+    pub async fn stop_in_time_on(mut self, signal: impl Future<Output = ()>) -> Result<()> {
+        self.drain(signal).await
+    }
+
+    /// The stop of [`stop_in_time_on`](Self::stop_in_time_on). Dropped, it cuts nothing.
+    async fn drain(&mut self, signal: impl Future<Output = ()>) -> Result<()> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
+        let mut cut = self.cut.take().expect("one stop");
+        tokio::select! {
+            biased;
+            () = cut.closed() => return self.ended().await,
+            () = signal => {}
+        }
+        let asked = self.clock.now();
         let (secs, refused) = self.stop_for.now();
         if let Some(why) = refused {
             tracing::warn!(%why, "stopping");
         }
         tracing::info!("asked to stop: [kit] stop_for gives the running work {secs}s");
-        let end = self.clock.now() + std::time::Duration::from_secs(secs);
-        let clock = self.clock.clone();
+        let end = asked + std::time::Duration::from_secs(secs);
+        // The runner drops the receiver before it waits for readers and heartbeats.
         tokio::select! {
             biased;
-            ended = self.ended() => return ended,
-            () = clock.until(end) => {}
-        }
-        tracing::warn!("the running work is not done in {secs}s: its message is given back");
-        if let Some(cut) = self.cut.take() {
-            let _ = cut.send(());
+            () = cut.closed() => {}
+            () = self.clock.until(end) => {
+                if cut.send(()).is_ok() {
+                    tracing::warn!("the running work is not done in {secs}s: its message is given back");
+                }
+            }
         }
         self.ended().await
     }
@@ -585,9 +654,9 @@ impl Running {
     /// SIGTERM it stops as [`stop_in_time`](Self::stop_in_time) does (hgl-ai#4869).
     ///
     /// A program with a way of its own to stop calls [`stop`](Self::stop),
-    /// [`stop_in_time`](Self::stop_in_time) or [`stop_unless`](Self::stop_unless). It may call
-    /// this once the service has ended ([`wait`](Self::wait)): the signal then stays as the
-    /// program has it.
+    /// [`stop_in_time`](Self::stop_in_time), [`stop_unless`](Self::stop_unless) or
+    /// [`stop_in_time_unless`](Self::stop_in_time_unless). It may call this once the service
+    /// has ended ([`wait`](Self::wait)): the signal then stays as the program has it.
     pub async fn join(self) -> Result<()> {
         self.join_or(stopping::asked()).await
     }
@@ -603,6 +672,12 @@ impl Running {
             () = asked => {}
         }
         self.stop_in_time().await
+    }
+
+    /// End the service where it is. Once this returns, its task is gone.
+    async fn abort(&mut self) {
+        self.task.abort();
+        drop((&mut self.task).await);
     }
 
     async fn ended(&mut self) -> Result<()> {
@@ -656,6 +731,20 @@ struct Held {
     /// The `skip` that set it aside.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     skip: Option<String>,
+    /// Renewed by the kit while it is handing the event back to the unit.
+    /// Older holds and retries owned by a unit's own queue lack this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_until: Option<crate::Time>,
+}
+
+/// The consumer and place that must have settled before maintenance can trim this key.
+pub(crate) fn past_delivery(id: &str, bytes: &[u8]) -> Option<(String, Place)> {
+    let held: Held = serde_json::from_slice(bytes).ok()?;
+    (held.hold == Hold::Past
+        && held.message.pointer("/env/id")?.as_str()? == id
+        && held.place.seq != 0
+        && crate::hub::is_sender(&held.consumer))
+    .then_some((held.consumer, held.place))
 }
 
 /// How the unit has a delivery, by its stuck document as [`Runner::begin`] read it.
@@ -673,7 +762,8 @@ enum Had {
 enum Begin {
     /// The unit has it.
     Hand(Had),
-    Ack,
+    Retry(Revision, Held),
+    Ack(Revision),
     /// Terminated; then, at the revision where it is still aside, termed.
     Term(Option<(Revision, Held)>),
 }
@@ -856,43 +946,198 @@ struct Plan {
 /// The major version of the kit's own requests and events.
 const V: u32 = 1;
 
+// A slow read must not consume the capacity of another kind (hgl-ai#6280).
+const READS_PER_KIND: usize = 16;
+
+// Stop pulling requests when this many overflow returns await confirmation.
+// Admitted work and the event stream continue to make progress.
+const MAX_RETURNS: usize = 16;
+
+enum Work {
+    Request(Delivery),
+    Message(Delivery),
+    Retry,
+}
+
 impl<U: Unit> Runner<U> {
     async fn run(mut self, mut requests: Deliveries, mut messages: Deliveries) -> Result<()> {
-        let clock = self.ctx.hub.clock();
         let gate = self.gate.clone();
-        loop {
-            let again = self.stuck.as_ref().map(|s| s.again);
-            let retry = async {
-                match again {
-                    Some(t) => clock.until(t).await,
-                    None => futures::future::pending().await,
+        let limits: std::collections::HashMap<_, _> = self
+            .read_only
+            .iter()
+            .filter(|name| !matches!(name.as_str(), "health" | "override" | ""))
+            .map(|name| {
+                (
+                    format!("req.{}.{name}", self.ctx.unit),
+                    tokio::sync::Semaphore::new(READS_PER_KIND),
+                )
+            })
+            .collect();
+        let returns = tokio::sync::Semaphore::new(MAX_RETURNS);
+        let mut saturated = std::collections::HashSet::new();
+        let mut reads =
+            futures::stream::FuturesUnordered::<futures::future::BoxFuture<'_, Result<()>>>::new();
+        let mut result = Ok(());
+        while result.is_ok() {
+            // Only the wait for admission may be cancelled by a read failure. In
+            // particular, keep polling reads while stop prevents a new gate entry.
+            let pull = returns.available_permits() > 0;
+            let (work, guard) = tokio::select! {
+                biased;
+                Some(done) = reads.next(), if !reads.is_empty() => {
+                    result = done;
+                    continue;
                 }
+                next = async {
+                    let work = self.next_work(&mut requests, &mut messages, pull).await;
+                    (work, gate.unit().await)
+                } => next,
             };
-            tokio::select! {
-                r = requests.next() => match r {
-                    Some(d) => {
-                        let _unit = gate.unit().await;
-                        let mut d = d?;
-                        let original = d.instance.take().map(|hub| std::mem::replace(&mut self.ctx.hub, hub));
-                        self.request(d).await?;
-                        if let Some(hub) = original {
-                            self.ctx.hub = hub;
+            let work = match work {
+                Some(Ok(work)) => work,
+                Some(Err(error)) => {
+                    result = Err(error);
+                    break;
+                }
+                None => break,
+            };
+            let slots = match &work {
+                Work::Request(d) => d
+                    .message
+                    .as_ref()
+                    .ok()
+                    .and_then(|m| limits.get(&m.env.kind)),
+                _ => None,
+            };
+            let Some(slots) = slots else {
+                // Never drop a claimed write mid-handler. Remember the first failure
+                // and finish this unit (including settlement) before leaving the loop.
+                let serial = self.serial(work);
+                tokio::pin!(serial);
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some(done) = reads.next(), if !reads.is_empty() => result = result.and(done),
+                        done = &mut serial => {
+                            result = result.and(done);
+                            break;
                         }
                     }
-                    None => return Ok(()),
-                },
-                m = messages.next(), if self.stuck.is_none() => match m {
-                    Some(d) => {
-                        let _unit = gate.unit().await;
-                        self.message(d?).await?;
-                    }
-                    None => return Ok(()),
-                },
-                () = retry => {
-                    let _unit = gate.unit().await;
-                    let Stuck { delivery, message, .. } = self.stuck.take().expect("stuck");
-                    self.handle(delivery, message).await?;
                 }
+                continue;
+            };
+            let Work::Request(mut d) = work else {
+                unreachable!()
+            };
+            let msg = d.message.as_ref().expect("read request");
+            let (permit, expired) = if let Ok(permit) = slots.try_acquire() {
+                saturated.remove(&msg.env.kind);
+                (permit, false)
+            } else {
+                // Only this loop takes permits, and it checked before pulling.
+                let permit = returns.try_acquire().expect("room to return a read");
+                if saturated.insert(msg.env.kind.clone()) {
+                    tracing::warn!(unit = %self.ctx.unit, kind = %msg.env.kind, "all read slots occupied");
+                }
+                if msg
+                    .env
+                    .until
+                    .is_some_and(|t| t <= self.ctx.hub.clock().now())
+                {
+                    // Use bounded return capacity for routing and a late answer only.
+                    (permit, true)
+                } else {
+                    let id = msg.env.id.clone();
+                    self.note(|s| s.deferred.push(id));
+                    // An immediate return can put this same request first forever.
+                    let delay = self
+                        .retry
+                        .to_std()
+                        .unwrap_or_default()
+                        .max(std::time::Duration::from_secs(1));
+                    reads.push(Box::pin(async move {
+                        let _unit = (guard, permit);
+                        d.nak(delay).await
+                    }));
+                    continue;
+                }
+            };
+            // A read has its own delivery identity and never handles a stuck event.
+            let mut reader = Runner {
+                ctx: self.ctx.clone(),
+                unit: self.unit.clone(),
+                up: self.up.clone(),
+                ways: Vec::new(),
+                read_only: self.read_only.clone(),
+                overrides: Vec::new(),
+                retry: self.retry,
+                history: self.history,
+                stuck: None,
+                status: self.status.clone(),
+                gate: gate.clone(),
+                alive: self.alive.clone(),
+                not_ready: self.not_ready.clone(),
+                former: self.former.clone(),
+                stop_for: self.stop_for.clone(),
+            };
+            if let Some(hub) = d.instance.take() {
+                reader.ctx.hub = hub;
+            }
+            reads.push(Box::pin(async move {
+                let _unit = (guard, permit);
+                reader.request(d, expired).await
+            }));
+        }
+        // Only a clean stream end drains reads. On failure the active serial
+        // unit has finished, so drop unsettled reads for redelivery. A sibling
+        // may never finish and there need not be a stop signal to bound it.
+        result?;
+        while let Some(done) = reads.next().await {
+            done?;
+        }
+        Ok(())
+    }
+
+    async fn next_work(
+        &self,
+        requests: &mut Deliveries,
+        messages: &mut Deliveries,
+        pull: bool,
+    ) -> Option<Result<Work>> {
+        let clock = self.ctx.hub.clock();
+        let again = self.stuck.as_ref().map(|s| s.again);
+        let retry = async {
+            match again {
+                Some(t) => clock.until(t).await,
+                None => futures::future::pending().await,
+            }
+        };
+        tokio::select! {
+            r = requests.next(), if pull => r.map(|d| d.map(Work::Request)),
+            m = messages.next(), if self.stuck.is_none() => m.map(|d| d.map(Work::Message)),
+            () = retry => Some(Ok(Work::Retry)),
+        }
+    }
+
+    async fn serial(&mut self, work: Work) -> Result<()> {
+        match work {
+            Work::Request(mut d) => {
+                let original = d
+                    .instance
+                    .take()
+                    .map(|hub| std::mem::replace(&mut self.ctx.hub, hub));
+                let result = self.request(d, false).await;
+                if let Some(hub) = original {
+                    self.ctx.hub = hub;
+                }
+                result
+            }
+            Work::Message(d) => self.message(d).await,
+            Work::Retry => {
+                let Stuck {
+                    delivery, message, ..
+                } = self.stuck.take().expect("stuck");
+                self.handle(delivery, message).await
             }
         }
     }
@@ -925,8 +1170,12 @@ impl<U: Unit> Runner<U> {
     /// delivery goes by it: one past is acknowledged, one set aside is terminated, and one
     /// stuck is taken to try, so that no `skip` takes it meanwhile.
     async fn handle(&mut self, d: Delivery, m: Message) -> Result<()> {
-        let at = match self.begin(&m).await? {
-            Begin::Hand(at) => at,
+        let (at, handled) = match self.begin(&m).await? {
+            Begin::Hand(at) => (at, self.unit.handle(&self.ctx, &m).await),
+            Begin::Retry(revision, held) => match self.try_again(&m, revision, held).await {
+                Some(result) => result,
+                None => return self.lost(d).await,
+            },
             settled => {
                 let handled = match settled {
                     Begin::Term(aside) => {
@@ -941,10 +1190,12 @@ impl<U: Unit> Runner<U> {
                         }
                         Handled::Refused("set aside".into())
                     }
-                    _ => {
+                    Begin::Ack(past) => {
                         d.ack().await?;
+                        self.trim_past(&m, past).await;
                         Handled::Done
                     }
+                    Begin::Hand(_) | Begin::Retry(..) => unreachable!(),
                 };
                 self.note(|s| {
                     s.stuck = None;
@@ -953,11 +1204,11 @@ impl<U: Unit> Runner<U> {
                 return Ok(());
             }
         };
-        let handled = self.unit.handle(&self.ctx, &m).await;
         if let Handled::Stuck(why) = &handled {
+            let why = short_refusal(why);
             tracing::warn!(unit = %self.ctx.unit, id = %m.env.id, %why, "cannot get past a message");
             d.in_progress().await?;
-            if !self.mark(&m, at, Hold::Stuck, why).await? {
+            if self.mark(&m, at, Hold::Stuck, &why).await?.is_none() {
                 // Another instance took it, given again: it comes again, and is not held.
                 return self.lost(d).await;
             }
@@ -966,7 +1217,7 @@ impl<U: Unit> Runner<U> {
             self.stuck = Some(Stuck {
                 delivery: d,
                 message: m,
-                why: why.clone(),
+                why,
                 again: self.ctx.hub.clock().now() + self.retry,
             });
             return Ok(());
@@ -975,20 +1226,58 @@ impl<U: Unit> Runner<U> {
             tracing::warn!(unit = %self.ctx.unit, id = %m.env.id, %why, "refused");
         }
         // Past before it is acknowledged: given again, it is acknowledged, not handed again.
-        let taken = matches!(at, Had::Taken(_));
-        if taken && !self.mark(&m, at, Hold::Past, "got past it").await? {
-            // Another instance took it: acknowledged only where it is past.
-            let held = self.read::<Held>(&self.held_name(&m.env.id)).await?;
-            if !held.is_some_and(|h| h.place == m.place && h.hold == Hold::Past) {
-                return self.lost(d).await;
+        let mut past = None;
+        if matches!(at, Had::Taken(_)) {
+            past = self.mark(&m, at, Hold::Past, "got past it").await?;
+            if past.is_none() {
+                let held = self.read_at::<Held>(&self.held_name(&m.env.id)).await?;
+                let Some((h, revision)) = held else {
+                    return self.lost(d).await;
+                };
+                if h.place != m.place
+                    || h.hold != Hold::Past
+                    || h.consumer != self.ctx.hub.identity()
+                {
+                    return self.lost(d).await;
+                }
+                past = Some(revision);
             }
         }
         d.ack().await?;
+        if let Some(revision) = past {
+            self.trim_past(&m, revision).await;
+        }
         self.note(|s| {
             s.stuck = None;
             s.handled.push((m.place, m.env.id.clone(), handled));
         });
         Ok(())
+    }
+
+    // Only after confirmed settlement. Cleanup failure cannot undo the ack.
+    async fn trim_past(&self, m: &Message, past: Revision) {
+        let id = &m.env.id;
+        let name = self.held_name(id);
+        let hub = &self.ctx.hub;
+        let trim = async {
+            let created = hub.stream_state(&name).await?.created;
+            // Even the acknowledged sequence could now belong to a different bucket.
+            let Some(doc) = hub.doc_get_at(&name, past).await? else {
+                return Ok(());
+            };
+            if serde_json::from_value::<Held>(doc.value).is_ok_and(|h| {
+                h.hold == Hold::Past
+                    && h.place == m.place
+                    && h.consumer == hub.identity()
+                    && h.message == m.to_json()
+            }) {
+                hub.doc_purge_before(&name, past, created).await?;
+            }
+            Ok::<_, HubError>(())
+        };
+        if let Err(error) = trim.await {
+            tracing::warn!(%id, %past, %error, "could not purge old stuck revisions");
+        }
     }
 
     /// A delivery whose stuck document another instance moved on: left to come again.
@@ -1023,19 +1312,81 @@ impl<U: Unit> Runner<U> {
                 });
             }
             match held.hold {
-                Hold::Past => return Ok(Begin::Ack),
+                Hold::Past => return Ok(Begin::Ack(doc.revision)),
                 Hold::Termed => return Ok(Begin::Term(None)),
                 Hold::Aside => return Ok(Begin::Term(Some((doc.revision, held)))),
                 Hold::Stuck | Hold::Trying => {}
             }
-            let value = to_value(&Held {
+            let trying = Held {
                 hold: Hold::Trying,
+                why: short_refusal(&held.why),
+                retry_until: Some(hub.clock().now() + self.retry_window()),
                 ..held
-            });
-            match hub.doc_update(&name, value, doc.revision).await {
-                Ok(r) => return Ok(Begin::Hand(Had::Taken(r))),
+            };
+            match hub.doc_update(&name, to_value(&trying), doc.revision).await {
+                Ok(r) => return Ok(Begin::Retry(r, trying)),
                 Err(HubError::Conflict { .. }) => continue,
                 Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn retry_window(&self) -> chrono::Duration {
+        // Even a service set to retry immediately must not renew in a busy loop.
+        (self.retry * 2).max(chrono::Duration::from_std(hub::nats::ACK_WAIT).expect("ack wait"))
+    }
+
+    /// Keep a long retry distinguishable from a crash even if the event ages out.
+    /// Finish any renewal before marking the result at its new revision.
+    async fn try_again(
+        &self,
+        m: &Message,
+        mut revision: Revision,
+        mut trying: Held,
+    ) -> Option<(Had, Handled)> {
+        let clock = self.ctx.hub.clock();
+        let name = self.held_name(&m.env.id);
+        let window = self.retry_window();
+        let mut until = trying.retry_until.expect("kit retry");
+        let fence = Arc::new(Fence {
+            hub: self.ctx.hub.clone(),
+            until: std::sync::Mutex::new(Some(until)),
+        });
+        let _closing = Closing(fence.clone());
+        let ctx = Ctx {
+            unit: self.ctx.unit.clone(),
+            hub: fence.clone(),
+        };
+        let work = self.unit.handle(&ctx, m);
+        tokio::pin!(work);
+        loop {
+            // The initial take or a renewal can itself arrive too late.
+            if clock.now() >= until {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                () = clock.until(until) => return None,
+                done = &mut work => return (clock.now() < until).then_some((Had::Taken(revision), done)),
+                () = clock.until(until - window / 2) => {}
+            }
+            let next = clock.now() + window;
+            trying.retry_until = Some(next);
+            tokio::select! {
+                biased;
+                () = clock.until(until) => return None,
+                renewed = self.put_at(&name, &trying, revision) => match renewed {
+                    Ok(Some(r)) if clock.now() < until => {
+                        revision = r;
+                        until = next;
+                        fence.renew(until);
+                    }
+                    Ok(_) => return None,
+                    Err(error) => {
+                        tracing::warn!(%name, %error, "could not renew retry");
+                        return None;
+                    }
+                }
             }
         }
     }
@@ -1044,9 +1395,9 @@ impl<U: Unit> Runner<U> {
     /// or, first stuck, over a document of another place or that another consumer is
     /// past, at the revision that [`Self::begin`] read. A revision that moved on is
     /// another instance's or delivery's, which took the message given again or held it
-    /// since, and one that another consumer holds is its own: `false`, this one leaves its
+    /// since, and one that another consumer holds is its own: `None`, this one leaves its
     /// delivery unsettled.
-    async fn mark(&self, m: &Message, at: Had, hold: Hold, why: &str) -> Result<bool> {
+    async fn mark(&self, m: &Message, at: Had, hold: Hold, why: &str) -> Result<Option<Revision>> {
         let held = to_value(&Held {
             message: m.to_json(),
             place: m.place.clone(),
@@ -1055,6 +1406,7 @@ impl<U: Unit> Runner<U> {
             hold,
             consumer: self.ctx.hub.identity().to_owned(),
             skip: None,
+            retry_until: None,
         });
         let (name, hub) = (self.held_name(&m.env.id), &self.ctx.hub);
         let theirs = |doc: &Doc| {
@@ -1064,15 +1416,15 @@ impl<U: Unit> Runner<U> {
         };
         let written = match (at, hub.doc_get(&name).await?) {
             (Had::Taken(r), _) => hub.doc_update(&name, held, r).await,
-            (Had::Read(_), Some(doc)) if theirs(&doc) => return Ok(false),
+            (Had::Read(_), Some(doc)) if theirs(&doc) => return Ok(None),
             // A hold written since begin read the document: another delivery's.
-            (Had::Read(seen), Some(doc)) if seen != Some(doc.revision) => return Ok(false),
+            (Had::Read(seen), Some(doc)) if seen != Some(doc.revision) => return Ok(None),
             (Had::Read(_), Some(doc)) => hub.doc_update(&name, held, doc.revision).await,
             (Had::Read(_), None) => hub.doc_create(&name, held).await,
         };
         match written {
-            Ok(_) => Ok(true),
-            Err(HubError::Conflict { .. }) => Ok(false),
+            Ok(r) => Ok(Some(r)),
+            Err(HubError::Conflict { .. }) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -1290,7 +1642,7 @@ impl<U: Unit> Runner<U> {
         }
     }
 
-    async fn request(&mut self, d: Delivery) -> Result<()> {
+    async fn request(&mut self, d: Delivery, expired: bool) -> Result<()> {
         let m = match d.message.clone() {
             Ok(m) => m,
             Err(bad) => {
@@ -1358,7 +1710,7 @@ impl<U: Unit> Runner<U> {
         }
         // Its `until` is a whole second, as the envelope carries it and its sender waits
         // to it: late once the clock is there, where the sender's wait ends.
-        let late = m.env.until.is_some_and(|t| t <= self.ctx.hub.clock().now());
+        let late = expired || m.env.until.is_some_and(|t| t <= self.ctx.hub.clock().now());
         // The kit's own by their exact subject and major version.
         // An override is read at each version the unit provides; health at the kit's own.
         let reads: &[u32] = match name {
@@ -1975,8 +2327,30 @@ impl<U: Unit> Runner<U> {
             match held.hold {
                 Hold::Aside | Hold::Termed if held.skip.as_deref() == Some(request) => break held,
                 Hold::Aside | Hold::Termed => return refused(format!("{id} is set aside")),
-                // Tried again now: asked again once that try is over.
-                Hold::Trying => return Ok(Way::Later),
+                Hold::Trying => {
+                    let until = held
+                        .retry_until
+                        .unwrap_or_else(|| doc.created + self.retry_window());
+                    if held.place.stream != hub::EVENTS
+                        || held.message["env"]["id"] != id
+                        || hub.clock().now() < until
+                        || hub.read_at(&held.place).await?.is_some()
+                        // A unit can take over a settled delivery in its own queue.
+                        || (held.retry_until.is_none()
+                            && hub.settled(&held.consumer, &self.ctx.unit, &held.place).await?)
+                    {
+                        return Ok(Way::Later);
+                    }
+                    // A concurrent renewal or completion invalidates this observation.
+                    if hub
+                        .doc_get(&name)
+                        .await?
+                        .is_none_or(|now| now.revision != doc.revision)
+                    {
+                        continue;
+                    }
+                    return refused(format!("{id}: interrupted retry, source event is gone"));
+                }
                 Hold::Past => return refused(not_stuck),
                 Hold::Stuck => {
                     if !self.act(at).await? {
@@ -2278,9 +2652,10 @@ impl<U: Unit> Runner<U> {
     }
 }
 
-/// The hub that a unit given a message by `unskip` has: its effects (publish, note,
+/// The hub that a unit given a message by retry or `unskip` has: its effects (publish, note,
 /// request, answer, write) are refused once the attempt's lease is over or the attempt
-/// has ended, by its return or by being dropped; its reads go through.
+/// has ended, by its return or by being dropped; its reads go through. The open of a note
+/// reader is an effect too: it sets or takes away the reader's inactivity limit.
 ///
 /// The fence is checked when a call starts, not where the hub applies it: the hub's
 /// compare-and-set covers one document, so a unit's write cannot be tied to the
@@ -2319,8 +2694,16 @@ impl Fence {
         match until {
             Some(t) if self.hub.clock().now() < t => Ok(()),
             _ => Err(HubError::Invalid(format!(
-                "{what}: the unskip that gave this message is over"
+                "{what}: the retry or unskip that gave this message is over"
             ))),
+        }
+    }
+
+    /// [`Self::open`] where `filters` open a note reader; a reader of events alone is a read.
+    fn open_notes(&self, durable: &str, filters: &[String]) -> Result<()> {
+        match filters.iter().any(|f| f.starts_with("note.")) {
+            true => self.open(durable),
+            false => Ok(()),
         }
     }
 }
@@ -2384,15 +2767,64 @@ impl Hub for Fence {
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
+        self.open_notes(durable, filters)?;
         self.hub.consume(durable, filters).await
     }
 
+    async fn consume_with_start(
+        &self,
+        durable: &str,
+        filters: &[String],
+        start: Option<&crate::StartBack>,
+    ) -> Result<Deliveries> {
+        self.open_notes(durable, filters)?;
+        self.hub.consume_with_start(durable, filters, start).await
+    }
+
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<crate::NoteInbox> {
+        self.open(durable)?;
         self.hub.note_inbox(durable, seat).await
     }
 
     async fn control_inbox(&self, durable: &str, name: &str) -> Result<crate::NoteInbox> {
+        self.open(durable)?;
         self.hub.control_inbox(durable, name).await
+    }
+
+    async fn expiring_note_inbox(
+        &self,
+        durable: &str,
+        seat: &Seat,
+        idle: std::time::Duration,
+    ) -> Result<crate::NoteInbox> {
+        self.open(durable)?;
+        self.hub.expiring_note_inbox(durable, seat, idle).await
+    }
+
+    async fn expiring_control_inbox(
+        &self,
+        durable: &str,
+        name: &str,
+        idle: std::time::Duration,
+    ) -> Result<crate::NoteInbox> {
+        self.open(durable)?;
+        self.hub.expiring_control_inbox(durable, name, idle).await
+    }
+
+    async fn note_readers(&self) -> Result<Vec<(String, Vec<String>)>> {
+        self.hub.note_readers().await
+    }
+
+    async fn retire_note_reader(
+        &self,
+        durable: &str,
+        after: std::time::Duration,
+        empty_only: bool,
+    ) -> Result<bool> {
+        self.open(durable)?;
+        self.hub
+            .retire_note_reader(durable, after, empty_only)
+            .await
     }
 
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
@@ -2418,6 +2850,25 @@ impl Hub for Fence {
         through: &Place,
     ) -> Result<crate::EventStep> {
         self.hub.event_next(filters, after, through).await
+    }
+
+    async fn event_batch(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<Vec<crate::EventStep>> {
+        self.hub.event_batch(filters, after, through, limit).await
+    }
+
+    async fn reader_state(
+        &self,
+        identity: &str,
+        durable: &str,
+        stream: &str,
+    ) -> Result<Option<crate::ReaderState>> {
+        self.hub.reader_state(identity, durable, stream).await
     }
 
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
@@ -2447,6 +2898,16 @@ impl Hub for Fence {
         self.hub.doc_delete(name, revision).await
     }
 
+    async fn doc_purge_before(
+        &self,
+        name: &str,
+        keep: Revision,
+        created: crate::Time,
+    ) -> Result<()> {
+        self.open(name)?;
+        self.hub.doc_purge_before(name, keep, created).await
+    }
+
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
         self.hub.doc_watch(name).await
     }
@@ -2459,8 +2920,16 @@ impl Hub for Fence {
         self.hub.doc_hold(prefix).await
     }
 
+    async fn doc_hold_keys(&self, prefix: &str) -> Result<crate::HeldKeys> {
+        self.hub.doc_hold_keys(prefix).await
+    }
+
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
+    }
+
+    async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
+        self.hub.doc_list(prefix, reads).await
     }
 }
 
@@ -2505,7 +2974,17 @@ mod tests {
         id: &str,
         until: crate::Time,
     ) -> (Place, String) {
-        let (mut env, body) = Draft::new("req.worker.work", Value::Null)
+        inject_request(hub, clock, "req.worker.work", id, until)
+    }
+
+    fn inject_request(
+        hub: &MemoryHub,
+        clock: &dyn Clock,
+        kind: &str,
+        id: &str,
+        until: crate::Time,
+    ) -> (Place, String) {
+        let (mut env, body) = Draft::new(kind, Value::Null)
             .id(id)
             .stamp("operator", clock);
         let subject = format!("_INBOX.operator.{id}");
@@ -2641,6 +3120,161 @@ mod tests {
         assert_eq!(hub.take_reply(&first).unwrap().body["value"], "defer");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn sixteen_slow_artifacts_leave_room_for_log_status_health_and_gate() {
+        saturated_reads(chrono::Duration::seconds(9), true).await;
+        saturated_reads(chrono::Duration::zero(), false).await;
+    }
+
+    async fn saturated_reads(retry: chrono::Duration, hold_return: bool) {
+        struct Reader;
+
+        #[async_trait]
+        impl Unit for Reader {
+            async fn request(&self, _: &Ctx, msg: &Message) -> Reply {
+                Reply::value(msg.env.id.clone().into())
+            }
+
+            fn late_request(&self, _: &Message) -> Option<Reply> {
+                Some(Reply::value("late hook".into()))
+            }
+        }
+
+        let (hub, clock) = MemoryHub::scripted();
+        let until = clock.now() + chrono::Duration::minutes(1);
+        let mut held = Vec::new();
+        for n in 0..16 {
+            let id = format!("piece-{n}");
+            let (place, subject) = inject_request(&hub, &clock, "req.worker.artifact", &id, until);
+            held.push((place, hub.gate(&format!("answer:{subject}"))));
+        }
+        let mut running = Service::new("worker", "v1", Arc::new(hub.connect("worker")))
+            .boot(clock.now(), None)
+            .read_only(&["artifact", "log", "status"])
+            .retry(retry)
+            .start(Reader)
+            .await
+            .unwrap();
+        for (_, gate) in &held {
+            gate.reached().await;
+        }
+        let (extra, inbox) = inject_request(&hub, &clock, "req.worker.artifact", "extra", until);
+        let last = hub.gate(&format!("answer:{inbox}"));
+        let delay = retry.max(chrono::Duration::seconds(1));
+        let nak = Ev::Nak(delay.to_std().unwrap());
+        let returning = hold_return.then(|| hub.gate(&format!("nak:{extra}")));
+        if let Some(gate) = &returning {
+            gate.reached().await;
+        } else {
+            hub.until(|m| !m.events(&extra).is_empty()).await;
+            assert_eq!(hub.events(&extra), std::slice::from_ref(&nak));
+        }
+        assert_eq!(running.status().deferred, ["extra"]);
+        assert!(hub.take_reply(&inbox).is_none());
+
+        // The gate uses the serial, claimed path. Health is the kit's own.
+        let deadline = clock.now() + chrono::Duration::seconds(5);
+        for (kind, id) in [
+            ("req.worker.log", "log"),
+            ("req.worker.status", "status"),
+            ("req.worker.health", "health"),
+            ("req.worker.run", "gate"),
+        ] {
+            let (place, subject) = inject_request(&hub, &clock, kind, id, deadline);
+            running.wait(|s| s.settled.contains(&place)).await;
+            let reply = hub.take_reply(&subject).unwrap();
+            assert_eq!(reply.body["state"], "done", "{id}");
+            if id == "health" {
+                assert_eq!(reply.body["value"]["unit"], "worker");
+            } else {
+                assert_eq!(reply.body["value"], id);
+            }
+            clock.advance(chrono::Duration::milliseconds(100));
+        }
+        assert!(clock.now() < deadline);
+        let (expired, subject) =
+            inject_request(&hub, &clock, "req.worker.artifact", "expired", clock.now());
+        hub.until(|m| !m.events(&expired).is_empty()).await;
+        assert_eq!(hub.events(&expired), [Ev::Ack]);
+        assert_eq!(hub.take_reply(&subject).unwrap().body["value"], "late hook");
+        if let Some(gate) = returning {
+            assert!(hub.events(&extra).is_empty());
+            gate.open();
+            hub.until(|m| m.events(&extra).contains(&nak)).await;
+        }
+        for (place, gate) in held {
+            assert!(hub.events(&place).is_empty());
+            gate.open();
+            hub.until(|m| m.events(&place).contains(&Ev::Ack)).await;
+        }
+        clock.advance(delay);
+        last.reached().await;
+        let mut stop = Box::pin(running.stop());
+        assert!(stop.as_mut().now_or_never().is_none());
+        last.open();
+        stop.await.unwrap();
+        assert_eq!(hub.events(&extra), [nak, Ev::Ack]);
+        assert_eq!(hub.take_reply(&inbox).unwrap().body["value"], "extra");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_ack_failure_finishes_the_claimed_write_and_returns_a_held_sibling() {
+        struct Writer;
+
+        #[async_trait]
+        impl Unit for Writer {
+            async fn request(&self, ctx: &Ctx, msg: &Message) -> Reply {
+                if msg.env.kind == "req.worker.run" {
+                    assert!(ctx.hub.doc_get("doc.worker.input").await.unwrap().is_none());
+                }
+                Reply::done()
+            }
+        }
+
+        for stopping in [false, true] {
+            let (hub, clock) = MemoryHub::scripted();
+            let until = clock.now() + chrono::Duration::minutes(1);
+            // Leave this first delivery blocked even after the write finishes.
+            let (sibling, subject) = inject_worker_request(&hub, &clock, "sibling", until);
+            let held = hub.gate(&format!("answer:{subject}"));
+            let (read, inbox) = inject_worker_request(&hub, &clock, "read", until);
+            let answer = hub.gate(&format!("answer:{inbox}"));
+            hub.cut(&format!("ack:{read}"), 0);
+            let write = hub.gate("get:doc.worker.input");
+            let mut running = Service::new("worker", "v1", Arc::new(hub.connect("worker")))
+                .boot(clock.now(), None)
+                .read_only(&["work"])
+                .start(Writer)
+                .await
+                .unwrap();
+            held.reached().await;
+            answer.reached().await;
+            let (gate, reply) = inject_request(&hub, &clock, "req.worker.run", "gate", until);
+            write.reached().await;
+            let (later, _) = inject_request(&hub, &clock, "req.worker.run", "later", until);
+            if stopping {
+                running.stop.take().unwrap().send(()).unwrap();
+            }
+            answer.open();
+            running.wait(|s| s.settled.contains(&read)).await;
+            assert!(hub.events(&gate).is_empty());
+            write.open();
+            let error = running.ended().await.unwrap_err();
+            assert!(matches!(error, HubError::Unreachable { reason, .. }
+                if reason == format!("cut at ack:{read}")));
+            assert_eq!(hub.events(&gate), [Ev::Ack]);
+            assert_eq!(hub.take_reply(&reply).unwrap().body["state"], "done");
+            assert!(hub.events(&later).is_empty());
+            assert!(hub.take_reply(&subject).is_none());
+            assert!(hub.events(&sibling).is_empty());
+            let mut requests = hub.connect("worker").requests("worker").await.unwrap();
+            let again = requests.next().await.unwrap().unwrap();
+            assert_eq!(again.place(), &sibling);
+            assert_eq!(again.delivered, 2);
+            again.ack().await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn a_late_read_only_request_can_override_the_late_refusal() {
         struct Late;
@@ -2716,6 +3350,44 @@ mod tests {
         // A read, so also once the fence is closed.
         fence.close();
         assert_eq!(fence.stream_state("doc.worker.>").await.unwrap().last, 1);
+    }
+
+    /// Each open of a note reader changes its limit, so a newer owner's retirement could be
+    /// undone by an attempt that is over.
+    #[tokio::test]
+    async fn a_closed_fence_opens_and_retires_no_note_reader() {
+        let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
+        let hub: Arc<dyn Hub> = Arc::new(hub.connect("worker"));
+        let fence = Fence {
+            hub: hub.clone(),
+            until: std::sync::Mutex::new(Some(clock.now() + chrono::Duration::seconds(1))),
+        };
+        let seat = Seat::from_key("control.desk").unwrap();
+        let (notes, events) = (seat.note_filters().unwrap(), ["evt.>".to_owned()]);
+        let idle = std::time::Duration::from_secs(60);
+        let calls = async || {
+            [
+                fence.note_inbox("a", &seat).await.map(drop),
+                fence.control_inbox("b", "desk").await.map(drop),
+                fence.expiring_note_inbox("c", &seat, idle).await.map(drop),
+                (fence.expiring_control_inbox("d", "desk", idle).await).map(drop),
+                fence.consume("e", &notes).await.map(drop),
+                (fence.consume_with_start("f", &notes, None).await).map(drop),
+                fence.retire_note_reader("a", idle, false).await.map(drop),
+            ]
+        };
+        assert_eq!(calls().await, [const { Ok(()) }; 7]);
+        let before = hub.note_readers().await.unwrap();
+        assert_eq!(before.len(), 6);
+        fence.close();
+        for refused in calls().await {
+            assert!(matches!(refused, Err(HubError::Invalid(why)) if why.contains("unskip")));
+        }
+        // Reads go on.
+        assert_eq!(fence.note_readers().await.unwrap(), before);
+        fence.consume("events", &events).await.map(drop).unwrap();
+        let started = fence.consume_with_start("events", &events, None).await;
+        started.map(drop).unwrap();
     }
 
     /// A request that is refused as late, the refusal held at the hub while it is asked
@@ -2818,7 +3490,7 @@ mod tests {
             Self { hub, clock, dir }
         }
 
-        async fn start(&self, unit: &Slow) -> Running {
+        async fn start(&self, unit: &(impl Unit + Clone)) -> Running {
             Service::new("worker", "v1", self.hub.clone())
                 .boot(self.clock.now(), None)
                 .host_file(&self.dir.path().join("host.toml"))
@@ -2836,6 +3508,159 @@ mod tests {
 
     fn done(s: &Status) -> Vec<Place> {
         s.handled.iter().map(|h| h.0.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_stop_has_no_limit_until_the_signal_then_takes_the_current_stop_for() {
+        let bench = Bench::new();
+        let slow = Slow::default();
+        let running = bench.start(&slow).await;
+        let first = bench.publish().await;
+        slow.began.notified().await;
+        let (signal, asked) = oneshot::channel();
+        let mut stop = std::pin::pin!(running.stop_in_time_on(async { asked.await.unwrap() }));
+        assert!(futures::poll!(&mut stop).is_pending());
+        bench.clock.advance(chrono::Duration::hours(2));
+        assert!(futures::poll!(&mut stop).is_pending());
+        std::fs::write(
+            bench.dir.path().join("host.toml"),
+            "[kit]\nstop_for = \"2s\"\n",
+        )
+        .unwrap();
+        signal.send(()).unwrap();
+        assert!(futures::poll!(&mut stop).is_pending());
+        bench.clock.advance(chrono::Duration::seconds(1));
+        assert!(futures::poll!(&mut stop).is_pending());
+        bench.clock.advance(chrono::Duration::seconds(1));
+        stop.await.unwrap();
+        assert!(!bench.hub.settled("worker", "worker", &first).await.unwrap());
+    }
+
+    /// Never done with its message. Dropped at it, it gives something back, which takes
+    /// until it is let go.
+    #[derive(Clone, Default)]
+    struct Returning {
+        began: Arc<tokio::sync::Notify>,
+        dropped: Arc<tokio::sync::Notify>,
+        go: Arc<tokio::sync::Notify>,
+    }
+
+    struct Back(Returning);
+
+    impl Drop for Back {
+        fn drop(&mut self) {
+            let go = self.0.go.clone();
+            crate::hub::returns::begin(async move { go.notified().await });
+            self.0.dropped.notify_one();
+        }
+    }
+
+    #[async_trait]
+    impl Unit for Returning {
+        async fn handle(&self, _: &Ctx, _: &Message) -> Handled {
+            let _back = Back(self.clone());
+            self.began.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    /// At the deadline, the last good `stop_for` after a bad edit, the work is cut and its
+    /// return waited for. An `end` that comes during that wait still ends the service.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_in_time_unless_waits_for_a_return_until_its_end_comes() {
+        for lost in [false, true] {
+            let bench = Bench::new();
+            let host = bench.dir.path().join("host.toml");
+            std::fs::write(&host, "[kit]\nstop_for = \"2s\"\n").unwrap();
+            let unit = Returning::default();
+            let running = bench.start(&unit).await;
+            let status = running.status.clone();
+            let first = bench.publish().await;
+            unit.began.notified().await;
+            std::fs::write(&host, "[kit]\nstop_for = \"0s\"\n").unwrap();
+            let (lose, end) = oneshot::channel::<()>();
+            let end = async { end.await.unwrap() };
+            let mut stop = std::pin::pin!(running.stop_in_time_unless(end));
+            assert!(futures::poll!(&mut stop).is_pending());
+            bench.clock.advance(chrono::Duration::seconds(2));
+            assert!(futures::poll!(&mut stop).is_pending());
+            unit.dropped.notified().await;
+            assert!(futures::poll!(&mut stop).is_pending());
+            if lost {
+                // The return is still pending: only `end` ends the stop.
+                lose.send(()).unwrap();
+                assert!(stop.await.is_none());
+            } else {
+                unit.go.notify_one();
+                stop.await.expect("no end came").unwrap();
+            }
+            // The runner is gone.
+            assert!(status.has_changed().is_err());
+            let settled = bench.hub.settled("worker", "worker", &first).await;
+            assert!(!settled.unwrap());
+        }
+    }
+
+    /// With the clock still, only `end` can end the blocked work. Its task is gone then.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_in_time_unless_ends_blocked_work_at_its_end() {
+        let bench = Bench::new();
+        let unit = Returning::default();
+        let running = bench.start(&unit).await;
+        let status = running.status.clone();
+        let first = bench.publish().await;
+        unit.began.notified().await;
+        let (lose, end) = oneshot::channel::<()>();
+        let end = async { end.await.unwrap() };
+        let mut stop = std::pin::pin!(running.stop_in_time_unless(end));
+        assert!(futures::poll!(&mut stop).is_pending());
+        lose.send(()).unwrap();
+        assert!(stop.await.is_none());
+        assert!(unit.dropped.notified().now_or_never().is_some());
+        assert!(status.has_changed().is_err());
+        assert!(!bench.hub.settled("worker", "worker", &first).await.unwrap());
+    }
+
+    /// Up to the last good `stop_for` nothing cuts the work, and once it is done the stop
+    /// ends as `stop_in_time` does. A cut sent before would come first, and the message
+    /// would not be settled.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_in_time_unless_lets_the_work_finish() {
+        let bench = Bench::new();
+        let host = bench.dir.path().join("host.toml");
+        std::fs::write(&host, "[kit]\nstop_for = \"2s\"\n").unwrap();
+        let slow = Slow::default();
+        let running = bench.start(&slow).await;
+        let first = bench.publish().await;
+        slow.began.notified().await;
+        std::fs::write(&host, "[kit]\nstop_for = \"0s\"\n").unwrap();
+        let mut stop = std::pin::pin!(running.stop_in_time_unless(std::future::pending()));
+        assert!(futures::poll!(&mut stop).is_pending());
+        bench.clock.advance(chrono::Duration::seconds(1));
+        assert!(futures::poll!(&mut stop).is_pending());
+        slow.go.notify_one();
+        stop.await.expect("no end came").unwrap();
+        assert!(bench.hub.settled("worker", "worker", &first).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_stop_waits_for_the_readers_without_timing_them() {
+        let bench = Bench::new();
+        let mut running = bench.start(&Slow::default()).await;
+        let (release, drain) = oneshot::channel();
+        let work = running.task;
+        running.task = tokio::spawn(async move {
+            let ended = work.await.unwrap();
+            drain.await.unwrap();
+            ended
+        });
+        running.stop.take().unwrap().send(()).unwrap();
+        running.cut.as_mut().unwrap().closed().await;
+        let mut stop =
+            std::pin::pin!(running.stop_in_time_on(async { panic!("work already ended") }));
+        assert!(futures::poll!(&mut stop).is_pending());
+        release.send(()).unwrap();
+        stop.await.unwrap();
     }
 
     /// A service asked to stop in the middle of a message, by what stands for SIGTERM or by

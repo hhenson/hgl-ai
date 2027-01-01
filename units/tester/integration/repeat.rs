@@ -19,8 +19,10 @@ mod rehearsals;
 mod reopened;
 mod replaced;
 mod replay;
+mod republished;
 mod requests;
 mod reserve;
+mod resources;
 mod scratch;
 mod sdk;
 mod stated;
@@ -36,6 +38,14 @@ async fn pack_with(
     p: &Player,
     own: BTreeMap<String, Vec<u8>>,
 ) -> (Value, tokio::task::JoinHandle<()>) {
+    let (built, files) = pack_files(p, own).await;
+    (built, builder(p, files).await)
+}
+
+async fn pack_files(
+    p: &Player,
+    own: BTreeMap<String, Vec<u8>>,
+) -> (Value, BTreeMap<String, Vec<u8>>) {
     let recipe = b"repo='demo'
 unit='builder'
 [[step]]
@@ -68,8 +78,7 @@ parser='cargo'
         )
         .await
         .unwrap();
-    let files = files.into_iter().chain(own).collect();
-    (built, builder(p, files).await)
+    (built, files.into_iter().chain(own).collect())
 }
 
 async fn start(p: &Player, e: &Examples, dir: &Path) -> (Worker, Running) {
@@ -217,6 +226,57 @@ async fn uncertain_fresh_reserves_the_id_until_the_leader_decides_the_replay() {
     }
 }
 
+/// A tester whose first gate build has passed.
+struct Passed {
+    e: Examples,
+    manifest: UnitToml,
+    p: Player,
+    dir: tempfile::TempDir,
+    h: Arc<dyn Hub>,
+    built: Value,
+    server: tokio::task::JoinHandle<()>,
+    w: Worker,
+    service: Running,
+    /// The run with the verdict.
+    first: Value,
+}
+
+impl Passed {
+    async fn stop(mut self) {
+        self.service.stop().await.unwrap();
+        self.w.shutdown().await;
+        self.server.abort();
+        let errors = self.p.check_published(&self.manifest);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+}
+
+async fn passed_build() -> Passed {
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    p.limit_reads(&manifest);
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let (built, server) = pack(&p).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    deliver_build(&mut p, &mut service, &built).await;
+    w.drained().await;
+    let first = events(&p, "evt.tester.verdict")[0].body["id"].clone();
+    Passed {
+        e,
+        manifest,
+        p,
+        dir,
+        h,
+        built,
+        server,
+        w,
+        service,
+        first,
+    }
+}
+
 /// Hold the run of the gate build `built`, which is yet to be delivered, where it reads
 /// the builder's record. The handler of the event reads that first, and goes on.
 fn hold_run(p: &Player, built: &Value) -> hgl_ai_kit::hub::memory::Gate {
@@ -226,6 +286,33 @@ fn hold_run(p: &Player, built: &Value) -> hgl_ai_kit::hub::memory::Gate {
     );
     p.hub.gate(&read).open();
     p.hub.gate(&read)
+}
+
+/// Hold the first read of the builder's record of `built` once a run is recorded that `is`
+/// holds for. The reads before that go on, however many there are. It counts from the call.
+fn hold_read_after<F: Fn(&Value) -> bool>(
+    p: &Player,
+    built: &Value,
+    is: F,
+) -> impl Future<Output = hgl_ai_kit::hub::memory::Gate> + use<F> {
+    let read = format!(
+        "get:doc.builder.build.{}",
+        built["body"]["id"].as_str().unwrap()
+    );
+    let (hub, h) = (p.hub.clone(), p.connect("tester"));
+    let mut gate = hub.gate(&read);
+    async move {
+        loop {
+            gate.reached().await;
+            let runs = crate::service::records(h.as_ref()).await.unwrap();
+            if runs.iter().any(&is) {
+                return gate;
+            }
+            let next = hub.gate(&read);
+            gate.open();
+            gate = next;
+        }
+    }
 }
 
 async fn deliver_build(p: &mut Player, service: &mut Running, built: &Value) {

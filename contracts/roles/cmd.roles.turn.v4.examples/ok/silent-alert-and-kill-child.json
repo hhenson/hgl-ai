@@ -1,0 +1,113 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261226T051100Z-host-a-controller-1-1",
+    "seat": {
+      "kind": "control",
+      "name": "controller"
+    },
+    "role": "controller",
+    "binding": {
+      "runtime": "claude",
+      "family": "claude",
+      "model": "claude-opus-5-5",
+      "host": "host-a",
+      "account": "claude-a"
+    },
+    "target": {
+      "kind": "inbox"
+    },
+    "silent_turn_minutes": 15,
+    "notes": [
+      {
+        "seq": 115923,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "note-5886-ctl-1",
+            "kind": "note.escalate",
+            "v": 1,
+            "time": "20261226T051055Z",
+            "sender": "coordinator",
+            "to": "controller"
+          },
+          "body": {
+            "text": "Check open queue.\n"
+          }
+        }
+      }
+    ]
+  },
+  "control": {
+    "out": [
+      {
+        "silent": {
+          "id": "silent-20261226T051100Z-host-a-controller-1-1-1",
+          "kind": "evt.roles.silent",
+          "body": {
+            "turn": "20261226T051100Z-host-a-controller-1-1",
+            "host": "host-a",
+            "seat": {
+              "kind": "control",
+              "name": "controller"
+            },
+            "alert": 1,
+            "silent_minutes": 15,
+            "last_event_at": "20261226T051100Z",
+            "processes": [
+              {
+                "name": "claude",
+                "pid": 4200,
+                "ppid": 4150,
+                "killable": false
+              },
+              {
+                "name": "git",
+                "pid": 4215,
+                "ppid": 4200,
+                "start": 987654321,
+                "killable": true
+              }
+            ]
+          }
+        }
+      },
+      {
+        "child_result": {
+          "request": "kill-child-control-1",
+          "turn": "20261226T051100Z-host-a-controller-1-1",
+          "pid": 4215,
+          "start": 987654321,
+          "outcome": "signalled",
+          "signal": "SIGKILL",
+          "name": "git"
+        }
+      }
+    ],
+    "in": [
+      {
+        "turn": "20261226T051100Z-host-a-controller-1-1",
+        "silent_turn_minutes": 10
+      },
+      {
+        "kill_child": {
+          "request": "kill-child-control-1",
+          "turn": "20261226T051100Z-host-a-controller-1-1",
+          "pid": 4215,
+          "start": 987654321,
+          "reason": "git ls-remote waiting on interactive login prompt",
+          "by": "operator"
+        }
+      }
+    ]
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": []
+  }
+}

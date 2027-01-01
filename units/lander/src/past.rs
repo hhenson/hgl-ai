@@ -63,11 +63,16 @@ impl AskedOn {
     }
 }
 
-/// The other units whose files the build or the tests of this one read.
+/// The other units whose change voids a gate of this one. It is no copy of
+/// `units/checks/unit-reads.tsv`, which has each read of another unit, also by the tests behind
+/// the feature `integration`. A gate neither builds nor runs those, so a row there needs one here
+/// only if the gate's own build or tests read it (hgl-ai#5517). Each more holds up landings:
+/// with all of them a waiting `install` would hold up nearly every unit (`stack.rs`).
 fn reads(unit: &str) -> &'static [&'static str] {
     match unit {
+        // Both rows are kept to be on the safe side, from when the tests that read these were in
+        // the gate. Those of `tester` are now in `units/tester/integration/repeat/packs.rs`.
         "install" => &["rules", "release", "deploy", "seat-agy"],
-        // Its engine tests have the recipes of the areas and of the builder compiled in.
         "tester" => &["builder"],
         _ => &[],
     }
@@ -244,7 +249,12 @@ mod tests {
             ("install", "units/release/unit.toml", false),
             ("install", "units/deploy/unit.toml", false),
             ("install", "units/seat-agy/unit.toml", false),
+            // Only tests outside the gate read these.
             ("install", "units/tree/unit.toml", true),
+            ("install", "units/usage/unit.toml", true),
+            ("tester", "units/cap/src/lib.rs", true),
+            ("builder", "units/cap/src/lib.rs", true),
+            ("builder", "units/usage/src/main.rs", true),
             ("tester", "units/builder/tests.toml", false),
             ("tester", "units/builder/plans/hgl-ai/kit/tests.toml", false),
             (

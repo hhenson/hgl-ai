@@ -9,39 +9,10 @@ use std::{
     os::unix::{fs::PermissionsExt, net::UnixListener},
     path::Path,
     process::{Command, Stdio},
-    sync::OnceLock,
 };
 
-/// A build directory of its own, as the builder's test of this cap has: Cargo's settings
-/// for this test would rebuild shared dependencies (hgl-ai#3474), and `units/cli` also
-/// builds a program named `hgl-ai` (hgl-ai#3445).
-fn real_cap() -> String {
-    static CAP: OnceLock<String> = OnceLock::new();
-    CAP.get_or_init(|| {
-        let test = std::env::current_exe().unwrap();
-        let own = test.parent().unwrap().join("real-cap");
-        let out = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-            .args(["build", "--locked", "--bin", "hgl-ai"])
-            .args(["--message-format=json", "--manifest-path"])
-            .arg("../cap/Cargo.toml")
-            .env("CARGO_TARGET_DIR", &own)
-            .env("CARGO_BUILD_BUILD_DIR", &own)
-            .output()
-            .unwrap();
-        let why = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{why}");
-        // With a target triple set, the program is not in `debug/`. Cargo says where.
-        let cap = String::from_utf8(out.stdout)
-            .unwrap()
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find_map(|v| Some(v["executable"].as_str()?.to_owned()))
-            .unwrap();
-        assert!(Path::new(&cap).starts_with(&own), "{cap}");
-        cap
-    })
-    .clone()
-}
+mod real_cap;
+use real_cap::real_cap;
 
 #[test]
 fn real_cap_knows_the_profile_of_a_step_and_lets_it_only_read_an_sdk() {

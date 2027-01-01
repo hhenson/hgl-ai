@@ -6,7 +6,7 @@ use crate::{
     endpoint::{ENDPOINT_ENV, Endpoint, TOKEN_ENV},
     issue::{LAYERS_ENV, REPO_ENV, TURN_ENV},
     job::Job,
-    limits::{Limits, TURN_GIB},
+    limits::{HELP_ANSWER, Limits, TURN_GIB},
     note_send::TurnHandler,
     redact::{redact, single_line},
     soft_limit,
@@ -19,7 +19,7 @@ use std::{
     io::Write,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Output, Stdio},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
@@ -27,7 +27,11 @@ use tokio::{
     sync::mpsc,
 };
 
+mod author;
+
 const HOST_OOM: &str = "host out of memory";
+/// Where the provider refused a turn without a message.
+const REFUSED: &str = "the provider refused the turn";
 /// 128 + SIGKILL, as cap and the adaptor report a killed command.
 const KILLED: i32 = 137;
 
@@ -78,7 +82,7 @@ pub struct InUse {
     pub holder: Option<Value>,
 }
 
-/// One command of another unit. It has no limit, and `stop` ends it.
+/// One command of another unit. Preparation also has its own deadline.
 pub async fn request(
     env: &Env,
     program: &str,
@@ -103,12 +107,81 @@ pub async fn trees(env: &Env, stop: &Stop) -> Result<Value> {
     answered(cmd, "hgl-ai", &words, stop).await
 }
 
-async fn answered(mut cmd: Command, program: &str, words: &[&str], stop: &Stop) -> Result<Value> {
-    let out = crate::child::output(&mut cmd, stop, None)
+pub async fn task_trees(env: &Env, repo: &str, stop: &Stop) -> Result<Value> {
+    let words = ["tree", "list"];
+    let mut cmd = command(env, "hgl-ai")?;
+    cmd.args(words)
+        .args(["--kind", "task", "--no-size", "--json"])
+        .arg(format!("--repo={repo}"));
+    answered(cmd, "hgl-ai", &words, stop).await
+}
+
+/// `hgl-ai help --json`: the groups that are installed, as [`crate::groups::listed`] has it.
+pub async fn help(env: &Env, stop: &Stop) -> Result<Value> {
+    let out = local(env, &["help", "--json"], stop).await?;
+    crate::groups::listed(out.status.success(), &out.stdout)
+}
+
+/// Start the unit of `group` through `hgl-ai`, for [`crate::groups::started`].
+pub async fn group(env: &Env, group: &str, stop: &Stop) -> Result<Output> {
+    local(env, &[group, "--help", "--json"], stop).await
+}
+
+/// A command of `hgl-ai` that reads the install alone, within `help_answer`.
+async fn local(env: &Env, words: &[&str], stop: &Stop) -> Result<Output> {
+    let mut cmd = command(env, "hgl-ai")?;
+    cmd.args(words);
+    crate::child::output(&mut cmd, stop, Some(&HELP_ANSWER))
         .await
-        .with_context(|| format!("running {program}"))?
-        .map_err(|why| anyhow::anyhow!("{program} {} {why}", words.join(" ")))?;
-    let value: Value = serde_json::from_slice(&out.stdout).context("bad command response")?;
+        .context("running hgl-ai")?
+        .map_err(|why| anyhow::anyhow!("hgl-ai {} {why}", words.join(" ")))
+}
+
+/// A started command gave no reliable reply. A make may already have
+/// recorded its user, so both turn and follow must attempt release.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct Interrupted(String);
+
+fn preparation_limit(words: &[&str]) -> Option<&'static crate::limits::Wait> {
+    matches!(words, ["tree", "make"] | ["where"]).then_some(&crate::limits::PREPARE_ANSWER)
+}
+
+async fn response(
+    mut cmd: Command,
+    program: &str,
+    words: &[&str],
+    stop: &Stop,
+) -> Result<(Output, Value)> {
+    let operation = format!("{program} {}", words.join(" "));
+    let limit = preparation_limit(words);
+    let out = crate::child::first(&mut cmd, stop, limit, crate::child::Prefix::All)
+        .await
+        .map_err(|e| anyhow::anyhow!("running {operation}: {e}"))?
+        .map_err(|why| Interrupted(format!("{operation} {why}")))?;
+    let value = decode_response(&out, &operation, words == ["tree", "make"], stop)?;
+    Ok((out, value))
+}
+
+fn decode_response(out: &Output, operation: &str, making: bool, stop: &Stop) -> Result<Value> {
+    let lost = |why: &str| {
+        let bytes = Limits::read(&stop.env).count(&crate::limits::DIAGNOSTIC_BYTES);
+        let stderr = single_line(&String::from_utf8_lossy(&out.stderr), bytes as usize);
+        Interrupted(format!(
+            "{operation} ({}), bad command response: {why}: {stderr}",
+            out.status
+        ))
+    };
+    let value: Value = serde_json::from_slice(&out.stdout).map_err(|e| lost(&e.to_string()))?;
+    if making && !out.status.success() && !value["error"].is_string() && !value["code"].is_string()
+    {
+        return Err(lost("missing refusal").into());
+    }
+    Ok(value)
+}
+
+async fn answered(cmd: Command, program: &str, words: &[&str], stop: &Stop) -> Result<Value> {
+    let (out, value) = response(cmd, program, words, stop).await?;
     if !out.status.success() {
         if value["code"] == "in-use" {
             let holder = value.get("holder").filter(|h| h.is_object()).cloned();
@@ -126,14 +199,10 @@ async fn answered(mut cmd: Command, program: &str, words: &[&str], stop: &Stop) 
 }
 
 /// `hgl-ai tree remove PLACE --json`: its exit code, and its result.
-pub async fn remove(env: &Env, key: &str) -> Result<(Option<i32>, Value)> {
-    let out = command(env, "hgl-ai")?
-        .args(["tree", "remove", key, "--json"])
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .context("running hgl-ai")?;
-    let value = serde_json::from_slice(&out.stdout).context("bad tree remove response")?;
+pub async fn remove(env: &Env, key: &str, stop: &Stop) -> Result<(Option<i32>, Value)> {
+    let mut cmd = command(env, "hgl-ai")?;
+    cmd.args(["tree", "remove", key, "--json"]);
+    let (out, value) = response(cmd, "hgl-ai", &["tree", "remove"], stop).await?;
     Ok((out.status.code(), value))
 }
 
@@ -154,6 +223,7 @@ pub fn task_dir(value: &Value) -> Result<PathBuf> {
 fn cap(
     env: &Env,
     j: &Job,
+    dir: &Path,
     (cwd, reads): (&Path, Option<&Path>),
     session: &Path,
     binding: &Path,
@@ -162,7 +232,8 @@ fn cap(
     let b = &j.binding;
     // Cap names no control role. Its seat profile is the reviewer's sandbox.
     let profile = if j.control() { "seat" } else { &j.role };
-    let gib = Limits::read(env).count(&TURN_GIB);
+    let limits = Limits::read(env);
+    let gib = limits.count(&TURN_GIB);
     let mut cmd = command(env, "hgl-ai")?;
     cmd.args([
         "cap",
@@ -181,6 +252,10 @@ fn cap(
         cmd.arg("--writable").arg(cwd);
     }
     cmd.arg("--writable").arg(session);
+    // The seat adaptor identifies the binding by the second writable grant.
+    if j.role == "implementor" && j.author_cargo(&limits) {
+        author::grant(&mut cmd, env, j, &limits, dir, cwd)?;
+    }
     if let Some(dir) = reads {
         cmd.arg("--readable").arg(dir);
     }
@@ -219,6 +294,7 @@ pub struct Run {
     cap_spawned: bool,
     adaptor_output: bool,
     pub launched: bool,
+    pub prompt_delivered: bool,
     pub result: Value,
     pub capture: Option<crate::record::Capture>,
     pub usage: Value,
@@ -466,7 +542,13 @@ impl Run {
         if self.quota {
             return Ok(());
         }
-        ensure!(self.result["refused"] != true, "model refused the turn");
+        if self.result["refused"] == true {
+            let said = self.result["error"].as_str().map(str::trim);
+            let said = said.filter(|s| !s.is_empty()).unwrap_or(REFUSED);
+            // As the provider said it: neither a crash nor a spent allowance (hgl-ai#4657).
+            self.ending = Some(json!({"kind":"refused","why":single_line(said, 512)}));
+            bail!("{}", redact(said));
+        }
         // The adaptor outlived the vendor CLI and reported its status.
         if self.host_kill && self.result["ended"]["status"] == KILLED {
             return Err(self.out_of_host_memory());
@@ -602,6 +684,7 @@ pub async fn launch(
     let mut cmd = cap(
         env,
         j,
+        dir,
         (cwd.as_path(), output.as_deref()),
         &session,
         binding.path(),
@@ -642,6 +725,7 @@ pub async fn launch(
     control.heard().await;
     unless_ended(control, run)?;
     idle.give(&mut cmd)?;
+    control.watch = soft_limit::Sample::now();
     let child = cmd.spawn();
     // From here only the run holds its lock.
     drop(cmd);
@@ -722,6 +806,7 @@ pub async fn launch(
     if let (true, Some(before)) = (unread, marked.get()) {
         handler.trees.mark_merge(dir, before)?;
     }
+    run.prompt_delivered = written.is_ok() && run.launched && !unread;
     let code = ended?;
     // A model can give a result and then exit unsuccessfully.
     if run.result["result_ok"] == true {
@@ -746,6 +831,43 @@ pub async fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_lost_make_reply_requires_release_after_failure() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let host = crate::limits::HostFile::new();
+        let stop = Stop::new(&host.env);
+        let mut out = Output {
+            status: std::process::ExitStatus::from_raw(17 << 8),
+            stdout: vec![],
+            stderr: b"broken reply".to_vec(),
+        };
+        for reply in ["", "{", "{}"] {
+            out.stdout = reply.as_bytes().to_vec();
+            let error = decode_response(&out, "tree make", true, &stop).unwrap_err();
+            assert!(error.is::<Interrupted>());
+            assert!(error.to_string().contains("broken reply"));
+        }
+        out.stdout = br#"{"code":"in-use","error":"held"}"#.to_vec();
+        let refusal = decode_response(&out, "tree make", true, &stop).unwrap();
+        assert_eq!(refusal["code"], "in-use");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_preparation_commands_use_the_configured_deadline() {
+        let host = crate::limits::HostFile::new();
+        host.roles("prepare_answer = \"7s\"");
+        let stop = Stop::new(&host.env);
+        for words in [&["tree", "make"][..], &["where"]] {
+            let limit = preparation_limit(words).expect("preparation deadline");
+            let deadline = crate::child::over(&stop, Some(limit));
+            tokio::pin!(deadline);
+            assert!(futures::poll!(&mut deadline).is_pending());
+            tokio::time::advance(std::time::Duration::from_secs(7)).await;
+            assert!(deadline.await.contains("prepare_answer is 7s"));
+        }
+    }
+
     #[tokio::test]
     async fn an_oversized_line_fails_but_the_pipe_is_drained() {
         let s = format!(
@@ -896,6 +1018,62 @@ mod tests {
             assert_eq!(run.error.as_deref(), Some("host out of memory"));
             assert!(run.can_write());
         }
+    }
+
+    /// A run whose adaptor ended with `fields` in its result, and exit 1.
+    fn refused(fields: Value) -> Run {
+        let mut run = Run {
+            cap_spawned: true,
+            ..Run::default()
+        };
+        let mut line = json!({"line":"result","session_id":"s","result_ok":false,
+            "output_tokens":9,"ended":{"kind":"exited","status":1}});
+        for (key, value) in fields.as_object().unwrap() {
+            line[key] = value.clone();
+        }
+        run.observe(line).unwrap();
+        run.complete_cap(Some(1), scope(1, 0), None).unwrap();
+        let done = run.validate_adaptor(1).and_then(|()| run.model_outcome(1));
+        if let Err(e) = done {
+            run.failed(e);
+        }
+        run
+    }
+
+    #[test]
+    fn a_refusal_of_the_provider_keeps_its_message_and_is_no_crash() {
+        let flagged = "This content was flagged.";
+        let run = refused(json!({"refused":true,"error":flagged}));
+        assert_eq!(
+            run.ending.as_ref().unwrap(),
+            &json!({"kind":"refused","why":flagged})
+        );
+        assert_eq!(run.error.as_deref(), Some(flagged));
+        assert!(run.can_write());
+
+        let secret = "synthetic".repeat(4);
+        let said = format!("Refused:\nBearer {secret} {}", "é".repeat(400));
+        let run = refused(json!({"refused":true,"error":said}));
+        let why = run.ending.unwrap()["why"].as_str().unwrap().to_owned();
+        assert!(why.starts_with(r"Refused:\n") && why.len() <= 512, "{why}");
+        assert!(!why.contains(&secret), "{why}");
+        assert!(!run.error.unwrap().contains(&secret));
+
+        for silent in [json!({"refused":true}), json!({"refused":true,"error":" "})] {
+            let why = json!({"kind":"refused","why":REFUSED});
+            assert_eq!(refused(silent).ending.unwrap(), why);
+        }
+    }
+
+    #[test]
+    fn an_ordinary_failure_and_a_spent_allowance_are_no_refusal() {
+        let run = refused(json!({"error":"connection lost"}));
+        assert_eq!(
+            run.ending.unwrap(),
+            json!({"kind":"crashed","exit":1,"why":"connection lost"})
+        );
+        let run = refused(json!({"quota":true,"refused":true,"error":"no allowance"}));
+        assert!(run.quota && run.ending.is_none() && run.error.is_none());
     }
 
     #[test]

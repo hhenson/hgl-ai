@@ -63,9 +63,33 @@ use serde_json::{Value, json};
 pub fn check(m: &Message) -> Result<()> {
     let b = &m.body;
     let env = &m.env;
+    if let Some(options) = b.get("compile_only") {
+        ensure!(
+            env.v == 3
+                && options.is_object()
+                && b["purpose"] == "gate"
+                && b.get("test").is_none()
+                && b.get("steps").is_none(),
+            "compile_only requires a v3 gate without a test handoff or step selection"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for name in options["quick_steps"].as_array().into_iter().flatten() {
+            ensure!(seen.insert(name.as_str()), "duplicate quick step");
+        }
+    }
     let about = env.about.as_ref();
     let same_repo = about.is_some_and(|a| a.repo.as_deref() == b["repo"].as_str());
     let same_head = about.is_some_and(|a| a.head.as_deref() == b["head"].as_str());
+    if b.get("ready_alternatives").is_some() {
+        ensure!(
+            b["purpose"] == "ready"
+                && b["unit"] != "repository"
+                && b["host"].is_null()
+                && b["platform"].is_string()
+                && b["arch"].is_string(),
+            "Ready alternatives require an unpinned unit with a default platform and architecture"
+        );
+    }
     ensure!(
         b["notify_parts"].is_null(),
         "only the bridge names a worker or topic"
@@ -76,7 +100,25 @@ pub fn check(m: &Message) -> Result<()> {
             "only role builds notify a seat"
         );
     }
+    if b["purpose"] == "iterate"
+        && !debugger(&env.sender, env.role.as_deref())
+        && !(names_nothing(b) && implementor(&env.sender, env.role.as_deref()))
+    {
+        named_steps(b)?;
+    }
     match b["purpose"].as_str() {
+        Some("iterate") if env.sender == "operator" => {
+            ensure!(
+                env.from_seat().is_none()
+                    && b["notify"].is_null()
+                    && b["tree"].is_null()
+                    && b["test"].is_null()
+                    && b["worktree_trigger"] == "manual"
+                    && about
+                        .is_none_or(|a| same_repo && same_head && a.issue == b["issue"].as_u64()),
+                "operator iterate requires manual --steps on one pushed change without a seat or test handoff"
+            );
+        }
         Some("gate") => ensure!(
             env.sender == "lander"
                 && same_repo
@@ -151,6 +193,37 @@ pub fn check(m: &Message) -> Result<()> {
     Ok(())
 }
 
+/// Only the bridge stamp identifies the debugger's existing roles run-build.
+pub(crate) fn debugger(sender: &str, role: Option<&str>) -> bool {
+    sender.starts_with("bridge.") && role == Some("debugger")
+}
+
+/// The author of a change, by the bridge's stamp. Its builds keep to the TEST slots.
+fn implementor(sender: &str, role: Option<&str>) -> bool {
+    sender.starts_with("bridge.") && role == Some("implementor")
+}
+
+/// The default build steps of the unit run, checks among them, without a tester handoff.
+fn names_nothing(b: &Value) -> bool {
+    b["steps"].is_null() && b["test"].is_null()
+}
+
+pub(crate) fn named_steps(b: &Value) -> Result<()> {
+    let named = |v: &Value| {
+        v.as_array().is_some_and(|steps| {
+            !steps.is_empty()
+                && steps
+                    .iter()
+                    .all(|s| s.as_str().is_some_and(|s| !s.is_empty()))
+        })
+    };
+    ensure!(
+        named(&b["steps"]) || named(&b["test"]["steps"]),
+        "Name at least one test, e.g. --steps parser,unit"
+    );
+    Ok(())
+}
+
 /// The tester runs a list of tests only if it names each of them once. It
 /// refuses the event of any other build, and the asker would wait for good.
 pub fn check_tests(body: &Value) -> Result<()> {
@@ -192,6 +265,9 @@ pub fn trigger(body: &Value) -> crate::build::Trigger {
 }
 
 pub fn handoff(body: &Value) -> Option<Value> {
+    if body["compile_only"].is_object() {
+        return None;
+    }
     match body["purpose"].as_str()? {
         "iterate" | "custom" => body.get("test").cloned(),
         _ => Some(json!({"release":true})),
@@ -211,6 +287,7 @@ pub(crate) fn same_ask(a: &Value, b: &Value) -> bool {
             .iter()
             .all(|k| a["env"][k] == b["env"][k])
         && [
+            "compile_only",
             "measurement",
             "id",
             "repo",
@@ -230,6 +307,7 @@ pub(crate) fn same_ask(a: &Value, b: &Value) -> bool {
             "unit",
             "platform",
             "arch",
+            "ready_alternatives",
             "host",
             "for",
             "test",

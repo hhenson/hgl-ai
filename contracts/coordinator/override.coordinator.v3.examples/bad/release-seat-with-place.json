@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "ov-20261231-103",
+    "kind": "req.coordinator.override",
+    "v": 3,
+    "time": "20270101T093000Z",
+    "sender": "operator",
+    "until": "20270101T093500Z",
+    "reply": "_INBOX.operator.ov-20261231-103"
+  },
+  "body": {
+    "way": "release-seat",
+    "item": {
+      "id": "architect",
+      "at": 17
+    },
+    "reason": "the comparison is done",
+    "value": {
+      "account": "codex-b",
+      "model": "model-b"
+    }
+  }
+}

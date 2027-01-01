@@ -1,0 +1,9 @@
+{
+  "id": "gate-not_compiled",
+  "state": "refused",
+  "reason": "No current successful kept compile proof for this build.",
+  "value": {
+    "build": "20261218-164114-a70105",
+    "kind": "not_compiled"
+  }
+}

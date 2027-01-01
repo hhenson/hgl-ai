@@ -1,0 +1,6 @@
+{
+  "why": "the event has another tip than the train",
+  "in": "evt.lander.landed.v1",
+  "at": "/body/merge/resulting_main",
+  "value": "9999999999999999999999999999999999999999"
+}

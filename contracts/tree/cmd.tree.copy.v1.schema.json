@@ -459,6 +459,11 @@
                 "minLength": 1
               },
               "description": "Added (hgl-ai#4484): what the removals of this place in earlier lives saved and is still there, each as cmd.tree.remove's `salvage` named it, for this host's use only. The tree does not hold that work. Absent: there is none, or tree does not state it."
+            },
+            "opening": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "Added (hgl-ai#6656): the id of the present opening of the task's place, as cmd.tree.make `opening`, with what is said there about another EVT. The place has one, whichever of its trees is asked for."
             }
           },
           "required": [

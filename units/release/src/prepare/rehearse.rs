@@ -38,9 +38,9 @@ pub fn steps(r: &Entry) -> &'static [&'static str] {
     }
 }
 
-/// A workflow is over its limit: the operator can give it another one.
+/// A workflow is over its limit, or GitHub has what a person can put right: `again` goes on.
 #[derive(Debug)]
-pub(super) struct Late(String);
+pub(super) struct Late(pub(super) String);
 
 impl std::fmt::Display for Late {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -181,7 +181,16 @@ impl Preparer {
                 Some(run) if matches!(run.over, Some(Err(_))) => run.id,
                 _ => 0,
             });
-            let Some(run) = newest.filter(|run| run.id > after) else {
+            let newest = newest.filter(|run| run.id > after);
+            let known = flow.run.unwrap_or_default();
+            let Some(run) = newest.filter(|run| run.id >= known) else {
+                // A stale page changes neither the failure nor its pending filing.
+                if flow.state == Stage::Failed {
+                    let key = key_of(&workflow);
+                    let cause = w.waits.causes.iter().find(|c| c.key == key);
+                    let cause = cause.context("a failed workflow has no cause")?;
+                    missing.push(failed(&workflow, &branch, cause.what.clone()));
+                }
                 continue;
             };
             (flow.run, flow.url) = (Some(run.id), Some(line(&run.url)));
@@ -189,7 +198,8 @@ impl Preparer {
                 None => Stage::Open,
                 Some(Ok(())) => Stage::Passed,
                 Some(Err(why)) => {
-                    missing.push(failed(&workflow, &branch, &why));
+                    let what = format!("the rehearsal on GitHub failed: {}", line(&why));
+                    missing.push(failed(&workflow, &branch, what));
                     Stage::Failed
                 }
             };
@@ -288,7 +298,8 @@ impl Preparer {
             earlier(&mut next, now + figures.watch_every);
             earlier(&mut next, limit);
         }
-        self.show(held, passed, url, any.then(|| utc_stamp(limit)))
+        let until = any.then(|| utc_stamp(limit));
+        self.show(held, REHEARSAL, passed, url, until, false)
             .await?;
         Ok(match passed {
             true => Looked::On,
@@ -355,19 +366,22 @@ impl Preparer {
         Ok(closer.map(|at| main[at].commit.clone()))
     }
 
-    /// Write how the rehearsal stands into the run, if that has changed.
-    async fn show(
+    /// Write how a step's workflows stand into the run, if that has changed. `found`: they had
+    /// passed before the run came to them.
+    pub(super) async fn show(
         &self,
         held: &mut Held,
+        name: &str,
         passed: bool,
         url: Option<String>,
         until: Option<String>,
+        found: bool,
     ) -> Result<()> {
         let (state, word) = match passed {
             true => (StepState::Done, "done"),
             false => (StepState::Open, "open"),
         };
-        let old = held.run.step(REHEARSAL);
+        let old = held.run.step(name);
         if old.is_some_and(|s| {
             s.state == state && s.tries.is_none() && s.url == url && s.until == until
         }) {
@@ -379,16 +393,19 @@ impl Preparer {
                 step[key] = json!(value);
             }
         }
-        set_step(&mut held.value, REHEARSAL, step);
+        if found {
+            step["found"] = json!(true);
+        }
+        set_step(&mut held.value, name, step);
         self.save(held).await
     }
 }
 
-fn failed(workflow: &str, branch: &str, why: &str) -> Missing {
+fn failed(workflow: &str, branch: &str, what: String) -> Missing {
     Missing {
         key: key_of(workflow),
         step: REHEARSAL,
-        what: format!("the rehearsal on GitHub failed: {}", line(why)),
+        what,
         issue: None,
         title: "the rehearsal on GitHub failed".into(),
         body: format!(

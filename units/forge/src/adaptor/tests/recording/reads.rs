@@ -288,6 +288,24 @@ async fn what_the_contract_or_the_settings_do_not_have_is_refused_unread() {
     assert!(script.calls().is_empty());
 }
 
+// The schema takes these: it does not forbid the field of the other read (hgl-ai#5201).
+#[tokio::test(start_paused = true)]
+async fn a_read_with_the_field_of_the_other_is_refused_unread() {
+    let script = Arc::new(new());
+    for (mut body, field, text) in [
+        (of_commit(), "label", "release-blocker"),
+        (of_label("release-blocker"), "commit", COMMIT),
+    ] {
+        body[field] = json!(text);
+        assert!(crate::schema::accepts("req.forge.read.v1", &body), "{body}");
+        let reply = asked(&script, body).await;
+        assert_eq!(reply.state, State::Refused);
+        let why = reply.reason.unwrap();
+        assert!(why.contains(field), "{why}");
+    }
+    assert!(script.calls().is_empty());
+}
+
 /// A forge that takes a request and never answers.
 struct Silent(Arc<Notify>);
 

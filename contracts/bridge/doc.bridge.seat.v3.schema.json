@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.bridge.seat.<seat>: what a seat has in hand (bridge card), under the seat's parts (`<seat>` as seat-parts.v1 keys it: `worker.impl.hgl-ai.2734`, `control.designer`, `topic.designer.hgl-ai.2445`). Level: the task's (page 2, the two levels of state); a binding's session is named here, and is the model's, in the vendor's CLI. One document for each seat; a worker's is the worker's on whichever host it is bound, and is there only by the coordinator's word (req.bridge.bind). A control seat's names its topics; each topic has a document of its own, shaped as a worker's. Every write is the kit's put-if-revision at the revision read; the bridge writes here first and the note's end (doc.bridge.note) second. From v2 SeatTurn and EndedRecord (crates/proto/src/records.rs) and TaskFile's seat, repo and issue; the rest is added (card). Replaces doc.bridge.task.<seat>.<repo>.<n>: its releases, barred asks, copies and dropped messages are gone with standing seats and the reviewer's copy. Left out of TaskFile: as before, tree's (cmd.tree.make returns it whole). v3 (hgl-ai#4960): a kept end and its round-end-done body are evt.bridge.turn.v3's, whose closed `ending.kind` gains `refused`, so the document takes the next major number. Nothing else differs from doc.bridge.seat.v2, which stays while a unit.toml names it.",
+  "description": "doc.bridge.seat.<seat>: what a seat has in hand (bridge card), under the seat's parts (`<seat>` as seat-parts.v1 keys it: `worker.impl.hgl-ai.2734`, `control.designer`, `topic.designer.hgl-ai.2445`). Level: the task's (page 2, the two levels of state); a binding's session is named here, and is the model's, in the vendor's CLI. One document for each seat; a worker's is the worker's on whichever host it is bound, and is there only by the coordinator's word (req.bridge.bind). A control seat's names its topics; each topic has a document of its own, shaped as a worker's. Every write is the kit's put-if-revision at the revision read; the bridge writes here first and the note's end (doc.bridge.note) second. From v2 SeatTurn and EndedRecord (crates/proto/src/records.rs) and TaskFile's seat, repo and issue; the rest is added (card). Replaces doc.bridge.task.<seat>.<repo>.<n>: its releases, barred asks, copies and dropped messages are gone with standing seats and the reviewer's copy. Left out of TaskFile: as before, tree's (cmd.tree.make returns it whole). v3 (hgl-ai#4960): a kept end and its round-end-done body are evt.bridge.turn.v3's, whose closed `ending.kind` gains `refused`, so the document takes the next major number. Fields added in v3: `turn.flow` (hgl-ai#6694) and `result` in each `turn.matched` entry (hgl-ai#6957), with `tree`, `base_sha` and `wall_ms` (hgl-ai#7223). doc.bridge.seat.v2 stays while a unit.toml names it.",
   "type": "object",
   "properties": {
     "seat": {
@@ -97,7 +97,123 @@
         "matched": {
           "type": "object",
           "additionalProperties": {
-            "$ref": "#/properties/asks/items"
+            "$ref": "#/properties/asks/items",
+            "properties": {
+              "result": {
+                "type": "object",
+                "description": "Optional display snapshot on an admitted build or test match. The bridge copies only the named fields present in the verified build record and, for note.test, the verified test run record. Writers omit logs, paths and private request data, including in step reasons. `tree`, `base_sha`, `wall_ms` and a step's `wall_ms` (added, hgl-ai#7223) are each absent where the record has none, as on every older snapshot, and a reader then says that it is not stated. Where the snapshot does not fit in the document or in the turn's request, the writer omits `result` whole and keeps the match: a missing snapshot is no failure and withdraws no proof. The snapshot leaves the scope and authority of the match unchanged. Writers and readers refuse a result on any match kind other than build or direct test.",
+                "properties": {
+                  "build": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "$ref": "../builder/summary.v1.schema.json#/properties/id"
+                      },
+                      "head": {
+                        "$ref": "../builder/summary.v1.schema.json#/properties/head"
+                      },
+                      "tree": {
+                        "$ref": "../builder/summary.v1.schema.json#/properties/tree"
+                      },
+                      "base_sha": {
+                        "$ref": "../builder/summary.v1.schema.json#/properties/base_sha"
+                      },
+                      "platform": {
+                        "$ref": "../builder/summary.v1.schema.json#/properties/platform"
+                      },
+                      "arch": {
+                        "$ref": "../builder/summary.v1.schema.json#/properties/arch"
+                      },
+                      "host": {
+                        "$ref": "../builder/summary.v1.schema.json#/properties/host"
+                      },
+                      "status": {
+                        "$ref": "../builder/summary.v1.schema.json#/properties/status"
+                      },
+                      "wall_ms": {
+                        "$ref": "../builder/summary.v1.schema.json#/properties/wall_ms"
+                      },
+                      "steps": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/name"
+                            },
+                            "status": {
+                              "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/status"
+                            },
+                            "wall_ms": {
+                              "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/wall_ms"
+                            },
+                            "reason": {
+                              "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/reason"
+                            },
+                            "selection": {
+                              "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/selection"
+                            },
+                            "trigger_skip": {
+                              "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/trigger_skip"
+                            },
+                            "left_for": {
+                              "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/left_for"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "status"
+                          ],
+                          "oneOf": [
+                            {},
+                            {"required": ["log"]},
+                            {"required": ["log_dir"]},
+                            {"required": ["path"]},
+                            {"required": ["log_path"]},
+                            {"required": ["artifacts"]},
+                            {"required": ["first_attempt"]}
+                          ]
+                        }
+                      }
+                    },
+                    "$ref": "#/properties/turn/properties/matched/additionalProperties/properties/result/oneOf/0",
+                    "oneOf": [{}, {"required": ["test"]}]
+                  },
+                  "test": {
+                    "$ref": "#/properties/turn/properties/matched/additionalProperties/properties/result/properties/build"
+                  }
+                },
+                "required": [
+                  "build"
+                ],
+                "oneOf": [
+                  {
+                    "oneOf": [
+                      {},
+                      {"required": ["log"]},
+                      {"required": ["log_dir"]},
+                      {"required": ["failure_logs"]},
+                      {"required": ["path"]},
+                      {"required": ["log_path"]},
+                      {"required": ["reason"]},
+                      {"required": ["asked"]},
+                      {"required": ["request"]},
+                      {"required": ["requester"]},
+                      {"required": ["test_plan"]},
+                      {"required": ["handoff"]},
+                      {"required": ["completion"]},
+                      {"required": ["files"]},
+                      {"required": ["packed"]},
+                      {"required": ["errors"]},
+                      {"required": ["tests"]},
+                      {"required": ["resources"]},
+                      {"required": ["notify"]},
+                      {"required": ["notify_parts"]}
+                    ]
+                  }
+                ]
+              }
+            }
           },
           "description": "Public snapshots keyed by note envelope id. Before reserving the turn read each doc.bridge.note revision, including absence. Reserve turn.notes under the seat revision and durably bind each expected note revision, checked match, source row and recipient privately to this reservation. Fence competing changes to the wait and preserve it and all submission state. Claim doc.bridge.note.end for this turn only at the revision read before reservation. Never refresh a reservation's expected revision or retry a withdrawn turn. On uncertainty, restart or takeover, fence the pending claim at its expected note revision. Create a missing document or rewrite an unended one unchanged. On conflict reread the end. A newer revision with no end also rules out the old claim. A winning fence blocks the delayed claim. Only a proven loss releases that note's reservation with its full wait intact. For a proven claim on the same seat, commit the snapshot here and retire only its wait in one guarded seat write. If a topic admits a parent control's wait, persist the topic snapshot first, then retire the fenced source row under the parent revision. Keep the topic record until both writes finish. Resume either write idempotently before delivery or deciding an end, even after note expiry. Never remove a topic wait in its place. Each key occurs once in turn.notes. Replay uses that snapshot without rematching or consuming twice. Older turns can lack this map."
         },
@@ -115,6 +231,10 @@
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{1,160}$",
           "description": "Added (card): the envelope id of the `ready` override request that started the turn, where it has no note."
+        },
+        "flow": {
+          "$ref": "../roles/evt.roles.ready.v1.schema.json#/properties/rule",
+          "description": "Added (hgl-ai#6694): `flow` of the turn's request. The bridge takes only a Ready whose `rule` is the same."
         }
       },
       "required": [
@@ -148,7 +268,7 @@
           "ref": {
             "type": "string",
             "pattern": "^[A-Za-z0-9_-]{1,160}$",
-            "description": "Active work id, initially body.id for builds and direct tests. Helpers keep the build or run from evt.roles.asked. For again or fresh compare the two attempts in doc.builder.build or doc.tester.run. Require identical immutable asked.request including envelope id, sender, role, address, task and body with the original body.id. The predecessor must have ended without a result (such as status stopped and not_run_cause ended) or its work must have been replaced. Follow replaced.by where present. Before consuming any reply check the work named by reused.from for replacement, even for an unchanged ref. For every tester reply verify the run, the selected build and each reused.from source. For a direct test match the run ref to body.id and verify body.build against the run's asked.request.body.build. For an automatic test match the build ref to body.build and verify the frozen asked.event against the active build, original ask, target and test plan. On both paths require the saved doc.tester.run top-level `for`, note.test body.for, selected doc.builder.build `for` and that build's original asked.request.body.for to agree, including absence. For automatic custom builds also compare the frozen asked.event.for. Direct runs need no event or test request `for`. Before admission verify the artifact build named by the saved run and its reused.from source are still in force. See note.test.v1 `for` for the linked custom-final-review-x cases. Require a unique terminal answer whose work remains in force. Keep the original work id and verified succession privately. Under the seat revision advance ref only from its current value to the verified build or direct run. Keep id unchanged. Recheck at admission. Replay preserves the binding. Reject ambiguous or stale results. Neither retry_of nor a reply alone can advance or retire a wait."
+            "description": "Active work id, initially body.id for builds and direct tests. Helpers keep the build or run from evt.roles.asked. For again or fresh compare the two attempts in doc.builder.build or doc.tester.run. Require identical immutable asked.request including envelope id, sender, role, address, task and body with the original body.id. The predecessor must have ended without a result (such as status stopped and not_run_cause ended) or its work must have been replaced. Follow replaced.by where present. For a placed Ready replaced after tester absence, require the predecessor's replaced.ready_run to name its fenced release run (doc.tester.run.v2 ready_rebuild), the successor's replaces to point back and its own ready_placement to be present. Verify every hop against the original immutable ask. A missing successor keeps the wait pending. Reject a cycle, fork or late build or test of a replaced attempt. Advance once under the seat revision and retire only for the live end of the chain. Before consuming any reply check the work named by reused.from for replacement, even for an unchanged ref. For every tester reply verify the run, the selected build and each reused.from source. For a direct test match the run ref to body.id and verify body.build against the run's asked.request.body.build. For an automatic test match the build ref to body.build and verify the frozen asked.event against the active build, original ask, target and test plan. On both paths require the saved doc.tester.run top-level `for`, note.test body.for, selected doc.builder.build `for` and that build's original asked.request.body.for to agree, including absence. For automatic custom builds also compare the frozen asked.event.for. Direct runs need no event or test request `for`. Before admission verify the artifact build named by the saved run and its reused.from source are still in force. See note.test.v1 `for` for the linked custom-final-review-x cases. Require a unique terminal answer whose work remains in force. Keep the original work id and verified succession privately. Under the seat revision advance ref only from its current value to the verified build or direct run. Keep id unchanged. Recheck at admission. Replay preserves the binding. Reject ambiguous or stale results. Neither retry_of nor a reply alone can advance or retire a wait."
           },
           "ref_kind": {
             "enum": ["build", "run"],
@@ -169,6 +289,10 @@
           "platform": {
             "$ref": "../builder/req.builder.run.v2.schema.json#/properties/platform"
           },
+          "ready_alternatives": {
+            "$ref": "../builder/req.builder.run.v2.schema.json#/oneOf/0/oneOf/1/properties/ready_alternatives",
+            "description": "Only a Ready build. Journal the original default platform and arch and all allowed alternatives before submission. Keep them unchanged through retry, restart and turn.matched. Before admission and on replay compare with the immutable asked.request. Check the actual pair in the active build and the answering summary together. A non-default pair requires ready_placement on that build and one complete listed pair. Never combine fields from different pairs. A switch-off submission that used the default has no such placement. Changing the switch cannot change a saved choice. See cmd.roles.turn matched."
+          },
           "arch": {
             "$ref": "../builder/req.builder.run.v2.schema.json#/properties/arch"
           }
@@ -178,7 +302,7 @@
           "kind"
         ]
       },
-      "description": "Outstanding asks across turns and bindings. Before sending, journal the id, kind, turn, typed work ref and requested scope. Durably retain the original recipient and expected terminal reply privately by ask id through acceptance, retry and restart, even after dropping the submission draft. Derive the plan from the original request as in note.test.v1. Definitive refusal removes the wait. Uncertain submission, not-run and a successful build pending tests retain it. Work whose every attempt ended without a result (status not-run or stopped) also ends for a worker by a note.assign, sent before that end or after it (hgl-ai#4213): the assign starts the turn and its row goes at the note's admission, with no match. A debug or tests ask that no report answered within the bridge's limit ends by the bridge's own note.report.v2 (hgl-ai#4217). A note.report.v3 from `coordinator` refuses a debug or tests ask. Match task, recipient, env.about.ask and body.ask to the original ask, body.of to its kind, with no role, seat or seat_parts. If work is present require the original field and ref alone. Admission retires only that wait and proves no work. Verify the match before the note claim under the current binding (turn.matched). A move of the answer still takes its wait (override.bridge). Closure and explicit end-wait supply no proof. Recover missing legacy evidence from the saved request or the owning service's immutable asked.request verified against the original journal id, seat, task and work ref. Preserve omitted selectors. Normalize the handoff before admission as in handoff.v1. If proof is unavailable, keep the wait pending until explicitly ended by id and reissue under a fresh envelope id. Never infer scope from a reply. A wait that `req.bridge.run` `wait` ends goes in one write with a receipt: the request as asked and its reply, in a field of the bridge's own. A seat of any kind keeps the newest receipts, up to the number that a setting of the bridge gives (32 by default; hgl-ai#2539)."
+      "description": "Outstanding asks across turns and bindings. Before sending, journal the id, kind, turn, typed work ref and requested scope. Durably retain the original recipient and expected terminal reply privately by ask id through acceptance, retry and restart, even after dropping the submission draft. Derive the plan from the original request as in note.test.v1. Definitive refusal removes the wait. Uncertain submission, not-run and a successful build pending tests retain it, but the not-run of an implementor's own `iterate` build, or of its planned tests, ends it by note.build.v2 or note.test.v2 (hgl-ai#7373). Check that note as those contracts say. Work whose every attempt ended without a result (status not-run or stopped) also ends for a worker by a note.assign, sent before that end or after it (hgl-ai#4213): the assign starts the turn and its row goes at the note's admission, with no match. Not so where the last attempt in force, a build or the run of its planned tests, has `note_owed` (doc.builder.build.v2, doc.tester.run.v2; hgl-ai#7373): the assign then ends no wait and stays queued as any other note, until the admission of the v2 note has retired that wait with its match, so the author gets the reason. Check this again at the last read before the claim. Reader cases: for wait-iterate-build-note-owed use the build record iterate-note-owed and note.build.v2 no-builder, and for wait-iterate-tests-note-owed the build record iterate-tests-planned, the run record iterate-note-owed and note.test.v2 no-tester. In each a note.assign to that worker lies before the v2 note in the stream, and is tried after the record ended and before the v2 note is there. Leave it queued and the wait in place, then admit the v2 note with its match, and the assign after it. The same record without `note_owed` lets the assign end the wait. A debug or tests ask that no report answered within the bridge's limit ends by the bridge's own note.report.v2 (hgl-ai#4217). A note.report.v3 from `coordinator` refuses a debug or tests ask. Match task, recipient, env.about.ask and body.ask to the original ask, body.of to its kind, with no role, seat or seat_parts. If work is present require the original field and ref alone. Admission retires only that wait and proves no work. Verify the match before the note claim under the current binding (turn.matched). A move of the answer still takes its wait (override.bridge). Closure and explicit end-wait supply no proof. Recover missing legacy evidence from the saved request or the owning service's immutable asked.request verified against the original journal id, seat, task and work ref. Preserve omitted selectors. Normalize the handoff before admission as in handoff.v1. If proof is unavailable, keep the wait pending until explicitly ended by id and reissue under a fresh envelope id. Never infer scope from a reply. A wait that `req.bridge.run` `wait` ends goes in one write with a receipt: the request as asked and its reply, in a field of the bridge's own. A seat of any kind keeps the newest receipts, up to the number that a setting of the bridge gives (32 by default; hgl-ai#2539)."
     },
     "bindings": {
       "type": "array",
@@ -295,7 +419,11 @@
           "life": {
             "type": "integer",
             "minimum": 1,
-            "description": "Added (hgl-ai#4465): the life of the task that this binding is of, from req.bridge.bind `life`, written with the binding and never changed: the place in EVT of the event that opened the task's issue again. Absent: the first life, as on every older binding. A turn under this binding is given it (cmd.roles.turn `life`), so that tree makes the task's place again. None for a topic's binding, which no bind writes."
+            "description": "Added (hgl-ai#4465): the life of the task that this binding is of, from req.bridge.bind `life`, written with the binding and never changed: the place in EVT of the event that opened the task's issue again. Absent in the first life, on older bindings, or when req.bridge.bind gives no `life` for a later life. In that later life, `again` marks the first worker binding. A turn under this binding is given it (cmd.roles.turn `life`), so that tree makes the task's place again. None for a topic's binding, which no bind writes."
+          },
+          "again": {
+            "type": "boolean",
+            "description": "Added (hgl-ai#5419). True on the first binding that takes a cleared worker or topic into a new life. For a worker, req.bridge.bind supplies `again` and may omit `life`. For a topic, the bridge sets `again` when it reopens the cleared topic for a later life of its task. All other bindings omit it, including later bindings of that life."
           },
           "layers": {
             "type": "object",
@@ -578,6 +706,22 @@
   "oneOf": [
     {
       "properties": {
+        "turn": {
+          "properties": {
+            "matched": {
+              "additionalProperties": {
+                "description": "A result can accompany only an admitted build or direct test match.",
+                "oneOf": [
+                  {},
+                  {
+                    "properties": {"kind": {"enum": ["debug", "tests", "question"]}},
+                    "required": ["result"]
+                  }
+                ]
+              }
+            }
+          }
+        },
         "seat": {
           "properties": {
             "kind": {
@@ -596,6 +740,9 @@
     },
     {
       "properties": {
+        "turn": {
+          "$ref": "#/oneOf/0/properties/turn"
+        },
         "seat": {
           "properties": {
             "kind": {

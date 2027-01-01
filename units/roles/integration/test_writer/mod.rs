@@ -56,7 +56,7 @@ exec run/program "$@""#
 }
 
 fn first() -> Value {
-    let path = "roles/cmd.roles.turn.v2.examples/ok/debug-first-turn.json";
+    let path = "roles/cmd.roles.turn.v3.examples/ok/debug-first-turn.json";
     let mut v = contract(path)["request"].take();
     v["seat"]["role"] = json!("test");
     v["role"] = json!("test-writer");
@@ -337,6 +337,12 @@ fn a_worker_that_moved_goes_on_with_its_ask() {
     let mut next = tested();
     next["binding"]["number"] = json!(2);
     next["history"] = json!([first()["notes"][0]["note"]]);
+    // Its checkout is a copy on a probe branch, which no writer's turn may ask for.
+    let role = &r["handoff"]["role"];
+    assert!(
+        role.get("branch").is_none() && role.get("host").is_none(),
+        "{role}"
+    );
     next["handoff"] = json!({"revision":1,"record":r["handoff"]});
     let (r, _) = bound(&f, &next);
     assert_eq!(r["outcome"], "clean", "{r}");

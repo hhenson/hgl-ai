@@ -15,7 +15,7 @@ use hgl_ai_kit::way::Check;
 use serde_json::{Value, json};
 
 use crate::kimi::session::{self, Level};
-use crate::kimi::{Config, RUNTIME, UNIT, auth, login, run};
+use crate::kimi::{Config, RUNTIME, UNIT, auth, login, renewal, run};
 
 /// The levels of a handover that this adaptor's own tests prove on the real CLI, each
 /// for a pair of models: none until #2450 probes them.
@@ -433,16 +433,32 @@ fn str_of<'a>(req: &'a Value, k: &str) -> &'a str {
 
 fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
     expire(cfg, account);
-    login_of(cfg, account, Some("no-login"))?;
-    let got = runtime(crate::kimi::usage::collect(cfg, account))?;
+    let login = login_of(cfg, account, Some("no-login"))?;
+    // The bridge calls this at its own interval, which renews an idle login too.
+    let held = settle(cfg, &login)?;
+    let refused = held.as_ref().is_some_and(renewal::Held::is_refused);
+    let got = runtime(crate::kimi::usage::collect(cfg, account, refused))?;
     match got {
-        Ok(record) => Ok(serde_json::to_value(record)?),
+        Ok(record) => {
+            if let Some(held) = held {
+                held.named(&record.account);
+            }
+            Ok(serde_json::to_value(record)?)
+        }
         Err(s) if s.code == Some("not-signed-in") => Err(refuse(
             s.code,
             format!("the login {account} is not signed in"),
         )),
         Err(s) => Err(refuse(s.code, s.why)),
     }
+}
+
+/// Without it the command still does its own work, so a failure is a warning.
+fn settle<'a>(cfg: &'a Config, login: &'a Path) -> anyhow::Result<Option<renewal::Held<'a>>> {
+    let held = runtime(renewal::settle(cfg, login))?;
+    Ok(held
+        .map_err(|e| tracing::warn!("the login's sign-in: {e}"))
+        .ok())
 }
 
 fn expire(cfg: &Config, account: &str) {
@@ -592,15 +608,17 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     expire(cfg, account);
     let login = login_of(cfg, account, Some("no-login"))?;
     let unusable = |e| refuse(None, format!("the binding's directory: {e}"));
+    let held = match settle(cfg, &login)? {
+        Some(held) => held,
+        None => renewal::Held::lock(cfg, &login)
+            .map_err(|e| refuse(None, format!("the lock of the login {account}: {e}")))?,
+    };
     let claim = session::claim(&login, &b).map_err(unusable)?;
-    let native = cfg.home.join(auth::NATIVE);
-    let cred = auth::active(&native, cfg.managed())
-        .map_err(|e| refuse(None, format!("the login of {account}: {e}")))?;
-    if cred.is_none() {
+    if !held.is_signed_in() {
         if let Some(dir) = claim.held()
-            && let Err(e) = session::link_login(&cfg.home, dir, None)
+            && let Err(e) = held.place(dir)
         {
-            tracing::warn!("unlinking the binding's login: {e}");
+            tracing::warn!("taking the binding's login away: {e}");
         }
         return Err(refuse(
             Some("no-login"),
@@ -608,7 +626,7 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
         ));
     }
     let dir = claim.make().and_then(session::ready).map_err(unusable)?;
-    session::link_login(&cfg.home, &dir, cred.as_deref())
+    held.place(&dir)
         .map_err(|e| refuse(None, format!("binding login: {e}")))?;
     session::settle(&login, &b, &dir);
     session::carry_forgotten(&login, &b, &dir);
@@ -621,6 +639,16 @@ fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let account = str_of(req, "account");
     let forgotten = match store_of(cfg, account, "no-login")? {
         Some(login) => {
+            // The binding can hold the only sign-in that still works. That of a login which
+            // is gone is no use.
+            let held = match cfg.check_login(account) {
+                Ok(()) => settle(cfg, &login)?,
+                Err(_) => None,
+            };
+            if let Some(held) = &held {
+                held.save_offer(&hgl_ai_kit::adaptor::login::binding_dir(&login, &b))
+                    .map_err(|e| refuse(None, format!("keeping the login's sign-in: {e}")))?;
+            }
             let forgotten = session::forget(&login, &b, chrono::Utc::now())
                 .map_err(|e| refuse(None, format!("forgetting: {e}")))?;
             expire(cfg, account);
@@ -1016,13 +1044,12 @@ mod tests {
         let login = cfg.checked("kimi-a").unwrap();
         let parsed_b1 = Binding::from_value(&b1).unwrap();
         let held = session::prepare(&login, &parsed_b1).unwrap();
+        let at = dir.join(".kimi-code/sessions/wd_src_0123456789ab/s1");
+        hgl_ai_kit::adaptor::login::private_dir(&at.join("agents/main")).unwrap();
+        std::fs::write(at.join("state.json"), r#"{"id":"s1","cwd":"/w/src"}"#).unwrap();
         std::fs::write(
-            dir.join(".kimi-code/sessions/s1.jsonl"),
-            concat!(
-                "{\"role\":\"user\",\"content\":\"hello\"}\n",
-                "{\"role\":\"assistant\",\"content\":\"world\"}\n",
-                "{\"role\":\"meta\",\"type\":\"session.resume_hint\",\"session_id\":\"s1\"}\n"
-            ),
+            at.join("agents/main/wire.jsonl"),
+            r#"{"type":"context.append_message","message":{"role":"user","content":"hello"}}"#,
         )
         .unwrap();
         session::save(

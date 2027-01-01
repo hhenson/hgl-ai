@@ -1,0 +1,41 @@
+{
+  "env": {
+    "id": "silent-20261226T051100Z-host-a-topic-1-1-1",
+    "kind": "evt.roles.silent",
+    "v": 1,
+    "time": "20261226T052600Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "seat_parts": {
+      "kind": "topic",
+      "name": "controller",
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "controller"
+  },
+  "body": {
+    "turn": "20261226T051100Z-host-a-topic-1-1",
+    "host": "host-a",
+    "seat": {
+      "kind": "topic",
+      "name": "controller",
+      "repo": "demo",
+      "issue": 12
+    },
+    "alert": 1,
+    "silent_minutes": 15,
+    "processes": [
+      {
+        "name": "git",
+        "pid": 6215,
+        "ppid": 6200,
+        "start": 555666777,
+        "killable": true
+      }
+    ]
+  }
+}

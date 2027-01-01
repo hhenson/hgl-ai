@@ -8,7 +8,9 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
-    Answer, Check, Draft, Hub, UtcClock, hub::nats::NatsHub, testing::schema::Schemas,
+    Alive, Answer, Check, Draft, Hub, HubError, UtcClock,
+    hub::nats::NatsHub,
+    testing::{layout::Layout, schema::Schemas},
 };
 use serde_json::Value;
 use std::{
@@ -100,6 +102,7 @@ pub fn policy_schema(host: &Host) -> Result<()> {
 fn policy(text: &str, root: &Path) -> Result<()> {
     let table: toml::Table = toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid policy"))?;
     revoked_cutoffs(&table)?;
+    tier_paths(&table)?;
     let mut schemas = Schemas::new(&[root.to_owned()]);
     ensure!(
         schemas
@@ -116,6 +119,7 @@ pub fn reviewed_policy(text: &str) -> Result<toml::Table> {
     let table: toml::Table =
         toml::from_str(text).map_err(|_| anyhow::anyhow!("the landing file is not valid TOML"))?;
     revoked_cutoffs(&table)?;
+    tier_paths(&table)?;
     ensure!(
         crate::reader::accepts("file.lander.landing.v1", &serde_json::to_value(&table)?),
         "the landing file does not match its contract"
@@ -142,6 +146,73 @@ fn revoked_cutoffs(table: &toml::Table) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The reader check of `github.gate.<repo>` (hgl-ai#5202): each tier path can be the path
+/// of a file in Git, or the beginning of one where the key takes a prefix. The readers stop
+/// on another one, so it is refused before it is installed. The schema checks the shapes.
+fn tier_paths(table: &toml::Table) -> Result<()> {
+    let gates = table
+        .get("github")
+        .and_then(|g| g.get("gate"))
+        .and_then(toml::Value::as_table);
+    for (repo, gate) in gates.into_iter().flatten() {
+        let rows = |key: &str| {
+            key.split('.')
+                .try_fold(gate, |at, part| at.get(part))
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+        };
+        let check = |key: &str, value: Option<&toml::Value>, prefix: bool| {
+            let Some(path) = value.and_then(toml::Value::as_str) else {
+                return Ok(());
+            };
+            let kind = if prefix { "prefix" } else { "whole path" };
+            ensure!(
+                clean_path(path.strip_suffix('/').filter(|_| prefix).unwrap_or(path)),
+                "invalid landing policy: {key} of {repo} has {path:?}, a {kind} that matches no file"
+            );
+            Ok(())
+        };
+        for (key, prefix) in [
+            ("tier3_paths", true),
+            ("tier3_new_exceptions", false),
+            ("tier3_raises.sensitive", true),
+            ("tier3_raises.baseline", false),
+        ] {
+            for path in rows(key) {
+                check(key, Some(path), prefix)?;
+            }
+        }
+        for row in rows("tier3_raises.origins") {
+            for name in ["path", "origin"] {
+                check(
+                    &format!("tier3_raises.origins.{name}"),
+                    row.get(name),
+                    false,
+                )?;
+            }
+        }
+        for key in ["tier_paths.tier_two_floor", "tier_paths.docs_or_tests"] {
+            for row in rows(key) {
+                match row.get("kind").and_then(toml::Value::as_str) {
+                    Some("exact") => check(key, row.get("value"), false)?,
+                    Some("prefix") => check(key, row.get("value"), true)?,
+                    // The others are compared with one name, not with a path.
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// As the lander and the forge adaptor take a path of Git.
+fn clean_path(path: &str) -> bool {
+    !path.contains('\\')
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
 fn shared_policy(host: &Host, s: &Settings) -> Result<()> {
@@ -350,7 +421,17 @@ fn check_sender(sender: &str, unit: &str, host: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-async fn hub_checks(host: &Host, s: &Settings, before: &Units) -> Result<Vec<Check>> {
+/// The hub of this host, once it is known to be the one that was set up.
+struct Connected {
+    layout: Layout,
+    hosts: Vec<String>,
+    keys: hub::Keys,
+    /// As its administrator, and as its operator.
+    js: async_nats::jetstream::Context,
+    operator: NatsHub,
+}
+
+async fn connected(host: &Host, s: &Settings) -> Result<Connected> {
     let layout = hub::contracts()?;
     let (keys, hosts, expected) = host.audit(s)?;
     let (name, js) = keys.admin(&s.endpoint).await?;
@@ -360,7 +441,34 @@ async fn hub_checks(host: &Host, s: &Settings, before: &Units) -> Result<Vec<Che
         .iter()
         .find(|k| k.identity == layout.operator)
         .context("missing operator")?;
-    let client = NatsHub::connect_with(&s.endpoint, operator, Arc::new(UtcClock)).await?;
+    let operator = NatsHub::connect_with(&s.endpoint, operator, Arc::new(UtcClock)).await?;
+    Ok(Connected {
+        layout,
+        hosts,
+        keys,
+        js,
+        operator,
+    })
+}
+
+/// The hub of this host, as its operator.
+pub(crate) async fn operator(host: &Host, s: &Settings) -> Result<NatsHub> {
+    Ok(connected(host, s).await?.operator)
+}
+
+async fn hub_checks(
+    host: &Host,
+    s: &Settings,
+    before: &Units,
+    connection: Connected,
+) -> Result<Vec<Check>> {
+    let Connected {
+        layout,
+        hosts,
+        keys,
+        js,
+        operator: client,
+    } = connection;
     let req = js.get_stream("REQ").await?;
     // A disconnected process can leave a pull behind until its expiry.
     let local = components::watch(before, |unit| components::read(host, &[unit]));
@@ -376,11 +484,100 @@ async fn hub_checks(host: &Host, s: &Settings, before: &Units) -> Result<Vec<Che
     ));
     // What runs under a login of its own is not staged here, and answers all the same.
     let mut asked = s.clone();
+    retain_registered_exemptions(&mut asked, &keys);
     for app in components::apart(host) {
         asked.program.entry(app.into()).or_default();
     }
     checks.extend(service_checks(&req, &client, &layout, &hosts, &asked, local).await?);
     Ok(checks)
+}
+
+fn retain_registered_exemptions(settings: &mut Settings, keys: &hub::Keys) {
+    settings
+        .intermittent_hosts
+        .retain(|host, pinned| keys.host_registration(host).as_ref() == Some(pinned));
+}
+
+/// Gate a remote health ask on the worker's own heartbeat. The hub timestamps
+/// the write, so the worker's clock does not affect the result.
+async fn remote_worker(
+    client: &dyn Hub,
+    unit: &str,
+    host: &str,
+    reader: &str,
+    intermittent: bool,
+) -> Option<Check> {
+    let malformed = || {
+        Check::fail(
+            reader,
+            "malformed remote worker heartbeat, health skipped",
+            "check the worker service on its host",
+        )
+    };
+    let Ok(key) = Alive::name(unit, host) else {
+        return Some(malformed());
+    };
+    let beat = match client.doc_get(&key).await {
+        Ok(Some(doc)) => doc,
+        Ok(None) => {
+            return Some(Check::fail(
+                reader,
+                "missing remote worker heartbeat, health skipped",
+                "check the worker service on its host",
+            ));
+        }
+        // NatsHub uses Invalid for both JSON decode errors and other broker errors.
+        Err(HubError::Invalid(why))
+            if why
+                .strip_prefix(&key)
+                .is_some_and(|why| why.starts_with(" at ") && why.contains(" is not JSON: ")) =>
+        {
+            return Some(malformed());
+        }
+        Err(_) => {
+            return Some(Check::fail(
+                reader,
+                "cannot read remote worker heartbeat from the hub, health skipped",
+                "verify hub access and run doctor again",
+            ));
+        }
+    };
+    let lifetime = (|| {
+        if !crate::reader::accepts("alive.v1", &beat.value)
+            || beat.value["unit"] != unit
+            || beat.value["host"] != host
+        {
+            return None;
+        }
+        let beats = match beat.value.get("silent_after") {
+            Some(value) => value.as_u64()?,
+            None => 3,
+        };
+        let seconds = beat.value["every_s"].as_u64()?.checked_mul(beats)?;
+        (seconds > 0).then(|| Duration::from_secs(seconds))
+    })();
+    let Some(lifetime) = lifetime else {
+        return Some(malformed());
+    };
+    let age = (client.clock().now() - beat.created).to_std();
+    match age {
+        Ok(age) if age <= lifetime => None,
+        Ok(_) if intermittent => Some(Check::warn(
+            reader,
+            "remote worker away: heartbeat expired, health skipped",
+            "check again when the host is back",
+        )),
+        Ok(_) => Some(Check::fail(
+            reader,
+            "remote worker heartbeat expired, health skipped",
+            "check the worker service on its host",
+        )),
+        Err(_) => Some(Check::fail(
+            reader,
+            "remote worker heartbeat is dated in the future, health skipped",
+            "check the hub clock",
+        )),
+    }
 }
 
 pub(crate) async fn service_checks(
@@ -462,16 +659,20 @@ pub(crate) async fn service_checks(
                     reader.push('~');
                     reader.push_str(target);
                 }
-                // Local systemd cannot attest to the process on another host.
                 if u.per_host && target != &s.host {
-                    checks.push(Check::fail(
-                        reader,
-                        "remote worker liveness unverified, health skipped",
-                        "verify the service on its host",
-                    ));
-                    continue;
-                }
-                if local(&u.unit) != Local::Running {
+                    if let Some(check) = remote_worker(
+                        client,
+                        &u.unit,
+                        target,
+                        &reader,
+                        s.intermittent_hosts.contains_key(target),
+                    )
+                    .await
+                    {
+                        checks.push(check);
+                        continue;
+                    }
+                } else if local(&u.unit) != Local::Running {
                     checks.push(Check::fail(
                         reader,
                         "worker inactive or manager unavailable, health skipped",
@@ -569,7 +770,7 @@ fn check_help(value: &Value, mut expected: BTreeMap<String, String>) -> bool {
 
 // CLI and cap currently have no health command. Exercise their supported
 // interfaces and identify the limited probe separately from health.v1.
-fn tool_check(host: &Host, s: &Settings, unit: &str, cmd: &Cmd) -> Check {
+fn tool_check(system: &dyn System, host: &Host, s: &Settings, unit: &str, cmd: &Cmd) -> Check {
     let time = s.limits.cap_time();
     let (name, args) = if unit == "cap" {
         (
@@ -581,8 +782,7 @@ fn tool_check(host: &Host, s: &Settings, unit: &str, cmd: &Cmd) -> Check {
     } else {
         ("cli", &["--json", "help"][..])
     };
-    let passed = host
-        .system()
+    let passed = system
         .run(&cmd.clone().args(args.iter().copied()))
         .is_ok_and(|o| {
             o.ok()
@@ -630,9 +830,25 @@ pub(crate) fn unavailable(unit: &str) -> Check {
 
 pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
     let mut unreachable = false;
-    let system = host.system();
-    let s = host.checked()?;
+    let mut s = host.checked()?;
     let mut checks = vec![];
+    let connection = if host.role == Role::Hub {
+        let connection = connected(host, &s).await;
+        if let Ok(connection) = &connection {
+            match s.limits.connected(&connection.operator, &s.host).await {
+                Ok(limits) => s.limits = limits,
+                Err(error) => checks.push(Check::fail(
+                    "install rules",
+                    format!("{error}. Using staged limits"),
+                    "verify access and the install.client figures for this host",
+                )),
+            }
+        }
+        Some(connection)
+    } else {
+        None
+    };
+    let system = host.system_with(s.limits);
     let disk = system.run(
         &Cmd::new("df")
             .args(["-Pk", &host.home.display().to_string()])
@@ -642,20 +858,8 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         Some(n) if disk.ok() && n > 0 => Check::ok("disk", format!("{n} GB available")),
         _ => Check::fail("disk", "missing or exhausted", "check free space"),
     });
-    if host.role == Role::Hub {
+    if let Some(connection) = connection {
         checks.extend(crate::store::checks(&system, host, &s.limits));
-    }
-    if let Ok(limits) = fs::read_to_string("/proc/self/limits")
-        && let Some((soft, hard)) = parse_nofile_limits(&limits)
-        && soft < hard
-    {
-        checks.push(Check::warn(
-            "file descriptors",
-            format!("soft {soft}, hard {hard}"),
-            "check service limits",
-        ));
-    }
-    if host.role == Role::Hub {
         let apart = components::apart(host);
         let units = components::read(host, &components::known(&apart));
         checks.extend(components::rows(&s, &units, &apart));
@@ -667,17 +871,30 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         if let Some(command) = s.staged_command(host, crate::release::NAME) {
             checks.push(crate::release::command(&system, &apart, &command));
         }
-        match hub_checks(host, &s, &units).await {
+        let result = match connection {
+            Ok(connection) => hub_checks(host, &s, &units, connection).await,
+            Err(error) => Err(error),
+        };
+        match result {
             Ok(mut c) => checks.append(&mut c),
             Err(e) => {
                 unreachable = crate::offline(&e);
-                checks.push(unavailable("hub"));
+                checks.push(Check::fail(
+                    "hub",
+                    "hub unavailable or unreadable during service checks",
+                    "verify hub access and run doctor again",
+                ));
             }
         }
     } else {
         if host.role == Role::Build {
             checks.extend(build_home::rows(&system, host, &s));
+        }
+        if matches!(host.role, Role::Build | Role::Seat) {
             checks.extend(mac::rows(&system, host, &s));
+        }
+        if host.role == Role::Seat {
+            checks.extend(mac::seat_rows(&system, host, &s));
         }
         if host.role == Role::Single {
             let workers = requests::WORKERS;
@@ -690,6 +907,16 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
             "services",
             "operator key stays on the hub",
             "run service health there",
+        ));
+    }
+    if let Ok(limits) = fs::read_to_string("/proc/self/limits")
+        && let Some((soft, hard)) = parse_nofile_limits(&limits)
+        && soft < hard
+    {
+        checks.push(Check::warn(
+            "file descriptors",
+            format!("soft {soft}, hard {hard}"),
+            "check service limits",
         ));
     }
     checks.extend(policy_row(host, &s));
@@ -712,6 +939,9 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         checks.extend(main_rules(&system, host, &s.limits));
         checks.extend(crate::worker::checks(&system, host, &s));
     }
+    if host.role != Role::Hub {
+        checks.extend(crate::worker::staged_checks(&system, host, &s));
+    }
     if s.program.contains_key("bridge") {
         checks.extend(crate::isolation::checks(host, &s));
     }
@@ -725,7 +955,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
             continue;
         };
         if matches!(unit.as_str(), "hgl-ai" | "cap") {
-            checks.push(tool_check(host, &s, unit, &cmd));
+            checks.push(tool_check(&system, host, &s, unit, &cmd));
             continue;
         }
         if unit.contains('.')
@@ -869,6 +1099,83 @@ mod tests {
         assert_eq!(why.to_string(), "no health report within 7 s");
         assert!(why.is::<Silent>());
     }
+    #[tokio::test]
+    async fn build_only_worker_expires_and_returns_by_its_own_heartbeat() -> Result<()> {
+        use hgl_ai_kit::{Clock, Level, clock::utc_stamp, hub::memory::MemoryHub};
+
+        let (hub, clock) = MemoryHub::scripted();
+        let host = "build-only";
+        hub.unit("operator", "operator", false);
+        let operator = hub.connect("operator");
+
+        for unit in requests::WORKERS {
+            hub.unit(unit, unit, true);
+            let worker = hub.connect(&format!("{unit}.{host}"));
+            let key = Alive::name(unit, host).map_err(anyhow::Error::msg)?;
+            let reader = format!("req_{unit}~{host}");
+            let check = |intermittent| remote_worker(&operator, unit, host, &reader, intermittent);
+            assert_eq!(check(true).await.unwrap().level, Level::Fail);
+
+            let at = utc_stamp(clock.now());
+            let mut heartbeat = serde_json::json!({
+                "unit": unit, "host": host, "version": "test", "id": "worker",
+                "started_at": at, "at": at, "every_s": 10, "silent_after": 2
+            });
+            let revision = worker.doc_create(&key, heartbeat.clone()).await?;
+            let written = clock.now();
+            clock.set(written + Duration::from_secs(20));
+            assert!(check(true).await.is_none());
+            clock.set(written + Duration::from_secs(21));
+            let away = check(true).await.unwrap();
+            assert_eq!(away.level, Level::Warn);
+            assert!(away.detail.contains("away"));
+            assert_eq!(check(false).await.unwrap().level, Level::Fail);
+
+            heartbeat["at"] = utc_stamp(clock.now()).into();
+            let revision = worker.doc_update(&key, heartbeat.clone(), revision).await?;
+            assert!(check(true).await.is_none());
+            heartbeat["host"] = "other".into();
+            worker.doc_update(&key, heartbeat, revision).await?;
+            assert_eq!(check(true).await.unwrap().level, Level::Fail);
+        }
+        hub.reads("operator", &[]);
+        let unreadable = remote_worker(&operator, "builder", host, "req_builder~build-only", true)
+            .await
+            .unwrap();
+        assert_eq!(unreadable.level, Level::Fail);
+        assert!(unreadable.detail.contains("cannot read"));
+        Ok(())
+    }
+
+    #[test]
+    fn intermittent_exemption_only_applies_to_the_staged_registration() -> Result<()> {
+        use hgl_ai_kit::hub::cred::Credential;
+
+        let mut keys = hub::Keys {
+            admin: Credential::generate("admin")?,
+            users: vec![Credential::generate("bridge.build-only")?],
+            apart: vec![],
+        };
+        let mut staged = Settings::default();
+        staged.intermittent_hosts.insert(
+            "build-only".into(),
+            keys.host_registration("build-only").unwrap(),
+        );
+
+        let mut active = staged.clone();
+        retain_registered_exemptions(&mut active, &keys);
+        assert_eq!(active.intermittent_hosts, staged.intermittent_hosts);
+
+        keys.users.clear();
+        retain_registered_exemptions(&mut active, &keys);
+        assert!(active.intermittent_hosts.is_empty());
+
+        keys.users.push(Credential::generate("bridge.build-only")?);
+        retain_registered_exemptions(&mut staged, &keys);
+        assert!(staged.intermittent_hosts.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn doctor_shows_the_limits_in_force_and_what_one_ended() {
         let own = Limits {
@@ -1020,6 +1327,92 @@ mod tests {
         );
         assert!(ok(&inline).is_err());
         ok(&inline.replace("48210.0", "48211")).unwrap();
+    }
+
+    #[test]
+    fn tier_paths_that_match_no_file_are_refused_by_name() {
+        // `@` is the value. The bool says whether the key takes a prefix.
+        let raises = |sensitive: &str, baseline: &str, origins: &str| {
+            format!(
+                "tier3_raises = {{ sensitive = [{sensitive}], baseline = [{baseline}], origins = [{origins}] }}"
+            )
+        };
+        let list = |key: &str, kind: &str| {
+            let row = format!("{{ kind = \"{kind}\", value = @ }}");
+            let (floor, docs) = match key {
+                "tier_two_floor" => (row, String::new()),
+                _ => (String::new(), row),
+            };
+            format!("tier_paths = {{ tier_two_floor = [{floor}], docs_or_tests = [{docs}] }}")
+        };
+        let good = "\"a/b\"";
+        let fields = [
+            ("tier3_paths", true, "tier3_paths = [\"a/\", @]".into()),
+            (
+                "tier3_new_exceptions",
+                false,
+                "tier3_new_exceptions = [\"a/b\", @]".into(),
+            ),
+            ("tier3_raises.sensitive", true, raises("@", good, "")),
+            ("tier3_raises.baseline", false, raises(good, "@", "")),
+            (
+                "tier3_raises.origins.path",
+                false,
+                raises("", "", "{ path = @, origin = \"a/b\" }"),
+            ),
+            (
+                "tier3_raises.origins.origin",
+                false,
+                raises("", "", "{ path = \"a/b\", origin = @ }"),
+            ),
+            (
+                "tier_paths.tier_two_floor",
+                false,
+                list("tier_two_floor", "exact"),
+            ),
+            (
+                "tier_paths.tier_two_floor",
+                true,
+                list("tier_two_floor", "prefix"),
+            ),
+            (
+                "tier_paths.docs_or_tests",
+                false,
+                list("docs_or_tests", "exact"),
+            ),
+            (
+                "tier_paths.docs_or_tests",
+                true,
+                list("docs_or_tests", "prefix"),
+            ),
+        ];
+        for (key, prefix, field) in fields {
+            let text = |value: &str| {
+                let field = field.replace('@', &toml::Value::from(value).to_string());
+                POLICY.replacen("[landing]", &format!("{field}\n[landing]"), 1)
+            };
+            for value in ["Cargo.toml", ".github/CODEOWNERS", "a/..b/c d", "a/b."] {
+                policy(&text(value), contracts()).unwrap_or_else(|e| panic!("{key} {value}: {e}"));
+                reviewed_policy(&text(value)).unwrap_or_else(|e| panic!("{key} {value}: {e}"));
+            }
+            assert_eq!(policy(&text("a/b/"), contracts()).is_ok(), prefix, "{key}");
+            for value in [
+                "", "/", "/a", "a//b", "a//", ".", "./a", "a/./b", "..", "a/../b", "a/..", "a\\b",
+                "a\nb", "a\u{7f}",
+            ] {
+                let refusals = [
+                    policy(&text(value), contracts()).unwrap_err(),
+                    reviewed_policy(&text(value)).unwrap_err(),
+                ];
+                for e in refusals {
+                    let e = e.to_string();
+                    assert!(
+                        e.contains(&format!("{key} of hgl-ai has {value:?}")),
+                        "{key} {value:?}: {e}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

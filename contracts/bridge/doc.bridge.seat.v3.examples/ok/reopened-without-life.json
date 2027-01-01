@@ -1,0 +1,9 @@
+{
+  "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 12},
+  "repo": "demo",
+  "issue": 12,
+  "bindings": [
+    {"number": 1, "host": "host-a"},
+    {"number": 2, "host": "host-b", "again": true}
+  ]
+}

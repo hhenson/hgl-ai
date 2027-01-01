@@ -470,7 +470,7 @@ impl Provision<'_> {
         let logs = &self.opts.log_dir;
         let local = self.local;
         let staged = if profiled {
-            local.profiled_sources(&local.fetch_layout()?, sources, logs, self.cancel)?
+            local.profiled_sources(self.ws, &local.fetch_layout()?, sources, logs, self.cancel)?
         } else {
             local.plain_sources(self.ws, sources, logs, self.cancel)?
         };
@@ -575,7 +575,7 @@ impl Provision<'_> {
                 .start(what, writable, readable)
                 .map(|mut launch| {
                     // As for a step, the pool then charges what it holds.
-                    launch.registration = reservation.as_ref().map(|r| r.0.registration());
+                    launch.admitted(reservation.as_ref().map(|r| r.0.registration()));
                     launch.run_piped(&cmd, cap, &self.opts.log_dir.join(log), self.cancel)
                 })
                 .map_err(|e| format!("starting installer: {e}"))?;

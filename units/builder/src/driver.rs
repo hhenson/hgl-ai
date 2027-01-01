@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::build::{BUILD_VERSION, BuildStatus, NotRunCause, Platform, Summary, Tests};
+use crate::build::{
+    BUILD_VERSION, BuildStatus, NotRunCause, Platform, StepSummary, Summary, Tests,
+};
 use crate::utc_now_stamp;
 use sha2::{Digest, Sha256};
 
@@ -23,6 +25,7 @@ pub(crate) mod peaks;
 mod reserve;
 mod schedule;
 mod step;
+mod weights;
 use step::StepContext;
 
 pub use crate::selection::Trigger;
@@ -70,12 +73,14 @@ pub enum SdkAuthority {
 
 #[derive(Debug, Clone)]
 pub struct CxxOrigin {
-    pub url: String,
+    /// `None` where the builder has no Git URL of the repository, so no store either.
+    pub url: Option<String>,
     pub active: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    pub resources: BTreeMap<(String, String), String>,
     pub cxx_origin: Option<CxxOrigin>,
     pub sdk_authority: SdkAuthority,
     /// The site's step ceiling when the lane runs without a memory pool.
@@ -98,11 +103,15 @@ pub struct Options {
     /// A gate build: its result is a verdict, so the executor's gate preflight runs first,
     /// whatever chose its steps (a full verdict runs every step, hgl-ai#1073).
     pub gate: bool,
+    /// Compile the checks package without running its proof commands.
+    pub compile_only: bool,
     /// A build run retrying a failed gate needs each selected step's whole suite.
     pub gate_rerun: bool,
     /// A Ready build: its pass is proof a gate can reuse when it has a prepared
     /// comparison base (hgl-ai#2913, #5687).
     pub ready: bool,
+    /// Passing step results from an interrupted Ready with identical inputs.
+    pub prior_passes: Vec<StepSummary>,
     /// Environment of every step, before the recipe's (the caller's build variables).
     pub env: Vec<(String, String)>,
     /// Cargo paths selected by the caller, independently of the recipe environment.
@@ -180,6 +189,7 @@ pub(crate) fn checks_proof_base<'a>(
     builder_job: bool,
 ) -> Result<Option<&'a str>, &'static str> {
     if builder_job
+        && !opts.compile_only
         && (opts.gate || opts.ready || opts.gate_rerun)
         && checks_unit(&recipe.repo, recipe.unit.as_deref())
     {
@@ -255,6 +265,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         ended_at: None,
         wall_ms: 0,
         log_dir: log_dir.display().to_string(),
+        resources: Vec::new(),
         steps: Vec::new(),
         total_steps: None,
         errors: Vec::new(),
@@ -262,6 +273,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         tests: Tests::default(),
         warnings_total: 0,
         warnings: BTreeMap::new(),
+        cxx_cache_unsaved: None,
         admission: None,
     }
 }
@@ -296,7 +308,14 @@ pub(crate) struct CxxCandidate {
 }
 
 impl CxxCandidate {
-    pub(crate) fn finish(self, ws: &Workspace, status: BuildStatus, cancel: &Cancel) {
+    /// Publish it. The answer is why a passing build's cache was not saved, for the
+    /// summary ([`Summary::cxx_cache_unsaved`]).
+    pub(crate) fn finish(
+        self,
+        ws: &Workspace,
+        status: BuildStatus,
+        cancel: &Cancel,
+    ) -> Option<String> {
         if cancel.is_cancelled() {
             tracing::warn!(
                 build = %self.build,
@@ -304,6 +323,7 @@ impl CxxCandidate {
                 reason = "build cancelled",
                 "skipping C++ cache candidate"
             );
+            None
         } else if status != BuildStatus::Pass {
             tracing::warn!(
                 build = %self.build,
@@ -311,13 +331,20 @@ impl CxxCandidate {
                 reason = "packing did not pass",
                 "skipping C++ cache candidate"
             );
-        } else if let Err(error) = self.store.publish(ws, &self.tree, self.tracked_profiles) {
-            tracing::warn!(
-                build = %self.build,
-                repo = %self.repo,
-                %error,
-                "skipping C++ cache candidate"
-            );
+            None
+        } else {
+            match self.store.publish(ws, &self.tree, self.tracked_profiles) {
+                Ok(unsaved) => unsaved.map(str::to_owned),
+                Err(error) => {
+                    tracing::warn!(
+                        build = %self.build,
+                        repo = %self.repo,
+                        %error,
+                        "skipping C++ cache candidate"
+                    );
+                    Some(crate::redact::single_line(&error.to_string(), 240))
+                }
+            }
         }
     }
 }
@@ -698,7 +725,7 @@ pub(crate) fn verify_input(
             return Err(fail());
         }
         let ok = if meta.base_sha.is_some() {
-            value(exec.merge_tree(&ws.src, &meta.repo, start, head)?)? == tree
+            value(exec.merge_tree(&ws.src, &meta.repo, start, head, None)?)? == tree
         } else {
             sha == head
         };
@@ -773,12 +800,14 @@ pub fn drive(
 /// Drive a build whose final pass depends on a following `pack` step. Returns
 /// any ready C++ cache candidate so the caller publishes it only after packing
 /// succeeds (hgl-ai#5707).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn drive_for_pack(
     exec: &dyn Executor,
     ws: &Workspace,
     recipe: &Recipe,
     meta: &Meta,
     opts: &Options,
+    resources: Option<&mut crate::exec::resource::Build<'_>>,
     cancel: &Cancel,
     progress: &mut dyn FnMut(&Summary),
 ) -> (Driven, Option<CxxCandidate>) {
@@ -792,6 +821,7 @@ pub(crate) fn drive_for_pack(
         cancel,
         progress,
         Some(&mut candidate),
+        resources,
     );
     (driven, candidate)
 }
@@ -805,7 +835,7 @@ fn drive_at_width<const WIDTH: usize>(
     cancel: &Cancel,
     progress: &mut dyn FnMut(&Summary),
 ) -> Driven {
-    drive_inner::<WIDTH>(exec, ws, recipe, meta, opts, cancel, progress, None)
+    drive_inner::<WIDTH>(exec, ws, recipe, meta, opts, cancel, progress, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -818,10 +848,14 @@ fn drive_inner<const WIDTH: usize>(
     cancel: &Cancel,
     progress: &mut dyn FnMut(&Summary),
     deferred: Option<&mut Option<CxxCandidate>>,
+    resources: Option<&mut crate::exec::resource::Build<'_>>,
 ) -> Driven {
     let started = Instant::now();
     let log_dir = opts.log_dir.as_path();
     let mut s = start(meta, exec, log_dir, BuildStatus::Running);
+    if resources.is_some() {
+        progress(&s);
+    }
     let checks_proof_base = match checks_proof_base(recipe, ws, opts, meta.builder_job) {
         Ok(base) => base,
         Err(why) => {
@@ -976,6 +1010,13 @@ fn drive_inner<const WIDTH: usize>(
             ws,
             plan,
             &opts.trigger,
+            if opts.gate {
+                selection::Purpose::Gate
+            } else if opts.ready {
+                selection::Purpose::Ready
+            } else {
+                selection::Purpose::Other
+            },
             recipe.named_patterns().as_deref(),
             recipe.release.as_ref().map(|r| r.globs()).as_deref(),
         )
@@ -1005,38 +1046,53 @@ fn drive_inner<const WIDTH: usize>(
         selection::changed_paths(exec, ws, &planned, &opts.trigger)
     };
     // Those left out are rows of the summary, and never of this count.
-    s.total_steps = u32::try_from(planned.iter().filter(|(_, p)| !p.is_skipped()).count()).ok();
+    let steps: Vec<_> = planned
+        .iter()
+        .filter_map(|(step, p)| (!p.is_skipped()).then_some(*step))
+        .collect();
+    s.total_steps = u32::try_from(steps.len()).ok();
     // Dependencies before the first step, outside every step's profile (hgl-ai#555). A
     // fetch that fails is the builder's, not the change's: the build is not run.
-    let runs_a_step = planned.iter().any(|(_, p)| !p.is_skipped());
+    let runs_a_step = !steps.is_empty();
+    let mut staged;
+    let opts = if let Some(resources) =
+        resources.filter(|_| runs_a_step && !cancel.is_cancelled() && !recipe.resources.is_empty())
+    {
+        staged = opts.clone();
+        let result = resources.stage(&steps, &mut staged, cancel);
+        s.wall_ms = started.elapsed().as_millis() as u64;
+        if let Err(error) = result {
+            return Driven {
+                summary: not_run(s, format!("resource staging: {error}")),
+                unreachable: false,
+            };
+        }
+        progress(&s);
+        &staged
+    } else {
+        opts
+    };
     // The recipe sources a step that runs needs (hgl-ai#636).
     let sources: Vec<_> = recipe
         .sources
         .iter()
         .filter(|src| {
-            planned.iter().any(|(step, p)| {
-                !p.is_skipped()
-                    && step
-                        .needs()
-                        .iter()
-                        .any(|n| matches!(n, Need::Source(x) if *x == src.name))
+            steps.iter().any(|step| {
+                step.needs()
+                    .iter()
+                    .any(|n| matches!(n, Need::Source(x) if *x == src.name))
             })
         })
         .cloned()
         .collect();
-    let needs_sdk = meta.builder_job
-        && planned
-            .iter()
-            .any(|(step, p)| !p.is_skipped() && needs_hgraph(step));
+    let needs_sdk = meta.builder_job && steps.iter().any(|step| needs_hgraph(step));
     let mut mirrors = BTreeMap::new();
     for dep in &recipe.git_dependencies {
         if cancel.is_cancelled()
-            || !planned.iter().any(|(step, p)| {
-                !p.is_skipped()
-                    && step
-                        .needs()
-                        .iter()
-                        .any(|n| matches!(n, Need::Git(name) if *name == dep.name))
+            || !steps.iter().any(|step| {
+                step.needs()
+                    .iter()
+                    .any(|n| matches!(n, Need::Git(name) if *name == dep.name))
             })
         {
             continue;
@@ -1096,7 +1152,17 @@ fn drive_inner<const WIDTH: usize>(
     let unit = recipe.unit.as_deref().unwrap_or(crate::unit::REPOSITORY);
     let dir = crate::unit::dir(crate::unit::package(unit));
     if runs_a_step && !cancel.is_cancelled() {
-        match exec.fetch_dependencies(ws, &dir, opts.cargo.as_ref(), &sources, log_dir, cancel) {
+        match exec.fetch_dependencies(
+            ws,
+            &dir,
+            opts.cargo.as_ref(),
+            crate::exec::FetchInputs {
+                steps: &steps,
+                sources: &sources,
+            },
+            log_dir,
+            cancel,
+        ) {
             Ok(staged) => build_env.extend(staged),
             Err(_) if cancel.is_cancelled() => {}
             Err(why) => {
@@ -1200,7 +1266,7 @@ fn drive_inner<const WIDTH: usize>(
         .cxx_origin
         .as_ref()
         .filter(|_| any_tools_staged && !cancel.is_cancelled())
-        .and_then(|o| exec.cxx_store(ws, &recipe.repo, &o.url, cancel));
+        .and_then(|o| exec.cxx_store(ws, &recipe.repo, o.url.as_deref()?, cancel));
     let context = StepContext {
         seed: store.as_ref().and_then(|s| s.seed.as_ref()),
         cxx_tools,
@@ -1220,11 +1286,16 @@ fn drive_inner<const WIDTH: usize>(
         scratch_root,
         checks_proof_base,
     };
-    let driven = schedule::run(&context, planned, s, started, cancel, progress, WIDTH);
+    let mut driven = schedule::run(&context, planned, s, started, cancel, progress, WIDTH);
     let tree = context.tree;
     // Still under the build slot lease. Only a passing build on the active
     // recipe whose selected cache steps all passed can contribute a candidate.
     if has_cxx_steps && let Some(origin) = &opts.cxx_origin {
+        let retained_cxx = driven.summary.steps.iter().any(|step| {
+            step.status == crate::build::StepStatus::Pass
+                && step.log.is_none()
+                && selected.contains(&step.name.as_str())
+        });
         let skip = if !origin.active {
             Some("not on the active recipe")
         } else if meta.worktree {
@@ -1237,10 +1308,8 @@ fn drive_inner<const WIDTH: usize>(
             Some(why)
         } else if selected.is_empty() {
             Some("no C++ cache steps selected")
-        } else if !any_tools_staged {
+        } else if !any_tools_staged && !retained_cxx {
             Some("ccache unavailable")
-        } else if !all_tools_staged {
-            Some("ccache tool unavailable for a selected step")
         } else if driven.summary.status != BuildStatus::Pass
             || !selected.iter().all(|name| {
                 driven
@@ -1251,12 +1320,25 @@ fn drive_inner<const WIDTH: usize>(
             })
         {
             Some("build did not pass")
+        } else {
+            None
+        };
+        // This build has a cache that was to be saved, so its summary says why it is not.
+        let unsaved = if skip.is_some() {
+            None
+        } else if retained_cxx {
+            Some("a C++ cache step passed in an earlier build")
+        } else if !all_tools_staged {
+            Some("ccache tool unavailable for a selected step")
+        } else if origin.url.is_none() {
+            Some("the builder has no Git URL of the repository")
         } else if tree.is_none() || store.is_none() {
             Some("checkout tree or C++ cache store unavailable")
         } else {
             None
         };
-        if let Some(reason) = skip {
+        driven.summary.cxx_cache_unsaved = unsaved.map(str::to_owned);
+        if let Some(reason) = skip.or(unsaved) {
             tracing::warn!(
                 build = %meta.id,
                 repo = %recipe.repo,
@@ -1275,7 +1357,8 @@ fn drive_inner<const WIDTH: usize>(
             if let Some(slot) = deferred {
                 *slot = Some(pending);
             } else {
-                pending.finish(ws, driven.summary.status, cancel);
+                driven.summary.cxx_cache_unsaved =
+                    pending.finish(ws, driven.summary.status, cancel);
             }
         }
     }

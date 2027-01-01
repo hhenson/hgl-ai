@@ -62,8 +62,10 @@ The architect's practice for this, not the owner's words:
   one task each  other family coordinator, desk, bridge
 ```
 
-- **ROLE-1 — Owner.** Decides language and specification questions, release
-  tags, priorities, and the fleet's budget and mode.
+- **ROLE-1 — Owner.** Decides language and specification questions, priorities,
+  the fleet's budget and mode, and releases where the owner's yes is needed
+  ([release approval](user-guide.md#release-approval), hgl-ai#4341). Tags made
+  outside the release service stay the owner's.
 - **ROLE-2 — Controller** (seat `controller` by default, or `[github] controller`; whatever
   runtime holds it). The only fleet role that approves, asks for merges and updates configured
   submodule pins. Judges receipts, adds a few probes of its own, sends back or approves,
@@ -491,8 +493,9 @@ The architect's practice for this, not the owner's words:
   is a P2 review finding. Flaky timing tests are converted to wait on events or virtual
   time, never given longer time-outs. For hgl-ai, the owner's 2026-12-13 direction
   supersedes the path-gated integration part of hgl-ai#305: real-time and real-process
-  tests move to a periodic integration tier outside the merge gate (migration tracked
-  under hgl-ai#1942; schedule and failure-handling decisions remain open).
+  tests run outside the merge gate, nightly, for releases and on request. The owner
+  settled the schedule and failure handling on 2026-12-13 (hgl-ai#1942,
+  `docs/testing-plan.md`, decisions 1 and 2).
 - **Reviewer families (owner 2026-12-11, updated 2026-12-14, hgl-ai#2167; operator notes 85882,
   85883, hgl-ai#1794).** Code reviews are by the gemini and gpt families only; Claude
   may review architecture and documents. Review rounds come before audits.

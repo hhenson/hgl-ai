@@ -5,7 +5,6 @@ use chrono::Duration;
 use hgl_ai_kit::{
     Doc, Draft, Time,
     clock::{parse_stamp, utc_stamp},
-    hub::key_token,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -14,7 +13,7 @@ mod alerts;
 mod evidence;
 mod late;
 
-pub(super) use evidence::{began, ended, observe};
+pub(super) use evidence::{began, ended, observe, started};
 
 const REPORT: &str = "doc.coordinator.work";
 pub(super) const RECHECK: &str = "recheck-queue";
@@ -33,23 +32,6 @@ struct Job {
 
 fn stamp(v: &Value) -> Option<Time> {
     parse_stamp(v.as_str()?)
-}
-
-fn token(part: &str) -> Result<String> {
-    key_token(part).map_err(anyhow::Error::msg)
-}
-
-async fn save(hub: &dyn Hub, key: &str, old: Option<&Doc>, value: Value) -> Result<()> {
-    match old {
-        Some(d) if d.value == value => (),
-        Some(d) => {
-            hub.doc_update(key, value, d.revision).await?;
-        }
-        None => {
-            hub.doc_create(key, value).await?;
-        }
-    }
-    Ok(())
 }
 
 async fn read(hub: &dyn Hub, key: &str) -> Result<Value> {
@@ -232,8 +214,7 @@ async fn report(
                     job.source,
                     job.unit.as_deref().unwrap_or_default()
                 ));
-            let known = state.newest.as_ref().map(|p| p.due);
-            let seen = job.seen(hub, known, at).await.map_err(|_| ());
+            let seen = job.seen(hub, &state, at).await.map_err(|_| ());
             let (state, action) = late::decide(state, seen, at, &set);
             let problem = if conflict {
                 Some("rule")
@@ -499,9 +480,13 @@ impl Monitor {
                     {
                         continue;
                     }
+                    // A refusal also writes the task document, so its time
+                    // counts only at first.
+                    let since = before.unwrap_or(state.created.timestamp());
                     if offered {
-                        // An offer under way is no progress until it binds.
-                        if let Some(since) = before.filter(|_| !paused && !held) {
+                        // An offer under way is no progress until it binds. It
+                        // can be refused, so the time counts from here on.
+                        if !paused && !held {
                             idle.insert(task.clone(), since);
                             if ledger.is_open(&progress_alert) {
                                 causes.insert(progress_alert.clone());
@@ -520,9 +505,6 @@ impl Monitor {
                         let repo = row.repo_full.then(|| row.task.repo.clone());
                         causes.insert(alerts::Alert::Capacity { repo });
                     } else if row.parked.is_none() {
-                        // A refusal also writes the task document, so its
-                        // time counts only at first.
-                        let since = before.unwrap_or(state.created.timestamp());
                         idle.insert(task.clone(), since);
                         if now.timestamp().saturating_sub(since).max(0) as u64 >= progress {
                             causes.insert(progress_alert.clone());
@@ -560,6 +542,9 @@ pub async fn watch(
     let mut failed = false;
     loop {
         tuning.refresh();
+        if let Some(landing) = tuning.landing() {
+            monitor.followed = landing.followed_repos();
+        }
         if changes.is_none() {
             changes = hub.doc_watch(RULES).await.ok();
         }

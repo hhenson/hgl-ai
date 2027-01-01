@@ -1,21 +1,8 @@
 /// Bound an event wait independently of the paused Tokio clock.
 async fn await_way<T>(operation: &str, event: impl std::future::Future<Output = T>) -> T {
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
-    let (cancel, cancelled) = std::sync::mpsc::channel::<()>();
-    let (expired, watchdog) = tokio::sync::oneshot::channel();
-    let _ = std::thread::spawn(move || {
-        // test-sleeps: exception: real-time hang guard for a paused contract event wait
-        if cancelled.recv_timeout(LIMIT) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-            let _ = expired.send(());
-        }
-    });
-    let result = tokio::select! {
-        biased;
-        value = event => value,
-        _ = watchdog => panic!("waiting for {operation} exceeded {LIMIT:?}"),
-    };
-    drop(cancel);
-    result
+    let result = in_time(LIMIT, operation, event).await;
+    result.unwrap_or_else(|| panic!("waiting for {operation} exceeded {LIMIT:?}"))
 }
 
 #[cfg(feature = "integration")]

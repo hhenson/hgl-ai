@@ -7,6 +7,17 @@ mod tests {
         RunLock::new(&env, "host-a=demo=12").unwrap()
     }
 
+    /// The shortest grace there is, for a case that waits it out.
+    fn shortest_grace(dir: &tempfile::TempDir) -> Env {
+        let host = dir.path().join("host.toml");
+        std::fs::write(&host, "[roles]\nrun_grace = \"11s\"\n").unwrap();
+        let env = [
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+            ("HGL_AI_HOST_FILE".into(), host.into()),
+        ];
+        env.into()
+    }
+
     /// Whether this process runs `test` alone. If not, a child has now done so.
     ///
     /// What another test starts has a copy of each descriptor of this process until its
@@ -122,18 +133,22 @@ mod tests {
         }
     }
 
-    /// hgl-ai#4880: the holder ends at TERM, and its child neither ends nor has the lock.
+    /// hgl-ai#4880: the holder ends at TERM, and its child neither ends nor has the lock. The
+    /// clock runs: a paused one goes on to KILL and past it before the processes can end.
     #[cfg(not(target_os = "linux"))]
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_child_that_closed_the_lock_is_ended_after_its_holder() {
         if !alone("a_child_that_closed_the_lock_is_ended_after_its_holder") {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let runs = lock(&dir);
-        let mut writer = Writer::start(&runs).await;
-        runs.settle().await.unwrap();
-        writer.eof().await;
+        let runs = RunLock::new(&shortest_grace(&dir), "host-a=demo=12").unwrap();
+        let mut writer = guarded(Writer::start(&runs)).await;
+        // The child ignores TERM and its input stays open, so only the KILL ends it.
+        let idle = guarded(runs.settle()).await.unwrap();
+        // The pipe closed with its last holder.
+        guarded(writer.eof()).await;
+        drop(idle);
     }
 
     /// Stand in for cap. Its command starts a new session and leaves a cat
@@ -394,7 +409,6 @@ mod tests {
         runs.settle().await.unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     async fn guarded<T>(event: impl Future<Output = T>) -> T {
         let hang = Duration::from_secs(60);
         // test-sleeps: exception: only guards a hang around an event wait on real processes.
@@ -429,14 +443,7 @@ mod tests {
         let app = String::from_utf8(app.stdout).unwrap();
         let slice = format!("app-hgl_ai_cap_test{}.slice", uuid::Uuid::new_v4().simple());
         let dir = tempfile::tempdir().unwrap();
-        // The shortest grace there is: this case waits it out.
-        let host = dir.path().join("host.toml");
-        std::fs::write(&host, "[roles]\nrun_grace = \"11s\"\n").unwrap();
-        let env = [
-            ("XDG_STATE_HOME".into(), dir.path().into()),
-            ("HGL_AI_HOST_FILE".into(), host.into()),
-        ];
-        let runs = RunLock::new(&env.into(), "host-a=demo=12").unwrap();
+        let runs = RunLock::new(&shortest_grace(&dir), "host-a=demo=12").unwrap();
         let idle = runs.settle().await.unwrap();
         // It closes the lock and ignores TERM. Its end closes the pipe.
         let fd = idle.0.as_raw_fd();

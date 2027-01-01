@@ -115,6 +115,7 @@ async fn start_hub() -> LaidOut {
             builder,
             "owner",
             "bridge.host-a",
+            "tester.host-a",
             "forge",
             "lander",
         ],
@@ -1297,13 +1298,25 @@ struct Repo<'a> {
 
 impl<'a> Repo<'a> {
     async fn new(forge: &'a Forge, name: &str, fork: bool) -> Self {
-        let mut r = Self::unmarked(forge, name, fork).await;
-        r.mark = r.mark_after("", None);
-        r.ok(r.push("lander", "owner", &format!("{}:{MARK}", r.mark)));
-        r
+        Self::initial(forge, name, fork, None).await.marked()
+    }
+
+    fn marked(mut self) -> Self {
+        self.mark = self.mark_after("", None);
+        self.ok(self.push("lander", "owner", &format!("{}:{MARK}", self.mark)));
+        self
     }
 
     async fn unmarked(forge: &'a Forge, name: &str, fork: bool) -> Self {
+        Self::initial(forge, name, fork, None).await
+    }
+
+    async fn initial(forge: &'a Forge, name: &str, fork: bool, tests: Option<&str>) -> Self {
+        let files = tests.map(|t| ("tests.toml", t));
+        Self::with_files(forge, name, fork, files.as_slice()).await
+    }
+
+    async fn with_files(forge: &'a Forge, name: &str, fork: bool, files: &[(&str, &str)]) -> Self {
         let made = forge
             .api("owner", "POST", "user/repos", json!({"name": name}))
             .await;
@@ -1326,7 +1339,14 @@ impl<'a> Repo<'a> {
             receiver: String::new(),
         };
         r.ok(Command::new("git").args(["init", "-q"]).arg(r.work()));
-        r.base = r.commit("owner", &[]);
+        for &(path, text) in files {
+            let file = r.work().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            write(&file, text, 0o600);
+            r.ok(r.git("owner").args(["add", path]));
+        }
+        let tree = r.ok(r.git("owner").arg("write-tree"));
+        r.base = r.commit_tree("owner", &tree, &[]);
         r.ok(r.push("owner", "owner", &format!("{}:{MAIN}", r.base)));
         let rule = json!({"rule_name": "main", "enable_push": true,
             "enable_push_whitelist": true, "push_whitelist_usernames": ["lander"]});
@@ -1339,10 +1359,10 @@ impl<'a> Repo<'a> {
                 .await;
             r.source = "writer".into();
         }
-        r.head = r.commit("writer", &[&r.base]);
+        r.head = r.commit_tree("writer", &tree, &[&r.base]);
         let pr = r.open_pull(&r.source, TASK, &r.head, "work").await;
         assert_eq!(pr["number"], 1);
-        r.merge = r.commit("lander", &[&r.base, &r.head]);
+        r.merge = r.commit_tree("lander", &tree, &[&r.base, &r.head]);
         r.install();
         r.receiver = r.probe(None).receiver;
         r
@@ -1459,8 +1479,12 @@ impl<'a> Repo<'a> {
     /// A new commit each time, even with the same parents.
     fn commit(&self, who: &str, parents: &[&str]) -> String {
         let tree = self.ok(self.git(who).args(["mktree"]).stdin(Stdio::null()));
+        self.commit_tree(who, &tree, parents)
+    }
+
+    fn commit_tree(&self, who: &str, tree: &str, parents: &[&str]) -> String {
         let mut cmd = self.git(who);
-        cmd.args(["commit-tree", &tree, "-m", &hgl_ai_kit::hub::new_id()]);
+        cmd.args(["commit-tree", tree, "-m", &hgl_ai_kit::hub::new_id()]);
         for p in parents {
             cmd.args(["-p", p]);
         }
@@ -1628,12 +1652,13 @@ impl<'a> Repo<'a> {
         self.bare(&self.source).join("logs").join(TASK)
     }
 
-    /// Give the source branch's only move another time.
+    /// Give the source branch's newest move another time.
     fn moved_at(&self, second: u64) {
         let log = std::fs::read_to_string(self.history()).unwrap();
-        assert_eq!(log.lines().count(), 1, "{log}");
-        let [who, zone] = parts(&log);
-        std::fs::write(self.history(), format!("{who} {second} {zone}")).unwrap();
+        let newest = log.split_inclusive('\n').next_back().unwrap();
+        let older = &log[..log.len() - newest.len()];
+        let [who, zone] = parts(newest);
+        std::fs::write(self.history(), format!("{older}{who} {second} {zone}")).unwrap();
     }
 
     async fn land(&self) -> Land {
@@ -2269,6 +2294,39 @@ async fn a_refused_holder_leaves_no_file() {
     std::fs::write(&file, kept).unwrap();
     r.ok(&mut r.landing(&mark));
     r.assert_landed(&mark);
+}
+
+#[tokio::test]
+async fn a_question_reports_the_newest_move_of_the_source_branch() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "moves", true).await;
+    r.moved_at(1_704_067_200);
+    let first = r.probe(Some("")).source.unwrap();
+    assert_eq!(first.moved.as_deref(), Some("2024-01-01T00:00:00Z"));
+
+    let next = r.commit("writer", &[&r.head]);
+    r.move_source(&next, &r.head);
+    r.moved_at(1_704_067_201);
+    let away = r.probe(Some("")).source.unwrap();
+    assert_eq!(away.head, next);
+    assert_eq!(away.moved.as_deref(), Some("2024-01-01T00:00:01Z"));
+
+    r.move_source(&r.head, &next);
+    r.moved_at(1_704_067_202);
+    let returned = r.probe(Some("")).source.unwrap();
+    assert_eq!(returned.head, first.head);
+    assert_ne!(returned.visit, first.visit);
+    assert_eq!(returned.moved.as_deref(), Some("2024-01-01T00:00:02Z"));
+}
+
+#[tokio::test]
+async fn a_source_without_history_supplies_no_move_boundary() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "no-history", false).await;
+    std::fs::remove_file(r.history()).unwrap();
+    let said = r.question(Some(""));
+    assert!(said.contains("the source branch has no history"), "{said}");
+    assert!(!said.contains("hgl-receiver "), "{said}");
 }
 
 /// A branch made again within the second of its newest move would have the same

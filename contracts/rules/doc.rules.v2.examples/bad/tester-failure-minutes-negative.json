@@ -1,0 +1,7 @@
+{
+  "tester": {
+    "after_failure_minutes": {
+      "test-2": -1
+    }
+  }
+}

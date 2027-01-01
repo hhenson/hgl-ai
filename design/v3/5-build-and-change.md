@@ -14,7 +14,6 @@ units/<unit>/recipe.toml                   how it is built; any platform left ou
 units/<unit>/tests.toml                    its release tests, which the tester runs
 units/<unit>/...                           its manifest, lock file, source and tests
 units/release/release.toml                 what the release publishes
-units/deploy/rehearsal.toml                the rehearsal's recipe
 ```
 
 `unit.toml` is the unit's own statement of its boundary. The unit writes it, in its own
@@ -54,18 +53,20 @@ spelling is settled with the contracts (hgl-ai#2386).
 
 ## Where a unit is built and tested
 
-The owner, 2026-12-18: an implementor never builds directly, a task's tree is its build
-tree and keeps its build cache, and building and testing are two jobs.
+An implementor may build and test its change with Cargo before it pushes
+(hgl-ai#6517). Cargo home and target stay beside the checkout in the task's place,
+apart from the builder's output, until the tree is removed. The turn's cap covers
+this work. It takes no place from the builder or tester. Only their results count
+for Ready and landing.
 
-1. **Every build goes through a builder.** No agent runs a compiler. A build that a role
-   asks for runs on the builder of the role's own host, unless the role names another
+1. **A role asks a builder** on its own host unless the role names another
    platform or host. A custom build goes to the builder of the build that it tests. A
    build for a gate, a release or an artifact is of a commit, on a builder of each
    platform asked.
 2. **The task's tree is the build tree.** A task has one tree on a host. The agent works
    in it, a reviewer reads it in its turn and the builder builds in it, so the code is
    checked out once. Every turn ends with a commit and a push by the role, so the tree
-   is clean at a pushed head between turns, and a build is of a commit that the forge
+   is clean at a pushed head between turns, and the builder builds a commit that the forge
    holds (the owner, 2026-12-19, hgl-ai#2445). On a host where
    the task is not worked, the builder's builds of it run in one tree as well. The trees of
    a repository on a host share their git objects. The owner agreed one tree for each
@@ -90,10 +91,10 @@ tree and keeps its build cache, and building and testing are two jobs.
 6. **The tester tests the artifacts.** It does not need the source, and it has hosts and
    limits of its own. It compiles nothing: code that a test needs is compiled by the builder,
    against the unit's artifacts.
-7. **Testing is of two kinds.** Release testing follows the unit's `tests.toml`, whole,
-   and gives the verdict. Custom testing is asked for by an implementor or a reviewer
-   while a feature is developed: scripts, or code compiled against the standard
-   artifacts. It gives a summary and no verdict.
+7. **The tester runs two kinds of tests.** Release testing follows the unit's whole
+   `tests.toml` and gives the verdict. An implementor or reviewer may ask for scripts
+   or code compiled against the standard artifacts while developing a feature.
+   These custom tests give a summary and no verdict.
 
 ## What a unit's gate runs
 
@@ -106,9 +107,9 @@ compiles them with the unit, and the tester runs them.
 | Contract tests | It writes only what its contracts allow, and it reads everything they allow. | For each contract it provides: all it publishes in its tests is checked against the schema. For each it consumes: it accepts every `ok` example, with fields it does not know, and refuses every `bad` one without failing. |
 | Its own integration tier | The real unit as a process. | A real hub and real git where its job needs them. Every other unit is played from the contract examples by the kit's test player. |
 
-The gate never builds, links or starts another unit. A unit's integration tier runs when
-that unit changes, which is requirement 3 of `design/4-non-functional.md` with nothing left
-to choose by path.
+The gate never builds, links or starts another unit. In hgl-ai each unit's integration
+tier runs nightly, for releases and on request (requirement 3 of
+`design/4-non-functional.md`). See [the run instructions](../../units/README.md).
 
 The gate runs on the platforms that the root-owned landing settings ask for the unit. With
 no row for a unit, that is every platform the repository is gated on. The `platforms` line
@@ -276,16 +277,18 @@ line, and a change to `proto` alone selects 47 of the 74 gate steps on Linux.
 | The task's tree | One for a task on a host, for work, for review and for the role's builds, taken in turn and clean at a pushed head between turns. A tree apart for a debug, for a test that changes code and for a gate's merge. |
 | Tests | No test of one unit starts another unit. Fakes come from the contract examples, not from another unit's code. |
 | Review | A reviewer reads one unit's diff against its contracts. |
-| Deploy | Rolls one unit. Keeps the version before. Runs the rehearsal first. Knows what each installed and kept version consumes. |
-| The rehearsal | Runs the release set together, with fake seats, before each roll and every night (V11). Each is a run of its own: a pass is never restated from an earlier night or roll. It is the only cross-unit test. |
+| Deploy | Rolls one unit. Needs its release tests passed, and no test of the units together (V11). Keeps the version before, and puts it back when the new one fails its health check. Knows what each installed and kept version consumes. |
 
 ## What it costs
 
 1. **More changes for one feature.** Today's average change touches 3.1 crates. In v3 that
    is three or four changes. Each is smaller, gated in minutes and reviewed alone. A
    contract change is mechanical and could land by rule.
-2. **The compiler no longer catches a mismatch between units.** Contract tests and the
-   rehearsal do. A mismatch that reaches the rehearsal is a missing example.
+2. **The compiler no longer catches a mismatch between units.** Contract tests
+   do, as far as the examples go.
+   A mismatch that they miss, and that leaves both units healthy, shows in live work.
+   A person then rolls back with one command.
+   Where the contract's examples did not cover the case, the fix adds the missing one.
 3. **Some types are written twice.** Each unit keeps its own types for the messages it
    uses, instead of sharing `proto`.
 4. **Third-party packages are held level by a check,** not by one lock file.

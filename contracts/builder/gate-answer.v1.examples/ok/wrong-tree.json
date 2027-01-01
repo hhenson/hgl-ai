@@ -1,0 +1,9 @@
+{
+  "id": "gate-wrong_tree",
+  "state": "refused",
+  "reason": "The checkout root tree differs from the compiled tree.",
+  "value": {
+    "build": "20261218-164114-a70105",
+    "kind": "wrong_tree"
+  }
+}

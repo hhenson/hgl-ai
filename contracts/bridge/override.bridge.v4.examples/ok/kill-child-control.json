@@ -1,0 +1,26 @@
+{
+  "env": {
+    "id": "kill-child-control-1",
+    "kind": "req.bridge.override",
+    "v": 4,
+    "time": "20261226T052700Z",
+    "sender": "operator",
+    "host": "host-a",
+    "until": "20261226T053200Z",
+    "reply": "_INBOX.operator.kill-child-control-1"
+  },
+  "body": {
+    "way": "kill-child",
+    "item": {
+      "host": "host-a",
+      "seat": {
+        "kind": "control",
+        "name": "controller"
+      },
+      "turn": "20261226T051100Z-host-a-controller-1-1",
+      "pid": 4215,
+      "start": 987654321
+    },
+    "reason": "git ls-remote waiting on interactive login prompt"
+  }
+}

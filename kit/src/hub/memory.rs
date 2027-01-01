@@ -21,7 +21,7 @@
 //! it names of its own: the player does that for the unit under test, and records each
 //! read refused ([`MemoryHub::refused_reads`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -34,14 +34,15 @@ use tokio::sync::watch;
 
 use crate::clock::{Clock, ScriptedClock, Time, whole_second_up};
 use crate::hub::held::{HeldCopy, Source};
-use crate::hub::nats::{bucket, check_under};
+use crate::hub::nats::{ACK_WAIT, bucket, check_doc, check_under};
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
     Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
     Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
-    check_durable, check_event_filters, check_inbox_filters, check_kv_key, check_message_stream,
-    check_name, control_inbox_filters, covers, event_step, first_after, gap_before, is_host,
-    is_token, matches, reply_kind, stream_and_subject, unit_of,
+    check_durable, check_event_filters, check_inbox_filters, check_limit, check_message_stream,
+    check_name, control_inbox_filters, covers, event_step, expiring_control_filters,
+    expiring_note_filters, first_after, gap_before, is_host, is_token, matches, needs_host,
+    reply_kind, stream_and_subject, unit_of,
 };
 use crate::testing::layout::DUPLICATE_WINDOW;
 use crate::way::is_late;
@@ -113,23 +114,130 @@ pub struct Write {
 pub struct NoteReader {
     /// The identity and its durable name.
     consumer: String,
+    /// The creation time of this durable's NOTE reader.
+    created: Time,
     /// Those of notes of its open streams.
     pub filters: Vec<String>,
 }
 
+struct Reader {
+    created: Time,
+    filters: Vec<String>,
+    initial_floor: u64,
+    /// Last sequence delivered, preserved through filter changes and redelivery.
+    through: u64,
+    /// The inactivity limit of a reader of notes, zero for none. It ends by the timer of
+    /// nats-server 2.15.3 ([`Consumer::over`]).
+    idle: Duration,
+    /// When it was made, a pull of it ended or, where `acks_count`, a delivery was answered.
+    active: Time,
+    /// When its timer looks at it next.
+    check: Time,
+    /// It was made with a limit. The hub on NATS takes an answer to a delivery as activity
+    /// only then: it asks once, as it starts to read them (`processInboundAcks`), so a
+    /// limit that is set later does not change it until the hub starts again.
+    acks_count: bool,
+}
+
+impl Reader {
+    /// The hub starts its timer again only where the limit is another.
+    fn limit(&mut self, idle: Duration, now: Time) {
+        if self.idle != idle {
+            (self.idle, self.check) = (idle, after(now, idle));
+        }
+    }
+}
+
+/// `time` and `by`, or the last time that there is.
+fn after(time: Time, by: Duration) -> Time {
+    let by = chrono::Duration::from_std(by).ok();
+    let sum = by.and_then(|by| time.checked_add_signed(by));
+    sum.unwrap_or(Time::MAX_UTC)
+}
+
+/// A NOTE delivery with no final answer, as the hub on NATS times it.
+struct Pending {
+    /// When it was given, or its wait for an answer began again.
+    since: Time,
+    /// It waits to be given again.
+    queued: bool,
+}
+
+impl Pending {
+    /// Once its wait is over it is queued, and its time begins again, once.
+    fn lapse(&mut self, now: Time) {
+        if !self.queued && now >= self.since + ACK_WAIT {
+            (self.since, self.queued) = (self.since + ACK_WAIT, true);
+        }
+    }
+}
+
+struct RecordedEvent {
+    consumer: String,
+    reader_created: Option<Time>,
+    order: u64,
+    event: Ev,
+}
+
 #[derive(Default)]
 struct Consumer {
+    readers: HashMap<&'static str, Reader>,
     note_filters: Vec<String>,
     /// The note filters of each stream of it that a reader holds, where it has any. The
     /// durable's own, `note_filters`, outlive its streams.
     open_notes: Vec<Vec<String>>,
     // All outstanding NOTE orders, including returns and deliveries from
     // previous filters. Events on the same durable have a separate floor.
-    pending_notes: BTreeSet<u64>,
-    note_through: u64,
+    pending_notes: BTreeMap<u64, Pending>,
+    /// The pulls of notes under way: the streams that somebody waits on. One that is open
+    /// and that nobody asks for its next note pulls nothing. A wait that was begun and is
+    /// neither over nor dropped counts as one that goes on.
+    pulls: usize,
     acked: HashSet<u64>,
     taken: HashSet<u64>,
     delivered: HashMap<u64, u64>,
+    /// Delivery counts for deleted NOTE readers, keyed by creation time and message order.
+    past_note_deliveries: HashMap<(Time, u64), u64>,
+}
+
+impl Consumer {
+    /// Whether the inactivity limit of its reader of notes has ended it by `now`: each look
+    /// of the timer until then, as `deleteNotActive` of nats-server 2.15.3 does it.
+    fn over(&mut self, now: Time) -> bool {
+        let Some(reader) = self.readers.get_mut(NOTES) else {
+            return false;
+        };
+        while !reader.idle.is_zero() && reader.check <= now {
+            if self.pulls > 0 {
+                reader.check = after(now, reader.idle);
+                return false;
+            }
+            let at = reader.check;
+            let mut from = reader.active;
+            if after(from, reader.idle) <= at {
+                // Each delivery with no answer holds it for its wait.
+                for pending in self.pending_notes.values_mut() {
+                    pending.lapse(at);
+                    from = from.max(pending.since + ACK_WAIT);
+                }
+            }
+            let next = after(from, reader.idle);
+            if next <= at {
+                return true;
+            }
+            reader.check = next;
+        }
+        false
+    }
+
+    /// Outstanding deliveries survive a filter change. Only new deliveries
+    /// must match the current filters and be ahead of the stream cursor.
+    fn waiting(&self, reader: &Reader, m: &Stored) -> bool {
+        !self.acked.contains(&m.order)
+            && (self.delivered.contains_key(&m.order)
+                || (m.place.seq > reader.through
+                    && reader.filters.iter().any(|f| matches(f, &m.subject))))
+    }
 }
 
 #[derive(Default)]
@@ -149,10 +257,11 @@ struct State {
     once: HashMap<(&'static str, String), (Place, u64, Time)>,
     /// Every publish, note and request attempt (subject, id), in call order.
     sent_calls: Vec<(String, String)>,
+    last_reader: Option<Time>,
     consumers: HashMap<String, Consumer>,
     /// By which consumer, too: each settles a message for itself alone. By the message's
     /// order: another stream of the name gives its place again.
-    events: Vec<(String, u64, Ev)>,
+    events: Vec<RecordedEvent>,
     replies: HashMap<String, Message>,
     /// Every reply sent, with its subject, taken or not.
     answered: Vec<(String, Message)>,
@@ -179,6 +288,8 @@ struct State {
     /// The filter that an `access` row of a unit adds to such a limit. It limits nothing by
     /// itself.
     row_reads: Vec<(String, String)>,
+    /// Per-unit operation grants, kept out of the general subject filters.
+    row_services: HashMap<String, Vec<String>>,
     /// Each read refused: the identity and the name or filter.
     refused: Vec<(String, String)>,
     /// The units that take their requests here, where they are limited.
@@ -188,12 +299,14 @@ struct State {
 }
 
 /// A point where the hub holds one call until a test opens it: `get:<doc>`, after the
-/// read and before it returns; `create:<doc>` and `put:<doc>`, a first write and an
+/// read and before it returns; `keys:<prefix>`, after listing and before returning;
+/// `create:<doc>` and `put:<doc>`, a first write and an
 /// update before it is written, and
 /// `wrote:<doc>`, after it is written and before it returns;
 /// `answer:<reply subject>`, a reply before it is stored;
 /// `newest:<prefix>`, before a held set ([`Hub::doc_hold`]) looks at the hub;
 /// `ack:<stream>/<seq>`, before the delivery is acknowledged;
+/// `nak:<stream>/<seq>`, before the delivery is returned;
 /// `term:<stream>/<seq>`, before the delivery is settled.
 #[derive(Clone, Default)]
 pub struct Gate(Arc<(watch::Sender<bool>, tokio::sync::Notify)>);
@@ -212,6 +325,16 @@ impl Gate {
 }
 
 impl State {
+    // A late action on a delivery must not affect a replacement reader.
+    fn current_reader(&self, consumer: &str, reader: Option<(&str, Time)>) -> bool {
+        reader.is_none_or(|(stream, created)| {
+            self.consumers
+                .get(consumer)
+                .and_then(|c| c.readers.get(stream))
+                .is_some_and(|r| r.created == created)
+        })
+    }
+
     fn store(
         &mut self,
         subject: &str,
@@ -250,15 +373,147 @@ impl State {
         self.once.insert(key, (place, order, stored.accepted_at));
     }
 
+    // A mixed durable has a separate JetStream consumer on each stream.
+    // An update sets the inactivity limit of the notes' one to `idle`, as on NATS.
+    // `since` is where a new one of the events starts.
+    fn open_readers(
+        &mut self,
+        name: &str,
+        filters: &[String],
+        idle: Duration,
+        now: Time,
+        update: bool,
+        since: Option<Time>,
+    ) {
+        let c = self.consumers.entry(name.to_owned()).or_default();
+        for stream in [EVENTS, NOTES] {
+            if !update && c.readers.contains_key(stream) {
+                continue;
+            }
+            let selected: Vec<_> = filters
+                .iter()
+                .filter(|f| stream_of(f) == Some(stream))
+                .cloned()
+                .collect();
+            if selected.is_empty() {
+                continue;
+            }
+            if stream == NOTES {
+                c.note_filters.clone_from(&selected);
+            }
+            let reader = c.readers.entry(stream).or_insert_with(|| {
+                // Even a stopped scripted clock distinguishes a replacement.
+                let created = self
+                    .last_reader
+                    .map_or(now, |last| now.max(last + chrono::Duration::nanoseconds(1)));
+                self.last_reader = Some(created);
+                let initial_floor = self
+                    .messages
+                    .iter()
+                    .find(|m| {
+                        m.place.stream == stream
+                            && (stream != EVENTS || since.is_none_or(|t| m.accepted_at >= t))
+                    })
+                    .map_or_else(
+                        || self.places.get(stream).copied().unwrap_or_default(),
+                        |m| m.place.seq - 1,
+                    );
+                Reader {
+                    created,
+                    filters: Vec::new(),
+                    initial_floor,
+                    through: initial_floor,
+                    idle: Duration::ZERO,
+                    active: now,
+                    check: now,
+                    acks_count: stream == NOTES && !idle.is_zero(),
+                }
+            });
+            reader.filters = selected;
+            if stream == NOTES {
+                reader.limit(idle, now);
+            }
+        }
+    }
+
+    /// Delete one durable of the consumer `name`, leaving the messages.
+    fn remove_reader(&mut self, name: &str, stream: &str) {
+        let Some(c) = self.consumers.get_mut(name) else {
+            return;
+        };
+        let Some(reader) = c.readers.remove(stream) else {
+            return;
+        };
+        for ((s, _), order) in &self.orders {
+            if *s == stream {
+                c.acked.remove(order);
+                c.taken.remove(order);
+                let delivered = c.delivered.remove(order);
+                if stream == NOTES
+                    && let Some(count) = delivered
+                {
+                    c.past_note_deliveries
+                        .insert((reader.created, *order), count);
+                }
+            }
+        }
+        if stream == NOTES {
+            c.note_filters.clear();
+            c.pending_notes.clear();
+        }
+    }
+
+    /// Delete each note reader whose inactivity limit has passed.
+    fn expire(&mut self, clock: &dyn Clock) {
+        let limited = |c: &Consumer| c.readers.get(NOTES).is_some_and(|r| !r.idle.is_zero());
+        // The clock is read only where a reader can end.
+        if !self.consumers.values().any(limited) {
+            return;
+        }
+        let now = clock.now();
+        let over: Vec<String> = (self.consumers.iter_mut())
+            .filter_map(|(name, c)| c.over(now).then(|| name.clone()))
+            .collect();
+        for name in over {
+            self.remove_reader(&name, NOTES);
+        }
+    }
+
+    /// An answer to the delivery of the note `order` moves the time of the delivery, and can be
+    /// activity of its note reader.
+    fn answered_note(&mut self, consumer: &str, order: u64, event: &Ev, now: Time) {
+        let Some(c) = self.consumers.get_mut(consumer) else {
+            return;
+        };
+        if let Some(reader) = c.readers.get_mut(NOTES)
+            && reader.acks_count
+        {
+            (reader.active, reader.check) = (now, after(now, reader.idle));
+        }
+        let Some(pending) = c.pending_notes.get_mut(&order) else {
+            return;
+        };
+        pending.lapse(now);
+        match event {
+            Ev::Progress => pending.since = now,
+            Ev::Nak(delay) if delay.is_zero() => pending.queued = true,
+            Ev::Nak(delay) => {
+                let delay = chrono::Duration::from_std(*delay).ok();
+                let due = delay.and_then(|delay| now.checked_add_signed(delay));
+                pending.since = due.unwrap_or(now) - ACK_WAIT;
+                pending.queued = false;
+            }
+            Ev::Ack | Ev::Term => {}
+        }
+    }
+
     /// What each consumer did with the message at `place` of the stream as it is now.
-    fn events_at(&self, place: &Place) -> impl Iterator<Item = (&str, &Ev)> {
+    fn events_at(&self, place: &Place) -> impl Iterator<Item = &RecordedEvent> {
         let order = self
             .orders
             .get(&(place.stream.as_str(), place.seq))
             .copied();
-        let of = move |(_, o, _): &&(String, u64, Ev)| Some(*o) == order;
-        let events = self.events.iter().filter(of);
-        events.map(|(by, _, e)| (by.as_str(), e))
+        self.events.iter().filter(move |e| Some(e.order) == order)
     }
 
     /// The unit of an identity: as a `hub.toml` declares it, `<identity>`, and per host
@@ -454,7 +709,10 @@ impl MemoryHub {
     /// The write of the document, subject, reply kind or `ack:<place>` after `after`
     /// more of them fails, as
     /// the hub's going away would: where a test stops a unit between two of its writes.
+    /// A subject is that of an event, a note (`note.<seat>`) or a request, which is
+    /// `req.<unit>.<name>` also where it goes to one host.
     /// `ack:<place>` is of a delivery given back (`nak`) too.
+    /// `reader:EVT/state~state` fails a read of that durable's state.
     /// `stream:<stream>` is a read of [`Hub::stream_state`], as `stream:KV_doc_rules`, and
     /// `newest:<prefix>` one of a held set, as `newest:doc.state.task.`.
     pub fn cut(&self, name: &str, after: usize) {
@@ -514,12 +772,10 @@ impl MemoryHub {
 
     /// The rights of one `hub.toml` read as JSON (`file.hub.v1`): its unit's identity, or
     /// the operator's, each `request` row, and each `access` row that writes a subject.
-    /// A row that reads all of [`EVENTS`] or [`NOTES`] as a `stream`, or every key of a
-    /// unit's bucket as `keys`, is added to the unit's limit, where it has one
-    /// ([`Self::reads`]): on NATS each read of the trait goes through with these two. Every
-    /// other target gives some reads only, as `by-sequence` no consumer, and adds none here.
+    /// Whole streams and buckets add subject filters to [`Self::reads`]. Keep
+    /// narrower rights by operation: a get or a stream's state grants no consumer.
     pub fn rights(&self, hub_toml: &Value) {
-        use crate::testing::layout::Target;
+        use crate::testing::layout::{Access, Target};
 
         let who = hub_toml["unit"].as_str();
         if let (Some(unit), Some(identity)) = (who, hub_toml["identity"].as_str()) {
@@ -547,16 +803,27 @@ impl MemoryHub {
                 self.grant(who, subject);
             }
             let reads = row["access"].as_str().is_some_and(|a| a.contains('r'));
-            let filter = match Target::deserialize(&row["target"]) {
-                Ok(Target::Stream { stream }) if stream == EVENTS => Some("evt.>".to_owned()),
-                Ok(Target::Stream { stream }) if stream == NOTES => Some("note.>".to_owned()),
-                Ok(Target::Keys { bucket, keys }) if keys == ">" => {
+            let (Some(who), true, Ok(target)) = (who, reads, Target::deserialize(&row["target"]))
+            else {
+                continue;
+            };
+            let filter = match &target {
+                Target::Stream { stream } if stream == EVENTS => Some("evt.>".to_owned()),
+                Target::Stream { stream } if stream == NOTES => Some("note.>".to_owned()),
+                Target::Keys { bucket, keys } if keys == ">" => {
                     bucket.strip_prefix("doc_").map(|u| format!("doc.{u}.>"))
                 }
                 _ => None,
             };
-            if let (Some(who), true, Some(filter)) = (who, reads, filter) {
-                self.lock().row_reads.push((who.to_owned(), filter));
+            let mut state = self.lock();
+            if let Some(filter) = filter {
+                state.row_reads.push((who.to_owned(), filter));
+            } else {
+                let grants = state.row_services.entry(who.to_owned()).or_default();
+                grants.extend(target.services(Access::R).into_iter().map(|s| s.subject));
+                if let Target::Canary { bucket } = target {
+                    grants.push(format!("canary.{bucket}"));
+                }
             }
         }
     }
@@ -630,6 +897,12 @@ impl MemoryHub {
         self.bump();
     }
 
+    /// Delete just one durable, leaving the messages available to a new reader.
+    pub fn remove_reader(&self, identity: &str, durable: &str, stream: &str) {
+        self.lock()
+            .remove_reader(&format!("{identity}\0{durable}"), stream);
+    }
+
     /// Delete `stream` with all that it holds and make it again, as an administrator may:
     /// [`EVENTS`], or a unit's bucket, `KV_doc_<unit>`. Its sequence starts again after
     /// zero, and its time in [`Hub::stream_state`] is always another, also where the
@@ -659,6 +932,9 @@ impl MemoryHub {
                 state.orders.retain(|(s, _), _| *s != EVENTS);
                 state.ids.retain(|(s, _), _| *s != EVENTS);
                 state.once.retain(|(s, _), _| *s != EVENTS);
+                for c in state.consumers.values_mut() {
+                    c.readers.remove(EVENTS);
+                }
                 state.places.remove(EVENTS);
             }
             let made = state.remade.get(stream).copied().unwrap_or(self.since);
@@ -712,7 +988,7 @@ impl MemoryHub {
     /// What readers did with the message at `place`, in order; in-progress left out.
     pub fn events(&self, place: &Place) -> Vec<Ev> {
         let state = self.lock();
-        let done = state.events_at(place).map(|(_, e)| e);
+        let done = state.events_at(place).map(|e| &e.event);
         done.filter(|e| **e != Ev::Progress).cloned().collect()
     }
 
@@ -720,7 +996,11 @@ impl MemoryHub {
     pub fn ended_by(&self, reader: &NoteReader, place: &Place) -> bool {
         let state = self.lock();
         let mut done = state.events_at(place);
-        done.any(|(by, e)| by == reader.consumer && *e == Ev::Term)
+        done.any(|e| {
+            e.consumer == reader.consumer
+                && e.reader_created == Some(reader.created)
+                && e.event == Ev::Term
+        })
     }
 
     /// Each durable of which `unit` holds a stream of notes now, in the
@@ -734,7 +1014,8 @@ impl MemoryHub {
                 let (who, _) = name.split_once('\0').unwrap_or((name, ""));
                 !c.open_notes.is_empty() && state.unit(who).as_deref() == Some(unit)
             })
-            .map(|(name, c)| {
+            .filter_map(|(name, c)| {
+                let created = c.readers.get(NOTES)?.created;
                 let mut filters = Vec::new();
                 for f in c.open_notes.iter().flatten() {
                     if !filters.contains(f) {
@@ -742,7 +1023,11 @@ impl MemoryHub {
                     }
                 }
                 let consumer = name.clone();
-                NoteReader { consumer, filters }
+                Some(NoteReader {
+                    consumer,
+                    created,
+                    filters,
+                })
             })
             .collect();
         found.sort();
@@ -753,15 +1038,28 @@ impl MemoryHub {
     pub fn given(&self, reader: &NoteReader, place: &Place) -> u64 {
         let state = self.lock();
         let order = state.orders.get(&(place.stream.as_str(), place.seq));
-        let consumer = state.consumers.get(&reader.consumer);
-        let given = order.zip(consumer).and_then(|(o, c)| c.delivered.get(o));
+        let given = order
+            .zip(state.consumers.get(&reader.consumer))
+            .and_then(|(order, c)| {
+                if place.stream != NOTES {
+                    return c.delivered.get(order);
+                }
+                if c.readers
+                    .get(NOTES)
+                    .is_some_and(|r| r.created == reader.created)
+                {
+                    c.delivered.get(order)
+                } else {
+                    c.past_note_deliveries.get(&(reader.created, *order))
+                }
+            });
         given.copied().unwrap_or_default()
     }
 
     pub fn progress_count(&self, place: &Place) -> usize {
         let state = self.lock();
         let done = state.events_at(place);
-        done.filter(|(_, e)| **e == Ev::Progress).count()
+        done.filter(|e| e.event == Ev::Progress).count()
     }
 
     /// Every reply sent, with its subject, in order, taken by its asker or not.
@@ -789,8 +1087,11 @@ impl MemoryHub {
         self.lock().replies.get(subject).cloned()
     }
 
+    /// The state as it is at this time of the clock.
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.expire(self.clock.as_ref());
+        state
     }
 
     fn bump(&self) {
@@ -798,48 +1099,100 @@ impl MemoryHub {
     }
 
     /// All filters start with a literal stream prefix. A seat inbox also
-    /// checks its durable and inherited deliveries on every pull.
+    /// checks its durable and inherited deliveries on every pull; `inbox` is its
+    /// name and its inactivity limit.
     fn deliveries(
         &self,
         consumer: String,
         filters: Vec<String>,
-        inbox: Option<String>,
+        inbox: Option<(String, Duration)>,
+        since: Option<Time>,
     ) -> Deliveries {
         let rx = self.changed.subscribe();
+        if inbox.is_none()
+            && filters
+                .iter()
+                .any(|f| matches!(stream_of(f), Some(EVENTS | NOTES)))
+        {
+            let now = self.clock.now();
+            self.lock()
+                .open_readers(&consumer, &filters, Duration::ZERO, now, true, since);
+        }
         let open = Open::new(self, &consumer, &filters);
         futures::stream::try_unfold((self.clone(), rx, open), move |(hub, mut rx, open)| {
             let (consumer, filters, inbox) = (consumer.clone(), filters.clone(), inbox.clone());
             async move {
+                let _pull = open.pull();
                 loop {
                     rx.borrow_and_update();
                     let next = {
                         let mut state = hub.lock();
                         let state = &mut *state;
+                        let lost = state.consumers.get(&consumer).is_some_and(|c| {
+                            filters
+                                .iter()
+                                .filter_map(|f| stream_of(f))
+                                .any(|s| s != REQUESTS && !c.readers.contains_key(s))
+                        });
+                        if lost {
+                            let idle = inbox.as_ref().map_or(Duration::ZERO, |(_, idle)| *idle);
+                            // Peer coverage was checked only for the original open.
+                            state.open_readers(
+                                &consumer,
+                                &filters,
+                                idle,
+                                hub.clock.now(),
+                                false,
+                                None,
+                            );
+                        }
                         let c = state.consumers.entry(consumer.clone()).or_default();
-                        if let Some(durable) = &inbox {
+                        if let Some((durable, _)) = &inbox {
                             check_inbox_filters(durable, &c.note_filters, &filters)?;
                         }
                         let found = state
                             .messages
                             .iter()
-                            .filter(|m| {
-                                (inbox.is_some() && c.pending_notes.contains(&m.order))
-                                    || filters.iter().any(|f| matches(f, &m.subject))
+                            .find(|m| {
+                                if c.taken.contains(&m.order) {
+                                    return false;
+                                }
+                                // A raw handle keeps its own filters even when another
+                                // handle updates the durable. Only an inbox must inspect
+                                // inherited pending notes outside its filters.
+                                let inherited =
+                                    inbox.is_some() && c.pending_notes.contains_key(&m.order);
+                                if !inherited && !filters.iter().any(|f| matches(f, &m.subject)) {
+                                    return false;
+                                }
+                                let stream = m.place.stream.as_str();
+                                if stream == REQUESTS {
+                                    return !c.acked.contains(&m.order);
+                                }
+                                c.readers.get(stream).is_some_and(|r| c.waiting(r, m))
                             })
-                            .find(|m| !c.acked.contains(&m.order) && !c.taken.contains(&m.order))
                             .cloned();
                         found.map(|m| {
                             c.taken.insert(m.order);
                             if m.place.stream == NOTES {
-                                c.pending_notes.insert(m.order);
-                                c.note_through = c.note_through.max(m.place.seq);
+                                let since = hub.clock.now();
+                                let queued = false;
+                                let pending = Pending { since, queued };
+                                c.pending_notes.insert(m.order, pending);
+                            }
+                            if let Some(r) = c.readers.get_mut(m.place.stream.as_str()) {
+                                r.through = r.through.max(m.place.seq);
                             }
                             let n = c.delivered.entry(m.order).or_default();
                             *n += 1;
-                            (m, *n)
+                            let reader = c
+                                .readers
+                                .get_key_value(m.place.stream.as_str())
+                                .map(|(&stream, r)| (stream, r.created));
+                            (m, *n, reader)
                         })
                     };
-                    if let Some((stored, delivered)) = next {
+                    if let Some((stored, delivered, reader)) = next {
                         if stored.place.stream == NOTES {
                             // For who waits until a note is given ([`MemoryHub::given`]).
                             hub.bump();
@@ -852,6 +1205,7 @@ impl MemoryHub {
                         let acker = MemoryAck {
                             hub: hub.clone(),
                             consumer: consumer.clone(),
+                            reader,
                             order: stored.order,
                             place: stored.place.clone(),
                             settled: AtomicBool::new(false),
@@ -874,9 +1228,12 @@ impl MemoryHub {
     }
 
     /// Settle one delivery of `consumer`: `done`, it is not given again; else it is.
-    fn settle(&self, consumer: &str, order: u64, done: bool) {
+    fn settle(&self, consumer: &str, reader: Option<(&str, Time)>, order: u64, done: bool) {
         {
             let mut state = self.lock();
+            if !state.current_reader(consumer, reader) {
+                return;
+            }
             let c = state.consumers.entry(consumer.to_owned()).or_default();
             c.taken.remove(&order);
             if done {
@@ -884,12 +1241,6 @@ impl MemoryHub {
                 c.acked.insert(order);
             }
         }
-        self.bump();
-    }
-
-    fn record(&self, consumer: &str, order: u64, e: Ev) {
-        let event = (consumer.to_owned(), order, e);
-        self.lock().events.push(event);
         self.bump();
     }
 }
@@ -926,6 +1277,38 @@ impl Open {
         }
         self.hub.bump();
     }
+
+    /// Begin to wait for the next message; `None`: the stream reads no note.
+    fn pull(&self) -> Option<Pull> {
+        if self.notes.is_empty() {
+            return None;
+        }
+        let mut state = self.hub.lock();
+        let c = state.consumers.entry(self.consumer.clone()).or_default();
+        c.pulls += 1;
+        Some(Pull {
+            hub: self.hub.clone(),
+            consumer: self.consumer.clone(),
+        })
+    }
+}
+
+/// A pull of notes, until its stream has a message or is dropped.
+struct Pull {
+    hub: MemoryHub,
+    consumer: String,
+}
+
+impl Drop for Pull {
+    fn drop(&mut self) {
+        let mut state = self.hub.lock();
+        if let Some(c) = state.consumers.get_mut(&self.consumer) {
+            c.pulls -= 1;
+            if let Some(reader) = c.readers.get_mut(NOTES) {
+                reader.active = self.hub.clock.now();
+            }
+        }
+    }
 }
 
 impl Drop for Open {
@@ -941,6 +1324,7 @@ impl Drop for Open {
 struct MemoryAck {
     hub: MemoryHub,
     consumer: String,
+    reader: Option<(&'static str, Time)>,
     order: u64,
     place: Place,
     settled: AtomicBool,
@@ -951,8 +1335,26 @@ impl MemoryAck {
         !self.settled.swap(true, Ordering::SeqCst)
     }
 
+    /// Of a note alone: an event is of another consumer, also under the same durable.
+    fn answered(&self, state: &mut State, e: &Ev) {
+        if self.place.stream == NOTES {
+            state.answered_note(&self.consumer, self.order, e, self.hub.clock.now());
+        }
+    }
+
     fn record(&self, e: Ev) {
-        self.hub.record(&self.consumer, self.order, e);
+        let mut state = self.hub.lock();
+        if state.current_reader(&self.consumer, self.reader) {
+            self.answered(&mut state, &e);
+            state.events.push(RecordedEvent {
+                consumer: self.consumer.clone(),
+                reader_created: self.reader.map(|(_, created)| created),
+                order: self.order,
+                event: e,
+            });
+            drop(state);
+            self.hub.bump();
+        }
     }
 }
 
@@ -964,28 +1366,36 @@ impl Acker for MemoryAck {
         self.hub.pass(&point).await;
         self.record(Ev::Ack);
         if self.first() {
-            self.hub.settle(&self.consumer, self.order, true);
+            self.hub
+                .settle(&self.consumer, self.reader, self.order, true);
         }
         Ok(())
     }
 
     async fn nak(&self, delay: Duration) -> Result<()> {
         self.hub.take_cut(&format!("ack:{}", self.place))?;
+        self.hub.pass(&format!("nak:{}", self.place)).await;
         self.record(Ev::Nak(delay));
         if !self.first() {
             return Ok(());
         }
         if delay.is_zero() {
-            self.hub.settle(&self.consumer, self.order, false);
+            self.hub
+                .settle(&self.consumer, self.reader, self.order, false);
             return Ok(());
         }
         // A NAK outlives the reader: the hub gives it again at its time.
-        let (hub, consumer, order) = (self.hub.clone(), self.consumer.clone(), self.order);
+        let (hub, consumer, order, reader) = (
+            self.hub.clone(),
+            self.consumer.clone(),
+            self.order,
+            self.reader,
+        );
         let delay = chrono::Duration::from_std(delay).unwrap_or(chrono::TimeDelta::MAX);
         let at = hub.clock.now() + delay;
         tokio::spawn(async move {
             hub.clock.until(at).await;
-            hub.settle(&consumer, order, false);
+            hub.settle(&consumer, reader, order, false);
         });
         Ok(())
     }
@@ -995,7 +1405,8 @@ impl Acker for MemoryAck {
         self.hub.pass(&point).await;
         self.record(Ev::Term);
         if self.first() {
-            self.hub.settle(&self.consumer, self.order, true);
+            self.hub
+                .settle(&self.consumer, self.reader, self.order, true);
         }
         Ok(())
     }
@@ -1014,7 +1425,14 @@ impl Drop for MemoryAck {
     /// A delivery dropped unsettled, as by a reader that stopped, comes again.
     fn drop(&mut self) {
         if self.first() {
-            self.hub.settle(&self.consumer, self.order, false);
+            {
+                let mut state = self.hub.lock();
+                if state.current_reader(&self.consumer, self.reader) {
+                    self.answered(&mut state, &Ev::Nak(Duration::ZERO));
+                }
+            }
+            self.hub
+                .settle(&self.consumer, self.reader, self.order, false);
         }
     }
 }
@@ -1029,6 +1447,20 @@ pub struct MemoryClient {
 }
 
 impl MemoryClient {
+    /// A narrow row can add one operation without adding the subject to every
+    /// read. Check all the services that operation needs, including opening a bucket.
+    fn row_allows(&self, services: &[&str]) -> bool {
+        let state = self.hub.lock();
+        let Some(unit) = state.unit(&self.identity) else {
+            return false;
+        };
+        state.row_services.get(&unit).is_some_and(|rows| {
+            services
+                .iter()
+                .all(|service| rows.iter().any(|f| covers(f, service)))
+        })
+    }
+
     pub(crate) fn playing(mut self) -> Self {
         self.playing = true;
         self
@@ -1173,6 +1605,7 @@ impl MemoryClient {
         if !self.hub.lock().may_write(&self.identity, &subject) {
             return Err(State::denied(&self.identity, &subject));
         }
+        self.hub.take_cut(&subject)?;
         self.put_once(&subject, NOTES, &mut msg, None)
     }
 
@@ -1186,7 +1619,7 @@ impl MemoryClient {
     }
 
     fn write(&self, name: &str, change: DocWrite) -> Result<Revision> {
-        let unit = check_doc(name)?.to_owned();
+        let unit = check_doc(name)?.0.to_owned();
         let expected = change.expected();
         self.hub.take_cut(name)?;
         let revision = {
@@ -1234,23 +1667,6 @@ impl MemoryClient {
 /// The one consumer of a unit's requests, whoever takes them.
 fn request_consumer(subject: &str) -> String {
     format!("\0req.{}", unit_of(subject).unwrap_or_default())
-}
-
-/// `doc.<unit>.<key>`: the unit a token, and the key a bucket key, `a/b=c` too.
-fn check_doc(name: &str) -> Result<&str> {
-    let invalid = || HubError::Invalid(format!("{name:?} is not a doc.<unit>.<key>"));
-    let rest = name.strip_prefix("doc.").ok_or_else(invalid)?;
-    let (unit, key) = rest.split_once('.').ok_or_else(invalid)?;
-    let token = |t: &str| {
-        !t.is_empty()
-            && t.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    };
-    if !token(unit) {
-        return Err(invalid());
-    }
-    check_kv_key(key)?;
-    Ok(unit)
 }
 
 /// A subscription filter: tokens of letters, digits, `-` and `_`, or `*`, and `>` last.
@@ -1379,7 +1795,10 @@ impl MemoryClient {
                         // A purge rolls up even the revisions a slow watch has yet to read.
                         let kept = |at: usize| {
                             let purged = state.purged.get(&state.writes[at].name);
-                            purged.is_none_or(|purged| at >= *purged)
+                            purged.is_none_or(|purged| {
+                                at > *purged
+                                    || (at == *purged && state.writes[at].revision == Revision(0))
+                            })
                         };
                         let mut found = None;
                         while found.is_none()
@@ -1405,8 +1824,9 @@ impl MemoryClient {
         .boxed()
     }
 
-    /// The inbox `durable` on the note subjects `filters`.
-    fn inbox(&self, durable: &str, filters: Vec<String>) -> Result<NoteInbox> {
+    /// The inbox `durable` on the note subjects `filters`, with the inactivity limit
+    /// `idle`; zero is none.
+    fn inbox(&self, durable: &str, filters: Vec<String>, idle: Duration) -> Result<NoteInbox> {
         check_durable(durable)?;
         for f in &filters {
             self.check_read(f)?;
@@ -1414,23 +1834,38 @@ impl MemoryClient {
         let name = format!("{}\0{durable}", self.identity);
         let mut state = self.hub.lock();
         let c = state.consumers.entry(name.clone()).or_default();
-        if c.note_filters.is_empty() {
-            c.note_filters.clone_from(&filters);
-        } else {
+        if !c.note_filters.is_empty() {
             check_inbox_filters(durable, &c.note_filters, &filters)?;
         }
-        let (opened_pending, opened_through) = (c.pending_notes.len(), c.note_through);
+        let opened_pending = c.pending_notes.len();
+        state.open_readers(&name, &filters, idle, self.hub.clock.now(), true, None);
+        let opened_through = state.consumers[&name].readers[NOTES].through;
         drop(state);
         Ok(NoteInbox {
             opened_pending,
             opened_through,
-            deliveries: self.hub.deliveries(name, filters, Some(durable.to_owned())),
+            deliveries: (self.hub).deliveries(
+                name,
+                filters,
+                Some((durable.to_owned(), idle)),
+                None,
+            ),
         })
+    }
+
+    /// Refuse what the hub's API `call` tells of the note readers to who reads no note.
+    fn check_note_readers(&self, call: &str) -> Result<()> {
+        let subject = format!("$JS.API.CONSUMER.{call}");
+        if self.row_allows(&[&subject]) || self.hub.lock().reads_notes(&self.identity) {
+            return Ok(());
+        }
+        Err(State::denied(&self.identity, &subject))
     }
 }
 
 /// The documents under `prefix`, for [`Hub::doc_hold`].
 struct HeldHere {
+    keys_only: bool,
     client: MemoryClient,
     prefix: String,
     /// The write that the copy has of each name, by its place in [`State::writes`]: what
@@ -1450,18 +1885,65 @@ impl Source for HeldHere {
         self.has.retain(|name, _| {
             let there = state.docs.contains_key(name);
             if !there {
-                copy.set(name, Ok(None));
+                if self.keys_only {
+                    copy.set_key(name, false);
+                } else {
+                    copy.set(name, Ok(None));
+                }
             }
             there
         });
         let held = state.docs.range(prefix.clone()..);
         for (name, at) in held.take_while(|(name, _)| name.starts_with(prefix)) {
             if self.has.get(name) != Some(at) {
-                copy.set(name, Ok(Some(doc_of(&state.writes[*at]))));
+                if self.keys_only {
+                    copy.set_key(name, true);
+                } else {
+                    copy.set(name, Ok(Some(doc_of(&state.writes[*at]))));
+                }
                 self.has.insert(name.clone(), *at);
             }
         }
         Ok(())
+    }
+}
+
+impl MemoryClient {
+    /// The deliveries of [`Hub::requests`], or without the `shared` ones.
+    fn take_requests(&self, unit: &str, shared: bool) -> Result<Deliveries> {
+        let filter = format!("req.{unit}.>");
+        // One unit: a single token, as `request_consumer` reads it.
+        if unit.contains('.') {
+            return Err(HubError::Invalid(format!("{unit:?} is not a unit")));
+        }
+        check_name("req", &format!("req.{unit}.x"))?;
+        if self.hub.unit_of(&self.identity).as_deref() != Some(unit) {
+            return Err(State::denied(&self.identity, &filter));
+        }
+        let consumer = request_consumer(&filter);
+        let play = self.playing && self.host.is_some();
+        let host = self.host().filter(|_| !play).unwrap_or("*");
+        let mut filters = vec![format!("{HOST_PREFIX}.{unit}.{host}.>")];
+        if shared {
+            filters.push(filter);
+        }
+        let requests = self.hub.deliveries(consumer, filters, None, None);
+        if !play {
+            return Ok(requests);
+        }
+        let hub = self.hub.clone();
+        let unit = unit.to_owned();
+        Ok(requests
+            .map(move |item| {
+                let mut d = item?;
+                if let Ok(m) = &d.message
+                    && let Some(host) = &m.env.host
+                {
+                    d.instance = Some(Arc::new(hub.connect(&hub.identity_of(&unit, host))));
+                }
+                Ok(d)
+            })
+            .boxed())
     }
 }
 
@@ -1522,6 +2004,7 @@ impl Hub for MemoryClient {
                 return Err(HubError::NoRoute(subject));
             }
         }
+        self.hub.take_cut(&subject)?;
         // The deadline as the envelope carries it, a whole second: where this wait ends,
         // the unit reads the request as late.
         let until = whole_second_up(until);
@@ -1549,36 +2032,12 @@ impl Hub for MemoryClient {
     }
 
     async fn requests(&self, unit: &str) -> Result<Deliveries> {
-        let filter = format!("req.{unit}.>");
-        // One unit: a single token, as `request_consumer` reads it.
-        if unit.contains('.') {
-            return Err(HubError::Invalid(format!("{unit:?} is not a unit")));
-        }
-        check_name("req", &format!("req.{unit}.x"))?;
-        if self.hub.unit_of(&self.identity).as_deref() != Some(unit) {
-            return Err(State::denied(&self.identity, &filter));
-        }
-        let consumer = request_consumer(&filter);
-        let play = self.playing && self.host.is_some();
-        let host = self.host().filter(|_| !play).unwrap_or("*");
-        let filters = vec![filter, format!("{HOST_PREFIX}.{unit}.{host}.>")];
-        let requests = self.hub.deliveries(consumer, filters, None);
-        if !play {
-            return Ok(requests);
-        }
-        let hub = self.hub.clone();
-        let unit = unit.to_owned();
-        Ok(requests
-            .map(move |item| {
-                let mut d = item?;
-                if let Ok(m) = &d.message
-                    && let Some(host) = &m.env.host
-                {
-                    d.instance = Some(Arc::new(hub.connect(&hub.identity_of(&unit, host))));
-                }
-                Ok(d)
-            })
-            .boxed())
+        self.take_requests(unit, true)
+    }
+
+    async fn addressed_requests(&self, unit: &str) -> Result<Deliveries> {
+        needs_host(self.host())?;
+        self.take_requests(unit, false)
     }
 
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
@@ -1619,6 +2078,15 @@ impl Hub for MemoryClient {
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
+        self.consume_with_start(durable, filters, None).await
+    }
+
+    async fn consume_with_start(
+        &self,
+        durable: &str,
+        filters: &[String],
+        start: Option<&crate::StartBack>,
+    ) -> Result<Deliveries> {
         for f in filters {
             if !matches!(stream_of(f), Some(EVENTS | NOTES)) || !is_filter(f) {
                 return Err(HubError::Invalid(format!(
@@ -1628,28 +2096,140 @@ impl Hub for MemoryClient {
             self.check_read(f)?;
         }
         let name = format!("{}\0{durable}", self.identity);
-        let notes: Vec<_> = filters
-            .iter()
-            .filter(|f| stream_of(f) == Some(NOTES))
-            .cloned()
-            .collect();
-        if !notes.is_empty() {
-            self.hub
-                .lock()
-                .consumers
-                .entry(name.clone())
-                .or_default()
-                .note_filters = notes;
-        }
-        Ok(self.hub.deliveries(name, filters.to_vec(), None))
+        let since = match start {
+            Some(s) if filters.iter().any(|f| stream_of(f) == Some(EVENTS)) => {
+                s.cutoff(self, durable).await
+            }
+            _ => None,
+        };
+        Ok(self.hub.deliveries(name, filters.to_vec(), None, since))
     }
 
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<NoteInbox> {
-        self.inbox(durable, seat.note_filters().map_err(HubError::Invalid)?)
+        let filters = seat.note_filters().map_err(HubError::Invalid)?;
+        self.inbox(durable, filters, Duration::ZERO)
     }
 
     async fn control_inbox(&self, durable: &str, name: &str) -> Result<NoteInbox> {
-        self.inbox(durable, control_inbox_filters(name)?)
+        self.inbox(durable, control_inbox_filters(name)?, Duration::ZERO)
+    }
+
+    async fn expiring_note_inbox(
+        &self,
+        durable: &str,
+        seat: &Seat,
+        idle: Duration,
+    ) -> Result<NoteInbox> {
+        self.inbox(durable, expiring_note_filters(seat, idle)?, idle)
+    }
+
+    async fn expiring_control_inbox(
+        &self,
+        durable: &str,
+        name: &str,
+        idle: Duration,
+    ) -> Result<NoteInbox> {
+        self.inbox(durable, expiring_control_filters(name, idle)?, idle)
+    }
+
+    async fn note_readers(&self) -> Result<Vec<(String, Vec<String>)>> {
+        self.check_note_readers(&format!("LIST.{NOTES}"))?;
+        let own = format!("{}\0", self.identity);
+        let state = self.hub.lock();
+        let mut readers: Vec<_> = (state.consumers.iter())
+            .filter_map(|(name, c)| {
+                let durable = name.strip_prefix(&own)?.to_owned();
+                Some((durable, c.readers.get(NOTES)?.filters.clone()))
+            })
+            .collect();
+        readers.sort();
+        Ok(readers)
+    }
+
+    async fn retire_note_reader(
+        &self,
+        durable: &str,
+        after: Duration,
+        empty_only: bool,
+    ) -> Result<bool> {
+        check_durable(durable)?;
+        check_limit("the time to its end", after)?;
+        let consumer = super::nats::consumer_name(&self.identity, durable);
+        self.check_note_readers(&format!("INFO.{NOTES}.{consumer}"))?;
+        let now = self.hub.clock.now();
+        let mut state = self.hub.lock();
+        let State {
+            consumers,
+            messages,
+            ..
+        } = &mut *state;
+        let Some(c) = consumers.get_mut(&format!("{}\0{durable}", self.identity)) else {
+            return Ok(false);
+        };
+        let Some(reader) = c.readers.get(NOTES) else {
+            return Ok(false);
+        };
+        let has_note = !c.pending_notes.is_empty()
+            || (messages.iter()).any(|m| m.place.stream == NOTES && c.waiting(reader, m));
+        if empty_only && has_note {
+            return Ok(false);
+        }
+        if let Some(reader) = c.readers.get_mut(NOTES) {
+            reader.limit(after, now);
+        }
+        Ok(true)
+    }
+
+    async fn reader_state(
+        &self,
+        identity: &str,
+        durable: &str,
+        stream: &str,
+    ) -> Result<Option<crate::ReaderState>> {
+        super::check_reader(identity, durable, stream)?;
+        let name = super::nats::consumer_name(identity, durable);
+        let subject = format!("$JS.API.CONSUMER.INFO.{stream}.{name}");
+        // Each unit reads its own events, hence has EVT consumer information.
+        if stream == NOTES
+            && !self.row_allows(&[&subject])
+            && !self.hub.lock().reads_notes(&self.identity)
+        {
+            return Err(State::denied(&self.identity, &subject));
+        }
+        self.hub.take_cut(&format!("reader:{stream}/{name}"))?;
+        let state = self.hub.lock();
+        let Some(c) = state.consumers.get(&format!("{identity}\0{durable}")) else {
+            return Ok(None);
+        };
+        let Some(reader) = c.readers.get(stream) else {
+            return Ok(None);
+        };
+        let mut waiting = 0;
+        let mut first_pending = None;
+        for m in &state.messages {
+            if m.place.stream != stream || !c.waiting(reader, m) {
+                continue;
+            }
+            if c.delivered.contains_key(&m.order) {
+                first_pending.get_or_insert(m.order);
+            }
+            waiting += 1;
+        }
+        // Settlement outlives a purge. A later ack cannot pass an outstanding delivery.
+        let settled = state
+            .orders
+            .iter()
+            .filter_map(|(&(s, seq), order)| {
+                (s == stream && first_pending.is_none_or(|p| *order < p) && c.acked.contains(order))
+                    .then_some(seq)
+            })
+            .max()
+            .unwrap_or(reader.initial_floor);
+        Ok(Some(crate::ReaderState {
+            created: reader.created,
+            settled,
+            waiting,
+        }))
     }
 
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
@@ -1701,7 +2281,9 @@ impl Hub for MemoryClient {
         let Some((subject, message)) = found else {
             return Ok(None);
         };
-        self.check_read(&subject)?;
+        if !self.row_allows(&[&format!("$JS.API.STREAM.MSG.GET.{}", place.stream)]) {
+            self.check_read(&subject)?;
+        }
         Ok(message)
     }
 
@@ -1715,7 +2297,9 @@ impl Hub for MemoryClient {
     /// an identity, and no unit with a bucket.
     async fn stream_state(&self, of: &str) -> Result<StreamState> {
         let (stream, subject) = stream_and_subject(of)?;
-        self.check_read(of)?;
+        if !self.row_allows(&[&format!("$JS.API.STREAM.INFO.{stream}")]) {
+            self.check_read(of)?;
+        }
         self.hub.take_cut(&format!("stream:{stream}"))?;
         let state = self.hub.lock();
         let last = match stream.strip_prefix("KV_doc_") {
@@ -1745,8 +2329,10 @@ impl Hub for MemoryClient {
         through: &Place,
     ) -> Result<EventStep> {
         check_event_filters(filters)?;
-        for f in filters {
-            self.check_read(f)?;
+        if !self.row_allows(&["$JS.API.STREAM.MSG.GET.EVT"]) {
+            for f in filters {
+                self.check_read(f)?;
+            }
         }
         let Some(first) = first_after(after, through)? else {
             return Ok(EventStep::End);
@@ -1768,8 +2354,14 @@ impl Hub for MemoryClient {
     }
 
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
-        check_doc(name)?;
-        self.check_read(name)?;
+        let (unit, key) = check_doc(name)?;
+        let bucket = bucket(unit);
+        if !self.row_allows(&[
+            &format!("$JS.API.STREAM.INFO.KV_{bucket}"),
+            &format!("$JS.API.DIRECT.GET.KV_{bucket}.$KV.{bucket}.{key}"),
+        ]) {
+            self.check_read(name)?;
+        }
         let doc = {
             let state = self.hub.lock();
             state.docs.get(name).map(|&i| doc_of(&state.writes[i]))
@@ -1779,14 +2371,18 @@ impl Hub for MemoryClient {
     }
 
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
-        check_doc(name)?;
-        self.check_read(name)?;
+        let (unit, _) = check_doc(name)?;
+        if !self.row_allows(&[&format!("canary.{}", bucket(unit))]) {
+            self.check_read(name)?;
+        }
         let state = self.hub.lock();
         let start = state.purged.get(name).map_or(0, |i| i + 1);
         Ok(state.writes[start..]
             .iter()
             .rev()
-            .find(|w| w.name == name && w.revision == revision)
+            .filter(|w| w.name == name)
+            .take(super::nats::HISTORY as usize)
+            .find(|w| w.revision == revision)
             .map(doc_of))
     }
 
@@ -1806,8 +2402,32 @@ impl Hub for MemoryClient {
         self.write(name, DocWrite::Delete(revision)).map(drop)
     }
 
+    async fn doc_purge_before(&self, name: &str, keep: Revision, created: Time) -> Result<()> {
+        let (unit, _) = check_doc(name)?;
+        let stream = format!("KV_{}", bucket(unit));
+        let mut state = self.hub.lock();
+        if state.unit(&self.identity).as_deref() != Some(unit) {
+            return Err(State::denied(&self.identity, name));
+        }
+        if state.remade.get(&stream).copied().unwrap_or(self.hub.since) != created {
+            return Err(bucket_made_again(name));
+        }
+        let start = state.purged.get(name).map_or(0, |i| i + 1);
+        if keep != Revision(0)
+            && let Some(at) = state.writes[start..]
+                .iter()
+                .position(|w| w.name == name && w.revision == keep)
+            && let Some(last) = state.writes[start..start + at]
+                .iter()
+                .rposition(|w| w.name == name)
+        {
+            state.purged.insert(name.to_owned(), start + last);
+        }
+        Ok(())
+    }
+
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-        let unit = check_doc(name)?;
+        let (unit, _) = check_doc(name)?;
         self.check_read(name)?;
         let of = name.to_owned();
         Ok(self.watch(unit, name, move |n| n == of))
@@ -1823,6 +2443,17 @@ impl Hub for MemoryClient {
     async fn doc_hold(&self, prefix: &str) -> Result<Held> {
         check_under(prefix)?;
         Ok(Held::new(HeldHere {
+            keys_only: false,
+            client: self.clone(),
+            prefix: prefix.to_owned(),
+            has: BTreeMap::new(),
+        }))
+    }
+
+    async fn doc_hold_keys(&self, prefix: &str) -> Result<crate::HeldKeys> {
+        check_under(prefix)?;
+        Ok(crate::HeldKeys::new(HeldHere {
+            keys_only: true,
             client: self.clone(),
             prefix: prefix.to_owned(),
             has: BTreeMap::new(),
@@ -1840,14 +2471,17 @@ impl Hub for MemoryClient {
             }
             (false, None) => self.check_read_as(">", prefix)?,
         }
-        let state = self.hub.lock();
-        Ok(state
+        let keys = self
+            .hub
+            .lock()
             .docs
             .range(prefix.to_owned()..)
             .map(|(k, _)| k)
             .take_while(|k| k.starts_with(prefix))
             .cloned()
-            .collect())
+            .collect();
+        self.hub.pass(&format!("keys:{prefix}")).await;
+        Ok(keys)
     }
 }
 
@@ -1861,6 +2495,114 @@ mod tests {
     #[tokio::test]
     async fn the_hub_suite() {
         hub_suite::run(&hub_suite::Memory::default()).await;
+    }
+
+    #[tokio::test]
+    async fn only_a_known_reader_on_this_platform_bounds_a_new_name() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.unit("worker", "pool", true);
+        let sender = hub.connect("source");
+        let filters = ["evt.source.a".into(), "evt.source.b".into()];
+        let publish = async |kind: &str| {
+            sender
+                .publish(Draft::new(kind, json!({})))
+                .await
+                .unwrap()
+                .place
+        };
+        let old = publish("evt.source.a").await;
+        clock.advance(chrono::Duration::hours(1));
+        let boundary = publish("evt.source.b").await;
+        clock.advance(chrono::Duration::hours(2));
+        let recent = publish("evt.source.a").await;
+        let peers = [
+            ("a", "linux-arm64"),
+            ("b", "linux-x86_64"),
+            ("c", "linux-x86_64"),
+        ];
+        let start = crate::StartBack::new("linux-x86_64", peers);
+        let first = hub.connect("pool.a");
+        let other = hub.connect("pool.b");
+        let joining = hub.connect("pool.c");
+        let mut a = first
+            .consume_with_start(
+                "worker",
+                &filters,
+                Some(&crate::StartBack::new("linux-arm64", peers)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(a.next().await.unwrap().unwrap().place(), &old);
+        // A is running on another architecture. C is configured but absent.
+        let mut b = other
+            .consume_with_start("worker", &filters, Some(&start))
+            .await
+            .unwrap();
+        let delivery = b.next().await.unwrap().unwrap();
+        assert_eq!(delivery.place(), &old);
+        delivery.nak(Duration::ZERO).await.unwrap();
+        drop(b);
+        let mut c = joining
+            .consume_with_start("worker", &filters, Some(&start))
+            .await
+            .unwrap();
+        let delivery = c.next().await.unwrap().unwrap();
+        assert_eq!(delivery.place(), &boundary);
+        delivery.ack().await.unwrap();
+        drop(c);
+        clock.advance(chrono::Duration::hours(3));
+        // A restart keeps both a pending delivery and an unread one below the new cutoff.
+        let mut b = other
+            .consume_with_start("worker", &filters, Some(&start))
+            .await
+            .unwrap();
+        assert_eq!(b.next().await.unwrap().unwrap().place(), &old);
+        let mut c = joining
+            .consume_with_start("worker", &filters, Some(&start))
+            .await
+            .unwrap();
+        assert_eq!(c.next().await.unwrap().unwrap().place(), &recent);
+
+        let d = hub.connect("pool.d");
+        hub.cut("reader:EVT/pool+b~worker", 0);
+        let mut all = d
+            .consume_with_start("worker", &filters, Some(&start))
+            .await
+            .unwrap();
+        assert_eq!(all.next().await.unwrap().unwrap().place(), &old);
+        let e = hub.connect("pool.e");
+        let mut all = e.consume("worker", &filters).await.unwrap();
+        assert_eq!(all.next().await.unwrap().unwrap().place(), &old);
+    }
+
+    #[tokio::test]
+    async fn losing_both_event_readers_restores_the_whole_stream() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.unit("worker", "worker", true);
+        let peer = hub.connect("worker.a");
+        let joining = hub.connect("worker.b");
+        let filters = ["evt.worker.work".into()];
+        let publish = async || {
+            peer.publish(Draft::new("evt.worker.work", json!({})))
+                .await
+                .unwrap()
+                .place
+        };
+        let old = publish().await;
+        clock.advance(chrono::Duration::hours(3));
+        drop(peer.consume("worker", &filters).await.unwrap());
+        let start = crate::StartBack::new("linux-arm64", [("a", "linux-arm64")]);
+        let mut reader = joining
+            .consume_with_start("worker", &filters, Some(&start))
+            .await
+            .unwrap();
+        let recent = publish().await;
+        let got = reader.next().await.unwrap().unwrap();
+        assert_eq!(got.place(), &recent);
+        got.ack().await.unwrap();
+        hub.remove_reader("worker.a", "worker", EVENTS);
+        hub.remove_reader("worker.b", "worker", EVENTS);
+        assert_eq!(reader.next().await.unwrap().unwrap().place(), &old);
     }
 
     #[tokio::test]
@@ -1987,6 +2729,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn raw_handles_keep_their_filters_when_a_returned_event_is_pending() {
+        let (hub, _) = MemoryHub::scripted();
+        let state = hub.connect("state");
+        let mut a = state.consume("d", &["evt.state.a".into()]).await.unwrap();
+        let first = state
+            .publish(Draft::new("evt.state.a", json!(1)))
+            .await
+            .unwrap();
+        let returned = a.next().await.unwrap().unwrap();
+        assert_eq!(returned.place(), &first.place);
+        returned.nak(Duration::ZERO).await.unwrap();
+
+        let mut b = state.consume("d", &["evt.state.b".into()]).await.unwrap();
+        let waiting = async || {
+            state
+                .reader_state("state", "d", EVENTS)
+                .await
+                .unwrap()
+                .unwrap()
+                .waiting
+        };
+        assert_eq!(waiting().await, 1);
+        assert!(futures::poll!(b.next()).is_pending());
+        let second = state
+            .publish(Draft::new("evt.state.b", json!(2)))
+            .await
+            .unwrap();
+        assert_eq!(waiting().await, 2);
+        let again = a.next().await.unwrap().unwrap();
+        assert_eq!((again.place(), again.delivered), (&first.place, 2));
+        again.ack().await.unwrap();
+        assert_eq!(waiting().await, 1);
+        assert!(futures::poll!(a.next()).is_pending());
+        let matching = b.next().await.unwrap().unwrap();
+        assert_eq!(matching.place(), &second.place);
+        matching.ack().await.unwrap();
+        assert_eq!(waiting().await, 0);
+    }
+
+    #[tokio::test]
+    async fn observing_a_reader_respects_rights_and_hub_failure() {
+        let (hub, _) = MemoryHub::scripted();
+        hub.reads("watcher", &[]);
+        let watcher = hub.connect("watcher");
+        let state = hub.connect("state");
+        let filters = ["evt.state.>".into(), "note.desk".into()];
+        let mut deliveries = state.consume("state", &filters).await.unwrap();
+        assert!(denied(&watcher.reader_state("state", "state", NOTES).await));
+        let note = state
+            .reader_state("state", "state", NOTES)
+            .await
+            .unwrap()
+            .unwrap();
+        let observe = async || watcher.reader_state("state", "state", EVENTS).await;
+        hub.cut("reader:EVT/state~state", 0);
+        assert!(matches!(observe().await, Err(HubError::Unreachable { .. })));
+        assert_eq!(observe().await.unwrap().unwrap().waiting, 0);
+        assert!(
+            watcher
+                .reader_state("state", "state", "missing")
+                .await
+                .is_err()
+        );
+
+        state
+            .publish(Draft::new("evt.state.x", json!(1)))
+            .await
+            .unwrap();
+        let old = deliveries.next().await.unwrap().unwrap();
+        hub.remove_reader("state", "state", EVENTS);
+        assert_eq!(observe().await.unwrap(), None);
+        assert_eq!(
+            state.reader_state("state", "state", NOTES).await.unwrap(),
+            Some(note)
+        );
+        let new = deliveries.next().await.unwrap().unwrap();
+        old.ack().await.unwrap();
+        assert_eq!(observe().await.unwrap().unwrap().waiting, 1);
+        new.ack().await.unwrap();
+        assert_eq!(observe().await.unwrap().unwrap().waiting, 0);
+    }
+
+    #[tokio::test]
     async fn an_ack_gate_holds_settlement_until_it_opens() {
         let (hub, _) = MemoryHub::scripted();
         let unit = hub.connect("worker");
@@ -2043,6 +2868,30 @@ mod tests {
         assert_eq!((has.len(), &has[x]), (1, &had[x]), "equal, and yet another");
         let sign = |doc: &Doc| doc.value.as_f64().unwrap().is_sign_negative();
         assert!(sign(&has[x]) && !sign(&had[x]));
+    }
+
+    #[tokio::test]
+    async fn held_keys_recover_after_a_cancelled_read_and_a_cut() {
+        let (hub, _) = MemoryHub::scripted();
+        let docs = hub.connect("docs");
+        let keys = docs.doc_hold_keys("doc.docs.a.").await.unwrap();
+        let (x, y) = ("doc.docs.a.x", "doc.docs.a.y");
+        docs.doc_create(x, json!(1)).await.unwrap();
+        assert!(keys.newest().await.unwrap().contains(x));
+        let gate = hub.gate("newest:doc.docs.a.");
+        let mut read = Box::pin(keys.newest());
+        assert!(futures::poll!(&mut read).is_pending());
+        gate.reached().await;
+        drop(read);
+        gate.open();
+        hub.lock().docs.remove(x);
+        docs.doc_create(y, json!(2)).await.unwrap();
+        hub.cut("newest:doc.docs.a.", 0);
+        assert!(matches!(
+            keys.newest().await,
+            Err(HubError::Unreachable { .. })
+        ));
+        assert_eq!(keys.newest().await.unwrap().iter().collect::<Vec<_>>(), [y]);
     }
 
     /// Held back or cut off, a held set gives nothing old, and then all.
@@ -2105,6 +2954,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cut_of_a_note_fails_the_next_send_to_that_seat_alone() {
+        let (hub, _) = MemoryHub::scripted();
+        hub.grant("sender", "note.>");
+        let sender = hub.connect("sender");
+        let note = |id: &str| Draft::new("note.note", json!({})).id(id);
+        let seat = Seat::from_key("worker.impl.demo.7").unwrap();
+
+        hub.cut("note.desk", 1);
+        hub.cut("note.worker.impl.demo.7", 0);
+        sender.send_note("desk", note("a")).await.unwrap();
+        sender.send_note("other", note("b")).await.unwrap();
+        let cut = sender.send_note("desk", note("c")).await;
+        assert!(matches!(cut, Err(HubError::Unreachable { .. })), "{cut:?}");
+        let cut = sender.send_note_to(&seat, note("d")).await;
+        assert!(matches!(cut, Err(HubError::Unreachable { .. })), "{cut:?}");
+        let sent = || {
+            let sent = hub.stored().into_iter().map(|s| s.subject);
+            sent.collect::<Vec<_>>()
+        };
+        assert_eq!(sent(), ["note.desk", "note.other"]);
+
+        // Each cut is of one send: the same note goes out at the next try.
+        sender.send_note("desk", note("c")).await.unwrap();
+        sender.send_note_to(&seat, note("d")).await.unwrap();
+        assert_eq!(sent()[2..], ["note.desk", "note.worker.impl.demo.7"]);
+    }
+
+    #[tokio::test]
+    async fn a_cut_of_a_request_fails_the_next_ask_and_stores_nothing() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.only("req.a.x", &["asker"]);
+        let asker = hub.connect("asker");
+        let ask = || asker.request(Draft::new("req.a.x", json!({})).id("r"), clock.now());
+        hub.cut("req.a.x", 0);
+        let cut = ask().await;
+        assert!(matches!(cut, Err(HubError::Unreachable { .. })), "{cut:?}");
+        assert!(hub.stored().is_empty());
+        assert!(matches!(ask().await, Ok(Answer::NoAnswer { .. })));
+        assert_eq!(hub.stored().len(), 1);
+    }
+
+    async fn note_for_desk() -> (MemoryHub, MemoryClient, Deliveries, Place) {
+        let (hub, _) = MemoryHub::scripted();
+        hub.grant("reader", "note.>");
+        let reader = hub.connect("reader");
+        let first = reader.consume("desk", &["note.desk".into()]).await.unwrap();
+        let place = reader
+            .send_note("desk", Draft::new("note.note", json!({})))
+            .await
+            .unwrap()
+            .place;
+        (hub, reader, first, place)
+    }
+
+    #[tokio::test]
+    async fn a_replayed_note_keeps_each_readers_history() {
+        let (hub, reader, mut first, place) = note_for_desk().await;
+        let original = hub.note_readers("reader").remove(0);
+        first.next().await.unwrap().unwrap().term().await.unwrap();
+        assert!(hub.ended_by(&original, &place));
+
+        drop(first);
+        hub.remove_reader("reader", "desk", NOTES);
+        let mut replacement = reader.consume("desk", &["note.desk".into()]).await.unwrap();
+        let current = hub.note_readers("reader").remove(0);
+        assert_eq!(hub.given(&original, &place), 1);
+        assert_eq!(hub.given(&current, &place), 0);
+        let replay = replacement.next().await.unwrap().unwrap();
+        assert_eq!(replay.message.as_ref().unwrap().place, place);
+        assert!(!hub.ended_by(&current, &place));
+        assert!(hub.ended_by(&original, &place));
+        assert_eq!(hub.events(&place), [Ev::Term]);
+
+        drop(replay);
+        let replay = replacement.next().await.unwrap().unwrap();
+        assert_eq!(hub.given(&current, &place), 2);
+        assert_eq!(hub.given(&original, &place), 1);
+        replay.term().await.unwrap();
+        assert!(hub.ended_by(&current, &place));
+        assert!(hub.ended_by(&original, &place));
+        assert_eq!(hub.events(&place), [Ev::Term, Ev::Term]);
+    }
+
+    #[tokio::test]
+    async fn a_late_term_cannot_end_the_replacement_readers_note() {
+        let (hub, reader, mut first, place) = note_for_desk().await;
+        let old = first.next().await.unwrap().unwrap();
+        drop(first);
+        hub.remove_reader("reader", "desk", NOTES);
+        let mut replacement = reader.consume("desk", &["note.desk".into()]).await.unwrap();
+        let current = replacement.next().await.unwrap().unwrap();
+        let desk = &hub.note_readers("reader")[0];
+        old.term().await.unwrap();
+        assert!(hub.events(&place).is_empty());
+        assert!(!hub.ended_by(desk, &place));
+        assert!(!reader.settled("reader", "desk", &place).await.unwrap());
+        current.term().await.unwrap();
+        assert!(hub.ended_by(desk, &place));
+        assert_eq!(hub.events(&place), [Ev::Term]);
+    }
+
+    #[tokio::test]
     async fn inbox_counts_and_refuses_an_inherited_foreign_note() {
         let (hub, _) = MemoryHub::scripted();
         hub.grant("reader", "note.>");
@@ -2147,6 +3098,154 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    /// A pull that is under way keeps a reader, a stream that nobody waits on does not.
+    #[tokio::test]
+    async fn a_note_reader_ends_by_the_clock_once_nothing_pulls() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.grant("reader", "note.>");
+        let reader = hub.connect("reader");
+        let seat = Seat::from_key("control.desk").unwrap();
+        let idle = Duration::from_secs(14 * 86_400);
+        let days = chrono::Duration::days;
+        let second = chrono::Duration::seconds(1);
+        let there = async || !reader.note_readers().await.unwrap().is_empty();
+        let open = async || {
+            let inbox = reader.expiring_note_inbox("desk", &seat, idle).await;
+            inbox.unwrap()
+        };
+        let unpolled = open().await;
+        clock.advance(days(14) - second);
+        assert!(there().await);
+        clock.advance(second);
+        assert!(!there().await);
+        drop(unpolled);
+
+        let mut inbox = open().await;
+        assert!(futures::poll!(inbox.deliveries.next()).is_pending());
+        clock.advance(days(20));
+        assert!(there().await);
+        drop(inbox);
+        clock.advance(days(14) - second);
+        assert!(there().await);
+        clock.advance(second);
+        assert!(!there().await);
+
+        // An open without a limit takes it away.
+        drop(reader.note_inbox("desk", &seat).await.unwrap());
+        clock.advance(days(100));
+        assert!(there().await);
+
+        hub.reads("blind", &["evt.a.said".into()]);
+        let blind = hub.connect("blind");
+        let refused = [
+            blind.note_readers().await.map(drop),
+            (blind.retire_note_reader("desk", idle, false).await).map(drop),
+        ];
+        for refused in refused {
+            assert!(matches!(refused, Err(HubError::Denied { .. })));
+        }
+    }
+
+    /// A durable has a consumer of its own on each stream: what becomes of an event is no
+    /// activity of the reader of notes. An answer to a note is, also a second one.
+    #[tokio::test]
+    async fn an_answer_to_an_event_keeps_no_note_reader_of_its_durable() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.grant("reader", "note.>");
+        let reader = hub.connect("reader");
+        let seat = Seat::from_key("control.desk").unwrap();
+        let there = async || !reader.note_readers().await.unwrap().is_empty();
+        let pass = |seconds| clock.advance(chrono::Duration::seconds(seconds));
+        let idle = Duration::from_secs(10);
+        let inbox = reader.expiring_note_inbox("desk", &seat, idle).await;
+        let mut inbox = inbox.unwrap();
+        let note = Draft::new("note.note", json!({}));
+        reader.send_note_to(&seat, note).await.unwrap();
+        let note = inbox.deliveries.next().await.unwrap().unwrap().into_acker();
+        drop(inbox);
+        note.ack().await.unwrap();
+        pass(5);
+        note.ack().await.unwrap();
+        pass(9);
+        assert!(there().await);
+
+        let filters = ["evt.reader.said".to_owned()];
+        let mut events = reader.consume("desk", &filters).await.unwrap();
+        for _ in 0..4 {
+            let event = Draft::new("evt.reader.said", json!({}));
+            reader.publish(event).await.unwrap();
+        }
+        let mut next = async || events.next().await.unwrap().unwrap();
+        next().await.ack().await.unwrap();
+        next().await.term().await.unwrap();
+        next().await.into_acker().in_progress().await.unwrap();
+        drop(next().await);
+        assert!(there().await);
+        pass(1);
+        assert!(!there().await);
+    }
+
+    /// The end of a retired reader that has given a note, by what became of the note. The
+    /// cases of an ack and of no answer were measured on nats-server 2.15.3, with other
+    /// limits. The rest is as `deleteNotActive`, `checkPending` and `processNak` have it.
+    #[tokio::test]
+    async fn an_answer_moves_the_end_of_a_retired_reader_as_on_nats() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.grant("reader", "note.>");
+        let reader = hub.connect("reader");
+        let seat = Seat::from_key("control.desk").unwrap();
+        let note = Draft::new("note.note", json!({}));
+        let place = reader.send_note_to(&seat, note).await.unwrap().place;
+        let there = async || !reader.note_readers().await.unwrap().is_empty();
+        let s = Duration::from_secs;
+        let wait = ACK_WAIT.as_secs();
+        // Made with a limit, the answer, and in seconds from its retirement, which is when it
+        // gave the note: the answer's time and the reader's end. The limit is 10 s.
+        for (limited, answer, answered, end) in [
+            (true, None, 2, 2 * wait + 10),
+            (false, None, 2, 2 * wait + 10),
+            // Before the timer's first look, and after it.
+            (true, Some(Ev::Ack), 2, 12),
+            (false, Some(Ev::Ack), 2, 10),
+            (true, Some(Ev::Ack), 60, 70),
+            (false, Some(Ev::Ack), 60, wait + 10),
+            (true, Some(Ev::Term), 60, 70),
+            (true, Some(Ev::Progress), 60, 60 + 2 * wait + 10),
+            (true, Some(Ev::Nak(s(0))), 60, wait + 10),
+            (true, Some(Ev::Nak(s(60))), 60, 120 + wait + 10),
+        ] {
+            let case = format!("{limited} {answer:?} {answered}");
+            let inbox = match limited {
+                true => reader.expiring_note_inbox("desk", &seat, s(86_400)).await,
+                false => reader.note_inbox("desk", &seat).await,
+            };
+            let mut inbox = inbox.unwrap();
+            assert_eq!(inbox.opened_pending, 0, "{case}");
+            let held = inbox.deliveries.next().await.unwrap().unwrap();
+            assert_eq!((held.place(), held.delivered), (&place, 1), "{case}");
+            let held = held.into_acker();
+            let retire = async |empty| reader.retire_note_reader("desk", s(10), empty).await;
+            assert_eq!(retire(true).await, Ok(false), "{case}");
+            assert_eq!(retire(false).await, Ok(true), "{case}");
+            let start = clock.now();
+            let at = |seconds| start + chrono::Duration::from_std(s(seconds)).unwrap();
+            clock.set(at(answered));
+            match &answer {
+                None => {}
+                Some(Ev::Progress) => held.in_progress().await.unwrap(),
+                Some(Ev::Nak(delay)) => held.nak(*delay).await.unwrap(),
+                Some(Ev::Ack) => held.ack().await.unwrap(),
+                Some(Ev::Term) => held.term().await.unwrap(),
+            }
+            clock.set(at(end - 1));
+            assert!(there().await, "{case}");
+            clock.set(at(end));
+            assert!(!there().await, "{case}");
+            // What is held of the one that is gone settles nothing of the next.
+            held.ack().await.unwrap();
+        }
     }
 
     /// hgl-ai#3256: a note that was given back and is removed before it is given again is no
@@ -2365,7 +3464,15 @@ mod tests {
         let mut filters = seat.note_filters().unwrap();
         filters.reverse();
         filters.push("evt.reader.>".into());
-        drop(reader.consume("desk", &filters).await.unwrap());
+        let mut mixed = reader.consume("desk", &filters).await.unwrap();
+        let event = reader
+            .publish(Draft::new("evt.reader.x", json!({})))
+            .await
+            .unwrap();
+        mixed.next().await.unwrap().unwrap().ack().await.unwrap();
+        let desk = &hub.note_readers("reader")[0];
+        assert_eq!(hub.given(desk, &event.place), 1);
+        drop(mixed);
         let other = Seat::from_key("control.other").unwrap();
         assert!(matches!(
             reader.note_inbox("desk", &other).await,
@@ -2668,12 +3775,13 @@ mod tests {
                 refused("sender", "note.>"),
                 refused("reader", "evt.teller.other"),
                 refused("sender", "doc.teller.a.x"),
+                refused("reader", "doc.teller.>"),
             ]
         );
     }
 
     /// A row adds its read to its own unit's limit, and limits no unit that has none. One
-    /// that writes adds no read, nor does one with which NATS gives some reads and not others.
+    /// that writes adds no read. A row for a single operation adds only that operation.
     #[tokio::test]
     async fn a_row_adds_a_read_that_is_whole_on_nats() {
         let (hub, _clock) = MemoryHub::scripted();
@@ -2695,7 +3803,7 @@ mod tests {
             (keys("keys", ">"), "rw", true, false),
             (keys("keys", ">"), "w", false, false),
             (keys("keys", "a.>"), "r", false, false),
-            (keys("direct-keys", ">"), "r", false, false),
+            (keys("direct-keys", ">"), "r", true, false),
             (of("stream", "EVT"), "r", false, true),
             (of("stream", "KV_doc_keeper"), "r", false, false),
             (of("by-sequence", "EVT"), "r", false, false),
@@ -2716,9 +3824,16 @@ mod tests {
             hub.reads(&unit, &[]);
             assert_eq!(denied(&reader.doc_get(doc).await), !reads_doc, "{what}");
             assert_eq!(denied(&reader.fetch("x").await), !reads_event, "{what}");
+            let by_sequence = target == of("by-sequence", "EVT");
             assert_eq!(
                 denied(&reader.read_at(&event).await),
-                !reads_event,
+                !(reads_event || by_sequence),
+                "{what}"
+            );
+            let every_key = reads_doc && target["kind"] == "keys";
+            assert_eq!(
+                denied(&reader.doc_get_at(doc, Revision(1)).await),
+                !every_key,
                 "{what}"
             );
         }

@@ -1,15 +1,15 @@
 //! A unit's version can be an earlier commit than the landing that built it.
 use super::*;
 
-const NEXT: &str = "3333333333333333333333333333333333333333";
+pub(super) const NEXT: &str = "3333333333333333333333333333333333333333";
 const VERSION: &str = "4444444444444444444444444444444444444444";
-const NEW_BUILD: &str = "20261218-191000-aaaaaa";
-const NEW_RUN: &str = "20261218-191100-aaaaaa";
+pub(super) const NEW_BUILD: &str = "20261218-191000-aaaaaa";
+pub(super) const NEW_RUN: &str = "20261218-191100-aaaaaa";
 const NEW_PACKAGE: &str = "20261218-191200-bbbbbb";
 const PACKAGE_RUN: &str = "20261218-191300-bbbbbb";
 
 // The archive has only the landing, never the version's own commit.
-async fn land(f: &Fleet, units: &[&str]) {
+pub(super) async fn land(f: &Fleet, units: &[&str]) {
     let old = f.opts.manifests.join(MAIN);
     for unit in units {
         let dir = f.opts.manifests.join(NEXT).join(unit);
@@ -23,6 +23,7 @@ async fn land(f: &Fleet, units: &[&str]) {
     let body = &mut landed["body"];
     body["merge"]["resulting_main"] = json!(NEXT);
     body["merge"]["merge_commit"] = json!(NEXT);
+    body["merge"]["previous_main"] = json!(MAIN);
     body["units"] = units
         .iter()
         .map(|unit| json!({"unit":unit,"platforms":["linux-x86_64"]}))
@@ -30,13 +31,17 @@ async fn land(f: &Fleet, units: &[&str]) {
     f.check("evt.lander.landed.v1", body);
     let about = serde_json::from_value(landed["env"]["about"].clone()).unwrap();
     f.hub("lander")
-        .publish(Draft::new("evt.lander.landed", landed["body"].clone()).about(about))
+        .publish(
+            Draft::new("evt.lander.landed", landed["body"].clone())
+                .id(LANDED_NEXT)
+                .about(about),
+        )
         .await
         .unwrap();
 }
 
 // The build of `from`, made again as `id` at another landing.
-async fn build(f: &Fleet, from: &str, id: &str, head: &str, version: &str) -> Value {
+pub(super) async fn build(f: &Fleet, from: &str, id: &str, head: &str, version: &str) -> Value {
     let mut b = f.work("builder", "build", from).await;
     b["id"] = json!(id);
     b["head"] = json!(head);
@@ -48,7 +53,7 @@ async fn build(f: &Fleet, from: &str, id: &str, head: &str, version: &str) -> Va
     b
 }
 
-async fn verdict(f: &Fleet, id: &str, build: &Value) {
+pub(super) async fn verdict(f: &Fleet, id: &str, build: &Value) {
     let mut v = f.work("tester", "run", RUN).await;
     v["id"] = json!(id);
     v["build"] = build["id"].clone();

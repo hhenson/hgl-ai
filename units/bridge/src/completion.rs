@@ -49,6 +49,7 @@ impl Job {
             ready: false,
             read: None,
             tree: None,
+            undo: Default::default(),
         }
     }
 
@@ -254,18 +255,19 @@ fn start_body(seat: &Value, turn: &Value, msg: Option<&Message>) -> Value {
     event
 }
 
+/// Whether `start` names the notes of `turn`: all of them, in their order.
+pub(super) fn same_notes(turn: &Value, start: &Value) -> bool {
+    let notes = list(turn, "notes").iter();
+    notes.eq(list(start, "notes").iter().map(|note| &note["id"]))
+}
+
 /// The id of a turn that keeps its own start.
 fn own_start(turn: &Value) -> Result<&str> {
     let id = turn["id"].as_str().context("missing turn id")?;
     let start = &turn["start"];
-    let others = |of: &Value| -> Vec<Value> {
-        let notes = list(of, "notes").iter().skip(1);
-        notes.map(|n| n.get("id").unwrap_or(n).clone()).collect()
-    };
     ensure!(
         start["id"] == id
-            && others(turn) == others(start)
-            && start["notes"][0]["id"] == turn["notes"][0]
+            && same_notes(turn, start)
             && start["phase"] == "started"
             && start.get("binding") == turn.get("binding")
             && (turn["binding"].is_u64() || start["can_write"] == false),
@@ -482,6 +484,10 @@ pub(super) async fn recover(
     prepared: Option<MissingStart>,
 ) -> Result<bool> {
     publish_owed(bus, doc).await?;
+    if give_back::marked(&doc.value)?.is_some() {
+        carry_back(bus, doc).await?;
+        return Ok(true);
+    }
     let Some(mut turn) = doc.value.get("turn").cloned() else {
         return Ok(true);
     };
@@ -521,6 +527,14 @@ pub(super) async fn recover(
     decide(bus, doc, next, &TurnOut::failed("restart")).await?;
     activity.turn_ended(bus.hub.clock().now());
     Ok(true)
+}
+
+/// Carry through that the turn of a control seat is given back, once its document says so.
+async fn carry_back(bus: &Bus, doc: &mut Record) -> Result<()> {
+    give_back::reopen(bus, &doc.value).await?;
+    let mut next = doc.value.clone();
+    give_back::take(&mut next)?;
+    doc.save(bus, next).await
 }
 
 async fn undo(bus: &Bus, doc: &mut Record) -> Result<bool> {
@@ -567,7 +581,25 @@ impl SeatRt {
         let (Some(run), Some(out)) = (&self.running, &self.done) else {
             anyhow::bail!("no running turn")
         };
-        if doc.value["turn"]["id"] == run.id {
+        // Without the turn, what became of its notes says whether it was given back: the
+        // answer to that write can have been lost.
+        let id = json!(run.id);
+        let back = match &out.unstarted {
+            Some(undo) if doc.value["turn"]["id"] == id => {
+                let mut next = doc.value.clone();
+                give_back::mark(&mut next, undo);
+                if next != doc.value {
+                    doc.save(bus, next).await?;
+                }
+                carry_back(bus, &mut doc).await?;
+                true
+            }
+            Some(undo) => give_back::over(bus, &id, undo).await?,
+            None => false,
+        };
+        if back {
+            tracing::info!("the turn {} never ran, and is given back", run.id);
+        } else if doc.value["turn"]["id"] == id {
             let next = doc.value.clone();
             decide(bus, &mut doc, next, out).await?;
         } else {
@@ -579,7 +611,7 @@ impl SeatRt {
         let sends = doc.value.get("events").is_some();
         let keeps = |d: &Delivery| {
             let msg = d.message.as_ref();
-            msg.is_ok_and(|msg| deputy::keeps(&doc.value, &msg.env.id))
+            back || msg.is_ok_and(|msg| deputy::keeps(&doc.value, &msg.env.id))
         };
         let kept: Vec<bool> = run.deliveries().map(keeps).collect();
         drop(doc);
@@ -633,8 +665,10 @@ pub(super) fn displaced(turn: &Value, now: Time) -> Result<Value> {
         ending: None,
         model_ran: false,
         diagnostics: Default::default(),
+        last_message: None,
         result: Value::Null,
         said: Default::default(),
+        unstarted: None,
     };
     let mut body = out.end_event(turn, now)?;
     // A writing start ends writing, at the same head and binding. What the
@@ -813,6 +847,7 @@ mod tests {
             name,
             revision: Some(revision),
             value: value.clone(),
+            lease: None,
             writing: None,
         };
         let mut out = TurnOut::failed("restart");
@@ -1105,6 +1140,7 @@ mod tests {
             name: name.clone(),
             revision: Some(revision),
             value: value.clone(),
+            lease: None,
             writing: None,
         };
         let gate = if at_send {
@@ -1127,6 +1163,7 @@ mod tests {
             name: name.clone(),
             revision: Some(revision),
             value,
+            lease: None,
             writing: None,
         };
         // A different event can also advance the tail. The current
@@ -1234,6 +1271,7 @@ mod tests {
             name,
             revision: Some(revision),
             value: value.clone(),
+            lease: None,
             writing: None,
         };
         let mut out = TurnOut::failed("restart");

@@ -1,7 +1,6 @@
-//! The visit of each pull request's source branch, and how far EVT had come
-//! when the lander first saw it (#2962). A branch that left a commit and came
-//! back is at another visit, even where no event says so. Evidence counts for
-//! a visit only if the hub stored it after that place.
+//! The visit of each pull request's source branch, its receiver move time and
+//! how far EVT had come when the lander first saw it (#2962). A branch that
+//! left a commit and came back is at another visit, even where no event says so.
 use crate::{queue, unread};
 use anyhow::Result;
 use hgl_ai_kit::{Hub, HubError, Message, Revision, Time, hub::StreamState};
@@ -10,6 +9,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+const MAX_TRAIL: usize = 32;
 const PULLS: &str = "evt.forge.pr";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,16 +25,34 @@ struct Seen {
     /// record from before this field does not say, and counts as another.
     #[serde(default)]
     first: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    moved: Option<Time>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    timed: bool,
+    #[serde(default, skip_serializing_if = "zero")]
+    floor: u64,
+    /// Consecutive receiver visits through this one, oldest first. An
+    /// unobserved source, a stream change or a return cannot prove carry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trail: Vec<(String, u64)>,
 }
 
-/// The receiver did not answer about a pull request: it is not open onto `main`, or its
-/// source branch is gone. It is asked again once Forge tells of the head again, or of an
-/// edit that can have moved the base.
+fn zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// The receiver did not answer about a pull request. A local refusal lasts
+/// until Forge reports the head or a possible base edit. Other rows only
+/// carry uncertainty across a rebuild and never suppress a question.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Refused {
     /// The newest place that told of the head when it was asked.
     told: u64,
     made: Time,
+    /// Older rows could mean the entire repository was missing.
+    /// Ask again before treating that refusal as local to this PR.
+    #[serde(default)]
+    local: bool,
     /// Its row can be one of those that were lost: see [Unsure].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unsure: bool,
@@ -127,7 +145,7 @@ impl Visits {
         Some((self.name.as_str(), self.mended.as_deref()?))
     }
 
-    /// Each open pull request that EVT told of up to `through` has its visit now,
+    /// Each open pull request that EVT told of up to `through` has a visit or refusal now,
     /// where `through` is of an EVT with no earlier one lost and no gap up to it.
     /// Otherwise `unsure` stays set: a pre-existing pull request can still be silent.
     pub async fn sure(&mut self, through: Option<(Time, u64)>) -> Result<()> {
@@ -167,14 +185,34 @@ impl Visits {
     /// Whether the receiver did not answer since this place of `evt` told of the head.
     pub fn refused(&self, pr: u64, told: u64, evt: &StreamState) -> bool {
         let row = self.refused.get(&pr);
-        row.is_some_and(|r| r.told >= told && r.made == evt.created)
+        row.is_some_and(|r| r.local && r.told >= told && r.made == evt.created)
+    }
+
+    /// A missing fork may have lost its visit in the rebuild. Save that
+    /// fact with the write that clears `unsure` in [Self::sure]. Until
+    /// then the saved global flag already protects a restart.
+    pub(crate) fn missing_fork(&mut self, pr: u64, told: u64, evt: &StreamState) {
+        if self.unsure.is_some() {
+            let row = Refused {
+                told,
+                made: evt.created,
+                local: false,
+                unsure: true,
+            };
+            self.refused.insert(pr, row);
+        }
     }
 
     /// Keep that the receiver does not answer about this pull request.
     pub async fn refuse(&mut self, pr: u64, told: u64, evt: &StreamState) -> Result<()> {
         let unsure = self.unsure.is_some() || self.refused.get(&pr).is_some_and(|r| r.unsure);
         let made = evt.created;
-        let row = Refused { told, made, unsure };
+        let row = Refused {
+            told,
+            made,
+            local: true,
+            unsure,
+        };
         self.refused.insert(pr, row);
         Ok(self.save(self.seen.clone()).await?)
     }
@@ -182,12 +220,51 @@ impl Visits {
     /// The place after which evidence counts for `visit`, which the receiver
     /// has just named. It is saved before it is used.
     pub async fn note(&mut self, pr: u64, visit: &str, told: u64) -> Result<u64> {
+        self.note_head(pr, visit, told, "", None).await
+    }
+
+    pub(crate) fn trail(&self, pr: u64) -> &[(String, u64)] {
+        self.seen.get(&pr).map_or(&[], |s| &s.trail)
+    }
+
+    pub(crate) async fn note_head(
+        &mut self,
+        pr: u64,
+        visit: &str,
+        told: u64,
+        head: &str,
+        moved: Option<Time>,
+    ) -> Result<u64> {
         let evt = self.evt().await?;
         // It answers now.
         let refused = self.refused.remove(&pr);
-        let old = self.seen.get(&pr);
-        let old = old.filter(|s| s.visit == visit && s.made == evt.created);
-        if let Some(old) = old.filter(|s| s.told >= told && refused.is_none()) {
+        let prior = self.seen.get(&pr);
+        let old = prior.filter(|s| {
+            s.visit == visit
+                && s.made == evt.created
+                && (head.is_empty() || s.trail.last().is_none_or(|(h, _)| h == head))
+        });
+        let timed = moved.is_some();
+        let prior_evt = prior.filter(|s| s.made == evt.created);
+        let floor = prior_evt.map_or(0, |s| {
+            let earlier = if old.is_none() && !s.timed {
+                s.after
+            } else if s.moved.is_none() {
+                s.trail.iter().rev().nth(1).map_or(0, |(_, after)| *after)
+            } else {
+                0
+            };
+            s.floor.max(earlier)
+        });
+        let moved = prior.and_then(|s| s.moved).max(moved);
+        if let Some(old) = old.filter(|s| {
+            s.told >= told
+                && refused.is_none()
+                && s.timed == timed
+                && s.moved == moved
+                && s.floor == floor
+                && (head.is_empty() || s.trail.last().is_some_and(|(h, _)| h == head))
+        }) {
             return Ok(old.after);
         }
         let after = old.map_or(evt.last, |old| old.after);
@@ -195,16 +272,48 @@ impl Visits {
         let new = !unsure && !self.seen.contains_key(&pr);
         let first = old.map_or(new, |old| old.first);
         let mut seen = self.seen.clone();
+        let mut trail = self
+            .seen
+            .get(&pr)
+            .filter(|s| s.made == evt.created)
+            .map(|s| s.trail.clone())
+            .unwrap_or_default();
+        if head.is_empty() {
+            trail.clear();
+        } else if old.is_none() || trail.last().is_none_or(|(h, _)| h != head) {
+            if old.is_some() || trail.iter().any(|(h, _)| h == head) {
+                trail.clear();
+            }
+            trail.push((head.to_owned(), after));
+        }
         let new = Seen {
+            trail,
             visit: visit.to_owned(),
             after,
             made: evt.created,
             told: old.map_or(told, |old| old.told.max(told)),
             first,
+            timed,
+            moved,
+            floor,
         };
         seen.insert(pr, new);
         self.save(seen).await?;
         Ok(after)
+    }
+
+    pub(crate) fn move_bound(&self, pr: u64, made: Time) -> Option<(Time, u64)> {
+        self.seen
+            .get(&pr)
+            .filter(|s| s.made == made && s.timed)
+            .and_then(|s| Some((s.moved?, s.floor)))
+    }
+
+    pub(crate) fn timed_visit(&self, pr: u64, made: Time) -> Option<&str> {
+        self.seen
+            .get(&pr)
+            .filter(|s| s.made == made && s.timed)
+            .map(|s| s.visit.as_str())
     }
 
     /// The EVT place after which evidence counts for `pr`'s noted visit, if `made` matches.
@@ -245,14 +354,32 @@ impl Visits {
     }
 
     /// An error can hide a write that was stored: load again after one.
-    async fn save(&mut self, seen: BTreeMap<u64, Seen>) -> Result<(), HubError> {
-        let mut value = json!({"seen": seen});
-        if !self.refused.is_empty() {
-            value["refused"] = json!(self.refused);
+    // Keep a contiguous suffix for each PR. Under pressure shorten all
+    // suffixes together, down to just the mandatory visit records. Carry
+    // needs a retained source and destination, so truncation fails closed.
+    fn document(&self, seen: &mut BTreeMap<u64, Seen>, limit: usize) -> Value {
+        let mut keep = MAX_TRAIL;
+        loop {
+            for row in seen.values_mut() {
+                let excess = row.trail.len().saturating_sub(keep);
+                row.trail.drain(..excess);
+            }
+            let mut value = json!({"seen": seen});
+            if !self.refused.is_empty() {
+                value["refused"] = json!(self.refused);
+            }
+            if let Some(at) = self.unsure {
+                value["unsure"] = json!(at);
+            }
+            if keep == 0 || value.to_string().len() <= limit {
+                return value;
+            }
+            keep /= 2;
         }
-        if let Some(at) = self.unsure {
-            value["unsure"] = json!(at);
-        }
+    }
+
+    async fn save(&mut self, mut seen: BTreeMap<u64, Seen>) -> Result<(), HubError> {
+        let value = self.document(&mut seen, hgl_ai_kit::hub::nats::MAX_DOC_BYTES);
         let revision = match self.revision {
             Some(r) => self.hub.doc_update(&self.name, value, r).await?,
             None => self.hub.doc_create(&self.name, value).await?,
@@ -286,8 +413,15 @@ pub struct Pull {
     task: Option<(u64, u64)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PULL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Pull {
     pub fn of(m: &Message) -> Option<(Name, Self)> {
+        #[cfg(test)]
+        PULL_CALLS.set(PULL_CALLS.get() + 1);
         let a = m.env.about.as_ref()?;
         if m.env.sender != "forge" || m.env.kind != PULLS {
             return None;

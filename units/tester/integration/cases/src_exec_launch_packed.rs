@@ -235,6 +235,7 @@ mod tests {
         let demo = p.root.join("units/demo");
         symlink(p.root.join("later"), demo.join("later")).unwrap();
         let link = demo.join("link");
+        // One that leads to itself has no target, so it is no way out.
         // Below `later` the parent is that of the target, not of the link.
         for (target, inside) in [
             (p.root.join("new/file"), true),
@@ -244,12 +245,12 @@ mod tests {
             (PathBuf::from("later/../../new"), false),
             (PathBuf::from("../../../new"), false),
             (p.outside.join("new"), false),
-            (PathBuf::from("link/new"), false),
-            (PathBuf::from("new/../link"), false),
+            (PathBuf::from("link/new"), true),
+            (PathBuf::from("new/../link"), true),
             (PathBuf::from("later/../units/demo/later"), true),
         ] {
             symlink(&target, &link).unwrap();
-            let got = boundary.check_dangling(&link, &mut Ends::new());
+            let got = boundary.check_link(&link, &mut Ends::new());
             assert_eq!(got.is_ok(), inside, "{target:?}: {got:?}");
             fs::remove_file(&link).unwrap();
         }
@@ -285,6 +286,19 @@ mod tests {
     }
 
     #[test]
+    fn same_exit_from_setup_and_final_program_has_distinct_evidence() {
+        let p = Pack::new();
+        let program = p.root.join("units/demo/exit");
+        fs::write(&program, "#!/bin/sh\nexit \"$1\"\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        for code in [0, 1] {
+            let result = p.run(&format!("cd units/demo && ./exit {code} && ./exit 1"));
+            assert_eq!(result.exit, Some(1), "{result:?}");
+            assert_eq!(result.packed_final_missing, code == 1);
+        }
+    }
+
+    #[test]
     fn normal_exit_137_stays_apart_from_sigkill() {
         use std::io::Write;
         let p = Pack::new();
@@ -307,7 +321,7 @@ mod tests {
             child.stdin.as_mut().unwrap().write_all(b"run\n").unwrap();
             drop(child.stdin.take());
             let out = child.wait_with_output().unwrap();
-            let expect = format!("{EXIT}{want_exit}\n");
+            let expect = format!("{FINAL_STARTED}\n{EXIT}{want_exit}\n");
             let st = out.status;
             assert_eq!(out.stdout, b"R", "{name}");
             assert_eq!(out.stderr, expect.as_bytes(), "{name}");

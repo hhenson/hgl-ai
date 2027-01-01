@@ -292,15 +292,7 @@ async fn an_expired_timeline_is_refused_until_its_task_is_reopened() {
     let key = "doc.state.timeline.hgl-ai.2385";
     let mut histories = Vec::new();
     for damage in [true, false] {
-        let (bus, clock) = MemoryHub::scripted();
-        let c = Ctx {
-            unit: "state".into(),
-            hub: Arc::new(bus.connect("state")),
-        };
-        bus.connect("rules")
-            .doc_create("doc.rules.rules", json!({"timeline_kept":"5m"}))
-            .await
-            .unwrap();
+        let Expiry { c, clock, .. } = expiry().await;
         let p = Projector::default();
         apply(&p, &c, example("evt.forge.issue.v1", "closed"), 1).await;
         clock.advance(chrono::Duration::minutes(5));
@@ -1104,4 +1096,88 @@ async fn a_stall_names_the_command_that_gets_past_it() {
         let why = why.to_string();
         assert!(why.contains("`hgl-ai state override rebuild` of"), "{why}");
     }
+}
+
+#[tokio::test]
+async fn a_rejected_result_copy_returns_the_delivery_and_releases_the_service() {
+    use hgl_ai_kit::hub::memory::Ev;
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let rejecting = rejection::RejectOnce::new(c.hub.clone());
+    let mut service = hgl_ai_state::start(rejecting.clone()).await.unwrap();
+    saved::give(&bus, &mut service, saved::issue(17), 1).await;
+    spoil(&c, THREAD).await;
+    rejecting.refuse(Some("doc.state.rebuild-copy.held"));
+    let req = request(THREAD, "held");
+    let place = bus.inject("req.state.override", serde_json::to_vec(&req).unwrap());
+    bus.until(|h| !h.events(&place).is_empty()).await;
+    let events = bus.events(&place);
+    let [Ev::Nak(delay)] = events.as_slice() else {
+        panic!("{events:?}")
+    };
+    assert!(!delay.is_zero());
+    assert!(
+        c.hub
+            .doc_get("doc.state.override.held")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let journal = get(&c, "rebuild.held").await;
+    assert!(journal["change"]["revision"].is_u64());
+    bus.only("req.*.health", &["operator"]);
+    saved::health(&bus.connect("operator")).await;
+    saved::give(&bus, &mut service, saved::issue(18), 2).await;
+    rejecting.refuse(None);
+    clock.advance(chrono::Duration::from_std(*delay).unwrap());
+    service.wait(|s| s.settled.contains(&place)).await;
+    service.stop().await.unwrap();
+    assert_eq!(get(&c, "override.held").await["outcome"], "done");
+    assert_eq!(
+        get(&c, "rebuild-copy.held").await["change"],
+        journal["change"]
+    );
+}
+
+#[tokio::test]
+async fn expiry_checks_revisions_and_reopen_restores_middle_parts_from_the_index() {
+    let (bus, mut c) = context();
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    c.hub = counted.clone();
+    bus.connect("rules")
+        .doc_create("doc.rules.rules", json!({}))
+        .await
+        .unwrap();
+    let p = Projector::saving_as("expiry", 1);
+    let issue = |name| {
+        let mut event = example("evt.forge.issue.v1", name);
+        event["env"]["about"]["repo"] = json!("demo");
+        event["body"]["number"] = json!(20);
+        event
+    };
+    let mut events = numbered((1..=3).map(dropped_note));
+    for (seq, event) in &events {
+        apply(&p, &c, event.clone(), *seq).await;
+    }
+    let key = format!("{TIMELINE}.2");
+    let removal = counted.hold_removal(&key);
+    let close = msg(issue("closed"), 4);
+    let changed = json!({"changed":true});
+    let (answer, ()) = tokio::join!(p.handle(&c, &close), async {
+        removal.reached.notified().await;
+        put(&c, &key, changed.clone()).await;
+        removal.open.notify_one();
+    });
+    assert!(matches!(answer, Handled::Stuck(_)));
+    assert_eq!(c.hub.doc_get(&key).await.unwrap().unwrap().value, changed);
+    apply(&p, &c, issue("closed"), 4).await;
+    assert!(parts(&c, TIMELINE).await.is_empty());
+    saved::entries(&counted);
+    apply(&Projector::saving_as("expiry", 1), &c, issue("opened"), 5).await;
+    assert!(saved::entries(&counted).contains(&1));
+    events.extend([(4, issue("closed")), (5, issue("opened"))]);
+    assert!(parts(&c, TIMELINE).await == folded_anew(&events, TIMELINE).await);
 }

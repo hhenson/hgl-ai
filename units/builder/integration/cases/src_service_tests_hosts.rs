@@ -25,11 +25,18 @@ mod execution {
         fn checkout_for(&self, origin: &Path, repo: &str, task: bool) {
             let root = self.root.path().canonicalize().unwrap();
             git(&root, &["clone", "-q", origin.to_str().unwrap(), "src"]);
-            let key = format!(
-                "{}={repo}{}",
-                self.h.host().unwrap(),
-                if task { "=12" } else { "" }
-            );
+            let main = format!("{}={repo}", self.h.host().unwrap());
+            let issue = if task {
+                12
+            } else {
+                crate::lane::FIRST_POOL_TREE
+            };
+            let key = format!("{main}={issue}");
+            fs::write(
+                root.join("main.json"),
+                json!({"key":main,"dir":root}).to_string(),
+            )
+            .unwrap();
             std::os::unix::fs::symlink(
                 Path::new("tests/support/tree").canonicalize().unwrap(),
                 root.join("tree"),
@@ -150,7 +157,7 @@ mod execution {
         );
         let h = linux.h.as_ref();
         assert!(
-            pair.validate_local(other.h.as_ref(), &json!({"request":{"body":b}}), None)
+            pair.validate_local(other.h.as_ref(), &json!({"request":{"body":b}}), None, None)
                 .await
                 .is_err()
         );
@@ -160,7 +167,7 @@ mod execution {
             .initial(h, SECOND, json!({"request":{"body":b}}));
         linux
             .worker
-            .validate_local(h, &r["asked"], None)
+            .validate_local(h, &r["asked"], None, None)
             .await
             .unwrap();
         let job = linux
@@ -193,8 +200,10 @@ mod execution {
             .await
             .unwrap();
         let rev = worker.h.doc_create(&key(FIRST), r.clone()).await.unwrap();
+        had_place(h, MAC, "demo", 12).await;
+        let end = ended_with(h, 9, json!([FIRST])).await;
         peer.worker
-            .record_landing(h, "demo", 12, json!({"ended":true,"builds":[FIRST]}))
+            .record_landing(h, "demo", 12, end)
             .await
             .unwrap();
         peer.worker.lane.cfg.waits.set(crate::waits::Waits {
@@ -240,13 +249,21 @@ mod execution {
         fs::write(root.join("remove.json"), refusal["result"].to_string()).unwrap();
         fs::write(root.join("remove.exit"), refusal["exit"].to_string()).unwrap();
         let h = site.h.as_ref();
+        for (id, issue) in [(FIRST, 12), (SECOND, 13)] {
+            let mut r = record(id, "pass");
+            r["issue"] = issue.into();
+            r["published"] = true.into();
+            let r = placed(h, r).await;
+            h.doc_create(&key(id), r).await.unwrap();
+        }
+        let end = ended_with(h, 9, json!([])).await;
         site.worker
-            .record_landing(h, "demo", 12, json!({"ended":true,"builds":[]}))
+            .record_landing(h, "demo", 12, end.clone())
             .await
             .unwrap();
         let owner = site.worker.start(site.h.clone()).await.unwrap();
         site.worker
-            .record_landing(h, "demo", 13, json!({"ended":true,"builds":[]}))
+            .record_landing(h, "demo", 13, end)
             .await
             .unwrap();
         for issue in [12, 13] {
@@ -284,6 +301,11 @@ mod execution {
             let bridge = memory.connect("bridge.host-b");
             let mut draft = ready(FIRST);
             draft.body["purpose"] = "iterate".into();
+            draft.body["steps"] = json!(["lint"]);
+            linux
+                .worker
+                .slots
+                .resize(1, BTreeMap::from([("demo".into(), 1)]));
             draft.body["head"] = head.clone().into();
             draft.about.as_mut().unwrap().head = Some(head.clone());
             let (a, b) = if pass { (&mac, &linux) } else { (&linux, &mac) };
@@ -374,6 +396,9 @@ mod execution {
             Worker::new(lane)
         }
         let owner = worker(&x86, repo, true).await;
+        owner
+            .slots
+            .resize(1, BTreeMap::from([("hgl-ai".into(), 1)]));
         let peer = worker(&arm, repo, false).await;
         for (id, step) in [
             (FIRST, "x86-only"),
@@ -399,7 +424,7 @@ mod execution {
                     "{step}"
                 );
                 assert_eq!(
-                    worker.validate_local(h, &asked, None).await.is_ok(),
+                    worker.validate_local(h, &asked, None, None).await.is_ok(),
                     h.host() == Some(LINUX)
                 );
             }
@@ -453,8 +478,9 @@ mod execution {
             }
             for site in [&mac, &linux] {
                 let h = site.h.as_ref();
+                let end = ended(h, event.place.seq).await;
                 site.worker
-                    .record_landing(h, "hgl-ai", 1007, json!({"ended":true}))
+                    .record_landing(h, "hgl-ai", 1007, end)
                     .await
                     .unwrap();
                 let key = format!("doc.builder.retire.{}.hgl-ai.1007", h.host().unwrap());
@@ -563,25 +589,55 @@ mod execution {
             let owner_a = a.worker.start(a.h.clone()).await.unwrap();
             let owner_b = b.worker.start(b.h.clone()).await.unwrap();
             let mut first = a.serve().await;
-            let event = landed(&head);
+            for (site, id) in [(&linux, FIRST), (&mac, SECOND)] {
+                let h = site.h.as_ref();
+                let mut r = record(id, "pass");
+                r["host"] = h.host().unwrap().into();
+                r["issue"] = 1007.into();
+                r["started_at"] = "20261201T120000Z".into();
+                r["published"] = true.into();
+                let r = placed(h, r).await;
+                h.doc_create(&key(id), r).await.unwrap();
+            }
+            let artifacts = async |h: &dyn Hub| {
+                let mut rows = records(h).await.unwrap();
+                rows.retain(|r| r["purpose"] == "artifact");
+                rows
+            };
+            let mut event = landed(&head);
+            event.place = memory.inject("evt.lander.landed", event.encode());
+            let of = event.env.about.as_ref().unwrap();
+            let about = json!({"repo":"demo","issue":1007,"pr":of.pr,"head":of.head});
             let decision = json!({"env":{"id":"decision","kind":"evt.coordinator.decision","v":2,
-                "time":"20261218T172001Z","sender":"coordinator","about":{"repo":"demo","issue":1007}},
-                "body":{"action":"landed","state":"applied","trigger":0,"rule":"end","to":null,"reason":"task ended","candidates":[]}});
+                "time":"20261218T172001Z","sender":"coordinator","about":about},
+                "body":{"action":"landed","state":"applied","trigger":event.place.seq,"rule":"end","to":null,"reason":"task ended","candidates":[]}});
             memory.inject(
                 "evt.coordinator.decision",
                 serde_json::to_vec(&decision).unwrap(),
             );
-            memory.inject("evt.lander.landed", event.encode());
+            let peer_platform = b.worker.lane.platform();
+            let peer_id = next_id(&event, &format!("demo-{peer_platform}"));
+            let peer = memory.gate(&format!("put:{}", key(&peer_id)));
             handled(&mut first).await;
-            a.worker.drained().await;
-            let rows = records(a.h.as_ref()).await.unwrap();
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0]["status"], "pass", "{}", rows[0]);
-            assert!(!a.root.path().join("removed").exists());
+            tokio::join!(a.worker.drained(), peer.reached());
+            let rows = artifacts(a.h.as_ref()).await;
+            let first_row = rows
+                .iter()
+                .find(|r| r["host"] == a.h.host().unwrap())
+                .unwrap();
+            assert_eq!(first_row["status"], "pass", "{first_row}");
+            assert!(
+                rows.iter()
+                    .all(|r| r["id"] != peer_id.as_str() || r["status"] != "pass")
+            );
+            for site in [a, b] {
+                assert!(!site.root.path().join("removed").exists());
+            }
+            peer.open();
             let mut second = b.serve().await;
             handled(&mut second).await;
             b.worker.drained().await;
-            let rows = records(a.h.as_ref()).await.unwrap();
+            let rows = artifacts(a.h.as_ref()).await;
             assert_eq!(rows.len(), 2);
             for row in &rows {
                 assert_eq!(row["status"], "pass", "{row}");
@@ -867,10 +923,10 @@ mod execution {
         site.worker.drained().await;
     }
 
-    /// hgl-ai#3563: the producer needs the main checkout and a slot, so the release has none.
+    /// hgl-ai#3563: the release waits for its producer without a slot.
     #[tokio::test(start_paused = true)]
     async fn a_release_waits_for_the_build_that_replaces_its_input() {
-        // The second time the input is replaced while the release waits for the checkout.
+        // The second time the input is replaced while the release waits for activation.
         for late in [false, true] {
             let (memory, _) = fleet();
             let site = Site::new(&memory, LINUX).await;
@@ -890,7 +946,7 @@ mod execution {
             };
             let free = worker.slots.available_permits();
             let held = if late {
-                Some(worker.slots.try_main().unwrap())
+                Some(worker.slots.try_activation().unwrap())
             } else {
                 replace().await;
                 None
@@ -907,12 +963,12 @@ mod execution {
                     assert_eq!(row["status"], "queued", "{row}");
                 };
                 if late {
-                    says("waits for the checkout").await;
+                    says("waits for recipe activation").await;
                     replace().await;
                     drop(held);
                 }
                 says(SECOND).await;
-                assert!(worker.slots.try_main().is_some());
+                assert!(worker.slots.try_activation().is_some());
                 assert_eq!(worker.slots.available_permits(), free);
                 let mut done = next.clone();
                 done["status"] = "pass".into();
@@ -1010,10 +1066,10 @@ mod execution {
                 let id = key(next["id"].as_str().unwrap());
                 h.doc_create(&id, next.clone()).await.unwrap();
                 // The release looks again, and finds the record.
-                let looks = memory.gate(&format!("get:{id}"));
+                let looks = memory.gate(&format!("newest:{PREFIX}"));
                 looks.reached().await;
                 looks.open();
-                assert!(worker.slots.try_main().is_some());
+                assert!(worker.slots.try_activation().is_some());
                 next["status"] = "pass".into();
                 owner::replace(h, &id, next).await.unwrap();
                 id
@@ -1169,23 +1225,29 @@ mod execution {
         let version = origin(repo.path());
         add_release(repo.path());
         let (memory, _) = fleet();
-        let (site, old, release) = packing(&memory, repo.path(), &version).await;
-        let h = site.h.as_ref();
-        // From this write on it has read the history of the builds (hgl-ai#6098).
-        let takes_tree = |r: &Value| r["taking_tree"] == true;
-        let held = submit_and_hold(&memory, &site, release, takes_tree).await;
-        let second = replace_first(h, &old).await;
-        // It then reads the records once to refresh them, and once to choose its packages.
-        // The hub holds that answer, which says that the new build is queued.
-        let read = format!("get:{}", key(SECOND));
-        let (refreshes, chooses) = (memory.gate(&read), memory.gate(&read));
-        held.open();
-        refreshes.reached().await;
-        refreshes.open();
-        chooses.reached().await;
-        pass_second(&site, second).await;
-        chooses.open();
-        site.worker.drained().await;
+        let (mut site, old, release) = packing(&memory, repo.path(), &version).await;
+        let missing = Arc::new(tokio::sync::Barrier::new(2));
+        site.worker.missing_input = Some(missing.clone());
+        let (h, worker) = (site.h.as_ref(), &site.worker);
+        let scenario = async {
+            let takes_tree = |r: &Value| r["taking_tree"] == true;
+            let held = submit_and_hold(&memory, &site, release, takes_tree).await;
+            let second = replace_first(h, &old).await;
+            held.open();
+            // Meet the worker after package choice, before it reads history again.
+            // Counting history reads can let the replacement pass too soon (hgl-ai#6098).
+            tokio::select! {
+                _ = missing.wait() => {}
+                () = worker.drained() => panic!("release ended before reporting a missing input"),
+            }
+            pass_second(&site, second).await;
+            missing.wait().await;
+            worker.drained().await;
+        };
+        // test-sleeps: exception: hang guard around the release's missing input and completion
+        tokio::time::timeout(std::time::Duration::from_secs(60), scenario)
+            .await
+            .expect("release stalled while choosing or packing its replacement");
         packed_after_all(&memory, h, SECOND).await;
     }
 

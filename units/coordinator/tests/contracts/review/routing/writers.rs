@@ -1,6 +1,75 @@
 //! Writer evidence must survive restarts, handoffs and reordered delivery.
 use super::*;
 
+#[tokio::test]
+async fn a_restart_can_leave_unchanged_turns_behind() {
+    const OLDER_MAIN: &str = "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695";
+    for (case, turns, expected) in [
+        (
+            "one unchanged turn",
+            &[(OLDER_MAIN, Some(OLDER_MAIN)), (MAIN, Some(HEAD))][..],
+            Ok(()),
+        ),
+        (
+            "two unchanged turns",
+            &[
+                (OLDER_MAIN, Some(OLDER_MAIN)),
+                (NEXT, Some(NEXT)),
+                (MAIN, Some(HEAD)),
+            ],
+            Ok(()),
+        ),
+        (
+            "unchanged turn in the middle",
+            &[(MAIN, Some(NEXT)), (NEXT, Some(NEXT)), (NEXT, Some(HEAD))],
+            Ok(()),
+        ),
+        (
+            "disconnected change",
+            &[(OLDER_MAIN, Some(NEXT)), (MAIN, Some(HEAD))],
+            Err(format!("gap in writer chain to {HEAD}: {NEXT}")),
+        ),
+        (
+            "missing end",
+            &[(OLDER_MAIN, None), (MAIN, Some(HEAD))],
+            Err("missing writer end".into()),
+        ),
+    ] {
+        let (p, unit, ctx) = setup_unopened(14, false, Some(MAIN), None).await;
+        let answering = p.answer_requests(&unit).await;
+        implementor(&p, 12).await;
+        for (index, &(start, end)) in turns.iter().enumerate() {
+            let place = 10 + 2 * index as u64;
+            let id = format!("20261219T083000Z-restart-{index}");
+            let mut started = event("bridge/evt.bridge.turn.v2.examples/ok/started", place);
+            started.body["id"] = json!(id);
+            started.body["start_head"] = json!(start);
+            started.body["model"] = json!("model-a");
+            started.body["family"] = json!("gpt");
+            play(&ctx, &started).await;
+            if let Some(end) = end {
+                let mut ended = writer(place + 1);
+                ended.body["id"] = started.body["id"].clone();
+                ended.body["start_head"] = json!(start);
+                ended.body["end_head"] = json!(end);
+                ended.body["family"] = json!("gpt");
+                play(&ctx, &ended).await;
+            }
+        }
+        play(&ctx, &pr(20, "opened-with-files", HEAD, Some(12))).await;
+        play(&ctx, &pr(21, "read", HEAD, Some(12))).await;
+        play(&ctx, &ready(22, HEAD, Some(40))).await;
+
+        let choice = one(&ctx).await.choice;
+        if let Ok(candidate) = &choice {
+            assert_eq!(candidate.writers, ["gpt".into()].into(), "{case}");
+        }
+        assert_eq!(choice.map(|_| ()), expected, "{case}");
+        assert_eq!(asks(&p).len(), usize::from(expected.is_ok()), "{case}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
 fn pin_handoff(case: &str, stationary: bool) -> Vec<Message> {
     let mut start = event("bridge/evt.bridge.turn.v2.examples/ok/started", 7);
     start.env.seat = None;

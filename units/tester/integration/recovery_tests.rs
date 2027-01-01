@@ -244,6 +244,17 @@ fi
         "test supervision failed"
     );
     assert!(w.lane.launcher.fenced());
+    let retained = std::fs::read_dir(dir.join("tmp"))
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".step-runner-")
+        })
+        .count();
+    assert_eq!(retained, 1, "only the retry lost its drain proof");
     assert!(w.finish(h.as_ref(), id, &result).await.is_err());
     assert_ne!(get(h.as_ref(), id).await.unwrap().value["freed"], true);
     assert!(w.lane.saved_result(&run).unwrap().is_none());
@@ -266,7 +277,7 @@ fi
     for (failure, expected) in status.tests.failures.iter().zip([inline, report]) {
         let body =
             json!({"step":failure.source, "bytes":format!("{}-{}", failure.start, failure.end)});
-        assert_eq!(w.lane.log(id, &body).unwrap(), expected.as_bytes());
+        assert_eq!(w.lane.log(&run, &body).unwrap(), expected.as_bytes());
     }
     assert!(worker(root.path()).start(h.clone()).await.is_err());
     assert_ne!(get(h.as_ref(), id).await.unwrap().value["freed"], true);

@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::build::{BUILD_VERSION, BuildStatus, Platform, Summary, Tests};
+use crate::build::{
+    BUILD_VERSION, BuildStatus, NotRunCause, Platform, StepStatus, StepSummary, Summary, Tests,
+};
 use crate::config::{AfterFailure, DEFAULT_AFTER_FAILURE_MINUTES};
 use crate::exec::{Cancel, Executor, HostError, Workspace};
 use crate::recipe::{Recipe, Step, StepTrigger};
@@ -15,9 +17,13 @@ mod capacity;
 mod failed;
 pub(crate) mod figures;
 pub(crate) mod peaks;
+mod refused;
+mod resident;
 mod schedule;
 mod step;
+pub(crate) mod test_retry;
 pub(crate) mod times;
+pub(crate) use refused::{NoPlan, check_names};
 use step::StepContext;
 
 pub use crate::selection::Trigger;
@@ -108,6 +114,12 @@ impl std::fmt::Debug for FailureSource {
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    /// A finding runs each selected step once. Map internal step names
+    /// to requested binaries or to identifiers in an opted-in runner.
+    pub(crate) program_ids: Option<BTreeMap<String, Vec<String>>>,
+    #[cfg(unix)]
+    pub(crate) reuse: Option<crate::lane::reuse::Store>,
+    pub(crate) resources: BTreeMap<String, crate::exec::Resource>,
     pub release: bool,
     pub times: u32,
     /// Resource policy supplied by a native builder lane.
@@ -125,6 +137,9 @@ pub struct Options {
     pub keep_going: bool,
     pub trigger: Trigger,
     pub gate: bool,
+    pub ready: bool,
+    /// The tests of a gate can select the train trigger.
+    pub train: bool,
     /// What to do after a step fails for good (hgl-ai#5711). `None` leaves legacy
     /// `keep_going` / `gate` rules in charge.
     pub after_failure: Option<FailureSource>,
@@ -138,6 +153,8 @@ pub struct Options {
     pub env: Vec<(String, String)>,
     /// What the files that each step leaves may take.
     pub artifact_limit: crate::exec::ArtifactLimit,
+    /// The run, for the command that shows a whole log.
+    pub run: String,
     /// What a failed step shows of its output.
     pub failed: crate::config::Failed,
     /// Where the step logs and artifacts go (a local directory).
@@ -184,6 +201,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         log_dir: log_dir.display().to_string(),
         waiting_jobs: Default::default(),
         held_jobs: Default::default(),
+        admission: None,
         steps: Vec::new(),
         total_steps: None,
         errors: Vec::new(),
@@ -219,11 +237,14 @@ fn scope_exclusion(step: &Step, platform: Platform, opts: &Options) -> Option<&'
         (true, Trigger::Nightly) => {
             step.on.is_some() && step.trigger_skip(&Trigger::Nightly).is_none()
         }
-        // A release runs the recipe whole, but for what runs only at night.
-        (true, _) => step
-            .on
-            .as_deref()
-            .is_none_or(|on| on.iter().any(|t| *t != StepTrigger::Nightly)),
+        // Whole release tests include train-only steps at gate.
+        (true, _) => step.on.as_deref().is_none_or(|on| {
+            on.iter().any(|t| match t {
+                StepTrigger::Nightly => false,
+                StepTrigger::Train => opts.train,
+                _ => true,
+            })
+        }),
         (false, Trigger::Manual) => true,
         (false, trigger) => step.trigger_skip(trigger).is_none(),
     };
@@ -246,6 +267,133 @@ fn read_log(p: &Path) -> Vec<u8> {
         let _ = f.take(PARSE_LIMIT).read_to_end(&mut b);
     }
     b
+}
+
+pub(crate) struct Plan<'a> {
+    pub(crate) rows: Vec<(&'a Step, selection::StepPlan)>,
+    absent: std::collections::HashMap<&'a str, String>,
+}
+
+/// Resource preparation and scheduling must agree on every runnable row.
+pub(crate) fn plan<'a>(
+    recipe: &'a Recipe,
+    platform: Platform,
+    opts: &Options,
+) -> Result<Plan<'a>, NoPlan> {
+    check_names(recipe, platform, opts)?;
+    let steps = recipe
+        .plan(platform, opts.only.as_deref())
+        .map_err(|e| e.to_string())?;
+    // A plan has a row for each step of this host, so it alone decides there.
+    let by_plan = match &opts.plan {
+        None => None,
+        Some(rows) => {
+            let mut here = steps.clone();
+            here.retain(|step| elsewhere(step, platform).is_none());
+            Some(selection::by_step(
+                rows,
+                &here,
+                opts.ready,
+                opts.train,
+                recipe.release.is_some(),
+            )?)
+        }
+    };
+    let row = |step: &Step| by_plan.as_ref().and_then(|p| p.get(&step.name)).copied();
+    let ready_omission = |step: &Step| {
+        by_plan.is_none()
+            && opts.release
+            && opts.ready
+            && opts.only.is_none()
+            && opts.trigger != Trigger::Nightly
+            && elsewhere(step, platform).is_none()
+            && step.waits_for_train()
+    };
+    let left_out = |step: &Step| match row(step) {
+        Some(plan) => plan
+            .is_skipped()
+            .then_some("the build's test plan leaves out"),
+        None if ready_omission(step) => Some("this run leaves for the train"),
+        None => scope_exclusion(step, platform, opts),
+    };
+    let named = opts.only.is_some();
+    // Whoever names a step is shown what became of it, so the plan keeps one
+    // that its trigger leaves out.
+    let planned: Vec<_> = steps
+        .into_iter()
+        .filter(|step| {
+            named || row(step).is_some() || ready_omission(step) || left_out(step).is_none()
+        })
+        .map(|step| {
+            let left_for = ready_omission(step).then_some(crate::build::LeftFor::Train);
+            let plan = row(step).unwrap_or_else(|| selection::StepPlan {
+                left_for,
+                omitted: opts.without.as_ref() == Some(&step.name),
+                trigger_skip: if left_for.is_some() {
+                    Some(crate::build::TriggerSkip::TriggerMismatch)
+                } else {
+                    left_out(step).and_then(|_| step.trigger_skip(&opts.trigger))
+                },
+                ..Default::default()
+            });
+            (step, plan)
+        })
+        .collect();
+    // A named plan drops a prerequisite by not naming it, and an omission
+    // bypasses it. One that the scope removed is still required.
+    let absent = recipe
+        .steps
+        .iter()
+        .filter(|step| {
+            opts.without.as_ref() != Some(&step.name)
+                && opts.only.as_ref().is_none_or(|o| o.contains(&step.name))
+        })
+        .filter_map(|step| {
+            let why = left_out(step)?;
+            Some((
+                step.name.as_str(),
+                format!("needs step {}, which {why}", step.name),
+            ))
+        })
+        .collect();
+    // A build's plan can leave out every step, and its run passes.
+    let none = match by_plan {
+        Some(_) => false,
+        None => planned
+            .iter()
+            .all(|(_, plan)| plan.trigger_skip.is_some() && plan.left_for.is_none()),
+    };
+    if none {
+        return Err("no matching test plan for this platform".to_owned().into());
+    }
+    Ok(Plan {
+        rows: planned,
+        absent,
+    })
+}
+
+pub(crate) fn skipped_step(
+    index: usize,
+    name: &str,
+    plan: selection::StepPlan,
+    opts: &Options,
+) -> StepSummary {
+    let mut step = StepSummary::new(name, StepStatus::Skipped);
+    step.index = u32::try_from(index + 1).ok();
+    step.selection = plan.selection;
+    step.trigger_skip = plan.trigger_skip;
+    step.left_for = plan.left_for;
+    if plan.omitted {
+        step.reason = Some(
+            if opts.without.as_deref() == Some(name) {
+                "left out by the override (without)"
+            } else {
+                "left out by the landed recipe"
+            }
+            .into(),
+        );
+    }
+    step
 }
 
 pub fn drive(
@@ -305,82 +453,28 @@ fn drive_at_width<const WIDTH: usize>(
     if let Err(e) = std::fs::create_dir_all(log_dir) {
         return failed(s, e.to_string());
     }
-    let steps = match recipe.plan(exec.platform(), opts.only.as_deref()) {
-        Ok(steps) => steps,
-        Err(e) => return failed(s, e.to_string()),
-    };
-    let platform = exec.platform();
-    // A plan has a row for each step of this host, so it alone decides there.
-    let by_plan = match &opts.plan {
-        None => None,
-        Some(rows) => {
-            let mut here = steps.clone();
-            here.retain(|step| elsewhere(step, platform).is_none());
-            match selection::by_step(rows, &here) {
-                Ok(plan) => Some(plan),
-                Err(why) => return failed(s, why),
-            }
+    let Plan {
+        rows: planned,
+        absent,
+    } = match plan(recipe, exec.platform(), opts) {
+        Ok(plan) => plan,
+        Err(refused) => {
+            s.not_run_cause = refused.invalid.then_some(NotRunCause::InvalidRequest);
+            return failed(s, refused.why);
         }
     };
-    let row = |step: &Step| by_plan.as_ref().and_then(|p| p.get(&step.name)).copied();
-    let left_out = |step: &Step| match row(step) {
-        Some(plan) => plan
-            .is_skipped()
-            .then_some("the build's test plan leaves out"),
-        None => scope_exclusion(step, platform, opts),
-    };
-    let named = opts.only.is_some();
-    // Whoever names a step is shown what became of it, so the plan keeps one
-    // that its trigger leaves out. A processor is refused, as a platform is.
-    if let Some(step) = steps
-        .iter()
-        .find(|s| named && !s.on_arch(Some(std::env::consts::ARCH)))
-    {
-        let why = format!(
-            "step {:?} does not run on {}",
-            step.name,
-            std::env::consts::ARCH
-        );
-        return failed(s, why);
-    }
-    let planned: Vec<_> = steps
-        .into_iter()
-        .filter(|step| named || row(step).is_some() || left_out(step).is_none())
-        .map(|step| {
-            let plan = row(step).unwrap_or_else(|| selection::StepPlan {
-                omitted: opts.without.as_ref() == Some(&step.name),
-                trigger_skip: left_out(step).and_then(|_| step.trigger_skip(&opts.trigger)),
-                ..Default::default()
-            });
-            (step, plan)
-        })
-        .collect();
-    // A named plan drops a prerequisite by not naming it, and an omission
-    // bypasses it. One that the scope removed is still required.
-    let absent = recipe
-        .steps
-        .iter()
-        .filter(|step| {
-            opts.without.as_ref() != Some(&step.name)
-                && opts.only.as_ref().is_none_or(|o| o.contains(&step.name))
-        })
-        .filter_map(|step| {
-            let why = left_out(step)?;
-            Some((
-                step.name.as_str(),
-                format!("needs step {}, which {why}", step.name),
-            ))
-        })
-        .collect();
-    // A build's plan can leave out every step, and its run passes.
-    let none = match by_plan {
-        Some(_) => planned.is_empty(),
-        None => planned.iter().all(|(_, plan)| plan.trigger_skip.is_some()),
-    };
-    if none || opts.only.as_ref().is_some_and(|o| o.len() != planned.len()) {
-        return failed(s, "no matching test plan for this platform".into());
-    }
     s.total_steps = Some(planned.len() as u32);
+    if planned.is_empty() {
+        s.status = BuildStatus::Pass;
+        if cancel.is_cancelled() {
+            s = cancelled(s, "ended");
+        }
+        s.ended_at = Some(utc_now_stamp());
+        return Driven {
+            summary: s,
+            unreachable: false,
+        };
+    }
     let indices: Vec<_> = planned
         .iter()
         .enumerate()

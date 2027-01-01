@@ -736,6 +736,39 @@ impl Command for Stream {
 }
 
 #[test]
+fn a_failed_result_write_reports_the_command_outcome_and_cause() {
+    struct Full;
+    impl std::io::Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("disk full"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    for (request, outcome) in [(r#"{"text":"hello"}"#, "succeeded"), ("{}", "failed")] {
+        for json in [false, true] {
+            let mut args = vec!["--request".into(), "-".into()];
+            if json {
+                args.push("--json".into());
+            }
+            let mut err = Vec::new();
+            let code = command::run(&Echo, &args, &mut request.as_bytes(), &mut Full, &mut err);
+            assert_eq!(code, command::EXIT_FAIL);
+            let err = String::from_utf8(err).unwrap();
+            if !json && outcome == "failed" {
+                assert_eq!(err, "echo: nothing to say\n");
+            } else {
+                assert!(
+                    err.contains(outcome) && err.contains("disk full"),
+                    "{err:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_closed_output_ends_a_line_quietly_but_keeps_a_failed_result_failed() {
     for args in [vec![], vec!["--json".into()]] {
         let mut err = Vec::new();
@@ -767,39 +800,6 @@ fn a_closed_output_ends_a_line_quietly_but_keeps_a_failed_result_failed() {
     let code = command::run(&Echo, &args, &mut std::io::empty(), &mut Closed, &mut err);
     assert_eq!(code, command::EXIT_FAIL);
     assert_eq!(err, b"echo: nothing to say\n");
-}
-
-/// Serves as a unit does: its work, and so its log, is on other threads.
-struct Serving(std::cell::Cell<bool>);
-
-impl Command for Serving {
-    fn unit(&self) -> &str {
-        "serving"
-    }
-    fn version(&self) -> &str {
-        "v1"
-    }
-    fn run(&self, _: &command::Ctx) -> anyhow::Result<Done> {
-        use std::io::Write as _;
-        let worker = std::thread::spawn(|| {
-            // One line past the filter, and one on each output itself.
-            tracing::warn!("a line of another thread");
-            drop(writeln!(std::io::stderr(), "a line of another thread"));
-            drop(writeln!(command::stdout(), "a line of another thread"));
-        });
-        worker.join().expect("the worker ends");
-        self.0.set(true);
-        Ok(Done::new(json!({}), ""))
-    }
-}
-
-/// hgl-ai#3740: `main` held standard error while the command ran, so the first warning of
-/// a runtime thread stopped a serving unit for good. A return of that hangs here.
-#[test]
-fn main_leaves_the_outputs_to_the_threads_of_a_serving_command() {
-    let serving = Serving(false.into());
-    let _ = command::main(&serving);
-    assert!(serving.0.get());
 }
 
 #[test]
@@ -891,8 +891,23 @@ fn seat_plays_every_complete_example_and_finds_only_bad_inputs_on_success() {
         answers: Default::default(),
         lax: false,
     };
-    for id in ids {
-        let (ok, _) = contracts.examples(id).unwrap();
+    let (mut playable, mut incomplete) = (Vec::new(), Vec::new());
+    for &id in &ids {
+        let (ok, bad) = contracts.examples(id).unwrap();
+        for example in ok.iter().chain(&bad) {
+            // A file that the arguments name but the example does not hold.
+            let missing = ["binding", "request"].iter().any(|part| {
+                let named = json!(format!("--{part}"));
+                let args = example.value["args"].as_array();
+                args.is_some_and(|args| args.contains(&named)) && example.value.get(part).is_none()
+            });
+            let list = if missing {
+                &mut incomplete
+            } else {
+                &mut playable
+            };
+            list.push(example.file.clone());
+        }
         let success = ok.iter().find(|e| e.value["exit"] == 0).unwrap();
         seat.answers
             .insert(seat.words(id).remove(0), success.value["result"].clone());
@@ -900,26 +915,20 @@ fn seat_plays_every_complete_example_and_finds_only_bad_inputs_on_success() {
 
     let report = contract::command(&roots, &toml, &seat);
     report.assert_clean();
-    assert_eq!(
-        report
-            .played
+    let files = |names: &[String]| -> Vec<PathBuf> {
+        let mut files: Vec<_> = names
             .iter()
             .filter(|f| f.ends_with(".json"))
-            .count(),
-        42
-    );
-    assert_eq!(report.not_run.len(), 4);
-    for file in [
-        "ok/forgotten.json",
-        "bad/unknown-code.json",
-        "ok/not-accepted.json",
-        "ok/timed-out.json",
-    ] {
-        assert!(
-            report.not_run.iter().any(|f| f.ends_with(file)),
-            "{report:?}"
-        );
-    }
+            .map(PathBuf::from)
+            .collect();
+        files.sort();
+        files
+    };
+    playable.sort();
+    incomplete.sort();
+    assert_eq!(files(&report.played), playable);
+    assert_eq!(files(&report.not_run), incomplete);
+    assert!(!incomplete.is_empty());
     seat.lax = true;
     let report = contract::command(&roots, &toml, &seat);
     // Success also fails on the ok usage error, since forget needs a request on success.
@@ -2331,8 +2340,13 @@ async fn a_note_is_refused_by_the_inbox_of_its_seat_alone() {
     let mut roots = contracts();
     roots.push(data::contracts().join("roles"));
     let toml = unit_toml("name = \"rooms\"\nconsumes = [\"envelope.v1\", \"note.assign.v1\"]\n");
-    let run = async |refused: &'static str| {
-        contract::service(&roots, &toml, |hub| {
+    let run = async |refused: &'static str, fixture: bool| {
+        let prepare = |player: &mut Player| {
+            if fixture {
+                player.seat = "desk".into();
+            }
+        };
+        contract::service_with(&roots, &toml, prepare, |hub| {
             let reader = hub.clone();
             let task = tokio::spawn(async move {
                 let desk = reader.note_inbox("desk", &control("desk")).await.unwrap();
@@ -2357,22 +2371,24 @@ async fn a_note_is_refused_by_the_inbox_of_its_seat_alone() {
         })
         .await
     };
-    let report = run("").await;
+    let report = run("", false).await;
     report.assert_clean();
     let mut played = report.played.iter();
     assert!(
         played.any(|p| p == "envelope.v1 to control.played-to"),
         "{report:?}"
     );
-    let findings = run("note.x-kit-unread").await.findings;
+    let findings = run("note.x-kit-unread", false).await.findings;
     let own = "envelope.v1 to control.desk: rooms refuses a note it takes by its envelope";
     assert_eq!(findings, [own]);
-    let findings = run("note.assign").await.findings;
     let example = |f: &String| f.contains("note.assign.v1.examples/ok/") && f.contains("refuses");
-    assert!(
-        !findings.is_empty() && findings.iter().all(example),
-        "{findings:?}"
-    );
+    for fixture in [false, true] {
+        let findings = run("note.assign", fixture).await.findings;
+        assert!(
+            !findings.is_empty() && findings.iter().all(example),
+            "{findings:?}"
+        );
+    }
 }
 
 /// Durables of a unit, each of the filters it names, that `end` or acknowledge each note:
@@ -2434,6 +2450,27 @@ async fn an_exact_seat_is_played_before_the_made_up_one_of_a_wildcard() {
     }
 }
 
+#[tokio::test]
+async fn only_the_most_specific_inbox_serves_the_named_seat() {
+    for filter in ["note.control.desk", "note.control.*"] {
+        for seat in ["desk", "control.desk"] {
+            let run = async |end| {
+                durables(
+                    Some(seat),
+                    vec![("all", vec!["note.>"], true), ("desk", vec![filter], end)],
+                )
+                .await
+            };
+            let report = run(false).await;
+            assert_given(&report, &["control.desk", "played-to"]);
+            assert_eq!(
+                run(true).await.findings,
+                ["envelope.v1 to control.desk: rooms refuses a note it takes by its envelope"]
+            );
+        }
+    }
+}
+
 /// hgl-ai#3271: a fixture names a seat that the unit serves on a wildcard durable; its note
 /// is played to it, and the unit ending it is found. An observer's own durable, of other
 /// seats' notes, may end its copy.
@@ -2491,16 +2528,12 @@ async fn the_signs_of_life_of_every_unit_are_read() {
         async move {
             let doc = hub.doc_get(&name).await.map_err(|e| e.to_string())?;
             let value = doc.ok_or("none")?.value;
-            // Alive ignores the optional multiplier until the kit adopts it (#5229).
-            if let Some(beats) = value.get("silent_after")
-                && beats.as_u64().is_none_or(|n| n == 0)
-            {
-                return Err("silent_after must be a positive integer".into());
-            }
             let sign: hgl_ai_kit::Alive =
                 serde_json::from_value(value).map_err(|e| e.to_string())?;
             let at = hgl_ai_kit::clock::parse_stamp(&sign.at).is_some();
-            (at && sign.every_s > 0).then_some(()).ok_or("bad".into())
+            (at && sign.every_s > 0 && sign.silent_after > 0)
+                .then_some(())
+                .ok_or("bad".into())
         }
     })
     .await;

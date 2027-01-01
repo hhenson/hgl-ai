@@ -1,17 +1,17 @@
 # checks
 
 The repository's own rules, by tool (`design/v3/3-contracts.md`, **checks**). A command
-on the kit's command part: `hgl-ai checks change|contracts|units|literals|layers|health`. It
+on the kit's command part: `hgl-ai checks change|contracts|units|settings|literals|layers|skills|health`. It
 builds no unit and runs in seconds. Its contracts are `contracts/checks/cmd.checks.*.v1`:
 a run reads a checkout (`--root DIR`, `--base REV`) or the trees that a request gives,
 and prints findings, each of which names the rule and the file; exit 0 passes, 3 is a
 finding, 1 a run that could not judge. A finding may be advisory (`unprovided`,
-`lock-lag`, `layer-near-cap`): it is reported and does not fail the run, since units land
+`lock-lag`, `layer-near-cap`, some of `new-copy`): it is reported and does not fail the run, since units land
 one at a time and a layer near its cap only calls for a back-test.
 
 `--rule RULE` reports only the findings of that rule, and only they count toward the exit.
 Give it more than once for more rules: `hgl-ai checks units --rule recipe --rule tests`.
-Every command below but `health` takes it. It is for work on one rule: the last line
+The inventory and health commands omit it. It is for work on one rule: the last line
 names the rules (`units (only recipe): pass`), and the exit says nothing of the others, so
 no gate and no caller that selects by the exit passes it. The name is not compared with
 the table: one that the command does not have finds nothing and passes. An empty name is
@@ -19,11 +19,12 @@ exit 2, and with `--request` the option is refused, as `--root` and `--base` are
 
 | Command | Rules |
 | --- | --- |
-| `change` | `one-area`, `unit-name`, `test-sleeps`, `test-time` |
+| `change` | `one-area`, `unit-name`, `test-sleeps`, `test-time`, `new-copy`, `release-workflow` (removal from the base) |
 | `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-in-use` |
-| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read` |
-| `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |
+| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `release-workflow`, `script`, `service-setting` |
+| `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` and the repository's list in `ci/v3-literals.tsv` |
 | `layers` | `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`, `layer-cap`, `layer-near-cap` |
+| `skills` | `skill-head`, `skill-size`, `skill-links`, `skill-commands`, `skill-plain`, `skill-keeper`, `skill-mirror` |
 | `health` | `git`, `one-area`, `schemas` (`health.v1` diagnostics; `--json` or plain text) |
 
 `hgl-ai checks health [--json]` (and `hgl-ai-checks health [--json]`) reports local unit
@@ -93,7 +94,9 @@ direct filesystem calls, anchored path chains, `OpenOptions::new()...open(...)`,
 `Command::new(...)...arg(...)`; ignoring `contracts/`, `kit/`, and comments),
 and refuses any cross-unit read not declared in `units/checks/unit-reads.tsv`. It also
 refuses rows in `unit-reads.tsv` that are malformed, duplicate, name a nonexistent unit, or
-declare a self-read. Keep `units/lander/src/past.rs` in step when changing `unit-reads.tsv`.
+declare a self-read. Update `reads` in `units/lander/src/past.rs` only for a read by the
+unit's own gate build or gate tests. A file embedded at compile time counts if the gate compiles
+that target. A read that only an integration test does at run time needs no row there.
 
 `Recipe::parse_integration` expands each unit's `[pack]` target list for both the judge
 and the checkout runner. The pack and run steps inherit the gate runner and run in
@@ -111,6 +114,23 @@ is on the last line or, after `set -e`, alone on an earlier one. Neither the ste
 sets `env`, which can turn a lint off. Put anything else in a step of its own. `unit-toml`
 refuses such a unit with no platform.
 
+`lock-source` holds a lock file to the root `Cargo.lock` while git tracks one, which is
+v2's. Without it a lock takes any registry's package, a Git source is a finding, and
+`lock-lag` compares the locks of the kit and the units with each other.
+
+`script` refuses a Python, Ruby or Perl file outside `scratch-prototypes/`, a link to that
+directory, and its name in what the farm runs: `.github/`, `.forgejo/`, `.cargo/`, `ci/`,
+`golive/`, `packaging/`, `tooling/` and each `.sh`. There a link to a directory is refused too,
+and a link to a file is judged by that file's text. Links are followed inside the tree alone.
+
+`literals` reads the three v3 directories, where no literal is kept, and what v3 keeps beside
+them: the root's files, `.github/`, `ci/`, `design/`, `docs/`, `golive/`,
+`integration/`, `packaging/` and `tooling/`. What a file there keeps is a row of
+`ci/v3-literals.tsv`: the path, the literal and the reason. A row that nothing needs is
+advisory, one for a file that is not read is refused, and a list that git does not track
+counts for nothing. Test and example files are not read, but a `test-*` or `test_*` file in
+`ci/` is. In `.github/CODEOWNERS` each `@login` is an owner.
+
 `literals` takes the names of repositories in `units/release/release.toml`, the release list,
 and in no other file (hgl-ai#4348). Every other literal there is a finding.
 
@@ -119,16 +139,125 @@ schema can have known that field. That stays open, and the `oneOf` is `stricter`
 is a link under `contracts/`, or where a file without the schema suffix that a schema refers
 to gains a reference that leads to the changed schema.
 
-`one-area.tsv` lists paths that may change together across areas. A change under
-`recipes/` may include its pin tests and builder recipe examples. The `contracts`
-command still checks example compatibility. A change to `kit/Cargo.toml` or
-`kit/Cargo.lock` may refresh unit locks: each is a regular file before and after, and
+`one-area.tsv` lists paths that may change together across areas. The table is empty.
+Each tab-separated row requires a change to its first entry and permits only paths
+in that row. A trailing slash names a directory and all its contents.
+A change to `kit/Cargo.toml` or
+`kit/Cargo.lock` may refresh the locks of the units and of the tests in `integration/`: each
+is a regular file before and after, and
 nothing else changes. No other change crosses areas, also not one that adds this unit's
 manifest.
 The pin of a submodule is a path of its area, also where `.gitmodules` says to ignore it.
 `unit-name` refuses the directories `units/kit`, `units/contracts` and
 `units/repository`: those names are targets that are no unit. A change may remove a
 directory with a refused name whole.
+
+## Service settings
+
+Run `hgl-ai checks settings [--root DIR]` to print the sorted inventory
+(#7598, #7700). Each tab-separated row gives the unit, name, default,
+source, live status, reason and reader. The command also accepts a request
+tree. JSON output has a `rows` array of tab-separated lines without the header.
+
+* `yes` means a rules entry. `file` means the reader picks up a file edit on
+  refresh or next invocation, but an administrator still controls the file.
+  `no` means a startup, installation or build input, or a retired key.
+* Service names are relative to the unit table unless the reader has its own
+  file or table. `*` stands for a map key or list member. A shared hub table
+  uses the kit's two fields. A reader such as `builder/waits:Waits` names
+  `units/builder/src/waits.rs` and the type. `@` names a constant key.
+  Flattened fields contribute their children directly. A suffix such as
+  `[kind=email]` limits a reader's requirements to that tagged alternative.
+  Installer `stage` names the staging input and `client` the saved settings.
+* Rules paths start at the root of `doc.rules.v2`. Defaults come from
+  `rules/src/defaults.json` under `units/` and service fallbacks. `absent` means
+  the seed omits the key. `required` applies within the containing row.
+  `type default` uses the member defaults. Constant expressions use Rust units.
+* `move` names the unit issue for an outstanding policy. The shared contract
+  is #7611. `rules` on a service row names its live override. For example,
+  `tester.after_failure` overrides the file. Only the builder has a rule for
+  `step_poll_ms`. Keep keys, hub bootstrap, receiver checks and grants of
+  rights outside the rules writer's control.
+
+`checks units --rule service-setting` uses the same reader walk and validation.
+Give each new field or key a reason (`move`, `rights`, `keys`, `hub`, `receiver`,
+`retired` or `rules` followed by a colon and an explanation). For example,
+
+```rust
+struct Settings {
+    /// setting: rights: local filesystem access
+    root: PathBuf,
+    /// setting: 8 << 30 | no | move: retained source budget #7614
+    source_cache_bytes: Option<u64>,
+    /// setting: 1024 | no | move: cache seed lookup page #7614
+    cxx_history_rows: Option<NonZeroU16>,
+}
+struct Figures {
+    /// setting: 1 | file | move: consecutive event positions saved together #7621
+    evidence_batch: usize,
+}
+```
+
+Use the same doc line on a constant, enum for its tag, or variant for its
+content key. A reason alone uses the inferred values. Serde fields start
+as `required` or `none` for options. Serde defaults use the named function,
+a known type default or `type default`. Field defaults take precedence over
+the container's default function. Fields start with live status `no`.
+Named descriptors and `Every` and `Count` constructors use `file` and their
+default argument where available. Supply runtime fallbacks and refresh
+behavior as `default | live | reason`. Use `-` to retain an inferred value.
+For a shared kit reader, optionally prepend `unit |`. A reason can contain
+pipes, as in `move: read | write mask`.
+
+For calls or a specific use of a shared declaration, put the reader suffix
+and full setting path in the module documentation. These take precedence
+over declaration notes. For example,
+
+```rust
+//! setting Every beat: move: heartbeat interval
+//! setting get host: required | no | rights: destination
+//! setting Limits backup.max: 9 | file | move: backup limit
+```
+
+Each platform declaration needs a reason. If only the defaults differ for
+one reader and path, the inventory shows `varies`. For different refresh
+behavior, units or reasons, give a common module note covering all platforms.
+
+The [shared file](settings.tsv), unit `settings.tsv` files and
+`kit/settings.tsv` supply fallback service metadata during migration.
+Each reader and name pair must be unique across files. A note supersedes
+the fallback. Deleting a field drops its row and leaves any stale file
+entry advisory. Rules, repository and constant rows pass through unchanged.
+
+The check follows typed `settings::load_from` calls with a local record and
+literal table, named wait, count and switch descriptors, and literal or constant keys in
+`Every::new` and `Count::new`. [Service readers](service-readers.tsv) lists
+entry points independently of the settings rows. Register indirect readers
+and ambiguous imports there or in the unit's own `service-readers.tsv`.
+Give the reader and its table prefix separated by a tab. Use `-` for the
+root. Repeat a registration for each prefix. `module:@` covers constant
+keys and `get` or `remove` on `table`. Name another variable explicitly,
+as in `roles/limits:@tree`. An unresolved record or a manual registration
+that matches no key in its module fails the gate.
+
+Append inline modules with `/` and function scopes with `#`. For example,
+`builder/waits#Live#reread:Table` names the local record in `Live::reread`.
+Adjacent tags include the content key in the path. Children inherit the
+variant suffix on the reader.
+
+Each use of a record contributes its full paths, including nested records
+in maps and lists. The check looks in each scope from the inside out.
+Local declarations and explicit imports take precedence over glob imports
+only on platforms where they apply. Each field or call needs reasons for
+the bindings it can reach on its own platforms. A bare key uses lexical bindings.
+`Self::KEY` looks up the associated constant.
+Each platform's reader needs reasons, even when imports share a name.
+The gate uses Cargo manifests to locate crate roots. Child files inherit
+platform conditions from module declarations and literal `include!` calls.
+If multiple parents include a file, their platforms are combined.
+Test-only modules are excluded. Rename colliding function-local readers
+if two blocks use the same name. Review type aliases, dynamic keys,
+effective defaults, refresh behavior and reasons separately.
 
 ## Context layers
 
@@ -172,6 +301,34 @@ variable is set for its own built-in steps only, not for other repositories). Pa
 `--root .` checks the checkout directly without needing `tool:git`; omit `--root` only
 when `"tool:git"` is also listed in `needs`.
 
+## Skills
+
+Run `hgl-ai checks skills` to check each `.agents/skills/NAME/SKILL.md` and any
+entries in `.claude/skills/`. It accepts `--root DIR`, repeatable `--rule RULE`,
+and a JSON request with a `tree` of file texts. In a request, a mirror entry's
+text is its symbolic link target.
+
+| Rule | Requirement |
+| --- | --- |
+| `skill-head` | YAML front matter with the folder's name and a description of at most 1,024 characters |
+| `skill-size` | At most 120 lines by default, including front matter |
+| `skill-links` | Local Markdown destinations and named scripts resolve in the tree |
+| `skill-commands` | Command groups come from the `commands` arrays of unit manifests |
+| `skill-plain` | Deployment hosts, addresses, home paths and accounts use the deployment-literals scanner and its protocol list |
+| `skill-keeper` | A Markdown heading named “Kept true by” |
+| `skill-mirror` | Each Claude entry is a symbolic link to the corresponding agent skill directory |
+
+Markdown destinations are relative to the skill unless they begin with `/`,
+which means the repository root. Bare script names can also resolve from the
+root. To change the line limit or provide command groups in a repository whose
+commands are defined elsewhere, put either or both keys in its root
+`skills.toml`.
+
+```toml
+max_lines = 120
+commands = ["checks", "build"]
+```
+
 ## Waits in tests
 
 `test-sleeps` (hgl-ai#3250, hgl-ai#1941): the test code of a unit or of the kit, in every
@@ -199,6 +356,31 @@ are not active under the package's default features in `Cargo.toml`, and `[[test
 whose `required-features` are not enabled by default — is excluded. Paused Tokio time
 (`tokio::time::Instant::now()`) is allowed. An approved exception is marked
 `// test-time: exception: <why>` on its line or above it, and is not counted.
+
+## New copies
+
+`new-copy` (hgl-ai#7238, hgl-ai#5724): a change adds no run of 10 lines or more that stands
+elsewhere in the tree, or twice in the change. It reads Rust alone: a copy in a script or in
+another language is not told (hgl-ai#7251). Each run says so, also one that passes: a line of
+the text, and `"reads": {"new-copy": ["rust"]}` in the JSON. Blank lines, comments, `use`
+lines, attributes, lone brackets and spacing outside a string literal do not count. The
+finding names both places and the functions there. Not reported are
+
+- old copies, also where a change edits two of them alike and gives them fewer than 10 lines
+  more;
+- moved code: all of the run comes from runs of 10 lines or more that the change takes away,
+  each old line once.
+
+| The copy | Finding |
+| --- | --- |
+| inside one unit or the kit, or between a unit and the kit | fails |
+| the same, where either place is test code | advisory |
+| of another unit's code, or of code outside the units and the kit | advisory |
+
+A copy that has to stay is marked `// new-copy: exception: <why>` on its first line or above
+it, or above the function that it starts in. The mark holds for one source: a copy of another
+one that starts further down has its own. Code that goes from a unit to the kit is such a copy
+until the unit's own change removes it: name that issue as the reason.
 
 ## The native selection
 
@@ -243,8 +425,8 @@ fixture. `ci/v3-gate.sh` runs the four commands, and `integration/gate.rs` prove
 gate (hgl-ai#2438) that each compatibility rule and the literals rule rejects its case
 and that a clean control passes.
 
-In gate and Ready builds, the checks unit's compile step runs the same four commands
-with its freshly built binary over the whole checkout before packing it. A candidate
+In gate and Ready builds, the checks unit's compile step runs those four commands
+and `checks skills` with its freshly built binary over the checkout before packing it. A candidate
 rule can therefore fail its own gate on a file already in another unit. The change
 and contract comparisons use the prepared base the builder supplies for the proof.
 
@@ -260,3 +442,18 @@ crate group counts and every baseline with its count check.
 `tests.toml` runs `tests/hgl_ai_checks` and `tests/contracts` from the pack.
 `sh ci/v3-gate.sh --integration checks` selects `integration.toml` for the five
 Git fixtures and the gate script. `src/tiers.rs` checks the separation.
+
+### Windows CLI
+
+With Git for Windows and x64 MSVC Rust, run from `units/checks` on NTFS.
+The Git fixtures use temporary repositories. The gate script fixture is Unix-only.
+
+```powershell
+cargo build --locked --release --bin hgl-ai-checks
+cargo test --locked
+cargo test --locked --no-fail-fast --features integration --test 'integration_git_*'
+```
+
+The program is `hgl-ai-checks.exe`. Give `--root` a native path and name files
+within it with Git separators (`/`). This is a standalone build. The fleet
+recipe and platform list still cover Linux and macOS.

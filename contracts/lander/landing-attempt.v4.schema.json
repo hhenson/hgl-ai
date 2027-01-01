@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "landing-attempt.v4 (#6506). A rules train in a repository with units. An example is the JSON value after `lander mark` and a blank line in the mark commit. Keep the parent, atomic main and mark update, locks, member checks and recovery of v2. This version also covers a train of one and requires proof for each unit and platform. Deploy all readers and the receiver before the writer. A repository enabled for these trains must refuse a rules train without this proof, including a downgrade to an earlier mark. Keep v1 fences and individual overrides, v2 repository-only trains and v3 waivers distinct.",
+  "type": "object",
+  "properties": {
+    "v": {"const": 4},
+    "receiver": {"$ref": "landing-attempt.v2.schema.json#/properties/receiver"},
+    "nonce": {"$ref": "landing-attempt.v2.schema.json#/properties/nonce"},
+    "land": {
+      "type": "object",
+      "properties": {
+        "by": {"const": "rules"},
+        "base": {"$ref": "landing-attempt.v2.schema.json#/properties/land/properties/base"},
+        "tip": {"$ref": "landing-attempt.v2.schema.json#/properties/land/properties/tip"},
+        "tree": {"$ref": "landing-attempt.v2.schema.json#/properties/land/properties/tree"},
+        "members": {
+          "description": "One or more distinct PRs in landing order. Verify each clean Batch merge as in v2, even for one PR. Save the entire decision before pushing. After confirmed success emit one evt.lander.landed.v1 per member with its own merge, first parent and changed units, the common resulting_main and the remaining suffix where applicable. Resume once per event ID after a stop.",
+          "type": "array",
+          "oneOf": [{"const": []}, {"type": "array"}],
+          "items": {"$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items"}
+        },
+        "gate": {
+          "description": "Exactly one row for every required (unit, platform) pair. Both lander and receiver derive the set independently from the destination's protected landing settings and Git. Judge each member separately by its branch and clean merge changes, including both names of a move and paths later undone. Apply the single-change scope, inventory and platform checks to each member, then take the union. A kit or contracts change contributes its wide gate once, including every unit for kit. Use published base for reviewed plans and the final tip for all work. Both readers must also verify the actual build steps, test plan and results against the union of member changes, including release triggers. A passing pair alone cannot prove a step omitted by the net diff. Split before dispatch if the builder cannot cover the union (req.builder.run.v2). Refuse missing or extra pairs, duplicates, an unproved omission or unreadable inputs.",
+          "type": "array",
+          "oneOf": [{"const": []}, {"type": "array"}],
+          "items": {
+            "description": "Original EVT places, build before verdict, each used once. Both readers check the bound stream, service senders, repository, last PR, gate purpose, unit, platform, base_sha = base and head = tip. Verify the exact tree of tip, a passing build and a passing release verdict for that build. A reused result still needs a verified pass for this tip and the same inputs. No Ready, prefix, failed or superseded work counts.",
+            "type": "object",
+            "properties": {
+              "unit": {"$ref": "evt.lander.landed.v1.schema.json#/properties/units/items/properties/unit"},
+              "platform": {"$ref": "evt.lander.landed.v1.schema.json#/properties/units/items/properties/platforms/items"},
+              "build": {"description": "Place of evt.builder.built.", "type": "integer", "minimum": 1},
+              "verdict": {"description": "Place of evt.tester.verdict.", "type": "integer", "minimum": 1}
+            },
+            "required": ["unit", "platform", "build", "verdict"]
+          }
+        },
+        "evidence": {
+          "description": "Require a local settings digest match. Bind the exact builder and tester event subjects through at least the cited places and every supporting work revision, including originals behind reuse. Under the source and database locks check the combined bounds last. Any mismatch or missing proof refuses both refs.",
+          "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/evidence"
+        }
+      },
+      "required": ["by", "base", "tip", "tree", "members", "gate", "evidence"]
+    }
+  },
+  "required": ["v", "receiver", "nonce", "land"]
+}

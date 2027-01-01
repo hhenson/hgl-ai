@@ -9,7 +9,6 @@ use super::super::ForgejoForge;
 use super::{review, risk::Subject, sync};
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
-const UPSTREAM: StatusCode = StatusCode::BAD_GATEWAY;
 
 #[derive(Default)]
 pub(super) struct Normalized {
@@ -271,7 +270,7 @@ impl Delivery {
                     && let Some(merged) = repo
                         .merge_from_delivery(main_branch, payload)
                         .await
-                        .map_err(|_| UPSTREAM)?
+                        .map_err(super::read::provider_error)?
                 {
                     return Ok(Normalized::events(vec![merged]));
                 }
