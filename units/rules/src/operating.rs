@@ -224,21 +224,23 @@ pub fn check(doc: &Value, old: &Value) -> Result<()> {
         .flat_map(|field| map(&doc["seat_claude"][field]).map(|(host, _)| host))
         .collect();
     for host in claude_hosts {
+        // Not `bridge.usage_every_s`: the bridge keeps a `claude` login within its host
+        // file's interval, whatever the live one is.
         let figures = |doc: &Value| {
             (
                 doc["seat_claude"]["renew_before"][host].as_u64(),
-                doc["bridge"]["usage_every_s"][host].as_u64(),
                 doc["seat_claude"]["usage_timeout"][host].as_u64(),
             )
         };
         let current = figures(doc);
         if current != figures(old) {
-            let (renew, every, timeout) = current;
+            let (renew, timeout) = current;
             // An inherited renewal can be no larger than four hours.
             let renew = renew.unwrap_or(4 * 60 * 60);
+            // The least interval is one second.
             ensure!(
-                renew >= every.unwrap_or(1) + timeout.unwrap_or(1) + 300,
-                "seat_claude.renew_before must cover usage cadence, timeout and 300s for {host}"
+                renew > timeout.unwrap_or(1) + 300,
+                "seat_claude.renew_before must be more than usage_timeout and 300s together for {host}"
             );
         }
     }
