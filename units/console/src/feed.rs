@@ -36,7 +36,7 @@ pub struct Source {
     pub contract: &'static str,
     /// The version before it, where a unit can still write that one. A document does not
     /// say its version.
-    pub before: Option<&'static str>,
+    before: Option<&'static str>,
     /// The only fields that the page is given, where it does not need the whole. A dot
     /// goes into an object. A document with none of them is not shown.
     fields: &'static [&'static str],
@@ -242,7 +242,7 @@ impl Source {
     }
 
     /// The document as the page has it. `Ok(None)`: it is no longer there.
-    fn read(&self, mut value: Value) -> Result<Option<Value>, String> {
+    pub fn read(&self, mut value: Value) -> Result<Option<Value>, String> {
         if value.is_null() || value["withdrawn"] == true {
             return Ok(None);
         }

@@ -26,6 +26,8 @@ fn staged() -> (OwnedDir, Vec<PathBuf>, PathBuf) {
     (dir, roots, unit)
 }
 
+const HOSTS: &str = "doc.state.host.";
+
 /// Check the published examples, treating rows dropped by the reader as invalid input.
 #[tokio::test]
 async fn the_documents() {
@@ -40,14 +42,14 @@ async fn the_documents() {
         let doc = hub.doc_get(&name).await.map_err(|e| e.to_string())?;
         let value = doc.ok_or("not there")?.value;
         let rows = (contract == "doc.state.usual.v1").then(|| value["rows"].clone());
-        let before = feed::sources().find(|s| s.contract == contract);
-        let read = match (
-            feed::read(contract, value.clone()),
-            before.and_then(|s| s.before),
-        ) {
-            (Err(_), Some(before)) => feed::read(before, value)?,
-            (read, _) => read?,
-        };
+        // Of two versions: as the page is given it.
+        if let Some(hosts) = feed::sources().find(|s| s.of == HOSTS && s.contract == contract) {
+            return match hosts.read(value)? {
+                Some(_) => Ok(()),
+                None => Err("not shown".into()),
+            };
+        }
+        let read = feed::read(contract, value)?;
         if rows.is_some_and(|rows| rows != read["rows"]) {
             return Err("malformed usual rows".into());
         }
