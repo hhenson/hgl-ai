@@ -830,8 +830,16 @@ pub(crate) fn unavailable(unit: &str) -> Check {
 
 pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
     let mut unreachable = false;
-    let mut s = host.checked()?;
-    let mut checks = vec![];
+    let mut checks = mac::held(host);
+    let mut s = match host.checked() {
+        // A first stage that was cut off has left no settings.
+        Err(e) if !checks.is_empty() => {
+            let name = "install settings";
+            checks.push(Check::fail(name, format!("{e:#}"), "stage the host"));
+            return Ok((checks, false));
+        }
+        s => s?,
+    };
     let connection = if host.role == Role::Hub {
         let connection = connected(host, &s).await;
         if let Ok(connection) = &connection {

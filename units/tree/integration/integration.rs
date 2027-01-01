@@ -18,6 +18,8 @@ mod exact_worker;
 mod kept;
 #[path = "live/life.rs"]
 mod life;
+#[path = "live/reading.rs"]
+mod reading;
 #[path = "live/recover.rs"]
 mod recover;
 #[path = "live/submodules.rs"]
@@ -310,16 +312,20 @@ fn one_place_across_turns_and_builds() {
     assert_eq!(f.ok(&["list"], Value::Null)[0]["user"], turn("impl"));
     assert_eq!(f.free(KEY, turn("impl")), true);
     assert_eq!(f.free(KEY, turn("impl")), false);
-    let review = |at: &str| json!({"task":task(),"user":turn("review-final"),"at":at});
-    f.err(&["make"], review(&f.head), "not-at-head");
+    // A turn that writes gets the one tree, and only where that stands.
+    let writer = |at: &str| json!({"task":task(),"user":turn("impl"),"at":at});
+    f.err(&["make"], writer(&f.head), "not-at-head");
+    let mut elsewhere = writer(&f.head);
+    elsewhere["user"] = build();
+    f.err(&["make"], elsewhere, "not-at-head");
     let edit = root.join("src/draft");
     fs::write(&edit, "draft").unwrap();
-    f.err(&["make"], review(&f.base), "not-clean");
+    f.err(&["make"], writer(&f.base), "not-clean");
     f.err(&["set-branch", KEY, "q12-fix"], Value::Null, "not-clean");
     f.err(&["remove", KEY], Value::Null, "not-on-forge");
     fs::remove_file(edit).unwrap();
-    assert_eq!(dir(&f.ok(&["make"], review(&f.base))), root);
-    f.free(KEY, turn("review-final"));
+    assert_eq!(dir(&f.ok(&["make"], writer(&f.base))), root);
+    f.free(KEY, turn("impl"));
     assert_eq!(dir(&f.ok(&["make"], next)), root);
     f.err(&["copy"], copy("test", &f.head), "in-use");
     f.free(KEY, build());
@@ -615,7 +621,7 @@ fn copies_are_isolated_and_retired_together() {
 }
 
 #[test]
-fn only_the_implementors_host_pins_reviews_to_the_working_head() {
+fn a_review_moves_the_task_tree_only_until_a_writer_has_it() {
     let f = Fixture::new();
     let mut req = json!({"task": task(), "user": build(), "create": {
         "kind":"pull-request", "branch":"topic", "verdict_heads":[f.head]
@@ -677,7 +683,10 @@ fn only_the_implementors_host_pins_reviews_to_the_working_head() {
     assert_eq!(f.head(&path), f.head);
     assert_eq!(fs::read_to_string(path.join("build/out")).unwrap(), "warm");
     f.free(KEY, turn("impl"));
-    f.err(&["make"], review, "not-at-head");
+    let read = dir(&f.ok(&["make"], review));
+    assert_ne!(read, path);
+    assert_eq!(f.head(&read), f.base);
+    f.free(KEY, turn("review"));
     assert_eq!(f.head(&path), f.head);
     f.ok(&["remove", KEY], Value::Null);
 }
@@ -981,16 +990,16 @@ fn a_build_does_not_take_a_worker_tree_whose_head_left_the_forge() {
 }
 
 #[test]
-fn a_review_of_the_working_tree_keeps_its_proof_past_the_close() {
+fn a_build_of_the_working_tree_keeps_its_proof_past_the_close() {
     let f = Fixture::new();
     let worker = f.topic();
     f.disconnect();
     f.free(KEY, turn("impl"));
     fs::rename(f.root.join("offline"), f.root.join("demo.git")).unwrap();
-    let review = json!({"task":task(),"user":turn("review"),"at":f.head});
-    assert_eq!(dir(&f.ok(&["make"], review)), worker);
+    let at = json!({"task":task(),"user":build(),"at":f.head});
+    assert_eq!(dir(&f.ok(&["make"], at)), worker);
     f.delete_topic();
-    f.free(KEY, turn("review"));
+    f.free(KEY, build());
     f.ok(&["remove", KEY], Value::Null);
     assert!(!worker.exists());
 }
@@ -1108,25 +1117,25 @@ fn a_published_local_tip_leaves_the_proof_of_a_closed_head() {
     let src = worker.join("src");
     f.git.run(&src, ["checkout", "--detach", &f.head]).unwrap();
     f.git.run(&src, ["branch", "-f", "topic", &f.base]).unwrap();
-    let review = json!({"task":task(),"user":turn("review"),"at":f.head});
-    assert_eq!(dir(&f.ok(&["make"], review)), worker);
+    let at = json!({"task":task(),"user":build(),"at":f.head});
+    assert_eq!(dir(&f.ok(&["make"], at)), worker);
     f.delete_topic();
-    f.free(KEY, turn("review"));
+    f.free(KEY, build());
     f.ok(&["remove", KEY], Value::Null);
     assert!(!worker.exists());
 }
 
 #[test]
-fn a_reviewers_own_work_holds_the_place_after_the_close() {
+fn work_in_the_task_tree_holds_the_place_after_the_close() {
     for work in ["commit", "edit", "branch"] {
         let f = Fixture::new();
-        // The implementor's tree has a local branch, which a review can move alone.
-        if work == "branch" {
-            f.topic();
-            f.free(KEY, turn("impl"));
-        }
-        let review = json!({"task":task(),"user":turn("review"),"at":f.head});
-        let tree = dir(&f.ok(&["make"], review));
+        // The implementor's tree has a local branch, which can move alone.
+        let (user, tree) = if work == "branch" {
+            (turn("impl"), f.topic())
+        } else {
+            let review = json!({"task":task(),"user":turn("review"),"at":f.head});
+            (turn("review"), dir(&f.ok(&["make"], review)))
+        };
         let src = tree.join("src");
         if work == "edit" {
             fs::write(src.join("draft"), "keep").unwrap();
@@ -1137,7 +1146,7 @@ fn a_reviewers_own_work_holds_the_place_after_the_close() {
             f.git.run(&src, ["checkout", "--detach", &f.head]).unwrap();
         }
         f.delete_topic();
-        f.free(KEY, turn("review"));
+        f.free(KEY, user);
         f.err(&["remove", KEY], Value::Null, "not-on-forge");
         assert!(src.is_dir(), "{work}");
         let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);

@@ -5,7 +5,7 @@ use crate::{
     job::Job,
     limits::Limits,
     note_send::{TurnHandler, TurnSend},
-    target::Choice,
+    target::{Choice, Named},
     test_writer::check_steps,
 };
 use anyhow::{Context as _, Result, bail, ensure};
@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const USAGE: &str = "usage: hgl-ai roles run-build [--unit U] [--platform linux|macos|windows] \
-     [--tests A,B [--times N]]; a debugger has --custom in place of --unit and --platform";
+     [--steps A,B] [--tests A,B [--times N]]; a debugger has --custom in place of --unit, \
+     --platform and --steps. --steps names steps of recipe.toml, for one that the usual build \
+     leaves out, such as a step that only main runs: an `on` that it has must list main. --tests \
+     names steps of tests.toml";
 pub const ONE_END: &str = "this turn has asked for its build already: a turn ends with one build \
      or with one Ready";
 
@@ -22,6 +25,9 @@ pub const ONE_END: &str = "this turn has asked for its build already: a turn end
 #[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Wanted {
+    /// The steps of `recipe.toml` to build, in place of those that the change selects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<String>,
     /// The steps of `tests.toml` to run once it has built.
     pub tests: Vec<String>,
     pub times: Option<u64>,
@@ -59,10 +65,10 @@ impl Wanted {
                 given = args.next().map(String::as_str);
             }
             let value = given.context(USAGE)?;
+            let names = || value.split(',').map(str::to_owned).collect();
             match name {
-                "--tests" if wanted.tests.is_empty() => {
-                    wanted.tests = value.split(',').map(str::to_owned).collect();
-                }
+                "--steps" if wanted.steps.is_empty() => wanted.steps = names(),
+                "--tests" if wanted.tests.is_empty() => wanted.tests = names(),
                 "--times" if wanted.times.is_none() => {
                     wanted.times = Some(value.parse().context(USAGE)?);
                 }
@@ -95,15 +101,27 @@ impl Wanted {
     }
 
     /// What an implementor asks to be built, by the part of the request that `target` gives
-    /// for its choice and its tests.
-    fn plan(&self, target: impl FnOnce(&Choice, &[String]) -> Result<Value>) -> Result<Value> {
+    /// for its choice and the steps that it names.
+    fn plan(&self, target: impl FnOnce(&Choice, Named) -> Result<Value>) -> Result<Value> {
         ensure!(
             !self.custom,
             "--custom is a debugger's: name your tests with --tests alone"
         );
+        if !self.steps.is_empty() {
+            check_steps(&self.steps)?;
+        }
         self.check_tests()?;
         let choice = Choice::new(self.unit.clone(), self.platform.clone())?;
-        let mut plan = target(&choice, &self.tests)?;
+        let named = Named {
+            steps: &self.steps,
+            tests: &self.tests,
+        };
+        let mut plan = target(&choice, named)?;
+        if !self.steps.is_empty() {
+            plan["steps"] = json!(self.steps);
+            // Without it the builder runs of them only what a pull request runs.
+            plan["worktree_trigger"] = json!("manual");
+        }
         if let Some(test) = self.test() {
             plan["test"] = test;
         }
@@ -144,8 +162,8 @@ impl Asked {
         let status = self.result.as_ref()?;
         (self.head == head && self.plan == *plan).then(|| {
             format!(
-                "nothing was asked for: build {} of this commit, with the same tests, has \
-                 answered already ({status}). Change the work or name other tests",
+                "nothing was asked for: build {} of this commit, with the same steps and \
+                 tests, has answered already ({status}). Change the work or name others",
                 self.id
             )
         })
@@ -207,7 +225,7 @@ pub fn request(
     wanted: &Wanted,
     head: &str,
     id: String,
-    target: impl FnOnce(&Choice, &[String]) -> Result<Value>,
+    target: impl FnOnce(&Choice, Named) -> Result<Value>,
 ) -> Result<Option<(Value, Asked)>> {
     let plan = wanted.plan(target)?;
     if let Some(why) = kept.and_then(|kept| kept.runs(j)) {
@@ -271,7 +289,7 @@ impl TurnHandler<'_> {
         if let Some(why) = self.kept.build.as_ref().and_then(|b| b.runs(self.job)) {
             bail!(why);
         }
-        let plan = wanted.plan(|choice, tests| choice.trial(self.trees, repo, tests))?;
+        let plan = wanted.plan(|choice, named| choice.trial(self.trees, repo, named))?;
         if let Some(kept) = &self.kept.build {
             // Git works beside the runtime, which goes on to serve the run.
             let (trees, dir) = (self.trees.clone(), self.dir.to_owned());
@@ -317,9 +335,9 @@ mod tests {
     }
 
     /// The part that the checkout gives, played.
-    fn demo(_: &Choice, tests: &[String]) -> Result<Value> {
+    fn demo(_: &Choice, named: Named) -> Result<Value> {
         let mut plan = json!({"unit":"demo","platform":"linux","arch":"x86_64"});
-        if tests.is_empty() {
+        if named.steps.is_empty() && named.tests.is_empty() {
             plan["steps"] = json!(["fmt", "compile"]);
         }
         Ok(plan)
@@ -344,6 +362,15 @@ mod tests {
             (
                 "--tests unit,contracts",
                 json!({"test":{"steps":["unit","contracts"],"times":1}}),
+            ),
+            (
+                "--steps slow,fmt",
+                json!({"steps":["slow","fmt"],"worktree_trigger":"manual"}),
+            ),
+            (
+                "--tests unit --times 2 --steps=slow",
+                json!({"steps":["slow"],"worktree_trigger":"manual",
+                    "test":{"steps":["unit"],"times":2}}),
             ),
         ] {
             let (message, asked) = asks(&j, None, text, &head).unwrap().unwrap();
@@ -370,6 +397,10 @@ mod tests {
             "--custom --tests a",
             "--times 2",
             "--tests a,a",
+            "--steps a,a",
+            "--steps A",
+            "--steps a, --tests b",
+            "--steps a --times 2",
             "--tests A",
             "--tests a --times 1001",
             "--platform plan9",
@@ -379,6 +410,8 @@ mod tests {
         for bad in [
             "--unit",
             "--unit a --unit b",
+            "--steps",
+            "--steps a --steps b",
             "--platform linux --platform=macos",
             "demo",
         ] {
@@ -423,7 +456,7 @@ mod tests {
         ] {
             let j = answered(kind, status, "iterate");
             // No Ready is made of it, and the branch does not take main in.
-            assert!(j.pass().is_none() && !j.takes_main(), "{kind} {status}");
+            assert!(j.pass().is_none() && !j.takes_main(""), "{kind} {status}");
             assert!(!waits(&j));
             let head = j.items()[0].note["body"]["head"].as_str().unwrap();
             // Only a build without tests is answered by its own pass.
@@ -449,6 +482,7 @@ mod tests {
             assert!(why.to_string().contains(ID), "{why}");
             for (text, head) in [
                 ("--tests contracts", head),
+                ("--steps fmt,compile", head),
                 (other_text, head),
                 (text, &"b".repeat(40)),
             ] {
@@ -584,6 +618,8 @@ mod tests {
     async fn an_ask_is_one_request_and_each_answer_one_turn_with_its_summary() {
         for (text, unit, status, example, step) in [
             ("", "build", "pass", "container-pass", "fmt"),
+            ("--steps fmt", "build", "pass", "container-pass", "fmt"),
+            ("--steps fmt", "build", "fail", "fail-with-excerpts", "fmt"),
             ("--tests unit", "build", "fail", "fail-with-excerpts", "fmt"),
             ("--tests unit", "test", "pass", "ready-pass", "unit"),
             ("--tests unit", "test", "fail", "fail-with-excerpts", "unit"),
@@ -618,7 +654,8 @@ mod tests {
             }
             if let Some(steps) = asked.plan["steps"].as_array() {
                 // The builder runs what was named.
-                let row = |name: &Value| json!({"name":name,"status":"pass","exit":0});
+                let exit = i32::from(status == "fail");
+                let row = |name: &Value| json!({"name":name,"status":status,"exit":exit});
                 body["steps"] = steps.iter().map(row).collect();
                 body["total_steps"] = json!(steps.len());
             }
@@ -639,7 +676,7 @@ mod tests {
             service.send_note_to(&farm.seat, note).await.unwrap();
 
             let asked_steps = asked.plan["steps"].as_array().cloned();
-            assert_eq!(asked_steps.is_some(), text.is_empty());
+            assert_eq!(asked_steps.is_some(), !text.starts_with("--tests"));
             let j = farm.wakes(&ask, &asked).await.expect("a turn");
             assert!(j.pass().is_none(), "no Ready is made of it");
             let mut kept = Some(asked);
@@ -652,6 +689,7 @@ mod tests {
                 refresh: None,
                 formatted: None,
                 format_errors: None,
+                unsent: None,
                 passed: None,
                 elsewhere: &Default::default(),
                 build: kept.as_ref(),
