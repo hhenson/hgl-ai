@@ -287,9 +287,47 @@
                   }
                 ],
                 "description": "Added (card): who has the tree now, a turn, a build or a test run; absent where none has it."
+              },
+              "reads": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Where the reader's tree is on this host; for this host's use only."
+                    },
+                    "user": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "const": "turn"
+                        },
+                        "seat": {
+                          "$ref": "../bridge/seat-parts.v1.schema.json"
+                        },
+                        "turn": {
+                          "type": "string",
+                          "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "seat",
+                        "turn"
+                      ],
+                      "description": "The turn that reads there now, in the shape of the row's `user`. Absent: tree names none."
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                },
+                "description": "Added (hgl-ai#8146), on the row of a task's tree: the readers' own trees in the place (cmd.tree.make `at`). They have no row and no key, `size_bytes` leaves them out, and they stay until the place is removed. Absent: there is none, or an older tree does not state it."
               }
             },
-            "description": "v2 TreeRecord (crates/proto/src/records.rs), with list's age_secs and stale. Left out of TreeRecord: none. Added: key (#2386), repo, kind, user (card), build_bytes (hgl-ai#3892). v2's `seat` is kept for v2's rows; v3's trees are the task's (#2445).",
+            "description": "v2 TreeRecord (crates/proto/src/records.rs), with list's age_secs and stale. Left out of TreeRecord: none. Added: key (#2386), repo, kind, user (card), build_bytes (hgl-ai#3892), reads (hgl-ai#8146). v2's `seat` is kept for v2's rows; v3's trees are the task's (#2445).",
             "oneOf": [
               {
                 "properties": {
