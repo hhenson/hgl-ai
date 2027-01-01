@@ -270,10 +270,8 @@ impl SeatRt {
 impl Bridge {
     /// Read every place document before the first seat is taken. The watch is open by then.
     pub(super) async fn read_places(&mut self) -> Result<()> {
-        for name in self.bus.hub.doc_keys(PLACES).await? {
-            if let Some(doc) = self.bus.hub.doc_get(&name).await? {
-                self.state.places.take(&self.bus, &doc);
-            }
+        for doc in self.bus.hub.doc_list(PLACES, DOC_READS).await? {
+            self.state.places.take(&self.bus, &doc);
         }
         Ok(())
     }
@@ -314,6 +312,34 @@ mod tests {
             revision: Revision(revision),
             created: kit::clock::parse_stamp("20261219T120000Z").unwrap(),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_reads_places_together_even_without_batch_support() {
+        let (mut bridge, player) = service::tests::maintenance().await;
+        let coordinator = player.connect("coordinator");
+        let first = doc("a", 1, 1);
+        let second = doc("b", 2, 2);
+        for place in [&first, &second] {
+            coordinator
+                .doc_create(&place.name, place.value.clone())
+                .await
+                .unwrap();
+        }
+        let gate = player.hub.gate(&format!("get:{}", first.name));
+        let other = player.hub.gate(&format!("get:{}", second.name));
+        {
+            let read = bridge.read_places();
+            tokio::pin!(read);
+            assert!(futures::poll!(&mut read).is_pending());
+            assert!(futures::poll!(gate.reached()).is_ready());
+            assert!(futures::poll!(other.reached()).is_ready());
+            gate.open();
+            other.open();
+            read.await.unwrap();
+        }
+        assert_eq!(bridge.state.places.number("a"), Some(1));
+        assert_eq!(bridge.state.places.number("b"), Some(2));
     }
 
     /// The key of a document is the seat's token. An older revision, as a watch can give

@@ -80,6 +80,8 @@ use tokio::sync::{mpsc, oneshot};
 pub use ways::PlayedTree;
 
 const RULES: &str = "doc.rules.rules";
+/// Concurrent reads when the hub cannot batch a document listing.
+const DOC_READS: usize = 32;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

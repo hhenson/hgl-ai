@@ -17,9 +17,6 @@ use std::collections::BTreeSet;
 
 const FEED: [&str; 3] = ["evt.bridge.note", "evt.bridge.seat", "evt.bridge.up"];
 
-/// How many documents are read at once.
-const AHEAD: usize = 32;
-
 /// The states of a row that the bridge alone can tell.
 const STATED: [&str; 4] = ["held", "limited", "stopped", "off"];
 
@@ -101,21 +98,9 @@ impl Filter {
 /// What ends the wait for a turn's end that its topic's document keeps out.
 const UNENDED: &str = "the check `seat-documents` of `hgl-ai doctor` names the way past its topic";
 
-async fn documents(hub: &dyn Hub, prefix: &str) -> Result<Vec<Doc>> {
-    let names = hub.doc_keys(prefix).await?;
-    let mut read = futures::stream::iter(names)
-        .map(|name| async move { hub.doc_get(&name).await })
-        .buffered(AHEAD);
-    let mut found = Vec::new();
-    while let Some(doc) = read.next().await {
-        found.extend(doc?);
-    }
-    Ok(found)
-}
-
 /// The documents under `prefix` by the host that each names.
 async fn by_host(hub: &dyn Hub, prefix: &str) -> Result<BTreeMap<String, Value>> {
-    let docs = documents(hub, prefix).await?.into_iter();
+    let docs = hub.doc_list(prefix, DOC_READS).await?.into_iter();
     let named = |doc: Doc| Some((doc.value["host"].as_str()?.to_owned(), doc.value));
     Ok(docs.filter_map(named).collect())
 }
@@ -292,7 +277,7 @@ async fn blockers(bus: &Bus, worker: &Seat, docs: &mut Vec<Doc>) -> Result<BTree
     }
     let mut read = futures::stream::iter(related)
         .map(|key| async move { hub.doc_get(&key).await })
-        .buffered(AHEAD);
+        .buffered(DOC_READS);
     while let Some(result) = read.next().await {
         let doc = match result {
             Ok(None) | Err(kit::HubError::Invalid(_)) => continue,
@@ -348,8 +333,8 @@ impl View {
             }
             docs
         } else {
-            places = documents(hub, place::PLACES).await?;
-            documents(hub, seat::SEATS).await?
+            places = hub.doc_list(place::PLACES, DOC_READS).await?;
+            hub.doc_list(seat::SEATS, DOC_READS).await?
         };
         for doc in docs {
             let name = seat::name_of(&doc.name).to_owned();
@@ -1356,7 +1341,7 @@ pub(super) async fn look(
     let notes = std::mem::take(&mut history.notes);
     let mut reads = futures::stream::iter(notes.into_values())
         .map(|note| Open::read(&bus, note))
-        .buffered(AHEAD);
+        .buffered(DOC_READS);
     while let Some(result) = reads.next().await {
         open.extend(result?);
     }

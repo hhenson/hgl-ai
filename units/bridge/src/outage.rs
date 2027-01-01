@@ -572,6 +572,10 @@ impl Hub for Link {
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.wait(prefix, |_| self.hub.doc_keys(prefix)).await
     }
+    async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
+        self.wait(prefix, |_| self.hub.doc_list(prefix, reads))
+            .await
+    }
 
     // Not called for a control seat. A caller answers for a failure itself.
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {

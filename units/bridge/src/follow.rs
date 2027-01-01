@@ -20,10 +20,7 @@ async fn closed() -> kit::hub::Result<Doc> {
 // visible after a restart, even before the next recovery pass.
 pub(super) async fn health(bus: &Bus) -> Result<Option<kit::Check>> {
     let mut waiting = Vec::new();
-    for key in bus.hub.doc_keys(FLIGHT).await? {
-        let Some(doc) = bus.hub.doc_get(&key).await? else {
-            continue;
-        };
+    for doc in bus.hub.doc_list(FLIGHT, DOC_READS).await? {
         if doc.value["host"] == bus.host()?
             && doc.value["prepared"] != true
             && doc.value.get("observed").is_none()
@@ -122,10 +119,8 @@ pub(super) async fn blocked(bus: &Bus, seat: &Seat, taking: Option<&str>) -> Res
             }
         }
         Err(kit::HubError::Invalid(_)) => {
-            for name in bus.hub.doc_keys(&prefix).await? {
-                if let Some(doc) = bus.hub.doc_get(&name).await?
-                    && relevant(&doc.value)
-                {
+            for doc in bus.hub.doc_list(&prefix, DOC_READS).await? {
+                if relevant(&doc.value) {
                     rows.push(Arc::new(doc));
                 }
             }
@@ -844,11 +839,9 @@ impl Input {
         let pr = &state.value;
         let mut due = false;
         let prefix = format!("{flight}.");
-        for key in bus.hub.doc_keys(&prefix).await? {
-            let Some(doc) = bus.hub.doc_get(&key).await? else {
-                continue;
-            };
+        for doc in bus.hub.doc_list(&prefix, DOC_READS).await? {
             let input = Self::saved(&doc).context("invalid retained follow pair")?;
+            let key = doc.name;
             if pr_closed(state) || doc.value["turns"] != input.turns(bus).await? {
                 bus.hub.doc_delete(&key, doc.revision).await?;
                 continue;
