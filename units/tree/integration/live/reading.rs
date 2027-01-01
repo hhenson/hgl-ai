@@ -45,8 +45,12 @@ fn a_review_gets_its_commit_where_the_writers_tree_is_ahead() {
         let made = f.ok(&["make"], review("review", &f.head));
         let read = dir(&made);
         assert_eq!(made["key"], KEY);
+        // The record is the reader's own, and not the writer's.
         assert_eq!(made["file"]["review"], true);
-        assert_eq!(made["file"]["start"], f.head);
+        for name in ["head", "base", "main", "start"] {
+            assert_eq!(made["file"][name], f.head, "{name}");
+        }
+        assert!(made["file"].get("branch").is_none());
         assert_ne!(read, tree);
         assert_eq!(f.head(&read), f.head);
         assert_eq!(fs::read_to_string(read.join("src/topic")).unwrap(), "here");

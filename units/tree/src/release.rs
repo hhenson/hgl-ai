@@ -144,12 +144,18 @@ impl Trees {
             }
             Ok(None) => {
                 let mut why = format!("nobody has {key}");
-                if let Some(last) = p.last_release(at) {
-                    let claim = match User::read(&last["user"]) {
+                let last = p.last_release(|_| true);
+                // A reader's tree is found by its record, so a retry is told of that one too.
+                let asked = p
+                    .reader_name()
+                    .and_then(|_| p.last_release(|r| r["at"] == at));
+                let asked = asked.filter(|asked| Some(asked) != last.as_ref());
+                for record in asked.iter().chain(&last) {
+                    let claim = match User::read(&record["user"]) {
                         Ok(user) => format!("the claim of {}", user.named()),
                         Err(_) => "a claim that could not be read".into(),
                     };
-                    let when = last["released_at"].as_str().unwrap_or("an unknown time");
+                    let when = record["released_at"].as_str().unwrap_or("an unknown time");
                     why = format!("{why}; {claim} was released at {when}");
                 }
                 Err(TreeError::Refused("not-held", why))
@@ -416,24 +422,16 @@ impl Place {
             && real_dir(dir).is_ok()
     }
 
-    /// The release of this tree that ended the claim `at`, or else its last one. It only
-    /// explains, so one that cannot be read is passed over.
-    fn last_release(&self, at: &str) -> Option<Value> {
+    /// The last release of this tree that is `wanted`. It only explains, so one that cannot be
+    /// read is passed over.
+    fn last_release(&self, wanted: impl Fn(&Value) -> bool) -> Option<Value> {
         let found = self.releases().ok()?;
-        let done = found.iter().rev().filter(|(_, pending)| !pending);
-        let mut last = None;
-        for (number, _) in done {
-            let text = read_record(&self.release_path(*number, false)).ok();
-            let record = text.and_then(|text| serde_json::from_str::<Value>(&text).ok());
-            let Some(record) = record.filter(|record| self.is_recorded(record)) else {
-                continue;
-            };
-            if record["at"] == at {
-                return Some(record);
-            }
-            last.get_or_insert(record);
-        }
-        last
+        let mut done = found.iter().rev().filter(|(_, pending)| !pending);
+        done.find_map(|(number, _)| {
+            let text = read_record(&self.release_path(*number, false)).ok()?;
+            let record: Value = serde_json::from_str(&text).ok()?;
+            (self.is_recorded(&record) && wanted(&record)).then_some(record)
+        })
     }
 }
 

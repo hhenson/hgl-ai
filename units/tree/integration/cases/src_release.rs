@@ -118,6 +118,12 @@ mod integration {
             assert_eq!(code(f.release(KEY, at)).0, "in-use");
         }
         let second = f.release(KEY, NEXT).unwrap();
+        // Nobody has it: the answer names the last release, whichever was asked for.
+        let (why, told) = code(f.release(KEY, LOST));
+        assert_eq!(why, "not-held");
+        let when = second["released_at"].as_str().unwrap();
+        assert!(told.contains(NEXT) && told.contains(when), "{told}");
+        assert!(!told.contains(LOST), "{told}");
         assert_eq!((f.read("1.json"), f.read("2.json")), (done, second));
         // The records hold no removal.
         std::fs::remove_file(tree.join("src/draft")).unwrap();
@@ -168,7 +174,7 @@ mod integration {
         assert_eq!(f.read("2.json"), record);
         assert_eq!(read(), own);
 
-        // A later turn of the reviewer was released too: each retry tells of its own.
+        // A later turn of the reviewer was released too: a retry tells of its own, and of the last.
         const LATER: &str = "20261219T123000Z-later";
         let first = f.release(KEY, NEXT).unwrap();
         let mut ask = ask.clone();
@@ -180,8 +186,9 @@ mod integration {
         assert_eq!(why, "not-held");
         let when = first["released_at"].as_str().unwrap();
         assert!(told.contains(NEXT) && told.contains(when), "{told}");
-        assert!(!told.contains(LATER), "{told}");
-        assert!(code(f.release(KEY, LATER)).1.contains(LATER));
+        assert!(told.find(NEXT) < told.find(LATER), "{told}");
+        let (_, told) = code(f.release(KEY, LATER));
+        assert!(told.contains(LATER) && !told.contains(NEXT), "{told}");
 
         assert_eq!(read(), own);
         std::fs::write(own.join("user.json"), "{").unwrap();
