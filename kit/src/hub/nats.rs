@@ -3385,10 +3385,7 @@ impl NatsHub {
                 Ok(false)
             });
             if whole.await? {
-                return Ok(crate::KeyPart {
-                    names: out.names.into_iter().collect(),
-                    next: out.next,
-                });
+                return out.finish();
             }
         }
         Err(self.conn.away(format!("{what}: no read of it was whole")))
@@ -3403,6 +3400,8 @@ struct KeyListing {
     from: Option<String>,
     /// The first name known to have no room. None at or after it is retained.
     next: Option<String>,
+    /// `next` is there and alone is over the budget, with nothing retained before it.
+    too_large: bool,
 }
 
 impl KeyListing {
@@ -3413,6 +3412,7 @@ impl KeyListing {
             in_parts: false,
             from: None,
             next: None,
+            too_large: false,
         }
     }
 
@@ -3434,31 +3434,45 @@ impl KeyListing {
         if !put {
             if let Some(old) = self.names.take(&name) {
                 self.remaining += Self::charge(old.capacity());
+            } else if self.next.as_ref() == Some(&name) {
+                self.too_large = false;
             }
         } else if self.in_range(&name) && !self.names.contains(&name) {
             let charge = Self::charge(name.capacity());
             while self.remaining < charge {
-                // The last name makes room. A part has at least one, so the next begins later.
-                match self.names.last() {
-                    Some(last) if self.in_parts && *last < name => {
-                        self.next = Some(name);
-                        return Ok(());
-                    }
-                    Some(_) if self.in_parts => {
-                        let last = self.names.pop_last().expect("there is a last name");
-                        self.remaining += Self::charge(last.capacity());
-                        self.next = Some(last);
-                    }
-                    _ => {
-                        let why = "document key listing exceeds memory limit";
-                        return Err(HubError::Invalid(why.into()));
-                    }
+                if !self.in_parts {
+                    return Err(Self::over_limit());
                 }
+                // The last name makes room, whatever the order in which the hub gives them.
+                if self.names.last().is_none_or(|last| *last < name) {
+                    self.too_large = self.names.is_empty();
+                    self.next = Some(name);
+                    return Ok(());
+                }
+                let last = self.names.pop_last().expect("there is a last name");
+                self.remaining += Self::charge(last.capacity());
+                self.next = Some(last);
+                self.too_large = false;
             }
             self.remaining -= charge;
             self.names.insert(name);
         }
         Ok(())
+    }
+
+    fn over_limit() -> HubError {
+        HubError::Invalid("document key listing exceeds memory limit".into())
+    }
+
+    /// Fails where the first name in range alone is over the budget: no part can have it.
+    fn finish(self) -> Result<crate::KeyPart> {
+        if self.names.is_empty() && self.too_large {
+            return Err(Self::over_limit());
+        }
+        Ok(crate::KeyPart {
+            names: self.names.into_iter().collect(),
+            next: self.next,
+        })
     }
 
     fn in_range(&self, name: &str) -> bool {
@@ -3519,10 +3533,56 @@ mod tests {
         part.update(a.clone(), true).unwrap();
         part.update(b.clone(), true).unwrap();
         part.update(a.clone(), false).unwrap();
+        let part = part.finish().unwrap();
         assert!(part.names.is_empty());
         assert_eq!(part.next, Some(b));
-        // No part can have a name that alone is over the budget.
-        assert!(KeyListing::part(budget - 1, None).update(a, true).is_err());
+    }
+
+    #[test]
+    fn a_name_over_the_budget_fails_only_the_part_that_it_begins() {
+        let [a, b, z] = ["doc.state.a", "doc.state.b", "doc.state.zzzzzz"].map(String::from);
+        let budget = 2 * KeyListing::charge(a.capacity());
+        let large = "z".repeat(budget);
+        let z = z + &large;
+        for order in [[&a, &b, &z], [&z, &b, &a], [&b, &z, &a], [&z, &a, &b]] {
+            let read = |from: Option<&str>| {
+                let mut part = KeyListing::part(budget, from);
+                for name in order {
+                    part.update(name.clone(), true).unwrap();
+                }
+                part
+            };
+            let first = read(None).finish().unwrap();
+            assert_eq!(first.names, [a.clone(), b.clone()]);
+            assert_eq!(first.next.as_ref(), Some(&z));
+            assert!(matches!(read(Some(&z)).finish(), Err(HubError::Invalid(_))));
+            // It went before the end of the read.
+            let mut gone = read(Some(&z));
+            gone.update(z.clone(), false).unwrap();
+            assert!(gone.finish().unwrap().names.is_empty());
+        }
+    }
+
+    #[test]
+    fn names_of_unequal_size_make_the_same_part_in_any_order() {
+        let [a, b, c] = ["doc.state.a", "doc.state.bbbbbbbb", "doc.state.c"].map(String::from);
+        // Room for the first and the last, and not for the first two.
+        let budget = 2 * KeyListing::charge(a.capacity());
+        for order in [
+            [&a, &b, &c],
+            [&a, &c, &b],
+            [&b, &a, &c],
+            [&b, &c, &a],
+            [&c, &a, &b],
+            [&c, &b, &a],
+        ] {
+            let mut part = KeyListing::part(budget, None);
+            for name in order {
+                part.update(name.clone(), true).unwrap();
+            }
+            let part = part.finish().unwrap();
+            assert_eq!((part.names, part.next), (vec![a.clone()], Some(b.clone())));
+        }
     }
 
     #[cfg(feature = "integration")]

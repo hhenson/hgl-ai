@@ -20,6 +20,8 @@ pub mod contract_check;
 #[cfg(any(windows, test))]
 mod drain;
 pub mod failure_log;
+#[cfg(unix)]
+pub mod files;
 pub mod gate_order;
 mod glob;
 pub mod hub;
@@ -41,7 +43,9 @@ pub mod session;
 pub mod settings;
 #[cfg(target_os = "linux")]
 pub mod slice_record;
+pub mod sys;
 pub mod testing;
+pub mod tiers;
 pub mod tuning;
 pub mod way;
 #[cfg(windows)]

@@ -274,8 +274,10 @@ async fn the_work_stays_where_the_next_tester_cannot_do_it_beside_this_one() {
     let pool = json!({"slots":2,"concurrency":1});
     for (resources, beside) in [
         (pool.clone(), Value::Null),
-        (pool, "1 pool=false scratch=none".into()),
-        (json!({"slots":2}), "1 pool=false scratch=none".into()),
+        (pool.clone(), "2 pool=false scratch=none".into()),
+        // It does not say in turn that it lost a command (hgl-ai#8186).
+        (pool, "1 pool=true scratch=none".into()),
+        (json!({"slots":2}), "2 pool=false scratch=none".into()),
     ] {
         let mut site = Site::new(resources);
         let mut old = site.slot();
@@ -432,6 +434,129 @@ async fn a_command_that_may_still_run_keeps_the_place_and_the_claim() {
     assert_eq!(w.line.borrow().running(), [RUN]);
     let run = get(site.h.as_ref(), RUN).await.unwrap().value;
     assert_eq!(run["status"], "running");
+    w.shutdown().await;
+}
+
+/// The earlier tester lost a command of a run and goes on, as with another run or while the
+/// hub does not take the result (hgl-ai#8186).
+#[tokio::test(start_paused = true)]
+async fn a_command_that_a_live_tester_lost_stops_the_next_ones_starts() {
+    let site = Site::new(json!({"slots":3,"concurrency":1}));
+    let earlier = site.lane();
+    let held = site.former(&earlier).await;
+    let (command, _) = command(&earlier);
+    let w = Worker::new(site.lane());
+    w.start(site.h.clone()).await.unwrap();
+    assert!(!w.lane.launcher.fenced());
+    let mut line = w.line.subscribe();
+    // All that `Launch::finish` leaves of a cap without a result.
+    drop(command);
+    site.p.clock.advance(chrono::Duration::seconds(1));
+    line.wait_for(|l| l.fenced).await.unwrap();
+    assert!(w.lane.launcher.fenced() && w.is_beside(RUN));
+    assert_eq!(w.line.borrow().running(), [RUN]);
+    drop(held);
+    w.shutdown().await;
+}
+
+/// Nobody has looked since, and the clock stands: the start of the run itself finds it.
+#[tokio::test(start_paused = true)]
+async fn no_run_keeps_a_place_that_it_took_after_a_command_was_lost() {
+    let site = Site::new(json!({"slots":3,"concurrency":1}));
+    let earlier = site.lane();
+    let _held = site.former(&earlier).await;
+    let (command, _) = command(&earlier);
+    let w = counting(&site).await;
+    let (clock, cancel) = (site.h.clock(), Cancel::default());
+    let first = w.enter_run("first", "demo", false);
+    w.take_place(clock.as_ref(), &first, &cancel).await.unwrap();
+    drop(command);
+    let next = w.enter_run("next", "demo", false);
+    let mut line = w.line.subscribe();
+    tokio::select! {
+        biased;
+        taken = w.take_place(clock.as_ref(), &next, &cancel) => panic!("{taken:?}"),
+        fenced = line.wait_for(|l| l.fenced && l.running().len() == 2) => drop(fenced.unwrap()),
+    }
+    assert_eq!(w.line.borrow().running(), [RUN, "first"]);
+}
+
+/// The watch found a lost command after the look of the start and before its answer.
+#[tokio::test(start_paused = true)]
+async fn a_clean_look_admits_no_run_once_the_fence_is_up() {
+    let site = Site::new(json!({}));
+    let w = Worker::new(site.lane());
+    assert!(w.admits(Ok(true)));
+    w.lane.launcher.fenced.raise();
+    assert!(!w.admits(Ok(true)));
+    assert!(w.line.borrow().fenced);
+}
+
+/// A stop drops the run that waits. Its look, on a thread of its own, must not go on.
+#[tokio::test(start_paused = true)]
+async fn the_look_of_a_dropped_start_ends_before_the_root_is_free() {
+    let site = Site::new(json!({}));
+    let _held = site.former(&site.lane()).await;
+    let mut w = counting(&site).await;
+    let records = site.dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let _other = FileLock::try_dir(&records).unwrap().unwrap();
+    let (tell, mut waits) = mpsc::unbounded_channel();
+    let (go, gone) = std::sync::mpsc::channel::<()>();
+    let gone = Mutex::new(gone);
+    Arc::get_mut(&mut w.lane).unwrap().launcher.pause = Some(Arc::new(move || {
+        let _ = tell.send(());
+        let _ = gone.lock().unwrap().recv();
+    }));
+    let cancel = Cancel::default();
+    tokio::select! {
+        clear = w.none_lost(&cancel) => panic!("{clear}"),
+        waiting = waits.recv() => assert!(waiting.is_some()),
+    }
+    assert!(w.root_cleanup.try_lock().is_err());
+    drop(go);
+    w.root_free().await;
+    assert!(!cancel.is_cancelled());
+}
+
+/// The steps of the run have ended and its result cannot be sent, so its file stays.
+#[tokio::test(start_paused = true)]
+async fn a_look_that_failed_is_made_again_after_the_steps_of_the_run() {
+    let site = Site::new(json!({}));
+    let held = site.former(&site.lane()).await;
+    let w = counting(&site).await;
+    let records = site.dir.path().join("records");
+    std::fs::write(&records, b"").unwrap();
+    assert!(w.lane.launcher.take_over_beside().is_err());
+    w.line.send_modify(|line| line.fenced = true);
+    held.note_ended().unwrap();
+    std::fs::remove_file(&records).unwrap();
+    let clock = site.h.clock();
+    let mut line = w.line.subscribe();
+    tokio::select! {
+        () = w.free_place(clock.as_ref(), RUN) => {}
+        lifted = line.wait_for(|l| !l.fenced) => drop(lifted.unwrap()),
+    }
+    assert!(!w.lane.launcher.fenced() && w.line.borrow().running().is_empty());
+}
+
+/// The disk of the earlier tester stays mounted, whatever size this one is set to.
+#[tokio::test(start_paused = true)]
+async fn the_scratch_disk_of_an_earlier_tester_counts_with_its_own_size() {
+    let site = Site::new(json!({"slots":2,"concurrency":1}));
+    let scratch = tempfile::tempdir().unwrap();
+    let lane = || {
+        let cfg = json!({"host":HOST,"root":site.dir.path(),"resources":site.resources,
+            "scratch":scratch.path(),"scratch_memory_gib":1});
+        Lane::with_ram(serde_json::from_value(cfg).unwrap(), 64 << 30).unwrap()
+    };
+    let held = site.former(&lane()).await;
+    let w = Worker::new(lane());
+    *w.lane.disk_gib.lock().unwrap() = 2;
+    assert_eq!(w.lane.figures().scratch_memory_gib, 1);
+    w.start(site.h.clone()).await.unwrap();
+    assert_eq!(w.lane.figures().scratch_memory_gib, 2);
+    drop(held);
     w.shutdown().await;
 }
 

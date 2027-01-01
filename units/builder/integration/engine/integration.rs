@@ -1674,7 +1674,7 @@ fn resource_cap(test: &str) -> Option<String> {
             Err(e) => panic!("cannot probe the source profile's Unix socketpair: {e}"),
         }
     };
-    writeln!(std::io::stderr(), "not run: {test}: {reason}").unwrap();
+    writeln!(std::io::stderr().lock(), "not run: {test}: {reason}").unwrap();
     None
 }
 

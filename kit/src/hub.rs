@@ -1578,7 +1578,8 @@ pub trait Hub: Send + Sync {
 
     /// One part of [`Self::doc_keys`], for a prefix with more names than a listing may
     /// hold: in order, those at or after `from`, as many as the hub's budget has room for.
-    /// Ask again from [`KeyPart::next`] until there is none.
+    /// Ask again from [`KeyPart::next`] until there is none. It fails only where the first
+    /// of them alone is over the budget.
     ///
     /// Each part is a listing of its own. A name that is there throughout is in exactly one
     /// part, and one written or deleted between two parts may be in none. This default has

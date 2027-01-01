@@ -1,0 +1,132 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. doc.builder.main-batch.<repo>.<head>, the value: the one automatic main batch for that commit, each key part in key-token.v1. Create it only if absent, before any build of it, and never change it. It holds the landing that the batch rests on and every build that it allows. See Automatic main runs after a landing.",
+  "type": "object",
+  "properties": {
+    "purpose": {
+      "const": "main"
+    },
+    "batch": {
+      "description": "The landing's envelope id (reader check).",
+      "$ref": "main-scope.v1.schema.json#/properties/batch"
+    },
+    "repo": {
+      "description": "The landing's about.repo (reader check).",
+      "$ref": "main-scope.v1.schema.json#/properties/repo"
+    },
+    "head": {
+      "description": "The landing's merge.resulting_main (reader check), never its about.head.",
+      "$ref": "main-scope.v1.schema.json#/properties/head"
+    },
+    "main_head": {
+      "description": "The tip of main observed at the claim.",
+      "$ref": "main-build.v1.schema.json#/properties/main_head"
+    },
+    "host": {
+      "description": "The builder that made the claim. Its own setting opted the repository in.",
+      "$ref": "main-build.v1.schema.json#/properties/host"
+    },
+    "landing": {
+      "description": "The authenticated landing as the hub delivered it, whole. Its issue and pull request are evidence here and no scope of the builds.",
+      "type": "object",
+      "properties": {
+        "env": {
+          "type": "object",
+          "$ref": "../common/envelope.v1.schema.json",
+          "properties": {
+            "kind": {
+              "const": "evt.lander.landed"
+            },
+            "v": {
+              "const": 1
+            },
+            "sender": {
+              "const": "lander"
+            },
+            "about": {
+              "type": "object",
+              "required": [
+                "repo"
+              ]
+            }
+          },
+          "required": [
+            "about"
+          ]
+        },
+        "body": {
+          "$ref": "../lander/evt.lander.landed.v1.schema.json"
+        }
+      },
+      "required": [
+        "env",
+        "body"
+      ]
+    },
+    "builds": {
+      "description": "Each recipe platform of each opted-in unit at head, once, each with a build id of its own. Never empty, no unit, platform and arch twice together, and no id twice (reader checks). Two units can share a platform and arch.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "unit": {
+            "$ref": "main-scope.v1.schema.json#/properties/unit"
+          },
+          "platform": {
+            "$ref": "main-scope.v1.schema.json#/properties/platform"
+          },
+          "arch": {
+            "$ref": "main-scope.v1.schema.json#/properties/arch"
+          },
+          "id": {
+            "$ref": "main-build.v1.schema.json#/properties/id"
+          }
+        },
+        "required": [
+          "unit",
+          "platform",
+          "arch",
+          "id"
+        ]
+      }
+    },
+    "place": {
+      "description": "Where the landing stands in EVT, and the name and place of the opt-in in the claiming builder's doc.builder.main-opt-in.v1, in the same EVT. Seq is greater than opted_in_after (reader check).",
+      "type": "object",
+      "properties": {
+        "evt_created": {
+          "description": "When the hub made the EVT stream. Places of another EVT do not compare.",
+          "$ref": "../lander/evt.lander.landed.v1.schema.json#/properties/train_remaining/properties/created"
+        },
+        "seq": {
+          "description": "The first place of the landing's envelope id.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "opted_in_after": {
+          "$ref": "doc.builder.main-opt-in.v1.schema.json#/properties/after"
+        },
+        "opt_in": {
+          "$ref": "doc.builder.main-opt-in.v1.schema.json#/properties/opt_in"
+        }
+      },
+      "required": [
+        "evt_created",
+        "seq",
+        "opt_in",
+        "opted_in_after"
+      ]
+    }
+  },
+  "required": [
+    "purpose",
+    "batch",
+    "repo",
+    "head",
+    "main_head",
+    "host",
+    "landing",
+    "builds",
+    "place"
+  ]
+}

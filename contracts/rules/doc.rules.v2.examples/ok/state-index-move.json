@@ -1,0 +1,7 @@
+{
+  "state": {
+    "index_move": true,
+    "index_events": 50000,
+    "index_moves_per_second": 200
+  }
+}
