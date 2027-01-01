@@ -602,12 +602,22 @@ fn a_new_assignment_tells_the_model_that_the_kept_ready_did_not_go_out() {
     let mut next = again(&assign(), 2);
     next["notes"][0]["note"]["body"]["text"] =
         "[coord] Assign demo#12, by the controller's word: the rules are back".into();
+
+    // Its run does not start, so no model was told and the turn after it is.
+    let not_started = f.root.join("not-started");
+    fs::write(&not_started, "").unwrap();
+    let (r, _) = f.bound(&next, accept);
+    assert_eq!(r["failure"]["ending"]["kind"], "start-failed", "{r}");
+    assert!(!f.journal_has("unsent") && f.journal_has("untold"));
+    fs::remove_file(not_started).unwrap();
+    next = again(&next, 3);
+
     let (r, prompt) = f.placed(&next, &json!({}));
     assert!(prompt.contains(told), "{prompt}");
     assert!(prompt.contains("Its headline was: Sooner."), "{prompt}");
     let build = find(&r, "req.builder.run").expect("a Ready build");
     assert_eq!(build["body"]["head"], f.head());
-    assert!(!f.journal_has("unsent"));
+    assert!(!f.journal_has("unsent") && !f.journal_has("untold"));
 }
 
 /// The assignment before it is in the journal, and its replay must not send this Ready.

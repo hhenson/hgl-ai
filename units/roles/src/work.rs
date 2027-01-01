@@ -163,6 +163,10 @@ pub struct WorkRecord {
     /// (hgl-ai#4258) or the rules were not read (hgl-ai#7933). The next writer drops it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsent: Option<Unsent>,
+    /// The headline of a Ready that a writer dropped from `unsent`, until a prompt that says
+    /// so is delivered (hgl-ai#7933).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untold: Option<String>,
     /// The task's pull request, as the last note that names one has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<u64>,

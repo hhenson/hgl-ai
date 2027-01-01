@@ -500,7 +500,9 @@ impl Checkout {
         self.journal(|rec| {
             rec.successor = None;
             rec.activate(next.clone());
-            rec.unsent = None;
+            if let Some(unsent) = rec.unsent.take() {
+                rec.untold = Some(unsent.said.headline);
+            }
             if let Some(order) = j.order() {
                 rec.order = Some(order);
             }
@@ -624,6 +626,7 @@ impl Checkout {
     ) -> Result<Value> {
         let (warnings, text, pr) = self.journal(|rec| {
             rec.unsent = None;
+            rec.untold = None;
             let mut text = said.text;
             let warnings = rec.format_errors(head).map(str::to_owned);
             if let Some(errors) = &warnings {
@@ -1576,6 +1579,8 @@ async fn run_held(
         debug: None,
         out: Default::default(),
     };
+    let unsent = kept.unsent.as_ref().map(|u| &u.said.headline);
+    let untold = unsent.or(kept.untold.as_ref());
     let mut run = Run::default();
     let limits = Limits::read(env);
     // From here every way out is through the round end.
@@ -1594,7 +1599,7 @@ async fn run_held(
                 refresh: refresh.as_deref(),
                 formatted: kept.formatted.as_deref(),
                 format_errors: kept.format_errors(&start),
-                unsent: kept.unsent.as_ref().map(|u| u.said.headline.as_str()),
+                unsent: untold.map(String::as_str),
                 passed: kept.passed(&start),
                 elsewhere: &elsewhere,
                 build: kept.build.as_ref(),
@@ -1623,6 +1628,12 @@ async fn run_held(
         })
     {
         tracing::warn!("the next turn shows the formatter notice again: {e}");
+    }
+    if run.prompt_delivered
+        && untold.is_some()
+        && let Err(e) = ck.journal(|rec| rec.untold = None)
+    {
+        tracing::warn!("the next turn is told of the unsent Ready again: {e}");
     }
     // No early return from launch can bypass the writer's round end. It
     // commits only once every process of the run is gone (PROTO-28 step 3).
