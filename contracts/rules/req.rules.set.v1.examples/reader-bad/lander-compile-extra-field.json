@@ -1,0 +1,24 @@
+{
+  "env": {
+    "id": "rs-lander-extra-field",
+    "kind": "req.rules.set",
+    "v": 1,
+    "time": "20261231T170000Z",
+    "sender": "operator",
+    "until": "20261231T170500Z",
+    "reply": "_INBOX.operator.rs-lander-extra-field"
+  },
+  "body": {
+    "key": "lander.compile_ahead.demo",
+    "value": {
+      "at_once": 0,
+      "length": 1,
+      "keep_seconds": 1,
+      "timeout_seconds": 1,
+      "checks": false,
+      "extra": true
+    },
+    "reason": "adjust the landing gate",
+    "by": "operator"
+  }
+}

@@ -21,7 +21,7 @@ exit 2, and with `--request` the option is refused, as `--root` and `--base` are
 | --- | --- |
 | `change` | `one-area`, `unit-name`, `test-sleeps`, `test-time`, `new-copy`, `release-workflow` (removal from the base) |
 | `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-in-use` |
-| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `release-workflow`, `script` |
+| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `release-workflow`, `script`, `service-setting` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` and the repository's list in `ci/v3-literals.tsv` |
 | `layers` | `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`, `layer-cap`, `layer-near-cap` |
 | `skills` | `skill-head`, `skill-size`, `skill-links`, `skill-commands`, `skill-plain`, `skill-keeper`, `skill-mirror` |
@@ -151,6 +151,67 @@ The pin of a submodule is a path of its area, also where `.gitmodules` says to i
 `unit-name` refuses the directories `units/kit`, `units/contracts` and
 `units/repository`: those names are targets that are no unit. A change may remove a
 directory with a refused name whole.
+
+## Service settings
+
+[Settings inventory](settings.tsv) (#7598). Each tab-separated row gives the
+unit, name, default, source, live status, reason and reader.
+
+* `yes` means a rules entry. `file` means the reader picks up a file edit on
+  refresh or next invocation, but an administrator still controls the file.
+  `no` means a startup, installation or build input, or a retired key.
+* Service names are relative to the unit table unless the reader has its own
+  file or table. `*` stands for a map key or list member. A shared hub table
+  uses the kit's two fields. A reader such as `builder/waits:Waits` names
+  `units/builder/src/waits.rs` and the type. `@` names a constant key.
+  Flattened fields contribute their children directly. A suffix such as
+  `[kind=email]` limits a reader's requirements to that tagged alternative.
+  Installer `stage` names the staging input and `client` the saved settings.
+* Rules paths start at the root of `doc.rules.v2`. Defaults come from
+  `rules/src/defaults.json` under `units/` and service fallbacks. `absent` means
+  the seed omits the key. `required` applies within the containing row.
+  `type default` uses the member defaults. Constant expressions use Rust units.
+* `move` names the unit issue for an outstanding policy. The shared contract
+  is #7611. `rules` on a service row names its live override. For example,
+  `tester.after_failure` overrides the file. Only the builder has a rule for
+  `step_poll_ms`. Keep keys, hub bootstrap, receiver checks and grants of
+  rights outside the rules writer's control.
+
+`checks units --rule service-setting` compares the service rows with the
+Rust declarations in the proposed tree. Missing rows, missing reasons and
+duplicates fail. Stale rows are advisory so a unit may retire a setting.
+Add new rows in the unit's own `settings.tsv` (or `kit/settings.tsv`) to
+keep the change within one area.
+
+The check follows typed `settings::load_from` calls with a local record and
+literal table, named wait, count and switch descriptors, and literal or constant keys in
+`Every::new` and `Count::new`. [Service readers](service-readers.tsv) lists
+entry points independently of the settings rows. Register indirect readers
+and ambiguous imports there or in the unit's own `service-readers.tsv`.
+Give the reader and its table prefix separated by a tab. Use `-` for the
+root. Repeat a registration for each prefix. `module:@` covers constant
+keys and `get` or `remove` on `table`. Name another variable explicitly,
+as in `roles/limits:@tree`. An unresolved record or a manual registration
+that matches no key in its module fails the gate.
+
+Append inline modules with `/` and function scopes with `#`. For example,
+`builder/waits#Live#reread:Table` names the local record in `Live::reread`.
+Adjacent tags include the content key in the path. Children inherit the
+variant suffix on the reader.
+
+Each use of a record contributes its full paths, including nested records
+in maps and lists. The check looks in each scope from the inside out.
+Local declarations and explicit imports take precedence over glob imports
+only on platforms where they apply. Each field or call needs rows for
+the bindings it can reach on its own platforms. A bare key uses lexical bindings.
+`Self::KEY` looks up the associated constant.
+Each platform's reader needs rows, even when imports share a name.
+The gate uses Cargo manifests to locate crate roots. Child files inherit
+platform conditions from module declarations and literal `include!` calls.
+If multiple parents include a file, their platforms are combined.
+Test-only modules are excluded. Rename colliding function-local readers
+if two blocks use the same name. Review type aliases, dynamic keys,
+effective defaults, refresh behavior and reasons separately.
 
 ## Context layers
 

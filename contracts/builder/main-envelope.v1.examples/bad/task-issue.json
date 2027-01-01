@@ -1,0 +1,12 @@
+{
+  "kind": "req.builder.run",
+  "v": 4,
+  "sender": "operator",
+  "id": "ask-main-linux",
+  "time": "20261231T192000Z",
+  "reply": "_INBOX.operator.main",
+  "until": "20261231T192500Z",
+  "about": {
+    "issue": 12
+  }
+}

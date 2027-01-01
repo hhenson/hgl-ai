@@ -4,6 +4,7 @@ use super::*;
 use crate::{config::Peer, examples::Examples};
 use hgl_ai_kit::{State, testing::player::Player};
 
+mod gates;
 mod intents;
 mod kept;
 mod merged;

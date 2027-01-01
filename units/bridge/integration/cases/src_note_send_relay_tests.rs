@@ -186,6 +186,9 @@ async fn a_worker_asks_the_forge_for_no_other_write() {
         body["labels"] = json!(["unit:bridge", label]);
         refused.push((body, format!("{why}, not {label}")));
     }
+    let mut body = proposal(&p);
+    body["labels"] = json!(["unit:bridge", "unit:bad\\'\n\u{1b}[31m"]);
+    refused.push((body, format!(r"{name}, not unit:bad\\'\n\u{{1b}}[31m")));
     let asked: Vec<_> = refused
         .iter()
         .map(|(body, _)| json!({"send":{"kind":"req.forge.write","body":body}}))
