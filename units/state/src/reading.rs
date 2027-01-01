@@ -393,6 +393,9 @@ impl Hub for Gated {
     async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
         self.hub.doc_delete(name, revision).await
     }
+    async fn doc_purge_before(&self, name: &str, keep: Revision, created: Time) -> Result<()> {
+        self.hub.doc_purge_before(name, keep, created).await
+    }
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
         self.hub.doc_watch(name).await
     }
@@ -401,5 +404,78 @@ impl Hub for Gated {
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::{Ctx, Handled, Service, Unit, hub::memory::MemoryHub};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct Recovers(AtomicBool);
+
+    #[async_trait]
+    impl Unit for Recovers {
+        async fn handle(&self, _: &Ctx, _: &Message) -> Handled {
+            if self.0.swap(true, Ordering::Relaxed) {
+                Handled::Done
+            } else {
+                Handled::Stuck("try again".into())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn gated_recovery_trims_history_after_ack_and_keeps_newer_write() {
+        let (bus, clock) = MemoryHub::scripted();
+        let hub = Arc::new(bus.connect("state"));
+        let kind = "evt.state.jam";
+        let sent = hub.publish(Draft::new(kind, json!({}))).await.unwrap();
+        let name = format!("doc.state.stuck.{}", sent.id);
+        let ack = bus.gate(&format!("ack:{}", sent.place));
+        let (gated, gate) = gate(hub.clone(), Projector::default());
+        let retry = Duration::seconds(30);
+        let mut running = Service::new("state", "v1", gated)
+            .boot(clock.now(), None)
+            .started(clock.now())
+            .retry(retry)
+            .consume(&[kind])
+            .start(Recovers::default())
+            .await
+            .unwrap();
+        gate.open(hub.as_ref()).await.unwrap();
+        running.wait(|s| s.stuck.is_some()).await;
+        let stuck = hub.doc_get(&name).await.unwrap().unwrap();
+
+        clock.advance(retry);
+        ack.reached().await;
+        let past = hub.doc_get(&name).await.unwrap().unwrap();
+        assert_eq!(past.value["hold"], "past");
+        assert_eq!(
+            hub.doc_get_at(&name, stuck.revision).await.unwrap(),
+            Some(stuck.clone())
+        );
+        let mut newer_value = past.value.clone();
+        newer_value["why"] = json!("a newer write");
+        let newer_revision = hub
+            .doc_update(&name, newer_value.clone(), past.revision)
+            .await
+            .unwrap();
+        let newer = hub.doc_get(&name).await.unwrap().unwrap();
+        assert_eq!(newer.revision, newer_revision);
+        assert_eq!(newer.value, newer_value);
+
+        ack.open();
+        running.wait(|s| !s.handled.is_empty()).await;
+        assert_eq!(hub.doc_get_at(&name, stuck.revision).await.unwrap(), None);
+        assert_eq!(
+            hub.doc_get_at(&name, past.revision).await.unwrap(),
+            Some(past)
+        );
+        assert_eq!(hub.doc_get(&name).await.unwrap(), Some(newer));
+        running.stop().await.unwrap();
     }
 }

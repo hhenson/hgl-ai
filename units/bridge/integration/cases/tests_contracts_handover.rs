@@ -420,10 +420,14 @@ async fn a_second_stop_in_an_outage_ends_a_bridge_with_a_turn_well() {
         futures::stream::unfold(signals, next),
     ));
     w.h.ups(1).await;
-    running_turn(&w).await;
+    // An idle desk is released on the first stop. Keep the turn on
+    // the desk whose renewal supplies the outage retries.
+    w.roles.hold(1);
+    w.h.send("long").await;
+    w.h.state("busy", None).await;
     hub.at(|point, value| point == SEAT && value.is_object());
     w.h.p.clock.advance(chrono::Duration::seconds(31));
-    // The loop is at the desk's lease, and has not heard of the stop.
+    // The desk's keeper is waiting for the hub.
     hub.fails(1).await;
     signal.send(()).unwrap();
     tokio::select! {
