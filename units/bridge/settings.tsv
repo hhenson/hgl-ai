@@ -73,5 +73,6 @@ bridge	bridge.volume_wait_s	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#br
 bridge	bridge.volume_wait_s.*	5	rules	yes	rules: doc.rules.v2	doc.rules.v2#bridge.volume_wait_s.*
 bridge	bridge.wait_receipts	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#bridge.wait_receipts
 bridge	bridge.wait_receipts.*	32	rules	yes	rules: doc.rules.v2	doc.rules.v2#bridge.wait_receipts.*
+bridge	host	none	service	no	rights: local account or filesystem access	bridge/tuning:Named
 bridge	install.client.*.store_fail_percent	local hub_store.fail_percent	rules	yes	rules: doc.rules.v2	bridge/tuning:Limits
 bridge	install.client.*.store_warn_percent	local hub_store.warn_percent	rules	yes	rules: doc.rules.v2	bridge/tuning:Limits

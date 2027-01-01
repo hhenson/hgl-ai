@@ -498,6 +498,7 @@ async fn a_live_interval_leaves_a_claude_login_the_time_to_renew() {
     let mut rows = logins(&[("main", "hgl"), ("other", "hgl")]);
     rows.get_mut("other").unwrap().runtime = "codex".into();
     bridge.accounts.set_base_logins(rows);
+    bridge.opts.played = Some(Arc::new(|_, _, _| (1, Value::Null)));
     let host = bridge.opts.host.clone();
     for (key, live, claude, codex, level) in [
         ("usage_every_s", 1800, 900, 1800, "warn"),
@@ -505,11 +506,10 @@ async fn a_live_interval_leaves_a_claude_login_the_time_to_renew() {
         ("usage_every_s", 600, 600, 600, "ok"),
     ] {
         bridge.state.rules = json!({"bridge": {key: {&host: live}}});
-        bridge.retune();
+        bridge.refresh_logins();
         for (name, every) in [("main", claude), ("other", codex)] {
-            let (rows, tuning) = (&bridge.opts.logins, &bridge.state.tuning);
-            let pace = bridge.accounts.renewal_pace;
-            let pace = Pace::of(name, rows, tuning, &Value::Null, pace);
+            // What the login's reader goes by.
+            let pace = bridge.accounts.logins[name].pace.borrow();
             assert_eq!(pace.every.num_seconds(), every, "{name} {key} {live}");
         }
         let line = bridge.shown.check().line();

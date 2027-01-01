@@ -49,6 +49,19 @@ impl Table {
     }
 }
 
+/// Of `[bridge]` the host alone, for a command.
+#[derive(Deserialize)]
+struct Named {
+    host: Option<String>,
+}
+
+/// The host that `[bridge]` names. What else is in the table, or is missing or wrong there,
+/// does not matter to a command.
+pub(super) fn local_host(file: Result<PathBuf>) -> Option<String> {
+    let named = kit::settings::load_from::<Named>(&file.ok()?, "bridge");
+    named.ok()?.host
+}
+
 /// The whole of `[bridge]`, of one parse, with its figures apart for the kit's reader.
 #[derive(Deserialize)]
 #[serde(try_from = "toml::Table")]
