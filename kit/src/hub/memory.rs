@@ -40,9 +40,9 @@ use crate::hub::{
     Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
     Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
     check_durable, check_event_filters, check_inbox_filters, check_limit, check_message_stream,
-    check_name, control_inbox_filters, covers, event_step, expiring_control_filters,
-    expiring_note_filters, first_after, gap_before, is_host, is_token, matches, needs_host,
-    reply_kind, stream_and_subject, unit_of,
+    check_name, check_reader, control_inbox_filters, covers, event_step, expiring_control_filters,
+    expiring_note_filters, first_after, gap_before, is_host, is_seat, is_token, matches,
+    needs_host, reply_kind, stream_and_subject, unit_of,
 };
 use crate::testing::layout::DUPLICATE_WINDOW;
 use crate::way::is_late;
@@ -62,6 +62,38 @@ fn stream_of(subject: &str) -> Option<&'static str> {
         "note" => Some(NOTES),
         "req" | HOST_PREFIX => Some(REQUESTS),
         _ => None,
+    }
+}
+
+/// Whether a call can take a cut of this name: the forms of each `take_cut`.
+fn is_cut(name: &str) -> bool {
+    if let Some((point, of)) = name.split_once(':') {
+        return match point {
+            "ack" => of.split_once('/').is_some_and(|(stream, seq)| {
+                [EVENTS, NOTES, REQUESTS].contains(&stream)
+                    && seq.parse::<u64>().is_ok_and(|n| n.to_string() == seq)
+            }),
+            "reader" => of.split_once('/').is_some_and(|(stream, consumer)| {
+                let parts = consumer.split_once('~');
+                parts.is_some_and(|(identity, durable)| {
+                    check_reader(&identity.replace('+', "."), durable, stream).is_ok()
+                })
+            }),
+            "stream" => {
+                let unit = of.strip_prefix("KV_doc_");
+                of == EVENTS || unit.is_some_and(is_token)
+            }
+            "newest" => check_under(of).is_ok(),
+            _ => false,
+        };
+    }
+    match name.split('.').next() {
+        Some("doc") => check_doc(name).is_ok(),
+        Some("note") => name
+            .strip_prefix("note.")
+            .is_some_and(|seat| is_seat(seat) || Seat::from_key(seat).is_ok()),
+        Some(kind @ ("evt" | "req" | "reply")) => check_name(kind, name).is_ok(),
+        _ => false,
     }
 }
 
@@ -715,7 +747,13 @@ impl MemoryHub {
     /// `reader:EVT/state~state` fails a read of that durable's state.
     /// `stream:<stream>` is a read of [`Hub::stream_state`], as `stream:KV_doc_rules`, and
     /// `newest:<prefix>` one of a held set, as `newest:doc.state.task.`.
+    ///
+    /// # Panics
+    /// Where no call can take `name`: such a cut would interrupt nothing, and its test
+    /// would pass without its case. A case with no interruption makes no cut.
+    #[track_caller]
     pub fn cut(&self, name: &str, after: usize) {
+        assert!(is_cut(name), "no call takes a cut at {name:?}");
         self.lock().cuts.push((name.to_owned(), after));
     }
 
@@ -2993,6 +3031,71 @@ mod tests {
         assert!(hub.stored().is_empty());
         assert!(matches!(ask().await, Ok(Answer::NoAnswer { .. })));
         assert_eq!(hub.stored().len(), 1);
+    }
+
+    #[test]
+    fn a_cut_has_the_name_of_a_point_that_a_call_takes() {
+        let hub = MemoryHub::scripted().0;
+        for name in [
+            "evt.forge.pr",
+            "req.a.x",
+            "reply.a.x",
+            "doc.docs.a",
+            "doc.docs.a.b/c=d",
+            "note.desk",
+            "note.control.desk",
+            "note.worker.impl.demo.7",
+            "ack:EVT/1",
+            "ack:NOTE/12",
+            "ack:REQ/3",
+            "reader:EVT/state~state",
+            "reader:NOTE/pool+b~worker",
+            "stream:EVT",
+            "stream:KV_doc_rules",
+            "newest:doc.docs.",
+            "newest:doc.docs.a.",
+        ] {
+            hub.cut(name, 0);
+            let cut = hub.take_cut(name);
+            assert!(matches!(cut, Err(HubError::Unreachable { .. })), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_cut_that_no_call_can_take_is_refused_by_its_name() {
+        let hub = MemoryHub::scripted().0;
+        for name in [
+            "",
+            "none",
+            "note",
+            "evt.forge",
+            "evt.forge.>",
+            "evnt.forge.pr",
+            "doc.docs",
+            "doc.docs.a..b",
+            "doc.docs.",
+            "note.",
+            "note.Desk",
+            "note.worker.impl.demo",
+            "_INBOX.a.x",
+            "put:doc.docs.a",
+            "ack:EVT",
+            "ack:EVT/x",
+            "ack:EVT/01",
+            "ack:EVENTS/1",
+            "reader:REQ/state~state",
+            "reader:EVT/state",
+            "stream:NOTE",
+            "stream:doc_rules",
+            "newest:doc.docs.a",
+            "newest:evt.forge.",
+        ] {
+            let cut = std::panic::AssertUnwindSafe(|| hub.cut(name, 0));
+            let why = std::panic::catch_unwind(cut).expect_err(name);
+            let why = why.downcast_ref::<String>().unwrap();
+            assert!(why.contains(&format!("{name:?}")), "{why}");
+        }
+        assert!(hub.lock().cuts.is_empty());
     }
 
     async fn note_for_desk() -> (MemoryHub, MemoryClient, Deliveries, Place) {
