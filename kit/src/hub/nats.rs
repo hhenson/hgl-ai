@@ -1641,6 +1641,7 @@ impl NatsHub {
         // Freeze the compare-and-set before retrying. In particular, never
         // chase a newer purge marker after a create lost its answer.
         let current = self.entry(&bucket, key, name).await?;
+        let line = connects(conn);
         let revision = match (expected, current) {
             (None, None) => 0,
             (None, Some(e)) if e.operation != kv::Operation::Put => e.revision,
@@ -1656,7 +1657,13 @@ impl NatsHub {
             }
             DocWrite::Delete(_) => None,
         };
+        // A restore can reuse even the same key and revision. Once a
+        // publish is possible, never queue its retry across a reconnect.
         conn.retry(&subject, || async {
+            if !conn.connected() {
+                return Err(conn.away(format!("disconnected before writing {name}")));
+            }
+            check_write_line(name, line, connects(conn))?;
             let written = match &value {
                 Some(bytes) => store.update(key, bytes.clone().into(), revision).await,
                 None => store
@@ -1671,6 +1678,19 @@ impl NatsHub {
         })
         .await
     }
+}
+
+fn check_write_line(name: &str, line: u64, current: u64) -> Result<()> {
+    if current != line {
+        tracing::warn!(
+            name,
+            "connection changed, stopping document write with unknown outcome"
+        );
+        return Err(HubError::Invalid(format!(
+            "writing {name}: connection changed, revision may have been reused"
+        )));
+    }
+    Ok(())
 }
 
 /// What a reader pulls: one consumer, which it can make again. A trait so that how a
@@ -1903,14 +1923,7 @@ impl Pull for Reader {
     }
 
     fn continuity(&self) -> Result<()> {
-        if let Some((name, _, line)) = &self.watched
-            && *line != connects(&self.conn)
-        {
-            return Err(HubError::Invalid(format!(
-                "the watch of {name} ended: the hub reconnected and its bucket may have changed"
-            )));
-        }
-        Ok(())
+        check_watch(&self.watched, connects(&self.conn))
     }
 
     async fn reopen(&mut self) -> Result<()> {
@@ -2020,33 +2033,60 @@ fn pulled<P: Pull>(p: P) -> BoxStream<'static, Result<P::Item>> {
     .boxed()
 }
 
+fn check_watch(watched: &Option<(String, time::OffsetDateTime, u64)>, current: u64) -> Result<()> {
+    if let Some((name, _, line)) = watched
+        && *line != current
+    {
+        return Err(HubError::Invalid(format!(
+            "the watch of {name} ended: the hub reconnected and its bucket may have changed"
+        )));
+    }
+    Ok(())
+}
+
+// The worker can finish a pull long before the caller resumes the watch.
+// Validate on the caller's poll too, and end after the first error.
+fn watch_on<T: Send + 'static>(
+    messages: BoxStream<'static, Result<T>>,
+    check: impl Fn() -> Result<()> + Send + 'static,
+) -> BoxStream<'static, Result<T>> {
+    checked(recovery::driven(messages), move |item| {
+        check()?;
+        Ok(item)
+    })
+}
+
 /// The documents of `unit` that a watch reads in `bucket`, as they are written and deleted.
 fn revisions(reader: Reader, unit: &str, bucket: &str) -> Revisions {
     let (of, stem) = (format!("doc.{unit}."), format!("$KV.{bucket}."));
-    recovery::driven(pulled(reader))
-        // doc_delete publishes PURGE. Keep skipping raw DEL and server
-        // markers so a watch waiting for a lost row sees its restoration.
-        .try_filter(|m| {
-            let headers = m.headers.as_ref();
-            std::future::ready(
-                is_put(headers)
-                    || headers
-                        .and_then(|h| h.get("KV-Operation"))
-                        .is_some_and(|op| op.as_str() == "PURGE"),
-            )
-        })
-        .map(move |m| {
-            let m = m?;
-            let info = m.info().map_err(|e| HubError::Invalid(e.to_string()))?;
-            let key = m.subject.as_str().strip_prefix(&stem).unwrap_or_default();
-            let name = format!("{of}{key}");
-            if is_put(m.headers.as_ref()) {
-                doc_of(&name, &m.payload, info.stream_sequence, info.published)
-            } else {
-                doc_of(&name, b"null", 0, info.published)
-            }
-        })
-        .boxed()
+    let conn = reader.conn.clone();
+    let watched = reader.watched.clone();
+    watch_on(pulled(reader), move || {
+        check_watch(&watched, connects(&conn))
+    })
+    // doc_delete publishes PURGE. Keep skipping raw DEL and server
+    // markers so a watch waiting for a lost row sees its restoration.
+    .try_filter(|m| {
+        let headers = m.headers.as_ref();
+        std::future::ready(
+            is_put(headers)
+                || headers
+                    .and_then(|h| h.get("KV-Operation"))
+                    .is_some_and(|op| op.as_str() == "PURGE"),
+        )
+    })
+    .map(move |m| {
+        let m = m?;
+        let info = m.info().map_err(|e| HubError::Invalid(e.to_string()))?;
+        let key = m.subject.as_str().strip_prefix(&stem).unwrap_or_default();
+        let name = format!("{of}{key}");
+        if is_put(m.headers.as_ref()) {
+            doc_of(&name, &m.payload, info.stream_sequence, info.published)
+        } else {
+            doc_of(&name, b"null", 0, info.published)
+        }
+    })
+    .boxed()
 }
 
 fn stored_place(stream: &str, seq: u64, published: time::OffsetDateTime) -> Result<Place> {
@@ -2142,15 +2182,20 @@ fn checked_inbox<T: Send + 'static, U: Send + 'static>(
     messages: BoxStream<'static, Result<T>>,
     check: impl Fn(T) -> Result<U> + Send + 'static,
 ) -> BoxStream<'static, Result<U>> {
-    recovery::driven(
-        futures::stream::try_unfold((messages, check), |(mut messages, check)| async move {
-            let Some(msg) = messages.next().await.transpose()? else {
-                return Ok(None);
-            };
-            Ok(Some((check(msg)?, (messages, check))))
-        })
-        .boxed(),
-    )
+    recovery::driven(checked(messages, check))
+}
+
+fn checked<T: Send + 'static, U: Send + 'static>(
+    messages: BoxStream<'static, Result<T>>,
+    check: impl Fn(T) -> Result<U> + Send + 'static,
+) -> BoxStream<'static, Result<U>> {
+    futures::stream::try_unfold((messages, check), |(mut messages, check)| async move {
+        let Some(msg) = messages.next().await.transpose()? else {
+            return Ok(None);
+        };
+        Ok(Some((check(msg)?, (messages, check))))
+    })
+    .boxed()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -4449,6 +4494,33 @@ mod tests {
     /// The next item of `s`, or `None` where it has ended; one still waiting fails.
     async fn next(s: &mut BoxStream<'static, Result<u32>>) -> Option<Result<u32>> {
         s.next().await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_discards_a_reply_parked_before_reconnect() {
+        let line = Arc::new(AtomicU64::new(1));
+        let current = line.clone();
+        let watched = Some(("doc.watch.back".into(), time::OffsetDateTime::UNIX_EPOCH, 1));
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let (arrived, parked) = tokio::sync::oneshot::channel();
+        let messages = futures::stream::once(async {
+            let revision = receive.await.unwrap();
+            arrived.send(()).unwrap();
+            Ok(revision)
+        })
+        .boxed();
+        let mut watch = watch_on(messages, move || {
+            check_watch(&watched, current.load(Ordering::SeqCst))
+        });
+        assert!(futures::poll!(watch.next()).is_pending());
+        send.send(Revision(7)).unwrap();
+        parked.await.unwrap();
+        line.store(2, Ordering::SeqCst);
+        assert!(matches!(
+            watch.next().await,
+            Some(Err(HubError::Invalid(_)))
+        ));
+        assert_eq!(watch.next().await, None);
     }
 
     #[tokio::test(start_paused = true)]

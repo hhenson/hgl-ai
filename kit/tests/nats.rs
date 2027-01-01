@@ -635,6 +635,7 @@ async fn lossy(
 enum Fault {
     Drop,
     Interrupt(Arc<tokio::sync::Notify>),
+    LoseAck(Arc<tokio::sync::Notify>),
     DropEnd,
     End,
     CorruptGet,
@@ -649,7 +650,7 @@ async fn line(
 ) -> (String, Arc<AtomicBool>) {
     let to = url.strip_prefix("nats://").unwrap().to_owned();
     let mark = match fault {
-        Fault::DropEnd | Fault::CorruptGet => mark.as_bytes().to_vec(),
+        Fault::LoseAck(_) | Fault::DropEnd | Fault::CorruptGet => mark.as_bytes().to_vec(),
         _ => format!("{mark}\r\n").into_bytes(),
     };
     let lost = Arc::new(AtomicBool::new(false));
@@ -698,7 +699,9 @@ async fn line(
                             continue;
                         }
                         if has(&mark) && !seen.swap(true, Ordering::SeqCst) {
-                            if matches!(fault, Fault::CorruptGet) {
+                            if let Fault::LoseAck(sent) = &fault {
+                                sent.notify_one();
+                            } else if matches!(fault, Fault::CorruptGet) {
                                 // Leave the frame length intact so the next request can succeed.
                                 let body = frame.iter().position(|b| *b == b'{').unwrap();
                                 frame[body] = b'?';
@@ -1248,6 +1251,45 @@ async fn restore(f: &mut Nats, kept: &OwnedDir) {
             copy_all(kept.path(), store);
         })
         .await;
+}
+
+#[tokio::test]
+async fn an_unconfirmed_purge_cannot_delete_a_restored_revision() {
+    let mut f = Nats::start().await;
+    let direct = f.connect("watch").await;
+    let name = "doc.watch.purge";
+    let base = direct.doc_create(name, json!(0)).await.unwrap();
+    let kept = save_store(&mut f).await;
+    let old = direct.doc_update(name, json!(1), base).await.unwrap();
+    let sent = Arc::new(tokio::sync::Notify::new());
+    let (url, _) = line(
+        f.hub.url(),
+        r#""stream":"KV_doc_watch""#,
+        None,
+        Fault::LoseAck(sent.clone()),
+    )
+    .await;
+    let hub = NatsHub::connect_with(&url, f.hub.credential("watch"), Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    let purge = hub.doc_delete(name, old);
+    tokio::pin!(purge);
+    tokio::select! {
+        _ = sent.notified() => {}
+        result = &mut purge => panic!("expected a lost purge confirmation, got {result:?}"),
+    }
+    assert!(direct.doc_get(name).await.unwrap().is_none());
+    restore(&mut f, &kept).await;
+    let replacement = direct.doc_update(name, json!(2), base).await.unwrap();
+    assert_eq!(replacement, old);
+    // A read proves that the writer has reconnected before it resumes.
+    assert_eq!(hub.doc_get(name).await.unwrap().unwrap().value, json!(2));
+    assert!(matches!(purge.await, Err(HubError::Invalid(_))));
+    assert_eq!(direct.doc_get(name).await.unwrap().unwrap().value, json!(2));
+    assert_eq!(
+        direct.doc_get_at(name, base).await.unwrap().unwrap().value,
+        json!(0)
+    );
 }
 
 #[tokio::test]

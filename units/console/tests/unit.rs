@@ -760,12 +760,13 @@ async fn the_page_is_not_given_who_answered() {
     let mut reader = page.reader();
     page.beside(async {
         let all = reader.until(|u| u["docs"].get(name).is_some()).await;
-        // All else stays: the answer, and what each side wrote.
+        // Keep the answer and message metadata. Load the words on demand.
         let mut named = 0;
         let messages = thread["messages"].as_array_mut().unwrap();
         for said in messages.iter_mut() {
             let said = said.as_object_mut().unwrap();
             named += usize::from(said.remove("user").is_some());
+            said.remove("body");
             said.remove("handle");
         }
         let answer = thread["answer"].as_object_mut().unwrap();
@@ -798,7 +799,7 @@ async fn the_page_has_usual_step_durations() {
         assert_eq!(update["docs"], json!({ name: { "rows": usual["rows"] } }));
 
         // A document that breaks its contract is refused and removed from the page.
-        let bad = example("state/doc.state.usual.v1.examples/bad/waiting-without-for.json");
+        let bad = example("state/doc.state.usual.v1.examples/bad/no-folded.json");
         let at = state.doc_update(name, bad, at).await.unwrap();
         let update = reader
             .until(|u| u["status"]["refused"] == json!([name]))
@@ -840,22 +841,23 @@ async fn usual_step_durations_enforce_reader_checks() {
             .await;
         assert_eq!(update["docs"], json!({ name: null }));
 
-        // Exactly 50 recent durations is accepted.
-        let mut fifty = valid.clone();
-        fifty["rows"][0]["recent_s"] = json!(vec![600; 50]);
-        let at = state.doc_update(name, fifty, at).await.unwrap();
+        let mut mixed = valid.clone();
+        mixed["rows"][0]["count"] = json!(51);
+        mixed["rows"][0]["recent_s"] = json!(vec![2400; 51]);
+        mixed["rows"][1]["count"] = json!(4);
+        mixed["rows"][2]["recent_s"] = json!([]);
+        mixed["rows"].as_array_mut().unwrap().push(json!({
+            "state": "WAITING", "usual_s": 600, "count": 1, "recent_s": [600]
+        }));
+        let expected = json!([mixed["rows"][0]]);
+        assert_eq!(
+            feed::read("doc.state.usual.v1", mixed.clone()).unwrap()["rows"],
+            expected
+        );
+        state.doc_update(name, mixed, at).await.unwrap();
         let update = reader.until(|u| u["docs"].get(name).is_some()).await;
-        assert!(update["docs"][name]["rows"].is_array());
+        assert_eq!(update["docs"][name]["rows"], expected);
         assert_eq!(update["status"]["refused"], json!([]));
-
-        // More than 50 recent durations is refused.
-        let mut fifty_one = valid.clone();
-        fifty_one["rows"][0]["recent_s"] = json!(vec![600; 51]);
-        state.doc_update(name, fifty_one, at).await.unwrap();
-        let update = reader
-            .until(|u| u["status"]["refused"] == json!([name]))
-            .await;
-        assert_eq!(update["docs"], json!({ name: null }));
 
         // Duplicate repo-wide rows (without unit) are refused too, also via feed::read.
         let mut dup_repo = valid;

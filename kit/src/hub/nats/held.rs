@@ -114,43 +114,113 @@ pub(super) fn source(
     keys_only: bool,
 ) -> impl Source + 'static {
     let bucket = bucket(unit);
-    Recovering(Following::new(Kept {
-        conn,
-        keys_only,
-        of: format!("doc.{unit}."),
-        stream: format!("KV_{bucket}"),
-        stem: format!("$KV.{bucket}."),
-        filter: format!("$KV.{bucket}.{under}>"),
-        reader: None,
-        backoff: None,
-        failed_pull: false,
-    }))
+    Recovering::new(
+        conn.recovery,
+        conn.url.clone(),
+        Kept {
+            conn,
+            keys_only,
+            of: format!("doc.{unit}."),
+            stream: format!("KV_{bucket}"),
+            stem: format!("$KV.{bucket}."),
+            filter: format!("$KV.{bucket}.{under}>"),
+            reader: None,
+        },
+    )
 }
 
 // Resume from the verified anchor on a fresh consumer. Repeating a fetch
 // on the same ephemeral consumer could skip a batch whose answer was lost.
-struct Recovering(Following<Kept>);
+struct Recovering<B> {
+    recovery: Recovery,
+    following: Following<Bounded<B>>,
+}
+
+impl<B: Bucket> Recovering<B> {
+    fn new(recovery: Recovery, url: String, bucket: B) -> Self {
+        Self {
+            recovery,
+            following: Following::new(Bounded {
+                bucket,
+                url,
+                backoff: recovery.begin(),
+                failed_pull: false,
+            }),
+        }
+    }
+}
 
 #[async_trait]
-impl Source for Recovering {
+impl<B: Bucket> Source for Recovering<B> {
     async fn catch_up(&mut self, copy: &mut HeldCopy) -> Result<()> {
-        self.0.bucket.backoff = Some(self.0.bucket.conn.recovery.begin());
+        let following = &mut self.following;
+        following.bucket.backoff = self.recovery.begin();
         loop {
-            self.0.bucket.failed_pull = false;
-            match self.0.catch_up(copy).await {
-                Ok(()) => return Ok(()),
-                Err(e) if !self.0.bucket.failed_pull => return Err(e),
-                Err(e) => {
-                    self.0
+            following.bucket.failed_pull = false;
+            match following.catch_up(copy).await {
+                Err(e) if following.bucket.failed_pull => {
+                    following
                         .bucket
                         .backoff
-                        .as_mut()
-                        .unwrap()
                         .wait("reading held documents", e)
                         .await?
                 }
+                result => return result,
             }
         }
+    }
+}
+
+// After a failed pull, all work to resume it shares the remaining
+// deadline. A successful metadata request cannot reset the pull budget.
+struct Bounded<B> {
+    bucket: B,
+    url: String,
+    backoff: Backoff,
+    failed_pull: bool,
+}
+
+#[async_trait]
+impl<B: Bucket> Bucket for Bounded<B> {
+    async fn state(&mut self) -> Result<State> {
+        self.backoff
+            .attempt(&self.url, "reading held bucket state", self.bucket.state())
+            .await
+    }
+
+    async fn count(&mut self) -> Result<u64> {
+        self.backoff
+            .attempt(&self.url, "counting held subjects", self.bucket.count())
+            .await
+    }
+
+    async fn open(&mut self, from: Option<u64>) -> Result<u64> {
+        self.backoff
+            .attempt(&self.url, "opening held documents", self.bucket.open(from))
+            .await
+    }
+
+    async fn pull(&mut self) -> Result<(Vec<Given>, End)> {
+        let what = "reading held documents";
+        let result = self
+            .backoff
+            .attempt(&self.url, what, self.bucket.pull())
+            .await;
+        self.failed_pull = result.is_err();
+        if result.is_ok() {
+            self.backoff.answered(what);
+        }
+        result
+    }
+
+    async fn last(&mut self) -> Result<Option<At>> {
+        self.backoff
+            .attempt(&self.url, "reading held tail", self.bucket.last())
+            .await
+    }
+
+    fn unended(&self, why: &str) -> HubError {
+        self.bucket.unended(why)
     }
 }
 
@@ -355,8 +425,6 @@ impl<B: Bucket> Source for Following<B> {
 
 /// The bucket on the hub.
 struct Kept {
-    backoff: Option<Backoff>,
-    failed_pull: bool,
     keys_only: bool,
     conn: Arc<Conn>,
     /// `doc.<unit>.`, `KV_<bucket>`, `$KV.<bucket>.` and the filter under it.
@@ -431,16 +499,7 @@ impl Bucket for Kept {
             headers_only: self.keys_only,
             ..Default::default()
         };
-        let reader = self
-            .backoff
-            .as_mut()
-            .unwrap()
-            .attempt(
-                &self.conn.url,
-                "opening held documents",
-                self.conn.open(&self.stream, config),
-            )
-            .await?;
+        let reader = self.conn.open(&self.stream, config).await?;
         let due = reader.cached_info().num_pending;
         self.reader = Some((reader, 0));
         Ok(due)
@@ -483,11 +542,7 @@ impl Bucket for Kept {
             }
             Ok(given)
         });
-        let backoff = self.backoff.as_mut().unwrap();
-        let given = backoff.attempt(&conn.url, &what, given).await;
-        self.failed_pull = given.is_err();
-        let given = given?;
-        backoff.answered(&what);
+        let given = given.await?;
         let end = match given.len() {
             READ_BATCH => End::Full,
             1.. if began == connects(conn) => End::Reached,
@@ -543,6 +598,7 @@ mod tests {
         hooks: VecDeque<Hook>,
         /// Written at each pull.
         flood: bool,
+        silent_on_pull: bool,
         /// The delivery of this place does not come, and the reader has missed one.
         lost: Option<u64>,
         missed: bool,
@@ -643,6 +699,11 @@ mod tests {
     #[async_trait]
     impl Bucket for Fake {
         async fn state(&mut self) -> Result<State> {
+            if self.on(|s| s.silent_on_pull && s.missed) {
+                return Recovery::read(None)
+                    .run("fake", "stream info", std::future::pending)
+                    .await;
+            }
             Ok(self.on(|s| {
                 s.call();
                 State {
@@ -689,6 +750,11 @@ mod tests {
         }
 
         async fn pull(&mut self) -> Result<(Vec<Given>, End)> {
+            if self.on(|s| s.silent_on_pull) {
+                self.on(|s| s.missed = true);
+                tokio::time::advance(Duration::from_secs(5)).await;
+                return Err(away("no pull reply"));
+            }
             self.on(|s| {
                 s.call();
                 if s.flood {
@@ -755,6 +821,29 @@ mod tests {
         HubError::Unreachable {
             url: "fake".into(),
             reason: why.into(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_state_read_cannot_extend_a_failed_held_pull() {
+        for keys_only in [false, true] {
+            let fake = Fake::default();
+            fake.put("a", 1);
+            fake.on(|s| s.silent_on_pull = true);
+            let mut policy = Recovery::read(None);
+            policy.limit = Duration::from_secs(7);
+            let source = Recovering::new(policy, "fake".into(), fake.clone());
+            let start = tokio::time::Instant::now();
+            let error = if keys_only {
+                crate::HeldKeys::new(source).newest().await.unwrap_err()
+            } else {
+                Held::new(source).newest().await.unwrap_err()
+            };
+            assert!(
+                matches!(error, HubError::Unreachable { reason, .. } if reason.contains("held bucket state"))
+            );
+            assert!(fake.on(|s| s.missed));
+            assert_eq!(start.elapsed(), policy.limit);
         }
     }
 
