@@ -2510,20 +2510,22 @@ async fn priority_and_age_survive_rejoining_the_queue() {
     }
 }
 
+/// A worker beside the priority task 2 of `demo`.
+async fn with_priority_task(memory: &MemoryHub) -> (tempfile::TempDir, Worker) {
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let task = json!({"repo":"demo","issue":2,"priority":true});
+    let state = memory.connect("state");
+    let made = state.doc_create("doc.state.task.demo.2", task).await;
+    made.unwrap();
+    (root, worker)
+}
+
 /// The hub may or may not have the last statement of the queue, so the record is read again.
 #[tokio::test(start_paused = true)]
 async fn a_lost_statement_of_the_queue_leaves_the_rank_of_the_grant() {
     let (memory, h) = hub();
-    let root = tempfile::tempdir().unwrap();
-    let worker = worker(root.path()).await;
-    memory
-        .connect("state")
-        .doc_create(
-            "doc.state.task.demo.2",
-            json!({"repo":"demo","issue":2,"priority":true}),
-        )
-        .await
-        .unwrap();
+    let (_root, worker) = with_priority_task(&memory).await;
     let mut r = record(FIRST, "queued");
     r["asked"] = json!({"request":{"env":{"about":{"issue":2}}}});
     h.doc_create(&key(FIRST), r).await.unwrap();
@@ -2542,34 +2544,42 @@ async fn a_lost_statement_of_the_queue_leaves_the_rank_of_the_grant() {
     assert_eq!(row["rank"]["priority"], true, "{row}");
 }
 
-/// The wait counts from the request, but from `again` for a build that is asked again.
+/// The wait counts from when the hub took the request, or the `again` of a build that is
+/// asked again. A sender's clock can be wrong either way.
 #[tokio::test(start_paused = true)]
-async fn a_late_request_keeps_its_time_and_again_has_its_own() {
+async fn the_hub_dates_an_ask_and_not_its_sender() {
     let (_, h) = hub();
     let root = tempfile::tempdir().unwrap();
     let worker = worker(root.path()).await;
     worker.quiesce();
     let now = h.clock().now();
-    let at = |minutes| now + chrono::Duration::minutes(minutes);
-    let ask = |minutes| {
-        let env = json!({"time":utc_stamp(at(minutes))});
-        json!({"request":{"env":env,"body":{"purpose":"ready"}}})
-    };
-    let asked = |minutes| {
-        let r = worker.initial(h.as_ref(), FIRST, ask(minutes));
-        rank::of_record(&r).asked.unwrap()
-    };
-    assert_eq!(asked(-30), at(-30));
-    assert_eq!(asked(30), now, "a clock that is ahead");
-
     let old = record(FIRST, "not-run");
     h.doc_create(&key(FIRST), old.clone()).await.unwrap();
-    let mut m = message(&json!({}));
-    m.env.time = at(-5);
-    let again = worker.again_as(h.clone(), &m, &old, "again", SECOND.into());
-    again.await.unwrap();
-    let again = get(h.as_ref(), SECOND).await.unwrap().value;
-    assert_eq!(rank::of_record(&again).asked, Some(at(-5)));
+    let ms = chrono::Duration::milliseconds;
+    for (n, (skew, taken, want)) in [
+        (-90, Some(now - ms(1500)), now - ms(1500)),
+        (90, Some(now - ms(1500)), now - ms(1500)),
+        // The hub's clock is ahead of this host's.
+        (-90, Some(now + ms(1500)), now),
+        (-90, None, now),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = &format!("20261218-170000-00000{n}");
+        let mut m = message(&json!({}));
+        m.env.time = now + chrono::Duration::minutes(skew);
+        if let Some(at) = taken {
+            m.place = m.place.with_accepted_at(at);
+        }
+        let mut r = json!({"purpose":"ready"});
+        date(h.as_ref(), &m, &mut r).await.unwrap();
+        assert_eq!(rank::of_record(&r).asked, Some(want), "{id}");
+        let again = worker.again_as(h.clone(), &m, &old, "again", id.clone());
+        again.await.unwrap();
+        let again = get(h.as_ref(), id).await.unwrap().value;
+        assert_eq!(rank::of_record(&again).asked, Some(want), "{id}");
+    }
 }
 
 #[test]
@@ -2587,16 +2597,7 @@ fn a_move_keeps_the_age_of_a_record_without_a_rank() {
 async fn a_build_that_starts_at_once_records_the_rank_of_its_ask() {
     let (memory, clock) = MemoryHub::scripted();
     let (memory, h) = on(memory);
-    let root = tempfile::tempdir().unwrap();
-    let worker = worker(root.path()).await;
-    memory
-        .connect("state")
-        .doc_create(
-            "doc.state.task.demo.2",
-            json!({"repo":"demo","issue":2,"priority":true}),
-        )
-        .await
-        .unwrap();
+    let (_root, worker) = with_priority_task(&memory).await;
     let asked = h.clock().now();
     for (id, issue) in [(FIRST, 1), (SECOND, 2)] {
         let request = json!({"env":{"about":{"issue":issue}},

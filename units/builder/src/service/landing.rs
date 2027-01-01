@@ -1121,7 +1121,7 @@ impl Worker {
             let owner = selected.as_ref().unwrap_or(here);
             let candidate = json!({"host":owner,
                 "unsupported":selected.is_none(), "asked":asked, "landing":issue, "landing_seq":landed.place.seq,
-                "asked_at":utc_stamp(landed.env.time)});
+                "asked_at":landed.accepted_at().unwrap_or_else(|| h.clock().now())});
             match h.doc_create(&name, candidate).await {
                 // Its owner may not have come to this landing yet.
                 Ok(_) if owner != here => {
@@ -1134,6 +1134,22 @@ impl Worker {
             }
         }
         self.submit_owned(h, &name, &asked, issue).await
+    }
+
+    /// The record of the build `id` for its `claim`, whose owner may come to it much later
+    /// than the landing.
+    pub(super) fn of_claim(&self, h: &dyn Hub, id: &str, claim: &Value) -> Value {
+        let mut r = self.initial(h, id, claim["asked"].clone());
+        for k in ["landing", "landing_seq"] {
+            if let Some(v) = claim.get(k) {
+                r[k] = v.clone();
+            }
+        }
+        // A claim from before `asked_at` has none.
+        if let Ok(at) = serde_json::from_value(claim["asked_at"].clone()) {
+            rank::ask_at(&mut r, at, h.clock().now());
+        }
+        r
     }
 
     // Commit the entire queue entry (or terminal result) on the same
@@ -1242,8 +1258,7 @@ impl Worker {
                 // Settle it in one write. A builder that comes back finds the
                 // claim taken, and only `again` places the build anew.
                 if let routing::Placement::Away(builder, reason) = &placement {
-                    let mut r = self.initial(h.as_ref(), id, asked.clone());
-                    r["landing"] = issue.into();
+                    let mut r = self.of_claim(h.as_ref(), id, &claim.value);
                     routing::away(h.as_ref(), &mut r, builder, reason);
                     assign(&mut claim, here);
                     claim.value["unsupported"] = true.into();
@@ -1272,18 +1287,7 @@ impl Worker {
                 self.retry_claim(name);
                 return Ok(());
             }
-            let mut r = self.initial(h.as_ref(), id, asked.clone());
-            r["landing"] = issue.into();
-            if let Some(seq) = claim.value.get("landing_seq") {
-                r["landing_seq"] = seq.clone();
-            }
-            // Its owner may come to the claim much later than the landing.
-            if let Some(at) = claim.value["asked_at"]
-                .as_str()
-                .and_then(crate::parse_stamp)
-            {
-                rank::ask_at(&mut r, at, h.clock().now());
-            }
+            let mut r = self.of_claim(h.as_ref(), id, &claim.value);
             let unavailable = claim.value["unsupported"] == true;
             if unavailable {
                 self.end_unsupported(h.as_ref(), &mut r).await?;

@@ -59,8 +59,8 @@ impl Worker {
         };
         crate::build::check_build_id(&id)?;
         let mut r = self.initial(h, &id, asked);
+        date(h, m, &mut r).await?;
         if let Some(old) = old {
-            rank::ask_at(&mut r, m.env.time, h.clock().now());
             repeats(&mut r, m, old);
             if !old["asked_order"].is_null() {
                 r["asked_order"] = old["asked_order"].clone();

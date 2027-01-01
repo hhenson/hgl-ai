@@ -33,12 +33,8 @@ pub(crate) fn of_record(r: &Value) -> Rank {
     })
 }
 
-/// The time of the ask in `asked`, by the envelope of its request.
-pub(crate) fn asked_at(asked: &Value) -> Option<Time> {
-    crate::parse_stamp(asked["request"]["env"]["time"].as_str()?)
-}
-
-/// Count the record `r` as asked `at`, and no later than now.
+/// Count the record `r` as asked `at`, by the hub's clock, and no later than now. The time
+/// in an envelope is its sender's, and orders nothing.
 pub(crate) fn ask_at(r: &mut Value, at: Time, now: Time) {
     let mut rank = of_record(r);
     rank.asked = Some(at.min(now));

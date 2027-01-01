@@ -95,7 +95,7 @@ A build gets its checkout and its place on the host together, so a waiting build
 neither. Those that can start go by the live [queue order](../README.md#queue-order),
 by default gates first. A gate whose checkout is in use changes the order of no other build.
 The steps of the pool go in the same order as the builds, by the `rank` in the build's
-record: a class, the task's priority and the time asked.
+record: a class, the task's priority and the time asked, by the hub's clock.
 So where `queue_order` has Ready first, its steps go before those of a gate, and the steps
 of a build past `queue_wait_minutes` go before all others.
 A gate also holds back the steps that go after it while it does not fit itself. Any other

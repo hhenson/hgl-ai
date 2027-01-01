@@ -211,6 +211,10 @@ impl Unit for Builder {
             return Ok(None);
         }
         match self.jobs.route(ctx.hub.as_ref(), m).await {
+            Ok(Some(host)) if ctx.hub.host() != Some(&host) => {
+                note_accepted(ctx.hub.as_ref(), m).await?;
+                Ok(Some(host))
+            }
             Ok(host) => Ok(host),
             Err(e) => match e.downcast::<HubError>() {
                 Ok(err) => Err(err),
@@ -449,14 +453,14 @@ impl Worker {
         self.admin = admin;
         self
     }
-    /// The record of a build for what was `asked`. Its `rank` is made here, with the time of
-    /// the request. A build that is asked anew has [`rank::ask_at`] its own time, a move keeps
-    /// the rank, and the line adds the priority of the task.
+    /// The record of a build for what was `asked`. Its `rank` is made here, as if asked now.
+    /// [`renewal::date`] gives it the time of its request or landing, a move keeps the rank,
+    /// and the line adds the priority of the task.
     fn initial(&self, h: &dyn Hub, id: &str, asked: Value) -> Value {
         let b = asked_body(&asked);
         let now = h.clock().now();
         let rank = Rank {
-            asked: Some(rank::asked_at(&asked).map_or(now, |at| at.min(now))),
+            asked: Some(now),
             ..rank::of(b["purpose"].as_str().unwrap_or_default())
         };
         let mut r = json!({"v":1,"repo":b["repo"],"id":id,"unit":b["unit"],"purpose":b["purpose"],
@@ -704,6 +708,7 @@ impl Worker {
                     return self.submit(h, r).await;
                 }
                 self.check_deadline(h.as_ref(), &r)?;
+                date(h.as_ref(), m, &mut r).await?;
                 self.stamp(h.as_ref(), &mut r).await?;
                 self.note_order(h.as_ref(), m, &mut r).await?;
                 if h.host().is_some() {
@@ -809,7 +814,7 @@ impl Worker {
                         let mut r = self.initial(h.as_ref(), &id, asked);
                         r["landing"] = issue.into();
                         r["landing_seq"] = m.place.seq.into();
-                        rank::ask_at(&mut r, m.env.time, h.clock().now());
+                        date(h.as_ref(), m, &mut r).await?;
                         // The event service owns retries and must be able to
                         // mark the landing stuck for skip and unskip.
                         let mut created = Creation::New;
