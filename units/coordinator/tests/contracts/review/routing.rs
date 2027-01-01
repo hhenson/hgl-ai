@@ -1613,7 +1613,44 @@ async fn five_moves_for_sixty_waiting_changes() {
     );
     let reads = calls.lock().unwrap();
     assert_eq!(main_reads(&reads), 1);
-    assert!(!reads.iter().any(|c| c == "event_next evt.lander.status"));
+    assert_eq!(status_reads(&reads), (0, 0));
+}
+
+/// The batches that looked ahead for a status, and the single places.
+fn status_reads(calls: &[String]) -> (usize, usize) {
+    let count = |what| calls.iter().filter(|c| *c == what).count();
+    (
+        count("event_batch evt.lander.status"),
+        count("event_next evt.lander.status"),
+    )
+}
+
+#[tokio::test]
+async fn the_look_for_a_later_status_does_not_ask_for_each_event_between() {
+    let (p, _, ctx, _answering) = answered().await;
+    let d = service();
+    let mut first = status(1000, MAIN);
+    inject(&p, &mut first);
+    for n in 0..1000 {
+        let mut other = ready(2000 + n, HEAD, Some(41));
+        other.env.id = format!("between-{n}");
+        inject(&p, &mut other);
+    }
+    let mut last = status(4000, NEXT);
+    last.env.id = "later-status".into();
+    inject(&p, &mut last);
+    assert_eq!(last.place.seq, first.place.seq + 1001);
+
+    let (counting, calls) = altered::counted(&ctx);
+    assert_eq!(d.handle(&counting, &first).await, Handled::Done);
+    let seen = std::mem::take(&mut *calls.lock().unwrap());
+    assert_eq!(status_reads(&seen), (1, 0));
+    // The later one was found: it was looked up by its ID.
+    assert!(seen.iter().any(|c| c == "fetch later-status"), "{seen:?}");
+
+    // Nothing is after that one, so nothing is asked for.
+    assert_eq!(d.handle(&counting, &last).await, Handled::Done);
+    assert_eq!(status_reads(&calls.lock().unwrap()), (0, 0));
 }
 
 #[tokio::test]

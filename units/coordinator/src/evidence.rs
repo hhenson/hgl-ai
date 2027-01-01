@@ -6,6 +6,7 @@ use hgl_ai_kit::{Hub, HubError, Revision, Time, hub::nats::MAX_DOC_BYTES};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Default, Serialize, Deserialize)]
 struct Manifest {
@@ -59,6 +60,27 @@ fn prefix(key: &str) -> String {
 /// than to read this (hgl-ai#7592).
 fn mark(key: &str) -> String {
     format!("doc.coordinator.staged.{:x}", Sha256::digest(key))
+}
+
+/// Whether the mark of a record can be there, as its holder last saw it. Until it has
+/// looked, it can. Another writer that sets it later loses to the next save of this
+/// holder or wins over it, and the next load looks again in both cases.
+pub(crate) struct Marked(AtomicBool);
+
+impl Default for Marked {
+    fn default() -> Self {
+        Self(AtomicBool::new(true))
+    }
+}
+
+impl Marked {
+    fn get(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn set(&self, marked: bool) {
+        self.0.store(marked, Ordering::Relaxed);
+    }
 }
 
 async fn set_mark(hub: &dyn Hub, key: &str, base: u64) -> Result<()> {
@@ -183,24 +205,36 @@ pub(crate) async fn recover_dated<T: DeserializeOwned>(
     hub: &dyn Hub,
     key: &str,
 ) -> Result<Option<(T, Revision, Time)>> {
+    let found = recover_marked(hub, key).await?;
+    Ok(found.map(|(record, revision, at, _)| (record, revision, at)))
+}
+
+/// The same, with what this saw of the mark, for [`save_marked`].
+pub(crate) async fn recover_marked<T: DeserializeOwned>(
+    hub: &dyn Hub,
+    key: &str,
+) -> Result<Option<(T, Revision, Time, Marked)>> {
     let Some(doc) = hub.doc_get(key).await? else {
         return Ok(None);
     };
     let live = Manifest::load(doc.value)?;
-    collect(hub, key, doc.revision, &live).await?;
-    Ok(Some((live.read(hub).await?, doc.revision, doc.created)))
+    let marked = Marked::default();
+    marked.set(collect(hub, key, doc.revision, &live).await?);
+    let record = live.read(hub).await?;
+    Ok(Some((record, doc.revision, doc.created, marked)))
 }
 
 // The CAS winner at R can collect unused parts staged against revisions
 // below R, including abandoned writes. Later writers either inherit a live
 // reference or use a fresh key based on R or higher. Never resurrect an
 // unreferenced key, even for identical content.
-async fn collect(hub: &dyn Hub, key: &str, revision: Revision, live: &Manifest) -> Result<()> {
+// Gives whether the mark can still be there.
+async fn collect(hub: &dyn Hub, key: &str, revision: Revision, live: &Manifest) -> Result<bool> {
     let name = mark(key);
     let marked = hub.doc_get(&name).await?;
     let bare = live.names().next().is_none();
     if bare && marked.is_none() {
-        return Ok(());
+        return Ok(false);
     }
     let prefix = prefix(key);
     let mut newer = false;
@@ -226,18 +260,31 @@ async fn collect(hub: &dyn Hub, key: &str, revision: Revision, live: &Manifest) 
         && doc.value["base"].as_u64().is_some_and(|b| b < revision.0)
     {
         match hub.doc_delete(&name, doc.revision).await {
-            Ok(()) | Err(HubError::Conflict { .. }) => (),
+            Ok(()) => return Ok(false),
+            Err(HubError::Conflict { .. }) => (),
             Err(e) => return Err(e.into()),
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) async fn save(
     hub: &dyn Hub,
     key: &str,
     expected: Option<Revision>,
+    value: Value,
+) -> Result<Revision> {
+    save_marked(hub, key, expected, value, &Marked::default()).await
+}
+
+/// The same for a record whose holder knows its mark. Where none was there, a save
+/// without parts does not look for any.
+pub(crate) async fn save_marked(
+    hub: &dyn Hub,
+    key: &str,
+    expected: Option<Revision>,
     mut value: Value,
+    marked: &Marked,
 ) -> Result<Revision> {
     let mut live = Manifest::default();
     if serde_json::to_vec(&value)?.len() > MAX_DOC_BYTES / 2 {
@@ -250,6 +297,7 @@ pub(crate) async fn save(
             }
         }
         let base = expected.map_or(0, |r| r.0);
+        marked.set(true);
         set_mark(hub, key, base).await?;
         let generation = format!("{}{base}", prefix(key));
         if let Some(files) = comparisons(&mut value) {
@@ -275,7 +323,9 @@ pub(crate) async fn save(
         None => hub.doc_create(key, value).await?,
         Some(r) => hub.doc_update(key, value, r).await?,
     };
-    collect(hub, key, revision, &live).await?;
+    if marked.get() {
+        marked.set(collect(hub, key, revision, &live).await?);
+    }
     Ok(revision)
 }
 
@@ -347,4 +397,46 @@ async fn only_a_record_that_had_parts_is_searched_for_them() {
     assert!(marked().await.unwrap().is_empty());
     let (read, _) = recover::<Value>(&hub, key).await.unwrap().unwrap();
     assert_eq!(read, small);
+}
+
+/// A holder that saw no mark asks for none at its saves, until it stages parts itself.
+#[cfg(test)]
+#[tokio::test]
+async fn a_holder_looks_for_parts_only_where_some_were_staged() {
+    use hgl_ai_kit::hub::memory::MemoryHub;
+    let (memory, _) = MemoryHub::scripted();
+    let hub = memory.connect("coordinator");
+    let key = "doc.coordinator.pool";
+    let parts = || hub.doc_keys("doc.coordinator.evidence.");
+    let small = json!({"pull": {"files": ["a"]}});
+    let large = json!({"pull": {"files": ["x".repeat(600_000)]}});
+    save(&hub, key, None, small.clone()).await.unwrap();
+
+    let load = || recover_marked::<Value>(&hub, key);
+    let (_, first, _, marked) = load().await.unwrap().unwrap();
+    assert!(!marked.get());
+    // Another writer stages parts after that look, and its save is cut.
+    memory.cut(key, 0);
+    assert!(save(&hub, key, Some(first), large.clone()).await.is_err());
+    let second = save_marked(&hub, key, Some(first), small.clone(), &marked)
+        .await
+        .unwrap();
+    assert!(!parts().await.unwrap().is_empty());
+
+    // The next load finds them.
+    let (_, at, _, marked) = load().await.unwrap().unwrap();
+    assert_eq!(at, second);
+    assert!(parts().await.unwrap().is_empty());
+    assert!(!marked.get());
+
+    // Its own parts are looked for again, until they are gone.
+    let third = save_marked(&hub, key, Some(second), large, &marked)
+        .await
+        .unwrap();
+    assert!(marked.get());
+    save_marked(&hub, key, Some(third), small, &marked)
+        .await
+        .unwrap();
+    assert!(!marked.get());
+    assert!(parts().await.unwrap().is_empty());
 }

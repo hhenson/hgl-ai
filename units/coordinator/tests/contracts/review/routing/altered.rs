@@ -348,6 +348,16 @@ impl hgl_ai_kit::Hub for Altered {
         }
         self.hub.event_next(filters, after, through).await
     }
+    async fn event_batch(
+        &self,
+        filters: &[String],
+        after: &hgl_ai_kit::Place,
+        through: &hgl_ai_kit::Place,
+        limit: std::num::NonZeroUsize,
+    ) -> hgl_ai_kit::hub::Result<Vec<hgl_ai_kit::EventStep>> {
+        self.call("event_batch", &filters.join(","));
+        self.hub.event_batch(filters, after, through, limit).await
+    }
     async fn settled(
         &self,
         identity: &str,

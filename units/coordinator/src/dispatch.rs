@@ -249,6 +249,9 @@ struct Journal {
     /// The same of the reading that says whether a question holds the task.
     #[serde(skip)]
     held_by: Option<u64>,
+    /// What its load and its own saves saw of the mark for staged parts.
+    #[serde(skip)]
+    marked: crate::evidence::Marked,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -548,9 +551,10 @@ impl Journal {
     ) -> BoxFuture<'b, Result<(Self, Option<Revision>)>> {
         Box::pin(async move {
             let loaded;
-            let found = crate::evidence::recover_dated::<Self>(hub, KEY).await?;
+            let found = crate::evidence::recover_marked::<Self>(hub, KEY).await?;
             let (mut journal, revision) = match found {
-                Some((mut journal, revision, at)) => {
+                Some((mut journal, revision, at, marked)) => {
+                    journal.marked = marked;
                     journal.row = journal.row.saved(at);
                     loaded = reading.loaded(hub, Some((revision, &mut journal))).await?;
                     if journal.row.task != *task {
@@ -580,6 +584,7 @@ impl Journal {
                             loaded: 0,
                             judged: None,
                             held_by: None,
+                            marked: Default::default(),
                         },
                         None,
                     )
@@ -612,7 +617,7 @@ impl Journal {
             let mut row = Box::<Row>::deserialize(&value["row"])?;
             // What is still undated in it is no newer than it was.
             row.saved = self.row.saved;
-            let saved = crate::evidence::save(hub, KEY, rev, value).await?;
+            let saved = crate::evidence::save_marked(hub, KEY, rev, value, &self.marked).await?;
             self.reading.saved(rev, saved, row);
             Ok(saved)
         })
