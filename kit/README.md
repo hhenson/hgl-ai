@@ -392,7 +392,10 @@ At startup the host reads `[kit]` settings `scm_start_hint` (default `90s`) and
 between progress reports for that phase. Both accept 1 to 4294967 seconds.
 These estimates do not change the worker’s deadlines.
 
-Finish cleanup before returning. Only success after a stop reports a clean exit.
+Finish cleanup before returning. Success after a stop reports a clean exit.
+Use `scm::dispatch_with_exit` to return `Exit::Retired` at startup when the pair's
+journal retires the slot. This also reports a clean exit. Use `Exit::Returned`
+for ordinary success.
 On worker error the dispatcher sends the redacted error chain to the Windows
 Application log under the service name before reporting `SERVICE_STOPPED`.
 Configure SCM restart actions and `SERVICE_CONFIG_FAILURE_ACTIONS_FLAG` so a
