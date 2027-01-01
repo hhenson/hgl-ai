@@ -3517,3 +3517,114 @@ mod ready {
         running.stop().await.unwrap();
     }
 }
+
+/// A service that writes no sign, so that its bucket has only what the test puts there.
+async fn without_a_sign(player: &Player, file: &Path) -> Running {
+    Service::new("sample", "v1", player.connect("sample"))
+        .boot(chrono::DateTime::UNIX_EPOCH, None)
+        .started(chrono::DateTime::UNIX_EPOCH)
+        .host_file(file)
+        .start(Runs)
+        .await
+        .unwrap()
+}
+
+/// The level and the detail of the row of the bucket, which no health is without.
+async fn bucket_row(player: &mut Player, running: &mut Running) -> (String, String) {
+    let health = ask_health(player, running).await;
+    let checks = health["checks"].as_array().unwrap();
+    assert_eq!(checks[0]["name"], "messages", "{health}");
+    let row = checks.iter().find(|c| c["name"] == "bucket").unwrap();
+    let text = |key: &str| row[key].as_str().unwrap().to_owned();
+    (text("level"), text("detail"))
+}
+
+const TEN_MINUTES: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// A deletion marker is a key too, and a limit that is changed holds without a restart or
+/// another read.
+#[tokio::test(start_paused = true)]
+async fn health_warns_above_the_limit_of_its_bucket() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let hub = player.connect("sample");
+    let file = host_file("[kit]\nbucket_keys = 3\n");
+    let mut running = without_a_sign(&player, &file).await;
+    let gone = hub.doc_create("doc.sample.a", json!(1)).await.unwrap();
+    hub.doc_delete("doc.sample.a", gone).await.unwrap();
+    hub.doc_create("doc.sample.b", json!(1)).await.unwrap();
+    let below = "KV_doc_sample: 2 keys (limit 3), 2 messages, 0.000 GB (limit 10), \
+                 read 20261218T000000Z";
+    let row = bucket_row(&mut player, &mut running).await;
+    assert_eq!(row, ("ok".into(), below.into()));
+
+    for (name, level) in [("doc.sample.c", "ok"), ("doc.sample.d", "warn")] {
+        hub.doc_create(name, json!(1)).await.unwrap();
+        tokio::time::advance(TEN_MINUTES).await;
+        let row = bucket_row(&mut player, &mut running).await;
+        assert_eq!(row.0, level, "{name}: {}", row.1);
+    }
+    let above = "KV_doc_sample: 4 keys (limit 3), 4 messages, 0.000 GB (limit 10), \
+                 read 20261218T000000Z; above [kit] bucket_keys";
+    // Another read would fail.
+    player.hub.cut("stream:KV_doc_sample", 0);
+    let row = bucket_row(&mut player, &mut running).await;
+    assert_eq!(row, ("warn".into(), above.into()));
+    std::fs::write(&*file, "[kit]\nbucket_keys = 4\n").unwrap();
+    let (level, detail) = bucket_row(&mut player, &mut running).await;
+    assert_eq!(level, "ok", "{detail}");
+    std::fs::write(&*file, "[kit]\nbucket_keys = 0\n").unwrap();
+    let (level, detail) = bucket_row(&mut player, &mut running).await;
+    assert_eq!(level, "warn");
+    assert!(detail.contains("4 keys (limit 4)"), "{detail}");
+    assert!(detail.ends_with("; in force: 4"), "{detail}");
+    running.stop().await.unwrap();
+}
+
+/// The first read is let through and the next one fails, so the row tells them apart.
+#[tokio::test(start_paused = true)]
+async fn a_hundred_healths_in_ten_minutes_read_the_bucket_once() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let hub = player.connect("sample");
+    hub.doc_create("doc.sample.a", json!(1)).await.unwrap();
+    let file = host_file("");
+    let mut running = without_a_sign(&player, &file).await;
+    player.hub.cut("stream:KV_doc_sample", 1);
+    for n in 0..100 {
+        let (level, detail) = bucket_row(&mut player, &mut running).await;
+        assert_eq!(level, "ok", "{n}: {detail}");
+        tokio::time::advance(TEN_MINUTES / 100).await;
+    }
+    // A failed read counts too: the next one is ten minutes after it.
+    for _ in 0..2 {
+        let (level, detail) = bucket_row(&mut player, &mut running).await;
+        assert_eq!(level, "warn");
+        assert!(detail.contains("cut at stream:KV_doc_sample"), "{detail}");
+        assert!(detail.contains("1 keys (limit 150000)"), "{detail}");
+    }
+    tokio::time::advance(TEN_MINUTES).await;
+    let (level, detail) = bucket_row(&mut player, &mut running).await;
+    assert_eq!(level, "ok", "{detail}");
+    running.stop().await.unwrap();
+}
+
+/// The gate holds one read, so a second one would be answered.
+#[tokio::test(start_paused = true)]
+async fn health_is_given_while_the_hub_does_not_answer_for_the_bucket() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let hub = player.connect("sample");
+    hub.doc_create("doc.sample.a", json!(1)).await.unwrap();
+    let file = host_file("");
+    let mut running = without_a_sign(&player, &file).await;
+    let gate = player.hub.gate("stream:KV_doc_sample");
+    for _ in 0..3 {
+        let (level, detail) = bucket_row(&mut player, &mut running).await;
+        assert_eq!(level, "warn");
+        assert!(detail.ends_with("no answer yet"), "{detail}");
+        tokio::time::advance(TEN_MINUTES).await;
+    }
+    gate.open();
+    tokio::task::yield_now().await;
+    let (level, detail) = bucket_row(&mut player, &mut running).await;
+    assert_eq!(level, "ok", "{detail}");
+    running.stop().await.unwrap();
+}

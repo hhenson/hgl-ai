@@ -36,6 +36,7 @@ use crate::way::{
 };
 
 pub(crate) mod alive;
+mod bucket;
 mod ready;
 #[cfg(any(windows, test))]
 pub mod scm;
@@ -440,6 +441,7 @@ impl Service {
         let now = clock.now();
         let file = self.host_file.clone();
         let stop_for = stopping::StopFor::new(file.clone());
+        let bucket = bucket::Bucket::new(&self.unit, hub.clone(), file.clone());
         let ready = self.notify.map(|to| ready::Ready::new(to, file, now));
         let not_ready = ready.as_ref().map(|r| r.trouble.clone());
         let beats = alive::start(&self.unit, &up, hub, self.host_file, trouble.clone());
@@ -468,6 +470,7 @@ impl Service {
             not_ready,
             former: former.clone(),
             stop_for: stop_for.clone(),
+            bucket: Arc::new(tokio::sync::Mutex::new(bucket)),
         };
         let task = tokio::spawn(async move {
             // A dropped sender is no stop.
@@ -818,6 +821,8 @@ struct Runner<U> {
     /// What a former process of the unit still holds.
     former: Former,
     stop_for: stopping::StopFor,
+    /// Locked for one health at a time: a reader has it too and asks for none.
+    bucket: Arc<tokio::sync::Mutex<bucket::Bucket>>,
 }
 
 /// The service manager is still to be told that the unit is ready.
@@ -1079,6 +1084,7 @@ impl<U: Unit> Runner<U> {
                 not_ready: self.not_ready.clone(),
                 former: self.former.clone(),
                 stop_for: self.stop_for.clone(),
+                bucket: self.bucket.clone(),
             };
             if let Some(hub) = d.instance.take() {
                 reader.ctx.hub = hub;
@@ -1863,6 +1869,7 @@ impl<U: Unit> Runner<U> {
         checks.extend(self.alive.check());
         checks.extend(self.not_ready.as_ref().and_then(ready::Trouble::check));
         checks.extend(self.stop_for.check());
+        checks.push(self.bucket.lock().await.check().await);
         checks
     }
 
