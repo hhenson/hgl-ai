@@ -1017,20 +1017,41 @@ fn emptied(hub: &MemoryHub) -> bool {
     last.is_some_and(|w| w.value["asks"] == json!([]))
 }
 
+/// The wait of a landing loop after a look without trouble: a share of the lease. After an
+/// error it waits for [RETRY], and no other timer has this length.
+const QUIET: u32 = 40;
+
+/// Once the change has landed and the lander is at rest with nothing left to clean up. The
+/// outcome is stated and the queue is empty before the journal is saved for the last time.
+/// Each look deletes one staged ref, so a rest that still owes one is over at once.
+async fn settled(fleet: &Fleet, hub: &MemoryHub, idle: &Idle) {
+    loop {
+        idle.notified().await;
+        if !landed(hub) {
+            continue;
+        }
+        let owed = &queue_renew::last_of(hub, KEY)["unstage"];
+        if owed.as_array().is_none_or(Vec::is_empty) {
+            return;
+        }
+        fleet.clock.advance(seconds(QUIET));
+    }
+}
+
 /// The lander stops at each write of a landing in turn: the hub holds the write before it is
 /// stored, and the lander ends there, its lease in force. At its gate request it stops with
 /// the answer unread. The next lander lands the change once.
 ///
-/// Each try of a write takes one gate of the hub, whatever becomes of it. So a landing that
-/// does not reach the last gate had no write left to stop at. The answer is the writes that
-/// the lander was stopped at.
+/// Each try of a write takes one gate of the hub, whatever becomes of it. So a lander that is
+/// [settled] and did not reach the last gate had no write left to stop at. The answer is the
+/// writes that the lander was stopped at.
 async fn stopped_at(point: &str) -> Result<usize> {
     let write = match point.starts_with("doc.") {
         true => format!("put:{point}"),
         false => format!("publish:{point}"),
     };
     for after in 0.. {
-        let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+        let (fleet, hub, idle) = Fleet::watched_for(Work::Pass, QUIET).await?;
         fleet.publish(&fleet.facts().await?).await?;
         let (lander, running) = fleet.start(fleet.site()).await?;
         let reply = fleet.ask("coordinator", fleet.landing()).await?;
@@ -1048,7 +1069,7 @@ async fn stopped_at(point: &str) -> Result<usize> {
         let done = tokio::select! {
             biased;
             () = stopped => false,
-            () = hub.until(landed) => true,
+            () = settled(&fleet, &hub, &idle) => true,
             ended = lander.work() => panic!("{ended:?}"),
         };
         running.stop().await?;
@@ -1056,7 +1077,10 @@ async fn stopped_at(point: &str) -> Result<usize> {
         if !done {
             fleet.clock.advance(seconds(600));
             let (lander, running) = fleet.start(fleet.site()).await?;
-            until(&lander, &hub, landed).await;
+            tokio::select! {
+                () = settled(&fleet, &hub, &idle) => {}
+                ended = lander.work() => panic!("{ended:?}"),
+            }
             running.stop().await?;
         }
         let events = stated(&hub, LANDED);
