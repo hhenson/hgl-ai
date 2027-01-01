@@ -52,6 +52,12 @@ what is not finished.
   to which a question of it was passed (below). The deputy is known by
   its role, and its notes go to the name that the rules give it now. So a new name keeps the open
   threads; their record still shows the one that they were opened with.
+- **The deputy's answer to a wake opens a conversation** where its thread, a `c-` one, is not
+  there, and opens a closed one again (hgl-ai#5138). The bridge writes the `title`, the `issue` and
+  the `note` on that message. The title alone proves nothing, as an older bridge let a role write
+  one: the message must be the deputy's, from the bridge of its host, and `evt.bridge.note` must
+  have said that a turn of that seat took this `note.wake` of the notifier. Any other message to a
+  thread that is not there is refused. In an open thread the title is ignored.
 - `note.answer` has the thread in `about.ask`, which ends the asker's wait. `note.said` does
   not, since it answers nothing.
 - The operator's request must say `relayed`, and a face's must not. The record, the event and
@@ -511,6 +517,7 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.change.<thread>.<change>` | A change that the record dropped |
 | `doc.owner.pending.<request>` | An input that is not finished, and for a decision what its event says and the last event's place before it |
 | `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, the proposal that passed it on, and the last event's place before the message's own event. An answer to unit release has one too, though no note |
+| `doc.owner.wake.<note>` | The seat whose turn took that wake of the notifier |
 | `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; what its cards are counted by; its last state once the record has dropped it |
 | `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, the last event's place before a decision's event, and what its events said so far. That of a tapped rule stays after its end until it is known whether it needed the tap, or that got no answer |
 | `doc.owner.gone.<thread>.<proposal>` | The end that a `close` gave to an act whose proposal is gone or cannot be read, so that it is not asked for anew |

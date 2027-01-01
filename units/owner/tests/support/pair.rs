@@ -15,7 +15,7 @@ use super::{
     gate::{Gate, commit, decision, deploy, filed, land, of, queued, rolled, task},
     rules::set,
     twin::{Step, Steps, Stopped, Twin},
-    *,
+    wake, *,
 };
 
 /// What the unit acts on.
@@ -23,6 +23,8 @@ use super::{
 enum Comes {
     Question,
     SeatMessage,
+    Woken,
+    WakeMessage,
     ReleaseQuestion,
     Answer,
     Message,
@@ -171,6 +173,7 @@ impl Scene {
             Decide | Correct | Strike => {
                 gate.fleet.decides("r-2", decide(&c, "Weekly.")).await;
             }
+            WakeMessage => gate.fleet.woken(&mut gate.up, "wake-1").await,
             TapTask | Decline => drop(gate.proposes(task("p-1")).await),
             TapRule => drop(gate.proposes(set("p-1", "tasks_in_hand", json!(8))).await),
             Landed | NotLanded => {
@@ -225,6 +228,15 @@ impl Scene {
         let (by, draft) = match comes {
             Question => asks(ask()),
             SeatMessage => asks(json!({ "type": "message", "text": "One more thing." })),
+            Woken => (
+                "bridge.host-a",
+                Draft::new("evt.bridge.note", wake::taken("wake-1")),
+            ),
+            WakeMessage => {
+                let draft = Draft::new("evt.roles.question", wake::message("wake-1"));
+                let draft = draft.about(on(wake::C)).from_seat("deputy", "deputy");
+                ("bridge.host-a", draft)
+            }
             ReleaseQuestion => {
                 let path = "release/evt.release.question.v1.examples/ok/ask.json";
                 let example: Value = serde_json::from_str(&CONTRACTS[path]).unwrap();
@@ -650,6 +662,8 @@ macro_rules! once {
 once! {
     a_question_is_recorded_once: Question,
     a_seats_message_is_recorded_once: SeatMessage,
+    a_wake_is_kept_once: Woken,
+    a_wakes_message_opens_one_thread: WakeMessage,
     a_release_is_asked_once: ReleaseQuestion,
     an_answer_goes_out_once: Answer,
     a_message_goes_out_once: Message,

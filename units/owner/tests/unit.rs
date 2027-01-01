@@ -39,6 +39,8 @@ mod search;
 mod since;
 #[path = "support/twin.rs"]
 mod twin;
+#[path = "support/wake.rs"]
+mod wake;
 #[path = "support/ways.rs"]
 mod ways;
 

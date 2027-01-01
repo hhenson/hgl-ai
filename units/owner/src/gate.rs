@@ -538,7 +538,7 @@ pub(crate) async fn whole(hub: &dyn Hub, t: &mut Thread) -> Result<()> {
 // ---- What the deputy proposes ----
 
 /// Refused unless `msg` is from the bridge of the deputy's host, sent for that role.
-fn from_deputy(rules: &Value, msg: &Message) -> std::result::Result<String, Refused> {
+pub(crate) fn from_deputy(rules: &Value, msg: &Message) -> std::result::Result<String, Refused> {
     let env = &msg.env;
     let name = store::deputy_name(rules).ok_or_else(|| refuse("the rules have no deputy"))?;
     let host = rules["deputy"]["host"].as_str().unwrap_or_default();

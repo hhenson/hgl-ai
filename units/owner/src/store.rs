@@ -32,7 +32,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, to_value};
 
 use crate::{
-    event::{Ask, Body, Event, Refused, Sender, Signed, closed_note_text, fold, note_text, refuse},
+    event::{
+        Ask, Body, Event, Opens, Refused, Sender, Signed, closed_note_text, fold, note_text, refuse,
+    },
     gate,
     import::{answer_decision, mark_id},
     links::Links,
@@ -40,7 +42,7 @@ use crate::{
     model::{
         self, Answer, Change, ChangeKind, Choice, Decision, DecisionRef, Fate, Leave, Left, Limits,
         OPERATOR, OWNER, Priority, Speaker, Thread, ThreadKind, ThreadState, Via, check_id,
-        conversation_id, derived, parse_issue,
+        conversation_id, derived, issue_ref, parse_issue,
     },
     release::{Cut, RELEASE, Release, YES},
     way::close,
@@ -67,6 +69,8 @@ pub(crate) const CHANGE: &str = "doc.owner.change.";
 const PENDING: &str = "doc.owner.pending.";
 /// `<note>`: whose words a note of the unit carries ([`Carried`]).
 pub(crate) const NOTE: &str = "doc.owner.note.";
+/// `<note>`: a wake of the notifier's that a turn took ([`Woken`]).
+const WAKE: &str = "doc.owner.wake.";
 /// Room in the hub's largest message for the envelope and the body's other fields.
 pub const ENVELOPE_ROOM: usize = 4096;
 
@@ -197,6 +201,13 @@ pub(crate) fn v2s(id: &str) -> Refused {
         "{id} is v2's until v2 is retired. Once v2 is gone, {} ends it",
         close(id)
     ))
+}
+
+/// A `note.wake` whose turn has begun, as its bridge said.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Woken {
+    /// The seat whose turn it is.
+    seat: Seat,
 }
 
 pub(crate) async fn read<T: serde::de::DeserializeOwned>(
@@ -513,7 +524,7 @@ pub(crate) async fn is_v2s(hub: &dyn Hub, t: &Thread, how: Option<&Opened>) -> R
         return Ok(false);
     }
     Ok(match t.state {
-        // One that has its end in v2 came in with it, and no thread opens again.
+        // One that has its end in v2 came in with it, and no thread of v2 opens again here.
         ThreadState::Open => true,
         // Closed here, or in v2 before the opening said so.
         ThreadState::Closed => whole(hub, t.clone()).await?.is_v2s(),
@@ -1332,6 +1343,29 @@ pub async fn find_projects(hub: &dyn Hub) -> Result<()> {
 
 // ---- The agents' words ----
 
+/// What lets the message `msg` open a conversation: the title and the issue that the bridge
+/// wrote on it. `None` unless the deputy says it in a turn that a wake of the notifier's
+/// started. The bridge alone names that note, and its `evt.bridge.note` came before the turn
+/// ran ([`ended`]). A title alone proves nothing: an older bridge let the role write one.
+async fn of_wake(hub: &dyn Hub, msg: &Message) -> Result<Option<Opens>> {
+    let field = |name: &str| msg.body[name].as_str();
+    let (Some(title), Some(note)) = (field("title"), field("note")) else {
+        return Ok(None);
+    };
+    let Some(rules) = hub.doc_get(RULES).await? else {
+        return Ok(None);
+    };
+    if gate::from_deputy(&rules.value, msg).is_err() {
+        return Ok(None);
+    }
+    let woken = read::<Woken>(hub, &format!("{WAKE}{note}")).await?;
+    let own = woken.is_some_and(|woken| msg.env.from_seat() == Some(woken.seat));
+    Ok(own.then(|| Opens {
+        title: title.to_owned(),
+        issue: field("issue").and_then(issue_ref),
+    }))
+}
+
 /// Record an `evt.roles.question` or an `evt.release.question`, whose body its contract
 /// accepts.
 pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<()> {
@@ -1349,8 +1383,9 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
     };
     let mut body: Body =
         serde_json::from_value(msg.body.clone()).map_err(|e| refuse(e.to_string()))?;
-    if let Body::Message { model, .. } = &mut body {
+    if let Body::Message { model, opens, .. } = &mut body {
         model.clone_from(&env.model);
+        *opens = of_wake(hub, msg).await?;
     }
     let mut release = None;
     if let Body::Ask(ask) = &mut body
@@ -1372,6 +1407,31 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
         seq: Some(msg.place.seq),
         body,
     };
+    if let Body::Message { opens: Some(o), .. } = &ev.body
+        && thread_doc(hub, &ev.thread).await?.is_none()
+    {
+        fold(None, &ev, "")?;
+        let named = || {
+            let (repo, issue) = o.issue.as_deref().and_then(parse_issue)?;
+            Some(About {
+                repo: Some(repo),
+                issue: Some(issue),
+                ..About::default()
+            })
+        };
+        let how = Opened {
+            by: ev.id.clone(),
+            seat: seat.clone(),
+            deputy: true,
+            about: task(about).or_else(named),
+            ask: None,
+            import: None,
+            ended: false,
+            release: None,
+        };
+        // One that is there is this message's own, or of one that did not come to its record.
+        create(hub, &format!("{OPENED}{}", ev.thread), &how).await?;
+    }
     if let Body::Ask(ask) = &ev.body {
         fold(None, &ev, "")?;
         if release.is_none() {
@@ -2208,9 +2268,17 @@ pub async fn deliver(
 
 /// Record what became of a note of this unit: `msg` is an `evt.bridge.note`, whose body its
 /// contract accepts. One of another unit's note, or of a move, changes nothing: a note that
-/// is moved has its end later.
+/// is moved has its end later. But of a wake it is kept that a turn took it, for the message
+/// that the deputy then sends ([`of_wake`]).
 pub async fn ended(hub: &dyn Hub, msg: &Message) -> Result<()> {
     let b = &msg.body;
+    if b["kind"] == "note.wake" && b["sender"] == "notifier" && b["end"] == "turn" {
+        let seat = serde_json::from_value(b["seat"].clone())
+            .map_err(|e| refuse(format!("its seat cannot be read: {e}")))?;
+        let note = b["note"].as_str().unwrap_or_default();
+        create(hub, &format!("{WAKE}{note}"), &Woken { seat }).await?;
+        return Ok(());
+    }
     let fate = match b["end"].as_str() {
         Some("turn") => {
             let seat: Seat = serde_json::from_value(b["seat"].clone())
