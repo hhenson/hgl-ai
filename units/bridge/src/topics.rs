@@ -925,6 +925,7 @@ impl SeatRt {
             work::Begun::Over if !self.answered(bus, &msg).await? => Ok(Taken::Waits),
             work::Begun::Over => self.over(i).await,
             work::Begun::Started => {
+                bus.record(&self.doc).await?.before_start(bus).await?;
                 let control = self.cfg.name.clone();
                 let job = (job.id.clone(), job);
                 let mut run = work::run(bus, opts, cfg, doc.clone(), job, control, turns);
@@ -1029,6 +1030,7 @@ impl SeatRt {
                 .await?,
                 work::Begun::Started
             ) {
+                bus.record(&self.doc).await?.before_start(bus).await?;
                 let control = self.cfg.name.clone();
                 let job = (job.id.clone(), job);
                 let mut run = work::run(bus, opts, cfg, doc.clone(), job, control, turns);
@@ -1206,6 +1208,7 @@ mod tests {
                 name: DESK.into(),
                 revision: Some(revision),
                 value: own,
+                lease: None,
                 writing: None,
             }));
             let card = json!({"seat":topic(),"repo":"demo","issue":12,"asks":[],"turns":[],
