@@ -1250,7 +1250,7 @@ mod tests {
         bridge.opts.data_dir = data.path().into();
         let task = json!({"repo":input.repo,"issue":input.issue});
         let tree = seat::task_tree(&task, &bridge.opts.host).unwrap();
-        let admission = bridge.trees().await.admission(&task, &[]);
+        let admission = bridge.trees().await.admission(&seat::author(&task), &[]);
         let reservation = Arc::new(lock::alone(data.path(), &tree)?.unwrap());
         let (release, wait) = tokio::sync::oneshot::channel();
         let (first, expired) = tokio::sync::oneshot::channel();

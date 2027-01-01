@@ -518,6 +518,8 @@ pub(super) struct Admission {
     elsewhere: Vec<String>,
     host: String,
     task: Value,
+    /// The seat whose turn it is, for its own lock in the tree.
+    seat: Value,
     /// Has the lock of the tree. None where no loop serves (tests).
     data: Option<std::path::PathBuf>,
 }
@@ -526,8 +528,8 @@ pub(super) struct Admission {
 pub(super) struct Held {
     _records: Vec<Arc<Locked>>,
     /// For the turn to keep while its command runs: no bridge of this host frees a claim
-    /// there then, which takes the lock that roles needs.
-    pub tree: Option<Arc<SeatLock>>,
+    /// of its user there then, which takes the lock that roles needs.
+    pub tree: Option<Arc<TurnLock>>,
 }
 
 impl Admission {
@@ -589,8 +591,9 @@ impl Admission {
         if let Some(data) = &self.data
             && let Some(key) = seat::task_tree(&self.task, &self.host)
         {
-            match bus.bound.locks.share(data, &key) {
-                Ok(Some(lock)) => tree = Some(lock),
+            let fence = claims::fence(&key, &self.seat);
+            match bus.bound.locks.turn(data, &key, &fence) {
+                Ok(Some(lock)) => tree = Some(Arc::new(lock)),
                 Ok(None) => return None,
                 Err(error) => {
                     tracing::warn!("the lock of {key} is not taken for an admission: {error}");
@@ -692,9 +695,10 @@ impl Trees {
             .fold(Tree::Free, |a, b| if b > a { b } else { a })
     }
 
-    /// The records where a wait on the tree of `task` is written, but for
-    /// those of `mine`, whose waits its own rules hold.
-    pub fn admission(&self, task: &Value, mine: &[&str]) -> Admission {
+    /// For a turn of `seat`: the records where a wait on the tree of its task is written,
+    /// but for those of `mine`, whose waits its own rules hold.
+    pub fn admission(&self, seat: &Seat, mine: &[&str]) -> Admission {
+        let task = &seat::task(seat);
         let other = |name: &String| !mine.contains(&name.as_str());
         let seats = self.seats.iter().filter(|(name, _)| other(name));
         let topics = self
@@ -708,6 +712,7 @@ impl Trees {
             elsewhere: self.elsewhere.clone(),
             host: self.host.clone(),
             task: task.clone(),
+            seat: json!(seat),
             data: self.data.clone(),
         }
     }
@@ -3079,7 +3084,7 @@ impl Bridge {
             let bound = self.bound.get_mut(&name).unwrap();
             let tree = seat::tree(&bound.seat, &host);
             let admission = match &tree {
-                Some(_) => trees.admission(&seat::task(&bound.seat), &[&name]),
+                Some(_) => trees.admission(&bound.seat, &[&name]),
                 None => Admission::default(),
             };
             let others = tree
@@ -4173,8 +4178,20 @@ mod tests {
             .await
             .unwrap();
         assert!(trees.others(&tree, &[]) == Tree::Free);
-        assert!(trees.admission(&task, &[]).hold(&bus).await.is_none());
-        assert!(trees.admission(&task, &[name]).hold(&bus).await.is_some());
+        assert!(
+            trees
+                .admission(&seat::author(&task), &[])
+                .hold(&bus)
+                .await
+                .is_none()
+        );
+        assert!(
+            trees
+                .admission(&seat::author(&task), &[name])
+                .hold(&bus)
+                .await
+                .is_some()
+        );
         // Seen by the look, a use of the tree or of every tree.
         for used in [tree.clone(), format!("one={ANY_TREE}=0")] {
             let mut trees = Trees {
@@ -4233,9 +4250,21 @@ mod tests {
             } else {
                 trees.elsewhere.push(name.into());
             }
-            assert!(trees.admission(&task, &[]).hold(&bus).await.is_none());
+            assert!(
+                trees
+                    .admission(&seat::author(&task), &[])
+                    .hold(&bus)
+                    .await
+                    .is_none()
+            );
             let other = json!({"repo":task["repo"],"issue":13});
-            assert!(trees.admission(&other, &[]).hold(&bus).await.is_some());
+            assert!(
+                trees
+                    .admission(&seat::author(&other), &[])
+                    .hold(&bus)
+                    .await
+                    .is_some()
+            );
             assert_eq!(doc.lock().await.value, value);
         }
     }
@@ -4278,8 +4307,39 @@ mod tests {
                 elsewhere: vec!["desk".into()],
                 ..Default::default()
             };
-            let held = trees.admission(&task, &[]).hold(&bus).await;
+            let held = trees.admission(&seat::author(&task), &[]).hold(&bus).await;
             assert_eq!(held.is_some(), free);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_admission_holds_the_lock_of_its_own_user_in_the_tree() {
+        let contracts = std::path::PathBuf::from("../../contracts");
+        let bus = bus_of(kit::testing::player::Player::new(&[contracts]).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let trees = Trees {
+            host: "one".into(),
+            data: Some(dir.path().into()),
+            ..Default::default()
+        };
+        let tree = "one=demo=12";
+        let worker = |role: &str| json!({"kind":"worker","role":role,"repo":"demo","issue":12});
+        let topic = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
+        let seats = [
+            worker("impl"),
+            worker("review"),
+            worker("review-final"),
+            topic,
+        ];
+        for seat in &seats {
+            let of: Seat = serde_json::from_value(seat.clone()).unwrap();
+            let held = trees.admission(&of, &[]).hold(&bus).await.unwrap();
+            for other in &seats {
+                let free = lock::ended(dir.path(), tree, &claims::fence(tree, other));
+                assert_eq!(free.unwrap().is_some(), other != seat, "{seat} {other}");
+            }
+            drop(held);
+            assert!(lock::alone(dir.path(), tree).unwrap().is_some());
         }
     }
 

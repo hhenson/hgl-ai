@@ -9,8 +9,8 @@
 //!
 //! A run can outlive its role, and goes on writing. A claim is freed only once the locks
 //! of roles show that nothing of the turn is left ([`ended`]). That takes the lock that a
-//! role needs, so it is done only while no bridge of this host has a turn in the tree, nor
-//! admits one ([`lock::alone`]).
+//! role needs, so it is done only while no bridge of this host has a turn of that user in the
+//! tree, nor admits one ([`lock::ended`]).
 //!
 //! A reader can have a tree of its own under the task's key (hgl-ai#8146). Each claim is
 //! settled by itself, by the locks that its user has ([`ended`], [`reader`]).
@@ -128,12 +128,23 @@ impl Claims {
         self.held.iter().map(|claim| &claim.key)
     }
 
+    /// Each turn of a reader is a claim of its own: its lock names one turn, and two turns
+    /// can have two trees, the task's and the reader's.
     fn end(&mut self, bus: &Bus, claim: Claim) {
-        if self.tree.is_none() || claim.users.is_empty() || self.held.contains(&claim) {
-            return;
+        let Claim { key, users } = claim;
+        let (readers, others) = users
+            .into_iter()
+            .partition::<Vec<_>, _>(|user| reader(&task(&key), &user["seat"]).is_some());
+        let each = readers.into_iter().map(|user| vec![user]);
+        for users in each.chain([others]) {
+            let key = key.clone();
+            let claim = Claim { key, users };
+            if self.tree.is_none() || claim.users.is_empty() || self.held.contains(&claim) {
+                continue;
+            }
+            self.held.push(claim.clone());
+            self.free(bus, claim);
         }
-        self.held.push(claim.clone());
-        self.free(bus, claim);
     }
 
     fn listed(&mut self, bus: &Bus, mut claims: Vec<Claim>) {
@@ -255,8 +266,7 @@ fn task(key: &str) -> String {
 /// The name of the locks that a turn of this reader has in place of the task's: the task's
 /// with the end that tree gives the reader's own tree (units/tree, `reads_in`). None: the
 /// turn is no reader's, and has the task's locks.
-fn reader(task: &str, user: &Value) -> Option<String> {
-    let seat = &user["seat"];
+fn reader(task: &str, seat: &Value) -> Option<String> {
     let end = match seat["kind"].as_str()? {
         "worker" => {
             let role = seat["role"].as_str()?;
@@ -268,6 +278,12 @@ fn reader(task: &str, user: &Value) -> Option<String> {
     end.map(|end| format!("{task}=read-{end}"))
 }
 
+/// The bridge's own lock for the turns of `seat` in the tree `task` ([`lock::ended`]): one
+/// for each reader, and one for all who write.
+pub(super) fn fence(task: &str, seat: &Value) -> String {
+    reader(task, seat).unwrap_or_else(|| format!("{task}=write"))
+}
+
 /// Whether nothing of the turns of `claim` is left, by the locks in `dir`. Their claim locks
 /// come back held ([`unlocked`]).
 ///
@@ -276,9 +292,12 @@ fn reader(task: &str, user: &Value) -> Option<String> {
 /// before it asks for the tree. Then a writer that goes on keeps no reader's claim.
 fn ended(dir: &Path, claim: &Claim) -> Result<std::result::Result<Vec<File>, &'static str>> {
     let task = task(&claim.key);
-    let (mut held, mut named) = (Vec::new(), Vec::new());
-    let readers = claim.users.iter().filter_map(|user| reader(&task, user));
-    for name in readers.collect::<std::collections::BTreeSet<_>>() {
+    let mut held = Vec::new();
+    // A reader's claim has one user ([`Claims::end`]).
+    for user in &claim.users {
+        let Some(name) = reader(&task, &user["seat"]) else {
+            break;
+        };
         match unlocked(dir, &name)? {
             Err(left) => return Ok(Err(left)),
             Ok(None) => {}
@@ -286,17 +305,16 @@ fn ended(dir: &Path, claim: &Claim) -> Result<std::result::Result<Vec<File>, &'s
                 let mut turn = Vec::new();
                 // What is longer than any ID names no turn.
                 (&lock).take(256).read_to_end(&mut turn)?;
-                named.push(String::from_utf8_lossy(&turn).trim_end().to_owned());
                 held.push(lock);
+                if user["turn"] == String::from_utf8_lossy(&turn).trim_end() {
+                    return Ok(Ok(held));
+                }
             }
         }
     }
-    let own = |user: &Value| named.iter().any(|turn| user["turn"] == turn.as_str());
-    if !claim.users.iter().all(own) {
-        match unlocked(dir, &task)? {
-            Err(left) => return Ok(Err(left)),
-            Ok(lock) => held.extend(lock),
-        }
+    match unlocked(dir, &task)? {
+        Err(left) => return Ok(Err(left)),
+        Ok(lock) => held.extend(lock),
     }
     Ok(Ok(held))
 }
@@ -399,10 +417,15 @@ async fn free(
     let locks = locks.context("no state directory of roles")?;
     let turns = claim.clone();
     let look = move || -> Result<_> {
-        let Some(tree) = lock::alone(&data, &task(&turns.key)).context("the lock of the tree")?
-        else {
+        let tree = task(&turns.key);
+        let seat = turns
+            .users
+            .first()
+            .map_or(&Value::Null, |user| &user["seat"]);
+        let lock = lock::ended(&data, &tree, &fence(&tree, seat));
+        let Some(tree) = lock.context("the lock of the tree")? else {
             return Ok(Err(
-                "a turn of the task runs, or another claim is being freed",
+                "a turn that can have the tree runs, or another claim is being freed",
             ));
         };
         // The lock of roles goes first, before a turn can be admitted.
@@ -446,11 +469,7 @@ async fn free(
             "tree free answered for another tree"
         );
         // Freed now, or nobody has it.
-        if reader(&task(key), user).is_none() {
-            return Ok(Freed::Yes);
-        }
-        // One turn of a reader can have the task's tree, and another the reader's own.
-        owner = None;
+        return Ok(Freed::Yes);
     }
     // One of these turns, asked before it was named.
     ensure!(
@@ -1056,7 +1075,7 @@ mod tests {
     /// The names are the contract with roles (README, `claims.rs`).
     #[test]
     fn a_reader_has_locks_of_its_own_and_no_other_user_has() {
-        let name = |user: &Value| reader(KEY, user);
+        let name = |user: &Value| reader(KEY, &user["seat"]);
         let of = |end: &str| Some(format!("{KEY}=read-{end}"));
         assert_eq!(name(&reads("review", REVIEW)), of("review"));
         assert_eq!(name(&reads("review-final", FINAL)), of("review-final"));
@@ -1155,11 +1174,11 @@ mod tests {
             let users = &all[usize::from(idle)..];
             let here = place(&mut t, users);
             for user in &all[1..] {
-                let lock = format!("{}.lock", reader(KEY, user).unwrap());
+                let lock = format!("{}.lock", reader(KEY, &user["seat"]).unwrap());
                 std::fs::write(t.dir.path().join(lock), user["turn"].as_str().unwrap()).unwrap();
             }
             let run = live.map(|at: usize| {
-                let name = reader(KEY, &all[at]).unwrap_or_else(|| KEY.into());
+                let name = reader(KEY, &all[at]["seat"]).unwrap_or_else(|| KEY.into());
                 let run = File::create(t.dir.path().join(format!("{name}.run.lock"))).unwrap();
                 run.lock().unwrap();
                 run
@@ -1186,17 +1205,113 @@ mod tests {
         }
     }
 
-    /// The first had the task's tree, and the second then got the reader's own.
+    /// The document names the current turn and one that an earlier restart cut. The lock has
+    /// the current one's ID alone.
     #[tokio::test]
-    async fn each_turn_of_a_readers_document_is_freed() {
-        let users = [reads("review", FINAL), reads("review", REVIEW)];
+    async fn each_turn_of_a_readers_document_is_settled_by_itself() {
+        let users = [reads("review", REVIEW), reads("review", CUT)];
         let mut t = T::new(vec![]);
         let here = place(&mut t, &users);
-        let mut both = one(users[0].clone());
-        both.users.push(users[1].clone());
+        let lock = format!("{}.lock", reader(KEY, &users[0]["seat"]).unwrap());
+        std::fs::write(t.dir.path().join(lock), REVIEW).unwrap();
+        let run = File::create(t.dir.path().join(format!("{KEY}.run.lock"))).unwrap();
+        run.lock().unwrap();
+        let both = Claim {
+            key: KEY.into(),
+            users: users.to_vec(),
+        };
         t.claims.end(&t.bus, both);
+        for _ in &users {
+            t.step().await;
+        }
+        // A writer goes on, and nothing says that the earlier turn was not in its place.
+        assert_eq!(*here.lock().unwrap(), users[1..]);
+        assert_eq!(t.claims.held, [one(users[1].clone())]);
+        // The writer has ended.
+        drop(run);
+        t.claims.again(&t.bus);
         t.step().await;
         assert!(here.lock().unwrap().is_empty());
         assert_eq!(t.claims.held().count(), 0);
+    }
+
+    /// The turn of a bridge beside this one keeps its own claim alone, and its user out of
+    /// what is freed.
+    #[tokio::test]
+    async fn a_live_turn_keeps_no_claim_of_another_user() {
+        let (writer, review) = (user(CUT), reads("review", REVIEW));
+        for (live, ended) in [(&writer, &review), (&review, &writer)] {
+            let mut t = T::new(vec![]);
+            let here = place(&mut t, &[live.clone(), ended.clone()]);
+            let data = t.dir.path().to_owned();
+            let lock = format!("{}.lock", reader(KEY, &review["seat"]).unwrap());
+            std::fs::write(data.join(lock), REVIEW).unwrap();
+            let theirs = Arc::new(lock::SeatLocks::default());
+            let admit = {
+                let (theirs, data) = (theirs.clone(), data.clone());
+                move |user: &Value| {
+                    let fence = fence(KEY, &user["seat"]);
+                    theirs.turn(&data, KEY, &fence).unwrap()
+                }
+            };
+            let running = admit(live).expect("free");
+            let free = t.claims.tree.take().unwrap();
+            let (admits, other, same) = (admit.clone(), live.clone(), ended.clone());
+            t.claims.tree = Some(ways::played(Arc::new(move |args| {
+                assert!(admits(&same).is_none(), "its user is admitted meanwhile");
+                assert!(admits(&other).is_some(), "the live one's is kept out");
+                let request = std::fs::read(args[2]).unwrap();
+                let request: Value = serde_json::from_slice(&request).unwrap();
+                assert_eq!(request["user"], same);
+                freed(true)
+            })));
+            t.claims
+                .listed(&t.bus, vec![one(live.clone()), one(ended.clone())]);
+            t.step().await;
+            t.step().await;
+            assert_eq!(t.claims.held, [one(live.clone())]);
+            // Its turn is over.
+            drop(running);
+            t.claims.tree = Some(free);
+            t.claims.again(&t.bus);
+            t.step().await;
+            assert_eq!(t.claims.held().count(), 0);
+            assert_eq!(
+                *here.lock().unwrap(),
+                std::slice::from_ref(ended),
+                "the live one's is freed"
+            );
+            assert!(admit(ended).is_some());
+        }
+    }
+
+    /// A bridge from before the users' locks, a follow command and a cleanup.
+    #[tokio::test]
+    async fn who_has_the_trees_lock_alone_keeps_every_claim() {
+        let users = [user(CUT), reads("review", REVIEW)];
+        let mut t = T::new(vec![]);
+        let here = place(&mut t, &users);
+        let data = t.dir.path().to_owned();
+        let lock = format!("{}.lock", reader(KEY, &users[1]["seat"]).unwrap());
+        std::fs::write(data.join(lock), REVIEW).unwrap();
+        // The fenced turns that were there before say nothing of it.
+        let theirs = lock::SeatLocks::default();
+        drop(
+            theirs
+                .turn(&data, KEY, &fence(KEY, &users[0]["seat"]))
+                .unwrap(),
+        );
+        let old = theirs.share(&data, KEY).unwrap().expect("free");
+        t.claims
+            .listed(&t.bus, users.iter().cloned().map(one).collect());
+        t.step().await;
+        t.step().await;
+        assert_eq!(*here.lock().unwrap(), users);
+        assert_eq!(t.claims.held().count(), 2);
+        drop(old);
+        t.claims.again(&t.bus);
+        t.step().await;
+        t.step().await;
+        assert!(here.lock().unwrap().is_empty());
     }
 }

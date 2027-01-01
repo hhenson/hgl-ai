@@ -115,7 +115,12 @@ seat's.
   takes the lock that a role needs, so the tree of a task has a lock between the bridges,
   `DATA/seats/HOST=REPO=ISSUE.lock`. A turn has it from its admission until
   its command has ended and its result is handled, and a claim is freed only under it
-  (`claims.rs`). A turn that finds it taken is not begun, and its note waits. A topic's close does not take it: one that ends busy runs
+  (`claims.rs`), or under the next one.
+  A turn also has the lock of its user there: `HOST=REPO=ISSUE=read-ROLE.lock` or `HOST=REPO=ISSUE=read-topic-NAME.lock` for a reader, and `HOST=REPO=ISSUE=write.lock` for who writes.
+  With it goes `HOST=REPO=ISSUE=fenced.lock`, which says that each turn there has its user's lock.
+  While that is held, the ended claim of another user is freed under that user's lock alone, which keeps only this user's turns out.
+  A bridge from before these locks, a follow command and a cleanup have the tree's lock without them, and every claim waits.
+  A turn that finds it taken is not begun, and its note waits. A topic's close does not take it: one that ends busy runs
   again.
 - A request about a turn or a wait of such a seat goes to the host's own mailbox,
   `doc.bridge.run.HOST`. Both read it, and the one that has the lock answers.
@@ -137,7 +142,7 @@ seat's.
   document at any moment. Without it a bridge that ends its last turns beside this one could
   take the seat for a `ready` or a `seat renew`, and both would act for it. So a wait does
   not close it.
-- A turn admitted for a task's tree adds the lock of that tree, from its admission until its
+- A turn admitted for a task's tree adds the lock of that tree, `fenced` and its user's, from its admission until its
   result is handled and the result's messages are sent, also between the tries of a start. The
   other turns there share it. A turn with no such tree has none.
 - A turn whose command has started adds the socket of its endpoint and its request file, both
@@ -842,6 +847,7 @@ reports a send failure after eight unsuccessful attempts.
   It names a reader with a tree of its own too, under the task's key (#8167).
   `evt.bridge.host` has neither these readers nor their paths.
   Each claim is freed by itself: one that is kept holds back no other of the task.
+  Each turn of a reader that a document names is such a claim.
   A run can outlive its role, so a claim is freed only once nobody holds the locks that
   roles keeps for the task, no process group that roles recorded of a run is there (macOS),
   and on Linux the run’s slice is empty or its launch never started a command. For runs

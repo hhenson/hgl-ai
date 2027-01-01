@@ -63,7 +63,7 @@ use hgl_ai_kit::{
 };
 pub use kit::tuning::Tuning;
 use leaving::{Leaving, Stop};
-use lock::{FileLock, Locks, SeatLock, Serving};
+use lock::{FileLock, Locks, SeatLock, Serving, TurnLock};
 pub use program::Program;
 use replies::Senders;
 use role_service::{Job, TurnOut};
