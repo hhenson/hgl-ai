@@ -768,7 +768,11 @@ impl Local {
 
     /// The lane's own clones and worktrees are written, and so is a bare repository that
     /// a caller prepares. Tree's checkouts are only read, with the clone they share.
-    fn capture_git(&self, cmd: &Command) -> std::io::Result<std::process::Output> {
+    fn capture_git(
+        &self,
+        cmd: &Command,
+        lines: Option<super::Lines<'_>>,
+    ) -> std::io::Result<std::process::Output> {
         let cwd = cmd.get_current_dir().unwrap_or(Path::new("."));
         let mut writable = self.git_roots().to_vec();
         let mut readable = Vec::new();
@@ -780,9 +784,13 @@ impl Local {
         } else {
             writable = vec![cwd.to_owned()];
         }
-        self.launcher
-            .start("git", &paths(&writable), &paths(&readable))?
-            .capture(cmd)
+        let mut launch = self
+            .launcher
+            .start("git", &paths(&writable), &paths(&readable))?;
+        if let Some(lines) = lines {
+            launch = launch.with_input(lines);
+        }
+        launch.capture(cmd)
     }
 
     /// What a step may write and what else it may read. It reads its source and the
@@ -2110,7 +2118,18 @@ impl Executor for Local {
         let cmd = self.git_command(Path::new(cwd), args);
         let fail =
             |e: std::io::Error| HostError::Failed(format!("{}: {e}", self.git.program.display()));
-        self.capture_git(&cmd).map(Out::from).map_err(fail)
+        self.capture_git(&cmd, None).map(Out::from).map_err(fail)
+    }
+
+    fn git_input(
+        &self,
+        cwd: &str,
+        args: &[&str],
+        lines: super::Lines<'_>,
+    ) -> Result<Out, HostError> {
+        self.capture_git(&self.git_command(Path::new(cwd), args), Some(lines))
+            .map(Out::from)
+            .map_err(|e| HostError::Failed(e.to_string()))
     }
 
     fn git_until(&self, cwd: &str, args: &[&str], cancel: &Cancel) -> Result<Out, HostError> {
@@ -2124,24 +2143,29 @@ impl Executor for Local {
     }
 
     fn index_tree(&self, src: &str, repo: &str) -> Result<Out, HostError> {
-        self.proof_tree(Path::new(src), repo, super::INDEX_TREE)
+        self.proof_tree(Path::new(src), repo, super::INDEX_TREE, None)
             .map(Out::from)
             .map_err(|e| HostError::Failed(e.to_string()))
     }
 
-    fn merge_tree(
+    fn merge_tree(&self, src: &str, repo: &str, start: &str, head: &str) -> Result<Out, HostError> {
+        let args = super::merge_args(start, head);
+        self.proof_tree(Path::new(src), repo, &args, None)
+            .map(Out::from)
+            .map_err(|e| HostError::Failed(e.to_string()))
+    }
+
+    fn merge_trees(
         &self,
         src: &str,
         repo: &str,
-        start: &str,
-        head: &str,
-        attributes: Option<&str>,
+        merges: &[(&str, &str)],
     ) -> Result<Out, HostError> {
-        super::with_merge_tree_args(start, head, attributes, |args| {
-            self.proof_tree(Path::new(src), repo, args)
-        })
-        .map(Out::from)
-        .map_err(|e| HostError::Failed(e.to_string()))
+        let lines = super::merge_lines(merges);
+        let lines = Some(super::Lines::Each(&lines));
+        self.proof_tree(Path::new(src), repo, super::MERGES, lines)
+            .map(Out::from)
+            .map_err(|e| HostError::Failed(e.to_string()))
     }
 
     fn conflict_paths(
@@ -2151,9 +2175,14 @@ impl Executor for Local {
         base: &str,
         head: &str,
     ) -> Result<Out, HostError> {
-        self.proof_tree(Path::new(src), repo, &super::conflict_args(base, head))
-            .map(Out::from)
-            .map_err(|e| HostError::Failed(e.to_string()))
+        self.proof_tree(
+            Path::new(src),
+            repo,
+            &super::conflict_args(base, head),
+            None,
+        )
+        .map(Out::from)
+        .map_err(|e| HostError::Failed(e.to_string()))
     }
 
     fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<(), HostError> {

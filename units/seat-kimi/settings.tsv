@@ -1,0 +1,19 @@
+# unit	name	default	source	live	reason	reader
+seat-kimi	account	none	service	file	rights: local account or filesystem access	seat-kimi/kimi/mod:Settings
+seat-kimi	cleanup_timeout	5s	service	file	move: service policy #7611	seat-kimi/kimi/mod:Settings
+seat-kimi	drain_timeout	2s	service	file	move: service policy #7611	seat-kimi/kimi/mod:Settings
+seat-kimi	home	account home	service	file	rights: local account or filesystem access	seat-kimi/kimi/mod:Settings
+seat-kimi	host	system hostname	service	file	rights: local account or filesystem access	seat-kimi/kimi/mod:Settings
+seat-kimi	keep_transcripts	14d	service	file	move: service policy #7611	seat-kimi/kimi/mod:Settings
+seat-kimi	login_timeout	900s	service	file	move: service policy #7611	seat-kimi/kimi/mod:Settings
+seat-kimi	logins	account configuration directory	service	file	keys: login or signing material	seat-kimi/kimi/mod:Settings
+seat-kimi	max_line	16777216	service	file	move: service policy #7611	seat-kimi/kimi/mod:Settings
+seat-kimi	program	kimi of the login, else on PATH	service	file	rights: trusted code or destination	seat-kimi/kimi/mod:Settings
+seat-kimi	usage	none	service	file	rights: trusted code or destination	seat-kimi/kimi/mod:Settings
+seat-kimi	usage.default_region	required	service	file	rights: trusted code or destination	seat-kimi/kimi/usage:KimiUsage
+seat-kimi	usage.managed	required	service	file	rights: trusted code or destination	seat-kimi/kimi/usage:KimiUsage
+seat-kimi	usage.regions	required	service	file	rights: trusted code or destination	seat-kimi/kimi/usage:KimiUsage
+seat-kimi	usage.regions.*.base	required	service	file	rights: trusted code or destination	seat-kimi/kimi/usage:KimiRegion
+seat-kimi	usage.regions.*.name	required	service	file	rights: trusted code or destination	seat-kimi/kimi/usage:KimiRegion
+seat-kimi	usage.regions.*.oauth_host	none	service	file	rights: trusted code or destination	seat-kimi/kimi/usage:KimiRegion
+seat-kimi	usage_timeout	120s	service	file	move: service policy #7611	seat-kimi/kimi/mod:Settings

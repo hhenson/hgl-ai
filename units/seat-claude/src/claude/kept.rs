@@ -110,14 +110,15 @@ impl Kept {
     pub fn keep(&self, dir: &Path, _lock: &Lock) {
         let kept = serde_json::to_vec(&self.good)
             .map_err(io::Error::from)
-            .and_then(|bytes| write_atomic(dir, &bytes));
+            .and_then(|bytes| write_atomic(dir, FILE, &bytes));
         if let Err(e) = kept {
             tracing::warn!("keeping the settings in {}: {e}", dir.display());
         }
     }
 }
 
-fn write_atomic(dir: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Replace `dir`'s file `name` in one step.
+pub(super) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let tmp = dir.join(format!(".hgl-settings.tmp-{}", uuid::Uuid::new_v4()));
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -131,7 +132,7 @@ fn write_atomic(dir: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&tmp, dir.join(FILE)) {
+    if let Err(e) = fs::rename(&tmp, dir.join(name)) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -229,7 +230,9 @@ pub fn read(file: &Path) -> io::Result<Good> {
     Ok(serde_json::from_slice(&read_checked(file)?)?)
 }
 
-fn read_checked(path: &Path) -> io::Result<Vec<u8>> {
+/// Read a file of the kept settings: a regular one of this user, with no group or other
+/// write bits. It follows no link and waits for no FIFO.
+pub(super) fn read_checked(path: &Path) -> io::Result<Vec<u8>> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)

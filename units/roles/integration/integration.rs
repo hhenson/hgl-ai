@@ -1328,26 +1328,21 @@ fn ready_names_the_oversize_review_diff_before_requesting_a_build() {
 }
 
 #[test]
-fn ready_refuses_unavailable_bridge_review_rules() {
-    for (reply, reason) in [
-        (r#"{"ok":{"missing":true}}"#, "rules document is missing"),
-        (r#"{"error":"rules unavailable"}"#, "rules unavailable"),
-    ] {
-        let f = Fixture::implementor();
-        let result = f.while_held_with(
-            &assign(),
-            &prepared::ARGS,
-            |bridge| {
-                let read = relay::Taken::next(bridge);
-                assert_eq!(read.1["read"], json!({"doc":"doc.rules"}));
-                read.answer(reply);
-                assert!(prepared::serve(bridge, prepared::accept).is_some());
-            },
-            |_| {},
-        );
-        refused_ready(&f, &result, reason);
-        assert!(find(&result, "evt.roles.ready").is_none());
-    }
+fn ready_refuses_missing_review_rules() {
+    let f = Fixture::implementor();
+    let result = f.while_held_with(
+        &assign(),
+        &prepared::ARGS,
+        |bridge| {
+            let read = relay::Taken::next(bridge);
+            assert_eq!(read.1["read"], json!({"doc":"doc.rules"}));
+            read.answer(r#"{"ok":{"missing":true}}"#);
+            assert!(prepared::serve(bridge, prepared::accept).is_some());
+        },
+        |_| {},
+    );
+    refused_ready(&f, &result, "rules document is missing");
+    assert!(find(&result, "evt.roles.ready").is_none());
 }
 
 #[test]

@@ -1,16 +1,44 @@
+/// A packed command that leaves the file `ran`, and its launcher.
+#[cfg(feature = "integration")]
+struct Probe {
+    dir: tempfile::TempDir,
+    cmd: Command,
+    launcher: Launcher,
+}
+
+#[cfg(feature = "integration")]
+impl Probe {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("probe");
+        std::fs::write(&program, b"#!/bin/sh\ntouch ran\n").unwrap();
+        let all = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&program, all).unwrap();
+        let cmd = packed::command(dir.path(), "./probe", &Default::default()).unwrap();
+        let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
+        Self { dir, cmd, launcher }
+    }
+    fn launch(&self) -> Launch {
+        let mut launch = self.launcher.start("step", &[self.dir.path()]).unwrap();
+        launch.packed = true;
+        launch
+    }
+    fn run(&self, launch: Launch, cancel: &Cancel) -> StepRun {
+        launch.run_piped(&self.cmd, CapSpec::new(1 << 30), &self.log(), cancel)
+    }
+    fn log(&self) -> std::path::PathBuf {
+        self.dir.path().join("log")
+    }
+    fn ran(&self) -> bool {
+        self.dir.path().join("ran").exists()
+    }
+}
+
 #[cfg(feature = "integration")]
 #[test]
 fn cancellation_after_gate_permit_waits_for_cap_before_releasing_the_lane() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let program = root.join("probe");
-    std::fs::write(&program, b"#!/bin/sh\ntouch ran\n").unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let cmd = packed::command(root, "./probe", &Default::default()).unwrap();
-    let launcher = Launcher::recorded(root.join("records"), Method::Rlimit);
-    let mut launch = launcher.start("step", &[root]).unwrap();
-    launch.packed = true;
+    let probe = Probe::new();
+    let mut launch = probe.launch();
     let cancel = Cancel::default();
     let stop = cancel.clone();
     launch.before_permit = Some(Box::new(|child| {
@@ -28,18 +56,36 @@ fn cancellation_after_gate_permit_waits_for_cap_before_releasing_the_lane() {
         // SAFETY: the same stopped gate is still our child.
         assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGCONT) }, 0);
     }));
-    let log = root.join("log");
-    let result = launch.run_piped(&cmd, CapSpec::new(1 << 30), &log, &cancel);
+    let result = probe.run(launch, &cancel);
     assert!(result.stopped && result.launched.is_none(), "{result:?}");
-    assert!(!root.join("ran").exists());
-    assert!(!launcher.fenced());
-    assert_eq!(launcher.take_over().unwrap(), Survey::default());
-    let mut next = launcher.start("step", &[root]).unwrap();
-    next.packed = true;
-    let result = next.run_piped(&cmd, CapSpec::new(1 << 30), &log, &Cancel::default());
+    assert!(!probe.ran());
+    assert!(!probe.launcher.fenced());
+    assert_eq!(probe.launcher.take_over().unwrap(), Survey::default());
+    let result = probe.run(probe.launch(), &Cancel::default());
     assert_eq!(result.exit, Some(0), "{result:?}");
-    assert!(root.join("ran").exists());
-    assert!(std::fs::read(log).unwrap().is_empty());
+    assert!(probe.ran());
+    assert!(std::fs::read(probe.log()).unwrap().is_empty());
+}
+
+/// The look at what another tester left can fail after this launch was made.
+#[cfg(feature = "integration")]
+#[test]
+fn a_fence_that_comes_after_the_launch_was_made_stops_its_command() {
+    let probe = Probe::new();
+    for seen in [None, Some(false)] {
+        let mut launch = probe.launch();
+        let fence = probe.launcher.fenced.clone();
+        launch.before_permit = Some(Box::new(move |_| fence.look(seen)));
+        let result = probe.run(launch, &Cancel::default());
+        assert_eq!(probe.ran(), seen.is_some(), "{result:?}");
+        assert_eq!(result.launched.is_some(), seen.is_some());
+        // Its cap ended in order, so only the failed look is in the way.
+        let why = seen.is_none().then_some(super::super::Why::Unseen);
+        assert_eq!(result.error.as_deref(), why.map(|why| why.text()));
+        assert_eq!(probe.launcher.why(), why);
+        probe.launcher.fenced.look(Some(false));
+        assert!(probe.launcher.check().is_ok());
+    }
 }
 
 #[cfg(feature = "integration")]
