@@ -1,5 +1,6 @@
 //! hgl-ai#5108: every session that runs a model starts with the context layers, and one that
 //! goes on is told what changed. The bridge is played, and the forge is a directory.
+use super::busy::again;
 use super::lines::rules;
 use super::prepared::{ARGS, accept, serve};
 use super::relay::Taken;
@@ -495,6 +496,27 @@ fn a_resumed_session_without_versions_gets_skills_but_no_layers() {
     assert!(r.get("layers").is_none(), "{r}");
 }
 
+fn denied(bridge: &TcpListener) {
+    let read = Taken::next(bridge);
+    assert_eq!(read.1["read"], json!({"doc":"doc.rules"}));
+    read.answer(&json!({"error":"denied"}).to_string());
+}
+
+/// hgl-ai#7933: the turn is clean, its work is pushed, and the journal keeps its Ready.
+fn unsent(f: &Fixture, r: &Value) {
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert!(r.get("failure").is_none(), "{r}");
+    let why = "Cannot check review size for Ready: the rules were not read: denied";
+    assert_eq!(r["why"], why, "{r}");
+    assert_eq!(r["record"]["error"], why, "{r}");
+    assert_eq!(r["record"]["phase"], "ended", "{r}");
+    assert_eq!(r["round_end"]["pushed"], true, "{r}");
+    assert_eq!(r["round_end"]["head"], f.head(), "{r}");
+    assert!(find(r, "req.builder.run").is_none(), "{r}");
+    assert!(f.journal_has("unsent"));
+    assert_eq!(f.run.runs().len(), 1);
+}
+
 #[test]
 fn a_worker_whose_rules_cannot_be_read_still_runs() {
     let f = Fixture::implementor();
@@ -502,7 +524,7 @@ fn a_worker_whose_rules_cannot_be_read_still_runs() {
     let mut req = assign();
     req.as_object_mut().unwrap().remove("layers");
     let (r, prompt) = f.run_told(&req, &ARGS, |bridge| {
-        Taken::next(bridge).answer(&json!({"error":"denied"}).to_string());
+        denied(bridge);
         assert!(serve(bridge, accept).is_some());
     });
     ordered(
@@ -515,4 +537,20 @@ fn a_worker_whose_rules_cannot_be_read_still_runs() {
         ],
     );
     assert_eq!(r["layers"], json!({ "project": project }));
+    unsent(&f, &r);
+
+    // The same order again, still without the rules: no model runs, and the Ready stays.
+    let r = f.while_held_with(
+        &again(&req, 2),
+        &ARGS,
+        |bridge| {
+            assert!(serve(bridge, accept).is_some());
+            denied(bridge);
+        },
+        |_| panic!("a model ran"),
+    );
+    unsent(&f, &r);
+
+    // Once the rules can be read, the same Ready goes out.
+    f.sends_kept(3);
 }

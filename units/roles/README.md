@@ -494,12 +494,20 @@ match, or a Git comparison exceeds 8 MiB of output. A skipped comparison
 leaves independent files and merges eligible for checking. A pin turn that finds definite excess loss reports the pushed head to
 the controller so an implementor can inspect it and submit Ready.
 
+Where the rules cannot be read, the limits of a review are not known and no Ready goes
+out. That is no failure (#7933): the work is pushed, the journal keeps the Ready, and the
+turn ends `clean` with the reason in `why`. The same order again sends it with no run of
+the model, or keeps it once more if the rules still cannot be read. A clean turn's order
+does not come again by itself: the controller sends it with `hgl-ai coordinator again`. A
+Ready that cannot be kept is refused, and so is that of a release pass, which the journal
+does not keep.
+
 Where the work is pushed and the round end then refuses the Ready, or cannot ask
 for its build, the turn is `failed` with the ending `crashed`, and
 `failure.ready_refused` has the pushed `head` and the `reason` (#6699). The same
 holds for a turn that brings an order again and cannot ask for the kept Ready's
-build. The journal keeps that Ready until the bridge has accepted the turn, also
-where the role is killed, and drops it before the build is asked for. So no later
+build. The journal keeps that Ready until the bridge has accepted the turn and given
+the rules, also where the role is killed, and drops it before the build is asked for. So no later
 turn sends a Ready that was stated as refused. If it cannot be dropped, nothing
 is asked for: the turn ends `prep-failed` and the Ready stays kept. A run that
 failed itself, a round end that is owed or refused, a pin updater's turn and one
