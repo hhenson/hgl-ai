@@ -514,7 +514,14 @@ fn store_files_cannot_replace_jetstream_directories() -> Result<()> {
         let error = Plan::build(&p, &paths, &server, &layout)
             .err()
             .context("accepted file collision")?;
-        assert_eq!(error.to_string(), "file in place of JetStream directory");
+        let at = path.canonicalize()?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "unsafe store entry {}: it is a file in place of a JetStream directory",
+                at.display()
+            )
+        );
         assert_eq!(fs::read_to_string(&path)?, "preserve");
         fs::remove_file(&path)?;
         DirBuilder::new().mode(0o700).create(&path)?;
@@ -1581,13 +1588,15 @@ async fn the_consoles_key_can_ask_from_its_own_login() -> Result<()> {
         assert!(runs.get() && creds.join("console.cred").exists());
         drop(pending);
         // Root sets the login apart before this, so none begins until there is a service.
-        console::no_agent(&p.home, "page")?;
+        console::no_agent(&crate::root_of(&p.home), "page")?;
         let apart = by_root.join(hub::login_file("console"));
         fs::write(&apart, "page\n")?;
         fs::set_permissions(&apart, fs::Permissions::from_mode(0o644))?;
-        let said = console::no_agent(&p.home, "page").unwrap_err().to_string();
+        let said = console::no_agent(&crate::root_of(&p.home), "page")
+            .unwrap_err()
+            .to_string();
         assert!(said.contains("the own login of console"), "{said}");
-        console::no_agent(&p.home, "svc")?;
+        console::no_agent(&crate::root_of(&p.home), "svc")?;
         console::hand_over(&host, "console", &handover(&key), control)?;
         console::hand_over(&host, "console", &handover(&key), control)?;
     }
@@ -1769,7 +1778,7 @@ async fn the_releases_key_is_never_in_the_hubs_login_and_joins_a_running_hub() -
             Ok(crate::sys::Output::success(said))
         }
     }
-    let busy = crate::components::busy_beside(&Runs, &p.home)?;
+    let busy = crate::components::busy_beside(&Runs, &crate::root_of(&p.home), &p.home)?;
     assert!(
         busy.len() == 1 && busy[0].starts_with("release "),
         "{busy:?}"
