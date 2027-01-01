@@ -6,11 +6,6 @@ use hgl_ai_kit::{Check, clock::Time};
 
 const CHECK: &str = "author builds";
 
-/// The operator's word that the build `id` is not to be made again, until it has ended.
-fn wish_doc(id: &str) -> String {
-    format!("doc.builder.author-end.{id}")
-}
-
 /// Whether an implementor asked for the `iterate` build `r`, by parts that a note can go to.
 fn answerable(r: &Value) -> bool {
     superseded::by_author(r)
@@ -130,30 +125,27 @@ impl Worker {
         }
     }
 
-    /// The operator ends the build `id`. Say so before its job is stopped: whoever writes the
-    /// end reads this.
-    pub(super) async fn wish_end(&self, h: &dyn Hub, id: &str, reason: &str) -> Result<()> {
+    /// The operator ends the build `id`. Say so in the ask for its end before its job is
+    /// stopped: whoever writes the end reads the reason there, also after a restart. `false`:
+    /// the end is no answer, or this builder is not to write it.
+    pub(super) async fn wish_end(&self, h: &dyn Hub, id: &str, reason: &str) -> Result<bool> {
         if self.lane.cfg.waits.get().author_wait.is_zero() {
-            return Ok(());
+            return Ok(false);
         }
-        let row = h.doc_get(&key(id)).await?;
-        if row.is_some_and(|d| pending(&d.value) && answerable(&d.value)) {
-            owner::replace(h, &wish_doc(id), json!({"reason":reason})).await?;
+        let Some(d) = h.doc_get(&key(id)).await? else {
+            return Ok(false);
+        };
+        let (r, own) = (&d.value, self.lane.cfg.host.as_str());
+        let (true, Some(host)) = (pending(r) && answerable(r), r["host"].as_str()) else {
+            return Ok(false);
+        };
+        // The builder of another host would obey an ask that is refused here.
+        if host != own && !self.is_gone(h, host).await? {
+            return Ok(false);
         }
-        Ok(())
-    }
-
-    /// The build `id` has its end, or keeps its result.
-    pub(super) async fn forget_wish(&self, h: &dyn Hub, id: &str) -> Result<()> {
-        let name = wish_doc(id);
-        while let Some(wish) = h.doc_get(&name).await? {
-            match h.doc_delete(&name, wish.revision).await {
-                Ok(()) => break,
-                Err(HubError::Conflict { .. }) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(())
+        let ask = json!({"id":id,"reason":reason});
+        owner::replace(h, &handover::end_doc(id), ask).await?;
+        Ok(true)
     }
 
     /// Before the end `r` is written: if the operator wished it, it is the last word.
@@ -161,8 +153,8 @@ impl Worker {
         if judged(r) || !answerable(r) {
             return Ok(());
         }
-        if let Some(wish) = h.doc_get(&wish_doc(field(r, "id")?)).await? {
-            let why = field(&wish.value, "reason")?;
+        let ask = h.doc_get(&handover::end_doc(field(r, "id")?)).await?;
+        if let Some(why) = ask.as_ref().and_then(|d| d.value["reason"].as_str()) {
             answer(h, r, &format!("ended by the operator: {why}"));
         }
         Ok(())

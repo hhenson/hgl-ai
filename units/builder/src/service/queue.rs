@@ -1276,8 +1276,7 @@ impl Worker {
     ) -> Result<Option<(Option<Hold>, Hold)>> {
         self.claim_as(h, d, cancel, self.slots.number()).await
     }
-    /// End the build of an author that has waited for a place too long. `false`: it has not,
-    /// as the setting changed meanwhile.
+    /// End the build of an author that has waited for a place too long. `false`: it has not.
     async fn end_without_place(&self, h: &dyn Hub, row: &mut Row<'_>) -> Result<bool> {
         let Some(waited) = self.waited_out(h, &row.doc.value) else {
             return Ok(false);
@@ -1332,6 +1331,10 @@ impl Worker {
             if self.starts_none() {
                 return Ok(None);
             }
+            // Before a free place is looked for: it may have waited while no builder ran.
+            if self.end_without_place(h, &mut row).await? {
+                return Ok(None);
+            }
             if let Some(gate) = h.doc_get(&control).await? {
                 match gate.value["state"].as_str() {
                     Some("active") => {}
@@ -1342,21 +1345,17 @@ impl Worker {
                         let resumed = async {
                             loop {
                                 tokio::select! {
-                                    _=stop.notified()=>return Ok(false),
-                                    ()=self.slots.closed()=>return Ok(false),
-                                    ()=self.waits_out(h,&asked_for)=>return Ok(true),
+                                    _=stop.notified()=>return Ok(()),
+                                    ()=self.slots.closed()=>return Ok(()),
+                                    ()=self.waits_out(h,&asked_for)=>return Ok(()),
                                     row=updates.next()=>{
-                                        if row.context("control stream ended")??.value["state"]!="draining"{return Ok(false);}
+                                        if row.context("control stream ended")??.value["state"]!="draining"{return Ok(());}
                                     }
                                 }
                             }
                         };
                         let asker = self.slots.ask(asked, turn, Ask::Resume);
-                        let out = self.wait_for(h, &mut row, &asker, "", resumed).await?;
-                        drop(asker);
-                        if out && self.end_without_place(h, &mut row).await? {
-                            return Ok(None);
-                        }
+                        self.wait_for(h, &mut row, &asker, "", resumed).await?;
                         continue;
                     }
                     Some("handover" | "retired") => return Ok(None),
@@ -1372,6 +1371,7 @@ impl Worker {
                     tokio::select! {
                         ended = self.replacement_changed(h, &input, &stop) => ended,
                         () = self.slots.closed() => Ok(()),
+                        () = self.waits_out(h, &asked_for) => Ok(()),
                     }
                 };
                 let asker = self.slots.ask(asked, turn, Ask::Inputs);
@@ -1393,7 +1393,7 @@ impl Worker {
                 peer_turn.take(),
             );
             let Some((tree, slot)) = taken.await? else {
-                if self.starts_none() || self.end_without_place(h, &mut row).await? {
+                if self.starts_none() {
                     return Ok(None);
                 }
                 continue;

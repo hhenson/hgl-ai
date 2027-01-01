@@ -61,7 +61,8 @@ The new builder answers for the old one's builds. It reads their logs and artifa
 that document, ends the build and writes its result. If the build went back to the queue
 meanwhile, the new one ends it. Whoever ends the build deletes the document after that. A
 queued build with such a document ends in place of its start, and a start deletes those of
-builds that have ended.
+builds that have ended. The operator's `end` of an author's build writes its `reason` there too
+([Shares](shares.md#no-place-for-an-authors-build)).
 
 - **With `remote` set the builder must not roll by itself.** The remote obeys only the newest
   start, so the old builder keeps `builder.lock` until its last build has ended. From the

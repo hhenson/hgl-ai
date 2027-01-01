@@ -1,7 +1,7 @@
 //! hgl-ai#8303: an author's own build that finds no place, or that the operator ends, is
 //! answered and not made again.
 use super::*;
-use crate::service::authors::no_place;
+use crate::service::{authors::no_place, handover::end_doc};
 use hgl_ai_kit::{Level, clock::Clock as _};
 
 const WAIT: std::time::Duration = std::time::Duration::from_secs(1200);
@@ -10,14 +10,50 @@ fn minutes(n: i64) -> chrono::Duration {
     chrono::Duration::minutes(n)
 }
 
+fn of_another_task(m: &mut Value) {
+    m["env"]["seat_parts"]["issue"] = 13.into();
+    m["env"]["about"]["issue"] = 13.into();
+    m["body"]["issue"] = 13.into();
+}
+
 impl Site {
     /// `wait`: `waits.author_wait`. No author has a TEST slot.
     async fn answering(wait: std::time::Duration) -> Self {
-        let waits = json!({"author_wait":wait.as_secs()});
         let site = Self::of_authors(0).await;
-        let live = &site.worker.lane.cfg.waits;
-        live.apply_rules(waits, || Ok(())).unwrap();
+        site.author_wait(wait);
         site
+    }
+
+    fn author_wait(&self, wait: std::time::Duration) {
+        let waits = json!({"author_wait":wait.as_secs()});
+        let live = &self.worker.lane.cfg.waits;
+        live.apply_rules(waits, || Ok(())).unwrap();
+    }
+
+    async fn control(&self, state: &str) {
+        let name = "doc.builder.control.host-a";
+        owner::replace(self.h.as_ref(), name, json!({"state":state}))
+            .await
+            .unwrap();
+    }
+
+    /// The build that `m` asks for, as a builder left it that was then killed.
+    async fn queued(&self, m: &Message) {
+        let row = self.row(m).await;
+        let name = key(row["id"].as_str().unwrap());
+        self.h.doc_create(&name, row).await.unwrap();
+    }
+
+    /// The build `id` is queued and waits, as its record says by now, for `what`.
+    async fn waits(&self, id: &str, what: &str) {
+        let mut rows = self.h.doc_watch(&key(id)).await.unwrap();
+        loop {
+            let row = rows.next().await.unwrap().unwrap().value;
+            assert_eq!(row["status"], "queued", "{row}");
+            if row["reason"].as_str().is_some_and(|r| r.contains(what)) {
+                return;
+            }
+        }
     }
 
     /// The notes to the author of the build `id`.
@@ -61,14 +97,15 @@ async fn a_build_without_a_place_ends_with_an_answer() {
     for drained in [false, true] {
         let site = Site::answering(WAIT).await;
         if drained {
-            let draining = json!({"state":"draining"});
-            let control = "doc.builder.control.host-a";
-            site.h.doc_create(control, draining).await.unwrap();
+            site.control("draining").await;
         }
         site.take(&ask(OLD, HEAD, |_| {})).await;
-        if !drained {
-            site.worker.slots.asked().await;
-        }
+        let what = if drained {
+            "it is drained"
+        } else {
+            "a TEST slot"
+        };
+        site.waits(OLD, what).await;
         site.clock.advance(minutes(19));
         tokio::task::yield_now().await;
         assert_eq!(site.saved(OLD).await["status"], "queued");
@@ -88,24 +125,124 @@ async fn a_build_without_a_place_ends_with_an_answer() {
     }
 }
 
+/// The deadline counts while no builder runs, and goes before a free place.
 #[tokio::test(start_paused = true)]
-async fn only_an_authors_build_ends_for_want_of_a_place_and_only_with_the_setting() {
-    for (wait, set) in [
-        (std::time::Duration::ZERO, (|_| {}) as fn(&mut Value)),
-        (WAIT, debugger),
-    ] {
-        let site = Site::answering(wait).await;
-        let control = "doc.builder.control.host-a";
-        let draining = json!({"state":"draining"});
-        site.h.doc_create(control, draining).await.unwrap();
-        site.take(&ask(OLD, HEAD, set)).await;
-        site.clock.advance(minutes(600));
-        tokio::task::yield_now().await;
-        assert_eq!(site.saved(OLD).await["status"], "queued");
-        assert!(site.notes(OLD).is_empty());
-        site.worker.quiesce();
-        site.worker.drained().await;
+async fn a_build_that_is_overdue_at_a_start_does_not_take_a_free_place() {
+    let site = Site::answering(WAIT).await;
+    site.test_slots(1);
+    site.queued(&ask(OLD, HEAD, |_| {})).await;
+    site.clock.advance(minutes(20));
+    site.worker.reconcile_runs(site.h.clone()).await.unwrap();
+    let row = site.ended(OLD).await;
+    assert_eq!(row["reason"], no_place("host-a", WAIT), "{row}");
+    site.worker.drained().await;
+}
+
+/// A release gets no slot while an input of it is built anew.
+#[tokio::test(start_paused = true)]
+async fn a_build_that_waits_for_its_input_ends_with_an_answer() {
+    let site = Site::answering(WAIT).await;
+    let mut input = record(OTHER, "pass");
+    input["repo"] = "hgl-ai".into();
+    input["purpose"] = "artifact".into();
+    input["replaced"] = json!({"by":NEW});
+    let mut next = input.clone();
+    next["id"] = NEW.into();
+    next["status"] = "queued".into();
+    next.as_object_mut().unwrap().remove("replaced");
+    for row in [input, next] {
+        let name = key(row["id"].as_str().unwrap());
+        site.h.doc_create(&name, row).await.unwrap();
     }
+    let release = |m: &mut Value| m["body"]["unit"] = "release".into();
+    site.queued(&ask(OLD, HEAD, release)).await;
+    site.worker.dispatch(site.h.clone(), OLD.into());
+    site.waits(OLD, "which replaces one of its inputs").await;
+    site.clock.advance(minutes(20));
+    let row = site.ended(OLD).await;
+    assert_eq!(row["reason"], no_place("host-a", WAIT), "{row}");
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_debuggers_build_waits_on_and_starts_later() {
+    let site = Site::answering(WAIT).await;
+    site.control("draining").await;
+    site.take(&ask(OLD, HEAD, debugger)).await;
+    site.take(&ask(OTHER, HEAD, of_another_task)).await;
+    for id in [OLD, OTHER] {
+        site.waits(id, "it is drained").await;
+    }
+    site.clock.advance(minutes(600));
+    let row = site.ended(OTHER).await;
+    assert_eq!(row["not_run_cause"], "ended", "{row}");
+    site.control("active").await;
+    let row = site.ended(OLD).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    assert!(row["note_owed"].is_null(), "{row}");
+    site.worker.drained().await;
+}
+
+/// The end tells how long the build had waited, so none came before the setting did.
+#[tokio::test(start_paused = true)]
+async fn without_the_setting_a_build_waits_on() {
+    let site = Site::answering(std::time::Duration::ZERO).await;
+    site.control("draining").await;
+    site.take(&ask(OLD, HEAD, |_| {})).await;
+    site.waits(OLD, "it is drained").await;
+    site.clock.advance(minutes(600));
+    let wait = std::time::Duration::from_secs(11 * 3600);
+    site.author_wait(wait);
+    site.clock.advance(minutes(60));
+    let row = site.ended(OLD).await;
+    assert_eq!(row["reason"], no_place("host-a", wait), "{row}");
+    site.worker.drained().await;
+}
+
+/// The builder was killed between the operator's wish and the end.
+#[tokio::test(start_paused = true)]
+async fn a_start_ends_a_build_with_the_reason_that_the_operator_left() {
+    for status in ["queued", "running"] {
+        let site = Site::answering(WAIT).await;
+        let mut row = site.row(&ask(OLD, HEAD, |_| {})).await;
+        row["status"] = status.into();
+        site.h.doc_create(&key(OLD), row).await.unwrap();
+        let h = site.h.as_ref();
+        assert!(site.worker.wish_end(h, OLD, "hand in").await.unwrap());
+        // A builder that asks for the same end leaves the reason.
+        site.worker.ask_end(h, OLD).await.unwrap();
+        site.worker.reconcile_runs(site.h.clone()).await.unwrap();
+        let row = site.ended(OLD).await;
+        let reason = "ended by the operator: hand in";
+        assert_eq!(row["reason"], reason, "{status}: {row}");
+        site.worker.drained().await;
+        site.check_note(OLD, reason);
+        assert!(!site.worker.end_asked(h, OLD).await.unwrap(), "{status}");
+    }
+}
+
+/// The ask for the end goes late, and the end that was written is no refusal.
+#[tokio::test(start_paused = true)]
+async fn an_end_stands_while_its_ask_cannot_be_deleted() {
+    let mut site = Site::answering(WAIT).await;
+    site.take(&ask(OLD, HEAD, |_| {})).await;
+    site.worker.slots.asked().await;
+    site.memory.cut(&end_doc(OLD), 1);
+    let retry = site.worker.lane.cfg.waits.get().result_retry;
+    let retry = chrono::Duration::from_std(retry).unwrap();
+    let (worker, h, clock) = (site.worker.clone(), site.h.clone(), site.clock.clone());
+    let end = tokio::spawn(async move {
+        let body = json!({"way":"end","item":{"id":OLD},"reason":"hand in"});
+        let ov = serde_json::from_value(body.clone()).unwrap();
+        worker.way(h, &message(&body), &ov).await
+    });
+    while site.armed.recv().await.unwrap() != retry {}
+    assert!(site.worker.end_asked(site.h.as_ref(), OLD).await.unwrap());
+    assert_eq!(site.saved(OLD).await["status"], "not-run");
+    clock.advance(retry);
+    end.await.unwrap().unwrap();
+    assert!(!site.worker.end_asked(site.h.as_ref(), OLD).await.unwrap());
+    site.worker.drained().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -120,8 +257,7 @@ async fn the_operators_end_is_an_answer_and_the_last_word() {
     assert_eq!(row["reason"], reason, "{row}");
     site.worker.drained().await;
     site.check_note(OLD, reason);
-    let wish = format!("doc.builder.author-end.{OLD}");
-    assert!(site.h.doc_get(&wish).await.unwrap().is_none());
+    assert!(!site.worker.end_asked(site.h.as_ref(), OLD).await.unwrap());
     site.is_final(OLD, reason).await;
     site.worker.quiesce();
     site.worker.drained().await;

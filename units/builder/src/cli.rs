@@ -1288,14 +1288,53 @@ async fn remove_one(h: &dyn Hub, host: &str, row: &Value, args: &[String]) -> Re
     let saved = journal.and_then(|d| d.value["answer"]["salvage"].as_str().map(str::to_owned));
     Ok(Removal::Removed(saved))
 }
+/// What came of each request of a command that asks for many.
+#[derive(Default)]
+struct Outcomes {
+    rows: Vec<Value>,
+    lines: String,
+    failed: usize,
+}
+impl Outcomes {
+    /// `done`: nothing is left to do for the `item`, which is of the kind `what`.
+    fn add(&mut self, what: &str, item: &str, state: &str, why: Option<String>, done: bool) {
+        self.failed += usize::from(!done);
+        self.lines.push_str(&format!("{state}  {item}"));
+        if let Some(why) = &why {
+            // A command to run again is told whole.
+            let whole = state == "not known";
+            let why = if whole {
+                why.clone()
+            } else {
+                render::cut(why, 400)
+            };
+            self.lines.push_str(&format!("  {why}"));
+        }
+        self.lines.push('\n');
+        self.rows.push(json!({what:item,"state":state,"why":why}));
+    }
+    /// `none`: what to say without any. `undone`: what the failed ones are.
+    fn finish(self, none: String, undone: &str) -> Result<Done> {
+        let Self {
+            rows,
+            lines,
+            failed,
+        } = self;
+        if rows.is_empty() {
+            return Ok(Done::new(rows.into(), none));
+        }
+        if failed > 0 {
+            let error = anyhow::anyhow!("{failed} of {} {undone}", rows.len());
+            let failure = hgl_ai_kit::command::WithValue::new(error, rows.into());
+            return Err(failure.text(lines).into());
+        }
+        Ok(Done::new(rows.into(), lines))
+    }
+}
 /// `override tree-remove --left HOST`: [`remove_one`] for each left place of the host, one
 /// after the other, and what came of each.
 async fn remove_left(h: &dyn Hub, host: &str, rest: &[String]) -> Result<Done> {
     not_in_turn(h, "override tree-remove --left")?;
-    ensure!(
-        !rest.iter().any(|arg| arg == "--id"),
-        "each place is a request of its own: with --id name the PLACE"
-    );
     let args = |place: &str| {
         let head = ["tree-remove".to_owned(), place.to_owned()];
         head.into_iter()
@@ -1303,10 +1342,13 @@ async fn remove_left(h: &dyn Hub, host: &str, rest: &[String]) -> Result<Done> {
             .collect::<Vec<_>>()
     };
     // Before anything is asked: the options are the same for each.
-    override_body(&args(&format!("{host}=place")))?;
+    let (_, asked) = override_body(&args(&format!("{host}=place")))?;
+    ensure!(
+        asked.id.is_none(),
+        "each place is a request of its own: with --id name the PLACE"
+    );
     let left = left_hosts(h, Some(host)).await?.remove(0);
-    let (mut rows, mut lines, mut failed) = (Vec::new(), String::new(), 0);
-    let mut silent = false;
+    let (mut outcomes, mut silent) = (Outcomes::default(), false);
     for row in left["places"].as_array().into_iter().flatten() {
         let place = row["place"]
             .as_str()
@@ -1327,41 +1369,18 @@ async fn remove_left(h: &dyn Hub, host: &str, rest: &[String]) -> Result<Done> {
                 }
             }
         };
-        failed += usize::from(!matches!(state, "removed" | "stays"));
-        lines.push_str(&format!("{state}  {place}"));
-        if let Some(why) = &why {
-            // A command to run again is told whole.
-            let whole = state == "not known";
-            let why = if whole {
-                why.clone()
-            } else {
-                render::cut(why, 400)
-            };
-            lines.push_str(&format!("  {why}"));
-        }
-        lines.push('\n');
-        rows.push(json!({"place":place,"state":state,"why":why}));
+        let done = matches!(state, "removed" | "stays");
+        outcomes.add("place", place, state, why, done);
     }
-    if rows.is_empty() {
-        lines = format!("no left places on {host}\n");
-    }
-    if failed > 0 {
-        let error = anyhow::anyhow!("{failed} of {} places were not removed", rows.len());
-        let failure = hgl_ai_kit::command::WithValue::new(error, rows.into());
-        return Err(failure.text(lines).into());
-    }
-    Ok(Done::new(rows.into(), lines))
+    outcomes.finish(
+        format!("no left places on {host}\n"),
+        "places were not removed",
+    )
 }
 /// `override end --authors OF`: an `end` for each queued build of an author, of the host or the
 /// task OF, one after the other, and what came of each.
 async fn end_authors(h: &dyn Hub, of: &str, rest: &[String]) -> Result<Done> {
     not_in_turn(h, "override end --authors")?;
-    ensure!(
-        !rest
-            .iter()
-            .any(|arg| matches!(arg.as_str(), "--id" | "--host" | "--any-host")),
-        "each build is a request of its own: with --id or a destination name the BUILD"
-    );
     let task = match of.split_once('#') {
         Some((repo, issue)) => {
             check_repo(repo)?;
@@ -1379,7 +1398,11 @@ async fn end_authors(h: &dyn Hub, of: &str, rest: &[String]) -> Result<Done> {
             .collect::<Vec<_>>()
     };
     // Before anything is asked: the options are the same for each.
-    override_body(&args("BUILD"))?;
+    let (_, asked) = override_body(&args("BUILD"))?;
+    ensure!(
+        asked.id.is_none() && asked.to.is_none(),
+        "each build is a request of its own: with --id or a destination name the BUILD"
+    );
     let mut ids: Vec<String> = records(h)
         .await?
         .iter()
@@ -1391,54 +1414,39 @@ async fn end_authors(h: &dyn Hub, of: &str, rest: &[String]) -> Result<Done> {
         .filter_map(|r| r["id"].as_str().map(str::to_owned))
         .collect();
     ids.sort();
-    let (mut rows, mut lines, mut failed, mut silent) = (Vec::new(), String::new(), 0, false);
+    // A builder that gave no answer is not asked again. The others are.
+    let (mut outcomes, mut silent) = (Outcomes::default(), BTreeSet::new());
     for id in ids {
-        let (state, why) = if silent {
-            ("not asked", None)
-        } else {
-            let asked = async {
-                let (body, _) = override_body(&args(&id))?;
-                let host = override_host(h, &body).await?;
+        let (body, _) = override_body(&args(&id))?;
+        let (state, why) = match override_host(h, &body).await {
+            Err(error) => ("not asked", Some(error.to_string())),
+            Ok(host) if silent.contains(&host) => ("not asked", None),
+            Ok(host) => {
                 let request = override_id(host.as_deref());
                 let mut draft = Draft::new("req.builder.override", body).v(3).id(&request);
                 if let Some(host) = &host {
                     draft = draft.host(host);
                 }
-                ask(h, draft).await
-            };
-            match asked.await {
-                Ok(Ok(reply)) if reply.state == State::Refused => ("refused", reply.reason),
-                Ok(Ok(_)) => ("ended", None),
-                Ok(Err(request)) => {
-                    silent = true;
-                    (
-                        "not known",
-                        Some(unanswered("override", "end", &request, "")),
-                    )
-                }
-                Err(error) => {
-                    silent = true;
-                    ("not known", Some(error.to_string()))
+                match ask(h, draft).await {
+                    Ok(Ok(reply)) if reply.state == State::Refused => ("refused", reply.reason),
+                    Ok(Ok(_)) => ("ended", None),
+                    unknown => {
+                        silent.insert(host);
+                        let why = match unknown {
+                            Err(error) => error.to_string(),
+                            _ => unanswered("override", "end", &request, ""),
+                        };
+                        ("not known", Some(why))
+                    }
                 }
             }
         };
-        failed += usize::from(state != "ended");
-        lines.push_str(&format!("{state}  {id}"));
-        if let Some(why) = &why {
-            lines.push_str(&format!("  {why}"));
-        }
-        lines.push('\n');
-        rows.push(json!({"build":id,"state":state,"why":why}));
+        outcomes.add("build", &id, state, why, state == "ended");
     }
-    if rows.is_empty() {
-        lines = format!("no queued build of an author for {of}\n");
-    }
-    if failed > 0 {
-        let error = anyhow::anyhow!("{failed} of {} builds were not ended", rows.len());
-        let failure = hgl_ai_kit::command::WithValue::new(error, rows.into());
-        return Err(failure.text(lines).into());
-    }
-    Ok(Done::new(rows.into(), lines))
+    outcomes.finish(
+        format!("no queued build of an author for {of}\n"),
+        "builds were not ended",
+    )
 }
 pub(crate) async fn client(
     h: &dyn Hub,

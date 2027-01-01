@@ -174,10 +174,13 @@ impl Worker {
         }
     }
 
-    /// Ask the builder of this host that runs the build `id` to end it.
+    /// Ask the builder of this host that runs the build `id` to end it. An ask that is there
+    /// stays: it may have the operator's reason ([`Worker::wish_end`]).
     pub(super) async fn ask_end(&self, h: &dyn Hub, id: &str) -> Result<()> {
-        owner::replace(h, &end_doc(id), json!({"id":id})).await?;
-        Ok(())
+        match h.doc_create(&end_doc(id), json!({"id":id})).await {
+            Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Whether [`Worker::ask_end`] was called for the build `id`, and it has not ended since.

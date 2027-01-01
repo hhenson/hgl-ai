@@ -1971,7 +1971,7 @@ async fn the_waiting_builds_of_authors_are_ended_one_by_one() {
         "20261218-163500-00000d",
         "20261218-163500-00000e",
     ];
-    let (hub, _) = hub();
+    let (hub, clock) = hub();
     hub.only("req.builder.override", &["operator"]);
     let builder = Arc::new(hub.connect("builder.host-a"));
     let op = hub.connect("operator");
@@ -2044,4 +2044,43 @@ async fn the_waiting_builds_of_authors_are_ended_one_by_one() {
         assert_eq!(ended.len(), ids.len());
         assert!(ended.iter().all(|r| r["state"] == "ended"), "{ended:?}");
     }
+
+    // A builder that does not answer is asked once, and that of another host all the same. A
+    // text that reads as an option is a text.
+    const MORE: [&str; 3] = [
+        "20261218-163500-000010",
+        "20261218-163500-000011",
+        "20261218-163500-000012",
+    ];
+    for (id, host) in MORE.iter().zip(["host-a", "host-a", "host-b"]) {
+        let row = row(id, 20, host, "queued", "implementor");
+        let name = format!("{PREFIX}{id}");
+        builder.doc_create(&name, row).await.unwrap();
+    }
+    let other = Arc::new(hub.connect("builder.host-b"));
+    let mut requests = other.requests("builder").await.unwrap();
+    let before = hub.stored().len();
+    let serve = async {
+        hub.until(|h| h.stored().len() > before).await;
+        clock.advance(chrono::Duration::minutes(6));
+        let ask = requests.next().await.unwrap().unwrap();
+        let m = ask.message.as_ref().unwrap();
+        assert_eq!(m.body["item"]["id"], MORE[2]);
+        assert_eq!(m.body["reason"], "--id");
+        other
+            .answer(m, Reply::done().body(&m.env.id))
+            .await
+            .unwrap();
+        ask.ack().await.unwrap();
+    };
+    let args = ["end", "--authors", "demo#20", "--reason", "--id"];
+    let (done, ()) = tokio::join!(run(&args), serve);
+    let error = done.unwrap_err();
+    assert!(error.to_string().starts_with("2 of 3 builds"), "{error}");
+    let told = error
+        .downcast_ref::<hgl_ai_kit::command::WithValue>()
+        .unwrap();
+    let states: Vec<_> = told.value.as_array().unwrap().iter().collect();
+    let states: Vec<_> = states.iter().map(|r| &r["state"]).collect();
+    assert_eq!(states, ["not known", "not asked", "ended"]);
 }
