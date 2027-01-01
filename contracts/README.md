@@ -56,14 +56,24 @@ without, so that a later fix is an addition.
 ### Integers
 
 Where a schema says `integer`, a writer spells the number with digits alone, after a `-`
-if it is negative: `12`, never `12.0` or `1.2e1`. A reader refuses the other spellings
-as it refuses a wrong type, and does not round or convert them. Some readers take them
-in a few fields; no writer relies on that.
+if it is negative: `12`, not `12.0` or `1.2e1`. Most readers need that: they refuse the
+other spellings as they refuse a wrong type, and do not round or convert them.
+
+These fields are the exception. Their own readers take every spelling of a whole number,
+so `2.0` is two, and go on doing so in this major version:
+
+- `times`, how often a test runs, in the asks, events and documents of builds and test
+  runs, where the builder, the tester or the bridge reads it;
+- `largest`, `reopen_after` and `wait` under `watcher` in `doc.rules.v2`, as the watcher
+  reads them.
+
+Another reader of the same message may still refuse it, so digits alone are safe there too.
 
 JSON Schema 2020-12 goes by the value, and so does the kit's checker
-(`testing::schema`): it takes `12.0`. So a pass there does not show that a reader takes
-the message, and such a spelling is no `bad` example. A test of the refusal belongs to
-the reader's unit.
+(`testing::schema`): for the type `integer` it takes `12.0`, and the field's other words,
+such as `minimum`, hold as for `12`. So a pass there does not show that each reader takes
+the message. An example that only its spelling makes wrong is no `bad` example. It is a
+`reader-bad` one ("Its files"), for a reader that refuses it.
 
 ### Lists of values
 
