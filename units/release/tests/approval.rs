@@ -423,6 +423,62 @@ async fn row_3_something_missing_waits_without_asking_under_either_setting() {
     }
 }
 
+#[tokio::test]
+async fn closed_blocker_still_requires_approval_for_the_waived_step() {
+    let case = Case::new(Some("none")).await;
+    case.open_issue(702, "Startup failure", &["release-blocker"]);
+    case.prepare().await;
+    let run = case.all_pass().await;
+    assert_eq!(step(&run, "blockers")["state"], "open");
+
+    let override_id = new_id();
+    case.bench
+        .change("hgraph", |run| {
+            let blockers = run["steps"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|s| s["name"] == "blockers")
+                .unwrap();
+            *blockers = json!({
+                "name": "blockers", "state": "set_aside",
+                "at": "20261224T060000Z", "override": override_id,
+            });
+            run["override"] = json!(override_id);
+            run["missing"] = json!(["Open release-blocker: hgraph#702 (Startup failure)"]);
+        })
+        .await;
+    case.remove_issue(702);
+    case.issue_event("issue-closed", 702, None, &[]).await;
+    case.bench.clock.advance(Duration::minutes(15));
+
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+    let qs = case.questions();
+    assert_eq!(qs.len(), 1);
+    let release = &qs[0].2["release"];
+    assert_eq!(release["known_bugs"], json!([]));
+    assert_eq!(release["override"], override_id);
+    assert_eq!(
+        release["missing"],
+        json!(["Blockers were set aside by override."])
+    );
+    assert_eq!(run["missing"], release["missing"]);
+    assert_eq!(case.look().await["state"], "asked");
+    assert_eq!(case.questions().len(), 1);
+
+    case.open_issue(702, "Startup failure", &["release-blocker"]);
+    let run = case.look().await;
+    let qs = case.questions();
+    let release = &qs.last().unwrap().2["release"];
+    assert_eq!(release["override"], override_id);
+    assert_eq!(
+        release["missing"],
+        json!(["Open release-blocker: hgraph#702 (Startup failure)"])
+    );
+    assert_eq!(run["missing"], release["missing"]);
+}
+
 /// Row 4: `override publish` with something missing -> one question naming each missing thing,
 /// whatever the setting (`none` or `owner`), including when P1 bugs cannot be read.
 #[tokio::test]
@@ -2852,6 +2908,20 @@ async fn waived_proof_passing_clears_historical_override_failure_wording() {
         missing.contains(&"The proof on linux-x86_64 is failed."),
         "{missing:?}"
     );
+
+    // Once Linux passes too, the waiver alone still requires the owner's yes.
+    let run = case.all_pass().await;
+    assert_eq!(run["state"], "asked");
+    assert_eq!(row(&run, "linux-x86_64")["state"], "passed");
+    assert_ne!(run["question"]["id"], qid2);
+    let qs = case.questions();
+    let release = &qs.last().unwrap().2["release"];
+    assert_eq!(release["override"], override_id);
+    assert_eq!(
+        release["missing"],
+        json!(["Proofs were set aside by override."])
+    );
+    assert_eq!(run["missing"], release["missing"]);
 }
 
 /// Under a `blockers` waiver while `release-blocker` is refused and `bug` is readable, an

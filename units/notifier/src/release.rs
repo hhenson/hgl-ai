@@ -14,7 +14,7 @@ pub(crate) const MOST_BYTES: usize = 4000;
 /// Bytes of an address. A longer one is counted and not shown, since a part of it is none.
 pub(crate) const LINK_BYTES: usize = 1000;
 /// Characters to which the parts are cut before any of them is left out.
-const LEAST_CHARS: usize = 100;
+pub(crate) const LEAST_CHARS: usize = 100;
 
 /// How much of the event is shown.
 struct Limits {

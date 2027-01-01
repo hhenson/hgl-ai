@@ -357,6 +357,7 @@ impl<'a> Event<'a> {
                 .iter()
                 .all(|tree| valid_tree(text(&b["host"]), tree)),
             "evt.bridge.turn" => valid_turn(b),
+            "evt.coordinator.decision" => valid_decision(b),
             "evt.bridge.seat" => {
                 b["binding"]["host"].is_null() || b["binding"]["host"] == b["host"]
             }
@@ -419,6 +420,16 @@ fn valid_stall(b: &Value) -> bool {
         }
         _ => true,
     }
+}
+// The reader check of a park that states what the task waits for. It names no
+// seat and binds nothing. The schema does not make the check.
+fn valid_decision(b: &Value) -> bool {
+    b["action"] != "park"
+        || b.get("for").is_none()
+        || b["to"].is_null()
+            && ["worker", "binding", "tier", "override"]
+                .iter()
+                .all(|field| b.get(field).is_none())
 }
 fn valid_turn(b: &Value) -> bool {
     let notes = rows(&b["notes"]);
