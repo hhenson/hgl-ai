@@ -26,7 +26,7 @@ contracts in the program"), so an old and a new bridge on one host each read the
 own. It reads no contracts directory. The key `contracts`, which install still
 writes for an older bridge, is accepted and not read.
 
-At its start the bridge raises its own soft limit on open files to what the host allows (`src/nofile.rs`, hgl-ai#7576), since it holds a lock file for each worker in hand.
+At its start the bridge raises its own soft limit on open files to what the host allows (`src/nofile.rs`, by the kit's `nofile`; hgl-ai#7576), since it holds a lock file for each worker in hand.
 Its first line on standard error names the limit in force, and says so where the raise failed; the service goes on.
 On macOS that is the kernel's own ceiling where the soft limit is higher.
 Every program that the bridge starts keeps the limit that the bridge was given.
@@ -39,7 +39,7 @@ Such a turn leaves no start and no end on the hub, and a `deliver` that let its 
 For that a control seat's own turn states its start once its command runs.
 The first write is the decision, as `given_back` in the document's turn: a later try, the next bridge or a bind that finds it there carries it through.
 The seat waits again from that write on, and a note is open only once every seat waits again for what it answers, since a move of an open note ends such a wait.
-The health check `starts` warns while a turn waits so.
+The health check `starts` warns while a turn waits so, and names each limit that is reached: for `EMFILE` the bridge's own, with the number in force, for `ENFILE` the host's, for `EAGAIN` that on processes.
 Any other cause ends the turn as `failed`, with the reason in `error`.
 
 One bridge serves from a data directory: it holds `bridge.lock` there. One that
@@ -123,6 +123,20 @@ seat's.
   from that, but never on a hold of newer rules than it has read. `stopped` is answered
   only while nobody holds `DATA/bridge.finishing`, the lock of a bridge that ends its
   last turns.
+
+### Open files of a worker
+
+- A worker that waits has one open file, its seat lock. The lock stays while its inbox is
+  open, a note or a write is not settled, or a turn or a chore runs (`Bound::loosen`).
+- With no turn it still protects the inbox: this bridge takes the seat's notes and writes its
+  document at any moment. Without it a bridge that ends its last turns beside this one could
+  take the seat for a `ready` or a `seat renew`, and both would act for it. So a wait does
+  not close it. It goes when the worker is cleared or moves, or at the gentle stop.
+- A recovery, a retirement of the reader, a bind and an override share that open file, and
+  open no second one.
+- A turn that runs adds the lock of its tree, its endpoint with the connections to it, its
+  request file and the two pipes of its command. One that waits to start has the two locks
+  alone.
 
 ## The gentle stop
 
