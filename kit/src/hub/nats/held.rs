@@ -18,7 +18,8 @@
 //! - that message is still at its place, with its time, or a later message of its key came;
 //!   retention only drops a revision after a later one of the same key;
 //! - the hub counts as many keys under the prefix as the copy knows, so none was taken out
-//!   with no marker.
+//!   with no marker; or it names each that the copy knows but for some whose last message was
+//!   a marker, which a sweep takes out (`maintenance/sweep.rs`).
 //!
 //! A read is whole where the bucket stood still meanwhile and as many messages came as the
 //! hub counted. Only then is the state kept, as the copy's own. Where the bucket is written
@@ -117,6 +118,8 @@ struct Following<B> {
     owed: HashSet<String>,
     /// Each key that was given and has a message still, a deletion's marker too.
     keys: HashSet<String>,
+    /// Those of them whose last message was a marker.
+    dead: HashSet<String>,
 }
 
 /// A held set of the documents of `unit` whose keys begin with `under`.
@@ -150,6 +153,7 @@ impl<B: Bucket> Following<B> {
             last_key: String::new(),
             owed: HashSet::new(),
             keys: HashSet::new(),
+            dead: HashSet::new(),
         }
     }
 
@@ -162,11 +166,18 @@ impl<B: Bucket> Following<B> {
         self.last_key.clear();
         self.owed.clear();
         self.keys.clear();
+        self.dead.clear();
     }
 
     /// Into the copy as it comes: a read that ends early, or is dropped, is gone on with.
     fn take(&mut self, given: impl IntoIterator<Item = Given>, copy: &mut HeldCopy) {
         for g in given {
+            match &g.change {
+                Change::Key(false) | Change::Document(Ok(None)) => {
+                    self.dead.insert(g.name.clone());
+                }
+                _ => drop(self.dead.remove(&g.name)),
+            }
             match g.change {
                 Change::Key(live) => copy.set_key(&g.name, live),
                 Change::Document(doc) => copy.set(&g.name, doc),
@@ -225,12 +236,33 @@ impl<B: Bucket> Following<B> {
             self.forget(copy);
             return Ok(None);
         }
-        let known = self.keys.len() as u64;
+        if counted == self.keys.len() as u64 {
+            return Ok(Some(still));
+        }
+        if self.only_markers_went().await? {
+            return Ok(Some(false));
+        }
         // Fewer than it knew: one was taken out. One that is new may have come since the count.
         if counted < knew {
             self.forget(copy);
         }
-        Ok((counted == known).then_some(still))
+        Ok(None)
+    }
+
+    /// Whether the hub has each key that the copy knows but for markers, and no other. A
+    /// sweep takes old markers out all through a read, and no document goes with them.
+    async fn only_markers_went(&mut self) -> Result<bool> {
+        let Some(names) = self.bucket.directory().await? else {
+            return Ok(false);
+        };
+        if !names.is_subset(&self.keys)
+            || self.keys.difference(&names).any(|k| !self.dead.contains(k))
+        {
+            return Ok(false);
+        }
+        self.dead.retain(|k| names.contains(k));
+        self.keys = names;
+        Ok(true)
     }
 
     /// A file restore can bring a purged key back before an intact anchor.
@@ -959,6 +991,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A sweep takes old markers out between the fill and each count after it: the read ends
+    /// all the same, and is not begun anew. A document that goes so is still missed.
+    #[tokio::test]
+    async fn markers_swept_during_a_read_do_not_hold_it_up() {
+        let fake = Fake::default();
+        let held = fake.held();
+        let keys = ["a", "b", "c", "e", "f", "g"];
+        for key in keys {
+            fake.put(key, 1);
+            fake.on(|s| s.put(key, None));
+        }
+        fake.put("d", 1);
+        fake.put("z", 1);
+        // The fill is calls 0 to 4. Then one goes before each call.
+        for (n, key) in keys.into_iter().enumerate() {
+            fake.at(if n == 0 { 5 } else { 0 }, move |s| s.purge(key));
+        }
+        assert_eq!(values(&held.newest().await.unwrap()), [("d", 1), ("z", 1)]);
+        let opens = fake.on(|s| std::mem::take(&mut s.opens));
+        assert_eq!(opens.iter().filter(|o| o.is_none()).count(), 1, "{opens:?}");
+
+        fake.on(|s| s.hooks.clear());
+        fake.on(|s| s.put("m", None));
+        held.newest().await.unwrap();
+        fake.on(|s| {
+            s.purge("m");
+            s.purge("d");
+        });
+        fake.put("z", 2);
+        assert_eq!(values(&held.newest().await.unwrap()), [("z", 2)]);
     }
 
     /// One revision taken out by hand, with nothing written since: the one before it counts.

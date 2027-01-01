@@ -1580,21 +1580,34 @@ impl NatsHub {
                 // hub that is away or full would read as a refusal.
                 DocWrite::Create(value) => {
                     let (value, new) = (bytes(value), Revision(0));
-                    match store.update(key, value.clone().into(), new.0).await {
-                        Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {}
-                        written => return written.map_err(|e| failed(new, e)),
-                    }
-                    let entry = store
-                        .entry(key)
-                        .await
-                        .map_err(|e| conn.failed(&format!("reading {name}"), e))?;
-                    match entry {
-                        // Deleted: made again over what is left of it.
-                        Some(e) if e.operation != kv::Operation::Put => store
-                            .update(key, value.into(), e.revision)
+                    let mut again = true;
+                    loop {
+                        match store.update(key, value.clone().into(), new.0).await {
+                            Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {}
+                            written => return written.map_err(|e| failed(new, e)),
+                        }
+                        let entry = store
+                            .entry(key)
                             .await
-                            .map_err(|e| failed(new, e)),
-                        _ => Err(conflict(new.0)),
+                            .map_err(|e| conn.failed(&format!("reading {name}"), e))?;
+                        let gone = match entry {
+                            // Deleted: made again over what is left of it.
+                            Some(e) if e.operation != kv::Operation::Put => {
+                                match store.update(key, value.clone().into(), e.revision).await {
+                                    Err(e)
+                                        if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {}
+                                    written => return written.map_err(|e| failed(new, e)),
+                                }
+                                true
+                            }
+                            None => true,
+                            Some(_) => false,
+                        };
+                        // A sweep can take what was left meanwhile, and then no one else
+                        // has made the key: once more tells.
+                        if !gone || !std::mem::take(&mut again) {
+                            return Err(conflict(new.0));
+                        }
                     }
                 }
                 DocWrite::Update(value, r) => store

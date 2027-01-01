@@ -1,7 +1,7 @@
 //! Administrator maintenance. Enable only where **all** bucket replacement,
 //! including restore, takes the same lock. Ordinary hub clients cannot purge.
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::num::NonZeroUsize;
 
 use anyhow::{Result, ensure};
 use async_nats::jetstream::{
@@ -12,13 +12,14 @@ use async_nats::jetstream::{
 };
 
 use super::{bucket, consumer_name, is_put};
-use crate::{
-    Clock,
-    hub::{EVENTS, NOTES, check_kv_key, is_token, new_id},
-};
+use crate::hub::{EVENTS, NOTES, check_kv_key, is_token, new_id};
+
+mod sweep;
+pub use sweep::{Busy, Family, Resume, Sweep, Swept};
 
 /// A separate persistent stream excludes replacement even if maintenance
 /// disconnects with a purge in flight. Never expire or steal this lock.
+/// A sweep's own lock says so, and a later [sweep](Self::sweep) alone takes it over.
 #[must_use]
 pub struct BucketMaintenance<'a> {
     admin: &'a Context,
@@ -27,32 +28,9 @@ pub struct BucketMaintenance<'a> {
     purging: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum History {
     Stuck,
     Evidence,
-}
-
-/// Keys of the owner's bucket that are not used again once deleted, so that
-/// their last `PURGE` marker has no later use. Apart from [`History`], which
-/// callers match exhaustively.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OwnerMarkers {
-    /// `pending.<request>`
-    Pending,
-    /// `doing.<thread>.<proposal>`
-    Doing,
-}
-
-/// What one page looks at.
-#[derive(Clone, Copy)]
-enum Target {
-    History(History),
-    /// Markers written at `until`, in nanoseconds since the epoch, or before.
-    Owner {
-        markers: OwnerMarkers,
-        until: i128,
-    },
 }
 
 /// Bounds iteration only. Every purge uses a record read under the current lock.
@@ -109,42 +87,12 @@ impl<'a> BucketMaintenance<'a> {
     /// Inspect at most `limit` records and release after confirmed purges.
     /// Start with None to fix the scan ceiling for the whole pass.
     pub async fn reclaim(
-        self,
+        mut self,
         history: History,
         cursor: Option<Cursor>,
         limit: NonZeroUsize,
     ) -> Result<Page> {
-        self.page(Target::History(history), cursor, limit).await
-    }
-
-    /// As [`Self::reclaim`], for the owner's `PURGE` markers that are at least
-    /// `min_age` old by `clock` and the last record of their key. Keep a cursor
-    /// for each of the [`OwnerMarkers`]. A marker that is too young is passed
-    /// over, and a later pass finds it.
-    pub async fn reclaim_owner(
-        self,
-        markers: OwnerMarkers,
-        min_age: Duration,
-        clock: &dyn Clock,
-        cursor: Option<Cursor>,
-        limit: NonZeroUsize,
-    ) -> Result<Page> {
-        let now = clock.now();
-        let now =
-            i128::from(now.timestamp()) * 1_000_000_000 + i128::from(now.timestamp_subsec_nanos());
-        // The longest Duration is below 2^95 nanoseconds.
-        let until = now - min_age.as_nanos() as i128;
-        self.page(Target::Owner { markers, until }, cursor, limit)
-            .await
-    }
-
-    async fn page(
-        mut self,
-        target: Target,
-        cursor: Option<Cursor>,
-        limit: NonZeroUsize,
-    ) -> Result<Page> {
-        let page = self.scan(target, cursor, limit).await;
+        let page = self.scan(history, cursor, limit).await;
         // A read failure leaves nothing in flight. An unanswered purge may
         // still execute, so leave the lock for administrator recovery.
         if !self.purging {
@@ -155,25 +103,18 @@ impl<'a> BucketMaintenance<'a> {
 
     async fn scan(
         &mut self,
-        target: Target,
+        history: History,
         cursor: Option<Cursor>,
         limit: NonZeroUsize,
     ) -> Result<Page> {
         let bucket = bucket(self.unit);
         let stream = self.admin.get_stream(format!("KV_{bucket}")).await?;
         let prefix = format!("$KV.{bucket}.");
-        let filter = match target {
-            Target::History(History::Stuck) => format!("{prefix}stuck.*"),
-            Target::History(History::Evidence) => {
+        let filter = match history {
+            History::Stuck => format!("{prefix}stuck.*"),
+            History::Evidence => {
                 ensure!(self.unit == "coordinator", "wrong evidence bucket");
                 format!("{prefix}evidence.*.*.*")
-            }
-            Target::Owner { markers, .. } => {
-                ensure!(self.unit == "owner", "wrong owner bucket");
-                match markers {
-                    OwnerMarkers::Pending => format!("{prefix}pending.*"),
-                    OwnerMarkers::Doing => format!("{prefix}doing.*.*"),
-                }
             }
         };
         let mut cursor = cursor.unwrap_or(Cursor {
@@ -196,10 +137,7 @@ impl<'a> BucketMaintenance<'a> {
             };
             ensure!(raw.sequence > cursor.after, "bucket cursor did not advance");
             cursor.after = raw.sequence;
-            page.purged += match target {
-                Target::History(_) => self.trim(&stream, &prefix, raw).await?,
-                Target::Owner { until, .. } => self.trim_marker(&stream, raw, until).await?,
-            };
+            page.purged += self.trim(&stream, &prefix, raw).await?;
         }
         page.next = (cursor.after < cursor.last).then_some(cursor);
         Ok(page)
@@ -210,7 +148,13 @@ impl<'a> BucketMaintenance<'a> {
             return Ok(0);
         };
         check_kv_key(key)?;
-        let before = if self.unit == "coordinator" && evidence_part(key) && is_purge(&raw) {
+        let before = if self.unit == "coordinator"
+            && evidence_part(key)
+            && raw
+                .headers
+                .get("KV-Operation")
+                .is_some_and(|op| op.as_str() == "PURGE")
+        {
             let Some(next) = raw.sequence.checked_add(1) else {
                 return Ok(0);
             };
@@ -235,36 +179,6 @@ impl<'a> BucketMaintenance<'a> {
         } else {
             return Ok(0);
         };
-        self.purge(stream, &raw, before).await
-    }
-
-    /// The subject of `raw` matched the filter of its [`OwnerMarkers`].
-    async fn trim_marker(
-        &mut self,
-        stream: &Stream,
-        raw: StreamMessage,
-        until: i128,
-    ) -> Result<u64> {
-        if !is_purge(&raw) || raw.time.unix_timestamp_nanos() > until {
-            return Ok(0);
-        }
-        let last = match stream.get_last_raw_message_by_subject(&raw.subject).await {
-            Ok(last) => last.sequence,
-            Err(e) if e.kind() == RawMessageErrorKind::NoMessageFound => return Ok(0),
-            Err(e) => return Err(e.into()),
-        };
-        if last != raw.sequence {
-            return Ok(0);
-        }
-        let Some(before) = raw.sequence.checked_add(1) else {
-            return Ok(0);
-        };
-        self.purge(stream, &raw, before).await
-    }
-
-    /// Purge the exact subject of `raw` below `before`, which spares any record
-    /// written since `raw` was read.
-    async fn purge(&mut self, stream: &Stream, raw: &StreamMessage, before: u64) -> Result<u64> {
         // Detect an already broken maintenance protocol as well. Only the
         // lock excludes replacement between this check and STREAM.PURGE.
         let info = stream.cached_info();
@@ -280,12 +194,6 @@ impl<'a> BucketMaintenance<'a> {
         ensure!(response.success, "purge refused");
         Ok(response.purged)
     }
-}
-
-fn is_purge(raw: &StreamMessage) -> bool {
-    raw.headers
-        .get("KV-Operation")
-        .is_some_and(|op| op.as_str() == "PURGE")
 }
 
 // The coordinator names each part by owner digest, base revision and content digest.
@@ -311,12 +219,15 @@ mod tests {
     use std::sync::Arc;
 
     async fn start() -> LaidOut {
-        start_for(UNIT).await
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        LaidOut::start(&layout, &["coordinator"]).await
     }
 
-    async fn start_for(unit: &str) -> LaidOut {
-        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
-        LaidOut::start(&layout, &[unit]).await
+    /// The bucket deleted and made again, as a replacement that ignores the lock does.
+    pub(super) async fn replace(admin: &Context, stream: &Stream) -> Stream {
+        let config = stream.cached_info().config.clone();
+        admin.delete_stream(&config.name).await.unwrap();
+        admin.create_stream(config).await.unwrap()
     }
 
     const UNIT: &str = "coordinator";
@@ -416,11 +327,7 @@ mod tests {
 
         let mut lock = BucketMaintenance::acquire(admin, UNIT).await.unwrap();
         let raw = stream.get_raw_message(past.0).await.unwrap();
-        admin.delete_stream(STREAM).await.unwrap();
-        let replacement = admin
-            .create_stream(stream.cached_info().config.clone())
-            .await
-            .unwrap();
+        let replacement = replace(admin, &stream).await;
         let new = hub.doc_create(&name, json!("stuck")).await.unwrap();
         let next = hub.doc_update(&name, json!("trying"), new).await.unwrap();
         assert_eq!(
@@ -494,11 +401,7 @@ mod tests {
         let raw = stream.get_raw_message(1).await.unwrap();
         assert!(BucketMaintenance::acquire(admin, UNIT).await.is_err());
         // Even a manual replacement before the final check is detected.
-        admin.delete_stream(STREAM).await.unwrap();
-        let replacement = admin
-            .create_stream(stream.cached_info().config.clone())
-            .await
-            .unwrap();
+        let replacement = replace(admin, &stream).await;
         assert_eq!(
             store.put(part(1), "new".into()).await.unwrap(),
             raw.sequence
@@ -506,186 +409,5 @@ mod tests {
         assert!(lock.trim(&stream, PREFIX, raw).await.is_err());
         assert_eq!(replacement.get_info().await.unwrap().state.messages, 1);
         lock.finish().await.unwrap();
-    }
-
-    const OWNER: &str = "owner";
-    const OWNER_STREAM: &str = "KV_doc_owner";
-    const AGE: Duration = Duration::from_secs(3600);
-
-    /// The time of the hub's record `sequence`, and `after` more.
-    async fn clock_at(stream: &Stream, sequence: u64, after: Duration) -> ScriptedClock {
-        let raw = stream.get_raw_message(sequence).await.unwrap();
-        let time =
-            chrono::DateTime::from_timestamp(raw.time.unix_timestamp(), raw.time.nanosecond());
-        ScriptedClock::new(time.unwrap() + after)
-    }
-
-    /// Past the age of whatever a test writes after `clock` was read.
-    fn later(clock: &ScriptedClock) -> ScriptedClock {
-        ScriptedClock::new(clock.now() + AGE)
-    }
-
-    async fn owner_page(
-        admin: &Context,
-        markers: OwnerMarkers,
-        clock: &ScriptedClock,
-        cursor: Option<Cursor>,
-        limit: usize,
-    ) -> Page {
-        let lock = BucketMaintenance::acquire(admin, OWNER).await.unwrap();
-        let limit = limit.try_into().unwrap();
-        lock.reclaim_owner(markers, AGE, clock, cursor, limit)
-            .await
-            .unwrap()
-    }
-
-    async fn messages(stream: &Stream) -> u64 {
-        stream.get_info().await.unwrap().state.messages
-    }
-
-    #[tokio::test]
-    async fn owner_markers_go_page_by_page_and_all_else_stays() {
-        let server = start_for(OWNER).await;
-        let admin = server.admin();
-        let hub = server
-            .connect(OWNER, Arc::new(ScriptedClock::at_epoch()))
-            .await
-            .unwrap();
-        let store = admin.get_key_value(bucket(OWNER)).await.unwrap();
-        let stream = admin.get_stream(OWNER_STREAM).await.unwrap();
-        // As the owner leaves them: each deletion keeps its marker alone.
-        for key in ["pending.r-1", "pending.r-2", "doing.q-1.p-1"] {
-            let name = format!("doc.owner.{key}");
-            let made = hub.doc_create(&name, json!({})).await.unwrap();
-            hub.doc_delete(&name, made).await.unwrap();
-        }
-        let live = hub
-            .doc_create("doc.owner.pending.r-3", json!("live"))
-            .await
-            .unwrap();
-        store.delete("pending.r-4").await.unwrap();
-        // Of another shape or family.
-        for other in ["pending.r.x", "doing.q-1", "doing.q.p.x", "note.n-1"] {
-            store.purge(other).await.unwrap();
-        }
-        // A marker with a later value is not its key's last record.
-        store.purge("pending.r-5").await.unwrap();
-        let rewritten = store.put("pending.r-5", "1".into()).await.unwrap();
-        assert_eq!(messages(&stream).await, 11);
-        let clock = clock_at(&stream, rewritten, AGE).await;
-
-        let first = owner_page(admin, OwnerMarkers::Pending, &clock, None, 1).await;
-        assert_eq!(first.purged, 1);
-        assert!(first.next.is_some());
-        // Written in the pass and old enough, but above its ceiling.
-        store.purge("pending.r-6").await.unwrap();
-        let clock = later(&clock);
-        let second = owner_page(admin, OwnerMarkers::Pending, &clock, first.next, 1).await;
-        assert_eq!(second.purged, 1);
-        assert!(second.next.is_some());
-        let end = owner_page(admin, OwnerMarkers::Pending, &clock, second.next, 10).await;
-        assert_eq!((end.next, end.purged), (None, 0));
-        assert_eq!(messages(&stream).await, 10);
-        let again = owner_page(admin, OwnerMarkers::Pending, &clock, None, 10).await;
-        assert_eq!((again.next, again.purged), (None, 1));
-        let doing = owner_page(admin, OwnerMarkers::Doing, &clock, None, 10).await;
-        assert_eq!((doing.next, doing.purged), (None, 1));
-
-        // The live value, the tombstone, four other keys, and the marker with its value.
-        assert_eq!(messages(&stream).await, 8);
-        for gone in ["pending.r-1", "pending.r-2", "pending.r-6", "doing.q-1.p-1"] {
-            assert!(store.entry(gone).await.unwrap().is_none(), "{gone}");
-        }
-        for kept in [
-            "pending.r-4",
-            "pending.r.x",
-            "doing.q-1",
-            "doing.q.p.x",
-            "note.n-1",
-        ] {
-            assert!(store.entry(kept).await.unwrap().is_some(), "{kept}");
-        }
-        let doc = hub.doc_get("doc.owner.pending.r-3").await.unwrap().unwrap();
-        assert_eq!(doc.revision, live);
-        let last = store.entry("pending.r-5").await.unwrap().unwrap();
-        assert_eq!(last.revision, rewritten);
-        assert!(stream.get_raw_message(rewritten - 1).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn an_owner_marker_goes_at_its_age_and_not_before() {
-        let server = start_for(OWNER).await;
-        let admin = server.admin();
-        let store = admin.get_key_value(bucket(OWNER)).await.unwrap();
-        let stream = admin.get_stream(OWNER_STREAM).await.unwrap();
-        store.purge("pending.r-1").await.unwrap();
-        let clock = clock_at(&stream, 1, AGE).await;
-        let young = ScriptedClock::new(clock.now() - Duration::from_nanos(1));
-        let page = owner_page(admin, OwnerMarkers::Pending, &young, None, 10).await;
-        assert_eq!((page.next, page.purged), (None, 0));
-        assert_eq!(messages(&stream).await, 1);
-        let page = owner_page(admin, OwnerMarkers::Pending, &clock, None, 10).await;
-        assert_eq!((page.next, page.purged), (None, 1));
-        assert_eq!(messages(&stream).await, 0);
-    }
-
-    #[tokio::test]
-    async fn a_rewrite_at_any_point_of_an_owner_purge_stays() {
-        let server = start_for(OWNER).await;
-        let admin = server.admin();
-        let store = admin.get_key_value(bucket(OWNER)).await.unwrap();
-        let stream = admin.get_stream(OWNER_STREAM).await.unwrap();
-        store.purge("pending.r-1").await.unwrap();
-        let raw = stream.get_raw_message(1).await.unwrap();
-        let until = raw.time.unix_timestamp_nanos();
-        let mut lock = BucketMaintenance::acquire(admin, OWNER).await.unwrap();
-        // After the marker was read, and before its key's last record is.
-        let new = store.put("pending.r-1", "new".into()).await.unwrap();
-        let observed = raw.clone();
-        assert_eq!(lock.trim_marker(&stream, raw, until).await.unwrap(), 0);
-        assert_eq!(messages(&stream).await, 2);
-        // After that too: the purge itself stops at the marker.
-        let before = observed.sequence + 1;
-        assert_eq!(lock.purge(&stream, &observed, before).await.unwrap(), 1);
-        lock.finish().await.unwrap();
-        assert_eq!(messages(&stream).await, 1);
-        let last = store.entry("pending.r-1").await.unwrap().unwrap();
-        assert_eq!((last.revision, last.value), (new, "new".into()));
-    }
-
-    #[tokio::test]
-    async fn owner_markers_need_the_lock_the_owner_and_the_same_bucket() {
-        let server = start_for(OWNER).await;
-        let admin = server.admin();
-        let store = admin.get_key_value(bucket(OWNER)).await.unwrap();
-        let stream = admin.get_stream(OWNER_STREAM).await.unwrap();
-        store.purge("pending.r-1").await.unwrap();
-        let clock = clock_at(&stream, 1, AGE).await;
-        // Another unit's bucket is refused, and its lock is released.
-        for _ in 0..2 {
-            let lock = BucketMaintenance::acquire(admin, UNIT).await.unwrap();
-            let page = lock
-                .reclaim_owner(OwnerMarkers::Pending, AGE, &clock, None, NonZeroUsize::MIN)
-                .await;
-            assert!(page.is_err());
-        }
-        // A replacement holds the same lock.
-        let mut lock = BucketMaintenance::acquire(admin, OWNER).await.unwrap();
-        assert!(BucketMaintenance::acquire(admin, OWNER).await.is_err());
-        // One that ignores it reuses the sequence, and is found before the purge.
-        let raw = stream.get_raw_message(1).await.unwrap();
-        admin.delete_stream(OWNER_STREAM).await.unwrap();
-        let replacement = admin
-            .create_stream(stream.cached_info().config.clone())
-            .await
-            .unwrap();
-        store.purge("pending.r-1").await.unwrap();
-        let until = raw.time.unix_timestamp_nanos();
-        let refused = lock.trim_marker(&stream, raw, until).await.unwrap_err();
-        assert!(refused.to_string().contains("bucket replaced"), "{refused}");
-        assert_eq!(messages(&replacement).await, 1);
-        lock.finish().await.unwrap();
-        let page = owner_page(admin, OwnerMarkers::Pending, &later(&clock), None, 10).await;
-        assert_eq!(page.purged, 1);
     }
 }

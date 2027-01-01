@@ -597,10 +597,32 @@ Only a settled consumer floor permits
 trimming before `past`. Only the coordinator's evidence part keys lose their
 `PURGE` markers, through the observed sequence (hgl-ai#7489).
 
-For the owner's bucket alone, `reclaim_owner` takes away the last `PURGE` marker of a
-`pending.<request>` or `doing.<thread>.<proposal>` key once it is as old as the caller
-says. Keep a cursor for each of the two `OwnerMarkers`. A live value, a marker with a
-later value, a `DEL` tombstone and any other key stay (hgl-ai#7918).
+**A unit deletes, install sweeps.** `doc_delete` leaves a marker under its key, and a
+listing reads every marker. `BucketMaintenance::sweep` takes them away, in any unit's
+bucket: each key with a `DEL` or `PURGE` marker of an age that the caller gives, by its
+exact subject and up to that marker, so a later value stays. No key for each event for
+good: a unit that makes one for each event, request or try deletes it once it is done
+with, and the sweep does the rest. What nothing deletes, no sweep takes.
+
+No unit purges. A purge names a stream, a subject and a sequence, and not which bucket of
+that name it means, so it is safe only under the lock that keeps replacement out. The right
+to it is the right to empty the stream. Both stay with the administrator.
+
+A call reads at most `records` records, without their values, and ends at the first one
+younger than the age. Pass `Swept::next` to the next call, also where `end` is true: that
+call reads only what came since. Keep `records` small and pause between calls, as the
+services wait in the same line. `families` counts what was read by the first word of the
+key, live records too.
+
+A day is enough for all who read a marker: a watch and a held copy read it within one pull.
+A held copy that missed one finds the key gone by its count (`hub/nats/held.rs`).
+
+The sweep's lock is `MAINT_doc_<unit>` too, and says that it is a sweep's. Left by a sweep
+that was interrupted or got no answer to a purge, it still keeps replacement out. The next
+sweep takes it over once it has not been claimed for `recover_after`, a minute at least,
+and no person has to do anything. Before that, and where another holder has the lock, the
+call gives `Busy`. A sweep never takes a lock of `acquire`, which a replacement, a restore,
+`reclaim` and older versions hold: that one is recovered by hand, as above.
 
 The one-call harness holds the unit to what its `unit.toml` consumes: it reads the events
 and documents named there, a note, and its own unit's names, and a read beyond that is
