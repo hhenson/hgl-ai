@@ -1365,7 +1365,7 @@ mod tests {
         listed.open();
         assert!(late.await?);
         let promoted = bus.hub.doc_get(flight).await?.unwrap();
-        assert_eq!(Input::saved(&promoted), Some(input));
+        assert_eq!(Input::saved(&promoted).as_ref(), Some(&input));
         assert_eq!(promoted.value["recheck"], true);
         Ok(())
     }

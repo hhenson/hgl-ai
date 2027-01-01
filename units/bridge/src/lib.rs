@@ -95,7 +95,7 @@ async fn scan_documents<'a>(
         Err(_) => {
             let keys = hub.doc_keys(prefix).await?;
             Ok(futures::stream::iter(keys)
-                .then(|key| async move { hub.doc_get(&key).await })
+                .then(move |key| async move { hub.doc_get(&key).await })
                 .filter_map(|row| futures::future::ready(row.transpose()))
                 .right_stream())
         }
