@@ -1,14 +1,13 @@
 //! Contract tests for `units/release/` against `contracts/`.
 
 use std::{
-    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use hgl_ai_kit::{
     command::{Command, Ctx, Done},
-    testing::{contract, hub_process::OwnedDir},
+    testing::{contract, contract_fixtures, hub_process::OwnedDir},
     way::Check,
 };
 use hgl_ai_release::{
@@ -47,18 +46,11 @@ const UNITS: [&str; 11] = [
 
 /// The kit's player reads a directory: the contracts of `UNITS` and the unit's manifest.
 fn staged() -> OwnedDir {
-    let dir = OwnedDir::new("release-contracts").unwrap();
-    let of_units = |name: &str| {
-        UNITS
-            .iter()
-            .any(|unit| name.split('/').next() == Some(unit))
-    };
-    for (name, text) in CONTRACTS.iter().filter(|(name, _)| of_units(name)) {
-        let path = dir.path().join("contracts").join(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-    }
-    fs::write(dir.path().join("unit.toml"), include_str!("../unit.toml")).unwrap();
+    let (dir, _, _) =
+        contract_fixtures::stage_unit("release-contracts", include_str!("../unit.toml"), |name| {
+            UNITS.contains(&name.split('/').next().unwrap())
+        })
+        .unwrap();
     dir
 }
 

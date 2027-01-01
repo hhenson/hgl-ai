@@ -1223,10 +1223,7 @@ mod tests {
         let live = Live::default();
         let source = sources().find(|s| s.of == first::BUILD).unwrap();
         let now = parse_stamp("20261218T170000Z").unwrap();
-        let inputs: BTreeMap<String, String> =
-            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/contracts.json")))
-                .unwrap();
-        let running = &inputs["builder/doc.builder.build.v2.examples/ok/running-handed-off.json"];
+        let running = &hgl_ai_kit::testing::contract_fixtures::CONTRACTS["builder/doc.builder.build.v2.examples/ok/running-handed-off.json"];
         let name = format!("{}one", source.of);
         let put = |value| {
             feed.put(

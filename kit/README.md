@@ -628,6 +628,10 @@ tiers. The test target `contracts` checks every example under `contracts/`, and 
 where that tree is absent. A test lists `contract::common()`, the common contracts of
 the checkout, with its own.
 
+For an executable-only test pack, `testing::contract_fixtures::stage_unit`
+stages the selected built-in fixtures and the unit manifest for the player.
+`testing::contract_fixtures::CONTRACTS` also gives tests the published text by path.
+
 ## Command examples
 
 One example describes one run. Its input is `args` after the command's name, plus

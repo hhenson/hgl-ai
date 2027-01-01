@@ -1,11 +1,10 @@
 //! Contract tests for `units/watcher/` against `contracts/`.
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
-use hgl_ai_kit::testing::{contract, hub_process::OwnedDir, player::Fixtures, schema::Schemas};
+use hgl_ai_kit::testing::{
+    contract, contract_fixtures, hub_process::OwnedDir, player::Fixtures, schema::Schemas,
+};
 use hgl_ai_watcher::{schema, service, way};
 use serde_json::{Value, json};
 
@@ -25,17 +24,11 @@ const UNITS: [&str; 8] = [
 ];
 
 fn staged() -> OwnedDir {
-    let dir = OwnedDir::new("watcher-contracts").unwrap();
-    for (name, text) in CONTRACTS.iter() {
-        let unit = name.split('/').next().unwrap();
-        if !UNITS.contains(&unit) {
-            continue;
-        }
-        let path = dir.path().join("contracts").join(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-    }
-    fs::write(dir.path().join("unit.toml"), include_str!("../unit.toml")).unwrap();
+    let (dir, _, _) =
+        contract_fixtures::stage_unit("watcher-contracts", include_str!("../unit.toml"), |name| {
+            UNITS.contains(&name.split('/').next().unwrap())
+        })
+        .unwrap();
     dir
 }
 

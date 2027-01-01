@@ -1,13 +1,14 @@
 //! Contract tests for `units/notifier/` against `contracts/`.
 
 use std::{
-    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use async_trait::async_trait;
-use hgl_ai_kit::testing::{contract, hub_process::OwnedDir, player::Fixtures, schema::Schemas};
+use hgl_ai_kit::testing::{
+    contract, contract_fixtures, hub_process::OwnedDir, player::Fixtures, schema::Schemas,
+};
 use hgl_ai_notifier::{
     item::Item,
     notify::{Error, Notification},
@@ -46,17 +47,11 @@ const UNITS: [&str; 17] = [
 
 /// The kit's player reads a directory: the contracts and the unit's manifest in one.
 fn staged() -> OwnedDir {
-    let dir = OwnedDir::new("notifier-contracts").unwrap();
-    for (name, text) in CONTRACTS.iter() {
-        let unit = name.split('/').next().unwrap();
-        if !UNITS.contains(&unit) {
-            continue;
-        }
-        let path = dir.path().join("contracts").join(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-    }
-    fs::write(dir.path().join("unit.toml"), include_str!("../unit.toml")).unwrap();
+    let (dir, _, _) =
+        contract_fixtures::stage_unit("notifier-contracts", include_str!("../unit.toml"), |name| {
+            UNITS.contains(&name.split('/').next().unwrap())
+        })
+        .unwrap();
     dir
 }
 
