@@ -22,7 +22,7 @@ impl Lander {
                 if !work.passes.is_empty() {
                     judged.standing.train_passed();
                 }
-                let body = judged.status(ask, *place)?;
+                let body = Box::pin(self.status_now(ask, judged, *place)).await?;
                 if lane.told.get(&ask.request) != Some(&body) {
                     self.tell(ask, &body).await?;
                     lane.told.insert(ask.request.clone(), body);

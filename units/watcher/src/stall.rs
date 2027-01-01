@@ -66,7 +66,7 @@ impl Stall {
 /// Choose the version by kind, including for events recovered from the outbox.
 pub(crate) fn contract(body: &Value) -> (&'static str, u32) {
     match body["kind"].as_str() {
-        Some("turns_at_limit") => ("evt.watcher.stall.v6", 6),
+        Some("turns_at_limit" | "test_queue_idle") => ("evt.watcher.stall.v6", 6),
         Some("reader_stopped") => ("evt.watcher.stall.v4", 4),
         _ => ("evt.watcher.stall.v2", 2),
     }

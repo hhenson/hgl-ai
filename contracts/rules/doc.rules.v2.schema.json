@@ -1063,11 +1063,11 @@
     },
     "hosts": {
       "type": "object",
-      "description": "Added (hgl-ai#8361): how many places each host gives, and what goes first. What a host is and has is its own offer (offer.v1). Every key is live and optional.",
+      "description": "Added (hgl-ai#8361): how many places each host gives, and what goes first. What a host is and has is its own offer (offer.v1). Every key is live and optional. Where the whole section is absent, `order` is gate, ready, artifact, iterate and `aged_minutes` is 60; every other default is as its key says.",
       "properties": {
         "places": {
           "type": "object",
-          "description": "How many builds, test runs and turns a host works on at once. `by_host` goes before `default`, kind by kind. 0 closes the host to that kind. A kind that neither names keeps the host's own setting.",
+          "description": "How many builds, test runs and turns a host works on at once. `by_host` goes before `default`, kind by kind. 0 closes the host to that kind. A kind that neither names has 2 for `build`, 2 for `test` and 6 for `turn`.",
           "properties": {
             "default": {
               "type": "object",
@@ -1099,25 +1099,25 @@
         },
         "order": {
           "type": "array",
-          "description": "The classes of waiting work, the first to start first, each once. A class that is not named comes after those that are. Absent: gate, ready, artifact, iterate.",
+          "description": "The classes of waiting work, the first to start first, each once. A class that is not named comes after those that are. Absent from the section: gate, ready, iterate, artifact.",
           "items": {"enum": ["gate", "ready", "iterate", "artifact"]}
         },
         "aged_minutes": {
           "type": "integer",
           "minimum": 1,
           "maximum": 4294967295,
-          "description": "Work that has waited so many minutes goes before every class, the oldest first. Absent: 60."
+          "description": "Work that has waited so many minutes goes before every class, the oldest first. Absent from the section: 20."
         },
         "author": {
           "type": "object",
-          "description": "By repository: where an author's work is compiled and tested before Ready: in the author's `turn`, by the `builder`, or `none` of the two. Absent: as the host's own settings have it.",
+          "description": "By repository: where an author's work is compiled and tested before Ready: in the author's `turn`, by the `builder`, or `none` of the two. No default: for a repository without a row the section says nothing.",
           "additionalProperties": {"enum": ["turn", "builder", "none"]}
         },
         "claim_wait_ms": {
           "type": "integer",
           "minimum": 1,
           "maximum": 4294967295,
-          "description": "How many milliseconds a unit waits for the host that it chose to claim the work. Absent: 1000."
+          "description": "How many milliseconds a host leaves an automatic test run to each host that is preferred to it, before it claims the run itself. Absent: 1000."
         }
       }
     },
@@ -1259,6 +1259,38 @@
           "additionalProperties": {
             "type": "object",
             "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+          }
+        },
+        "author_steps": {
+          "type": "object",
+          "description": "Added (hgl-ai#7868): the steps of `recipe.toml` that an implementor may name in `steps` of its `manual` `iterate` build, by host then repository, for every unit of the repository. Set builder.author_steps.HOST.REPO. Missing: each step that main runs, which is one whose `on` has `main` or is absent. A list narrows that and never adds to it: a listed step that main does not run stays refused. An empty list allows none. The steps that a named step or test needs run without being listed, where main runs them. A build without `manual`, the steps of `tests.toml`, other roles and the operator's builds are not limited by it. Read when the build is accepted.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {"type": "array", "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}}
+          }
+        },
+        "author_step_slots": {
+          "type": "object",
+          "description": "Added (hgl-ai#7868): how many of the iterate builds in `test_slots` may at a time be an implementor's with named steps (`manual`), by host then repository. Set builder.author_step_slots.HOST.REPO. Missing: `test_slots` alone limits them. Each such build takes a place of `test_slots` too, so a larger number adds none. Zero holds new starts. Running builds finish.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+          }
+        },
+        "cargo_incremental": {
+          "type": "object",
+          "description": "Added (hgl-ai#8272): whether the builder's Cargo steps compile incrementally (`CARGO_INCREMENTAL`), by host then repository. Set builder.cargo_incremental.HOST.REPO. Missing: false. A build that runs keeps what it started with.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {"type": "boolean"}
+          }
+        },
+        "rust_seed_gib": {
+          "type": "object",
+          "description": "Added (hgl-ai#8272): the most space in GiB for the Rust build seed that the builder keeps, by host then repository. Set builder.rust_seed_gib.HOST.REPO. Missing or zero: no seed is kept or used. A build that runs keeps what it started with.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 4096}
           }
         },
         "step_jobs": {
@@ -1423,6 +1455,8 @@
               "alive_for": {"type": "integer", "minimum": 2, "maximum": 3600},
               "ready_ask": {"type": "integer", "minimum": 1, "maximum": 300},
               "warm_wait": {"type": "integer", "minimum": 0, "maximum": 86400, "description": "Added (hgl-ai#8137). The longest expected wait on the host that compiled an author's change before, for which the next build of that change still goes there. Default 300."},
+              "author_wait": {"type": "integer", "minimum": 0, "maximum": 604800, "description": "Added (hgl-ai#8310). How long a build that an author asked for may wait in the queue before it ends with the answer that there is no place. Default 0: off."},
+              "author_late": {"type": "integer", "minimum": 60, "maximum": 604800, "description": "Added (hgl-ai#8310). The wait of the oldest queued build of an author from which the host reports it as late. Default 1800."},
               "reread": {"type": "integer", "minimum": 1, "maximum": 3600},
               "kept_retry": {"type": "integer", "minimum": 1, "maximum": 3600},
               "owner_retry": {"type": "integer", "minimum": 1, "maximum": 3600},
@@ -2224,6 +2258,66 @@
           }
         ],
         "description": "At least one."
+      }
+    },
+    "turn_programs": {
+      "type": "object",
+      "description": "Added (hgl-ai#7877): by repository, the programs of its own landed main that a turn of its implementors and reviewers may run (contracts/README.md, \"Programs of landed main in a turn\"). A change holds from the next turn. A repository that is not in the map, or no map: none. At most 8 rows for a repository, each `name` once (reader check). Only the owner, after a tap, and the operator set it.",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$",
+              "description": "The command as the author types it. It equals the last part of `file` (reader check)."
+            },
+            "unit": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,31}$",
+              "description": "The unit whose recipe has the step. `repository` names the recipe at the root."
+            },
+            "step": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$",
+              "description": "The build step that makes the file. The program exists for each Linux and macOS platform that this step runs on."
+            },
+            "file": {
+              "type": "string",
+              "pattern": "^([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+)(/([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+))*$",
+              "description": "The program, one of the step's artifacts, by its path below `artifacts/<step>/` of a build."
+            },
+            "with": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+)(/([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+))*$"
+              },
+              "description": "Further artifacts of the step that the program needs beside it, such as its library: a file, or a directory whole, by the same kind of path. None of them becomes a command in the turn, whatever its name. Absent: none."
+            },
+            "for": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$",
+              "description": "What it is for, in one line for the prompt."
+            },
+            "max_age_hours": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 720,
+              "description": "A program whose `current_at` (doc.builder.program.v1) is longer ago is too old to show. Default 72."
+            }
+          },
+          "required": [
+            "name",
+            "unit",
+            "step",
+            "file",
+            "for"
+          ]
+        }
       }
     },
     "freezes": {

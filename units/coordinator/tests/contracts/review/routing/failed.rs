@@ -204,13 +204,8 @@ async fn recovering_a_sent_retry_clears_only_the_superseded_order() {
             play(&ctx, &busy).await;
         }
         play(&ctx, &end).await;
-        let pool = ctx
-            .hub
-            .doc_get("doc.coordinator.pool")
-            .await
-            .unwrap()
-            .unwrap();
-        let routing = &pool.value["row"]["routing"];
+        let row = row::saved(&ctx).await;
+        let routing = &row["routing"];
         assert_eq!(routing["review"]["sent"], true);
         if busy_retry {
             assert_eq!(routing["quota"]["order"], routing["review"]["id"]);
@@ -709,8 +704,8 @@ async fn the_number_of_tries_is_a_setting() {
 #[tokio::test]
 async fn a_cut_at_any_write_gives_one_note_and_one_decision() {
     for (point, after) in [
-        ("doc.coordinator.pool", 0),
-        ("doc.coordinator.pool", 1),
+        (POOL, 0),
+        (POOL, 1),
         ("assign-inbox", 0),
         ("assign-inbox-ack", 0),
         ("evt.coordinator.decision", 0),

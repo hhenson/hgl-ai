@@ -78,7 +78,7 @@ impl SavedTrain {
             }
         }
         ensure!(
-            train.v != 7 || self.remaining && !self.stack,
+            !train.is_scoped() || self.remaining && !self.stack,
             "invalid saved scoped train"
         );
         self.validate_units(record)?;
@@ -859,13 +859,13 @@ impl Journal {
     }
 
     /// Use the same lease, receiver questions and recovery as singles.
-    pub(crate) async fn dispatch_train(
+    pub(crate) async fn dispatch_train<F: Future<Output = Result<(u64, bool)>>>(
         &mut self,
         remote: &Remotes,
         mark: String,
         work: TrainWork,
         checks: &[MemberCheck<'_>],
-        tail: impl AsyncFn() -> Result<(u64, bool)>,
+        tail: impl Fn() -> F,
         allowed: impl Fn() -> Result<()>,
     ) -> Result<()> {
         self.sent = Sent::No;
@@ -944,7 +944,7 @@ impl Journal {
                     &check.proof,
                     Some((base, &work)),
                     &owners,
-                    async || Ok(check.through),
+                    std::future::ready(Ok(check.through)),
                 )
                 .await?;
             ensure!(
@@ -998,10 +998,16 @@ impl Journal {
         // requires jobs requested for the batch commit itself.
         let gate = (work.gate.unit_train() && work.stack.is_none() && !proofs.is_empty())
             .then(|| units::mark_rows(&proofs));
-        let mode = work.scope().filter(|_| !v5 && last.gate.write_scoped);
-        let (train, single) = if !v5 && reviewed.len() == 1 && gate.is_none() {
-            // One member of a repository-only train uses the single-landing contract.
-            // Its gate ran on the merge. v6 proves work on the head of the PR only.
+        let full = decisions.iter().all(|d| d.full_train);
+        let takes = |mode| {
+            let gate = &last.gate;
+            gate.takes_train(&self.repo, mode, members.len(), full)
+        };
+        let mode = work.scope().filter(|mode| !v5 && takes(*mode));
+        let (train, single) = if !v5 && mode.is_none() && reviewed.len() == 1 && gate.is_none() {
+            // One member of a repository-only train uses the single-landing contract
+            // where v9 is not written. Its gate ran on the merge, and v6 proves work
+            // on the head of the PR only.
             let entry = entries.pop().context("missing member")?;
             let land = Land {
                 repo: None,
@@ -1023,8 +1029,8 @@ impl Journal {
             let mut attempt = attempt::Train {
                 v: if v5 {
                     5
-                } else if mode.is_some() {
-                    7
+                } else if let Some(mode) = mode {
+                    mode.version(members.len())
                 } else if gate.is_some() {
                     4
                 } else {
@@ -1110,7 +1116,7 @@ impl Journal {
                     &check.proof,
                     Some((base, &work)),
                     &owners,
-                    async || Ok(check.through),
+                    std::future::ready(Ok(check.through)),
                 )
                 .await?;
             ensure!(&current == decision, "train decision changed");

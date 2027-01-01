@@ -22,7 +22,7 @@ Its name on the hub, with its major version:
 
 A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply.v1`,
 `override.v1`, `override.v2`, `override-record.v1`, `override-part.v1`, `aside.v1`, `health.v1`, `up.v1`, `alive.v1`, `offer.v1`, `file.unit.v1`,
-`file.hub.v1`, `binding.v1`, `key-token.v1`, `progress.v1`, `work-pass.v1`. A `unit.toml` names ids. The example names of page 5, such as
+`file.hub.v1`, `binding.v1`, `key-token.v1`, `progress.v1`, `work-pass.v1`, `wait.v1`. A `unit.toml` names ids. The example names of page 5, such as
 `bridge.seat.v1`, are read as ids: `evt.bridge.seat.v1`.
 
 ## When a version goes
@@ -194,6 +194,7 @@ common shapes:
 | `key-token.v1` | the value: one part of a key, a string |
 | `progress.v1` | the value: the body of an `evt.<unit>.progress` |
 | `work-pass.v1` | the value of `doc.<unit>.pass.<schedule>.<repo>.<tick>` for a daily job |
+| `wait.v1` | the value of `doc.<unit>.wait.<item>` |
 
 ## The hub
 
@@ -613,6 +614,47 @@ If it stopped before the notes are sent, the author would get neither a new try 
 Until it stops, it asks nothing once the bridge no longer lists the ask.
 If it asks again before the note is admitted, the bridge refuses that note, since a later attempt is in force, and the new attempt sends its own.
 
+## Steps that an author names
+
+Which steps an `iterate` build runs (`req.builder.run.v2`, hgl-ai#7868):
+
+| Build | Steps |
+| --- | --- |
+| An author's with `manual` | the named `steps`, and what they and the named tests need |
+| An author's with named tests and no `manual` | those that `on` and `steps` select, and what the tests need, whatever its `on` |
+| The operator's with `manual` | exactly the named `steps` |
+
+An author's build is refused where a step that `manual` names, or one that has to be added,
+does not run on main.
+
+These settings of `builder` in `doc.rules.v2` are maps by host, then repository:
+
+| Setting | Value | Without an entry |
+| --- | --- | --- |
+| `author_steps` | the steps an implementor may name, among those that main runs | each step that main runs |
+| `author_step_slots` | builds with named steps at a time, within `test_slots` | `test_slots` alone |
+| `cargo_incremental` | a boolean | false |
+| `rust_seed_gib` | 0 to 4096 | 0, no seed |
+
+For example, where `test-programs` needs `generate` and `generate` needs `fmt`, the list
+`["test-programs"]` lets an author name the first alone, and all three run.
+
+`req.rules.set.v3` and `evt.rules.changed.v3` take a host of 32 characters with a repository
+of 100 for each. Their pattern also takes a short pair with a wrong host, such as one of 33
+characters, as an ordinary map key (`reader-bad`), and the schema cannot bound the keys of a
+map. So Rules has to check both names, also in a write of the whole section.
+
+Until Rules splits HOST.REPO for a setting, no edit of one pair works:
+
+- a value is refused;
+- a clear (`null`) removes nothing. Rules can answer `unchanged` while the setting stays in
+  force, so that answer is no proof of a clear.
+
+Rely on neither before Rules supports the pair. Until then write the whole `builder` section
+and read it back. A builder from before a setting ignores it and names it as unknown in
+`doc.builder.resources.v1`. Deploy the readers of `evt.rules.changed.v3` before Rules sends
+it, and the builder before a setting is made.
+
 ## Checking landing rules
 
 For edits requiring comparison under `doc.rules.v2` (`lander`, #7605),
@@ -945,13 +987,60 @@ object with one key, its kind. One of each:
 - `waits_for` counts only in the `blocked` of a worker (`env.seat_parts.kind` is `worker`).
   From a control seat or its topic, as with a designer's edits or an architect's objection,
   it is passed over and makes no wait (reader check).
-- The operator can give a wait too, by a `req.coordinator.override` (hgl-ai#7240). Then
-  `said` names no event and no worker.
+- The operator can give a wait too, by `wait` of
+  [`override.coordinator.v5`](coordinator/override.coordinator.v5.schema.json), with the
+  same `waits_for`. Then `said` names no event and no worker. `unwait` ends a wait,
+  whoever gave it, at the revision that `why` shows in `waiting`. The coordinator serves
+  both with hgl-ai#8002.
+- The coordinator may ask `req.forge.write` for one thing, `remove_label` of `blocked`.
+  The hub's right is of the subject alone, so the forge adaptor checks it (hgl-ai#8014).
+  Until then it refuses, and the coordinator does not ask.
 - `since` is the time at which the hub took the event or that request, as a wait is a
   duration.
 - An issue is over when its change has landed, a pull request when it is merged. Closed
   without that, it still holds the task, and the coordinator tells the controller once.
 - An event without `waits_for` means what it meant before the field came.
+
+## One record for each wait
+
+**The rule.** Each unit that holds an open item keeps exactly one record for it, with a
+debtor and an `until` in the future. Anything else, past a grace, is an alarm
+(hgl-ai#8270).
+
+The record is `wait.v1`, the value of `doc.<unit>.wait.<item>`. An item is open until it has
+ended. The unit that holds its next step writes the record. `<item>` is the kind and its
+parts, each a token in the form of `key-token.v1`:
+
+| `item` | Key |
+| --- | --- |
+| `{"task": {"repo": "demo", "issue": 12}}` | `doc.<unit>.wait.task.demo.12` |
+| `{"pull": {"repo": "demo", "pr": 40}}` | `doc.<unit>.wait.pull.demo.40` |
+| `{"message": {"id": "evt-0022-7c1e"}}` | `doc.<unit>.wait.message.evt-0022-7c1e` |
+| `{"pass": {"repo": "demo"}}` | `doc.<unit>.wait.pass.demo` |
+
+- `item` and `owed_by` are objects with one key, the kind, and both lists of kinds are open,
+  as in `waits_for` above. A reader refuses an object with no key or with two (reader check).
+  It keeps a record of a kind that it does not know, shows it as "other" and holds it to its
+  `until` as any other.
+- `since` is when the wait began. A retry keeps it, moves `until` and adds one to `tries`,
+  which begins at 0 and stays at 4294967295 once it is there. A wait for something else, or
+  owed by another, is a new one with its own `since`.
+- An `until` that has passed by more than the reader's grace is an alarm, whatever `then`
+  says. So is an open item that has had no record for longer than the grace, and a wait that
+  is too old by its `since`, however often `until` has moved.
+- An open item always has a next step, also while work on it runs: then the one who works
+  owes it. So the next wait takes the record's place, in one write. The unit deletes the
+  record only when the item has ended or another unit holds it. That a record is missing
+  never says that the item can go on.
+- `says` and `way` are for a person. A reader shows them as they are, takes neither apart and
+  never runs `way`.
+
+`waits` and `open_waits` of `doc.state.task.v1` and `.v3` may have `says`, `owed_by`, `until`
+and `way` in the same form. State folds each from an event that states it, never from a
+`wait.v1`. Each is optional: a row without them means what it meant before.
+
+**Rollout.** No unit writes or reads `wait.v1` yet. The kit's part comes with hgl-ai#8271.
+No event states the four fields of `doc.state.task` yet, and state writes none of them.
 
 ## Version drift, idle test queues, disk use and turns at the limit
 
@@ -1402,6 +1491,53 @@ tree, no round end, and a new session. The note gives the controller no new righ
    `evt.coordinator.decision.v2` take a decision without an issue and make no task of it.
 3. The coordinator publishes the decision and sends the note (hgl-ai#7984). Until then it
    does neither, since a note sent earlier would only fail its turn.
+
+## Programs of landed main in a turn
+
+An implementor or a reviewer can run programs of its repository that were built from landed main (hgl-ai#7877).
+`turn_programs` in `doc.rules.v2` names them, and no code names a repository or a tool.
+
+It takes from a kept resource (`resource.v1`) the tar and its digest, and has a record of its own.
+A resource's key names its inputs and no commit, a change's build can fill the store where its inputs are main's, and its producer has no network.
+An author has to know the commit, and nothing that a change's build wrote may reach another's turn.
+
+**The builder** writes `doc.builder.program.v1`, one document for a repository, platform and name.
+
+- It looks at the tip of the configured primary's `refs/heads/main` at each `evt.lander.landed` of the repository, at its own start, when the setting changes, and at least once in each quarter of `max_age_hours`.
+  The event only says when to look. The commit comes from that branch, never from a message.
+- Where the tip is `kept.main_sha` and the row's `unit`, `step`, `file` and `with` are those of `kept`, no build is needed while `kept.host` has the bytes:
+  - Only the builder of `kept.host` writes `current_at` alone, and only while it has the bytes of `kept.digest`. Where it has lost them, it builds the tip again.
+  - Another builder of the platform builds the tip again once `current_at` is older than half of `max_age_hours`.
+- In those two cases, and wherever the tip or one of the four fields differs, it claims `trying` by revision and builds the tip: `step` and what that needs, by the recipe of that commit.
+  A tip that comes meanwhile is built next, and those between are left out. Gates and Ready builds go first.
+- The build has a checkout and a build directory of its own. It reads no cache, artifact or resource that a change's build can write.
+- It takes no output of another build, also not of a gate or a Ready with the same tree.
+- Before it writes `kept` it checks that the commit is still in that branch and not older there than the `kept` before. Else it only removes its `trying`.
+- The bytes of `kept` are outside the pruning of artifacts. A builder removes bytes of its own that the document no longer names.
+  Where `kept.main_sha` is no longer in main, or the row is gone, it removes `kept` and its bytes.
+- It publishes no built event and no proof. A failure is in `failed`, and `kept` stays. The same tip is tried again only at the periodic look or after a changed setting.
+
+**The bridge** reads the rules and the document when a turn starts, for its host's platform.
+
+- It takes `kept` only where the four fields are still the row's and `current_at` is not older than `max_age_hours`.
+- It fetches by `req.builder.program.v1`, checks size and digest, and unpacks into a directory named by the digest. It refuses a link, a special file and a path that climbs.
+  A later turn uses the same directory. It goes when no turn uses it and no document names it.
+- It has no right to `req.builder.artifact`, so it can fetch no change's build.
+- Whatever is missing, too old, refused or late, the turn starts, and its row in `request.programs` has `missing`.
+
+**Roles** gives the turn read access to `dir`.
+
+- Roles makes one directory for the turn, which the turn cannot write, with one entry for each row that is there, called `name`. It comes last on PATH, so that it hides no other command.
+  No directory of a tar is on PATH. So a file of `with`, or any other file beside a program, is never a command, also not where another row has its name and is missing.
+  Examples: `turn-programs-companion-has-the-name-of-a-row` in `doc.rules.v2`, and the two `programs-companion-…` in `cmd.roles.turn.v3`.
+- An entry starts `dir`/`file` by that path, with the arguments as given, so the program finds its `with` at the same relative places.
+- Where the name is on PATH already, roles makes no entry and says so.
+- The program runs inside the turn's own cap. Its HOME, caches and temporary files are in the turn's folder.
+- The prompt has one line for each row: the name, what it is for, the first 12 digits of the commit, the age, and that the author's own change is not in it. For one with `missing` it has the name and the reason.
+
+Order of the parts: these contracts, rules (hgl-ai#7884), the builder (hgl-ai#7881), the cards of `design/v3/3-contracts.md` (hgl-ai#7892), roles (hgl-ai#7882), the bridge (hgl-ai#7883), and then the setting.
+A rules from before its part refuses the key. Its part also keeps the key to the owner and the operator, and refuses two rows with one `name`, which would share one document.
+Before the bridge's part no request has `programs`. A roles from before its part ignores the field.
 
 ## Rights follow the names
 

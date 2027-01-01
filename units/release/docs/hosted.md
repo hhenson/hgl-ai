@@ -13,7 +13,7 @@ An error is shown as `::error::` too, and the exit is then 1.
 | Step | What it does | In place of |
 | --- | --- | --- |
 | `plan` | Tells `published`, `build` and `build_run` | `release-plan.sh` |
-| `verify` | Checks each archive, its checksum file and its attestation, and tells `manifest` | `verify-release.sh` |
+| `verify` | Checks each archive, its checksum file, which has to name it, and its attestation, and tells `manifest` | `verify-release.sh` |
 | `publish` | Makes or finishes the draft, and publishes it once it has the verified files alone | `publish-release.sh` |
 | `formula --out FILE` | Renders the formula from the checksum files of the build | `tap-formula.sh formula` |
 | `package TARGET` | Builds the units of a platform and packs them | `release-package.sh` |

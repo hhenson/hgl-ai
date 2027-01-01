@@ -9,7 +9,7 @@ use crate::{Task, evt::At, redact, schema, wake};
 use anyhow::Result;
 use futures::{FutureExt, StreamExt};
 use hgl_ai_kit::{
-    Hub, HubError, Message, Seat, Time,
+    Hub, HubError, Message, Time,
     clock::{parse_stamp, utc_stamp},
 };
 use serde::{Deserialize, Serialize};
@@ -333,6 +333,11 @@ impl Waiting {
         if !sound(&waits_for) {
             return Err("invalid waits_for".into());
         }
+        // The schema of the parts takes any seat.
+        let seat = &value["said"]["seat_parts"];
+        if !seat.is_null() && seat["kind"] != "worker" {
+            return Err("said by a seat that is no worker".into());
+        }
         let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
         Ok(Self {
             task,
@@ -401,12 +406,17 @@ impl Thread {
         matches!(state, "answered" | "withdrawn" | "closed").then_some(state)
     }
 
-    /// Whether the note of the answer, or of the close, starts this worker by
-    /// itself: it asked, and no turn has taken that note yet. One that is not taken
-    /// within `seconds` is waited for no longer.
-    pub fn starts(&self, seat: &Seat, since: &str, now: Time, seconds: usize) -> bool {
+    /// Whether the note of the answer, or of the close, starts by itself the worker
+    /// that has this document of the bridge: it asked, and no turn has taken that
+    /// note yet. One that is not taken within `seconds` is waited for no longer.
+    ///
+    /// The thread has the written name of the seat that asked, which can name two.
+    /// The bridge keeps the question in the document of the very seat until a turn
+    /// takes the note.
+    pub fn starts(&self, worker: &Value, since: &str, now: Time, seconds: usize) -> bool {
         let thread = &self.0;
-        if thread["seat"] != seat.written() {
+        let mut asks = worker["asks"].as_array().into_iter().flatten();
+        if !asks.any(|ask| ask["kind"] == "question" && ask["id"] == thread["id"]) {
             return false;
         }
         let Some(at) = thread["updated_at"].as_str().and_then(parse_stamp) else {
@@ -520,34 +530,35 @@ mod tests {
 
     #[test]
     fn only_the_answer_to_its_own_question_starts_a_worker_by_itself() {
-        let seat = Seat::Worker {
-            role: "impl".into(),
-            repo: "demo".into(),
-            issue: 12,
-        };
+        const Q: &str = "q-0123abcd";
+        let asked = |id: &str, kind: &str| json!({"asks":[{"id":id,"kind":kind}]});
+        let own = asked(Q, "question");
         let at = "20270101T080000Z";
         let now = parse_stamp(at).unwrap() + chrono::Duration::seconds(10);
-        let thread = |by: &str, state: &str, answer: Value| {
-            Thread(json!({"seat":by,"state":state,"updated_at":at,"answer":answer}))
+        // A reviewer of final-x#12 and a final reviewer of x#12 have this one name.
+        let name = "review-final-x#12";
+        let thread = |state: &str, answer: Value| {
+            Thread(json!({"id":Q,"seat":name,"state":state,"updated_at":at,"answer":answer}))
         };
-        let own = "impl-demo#12";
         for (thread, since, starts) in [
-            (thread(own, "answered", json!({})), at, true),
-            (thread("triage", "answered", json!({})), at, false),
-            (thread(own, "answered", json!({"taken_by":own})), at, false),
-            (thread(own, "answered", json!({"dropped":"x"})), at, false),
-            (thread(own, "withdrawn", Value::Null), at, false),
-            (thread(own, "closed", Value::Null), at, true),
+            (thread("answered", json!({})), at, true),
+            (thread("answered", json!({"taken_by":name})), at, false),
+            (thread("answered", json!({"dropped":"x"})), at, false),
+            (thread("withdrawn", Value::Null), at, false),
+            (thread("closed", Value::Null), at, true),
             // Its note came before the worker said that it waits.
-            (
-                thread(own, "closed", Value::Null),
-                "20270101T090000Z",
-                false,
-            ),
+            (thread("closed", Value::Null), "20270101T090000Z", false),
         ] {
             let why = thread.0.to_string();
-            assert_eq!(thread.starts(&seat, since, now, 60), starts, "{why}");
-            assert!(!thread.starts(&seat, since, now, 10), "{why}");
+            assert_eq!(thread.starts(&own, since, now, 60), starts, "{why}");
+            assert!(!thread.starts(&own, since, now, 10), "{why}");
+            for other in [
+                json!({}),
+                asked("q-89abcdef", "question"),
+                asked(Q, "build"),
+            ] {
+                assert!(!thread.starts(&other, since, now, 60), "{why} {other}");
+            }
         }
     }
 }
