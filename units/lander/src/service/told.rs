@@ -1,8 +1,26 @@
 use super::*;
 
+/// Keep the judgement beside the public status. Only the body goes to EVT.
+#[derive(Clone, PartialEq)]
+pub(super) struct Report {
+    body: Value,
+    stale: Option<String>,
+}
+
+impl Report {
+    pub(super) fn new(body: Value, standing: &Standing) -> Self {
+        let stale = if body["outcome"] == "not_ready" {
+            standing.stale_evidence().map(str::to_owned)
+        } else {
+            None
+        };
+        Self { body, stale }
+    }
+}
+
 impl Lander {
-    pub(super) async fn tell(&self, ask: &LandAsk, body: &Value) -> Result<()> {
-        let event = Draft::new("evt.lander.status", body.clone())
+    pub(super) async fn tell(&self, ask: &LandAsk, report: &Report) -> Result<()> {
+        let event = Draft::new("evt.lander.status", report.body.clone())
             .id(format!("status-{}", hub::new_id()))
             .about(ask.about());
         let place = self.hub.publish(event).await?.place.seq;
@@ -54,7 +72,7 @@ impl Lander {
         ask: &LandAsk,
         judged: &mut Judged,
         place: (usize, usize),
-    ) -> Result<Value> {
+    ) -> Result<Report> {
         self.confirm_minimum(judged).await;
         judged.status(ask, place)
     }
@@ -63,7 +81,7 @@ impl Lander {
     /// the command past that, so line 8 names no other.
     pub(super) async fn tell_all(
         &self,
-        told: &mut BTreeMap<String, Value>,
+        told: &mut BTreeMap<String, Report>,
         words: &BTreeMap<String, String>,
         batch: Batch,
         asks: &[(LandAsk, (usize, usize))],
@@ -195,4 +213,130 @@ pub(super) fn rebuilt(lines: &[String]) -> Check {
         "nothing: the lander goes on by itself. A change whose evidence no longer counts needs \
          it again, or merge",
     )
+}
+
+impl Lane {
+    /// A repeat of the same evidence cannot cure a rejected request or
+    /// receipt. Ordinary waits for a turn, gate or train have no deadline here.
+    pub(super) fn stale_evidence(&mut self, now: Time, limit: u32) -> BTreeMap<String, String> {
+        let mut alarms = BTreeMap::new();
+        if !self.served {
+            // The other lander now owns the queue. Rejudge from scratch
+            // if this loop ever takes it back.
+            self.told.clear();
+            self.stale.clear();
+            return alarms;
+        }
+        self.stale.retain(|id, _| self.told.contains_key(id));
+        for (id, report) in &self.told {
+            let Some(why) = &report.stale else {
+                self.stale.remove(id);
+                continue;
+            };
+            let row = self
+                .stale
+                .entry(id.clone())
+                .or_insert_with(|| (why.clone(), now));
+            if &row.0 != why {
+                *row = (why.clone(), now);
+            }
+            if now - row.1 >= seconds(limit) {
+                let key = format!("{}#{}", self.repo, report.body["pr"]);
+                alarms.insert(key, format!("not_ready for at least {limit}s: {why}"));
+            }
+        }
+        alarms
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn serving() -> Lane {
+        let mut lane = Lane::new("demo".into());
+        lane.served = true;
+        lane
+    }
+
+    fn report(pr: u64, item: usize, why: anyhow::Error) -> Report {
+        let ask = LandAsk {
+            repo: "demo".into(),
+            pr,
+            issue: None,
+            head: "a".repeat(40),
+            asked_at: Time::UNIX_EPOCH,
+            request: format!("ask-{pr}"),
+            revision: 1,
+            under_way: false,
+        };
+        let mut standing = Standing::default();
+        standing.take::<()>(item, Err(why));
+        Report::new(standing.status(&ask, None, &[], (1, 1)), &standing)
+    }
+
+    fn stale(pr: u64, seq: u64) -> Report {
+        report(pr, 2, on(2, crate::evidence::earlier(seq)))
+    }
+
+    fn at(s: i64) -> Time {
+        Time::from_timestamp(s, 0).unwrap()
+    }
+
+    #[test]
+    fn stale_evidence_warns_only_while_the_same_reason_persists() {
+        let mut lane = serving();
+        lane.told.insert("ask".into(), stale(12, 17));
+        assert!(lane.stale_evidence(at(0), 30).is_empty());
+        assert!(lane.stale_evidence(at(29), 30).is_empty());
+        let warnings = lane.stale_evidence(at(30), 30);
+        assert!(warnings["demo#12"].contains("EVT 17"));
+        lane.told.insert("ask".into(), stale(12, 22));
+        assert!(lane.stale_evidence(at(31), 30).is_empty());
+        lane.told
+            .insert("ask".into(), report(12, 1, on(1, "waiting for the turn")));
+        assert!(lane.stale_evidence(at(100), 30).is_empty());
+        lane.told.insert("ask".into(), stale(12, 17));
+        assert!(lane.stale_evidence(at(200), 30).is_empty());
+        lane.told.clear();
+        assert!(lane.stale_evidence(at(300), 30).is_empty());
+        assert!(lane.stale.is_empty());
+    }
+
+    #[test]
+    fn a_replacement_build_can_cite_an_old_build_without_warning() {
+        let mut lane = serving();
+        let more = format!(" ({})", crate::evidence::earlier(17));
+        let why = Judged::default()
+            .note(
+                ("unit", "platform"),
+                "platform",
+                State::Building("replacement".into()),
+                &more,
+            )
+            .unwrap();
+        assert!(why.contains("build replacement asked") && why.contains("present visit"));
+        lane.told.insert("ask".into(), report(12, 5, on(5, why)));
+        assert!(lane.stale_evidence(at(0), 30).is_empty());
+        assert!(lane.stale_evidence(at(60), 30).is_empty());
+    }
+
+    #[test]
+    fn every_overdue_pr_is_visible_until_the_lane_is_followed() {
+        let mut lane = serving();
+        let rejected = crate::contract_read::Rejected("designer failure".into());
+        lane.told
+            .insert("a".into(), report(12, 1, anyhow::Error::msg(rejected)));
+        lane.told.insert("b".into(), stale(13, 22));
+        assert!(lane.stale_evidence(at(0), 30).is_empty());
+        let alarms = lane.stale_evidence(at(30), 30);
+        let health = deferred(&alarms);
+        assert!(health.detail.contains("demo#12") && health.detail.contains("designer failure"));
+        assert!(health.detail.contains("demo#13") && health.detail.contains("EVT 22"));
+        lane.served = false;
+        assert!(lane.stale_evidence(at(31), 30).is_empty());
+        assert!(lane.told.is_empty() && lane.stale.is_empty());
+        lane.served = true;
+        assert!(lane.stale_evidence(at(61), 30).is_empty());
+    }
 }

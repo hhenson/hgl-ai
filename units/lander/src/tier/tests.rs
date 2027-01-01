@@ -1055,6 +1055,51 @@ mod visits {
         }
     }
 
+    #[test]
+    fn a_late_look_counts_the_read_until_another_push_of_the_same_commit() {
+        use hgl_ai_kit::Time;
+        let at = |s| Time::from_timestamp(s, 0).unwrap();
+        for (t, mut events) in [initial(), fixture()] {
+            let mut ready = decode(
+                include_bytes!(
+                    "../../../../contracts/roles/evt.roles.ready.v1.examples/ok/ready.json"
+                ),
+                5,
+            );
+            ready.env.about = events[2].env.about.clone();
+            events.push(ready);
+            read_contract(t, &mut events, 5);
+            let judge = |events: &[Message], moved, floor| {
+                let mut events = events.to_vec();
+                for m in &mut events {
+                    let time = at(m.place.seq as i64);
+                    m.place = m.place.clone().with_accepted_at(time);
+                }
+                let originals = crate::evidence::complete_originals(&events, &[]).unwrap();
+                let seen = facts::from_originals(t, &originals).unwrap();
+                let mut asked = answered(events.len(), false);
+                asked.moved = Some((at(moved), floor));
+                let present = crate::contract_read::Present::of(&seen, Some(&asked));
+                crate::contract_read::check(
+                    t,
+                    &originals,
+                    present,
+                    Some("designer"),
+                    true,
+                    |_, _| false,
+                )
+            };
+            // Ready at 5, request at 6. Observation only after the turn ended.
+            assert!(judge(&events, 4, 0).is_ok());
+            assert!(judge(&events, 5, 0).is_err());
+            assert!(judge(&events, 4, 5).is_err());
+            assert!(judge(&events, 7, 0).is_err());
+            push(&mut events, t.head, 72);
+            next(&mut events, 3);
+            assert!(judge(&events, 4, 0).is_err());
+        }
+    }
+
     /// Only the receiver knows of the move. The lander asked it at `after`.
     #[test]
     fn a_delayed_assignment_from_before_a_move_that_no_event_told_of_does_not_count() {
