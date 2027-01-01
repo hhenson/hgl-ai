@@ -52,19 +52,42 @@ fn left_out(row: &Value) -> bool {
     !row["selection"].is_null() || !row["trigger_skip"].is_null()
 }
 
+/// Whether the row `told` of a run is that of the step which `planned` leaves out.
+fn is_skip(told: &Value, planned: &Value) -> bool {
+    let mut same = ["name", "selection", "trigger_skip", "left_for"].iter();
+    left_out(planned) && same.all(|k| planned[k] == told[k])
+}
+
+/// Whether `run` has no row but of skipped steps that `planned` knows, each once.
+fn tells_only_skips(run: &Value, planned: impl Fn(&Value) -> bool) -> bool {
+    let mut names = BTreeSet::new();
+    run["steps"].as_array().is_some_and(|rows| {
+        rows.iter().all(|row| {
+            row["status"] == "skipped" && planned(row) && names.insert(row["name"].as_str())
+        })
+    })
+}
+
+/// The row of the step `name` that a Ready without a plan leaves for the train.
+fn for_train(name: &Value) -> Value {
+    json!({"name":name,"trigger_skip":"trigger-mismatch","left_for":"train"})
+}
+
 /// Whether the refusal in `run`, if it has one, can be of the pass `old` and came before any
-/// step. What its recipe says is [`reported`].
+/// step. This holds after the link too, without the pack. What its recipe says is [`reported`].
 pub(super) fn is_sound(run: &Value, old: &Value) -> bool {
     let Some(report) = run.get("ready_budget") else {
         return true;
+    };
+    let planned = |told: &Value| match old["test_plan"].as_array() {
+        Some(plan) => plan.iter().any(|row| is_skip(told, row)),
+        None => is_skip(told, &for_train(&told["name"])),
     };
     let (required, pool) = (&report["required_bytes"], &report["pool_bytes"]);
     run["ended_at"].is_string()
         && run["reason"].as_str().is_some_and(|s| !s.trim().is_empty())
         && run["note_owed"].is_null()
-        && run["steps"]
-            .as_array()
-            .is_some_and(|rows| rows.iter().all(|row| row["status"] == "skipped"))
+        && tells_only_skips(run, planned)
         && [&run["host"], &run["builder"], &old["host"]]
             .iter()
             .all(|host| **host == report["tester"])
@@ -78,8 +101,7 @@ pub(super) fn is_sound(run: &Value, old: &Value) -> bool {
 /// `None`: it has none.
 fn unplanned(step: &Step) -> Option<Value> {
     if step.train_only() {
-        return Some(json!({"name":step.name,"trigger_skip":"trigger-mismatch",
-            "left_for":"train"}));
+        return Some(for_train(&json!(step.name)));
     }
     let other = |t: &StepTrigger| !matches!(t, StepTrigger::Nightly | StepTrigger::Train);
     let runs = step.on.as_ref().is_none_or(|on| on.iter().any(other));
@@ -147,19 +169,10 @@ fn reported(run: &Value, old: &Value, bytes: &[u8]) -> Result<()> {
             rows
         }
     };
-    let mut told = BTreeSet::new();
-    for row in run["steps"].as_array().into_iter().flatten() {
-        let same = |planned: &Value| {
-            ["name", "selection", "trigger_skip", "left_for"]
-                .iter()
-                .all(|k| planned[k] == row[k])
-        };
-        ensure!(
-            rows.iter().any(|(_, row)| left_out(row) && same(row))
-                && told.insert(row["name"].as_str()),
-            "a row is not of a step that is left out"
-        );
-    }
+    ensure!(
+        tells_only_skips(run, |told| rows.iter().any(|(_, row)| is_skip(told, row))),
+        "a row is not of a step that is left out"
+    );
     let mut largest: Option<(&str, u64)> = None;
     for (step, _) in rows.iter().filter(|(_, row)| !left_out(row)) {
         let Some(gb) = step.memcap_gb else { continue };

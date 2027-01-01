@@ -93,7 +93,7 @@ builder reads `artifacts/pack/tests.toml` from the host of the pass. Its digest
 has to be the run's `recipe_rev`, and the named step the first with the largest
 limit of its own among those that the plan runs. The file has to be of that
 repository and unit, and the plan one that the tester takes. Rows of the run may
-name only steps that are left out, each as the plan does. While the file cannot be read
+name only steps that are left out, each as the plan does, also after the link. While the file cannot be read
 the fence waits. The link proves this check from then on. The rebuild goes only
 to a pair whose tester is live, is not the one that refused, and has an
 `in_force.pool_bytes` of at least `required_bytes`. This holds for the choice,

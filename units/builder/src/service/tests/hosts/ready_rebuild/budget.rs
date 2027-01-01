@@ -351,6 +351,55 @@ async fn the_plan_of_a_repository_decides_which_limit_counts() {
     }
 }
 
+/// The record of the run is changed after the link, when the pack is gone. Neither a new start
+/// nor the start of the rebuild goes by one that contradicts its plan.
+#[tokio::test(start_paused = true)]
+async fn a_linked_refusal_is_held_to_its_plan_without_the_pack() {
+    let skip = json!({"name":"docs-links","status":"skipped","selection":"unrelated"});
+    let train = json!({"name":"train","status":"skipped",
+        "trigger_skip":"trigger-mismatch","left_for":"train"});
+    for (whole, steps, counts) in [
+        (true, json!([skip]), true),
+        (true, json!([{"name":"test","status":"skipped"}]), false),
+        (
+            true,
+            json!([{"name":"docs-links","status":"skipped"}]),
+            false,
+        ),
+        (true, json!([skip, skip]), false),
+        (false, json!([train]), true),
+        (false, json!([{"name":"unit","status":"skipped"}]), false),
+        (false, json!([train, train]), false),
+    ] {
+        let text = if whole { WHOLE } else { TESTS };
+        let mut f = Fenced::new(|old, run| {
+            refused_here(old, run);
+            if whole {
+                planned(old, run);
+                run["recipe_rev"] = crate::lane::digest(text.as_bytes()).into();
+                run["ready_budget"]["step"] = "test".into();
+                run["ready_budget"]["required_bytes"] = (48 * GIB).into();
+            }
+        })
+        .await;
+        pack(&f.site, id(&f.old), text);
+        let by = f.link().await;
+        fs::remove_file(tests_file(&f.site, id(&f.old))).unwrap();
+        f.run["steps"] = steps.clone();
+        f.fence(&f.run).await;
+        let (mac, _busy) = mac(&f).await;
+        // No pair is there: a fence that stands waits for one, and another is over.
+        let got = rebuild_at(&mac, &f).await;
+        assert_eq!(got.is_err(), counts, "{steps}");
+        assert!(!f.has(&by).await);
+        let mut next = next_of(&f, &by, MAC, "queued");
+        f.save(&next).await;
+        let why = mac.worker.stopped(mac.h.as_ref(), &mut next).await.unwrap();
+        let wanted = (!counts).then_some(rebuild::UNPROVEN);
+        assert_eq!(why.as_deref(), wanted, "{steps}");
+    }
+}
+
 /// What the tester refuses in a plan hides no limit, and a pass of other steps has none.
 #[tokio::test(start_paused = true)]
 async fn a_plan_or_a_recipe_that_the_tester_refuses_links_nothing() {
