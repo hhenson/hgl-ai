@@ -10,7 +10,6 @@ use crate::hub::{Answer, Draft, Hub, is_id};
 
 const WAYS: [&str; 2] = [SKIP, UNSKIP];
 const LITERAL: &str = "--message=";
-const WAIT: Duration = Duration::minutes(5);
 
 /// The two ways common to every service.
 pub fn list() -> Done {
@@ -101,14 +100,14 @@ impl Order {
         &self.body
     }
 
-    /// Send as the operator and wait for the service's reply.
+    /// Send as the operator, using the service's validated wait for this request.
     // new-copy: exception: #6485 moves the units to this reply handler in separate changes.
-    pub async fn send(&self, hub: &dyn Hub) -> Result<Done> {
+    pub async fn send(&self, hub: &dyn Hub, wait: Duration) -> Result<Done> {
         let mut draft = Draft::new(format!("req.{}.override", self.unit), self.body.clone());
         if let Some(id) = &self.id {
             draft = draft.id(id);
         }
-        let until = hub.clock().now() + WAIT;
+        let until = hub.clock().now() + wait;
         let (id, reply) = match hub.request(draft, until).await? {
             Answer::Reply(m) => Reply::of(&m.body).context("invalid reply")?,
             Answer::NoAnswer { id } => {
@@ -136,6 +135,7 @@ impl Order {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Clock;
     use crate::hub::memory::MemoryHub;
     use crate::testing::schema::Schemas;
     use futures::StreamExt as _;
@@ -209,6 +209,20 @@ mod tests {
     }
 
     #[test]
+    fn a_value_named_thread_leaves_the_trailing_output_flag_in_place() {
+        for way in WAYS {
+            let (order, json) = routed(&[
+                way, "m-1", "--reason", "restore", "--id", "--thread", "--json",
+            ]);
+            assert_eq!(order.id.as_deref(), Some("--thread"));
+            assert!(json);
+            let (order, json) = routed(&[way, "m-1", "--reason", "--thread", "--json"]);
+            assert_eq!(order.body()["reason"], "--thread");
+            assert!(json);
+        }
+    }
+
+    #[test]
     fn global_flags_cannot_move_another_message_into_the_order() {
         for way in WAYS {
             let words = [way, "--json", "--thread", "--json", "--reason", "restore"];
@@ -246,19 +260,21 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_operator_gets_the_reply_and_its_request_id() {
-        let (bus, _) = MemoryHub::scripted();
+        let (bus, clock) = MemoryHub::scripted();
         bus.only("req.demo.override", &["operator"]);
         let service = bus.connect("demo");
         let mut requests = service.requests("demo").await.unwrap();
         let operator = bus.connect("operator");
-        for (id, reply, text) in [
-            ("o-1", Reply::done(), "skip m-1 done (o-1)\n"),
+        for (seconds, id, reply, text) in [
+            (42, "o-1", Reply::done(), "skip m-1 done (o-1)\n"),
             (
+                300,
                 "o-2",
                 Reply::accepted(),
                 "skip m-1 accepted, its record follows (o-2)\n",
             ),
             (
+                300,
                 "o-3",
                 Reply::refused("busy"),
                 "skip m-1 refused: busy (o-3)",
@@ -266,16 +282,18 @@ mod tests {
         ] {
             let order = parse("demo", &["skip", "m-1", "--reason", "r", "--id", id]).unwrap();
             let value = reply.body(id);
+            let wait = Duration::seconds(seconds);
             let served = async {
                 let given = requests.next().await.unwrap().unwrap();
                 let msg = given.message.as_ref().unwrap();
                 assert_eq!(msg.env.kind, "req.demo.override");
                 assert_eq!(msg.env.id, id);
+                assert_eq!(msg.env.until, Some(clock.now() + wait));
                 assert_eq!(&msg.body, order.body());
                 service.answer(msg, value.clone()).await.unwrap();
                 given.ack().await.unwrap();
             };
-            let (sent, ()) = tokio::join!(order.send(&operator), served);
+            let (sent, ()) = tokio::join!(order.send(&operator, wait), served);
             if reply.state == State::Refused {
                 let error = sent.unwrap_err();
                 assert_eq!(error.to_string(), text);

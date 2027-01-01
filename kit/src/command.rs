@@ -219,12 +219,14 @@ pub(crate) fn arguments(
     let mut words = 0;
     let mut after_override = false;
     let mut message_way = false;
-    let mut takes_value = false;
+    let mut needs_message = false;
+    let mut value_of = None;
     std::iter::from_fn(move || {
         let a = it.next()?;
         // Removing a global flag here could move the next word into the message slot.
         // A thread can also be named --json. Keep these words for the override parser.
-        if std::mem::take(&mut takes_value) {
+        if std::mem::take(&mut needs_message) || value_of == Some("--thread") {
+            value_of = None;
             return Some(Ok(Arg::Word(a)));
         }
         let (flag, inline) = a
@@ -241,11 +243,18 @@ pub(crate) fn arguments(
                 })
                 .ok_or_else(|| Usage(format!("{flag} needs a file"))),
             _ => {
-                let message = after_override && matches!(a.as_str(), way::SKIP | way::UNSKIP);
-                after_override = words < 2 && a == "override";
-                words += 1;
-                message_way |= message;
-                takes_value = message || (message_way && a == "--thread");
+                if message_way {
+                    // Only an option word can introduce a value. A reason or request
+                    // id can itself be spelled --thread.
+                    if value_of.take().is_none() {
+                        value_of = Some(a.as_str());
+                    }
+                } else {
+                    message_way = after_override && matches!(a.as_str(), way::SKIP | way::UNSKIP);
+                    needs_message = message_way;
+                    after_override = words < 2 && a == "override";
+                    words += 1;
+                }
                 Ok(Arg::Word(a))
             }
         })
@@ -336,8 +345,8 @@ impl Write for CommandOutput<'_> {
 
 /// Run the result of [parse] or [parse_process] with the caller's streams.
 /// The caller can map a parse error to [Usage] or [WithValue] before dispatch.
-/// Only `--json` is read from `args`, even on a parse error. The command gets
-/// `stdin` as supplied here, without reading the request again.
+/// Use the parsed output mode, falling back to `--json` in `args` on a parse error.
+/// The command gets `stdin` as supplied here, without reading the request again.
 pub fn run_parsed(
     cmd: &dyn Command,
     args: &[String],
@@ -346,7 +355,9 @@ pub fn run_parsed(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let json = args.iter().any(|a| a == "--json");
+    let json = parsed
+        .as_ref()
+        .map_or_else(|_| args.iter().any(|a| a == "--json"), |ctx| ctx.json);
     let result = parsed.and_then(|ctx| match ctx.args.first().map(String::as_str) {
         Some("health") => health(cmd, &ctx),
         _ => cmd.run_with_io(
@@ -538,6 +549,7 @@ mod tests {
         fn run(&self, ctx: &Ctx) -> anyhow::Result<Done> {
             match ctx.args.first().map(String::as_str) {
                 Some("say") => Ok(Done::new(json!({ "said": ctx.request.clone() }), "said it")),
+                Some("override") => Ok(Done::new(json!(ctx.args), ctx.args.join(" "))),
                 Some("gate") => Err(WithValue::new(
                     NotReady("not met".into()),
                     json!({ "missing": ["linux"] }),
@@ -562,6 +574,30 @@ mod tests {
             String::from_utf8(out).unwrap(),
             String::from_utf8(err).unwrap(),
         )
+    }
+
+    #[test]
+    fn only_a_global_json_flag_selects_json_output_for_an_override() {
+        for way in [way::SKIP, way::UNSKIP] {
+            for message in ["--json", "--message=--json"] {
+                let mut args = vec![
+                    "override", way, message, "--thread", "--json", "--reason", "restore",
+                ];
+                let (code, out, _) = call(&args, "");
+                assert_eq!(code, EXIT_OK);
+                assert_eq!(out, format!("{}\n", args.join(" ")));
+                args.push("--json");
+                let (code, out, _) = call(&args, "");
+                assert_eq!(code, EXIT_OK);
+                assert_eq!(
+                    serde_json::from_str::<Value>(&out).unwrap(),
+                    json!(args[..args.len() - 1])
+                );
+            }
+        }
+        let (code, out, _) = call(&["say", "--request", "-", "--json"], "bad");
+        assert_eq!(code, EXIT_FAIL);
+        assert!(serde_json::from_str::<Value>(&out).unwrap()["error"].is_string());
     }
 
     #[test]
