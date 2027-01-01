@@ -271,9 +271,16 @@ async fn next_head(p: &Player, ctx: &Ctx, writer: Option<Message>) {
     }
 }
 
+/// The reviewer's turn for this request found no such head.
+fn head_gone(m: &mut Message) {
+    not_prepared(m);
+    m.body["error"] = json!("pushed head not found");
+}
+
+/// #8162: the newest Ready is at another head, so the failure is not counted.
 #[tokio::test]
 async fn a_superseded_checkout_failure_does_not_offer_again_for_the_queued_review() {
-    let (p, unit, ctx, first) = quota::reviewing(false).await;
+    let (mut p, unit, ctx, first) = quota::reviewing(false).await;
     let answering = p.answer_requests(&unit).await;
     next_head(&p, &ctx, Some(next_writer())).await;
     let notes = asks(&p);
@@ -285,21 +292,90 @@ async fn a_superseded_checkout_failure_does_not_offer_again_for_the_queued_revie
     );
     assert_eq!(replacement.env.recipient(), first.env.recipient());
 
-    let failed = reviewer_turn(&p, "ended", "checkout", &first, |m| {
-        not_prepared(m);
-        m.body["error"] = json!("pushed head not found");
-    });
+    let gone = reviewer_turn(&p, "ended", "checkout", &first, head_gone);
     for _ in 0..2 {
-        play(&ctx, &failed).await;
-        assert_eq!(asks(&p).len(), 2);
-        assert_eq!(told(&p).len(), 1);
+        play(&ctx, &gone).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
     }
-    let reports = all(&p, "note.escalate");
-    assert_eq!(reports.len(), 1);
-    let report = reports[0].body["text"].as_str().unwrap();
-    assert!(report.contains("pushed head not found"), "{report}");
-    assert!(!report.contains("coordinator again"), "{report}");
+    assert!(all(&p, "note.escalate").is_empty());
+
+    // The same failure at the standing head is the first one that counts.
+    let standing = reviewer_turn(&p, "ended", "standing-1", replacement, head_gone);
+    for m in [&standing, &standing, &gone] {
+        play(&ctx, m).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (3, 0));
+    }
+    let again = asks(&p).pop().unwrap();
+    let about = again.env.about.as_ref().unwrap();
+    assert_eq!(about.head.as_deref(), Some(NEXT));
+    let second = reviewer_turn(&p, "ended", "standing-2", &again, head_gone);
+    for m in [&second, &second, &gone] {
+        play(&ctx, m).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (3, 1));
+    }
+    let said = told(&p).remove(0);
+    assert!(reason(&said).contains("2 in a row"), "{}", reason(&said));
+    // The seat's own series has these two as well, one fewer than it reports.
+    let mut series = decisions(&p, "escalate");
+    series.retain(|m| m.body["rule"] == "seat-failures");
+    assert!(series.is_empty(), "{series:?}");
     assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// #8162: the author pushed, and its Ready is still to come.
+#[tokio::test]
+async fn a_checkout_failure_after_a_push_is_superseded_before_the_next_ready() {
+    let (p, unit, ctx, first) = quota::reviewing(false).await;
+    let answering = p.answer_requests(&unit).await;
+    let mut push = pr(0, "synchronized-with-files", NEXT, Some(12));
+    push.body["whole"] = json!(true);
+    push.env.id = "pushed".into();
+    inject(&p, &mut push);
+    play(&ctx, &push).await;
+
+    let gone = reviewer_turn(&p, "ended", "checkout", &first, head_gone);
+    for _ in 0..2 {
+        play(&ctx, &gone).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (1, 0));
+    }
+    next_head(&p, &ctx, Some(next_writer())).await;
+    let notes = asks(&p);
+    assert_eq!(notes.len(), 2, "{:?}", one(&ctx).await.choice);
+    let about = notes[1].env.about.as_ref().unwrap();
+    assert_eq!(about.head.as_deref(), Some(NEXT));
+    play(&ctx, &gone).await;
+    assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
+    assert!(all(&p, "note.escalate").is_empty());
+    assert!(answering.findings().is_empty());
+}
+
+/// #8162: without proof that the head is superseded the failure stays.
+#[tokio::test]
+async fn a_checkout_failure_with_an_unread_note_or_a_merged_change_is_told() {
+    for merged in [false, true] {
+        let (p, unit, ctx, first) = quota::reviewing(false).await;
+        let answering = p.answer_requests(&unit).await;
+        next_head(&p, &ctx, Some(next_writer())).await;
+        if merged {
+            let mut merge = pr(0, "merged", NEXT, None);
+            merge.env.id = "merged".into();
+            inject(&p, &mut merge);
+            play(&ctx, &merge).await;
+        }
+        let gone = reviewer_turn(&p, "ended", "checkout", &first, |m| {
+            head_gone(m);
+            if !merged {
+                let lost = json!({"id":"note-lost","kind":"review"});
+                m.body["notes"].as_array_mut().unwrap().push(lost);
+            }
+        });
+        play(&ctx, &gone).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 1), "{merged}");
+        let said = told(&p).remove(0);
+        assert!(reason(&said).contains("pushed head not found"));
+        assert!(answering.findings().is_empty());
+    }
 }
 
 const PTY: &str = "failed to create PTY: open /dev/ptmx: permission denied";

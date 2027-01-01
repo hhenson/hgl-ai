@@ -878,13 +878,30 @@ impl Ends {
         let h = &self.site.h;
         self.old.guard_launches(h, run, &cancel).unwrap();
         tokio::task::spawn_blocking(move || {
-            let started = cancel.launch(|| Ok::<_, ()>(((), || {}))).unwrap();
-            assert_eq!(started.is_none(), cancel.is_cancelled());
-            started.is_some()
+            // Held back, it asks before it is made ready again.
+            while cancel
+                .launch(|| Ok::<_, ()>(((), || {})))
+                .unwrap()
+                .is_none()
+            {
+                if !cancel.goes_on() {
+                    return false;
+                }
+            }
+            true
         })
     }
     async fn starts(&self) -> bool {
         self.launch(&self.run().await).await.unwrap()
+    }
+    fn mark(&self) -> std::path::PathBuf {
+        self.old.lane.live.dir().join(format!(".end-{RUN}"))
+    }
+    /// A hub for the new tester that refuses it every write but those before an end.
+    fn denied(&self) -> Bus {
+        let before = "doc.tester.override-before.>";
+        self.site.p.hub.grant("lander", before);
+        self.site.p.connect("lander")
     }
     /// The lock of the steps of the run, if nobody has it.
     fn launch_lock(&self) -> Option<FileLock> {
@@ -1138,9 +1155,10 @@ async fn an_end_while_cap_waits_for_memory_is_answered_and_keeps_the_step_from_s
         ends.tell(by).await;
         // The watch has the cancel of the run itself, and here none reached the step.
         assert!(!run.is_cancelled());
-        let launch = move || step.launch(|| Ok::<_, ()>(((), || {}))).unwrap().is_some();
-        let started = tokio::task::spawn_blocking(launch).await.unwrap();
-        assert!(!started, "{by:?}");
+        let started = step.launch(|| Ok::<_, ()>(((), || {}))).unwrap();
+        assert!(started.is_none(), "{by:?}");
+        let goes_on = tokio::task::spawn_blocking(move || step.goes_on());
+        assert!(!goes_on.await.unwrap());
         assert!(run.is_cancelled());
         ends.pass().await;
         ends.is_over(by).await;
@@ -1220,7 +1238,7 @@ async fn no_step_starts_from_before_the_end_is_on_the_hub() {
             mark.reached().await;
             let run = ends.run().await;
             assert!(run["ending"].is_null() && run["closed"].is_null());
-            // A step would wait here for what the hub says.
+            // A step would be held back here.
             assert!(ends.launch_lock().is_none(), "{by:?}");
             mark.open();
         });
@@ -1238,7 +1256,7 @@ async fn an_end_that_cannot_stop_the_steps_changes_nothing() {
     for by in ALL {
         let mut ends = Ends::handed_over().await;
         let before = ends.run().await;
-        let file = ends.old.lane.live.dir().join(format!(".end-{RUN}"));
+        let file = ends.mark();
         // A file cannot be made through this link, and it does not count as one.
         std::os::unix::fs::symlink("missing/file", &file).unwrap();
         match by {
@@ -1275,10 +1293,7 @@ async fn an_end_that_is_not_on_the_hub_stops_no_step() {
     for by in ALL {
         for refused in [true, false] {
             let mut ends = Ends::handed_over().await;
-            // One that can read everything, and write what comes before the end alone.
-            let hub = ends.site.p.connect("lander");
-            let before = "doc.tester.override-before.>";
-            ends.site.p.hub.grant("lander", before);
+            let hub = ends.denied();
             let run = ends.run().await;
             let mark = ends.site.p.hub.gate(&format!("put:{}", key(RUN)));
             let closure = ends.closure();
@@ -1301,13 +1316,14 @@ async fn an_end_that_is_not_on_the_hub_stops_no_step() {
                 if refused {
                     mark.open();
                     assert!(end.await, "{by:?}");
+                    assert!(!ends.mark().exists());
                 }
                 launch
             };
             assert!(launch.await.unwrap(), "{by:?}");
             assert!(ends.starts().await);
             assert_eq!(ends.run().await, run);
-            assert!(!ends.cancel.is_cancelled());
+            assert!(!ends.cancel.is_cancelled() && !ends.mark().exists());
 
             ends.tell(by).await;
             assert!(!ends.starts().await);
@@ -1322,23 +1338,112 @@ async fn an_end_that_is_not_on_the_hub_stops_no_step() {
 #[tokio::test(start_paused = true)]
 async fn a_step_that_cannot_ask_the_hub_waits_without_the_lock() {
     let ends = Ends::handed_over().await;
-    let run = get(ends.h(), RUN).await.unwrap();
-    std::fs::write(ends.old.lane.live.dir().join(format!(".end-{RUN}")), b"").unwrap();
-    let read = || ends.site.p.hub.gate(&format!("get:{}", key(RUN)));
-    let first = read();
-    // This read fails, as where the hub is away, and the next one does not.
-    ends.h().doc_delete(&run.name, run.revision).await.unwrap();
-    let launch = ends.launch(&run.value);
-    first.reached().await;
+    std::fs::write(ends.mark(), b"").unwrap();
+    ends.site.p.hub.cut(&key(RUN), 0);
+    let asks = ends.site.p.hub.gate(&format!("put:{}", key(RUN)));
+    let launch = ends.launch(&ends.run().await);
+    asks.reached().await;
     assert!(ends.launch_lock().is_none());
-    ends.h().doc_create(&run.name, run.value).await.unwrap();
-    let second = read();
-    first.open();
-    second.reached().await;
-    assert!(ends.launch_lock().is_some());
-    second.open();
+    asks.open();
+    // It asks again only once the clock goes on.
+    drop(FileLock::wait(ends.old.launch_file(RUN)).await.unwrap());
+    assert!(ends.mark().exists());
+    ends.site.p.clock.advance(chrono::Duration::seconds(1));
     assert!(launch.await.unwrap());
+    assert!(!ends.mark().exists());
     ends.stop().await;
+}
+
+/// The write of a closure got no answer, and lands after a step has read the run, or once
+/// the step was let through.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_lands_late_is_seen_or_refused() {
+    for seen in [true, false] {
+        let mut ends = Ends::handed_over().await;
+        let mut late = get(ends.h(), RUN).await.unwrap();
+        late.value["closed"] = true.into();
+        late.value["ending"] = "closed".into();
+        ends.site.p.hub.cut(&key(RUN), 0);
+        let closure = ends.closure();
+        ends.new.handle(ends.h(), &closure).await.unwrap_err();
+        assert!(ends.mark().exists());
+
+        let run = ends.run().await;
+        let asks = ends.site.p.hub.gate(&format!("put:{}", key(RUN)));
+        let launch = ends.launch(&run);
+        asks.reached().await;
+        let lands = || {
+            ends.h()
+                .doc_update(&late.name, late.value.clone(), late.revision)
+        };
+        if seen {
+            lands().await.unwrap();
+        }
+        asks.open();
+        assert_eq!(launch.await.unwrap(), !seen);
+        if !seen {
+            let refused = lands().await.unwrap_err();
+            assert!(matches!(refused, HubError::Conflict { .. }), "{refused}");
+            assert_eq!(ends.run().await, run);
+        }
+        ends.new.handle(ends.h(), &closure).await.unwrap();
+        assert!(!ends.starts().await);
+        ends.pass().await;
+        ends.is_over(By::Closure).await;
+        ends.stop().await;
+    }
+}
+
+/// The kit gives the request again while the old tester stops the run.
+#[tokio::test(start_paused = true)]
+async fn a_second_delivery_of_an_end_that_stands_is_not_refused() {
+    let mut ends = Ends::handed_over().await;
+    ends.tell(By::End).await;
+    // Neither the disk nor the hub takes anything more.
+    std::fs::remove_file(ends.mark()).unwrap();
+    std::os::unix::fs::symlink("missing/file", ends.mark()).unwrap();
+    let hub = ends.site.p.connect("lander");
+    assert_eq!(ends.way_by(hub).await, None);
+    ends.pass().await;
+    ends.is_over(By::End).await;
+    assert!(matches!(ends.way().await, Some(WayOutcome::Done(_))));
+    ends.stop().await;
+}
+
+/// The first write got no answer, and the hub refuses the next one.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_may_stand_is_refused_only_once_it_cannot_land() {
+    for landed in [true, false] {
+        let mut ends = Ends::handed_over().await;
+        let hub = ends.denied();
+        ends.site.p.hub.cut(&key(RUN), 0);
+        {
+            let mut way = Box::pin(ends.way_by(hub.clone()));
+            assert!(futures::poll!(&mut way).is_pending());
+            if landed {
+                let by = ends.end().env.id;
+                let land = |r: &mut Value| {
+                    r["ending"] = by.clone().into();
+                    Ok(true)
+                };
+                amend(ends.h(), RUN, land).await.unwrap();
+            }
+            ends.site.p.clock.advance(chrono::Duration::seconds(1));
+            assert_eq!(way.await, None);
+        }
+        assert_eq!(ends.way_by(hub.clone()).await, None);
+        // A step settles it.
+        assert_eq!(ends.starts().await, !landed);
+        let again = ends.way_by(hub).await;
+        match landed {
+            true => assert_eq!(again, None),
+            false => assert!(matches!(again, Some(WayOutcome::Refused(_)))),
+        }
+        ends.pass().await;
+        let status = if landed { "not-run" } else { "pass" };
+        assert_eq!(ends.run().await["status"], status);
+        ends.stop().await;
+    }
 }
 
 /// The hub can still have the first write of the document, which got no answer. It refuses

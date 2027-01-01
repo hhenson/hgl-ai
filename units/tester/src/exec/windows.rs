@@ -188,7 +188,7 @@ impl Launcher {
         drop(command);
         let Some(((mut child, job, start, marker), _hook)) = started else {
             return Ok(StepRun {
-                stopped: true,
+                held_back: true,
                 ..Default::default()
             });
         };

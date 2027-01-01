@@ -391,12 +391,18 @@ Ready from being built again. A start removes the documents of runs that are ove
   take it. A close decision marks the runs as closed before the task. So
   after any of these no step of the run starts and no pass is saved, also once the task is open
   again. A step that waits for the memory of the host is in the way of no end.
-- Just before a step starts, it takes the lock `logs.live/.launch-RUN`. An end holds that while
-  it leaves the file `.end-RUN` and writes to the hub. Where the file is there, the step asks
-  the hub whether the run goes on. So an end that the hub refused, or that was cut short, stops
-  no step. Where the file cannot be written, the end of this run is not written to the hub, and
-  the caller is told. A close decision can have ended other runs of its task by then. It is
-  given again.
+- An end holds the lock `logs.live/.launch-RUN` while it leaves the file `.end-RUN` and writes
+  to the hub. Until the hub has answered, no step of the run starts. Where the hub refuses the
+  write, the file goes and the run goes on. Where no answer comes, or the new tester dies, the
+  file stays. The next step then reads the run and, if that goes on, writes it anew, so that a
+  late write of the end is refused. Then it removes the file and starts.
+- A step that finds such an end when its cap has started gives the cap back. It asks for a new
+  one once the matter is settled, so none of this counts as time of the step.
+- `override end` is refused only where nothing of it is on the hub or can still get there. Until
+  that is known the kit gives the request again.
+- Where the file cannot be written, the end of this run is not written to the hub, and the
+  caller is told. A close decision can have ended other runs of its task by then. It is given
+  again.
 - Where the document cannot be written, `cancel` is accepted all the same, and the new tester
   or the next one tries again until the old one hears of it.
 - After it gave the work up, the old tester asks the hub before each step whether the run goes

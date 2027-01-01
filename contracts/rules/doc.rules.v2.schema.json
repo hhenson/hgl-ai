@@ -1362,6 +1362,7 @@
               "cap_grace": {"type": "integer", "minimum": 21, "maximum": 300},
               "alive_for": {"type": "integer", "minimum": 2, "maximum": 3600},
               "ready_ask": {"type": "integer", "minimum": 1, "maximum": 300},
+              "warm_wait": {"type": "integer", "minimum": 0, "maximum": 86400, "description": "Added (hgl-ai#8137). The longest expected wait on the host that compiled an author's change before, for which the next build of that change still goes there. Default 300."},
               "reread": {"type": "integer", "minimum": 1, "maximum": 3600},
               "kept_retry": {"type": "integer", "minimum": 1, "maximum": 3600},
               "owner_retry": {"type": "integer", "minimum": 1, "maximum": 3600},

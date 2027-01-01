@@ -35,10 +35,10 @@ pub struct Cancel(Arc<Mutex<CancelState>>, Option<Arc<Mutex<CancelState>>>);
 pub(crate) trait Launches: Send + Sync {
     /// Wait until it is known whether the run goes on, or `step` is stopped. It can take long.
     fn goes_on(&self, step: &Cancel) -> bool;
-    /// Just before `step` starts. This waits only while somebody tries to end the run.
-    /// `None`: the run is over, or `step` is stopped. Else it is held until the step can be
-    /// stopped.
-    fn hold(&self, step: &Cancel) -> std::io::Result<Option<Box<dyn Send>>>;
+    /// Just before a step starts, when its time already counts, so this waits for nothing.
+    /// It is held until the step can be stopped. `None`: somebody is trying to end the run,
+    /// and [`Self::goes_on`] waits for what comes of it.
+    fn hold(&self) -> std::io::Result<Option<Box<dyn Send>>>;
 }
 
 #[derive(Default)]
@@ -134,20 +134,19 @@ impl Cancel {
     }
 
     /// Serialize the final spawn and stop-hook registration with cancellation.
-    /// Do setup before this call and wait for the child only after it returns.
+    /// Do setup before this call and wait for the child only after it returns. `None` without
+    /// a cancel: ask [`Self::goes_on`] again, and then make the step ready anew, with all of
+    /// its time.
     pub(crate) fn launch<T, E, F: Fn() + Send + 'static>(
         &self,
         start: impl FnOnce() -> Result<(T, F), E>,
     ) -> Result<Option<(T, Hook)>, E> {
-        let _held = match self.launches().map(|l| l.hold(self)) {
+        let _held = match self.launches().map(|l| l.hold()) {
             None => None,
             Some(Ok(Some(held))) => Some(held),
-            Some(Ok(None)) => {
-                self.end_run();
-                return Ok(None);
-            }
+            Some(Ok(None)) => return Ok(None),
             Some(Err(e)) => {
-                tracing::warn!(%e, "a step does not start: cannot see whether its run goes on");
+                tracing::warn!(%e, "a step is held back: cannot see whether its run goes on");
                 return Ok(None);
             }
         };
@@ -447,6 +446,8 @@ pub struct StepRun {
     /// `memory` or `time`.
     pub limit: Option<&'static str>,
     pub stopped: bool,
+    /// Nothing of it ran, as somebody was trying to end its run: see [`until_let`].
+    pub held_back: bool,
     /// The supervisor could not retain the complete parser input.
     pub output_incomplete: bool,
     /// Bytes of child output written to the step log before any supervisor
@@ -468,6 +469,19 @@ pub struct StepRun {
     /// It did not start because this host lacks a program that it needs, which `error`
     /// names. As with a blocked tool, that stops no other step.
     pub blocked: bool,
+}
+
+/// Make a step ready with `run` until it is not held back. Each time waits for what it was
+/// held back for before the time of the step counts.
+pub(crate) fn until_let(cancel: &Cancel, mut run: impl FnMut() -> StepRun) -> StepRun {
+    loop {
+        let mut ran = run();
+        if ran.held_back && !cancel.is_cancelled() {
+            continue;
+        }
+        ran.stopped |= std::mem::take(&mut ran.held_back);
+        return ran;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,0 +1,41 @@
+{
+  "args": [
+    "--request",
+    "make.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "user": {
+      "kind": "turn",
+      "seat": {
+        "kind": "worker",
+        "role": "review",
+        "repo": "demo",
+        "issue": 12
+      },
+      "turn": "20261219T103000Z-host-a-review-demo-12-1-2"
+    },
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "at": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b"
+  },
+  "result": {
+    "key": "host-a=demo=12",
+    "dir": "work/demo-12-read-1",
+    "file": {
+      "repo": "demo",
+      "issue": 12,
+      "review": true,
+      "head": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b",
+      "base": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b",
+      "main": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b",
+      "start": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b",
+      "created_at": "20261219T103000Z",
+      "sessions": {}
+    },
+    "reused": false
+  }
+}

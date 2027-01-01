@@ -7,9 +7,14 @@
 //!
 //! The fence of a task orders a closure, a new opening and an end with the save of a result,
 //! for all testers of the host. The steps of a run have a lock of their own, `.launch-RUN`, so
-//! that they wait for nothing but an end of this run. An end holds it while it leaves `.end-RUN`
-//! and writes to the hub. That file ends nothing: it has each step ask the hub, under the lock,
-//! just before it starts. So an end that was refused or cut short stops no step.
+//! that they wait for nothing but an end of this run. An end holds it alone while it leaves
+//! `.end-RUN` and writes to the hub. That file says that the write may have reached the hub, or
+//! may still do so. An end that the hub refused for certain takes it away again.
+//!
+//! No step starts while the file is there or the lock is taken. It gives its cap back, which has
+//! no time for the hub, and settles the matter before it asks for another: it reads the run, and
+//! if that goes on writes it anew, so that the hub refuses what is still under way, and then
+//! removes the file.
 use super::*;
 use crate::lock::FileLock;
 use sha2::{Digest, Sha256};
@@ -22,7 +27,7 @@ const ENDS: &str = "doc.tester.end.";
 const FENCE: &str = ".task-";
 /// Before the ID of a run in the name of the lock that the start of its steps takes.
 const LAUNCH: &str = ".launch-";
-/// Before the ID of a run that somebody wants to end: the hub says whether it is to.
+/// Before the ID of a run whose end is on the hub or can still get there.
 const ENDED: &str = ".end-";
 
 /// The lock of a task. The file goes with it.
@@ -131,23 +136,12 @@ impl crate::exec::Launches for Steps {
         let look = self.worker.may_start(self.h.as_ref(), &self.r, step);
         self.runtime.block_on(look)
     }
-    fn hold(&self, step: &Cancel) -> std::io::Result<Option<Box<dyn Send>>> {
-        loop {
-            let lock = FileLock::lock(&self.worker.launch_file(&self.id))?;
-            if !self.worker.end_file(&self.id).try_exists()? {
-                return Ok(Some(Box::new(lock)));
-            }
-            let goes_on = self.worker.goes_on(self.h.as_ref(), &self.r);
-            match self.runtime.block_on(goes_on) {
-                Ok(goes_on) => return Ok(goes_on.then(|| Box::new(lock) as Box<dyn Send>)),
-                // An end can need the lock to get through at all.
-                Err(_) => drop(lock),
-            }
-            let wait = self.worker.hub_lets(self.h.as_ref(), &self.r, step);
-            if !self.runtime.block_on(wait) {
-                return Ok(None);
-            }
-        }
+    fn hold(&self) -> std::io::Result<Option<Box<dyn Send>>> {
+        let Some(lock) = FileLock::try_shared(&self.worker.launch_file(&self.id))? else {
+            return Ok(None);
+        };
+        let ends = self.worker.may_end(&self.id)?;
+        Ok((!ends).then(|| Box::new(lock) as Box<dyn Send>))
     }
 }
 
@@ -179,6 +173,11 @@ impl Worker {
         if !self.owns(&r) {
             return Ok(false);
         }
+        // What stands needs nothing that can fail.
+        if pending(&r) && asked(&r) && (!closed || r["closed"] == true) {
+            self.tell(h, id, by).await;
+            return Ok(true);
+        }
         // Held until the hub has answered, so that no step starts in between.
         let launches = match pending(&r) {
             true => Some(
@@ -199,17 +198,32 @@ impl Worker {
             }
             Ok(close || end)
         })
-        .await?;
-        drop(launches);
-        if !pending(&d.value) || !self.owns(&d.value) {
-            return Ok(false);
+        .await;
+        let ends = match &d {
+            Ok(d) => pending(&d.value) && self.owns(&d.value),
+            // This write can still reach the hub.
+            Err(e) => unreachable(e),
+        };
+        if let Some((_lock, true)) = &launches
+            && !ends
+            && let Err(e) = std::fs::remove_file(self.end_file(id))
+        {
+            tracing::warn!(%id, %e, "its next step asks the hub first");
         }
-        // From here on the run ends, also if nobody is woken yet.
+        drop(launches);
+        d?;
+        if ends {
+            self.tell(h, id, by).await;
+        }
+        Ok(ends)
+    }
+
+    /// The run `id` ends from here on, also if nobody is woken yet.
+    async fn tell(&self, h: &dyn Hub, id: &str, by: &str) {
         if let Err(e) = wake(h, id, by).await {
             tracing::warn!(%id, %e, "the other tester hears of this end later");
             self.wake_later(id.into(), by.into());
         }
-        Ok(true)
     }
 
     /// Wake the tester that has the run `id` until it is done. The next start goes on with
@@ -240,16 +254,22 @@ impl Worker {
         self.lane.live.dir().join(format!("{LAUNCH}{id}"))
     }
 
-    /// From now on each step of the run `id` asks the hub just before it starts, and none
-    /// starts while this lock is held.
-    async fn stop_launches(&self, id: &str) -> std::io::Result<FileLock> {
+    /// Whether an end of the run `id` is on the hub or can still get there.
+    fn may_end(&self, id: &str) -> std::io::Result<bool> {
+        self.end_file(id).try_exists()
+    }
+
+    /// No step of the run `id` starts from now on, until one has settled what comes of this.
+    /// Nor is it settled while the lock is held. Whether no earlier end is open.
+    async fn stop_launches(&self, id: &str) -> std::io::Result<(FileLock, bool)> {
         let path = self.launch_file(id);
         let lock = match FileLock::try_lock(&path)? {
             Some(lock) => lock,
             None => FileLock::wait(path).await?,
         };
+        let first = !self.may_end(id)?;
         std::fs::write(self.end_file(id), b"")?;
-        Ok(lock)
+        Ok((lock, first))
     }
 
     /// The run `id` has its final record, and none of its steps is left here.
@@ -264,15 +284,25 @@ impl Worker {
         clear(h, id).await
     }
 
-    /// The same for the lander's `cancel`, which is sent once. So a write without an answer
-    /// is tried again here, and the fence is free meanwhile.
+    /// The same for the lander's `cancel`, which is sent once. So one that may or may not be
+    /// on the hub is tried again here, and the fence is free meanwhile.
     pub(super) async fn cancel_beside(&self, h: &dyn Hub, r: &Value) -> Result<()> {
         let id = field(r, "id")?;
-        retry_unreachable(h, id, || async {
-            let _fence = self.fence_run(r).await?;
-            self.ask_end(h, id, "cancel", false).await.map(drop)
-        })
-        .await
+        let attempt = || async {
+            let ask = async {
+                let _fence = self.fence_run(r).await?;
+                self.ask_end(h, id, "cancel", false).await.map(drop)
+            };
+            match ask.await {
+                Err(e) if unreachable(&e) || self.may_end(id).unwrap_or(true) => Err(e),
+                known => Ok(Some(known)),
+            }
+        };
+        let start = h.clock().now();
+        match attempt().await {
+            Ok(Some(known)) => known,
+            _ => retry_on_clock(h.clock(), start, id, std::future::pending(), attempt).await,
+        }
     }
 
     /// The task of the run `id`, which an earlier tester has, is over. The caller holds
@@ -288,10 +318,15 @@ impl Worker {
         if !self.is_beside(id) {
             return Ok(false);
         }
-        retry_unreachable(h, id, || async {
+        let waits = retry_unreachable(h, id, || async {
             let r = get(h, id).await?.value;
             if !pending(&r) || !self.owns(&r) {
                 return Ok(false);
+            }
+            // This request has done its part, and nothing may refuse it any more.
+            if r[ENDING] == m.env.id {
+                self.tell(h, id, &m.env.id).await;
+                return Ok(true);
             }
             // What it was before this request, for the answer that comes later.
             override_before(h, &m.env.id, &r).await?;
@@ -299,7 +334,15 @@ impl Worker {
             // No other read after it: one that fails would refuse an end that stands.
             self.ask_end(h, id, &m.env.id, false).await
         })
-        .await
+        .await;
+        match waits {
+            // An end can be on the hub, this one or another, so this is no refusal yet.
+            Err(e) if self.may_end(id).unwrap_or(true) => {
+                tracing::warn!(%id, %e, "it is not known yet whether this run ends");
+                Ok(true)
+            }
+            known => known,
+        }
     }
 
     /// From now on another tester takes the requests and events. End each run that is left
@@ -340,24 +383,15 @@ impl Worker {
     /// Whether the run `r` goes on. False too where `step` is stopped. While the hub does not
     /// say, this waits.
     pub(super) async fn may_start(&self, h: &dyn Hub, r: &Value, step: &Cancel) -> bool {
-        // Until this tester gives the work up, each end comes through this process.
-        if !*self.stop.borrow() {
-            return !step.is_cancelled();
-        }
-        self.hub_lets(h, r, step).await
-    }
-
-    /// [`Self::may_start`], also where this tester still has the work.
-    async fn hub_lets(&self, h: &dyn Hub, r: &Value, step: &Cancel) -> bool {
-        let look = || async { self.goes_on(h, r).await.map(Some) };
+        let clock = h.clock();
+        let start = clock.now();
+        let look = || async { self.look(h, r).await.map(Some) };
         let goes_on = async {
             match look().await {
                 Ok(goes_on) => goes_on.unwrap_or(false),
                 Err(e) => {
                     let id = r["id"].as_str().unwrap_or_default();
                     tracing::warn!(%id, %e, "a step waits: does its run go on?");
-                    let clock = h.clock();
-                    let start = clock.now();
                     retry_on_clock(clock, start, id, std::future::pending(), look).await
                 }
             }
@@ -369,12 +403,42 @@ impl Worker {
         }
     }
 
-    async fn goes_on(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
+    async fn look(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
         let id = field(r, "id")?;
-        let now = get(h, id).await?.value;
-        if !pending(&now) || !self.current(&now) || now["closed"] == true || asked(&now) {
-            return Ok(false);
+        let path = self.launch_file(id);
+        // The steps of this run hold it together. An end, or what settles one, has it alone.
+        let ends = FileLock::try_shared(&path)?.is_none() || self.may_end(id)?;
+        if ends {
+            let _lock = FileLock::wait(path).await?;
+            if self.may_end(id)? {
+                return self.settle_end(h, r, id).await;
+            }
         }
+        // Until this tester gives the work up, each end comes through this process.
+        if !*self.stop.borrow() {
+            return Ok(true);
+        }
+        let now = get(h, id).await?.value;
+        Ok(self.goes_on(&now) && self.is_open(h, r).await?)
+    }
+
+    /// Find out what came of an end of the run `r`. The caller holds the lock of its steps.
+    async fn settle_end(&self, h: &dyn Hub, r: &Value, id: &str) -> Result<bool> {
+        // The same value again: a write that got no answer is of an earlier revision, so the
+        // hub has it by now, which this finds, or refuses it from here on.
+        let now = amend(h, id, |now| Ok(self.goes_on(now))).await?.value;
+        let goes_on = self.goes_on(&now) && self.is_open(h, r).await?;
+        if goes_on {
+            std::fs::remove_file(self.end_file(id))?;
+        }
+        Ok(goes_on)
+    }
+
+    fn goes_on(&self, now: &Value) -> bool {
+        pending(now) && self.current(now) && now["closed"] != true && !asked(now)
+    }
+
+    async fn is_open(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
         match task(r) {
             Some(t) => Ok(!closing::is_closed(h, &t).await?),
             None => Ok(true),

@@ -211,7 +211,7 @@ impl Local {
         &self,
         ws: &Workspace,
         step: &StepSpec,
-        cmd: impl FnOnce(&mut super::launch::Launch) -> std::io::Result<Command>,
+        cmd: impl Fn(&mut super::launch::Launch) -> std::io::Result<Command>,
         spec: CapSpec,
         log: &Path,
         cancel: &Cancel,
@@ -428,7 +428,7 @@ impl Executor for Local {
 
     #[cfg(windows)]
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
-        self.launcher.run(ws, step, log, cancel)
+        super::until_let(cancel, || self.launcher.run(ws, step, log, cancel))
     }
     #[cfg(unix)]
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
@@ -445,35 +445,32 @@ impl Executor for Local {
         };
         let mut needs = step.tools.clone();
         needs.retain(|(_, tool)| none.is_some() && super::apple::is_compiler(tool));
-        let run = self.run_step_cmd(
-            ws,
-            step,
-            |launch| {
-                let root = Path::new(&ws.src).canonicalize()?;
-                let cwd = root.join(&step.cwd).canonicalize()?;
-                if !cwd.starts_with(&root) {
-                    return Err(std::io::Error::other("invalid working directory"));
-                }
-                let env = step_env(&step.env, std::env::var("PATH").ok(), apple.as_ref())?;
-                let program = self.launcher.program()?;
-                launch.readable.extend(apple.map(|tools| tools.root));
-                super::launch::packed::command_in(
-                    &program,
-                    &root,
-                    &cwd,
-                    &step.script,
-                    &env,
-                    &needs,
-                    step.final_output_only,
-                )
-            },
-            spec,
-            log,
-            cancel,
-        );
-        let mut run = run.unwrap_or_else(|e| StepRun {
-            error: Some(e.to_string()),
-            ..Default::default()
+        let cmd = |launch: &mut super::launch::Launch| {
+            let root = Path::new(&ws.src).canonicalize()?;
+            let cwd = root.join(&step.cwd).canonicalize()?;
+            if !cwd.starts_with(&root) {
+                return Err(std::io::Error::other("invalid working directory"));
+            }
+            let env = step_env(&step.env, std::env::var("PATH").ok(), apple.as_ref())?;
+            let program = self.launcher.program()?;
+            let apple = apple.as_ref().map(|tools| tools.root.clone());
+            launch.readable.extend(apple);
+            super::launch::packed::command_in(
+                &program,
+                &root,
+                &cwd,
+                &step.script,
+                &env,
+                &needs,
+                step.final_output_only,
+            )
+        };
+        let mut run = super::until_let(cancel, || {
+            let run = self.run_step_cmd(ws, step, cmd, spec, log, cancel);
+            run.unwrap_or_else(|e| StepRun {
+                error: Some(e.to_string()),
+                ..Default::default()
+            })
         });
         if run.blocked
             && let Some(why) = none
