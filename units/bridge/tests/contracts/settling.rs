@@ -186,6 +186,7 @@ impl W {
         let head = self.h.opts.data_dir.join("head");
         let roles = Script::new(opts.data_dir.join("roles"), head, wrote(H2));
         opts.roles = roles.program();
+        opts.played_command = roles.plays();
         let hub = Lossy::new(self, "second", gone);
         (self.start_on(hub, opts).await, roles)
     }
