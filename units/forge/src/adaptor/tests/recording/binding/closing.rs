@@ -216,7 +216,8 @@ fn says(ingress: &Ingress, id: &str, words: &str) -> Message {
     ready
 }
 
-/// The words of the part with that number, as they stand above the marker of `body`, up to the marker's own id.
+/// The part with that number and these words above the marker of `body`, up to the
+/// marker's own id.
 fn part(body: &str, number: u64, words: &str) -> String {
     let (_, marker) = body.rsplit_once("<!-- forge-task-").unwrap();
     let (marker, _) = marker.split_once(" -->").unwrap();
@@ -337,7 +338,7 @@ async fn what_somebody_wrote_beside_a_broken_part_stays() {
         let above = format!("{above}\n").replace(&broken, "") + "\nBy hand.\n\n";
         state.lock().unwrap().pulls.last_mut().unwrap()["body"] =
             json!(format!("{above}<!-- forge-task-{marker}"));
-        for (number, words) in [(1, "Two."), (2, "Three."), (3, "Four.")] {
+        for (number, words) in [(2, "Two."), (3, "Three."), (4, "Four.")] {
             let id = format!("later-{number}");
             let ready = says(&ingress, &id, words);
             assert_eq!(apply(&ingress, &ready).await, Handled::Done);
@@ -345,6 +346,28 @@ async fn what_somebody_wrote_beside_a_broken_part_stays() {
             assert_eq!(description(&state), expected, "{broken}{id}");
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_claim_remembers_the_last_part_though_somebody_took_it_out() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    let first = says(&ingress, "first", "One.");
+    assert_eq!(apply(&ingress, &first).await, Handled::Done);
+    let old = description(&state);
+    // The answer to the edit is lost, and the next attempt finds it.
+    state.lock().unwrap().write_answers = vec![None];
+    let second = says(&ingress, "second", "Two.");
+    assert!(matches!(apply(&ingress, &second).await, Handled::Stuck(_)));
+    assert_eq!(apply(&ingress, &second).await, Handled::Done);
+    // Somebody puts the older description back: its part is theirs now.
+    state.lock().unwrap().pulls.last_mut().unwrap()["body"] = json!(old);
+    let third = says(&ingress, "third", "Three.");
+    assert_eq!(apply(&ingress, &third).await, Handled::Done);
+    let (above, marker) = old.split_once("<!-- forge-task-").unwrap();
+    let expected = format!("{above}{}{marker}", part(&old, 3, "Three."));
+    assert_eq!(description(&state), expected);
 }
 
 #[tokio::test(start_paused = true)]

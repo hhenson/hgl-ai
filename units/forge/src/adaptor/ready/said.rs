@@ -6,6 +6,7 @@ use super::{Intent, closing, closing::Scan};
 use crate::fact::{digest, exact_commit};
 use hgl_ai_kit::redact::redact;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{ops::Range, sync::LazyLock};
 
@@ -13,6 +14,8 @@ use std::{ops::Range, sync::LazyLock};
 const MARK: &str = "<!-- forge-ready";
 const BEGIN: &str = "<!-- forge-ready ";
 const END: &str = "<!-- /forge-ready -->";
+/// The number of the part in a create.
+pub(super) const FIRST: u64 = 1;
 /// The characters of both lines without the number, with the digest and the two line ends.
 const LINES: usize = BEGIN.len() + " ".len() + 64 + " -->".len() + END.len() + 2;
 /// The most characters of a whole description, as of a review receipt's text. Forgejo states
@@ -145,59 +148,72 @@ fn begin(number: u64, digest: &str) -> String {
     format!("{BEGIN}{number} {digest} -->")
 }
 
+/// Which parts the adaptor has written. The claim keeps it: somebody can change or take out
+/// each of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Numbers {
+    /// The highest number that was given to a part. 0: none was.
+    last: u64,
+    /// The part that the last one replaces, until that one is seen on the forge: the edit
+    /// can have failed.
+    #[serde(default)]
+    before: u64,
+}
+
+impl Numbers {
+    pub(super) fn none(&self) -> bool {
+        self.last == 0
+    }
+
+    /// Before the create that carries the first part.
+    pub(super) fn created(&mut self) {
+        self.last = self.last.max(FIRST);
+    }
+}
+
+/// A description with the words of a Ready in it, before it is written.
+#[derive(Debug, PartialEq)]
+pub(super) struct Placed {
+    pub(super) body: String,
+    pub(super) numbers: Numbers,
+    /// They are added though an earlier Ready's can be there.
+    unknown: bool,
+}
+
 /// A part of a description that is as the adaptor wrote it.
 struct Part {
     place: Range<usize>,
     number: u64,
-    /// It starts outside a code block.
+    /// It stands outside a code block.
     plain: bool,
-    /// One code block holds all of it.
-    held: bool,
-}
-
-/// What stands above the adaptor's marker.
-#[derive(Default)]
-struct Above {
-    /// The highest number of a part, also of one in a code block.
-    top: u64,
-    /// Without those in a code block that ends: they are examples.
-    parts: Vec<Part>,
-    /// Where the code block starts that is still open at the marker.
-    open: Option<usize>,
-}
-
-impl Above {
-    /// The newest part, if it is known. Nothing tells it from a copy of it, and one in a
-    /// code block can be somebody's example.
-    fn newest(&self) -> Option<&Part> {
-        let mut newest = self.parts.iter().filter(|part| part.number == self.top);
-        let one = newest.next().filter(|part| part.plain)?;
-        newest.next().is_none().then_some(one)
-    }
 }
 
 impl Intent {
-    /// Where the line of the adaptor's marker starts, of whichever create. One in a code
-    /// block counts only if that block never ends, and no other one is there.
-    pub(super) fn marked(&self, body: &str) -> Option<usize> {
+    /// Whether this line is the adaptor's marker, of whichever create.
+    fn marks(&self, line: &str) -> bool {
         let marker = format!("<!-- forge-task-{}", self.marker);
-        let own = |line: &str| {
-            let again = line.strip_prefix(&marker)?.strip_suffix(" -->")?;
-            let number = |n: &str| n.parse::<usize>().is_ok();
-            (again.is_empty() || again.strip_prefix('-').is_some_and(number)).then_some(())
-        };
-        let (mut scan, mut fenced) = (Scan::default(), None);
-        for (place, line) in lines(body) {
-            if own(line).is_some() {
-                if !scan.fenced() {
-                    return Some(place.start);
-                }
-                fenced = Some(place.start);
-            }
+        let again = line.strip_prefix(&marker);
+        let number = |n: &str| n.parse::<usize>().is_ok();
+        again
+            .and_then(|again| again.strip_suffix(" -->"))
+            .is_some_and(|n| n.is_empty() || n.strip_prefix('-').is_some_and(number))
+    }
+
+    /// Whether the marker stands there at all, in a code block too.
+    pub(super) fn named(&self, body: &str) -> bool {
+        lines(body).any(|(_, line)| self.marks(line))
+    }
+
+    /// Where the line of the marker starts. One in a code block can be an example.
+    fn marked(&self, body: &str) -> Option<usize> {
+        let mut scan = Scan::default();
+        let mut lines = lines(body);
+        let found = lines.find(|(_, line)| {
+            let plain = !scan.fenced();
             scan.plain(line);
-            fenced = fenced.filter(|_| scan.fenced());
-        }
-        fenced
+            plain && self.marks(line)
+        });
+        found.map(|(place, _)| place.start)
     }
 
     /// Of these words under this number in this task's description alone.
@@ -231,82 +247,97 @@ impl Intent {
         (line == begin(number, &self.digest(number, said))).then_some(number)
     }
 
-    /// What the adaptor wrote there and nobody changed since.
-    fn above(&self, text: &str) -> Above {
-        let (mut scan, mut above, mut begun) = (Scan::default(), Above::default(), None);
+    /// The part that the adaptor wrote last, if it is known. Somebody's example can be an
+    /// older part or a copy of this one, and nothing tells which of two equal ones is whose.
+    fn newest(&self, text: &str) -> Option<Part> {
+        let Numbers { last, before } = self.numbers;
+        let (mut scan, mut begun) = (Scan::default(), None);
+        // The highest number there, also of a part that somebody changed.
+        let (mut top, mut parts) = (0, Vec::new());
         for (place, line) in lines(text) {
-            if line.starts_with(BEGIN) {
-                begun = Some((place.clone(), line, !scan.fenced(), scan.fenced()));
+            if let Some(words) = line.strip_prefix(BEGIN) {
+                let number = words.split_once(' ').and_then(|(n, _)| n.parse().ok());
+                top = top.max(number.filter(|n| *n <= last).unwrap_or(0));
+                begun = Some((place.clone(), line, !scan.fenced()));
             } else if line == END
-                && let Some((first, begins, plain, held)) = begun.take()
+                && let Some((first, begins, plain)) = begun.take()
                 && let Some(number) = self.number(begins, &text[first.end..place.start])
             {
-                above.top = above.top.max(number);
-                above.parts.push(Part {
-                    place: first.start..place.end,
+                let place = first.start..place.end;
+                parts.push(Part {
+                    place,
                     number,
                     plain,
-                    held,
                 });
             }
             scan.plain(line);
-            if scan.fenced() {
-                above.open = above.open.or(Some(place.start));
-                continue;
-            }
-            above.open = None;
-            above.parts.retain(|part| !part.held);
-            // A code block among the words can end the one that they stand in.
-            if let Some((.., held)) = &mut begun {
-                *held = false;
-            }
         }
-        above
+        if top == 0 || (top != last && top != before) {
+            return None;
+        }
+        let mut newest = parts.into_iter().filter(|part| part.number == top);
+        let one = newest.next().filter(|part| part.plain)?;
+        newest.next().is_none().then_some(one)
+    }
+
+    /// The last part is on the forge, so the one before it is no longer expected. False: the
+    /// claim says so already.
+    pub(super) fn settled(&mut self, body: &str) -> bool {
+        let Numbers { last, before } = self.numbers;
+        let marker = self.marked(body).filter(|_| before != 0);
+        let newest = marker.and_then(|marker| self.newest(&body[..marker]));
+        let settled = newest.is_some_and(|part| part.number == last);
+        if settled {
+            self.numbers.before = 0;
+        }
+        settled
     }
 
     /// The description with these words in place of those of an earlier Ready. None: it has
-    /// them, somebody took the marker out, or what else stands there leaves no room.
-    pub(super) fn place(&self, body: &str, said: &str) -> Option<String> {
-        let (placed, unknown) = self.placed(body, said)?;
-        if unknown {
-            tracing::warn!(
-                repo = %self.repository,
-                issue = self.issue,
+    /// them, no marker stands outside a code block, or what else stands there leaves no room.
+    pub(super) fn place(&self, body: &str, said: &str) -> Option<Placed> {
+        let placed = self.placed(body, said);
+        let why = match &placed {
+            Some(placed) if placed.unknown => {
                 "the description has no known part of an earlier Ready: the words are added"
-            );
-        }
-        Some(placed)
+            }
+            None if self.marked(body).is_none() && self.named(body) => {
+                "the description has its marker in a code block: the words are left out"
+            }
+            _ => return placed,
+        };
+        tracing::warn!(repo = %self.repository, issue = self.issue, "{why}");
+        placed
     }
 
-    /// Also whether they are added though an earlier Ready's can be there.
-    fn placed(&self, body: &str, said: &str) -> Option<(String, bool)> {
+    fn placed(&self, body: &str, said: &str) -> Option<Placed> {
         let marker = self.marked(body)?;
-        let above = self.above(&body[..marker]);
-        // A copy of an earlier part keeps its number, so this one is the newest from now on.
-        let next = above.top.saturating_add(1);
-        if let Some(Part { place, number, .. }) = above.newest() {
+        let last = self.numbers.last.saturating_add(1);
+        if let Some(Part { place, number, .. }) = self.newest(&body[..marker]) {
             let (before, after) = (&body[..place.start], &body[place.end..]);
+            // An edit on the forge's page can have changed the line ends.
             let now = body[place.clone()].replace("\r\n", "\n");
-            if self.part(*number, said, before, after)? == now {
+            if self.part(number, said, before, after)? == now {
                 return None;
             }
-            let part = self.part(next, said, before, after)?;
-            return Some((format!("{before}{part}{after}"), false));
+            let part = self.part(last, said, before, after)?;
+            return Some(Placed {
+                body: format!("{before}{part}{after}"),
+                numbers: Numbers {
+                    last,
+                    before: number,
+                },
+                unknown: false,
+            });
         }
-        // In a code block that somebody left open they would be code, and no later Ready
-        // would know them.
-        let (before, after) = body.split_at(above.open.unwrap_or(marker));
-        let gap = match before.replace("\r\n", "\n") {
-            text if text.is_empty() || text.ends_with("\n\n") => "",
-            _ => "\n",
-        };
-        let (before, after) = (format!("{before}{gap}"), format!("\n\n{after}"));
-        let part = self.part(next, said, &before, &after)?;
-        // An edit is known once words or closing lines were written. Somebody can have taken
-        // out both lines of a part since.
+        let (before, after) = (&body[..marker], format!("\n\n{}", &body[marker..]));
+        let part = self.part(last, said, before, &after)?;
         let marks = |(_, line): (_, &str)| line.starts_with(MARK) || line == END;
-        let unknown = self.closing_edit.is_some() || lines(&body[..marker]).any(marks);
-        Some((format!("{before}{part}{after}"), unknown))
+        Some(Placed {
+            body: format!("{before}{part}{after}"),
+            numbers: Numbers { last, before: 0 },
+            unknown: !self.numbers.none() || lines(before).any(marks),
+        })
     }
 }
 
@@ -347,8 +378,22 @@ mod tests {
         intent().part(number, said, "", "").unwrap()
     }
 
-    fn placed(body: &str, said: &str) -> Option<(String, bool)> {
-        intent().placed(body, said)
+    /// The claim once it has given that number, with no edit under way.
+    fn wrote(last: u64) -> Intent {
+        let mut intent = intent();
+        intent.numbers = Numbers { last, before: 0 };
+        intent
+    }
+
+    /// Writes the words, and says whether they were added to what is not known.
+    fn write(intent: &mut Intent, body: &str, said: &str) -> Option<(String, bool)> {
+        let placed = intent.placed(body, said)?;
+        intent.numbers = placed.numbers;
+        intent.settled(&placed.body);
+        assert_eq!(intent.numbers.before, 0);
+        // A Ready that is tried again changes nothing.
+        assert_eq!(intent.placed(&placed.body, said), None);
+        Some((placed.body, placed.unknown))
     }
 
     #[test]
@@ -358,10 +403,10 @@ mod tests {
             SAMPLE.to_owned(),
             format!("```md\n{SAMPLE}\n```"),
             format!("~~~\n{SAMPLE}\n~~~"),
-            // A copy of the real part.
-            format!("```md\n{one}\n```"),
             // The real first line above other words.
             one.replace("One.", "Mine."),
+            // A number that no part has yet.
+            one.replace("ready 1", "ready 9"),
         ] {
             for (above, expected) in [
                 (format!("{one}\n\n{sample}"), format!("{two}\n\n{sample}")),
@@ -369,11 +414,10 @@ mod tests {
             ] {
                 for ends in ["\n", "\r\n"] {
                     let body = page(&above).replace('\n', ends);
-                    let (now, unknown) = placed(&body, "Two.").unwrap();
+                    let (now, unknown) = write(&mut wrote(1), &body, "Two.").unwrap();
                     assert_eq!(now.replace("\r\n", "\n"), page(&expected));
                     assert!(!unknown);
-                    assert_eq!(placed(&now, "Two."), None, "{body}");
-                    assert_eq!(placed(&body, "One."), None, "{body}");
+                    assert_eq!(wrote(1).placed(&body, "One."), None, "{body}");
                 }
             }
         }
@@ -382,116 +426,105 @@ mod tests {
     #[test]
     fn an_older_part_that_somebody_put_back_is_never_replaced() {
         let (old, live, next) = (part(1, "Old."), part(2, "Live."), part(3, "Old."));
+        let fenced = format!("```md\n{old}\n```");
         for (above, expected) in [
             (format!("{live}\n\n{old}"), format!("{next}\n\n{old}")),
             (format!("{old}\n\n{live}"), format!("{old}\n\n{next}")),
-            (
-                format!("{live}\n\n```md\n{old}"),
-                format!("{next}\n\n```md\n{old}"),
-            ),
+            (format!("{live}\n\n{fenced}"), format!("{next}\n\n{fenced}")),
         ] {
             // The words of the older one are no reason to leave the live one.
-            let now = placed(&page(&above), "Old.");
+            let now = write(&mut wrote(2), &page(&above), "Old.");
             assert_eq!(now, Some((page(&expected), false)));
         }
     }
 
     #[test]
-    fn nothing_in_a_code_block_that_is_left_open_is_replaced() {
-        let (one, two, three) = (part(1, "One."), part(2, "Two."), part(3, "Three."));
-        let first = part(1, "Two.");
-        let code = part(1, "```sh\na\n```");
-        let twice = part(1, "```sh\na\n```\n\nOne.");
-        for (above, expected) in [
-            (
-                format!("```md\n{SAMPLE}"),
-                format!("{first}\n\n```md\n{SAMPLE}"),
-            ),
-            (format!("```md\n{one}"), format!("{two}\n\n```md\n{one}")),
-            (
-                format!("Text.\n```md\nOpen.\n\n{one}"),
-                format!("Text.\n\n{two}\n\n```md\nOpen.\n\n{one}"),
-            ),
-            // The copy is outside, and the real one can be inside.
-            (
-                format!("{one}\n\n```md\n{one}"),
-                format!("{one}\n\n{two}\n\n```md\n{one}"),
-            ),
+    fn where_the_last_part_is_not_known_the_words_are_added_once() {
+        let (one, two) = (part(1, "One."), part(2, "Two."));
+        let other = digest(&("other", 1, "One."));
+        for (above, last) in [
+            // From before the digest, or a person's.
+            (SAMPLE.to_owned(), 0),
+            (format!("```md\n{one}\n```"), 1),
+            (one.replace("One.", "One, by hand."), 1),
+            // One of them is the copy, in a code block or not.
+            (format!("{one}\n\nAgain:\n\n{one}"), 1),
+            (format!("```md\n{one}\n```\n\n{one}"), 1),
+            (format!("{one}\n\n```md\n{one}\n```"), 1),
+            // The last one was changed, or is gone with its lines or without them.
+            (format!("{one}\n\n{}", two.replace("Two.", "Mine.")), 2),
+            (format!("{one}\n\n{}", two.replace(END, "")), 2),
+            (format!("{one}\n\n{}", two.replace("ready 2", "ready")), 2),
+            (format!("{one}\n\nTwo."), 2),
+            ("One.".to_owned(), 1),
+            // Of another task.
+            (one.replace(&intent().digest(1, "One."), &other), 0),
+        ] {
+            for said in ["One.", "New."] {
+                for ends in ["\n", "\r\n"] {
+                    let mut intent = wrote(last);
+                    let body = page(&above).replace('\n', ends);
+                    let (added, unknown) = write(&mut intent, &body, said).unwrap();
+                    let expected = format!("{above}\n\n{}", part(last + 1, said));
+                    assert_eq!(added.replace("\r\n", "\n"), page(&expected));
+                    assert!(unknown);
+                    // The next one finds it: they do not pile up.
+                    let (next, unknown) = write(&mut intent, &added, "Three.").unwrap();
+                    let expected = format!("{above}\n\n{}", part(last + 2, "Three."));
+                    assert_eq!(next.replace("\r\n", "\n"), page(&expected));
+                    assert!(!unknown);
+                }
+            }
+        }
+        // The first words of all are no such case.
+        let now = write(&mut intent(), &page("Text."), "One.");
+        assert_eq!(now, Some((page(&format!("Text.\n\n{one}")), false)));
+    }
+
+    #[test]
+    fn an_edit_that_failed_leaves_the_part_before_it_known_until_the_last_one_is_seen() {
+        let (one, three) = (part(1, "One."), part(3, "Two."));
+        let mut intent = wrote(1);
+        let body = page(&one);
+        intent.numbers = intent.placed(&body, "Two.").unwrap().numbers;
+        assert!(!intent.settled(&body));
+        // The forge never had it.
+        let again = intent.placed(&body, "Two.").unwrap();
+        assert_eq!((&again.body, again.unknown), (&page(&three), false));
+        intent.numbers = again.numbers;
+        assert!(intent.settled(&again.body));
+        assert!(!intent.settled(&again.body));
+        // From now on the first one is somebody's.
+        let placed = intent.placed(&body, "Two.").unwrap();
+        assert!(placed.unknown && placed.body.contains(&one));
+    }
+
+    #[test]
+    fn a_marker_in_a_code_block_takes_no_words() {
+        let one = part(1, "One.");
+        let copy = format!("```md\n{}\n```", page(&one));
+        for body in [
+            // Somebody took out the real one.
+            copy.clone(),
+            format!("```md\n{}", page(&one)),
+            format!("{copy}\n\n```md\nOpen."),
+            // Or left a code block open above it.
+            page(&format!("{one}\n\n```md\n{SAMPLE}")),
+            page(&format!("```md\n{SAMPLE}\n\n{one}")),
         ] {
             for ends in ["\n", "\r\n"] {
-                let body = page(&above).replace('\n', ends);
-                let (now, unknown) = placed(&body, "Two.").unwrap();
-                assert_eq!(now.replace("\r\n", "\n"), page(&expected));
-                assert!(unknown);
-                assert_eq!(placed(&now, "Two."), None);
-                // The next one finds it: they do not pile up.
-                let (next, unknown) = placed(&now, "Three.").unwrap();
-                assert_eq!(next.matches("Three.").count(), 1);
-                assert!(!next.contains("Two.") && !unknown);
+                let body = body.replace('\n', ends);
+                assert!(intent().named(&body));
+                assert_eq!(wrote(1).place(&body, "Two."), None, "{body}");
             }
         }
-        // The words' own code block ends the one around them, or opens another.
-        for part in [code, twice] {
-            let above = format!("{part}\n\n```md\n{part}");
-            let (now, unknown) = placed(&page(&above), "Two.").unwrap();
-            assert_eq!(now.matches(&part).count(), 2, "{now}");
-            assert!(unknown);
-        }
-        // Beside an open code block the part is known.
-        let above = format!("{two}\n\n```md\n{SAMPLE}");
-        let now = placed(&page(&above), "Three.");
-        assert_eq!(now, Some((page(&above.replace(&two, &three)), false)));
-    }
-
-    #[test]
-    fn where_no_part_is_known_the_words_are_added_once() {
-        let one = part(1, "One.");
-        for (above, number) in [
-            // From before the digest, or a person's.
-            (SAMPLE.to_owned(), 1),
-            (format!("```md\n{one}\n```"), 2),
-            (one.replace("One.", "One, by hand."), 1),
-            (format!("{one}\n\nAgain:\n\n{one}"), 2),
-            // Of another task.
-            (
-                one.replace(&intent().digest(1, "One."), &digest(&("other", 1, "One."))),
-                1,
-            ),
-        ] {
-            for said in ["One.", "Two."] {
-                let (added, unknown) = placed(&page(&above), said).unwrap();
-                let expected = format!("{above}\n\n{}", part(number, said));
-                assert_eq!(added, page(&expected));
-                assert!(unknown);
-                assert_eq!(placed(&added, said), None);
-                let next = placed(&added, "Three.");
-                let expected = format!("{above}\n\n{}", part(number + 1, "Three."));
-                assert_eq!(next, Some((page(&expected), false)));
-            }
-        }
-    }
-
-    #[test]
-    fn words_without_their_lines_are_told_once_something_was_written() {
-        let body = page("One.");
-        let added = page(&format!("One.\n\n{}", part(1, "Two.")));
-        assert_eq!(placed(&body, "Two."), Some((added.clone(), false)));
-        let mut intent = intent();
-        intent.known_edit();
-        assert_eq!(intent.placed(&body, "Two."), Some((added, true)));
-    }
-
-    #[test]
-    fn a_marker_in_a_code_block_that_ends_is_an_example() {
-        let (one, two) = (part(1, "One."), part(2, "Two."));
-        let copy = format!("```md\n{}\n```", page(&one));
-        let now = placed(&page(&format!("{copy}\n\n{one}")), "Two.");
-        assert_eq!(now, Some((page(&format!("{copy}\n\n{two}")), false)));
-        // Somebody took out the real one.
-        for body in [copy.clone(), format!("{copy}\n\n```md\nOpen.")] {
-            assert_eq!(intent().marked(&body), None);
-            assert_eq!(placed(&body, "Two."), None);
-        }
+        // Once the code block ends, the words go on.
+        let body = page(&format!("{one}\n\n```md\n{SAMPLE}\n```"));
+        assert!(wrote(1).place(&body, "Two.").is_some());
+        // The copy is above the real marker, and the real part is gone.
+        let two = part(2, "Two.");
+        let now = write(&mut wrote(1), &page(&copy), "Two.");
+        assert_eq!(now, Some((page(&format!("{copy}\n\n{two}")), true)));
     }
 
     const MODEL: &str = "Family claude, model claude-opus-5-6. ";
