@@ -1355,41 +1355,36 @@ async fn a_stream_state_is_the_hubs_at_each_call() {
 }
 
 /// hgl-ai#7651: an append from before the stream was made again, at a sequence that the new
-/// stream has come to. Its id is in the new stream and no longer in the hub's index of
-/// repeats: `inject` stores it with no id header, as it is once the duplicate window is
-/// over. The sequence alone admits a second copy. The fence refuses it.
+/// stream has come to with the same last event as the old one had before the fence. The id
+/// of the append is in the new stream and no longer in the hub's index of repeats: `inject`
+/// stores it with no id header, as it is once the duplicate window is over. The sequence
+/// alone, or with the id of that last event, admits a second copy. The fence refuses it.
 #[tokio::test]
 async fn a_fence_refuses_a_late_append_to_a_stream_made_again() {
     let f = Nats::start().await;
     let hub = f.connect("streams").await;
-    let said = || Draft::new("evt.streams.said", json!({}));
-    let sent = || Draft::new("evt.streams.sent", json!({})).id("sent-1");
-    assert_eq!(hub.events_fence().await.unwrap(), None);
-    hub.publish(said()).await.unwrap();
-    hub.publish(said()).await.unwrap();
-    let fence = hub.events_fence().await.unwrap().unwrap();
+    let said = |id: &str| Draft::new("evt.streams.said", json!({})).id(id);
+    hub.publish(said("tail-1")).await.unwrap();
+    let marker = Draft::new("evt.streams.fence", json!({}));
+    let fence = hub.events_fence(marker).await.unwrap();
 
     f.remake("EVT").await;
-    let (env, body) = sent().stamp("streams", &f.clock);
+    let (env, body) = said("sent-1").stamp("streams", &f.clock);
     let place = Place::new("", 0);
     let copy = Message { env, body, place }.encode();
-    f.inject("evt.streams.sent", copy).await;
-    // A tail with no id gives no fence.
-    assert_eq!(hub.events_fence().await.unwrap(), None);
-    hub.publish(said()).await.unwrap();
-    let now = hub.events_fence().await.unwrap().unwrap();
-    assert_eq!(now.seq, fence.seq);
-    assert_ne!(now.created, fence.created);
+    f.inject("evt.streams.said", copy).await;
+    let tail = hub.publish(said("tail-1")).await.unwrap().place;
+    assert_eq!(tail.seq, fence.seq);
 
-    let late = hub.publish(sent().expected_events_fence(&fence)).await;
+    let late = hub.publish(said("sent-1").expected_events_fence(&fence));
     let refused = HubError::Conflict {
-        key: "evt.streams.sent".into(),
+        key: "evt.streams.said".into(),
         expected: fence.seq,
     };
-    assert_eq!(late.unwrap_err(), refused);
-    assert_eq!(hub.events_tail().await.unwrap().seq, fence.seq);
+    assert_eq!(late.await.unwrap_err(), refused);
+    assert_eq!(hub.events_tail().await.unwrap(), tail);
 
-    let unfenced = sent().expected_events_tail(fence.seq);
+    let unfenced = said("sent-1").expected_events_tail(fence.seq);
     let copy = hub.publish(unfenced).await.unwrap();
     assert_eq!((copy.duplicate, copy.place.seq), (false, fence.seq + 1));
 }

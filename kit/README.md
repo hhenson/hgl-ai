@@ -79,16 +79,15 @@ NATS name: `doc.owner.thread.>` gives `KV_doc_owner` and `$KV.doc_owner.thread.>
 stream that was deleted and made again has another `created`, whatever its sequence. In a
 test `MemoryHub::remake_stream` does that, and `cut("stream:<stream>", n)` fails a read.
 
-To append an event only while nothing else came, take `Hub::events_fence()`, read the
-events through its `seq` and publish with `Draft::expected_events_fence(&fence)`. The hub
-compares the last sequence and the last event's ID as it stores, and a mismatch is
-`HubError::Conflict`. `Draft::expected_events_tail(seq)` compares the sequence alone, so a
-delayed publish can land in an EVT that was made again and reached that sequence.
-JetStream cannot compare a stream's creation time. A replacement whose last event has the
-same ID at the same sequence therefore still passes. To exclude that, publish an event
-under a new ID and take the fence at its place. There is no fence (`None`) on an empty
-stream, or where the last event is gone or has no ID. An ID that the hub still knows gets
-its first receipt, also from a replacement: compare `created` after the publish.
+To append an event only while nothing else came, take `Hub::events_fence(marker)`, read
+the events up to its `seq` and publish with `Draft::expected_events_fence(&fence)`. The
+marker is an event of a kind that the caller may publish and has a contract for. The kit
+gives it a new ID, so an EVT that was made again never ends with it. The hub compares the
+last sequence and ID as it stores, and a mismatch is `HubError::Conflict`: take another
+fence. Each fence stores one event. `Draft::expected_events_tail(seq)` compares the
+sequence alone, so a delayed publish can land in an EVT that was made again and reached
+that sequence. An ID that the hub still knows gets its first receipt, also from a
+replacement: compare `created` after the publish.
 
 Use `Hub::doc_list(prefix, reads)` for current documents with revisions and creation
 times, in the same name order as `Hub::doc_keys(prefix)`. Both omit deletions.

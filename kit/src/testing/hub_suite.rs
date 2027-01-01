@@ -380,15 +380,21 @@ async fn publishes_at_the_expected_events_tail(f: &dyn Fixture) {
 async fn publishes_at_an_events_fence(f: &dyn Fixture) {
     let hub = f.connect("once").await;
     let subject = "evt.once.fenced";
-    let tail = hub.publish(event(subject, 0)).await.unwrap().place;
-    let fence = hub.events_fence().await.unwrap().unwrap();
-    let state = hub.stream_state(subject).await.unwrap();
-    assert_eq!((fence.created, fence.seq), (state.created, tail.seq));
+    let marker = || event("evt.once.fence", 0);
+    let named = hub.events_fence(marker().id("fence-1")).await;
+    assert!(matches!(named, Err(HubError::Invalid(_))), "{named:?}");
+
+    let before = hub.stream_state(subject).await.unwrap();
+    let fence = hub.events_fence(marker()).await.unwrap();
+    assert_eq!(
+        (fence.created, fence.seq),
+        (before.created, before.last + 1)
+    );
     let draft = event(subject, 1)
         .id("fenced-1")
         .expected_events_fence(&fence);
     let first = hub.publish(draft.clone()).await.unwrap();
-    assert_eq!((first.duplicate, first.place.seq), (false, tail.seq + 1));
+    assert_eq!((first.duplicate, first.place.seq), (false, fence.seq + 1));
 
     // The tail went on: a repeat gets its first receipt, and another id is refused.
     let again = hub.publish(draft).await.unwrap();
@@ -399,18 +405,15 @@ async fn publishes_at_an_events_fence(f: &dyn Fixture) {
         hub.publish(late).await.unwrap_err(),
         HubError::Conflict {
             key: subject.into(),
-            expected: tail.seq,
+            expected: fence.seq,
         },
     );
     assert_eq!(hub.events_tail().await.unwrap(), first.place);
 
-    // No fence at an event that is gone. The next one gives one again.
-    f.remove(&first.place).await;
+    // Who may not publish the marker gets no fence, and nothing is stored.
+    let denied = f.connect("stranger").await.events_fence(marker()).await;
+    assert!(matches!(denied, Err(HubError::Denied { .. })), "{denied:?}");
     assert_eq!(hub.events_tail().await.unwrap(), first.place);
-    assert_eq!(hub.events_fence().await.unwrap(), None);
-    let next = hub.publish(event(subject, 3)).await.unwrap().place;
-    let fence = hub.events_fence().await.unwrap().unwrap();
-    assert_eq!(fence.seq, next.seq);
 }
 
 pub async fn gives_each_message_its_place(f: &dyn Fixture) {

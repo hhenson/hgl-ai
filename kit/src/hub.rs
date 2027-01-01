@@ -782,15 +782,15 @@ pub struct ExpectedTail {
     pub(crate) id: Option<String>,
 }
 
-/// The tail of the event stream in one lifetime of it ([`Hub::events_fence`]).
+/// A marker event at the tail of the event stream, in one lifetime of the stream
+/// ([`Hub::events_fence`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventsFence {
     /// When the hub made the stream, as [`StreamState::created`] has it.
     pub created: Time,
-    /// The last sequence. Read through it before the append that it guards.
+    /// The sequence of the marker. Read up to it before the append that it guards.
     pub seq: u64,
-    /// The id of the event there. An identity may take a fence at an event that it may
-    /// not read, so this is not given out.
+    /// The marker's id, which the kit made for it alone.
     id: String,
 }
 
@@ -844,8 +844,8 @@ impl Draft {
         self
     }
 
-    /// Append only where `fence` still is the tail ([`Hub::events_fence`]). Replaces
-    /// [`Self::expected_events_tail`].
+    /// Append only while the marker of `fence` is the last event, which it never is in a
+    /// stream made again ([`Hub::events_fence`]). Replaces [`Self::expected_events_tail`].
     pub fn expected_events_fence(mut self, fence: &EventsFence) -> Self {
         self.expected_events_tail = Some(ExpectedTail {
             seq: fence.seq,
@@ -1437,18 +1437,34 @@ pub trait Hub: Send + Sync {
         Err(HubError::Invalid("bounded reads are unsupported".into()))
     }
 
-    /// The tail of the event stream with what tells it from a stream made again, for
-    /// [`Draft::expected_events_fence`]. `None`: there is nothing to tell it by, as the
-    /// stream has had no event, no longer holds its last one, or holds one with no id.
+    /// Publish `marker` and give the fence at its place, for
+    /// [`Draft::expected_events_fence`]. The hub can compare the last event of the stream
+    /// in the step that stores an append, and not when the stream was made. So the fence
+    /// is an event that only this lifetime of the stream holds: the kit gives it an id of
+    /// its own, and a `marker` that has one is [`HubError::Invalid`]. Its kind is one that
+    /// the caller may publish and has a contract for.
     ///
-    /// The hub compares the sequence and the id of its last event in the step that
-    /// stores the append. It has no check of the stream's creation time, so a stream made
-    /// again passes where its last event has the same id at the same sequence. Only a
-    /// sender that uses an id again after the stream was made again can bring that about.
-    /// A caller that has to exclude it publishes an event under a new id first, and uses
-    /// the fence only where [`EventsFence::seq`] is that event's place.
-    async fn events_fence(&self) -> Result<Option<EventsFence>> {
-        Err(HubError::Invalid("fenced appends are unsupported".into()))
+    /// Each call stores one event. [`HubError::Conflict`]: the stream was made again
+    /// meanwhile. Take another fence, as after a conflict of the append.
+    async fn events_fence(&self, marker: Draft) -> Result<EventsFence> {
+        if marker.id.is_some() {
+            return Err(HubError::Invalid("the kit gives a fence its id".into()));
+        }
+        let kind = marker.kind.clone();
+        let made = self.stream_state(&kind).await?.created;
+        let SendReceipt { id, place, .. } = self.publish(marker).await?;
+        // The marker is of this lifetime only if the stream is still the same.
+        if self.stream_state(&kind).await?.created != made {
+            return Err(HubError::Conflict {
+                key: kind,
+                expected: place.seq,
+            });
+        }
+        Ok(EventsFence {
+            created: made,
+            seq: place.seq,
+            id,
+        })
     }
 
     /// The stream that holds what `of` names, asked of the hub at each call, in one
