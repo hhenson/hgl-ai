@@ -581,3 +581,36 @@ fn an_unreadable_decision_is_named_and_hides_no_other() {
         ]
     );
 }
+
+#[test]
+fn why_reads_a_replacement_evt_before_state_catches_up() {
+    let rig = Rig::new();
+    rig.event(&decision("other", 13, "another task"));
+    let old = rig.event(&decision("old", 12, "previous stream"));
+    rig.timeline(12, &[&old]);
+    rig.player.clock.advance(chrono::Duration::seconds(1));
+    rig.player.hub.remake_stream("EVT");
+    rig.event(&decision("new", 12, "current stream"));
+    assert_eq!(reasons(&rig.json("hgl-ai#12")), ["current stream"]);
+}
+
+#[test]
+fn why_uses_the_first_parts_fold_when_a_later_part_has_an_older_high_place() {
+    let rig = Rig::new();
+    let first = rig.event(&decision("first", 12, "folded"));
+    rig.event(&decision("second", 12, "ahead"));
+    for (part, suffix, place) in [(1, "", 1), (2, ".2", 90)] {
+        let rows = if part == 1 {
+            json!([{"id":first.env.id,"place":1,"kind":DECISION}])
+        } else {
+            json!([])
+        };
+        rig.doc(
+            "state",
+            &format!("doc.state.timeline.hgl-ai.12{suffix}"),
+            json!({"repo":"hgl-ai","issue":12,"part":part,"parts":2,"rows":rows,
+                "folded":{"place":place,"id":format!("fold-{place}")}}),
+        );
+    }
+    assert_eq!(reasons(&rig.json("hgl-ai#12")), ["folded", "ahead"]);
+}

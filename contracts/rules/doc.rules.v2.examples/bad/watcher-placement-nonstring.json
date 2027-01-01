@@ -1,0 +1,9 @@
+{
+  "watcher": {
+    "placements": {
+      "build-a": {
+        "builder": false
+      }
+    }
+  }
+}

@@ -80,7 +80,7 @@ the command line.
 
    | Figure | Default | Acts on |
    | --- | --- | --- |
-   | `command_seconds` | 60, at least 10 | Any other command of `stage`, `login` and `doctor`. Of a sign-in it bounds each step of the end of a failed one. The probes of cap get three quarters of it. Before the first stage it is 60. |
+   | `command_seconds` | 60, at least 10 | Any other command of `stage`, `login` and `doctor`. Of a sign-in it bounds each step after the adaptor's result or a cancelled paste, and never the wait for the person. The probes of cap get three quarters of it. Before the first stage it is 60. |
    | `health_seconds` | 20 | Doctor's question to a service for its health. On the hub's host alone. |
    | `start_health_seconds` | 90, 1 to 3600 | How long `install start` waits for a started service's health report when no wait is given on the command line. On the hub's host alone. |
    | `usage_age_seconds` | 300 | The oldest reading of a login's usage that doctor accepts. |
@@ -1929,6 +1929,7 @@ service login; the services go on. It
 
 - purges `request-claim` and `request-host` of these two requests alone, older than an
   hour. Those of `req.builder.run`, `again` and every other request stay;
+- reads the records of these two requests alone, not the rest of the bucket;
 - leaves no markers, and takes those that an earlier deletion left;
 - goes key by key as the hub's administrator, so the builder needs no further right, and
   the hub is never held for the whole job;

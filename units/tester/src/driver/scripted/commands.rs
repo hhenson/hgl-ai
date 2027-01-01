@@ -30,6 +30,30 @@ fn run<const WIDTH: usize>(build: &Build, cancel: &Cancel) -> (Summary, Vec<Stri
 }
 
 #[test]
+fn legacy_passes_share_one_count_until_an_input_needs_regeneration() {
+    use crate::plan::resume::Resume;
+    use serde_json::json;
+
+    let mut build = Build::new(&[("a", &[]), ("b", &[]), ("c", &["a"])]);
+    let mut source = json!({"id":"first","tests":{"passed":5,"skipped":2,"failed":0},"steps":[
+        {"name":"a","status":"pass","wall_ms":1,"unchanged":true},
+        {"name":"b","status":"pass","wall_ms":2},
+        {"name":"c","status":"not-run"}
+    ]});
+    build.opts.resume = Some(Resume::from_run(&source).unwrap());
+    let (result, ran) = run::<1>(&build, &Cancel::default());
+    assert_eq!(ran, ["c"]);
+    assert_eq!((result.tests.passed, result.tests.skipped), (5, 2));
+    assert_eq!(result.steps[2].tests, Some(Default::default()));
+
+    source["steps"][0]["unchanged"] = false.into();
+    build.opts.resume = Some(Resume::from_run(&source).unwrap());
+    let (result, ran) = run::<1>(&build, &Cancel::default());
+    assert_eq!(ran, ["a", "b", "c"]);
+    assert_eq!((result.tests.passed, result.tests.skipped), (0, 0));
+}
+
+#[test]
 fn a_skipped_consumer_cannot_pull_an_independent_pass_into_a_ready_retry() {
     use crate::plan::resume::Resume;
     use StepStatus::{Pass, Skipped};
@@ -64,6 +88,22 @@ fn a_skipped_consumer_cannot_pull_an_independent_pass_into_a_ready_retry() {
     let (result, ran) = run::<1>(&build, &Cancel::default());
     assert_eq!(ran, ["a", "b", "c"]);
     assert_eq!(statuses(&result), [Pass, Pass, Pass]);
+
+    // C cannot start while A is outside this plan, even if B runs again.
+    build.recipe.steps[0].on = Some(vec![crate::recipe::StepTrigger::Nightly]);
+    build.opts.plan = Some(
+        serde_json::from_value(json!([
+            {"name":"a","trigger_skip":"trigger-mismatch"},{"name":"b"},{"name":"c"}
+        ]))
+        .unwrap(),
+    );
+    source["steps"][0] = json!({"name":"a","status":"skipped","trigger_skip":"trigger-mismatch"});
+    source["steps"][2] = json!({"name":"c","status":"not-run"});
+    build.opts.resume = Some(Resume::from_run(&source).unwrap());
+    let (result, ran) = run::<1>(&build, &Cancel::default());
+    assert!(ran.is_empty());
+    assert_eq!(statuses(&result), [Skipped, Pass, StepStatus::NotRun]);
+    assert_eq!(result.steps[1].carried_from.as_deref(), Some("first"));
 }
 
 #[test]

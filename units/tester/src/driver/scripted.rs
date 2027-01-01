@@ -14,6 +14,13 @@ mod scope;
 
 pub(super) struct Script<F>(pub(super) F);
 impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Script<F> {
+    fn prepare_step_dirs(&self, ws: &Workspace, indices: &[usize]) -> Result<String, HostError> {
+        for index in indices {
+            std::fs::create_dir_all(Path::new(&ws.tmp).join(format!("s{index}")))
+                .map_err(|e| HostError::Failed(e.to_string()))?;
+        }
+        Ok(ws.tmp.clone())
+    }
     fn platform(&self) -> Platform {
         Platform::Linux
     }
@@ -2357,17 +2364,18 @@ fn diagnostic_requires_the_requested_report_and_the_final_program_start() {
     );
 }
 
-pub(crate) fn ready_retry(prior: crate::plan::resume::Resume) -> Summary {
-    let mut build = Build::new(&[
-        ("unit", &[]),
-        ("contract", &[]),
-        ("integration", &["unit", "contract"]),
-    ]);
+pub(crate) fn ready_retry(prior: crate::plan::resume::Resume, scratch_failure: bool) -> Summary {
+    let mut build = Build::new(&[("unit", &[]), ("contract", &[]), ("integration", &[])]);
     build.opts.ready = true;
     build.opts.release = true;
     build.opts.resume = Some(prior);
-    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+    build.recipe.steps[2].parser = crate::recipe::ParserKind::Cargo;
+    if scratch_failure {
+        std::fs::write(build.tmp.path().join("s2"), "occupied").unwrap();
+    }
+    let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
         assert_eq!(step.name, "integration");
+        std::fs::write(log, "test final ... ok\n").unwrap();
         pass()
     });
     build.run::<1>(&exec, &Cancel::default(), |_| {}).summary
@@ -2406,6 +2414,23 @@ fn partial_parser_output_is_counted_only_on_the_completed_attempt() {
     let last = build.run::<1>(&retry, &Cancel::default(), |_| {}).summary;
     assert_eq!(last.status, BuildStatus::Pass);
     assert_eq!((last.tests.passed, last.tests.skipped), (3, 2));
+
+    // Without per-step counts, the earlier partial output cannot be
+    // separated from the pass. Measure both steps again.
+    let mut old = serde_json::json!({"id":"legacy","steps":first.steps,"tests":first.tests});
+    for row in old["steps"].as_array_mut().unwrap() {
+        row.as_object_mut().unwrap().remove("tests");
+    }
+    build.opts.resume = Some(crate::plan::resume::Resume::from_run(&old).unwrap());
+    let complete = Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+        std::fs::write(log, "test final ... ok\n").unwrap();
+        pass()
+    });
+    let last = build
+        .run::<1>(&complete, &Cancel::default(), |_| {})
+        .summary;
+    assert!(last.steps.iter().all(|s| s.carried_from.is_none()));
+    assert_eq!((last.tests.passed, last.tests.skipped), (2, 0));
 }
 
 #[test]

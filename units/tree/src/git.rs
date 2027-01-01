@@ -91,6 +91,19 @@ impl Git {
         if let Some(script) = &self.script {
             return Ok(script.next(&args));
         }
+        let invocation = match args.as_slice() {
+            [flag, _, rest @ ..] if flag == "--git-dir" => rest,
+            other => other,
+        };
+        let remote = match invocation.first().and_then(|s| s.to_str()) {
+            Some("fetch" | "ls-remote" | "push" | "clone") => true,
+            // update --init can clone a new repository or fetch a missing pin.
+            Some("submodule") => invocation
+                .iter()
+                .take_while(|arg| *arg != "--")
+                .any(|arg| arg == "update"),
+            _ => false,
+        };
         // A program exec'd while it is open for writing fails with ETXTBSY before it
         // runs (hgl-ai#1083: on a busy build host a just-written test `git` wrapper is
         // opened for writing again by another process between its write and its first
@@ -98,7 +111,14 @@ impl Git {
         // busy fails as before. No sleep: the failed spawn and a yield are the pacing.
         let mut busy = None;
         for _ in 0..200 {
-            match self.command(cwd, &args, env).stdin(Stdio::null()).output() {
+            let mut command = self.command(cwd, &args, env);
+            command.stdin(Stdio::null());
+            let result = if remote {
+                crate::git_remote::output(&mut command)
+            } else {
+                command.output()
+            };
+            match result {
                 Ok(out) => return Ok(out),
                 Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
                     busy = Some(e);

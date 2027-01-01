@@ -4,9 +4,12 @@
 use super::{Answered, Ask, HUB, Kind, Visit};
 use crate::adaptor::{Ingress, later, read::transient_lookup};
 use crate::fact::{digest, exact_commit};
+use hgl_ai_kit::redact::redact;
 use hgl_ai_kit::{Hub, HubError, Message, Reply, Time};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
+
+const UNCONFIRMED: &str = "saved refresh answer not confirmed in time";
 
 /// The kept answers, by the request's id.
 pub(in crate::adaptor) const REFRESHED: &str = "doc.forge.refreshed.";
@@ -82,10 +85,8 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<Waiting
     let wanted = wanted(ingress, msg).map_err(Reply::refused)?;
     let key = format!("{REFRESHED}{}", msg.env.id);
     let own = bound(msg);
-    match saved(ingress, hub, &key, &own).await {
-        Ok(None) => (),
-        Ok(Some(reply)) => return Err(reply),
-        Err(_) => return Err(Reply::refused(HUB)),
+    if let Some(reply) = saved(ingress, hub, &key, &own, msg.env.until).await? {
+        return Err(reply);
     }
     let until = msg.env.until;
     // Given again after its answer was removed, or after a stop.
@@ -147,14 +148,30 @@ impl Waiting {
                     return reply;
                 }
                 Err(HubError::Conflict { .. }) => {
-                    return match saved(ingress, hub, &key, &own).await {
+                    return match saved(ingress, hub, &key, &own, until).await {
                         Ok(Some(first)) if first == reply.clone().repeated() => reply,
                         Ok(Some(first)) => first,
+                        Err(reply) => reply,
                         _ => Reply::refused(HUB),
                     };
                 }
-                Err(e) if transient_lookup(&e) => ingress.docs.risk.wait(hub).await,
-                Err(_) => return Reply::refused(HUB),
+                Err(e) => {
+                    tracing::warn!(key=%redact(&key),error=%redact(&e.to_string()),"create refresh answer failed");
+                    if !transient_lookup(&e) {
+                        return Reply::refused(HUB);
+                    }
+                    if let Some(end) = until {
+                        // A commit with no reply still needs removal.
+                        ingress.later.forget(key.clone(), end);
+                        if clock.now() >= end {
+                            return Reply::refused(UNCONFIRMED);
+                        }
+                    }
+                    ingress.docs.risk.wait(hub).await;
+                    if until.is_some_and(|end| clock.now() >= end) {
+                        return Reply::refused(UNCONFIRMED);
+                    }
+                }
             }
         }
     }
@@ -165,21 +182,53 @@ async fn saved(
     hub: &dyn Hub,
     key: &str,
     own: &str,
-) -> Result<Option<Reply>, HubError> {
-    let doc = loop {
-        match hub.doc_get(key).await {
-            Ok(doc) => break doc,
-            Err(e) if transient_lookup(&e) => ingress.docs.risk.wait(hub).await,
-            Err(e) => return Err(e),
+    until: Option<Time>,
+) -> Result<Option<Reply>, Reply> {
+    let clock = hub.clock();
+    let read = async {
+        loop {
+            match hub.doc_get(key).await {
+                Ok(doc) => return Ok(doc),
+                Err(e) => {
+                    tracing::warn!(key=%redact(key),error=%redact(&e.to_string()),"read refresh answer failed");
+                    if !transient_lookup(&e) {
+                        return Err(Reply::refused(HUB));
+                    }
+                    let Some(end) = until else {
+                        return Err(Reply::refused(UNCONFIRMED));
+                    };
+                    if clock.now() >= end {
+                        return Err(Reply::refused(UNCONFIRMED));
+                    }
+                    ingress.docs.risk.wait(hub).await;
+                    if clock.now() >= end {
+                        return Err(Reply::refused(UNCONFIRMED));
+                    }
+                }
+            }
         }
+    };
+    let doc = match until {
+        None => read.await?,
+        Some(end) => tokio::select! {
+            biased;
+            result = read => result?,
+            () = clock.until(end) => {
+                tracing::warn!(key=%redact(key),"refresh answer lookup expired");
+                return Err(Reply::refused(UNCONFIRMED));
+            }
+        },
     };
     let Some(doc) = doc else {
         return Ok(None);
     };
+    if let Ok(Some(end)) = serde_json::from_value::<Option<Time>>(doc.value["until"].clone()) {
+        ingress.later.forget(key.to_owned(), end);
+    }
     if doc.value["bound"] != own {
         return Ok(Some(Reply::refused("the id names another request")));
     }
     serde_json::from_value::<Reply>(doc.value["reply"].clone())
         .map(|reply| Some(reply.repeated()))
-        .map_err(|_| HubError::Invalid(format!("cannot read {key}")))
+        .map_err(|_| Reply::refused(HUB))
 }

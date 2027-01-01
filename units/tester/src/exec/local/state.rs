@@ -48,10 +48,33 @@ struct Changes {
     removed: Vec<PathBuf>,
 }
 
+/// The step that left each path which is not as the pack has it.
+type Left = BTreeMap<PathBuf, Arc<str>>;
+
+/// A workspace as its attempt found it.
+struct Started {
+    root: PathBuf,
+    tree: Tree,
+    /// Who left each link and directory, and which one it was.
+    #[cfg(unix)]
+    left: BTreeMap<PathBuf, (Arc<str>, Identity)>,
+}
+
+/// Tells an entry from another one with the same name and content. The inode can be used
+/// again at once, so a link has its time too. That of a directory changes with its entries.
+#[cfg(unix)]
+type Identity = (u64, u64, Option<(i64, i64)>);
+#[cfg(unix)]
+fn identity(path: &Path) -> Result<Identity> {
+    let meta = fs::symlink_metadata(path)?;
+    let time = meta.is_symlink().then(|| (meta.ctime(), meta.ctime_nsec()));
+    Ok((meta.dev(), meta.ino(), time))
+}
+
 /// Steps by name. `started` holds each workspace as its attempt found it.
 #[derive(Default)]
 pub struct States {
-    started: Mutex<BTreeMap<String, (PathBuf, Tree)>>,
+    started: Mutex<BTreeMap<String, Started>>,
     finished: Mutex<BTreeMap<String, Arc<std::result::Result<Changes, String>>>>,
 }
 
@@ -88,7 +111,7 @@ impl States {
         if let Some(view) = &step.reuse {
             view.seed(cancel)?;
         }
-        let tree = self
+        let started = self
             .fill(ws, step, &root, cancel)
             .inspect_err(|_| discard(&root))?;
         fs::create_dir(&home)
@@ -103,15 +126,15 @@ impl States {
         self.started
             .lock()
             .unwrap()
-            .insert(step.name.clone(), (root, tree));
+            .insert(step.name.clone(), started);
         Ok(own)
     }
 
     /// Every file that the attempt in the workspace `ws` found there, with its version.
     pub fn files(&self, ws: &Workspace) -> Vec<(PathBuf, FileVersion)> {
         let started = self.started.lock().unwrap();
-        let own = |(root, _): &&(PathBuf, Tree)| root.join("pack") == Path::new(&ws.src);
-        let Some((root, tree)) = started.values().find(own) else {
+        let own = |s: &&Started| s.root.join("pack") == Path::new(&ws.src);
+        let Some(Started { root, tree, .. }) = started.values().find(own) else {
             return Vec::new();
         };
         let files = tree.iter().filter_map(|(path, entry)| match entry.kind {
@@ -123,8 +146,28 @@ impl States {
         files.collect()
     }
 
+    /// The prerequisite that left `path`, relative to the pack, in the workspace `ws`.
+    /// `None` if the pack has it so, or the attempt itself made it.
+    #[cfg(unix)]
+    pub fn left_by(&self, ws: &Workspace, path: &Path) -> Option<Arc<str>> {
+        let started = self.started.lock().unwrap();
+        let own = |s: &&Started| s.root.join("pack") == Path::new(&ws.src);
+        let Started { root, left, .. } = started.values().find(own)?;
+        let path = Path::new("pack").join(path);
+        let (by, then) = left.get(&path)?;
+        // What the attempt unpacked can have replaced it.
+        let now = identity(&root.join(&path)).ok()?;
+        (now == *then).then(|| by.clone())
+    }
+
     /// Make the new workspace `root` and list what is in it.
-    fn fill(&self, ws: &Workspace, step: &StepSpec, root: &Path, cancel: &Cancel) -> Result<Tree> {
+    fn fill(
+        &self,
+        ws: &Workspace,
+        step: &StepSpec,
+        root: &Path,
+        cancel: &Cancel,
+    ) -> Result<Started> {
         let mut plan = Plan::default();
         plan.pack(Path::new(&ws.src), "pack")?;
         plan.pack(Path::new(&ws.build), "output")?;
@@ -139,12 +182,37 @@ impl States {
             plan.replay(name, changes)?;
         }
         plan.write(root, cancel)?;
-        scan(root, Access::Restored)
+        let left = plan.left();
+        let tree = scan(root, Access::Restored)
+            .map_err(|e| e.of(|path| left.get(path).map(|by| &**by)))?;
+        #[cfg(unix)]
+        let left = {
+            let mut known = BTreeMap::new();
+            for (path, by) in left {
+                if matches!(tree.get(&path), Some(e) if matches!(e.kind, Kind::File { .. })) {
+                    continue;
+                }
+                // Below a directory that is closed to its owner there is no look.
+                if let Ok(id) = identity(&root.join(&path)) {
+                    known.insert(path, (by, id));
+                }
+            }
+            known
+        };
+        Ok(Started {
+            root: root.to_owned(),
+            tree,
+            #[cfg(unix)]
+            left,
+        })
     }
 
     /// The step has ended. Keep its changes if another step builds on them.
     pub fn settle(&self, step: &str, keep: bool) {
-        let Some((root, before)) = self.started.lock().unwrap().remove(step) else {
+        let Some(Started {
+            root, tree: before, ..
+        }) = self.started.lock().unwrap().remove(step)
+        else {
             return;
         };
         // A step that builds on this one gets a new home too.
@@ -165,7 +233,7 @@ impl States {
 
 impl Changes {
     fn new(root: &Path, before: Tree) -> Result<Self> {
-        let after = scan(root, Access::Opened)?;
+        let after = scan(root, Access::Opened).map_err(|e| e.of(|_| None))?;
         let removed = before
             .keys()
             .filter(|p| !after.contains_key(*p) && parent(&after, p) == Parent::Dir)
@@ -179,7 +247,8 @@ impl Changes {
         // before any copy, gives every consumer the same state.
         for (path, entry) in &written {
             if matches!(entry.kind, Kind::File { .. }) && entry.mode & 0o400 == 0 {
-                chmod(&root.join(path), entry.mode | 0o400)?;
+                chmod(&root.join(path), entry.mode | 0o400)
+                    .map_err(|e| Unfit::new(path, e).of(|_| None))?;
             }
         }
         let is_dir = |tree: &Tree, p| tree.get(p).is_some_and(|e: &Entry| e.kind == Kind::Dir);
@@ -226,8 +295,8 @@ struct Plan {
     tree: Tree,
     /// Where each entry comes from, as an index of `sources`.
     from: BTreeMap<PathBuf, usize>,
-    /// A directory, and its place in the workspace.
-    sources: Vec<(PathBuf, &'static str)>,
+    /// A directory, its place in the workspace, and the step that left it.
+    sources: Vec<(PathBuf, &'static str, Option<Arc<str>>)>,
 }
 
 impl Plan {
@@ -236,11 +305,15 @@ impl Plan {
         #[cfg(windows)]
         let mode = 0o700;
         #[cfg(unix)]
-        let mode = fs::metadata(from)?.mode() & 0o7777;
+        let mode = fs::metadata(from)
+            .map_err(|e| Unfit::new(Path::new(name), e).of(|_| None))?
+            .mode()
+            & 0o7777;
         let kind = Kind::Dir;
-        self.sources.push((from.to_owned(), name));
+        self.sources.push((from.to_owned(), name, None));
         self.put(PathBuf::from(name), Entry { kind, mode });
-        for (path, entry) in scan(from, Access::ReadOnly)? {
+        let found = scan(from, Access::ReadOnly).map_err(|e| e.below(name).of(|_| None))?;
+        for (path, entry) in found {
             self.put(Path::new(name).join(path), entry);
         }
         Ok(())
@@ -269,7 +342,8 @@ impl Plan {
                 "{name} changed {path} in a directory that another prerequisite replaced"
             ))
         };
-        self.sources.push((changes.root.clone(), ""));
+        self.sources
+            .push((changes.root.clone(), "", Some(name.into())));
         for path in &changes.removed {
             if parent(&self.tree, path) == Parent::Other {
                 return Err(conflict(path));
@@ -289,13 +363,20 @@ impl Plan {
             }
             self.put(path.clone(), entry.clone());
         }
-        for (_, name) in &self.sources[..2] {
+        for (_, name, _) in &self.sources[..2] {
             let top = self.tree.get(Path::new(name));
             if top.is_some_and(|e| e.kind != Kind::Dir) {
                 return Err(conflict(Path::new(name)));
             }
         }
         Ok(())
+    }
+
+    fn left(&self) -> Left {
+        let by = |(path, index): (&PathBuf, &usize)| {
+            Some((path.clone(), self.sources[*index].2.clone()?))
+        };
+        self.from.iter().filter_map(by).collect()
     }
 
     /// Write everything to `root`, which does not exist.
@@ -308,14 +389,16 @@ impl Plan {
                 return Err(Error::other("stopped"));
             }
             let index = self.from[path];
-            let (from, place) = &self.sources[index];
+            let (from, place, by) = &self.sources[index];
+            let unfit = |e| Unfit::new(path, e).of(|_| by.as_deref());
             let dest = root.join(path);
             #[cfg(windows)]
-            let _pin = hgl_ai_kit::windows::Directory::open(dest.parent().unwrap(), false)?;
+            let _pin = hgl_ai_kit::windows::Directory::open(dest.parent().unwrap(), false)
+                .map_err(unfit)?;
             match &entry.kind {
                 Kind::Dir => {
-                    fs::create_dir(&dest)?;
-                    dirs.push((dest, entry.mode));
+                    fs::create_dir(&dest).map_err(unfit)?;
+                    dirs.push((path, by, dest, entry.mode));
                 }
                 #[cfg(unix)]
                 Kind::Link(target) => {
@@ -323,24 +406,62 @@ impl Plan {
                     let target = target
                         .strip_prefix(from)
                         .map_or_else(|_| target.clone(), |rel| root.join(place).join(rel));
-                    std::os::unix::fs::symlink(target, &dest)?;
+                    std::os::unix::fs::symlink(target, &dest).map_err(unfit)?;
                 }
                 Kind::File { id, mtime, .. } => match files.entry((index, *id)) {
                     // Two names of one file stay so, within this workspace.
-                    MapEntry::Occupied(first) => fs::hard_link(first.get(), &dest)?,
+                    MapEntry::Occupied(first) => {
+                        fs::hard_link(first.get(), &dest).map_err(unfit)?;
+                    }
                     MapEntry::Vacant(new) => {
                         let source = from.join(path.strip_prefix(place).unwrap());
-                        copy(&source, &dest, entry.mode, *mtime)?;
+                        copy(&source, &dest, entry.mode, *mtime).map_err(unfit)?;
                         new.insert(dest);
                     }
                 },
             }
         }
         // A directory its owner cannot write gets its mode after its entries.
-        for (dir, mode) in dirs.iter().rev() {
-            chmod(dir, *mode)?;
+        for (path, by, dir, mode) in dirs.iter().rev() {
+            chmod(dir, *mode).map_err(|e| Unfit::new(path, e).of(|_| by.as_deref()))?;
         }
         Ok(())
+    }
+}
+
+/// A path of a tree that could not be read or made, relative to the tree.
+#[derive(Debug)]
+struct Unfit {
+    path: PathBuf,
+    cause: Error,
+}
+
+impl Unfit {
+    fn new(path: &Path, cause: Error) -> Self {
+        let path = path.to_owned();
+        Self { path, cause }
+    }
+
+    /// The same in the workspace, where the tree is at `place`.
+    fn below(self, place: &str) -> Self {
+        let place = Path::new(place);
+        let path = match self.path.as_os_str().is_empty() {
+            true => place.to_owned(),
+            false => place.join(self.path),
+        };
+        Self { path, ..self }
+    }
+
+    /// The error, with the step that left the path, as `left` knows it. The path comes
+    /// last: a long one is cut.
+    fn of<'a>(self, left: impl FnOnce(&Path) -> Option<&'a str>) -> Error {
+        let Self { path, cause } = self;
+        let by = left(&path).map_or(String::new(), |by| format!(", left by the step {by}"));
+        let name = match path.as_os_str().is_empty() {
+            true => Path::new("."),
+            false => &path,
+        };
+        Error::new(cause.kind(), format!("{cause}{by}: {}", name.display()))
     }
 }
 
@@ -385,28 +506,31 @@ enum Access {
 
 /// Every directory, link and file below `root`, parents first.
 #[cfg(windows)]
-fn scan(root: &Path, _: Access) -> Result<Tree> {
+fn scan(root: &Path, _: Access) -> std::result::Result<Tree, Unfit> {
     use hgl_ai_kit::windows::Directory;
     let mut tree = Tree::new();
     let mut dirs = vec![PathBuf::new()];
     while let Some(dir) = dirs.pop() {
-        let pin = Directory::open(&root.join(&dir), false)?;
-        for entry in fs::read_dir(pin.path())? {
-            let entry = entry?;
+        let in_dir = |e| Unfit::new(&dir, e);
+        let pin = Directory::open(&root.join(&dir), false).map_err(in_dir)?;
+        for entry in fs::read_dir(pin.path()).map_err(in_dir)? {
+            let entry = entry.map_err(in_dir)?;
             let name = entry
                 .file_name()
                 .into_string()
-                .map_err(|_| ErrorKind::InvalidInput)?;
+                .map_err(|name| Unfit::new(&dir.join(name), ErrorKind::InvalidInput.into()))?;
             let path = dir.join(&name);
-            let kind = if entry.file_type()?.is_dir() {
+            let unfit = |e| Unfit::new(&path, e);
+            let kind = if entry.file_type().map_err(unfit)?.is_dir() {
                 dirs.push(path.clone());
                 Kind::Dir
             } else {
-                let file = pin.read(&name)?;
-                let (volume, index, len, time, _) = super::windows::version(&file)?;
+                let file = pin.read(&name).map_err(unfit)?;
+                let (volume, index, len, time, _) =
+                    super::windows::version(&file).map_err(unfit)?;
                 use sha2::{Digest, Sha256};
                 let mut digest = Sha256::new();
-                std::io::copy(&mut &file, &mut digest)?;
+                std::io::copy(&mut &file, &mut digest).map_err(unfit)?;
                 Kind::File {
                     digest: digest.finalize().into(),
                     id: (volume, index),
@@ -430,25 +554,28 @@ fn copy(from: &Path, to: &Path, _: u32, _: (i64, i64)) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn scan(root: &Path, access: Access) -> Result<Tree> {
+fn scan(root: &Path, access: Access) -> std::result::Result<Tree, Unfit> {
     let mut tree = Tree::new();
     let mut dirs = vec![PathBuf::new()];
     let mut opened = Vec::new();
     while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(root.join(&dir))? {
-            let entry = entry?;
+        let in_dir = |e| Unfit::new(&dir, e);
+        for entry in fs::read_dir(root.join(&dir)).map_err(in_dir)? {
+            let entry = entry.map_err(in_dir)?;
             let path = dir.join(entry.file_name());
-            let meta = entry.metadata()?;
+            let unfit = |e| Unfit::new(&path, e);
+            // This and `read_link` say what a link is, and follow none.
+            let meta = entry.metadata().map_err(unfit)?;
             let mode = meta.mode() & 0o7777;
             let kind = if meta.is_dir() {
                 if access != Access::ReadOnly && mode & 0o500 != 0o500 {
-                    chmod(&entry.path(), mode | 0o500)?;
-                    opened.push((entry.path(), mode));
+                    chmod(&entry.path(), mode | 0o500).map_err(unfit)?;
+                    opened.push((path.clone(), mode));
                 }
                 dirs.push(path.clone());
                 Kind::Dir
             } else if meta.is_symlink() {
-                Kind::Link(fs::read_link(entry.path())?)
+                Kind::Link(fs::read_link(entry.path()).map_err(unfit)?)
             } else if meta.is_file() {
                 Kind::File {
                     id: (meta.dev(), meta.ino()),
@@ -465,7 +592,7 @@ fn scan(root: &Path, access: Access) -> Result<Tree> {
     }
     if access == Access::Restored {
         for (dir, mode) in opened.iter().rev() {
-            chmod(dir, *mode)?;
+            chmod(&root.join(dir), *mode).map_err(|e| Unfit::new(dir, e))?;
         }
     }
     Ok(tree)
@@ -730,6 +857,88 @@ mod tests {
             let data = Path::new(&c.src).join("data");
             assert_eq!(fs::read_link(data).unwrap(), outside);
         }
+    }
+
+    /// hgl-ai#7509: the next step gets each link as it is, wherever it leads.
+    #[test]
+    fn links_that_a_step_leaves_are_copied_and_their_step_is_known() {
+        let run = Run::new();
+        let outside = run.dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        symlink("one", Path::new(&run.ws.src).join("data/packed")).unwrap();
+        let links = [
+            ("nothing", Path::new("none")),
+            ("through", Path::new("one/none")),
+            ("loop", Path::new("loop")),
+            ("away", outside.as_path()),
+        ];
+        let a = run.attempt(0, "a", &[]);
+        for (name, target) in links {
+            symlink(target, Path::new(&a.src).join("data").join(name)).unwrap();
+        }
+        run.states.settle("a", true);
+        let b = run.attempt(1, "b", &["a"]);
+        let by = |name: &str| run.states.left_by(&b, &Path::new("data").join(name));
+        for (name, target) in links {
+            let link = Path::new(&b.src).join("data").join(name);
+            assert_eq!(fs::read_link(&link).unwrap(), target);
+            assert_eq!(by(name).as_deref(), Some("a"), "{name}");
+        }
+        assert_eq!(by("packed"), None);
+        // A directory that is closed to its owner is restored, and its step is known.
+        let shut = Path::new(&a.src).join("shut");
+        let a = run.attempt(0, "a", &[]);
+        assert_eq!(Path::new(&a.src).join("shut"), shut);
+        fs::create_dir(&shut).unwrap();
+        symlink("none", shut.join("link")).unwrap();
+        chmod(&shut, 0).unwrap();
+        run.states.settle("a", true);
+        let c = run.attempt(2, "c", &["a"]);
+        let shut = run.states.left_by(&c, Path::new("shut"));
+        assert_eq!(shut.as_deref(), Some("a"));
+        // This opens the directory, so that it can be removed.
+        run.states.settle("c", false);
+        // What the attempt puts in its place is its own, also with the same target.
+        let away = Path::new(&b.src).join("data/away");
+        fs::rename(&away, away.with_extension("old")).unwrap();
+        symlink(&outside, &away).unwrap();
+        assert_eq!(by("away"), None);
+    }
+
+    #[test]
+    fn a_path_of_the_pack_is_named_with_its_place() {
+        for (place, own) in [("pack", "pack"), ("output", "out")] {
+            let run = Run::new();
+            let dir = run.dir.path().join(own);
+            fs::rename(&dir, run.dir.path().join("moved")).unwrap();
+            fs::write(&dir, "").unwrap();
+            let e = run.try_attempt(0, "a", &[], &Cancel::default());
+            let e = e.unwrap_err().to_string();
+            assert!(e.ends_with(&format!(": {place}")), "{e}");
+        }
+        let below = |path: &str| {
+            let e = Unfit::new(Path::new(path), ErrorKind::NotFound.into());
+            e.below("output").path
+        };
+        assert_eq!(below("a/b"), Path::new("output/a/b"));
+        assert_eq!(below("").as_os_str(), "output");
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_prepared_is_named_with_its_step() {
+        let run = Run::new();
+        let a = run.attempt(0, "a", &[]);
+        let made = Path::new(&a.src).join("made");
+        fs::write(&made, "a").unwrap();
+        run.states.settle("a", true);
+        fs::remove_file(&made).unwrap();
+        let e = run
+            .try_attempt(1, "b", &["a"], &Cancel::default())
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound);
+        let e = e.to_string();
+        assert!(e.ends_with(", left by the step a: pack/made"), "{e}");
+        assert_eq!(run.left(), ["s0"]);
     }
 
     #[test]

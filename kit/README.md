@@ -18,6 +18,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `ready` | Match platform alternatives and check the asking seat and notification target of a Ready build. |
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
+| `session` | Linux and macOS. Keep the child unreaped until `Session::cleanup` verifies its session empty. Dropping the guard also runs bounded cleanup. On macOS use `Session::cleanup_unreaped` if the leader exited before pinning. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
 | `tuning` | `[bridge.tuning]` of the host file, for the bridge and install: the defaults, the rules and their constants. `Tuning::from_table` reads and checks it; an error names the key and no value. |
 | `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM. |
@@ -49,6 +50,28 @@ one `Passed` by the filters, or a `Gap` that names the places whose events the s
 longer holds, as past its 14 days. A read that met a gap does not cover its range. Each
 step is one call to the hub.
 
+`Hub::event_batch(filters, &after, &through, limit)` returns up to `limit` steps in
+the same order. Use a nonzero step count. Resume after the last returned place,
+retry from the same cursor on error and stop on an empty batch. On a contiguous
+stream JetStream seeks the next match per filter and checks coverage with stream
+info. A quiet filter costs one subject lookup per batch. With interior deletions
+or a batch beyond the current tail the kit reads individual places to distinguish
+gaps. Neither API creates a reader.
+
+To reuse the first retained copy of each ID after a client restart, save
+`NatsHub::checkpoint_ids(&credential)` after fetching and pass the bytes to
+`NatsHub::with_id_checkpoint` on the new connection. Choose the checkpoint
+interval and keep the bytes private. They contain signed EVT and NOTE IDs and
+places. A stream is saved and reused only with read access to all its subjects.
+Otherwise the first lookup scans its headers again so a denied ID stays denied.
+Reuse requires the same key, server process and stream creation time. Fetch
+checks retention, the storage timestamp at the indexed boundary and whether
+a restore filled any gaps. One deletion list covers all gaps in a stream.
+Fetch reads new headers through a captured tail on a miss and checks the subject
+of the stored message. If the reader skips a missing header or loses a known
+copy while the tail advances, fetch checks the new suffix before reporting a miss.
+Reconnecting invalidates the in-memory index.
+
 `Hub::stream_state(of)` gives a stream as the hub has it at that call, in one answer:
 its name, `of` as that stream stores it, when the hub made it and its last sequence. `of`
 is an event filter, a document or a filter over one unit's documents, so no unit builds a
@@ -56,10 +79,31 @@ NATS name: `doc.owner.thread.>` gives `KV_doc_owner` and `$KV.doc_owner.thread.>
 stream that was deleted and made again has another `created`, whatever its sequence. In a
 test `MemoryHub::remake_stream` does that, and `cut("stream:<stream>", n)` fails a read.
 
+Use `Hub::doc_list(prefix, reads)` for current documents with revisions and creation
+times, in the same name order as `Hub::doc_keys(prefix)`. Both omit deletions.
+On NATS 2.11 and later (ADR-31, multi-subject requests)
+they ask once on `$JS.API.DIRECT.GET.KV_<bucket>` (imported as
+`JS.HUB.API.DIRECT.GET.KV_<bucket>`). This needs a streaming reply and whole-bucket
+read rights. A narrower grant keeps its filtered reader.
+
+A wildcard matching over 1,024 subjects gets a 413. The kit asks for 4 MiB
+per batch. The server otherwise uses `max_pending` (64 MiB by default).
+At either limit the kit starts over with a `STREAM.INFO` subject list and
+reads each piece at its `up_to_seq`. The bucket must retain those revisions.
+The stream creation time and connection generation must hold throughout.
+An incomplete batch is retried from scratch or fails.
+
+When the server or the identity refuses batching, the kit warns once per
+refused subject and uses a consumer. A refusal of `STREAM.INFO` affects
+only split reads. On fallback `reads` bounds concurrent gets. A key lost
+between listing and reading fails the call.
+
 `Hub::doc_watch` gives the revisions of one bucket. Where the bucket is deleted and made
 again, or put back from an older copy, its revisions start again, so the watch ends with
 an error and never goes on in the new one: open another and read the document again. Only
 its consumer lost, a watch goes on after the last revision that it gave.
+On reconnect the watch ends with an error because restored files can reuse both
+the creation time and revision. A fetch rebuilds its index on the new connection.
 `Hub::doc_watch_all("doc.state.task.")` does the same for every document under a prefix,
 with one reader on the hub: the current value of each, then each write and deletion.
 
@@ -93,7 +137,14 @@ what the wake was published for, where a plain watch can still be behind it.
 - Nothing is asked of a consumer that stands: the hub answers a write before it counts it as
   pending for its consumers, and a reader of some keys has no right to a consumer's state.
 - In a test, `MemoryHub::gate("newest:doc.state.task.")` holds the next call back, and `cut`
-  with that name fails it. A hub of a unit's own around the kit's passes `doc_hold` on.
+  with that name fails it. A hub of a unit's own around the kit's passes `doc_hold` and
+  `doc_hold_keys` on.
+
+`Hub::doc_hold_keys("doc.state.task.")` holds only live names. `HeldKeys::newest()`
+returns an `Arc<BTreeSet<String>>` with the same catch-up and rebuild guarantees.
+It reads headers and skips JSON decoding, so an unreadable value still has a name.
+Both sets count subjects, including deletion markers, with filtered `STREAM.INFO`
+before reading on. Only a fill or rebuild needs a last-per-subject reader.
 
 `Place` now has private reader metadata. Replace `Place { stream, seq }`
 literals with `Place::new(&stream, seq)` and match with `Place { stream, seq, .. }`.
@@ -109,7 +160,7 @@ account and model. `Envelope::recipient` and `Envelope::from_seat` read either f
 
 For a bridge waiting on a later note, use `Hub::note_inbox(durable, &seat)`
 with the same durable and one reader per seat. JetStream uses strict creation
-on open and reopen. Only removing a pre-existing cap requires an update.
+on open and reopen. Only a pre-existing cap or another inactivity limit requires an update.
 Keep the durable in place during this upgrade. Both hubs refuse a durable
 with different note subjects. Order is immaterial.
 Changing filters in place would retain old pending deliveries and could skip
@@ -126,6 +177,17 @@ A control seat reads its own notes and those of its topics through one durable:
 `Hub::control_inbox(durable, name)` is that inbox on `note.control.<name>`,
 `note.<name>` and `note.topic.<name>.*.*`, so a topic first named after the open
 is read too. Everything else is as for `note_inbox`.
+
+`expiring_note_inbox` and `expiring_control_inbox` take a time after which the hub removes
+a durable that nothing pulls from. Each open sets it in place, and an open without one
+takes it away. `note_readers()` lists the identity's own durables on NOTE with their
+filters. `retire_note_reader(durable, after, empty_only)` sets the time to a short one, so
+the hub removes the durable a little later; an open before then keeps it. A delivery with no
+answer puts that off by up to twice the hub's acknowledgement wait. With `empty_only`
+one that has a note waiting or unanswered is left alone, and the answer is `false`. The
+caller holds the seat's lock, since two bridges of one host are one identity. A durable made
+again gives each note that the stream still has, also one settled before: its reader has to know
+those by its own record.
 
 JetStream pulls one note on demand with no cap on outstanding acknowledgements.
 Index held notes by place and id. Keep `Delivery::into_acker()` to release the
@@ -178,9 +240,11 @@ neither `request-claim` nor `request-host`.
 
 Each read-only name has room for sixteen concurrent deliveries, from routing through
 acknowledgement. They may finish out of order. A full set of artifact reads leaves room
-for log reads, health and requests that write. The service returns excess deliveries
-to the hub for retry after `Service::retry`, with a minimum delay of one second. Up to sixteen
-returns can await confirmation before the service pauses request intake. A graceful
+for log reads, health and requests that write. The service warns when a name fills.
+It returns excess deliveries for retry after `Service::retry`, with a minimum delay of
+one second. Already expired reads go through routing and the usual late answer instead.
+Up to sixteen returns and late answers together can await confirmation before the
+service pauses request intake. A graceful
 stop drains admitted work. On a delivery error the service stops intake, finishes
 the active serial operation and leaves pending reads for redelivery. It reports the
 first error without waiting for those reads. Handlers share the service task, so
@@ -200,9 +264,13 @@ called and no credential is read. Without it `settings` gives the hub, as in eve
 v2. A relay that is named and cannot be used is an error. A service connects by itself and
 never calls this.
 
+Each relay document read or list has 30 seconds to connect and get an answer.
+Set `HGL_AI_RELAY_READ_WAIT_S` to a positive whole number of seconds to change
+that limit. Expiry gives `Unreachable`. Requests keep their own deadlines.
+
 | Through the relay | |
 | --- | --- |
-| `doc_get`, `doc_get_at`, `doc_keys` | As on the hub, but `Doc::created` is the Unix epoch: the relay does not give it. |
+| `doc_get`, `doc_get_at`, `doc_keys`, `doc_list` | As on the hub, but `Doc::created` is the Unix epoch: the relay does not give it. |
 | `request` | The bridge gives the id and the version and stamps the seat; the draft's own are not sent. So a draft with an earlier id asks for the first time, and a command's `--id` has no use in a turn. Of the reply only the body is the unit's. |
 | No answer to a request | `NoAnswer` with the bridge's id. Where the relay closes or the wait ends with no line, it is an error: the request may have been sent and its id is not known, so look before it is repeated. |
 | A request to one host, and any other call | Refused, with nothing sent. |
@@ -325,6 +393,8 @@ between progress reports for that phase. Both accept 1 to 4294967 seconds.
 These estimates do not change the worker’s deadlines.
 
 Finish cleanup before returning. Only success after a stop reports a clean exit.
+On worker error the dispatcher sends the redacted error chain to the Windows
+Application log under the service name before reporting `SERVICE_STOPPED`.
 Configure SCM restart actions and `SERVICE_CONFIG_FAILURE_ACTIONS_FLAG` so a
 reported failure also restarts the service. The dispatcher never restarts a worker.
 
@@ -480,6 +550,35 @@ The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 | `doc.<unit>.override-plan.<id>` | Which values of that rewrite are in parts, with their digests, and the attempt that writes them. An attempt takes it by revision before it writes a part, and writes only while it holds it; once it says `written`, no attempt writes a part. |
 | `doc.<unit>.aside.<id>` | A message set aside (`aside.v1`), and `accepted_at`, when the hub took it. An `unskip` takes it by revision once the `skip` that set it down has a published `done` record of it, under an attempt and a lease that it renews while the unit has the message. An attempt whose lease is taken over or ends unrenewed stops the unit's work, whose hub refuses the effects that start from then on; another takes over a retry after the lease ends. An effect started in the lease that the hub applies more than a retry later may land after the takeover: a unit keys a message's work by its id. The aside must hold the message that its key names. It writes `given` or `refused` before its record. |
 | `doc.<unit>.stuck.<id>` | A message that the unit could not get past, whole at its place, when the hub took it, and its delivery's state: `stuck`, `trying`, `past`, `aside`, `termed`. It names the consumer whose delivery it is; only that consumer's settlement moves it on. Each step is put-if-revision; `past` is written before the delivery is acknowledged, and `termed` after it is terminated. A `skip` is done once it is `termed`, or the hub says the delivery is settled. |
+
+The kit bounds the stuck reason like an override refusal and keeps the whole event.
+During a retry it renews `retry_until` halfway through the longer of the acknowledgement
+wait and two retry intervals. A failed or expired renewal stops the handler and
+closes its hub to new writes. If the event is gone and the retry has expired,
+any host can record a `skip` refusal and leave the message intact. A settled
+delivery that a unit retries in its own queue stays with that unit.
+
+After acknowledgement the memory hub purges only revisions older than `past`
+for that key, checking the bucket generation under the same lock. JetStream
+cannot bind a filtered purge to a bucket generation. Unit clients warn and
+leave those revisions for administrator maintenance (hgl-ai#7594).
+
+Enable `hub::nats::maintenance::BucketMaintenance` only when every replacement
+and restore of a document bucket uses the same protocol. With the hub admin
+context, call `acquire` for the unit before replacement and `finish` only
+after confirmation. A separate persistent stream `MAINT_doc_<unit>` holds
+the lock. Never expire it. After interruption, exclude the previous holder
+and drain outstanding operations before manually removing an abandoned lock.
+No unit needs a stream purge grant.
+
+For cleanup, acquire the same lock and call `reclaim` with the configured
+nonzero record budget. It releases the lock on success. Start each history
+with `None`, then pass back `Page::next` until it returns `None`. The first
+page fixes the last sequence to scan so new writes cannot prolong the pass.
+Start another pass to revisit pending acknowledgements and cover new writes.
+Only a settled consumer floor permits
+trimming before `past`. Only the coordinator's evidence part keys lose their
+`PURGE` markers, through the observed sequence (hgl-ai#7489).
 
 The one-call harness holds the unit to what its `unit.toml` consumes: it reads the events
 and documents named there, a note, and its own unit's names, and a read beyond that is

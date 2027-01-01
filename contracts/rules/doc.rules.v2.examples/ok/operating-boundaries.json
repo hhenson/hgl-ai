@@ -1,0 +1,9 @@
+{
+  "lander": {
+    "write_version_five": {"demo.lib_rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr": true}
+  },
+  "scheduler": {"min_period": 10},
+  "state": {"part_bytes": 4, "thread_part_bytes": 1048576},
+  "tree": {"remove_open": {"host-a": 2}},
+  "usage": {"max_unparsed": 1, "max_unparsed_chars": 1}
+}

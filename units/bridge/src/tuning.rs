@@ -14,6 +14,21 @@ pub(super) fn beat() -> chrono::Duration {
     chrono::Duration::seconds(BEAT_S.into())
 }
 
+/// How many readers one minute of the background sweep may inspect.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct Sweep {
+    pub per_minute: std::num::NonZeroUsize,
+}
+
+impl Default for Sweep {
+    fn default() -> Self {
+        Self {
+            per_minute: std::num::NonZeroUsize::new(50).unwrap(),
+        }
+    }
+}
+
 /// Of `[bridge]` the figures alone, for the kit's reader.
 #[derive(Deserialize)]
 pub(super) struct Table {
@@ -38,7 +53,14 @@ impl TryFrom<toml::Table> for HostTable {
     type Error = toml::de::Error;
 
     fn try_from(mut table: toml::Table) -> Result<Self, Self::Error> {
-        let tuning = table.remove("tuning");
+        let mut tuning = table.remove("tuning");
+        if let Some(legacy) = table.remove("seat_alive_s")
+            && let Some(figures) = tuning
+                .get_or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+        {
+            figures.entry("seat_alive_s").or_insert(legacy);
+        }
         Ok(Self {
             opts: table.try_into()?,
             figures: Table { tuning },
@@ -318,6 +340,9 @@ mod tests {
         let set = read("[bridge.tuning]\nquiet_beats=3\n").unwrap();
         assert_eq!(set.quiet_beats, 3);
         assert_eq!(set.close_again_s, 30);
+        assert_eq!(read("seat_alive_s=60\n").unwrap().seat_alive_s, 60);
+        let set = read("seat_alive_s=60\n[bridge.tuning]\nseat_alive_s=47\n").unwrap();
+        assert_eq!(set.seat_alive_s, 47);
         // An older host file can set this one, which has no effect any more.
         let set = read("[bridge.tuning]\nheld_notes=1\n").unwrap();
         assert_eq!(set, Tuning::default());
@@ -328,6 +353,7 @@ mod tests {
             ("quite_beats=3", "quite_beats"),
             ("hub_retry_s=31", "hub_retry_s"),
             ("seat_lease_s=119", "seat_lease_s"),
+            ("seat_alive_s=0", "seat_alive_s"),
         ] {
             let error = read(&format!("[bridge.tuning]\n{bad}\n")).unwrap_err();
             let said = error.to_string();
@@ -335,6 +361,10 @@ mod tests {
             assert!(said.contains(key), "{bad}: {said}");
         }
         assert!(read("tuning=3\n").is_err());
+        for bad in ["seat_alive_s=0\n", "seat_alive_s='x'\n"] {
+            let said = read(bad).unwrap_err().to_string();
+            assert!(said.contains("seat_alive_s"), "{bad}: {said}");
+        }
         // A fault elsewhere in `[bridge]` keeps its key and where that is.
         for (bad, why) in [
             ("quite=3", "unknown key `quite`"),

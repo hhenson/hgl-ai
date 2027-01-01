@@ -1,11 +1,47 @@
 //! The original selectors still define the verdict. Only execution is narrower.
 use super::*;
-use crate::build::{StepStatus, StepSummary};
+use crate::build::{StepStatus, StepSummary, Tests};
+use crate::recipe::Need;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Resume {
     pub rows: BTreeMap<String, StepSummary>,
+    pub legacy: Option<Tests>,
+}
+
+// Older runs only recorded totals. Keep those passes as a group, subtracting
+// any newer per-step counts (including partial output on a later attempt).
+// Compaction drops launch metadata on every row, so require evidence that
+// the record still has it before inferring that a missing step never ran.
+fn legacy_counts(old: &Value, rows: &[StepSummary]) -> Option<Tests> {
+    let mut total = Tests::default();
+    if !old["tests"].is_null() {
+        total.passed = old["tests"]["passed"].as_u64()?;
+        total.skipped = old["tests"]["skipped"].as_u64()?;
+        for tests in rows.iter().filter_map(|row| row.tests.as_ref()) {
+            total.passed = total.passed.checked_sub(tests.passed)?;
+            total.skipped = total.skipped.checked_sub(tests.skipped)?;
+        }
+    }
+    if (total.passed != 0 || total.skipped != 0)
+        && (!old["steps"]
+            .as_array()?
+            .iter()
+            .any(|row| row["wall_ms"].is_number())
+            || rows.iter().any(|row| {
+                row.status == StepStatus::NotRun
+                    && row.tests.is_none()
+                    && (row.start_offset_ms.is_some()
+                        || row.exit.is_some()
+                        || row.first_attempt.is_some()
+                        || row.wall_ms != 0
+                        || row.log_bytes != 0)
+            }))
+    {
+        return None;
+    }
+    Some(total)
 }
 
 impl Resume {
@@ -144,31 +180,44 @@ pub(crate) async fn load(h: &dyn Hub, r: &Value, rev: u64) -> Result<Option<Resu
 impl Resume {
     pub(crate) fn from_run(old: &Value) -> Result<Self> {
         let mut rows = BTreeMap::new();
-        for mut row in serde_json::from_value::<Vec<StepSummary>>(old["steps"].clone())? {
+        let source = serde_json::from_value::<Vec<StepSummary>>(old["steps"].clone())?;
+        let legacy = legacy_counts(old, &source);
+        for mut row in source {
             if row.status == StepStatus::Pass && row.carried_from.is_none() {
                 row.carried_from = Some(field(old, "id")?.to_owned());
             }
             rows.insert(row.name.clone(), row);
         }
-        Ok(Self { rows })
+        Ok(Self { rows, legacy })
     }
 
     // A regenerated input can differ. Recheck every consumer, even one
     // that wrote nothing. A newly due consumer may need other inputs too.
-    pub(crate) fn plan(&self, steps: &mut [(&crate::recipe::Step, crate::selection::StepPlan)]) {
+    pub(crate) fn plan(
+        &self,
+        steps: &mut [(&crate::recipe::Step, crate::selection::StepPlan)],
+        absent: &std::collections::HashMap<&str, String>,
+    ) {
         let mut indices = BTreeMap::new();
         let mut inputs = vec![Vec::new(); steps.len()];
         let mut consumers = vec![Vec::new(); steps.len()];
         let mut pending = Vec::new();
+        let mut blocked: BTreeSet<_> = absent.keys().copied().collect();
+        let mut group = Vec::new();
         for (i, (step, how)) in steps.iter().enumerate() {
-            // Only the frozen plan excludes a node. A runnable step that
-            // was blocked in the previous attempt still needs its inputs.
-            if how.is_skipped() {
+            // Propagate static exclusions in recipe order. A transiently
+            // blocked consumer still needs its inputs on the retry.
+            let needs = step.needs();
+            let missing = needs
+                .iter()
+                .any(|need| matches!(need, Need::Step(name) if blocked.contains(name.as_str())));
+            if how.is_skipped() || missing {
+                blocked.insert(step.name.as_str());
                 continue;
             }
             indices.insert(step.name.as_str(), i);
-            for need in step.needs() {
-                if let crate::recipe::Need::Step(name) = need
+            for need in needs {
+                if let Need::Step(name) = need
                     && let Some(&dep) = indices.get(name.as_str())
                 {
                     inputs[i].push(dep);
@@ -177,7 +226,18 @@ impl Resume {
             }
             if !self.passed(&step.name) {
                 pending.push((i, true));
+            } else if self.rows[&step.name].tests.is_none()
+                && self
+                    .legacy
+                    .as_ref()
+                    .is_none_or(|t| t.passed != 0 || t.skipped != 0)
+            {
+                group.push(i);
             }
+        }
+        // If partial output cannot be separated, measure the group afresh.
+        if self.legacy.is_none() {
+            pending.extend(group.drain(..).map(|i| (i, true)));
         }
 
         // Visit each direction at most once. A read-only prerequisite
@@ -191,6 +251,10 @@ impl Resume {
             }
             if !rerun[i] && (changed_input || !self.rows[&steps[i].0.name].unchanged) {
                 rerun[i] = true;
+                // A single aggregate cannot be split across old and new passes.
+                if self.passed(&steps[i].0.name) && self.rows[&steps[i].0.name].tests.is_none() {
+                    pending.extend(group.drain(..).map(|j| (j, true)));
+                }
                 pending.extend(consumers[i].iter().map(|&next| (next, true)));
             }
         }

@@ -36,6 +36,10 @@ Only `serve`, or no words at all, starts the adaptor, and it takes no `--json`.
 `--host-file FILE` and `--json` can stand before `forge`, `issues` or `help`. Any other flag
 there, also the front's `--config`, is a usage error.
 
+**On a Mac** the program is the client of a seat's turn alone.
+`hgl-ai issues` goes by the turn's relay and needs no credential; outside a turn it is refused.
+`serve`, `receive` and `hgl-ai forge` are refused there, and Git's hook is not compiled in.
+
 ## Ways out
 
 ```
@@ -272,7 +276,9 @@ On a transient failure the adaptor saves the whole event and its place in
 `doc.forge.deferred.*` and appends its routing fields, with the repository,
 issue and branch, to a per-task FIFO in `doc.forge.retry.*` before
 acknowledgement. Each queue that holds a Ready has one worker, found from
-the slots at the start, which ends when the queue is empty. Health reports
+the outstanding slots at the start, which ends when the queue is empty.
+The worker removes a slot after its cursor advances. Skip and unskip retain
+the original separately. Health reports
 the ID at the front of each such queue and what its last attempt waited for: the
 read of the forge that failed, the hub, or a state that is not there yet. This
 includes a wait that ends before the attempt, as while the hub has not yet settled
@@ -347,13 +353,25 @@ sides of it (#4545). It does not if a later row is a push to that commit, since
 the rows can be out of order. The pending batch
 saves both the timeline position and the branch update count.
 
-Each verified position also saves its place in the activity feed. A
-later read stops there, so its cost does not grow with the age of the
-PR. The rows of the newest page are read again, since a row can appear
+Each verified position saves the creation second and activity ID, in
+that order. The adaptor rebuilds older ID-only positions. A later read
+stops at the saved pair and requires the timeline to confirm any unpublished
+push. The rows of the newest page are read again, since a row can appear
 late. If the read limit comes before the saved place, the timeline must
 show no closure since then and no push that the feed rows do not explain.
-A PR that was bound before this place was saved needs one full read.
-Rows that arrive during a read do not end it. A read with no saved place ends
+Scans and deliveries queue a background read for each open local PR.
+Periodic reads refresh it. Ready waits for a queued first read even
+when the head moves. The worker saves a position before any pending
+moves so Ready can still prove them. It keeps the matching close and
+reopen evidence until the saved push passes the reopen. It spends no
+push receipt.
+The first walk catches up with a second pass and saves its place only
+if the PR cursor is unchanged. Ready reports a failed proof once, even
+if a periodic read has already queued its retry.
+When a page moves, the reader finds the last row it took and continues
+after it. A changed row at that ID contradicts the read. The warning
+names the failure and the number of pages requested.
+A read with no saved place ends
 at the PR's creation if the PR's own row is missing, and at the creation of its
 task if the branch has no earlier row. A task's branch must not be older.
 
@@ -725,7 +743,8 @@ If the forge gave no answer, or one that can follow a write (a 5xx), the adaptor
 again every `retry_s`. Only after `settle_s` without a trace does it make the write
 again. A write that the forge said it made is never made again. A request ends with its
 `until`. It is then refused with the reason, and the same key asked again goes on from
-there.
+there. A key lookup retries only within the request window. The adaptor checks
+the deadline again after saving the attempt, immediately before each HTTP write.
 
 **A close** is two writes under one key: the reason as a comment, and once that was read back
 the close. An issue that was closed before the first attempt is `done` with `closed: false`
@@ -1532,6 +1551,11 @@ repeats none. A reopening webhook does the same when the
 corresponding comment subscription is enabled. If it cannot read them, the
 item is read again. A comment that was deleted while the adaptor was down gets no
 event.
+If a signed deletion fails, the adaptor keeps the repository, item, comment ID
+and whether the item is a PR in `doc.forge.deletion.*`. It retries until the
+recorder has the receipt. If the hub cannot keep the identifiers, the adaptor
+logs them and retries from memory while it runs. The hook still gets the error.
+
 A webhook of a creation that comes after an edit is dropped, and a delete receipt
 prevents resurrection. A same-repository sync records proved pushes at
 the signed revision followed by the current PR if it differs. If a later
@@ -1550,6 +1574,23 @@ number, repository, branches, writer and task marker.
 Missing or conflicting ref or timeline evidence fails the read for retry.
 A fork sync uses only the base repository's current PR. A merge outside
 `main_branch` records an ordinary closure.
+
+Startup indexes pending batches, Ready slots, receipts, tier changes and owner
+decisions in reusable pages under `doc.forge.owed.v2.*`. Each queue gets one
+migration scan, tracked by `doc.forge.indexed.v2.*`. Migration removes Ready
+slots below the saved cursor and batches remaining entries by page.
+Startup reads the pages directly so deleted slots and markers add no listing
+traffic. Pages reserve room for the revision header and link to overflow
+pages by key digest when the next entry would exceed the hub document limit.
+New work gets a fresh token before commit. Each scan groups unsettled work
+by index page and renews each distinct key once before advancing its position.
+Startup reads the index
+after catch-up so it also sees work a standby saved while starting.
+Recovery checks the original and clears only the token it read.
+Transient startup reads and deferred snapshots retry with exponential backoff
+capped by `[forge.read].retry_s`. Health shows the failing snapshot, reason
+and next retry. Ready and risk share the initial binding scan. Landings look
+up a PR by full repository name and number and verify its task document.
 
 Run one instance. It stages a batch in `doc.forge.part.*` and commits its
 first record and revision links in `doc.forge.pending.*`. Each publication

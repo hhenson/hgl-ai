@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::build::{BUILD_VERSION, BuildStatus, Platform, Summary, Tests};
+use crate::build::{BUILD_VERSION, BuildStatus, NotRunCause, Platform, Summary, Tests};
 use crate::config::{AfterFailure, DEFAULT_AFTER_FAILURE_MINUTES};
 use crate::exec::{Cancel, Executor, HostError, Workspace};
 use crate::recipe::{Recipe, Step, StepTrigger};
@@ -15,11 +15,13 @@ mod capacity;
 mod failed;
 pub(crate) mod figures;
 pub(crate) mod peaks;
+mod refused;
 mod resident;
 mod schedule;
 mod step;
 pub(crate) mod test_retry;
 pub(crate) mod times;
+pub(crate) use refused::{NoPlan, check_names};
 use step::StepContext;
 
 pub use crate::selection::Trigger;
@@ -276,7 +278,8 @@ pub(crate) fn plan<'a>(
     recipe: &'a Recipe,
     platform: Platform,
     opts: &Options,
-) -> Result<Plan<'a>, String> {
+) -> Result<Plan<'a>, NoPlan> {
+    check_names(recipe, platform, opts)?;
     let steps = recipe
         .plan(platform, opts.only.as_deref())
         .map_err(|e| e.to_string())?;
@@ -314,18 +317,7 @@ pub(crate) fn plan<'a>(
     };
     let named = opts.only.is_some();
     // Whoever names a step is shown what became of it, so the plan keeps one
-    // that its trigger leaves out. A processor is refused, as a platform is.
-    if let Some(step) = steps
-        .iter()
-        .find(|s| named && !s.on_arch(Some(std::env::consts::ARCH)))
-    {
-        let why = format!(
-            "step {:?} does not run on {}",
-            step.name,
-            std::env::consts::ARCH
-        );
-        return Err(why);
-    }
+    // that its trigger leaves out.
     let mut planned: Vec<_> = steps
         .into_iter()
         .filter(|step| {
@@ -370,8 +362,8 @@ pub(crate) fn plan<'a>(
             .iter()
             .all(|(_, plan)| plan.trigger_skip.is_some() && plan.left_for.is_none()),
     };
-    if none || opts.only.as_ref().is_some_and(|o| o.len() != planned.len()) {
-        return Err("no matching test plan for this platform".into());
+    if none {
+        return Err("no matching test plan for this platform".to_owned().into());
     }
     if let Some(prior) = &opts.resume
         && (prior.rows.len() != planned.len()
@@ -380,10 +372,12 @@ pub(crate) fn plan<'a>(
                     || (how.is_skipped() && prior.passed(&step.name))
             }))
     {
-        return Err("retry steps differ from the original plan".into());
+        return Err("retry steps differ from the original plan"
+            .to_owned()
+            .into());
     }
     if let Some(prior) = &opts.resume {
-        prior.plan(&mut planned);
+        prior.plan(&mut planned, &absent);
     }
     Ok(Plan {
         rows: planned,
@@ -453,9 +447,11 @@ fn drive_at_width<const WIDTH: usize>(
         absent,
     } = match plan(recipe, exec.platform(), opts) {
         Ok(plan) => plan,
-        Err(why) => return failed(s, why),
+        Err(refused) => {
+            s.not_run_cause = refused.invalid.then_some(NotRunCause::InvalidRequest);
+            return failed(s, refused.why);
+        }
     };
-    s.total_steps = Some(planned.len() as u32);
     let indices: Vec<_> = planned
         .iter()
         .enumerate()
@@ -481,6 +477,8 @@ fn drive_at_width<const WIDTH: usize>(
             }
         }
     };
+    // Only scheduled attempts have a plan size. Scratch failure leaves the prior proof intact.
+    s.total_steps = Some(planned.len() as u32);
     let context = StepContext {
         started,
         exec,

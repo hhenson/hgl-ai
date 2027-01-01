@@ -1,0 +1,9 @@
+{
+  "builder": {
+    "waits": {
+      "build-a": {
+        "cap_grace": 20
+      }
+    }
+  }
+}

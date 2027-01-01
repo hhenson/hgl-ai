@@ -23,13 +23,13 @@ pub struct Collect {
 }
 
 impl Collect {
-    pub(crate) fn counts(&self) -> Option<crate::build::Tests> {
-        (self.passed != 0 || self.skipped != 0 || self.failed != 0).then_some(crate::build::Tests {
+    pub(crate) fn counts(&self) -> crate::build::Tests {
+        crate::build::Tests {
             passed: self.passed,
             skipped: self.skipped,
             failed: self.failed,
             failures: Vec::new(),
-        })
+        }
     }
     pub(crate) fn carried(tests: &crate::build::Tests) -> Self {
         Self {
@@ -369,6 +369,29 @@ pub(crate) mod tests {
                 r"d: 1; D:relative; [path]\scratch\x; [path]/scratch/x"
             );
         }
+    }
+
+    #[test]
+    fn a_longer_mask_still_leaves_room_for_the_footer() {
+        let mut s = sample();
+        let output = format!("{}end\n", "/r ".repeat(70)).repeat(200);
+        s.tests.failures.push(crate::build::TestFailure {
+            step: "unit".into(),
+            name: "case".into(),
+            message: format!("why\n{output}[no reason found; lines before these 0; parser 1; left out: warnings 0; output: LOG]"),
+            start: 0,
+            end: output.len() as u64,
+            source: None,
+        });
+        let b = shared(&s, &[std::path::Path::new("/r")]);
+        let message = &b.tests.failures[0].message;
+        assert!(message.len() <= 64 << 10);
+        assert!(message.starts_with("why\n[path] "));
+        let omitted = 200 - (message.lines().count() - 2);
+        assert!(omitted > 0);
+        assert!(message.ends_with(&format!(
+            "[no reason found; lines before these {omitted}; parser 1; left out: warnings 0; output: LOG]"
+        )));
     }
 
     #[test]

@@ -191,6 +191,14 @@ impl StepContext<'_> {
                         )));
                     }
                 }
+                Need::Resource(name, mode) => {
+                    if let Some(path) = self.opts.resources.get(&(name.clone(), mode.clone())) {
+                        env.push((
+                            format!("HGL_AI_RESOURCE_{}", name.to_ascii_uppercase()),
+                            path.clone(),
+                        ));
+                    }
+                }
                 Need::Git(n) => {
                     let var = crate::recipe::git_var(n);
                     if let Some(path) = self.mirrors.get(&var) {
@@ -217,7 +225,10 @@ impl StepContext<'_> {
                 continue;
             }
             let own = [super::STAMP_ENV, super::known::CHECKS_ENV];
-            if reserved(k) || own.iter().any(|own| k.eq_ignore_ascii_case(own)) {
+            if k.starts_with("HGL_AI_RESOURCE_")
+                || reserved(k)
+                || own.iter().any(|own| k.eq_ignore_ascii_case(own))
+            {
                 continue;
             }
             let v = expand_vars(v, &env);

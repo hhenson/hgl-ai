@@ -585,7 +585,7 @@ impl<'a> Schedule<'a> {
             }
         }
         (st.errors, st.warnings) = self.findings[index].add(&st.name, done.parsed);
-        st.tests = self.findings[index].counts();
+        st.tests = Some(self.findings[index].counts());
         self.slots[index].summary = Some(st);
         Collect::fill_ordered(&self.findings, &mut self.summary);
     }
@@ -677,6 +677,14 @@ pub(super) fn run(
                 row.selection = slot.plan.selection;
                 slot.summary = Some(row);
             }
+        }
+        if let Some(counts) = &prior.legacy
+            && state
+                .slots
+                .iter()
+                .any(|slot| slot.plan.carried && prior.rows[&slot.step.name].tests.is_none())
+        {
+            state.findings.push(Collect::carried(counts));
         }
         Collect::fill_ordered(&state.findings, &mut state.summary);
     }

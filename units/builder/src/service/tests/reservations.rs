@@ -876,7 +876,7 @@ async fn gate_of_reused_compile_checks_and_pins_the_producer() {
         barrier.open();
         let _guard = mark.await;
         let leader = get(h.as_ref(), FIRST).await.unwrap();
-        replace_work(h.as_ref(), &m, leader, THIRD, &json!({"id":THIRD}))
+        replace_work(h.as_ref(), &m, leader, THIRD, &json!({"id":THIRD}), None)
             .await
             .unwrap();
     };

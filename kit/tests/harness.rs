@@ -736,6 +736,39 @@ impl Command for Stream {
 }
 
 #[test]
+fn a_failed_result_write_reports_the_command_outcome_and_cause() {
+    struct Full;
+    impl std::io::Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("disk full"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    for (request, outcome) in [(r#"{"text":"hello"}"#, "succeeded"), ("{}", "failed")] {
+        for json in [false, true] {
+            let mut args = vec!["--request".into(), "-".into()];
+            if json {
+                args.push("--json".into());
+            }
+            let mut err = Vec::new();
+            let code = command::run(&Echo, &args, &mut request.as_bytes(), &mut Full, &mut err);
+            assert_eq!(code, command::EXIT_FAIL);
+            let err = String::from_utf8(err).unwrap();
+            if !json && outcome == "failed" {
+                assert_eq!(err, "echo: nothing to say\n");
+            } else {
+                assert!(
+                    err.contains(outcome) && err.contains("disk full"),
+                    "{err:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_closed_output_ends_a_line_quietly_but_keeps_a_failed_result_failed() {
     for args in [vec![], vec!["--json".into()]] {
         let mut err = Vec::new();

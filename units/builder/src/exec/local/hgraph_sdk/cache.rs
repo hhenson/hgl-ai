@@ -907,6 +907,38 @@ mod tests {
         (local, ws)
     }
 
+    /// hgl-ai#7522: a compiler cache keys on the path of an unpacked source, so it may not
+    /// depend on whether this build also made the SDK from that source.
+    #[test]
+    fn a_source_of_the_sdk_leaves_its_path_to_the_steps() {
+        let (tmp, c) = fixture();
+        tools(&c);
+        write(&c, &c.sdk(TAG));
+        c.startup().unwrap();
+        fs::write(tmp.path().join("HGRAPH_TAG"), TAG).unwrap();
+        let (local, mut ws) = step_fixture(&tmp, &c);
+        ws.build = tmp.path().join("build").display().to_string();
+        let digest = "a".repeat(64);
+        let claim = |build: &str| {
+            let base = Path::new(build).join("hgl-ai-sources");
+            let claim = crate::exec::source::claim(&base, &digest, &Cancel::default()).unwrap();
+            let mut source_ws = ws.clone();
+            source_ws.build = build.into();
+            local.keep_sources(&source_ws, vec![claim.hold], None);
+            claim.dir
+        };
+        let other = tmp.path().join("other").display().to_string();
+        let (of_sdk, of_other) = (claim(&ws.build), claim(&other));
+        let recipe =
+            crate::Recipe::parse("repo = 'demo'\n[[step]]\nname = 'sdk'\nrun = 'true'").unwrap();
+        let (opts, cancel) = (Default::default(), Cancel::default());
+        local
+            .provision_hgraph_sdk(&ws, &recipe, &opts, None, &cancel, &mut |_| ())
+            .unwrap();
+        assert_eq!(claim(&ws.build), of_sdk);
+        assert_ne!(claim(&other), of_other, "another build keeps its claim");
+    }
+
     #[test]
     fn step_grants_exclude_unmarked_siblings_and_the_cache_root() {
         let (tmp, c) = fixture();
