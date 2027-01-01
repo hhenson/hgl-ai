@@ -1142,6 +1142,22 @@ impl Pool<'_> {
         })
     }
 
+    /// Whether a place, or the end of a hold or a pause, can end this refusal of a new
+    /// implementor. With the task admitted nothing else may stand in its way, such as a
+    /// mix with no model. A refusal with no cause ends with an event of the task itself.
+    pub(crate) fn place_frees(&self, w: &Worker, class: Complexity, refused: &Refusal) -> bool {
+        if refused.cause.is_none() {
+            return false;
+        }
+        let mut active = self.snapshot.in_hand();
+        active.insert(w.task.clone());
+        let active = self.snapshot.keeping(active, &w.task);
+        match self.choose(w, class, Request::Bind, None, &active, |options, _| options) {
+            Ok(_) => true,
+            Err(why) => why.wait().is_some() || why.cause == Some(Cause::Hold),
+        }
+    }
+
     /// Of the accounts that the pick offers, the one that lets most tasks land.
     fn choose(
         &self,

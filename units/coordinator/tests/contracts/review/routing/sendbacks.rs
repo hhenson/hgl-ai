@@ -779,10 +779,16 @@ async fn room_during_a_pin_writer_waits_for_its_head_before_the_first_note() {
     }
 }
 
-/// A pin whose push was refused while no task may start. Its decision gives this reason.
-async fn paused_pin(labelled: bool, reason: &str) -> (Player, UnitToml, Ctx) {
+/// A pin whose push was refused under these rules, where one task may start. Its
+/// decision gives this reason.
+async fn waiting_pin(
+    labelled: bool,
+    edit: impl FnOnce(&mut Value),
+    reason: &str,
+) -> (Player, UnitToml, Ctx) {
     let (p, unit, ctx) = setup_unopened(19, true, None, None).await;
-    bind_pin(&p, 0).await;
+    bind_pin(&p, 1).await;
+    revise(&p, "rules", "doc.rules.rules", edit).await;
     if !labelled {
         class_label(&p, &ctx, 2, false).await;
     }
@@ -822,9 +828,54 @@ async fn class_label(p: &Player, ctx: &Ctx, seq: u64, has: bool) {
     play(ctx, &m).await;
 }
 
+fn paused(r: &mut Value) {
+    r["tasks_in_hand"] = json!(0);
+}
+
+fn no_mix(r: &mut Value) {
+    let mix = r["mix"].as_array_mut().unwrap();
+    mix.retain(|row| row["role"] != "impl");
+}
+
+/// How many tasks a change of this rule routes.
+async fn routed(p: &Player, ctx: &Ctx, n: u64, key: &str) -> usize {
+    let mut m = changed(0);
+    m.env.id = format!("rule-{n}");
+    m.body["keys"] = json!([key]);
+    inject(p, &mut m);
+    let d = service();
+    assert_eq!(d.handle(ctx, &m).await, Handled::Done);
+    d.kept.take_judged().routed
+}
+
+/// The row of the pin as an earlier version saved it.
+async fn saved_before(p: &Player) {
+    fn strip(v: &mut Value) -> usize {
+        match v {
+            Value::Object(all) => {
+                let own = usize::from(all.remove("place_frees").is_some());
+                own + all.values_mut().map(strip).sum::<usize>()
+            }
+            Value::Array(all) => all.iter_mut().map(strip).sum(),
+            _ => 0,
+        }
+    }
+    let hub = p.connect("coordinator");
+    let mut found = 0;
+    for key in hub.doc_keys("doc.coordinator.").await.unwrap() {
+        let mut doc = hub.doc_get(&key).await.unwrap().unwrap();
+        let n = strip(&mut doc.value);
+        if n > 0 {
+            hub.doc_update(&key, doc.value, doc.revision).await.unwrap();
+        }
+        found += n;
+    }
+    assert!(found > 0);
+}
+
 /// Dispatch was paused when the push was refused, and one task may start now.
 async fn resumed_pin() -> (Player, UnitToml, Ctx) {
-    let (p, unit, ctx) = paused_pin(true, "paused").await;
+    let (p, unit, ctx) = waiting_pin(true, paused, "paused").await;
     revise(&p, "rules", "doc.rules.rules", |r| {
         r["tasks_in_hand"] = json!(1);
     })
@@ -860,22 +911,14 @@ async fn a_pin_parked_by_a_pause_starts_when_the_limit_rises() {
 /// No place gives a pin its labels. The event of the labels takes it up.
 #[tokio::test]
 async fn a_pin_parked_for_its_labels_is_not_routed_for_a_place() {
-    let (mut p, unit, ctx) = paused_pin(false, "waits for task labels").await;
+    let (mut p, unit, ctx) = waiting_pin(false, paused, "waits for task labels").await;
     revise(&p, "rules", "doc.rules.rules", |r| {
         r["tasks_in_hand"] = json!(1);
     })
     .await;
-    let d = service();
-    let rules = [("tasks_in_hand", 0), ("dispatch_hold.1", 0), ("review", 1)];
-    for (n, (key, routed)) in rules.into_iter().enumerate() {
-        let mut m = changed(0);
-        m.env.id = format!("rule-{n}");
-        m.body["keys"] = json!([key]);
-        inject(&p, &mut m);
-        d.kept.take_judged();
-        assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
-        assert_eq!(d.kept.take_judged().routed, routed, "{key}");
-    }
+    assert_eq!(routed(&p, &ctx, 0, "tasks_in_hand").await, 0);
+    assert_eq!(routed(&p, &ctx, 1, "dispatch_hold.1").await, 0);
+    assert_eq!(routed(&p, &ctx, 2, "review").await, 1);
     let answering = p.answer_requests(&unit).await;
     assert!(all(&p, "req.bridge.bind").is_empty());
     class_label(&p, &ctx, 0, true).await;
@@ -883,6 +926,85 @@ async fn a_pin_parked_for_its_labels_is_not_routed_for_a_place() {
     assert_eq!(all(&p, "note.sendback").len(), 1);
     assert!(answering.findings().is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// Nor a model in the mix, whether or not dispatch is paused too. The rule that gives
+/// one takes the pin up.
+#[tokio::test]
+async fn a_pin_that_no_mix_gives_a_worker_is_not_routed_for_a_place() {
+    for pause in [false, true] {
+        let reason = if pause { "paused" } else { "no mix" };
+        let edit = |r: &mut Value| {
+            no_mix(r);
+            if pause {
+                paused(r);
+            }
+        };
+        let (mut p, unit, ctx) = waiting_pin(true, edit, reason).await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["tasks_in_hand"] = json!(1);
+        })
+        .await;
+        for (n, key) in [(0, "tasks_in_hand"), (1, "fleet.open_prs.demo")] {
+            assert_eq!(routed(&p, &ctx, n, key).await, 0, "{pause} {key}");
+        }
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["mix"].as_array_mut().unwrap().push(json!(
+                {"role":"impl","class":"complex","models":[{"model":OPUS,"accounts":["claude-a"]}]}));
+        })
+        .await;
+        let mut given = changed(0);
+        given.env.id = "given".into();
+        given.body["keys"] = json!(["mix"]);
+        inject(&p, &mut given);
+        starts_pin_once(&mut p, &unit, &ctx, &given).await;
+    }
+}
+
+/// What holds a parked pin can change with no other decision: the mix loses its model
+/// while dispatch is paused.
+#[tokio::test]
+async fn a_parked_pin_goes_by_what_holds_it_now() {
+    let (p, _, ctx) = waiting_pin(true, paused, "paused").await;
+    revise(&p, "rules", "doc.rules.rules", no_mix).await;
+    assert_eq!(routed(&p, &ctx, 0, "mix").await, 1);
+    assert_eq!(routed(&p, &ctx, 1, "tasks_in_hand").await, 0);
+    assert_eq!(decisions(&p, "park").len(), 1);
+}
+
+/// A repository whose limit gives no place at all is no wait for room, and a higher
+/// limit ends it all the same.
+#[tokio::test]
+async fn a_pin_of_a_closed_repository_starts_when_its_limit_rises() {
+    let closed = |r: &mut Value| r["fleet"]["open_prs"]["demo"] = json!(0);
+    let (mut p, unit, ctx) = waiting_pin(true, closed, "cap reached").await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["fleet"]["open_prs"]["demo"] = json!(1);
+    })
+    .await;
+    let mut raised = changed(0);
+    raised.env.id = "raised".into();
+    raised.body["keys"] = json!(["fleet.open_prs.demo"]);
+    inject(&p, &mut raised);
+    starts_pin_once(&mut p, &unit, &ctx, &raised).await;
+}
+
+/// An earlier version did not save whether a place can free it. It is looked at once.
+#[tokio::test]
+async fn a_pin_parked_by_an_earlier_version_starts_or_is_looked_at_once() {
+    let (mut p, unit, ctx) = resumed_pin().await;
+    saved_before(&p).await;
+    let mut raised = changed(0);
+    raised.env.id = "raised".into();
+    raised.body["keys"] = json!(["tasks_in_hand"]);
+    inject(&p, &mut raised);
+    starts_pin_once(&mut p, &unit, &ctx, &raised).await;
+
+    let (p, _, ctx) = waiting_pin(true, no_mix, "no mix").await;
+    saved_before(&p).await;
+    assert_eq!(routed(&p, &ctx, 0, "tasks_in_hand").await, 1);
+    assert_eq!(routed(&p, &ctx, 1, "tasks_in_hand").await, 0);
+    assert_eq!(decisions(&p, "park").len(), 1);
 }
 
 /// Nothing else is in the queue or under review, so the pin alone asks for the round.

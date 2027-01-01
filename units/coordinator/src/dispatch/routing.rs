@@ -376,12 +376,10 @@ impl Routing {
 
     /// Whether a place that comes free, or a hold that ends, can let something of it
     /// go out. A refusal that names no such wait counts too, also once its park is out,
-    /// as where dispatch is paused: nothing else ends it. A pin of a task with no class
-    /// had no pick, and waits for the labels alone.
-    pub(super) fn waits_for_place(&self, class: Option<Complexity>) -> bool {
-        let refused = |i: &Intent| {
-            i.action == "park" && (class.is_some() || i.rule.as_deref() != Some(pin::RULE))
-        };
+    /// as where dispatch is paused, unless more than that holds it. One of an earlier
+    /// version does not say, and is looked at once.
+    pub(super) fn waits_for_place(&self) -> bool {
+        let refused = |i: &Intent| i.action == "park" && i.place_frees != Some(false);
         let orders = [&self.review, &self.sendback].into_iter().flatten();
         self.waits_for_room()
             || self.unbound.is_some()
@@ -470,6 +468,7 @@ impl Intent {
             whole: String::new(),
             missing: None,
             waits: None,
+            place_frees: None,
             reviewer: None,
             needs_effort: None,
             rule: None,
@@ -1940,6 +1939,15 @@ impl Handling<'_> {
                     && order.intent.needs_effort != Some(needs)
                 {
                     order.intent.needs_effort = Some(needs);
+                    rev = j.save(hub, Some(rev)).await?;
+                }
+                // What holds a park can change with no other decision.
+                if slot == Slot::Sendback
+                    && let Some(frees) = want.as_ref().and_then(|i| i.place_frees)
+                    && let Some(order) = j.row.routing.sendback.as_mut()
+                    && order.intent.place_frees != Some(frees)
+                {
+                    order.intent.place_frees = Some(frees);
                     rev = j.save(hub, Some(rev)).await?;
                 }
                 continue;
