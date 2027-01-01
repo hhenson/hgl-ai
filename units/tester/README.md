@@ -381,7 +381,8 @@ The old tester keeps the lock to its end, as before, where one of these is so:
 
 - there is no memory pool (`resources.concurrency` is 0) and more than one run at a time
   is allowed, `short_slots` included. The pool counts the steps of both testers;
-- no standby waits that says that it can do this. An older version does not, nor does one
+- no standby waits that says that it can do this. An older version does not, also one from
+  before hgl-ai#8186, which does not say in turn that it lost a command. Nor does one
   with another `scratch` directory, or with a pool where this one has none. Another
   `scratch_memory_gib` keeps nothing: the new tester takes its own off the pool at once, or
   the size of the disk in memory that is mounted there if that is larger, and a Mac makes a

@@ -274,8 +274,10 @@ async fn the_work_stays_where_the_next_tester_cannot_do_it_beside_this_one() {
     let pool = json!({"slots":2,"concurrency":1});
     for (resources, beside) in [
         (pool.clone(), Value::Null),
-        (pool, "1 pool=false scratch=none".into()),
-        (json!({"slots":2}), "1 pool=false scratch=none".into()),
+        (pool.clone(), "2 pool=false scratch=none".into()),
+        // It does not say in turn that it lost a command (hgl-ai#8186).
+        (pool, "1 pool=true scratch=none".into()),
+        (json!({"slots":2}), "2 pool=false scratch=none".into()),
     ] {
         let mut site = Site::new(resources);
         let mut old = site.slot();
@@ -477,6 +479,44 @@ async fn no_run_keeps_a_place_that_it_took_after_a_command_was_lost() {
         fenced = line.wait_for(|l| l.fenced && l.running().len() == 2) => drop(fenced.unwrap()),
     }
     assert_eq!(w.line.borrow().running(), [RUN, "first"]);
+}
+
+/// The watch found a lost command after the look of the start and before its answer.
+#[tokio::test(start_paused = true)]
+async fn a_clean_look_admits_no_run_once_the_fence_is_up() {
+    let site = Site::new(json!({}));
+    let w = Worker::new(site.lane());
+    assert!(w.admits(Ok(true)));
+    w.lane.launcher.fenced.raise();
+    assert!(!w.admits(Ok(true)));
+    assert!(w.line.borrow().fenced);
+}
+
+/// A stop drops the run that waits. Its look, on a thread of its own, must not go on.
+#[tokio::test(start_paused = true)]
+async fn the_look_of_a_dropped_start_ends_before_the_root_is_free() {
+    let site = Site::new(json!({}));
+    let _held = site.former(&site.lane()).await;
+    let mut w = counting(&site).await;
+    let records = site.dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let _other = FileLock::dir(&records).unwrap();
+    let (tell, mut waits) = mpsc::unbounded_channel();
+    let (go, gone) = std::sync::mpsc::channel::<()>();
+    let gone = Mutex::new(gone);
+    Arc::get_mut(&mut w.lane).unwrap().launcher.pause = Some(Arc::new(move || {
+        let _ = tell.send(());
+        let _ = gone.lock().unwrap().recv();
+    }));
+    let cancel = Cancel::default();
+    tokio::select! {
+        clear = w.none_lost(&cancel) => panic!("{clear}"),
+        waiting = waits.recv() => assert!(waiting.is_some()),
+    }
+    assert!(w.root_cleanup.try_lock().is_err());
+    drop(go);
+    w.root_free().await;
+    assert!(!cancel.is_cancelled());
 }
 
 /// The steps of the run have ended and its result cannot be sent, so its file stays.

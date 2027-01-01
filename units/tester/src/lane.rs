@@ -906,7 +906,7 @@ impl Lane {
         let shared = (cfg.scratch.as_deref())
             .map(|dir| format!("{:016x}", digest(dir.as_os_str().as_encoded_bytes())));
         let beside = format!(
-            "1 pool={} scratch={}",
+            "2 pool={} scratch={}",
             admission.is_some(),
             shared.as_deref().unwrap_or("none")
         );
@@ -936,7 +936,7 @@ impl Lane {
         })
     }
     /// What two testers must have in common to work side by side in a roll: how they mark
-    /// their runs, whether a pool counts the steps, and where the scratch is. A change of any of
+    /// their runs and the commands that they lose, whether a pool counts the steps, and where the scratch is. A change of any of
     /// them waits until the earlier tester has ended. Without a pool the number of places
     /// does not matter: no run starts beside one that is held (`Line::held_back`).
     pub(crate) fn beside(&self) -> &str {

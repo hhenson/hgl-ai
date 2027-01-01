@@ -296,15 +296,35 @@ impl Worker {
     /// Whether a run may start beside those of an earlier tester: none of its commands is
     /// lost at this moment.
     #[cfg(unix)]
-    async fn none_lost(&self, cancel: &Cancel) -> bool {
+    pub(super) async fn none_lost(&self, cancel: &Cancel) -> bool {
         if self.beside.lock().unwrap().is_empty() {
             return true;
         }
-        let (lane, cancel) = (self.lane.clone(), cancel.clone());
-        let look = tokio::task::spawn_blocking(move || lane.launcher.none_lost(&cancel)).await;
+        // The next tester waits for this look as for any other that has the root.
+        let held = tokio::select! {
+            biased;
+            () = cancelled(cancel) => return false,
+            held = self.root_cleanup.clone().lock_owned() => held,
+        };
+        // Nobody waits for the look any more where this is dropped, so it ends too.
+        let stop = Ended(Cancel::default());
+        let ends = stop.0.clone();
+        let _hook = cancel.hook(move || ends.cancel());
+        let (lane, ends) = (self.lane.clone(), stop.0.clone());
+        let look = tokio::task::spawn_blocking(move || {
+            let _held = held;
+            lane.launcher.none_lost(&ends)
+        });
+        let look = look.await;
+        self.admits(look.map_err(anyhow::Error::from).and_then(|l| Ok(l?)))
+    }
+
+    /// Whether `look` lets a run start now: another look can have found more since.
+    #[cfg(unix)]
+    pub(super) fn admits(&self, look: Result<bool>) -> bool {
         self.show_fence();
-        match look.map_err(anyhow::Error::from).and_then(|l| Ok(l?)) {
-            Ok(clear) => clear,
+        match look {
+            Ok(clear) => clear && !self.line.borrow().fenced,
             Err(e) => {
                 tracing::warn!(%e, "no run starts beside those of an earlier tester");
                 false
@@ -412,6 +432,17 @@ impl Worker {
             self.retire(h.as_ref(), t, over, owned).await?;
         }
         Ok(())
+    }
+}
+
+/// Cancelled when dropped.
+#[cfg(unix)]
+struct Ended(Cancel);
+
+#[cfg(unix)]
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
