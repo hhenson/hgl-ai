@@ -1205,7 +1205,7 @@ async fn a_smaller_save_leaves_nothing_of_a_larger_one_that_was_cut_short() {
     for seq in 2..=12 {
         apply(&large, &held, issue(seq * 50), seq).await;
     }
-    let write = counted.hold_write(&format!("{PARTS}a.{}", first + 15));
+    let write = counted.hold_text(&format!("{PARTS}a.{}", first + 15));
     let mut save = Box::pin(apply(&large, &held, issue(650), 13));
     tokio::select! {
         () = &mut save => panic!("it wrote too few parts"),
@@ -1225,7 +1225,7 @@ async fn a_smaller_save_leaves_nothing_of_a_larger_one_that_was_cut_short() {
         () = &mut save => panic!("it wrote no part"),
         () = emptied.reached.notified() => {}
     }
-    let write = counted.hold_write(&format!("{PARTS}a.{first}"));
+    let write = counted.hold_text(&format!("{PARTS}a.{first}"));
     emptied.open.notify_one();
     tokio::select! {
         () = &mut save => panic!("it wrote no part"),
@@ -1284,7 +1284,7 @@ async fn a_save_that_was_overtaken_adds_nothing_to_the_next() {
             seq += 1;
             apply(&many, &old, of(seq), seq).await;
         }
-        let held = hubs[0].hold_write(&slot(free[5]));
+        let held = hubs[0].hold_text(&slot(free[5]));
         seq += 1;
         let mut old_save = Box::pin(apply(&many, &old, of(seq), seq));
         tokio::select! {
@@ -1307,7 +1307,7 @@ async fn a_save_that_was_overtaken_adds_nothing_to_the_next() {
             () = emptied.reached.notified() => {}
         }
         // Held at its second part.
-        let second = hubs[1].hold_write(&slot(free[1]));
+        let second = hubs[1].hold_text(&slot(free[1]));
         emptied.open.notify_one();
         tokio::select! {
             () = &mut new_save => panic!("it wrote no second part"),
@@ -1327,6 +1327,73 @@ async fn a_save_that_was_overtaken_adds_nothing_to_the_next() {
         );
         assert_eq!(kept(&bus, &c).await, now, "{used}");
         assert_eq!(saved_folds(&c).await, ["a"]);
+    }
+}
+
+// The one before goes on where the next one has removed a text, and has not yet said that the
+// slot is empty. It is held as it makes the empty slot, or as it writes its text.
+#[tokio::test]
+async fn a_save_that_was_overtaken_writes_no_text_where_one_was_just_removed() {
+    for at_text in [false, true] {
+        let (bus, c) = context();
+        let hubs = [(); 2].map(|()| rejection::RejectOnce::new(c.hub.clone()));
+        let [old, new] = [0, 1].map(|n| Ctx {
+            unit: "state".into(),
+            hub: hubs[n].clone(),
+        });
+        apply(&Projector::saving_as("a", 1), &c, edit(1), 1).await;
+        let slot = format!("{PARTS}a.{}", slots(&c, "a").await);
+        assert!(c.hub.doc_get(&slot).await.unwrap().is_none());
+        let held = if at_text {
+            hubs[0].hold_text(&slot)
+        } else {
+            hubs[0].hold_write(&slot)
+        };
+        let p = Projector::saving_as("a", 1);
+        let mut old_save = Box::pin(apply(&p, &old, edit(2), 2));
+        tokio::select! {
+            () = &mut old_save => panic!("it wrote no part"),
+            () = held.reached.notified() => {}
+        }
+
+        let next = Projector::saving_as("a", 1);
+        apply(&next, &new, edit(3), 3).await;
+        assert!(get(&c, &slot["doc.state.".len()..]).await["zstd"].is_string());
+        let emptied = hubs[1].hold_write(&slot);
+        let mut new_save = Box::pin(apply(&next, &new, edit(4), 4));
+        tokio::select! {
+            () = &mut new_save => panic!("it emptied nothing"),
+            () = emptied.reached.notified() => {}
+        }
+        assert!(c.hub.doc_get(&slot).await.unwrap().is_none());
+        let before = kept(&bus, &c).await;
+        held.open.notify_one();
+        old_save.await;
+        assert_eq!(kept(&bus, &c).await, before, "{at_text}");
+        // It stays so where the cleanup ends here.
+        drop(new_save);
+        drop(next);
+        assert_eq!(get(&c, "picture.head.a").await["through"], 4);
+        apply(&Projector::saving_as("a", 1), &c, edit(5), 5).await;
+        assert_eq!(kept(&bus, &c).await, named(&c, "a").await, "{at_text}");
+    }
+}
+
+#[tokio::test]
+async fn a_save_replaces_a_head_that_is_no_object() {
+    for broken in [json!([1]), json!("text"), json!(null), json!({"saving":1})] {
+        let (bus, c) = context();
+        let p = Projector::saving_as("a", 1);
+        apply(&p, &c, edit(1), 1).await;
+        overwrite(&c, "picture.head.a", broken.clone()).await;
+        apply(&p, &c, edit(2), 2).await;
+        assert_eq!(get(&c, "picture.head.a").await["through"], 2, "{broken}");
+        assert_eq!(kept(&bus, &c).await, named(&c, "a").await, "{broken}");
+        // Another fold that writes asks for a comparison of a head that it did not read.
+        overwrite(&c, "picture.head.a", broken.clone()).await;
+        apply(&Projector::saving_as("b", 1), &c, edit(3), 3).await;
+        apply(&Projector::saving_as("a", 1), &c, edit(4), 4).await;
+        assert_eq!(get(&c, "picture.head.a").await["through"], 4, "{broken}");
     }
 }
 
@@ -1385,7 +1452,7 @@ async fn a_save_that_is_cut_short_leaves_at_most_two_pictures() {
         // All but the last of the new parts are written, each time.
         let p = Projector::saving_as("a", 1);
         let last = format!("{PARTS}a.{}", first + 1);
-        let write = counted.hold_write(&last);
+        let write = counted.hold_text(&last);
         let mut save = Box::pin(apply(&p, &held, edit(seq), seq));
         tokio::select! {
             () = &mut save => panic!("it wrote no second part"),

@@ -373,7 +373,9 @@ revision.
 
 A head says `saving` from the begin of the next save to its end. A save that finds this, or
 no head that it can read, comes after one that may still write. It first gives every free
-slot a new revision. The other one knows only the old ones, so it can write no more.
+slot a new revision. A text is only ever written over `{}`, at a revision that was known
+before a look at the head. The other save knows only the old ones, so it can write no text any
+more, and at most leaves an empty slot.
 
 A part is compressed with zstd. Copies for late links (below) are saved as what
 differs from the next later copy, and the last one from the picture: the tasks, threads and
@@ -387,8 +389,8 @@ that, or where its head would be too large for a document, the oldest copies are
 of it, with a warning in the log. They stay in memory until the next start. A picture that
 does not fit without copies is not saved: the last one stays, and health says why. Starts
 then read more and more. Where the bytes are too many, raise `picture_bytes`. Where the
-parts are too many for the head, no setting helps, and the build has to change. Each save logs its size, the
-bytes that it wrote and the number of copies.
+parts are too many for the head, no setting helps, and the build has to change. Each save
+logs its size, the bytes that it wrote and the number of copies.
 
 Builds before hgl-ai#8060 named a part by its digest. After one of them was the writer, one
 save lists what is there, a day after the claim that followed. Such a build looks at
