@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "main-failure-main-build-failed",
+    "kind": "evt.coordinator.decision",
+    "v": 2,
+    "time": "20261231T193500Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "head": "1111111111111111111111111111111111111111"
+    }
+  },
+  "body": {
+    "trigger": 130188,
+    "candidates": [],
+    "state": "applied",
+    "to": "controller",
+    "rule": "main-failure",
+    "action": "alert",
+    "reason": "[coord] Main failed: demo at 1111111111111111111111111111111111111111, unit cli, macos-arm64, build 20261231-192000-aa0003.\n- Step compile. Last passed on 000000000000000000000000000000000000000b.\n"
+  }
+}

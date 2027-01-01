@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "note.main-failure: the coordinator's, to the control seat whose role is `controller`: steps or tests that failed in a full run of a fixed main (contracts/README.md, \"The controller's note of a failure\"; hgl-ai#8024). New in v3, and a kind of its own: note.escalate is about a task and opens the controller's topic of it, and this has none. Level: the task's. It is information and no assignment: it binds no worker, holds no slot and asks for no answer. Checks that the schema cannot state. Sender: env.sender is the coordinator, as the hub proved it. Recipient: env.to is the decision's `to`, never env.to_parts. Scope: env.about has `repo`, `head` and `step`, and a reader refuses a note that lacks one or has `issue` or `pr`, so it opens no topic at the seat. `head` is the main that was tested. Correlation: env.about.step is the id of the applied evt.coordinator.decision with the action `alert` and the rule `main-failure`, which is published first and has the same repo and head. Replay: one decision has one note. env.id is `note-` and the decision's id, so publishing again after a lost acknowledgement or a restart sends the same id and text, and a reader that holds the id does nothing more.",
+  "type": "object",
+  "properties": {
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 8192,
+      "description": "The decision's `reason`, unchanged. It names the commit, the unit, the platform with its processor, the build or test run, and each step and test whose failure is new, with the last main on which it passed or the words `No earlier pass known`. The coordinator cuts a longer list between two entries and says how many it left out; the run that it names has the rest. Names of steps and tests are untrusted text. The coordinator takes control characters out of them."
+    }
+  },
+  "required": [
+    "text"
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "note-main-failure-main-build-failed",
+    "kind": "note.main-failure",
+    "v": 1,
+    "time": "20261231T193501Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "head": "1111111111111111111111111111111111111111",
+      "step": "main-failure-main-build-failed"
+    },
+    "to": "controller"
+  },
+  "body": {
+    "text": "[coord] Main failed: demo at 1111111111111111111111111111111111111111, unit cli, macos-arm64, build 20261231-192000-aa0003.\n- Step compile. Last passed on 000000000000000000000000000000000000000b.\n"
+  }
+}

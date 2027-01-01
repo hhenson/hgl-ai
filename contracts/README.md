@@ -1008,6 +1008,63 @@ request for its existing kinds. Existing writers retain their versions for
 their existing purposes. Landing and release readers exclude main runs from
 proof. Scheduling, reporting and monitoring belong to hgl-ai#7595.
 
+### The controller's note of a failure
+
+The coordinator tells the controller of a failure of main once (hgl-ai#8024). Such a run has
+a repository and a head and no task, so `note.escalate.v1` cannot carry it: its
+`env.about.issue` is required, and it opens the controller's topic of that task. The note
+is a kind of its own, `note.main-failure.v1`, and `note.escalate.v1` stays as it is.
+
+| | Decision | Note |
+| --- | --- | --- |
+| Contract | `evt.coordinator.decision.v2`, action `alert`, rule `main-failure`, state `applied` | `note.main-failure.v1` |
+| `env.id` | `main-failure-` and the `env.id` of the outcome that it answers, or that id's SHA-256 in hex where the note's id would pass 160 characters | `note-` and the decision's id |
+| `env.about` | `repo`, `head` | `repo`, `head`, and the decision's id as `step` |
+| Recipient | `to`, the one seat with the role `controller` | `env.to`, the same |
+| Text | `reason` | `text`, the same, at most 8192 characters |
+
+The action is not `escalate`: the note of an applied `escalate` is `note.escalate`, and
+`req.coordinator.again` answers one.
+
+**What counts.** The outcomes are `evt.builder.built.v5` and `evt.tester.verdict.v3`.
+
+- A streak belongs to one repository, unit, platform pair, build or test run, step and,
+  where the outcome names the failed tests, test. It starts with the first `fail` and ends
+  with the next pass of the same step or test.
+- Skipped, not-run and stopped work neither starts nor ends one. Nor does an outcome of an
+  older main than the newest one counted for the same unit and pair.
+- One decision has every streak that starts with one outcome. A later main that fails in
+  the same steps and tests has no decision. One that also fails elsewhere has a decision
+  that names the new failures alone.
+- After a pass, the next failure is a new streak with its own decision and note.
+
+**Order and replay.** The coordinator saves the started streaks with the decision's id,
+text and recipient, publishes the decision, then sends the note. After a restart it looks
+up both by their ids and publishes what is missing, as saved. The saved streak, not the
+hub's copy, says that it was told: an outcome that comes again, or a hub that no longer
+keeps the decision or the note, makes no second one. While the rules name no single
+controller, the streak is saved as untold and has no decision yet.
+
+**The controller's turn.** It is the seat's own turn, with the target `inbox`: no topic, no
+tree, no round end, and a new session. The note gives the controller no new right.
+
+- It may read, and use the commands that its role already has, such as `rules set`.
+- It sends no note. `coordinator again` is refused, since there is no escalation and no
+  worker. `req.builder.again` and `req.tester.again` are for work that was not run, and a
+  failure is a result. Only the operator starts a run of main.
+- It ends with a finding: what it did, or what it could not do and who can. That is the
+  summary of the turn. Nothing waits for it, and it ends no streak.
+
+**Rollout.** In order:
+
+1. Roles takes `note.main-failure.v1` in a controller's turn without a task. Today it
+   refuses that turn.
+2. Every bridge that can serve the controller, also after a move, has those roles and
+   passes the note to the seat's own turn. State and the other readers of
+   `evt.coordinator.decision.v2` take a decision without an issue and make no task of it.
+3. The coordinator publishes the decision and sends the note (hgl-ai#7984). Until then it
+   does neither, since a note sent earlier would only fail its turn.
+
 ## Rights follow the names
 
 A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, and nothing else.

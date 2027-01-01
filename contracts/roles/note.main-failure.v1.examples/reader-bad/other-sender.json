@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "note-main-failure-main-test-failed",
+    "kind": "note.main-failure",
+    "v": 1,
+    "time": "20261231T193501Z",
+    "sender": "architect",
+    "about": {
+      "repo": "demo",
+      "head": "1111111111111111111111111111111111111111",
+      "step": "main-failure-main-test-failed"
+    },
+    "to": "controller"
+  },
+  "body": {
+    "text": "[coord] Main failed: demo at 1111111111111111111111111111111111111111, unit cli, linux-x86_64, test run 20261231-193000-bb0002.\n- Step unit, test parse::empty_input. Last passed on 000000000000000000000000000000000000000a.\n- Step unit, test parse::long_line. No earlier pass known.\n"
+  }
+}

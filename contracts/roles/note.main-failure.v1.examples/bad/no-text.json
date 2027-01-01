@@ -1,0 +1,16 @@
+{
+  "env": {
+    "id": "note-main-failure-main-test-failed",
+    "kind": "note.main-failure",
+    "v": 1,
+    "time": "20261231T193501Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "head": "1111111111111111111111111111111111111111",
+      "step": "main-failure-main-test-failed"
+    },
+    "to": "controller"
+  },
+  "body": {}
+}
