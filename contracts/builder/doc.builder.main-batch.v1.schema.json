@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. doc.builder.main-batch.<repo>.<head>, the value: the one automatic main batch for that commit, each key part in key-token.v1. Create it only if absent, before any build of it, and never change it. It holds the landing that the batch rests on and every build that it allows. See Automatic main runs after a landing.",
+  "type": "object",
+  "properties": {
+    "purpose": {
+      "const": "main"
+    },
+    "batch": {
+      "description": "The landing's envelope id (reader check).",
+      "$ref": "main-scope.v1.schema.json#/properties/batch"
+    },
+    "repo": {
+      "description": "The landing's about.repo (reader check).",
+      "$ref": "main-scope.v1.schema.json#/properties/repo"
+    },
+    "head": {
+      "description": "The landing's merge.resulting_main (reader check), never its about.head.",
+      "$ref": "main-scope.v1.schema.json#/properties/head"
+    },
+    "main_head": {
+      "description": "The tip of main observed at the claim.",
+      "$ref": "main-build.v1.schema.json#/properties/main_head"
+    },
+    "host": {
+      "description": "The builder that made the claim. Its own setting opted the repository in.",
+      "$ref": "main-build.v1.schema.json#/properties/host"
+    },
+    "landing": {
+      "description": "The authenticated landing as the hub delivered it, whole. Its issue and pull request are evidence here and no scope of the builds.",
+      "type": "object",
+      "properties": {
+        "env": {
+          "type": "object",
+          "$ref": "../common/envelope.v1.schema.json",
+          "properties": {
+            "kind": {
+              "const": "evt.lander.landed"
+            },
+            "v": {
+              "const": 1
+            },
+            "sender": {
+              "const": "lander"
+            },
+            "about": {
+              "type": "object",
+              "required": [
+                "repo"
+              ]
+            }
+          },
+          "required": [
+            "about"
+          ]
+        },
+        "body": {
+          "$ref": "../lander/evt.lander.landed.v1.schema.json"
+        }
+      },
+      "required": [
+        "env",
+        "body"
+      ]
+    },
+    "builds": {
+      "description": "Each recipe platform of each opted-in unit at head, once, with its build id. Never empty (reader check).",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "unit": {
+            "$ref": "main-scope.v1.schema.json#/properties/unit"
+          },
+          "platform": {
+            "$ref": "main-scope.v1.schema.json#/properties/platform"
+          },
+          "arch": {
+            "$ref": "main-scope.v1.schema.json#/properties/arch"
+          },
+          "id": {
+            "$ref": "main-build.v1.schema.json#/properties/id"
+          }
+        },
+        "required": [
+          "unit",
+          "platform",
+          "arch",
+          "id"
+        ]
+      }
+    }
+  },
+  "required": [
+    "purpose",
+    "batch",
+    "repo",
+    "head",
+    "main_head",
+    "host",
+    "landing",
+    "builds"
+  ]
+}

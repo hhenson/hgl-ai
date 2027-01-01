@@ -927,6 +927,60 @@ request for its existing kinds. Existing writers retain their versions for
 their existing purposes. Landing and release readers exclude main runs from
 proof. Scheduling, reporting and monitoring belong to hgl-ai#7595.
 
+### Automatic main runs after a landing
+
+A landing alone authorizes nothing, and the lander never sends `req.builder.run.v4`:
+that request stays the operator's. For an opted-in repository the builder itself starts
+one batch, as it does for a landed artifact, and sends no request.
+
+**Authority** is the operator's standing setting in the builder's own host settings,
+`builder.main_after_landing.<repo>.units`: the names of the units to run, with the
+reserved names. Absent or empty is off, and that is the default. It is no section of
+`doc.rules`, so a sender of `req.rules.set` cannot grant it. The builder that claims a
+batch goes by its own setting. The claim then authorizes exactly its builds on any host.
+
+**Evidence** is an `evt.lander.landed.v1` from the hub-authenticated `lander`, with any
+`mark`. `head` is its `merge.resulting_main`. `about.head` is the pull request's and
+never the one to build. Where `head` has its claim already, the builder resumes that and
+checks no more. Else, before it claims, it checks that:
+
+1. its setting lists units for `about.repo`;
+2. no later landing of that repository is on the hub, by the hub's order;
+3. `head` is the tip or an ancestor of the configured primary's `refs/heads/main`. The
+   observed tip is `main_head`;
+4. the matrix of each listed unit at `head` resolves, by the rules above.
+
+It then creates `doc.builder.main-batch.v1` under the repository and `head`, only if it
+is absent, with the landing whole and an ID for each build. That one write is the
+claim, before any build record, event or work. It is never changed.
+
+| Landing | Result |
+| --- | --- |
+| Repository not opted in | No claim, record or event. Opting in later does not revive it. |
+| Another repository | Nothing for this one. Each repository has its own setting and claims. |
+| Touches none of the listed units | A batch: `units` of the landing selects nothing, as a change outside a unit can break it. |
+| A later landing is on the hub | No claim. The later one decides. |
+| Delivered again, or to another builder | The claim stands. Resume its unfinished builds under the same IDs. |
+| Another landing with the same `resulting_main`, as in a train | The same key, so the same batch. |
+| `head` not on main, or a matrix that does not resolve | No claim. The builder's health says why. |
+| Main or the setting cannot be read | Undecided: keep the delivery and try again. |
+
+A claimed batch runs to its end at its `head`, also when main moves or the setting goes.
+When to claim, and so how landings close together become one batch, is hgl-ai#7982's.
+An operator's batch of the same commit is separate: neither stands for the other.
+
+Each build is persisted as `doc.builder.build.v6`, which names the landing in
+`asked.event`. `doc.builder.build.v5` remains for the operator's request. Before acting on
+a v6 record, match its batch, repository, `head`, unit, platform pair and ID to the claim,
+and refuse one that is not there. `ask` is the landing's envelope ID in the record and in
+each outcome. Everything else above holds unchanged: the fixed checkout, the platform
+checks, the steps, the handoff, `evt.builder.built.v5`, `evt.builder.not_run.v2` and the
+tester's contracts. The landing's issue, pull request and task go into no build, event or
+run. The batch is no proof for a landing, a gate, a release or a roll.
+
+Turn the setting on only once the tester and the other readers of main builds read v6
+beside v5. A reader tells them apart by `asked.event` and `asked.request`.
+
 ## Rights follow the names
 
 A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, and nothing else.
