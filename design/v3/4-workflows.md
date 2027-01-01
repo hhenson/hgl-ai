@@ -223,13 +223,13 @@ sequenceDiagram
   it, and names the conflicted files in the prompt. A failed run undoes a merge that
   nobody worked on, and a merge does not overwrite an ignored local file. Controlled by
   `[roles] merge_main` in the host file, default `true`, read at each use.
-- A worker's turn continues its session, in the tree that **tree** selects for it: the
-  task's, a reader's own, or a helper's test or debug tree. The turn request carries the
-  binding: the account, the model and the session. A new session starts with the context
-  layers in their order: the core, the project's, the role's, and then the task
-  ([page 2](2-architecture.md#context-in-layers)). The task's text comes with the turn request:
-  the issue with its thread, the findings of its reviews and the handoff record. The
-  bridge takes them from documents, which do not expire as notes do.
+- A worker's turn continues its session, in the tree that **tree** gives for the turn: the
+  task's, or one apart, such as a reader's. The turn request carries the binding:
+  the account, the model and the session. A new session starts with the context layers in
+  their order: the core, the project's, the role's, and then the task
+  ([page 2](2-architecture.md#context-in-layers)). The task's text comes with the turn
+  request: the issue with its thread, the findings of its reviews and the handoff
+  record. The bridge takes them from documents, which do not expire as notes do.
 - A spent allowance is a result of the seat adaptor, not a crash. The bridge marks the seat
   limited and publishes `evt.bridge.turn` (failed, allowance). The coordinator binds the
   worker again on another account, by rule, and the bridges hand its state over
@@ -253,7 +253,7 @@ sequenceDiagram
         C->>B: req.bridge.bind (review-TASK, an account and a model of another family)
     end
     C->>B: note.review-TASK review (pull request, head, full or delta, and in later rounds the Ready's text)
-    B->>Rv: runs roles turn (the reviewer's session, its tree, clean at that head)
+    B->>Rv: runs roles turn (the reviewer's session, a tree clean at that head)
     Rv->>C: evt.roles.receipt (head, clean or findings)
     Rv->>A: evt.roles.receipt
     A->>A: posts the review at that head
@@ -375,12 +375,16 @@ sequenceDiagram
   disputes it and prompts one new sign-off request. An empty objection or a send-back
   with only a heading or truncation notice waits for a new head or the architect's
   sign-off. A second objection goes back once more. Only a new head then enters review.
-- **tree** puts a reviewer's tree at the head that its note names. Where the task's tree
-  is a writer's, or another turn or a build has it, that is a tree of its own in the
-  task's place, `<place>-read-<role>` (hgl-ai#8146). Else it is the task's tree. A
-  writer's tree is neither moved nor claimed for it. So the reviewer sees no edit that
-  is not committed. Its run writes nothing in its tree. While its turn runs, the bridge
-  still starts no turn of the implementor on that host.
+- A review starts only from the head that its note names. On the host where the task is
+  worked, **tree** gives the reviewer a tree of its own at that head, also when the
+  implementor's tree is ahead of it (hgl-ai#8146). The implementor's tree is neither moved
+  nor claimed. On a host where the task is not worked, the first reader takes the task's
+  tree, put at that head, if nobody has it. Where a build or another reader does, it gets
+  a tree of its own there too. So the reviewer sees no edit that is not committed. Its run
+  writes nothing in the tree that it reads. Its own tree has no build output, is kept for
+  its next rounds and goes with the task's place ([tree](3-contracts.md#tree)).
+- The two turns still do not overlap: while a reviewer's turn runs, the bridge starts no
+  turn of the implementor on that host (hgl-ai#8157).
 - On the default Ready path the build recipe's mechanical pre-check has run before
   review. Its summary goes to the author. A finding that recurs is added there.
 - A reviewer does not build or test. Code that it writes to challenge the change is a
@@ -705,8 +709,12 @@ sequenceDiagram
 - **An old process that crashes after the stop is not started again.** The new bridge
   then takes its seats and reports their turns as failed (restart), and the coordinator
   decides.
-- The builder does the same with its builds. The tester's standby waits until the old
-  tester has ended, so for that time the host starts no test.
+- The builder does the same with its builds. On Linux and macOS the tester's standby takes
+  over the work once all that the old tester still has are runs past their preparation, if
+  the two can work side by side. It starts tests beside those runs only with a memory pool
+  and a free place. Without a pool it starts none until they have ended. Otherwise,
+  and always on Windows, it waits until the old tester has ended, so for that time the
+  host starts no test. The [tester](3-contracts.md#tester) card has the exceptions.
 
 ## 7. Restart and recovery
 

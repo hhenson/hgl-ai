@@ -193,7 +193,12 @@ impl Tests {
     }
 }
 
-fn set<T: PartialEq>(held: &mut BTreeMap<String, T>, name: &str, new: Option<T>) -> bool {
+/// Hold `new` under this name, or nothing. Whether that changes what is held.
+pub(crate) fn set<T: PartialEq>(
+    held: &mut BTreeMap<String, T>,
+    name: &str,
+    new: Option<T>,
+) -> bool {
     match new {
         None => held.remove(name).is_some(),
         Some(new) if held.get(name) == Some(&new) => false,

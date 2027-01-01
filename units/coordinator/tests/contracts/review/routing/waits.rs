@@ -306,26 +306,65 @@ async fn a_thread_with_the_owner_that_is_over_starts_the_task() {
     }
 }
 
-/// The bridge starts a turn for the answer to the worker's own question.
+/// The bridge starts a turn for the answer to the worker's own question. The written
+/// name of a seat can name two, and the answer goes only to the one that asked.
 #[tokio::test]
-async fn the_answer_to_its_own_question_gives_no_second_start() {
-    let (p, _, ctx) = coding().await;
-    ask(&p, Q, Some("demo#99")).await;
-    play(&ctx, &waits(&p, "waits-1", json!([{"thread":Q}]))).await;
-    let now = hgl_ai_kit::clock::utc_stamp(p.clock.now());
-    revise(&p, "owner", &format!("doc.owner.thread.{Q}"), |t| {
-        t["seat"] = json!("impl-demo#12");
-        t["state"] = json!("answered");
-        t["updated_at"] = json!(now);
-        t["answer"] = json!({"text":"yes","at":now});
-    })
-    .await;
-    play(&ctx, &follow_up_tick(&p, "answered")).await;
-    assert!(starts(&p).is_empty());
-    play(&ctx, &turn(&p, "started", "answer", |_| ())).await;
-    assert!(waiting(&ctx).await.is_none());
-    play(&ctx, &follow_up_tick(&p, "taken")).await;
-    assert!(starts(&p).is_empty() && told(&p).is_empty());
+async fn only_the_answer_to_its_own_question_gives_no_second_start() {
+    for own in [true, false] {
+        let (p, _, ctx) = coding().await;
+        ask(&p, Q, Some("demo#99")).await;
+        play(&ctx, &waits(&p, "waits-1", json!([{"thread":Q}]))).await;
+        let now = hgl_ai_kit::clock::utc_stamp(p.clock.now());
+        revise(&p, "owner", &format!("doc.owner.thread.{Q}"), |t| {
+            t["seat"] = json!("impl-demo#12");
+            t["state"] = json!("answered");
+            t["updated_at"] = json!(now);
+            t["answer"] = json!({"text":"yes","at":now});
+        })
+        .await;
+        if own {
+            revise(&p, "bridge.host-a", IMPL, |d| {
+                d["asks"] = json!([{"id":Q,"kind":"question"}]);
+            })
+            .await;
+        }
+        play(&ctx, &follow_up_tick(&p, "answered")).await;
+        assert_eq!(starts(&p).len(), usize::from(!own), "{own}");
+        if !own {
+            continue;
+        }
+        revise(&p, "bridge.host-a", IMPL, |d| d["asks"] = json!([])).await;
+        play(&ctx, &turn(&p, "started", "answer", |_| ())).await;
+        assert!(waiting(&ctx).await.is_none());
+        play(&ctx, &follow_up_tick(&p, "taken")).await;
+        assert!(starts(&p).is_empty() && told(&p).is_empty());
+    }
+}
+
+/// The document is read back as its contract says: only a worker waits.
+#[tokio::test]
+async fn a_saved_wait_of_a_control_seat_wakes_nothing() {
+    for (seat, woken) in [
+        (worker().unwrap(), 1),
+        (json!({"kind":"control","name":"triage"}), 0),
+    ] {
+        let (p, _, ctx) = coding().await;
+        ask(&p, Q, Some("demo#99")).await;
+        let doc = json!({"task":{"repo":"demo","issue":12},"waits_for":[{"thread":Q}],
+            "since":"20261220T100000Z",
+            "said":{"event":"waits-1","sender":"bridge.host-a","seat_parts":seat}});
+        ctx.hub.doc_create(DOC, doc).await.unwrap();
+        answer(&p, Q, "answered").await;
+        hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+        let mut over = decisions(&p, "again");
+        over.retain(|m| m.body["rule"] == "wait-thread-over");
+        assert_eq!(over.len(), woken, "{seat}");
+        let shown = hgl_ai_coordinator::blocked::show(ctx.hub.as_ref(), &Default::default())
+            .await
+            .unwrap();
+        let count = |key: &str| shown.value[key].as_array().unwrap().len();
+        assert_eq!((count("waiting"), count("errors")), (woken, 1 - woken));
+    }
 }
 
 #[tokio::test]

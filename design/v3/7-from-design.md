@@ -359,9 +359,10 @@ its place there until it lands (hgl-ai#2452), but for the time that it only wait
 owner's answer (hgl-ai#4401). One reviewer worker takes every round of a pull request and
 keeps its context, and a final round is a worker of its own.
 The control seats still stand, under their names. A task has one tree on a host
-that it is worked in, and the role commits and pushes at the end of every turn (roles 4,
-kept). A reviewer there reads the exact commit in a tree of its own in the task's place,
-kept from round to round (hgl-ai#8146). A debug and a test that changes code have a tree apart. A task's state is of
+for its work, and the role commits and pushes at the end of every turn (roles 4, kept). A
+reviewer reads the exact commit in a tree of its own where the task's tree is a writer's
+or in use (hgl-ai#8146, roles 3). It is kept from round to round and goes with the task's
+place. A debug and a test that changes code have a tree apart. A task's state is of
 two levels, the task's and the model's. When a worker is bound again, the task's moves
 whole, and the session is carried wherever the model stays the same and the runtime can
 carry it. What a seat knows before its task is text in layers: core, project and role.
@@ -384,8 +385,8 @@ runs a model for work still starts only on a note (bridge 2). Two turns start wi
 none: the probe of a handover, which is one short question to a session that was
 carried, and a round end that is owed, which runs no model. A seat can still be moved
 and lose nothing (bridge 4): the handover is how.
-Given up: a seat that is watched under one name from task to task, and a fresh reader in a
-fresh worktree for each round of a review. The first round is fresh, and so
+Given up: a seat that is watched under one name from task to task, and a fresh reader and
+a fresh worktree for each round of a review. The first round is fresh, and so
 is a final round.
 
 **When a rule takes effect (owner channel 6, in part).** `design/`: "Until it is recorded
