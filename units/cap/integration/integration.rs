@@ -3,9 +3,7 @@
 use hgl_ai_kit::testing::player::{Contracts, UnitToml};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-#[cfg(target_os = "linux")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 #[path = "../tests/inputs/mod.rs"]
@@ -1477,7 +1475,6 @@ if (echo x >> "$1/toolchain/bin/tool") 2>/dev/null; then exit 13; fi"#;
 }
 
 // The login's launcher stands in the home and starts the program in the unit's place.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_run_starts_a_program_from_its_protected_place_and_reads_nothing_beside_it() {
     use std::os::unix::fs::PermissionsExt;
@@ -1559,7 +1556,9 @@ if "$2/tree/stage/tree" >/dev/null 2>&1; then exit 17; fi"#;
             .env("HGL_AI_HOST_FILE", host)
             .output()
             .unwrap();
-        assert!(checked_sandbox_run(&args, &out), "{profile}: {out:?}");
+        let ran = checked_sandbox_run(&args, &out);
+        // A confined Mac can only refuse the nested profile.
+        assert!(ran || cfg!(target_os = "macos"), "{profile}: {out:?}");
     }
 }
 

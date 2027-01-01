@@ -20,7 +20,6 @@ pub use git::{SHIM as GIT_SHIM, run_shim as run_git_shim};
 mod linux;
 #[cfg(target_os = "linux")]
 mod metadata;
-#[cfg(target_os = "linux")]
 mod places;
 #[cfg(target_os = "linux")]
 pub(crate) use broker::supported as sockets_supported;
@@ -119,6 +118,8 @@ struct LaunchOptions {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     terminal: bool,
     read: Vec<PathBuf>,
+    // The directory of the units' protected places, as the host file names it.
+    unit_places: Option<PathBuf>,
     // Pinned `--cwd` directories for a reviewer, granted by descriptor on Linux.
     pinned_cwds: Vec<Root>,
     // Registered linked-worktree boundaries and optional read-only Git grants.
@@ -325,6 +326,15 @@ impl LaunchOptions {
         !matches!(self.role, Role::Fetch | Role::Source)
     }
 
+    // The `bin` of each unit's protected place, for the profiles that may start programs
+    // there. None where the places cannot be used.
+    fn unit_programs(&self) -> Vec<std::fs::File> {
+        match &self.unit_places {
+            Some(places) if self.home_tools() => places::programs(places).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
     fn readable(mut self, dirs: &[PathBuf]) -> io::Result<Self> {
         self.readable = dirs
             .iter()
@@ -513,6 +523,7 @@ impl LaunchOptions {
             sockets: None,
             terminal: false,
             read,
+            unit_places: None,
             pinned_cwds,
             git,
             credential,
@@ -780,10 +791,13 @@ impl Launch {
         {
             return Ok(None);
         }
-        let opts = LaunchOptions::new(profile.unwrap_or(Profile::Seat), writable, program, args)?
-            .readable(readable)?
-            .sockets(sockets)?
-            .terminal(terminal)?;
+        let mut opts =
+            LaunchOptions::new(profile.unwrap_or(Profile::Seat), writable, program, args)?
+                .readable(readable)?
+                .sockets(sockets)?
+                .terminal(terminal)?;
+        let host_file = hgl_ai_kit::settings::default_path().ok();
+        opts.unit_places = crate::settings::unit_places(host_file.as_deref());
         // A parent Seatbelt profile can grant the whole checkout. It cannot
         // stand in for the requested narrower grants, and profiles cannot nest.
         #[cfg(target_os = "linux")]
@@ -875,6 +889,10 @@ impl Launch {
             && let Ok(home) = seatbelt::service_home()
         {
             run.toolchain(&home)?;
+        }
+        // Without usable places the run starts all the same, with no grant for them.
+        for bin in &opts.unit_programs() {
+            run.grant_readable(&root::named(bin)?)?;
         }
         let mut path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
         // The builder and the tester give their steps the tools that they chose.
@@ -1761,6 +1779,65 @@ fn seatbelt_reads_but_never_writes_a_readable_directory() {
                 let rule = format!(r#"(allow file-read* file-write* (subpath (param "{key}")))"#);
                 assert!(rules.contains(&rule));
             }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn seatbelt_reads_only_the_bin_of_each_protected_place() {
+    use clap::ValueEnum;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let places = root.join("units");
+    for unit in ["tree", "roles", ".new-cap", "open"] {
+        for name in ["bin", "stage", "private"] {
+            std::fs::create_dir_all(places.join(unit).join(name)).unwrap();
+        }
+    }
+    for (path, mode) in [
+        ("", 0o755),
+        ("tree", 0o755),
+        ("tree/bin", 0o755),
+        ("roles", 0o755),
+        ("roles/bin", 0o755),
+        ("open", 0o777),
+    ] {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(places.join(path), mode).unwrap();
+    }
+    std::os::unix::fs::symlink("tree", places.join("linked")).unwrap();
+    let bins = ["roles/bin", "tree/bin"].map(|bin| places.join(bin));
+    let program = Path::new("/bin/sh");
+    for profile in Profile::value_variants() {
+        for (named, usable) in [
+            (Some(places.clone()), true),
+            (Some(root.join("absent")), false),
+            (None, false),
+        ] {
+            let mut opts = LaunchOptions::new(*profile, &[], program, &[]).unwrap();
+            opts.unit_places = named;
+            let launch = Launch::seat(&opts, program, seatbelt::Stack::MULTI_USER).unwrap();
+            let command = launch.command(program).unwrap();
+            let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+            let rules = args[args.iter().position(|a| *a == "-p").unwrap() + 1];
+            let mut granted = Vec::new();
+            for (key, value) in args.iter().filter_map(|a| a.split_once('=')) {
+                if !Path::new(value).starts_with(&places) {
+                    continue;
+                }
+                let read = format!(r#"(allow file-read* (subpath (param "{key}")))"#);
+                assert!(rules.contains(&read), "{profile:?} {value}");
+                // The other use is the metadata of the directories above it.
+                let uses = rules.matches(&format!(r#"(param "{key}")"#)).count();
+                assert_eq!(uses, 2, "{profile:?} {value}");
+                granted.push(PathBuf::from(value));
+            }
+            granted.sort();
+            let starts = usable && !matches!(profile, Profile::Fetch | Profile::Source);
+            let want = if starts { &bins[..] } else { &[] };
+            assert_eq!(granted, want, "{profile:?}");
         }
     }
 }
