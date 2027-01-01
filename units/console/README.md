@@ -160,9 +160,10 @@ from “Not ready” when the state is `QUEUED` or absent. Eligibility can chang
 without a state change. History shows `QUEUED` as “Idle” and counts only
 the recorded waits toward Waiting.
 `for: owner` is one for a person, with a worker or
-without, and `state.detail` stands beside it. `for: owner` with the detail `blocked` is
-"Reported as blocked": state writes that word for each `evt.roles.blocked`, without its text, so
-nobody can tell here whether other work or a person ends it. It is not counted for a person.
+without, and `state.detail` stands beside it. With `state.origin` `report` it is
+"Reported as blocked", with the report's text where state has it: nobody can tell here whether
+other work or a person ends it, so it is not counted for a person. Any other origin is for a
+person, whatever the text. Without an origin, the detail `blocked` alone marks a report.
 With an open question about the task it waits for the answer. Open issues that are not labelled
 ready are counted on the first screen, and listed only on "Themes". A state, a reason or an event that this version does not know is
 shown as it is stated. A document that is not as its contract has it is named on the page and

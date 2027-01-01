@@ -38,7 +38,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `windows` | Windows only. Pinned directories and file locks. `job` assigns a waiting worker to a private Job Object with a tree-wide commit limit and drains it before reuse. |
 | `sys` | A command line as data (`Cmd`), and `System`, which runs it or stands in for the host in a test. `RealSystem` is for Unix. `Within` sets a time limit that names its setting. |
 | `tiers` | `integration_items!`, which leaves the integration cases out of the normal harness. |
-| `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied; `waits`, for a test on paused time. |
+| `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied; `waits`, which fail where they do not end. |
 
 The kit reads a message only where its envelope is `envelope.v1`'s and it is exactly
 `env` and `body`; one it cannot read is acknowledged and stops nothing. `Message::from_value`
@@ -527,26 +527,96 @@ ready_every = "5s"   # the default; from 1s to 60s
   `service::tell_ready` beside its work, once it does that work. It asks no health. A notice
   that cannot be sent is logged and tried again every `ready_every`.
 
+## Missing NATS answers
+
+Each NATS connection reads these host settings when it opens. Defaults follow.
+
+```toml
+[kit]
+hub_retry = "1s"
+hub_retry_max = "8s"
+hub_away = "60s"
+serial_ack_wait = "300s"
+serial_progress = "5s"
+```
+
+An unanswered operation logs its subject or action, elapsed time and next pause.
+The pause doubles up to the maximum. Each pause setting accepts 1–60 s and
+the maximum is capped at half the outage limit (1–3600 s). Once the limit
+is spent the call returns `Unreachable` (exit 10 if propagated). Other traffic
+cannot reset its budget. Permission, validation and revision errors return
+immediately. Initial connection failure still goes to the caller.
+The budget includes the first call. A batch starts a fresh budget only when it
+advances past the previous scan position. Replaying earlier batches successfully
+preserves the remaining budget and retry pause for the missing batch.
+The first pull reserves time for a pause and another idle expiry. A retry
+shortens the server wait to at most half the time left. A request deadline covers publishing and
+waiting for a reply. An immediate deadline still sends once without retry.
+
+- Events and notes reuse the encoded message and ID. Requests reuse kind
+  and ID, passes also keep the move number. Each reply or replacement
+  retains its own ID across attempts. The layout remembers IDs for a day.
+  Tail conditions and first-reply conditions stay on the publish.
+- Document creates compare against zero or the original deletion marker.
+  Updates and purges compare against the supplied live revision. Losing
+  confirmation of a committed write can therefore yield a conflict.
+  A reconnect during lookup stops the write before publication. After
+  publication the outcome may be unknown. A restored bucket can reuse a
+  revision, so read the document again before deciding what to do.
+- Consumer creation repeats the same name and settings. A broken batch
+  resumes on a fresh reader from verified state.
+- ACK and TERM settle the same delivery. Progress renews its wait. A NAK
+  may already have returned it. On missing confirmation the kit probes
+  the hub within the remaining budget. If reachable, the caller continues
+  with a logged uncertain return. A retry probes only. Cancellation and
+  drop cannot repeat the NAK. If it never arrived, the hub's expiry
+  governs redelivery and the requested delay may be lost.
+
+Serial event and note readers send progress while holding a delivery, even
+during retry. An issued pull runs through receipt and starts renewal even
+if the caller is busy with another handler. The interval (1–100 s) is capped at a third of the wait (1–300 s).
+A crash stops progress. JetStream can then redeliver after one wait from the
+last extension. This requires a running executor and a connection able to
+carry extensions while work continues.
+
+**Rollout** Default to 300 s even on replacement. An old handle can pull
+by name without reopening. Only after all legacy readers and their pulls
+have drained and cannot restart, set `serial_ack_wait` to e.g. `"15s"` on
+all readers. A short wait requires strict creation or an identical bind. If a legacy reader created or updated the durable, the
+fallback uses 300 s. No opener shortens an existing wait. For an existing
+serial durable, stop all holders and prevent legacy restarts, drain pulls
+and outstanding deliveries, then have the hub administrator update the
+wait in place to match the new setting before restarting. Keep the cursor.
+A filter change or rollback can restore 300 s. Request readers
+and seat and control inboxes remain uncapped with their existing 300 s wait.
+
 ## A hub that is slow to answer
 
-`NatsHub::connect_waiting` gives the hub a longer time for the write or the read of one
-document than `connect`: 5 s for a write and 10 s for a read. It is for a unit that loses much
-work if it stops there, and the unit keeps the figure as its own setting. A hub that went away
-is then noticed later too. The kit sends no write again: after `HubError::Unreachable` it may be
-there, so read the document before you write at its revision.
+`NatsHub::connect_waiting` lets a unit set its own timeout for reading or
+writing one document. It replaces the usual 5 s write and 10 s read timeouts.
+A longer wait can save work when the hub stalls, but delays detection of an
+outage. The caller controls retries for single-document reads and writes,
+including reads by revision. Each request for a document gets the configured
+wait even if it exceeds `hub_away`. Event publishes keep their usual
+acknowledgement timeout and retry with the same message ID.
+After `HubError::Unreachable` a write may have succeeded, so read the
+document before writing at its revision.
 
 ## Opening a reader
 
 Each creation attempt reads `[kit] create_for` from the host file. The default is
 `"60s"`. Accept 6 to 600 seconds and keep the last good value on error.
-After a timeout the kit retries up to three times with the same name and configuration.
-The pauses grow from 0.5–1 second to 1–2 and 2–4 seconds.
+The opening deadline is still `hub_away`. To leave room for a retry, each
+attempt reserves six seconds or half that budget, whichever is smaller.
+Within the deadline a timed-out creation request gets up to three retries
+with the same name and configuration. The pauses grow from 0.5–1 second
+to 1–2 and 2–4 seconds, capped at a quarter of `hub_away`.
 
 ## What a reader gives back as it stops
 
 A reader of requests, events or notes that stops does not end its last pull. It hears it
 to its end and gives back what came, so that the next process of the unit has it at once
-and not after `ACK_WAIT` (300 s). A service says that it has stopped once that is done, so
+without waiting for redelivery. A service says that it has stopped once that is done, so
 a stop takes up to `pull_for` longer.
 
 ```toml
@@ -806,11 +876,12 @@ tiers. The test target `contracts` checks every example under `contracts/`, and 
 where that tree is absent. A test lists `contract::common()`, the common contracts of
 the checkout, with its own.
 
-On paused time a wait that can never end hangs the test, and with it the step.
+A wait that never ends hangs the test, and with it the step.
 `testing::waits::until(&mut rows, what, is)` waits for a record of a `doc_watch`, and `testing::waits::ends(what, wait)` for anything else.
-Once no task can run and no timer is left, they fail at once with `what`, the test and the line, and `until` also with the last record that it saw.
-Beside a service whose timers never stop they fail after a day of paused time.
-Both need `start_paused`, and neither is for a wait on a thread or a process.
+At a limit they fail with `what`, the test and the line, and `until` also with the last record that it saw.
+The first limit is a day of Tokio's time: with `start_paused` a wait fails at once when no task can run and no timer is left, and a wait that needs more than a day of paused time fails too.
+The second is 50 seconds of real time, for where a task that can always run or a `spawn_blocking` holds paused time still.
+Neither helps where the test's own thread is blocked, and on paused time neither function is for a wait on a thread or a process.
 
 See [Contract fixtures in unit tests](contract-fixtures.md) for tests that run from
 an executable-only pack.
