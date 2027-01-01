@@ -2684,6 +2684,7 @@ mod tests {
         let mut doc = Record {
             name: key.clone(),
             revision: Some(made),
+            lease: None,
             writing: None,
             value: value.clone(),
         };
@@ -2740,6 +2741,7 @@ mod tests {
         let mut doc = Record {
             name: name.clone(),
             revision: None,
+            lease: None,
             writing: None,
             value: Value::Null,
         };
@@ -2770,6 +2772,7 @@ mod tests {
         let mut doc = Record {
             name: seat_doc.clone(),
             revision: None,
+            lease: None,
             writing: None,
             value: Value::Null,
         };
@@ -2835,6 +2838,7 @@ mod tests {
         let doc: Document = Arc::new(tokio::sync::Mutex::new(Record {
             name: name.clone(),
             revision: None,
+            lease: None,
             writing: None,
             value: Value::Null,
         }));
@@ -2966,6 +2970,7 @@ mod tests {
             name: key,
             revision: Some(rev),
             value: stored,
+            lease: None,
             writing: None,
         }));
         assert!(

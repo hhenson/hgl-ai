@@ -1280,9 +1280,10 @@ async fn full_beat_writes_still_let_the_loop_read_rules() {
     let running = start_controls(&h, 1).await;
     let hub = &h.p.hub;
     let writes: Vec<_> = (0..4).map(|_| hub.gate(&format!("put:{SEAT}"))).collect();
+    // A keeper can write concurrently with the first rules read.
+    let read = hub.gate(&format!("get:{RULES}"));
     h.p.clock.advance(chrono::Duration::seconds(30));
     writes[0].reached().await;
-    let read = hub.gate(&format!("get:{RULES}"));
     let next = hub.gate(&format!("put:{SEAT}"));
     for gate in writes {
         gate.reached().await;
@@ -1315,11 +1316,12 @@ async fn the_next_renewal_runs_while_the_rules_read_is_still_pending() {
             .collect::<Vec<_>>()
     };
     let first = gates();
+    // A keeper can write concurrently with the first rules read.
+    let read = hub.gate(&format!("get:{RULES}"));
     h.p.clock.advance(chrono::Duration::seconds(30));
     for gate in &first {
         gate.reached().await;
     }
-    let read = hub.gate(&format!("get:{RULES}"));
     let second = gates();
     h.p.clock.advance(chrono::Duration::seconds(8));
     for gate in first {

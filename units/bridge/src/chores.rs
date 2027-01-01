@@ -168,110 +168,16 @@ fn session(program: PathBuf) -> Command {
     command
 }
 
-// A process can fork after enumeration and then leave the session.
-// Skip an outsider or zombie only if already settled before the last list.
-#[cfg(any(test, target_os = "macos"))]
-#[derive(Default)]
-struct Departures(BTreeMap<u32, (u64, u64)>);
-
-#[cfg(any(test, target_os = "macos"))]
-#[derive(Debug, PartialEq)]
-enum Scan {
-    Signal,
-    Skip,
-    Retry,
-}
-
-#[cfg(any(test, target_os = "macos"))]
-impl Departures {
-    fn inspect(
-        &mut self,
-        pid: u32,
-        birth: Option<(u64, u64)>,
-        member: Option<bool>,
-        zombie: bool,
-        verifying: bool,
-    ) -> Scan {
-        if member == Some(true) && !zombie {
-            return Scan::Signal;
-        }
-        let settled = birth.filter(|_| zombie || member == Some(false));
-        if verifying {
-            if settled.is_none_or(|at| self.0.get(&pid) != Some(&at)) {
-                return Scan::Retry;
-            }
-        } else if let Some(at) = settled {
-            self.0.insert(pid, at);
-        }
-        Scan::Skip
-    }
-}
-
-// Darwin can lose the leader's task before a descendant closes the pipe.
-// The unreaped child still reserves the session number.
-#[cfg(target_os = "macos")]
-fn orphaned_session(leader: u32) -> std::io::Result<bool> {
-    use kit::session::{Process, bsd, pids};
-    let mut census = Departures::default();
-    for verifying in [false, true] {
-        let listed = pids()?;
-        if !listed.contains(&leader) {
-            return Err(std::io::Error::other("missing unreaped session leader"));
-        }
-        let mut retry = false;
-        for pid in listed {
-            if pid <= 1 || pid == leader {
-                continue;
-            }
-            // Take identity before the SID so that a replacement cannot
-            // inherit the previous occupant's outside observation.
-            let state = bsd(pid);
-            let birth = state
-                .as_ref()
-                .ok()
-                .map(|b| (b.pbi_start_tvsec, b.pbi_start_tvusec))
-                .filter(|&(sec, usec)| sec > 0 && i64::try_from(sec).is_ok() && usec < 1_000_000);
-            let zombie = state.as_ref().is_ok_and(|b| b.pbi_status == libc::SZOMB);
-            // SAFETY: getsid takes a process number. The pinned handle
-            // below rechecks membership before sending a signal.
-            let sid = unsafe { libc::getsid(pid as i32) };
-            if sid < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(error);
-                }
-            }
-            let membership = (sid >= 0).then_some(sid == leader as i32);
-            match census.inspect(pid, birth, membership, zombie, verifying) {
-                Scan::Skip => continue,
-                Scan::Retry => {
-                    retry = true;
-                    continue;
-                }
-                Scan::Signal => {}
-            }
-            let member = Process::open(pid)?;
-            if member.session()? == leader {
-                member.signal(libc::SIGKILL)?;
-            }
-            retry = true;
-        }
-        if retry {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn clean_session(id: u32, budget: std::time::Duration) -> std::io::Result<bool> {
+fn clean_session(id: u32, budget: std::time::Duration) -> std::io::Result<()> {
     use kit::session::{Process, Session};
+    let grace = std::time::Duration::ZERO;
+    // The leader called setsid before exec and the scan owns its child
+    // lock through verification. Darwin may already have lost its task.
     #[cfg(target_os = "macos")]
     if kit::session::bsd(id)?.pbi_status == libc::SZOMB {
-        return orphaned_session(id);
+        return Session::cleanup_unreaped(id, grace, budget);
     }
-    let session = Session::pin(Process::open(id)?, budget)?;
-    session.cleanup(std::time::Duration::ZERO)?;
-    Ok(false)
+    Session::pin(Process::open(id)?, budget)?.cleanup(grace)
 }
 
 async fn cleanup_until(
@@ -286,15 +192,14 @@ async fn cleanup_until(
     }
 }
 
-async fn retry_scans<F: Future<Output = std::io::Result<bool>> + Send>(
+async fn retry_scans<F: Future<Output = std::io::Result<()>> + Send>(
     clock: &dyn kit::Clock,
     mut scan: impl FnMut() -> F + Send,
 ) -> Result<()> {
     let mut retry = false;
     loop {
         match scan().await {
-            Ok(false) => return Ok(()),
-            Ok(true) => {}
+            Ok(()) => return Ok(()),
             Err(error) => tracing::warn!("cannot verify command session: {error}"),
         }
         if retry {
@@ -315,22 +220,22 @@ type HeldLeader = Arc<tokio::sync::Mutex<Leader>>;
 
 // Keep the unreaped child and the verification result together even
 // when the async deadline expires during a blocking kit cleanup.
-async fn scan_session(leader: HeldLeader, budget: std::time::Duration) -> std::io::Result<bool> {
+async fn scan_session(leader: HeldLeader, budget: std::time::Duration) -> std::io::Result<()> {
     let mut held = leader.lock_owned().await;
     if held.verified {
-        return Ok(false);
+        return Ok(());
     }
     let Some(id) = held.child.id() else {
-        return Ok(false);
+        return Ok(());
     };
     tokio::task::spawn_blocking(move || {
-        let more = clean_session(id, budget).inspect_err(|_| {
+        clean_session(id, budget).inspect_err(|_| {
             // Even a failed pin must stop the command. Keep its child
             // handle until a later pass can verify all descendants.
             let _ = held.child.start_kill();
         })?;
-        held.verified = !more;
-        Ok(more)
+        held.verified = true;
+        Ok(())
     })
     .await
     .map_err(std::io::Error::other)?
@@ -713,41 +618,6 @@ mod deadline_tests {
 
     crate::integration_items!("src_chores_tests.rs");
 
-    #[test]
-    fn verification_requires_evidence_before_skipping_an_outside_session() {
-        let mut census = Departures::default();
-        let known = Some((1, 2));
-        assert_eq!(census.inspect(10, None, None, false, false), Scan::Skip);
-        assert_eq!(
-            census.inspect(11, known, Some(false), false, false),
-            Scan::Skip
-        );
-        assert_eq!(census.inspect(12, known, None, true, false), Scan::Skip);
-        // A child unseen in pass one forked and called setsid after listing.
-        assert_eq!(
-            census.inspect(13, known, Some(false), false, true),
-            Scan::Retry
-        );
-        assert_eq!(
-            census.inspect(11, Some((3, 4)), Some(false), false, true),
-            Scan::Retry
-        );
-        assert_eq!(
-            census.inspect(11, known, Some(false), false, true),
-            Scan::Skip
-        );
-        assert_eq!(census.inspect(12, known, None, true, true), Scan::Skip);
-        assert_eq!(census.inspect(10, None, None, false, true), Scan::Retry);
-        assert_eq!(
-            census.inspect(10, known, Some(true), true, true),
-            Scan::Retry
-        );
-        assert_eq!(
-            census.inspect(10, known, Some(true), false, true),
-            Scan::Signal
-        );
-    }
-
     #[tokio::test(start_paused = true)]
     async fn a_full_listing_is_retried_before_releasing_the_claim() {
         let mut tries = 0;
@@ -756,7 +626,7 @@ mod deadline_tests {
             std::future::ready(if tries == 1 {
                 Err(std::io::Error::other("incomplete listing"))
             } else {
-                Ok(false)
+                Ok(())
             })
         })
         .await

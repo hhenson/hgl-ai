@@ -146,12 +146,23 @@ async fn looking<T>(bus: &Bus, msg: &Message, last: bool, look: impl Future<Outp
     LOOK.scope(this, look).await
 }
 
-/// Whether a first look for `msg` has to wait: its last one has asked for the records, and
-/// till they are there each try would only write and withdraw the claim.
+/// A pending first or last look wakes the loop when its proof arrives.
 fn too_early(bus: &Bus, msg: &Message) -> bool {
     let last = LOOK.try_with(|look| look.last).unwrap_or_default();
-    !last && bus.bound.kin.awaits(&msg.env.id, true)
+    !last && bus.bound.kin.awaits(&msg.env.id, false)
 }
+
+/// A normal wait for the follower. Callers must defer even a moved note.
+#[derive(Debug)]
+pub(super) struct Pending;
+
+impl std::fmt::Display for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("waiting for the record index")
+    }
+}
+
+impl std::error::Error for Pending {}
 
 /// Which request or event each record of the builder and the tester is of. A record
 /// states it from its first write on and never changes it. A bridge that serves seats
@@ -213,6 +224,8 @@ struct Index {
     through: u64,
     /// Counts the looks that found too little.
     asks: u64,
+    /// A failed watch waits for the next interested look to reopen it.
+    retry: bool,
     /// What those need, by the count at the first of them.
     awaited: BTreeMap<Need, u64>,
     /// Every record from before the need was stated is here. With the last such proof for
@@ -261,11 +274,16 @@ impl Kin {
         change(known.of.entry(of.into()).or_default())
     }
 
-    /// Whether a look for `note`, or its last one, waits for the follower. That is told
-    /// again, for it can wait for a look itself.
+    /// Only a failed watch needs another signal while a look waits.
     pub fn awaits(&self, note: &str, last: bool) -> bool {
-        let waits = self.known.lock().unwrap().awaits(note, last);
-        if waits {
+        let mut known = self.known.lock().unwrap();
+        let waits = known.awaits(note, last);
+        if waits
+            && known
+                .of
+                .values_mut()
+                .any(|index| std::mem::take(&mut index.retry))
+        {
             self.looks.send_modify(|n| *n += 1);
         }
         waits
@@ -335,10 +353,14 @@ impl Kin {
     /// time that this look asked. An error: that is not known. The follower then finds it
     /// out, and wakes the loop for another look ([`Self::moved`]).
     async fn followed(&self, bus: &Bus, of: &str, kin: &str) -> Result<Vec<String>> {
-        let state = bus.hub.stream_state(&format!("{of}>")).await?;
-        let now = bus.hub.clock().now();
         let look = LOOK.try_with(|look| (look.note.clone(), look.last));
         let (note, last) = look.unwrap_or_else(|_| (kin.to_owned(), false));
+        if self.awaits(&note, last) {
+            let _ = LOOK.try_with(|look| look.lacked.set(true));
+            return Err(Pending.into());
+        }
+        let state = bus.hub.stream_state(&format!("{of}>")).await?;
+        let now = bus.hub.clock().now();
         let names = {
             let mut known = self.known.lock().unwrap();
             let waits = known.awaits(&note, false);
@@ -375,7 +397,7 @@ impl Kin {
             let _ = LOOK.try_with(|look| look.lacked.set(true));
             self.looks.send_modify(|n| *n += 1);
         }
-        names.with_context(|| format!("the records under {of} are not known to be all"))
+        names.ok_or_else(|| Pending.into())
     }
 
     /// [`Self::followed`] for a reader that follows nothing. Each record is read once for it.
@@ -426,6 +448,7 @@ async fn keep(bus: &Bus, of: &str) {
         let (old, waits) = kin.change(of, |index| {
             let none = Index {
                 asks: index.asks,
+                retry: index.created.is_none(),
                 awaited: std::mem::take(&mut index.awaited),
                 ..Default::default()
             };
@@ -942,7 +965,7 @@ pub(super) async fn prove(
         Some("question") => Some(ask.clone()),
         Some("debug" | "tests") => helped(bus, value, ask, msg).await?,
         Some("build" | "test") => {
-            ensure!(!too_early(bus, msg), "its last look waits for the records");
+            ensure!(!too_early(bus, msg), Pending);
             let look = Box::pin(worked(bus, value, ask, msg));
             looking(bus, msg, false, look).await?
         }
@@ -1392,6 +1415,7 @@ pub(super) async fn still_given_up(bus: &Bus, value: &Value, msg: &Message, ids:
 pub(super) async fn fruitless(bus: &Bus, value: &Value, ask: &Value) -> bool {
     match over_without_result(bus, value, ask).await {
         Ok(over) => over,
+        Err(error) if error.is::<Pending>() => false,
         Err(error) => {
             tracing::warn!("the work of an ask is not known to be over: {error:#}");
             false
@@ -2107,6 +2131,7 @@ pub(super) async fn admit(
                     })));
                 }
                 Ok(None) => held |= dispatch::waiting(ask) || cites(ask, msg),
+                Err(error) if error.is::<Pending>() => held = true,
                 // What cannot be read proves nothing: the reply waits for
                 // another look, and the other seats go on.
                 Err(error) => {
@@ -3941,7 +3966,12 @@ mod tests {
             found.unwrap().flatten()
         };
         assert!(first().await.is_none(), "nothing is read yet");
-        rig.bus.bound.kin.moved().await;
+        let kin = &rig.bus.bound.kin;
+        let requests = *kin.looks.borrow();
+        assert!(first().await.is_none());
+        assert_eq!(*kin.looks.borrow(), requests);
+        assert_eq!(kin.change(BUILDS, |index| index.asks), 1);
+        kin.moved().await;
         let found = first().await.unwrap();
         // The watch has not given it yet.
         rig.put(BUILDS, &build(STRAY, "iterate")).await;

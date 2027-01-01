@@ -145,8 +145,11 @@ seat's.
 - A last turn keeps the lock of its tree until its command ends. No free is tried again;
   one already under way may be interrupted when the bridge exits, and the next bridge
   retries each remaining claim from its recovery and first listing of the trees.
-- An outage of the hub is waited out up to the lease while a turn runs, and not at all
+- An outage of the hub is waited out through one late renewal while a turn runs, and not at all
   without one or after the second signal: the exit is 0 all the same.
+- A second signal interrupts even an unanswered request. The bridge gives back notes where
+  it can do so immediately and leaves the rest for recovery. A reader update already sent
+  keeps its seat lock until the hub answers, so a new binding cannot inherit the short limit.
 - The next bridge reads the logins. The old one tells it of each last turn, and whether it
   spent the allowance, in `doc.bridge.last-turns.HOST`, before the turn's end is out. An
   admission reads that once its turn is written, and takes the turn back where it does not
@@ -428,10 +431,17 @@ id limit.
 
 ## A hub that goes away
 
-`outage.rs`: a call that the hub does not answer for a control seat is made
-again every `hub_retry_s`, up to the lease deadline, 90 s after the last beat
-that refreshed the seats. The step waits as a whole, so a finished turn, a
-delivery and an admission are kept. A write whose answer was lost counts as
+Each served control seat has its own renewal task (`lease.rs`). Only writes
+of that seat share the renewal lock. The sweep yields between readers while
+renewals wait. A slow pass schedules its next beat from completion.
+At half a lease the log names a pending renewal or slow loop step.
+An idle bridge stops if a renewal is still pending at 90 s. A turn running
+then allows another two minutes. A late success needs another comparison
+at the confirmed revision. Admission checks the desk again before starting
+a command if its confirmation has aged half a lease.
+
+A control call retries every `hub_retry_s` while the loop serves. A finished
+turn, delivery or admission stays with its step. A write whose answer was lost counts as
 done where the document has its value. A lost lease still ends the loop at
 once. A worker's seat, a turn's relay, a chore and a replay do not wait: each
 fails alone and is tried again as before.
@@ -1296,7 +1306,8 @@ To find the attempts, a task beside the seat loop follows the build and run reco
 keeps in memory what each was asked for, whatever its id says of its age. A look reads
 again only the records of its ask, and lists none. It asks that task whether they are all
 there: the task lists what the hub has, waits until the index holds each, and wakes the
-loop. Until then the reply waits. A look needs the records to be all up to the last write in
+loop. Until then each pass reuses the pending request for that note. A failed
+watch is reopened on demand. A look needs the records to be all up to the last write in
 the bucket, which a new record shows by itself. After a write of another key it needs a list
 begun after it asked, and later writes of other keys do not hold it up. A bucket that was
 made again is read anew.

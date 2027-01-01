@@ -23,6 +23,9 @@ pub(super) struct Documents {
     pub left: Mutex<Vec<claims::Claim>>,
     /// Which seats, control seats too, this process may write for.
     pub locks: lock::SeatLocks,
+    /// Held by a direct reader update until the hub answers, even
+    /// if its caller is cancelled. The sweep is joined separately.
+    pub retiring_reader: Arc<tokio::sync::Mutex<()>>,
     /// What the builder's and the tester's records are of, for the replies to asks.
     pub kin: replies::Kin,
     /// Refresh under the turn's tree reservation, including after restart.
@@ -40,6 +43,7 @@ impl Documents {
             name: seat::document(name),
             revision: None,
             value: Value::Null,
+            lease: None,
             writing: None,
         }));
         open.insert(name.into(), Arc::downgrade(&doc));
@@ -142,6 +146,7 @@ impl Judgment {
             for msg in messages {
                 let proven = match replies::prove(bus, value, ask, msg).await {
                     Ok(found) => found.is_some(),
+                    Err(error) if error.is::<replies::Pending>() => false,
                     Err(error) => {
                         tracing::warn!("a reply to {} is not proven: {error:#}", name);
                         false
@@ -430,15 +435,6 @@ impl Leases {
     pub(super) fn expiry(&self) -> Time {
         *self.expiry.lock().unwrap()
     }
-    pub(super) async fn expired(&self, clock: &dyn kit::Clock) {
-        loop {
-            let cutoff = self.expiry();
-            clock.until(cutoff).await;
-            if clock.now() >= self.expiry() {
-                return;
-            }
-        }
-    }
 }
 
 type Locked = tokio::sync::Mutex<tokio::sync::OwnedMutexGuard<Record>>;
@@ -453,7 +449,7 @@ impl Admission {
     }
 
     /// Poll the admission in place, without releasing any claim or
-    /// rerunning a proof. The enclosing lease timer guards refresh itself.
+    /// rerunning a proof. Desks with independent keepers are excluded.
     pub(super) async fn during<T>(
         &self,
         bus: &Bus,
@@ -769,6 +765,7 @@ pub(super) async fn sweep_readers(
     let clock = bus.hub.clock();
     let mut limit = tuning::Sweep::default().per_minute;
     loop {
+        yield_to_renewals(bus, &stop).await;
         let listed = tokio::select! {
             biased;
             _ = stop.changed() => return,
@@ -807,6 +804,17 @@ pub(super) async fn sweep_readers(
     }
 }
 
+async fn yield_to_renewals(bus: &Bus, stop: &tokio::sync::watch::Receiver<()>) {
+    if let Some(link) = &bus.link {
+        let mut active = link.renewals().subscribe();
+        let mut stop = stop.clone();
+        tokio::select! {
+            _ = stop.changed() => {}
+            _ = active.wait_for(|count| *count == 0) => {}
+        }
+    }
+}
+
 async fn sweep_batch(
     bus: &Bus,
     data: &std::path::Path,
@@ -814,26 +822,41 @@ async fn sweep_batch(
     stop: &tokio::sync::watch::Receiver<()>,
 ) {
     for (reader, filters) in readers {
+        yield_to_renewals(bus, stop).await;
         if stop.has_changed().is_err() {
             break;
         }
         let Some(parts) = reader_seat(&reader, &filters) else {
             continue;
         };
-        if let Err(error) = sweep_reader(bus, data, &parts, &reader).await {
+        if let Err(error) = sweep_reader(bus, data, &parts, &reader, stop.clone()).await {
             tracing::warn!(reader, %error, "could not inspect a note reader");
         }
     }
 }
 
-async fn sweep_reader(bus: &Bus, data: &std::path::Path, parts: &Seat, reader: &str) -> Result<()> {
+async fn sweep_reader(
+    bus: &Bus,
+    data: &std::path::Path,
+    parts: &Seat,
+    reader: &str,
+    mut stop: tokio::sync::watch::Receiver<()>,
+) -> Result<()> {
     let host = bus.host()?;
     let name = seat::key(parts)?;
     let Some(_lock) = lock::alone(data, &seat::lock(parts)?)? else {
         return Ok(());
     };
+    let key = seat::document(&name);
+    // A read can be cancelled. Once the update by name starts, keep
+    // the lock until the hub answers, even on a second signal.
+    let doc = tokio::select! {
+        biased;
+        _ = stop.changed() => return Ok(()),
+        doc = bus.hub.doc_get(&key) => doc?,
+    };
     let mut empty_only = true;
-    if let Some(doc) = bus.hub.doc_get(&seat::document(&name)).await? {
+    if let Some(doc) = doc {
         seat::check(bus, &name, Some(doc.revision), &doc.value)?;
         if seat::is_bound(&name) {
             let assigned = bindings::host(&doc.value);
@@ -855,16 +878,35 @@ async fn sweep_reader(bus: &Bus, data: &std::path::Path, parts: &Seat, reader: &
     Ok(())
 }
 
-pub(super) async fn retire_reader(bus: &Bus, seat: &str, reader: &str, empty_only: bool) {
-    match bus
-        .direct()
-        .hub
-        .retire_note_reader(reader, RETIRE_AFTER, empty_only)
-        .await
-    {
-        Ok(true) => tracing::info!(seat, reader, "retired a note reader"),
-        Ok(false) => {}
-        Err(error) => tracing::warn!(seat, reader, %error, "could not retire a note reader"),
+/// A reader update addresses only its name. Neither a failed renewal
+/// nor a forced stop can retract it once sent. Give the update its own
+/// hold on the seat and let shutdown wait for it even if the step ends.
+pub(super) async fn retire_reader(
+    bus: &Bus,
+    seat: &str,
+    reader: String,
+    empty_only: bool,
+    lock: Arc<impl Send + Sync + 'static>,
+) {
+    let updating = bus.bound.retiring_reader.clone().lock_owned().await;
+    let hub = bus.direct().hub;
+    let name = seat.to_owned();
+    let update = tokio::spawn(async move {
+        match hub
+            .retire_note_reader(&reader, RETIRE_AFTER, empty_only)
+            .await
+        {
+            Ok(true) => tracing::info!(seat = name, reader, "retired a note reader"),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(seat = name, reader, %error, "could not retire a note reader")
+            }
+        }
+        drop(lock);
+        drop(updating);
+    });
+    if let Err(error) = update.await {
+        tracing::warn!(seat, %error, "reader retirement stopped");
     }
 }
 
@@ -1427,10 +1469,18 @@ impl Bound {
     }
 
     pub(super) async fn retire_reader(&mut self, bus: &Bus, empty_only: bool) {
-        if !self.worker() || self.lock.is_none() {
-            return;
+        if self.worker()
+            && let Some(lock) = &self.lock
+        {
+            retire_reader(
+                bus,
+                &self.name,
+                durable(&self.name),
+                empty_only,
+                lock.clone(),
+            )
+            .await;
         }
-        retire_reader(bus, &self.name, &durable(&self.name), empty_only).await;
     }
 
     async fn resume(&mut self, bus: &Bus) -> Result<()> {
@@ -2550,7 +2600,7 @@ impl Bridge {
     }
 
     /// Leave a hub retry for other work before the next beat where
-    /// possible, and always before the unchanged outer lease cutoff.
+    /// possible, and always before the supplied cutoff.
     pub(super) fn worker_deadline(&self, beat: Time, expiry: Time) -> Time {
         let retry = self.state.tuning.hub_retry();
         let end = if retry < tuning::beat() {
@@ -2570,8 +2620,13 @@ impl Bridge {
         leases: &Leases,
     ) -> Result<Time> {
         self.beat_seats(bus).await?;
-        leases.renewed(beat);
         let now = bus.hub.clock().now();
+        if self.controls_to_renew().is_empty() {
+            let next = now + tuning::beat();
+            leases.renewed(next);
+            return Ok(self.worker_deadline(next, leases.expiry()));
+        }
+        leases.renewed(beat);
         if now >= beat {
             self.renew_due(Some(leases)).await?;
             return Ok(self.after_refresh(now + tuning::beat(), leases.expiry()));
@@ -2581,7 +2636,7 @@ impl Bridge {
 
     /// The scheduled beat can already be past. Give the queues up to
     /// one beat from completion, reserving the observed refresh cost
-    /// for the next pass and keeping the original lease cutoff.
+    /// for the next pass when renewal is inline.
     pub(super) fn after_refresh(&self, beat: Time, expiry: Time) -> Time {
         self.worker_window(beat - tuning::beat(), self.bus.hub.clock().now(), expiry)
     }
@@ -2592,7 +2647,7 @@ impl Bridge {
     }
 
     // When two serial control writes leave no worker allowance, poll the
-    // queue alongside the next write. The enclosing lease cutoff still wins.
+    // queue alongside the next write. Keepers enforce their own cutoff.
     pub(super) async fn worker_pass(
         &mut self,
         leases: &Leases,
@@ -2642,6 +2697,12 @@ impl Bridge {
             && let Some((start, finished)) = *leases.renewal.lock().unwrap()
         {
             self.state.worker_until = Some(self.worker_window(start, finished, leases.expiry()));
+        }
+        if leases.is_some() && self.state.proof_turn && self.controls_to_renew().is_empty() {
+            // A slow rules read can consume the entire maintenance window.
+            // Independent keepers leave the dedicated proof pass a full beat.
+            let next = self.bus.hub.clock().now() + tuning::beat();
+            self.state.worker_until = Some(self.worker_deadline(next, Leases::cutoff(next)));
         }
         if let (Some(leases), Some(until)) = (leases, self.state.worker_until) {
             self.worker_pass(leases, until, true).await?;
@@ -2949,10 +3010,12 @@ impl Bridge {
             .await
     }
 
+    // Served desks renew independently. Only desks without a keeper
+    // need an inline write while a worker holds their record.
     fn controls_to_renew(&self) -> Vec<(String, Document)> {
         self.seats
             .iter()
-            .filter(|(_, s)| s.held.is_none())
+            .filter(|(_, s)| s.held.is_none() && s.keeper.is_none())
             .map(|(n, s)| (n.clone(), s.doc.clone()))
             .collect()
     }
@@ -3035,15 +3098,17 @@ impl Bridge {
                 bound.advertise(bus, state).await
             };
             let done = match leases {
-                Some(leases) => match admission.during(bus, leases, &controls, step).await {
-                    Ok(done) => done,
-                    Err(failure) => {
-                        // The tree snapshot is no longer safe for admissions.
-                        bound.set_aside(&failure.1).await;
-                        return self.renewal_failed(failure).await;
+                Some(leases) if !controls.is_empty() => {
+                    match admission.during(bus, leases, &controls, step).await {
+                        Ok(done) => done,
+                        Err(failure) => {
+                            // The tree snapshot is no longer safe for admissions.
+                            bound.set_aside(&failure.1).await;
+                            return self.renewal_failed(failure).await;
+                        }
                     }
-                },
-                None => step.await,
+                }
+                _ => step.await,
             };
             if let Err(error) = done {
                 bound.set_aside(&error).await;
@@ -3274,6 +3339,32 @@ mod tests {
         bridge.state.worker_until = Some(until);
         bridge.judge_bound().await;
         assert!(bridge.state.proof_after.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_keeper_write_does_not_require_an_inline_renewal() {
+        use kit::Clock;
+        let (mut bridge, p) = service::tests::maintenance().await;
+        let dir = tempfile::tempdir().unwrap();
+        bridge.opts.data_dir = dir.path().into();
+        let link = outage::Link::new(bridge.bus.hub.clone(), Default::default());
+        link.serves();
+        bridge.bus.link = Some(link);
+        let desk = service::tests::control(&bridge, "desk").await;
+        assert!(desk.keeper.is_some());
+        bridge.seats.insert("desk".into(), desk);
+        let gate = p.hub.gate(&format!("put:{}", seat::document("desk")));
+        p.clock.advance(tuning::beat());
+        gate.reached().await;
+        let beat = p.clock.now();
+        let leases = Leases::new(beat, Leases::cutoff(beat));
+        assert!(bridge.controls_to_renew().is_empty());
+        bridge.renew_due(Some(&leases)).await.unwrap();
+        bridge.state.proof_turn = true;
+        bridge.state.worker_until = Some(beat);
+        bridge.judge_after_renewal(Some(&leases)).await.unwrap();
+        assert!(bridge.state.worker_until.unwrap() > beat);
+        gate.open();
     }
 
     #[tokio::test(start_paused = true)]
@@ -3835,7 +3926,8 @@ mod tests {
             };
             assert_eq!(present(bus.hub.note_readers().await.unwrap()), waiting);
             if waiting {
-                sweep_reader(&bus, dir.path(), &parts, &durable(&name))
+                let (_stop, stopped) = tokio::sync::watch::channel(());
+                sweep_reader(&bus, dir.path(), &parts, &durable(&name), stopped)
                     .await
                     .unwrap();
                 clock.advance(chrono::Duration::from_std(RETIRE_AFTER).unwrap());

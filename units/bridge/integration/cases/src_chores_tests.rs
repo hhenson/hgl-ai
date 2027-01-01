@@ -116,24 +116,35 @@ async fn a_follow_deadline_releases_the_nested_groups_claim() {
                 }
                 let claim = dir.path().join("claim");
                 assert!(!FileLock::is_free(&claim).unwrap());
+                let (mut successor, _) = service::tests::maintenance().await;
+                successor.opts.data_dir = dir.path().into();
+                let task = json!({"repo":"demo","issue":40});
+                let tree = seat::task_tree(&task, &successor.opts.host).unwrap();
+                let admission = successor.trees().await.admission(&task, &[]);
+                let lock = Arc::new(lock::alone(dir.path(), &tree).unwrap().unwrap());
                 let sessions = Sessions::default();
-                let expired = kit::ScriptedClock::at_epoch();
-                assert!(
+                let active = sessions.register().unwrap();
+                let (first, expired) = tokio::sync::oneshot::channel();
+                let mut slot = Some(child);
+                let clock = kit::ScriptedClock::at_epoch();
+                let stop =
+                    sessions.terminate("follow", &mut slot, &clock, chrono::Duration::zero());
+                let retry = async {
+                    assert!(!FileLock::is_free(&claim).unwrap());
+                    assert!(admission.hold(&successor.bus).await.is_none());
+                    let leader = sessions.leaders.lock().unwrap()["follow"].clone();
                     sessions
-                        .terminate(
-                            "follow",
-                            &mut Some(child),
-                            &expired,
-                            chrono::Duration::zero()
-                        )
+                        .retry("follow", &kit::clock::UtcClock, tuning::beat())
                         .await
-                        .is_err()
-                );
-                assert!(!FileLock::is_free(&claim).unwrap());
-                sessions
-                    .retry("follow", &kit::clock::UtcClock, tuning::beat())
-                    .await
-                    .unwrap();
+                        .unwrap();
+                    let mut held = leader.lock().await;
+                    assert!(held.verified);
+                    assert!(held.child.id().is_none());
+                    assert!(held.child.try_wait().unwrap().is_some());
+                };
+                keep_reserved((lock, active), first, stop, retry).await;
+                assert!(expired.await.unwrap().is_err());
+                assert!(admission.hold(&successor.bus).await.unwrap().tree.is_some());
                 assert!(FileLock::is_free(&claim).unwrap());
             }
         }
