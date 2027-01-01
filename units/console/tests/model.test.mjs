@@ -411,6 +411,19 @@ test("first tests that failed are counted by repository, platform and time", () 
   assert.deepEqual(model.firstTests(null, NOW), []);
 });
 
+test("first test summaries use the configured window", () => {
+  const recent = { repo: "demo", platform: "linux-x86_64", at: "20261223T110000Z", failed: false };
+  const older = { ...recent, at: "20261213T120000Z", failed: true };
+  const boundary = { ...recent, at: "20261209T120000Z", failed: true };
+  const rows = [recent, older, boundary];
+  const [wide] = model.firstTests(rows, NOW, 14);
+  assert.deepEqual(wide.before, { failed: 1, ended: 1, share: "100%" });
+  assert.deepEqual(wide.platforms[0].before, wide.before);
+  const [narrow] = model.firstTests(rows, NOW, 1);
+  assert.equal(narrow.before.ended, 0);
+  assert.equal(narrow.day.ended, 1);
+});
+
 test("a service is shown as it was last stated, those that need a look first", () => {
   const unit = (more) => ({ state: "idle", installed: "a".repeat(40), reason: null, ...more });
   const daemon = (ready) => ({ status: { daemon: { running_version: "b".repeat(40), pid: 1, started_at: at, ready } } });

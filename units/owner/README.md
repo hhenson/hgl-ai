@@ -583,13 +583,19 @@ and `show --at` need the bridge to let the role send `req.owner.find` (hgl-ai#39
 `since` is described in "What the chat did since".
 
 `override close` closes any open thread, a question too, and states no word of the owner ("Ways out").
-`thread health` shows the settings. The service's own checks are in `req.owner.health`.
+`thread health` shows local settings offline. `req.owner.health` shows the service's effective settings.
 
 ## Settings
 
-`[owner.tuning]` of the host file is read again for each message, request and health check, so
-no change needs a restart. A bad value keeps the last good one, and the health check `settings`
-shows the values in force.
+The `owner` section of `doc.rules.v2` overrides the table below at the next operation.
+An omitted field falls back to `[owner.tuning]` in the host file, then to the listed default.
+An invalid or unreadable rules record keeps the last usable tuning, or local tuning on first
+read. The service's `settings` check reports the problem and values in force.
+
+`waiting_kib` stays local because the terminal saves words before connecting. Hub credentials
+and trusted link destinations stay local. Live tuning grants no hub rights and preserves
+independent message, record and receiver limits. The passkey age setting still requires a
+passkey session for a change of powers on the page.
 
 | Key | Default | Range | |
 | --- | --- | --- | --- |
@@ -611,7 +617,7 @@ shows the values in force.
 | `days_again_seconds` | 30 | 1 to 3600 | Until the lines of the day are followed again, where the hub ended that |
 | `act_wait_seconds` | 60 | 5 to 3600 | The wait for the reply to an act's request, and until it is asked again; the wait between two looks for what another instance left |
 | `touch_seconds` | 60 | 5 to 600 | The age that a touch of the passkey can have, for a change of `powers` |
-| `acts_cards` | 20 | 1 to 500 | The last cards of an act that `doc.owner.acts` counts, and that are enough for an offer; a change shows with the next write of a thread |
+| `acts_cards` | 20 | 1 to 500 | The last cards of an act that `doc.owner.acts` counts, and that are enough for an offer; a change shows the next time cards are counted |
 
 `[owner] console_url`, with no default, is the console's address, for the link to a thread.
 
