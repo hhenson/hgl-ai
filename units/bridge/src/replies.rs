@@ -89,8 +89,9 @@ impl Reads {
             }
         }
         // A list proves which names exist. The watch may still be behind
-        // on a replacement of an existing name, including a rebuild fence.
-        if !buckets.is_empty() && !self.unchanged(bus).await {
+        // on a replacement of an existing name, including a rebuild fence,
+        // and without a watch a list reads no known name again.
+        if !self.groups.is_empty() && !self.unchanged(bus).await {
             return false;
         }
         let known = index.known.lock().unwrap();
@@ -1081,8 +1082,8 @@ async fn helped(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
     Ok(candidate(&bus.senders, value, &row, msg).then_some(row))
 }
 
-const BUILDS: &str = "doc.builder.build.";
-const RUNS: &str = "doc.tester.run.";
+pub(super) const BUILDS: &str = "doc.builder.build.";
+pub(super) const RUNS: &str = "doc.tester.run.";
 
 /// A build's or a run's record. None: there is none that its contract takes.
 async fn record(bus: &Bus, of: &str, id: &str) -> Result<Option<Value>> {
@@ -1325,6 +1326,12 @@ async fn kindred(bus: &Bus, of: &str, work: &Value) -> Result<Vec<Value>> {
     } else {
         index.listed(bus, of, &key).await?
     };
+    read_kin(bus, of, key, names).await
+}
+
+/// The records `names`, as far as they are of `key`. [`Reads`] keeps the group and each
+/// revision.
+async fn read_kin(bus: &Bus, of: &str, key: String, names: Vec<String>) -> Result<Vec<Value>> {
     let _ = READS.try_with(|reads| {
         reads
             .borrow_mut()
@@ -1351,7 +1358,121 @@ async fn kindred(bus: &Bus, of: &str, work: &Value) -> Result<Vec<Value>> {
 /// retry than `run`, and it comes before the builder publishes a link.
 async fn fenced(bus: &Bus, run: &Value) -> Result<bool> {
     let tries = kindred(bus, RUNS, run).await?;
-    Ok(tries.iter().any(|r| r["ready_rebuild"] == true))
+    Ok(has_fence(&tries))
+}
+
+fn has_fence(tries: &[Value]) -> bool {
+    tries.iter().any(|r| r["ready_rebuild"] == true)
+}
+
+/// A record that a result rests on and that no longer counts.
+struct Gone {
+    of: &'static str,
+    id: String,
+    why: Why,
+}
+
+enum Why {
+    /// There is no valid record.
+    Missing,
+    Replaced,
+    /// Another attempt is the one that answers.
+    Later,
+}
+
+/// The first work under a result of `build` that is not in force: the artifacts that `for`
+/// names, where `run` tested them, then the run and the build. A `fresh` can replace the
+/// work while a caller reads, so the records of the work itself are the last that are read.
+/// `last`: the run and the build have to be the last attempts too. Each is looked at whole
+/// before the next one is read, as the look at the attempts can take a while.
+async fn gone(bus: &Bus, build: &Value, run: Option<&str>, last: bool) -> Result<Option<Gone>> {
+    let build_id = build["id"].as_str().context("missing build id")?;
+    // A build's own failure stands whatever became of its artifacts, and no other reply
+    // follows it.
+    let artifact = run.and(build["for"].as_str());
+    let works = [
+        artifact.map(|id| (BUILDS, id, false)),
+        run.map(|id| (RUNS, id, last)),
+        Some((BUILDS, build_id, last)),
+    ];
+    for (of, id, last) in works.into_iter().flatten() {
+        let why = match record(bus, of, id).await? {
+            None => Why::Missing,
+            Some(now) if !in_force(bus, of, &now).await? => Why::Replaced,
+            Some(now)
+                if last && !(sole(bus, of, &now).await? && is_last(bus, of, &now).await?) =>
+            {
+                Why::Later
+            }
+            Some(_) => continue,
+        };
+        let id = id.to_owned();
+        return Ok(Some(Gone { of, id, why }));
+    }
+    Ok(None)
+}
+
+/// How often [`still_tested`] reads in all, where what it read changes meanwhile.
+const READINGS: usize = 5;
+
+/// Refuse a Ready whose `tested` names a run or a build that no longer counts, by the
+/// rules of its admission ([`worked`]). All that it read, the retries of each run
+/// included, is checked together at the end ([`Reads::current`]).
+pub(super) async fn still_tested(bus: &Bus, tested: &Value) -> Result<()> {
+    for _ in 0..READINGS {
+        let (counts, reads) = tracked(tested_counts(bus, tested)).await;
+        counts?;
+        if reads.current(bus).await {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("the records of the Ready's test run are not known to be current")
+}
+
+/// One reading for [`still_tested`]. It takes the retries that the index has so far, which
+/// proves nothing until the reads are found to be current.
+async fn tested_counts(bus: &Bus, tested: &Value) -> Result<()> {
+    let id = |key: &str| tested[key].as_str().context("incomplete `tested`");
+    let (run_id, build_id) = (id("run")?, id("build")?);
+    let none =
+        |of: &str, id: &str| format!("the Ready rests on {of}{id}, which has no valid record");
+    let read = async |of: &str, id: &str| {
+        let found = record(bus, of, id).await?;
+        found.with_context(|| none(of, id))
+    };
+    let run = read(RUNS, run_id).await?;
+    ensure!(
+        run["build"] == build_id,
+        "test run {run_id} is not of build {build_id}"
+    );
+    let source = match run["reused"]["from"].as_str() {
+        Some(from) => Some(read(RUNS, from).await?),
+        None => None,
+    };
+    let index = &bus.bound.kin;
+    let followed = index.known.lock().unwrap().followed;
+    for run in std::iter::once(&run).chain(&source) {
+        let key = kin_of(run);
+        let names = if followed {
+            index.change(RUNS, |index| index.of(&key))
+        } else {
+            index.listed(bus, RUNS, &key).await?
+        };
+        ensure!(
+            !has_fence(&read_kin(bus, RUNS, key, names).await?),
+            "test run {run_id} no longer counts: its build is made again"
+        );
+    }
+    let build = read(BUILDS, build_id).await?;
+    if let Some(Gone { of, id, why }) = gone(bus, &build, Some(run_id), false).await? {
+        let what = if of == RUNS { "test run" } else { "build" };
+        match why {
+            Why::Missing => anyhow::bail!(none(of, &id)),
+            Why::Replaced => anyhow::bail!("{what} {id} no longer counts: it was replaced"),
+            Why::Later => anyhow::bail!("{what} {id} no longer counts: another attempt does"),
+        }
+    }
+    Ok(())
 }
 
 /// Whether no other finished attempt at what `work` was asked is in force with a
@@ -2140,34 +2261,11 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
     if build.get("for") != selector {
         return Ok(None);
     }
-    // A test ran the artifacts that `for` names. A build's own failure stands
-    // whatever became of them, and no other reply follows it.
-    if test && let Some(named) = build["for"].as_str() {
-        let Some(artifact) = record(bus, BUILDS, named).await? else {
-            return Ok(None);
-        };
-        if !in_force(bus, BUILDS, &artifact).await? {
-            return Ok(None);
-        }
-    }
-    // The reads above take time, and a `fresh` can replace the work in it. So the
-    // records of the work itself are the last that are read.
+    // The reads above take time. A later attempt at work that did not run has a reply of
+    // its own.
     let run_id = run.as_ref().map(|_| named);
-    for (of, id) in run_id
-        .map(|id| (RUNS, id))
-        .into_iter()
-        .chain([(BUILDS, build_id)])
-    {
-        let Some(now) = record(bus, of, id).await? else {
-            return Ok(None);
-        };
-        if !in_force(bus, of, &now).await? {
-            return Ok(None);
-        }
-        // A later attempt has a reply of its own.
-        if unrun && !(sole(bus, of, &now).await? && is_last(bus, of, &now).await?) {
-            return Ok(None);
-        }
+    if gone(bus, &build, run_id, unrun).await?.is_some() {
+        return Ok(None);
     }
     // An older row recovers its scope from the request, omitted selectors too.
     let mut row = ask.clone();
@@ -2349,7 +2447,7 @@ pub(super) fn outstanding(value: &Value) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const H1: &str = "1111111111111111111111111111111111111111";
@@ -2786,12 +2884,23 @@ mod tests {
         assert!(!memory.refused_reads().is_empty());
     }
 
-    const FIRST: &str = "20261217-000000-aaaaaa";
-    const LATER: &str = "20261217-010000-bbbbbb";
-    const STRAY: &str = "20261217-020000-cccccc";
+    pub const FIRST: &str = "20261217-000000-aaaaaa";
+    pub const LATER: &str = "20261217-010000-bbbbbb";
+    pub const STRAY: &str = "20261217-020000-cccccc";
     const OF: &str = "doc.bridge.seat.control.desk";
 
     /// A bridge with the hub of the builder's and the tester's records.
+    /// Write a record under `of` on the connection of the unit that has it.
+    pub async fn upsert(hub: &dyn Hub, of: &str, record: &Value) {
+        let name = format!("{of}{}", record["id"].as_str().unwrap());
+        let old = hub.doc_get(&name).await.unwrap().map(|doc| doc.revision);
+        let put = match old {
+            Some(old) => hub.doc_update(&name, record.clone(), old).await,
+            None => hub.doc_create(&name, record.clone()).await,
+        };
+        put.unwrap();
+    }
+
     struct Rig {
         bus: Bus,
         builder: Arc<dyn Hub>,
@@ -2827,13 +2936,7 @@ mod tests {
             } else {
                 &self.builder
             };
-            let name = format!("{of}{}", record["id"].as_str().unwrap());
-            let old = hub.doc_get(&name).await.unwrap().map(|doc| doc.revision);
-            let put = match old {
-                Some(old) => hub.doc_update(&name, record.clone(), old).await,
-                None => hub.doc_create(&name, record.clone()).await,
-            };
-            put.unwrap();
+            upsert(&**hub, of, record).await;
         }
 
         /// The work that the reply is proven to be of.
@@ -2847,7 +2950,7 @@ mod tests {
         json!({"seat":{"kind":"control","name":"desk"}})
     }
 
-    fn changed(value: &Value, change: impl FnOnce(&mut Value)) -> Value {
+    pub fn changed(value: &Value, change: impl FnOnce(&mut Value)) -> Value {
         let mut next = value.clone();
         change(&mut next);
         next
@@ -2889,14 +2992,14 @@ mod tests {
     }
 
     /// The release tests `id` of the seat's Ready build.
-    fn release(id: &str) -> Value {
+    pub fn release(id: &str) -> Value {
         let event = json!({"kind":"evt.builder.built","id":"built-1","build":FIRST,
             "purpose":"ready","unit":"demo","ask":"ask-a","worktree_trigger":"full",
             "notify":"desk"});
         run(id, "release", "ready", json!({"event":event}))
     }
 
-    fn ready_build() -> Value {
+    pub fn ready_build() -> Value {
         changed(&build(FIRST, "ready"), |b| {
             b["test"] = json!({"release":true});
             b["asked"]["request"]["body"]["test"] = json!({"release":true});
@@ -4358,6 +4461,35 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_validation_without_the_index_sees_a_fence_written_during_its_list() {
+        for fenced in [false, true] {
+            let rig = Rig::new();
+            let run = direct(LATER, LATER);
+            let mut known = changed(&run, |r| {
+                r["id"] = json!(STRAY);
+                r["status"] = json!("stopped");
+            });
+            rig.put(RUNS, &run).await;
+            rig.put(RUNS, &known).await;
+            let (clear, reads) = tracked(sole(&rig.bus, RUNS, &run)).await;
+            assert!(clear.unwrap());
+            let list = rig.memory.gate(&format!("keys:{RUNS}"));
+            let check = reads.current(&rig.bus);
+            tokio::pin!(check);
+            tokio::select! {
+                () = list.reached() => {}
+                _ = &mut check => panic!("missed the last list"),
+            }
+            if fenced {
+                known["ready_rebuild"] = json!(true);
+                rig.put(RUNS, &known).await;
+            }
+            list.open();
+            assert_eq!(check.await, !fenced);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_list_grant_does_not_certify_an_old_competitor_revision() {
         use kit::Clock;
         let rig = Rig::new();
@@ -4912,6 +5044,55 @@ mod tests {
                 assert!(!at.takes(&at.card, &at.word).await, "{of}: a result");
             }
         }
+    }
+
+    /// The look at the run's other attempts can take a while, and the build is read after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_build_whose_source_goes_while_the_runs_are_listed_ends_no_wait() {
+        let mut lists = 0;
+        loop {
+            let at = Unrun::new(RUNS).await;
+            let id = at.record["build"].as_str().unwrap();
+            let build = record(&at.rig.bus, BUILDS, id).await.unwrap().unwrap();
+            let source = changed(&build, |b| {
+                b["id"] = json!(LATER);
+                b["asked"]["request"]["env"]["id"] = json!("other");
+            });
+            let reused = json!({"from":LATER,"host":build["host"],"how":"pass"});
+            at.rig.put(BUILDS, &source).await;
+            let borrower = changed(&build, |b| b["reused"] = reused);
+            at.rig.put(BUILDS, &borrower).await;
+            let point = format!("keys:{RUNS}");
+            let mut list = at.rig.memory.gate(&point);
+            let takes = at.takes(&at.card, &at.word);
+            tokio::pin!(takes);
+            let mut taken = None;
+            for n in 0..=lists {
+                tokio::select! {
+                    () = list.reached() => {}
+                    found = &mut takes => {
+                        taken = Some(found);
+                        break;
+                    }
+                }
+                if n < lists {
+                    let next = at.rig.memory.gate(&point);
+                    std::mem::replace(&mut list, next).open();
+                }
+            }
+            if let Some(taken) = taken {
+                assert!(taken, "the source stayed");
+                break;
+            }
+            let name = format!("{BUILDS}{LATER}");
+            let doc = at.rig.builder.doc_get(&name).await.unwrap().unwrap();
+            let gone = at.rig.builder.doc_delete(&name, doc.revision).await;
+            gone.unwrap();
+            list.open();
+            assert!(!takes.await, "gone at list {lists}");
+            lists += 1;
+        }
+        assert!(lists > 0);
     }
 
     /// Where the records do not show which attempt is the last, neither word is taken, and
