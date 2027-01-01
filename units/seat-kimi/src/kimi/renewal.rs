@@ -341,7 +341,9 @@ impl<'a> Held<'a> {
             copies.extend(self.copies_in(own, &dir).unwrap_or_default());
         }
         for entry in entries(&self.login.join(LEFT))? {
-            copies.extend(SignIn::read(&entry.path()));
+            if is_left_of(own, &entry) {
+                copies.extend(SignIn::read(&entry.path()));
+            }
         }
         Ok(copies)
     }
@@ -351,19 +353,27 @@ impl<'a> Held<'a> {
         self.login.join(VOID).join(name)
     }
 
-    /// Whether what the binding holds is of a login before. A doubt is an error.
-    fn is_void(&self, binding: &Path) -> io::Result<bool> {
-        match self.void_note(binding).symlink_metadata() {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
+    /// Whether what the binding holds is of a login before. A doubt is an error. The note names
+    /// the sign-in that was to end: while the login still has that, nothing took its place.
+    fn is_void(&self, own: Option<&Own>, binding: &Path) -> io::Result<bool> {
+        let note = self.void_note(binding);
+        if is_gone(&note) {
+            return Ok(false);
         }
+        let ended = auth::read(&note)
+            .ok_or_else(|| io::Error::other("the note of a void binding cannot be read"))?;
+        Ok(!is_of(own, &ended))
     }
 
-    /// From now on nothing that the binding holds counts, and no run begins there.
-    fn make_void(&self, binding: &Path) -> io::Result<()> {
+    /// Once `ended` is not the login's sign-in any more, nothing that the binding holds
+    /// counts. `None`: from now on. No run begins there either way.
+    fn make_void(&self, ended: Option<&Own>, binding: &Path) -> io::Result<()> {
         private_dir(&self.login.join(VOID))?;
-        replace(&self.void_note(binding), b"")?;
+        // One that is void already has nothing of this sign-in, and stays so.
+        if ended.is_none() || !self.is_void(ended, binding)? {
+            let id = ended.and_then(|own| own.sign_in.id()).unwrap_or_default();
+            replace(&self.void_note(binding), id.as_bytes())?;
+        }
         // The note decides. What a turn does to its own directory holds up no sign-in.
         if let Err(e) = session::end_ready(binding) {
             tracing::warn!("a binding's mark for a run: {e}");
@@ -372,18 +382,29 @@ impl<'a> Held<'a> {
     }
 
     /// The same for all: the login becomes another, and no copy of before may come back.
-    fn make_all_void(&self) -> io::Result<()> {
+    fn make_all_void(&self, ended: Option<&Own>) -> io::Result<()> {
         self.bindings()?
             .iter()
-            .try_for_each(|dir| self.make_void(dir))
+            .try_for_each(|dir| self.make_void(ended, dir))
+    }
+
+    /// A sign-in that was to end this one was stopped before it took its place. Its notes go
+    /// before this one is renewed, or they would count from then on.
+    fn undo_void(&self, own: &Own) -> io::Result<()> {
+        for entry in entries(&self.login.join(VOID))? {
+            if auth::read(&entry.path()).is_some_and(|ended| is_of(Some(own), &ended)) {
+                remove(&entry.path())?;
+            }
+        }
+        Ok(())
     }
 
     /// A person signed in or out by hand in the native place since the login was bound. That
     /// is found out only now, and ends every copy of before like a sign-in through here.
     fn end_earlier(&self, own: &Own) -> io::Result<()> {
         if self.record().is_some() && !self.is_bound(own) {
-            self.make_all_void()?;
-            remove(&self.login.join(ACCOUNT))?;
+            self.make_all_void(None)?;
+            self.clear()?;
         }
         Ok(())
     }
@@ -396,7 +417,7 @@ impl<'a> Held<'a> {
 
     /// The copies in a binding that count: its own, and the one that an exchange took out.
     fn copies_in(&self, own: &Own, binding: &Path) -> io::Result<Vec<SignIn>> {
-        match self.is_void(binding)? {
+        match self.is_void(Some(own), binding)? {
             true => Ok(Vec::new()),
             false => read_copies(binding, &own.file),
         }
@@ -582,7 +603,8 @@ impl<'a> Held<'a> {
             }
         }
         for entry in entries(&self.login.join(LEFT))? {
-            if SignIn::read(&entry.path()).is_none_or(|copy| !self.is_offer(own, &copy)) {
+            let left = SignIn::read(&entry.path()).filter(|_| is_left_of(own, &entry));
+            if left.is_none_or(|copy| !self.is_offer(own, &copy)) {
                 remove(&entry.path())?;
             }
         }
@@ -600,7 +622,7 @@ impl<'a> Held<'a> {
     /// Exchange the credential of a binding that a CLI may be using. `Unsupported`: it has no
     /// whole copy of this login, or its file system cannot. `true`: what came out is an offer.
     fn exchange(&self, vendor: &impl Vendor, own: &Own, dir: &Path) -> io::Result<bool> {
-        if self.is_void(dir)? || !self.can_exchange(vendor, own, dir) {
+        if self.is_void(Some(own), dir)? || !self.can_exchange(vendor, own, dir) {
             return Err(io::ErrorKind::Unsupported.into());
         }
         session::exchange_credential(dir, &own.file, &self.given(own))?;
@@ -617,7 +639,7 @@ impl<'a> Held<'a> {
         match session::hold_path(dir) {
             Ok(Some(held)) => return self.place_in(own, &held),
             Ok(None) => {}
-            Err(_) if self.is_void(dir)? => self.lend(vendor, own, dir)?,
+            Err(_) if self.is_void(Some(own), dir)? => self.lend(vendor, own, dir)?,
             Err(e) => tracing::debug!("a binding's login waits: {e}"),
         }
         Ok(false)
@@ -672,7 +694,7 @@ impl<'a> Held<'a> {
     fn withdraw(&self) -> io::Result<()> {
         let mut failed = Ok(());
         for dir in self.bindings()? {
-            let gone = self.make_void(&dir).and_then(|()| {
+            let gone = self.make_void(None, &dir).and_then(|()| {
                 let held = session::hold_path(&dir);
                 session::place_login(&dir, None)?;
                 match held {
@@ -689,7 +711,8 @@ impl<'a> Held<'a> {
     }
 
     fn clear(&self) -> io::Result<()> {
-        for old in [RENEWAL, OFFER, LEFT, ACCOUNT, REFUSED] {
+        // The record of the account last: by that a stopped command is found out.
+        for old in [RENEWAL, OFFER, LEFT, REFUSED, ACCOUNT] {
             remove(&self.login.join(old))?;
         }
         Ok(())
@@ -722,8 +745,12 @@ impl<'a> Held<'a> {
         for copy in copies.iter().filter(|copy| self.is_offer(&own, copy)) {
             let left = self.login.join(LEFT);
             private_dir(&left)?;
+            let of = own.sign_in.id().unwrap_or_default();
             let name = copy.id().unwrap_or_default();
-            replace(&left.join(format!("{name}.json")), &copy.known().bytes())?;
+            replace(
+                &left.join(format!("{of}.{name}.json")),
+                &copy.known().bytes(),
+            )?;
         }
         Ok(())
     }
@@ -766,6 +793,19 @@ fn staged_in(home: &Path, own: &Own) -> Option<SignIn> {
         .filter(|_| source == own.sign_in.id())
 }
 
+/// Whether `id` names the sign-in that the login has now.
+fn is_of(own: Option<&Own>, id: &[u8]) -> bool {
+    let now = own.and_then(|own| own.sign_in.id());
+    now.is_some_and(|now| now.as_bytes() == id)
+}
+
+/// Whether a saved offer is one to the sign-in that the login has now, by its name.
+fn is_left_of(own: &Own, entry: &std::fs::DirEntry) -> bool {
+    let name = entry.file_name();
+    let of = name.to_str().and_then(|name| name.split('.').next());
+    of.is_some_and(|of| is_of(Some(own), of.as_bytes()))
+}
+
 fn is_gone(path: &Path) -> bool {
     path.symlink_metadata()
         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
@@ -785,6 +825,7 @@ pub(super) async fn settle_by<'a>(
         return Ok(held);
     };
     // Once more where a CLI renewed in between. What comes later yet is still an offer.
+    held.undo_void(&own)?;
     held.end_earlier(&own)?;
     for _ in 0..2 {
         held.recover(&mut own)?;
@@ -907,15 +948,16 @@ async fn signed_in_by(
         return Ok(false);
     };
     let held = Held::lock(cfg, login)?;
-    // What was renewed or offered is of the old sign-in, also by the same account. That comes
-    // first and has to succeed: whatever stops this command later, nothing of it comes back.
-    held.make_all_void()?;
-    held.clear()?;
+    // What a binding offers is of the old sign-in, also by the same account. That is noted
+    // first and has to succeed, and counts from the moment that the new one is the login's:
+    // a command stopped before loses no offer, and one stopped after brings none back.
+    held.make_all_void(held.own().ok().flatten().as_ref())?;
     let native = held.native();
     let credentials = native.join(auth::CREDENTIALS_DIR);
     private_dir(&credentials)?;
     replace(&credentials.join(&file), &sign_in.bytes())?;
     replace(&native.join(auth::CONFIG_FILE), &config)?;
+    held.clear()?;
     let own = Own {
         config,
         file,
@@ -1119,10 +1161,8 @@ mod tests {
         }
 
         fn is_void(&self, binding: &Path) -> bool {
-            let void = Held::lock(&self.cfg, &self.login)
-                .unwrap()
-                .is_void(binding)
-                .unwrap();
+            let held = Held::lock(&self.cfg, &self.login).unwrap();
+            let void = held.is_void(held.own().unwrap().as_ref(), binding).unwrap();
             assert!(!(void && session::is_ready(binding)));
             void
         }
@@ -1543,6 +1583,111 @@ mod tests {
             assert_eq!(copy.token("refresh_token"), Some("a-5"), "{name}");
             assert_eq!(session::read_config(&one).unwrap(), config.as_bytes());
             assert_eq!(session::read_credential(&one, FILE).is_some(), file == FILE);
+        }
+    }
+
+    /// A sign-in that is stopped before the new one is the login's: the binding can hold the
+    /// only sign-in that still works, and it still counts.
+    #[tokio::test]
+    async fn a_sign_in_stopped_before_its_end_loses_no_offer() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for stopped in ["note 1", "note 2", "native"] {
+            let host = Host::new(&sign_in("a-1", NOW + LIFE));
+            let vendor = Fake::default();
+            host.settle(&vendor, NOW).await;
+            let (one, two) = (host.binding(1), host.binding(2));
+            vendor.used.borrow_mut().push("a-1".into());
+            host.write(&one, &sign_in("a-2", NOW + 2 * LIFE));
+            let new = staged(&host, &sign_in("a-5", NOW + LIFE));
+            let note = |dir: &Path| host.login.join(VOID).join(dir.file_name().unwrap());
+            let native = host.cfg.home.join(".kimi-code/credentials");
+            let mode = |mode| {
+                let mode = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(&native, mode).unwrap();
+            };
+            let blocked = match stopped {
+                "note 1" => Some(note(&one)),
+                "note 2" => Some(note(&two)),
+                _ => None,
+            };
+            match &blocked {
+                Some(note) => private_dir(&note.join("in the way")).unwrap(),
+                None => mode(0o500),
+            }
+            let done = signed_in_by(&host.cfg, &vendor, &host.login, &new).await;
+            match &blocked {
+                Some(note) => std::fs::remove_dir_all(note).unwrap(),
+                None => mode(0o700),
+            }
+            if done.is_ok() {
+                continue; // The superuser can write there.
+            }
+            assert_eq!(host.refresh(), "a-1", "{stopped}");
+            host.settle(&vendor, NOW).await;
+            assert_eq!(host.refresh(), "a-101", "{stopped}");
+            assert_eq!(refresh_of(&one), "a-101", "{stopped}");
+            assert!(entries(&host.login.join(VOID)).unwrap().is_empty());
+            // No note is left that would count once the login is renewed.
+            host.settle(&vendor, NOW + LIFE / 2).await;
+            assert!(!host.is_void(&one) && !host.is_void(&two));
+        }
+    }
+
+    /// A binding that was void before such a sign-in stays so: what it has is older still.
+    #[tokio::test]
+    async fn a_stopped_sign_in_makes_no_void_binding_count_again() {
+        let host = Host::new(&sign_in("a-1", NOW + LIFE));
+        let vendor = Fake::default();
+        host.settle(&vendor, NOW).await;
+        let one = host.binding(1);
+        let run = running(&host, 1);
+        let new = staged(&host, &sign_in("a-5", NOW + LIFE));
+        let done = signed_in_by(&host.cfg, &vendor, &host.login, &new).await;
+        assert!(done.unwrap() && host.is_void(&one));
+        host.write(&one, &sign_in("a-2", NOW + 2 * LIFE));
+        let held = Held::lock(&host.cfg, &host.login).unwrap();
+        held.make_all_void(held.own().unwrap().as_ref()).unwrap();
+        drop(held);
+        host.settle(&vendor, NOW).await;
+        assert!(host.is_void(&one));
+        drop(run);
+        host.settle(&vendor, NOW).await;
+        assert_eq!(host.refresh(), "a-5");
+        assert_eq!(refresh_of(&one), "a-5");
+    }
+
+    /// An offer that `where` or `forget` had saved is of the sign-in before as well.
+    #[tokio::test]
+    async fn a_saved_offer_ends_with_its_sign_in() {
+        for by_hand in [true, false] {
+            let host = Host::new(&sign_in("a-1", NOW + LIFE));
+            let vendor = Fake::default();
+            host.settle(&vendor, NOW).await;
+            let one = host.binding(1);
+            host.write(&one, &sign_in("a-2", NOW + 2 * LIFE));
+            host.binding(1);
+            let left = || entries(&host.login.join(LEFT)).unwrap().len();
+            assert_eq!(left(), 1);
+            let new = sign_in("a-5", NOW + LIFE);
+            if by_hand {
+                host.sign_in(&host.cfg.home.join(auth::NATIVE), &new);
+            } else {
+                // Stopped once the new one is the login's, before anything is cleared.
+                let record = std::fs::read(host.login.join(ACCOUNT)).unwrap();
+                let saved = entries(&host.login.join(LEFT)).unwrap().remove(0).path();
+                let offer = std::fs::read(&saved).unwrap();
+                let new = staged(&host, &new);
+                let done = signed_in_by(&host.cfg, &vendor, &host.login, &new).await;
+                assert!(done.unwrap());
+                assert_eq!(left(), 0);
+                private_dir(saved.parent().unwrap()).unwrap();
+                std::fs::write(&saved, offer).unwrap();
+                std::fs::write(host.login.join(ACCOUNT), record).unwrap();
+            }
+            host.settle(&vendor, NOW).await;
+            assert_eq!(*vendor.renewed.borrow(), 0);
+            assert_eq!(host.refresh(), "a-5");
+            assert_eq!(left(), 0);
         }
     }
 
