@@ -146,8 +146,8 @@ impl Worker {
         Ok(wished)
     }
 
-    /// Whether the operator's end of the build `r` is an answer to its author.
-    fn answers(&self, r: &Value) -> bool {
+    /// Whether an end of the build `r` without a result is an answer to its author.
+    pub(super) fn answers(&self, r: &Value) -> bool {
         !self.lane.cfg.waits.get().author_wait.is_zero() && answerable(r)
     }
 

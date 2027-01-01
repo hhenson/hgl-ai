@@ -361,7 +361,8 @@ impl Worker {
             Some(old) => get(h, old).await?.value,
             // Only a Ready's retry names what it repeats. That of an author's build has the
             // same ask, and what it repeats ended without a result and so counts for nothing.
-            None if superseded::by_author(r) => r.clone(),
+            // Without `waits.author_wait` it is placed beside another build of the ask.
+            None if self.answers(r) => r.clone(),
             None => return Ok(Other::None),
         };
         self.built_since(h, &old, Some(r)).await

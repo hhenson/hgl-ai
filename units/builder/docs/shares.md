@@ -101,6 +101,7 @@ Such an end is an answer.
 The record has `note_owed`, the author gets `note.build.v2`, and `again` by the coordinator is refused with the reason.
 The author or the operator can ask anew.
 No note is owed where a newer ask or another build of the same ask answers the author.
+With the setting on, the coordinator's retry that has no host yet therefore waits for another build of the same ask, and ends silently once that one has a result.
 With the setting on, the operator's `override end` of an author's build is an answer too, with the operator's reason.
 `override end --authors HOST` ends each queued build of an author on that host, and `--authors REPO#N` that of one task.
 One that has no host yet is ended by the second form only.

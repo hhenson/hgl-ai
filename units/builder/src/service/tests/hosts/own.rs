@@ -412,6 +412,26 @@ async fn end(site: &Site, id: &str) -> Value {
     ended.unwrap().after.unwrap()
 }
 
+/// The author's build [`FIRST`] ended without a result. The coordinator has asked for it again,
+/// and [`THIRD`], with this `status`, is of the same ask. Gives the ask and the retry's ID.
+async fn retried_beside(a: &Site, status: &str) -> (Message, String) {
+    let h = a.h.as_ref();
+    let ask = of_a_seat(FIRST, &"a".repeat(40));
+    assert_eq!(accept(a, &ask).await.unwrap(), FIRST);
+    let mut row = get(h, FIRST).await.unwrap().value;
+    row["status"] = "not-run".into();
+    row["published"] = true.into();
+    owner::replace(h, &key(FIRST), row.clone()).await.unwrap();
+    let id = accept(a, &by_coordinator(&ask)).await.unwrap();
+    let retry = get(h, &id).await.unwrap().value;
+    assert_eq!(retry["automatic_retry"], true);
+    row["id"] = THIRD.into();
+    row["status"] = status.into();
+    row.as_object_mut().unwrap().remove("placing");
+    h.doc_create(&key(THIRD), row).await.unwrap();
+    (ask, id)
+}
+
 /// The coordinator's own retry owes no answer that another build of the ask gives.
 #[tokio::test(start_paused = true)]
 async fn an_overdue_retry_leaves_the_answer_to_another_build() {
@@ -426,22 +446,12 @@ async fn an_overdue_retry_leaves_the_answer_to_another_build() {
         let (memory, clock) = setup();
         let a = with_deadline(&memory, wait).await;
         let h = a.h.as_ref();
-        let ask = of_a_seat(FIRST, &"a".repeat(40));
-        assert_eq!(accept(&a, &ask).await.unwrap(), FIRST);
-        let mut row = get(h, FIRST).await.unwrap().value;
-        row["status"] = "not-run".into();
-        row["published"] = true.into();
-        owner::replace(h, &key(FIRST), row.clone()).await.unwrap();
-        let id = accept(&a, &by_coordinator(&ask)).await.unwrap();
-        assert_eq!(get(h, &id).await.unwrap().value["automatic_retry"], true);
-        row["id"] = THIRD.into();
-        row["status"] = "queued".into();
-        row.as_object_mut().unwrap().remove("placing");
-        h.doc_create(&key(THIRD), row.clone()).await.unwrap();
+        let (_, id) = retried_beside(&a, "queued").await;
         clock.advance(chrono::Duration::seconds(1200));
         assert!(!look(&a, &id).await.unwrap());
         assert!(is_unplaced(&get(h, &id).await.unwrap().value));
 
+        let mut row = get(h, THIRD).await.unwrap().value;
         row["status"] = other.into();
         owner::replace(h, &key(THIRD), row).await.unwrap();
         if by_operator {
@@ -453,6 +463,31 @@ async fn an_overdue_retry_leaves_the_answer_to_another_build() {
         assert_eq!(ended["status"], "not-run", "{ended}");
         assert_eq!(ended["note_owed"] == true, owes, "{other}: {ended}");
         assert_eq!(notes(&memory, &id), usize::from(owes), "{other}");
+    }
+}
+
+/// Without the setting the retry is placed, whatever became of the other build.
+#[tokio::test(start_paused = true)]
+async fn without_the_setting_a_retry_is_placed_beside_another_build() {
+    for other in ["queued", "pass"] {
+        let (memory, _) = setup();
+        let a = with_deadline(&memory, std::time::Duration::ZERO).await;
+        let _busy = busy(&a.worker).await;
+        let h = a.h.as_ref();
+        let (ask, id) = retried_beside(&a, other).await;
+        let mut choose = std::pin::pin!(look(&a, &id));
+        // A host that has compiled the change before is chosen without a question.
+        let placed = tokio::select! {
+            placed = &mut choose => placed,
+            _ = answer(&memory, LINUX) => choose.await,
+        };
+        assert!(placed.unwrap());
+        let row = get(h, &id).await.unwrap().value;
+        assert_eq!(row["status"], "queued", "{row}");
+        assert!(!is_unplaced(&row), "{row}");
+        assert_eq!(row["asked"]["request"]["env"]["id"], json!(ask.env.id));
+        a.worker.quiesce();
+        a.worker.drained().await;
     }
 }
 
@@ -479,10 +514,13 @@ async fn an_end_owes_no_note_once_a_newer_ask_is_there() {
             if by_operator {
                 end(&a, FIRST).await;
             } else {
-                while !look(&a, FIRST).await.unwrap() {}
+                assert!(!look(&a, FIRST).await.unwrap());
             }
         };
         tokio::join!(ends, newer);
+        if !by_operator {
+            assert!(look(&a, FIRST).await.unwrap());
+        }
         let row = get(h, FIRST).await.unwrap().value;
         assert_eq!(row["superseded_by"], NEW, "{row}");
         assert_eq!(row["reason"], superseded::reason(NEW), "{row}");
