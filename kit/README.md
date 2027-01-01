@@ -482,13 +482,13 @@ and its `Cost`, the milliseconds, the hub calls and the writes among them. It ke
 the newest first. It asks `req.<unit>.health` with the body `{"handled": true}`, for which the
 row has them all. The service answers between two messages; the command waits 60 s.
 
-- `GROUP` is a command group of any installed program that runs `command::main` or
-  `command::run_parsed`. Without `--unit` it asks that program's own unit: `hgl-ai land handled`
-  asks the lander. The kit takes `handled` as the first word, or as the second with only options
-  after it, before the unit sees it.
-- `--unit` names any other service, so its own program need not have the command. The builder's
-  program on Windows has not: `hgl-ai build handled --host HOST` from another host asks it, or
-  `hgl-ai GROUP handled --unit builder --host HOST` by any program that has.
+- `GROUP` is a command group with the unit's own name, such as `coordinator`, or one that the
+  program declares with `Command::groups`. Anywhere else the word `handled` is the unit's.
+- Without `--unit` it asks the program's own unit, and with it any other service, whose program
+  then need not have the command: `hgl-ai coordinator handled --unit lander` asks the lander.
+  On a Mac, where no coordinator is installed, `bridge` has it. The forge's program on macOS
+  and the builder's on Windows do not: they refuse the words before the kit sees them. Ask those
+  services as `hgl-ai coordinator handled --unit builder --host HOST`.
 - `--host` names the instance of a unit that runs on each host.
 - The hub is that of `[hub]` in the operator's host file.
 
