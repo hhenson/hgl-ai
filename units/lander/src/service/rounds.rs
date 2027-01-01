@@ -173,54 +173,71 @@ impl Lander {
             news.borrow_and_update();
             let result = self.round(&mut lane).await;
             drop(permit);
-            // A busy lease consumes neither a slot nor a round permit.
-            // Re-enter the queue with fresh settings after release or expiry.
-            let result = if result.as_ref().is_err_and(held_elsewhere) {
-                match self.wait_lease_or_news(&lane.repo, &mut news).await {
-                    Ok(()) => continue,
-                    Err(e) => Err(e),
-                }
-            } else {
-                result
+            let Some(next) = self
+                .after_round(&mut lane, &mut warned, &mut news, result)
+                .await
+            else {
+                continue;
             };
-            let figures = self.settings.current().figures;
-            // Give each PR its own health entry and room for its reason.
-            let alarms = lane.stale_evidence(self.now(), figures.not_ready_seconds);
-            for key in &warned {
-                if !alarms.contains_key(key) {
-                    self.note(key, None);
-                }
-            }
-            warned.clear();
-            for (key, why) in alarms {
-                self.note(&key, Some(why));
-                warned.insert(key);
-            }
-            let retry = lane.retry_delay(&figures);
-            let (wait, why) = match result {
-                Ok((true, _)) => continue,
-                // Refresh the lease well inside its time.
-                Ok((false, None)) => {
-                    let most = (figures.lease_seconds / figures.lease_refreshes).max(1);
-                    (figures.recheck_seconds.min(most), None)
-                }
-                Ok((false, why)) => (retry, why),
-                Err(e) => (retry, Some(format!("{e:#}"))),
-            };
-            // A normal gate wait must not change the retry or lease refresh interval.
-            let why = match (lane.gate_wait.take(), why) {
-                (Some(wait), Some(other)) => Some(beside(&wait, &other)),
-                (wait, other) => wait.or(other),
-            };
-            self.note(&lane.repo, why);
-            let next = self.now() + seconds(wait);
-            let next = lane.train_recheck_at.map_or(next, |due| next.min(due));
             let clock = self.hub.clock();
             tokio::select! {
                 changed = news.changed() => if changed.is_err() { return; },
                 () = clock.until(next) => {}
             }
         }
+    }
+
+    /// Reconcile health before any lease wait or immediate retry.
+    /// Return the next deadline, or None to re-enter admission now.
+    pub(super) async fn after_round(
+        &self,
+        lane: &mut Lane,
+        warned: &mut BTreeSet<String>,
+        news: &mut watch::Receiver<u64>,
+        result: Result<(bool, Option<String>)>,
+    ) -> Option<Time> {
+        let figures = self.settings.current().figures;
+        // Give each PR its own health entry and room for its reason.
+        let alarms = lane.stale_evidence(self.now(), figures.not_ready_seconds);
+        for key in warned.iter() {
+            if !alarms.contains_key(key) {
+                self.note(key, None);
+            }
+        }
+        warned.clear();
+        for (key, why) in alarms {
+            self.note(&key, Some(why));
+            warned.insert(key);
+        }
+        // A busy lease consumes neither a slot nor a round permit.
+        // Re-enter the queue with fresh settings after release or expiry.
+        let result = if result.as_ref().is_err_and(held_elsewhere) {
+            match self.wait_lease_or_news(&lane.repo, news).await {
+                Ok(()) => return None,
+                Err(e) => Err(e),
+            }
+        } else {
+            result
+        };
+        let retry = lane.retry_delay(&figures);
+        let (wait, why) = match result {
+            Ok((true, _)) => return None,
+            // Refresh the lease well inside its time.
+            Ok((false, None)) => {
+                let most = (figures.lease_seconds / figures.lease_refreshes).max(1);
+                (figures.recheck_seconds.min(most), None)
+            }
+            Ok((false, why)) => (retry, why),
+            Err(e) => (retry, Some(format!("{e:#}"))),
+        };
+        // A normal gate wait must not change the retry or lease refresh interval.
+        let why = match (lane.gate_wait.take(), why) {
+            (Some(wait), Some(other)) => Some(beside(&wait, &other)),
+            (wait, other) => wait.or(other),
+        };
+        self.note(&lane.repo, why);
+        let next = self.now() + seconds(wait);
+        Some(lane.train_recheck_at.map_or(next, |due| next.min(due)))
     }
 
     /// Look at every ask once. `true`: look again now. An ask that waits for

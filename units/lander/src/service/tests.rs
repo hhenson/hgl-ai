@@ -570,6 +570,60 @@ async fn a_release_is_seen_also_after_the_lease_was_refreshed() -> Result<()> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn following_clears_stale_health_before_waiting_for_a_held_train() -> Result<()> {
+    let roll = Roll::begin().await?;
+    let now = roll.clock.now();
+    let repo = roll.new.repo("demo");
+    let mut news = repo.news.subscribe();
+    let mut warned = BTreeSet::new();
+    let mut lane = Lane::new("demo".into());
+    lane.served = true;
+    let mut standing = Standing::default();
+    standing.take::<()>(2, Err(on(2, crate::evidence::earlier(17))));
+    let report = Report::new(json!({"pr":12,"outcome":"not_ready"}), &standing);
+    lane.told.insert("ask".into(), report);
+    let limit = roll.figures.not_ready_seconds;
+    assert!(lane.stale_evidence(now - seconds(limit), limit).is_empty());
+    let next = roll
+        .new
+        .after_round(&mut lane, &mut warned, &mut news, Ok((true, None)))
+        .await;
+    assert!(next.is_none());
+    assert!(roll.new.trouble.lock().unwrap().contains_key("demo#12"));
+
+    let old = roll.old.repo("demo");
+    old.slot
+        .lock()
+        .await
+        .journal
+        .as_mut()
+        .unwrap()
+        .set_train_place(true)
+        .await?;
+    lane.served = false;
+    let drain = {
+        let mut slot = repo.slot.lock().await;
+        roll.new
+            .drain_followed(&mut slot, "demo", &roll.figures)
+            .await
+    };
+    let held = drain.unwrap_err();
+    assert!(held_elsewhere(&held));
+    {
+        let wait = roll
+            .new
+            .after_round(&mut lane, &mut warned, &mut news, Err(held));
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        assert!(!roll.new.trouble.lock().unwrap().contains_key("demo#12"));
+    }
+    assert!(warned.is_empty() && lane.stale.is_empty() && lane.told.is_empty());
+    assert!(roll.until().await?.is_some_and(|end| end > now));
+    assert_eq!(roll.clock.now(), now);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_failure_during_the_stop_is_told_after_the_release() -> Result<()> {
     let roll = Roll::begin().await?;
     let used = roll.old.repo("demo");
