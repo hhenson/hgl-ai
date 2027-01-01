@@ -342,3 +342,70 @@ async fn the_record_is_of_the_run_that_the_ready_names() {
         assert_eq!(shown.contains(NONE), case == "only later", "{case}");
     }
 }
+
+/// A Ready that states its run in `tested`, with nothing of it in the text.
+pub(in crate::review::routing) fn stated(p: &Player, id: &str, words: &str) -> Message {
+    altered(p, id, words, |body| {
+        body["tested"] = json!({"run":RUN,"build":BUILD});
+    })
+}
+
+fn altered(p: &Player, id: &str, words: &str, edit: impl FnOnce(&mut Value)) -> Message {
+    let mut m = ready(0, HEAD, Some(40));
+    m.env.id = id.into();
+    m.body["text"] = json!(words);
+    edit(&mut m.body);
+    inject(p, &mut m);
+    m
+}
+
+#[tokio::test]
+async fn the_record_is_of_the_run_that_the_field_states() {
+    const OTHER: &str = "20261220-010200-cd0002";
+    for case in [
+        "field",
+        "field before text",
+        "beside a rule",
+        "override",
+        "other build",
+        "unknown run",
+        "replaced",
+    ] {
+        let (p, unit, ctx, _) = setup_route(14, true, false).await;
+        upgrade(&p, 20);
+        let _a = p.answer_requests(&unit).await;
+        build(&p, BUILD, |_| ()).await;
+        if case != "unknown run" {
+            give(&ctx, &verdict(&p, RUN, HEAD, |_| ())).await;
+        }
+        if case == "replaced" {
+            let by = json!({"by":"20261220-040200-cd0003"});
+            run_doc(&p, RUN, |doc| doc["replaced"] = by).await;
+        }
+        let quoted = passed(&p, "unsent", OTHER).body["text"].clone();
+        let m = altered(&p, "ready-1", "Ready", |body| {
+            body["tested"] = json!({"run":RUN,"build":BUILD});
+            match case {
+                "field before text" => body["text"] = quoted,
+                "beside a rule" => {
+                    body["rule"] = json!({"id":"compiler","rev":812,"needs":[]});
+                }
+                "override" => body["override"] = json!("request-1"),
+                "other build" => body["tested"]["build"] = json!(MAKER),
+                _ => (),
+            }
+        });
+        give(&ctx, &m).await;
+        let notes = asks(&p);
+        assert_eq!(notes.len(), 1, "{case}");
+        let shown = text(&notes[0]);
+        let counts = matches!(case, "field" | "field before text" | "beside a rule");
+        assert_eq!(shown.contains(RECORD), counts, "{case}\n{shown}");
+        // An override sets the field aside, as if it were not there.
+        assert_eq!(shown.contains(EARLIER), case == "override", "{case}");
+        let lost = format!("The Ready names the test run {RUN}. The coordinator has no result");
+        let none = !counts && case != "override";
+        assert_eq!(shown.contains(&lost), none, "{case}\n{shown}");
+        assert_eq!(shown.contains(NONE), none, "{case}");
+    }
+}

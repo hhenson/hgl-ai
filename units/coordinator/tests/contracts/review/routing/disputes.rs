@@ -4,6 +4,7 @@ use super::super::landing::{
     asked, give,
     restored::{kept, remake, unmark},
 };
+use super::tested::{RUN, stated, verdict};
 use super::*;
 
 pub(super) const WORDS: &str =
@@ -389,4 +390,53 @@ async fn a_note_of_one_finding_tells_no_other_at_its_place() {
         assert_eq!((sent, waits(&p)), ((2, 3), 0), "{digest}");
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
+}
+
+/// Roles sends a Ready at a passed head with new words and the same pass, and asks
+/// for no build (#8135). The reviewer's round goes on, and its answer counts.
+#[tokio::test]
+async fn a_ready_with_other_words_and_the_same_pass_keeps_the_review_round() {
+    let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
+    upgrade(&p, 20);
+    let _a = p.answer_requests(&unit).await;
+    give(&ctx, &verdict(&p, RUN, HEAD, |_| ())).await;
+    give(&ctx, &stated(&p, "ready-1", "Ready")).await;
+    // The first review and then the final one, each with new words while it reads.
+    for (n, model) in [NEON, CARBON].into_iter().enumerate() {
+        let notes = asks(&p);
+        assert_eq!(notes.len(), n + 1);
+        give(&ctx, &stated(&p, &format!("words-{n}"), "Other words")).await;
+        assert_eq!(asks(&p).len(), n + 1, "{n}");
+        assert_eq!(decisions(&p, "review").len(), n + 1, "{n}");
+        assert!(asked(&p).is_empty(), "{n}");
+        let clean = answer(&p, &notes[n], &format!("clean-{n}"), model, "clean");
+        give(&ctx, &clean).await;
+    }
+    assert_eq!((asks(&p).len(), asked(&p).len()), (2, 1));
+    assert!(all(&p, "note.sendback").is_empty());
+    assert_eq!(waits(&p), 0);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// After a send-back for findings the same Ready is the head's one dispute.
+#[tokio::test]
+async fn a_ready_with_the_same_pass_after_findings_is_one_dispute() {
+    let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
+    upgrade(&p, 20);
+    let _a = p.answer_requests(&unit).await;
+    give(&ctx, &verdict(&p, RUN, HEAD, |_| ())).await;
+    give(&ctx, &stated(&p, "ready-1", "Ready")).await;
+    let finding = answer(&p, &asks(&p)[0], "finding-1", NEON, "findings");
+    give(&ctx, &finding).await;
+    give(&ctx, &stated(&p, "ready-2", WORDS)).await;
+    let note = asks_again(&p, &finding);
+    // New words while the reviewer answers are no second dispute.
+    give(&ctx, &stated(&p, "ready-3", "Other words")).await;
+    assert_eq!((asks(&p).len(), waits(&p)), (2, 0));
+    give(&ctx, &answer(&p, &note, "answer", NEON, "findings")).await;
+    assert_eq!(all(&p, "note.sendback").len(), 2);
+    give(&ctx, &stated(&p, "ready-4", WORDS)).await;
+    assert_eq!((asks(&p).len(), waits(&p)), (2, 1));
+    assert!(asked(&p).is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }

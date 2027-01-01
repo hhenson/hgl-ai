@@ -613,6 +613,10 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                     // The row of `flow` it went by (hgl-ai#6694).
                     && b.get("rule").is_none_or(|row| {
                         crate::schema::accepts_at("evt.roles.ready.v1", "#/properties/rule", row)
+                    })
+                    // The run that made it (hgl-ai#7206).
+                    && b.get("tested").is_none_or(|run| {
+                        crate::schema::accepts_at("evt.roles.ready.v1", "#/properties/tested", run)
                     }),
                 "invalid Ready"
             );
@@ -1627,6 +1631,33 @@ mod tests {
         assert!(matches!(decode(&event), Ok(Fact::Ready(_))));
         event["body"].as_object_mut().unwrap().remove("rule");
         assert!(matches!(decode(&event), Ok(Fact::Ready(_))));
+    }
+
+    #[test]
+    fn a_ready_with_a_malformed_tested_is_refused() {
+        let example: Value = serde_json::from_str(include_str!(
+            "../../../contracts/roles/evt.roles.ready.v1.examples/ok/names-its-run.json"
+        ))
+        .unwrap();
+        let decode = |tested: Value| {
+            let mut event = example.clone();
+            event["body"]["tested"] = tested;
+            let bytes = serde_json::to_vec(&event).unwrap();
+            fact(&Message::decode(&bytes, Place::new("EVT", 1)).unwrap())
+        };
+        let (run, build) = ("20261219-085500-cd0012", "20261219-085000-4c2a19");
+        let good = decode(json!({"run":run,"build":build}));
+        assert!(matches!(good, Ok(Fact::Ready(_))));
+        for bad in [
+            json!(null),
+            json!(run),
+            json!({"run":run}),
+            json!({"build":build}),
+            json!({"run":run,"build":null}),
+            json!({"run":"run-1","build":build}),
+        ] {
+            assert!(decode(bad.clone()).is_err(), "accepted {bad}");
+        }
     }
 
     fn assigned(at: At, mark: Option<String>) -> Step {
