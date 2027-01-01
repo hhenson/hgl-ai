@@ -15,30 +15,16 @@ const END: &str = "<!-- /forge-ready -->";
 const MOST: usize = 60_000;
 const CUT: &str = "The rest is left out: it is too long.";
 
-// What roles puts around the author's words (`stamp_ready` of `units/roles/src/note_send.rs`,
-// `send_ready` and `with_merge_remarks` of its `turn.rs`). The event has no field for the
-// words alone. Where roles words these otherwise they only stand in the description too.
+// What roles puts around the author's words (`stamp_ready` of `units/roles/src/note_send.rs`).
+// The event has no field for the words alone. Where roles words these otherwise they only
+// stand in the description too. So do its formatter diagnostics and merge remarks: nothing
+// tells them from a section of the author's under the same heading.
 const ABSENT: &str = "The author's text for this head is not at hand.";
 const RESULTS: [&str; 2] = [
     "\n\nThe bridge added this result after the author's text above.\n\n",
     "\n\nThe bridge added this result.\n\n",
 ];
 const REMARKS: &str = "\n\nMerge loss check\n";
-const FORMATTER: &str = "\n\nTurn-end formatter diagnostics\n";
-
-/// Each line below those two headings, as roles writes them. Under any other line the heading
-/// is the author's.
-static REMARK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"^(?:check incomplete: |Further merge loss remarks omitted\.$",
-        r"|(?:the uncommitted merge of main|merge) [0-9a-f]{40}[ ,])"
-    ))
-    .expect("remark pattern")
-});
-static DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new("^rustfmt (?:skipped[: ]|stopped by |kept an original )")
-        .expect("diagnostic pattern")
-});
 
 /// A word right before the name of an issue. The forge's settings say which of them close
 /// or reopen it, so each counts.
@@ -70,7 +56,8 @@ pub(super) fn of(body: &Value, head: &str, issue: u64) -> Option<String> {
         None => ("", text),
     };
     let rest = authored(rest, head);
-    if rest == ABSENT {
+    let absent = rest.strip_prefix(ABSENT);
+    if absent.is_some_and(|more| more.is_empty() || more.starts_with(REMARKS)) {
         return None;
     }
     let parts = [headline, rest].into_iter().filter(|s| !s.is_empty());
@@ -87,7 +74,7 @@ pub(super) fn of(body: &Value, head: &str, issue: u64) -> Option<String> {
 /// `text`, which follows the headline, without what roles puts around the author's words.
 fn authored<'a>(text: &'a str, head: &str) -> &'a str {
     let (first, below) = text.split_once("\n\n").unwrap_or((text, ""));
-    let mut text = match first.starts_with("Family ") && first.contains(", model ") {
+    let text = match first.starts_with("Family ") && first.contains(", model ") {
         true => below,
         false => text,
     };
@@ -95,21 +82,7 @@ fn authored<'a>(text: &'a str, head: &str) -> &'a str {
     let result = RESULTS
         .iter()
         .find_map(|line| text.rfind(&format!("{line}{passed}")));
-    if let Some(end) = result {
-        text = &text[..end];
-    }
-    for (line, shape) in [(REMARKS, &REMARK), (FORMATTER, &DIAGNOSTIC)] {
-        // The first line of the Ready stood above a heading that has nothing else before it.
-        let (end, from) = match text.rfind(line) {
-            Some(at) => (at, at + line.len()),
-            None if text.starts_with(&line[2..]) => (0, line.len() - 2),
-            None => continue,
-        };
-        let below = text[from..].trim_end();
-        if !below.is_empty() && below.lines().all(|line| shape.is_match(line)) {
-            text = &text[..end];
-        }
-    }
+    let text = result.map_or(text, |end| &text[..end]);
     text.trim_matches('\n').trim_end()
 }
 
@@ -248,7 +221,6 @@ mod tests {
         let after = format!("{}Release tests passed at this head ({HEAD}).", RESULTS[0]);
         let alone = format!("{}Release tests passed at this head ({HEAD}).", RESULTS[1]);
         let remarks = format!("{REMARKS}check incomplete: a\nmerge {HEAD} skipped: b");
-        let errors = format!("{FORMATTER}rustfmt skipped a.rs: b\nrustfmt stopped by c");
         let list = "- #41 done.\n\n- #43 too.";
         for (text, kept) in [
             (format!("{MODEL}\n\n{list}"), Some(list)),
@@ -256,8 +228,7 @@ mod tests {
                 format!("{MODEL}\n\n{list}{after}\n\nTree b.{remarks}"),
                 Some(list),
             ),
-            (format!("{MODEL}\n\n{list}{errors}{after}"), Some(list)),
-            (format!("{MODEL}\n\n{list}{errors}{remarks}"), Some(list)),
+            (format!("{MODEL}\n\n{list}{after}"), Some(list)),
             (
                 format!("{MODEL}\n\n{list}\n\nCloses #41\nPart of #12\n"),
                 Some(list),
@@ -266,8 +237,6 @@ mod tests {
             (format!("{MODEL}\n\n{ABSENT}{remarks}"), None),
             (MODEL.to_owned(), None),
             (String::new(), None),
-            (remarks[2..].to_owned(), None),
-            (errors[2..].to_owned(), None),
         ] {
             assert_eq!(said(None, &text).as_deref(), kept, "{text}");
         }
@@ -280,11 +249,9 @@ mod tests {
             "The bridge added this result to the page.\n\nMore.".to_owned(),
             format!("One.{}By hand.\n\nMore.", RESULTS[0]),
             format!("It no longer says so: {ABSENT}"),
+            format!("One.{REMARKS}check incomplete: the replay needs another pass."),
             format!("One.{REMARKS}None.\n\nMore."),
-            format!("One.{REMARKS}It found none."),
-            format!("One.{REMARKS}check incomplete: a\nI ran it again."),
-            format!("One.{FORMATTER}There are none.\n\nMore."),
-            format!("One.{FORMATTER}rustfmt is not in this turn."),
+            "One.\n\nTurn-end formatter diagnostics\nrustfmt skipped generated files.".to_owned(),
             "Family names, model numbers.\n\nMore.".to_owned(),
         ] {
             let text = format!("{headline}\n\n{MODEL}\n\n{words}");

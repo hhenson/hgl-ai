@@ -362,4 +362,9 @@ async fn a_full_description_stays_and_its_ready_goes_on() {
     assert_eq!(apply(&ingress, &ready).await, Handled::Done);
     assert_eq!(description(&state), full);
     assert!(state.lock().unwrap().written.is_empty());
+    // Its closing lines are written all the same.
+    let ready = says(&ingress, "closes", "One.\n\nAlso settles #41");
+    assert_eq!(apply(&ingress, &ready).await, Handled::Done);
+    let closes = full.replacen("Closes #12\n", "Closes #12\nAlso settles #41\n", 1);
+    assert_eq!(description(&state), closes);
 }
