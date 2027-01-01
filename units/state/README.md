@@ -341,8 +341,9 @@ Follow-up to hgl-ai#3775, which changes `units/state/` only: the bridge's
 README and the comment on `state_reads` in its `tests/contracts/workers.rs`
 still say that State sets this start aside. Correct both, then remove this note.
 
-An `evt.watcher.stall.v6` that breaks one of its contract's reader checks is
-refused. v2 and v4 have none and stay readable for replay.
+An `evt.watcher.stall.v6` or `.v8` that breaks one of its contract's reader checks
+is refused. v2 and v4 have none and stay readable for replay. v8 takes v7 by
+reference, so the schema of v7 is at hand too and the same checks hold for it.
 
 An `evt.coordinator.decision.v2` that is a `park` with `for` is refused where it
 names a seat in `to`, or has a `worker`, `binding`, `tier` or `override`.
