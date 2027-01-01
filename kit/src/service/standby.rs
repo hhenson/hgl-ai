@@ -387,11 +387,11 @@ mod tests {
     async fn a_request_that_cannot_be_read_is_settled_and_not_given_back() {
         let bench = Bench::new();
         let open = watch::Sender::new(false);
-        let mut running = bench.start(&open).await;
+        let running = bench.start(&open).await;
         let bad = bench.hub.inject("req.worker.work", b"no envelope".to_vec());
-        running.wait(|s| s.unread.contains(&bad)).await;
         bench.hub.until(|h| !h.events(&bad).is_empty()).await;
         assert_eq!(bench.hub.events(&bad), [Ev::Ack]);
+        assert_eq!(running.status().unread, [bad]);
         running.stop().await.unwrap();
     }
 
