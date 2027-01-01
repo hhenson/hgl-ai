@@ -21,6 +21,8 @@ pub struct RejectOnce {
     always: Mutex<Option<String>>,
     part: Mutex<Option<(usize, bool)>>,
     copies: AtomicBool,
+    /// The next write of this document is made, and its answer lost.
+    unanswered: Mutex<Option<String>>,
 }
 
 /// A call that is held until it is let go.
@@ -54,6 +56,7 @@ impl RejectOnce {
             always: Mutex::default(),
             part: Mutex::default(),
             copies: AtomicBool::default(),
+            unanswered: Mutex::default(),
         })
     }
 
@@ -75,6 +78,10 @@ impl RejectOnce {
         let held = Arc::<Removal>::default();
         *self.removal.lock().unwrap() = Some((name.into(), held.clone()));
         held
+    }
+
+    pub fn lose_answer(&self, name: &str) {
+        *self.unanswered.lock().unwrap() = Some(name.into());
     }
 
     pub fn arm(&self, point: &str) {
@@ -237,15 +244,15 @@ impl Hub for RejectOnce {
             let value = old.map_or(value, |doc| doc.value);
             return self.hub.doc_update(name, value, revision).await;
         }
-        let accepting = name == "doc.state.handoff" && value["accepted"] == true;
-        let written = self.hub.doc_update(name, value, revision).await?;
-        if accepting && self.check("accepted").is_err() {
-            return Err(HubError::Unreachable {
-                url: "memory".into(),
-                reason: "lost acceptance reply".into(),
-            });
+        let made = self.hub.doc_update(name, value, revision).await?;
+        let lost = self.unanswered.lock().unwrap().take_if(|of| of == name);
+        match lost {
+            Some(_) => Err(HubError::Unreachable {
+                url: "hub".into(),
+                reason: format!("writing {name}: timed out"),
+            }),
+            None => Ok(made),
         }
-        Ok(written)
     }
     async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
         let held = {

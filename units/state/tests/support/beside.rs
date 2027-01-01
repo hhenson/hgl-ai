@@ -863,11 +863,18 @@ async fn a_lost_acceptance_reply_and_listener_failures_do_not_break_transfer() {
     let standby = tokio::spawn(serve(client.clone(), of("new"), limit, stops));
     reading.reached().await;
     let release = bus.gate("put:doc.state.service");
-    faults.arm("accepted");
+    let handoff = "doc.state.handoff";
+    let mut tickets = c.hub.doc_watch(handoff).await.unwrap();
+    let _registered = tickets.try_next().await.unwrap().unwrap();
     first.unbounded_send(()).unwrap();
+    let asked = tickets.try_next().await.unwrap().unwrap();
+    assert!(asked.value["request"].is_string());
+    // With the standby still reading, the writer's next update accepts its reply.
+    faults.take_reads();
+    faults.lose_answer(handoff);
     reading.open();
     release.reached().await;
-    assert!(faults.fired());
+    assert!(faults.take_reads().iter().any(|name| name == handoff));
     let accepted = get(&c, "handoff").await;
     assert_eq!(accepted["accepted"], true);
     let fail_acquire = client.fail_requests();
