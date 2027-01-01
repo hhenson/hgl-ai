@@ -132,7 +132,7 @@ async fn answered() -> (Player, UnitToml, Ctx, Answering) {
 #[tokio::test]
 async fn verified_open_and_ready_in_either_order_recover_after_each_write() {
     for first_ready in [true, false] {
-        for cut in ["doc.coordinator.pool", "evt.coordinator.decision"] {
+        for cut in [POOL, "evt.coordinator.decision"] {
             let (mut p, unit, ctx, _a) = answered().await;
             play(&ctx, &pr(4, "read", HEAD, None)).await;
             let (first, second) = if first_ready {
@@ -457,8 +457,8 @@ async fn ready_and_pr_do_not_spend_or_release_a_reservation_at_full_capacity() {
     .await;
     let answering = p.answer_requests(&unit).await;
     play(&ctx, &m).await;
-    let pool = || ctx.hub.doc_get("doc.coordinator.pool");
-    let before = pool().await.unwrap().unwrap().value;
+    let pool = async || row::pool(&ctx).await.value;
+    let before = pool().await;
     assert_eq!(before["reservations"].as_array().unwrap().len(), 1);
     let mut r = ready(2, HEAD, None);
     r.body = json!({"text":"Ready"});
@@ -469,7 +469,7 @@ async fn ready_and_pr_do_not_spend_or_release_a_reservation_at_full_capacity() {
         a.issue = Some(issue);
         play(&ctx, &event).await;
     }
-    let after = pool().await.unwrap().unwrap().value;
+    let after = pool().await;
     for field in ["reservations", "reserved_asks"] {
         assert_eq!(before[field], after[field]);
     }

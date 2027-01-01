@@ -119,6 +119,7 @@ The coordinator ranks the same pairs, with these differences:
 - The recipe is that of the commit where this builder knows it, else the one that is installed on the host in question.
 - A host counts only with a TEST slot for the repository (`builder.test_slots.<host>.<repo>`) that its builder has in force.
   Its builds are counted by all its places or by these slots, whichever are fuller.
+  One that is known to end for a newer ask of the author takes none of these slots, also while it still runs.
 - A host that has compiled this unit of the task before, and still has the files, comes first, the last one before older ones.
   It gets the build without a question to the coordinator if the expected wait there is at most `waits.warm_wait`.
   That wait is how many builds have to end first, times the median time of the last 20 builds of the repository there, over the places.
@@ -276,3 +277,22 @@ in its health. Each host waits for all platforms
 before removing its own task place. Completion wakes pending cleanups. A
 pending join also retries after 30 seconds if a wake fails or tree
 removal is busy.
+
+### One fixed main
+
+An operator runs `hgl-ai build run --purpose main --repo REPO --head SHA`.
+The default covers every unit with a unit.toml at that commit, the root recipe and the kit and contracts directories where present.
+Every request lists the entire batch with all build IDs. A refused pair leaves the batch incomplete.
+Add `--unit UNIT` for a partial run without a batch matrix.
+The result lists the batch and the build ID of each platform.
+A refusal on one platform leaves the accepted IDs on the hub.
+
+Set `builder.main_platforms.<repo>.platforms` in the operator's and builders' host settings to the landing matrix.
+An entry under `builder.main_platforms.<repo>.units.<unit>` overrides it for `repository`, `kit` or `contracts`.
+For example, an array can contain `linux-x86_64` and `macos-arm64`.
+Run the full command where the builder can read the tree. Each unit under `units/` gets its platforms from that commit’s `unit.toml`.
+
+Each builder verifies ancestry against freshly fetched main before acceptance.
+The build uses the requested commit's recipes and runs behind foreground work.
+A passing record reserves one tester run and lists its plan under `handoff`.
+Acceptance and build success alone give no test verdict.

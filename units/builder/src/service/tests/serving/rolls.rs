@@ -161,7 +161,7 @@ async fn a_queued_build_whose_end_was_asked_for_does_not_start() {
         let site = Site::new(LINT).await;
         let h = site.h.as_ref();
         h.doc_create(&key(FIRST), site.ask(FIRST)).await.unwrap();
-        site.worker.ask_end(h, FIRST).await.unwrap();
+        site.worker.ask_end(h, FIRST, None).await.unwrap();
         if start {
             site.worker.reconcile_runs(site.h.clone()).await.unwrap();
         } else {
@@ -423,7 +423,7 @@ async fn a_late_wake_starts_no_job_once_the_builder_hands_over() {
     let h = site.h.as_ref();
     h.doc_create(&key(FIRST), site.ask(FIRST)).await.unwrap();
     // A job would write this end at once.
-    site.worker.ask_end(h, FIRST).await.unwrap();
+    site.worker.ask_end(h, FIRST, None).await.unwrap();
     let read = site.memory.gate(&format!("newest:{PREFIX}"));
     let (looked, looks) = oneshot::channel();
     let (worker, hub) = (site.worker.clone(), site.h.clone());

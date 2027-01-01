@@ -49,6 +49,7 @@ pub(crate) fn opened_read() -> Read<'static> {
     static ISSUES: LazyLock<Issues> = LazyLock::new(all_issues);
     static SEEN: Seen = Seen {
         high: Issues::new(),
+        sensitive: Issues::new(),
         stay: Stay::Opened,
         after: 0,
     };
@@ -63,6 +64,7 @@ fn judged(doc: &Value, stay: Stay, high: &[(&str, u64)], events: &[Message]) -> 
     let high = high.iter().map(|(repo, n)| (short(repo), *n)).collect();
     let seen = Seen {
         high,
+        sensitive: Issues::new(),
         stay,
         after: 0,
     };
@@ -191,6 +193,71 @@ fn every_closing_issue_but_the_task_is_named() {
         {"named":now,"is":"issue","to":now},
     ]);
     assert!(of(&doc).is_empty());
+}
+
+/// hgl-ai#7707: a second closing issue was `risk:sensitive` and is ordinary now.
+#[test]
+fn a_closing_issue_that_was_sensitive_once_still_counts() {
+    let mut base = example("asked-for-a-landing");
+    for s in base["read"]["subjects"].as_array_mut().unwrap() {
+        if s["number"] == 41 {
+            s["labels"]["names"] = json!(["risk:ordinary"]);
+            s["transitions"]["latest"] = json!([]);
+        }
+    }
+    let sensitive = |doc: &Value| {
+        let labels = plain(doc).unwrap();
+        assert!(!any_high(&labels) && labels.issue.sensitive.is_none());
+        assert!(labels.pr.sensitive.is_none());
+        labels.closing[0].sensitive.clone()
+    };
+    let said = |when: &str| {
+        let on = "closing issue #41, which no removal clears";
+        Some(format!("risk:sensitive {when} {on}"))
+    };
+    assert_eq!(sensitive(&base), None);
+    let mut on = base.clone();
+    on["read"]["subjects"][2]["labels"]["names"] = json!(["Risk:Sensitive"]);
+    assert_eq!(sensitive(&on), said("on"));
+    // Nobody takes it back, the owner neither.
+    for owner in [true, false] {
+        let mut doc = base.clone();
+        doc["read"]["subjects"][2]["transitions"]["latest"] = json!([{
+            "label":"Risk:Sensitive","action":"removed","id":9,
+            "at":"2026-12-21T12:00:00Z","actor":{"id":8,"login":"who","owner":owner}}]);
+        assert_eq!(sensitive(&doc), said("earlier on"), "{owner}");
+    }
+    let mut kept = base.clone();
+    let row = json!({"full_repo":"acme/demo","number":41,"label":"risk:sensitive"});
+    kept["seen"] = json!({"labels":[row],"whole":true});
+    assert_eq!(sensitive(&kept), said("earlier on"));
+    // An event showed it, and the document has no trace.
+    let issues = all_issues();
+    let seen = Seen {
+        high: Issues::new(),
+        sensitive: [("demo".to_owned(), 41)].into(),
+        stay: Stay::Opened,
+        after: 0,
+    };
+    let now = Read {
+        events: &[],
+        issues: &issues,
+        seen: &seen,
+    };
+    let labels = judge(&base, target(), "acme/demo", &now).unwrap();
+    assert_eq!(labels.closing[0].sensitive, said("earlier on"));
+    assert!(labels.issue.sensitive.is_none());
+    // The memory left out a row of any label.
+    let mut cut = base.clone();
+    cut["seen"] = json!({"labels":[],"whole":false});
+    let labels = plain(&cut).unwrap();
+    assert_eq!(labels.closing[0].sensitive, said("possible earlier on"));
+    // An unknown history is one cause, not two.
+    let mut unread = base.clone();
+    unread["read"]["complete"] = json!(false);
+    unread["read"]["subjects"][2]["transitions"] = json!({"state":"unknown","reason":"cut"});
+    let labels = plain(&unread).unwrap();
+    assert!(labels.closing[0].high.is_some() && labels.closing[0].sensitive.is_none());
 }
 
 /// v2: only_the_owner_can_clear_risk_high_on_a_pr_or_issue.
@@ -512,6 +579,7 @@ fn a_document_that_fails_a_readers_check_gives_no_credit() {
     }
     let seen = Seen {
         high: Issues::new(),
+        sensitive: Issues::new(),
         stay: Stay::Opened,
         after: 0,
     };
@@ -569,6 +637,7 @@ fn a_moved_issue_needs_the_events_under_both_names() {
     let doc = example("closing-issue-was-moved");
     let seen = Seen {
         high: Issues::new(),
+        sensitive: Issues::new(),
         stay: Stay::Opened,
         after: 0,
     };

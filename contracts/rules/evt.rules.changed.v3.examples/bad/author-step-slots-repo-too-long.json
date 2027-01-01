@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "rules-rev-61",
+    "kind": "evt.rules.changed",
+    "v": 3,
+    "time": "20270101T150000Z",
+    "sender": "rules"
+  },
+  "body": {
+    "revision": 61,
+    "keys": [
+      "builder.author_step_slots.build-host-aaaaaaaaaaaaaaaaaaaaa.demo.lib_rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+    ],
+    "stamp": "20270101T150000Z",
+    "reason": "a name past its limit"
+  }
+}

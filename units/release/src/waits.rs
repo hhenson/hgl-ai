@@ -10,9 +10,10 @@ use hgl_ai_kit::{Hub, hub::Revision, key_token};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::{doc, heard::Said, published::Compared, run::Run, sources::wrong};
+use crate::{doc, heard::Said, list::Entry, published::Compared, run::Run, sources::wrong};
 
 const PREFIX: &str = "doc.release.waits.";
+pub(crate) const REHEARSAL: &str = "rehearsal";
 const ISSUES_PREFIX: &str = "doc.release.issues.";
 
 /// Persistent per-repository history of issues seen with `release-blocker`, `bug`, or a P1
@@ -346,6 +347,16 @@ pub struct Note {
 }
 
 impl Waits {
+    /// Whether the dry run of each workflow that the list names now passed on the tag itself. The
+    /// one on the branch is in `rehearsal`, and the run's document has one step for both.
+    pub fn is_rehearsed_on_tag(&self, r: &Entry) -> bool {
+        let passed = |name: &str| {
+            let mut own = self.awaited.iter().filter(|f| f.step == REHEARSAL);
+            own.any(|f| f.workflow == name && f.passed)
+        };
+        r.how.workflows().into_iter().all(passed)
+    }
+
     /// Take up another cut. The issues that are open stay asked for, and what a person has to
     /// put right stays until a look finds it gone.
     pub fn take_up(&mut self, cut: &str, now: &str) {

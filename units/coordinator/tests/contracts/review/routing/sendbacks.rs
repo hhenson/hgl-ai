@@ -473,9 +473,9 @@ async fn push(ctx: &Ctx, seq: u64, head: &str) {
 #[tokio::test]
 async fn restart_after_each_write_sends_the_findings_back_once() {
     for (point, after) in [
-        ("doc.coordinator.pool", 0),
-        ("doc.coordinator.pool", 1),
-        ("doc.coordinator.pool", 2),
+        (POOL, 0),
+        (POOL, 1),
+        (POOL, 2),
         ("inbox", 0),
         ("inbox-ack", 0),
         ("evt.coordinator.decision", 0),
@@ -532,7 +532,7 @@ async fn a_failure_counts_before_its_ready_but_not_when_its_head_returns() {
 
 #[tokio::test]
 async fn a_later_ready_at_a_sent_back_head_records_its_wait_once() {
-    for point in ["", "evt.coordinator.decision", "doc.coordinator.pool"] {
+    for point in ["", "evt.coordinator.decision", POOL] {
         let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
         let answering = p.answer_requests(&unit).await;
         play(&ctx, &m).await;
@@ -961,9 +961,9 @@ pub(super) async fn started(p: &Player) {
 async fn a_failed_pin_starts_one_implementor_across_a_restart_at_each_write() {
     for (point, after) in [
         ("", 0),
-        ("doc.coordinator.pool", 0),
-        ("doc.coordinator.pool", 1),
-        ("doc.coordinator.pool", 2),
+        (POOL, 0),
+        (POOL, 1),
+        (POOL, 2),
         ("evt.coordinator.decision", 0),
         ("evt.coordinator.decision", 1),
         ("inbox", 0),
@@ -1102,7 +1102,7 @@ async fn a_failed_pin_waits_for_room_then_starts_once() {
 async fn a_pin_takeover_for_a_head_that_has_gone_sends_nothing() {
     let (p, unit, ctx, m) = pin_update(1).await;
     // The hub goes away after the bind is saved and before it is asked.
-    stopped(&p, &ctx, &m, "doc.coordinator.pool", 1).await;
+    stopped(&p, &ctx, &m, POOL, 1).await;
     let answering = p.answer_requests(&unit).await;
     push(&ctx, 10, NEXT).await;
     play(&ctx, &m).await;

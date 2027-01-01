@@ -442,6 +442,7 @@ impl Worker {
                 self.exact_recipe(h, repo, unit, base.context("missing gate base")?)
                     .await?
             }
+            "main" => self.exact_recipe(h, repo, unit, head).await?,
             "iterate" | "custom" | "artifact" | "release" => {
                 let exact = self.exact_recipe(h, repo, unit, head).await?;
                 // The commit's own is often not known here. That of the host in question says
