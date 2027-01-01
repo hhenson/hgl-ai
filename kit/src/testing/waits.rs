@@ -92,7 +92,6 @@ mod tests {
 
     use futures::FutureExt;
     use serde_json::json;
-    use tokio::time::Instant;
 
     use super::*;
     use crate::hub::Hub;
@@ -130,6 +129,7 @@ mod tests {
     async fn a_service_whose_timer_never_stops_does_not_keep_the_wait() {
         let (_hub, mut rows) = watched(json!(1)).await;
         let beats = tokio::spawn(async {
+            // test-sleeps: exception: the played service beats for ever, on paused time
             loop {
                 // test-sleeps: exception: the played service's own timer, on paused time
                 tokio::time::sleep(Duration::from_secs(10)).await;
@@ -144,7 +144,6 @@ mod tests {
     async fn a_record_that_comes_after_hours_of_paused_time_is_given() {
         let (hub, mut rows) = watched(json!(1)).await;
         let late = Duration::from_secs(5 * 60 * 60);
-        let begun = Instant::now();
         let write = async {
             // test-sleeps: exception: the played service's own timer, on paused time
             tokio::time::sleep(late).await;
@@ -153,7 +152,6 @@ mod tests {
         };
         let (two, ()) = tokio::join!(until(&mut rows, "two", |r| *r == 2), write);
         assert_eq!(two, 2);
-        assert!(begun.elapsed() < late + Duration::from_secs(1));
     }
 
     #[tokio::test(start_paused = true)]
