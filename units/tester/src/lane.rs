@@ -923,10 +923,9 @@ impl Lane {
             let figures = followed.clone();
             launcher.following_weight(move || figures.read().figures.cpu_weight)
         };
-        let shared = cfg.scratch.as_deref().map(|dir| {
-            let dir = digest(dir.as_os_str().as_encoded_bytes());
-            format!("{dir:016x}/{}", cfg.scratch_memory_gib)
-        });
+        // Not its size in memory: that is a figure, and each tester takes its own off the pool.
+        let shared = (cfg.scratch.as_deref())
+            .map(|dir| format!("{:016x}", digest(dir.as_os_str().as_encoded_bytes())));
         let beside = format!(
             "1 pool={} scratch={}",
             admission.is_some(),
@@ -956,7 +955,7 @@ impl Lane {
         })
     }
     /// What two testers must have in common to work side by side in a roll: how they mark
-    /// their runs, whether a pool counts the steps, and the scratch. A change of any of
+    /// their runs, whether a pool counts the steps, and where the scratch is. A change of any of
     /// them waits until the earlier tester has ended. Without a pool the number of places
     /// does not matter: no run starts beside one that is held (`Line::held_back`).
     pub(crate) fn beside(&self) -> &str {

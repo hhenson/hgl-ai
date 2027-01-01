@@ -245,6 +245,7 @@ program runs, an event the hub did not take is retried on the hub clock.
 The first update, suite changes and final counts bypass the rate limit.
 Between those events, the newest ordinary update replaces earlier pending updates.
 A suite that ends without a start is counted out of `suites_left` too.
+Final counts that the last update already stated are not sent again.
 At the program's end each one left gets one attempt, all of them within
 `progress_wait_seconds`, and is then dropped. None of this can change the
 outcome or stop the program.
@@ -352,7 +353,9 @@ The old tester keeps the lock to its end, as before, where one of these is so:
 - there is no memory pool (`resources.concurrency` is 0) and more than one run at a time
   is allowed, `short_slots` included. The pool counts the steps of both testers;
 - no standby waits that says that it can do this. An older version does not, nor does one
-  with another scratch, or with a pool where this one has none;
+  with another `scratch` directory, or with a pool where this one has none. Another
+  `scratch_memory_gib` keeps nothing: the new tester takes its own off the pool at once, and
+  a Mac makes a disk that is not there yet at the next start that finds no such run;
 - a request for [named programs](#named-programs-for-stack-diagnosis) still runs;
 - on Windows.
 

@@ -1419,6 +1419,27 @@ mod flow_tests {
     }
 
     #[test]
+    fn joining_alone_still_warns_about_a_stale_review_or_signoff() {
+        let doc = json!({"flow":[{"id":"join","steps":{
+            "join":{"needs":["reviewed","signed","tested"]},
+            "land":{"needs":[]}}}]});
+        for item in [2, 3, 5] {
+            let mut s = Standing::default();
+            s.apply(push(&doc, 5, "head", Time::UNIX_EPOCH));
+            for other in (1..=7).filter(|&n| n != item) {
+                s.proof(other, Ok(()));
+            }
+            let why = crate::evidence::earlier(17);
+            s.proof::<()>(item, Err(on(item, &why)));
+            assert!(s.holds());
+            assert!(!s.can_join());
+            assert!(!s.needs(item));
+            let expected = format!("cannot join: {why}");
+            assert_eq!(s.stale_evidence(), (item != 5).then_some(expected.as_str()));
+        }
+    }
+
+    #[test]
     fn first_row_is_whole_and_join_does_not_supply_a_review() {
         let doc = json!({"flow":[
             {"id":"fast","when":{"labels":["urg*"]},"steps":{"join":{"needs":["pull-request","merges","no-hold"]}}},

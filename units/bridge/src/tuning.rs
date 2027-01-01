@@ -14,6 +14,15 @@ pub(super) fn beat() -> chrono::Duration {
     chrono::Duration::seconds(BEAT_S.into())
 }
 
+/// In both serving and shutdown, offer ready events one poll after a
+/// beat overran. The next selection gives renewal priority again.
+pub(super) async fn wait_beat(clock: &dyn kit::Clock, at: Time, after_beat: bool) {
+    if after_beat && clock.now() >= at {
+        tokio::task::yield_now().await;
+    }
+    clock.until(at).await;
+}
+
 /// How many readers one minute of the background sweep may inspect.
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -171,7 +180,7 @@ impl Bridge {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     thread_local! {
@@ -192,17 +201,26 @@ mod tests {
         }
     }
 
+    pub(crate) fn capture() {
+        static START: std::sync::Once = std::sync::Once::new();
+        START.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(|| ThreadLog)
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber).unwrap();
+        });
+        LOG.with(|log| log.borrow_mut().clear());
+    }
+    pub(crate) fn captured() -> String {
+        LOG.with(|log| String::from_utf8(log.borrow().clone()).unwrap())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_retune_error_shows_no_text_of_the_host_file() {
         use kit::testing::player::{PLAYED_HOST, Player};
         const MARKER: &str = "marker-0b1e";
-        // For the whole process: a scoped one can miss the lines of a call that
-        // another test's thread made first. No other test here sets one.
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(|| ThreadLog)
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::set_global_default(subscriber).unwrap();
+        capture();
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("host.toml");

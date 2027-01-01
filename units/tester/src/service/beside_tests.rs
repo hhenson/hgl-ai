@@ -297,6 +297,20 @@ async fn the_work_stays_where_the_next_tester_cannot_do_it_beside_this_one() {
     }
 }
 
+/// The size of the scratch in memory can change while a tester runs, its directory cannot.
+#[test]
+fn two_testers_need_one_scratch_directory_but_not_one_size() {
+    let (root, dirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let stated = |dir: &str, gib: u32| {
+        let cfg = json!({"host":"test-a","root":root.path(),"scratch":dirs.path().join(dir),
+            "scratch_memory_gib":gib});
+        let lane = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
+        lane.beside().to_owned()
+    };
+    assert_eq!(stated("a", 0), stated("a", 1));
+    assert_ne!(stated("a", 0), stated("b", 0));
+}
+
 /// A tester from before hgl-ai#7288 waits for `tester.lock` alone, and nothing on the hub
 /// has to tell of it. It gets that once no run is left, also where the tester that took the
 /// work is gone long before.

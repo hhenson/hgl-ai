@@ -1008,7 +1008,7 @@ impl Lander {
         let mut passed = without_gate.filter(|_| dispatch_free).map(|group| {
             train.active = group.members.len();
             Box::new(TrainWork {
-                stack: false,
+                stack: None,
                 gate: group,
                 passes: vec![],
             })
