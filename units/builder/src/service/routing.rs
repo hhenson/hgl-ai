@@ -170,6 +170,7 @@ impl Worker {
         let mut builders = Vec::new();
         let mut why = HashMap::new();
         let mut refusing = BTreeSet::new();
+        let peer_slots = lane.operating.read().peer_slots.clone();
         for (host, peer) in lane.cfg.peers.iter().chain([(&lane.cfg.host, &local)]) {
             if matches!(target, Target::Resumed(only) if only != host) {
                 continue;
@@ -213,7 +214,7 @@ impl Worker {
             builders.push(serde_json::from_value(json!({
                 "label":host, "platform":peer.platform, "arch":peer.arch, "sdks":peer.sdks,
                 "executor":"local", "state":state, "reachable":alive, "measurement_jobs":true,
-                "busy":0, "slots":peer.slots.max(1)
+                "busy":0, "slots":peer_slots.get(host).copied().unwrap_or(peer.slots).max(1)
             }))?);
         }
         Ok((builders, why, refusing))
@@ -679,6 +680,7 @@ impl Worker {
                 }
             }
             if rows.len() > 1 {
+                let peer_slots = self.lane.operating.read().peer_slots.clone();
                 for row in &mut rows {
                     row.load = resources::load(h, &row.label).await;
                     if row.label == self.lane.cfg.host {
@@ -695,7 +697,10 @@ impl Worker {
                     {
                         let v = doc.value;
                         if let Some(slots) = v["in_force"]["figures"]["slots"].as_u64() {
-                            row.slots = slots.clamp(1, u32::MAX.into()) as u32;
+                            let reported = slots.clamp(1, u32::MAX.into()) as u32;
+                            row.slots = peer_slots
+                                .get(&row.label)
+                                .map_or(reported, |limit| reported.min((*limit).max(1)));
                         }
                         if let Some(used) = v["used"].as_u64() {
                             row.busy = used.min(u32::MAX.into()) as u32;

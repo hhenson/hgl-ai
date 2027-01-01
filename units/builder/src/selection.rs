@@ -442,6 +442,8 @@ pub(crate) mod tests {
                     ["merge-base", base, _] => Some(*base),
                     ["show", file] if file.ends_with(":recipe.toml") => Some(recipe),
                     ["show", file] if file.ends_with("tests.toml") => Some(tests),
+                    // None of the files is in the commit.
+                    ["--literal-pathspecs", "ls-tree", ..] => Some(""),
                     _ => None,
                 };
                 if let Some(text) = text {

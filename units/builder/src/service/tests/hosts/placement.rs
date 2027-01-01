@@ -792,7 +792,8 @@ async fn a_named_test_is_placed_by_the_step_that_makes_its_file_or_refused() {
 #[tokio::test(start_paused = true)]
 async fn a_named_test_that_cannot_be_read_here_still_gets_a_builder() {
     const BUILD: &str = "repo='demo'\nunit='demo'\n[[step]]\nname='programs'\nrun='true'\n\
-        on=['main']\nneeds=['sdk:maker']\nartifacts=['t.tar']\n";
+        on=['main']\nneeds=['sdk:maker']\nartifacts=['t.tar']\n\
+        [[step]]\nname='lint'\nrun='true'\non=['main']\n";
     for tests in [None, Some("no plan")] {
         for arch in ["x86_64", "aarch64"] {
             for (sdks, best) in [([&["maker"][..], &[]], LINUX), ([&[], &["maker"][..]], MAC)] {
@@ -818,6 +819,12 @@ async fn a_named_test_that_cannot_be_read_here_still_gets_a_builder() {
                 assert_eq!(host.as_deref(), Some(best), "{arch} {tests:?}");
                 // Later choices do not know the sender.
                 let host = worker.select(h, &ask.body, None, None).await.unwrap();
+                assert_eq!(host.as_deref(), Some(best), "{arch} {tests:?}");
+                // The step is not among those that the author names.
+                let mut named = ask.clone();
+                named.body["steps"] = json!(["lint"]);
+                named.body["worktree_trigger"] = "manual".into();
+                let host = worker.select(h, &named.body, None, None).await.unwrap();
                 assert_eq!(host.as_deref(), Some(best), "{arch} {tests:?}");
                 // Without the test the change has nothing to run.
                 ask.body.as_object_mut().unwrap().remove("test");

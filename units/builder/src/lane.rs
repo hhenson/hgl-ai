@@ -239,6 +239,7 @@ pub struct Lane {
     unproven: std::sync::Mutex<Option<bool>>,
     pub(crate) resource_limit: crate::exec::ArtifactLimit,
     pub(crate) artifact_limit: crate::exec::ArtifactLimit,
+    pub(crate) operating: crate::operating::Live,
 }
 
 pub fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -340,6 +341,7 @@ impl Lane {
         cfg: &Settings,
         shell: bool,
         admission: &mut Option<Arc<driver::admission::Host>>,
+        operating: crate::operating::Live,
     ) -> Result<Arc<dyn Executor>> {
         #[cfg(test)]
         if let Some(script) = &cfg.script {
@@ -354,6 +356,7 @@ impl Lane {
         let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
             .cxx_cache_gib(8)
             .cache_limits(cfg.source_cache_bytes, cfg.cxx_history_rows)
+            .with_operating(operating)
             .with_waits(cfg.waits.clone())
             .on_host(&cfg.host)
             .rust_default(cfg.rust_default.clone())
@@ -405,6 +408,7 @@ impl Lane {
         fs::create_dir_all(&cfg.root)?;
         let mut arch = std::env::consts::ARCH.to_owned();
         let mut admission = None;
+        let operating = crate::operating::Live::default();
         let artifacts = driver::figures::artifacts(&cfg.resources).map_err(anyhow::Error::msg)?;
         let exec: Arc<dyn Executor> = if let Some(remote) = &cfg.remote {
             let dialect = Dialect::parse(&remote.dialect).context("unknown remote shell")?;
@@ -431,10 +435,10 @@ impl Lane {
                 dialect,
             )?;
             remote.lan.validate().map_err(anyhow::Error::msg)?;
-            let router = Arc::new(crate::exec::route::Router::new(
-                remote.lan.clone(),
-                remote.ssh.clone(),
-            ));
+            let router = Arc::new(
+                crate::exec::route::Router::new(remote.lan.clone(), remote.ssh.clone())
+                    .with_operating(operating.clone()),
+            );
             conn.route_via(router.clone());
             arch = remote.arch.clone();
             let lane = Ssh::new(
@@ -467,7 +471,7 @@ impl Lane {
             ssh = Some(lane.clone());
             lane
         } else {
-            Self::local(&cfg, shell, &mut admission)?
+            Self::local(&cfg, shell, &mut admission, operating.clone())?
         };
         let mut lane = Self {
             workspaces: Default::default(),
@@ -488,6 +492,7 @@ impl Lane {
             exec,
             arch,
             admission,
+            operating,
             refuses: Default::default(),
             looking: Default::default(),
             unproven: Default::default(),

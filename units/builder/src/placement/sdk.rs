@@ -90,19 +90,22 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
     let Ok(steps) = job.declared_steps(recipe, platform, job.arch.as_deref()) else {
         return SdkNeeds::default();
     };
-    let steps: Vec<_> = steps
-        .into_iter()
-        .filter(|s| s.on_arch(job.arch.as_deref()))
-        .collect();
+    let here = |steps: Vec<_>| -> Vec<&Step> {
+        let steps = steps.into_iter();
+        steps
+            .filter(|s: &&Step| s.on_arch(job.arch.as_deref()))
+            .collect()
+    };
+    let steps = here(steps);
     let trigger = job.trigger.clone();
-    let keys =
-        |trigger: &crate::client::selection::Trigger, paths: StepSelection| -> BTreeSet<String> {
+    let keys_of =
+        |steps: &[&Step], trigger: &crate::client::selection::Trigger, paths: StepSelection| {
             // The upper bound includes steps whose omission still needs
             // confirmation. Prefer their SDKs without requiring them.
             let include_pending = job.pending_omissions && paths == StepSelection::Matched;
             // Match driver::drive. Dependencies have already selected
             // their prerequisites when an omission takes effect.
-            crate::client::selection::plan_for(steps.clone(), trigger, job.purpose, |_| paths)
+            crate::client::selection::plan_for(steps.to_vec(), trigger, job.purpose, |_| paths)
                 .into_iter()
                 .filter(|(s, plan)| {
                     !plan.is_skipped()
@@ -121,8 +124,9 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
                     Need::Sdk(name) => Some(name),
                     _ => None,
                 })
-                .collect()
+                .collect::<BTreeSet<String>>()
         };
+    let keys = |trigger: &crate::client::selection::Trigger, paths| keys_of(&steps, trigger, paths);
     let mut hard = keys(&trigger, StepSelection::Unrelated);
     let mut maybe = keys(&trigger, StepSelection::Matched);
     // Only a PR with a comparison base can switch to the nightly on a
@@ -140,8 +144,10 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
         hard.retain(|k| both.contains(k));
     }
     if job.provisional {
+        // The steps to add are not among those of the request.
         let main = crate::client::selection::Trigger::Full;
-        maybe.extend(keys(&main, StepSelection::Matched));
+        let all = here(recipe.plan(platform, None).unwrap_or_default());
+        maybe.extend(keys_of(&all, &main, StepSelection::Matched));
     }
     let soft = maybe.difference(&hard).cloned().collect();
     SdkNeeds { hard, soft }
