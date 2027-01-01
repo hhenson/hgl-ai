@@ -38,18 +38,19 @@ and files.
    registry,** never from Git. `lock-lag` reports a version that is behind the others'.
 4. **Contracts come before units and only grow.** One that proves wrong gets a new
    major version beside it; nothing is deployed, so that costs little.
-5. **Code is moved, never linked, and not written again without a reason.** A unit
-   copies v2's files with their tests, keeps the logic, and changes what its contract
-   needs: what it called directly in another crate becomes a message or a command of
-   that unit's contract. A rewrite is stated in the task with its reason.
+5. **Code is moved, never linked, and not written again without a reason.**
+   A unit takes from v2 only what rule 8 asks for, as files with their tests.
+   It keeps the logic of that part and changes what its contract needs: what it called directly in another crate becomes a message or a command of that unit's contract.
+   The rest of a file, and the tests of that rest, stay behind.
+   A rewrite is stated in the task with its reason.
    A unit's README or a page of it names the v2 commit that it was copied from, so a later fix to v2 can be found and carried over.
 6. **The gate of a change is v3's own builder and tester,** by the `recipe.toml` and the
    `tests.toml` of its area. They run no integration test: the nightly and the release do.
    `ci/v3-hub-units.txt` lists the units that run on the hub host only.
 7. **v3 never uses v2's streams, buckets or identities.**
-8. **What v2 does and a card does not name moves with the code and stays.** v2's
-   behaviour is dropped only where a card's "Never" forbids it or a task's "Not
-   carried" list names it. A record that a unit keeps for itself is a document under
+8. **A unit holds what its card, a contract or a rule asks for.**
+   Nothing stays because it was so before.
+   A record that a unit keeps for itself is a document under
    its own name, `doc.<unit>.…`, and needs a contract only when another unit reads
    it. Where another unit must read or send something that no card names, the
    contract is added and the pull request lists it for the designer's read. A task's
@@ -83,7 +84,7 @@ owner sets:
 | `integration/`, `design/`, `docs/`, `units/README.md`, `README.md`, `AGENTS.md` | yes |
 | `recipe.toml`, `tests.toml`, `integration.toml` | yes |
 | `scratch-prototypes/` | yes. Nothing that the farm runs uses it |
-| `ci/`, `golive/`, `tooling/`, `packaging/`, `examples/`, `skill/`, `.github/` | yes. No gate runs these scripts: their own tests (`*-test.sh`, `test-*.sh`, `packaging/v3-macos/test.sh`) are run by hand |
+| `ci/`, `golive/`, `tooling/`, `packaging/`, `examples/`, `skill/`, `.github/` | yes. No gate runs these scripts: their own tests (`*-test.sh`, `test-*.sh`) are run by hand |
 | `.gitignore`, `LICENSE` | yes |
 | `rust-toolchain.toml` | **never**: its gate is `sh ci/v3-gate.sh`, with and without `--hub`, run by hand, and it lands by the operator's `override merge` |
 

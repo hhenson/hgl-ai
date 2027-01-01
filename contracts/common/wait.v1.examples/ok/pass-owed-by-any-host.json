@@ -1,0 +1,18 @@
+{
+  "item": {
+    "pass": {
+      "repo": "demo"
+    }
+  },
+  "on": "state-document",
+  "says": "The pass over demo waits until state has folded the last event.",
+  "owed_by": {
+    "unit": {
+      "name": "state"
+    }
+  },
+  "since": "20270101T090000Z",
+  "until": "20270101T090100Z",
+  "then": "retry",
+  "tries": 0
+}

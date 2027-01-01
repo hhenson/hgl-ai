@@ -235,7 +235,7 @@ impl Lander {
                 receiver,
                 remotes: &remotes,
                 file: &file,
-                history: &self.history,
+                history: &self.evidence,
                 mended: &self.mended,
                 figures: &s.figures,
                 holder: &self.holder,

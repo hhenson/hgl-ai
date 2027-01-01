@@ -42,16 +42,30 @@ impl FileLock {
     }
 
     fn try_as(path: &Path, kind: libc::c_int) -> std::io::Result<Option<FileLock>> {
-        let f = open(path)?;
-        // SAFETY: a valid descriptor.
-        if unsafe { libc::flock(f.as_raw_fd(), kind | libc::LOCK_NB) } == 0 {
-            return Ok(Some(FileLock(f)));
-        }
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            Ok(None)
-        } else {
-            Err(e)
+        Self::try_on(open(path)?, kind)
+    }
+
+    fn try_on(f: std::fs::File, kind: libc::c_int) -> std::io::Result<Option<FileLock>> {
+        Ok(Self::try_flock(&f, kind)?.then(|| FileLock(f)))
+    }
+
+    /// Lock the open file `f`, which keeps that until it is closed. `false` while another has it.
+    pub(crate) fn try_file(f: &std::fs::File) -> std::io::Result<bool> {
+        Self::try_flock(f, libc::LOCK_EX)
+    }
+
+    fn try_flock(f: &std::fs::File, kind: libc::c_int) -> std::io::Result<bool> {
+        loop {
+            // SAFETY: a valid descriptor.
+            if unsafe { libc::flock(f.as_raw_fd(), kind | libc::LOCK_NB) } == 0 {
+                return Ok(true);
+            }
+            let e = std::io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EWOULDBLOCK) => return Ok(false),
+                Some(libc::EINTR) => {}
+                _ => return Err(e),
+            }
         }
     }
 
@@ -67,16 +81,7 @@ impl FileLock {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        // SAFETY: a valid descriptor.
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Some(FileLock(f)));
-        }
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            Ok(None)
-        } else {
-            Err(e)
-        }
+        Self::try_on(f, libc::LOCK_EX)
     }
 
     /// Replace the locked file's contents (what other processes read beside the lock).
@@ -142,6 +147,33 @@ impl FileLock {
             .name("lock".into())
             .spawn(move || drop(tx.send(take())))?;
         rx.await.map_err(std::io::Error::other)?
+    }
+
+    /// Take the directory `path` itself, which has to exist, or `None` while another has it.
+    pub fn try_dir(path: &Path) -> std::io::Result<Option<FileLock>> {
+        Self::try_on(std::fs::File::open(path)?, libc::LOCK_EX)
+    }
+
+    /// Lock the open file `f` by `lock`, as [`FileLock::try_file`] does, however often that
+    /// fails. `pause` is between two tries.
+    pub(crate) fn insist(
+        f: std::fs::File,
+        lock: &dyn Fn(&std::fs::File) -> std::io::Result<bool>,
+        pause: &dyn Fn(),
+    ) -> FileLock {
+        let mut told = false;
+        loop {
+            match lock(&f) {
+                Ok(true) => return FileLock(f),
+                Ok(false) => {}
+                Err(e) if !told => {
+                    told = true;
+                    tracing::warn!(%e, "cannot take a lock yet, trying on");
+                }
+                Err(_) => {}
+            }
+            pause();
+        }
     }
 
     /// Wait for it.

@@ -235,12 +235,8 @@ impl Build {
         Self { tmp, recipe, opts }
     }
 
-    fn run<const WIDTH: usize>(
-        &self,
-        exec: &impl Executor,
-        cancel: &Cancel,
-        mut progress: impl FnMut(&Summary),
-    ) -> Driven {
+    /// The place of this build, and what the builder says of it.
+    fn job(&self) -> (Workspace, Meta) {
         let path = self.tmp.path().display().to_string();
         let builder_job = matches!(self.opts.sdk_authority, super::SdkAuthority::Current);
         let ws = Workspace {
@@ -252,19 +248,35 @@ impl Build {
             base_sha: None,
             slot: false,
         };
-        drive_at_width::<WIDTH>(
-            exec,
-            &ws,
-            &self.recipe,
-            &Meta {
-                builder_job,
-                head: self.opts.gate.then(|| "a".repeat(40)),
-                ..Default::default()
-            },
-            &self.opts,
-            cancel,
-            &mut progress,
-        )
+        let meta = Meta {
+            builder_job,
+            head: self.opts.gate.then(|| "a".repeat(40)),
+            ..Default::default()
+        };
+        (ws, meta)
+    }
+
+    fn run<const WIDTH: usize>(
+        &self,
+        exec: &impl Executor,
+        cancel: &Cancel,
+        mut progress: impl FnMut(&Summary),
+    ) -> Driven {
+        let (ws, meta) = self.job();
+        let (recipe, opts) = (&self.recipe, &self.opts);
+        drive_at_width::<WIDTH>(exec, &ws, recipe, &meta, opts, cancel, &mut progress)
+    }
+
+    /// Up to `pack`, with what waits for it.
+    fn run_for_pack(
+        &self,
+        exec: &impl Executor,
+        ws: &Workspace,
+        meta: &Meta,
+    ) -> (Driven, super::Candidates) {
+        let (recipe, opts) = (&self.recipe, &self.opts);
+        let cancel = Cancel::default();
+        super::drive_for_pack(exec, ws, recipe, meta, opts, None, &cancel, &mut |_| {})
     }
 }
 
@@ -825,22 +837,8 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
             url: Some(deferred_lane.path().display().to_string()),
             active: true,
         });
-        let path = b.tmp.path().display().to_string();
         let cache = b.tmp.path().join("ccache");
-        let ws = Workspace {
-            src: path.clone(),
-            build: path.clone(),
-            job: Some(path.clone()),
-            tmp: path,
-            clone: None,
-            base_sha: None,
-            slot: false,
-        };
-        let meta = Meta {
-            builder_job: true,
-            head: Some("a".repeat(40)),
-            ..Default::default()
-        };
+        let (ws, meta) = b.job();
         let stats_body = clean_stats.clone();
         let ex = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
             if step.name != "post-check" {
@@ -852,18 +850,9 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
             pass()
         });
         let cancel = Cancel::default();
-        let (driven, pending) = super::drive_for_pack(
-            &ex,
-            &ws,
-            &b.recipe,
-            &meta,
-            &b.opts,
-            None,
-            &cancel,
-            &mut |_| {},
-        );
+        let (driven, pending) = b.run_for_pack(&ex, &ws, &meta);
         assert_eq!(driven.summary.status, BuildStatus::Pass);
-        let pending = pending.expect("deferred candidate");
+        let pending = pending.cxx.expect("deferred candidate");
         // Not indexed before packing finishes.
         assert!(cache.exists());
         assert!(
@@ -900,6 +889,30 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
     crate::exec::CxxStore::new(lane.path(), "demo", 0)
         .select(&history_after)
         .unwrap();
+}
+
+/// hgl-ai#8279: a Ready whose steps are all left out saved a folder that it had not built.
+#[test]
+fn only_a_build_that_runs_a_step_has_a_rust_candidate() {
+    for runs in [true, false] {
+        let mut b = Build::new(&[("check", &[])]);
+        b.opts.gate = true;
+        b.opts.sdk_authority = super::SdkAuthority::Current;
+        b.opts.cxx_origin = Some(super::CxxOrigin {
+            url: None,
+            active: true,
+        });
+        b.opts.rust_seed = Some(std::sync::Arc::new(crate::exec::RustSeed::idle()));
+        if !runs {
+            b.opts.left_out.insert("check".into());
+        }
+        let (ws, meta) = b.job();
+        let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+        let (driven, pending) = b.run_for_pack(&ex, &ws, &meta);
+        assert_eq!(driven.summary.status, BuildStatus::Pass);
+        assert!(driven.summary.tree.is_some());
+        assert_eq!(pending.rust.is_some(), runs);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1345,6 +1358,92 @@ fn gate_retries_before_fail_fast_and_keeps_both_logs() {
             let label = if pass { "flaky" } else { "retried" };
             assert!(crate::summary::render(&s).contains(label));
         }
+    }
+}
+
+/// The lint of a kept gate and the command of its row share one retry and one log.
+#[test]
+fn an_integration_lint_shares_the_retry_and_the_log_of_its_step() {
+    // The exits in order, whether the step passes, and the log of its first attempt.
+    type Case<'a> = (&'a [(&'a str, i32)], bool, Option<&'a str>);
+    let cases: [Case; 5] = [
+        (&[("lint", 0), ("unit", 0)], true, None),
+        (
+            &[("lint", 1), ("lint", 0), ("unit", 0)],
+            true,
+            Some("error: lint 1"),
+        ),
+        (&[("lint", 1), ("lint", 2)], false, Some("error: lint 1")),
+        (
+            &[("lint", 0), ("unit", 1), ("unit", 0)],
+            true,
+            Some("error: unit 1"),
+        ),
+        (
+            &[("lint", 1), ("lint", 0), ("unit", 2)],
+            false,
+            Some("error: lint 1"),
+        ),
+    ];
+    for (runs, pass, first_log) in cases {
+        let mut build = Build::new(&[("unit", &[])]);
+        build.opts.gate = true;
+        build.opts.integration_lint = Some(
+            Recipe::parse(
+                "repo = 'fixture'\n[[step]]\nname = 'unit'\nrun = 'lint'\nparser = 'cargo'\n",
+            )
+            .unwrap()
+            .steps
+            .remove(0),
+        );
+        let left = std::sync::Mutex::new(runs.iter());
+        let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+            let (script, exit) = left.lock().unwrap().next().unwrap();
+            assert_eq!(step.script, *script);
+            let word = if *exit == 0 { "warning" } else { "error" };
+            std::fs::write(log, format!("{word}: {script} {exit}")).unwrap();
+            StepRun {
+                exit: Some(*exit),
+                wall: std::time::Duration::from_millis(10),
+                ..Default::default()
+            }
+        });
+        let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+        assert!(left.lock().unwrap().next().is_none(), "{runs:?}");
+        let unit = &s.steps[0];
+        let status = if pass {
+            StepStatus::Pass
+        } else {
+            StepStatus::Fail
+        };
+        assert_eq!(unit.status, status, "{runs:?}");
+        assert_eq!(unit.flaky, pass && first_log.is_some(), "{runs:?}");
+        assert_eq!(unit.wall_ms, 10 * runs.len() as u64);
+        let read = |name| crate::log::read(&build.opts.log_dir, &s, Some(name), None).unwrap();
+        let (last, exit) = runs[runs.len() - 1];
+        let log = match (last, exit) {
+            ("lint", _) => format!("error: lint {exit}"),
+            (_, 0) => "warning: lint 0\nwarning: unit 0".into(),
+            _ => format!("warning: lint 0\nerror: unit {exit}"),
+        };
+        assert_eq!(read("unit"), log.as_bytes(), "{runs:?}");
+        assert_eq!(unit.log_bytes, log.len() as u64);
+        assert!(!build.opts.log_dir.join("unit@lint.log").exists());
+        assert_eq!(unit.first_attempt.is_some(), first_log.is_some());
+        if let (Some(first), Some(text)) = (&unit.first_attempt, first_log) {
+            assert_eq!(read("unit@first"), text.as_bytes());
+            let reason = text.contains("lint").then_some("integration lint: failed");
+            assert_eq!(first.reason.as_deref(), reason);
+        }
+        if last == "lint" {
+            assert_eq!(unit.reason.as_deref(), Some("integration lint: failed"));
+        }
+        // Each finding still names its own line of the joined log.
+        for found in &s.errors {
+            let range = found.start as usize..found.end as usize;
+            assert!(log[range].contains(&found.message), "{found:?} in {log:?}");
+        }
+        assert_eq!(s.errors_total, u64::from(!pass), "{runs:?}");
     }
 }
 
@@ -2462,6 +2561,27 @@ fn an_sdk_installation_shows_its_wait_until_it_starts_or_ends() {
             StepStatus::Pass
         };
         assert_eq!(statuses(&result.summary), [end]);
+    }
+}
+
+/// hgl-ai#8244: the recipe of a repository can switch it off for all steps.
+#[test]
+fn the_trial_of_incremental_compiling_is_above_the_recipe() {
+    for on in [false, true] {
+        let mut build = Build::new(&[("compile", &[])]);
+        build.opts.incremental = on;
+        let off = ("CARGO_INCREMENTAL".to_owned(), "0".to_owned());
+        build.recipe.env.extend([off]);
+        let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            let set: Vec<_> = (step.env.iter())
+                .filter(|(k, _)| k == "CARGO_INCREMENTAL")
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(set, [if on { "1" } else { "0" }]);
+            pass()
+        });
+        let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+        assert_eq!(summary.status, BuildStatus::Pass);
     }
 }
 

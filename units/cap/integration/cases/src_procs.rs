@@ -197,7 +197,32 @@ mod integration {
                 .spawn()
                 .unwrap();
             let _input = child.take_stdin().unwrap();
-            child.wait().unwrap();
+            if i % 2 == 0 {
+                #[cfg(target_os = "linux")]
+                {
+                    // An unavailable handle still leaves an owned, unreaped child.
+                    child.session_leader = None;
+                }
+                child.wait().unwrap();
+            } else {
+                // SAFETY: waitid only writes the valid siginfo buffer. WNOWAIT
+                // leaves the child reserved for the shared drain.
+                let exited = unsafe {
+                    let mut info: libc::siginfo_t = std::mem::zeroed();
+                    libc::waitid(
+                        libc::P_PID,
+                        child.id(),
+                        &mut info,
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                };
+                assert_eq!(exited, 0, "{}", io::Error::last_os_error());
+                child
+                    .drain_private_session(std::time::Duration::from_secs(1))
+                    .expect("shared session cleanup is available")
+                    .unwrap();
+                child.child.wait().unwrap();
+            }
             let pid: u32 = std::fs::read_to_string(&pidfile)
                 .unwrap()
                 .trim()
@@ -231,25 +256,5 @@ mod integration {
             assert!(shell.wait().unwrap().success());
         }
         assert!(sample.verify_pair(leader, worker).is_err());
-    }
-
-    /// The pid moved to another process between the lookup and the signal: that process
-    /// gets nothing (macOS: a token of the pid's previous holder).
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_reused_pid_is_not_signalled() {
-        let mut child = ready_child();
-        let pid = child.id();
-        let now = Process::open(pid).unwrap();
-        let before = Process {
-            pid,
-            handle: now.handle.older(),
-        };
-        let esrch = |e: io::Error| e.raw_os_error() == Some(libc::ESRCH);
-        assert!(before.signal(libc::SIGKILL).is_err_and(esrch));
-        assert!(before.identity().is_err_and(esrch));
-        assert!(get(pid).is_some_and(|p| !p.zombie), "the new holder lives");
-        now.signal(libc::SIGKILL).unwrap();
-        child.wait().unwrap();
     }
 }

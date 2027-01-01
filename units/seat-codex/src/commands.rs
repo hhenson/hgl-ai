@@ -1218,14 +1218,31 @@ mod tests {
             root.display()
         );
         std::fs::write(&host, text).unwrap();
-        for (mode, level) in [(0o500, CheckLevel::Warn), (0o700, CheckLevel::Ok)] {
+        for mode in [0o500, 0o700] {
             std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
+            // hgl-ai#8342: 0500 stops no root, so a real attempt gives the expected level.
+            let probe = parent.join("probe");
+            let level = match std::fs::create_dir(&probe) {
+                Ok(()) => {
+                    std::fs::remove_dir(&probe).unwrap();
+                    CheckLevel::Ok
+                }
+                Err(e) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+                    assert_eq!(mode, 0o500);
+                    CheckLevel::Warn
+                }
+            };
             let got = checks(Config::look(&host, &Ctx::default()));
             assert_eq!(level_of(&got, "transcripts"), level, "{mode:o}");
             assert!(!parent.join("a").exists());
             let loaded = Config::load(&host, &Ctx::default()).unwrap();
             let unsure = loaded.keep_transcripts.unsure.is_some();
             assert_eq!(unsure, level == CheckLevel::Warn, "{mode:o}");
+            if !unsure {
+                // The load made the root.
+                std::fs::remove_dir_all(parent.join("a")).unwrap();
+            }
         }
     }
 

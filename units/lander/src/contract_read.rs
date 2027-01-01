@@ -1042,6 +1042,7 @@ mod tests {
         let originals = sorted(&events);
         let seen = |after| Seen {
             high: crate::risk::Issues::new(),
+            sensitive: crate::risk::Issues::new(),
             stay: crate::risk::Stay::Opened,
             after,
         };

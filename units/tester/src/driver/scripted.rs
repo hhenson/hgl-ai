@@ -1290,6 +1290,49 @@ fn a_blocked_tool_leaves_its_step_not_run_and_the_rest_run() {
     assert!(result.steps[0].log.is_none());
 }
 
+#[test]
+fn oversized_explicit_cap_is_refused_before_prerequisites() {
+    let host = super::admission::Host::new(24 << 30, 8, true);
+    let mut build = Build::new(&[("image", &["sdk:missing", "tool:stopped-while-probing"])]);
+    build.recipe.steps[0].memcap_gb = Some(28);
+    build.opts.admission = Some(host.build());
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| panic!("no step starts"));
+    let result = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(result.status, BuildStatus::NotRun);
+    assert_eq!(statuses(&result), [StepStatus::NotRun]);
+    assert_eq!(
+        result.steps[0].reason.as_deref(),
+        Some(
+            "step image requests 30064771072 bytes, host step budget is 25769803776 bytes. In tests.toml, lower the `memcap_gb = 28` line for this step"
+        )
+    );
+}
+
+#[test]
+fn oversized_explicit_cap_does_not_stop_steps_after_a_skipped_dependent() {
+    let host = super::admission::Host::new(24 << 30, 8, true);
+    let mut build = Build::new(&[
+        ("image", &["tool:sandboxed"]),
+        ("dependent", &["image"]),
+        ("other", &[]),
+    ]);
+    build.recipe.steps[1].memcap_gb = Some(28);
+    build.opts.admission = Some(host.build());
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        assert_eq!(step.name, "other");
+        pass()
+    });
+    let result = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(
+        statuses(&result),
+        [StepStatus::NotRun, StepStatus::Skipped, StepStatus::Pass]
+    );
+    assert_eq!(
+        result.steps[1].reason.as_deref(),
+        Some("needs step image, which did not pass")
+    );
+}
+
 /// hgl-ai#6124: a step names its compiler in `CC` or `CXX` and in no need. A value for all
 /// steps says nothing of one.
 #[test]
@@ -2064,11 +2107,11 @@ fn unaudited_steps_are_exclusive_barriers_even_across_distinct_groups() {
     );
     build.recipe.steps[1].parallel_safe = false;
     for s in &mut build.recipe.steps {
-        s.memcap_gb = Some(44);
+        s.memcap_gb = Some(2);
         s.jobs = Some(1);
     }
     let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
-        assert_eq!(step.mem_bytes, 44 << 30);
+        assert_eq!(step.mem_bytes, 2 << 30);
         pass()
     });
     let summary = build

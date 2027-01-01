@@ -445,7 +445,10 @@ async fn a_worker_that_waits_keeps_no_lock_file_open() {
     let (place, doc) = running_turn(&w).await;
     let data = w.h.opts.data_dir.clone();
     let name = "worker.impl.demo.12";
-    assert_eq!(open_locks(&data), [format!("{}.lock", tree_lock())]);
+    let mut open = open_locks(&data);
+    open.sort();
+    let of_turn = [".lock", ".turns.lock", "=write.user.lock"];
+    assert_eq!(open, of_turn.map(|end| format!("{}{end}", tree_lock())));
     assert!(!seat_free(&data, name));
     w.end_turn(&doc["turn"]["id"]).await;
     w.h.ack(&place).await;
