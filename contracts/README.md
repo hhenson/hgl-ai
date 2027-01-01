@@ -188,7 +188,9 @@ claim, cancellation, closure or replacement defeats the write.
 
 Builder checks the run against the placed pass, including the event,
 original ask, recipient, head, test plan, task life and absence of a
-result or cancellation. For a budget report require the refusing tester
+result or cancellation. For a budget report require `ready_rebuild: true`,
+`status: not-run`, `ended_at` and a reason. Reject a replacement, reused
+result or note owed on the run. Require the refusing tester
 to match the run host, builder and placed host. Require the recorded
 limit to exceed the recorded pool. Reject invalid evidence before linking
 or starting a successor. The report stays fixed across restarts and
@@ -209,8 +211,8 @@ Only the live successor can answer the ask.
 In `doc.tester.run.v2.examples/ok/ready-fenced-after-budget.json`,
 host-b refuses 32 GiB on 24 GiB. Another eligible host with exactly
 32 GiB qualifies. If its pool drops to 24 GiB before acceptance, wait
-for a qualifying pair. The `reader-bad` examples exercise host agreement
-and the comparison of the two figures.
+for a qualifying pair. The `reader-bad` examples exercise the flag,
+terminal status, host agreement and the comparison of the two figures.
 
 Deploy all readers before enabling Tester to write `ready_budget`.
 Every Builder that can select, accept or recover the work must enforce

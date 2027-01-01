@@ -29,7 +29,7 @@
       "description": "Added (hgl-ai#6509). For a placed Ready pass, testers ensure one durable automatic release run for the build, even when its host disappeared before claiming it. Only that host executes it. Without ready_budget, after peer_grace_seconds of absence by the tester takeover rule, a peer rechecks absence and atomically ends the pending run as not-run with this flag at its current revision. With ready_budget (hgl-ai#7812), the placed tester makes that write on refusal without waiting for absence. A completed result or newer claim wins against either write. Never set it for a cancelled, ended or replaced task or work. Keep the build, asked.event and original ask id. The flag and its cause are permanent. No later claim, result, test note or retry against those artifacts may count. The coordinator leaves this not-run to the builders, which reconcile the document even if its event is lost (doc.builder.build.v2 replaced.ready_run)."
     },
     "ready_budget": {
-      "description": "Added (hgl-ai#7812). The placed tester refused a selected runnable step whose explicit memcap_gb exceeded its step pool. Write this object with ready_rebuild and the not-run end in one revision. Give the step, both figures and the recipe line in reason. See contracts/README.md, Placed Ready recovery.",
+      "description": "Added (hgl-ai#7812). The placed tester refused a selected runnable step whose explicit memcap_gb exceeded its step pool. Write this object with ready_rebuild and the not-run end in one revision. Give the step, both figures and the recipe line in reason. Readers reject the report without ready_rebuild true, status not-run, ended_at and reason, or with a result, replacement or note owed. See contracts/README.md, Placed Ready recovery.",
       "type": "object",
       "properties": {
         "tester": {
@@ -308,6 +308,7 @@
       "description": "A rehearsal is always asked (\"each request for one is run\"): its `asked` is a rehearsal's request, and it runs for that request alone (no `reused`).",
       "properties": {
         "kind": {"const": "rehearsal"},
+        "ready_budget": {"type": "null"},
         "notify": {"type": "null"}, "notify_parts": {"type": "null"},
         "purpose": {"type": "null"},
         "worktree_trigger": {"enum": ["full", null]},
@@ -321,6 +322,7 @@
       "oneOf": [{}, {"required": ["notify", "notify_parts"]}],
       "properties": {
         "kind": {"const": "custom"},
+        "ready_budget": {"type": "null"},
         "asked": {"properties": {"request": {"properties": {"body": {"properties": {"kind": {"const": "custom"}}}}}}, "required": ["request"]}
       }
     },
@@ -329,6 +331,7 @@
       "oneOf": [{}, {"required": ["notify", "notify_parts"]}],
       "properties": {
         "kind": {"const": "custom"},
+        "ready_budget": {"type": "null"},
         "asked": {"properties": {"event": {"properties": {"purpose": {"enum": ["iterate", "custom"]}}}}, "required": ["event"]}
       }
     },
@@ -336,6 +339,7 @@
       "description": "The night's run asked again by request (`req.tester.run` asks `release` only so): the record's scope is the night's.",
       "properties": {
         "kind": {"const": "release"},
+        "ready_budget": {"type": "null"},
         "purpose": {"const": "nightly"},
         "notify": {"type": "null"}, "notify_parts": {"type": "null"},
         "worktree_trigger": {"const": "nightly"},
@@ -347,6 +351,7 @@
       "description": "The night's run on the scheduler's tick: the night's scope.",
       "properties": {
         "kind": {"const": "release"},
+        "ready_budget": {"type": "null"},
         "purpose": {"const": "nightly"},
         "notify": {"type": "null"}, "notify_parts": {"type": "null"},
         "worktree_trigger": {"const": "nightly"},
@@ -370,6 +375,7 @@
       "description": "Release tests of a gate, release or artifact build, with no asking seat.",
       "properties": {
         "kind": {"const": "release"},
+        "ready_budget": {"type": "null"},
         "purpose": {"enum": ["gate", "release", "artifact"]},
         "steps": {"items": {"properties": {"left_for": {"type": "null"}}}},
         "notify": {"type": "null"}, "notify_parts": {"type": "null"},
@@ -377,25 +383,6 @@
         "asked": {"properties": {"event": {"properties": {"purpose": {"enum": ["gate", "release", "artifact"]}}}}, "required": ["event"]}
       },
       "required": ["purpose"]
-    },
-    {
-      "description": "Exclude a budget report outside a fenced Ready end. Only an invalid report matches this branch as well as the run's own branch.",
-      "required": ["ready_budget"],
-      "oneOf": [
-        {},
-        {
-          "properties": {
-            "kind": {"const": "release"},
-            "purpose": {"const": "ready"},
-            "status": {"const": "not-run"},
-            "reason": {"minLength": 1},
-            "replaced": {"type": "null"},
-            "reused": {"type": "null"},
-            "note_owed": {"type": "null"}
-          },
-          "required": ["ready_rebuild", "builder", "ended_at", "reason"]
-        }
-      ]
     }
   ]
 }
