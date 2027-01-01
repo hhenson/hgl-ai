@@ -10,6 +10,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | --- | --- |
 | `admission` | Tester and builder queue markers during pool handover. `snapshot_held` also asks whether a legacy PID holds its ledger itself. |
 | `adaptor::forgotten` | Unix forgotten marks. Hold the adaptor lock through recovery, import and tag publication or rollback. |
+| `files` | Unix. Private directories and files opened without following a link, a bounded read, and a directory lock that a fork does not keep. |
 | `hub` | The trait, the envelope, a message with its place, a revision. |
 | `hub::memory` | The hub with no process and no real time, for the unit tier; rights from `hub.toml`. |
 | `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
@@ -28,6 +29,8 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
 | `redact` | The masking rule: credentials and home paths, in a text, a byte range or a diff; `credentials`, without the home paths; the escape and the cut of one line. |
 | `windows` | Windows only. Pinned directories and file locks. `job` assigns a waiting worker to a private Job Object with a tree-wide commit limit and drains it before reuse. |
+| `sys` | A command line as data (`Cmd`), and `System`, which runs it or stands in for the host in a test. `RealSystem` is for Unix. `Within` sets a time limit that names its setting. |
+| `tiers` | `integration_items!`, which leaves the integration cases out of the normal harness. |
 | `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied. |
 
 The kit reads a message only where its envelope is `envelope.v1`'s and it is exactly
