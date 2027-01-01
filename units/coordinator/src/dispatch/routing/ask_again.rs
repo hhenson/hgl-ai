@@ -6,6 +6,21 @@ use super::*;
 use crate::events::AskedBy;
 use hgl_ai_kit::hub::NOTES;
 
+/// Why a reviewer is not asked again.
+pub(in crate::dispatch) enum NotAgain {
+    /// A note or a turn is not over yet, which ends by itself.
+    Busy(String),
+    Refused(String),
+}
+
+impl From<NotAgain> for String {
+    fn from(why: NotAgain) -> Self {
+        match why {
+            NotAgain::Busy(why) | NotAgain::Refused(why) => why,
+        }
+    }
+}
+
 /// Why an order is a repeat of the one that it supersedes.
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Again {
@@ -225,8 +240,9 @@ impl Handling<'_> {
         s: &Snapshot,
         (pr, head): (u64, &str),
         by: AskedBy,
-    ) -> Result<Result<Order, String>> {
-        let refused = |why: String| Ok(Err(why));
+    ) -> Result<Result<Order, NotAgain>> {
+        let refused = |why: String| Ok(Err(NotAgain::Refused(why)));
+        let busy = |why: String| Ok(Err(NotAgain::Busy(why)));
         if let Some(landed) = &row.routing.landed {
             // Its pull request is none of the task's, and has no Ready here.
             if (landed.pr, landed.head.as_str()) != (pr, head) {
@@ -272,7 +288,7 @@ impl Handling<'_> {
             return refused("no review request stands for this change".into());
         };
         if !order.sent {
-            return refused("the review request that stands is not out yet".into());
+            return busy("the review request that stands is not out yet".into());
         }
         let (worker, binding) = order.intent.reviewer.as_ref().context("missing reviewer")?;
         let name = worker.seat().written();
@@ -287,7 +303,7 @@ impl Handling<'_> {
         }
         let note = order.note_id();
         if let Some(why) = reviewer_busy(hub, worker, &note, None).await? {
-            return refused(why);
+            return busy(why);
         }
         let mut notes = order.again.as_ref().map_or(Vec::new(), |a| a.notes.clone());
         let sent = hub.fetch(&note).await?.map(|n| n.place.seq).or_else(|| {

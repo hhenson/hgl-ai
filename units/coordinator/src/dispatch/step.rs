@@ -591,6 +591,10 @@ impl Handling<'_> {
             }
             _ => (),
         }
+        // The timer can have found that the start of a worker is refused.
+        if Row::newest(hub, task).await?.waits.owed.is_some() {
+            Box::pin(self.route(hub, task, trigger)).await?;
+        }
         Box::pin(self.fill_room(hub, trigger, false)).await
     }
 
@@ -728,7 +732,7 @@ impl Handling<'_> {
             let order = Box::pin(self.again(hub, &mut j.row, &s, change, asked.clone())).await?;
             let order = match order {
                 Ok(order) => order,
-                Err(why) => return refused(why),
+                Err(why) => return refused(why.into()),
             };
             let step = Stepped {
                 asked,
@@ -1045,7 +1049,8 @@ impl Handling<'_> {
         let open = j.row.stepped.as_ref().and_then(|s| s.open_review());
         let order = open.cloned();
         let step = j.row.stepped.as_ref().filter(|s| !s.done);
-        let turn = step.is_some_and(|s| s.asked.seat.is_some() || s.asked.wait);
+        let turn = step.is_some_and(|s| s.asked.seat.is_some());
+        let waited = step.filter(|s| s.asked.wait).map(Stepped::role);
         let admission = j.row.pending.as_ref().and_then(Step::admission);
         let outcome = if let Some(order) = &order {
             Box::pin(self.ask_again(hub, j, order)).await?
@@ -1070,7 +1075,9 @@ impl Handling<'_> {
                 j.row.stepped = None;
             }
         }
-        if let (Some(at), Handled::Refused(why) | Handled::Stuck(why)) = (park, &outcome) {
+        if let (Some(role), Handled::Refused(why) | Handled::Stuck(why)) = (waited, &outcome) {
+            j.row.owe_refused(role, why);
+        } else if let (Some(at), Handled::Refused(why) | Handled::Stuck(why)) = (park, &outcome) {
             j.row.unassigned = Some(Unassigned {
                 admission,
                 review: order.is_some(),

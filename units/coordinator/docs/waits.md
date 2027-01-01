@@ -36,15 +36,17 @@ Each scheduler tick looks at every wait again.
 Other work for the worker, another turn of it for a note, or the end of the task ends the wait and deletes the document.
 Other work is another note to the implementor, a bind by `step assign`, or a review request in place of the one that the reviewer had.
 It counts at once, also under a hold that keeps the turn from starting.
-The same list again keeps its `since`.
+The same list again keeps its `since` and what was told of it, in any order and whoever names it.
 
 ## When the controller is told
 
 Each of these gives one `worker-blocked` escalation, and the wait stays:
 
 - an issue or a pull request is closed with no landing. If it is opened again and lands, the task starts. If it closes again, that is told again;
-- tasks wait for each other. One of them is told of, with the ring. A pull request stands for its task, so a ring can close when that is proved.
+- tasks wait for each other. One of them is told of, with the ring. Rings that share a task are one, and are told again only when a task joins or its wait began anew. A pull request stands for its task, so a ring can close when that is proved.
 
-A start that is refused is told too.
+A start that is refused is told once too, unless the route asks anew by itself.
+A turn or a note that is not over is no refusal: its end starts the worker.
+The refusal is saved with the step that it ends, and the document stays until it is told.
 
 A worker that was started because its list was over, and names the same list again, gives no wait: its words go to the controller.

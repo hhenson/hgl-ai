@@ -708,6 +708,7 @@ impl Journal {
         row.unbuilt = None;
         row.unjudged.clear();
         row.waits.now = None;
+        row.waits.owed = None;
         row.labels_in = None;
         row.work = Work {
             ended: true,

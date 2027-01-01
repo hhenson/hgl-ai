@@ -508,7 +508,7 @@ impl Handling<'_> {
             let again = self.again(hub, &mut j.row, &s, (pr, head.as_str()), asked.clone());
             let order = match Box::pin(again).await? {
                 Ok(order) => order,
-                Err(why) => return refused(why),
+                Err(why) => return refused(why.into()),
             };
             let aside = order.set_aside().to_vec();
             let id = order.id.clone();

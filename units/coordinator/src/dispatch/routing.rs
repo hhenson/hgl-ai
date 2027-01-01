@@ -58,6 +58,7 @@ pub(super) mod tested;
 mod train;
 mod unbuilt;
 mod unserved;
+pub(super) use ask_again::NotAgain;
 pub(super) use commit::RefusedCommit;
 pub(super) use failed::Failures;
 pub(super) use landed::{Landed, Said};
@@ -1030,7 +1031,7 @@ impl Handling<'_> {
             // bind has an outcome.
             Err(e) => return self.bind_later(hub, task, trigger, e).await,
         };
-        boxed(|| self.settle_wait(hub, task)).await?;
+        boxed(|| self.settle_wait(hub, task, trigger)).await?;
         crate::again::set(&crate::again::LAND, hub, task, trigger, later).await?;
         self.bind_over(hub, task).await
     }
@@ -1172,7 +1173,8 @@ impl Handling<'_> {
             return Ok(ControlFlow::Break(None));
         }
         if let Some(step) = boxed(|| self.wait_over(hub, &mut j, &mut rev, trigger)).await? {
-            boxed(|| self.start_waiting(hub, j, rev, step, trigger)).await?;
+            // Where it is refused, the row keeps that, and the end of the route tells it.
+            boxed(|| self.take_up(hub, j, rev, step)).await?.ok();
             return Ok(ControlFlow::Continue(()));
         }
         boxed(|| self.resume_served(hub, &mut j, &mut rev, trigger)).await?;

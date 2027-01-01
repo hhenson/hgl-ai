@@ -5,14 +5,16 @@
 //!
 //! The rows of the tasks say what has landed. The coordinator folds a landing before
 //! it looks here, and a wait that is written later finds the row.
+use super::routing::NotAgain;
 use super::step::{Stepped, at_rest, held};
 use super::*;
 use crate::{
     events::AskedBy,
     pull::{Observation, Owner},
     redact::single_line,
-    waits_for::{self, Entry, Thread, Wait},
+    waits_for::{self, Entry, Owed, Thread, Wait},
 };
+use std::collections::VecDeque;
 
 /// Where one entry of a wait stands.
 enum Stands {
@@ -36,6 +38,7 @@ async fn saved(hub: &dyn Hub, task: &Task) -> Result<Option<Box<Row>>> {
 async fn issue_stands(hub: &dyn Hub, task: &Task) -> Result<Stands> {
     let Task { repo, issue } = task;
     let landed = |commit: &str| Stands::Over(format!("{repo}#{issue} has landed as {commit}"));
+    let mut closed = false;
     if let Some(pull) = Observation::seen(hub, (repo, *issue)).await? {
         if let Some(commit) = &pull.landed {
             return Ok(landed(commit));
@@ -54,18 +57,24 @@ async fn issue_stands(hub: &dyn Hub, task: &Task) -> Result<Stands> {
         }
         match (merged, gone) {
             (true, _) => return Ok(Stands::Over(format!("{repo}#{issue} has merged"))),
-            (_, true) => return Ok(Stands::Closed),
+            (_, true) => closed = true,
             _ => (),
         }
     }
     // A landing that names the task too ends that, and says nothing here of a pull
-    // request that the forge has not proved to be its.
+    // request that the forge has not proved to be its. It goes before a close.
     let pull = hub.doc_get(&format!("doc.state.pr.{}", task.key())).await?;
-    if let Some(pull) = pull {
-        return Ok(match pull.value["landed"]["merge"].as_str() {
-            Some(commit) => landed(commit),
-            None => Stands::Open,
-        });
+    let commit = pull
+        .as_ref()
+        .and_then(|p| p.value["landed"]["merge"].as_str());
+    if let Some(commit) = commit {
+        return Ok(landed(commit));
+    }
+    if closed {
+        return Ok(Stands::Closed);
+    }
+    if pull.is_some() {
+        return Ok(Stands::Open);
     }
     if let Some(row) = saved(hub, task).await? {
         return Ok(match row.ending() {
@@ -119,27 +128,41 @@ struct Ring {
     shown: String,
     /// Each of its tasks with the time of its wait. A wait that ended and came again
     /// makes another ring.
-    key: String,
+    links: Vec<String>,
+    /// The controller knows of these, or of these and more.
+    told: bool,
 }
 
 fn shown(task: &Task) -> String {
     format!("{}#{}", task.repo, task.issue)
 }
 
-/// A ring through this task that nobody was told of. The rows say who waits, since
-/// a document can be behind. What is over or closed is no link.
+/// A task that waits, and those that it waits for.
+struct Node {
+    wait: Wait,
+    next: BTreeSet<Task>,
+    /// The one by which the search came here first.
+    from: Option<Task>,
+}
+
+/// All the tasks that wait for each other with this one. Rings that share a task are
+/// one, so they are told of once. The rows say who waits, since a document can be
+/// behind. What is over or closed is no link.
 async fn ring(hub: &dyn Hub, row: &Row) -> Result<Option<Ring>> {
-    let Some(first) = row.waits.now.clone() else {
-        return Ok(None);
-    };
     let task = &row.task;
-    let mut seen = BTreeSet::new();
-    let mut open = vec![vec![(task.clone(), first)]];
-    while let Some(path) = open.pop() {
-        let Some((_, last)) = path.last() else {
+    let mut nodes = BTreeMap::new();
+    let mut open = VecDeque::from([(task.clone(), row.waits.now.clone(), None)]);
+    // The nearest one that waits for this task again.
+    let mut last = None;
+    while let Some((at, wait, from)) = open.pop_front() {
+        let Some(wait) = wait else {
             continue;
         };
-        for entry in last.entries() {
+        if nodes.contains_key(&at) {
+            continue;
+        }
+        let mut next = BTreeSet::new();
+        for entry in wait.entries() {
             let Entry::Issue(named) = &entry else {
                 continue;
             };
@@ -148,38 +171,66 @@ async fn ring(hub: &dyn Hub, row: &Row) -> Result<Option<Ring>> {
             }
             // A pull request stands for its task.
             let owner = Observation::task_of(hub, (&named.repo, named.issue)).await?;
-            let next = match owner {
+            let to = match owner {
                 Owner::Task(owner) => owner,
                 _ => named.clone(),
             };
-            if next == *task {
-                let mut links: Vec<_> = path
-                    .iter()
-                    .map(|(t, w)| format!("{} {}", shown(t), w.since))
-                    .collect();
-                links.sort();
-                let key = links.join(", ");
-                if path.iter().any(|(_, w)| w.ring.as_ref() == Some(&key)) {
-                    continue;
-                }
-                let tasks = path.iter().map(|(t, _)| t).chain([task]);
-                let shown: Vec<_> = tasks.map(shown).collect();
-                return Ok(Some(Ring {
-                    shown: shown.join(" -> "),
-                    key,
-                }));
+            if to == *task {
+                last.get_or_insert_with(|| at.clone());
+            } else if !nodes.contains_key(&to) {
+                let wait = saved(hub, &to).await?.and_then(|row| row.waits.now);
+                open.push_back((to.clone(), wait, Some(at.clone())));
             }
-            if seen.insert(next.clone())
-                && let Some(row) = saved(hub, &next).await?
-                && let Some(wait) = row.waits.now
-            {
-                let mut path = path.clone();
-                path.push((next, wait));
-                open.push(path);
-            }
+            next.insert(to);
         }
+        nodes.insert(at, Node { wait, next, from });
     }
-    Ok(None)
+    let Some(last) = last else {
+        return Ok(None);
+    };
+    let mut path = vec![task, &last];
+    while let Some(from) = nodes
+        .get(path[path.len() - 1])
+        .and_then(|n| n.from.as_ref())
+    {
+        path.push(from);
+    }
+    path.reverse();
+    let path: Vec<_> = path.into_iter().map(shown).collect();
+    let mut text = path.join(" -> ");
+
+    // All were reached from this task. Those that lead back to it are in the ring.
+    let mut group = BTreeSet::from([task]);
+    loop {
+        let more: Vec<_> = nodes
+            .iter()
+            .filter(|(t, n)| !group.contains(t) && n.next.iter().any(|to| group.contains(to)))
+            .map(|(t, _)| t)
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        group.extend(more);
+    }
+    if group.len() >= path.len() {
+        let all: Vec<_> = group.iter().map(|t| shown(t)).collect();
+        text += &format!(" (in all {})", all.join(", "));
+    }
+    let members = group
+        .iter()
+        .filter_map(|t| Some((*t, &nodes.get(*t)?.wait)));
+    let links: Vec<_> = members
+        .clone()
+        .map(|(t, w)| format!("{} {}", shown(t), w.since))
+        .collect();
+    let told = members
+        .map(|(_, w)| &w.ring)
+        .any(|known| links.iter().all(|link| known.contains(link)));
+    Ok(Some(Ring {
+        shown: text,
+        links,
+        told,
+    }))
 }
 
 /// The pull request that this event is of. Any of them can end it, open it again or
@@ -193,7 +244,22 @@ fn pull_named(m: &Message) -> Option<Task> {
     })
 }
 
+fn not_started(worker: &Worker, why: &str) -> String {
+    let name = worker.seat().written();
+    format!("what {name} waited for is over, but it was not started: {why}")
+}
+
 impl Row {
+    /// Keep that the start of this worker was refused, until the controller knows.
+    pub(super) fn owe_refused(&mut self, role: String, why: &str) {
+        let prior_note = self.work_note(&role);
+        self.waits.owed = Some(Owed {
+            role,
+            why: why.to_owned(),
+            prior_note,
+        });
+    }
+
     /// The last note that gave this worker its work. Another one ends its wait. None
     /// for a reviewer whose request stands no longer.
     fn work_note(&self, role: &str) -> Option<String> {
@@ -207,7 +273,8 @@ impl Row {
         self.last_note.clone()
     }
 
-    /// End a wait whose worker was given work since. True if it did.
+    /// End a wait, and settle a refused start, whose worker was given work since. True
+    /// if it did.
     pub(super) fn drop_stale_wait(&mut self) -> bool {
         let stale = self
             .waits
@@ -217,7 +284,12 @@ impl Row {
         if stale {
             self.waits.now = None;
         }
-        stale
+        let owed = self.waits.owed.as_ref();
+        let moot = owed.is_some_and(|o| self.work_note(&o.role) != o.prior_note);
+        if moot {
+            self.waits.owed = None;
+        }
+        stale || moot
     }
 }
 
@@ -280,10 +352,10 @@ impl Handling<'_> {
         Ok(())
     }
 
-    /// After a route, which can have given the worker other work. Only a task that
-    /// waits costs more than one read.
-    pub(super) async fn settle_wait(&self, hub: &dyn Hub, task: &Task) -> Result<()> {
-        if waits_for::of(hub, task).await?.is_none() {
+    /// After a route, which can have given the worker other work: that ends its wait,
+    /// and settles a start that was refused. What is left of one is told here.
+    pub(super) async fn settle_wait(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
+        if Row::newest(hub, task).await?.waits.settled() {
             return Ok(());
         }
         let reads = self.tuning.get().history_reads;
@@ -294,7 +366,8 @@ impl Handling<'_> {
         if j.row.drop_stale_wait() {
             rev = j.save(hub, Some(rev)).await?;
         }
-        self.state_wait(hub, &mut j, &mut rev).await
+        self.state_wait(hub, &mut j, &mut rev).await?;
+        self.tell_refused(hub, &mut j, &mut rev, trigger).await
     }
 
     /// Look at the wait of this task. Gives the step that starts its worker, once
@@ -313,7 +386,7 @@ impl Handling<'_> {
         // A start that a stop cut short. The timer of the steps would do it later.
         if j.row.stepped.as_ref().is_some_and(Stepped::wakes) {
             let (_, next) = Box::pin(self.resume(hub, j, *rev, Some(trigger))).await?;
-            *rev = self.park(hub, j, next).await?;
+            *rev = next;
         }
         if j.row.drop_stale_wait() {
             *rev = j.save(hub, Some(*rev)).await?;
@@ -382,9 +455,19 @@ impl Handling<'_> {
             let seats = j.taken(hub).await?;
             let change = order.change();
             let again = self.again(hub, &mut j.row, &seats, change, asked.clone());
-            // The end of what stands in the way comes here again.
-            let Ok(order) = Box::pin(again).await? else {
-                return Ok(None);
+            let order = match Box::pin(again).await? {
+                Ok(order) => order,
+                // The end of what stands in the way comes here again.
+                Err(NotAgain::Busy(_)) => return Ok(None),
+                // This does not end by itself, unless the route asks anew. The wait
+                // stays, in case it does.
+                Err(NotAgain::Refused(why)) => {
+                    if wait.refused.as_ref() != Some(&why) {
+                        j.row.owe_refused(wait.role, &why);
+                        *rev = j.save(hub, Some(*rev)).await?;
+                    }
+                    return Ok(None);
+                }
             };
             let aside = order.set_aside().to_vec();
             Stepped::turn(asked, None, aside, Some(order))
@@ -414,7 +497,10 @@ impl Handling<'_> {
     ) -> Result<()> {
         let ring = Box::pin(ring(hub, &j.row)).await?;
         let wait = j.row.waits.now.as_ref().context("no wait")?;
-        if closed == wait.told && ring.is_none() {
+        // Another of its tasks can have told of the ring. Each keeps that, since the
+        // wait of the one that told can end first.
+        let known = |r: &Ring| r.links.iter().all(|link| wait.ring.contains(link));
+        if closed == wait.told && ring.as_ref().is_none_or(known) {
             return Ok(());
         }
         let new = closed.iter().filter(|t| !wait.told.contains(t));
@@ -428,7 +514,7 @@ impl Handling<'_> {
                 new.join(", ")
             ));
         }
-        if let Some(ring) = &ring {
+        if let Some(ring) = ring.as_ref().filter(|r| !r.told) {
             news.push(format!(
                 "{name} is blocked, and these wait for each other: {}",
                 ring.shown
@@ -446,47 +532,51 @@ impl Handling<'_> {
         let wait = j.row.waits.now.as_mut().context("no wait")?;
         wait.told = closed;
         if let Some(ring) = ring {
-            wait.ring = Some(ring.key);
+            wait.ring = ring.links;
         }
         *rev = j.save(hub, Some(*rev)).await?;
         self.tell_controller(hub, j, rev).await
     }
 
-    /// Start the worker. Where that is refused nothing else starts it, so the
-    /// controller is told.
-    pub(super) async fn start_waiting(
+    /// Tell the controller once of a start that was refused. The row keeps it until
+    /// then, since nothing else starts the worker.
+    async fn tell_refused(
         &self,
         hub: &dyn Hub,
-        j: Journal,
-        rev: Revision,
-        step: Stepped,
+        j: &mut Journal,
+        rev: &mut Revision,
         trigger: u64,
     ) -> Result<()> {
-        let task = j.row.task.clone();
-        let role = step.role();
-        let Err(why) = self.take_up(hub, j, rev, step).await? else {
+        let Some(owed) = j.row.waits.owed.clone() else {
             return Ok(());
         };
-        let reads = self.tuning.get().history_reads;
-        let (mut j, rev) = Journal::load(hub, &self.reading, &task, None, reads).await?;
-        let worker = task.worker(&role);
-        // A request that stands no longer is replaced by the route.
-        if j.row.work.ended || (role != "impl" && j.row.work_note(&role).is_none()) {
-            return Ok(());
+        let worker = j.row.task.worker(&owed.role);
+        let mut moot = j.row.work_note(&owed.role) != owed.prior_note;
+        if crate::worker::review(&owed.role) && !moot {
+            // Its receipt can be what refused the start.
+            moot = match j.row.requests_of(&worker).next().cloned() {
+                Some(order) => j.row.answered(hub, &order).await?,
+                None => true,
+            };
         }
-        if let Some(mut rev) = rev
-            && let Some((_, binding)) = j.row.bound_now(hub, &worker).await?
-        {
+        if !moot {
+            let Some((_, binding)) = j.row.bound_now(hub, &worker).await? else {
+                return Ok(());
+            };
             let at = self.place_of(hub, trigger).await?;
-            let name = worker.seat().written();
-            let what = format!("what {name} waited for is over, but it was not started: {why}");
+            let what = not_started(&worker, &owed.why);
             let of = (worker, binding.number);
-            if self.tell_of_wait(hub, &mut j.row, at, of, what).await? {
-                rev = j.save(hub, Some(rev)).await?;
-                self.tell_controller(hub, &mut j, &mut rev).await?;
+            if !self.tell_of_wait(hub, &mut j.row, at, of, what).await? {
+                // This event has told something else of the task. The next one does it.
+                return Ok(());
             }
         }
-        Ok(())
+        j.row.waits.owed = None;
+        if let Some(wait) = j.row.waits.now.as_mut().filter(|_| !moot) {
+            wait.refused = Some(owed.why);
+        }
+        *rev = j.save(hub, Some(*rev)).await?;
+        self.tell_controller(hub, j, rev).await
     }
 
     /// Look again at each task that waits for this one, which this event ends or

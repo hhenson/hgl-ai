@@ -46,6 +46,9 @@ pub(in crate::dispatch) struct Report {
     pin: Option<Box<pin::Block>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remind_at: Option<Time>,
+    /// The escalation that told this first, if only the reminder of that is left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reminder_seconds: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,8 +292,10 @@ impl Row {
                     self.reports.remove(i);
                     next = i;
                 }
-                (_, Some(Before::Gone(_, until)), _) => self.reports[i].only_remind(until),
-                (_, None, Some(key)) => self.waits.tell(key, own),
+                (_, Some(Before::Gone(first, until)), _) => {
+                    self.reports[i].only_remind(first, until);
+                }
+                (_, None, Some(key)) => self.waits.tell(&worker.role, key, own),
                 (_, None, None) => (),
             }
         }
@@ -299,8 +304,7 @@ impl Row {
     /// The escalation that told this reason, until its reminder is due.
     fn said_before(&self, key: &str, now: Time) -> Option<Before> {
         let said = self.waits.told(key, now)?;
-        let due = said.until.map(|(at, _)| at);
-        let stands = |r: &Report| r.id() == said.id || (due.is_some() && r.remind_at == due);
+        let stands = |r: &Report| r.id() == said.id || r.first.as_ref() == Some(&said.id);
         if self.reports.iter().any(stands) {
             return Some(Before::Kept(said.id.clone()));
         }
@@ -589,6 +593,7 @@ impl Report {
             held: None,
             pin: None,
             remind_at: None,
+            first: None,
             reminder_seconds: None,
             binding: None,
             prior_note: None,
@@ -629,7 +634,8 @@ impl Report {
     }
 
     /// It was told before, so only the reminder of that is left.
-    fn only_remind(&mut self, (at, seconds): (Time, usize)) {
+    fn only_remind(&mut self, first: String, (at, seconds): (Time, usize)) {
+        self.first = Some(first);
         self.decided = true;
         self.reminder_seconds = Some(seconds);
         self.remind_at = Some(at);
@@ -873,6 +879,7 @@ impl Handling<'_> {
                 let task = &row.task;
                 let own = |role: &str| m.body["seat"] == json!(task.worker(role).seat());
                 row.waits.now.take_if(|w| own(&w.role));
+                row.waits.owed.take_if(|o| own(&o.role));
             }
             row.reports.retain(|r| {
                 !r.decided
@@ -1049,7 +1056,9 @@ impl Handling<'_> {
         let before = before.filter(|_| held.is_none() && !matches!(decides, Decides::Owner));
         match (&before, key) {
             (Some(Before::Kept(_)), _) => return Ok(()),
-            (None, Some(key)) if held.is_none() => row.waits.tell(key, id(&row.task, at)),
+            (None, Some(key)) if held.is_none() => {
+                row.waits.tell(&worker.role, key, id(&row.task, at));
+            }
             _ => (),
         }
         let review_note = if crate::worker::review(&worker.role) {
@@ -1079,8 +1088,8 @@ impl Handling<'_> {
             ..Report::new(halted, decides, &tuning)
         };
         report.at_stop(row, binding);
-        if let Some(Before::Gone(_, until)) = before {
-            report.only_remind(until);
+        if let Some(Before::Gone(first, until)) = before {
+            report.only_remind(first, until);
         }
         row.reports.push(report);
         Ok(())
@@ -1152,8 +1161,6 @@ impl Handling<'_> {
         j: &mut Journal,
         rev: &mut Revision,
     ) -> Result<()> {
-        // Here, since each step that saves a wait or its end comes by.
-        self.state_wait(hub, j, rev).await?;
         let mut at = 0;
         while at < j.row.reports.len() {
             let report = &j.row.reports[at];
@@ -1244,7 +1251,9 @@ impl Handling<'_> {
             }
             *rev = j.save(hub, Some(*rev)).await?;
         }
-        Ok(())
+        // Each step that saves a wait or its end comes by here. Last, since a later
+        // event finds the task by the document while something is left to tell.
+        self.state_wait(hub, j, rev).await
     }
 }
 

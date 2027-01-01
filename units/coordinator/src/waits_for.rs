@@ -14,7 +14,10 @@ use hgl_ai_kit::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 pub(crate) const PREFIX: &str = "doc.coordinator.waiting.";
 const THREADS: &str = "doc.owner.thread.";
@@ -99,9 +102,26 @@ pub(crate) struct Wait {
     /// The issues of which the controller knows that they closed with no landing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub told: Vec<Task>,
-    /// The ring that the controller was told of by this task.
+    /// The tasks of the ring through this one of which the controller knows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ring: Vec<String>,
+    /// Why the worker could not be started, as the controller knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ring: Option<String>,
+    pub refused: Option<String>,
+}
+
+/// A start that was refused and that the controller does not know of yet.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Owed {
+    pub role: String,
+    pub why: String,
+    /// The last note that gave the worker work by then. Another one settles it.
+    pub prior_note: Option<String>,
+}
+
+/// Whether both name the same entries.
+fn same(a: &[Value], b: &[Value]) -> bool {
+    a.iter().all(|v| b.contains(v)) && b.iter().all(|v| a.contains(v))
 }
 
 impl Wait {
@@ -113,7 +133,9 @@ impl Wait {
         before: Option<&Self>,
         note: Option<String>,
     ) -> Self {
-        let same = before.filter(|old| old.role == role && old.waits_for == list);
+        // What is known of the list holds, whoever names it.
+        let same = before.filter(|old| same(&old.waits_for, &list));
+        let worker = same.filter(|old| old.role == role && old.prior_note == note);
         let mut said = json!({"event":m.env.id,"sender":m.env.sender});
         if let Some(parts) = &m.env.seat_parts {
             said["seat_parts"] = json!(parts.seat);
@@ -127,7 +149,8 @@ impl Wait {
                 |old| old.since.clone(),
             ),
             told: same.map(|old| old.told.clone()).unwrap_or_default(),
-            ring: same.and_then(|old| old.ring.clone()),
+            ring: same.map(|old| old.ring.clone()).unwrap_or_default(),
+            refused: worker.and_then(|old| old.refused.clone()),
             role: role.to_owned(),
             waits_for: list,
             said,
@@ -179,9 +202,11 @@ pub(crate) struct Waits {
     /// The event of the wait that the document states.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     document: Option<String>,
-    /// The worker's last block that the controller was told of.
+    /// The last block of each worker that the controller was told of, by its role.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    said: BTreeMap<String, Said>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub said: Option<Said>,
+    pub owed: Option<Owed>,
 }
 
 impl Waits {
@@ -190,23 +215,29 @@ impl Waits {
             && self.at.is_none()
             && self.woke.is_none()
             && self.document.is_none()
-            && self.said.is_none()
+            && self.said.is_empty()
+            && self.owed.is_none()
+    }
+
+    /// Whether a route leaves nothing to do here.
+    pub fn settled(&self) -> bool {
+        self.now.is_none() && self.owed.is_none() && self.document.is_none()
     }
 
     /// The escalation that told this already, if its reminder is not due yet.
     pub fn told(&self, key: &str, now: Time) -> Option<&Said> {
-        let said = self.said.as_ref().filter(|s| s.key == key)?;
+        let said = self.said.values().find(|s| s.key == key)?;
         said.until.is_none_or(|(at, _)| now < at).then_some(said)
     }
 
-    pub fn tell(&mut self, key: String, id: String) {
+    pub fn tell(&mut self, role: &str, key: String, id: String) {
         let until = None;
-        self.said = Some(Said { key, id, until });
+        self.said.insert(role.to_owned(), Said { key, id, until });
     }
 
     /// The escalation with this ID is out, and its reminder is due then.
     pub fn reminds(&mut self, id: &str, at: Time, seconds: usize) {
-        if let Some(said) = self.said.as_mut().filter(|s| s.id == id) {
+        if let Some(said) = self.said.values_mut().find(|s| s.id == id) {
             said.until = Some((at, seconds));
         }
     }
@@ -214,7 +245,7 @@ impl Waits {
     /// Whether this worker was started last since this list was over.
     pub fn woken(&self, role: &str, list: &[Value]) -> bool {
         let woke = self.woke.as_ref();
-        woke.is_some_and(|w| w.role == role && w.list == list)
+        woke.is_some_and(|w| w.role == role && same(&w.list, list))
     }
 
     pub fn wake(&mut self, role: String, list: Vec<Value>) {
@@ -224,13 +255,15 @@ impl Waits {
     /// A worker of this role is assigned again.
     pub fn end_of(&mut self, role: &str) {
         self.now.take_if(|w| w.role == role);
+        self.owed.take_if(|o| o.role == role);
     }
 
     /// Write or delete the document, if it does not state the row's wait. True if
     /// the row has to be saved.
     pub async fn state(&mut self, hub: &dyn Hub, task: &Task) -> Result<bool> {
         let event = self.now.as_ref().map(|w| w.event.clone());
-        if event == self.document {
+        // The document leads each later event here until a refused start is told.
+        if event == self.document || (event.is_none() && self.owed.is_some()) {
             return Ok(false);
         }
         let name = key(task);

@@ -632,3 +632,155 @@ async fn the_same_words_at_a_later_head_are_told_once_too() {
         assert_eq!(all(&p, "note.escalate").len(), 2, "{n}");
     }
 }
+
+/// The lander names the task too, which nothing has proved to be the pull request's.
+#[tokio::test]
+async fn a_landing_goes_before_a_close_also_where_it_names_the_task() {
+    let (p, _, ctx) = coding().await;
+    play(&ctx, &pull(&p, "opened-70", "pull-request-opened")).await;
+    play(&ctx, &waits(&p, "waits-1", json!([on(70)]))).await;
+    play(&ctx, &pull(&p, "closed-70", "pull-request-closed")).await;
+    assert_eq!((starts(&p).len(), told(&p).len()), (0, 1));
+    play(&ctx, &landed(&p, "landed-70", Some(41), Some(70))).await;
+    let doc = json!({"repo":"demo","number":70,"head":HEAD,"closed":true,
+        "landed":{"merge":COMMIT,"main":COMMIT,"at":"2026-12-20T09:00:00Z"}});
+    let state = p.connect("state");
+    state.doc_create("doc.state.pr.demo.70", doc).await.unwrap();
+    play(&ctx, &follow_up_tick(&p, "folded")).await;
+    let notes = starts(&p);
+    assert_eq!(notes.len(), 1);
+    assert!(text(&notes[0]).contains(&format!("demo#70 has landed as {COMMIT}")));
+}
+
+#[tokio::test]
+async fn rings_that_share_their_tasks_are_told_as_one() {
+    let (p, _, ctx) = coding().await;
+    let tasks = [12, 41, 42, 43];
+    for issue in &tasks[1..] {
+        bound_too(&p, &ctx, *issue).await;
+    }
+    for issue in tasks {
+        let others: Vec<_> = tasks.into_iter().filter(|n| *n != issue).map(on).collect();
+        let said = waits_of(&p, issue, &format!("waits-{issue}"), json!(others));
+        play(&ctx, &said).await;
+    }
+    // Each task that joined made it another ring.
+    let before = told(&p);
+    assert_eq!(before.len(), 3);
+    let last = reason(&before[2]);
+    assert!(
+        last.contains("(in all demo#12, demo#41, demo#42, demo#43)"),
+        "{last}"
+    );
+    for n in 0..4 {
+        play(&ctx, &follow_up_tick(&p, &format!("rings-{n}"))).await;
+        assert_eq!(told(&p).len(), 3, "{n}");
+    }
+}
+
+#[tokio::test]
+async fn a_task_that_waits_for_itself_is_told_once() {
+    let (p, _, ctx) = coding().await;
+    play(&ctx, &waits(&p, "waits-1", json!([on(12)]))).await;
+    play(&ctx, &follow_up_tick(&p, "itself")).await;
+    assert_eq!(told(&p).len(), 1);
+    assert!(reason(&told(&p)[0]).contains("demo#12 -> demo#12"));
+}
+
+/// The bridge binds this reviewer again, so that its request names an old binding.
+async fn bound_anew(p: &Player, ask: &Message) {
+    let key = ask.env.recipient().unwrap().key().unwrap();
+    revise(p, "bridge.host-b", &format!("doc.bridge.seat.{key}"), |d| {
+        let mut next = d["bindings"][0].clone();
+        next["number"] = json!(2);
+        d["bindings"].as_array_mut().unwrap().push(next);
+    })
+    .await;
+}
+
+/// The route asks a reviewer anew by itself, so there is nothing to tell.
+#[tokio::test]
+async fn a_reviewer_that_the_route_asks_anew_is_not_told_of() {
+    let (p, unit, ctx, first) = under_review().await;
+    let said = reviewer_waits(&p, "waits-1", &first, json!([on(41)]));
+    play(&ctx, &said).await;
+    crate::step::over(&p, &first).await;
+    bound_anew(&p, &first).await;
+    let answering = p.answer_requests(&unit).await;
+    for m in [
+        landed(&p, "landed-41", Some(41), None),
+        follow_up_tick(&p, "anew"),
+    ] {
+        play(&ctx, &m).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 0), "{}", m.env.id);
+        assert!(waiting(&ctx).await.is_none());
+    }
+    assert!(answering.findings().is_empty());
+}
+
+/// Nothing asks anew for the review of a change that has landed.
+#[tokio::test]
+async fn a_reviewer_that_cannot_be_asked_again_is_told_once() {
+    let (p, unit, ctx) = landed::setup_landed().await;
+    let answering = p.answer_requests(&unit).await;
+    landed::accepted(&ctx, "rel-1").await;
+    bridge_wrote(&p, &all(&p, "req.bridge.bind")[0]).await;
+    let first = asks(&p).remove(0);
+    let mut said = reviewer_waits(&p, "waits-1", &first, json!([on(41)]));
+    said.env.id = "waits-73".into();
+    said.env.about.as_mut().unwrap().issue = Some(landed::U);
+    inject(&p, &mut said);
+    play(&ctx, &said).await;
+    // Its note is not over yet, which ends by itself.
+    play(&ctx, &landed(&p, "landed-41", Some(41), None)).await;
+    assert!(told(&p).is_empty());
+    crate::step::over(&p, &first).await;
+    bound_anew(&p, &first).await;
+    for n in 0..3 {
+        play(&ctx, &follow_up_tick(&p, &format!("refused-{n}"))).await;
+        assert_eq!(told(&p).len(), 1, "{n}");
+    }
+    let said = told(&p).remove(0);
+    let why = "it was not started: the bridge does not show";
+    assert!(reason(&said).contains(why), "{}", reason(&said));
+    assert_eq!(said.env.about.unwrap().issue, Some(landed::U));
+    assert_eq!(asks(&p).len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn what_is_known_of_a_list_holds_for_another_worker_that_names_it() {
+    let (p, _, ctx, first) = under_review().await;
+    crate::step::over(&p, &first).await;
+    play(&ctx, &waits(&p, "waits-1", json!([on(41), on(42)]))).await;
+    play(&ctx, &issue(&p, "closed-41", 41, "issue-closed")).await;
+    assert_eq!(told(&p).len(), 1);
+    let before = waiting(&ctx).await.unwrap();
+    p.clock.advance(chrono::Duration::hours(1));
+    let list = json!([on(42), on(41)]);
+    play(&ctx, &reviewer_waits(&p, "waits-2", &first, list)).await;
+    assert_eq!(told(&p).len(), 1);
+    let now = waiting(&ctx).await.unwrap();
+    assert_eq!(now["since"], before["since"]);
+    assert_eq!(now["said"]["seat_parts"], json!(first.env.recipient()));
+}
+
+/// Both blocks are told at one time, so both reminders are due at one time.
+#[tokio::test]
+async fn the_reminder_of_another_worker_does_not_stand_for_this_one() {
+    let (p, _, ctx, first) = under_review().await;
+    let reviewer = Some(json!(first.env.recipient().unwrap()));
+    play(&ctx, &blocked(&p, "blocked-impl", worker())).await;
+    play(&ctx, &blocked(&p, "blocked-1", reviewer.clone())).await;
+    assert_eq!(told(&p).len(), 2);
+    play(
+        &ctx,
+        &reviewer_turn(&p, "started", "turn-2", &first, |_| ()),
+    )
+    .await;
+    play(&ctx, &blocked(&p, "blocked-2", reviewer)).await;
+    assert_eq!(told(&p).len(), 2);
+    p.clock.advance(chrono::Duration::days(1));
+    play(&ctx, &follow_up_tick(&p, "both")).await;
+    assert_eq!(reminders(&p).len(), 2);
+}
