@@ -1087,8 +1087,8 @@ same tree. Its gate still names the PR head and base.
 
 A version 9 attempt has the checks of a version 7 repository train. Its gate
 must name the staged merge: work on the head of the PR fails, also with the
-same tree, and so does a kept compile. `[receiver].repository_train_repositories`
-must list the repository. At the last read of the hub the rules revision must be
+same tree, and so does a kept compile or a second release run for a platform.
+`[receiver].repository_train_repositories` must list the repository. At the last read of the hub the rules revision must be
 the bound one, and a `lander.train_repositories` or `lander.group_proof` entry for
 the repository must be `true` or `full`. Without an entry the list and the full
 gate stand. Two entries that differ only in case refuse.

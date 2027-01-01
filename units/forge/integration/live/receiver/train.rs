@@ -391,6 +391,7 @@ async fn only_unrelated_events_let_both_refs_advance() {
         "one",
         "onewithdraw",
         "oneheld",
+        "oneunreadable",
         "onecompile",
     ]
     .into_iter()
@@ -462,7 +463,7 @@ async fn only_unrelated_events_let_both_refs_advance() {
         r.reached("before", &mut push);
         let mut blocking = None;
         for n in 0..200 {
-            if n == 89 && case == "unreadable" {
+            if n == 89 && case.ends_with("unreadable") {
                 hub.admin()
                     .publish("evt.bridge.turn", "broken".into())
                     .await
@@ -605,8 +606,8 @@ async fn gate_documents(
         "../../../../../contracts/tester/doc.tester.run.v2.examples/ok/gate.json"
     ))
     .unwrap();
-    let id = format!("20261220-070100-ab000{index}");
-    let run_id = format!("20261220-070200-cd000{index}");
+    let id = format!("20261220-070100-ab{index:04}");
+    let run_id = format!("20261220-070200-cd{index:04}");
     for doc in [&mut build, &mut run] {
         doc["repo"] = json!(repo);
         doc["unit"] = json!("repository");
