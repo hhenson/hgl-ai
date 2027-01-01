@@ -4,9 +4,9 @@
     "--profile",
     "seat",
     "--writable",
-    "logins/claude-b/sessions/impl-demo-12.2",
+    "/srv/logins/claude-b/sessions/impl-demo-12.2",
     "--grant-read",
-    "logins/claude-b/sessions/impl-demo-12.2/key",
+    "/srv/logins/claude-b/sessions/impl-demo-12.2/key",
     "--",
     "seat-claude",
     "run"

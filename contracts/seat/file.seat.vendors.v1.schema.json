@@ -26,7 +26,7 @@
           "login_dir": {
             "type": "string",
             "pattern": "^[A-Z][A-Z0-9_]{0,63}$",
-            "description": "The environment variable that points the vendor's CLI at a login's directory, as `login_dir.name` of `cmd.seat.describe`. Absent: the adaptor keeps no login outside the CLI's default place (`login_dir.available` of `cmd.seat.describe` is false), and the OS user has one login, in its home."
+            "description": "The environment variable that points the vendor's CLI at a login's directory, as `login_dir.name` of `cmd.seat.describe`. Absent: the adaptor keeps no login outside the CLI's default place (`login_dir.available` of `cmd.seat.describe` is false), and the OS user has one login, in the adaptor's home: `home` of the adaptor's table in the host file, by default the OS user's."
           },
           "login_files": {
             "type": "array",
@@ -34,7 +34,7 @@
               "type": "string",
               "pattern": "^\\.?[A-Za-z0-9_-][A-Za-z0-9._-]*(/\\.?[A-Za-z0-9_-][A-Za-z0-9._-]*)*$"
             },
-            "description": "The files in which the CLI keeps a sign-in, each that it may use: relative to the login's directory, or to the user's home where `login_dir` is absent. Not each has to be there, and a CLI can name one otherwise for another region. It grants nothing: what a run may read is `login_files` of `cmd.seat.where`. Absent: none is known."
+            "description": "The files in which the CLI keeps a sign-in, each that it may use: relative to the login's directory, or to the adaptor's home, as `login_dir` says, where that is absent. Not each has to be there, and a CLI can name one otherwise for another region. It grants nothing: what a run may read is `login_files` of `cmd.seat.where`. Absent: none is known."
           }
         },
         "required": [

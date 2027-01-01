@@ -70,9 +70,9 @@
               "type": "array",
               "items": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^/"
               },
-              "description": "Added (hgl-ai#8208): the files of the login, outside `dir`, that the run has to read and may not write, such as one that a link in `dir` stands for. The adaptor names each from the login's own place and never from what a link in `dir` says, since the run can write there. Who starts the run names each to cap (`--grant-read` of cmd.cap.run). For this host's use only. Empty: the run needs none. Absent: the adaptor does not say, as before."
+              "description": "Added (hgl-ai#8208): the files of the login, outside `dir`, that the run has to read and may not write, such as one that a link in `dir` stands for. The adaptor names each from the login's own place and never from what a link in `dir` says, since the run can write there. Each is an absolute path on this host, which the adaptor completes from its own settings; who starts the run names it to cap as it is (`--grant-read` of cmd.cap.run). For this host's use only. Empty: the run needs none. Absent: the adaptor does not say, as before."
             }
           },
           "required": [

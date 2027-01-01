@@ -20,8 +20,8 @@
   "result": {
     "dir": "sessions/impl-demo-12.2",
     "login_files": [
-      ".gemini/antigravity-cli/antigravity-oauth-token-unified",
-      ".gemini/antigravity-cli/antigravity-oauth-token-unified-session"
+      "/srv/agy-a/.gemini/antigravity-cli/antigravity-oauth-token-unified",
+      "/srv/agy-a/.gemini/antigravity-cli/antigravity-oauth-token-unified-session"
     ]
   }
 }

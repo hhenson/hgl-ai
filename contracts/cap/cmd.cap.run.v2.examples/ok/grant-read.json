@@ -8,9 +8,9 @@
     "--writable",
     "logins/agy-a/sessions/impl-demo-12.2",
     "--grant-read",
-    "home/.gemini/antigravity-cli/antigravity-oauth-token-unified",
+    "/srv/agy-a/.gemini/antigravity-cli/antigravity-oauth-token-unified",
     "--grant-read",
-    "home/.gemini/antigravity-cli/antigravity-oauth-token-unified-session",
+    "/srv/agy-a/.gemini/antigravity-cli/antigravity-oauth-token-unified-session",
     "--",
     "seat-agy",
     "run"
