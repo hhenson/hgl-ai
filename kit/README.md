@@ -99,7 +99,7 @@ Each listing has a 256 MiB budget for retained names, counting each string's
 capacity and four string slots for the set and result. Set it in bytes with
 `NatsHub::with_key_listing_limit`. Exceeding it fails the listing, whichever way
 the names come, as soon as they are too many. Split reads (below) also count the
-deleted names that `STREAM.INFO` lists under the filter.
+deleted names that `STREAM.INFO` lists under the prefix.
 
 On NATS 2.11 and later (ADR-31, multi-subject requests)
 `doc_list` asks once on `$JS.API.DIRECT.GET.KV_<bucket>` (imported as

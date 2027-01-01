@@ -68,14 +68,11 @@ impl<'a> Prefix<'a> {
         })
     }
 
-    /// The subjects of a directory under the prefix, in name order. The filter is of
-    /// whole tokens and can reach more.
-    fn listed(&self, names: BTreeSet<String>) -> Vec<String> {
-        let under = |name: &String| {
-            name.strip_prefix(&self.stem)
-                .is_some_and(|key| key.starts_with(self.keys))
-        };
-        names.into_iter().filter(under).collect()
+    /// Whether a subject of the filter is under the prefix. The filter is of whole tokens
+    /// and can reach more.
+    fn has(&self, subject: &str) -> bool {
+        let key = subject.strip_prefix(&self.stem);
+        key.is_some_and(|key| key.starts_with(self.keys))
     }
 }
 
@@ -124,7 +121,7 @@ impl NatsHub {
         let (first, rest) = loop {
             let read = async {
                 let directory = conn.directory(q, &info, usize::MAX).await?;
-                let mut pages = Pages::new(prefix, q, subject.clone(), directory, size);
+                let mut pages = Pages::new(prefix, subject.clone(), directory, size);
                 let first = pages.next(conn).await?;
                 Ok((first, pages))
             };
@@ -275,11 +272,11 @@ struct Pages {
 }
 
 impl Pages {
-    fn new(prefix: &str, q: &Prefix<'_>, subject: String, d: Directory, size: usize) -> Self {
+    fn new(prefix: &str, subject: String, d: Directory, size: usize) -> Self {
         Self {
             prefix: prefix.to_owned(),
             subject,
-            names: q.listed(d.names).into_iter(),
+            names: d.names.into_iter().collect::<Vec<_>>().into_iter(),
             life: d.life,
             size,
         }
@@ -366,7 +363,7 @@ struct Life {
 
 impl Conn {
     async fn directory(&self, q: &Prefix<'_>, info: &str, budget: usize) -> Result<Directory> {
-        self.filtered_directory(&q.stream, &q.filter, info, budget)
+        self.filtered_directory(&q.stream, &q.filter, info, budget, |name| q.has(name))
             .await?
             .ok_or_else(incomplete)
     }
@@ -378,27 +375,31 @@ impl Conn {
     ) -> Result<Option<BTreeSet<String>>> {
         let info = format!("{API_PREFIX}.STREAM.INFO.{stream}");
         Ok(self
-            .filtered_directory(stream, filter, &info, usize::MAX)
+            .filtered_directory(stream, filter, &info, usize::MAX, |_| true)
             .await?
             .filter(|d| d.life.at != 0)
             .map(|d| d.names))
     }
 
-    /// Its names, deletions among them, may take `budget` bytes.
+    /// The names of the filter that `wanted` takes. They may take `budget` bytes, deletions
+    /// among them.
     async fn filtered_directory(
         &self,
         stream: &str,
         filter: &str,
         info: &str,
         mut budget: usize,
+        wanted: impl Fn(&str) -> bool,
     ) -> Result<Option<Directory>> {
         let api = format!("STREAM.INFO.{stream}");
         let line = connects(self);
         let mut cut = None;
         let mut names = BTreeSet::new();
+        // All that the pages held, wanted or not.
+        let mut seen = 0;
         loop {
             // STREAM.INFO pages use offsets. They must describe the same state.
-            let request = json!({"subjects_filter": filter, "offset": names.len()});
+            let request = json!({"subjects_filter": filter, "offset": seen});
             let page: Page = self
                 .guarded(info, async {
                     self.js
@@ -411,15 +412,16 @@ impl Conn {
             if line != connects(self) || cut.replace(now).is_some_and(|was| was != now) {
                 return Ok(None);
             }
-            let before = names.len();
-            for name in page.state.subjects.into_keys() {
-                if !names.contains(&name) {
-                    budget = KeyListing::spend(budget, &name)?;
-                    names.insert(name);
+            let before = seen;
+            seen += page.state.subjects.len();
+            for name in page.state.subjects.into_keys().filter(|name| wanted(name)) {
+                budget = KeyListing::spend(budget, &name)?;
+                if !names.insert(name) {
+                    return Ok(None);
                 }
             }
             // A bucket that nothing was written to has no sequence and no names.
-            if names.len() == page.total && (page.state.last_seq != 0 || names.is_empty()) {
+            if seen == page.total && (page.state.last_seq != 0 || seen == 0) {
                 return Ok(Some(Directory {
                     life: Life {
                         created: page.created,
@@ -429,7 +431,7 @@ impl Conn {
                     names,
                 }));
             }
-            if names.len() <= before || names.len() > page.total {
+            if seen <= before || seen > page.total {
                 return Ok(None);
             }
         }
@@ -445,7 +447,7 @@ impl Conn {
         let Directory { life, names } = directory;
         // Each name is let go once it is read, so the directory and what `take` keeps of it
         // do not add up.
-        let mut names = q.listed(names).into_iter();
+        let mut names = names.into_iter();
         while names.len() > 0 {
             let chunk: Vec<_> = names.by_ref().take(LIMIT).collect();
             self.read_names(subject, life.at, &chunk, take).await?;
@@ -789,6 +791,12 @@ mod tests {
             let keys = hub.doc_keys(prefix).await;
             assert_eq!(keys, Err(KeyListing::over()), "{prefix}");
         }
+        // The filter reaches all of `rows`, and only the names asked for count.
+        let hub = hub.with_key_listing_limit(700);
+        let some = hub.doc_keys("doc.state.rows.102").await.unwrap();
+        assert_eq!(some.len(), 5);
+        let all = hub.doc_keys("doc.state.rows.").await;
+        assert_eq!(all, Err(KeyListing::over()));
     }
 
     #[tokio::test]
