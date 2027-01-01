@@ -649,16 +649,17 @@ fn parse_status(value: &str) -> Result<crate::build::BuildStatus> {
         "fail" => Ok(BuildStatus::Fail),
         "not-run" => Ok(BuildStatus::NotRun),
         "stopped" => Ok(BuildStatus::Stopped),
+        "skipped" => Ok(BuildStatus::Skipped),
         _ => Err(usage(format!(
             "invalid --status {value:?}: expected queued, paused, running, pass, fail, \
-             not-run, or stopped"
+             not-run, stopped, or skipped"
         ))),
     }
 }
 
 /// The purposes that the run document allows.
-const PURPOSES: [&str; 7] = [
-    "iterate", "ready", "gate", "custom", "release", "artifact", "nightly",
+const PURPOSES: [&str; 8] = [
+    "iterate", "ready", "gate", "custom", "release", "artifact", "nightly", "main",
 ];
 
 fn next_value<'a>(

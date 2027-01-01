@@ -559,9 +559,16 @@ If it asks again before the note is admitted, the bridge refuses that note, sinc
 
 ## Steps that an author names
 
-An author's `iterate` build with `worktree_trigger` `manual` runs the steps that it names and
-those that they and its named tests need. The operator's runs exactly the named ones
-(`req.builder.run.v2`, hgl-ai#7868).
+Which steps an `iterate` build runs (`req.builder.run.v2`, hgl-ai#7868):
+
+| Build | Steps |
+| --- | --- |
+| An author's with `manual` | the named `steps`, and what they and the named tests need |
+| An author's with named tests and no `manual` | those that `on` and `steps` select, and what the tests need, whatever its `on` |
+| The operator's with `manual` | exactly the named `steps` |
+
+An author's build is refused where a step that `manual` names, or one that has to be added,
+does not run on main.
 
 These settings of `builder` in `doc.rules.v2` are maps by host, then repository:
 
