@@ -188,6 +188,7 @@ pub fn reply_subject(unit: &str, nkey: &str, kind: &str, id: &str) -> String {
 
 /// A connection to the hub on NATS, as one identity.
 pub struct NatsHub {
+    timing: settings::Timing,
     host: Option<String>,
     conn: Arc<Conn>,
     nkey: String,
@@ -787,6 +788,7 @@ impl NatsHub {
             writes_notes: may_publish(&info, "note.x"),
         };
         Ok(Self {
+            timing: settings::Timing::default(),
             host,
             conn: Arc::new(conn),
             nkey: cred.public_key(),
@@ -904,7 +906,8 @@ impl NatsHub {
         let consumer = self.conn.open(stream, config.clone()).await?;
         let durable = config.durable_name.is_some();
         Ok(Reader {
-            pull_for: durable.then(|| PullFor::new(settings::process_path().ok())),
+            pull_for: durable
+                .then(|| PullFor::new(settings::process_path().ok(), self.timing.clone())),
             conn: self.conn.clone(),
             stream: stream.to_owned(),
             config,
@@ -1598,9 +1601,9 @@ struct PullFor {
 }
 
 impl PullFor {
-    fn new(file: Option<PathBuf>) -> Self {
+    fn new(file: Option<PathBuf>, timing: settings::Timing) -> Self {
         Self {
-            every: Every::new(file, "pull_for", PULL_FOR, MAX_PULL.as_secs()),
+            every: Every::new(file, "pull_for", PULL_FOR, MAX_PULL.as_secs()).with_timing(timing),
             said: None,
         }
     }
@@ -2431,6 +2434,10 @@ fn stream_of_filter(f: &str) -> Option<&'static str> {
 
 #[async_trait]
 impl Hub for NatsHub {
+    fn kit_timing(&self) -> settings::Timing {
+        self.timing.clone()
+    }
+
     fn identity(&self) -> &str {
         &self.conn.identity
     }
@@ -3366,7 +3373,7 @@ mod tests {
     fn pull_for_is_read_again_and_a_bad_value_keeps_the_last_good_one() {
         let dir = crate::testing::hub_process::OwnedDir::new("kit-pull").unwrap();
         let file = dir.path().join("host.toml");
-        let mut pull_for = PullFor::new(Some(file.clone()));
+        let mut pull_for = PullFor::new(Some(file.clone()), settings::Timing::default());
         assert_eq!(pull_for.now(), Duration::from_secs(PULL_FOR));
         for (text, secs) in [("1s", 1), ("0s", 1), ("31s", 1), ("30s", 30)] {
             std::fs::write(&file, format!("[kit]\npull_for = \"{text}\"\n")).unwrap();

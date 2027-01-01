@@ -664,6 +664,7 @@ impl MemoryHub {
             identity: identity.to_owned(),
             host,
             playing: false,
+            timing: crate::settings::Timing::default(),
         }
     }
 
@@ -1444,6 +1445,7 @@ pub struct MemoryClient {
     identity: String,
     host: Option<String>,
     playing: bool,
+    timing: crate::settings::Timing,
 }
 
 impl MemoryClient {
@@ -1949,6 +1951,10 @@ impl MemoryClient {
 
 #[async_trait]
 impl Hub for MemoryClient {
+    fn kit_timing(&self) -> crate::settings::Timing {
+        self.timing.clone()
+    }
+
     fn identity(&self) -> &str {
         &self.identity
     }

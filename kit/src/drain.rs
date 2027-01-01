@@ -13,8 +13,8 @@ const MOST: u64 = 60;
 
 /// `[kit] job_look_again` of the host `file` in milliseconds. By its bounds it is neither no
 /// wait nor one without an end.
-pub(crate) fn look_again_ms(file: Option<PathBuf>) -> u32 {
-    let mut wait = Every::new(file, "job_look_again", DEFAULT, MOST);
+pub(crate) fn look_again_ms(file: Option<PathBuf>, timing: crate::settings::Timing) -> u32 {
+    let mut wait = Every::new(file, "job_look_again", DEFAULT, MOST).with_timing(timing);
     if let Some(why) = wait.reread() {
         tracing::warn!(%why, "using the default wait for the end of a job");
     }
@@ -86,8 +86,14 @@ mod tests {
     fn the_host_file_sets_a_bounded_wait() -> Result<()> {
         let dir = crate::testing::hub_process::OwnedDir::new("job-look-again")?;
         let file = dir.path().join("host.toml");
-        assert_eq!(look_again_ms(None), 1000);
-        assert_eq!(look_again_ms(Some(file.clone())), 1000);
+        assert_eq!(
+            look_again_ms(None, crate::settings::Timing::default()),
+            1000
+        );
+        assert_eq!(
+            look_again_ms(Some(file.clone()), crate::settings::Timing::default()),
+            1000
+        );
         for (text, ms) in [
             ("1s", 1000),
             ("5s", 5000),
@@ -99,7 +105,7 @@ mod tests {
             ("4294967296s", 1000),
         ] {
             std::fs::write(&file, format!("[kit]\njob_look_again = {text:?}\n"))?;
-            let got = look_again_ms(Some(file.clone()));
+            let got = look_again_ms(Some(file.clone()), crate::settings::Timing::default());
             if got != ms {
                 bail!("{text}: {got}");
             }

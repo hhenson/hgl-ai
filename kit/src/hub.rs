@@ -1218,6 +1218,11 @@ pub trait Hub: Send + Sync {
     /// The host of this per-host identity. A single identity has none.
     fn host(&self) -> Option<&str>;
 
+    #[doc(hidden)]
+    fn kit_timing(&self) -> crate::settings::Timing {
+        crate::settings::Timing::default()
+    }
+
     /// The clock that stamps the envelope and that a request's `until` is read against.
     fn clock(&self) -> Arc<dyn Clock>;
 

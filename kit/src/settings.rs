@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+mod timing;
+pub(crate) use timing::RULES as TIMING_RULES;
+pub use timing::Timing;
+
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -222,6 +226,7 @@ const TABLE: &str = "kit";
 pub(crate) struct Every {
     file: Option<PathBuf>,
     key: &'static str,
+    timing: Option<Timing>,
     /// In seconds, where the file does not say.
     default: u64,
     most: u64,
@@ -234,10 +239,16 @@ impl Every {
         Self {
             file,
             key,
+            timing: None,
             default,
             most,
             secs: default,
         }
+    }
+
+    pub(crate) fn with_timing(mut self, timing: Timing) -> Self {
+        self.timing = Some(timing);
+        self
     }
 
     /// Why the file's value is not in force. It names the key and never the value.
@@ -252,6 +263,13 @@ impl Every {
     }
 
     fn read(&self) -> std::result::Result<u64, String> {
+        if let Some(value) = self
+            .timing
+            .as_ref()
+            .and_then(|timing| timing.value(self.key))
+        {
+            return Ok(value);
+        }
         let Some(value) = kit_value(self.file.as_deref(), self.key)? else {
             return Ok(self.default);
         };
@@ -270,6 +288,7 @@ impl Every {
 pub(crate) struct Count {
     file: Option<PathBuf>,
     key: &'static str,
+    timing: Option<Timing>,
     /// Where the file does not say.
     default: u64,
     range: RangeInclusive<u64>,
@@ -287,10 +306,16 @@ impl Count {
         Self {
             file,
             key,
+            timing: None,
             default,
             range,
             n: default,
         }
+    }
+
+    pub(crate) fn with_timing(mut self, timing: Timing) -> Self {
+        self.timing = Some(timing);
+        self
     }
 
     /// Why the file's value is not in force. It names the key and never the value.
@@ -305,6 +330,13 @@ impl Count {
     }
 
     fn read(&self) -> std::result::Result<u64, String> {
+        if let Some(value) = self
+            .timing
+            .as_ref()
+            .and_then(|timing| timing.value(self.key))
+        {
+            return Ok(value);
+        }
         let Some(value) = kit_value(self.file.as_deref(), self.key)? else {
             return Ok(self.default);
         };

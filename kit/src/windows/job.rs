@@ -148,7 +148,10 @@ fn drain(job: HANDLE, port: HANDLE) -> Result<()> {
         Ok(accounting.ActiveProcesses)
     };
     // Read once for each job, so a change needs no restart.
-    let wait = crate::drain::look_again_ms(crate::settings::process_path().ok());
+    let wait = crate::drain::look_again_ms(
+        crate::settings::process_path().ok(),
+        crate::settings::Timing::windows_jobs(),
+    );
     let packet = || {
         let (mut message, mut key, mut value) = (0, 0, ptr::null_mut());
         // SAFETY: the caller keeps the private port open. Job packets carry opaque

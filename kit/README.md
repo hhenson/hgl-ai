@@ -353,6 +353,16 @@ on one host each read their own. Only a program that uses `Contracts`, `Schemas`
   is no file of the host.
 - The examples are not in it: `examples` is an error there. Tests read the tree's or a pack's.
 
+## Shared service timing
+
+The host's entries under `kit` in `doc.rules.v2` override `[kit]` for
+`alive_every`, `silent_after`, `ready_every`, `stop_for`, `job_look_again`
+and `pull_for`. Durations in rules are whole seconds. A service starts with
+its local settings and applies the latest rules once it can read them.
+Removing a rule restores the host file value or its default. An invalid update
+keeps the last usable overrides and reports a `kit_rules` health warning.
+An interval already in use runs to its original deadline.
+
 ## The sign that a service runs
 
 A service writes `doc.<unit>.alive.<host>` (`alive.v1`) as it starts and then every
