@@ -47,7 +47,8 @@ impl Projector {
             Some(picture) if picture.epoch != epoch => {
                 Err("a skip, an unskip or a rebuild came after the picture".into())
             }
-            Some(picture) => {
+            Some(mut picture) => {
+                picture.trim_points(reading.policy.points);
                 if let Some(place) = picture.unsettled {
                     if unfinished(hub, place, reading).await? {
                         let round = picture.round(0);

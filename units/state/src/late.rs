@@ -43,6 +43,14 @@ pub(super) fn rewind(old: &Picture, entries: &[Entry], delivering: Option<u64>) 
 }
 
 impl Picture {
+    pub(super) fn trim_points(&mut self, limit: usize) {
+        let excess = self.points.len().saturating_sub(limit);
+        if excess > 0 {
+            self.points.drain(..excess);
+            self.resave = true;
+        }
+    }
+
     /// Before the fold of `e`: keep a copy if a later link can change it.
     pub(super) fn keep_point(&mut self, e: &Event, limit: usize) {
         if let Some(id) = self.fleet.requests.missing_source(e) {
@@ -232,4 +240,29 @@ pub(super) async fn refold(
         }
     }
     Ok(Some(new))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reducing_the_point_limit_keeps_the_newest_and_marks_the_picture_for_save() {
+        let mut picture = Picture {
+            points: (1..=3)
+                .map(|place| Point {
+                    link: Link::Build(place.to_string()),
+                    place,
+                    picture: Picture::default(),
+                })
+                .collect(),
+            ..Picture::default()
+        };
+
+        picture.trim_points(1);
+
+        assert_eq!(picture.points.len(), 1);
+        assert_eq!(picture.points[0].place, 3);
+        assert!(picture.resave);
+    }
 }

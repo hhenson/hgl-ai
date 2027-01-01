@@ -15,7 +15,6 @@ pub(super) struct Policy {
     pub turn: usize,
     pub lag_ms: i64,
     pub index_reads: usize,
-    pub part_bytes: usize,
     pub usual_bytes: usize,
 }
 
@@ -34,7 +33,6 @@ impl Default for Policy {
             turn: 64,
             lag_ms: 100,
             index_reads: 64,
-            part_bytes: 500 * 1024,
             usual_bytes: 512 * 1024,
         }
     }
@@ -71,7 +69,6 @@ impl Policy {
         policy.turn = count("turn", policy.turn);
         policy.lag_ms = state["lag_ms"].as_i64().unwrap_or(policy.lag_ms);
         policy.index_reads = count("index_reads", policy.index_reads);
-        policy.part_bytes = count("part_bytes", policy.part_bytes);
         policy.usual_bytes = count("usual_bytes", policy.usual_bytes);
         Ok(policy)
     }
@@ -106,7 +103,7 @@ mod tests {
                     "usual_durations": 7, "beside_reads_per_second": 40, "rebuild_attempts": 3,
                     "event_keep_days": 4, "day_lines": 17, "day_bytes": 4096, "text_chars": 30,
                     "points": 2, "near": 11, "turn": 4, "lag_ms": 8, "index_reads": 3,
-                    "part_bytes": 64, "usual_bytes": 4096
+                    "usual_bytes": 4096
                 }}),
             )
             .await
@@ -127,7 +124,6 @@ mod tests {
                 turn: 4,
                 lag_ms: 8,
                 index_reads: 3,
-                part_bytes: 64,
                 usual_bytes: 4096,
             }
         );
@@ -153,7 +149,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_rules_event_changes_the_day_projection_without_a_restart() {
-        let (bus, _) = MemoryHub::scripted();
+        let (bus, clock) = MemoryHub::scripted();
         let writer = bus.connect("rules");
         let ctx = Ctx {
             unit: "state".into(),
@@ -177,11 +173,13 @@ mod tests {
         };
 
         assert_eq!(projector.handle(&ctx, &deliver(1)).await, Handled::Done);
+        assert_eq!(projector.handle(&ctx, &deliver(2)).await, Handled::Done);
+        clock.advance(chrono::Duration::days(1));
         let revision = writer
             .doc_create(name, json!({"state":{"day_lines":1,"text_chars":4}}))
             .await
             .unwrap();
-        assert_eq!(projector.handle(&ctx, &deliver(2)).await, Handled::Done);
+        assert_eq!(projector.handle(&ctx, &deliver(3)).await, Handled::Done);
         let doc = ctx.hub.doc_get(&day).await.unwrap().unwrap().value;
         assert_eq!(doc["cut"], 1);
         assert_eq!(doc["lines"][0]["text"], "cap…");
@@ -190,15 +188,15 @@ mod tests {
             .doc_update(name, json!({"state":{"day_lines":0}}), revision)
             .await
             .unwrap();
-        assert_eq!(projector.handle(&ctx, &deliver(3)).await, Handled::Done);
-        let doc = ctx.hub.doc_get(&day).await.unwrap().unwrap().value;
-        assert_eq!(doc["cut"], 2);
-
-        writer.doc_update(name, json!({}), revision).await.unwrap();
         assert_eq!(projector.handle(&ctx, &deliver(4)).await, Handled::Done);
         let doc = ctx.hub.doc_get(&day).await.unwrap().unwrap().value;
+        assert_eq!(doc["cut"], 1);
+
+        writer.doc_update(name, json!({}), revision).await.unwrap();
+        assert_eq!(projector.handle(&ctx, &deliver(5)).await, Handled::Done);
+        let doc = ctx.hub.doc_get(&day).await.unwrap().unwrap().value;
         assert!(doc.get("cut").is_none());
-        assert_eq!(rows(&doc["lines"]).len(), 4);
+        assert_eq!(rows(&doc["lines"]).len(), 2);
         assert!(text(&doc["lines"][0]["text"]).starts_with("caps.impl-1"));
     }
 }

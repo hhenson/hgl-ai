@@ -2065,16 +2065,32 @@ impl Projector {
         reading
     }
 
+    async fn publish_picture(
+        hub: &dyn Hub,
+        picture: &mut Picture,
+        reading: &Reading,
+    ) -> Result<()> {
+        picture.days.refresh(reading.policy, hub.clock().now());
+        picture.publish_summaries(reading.policy)?;
+        let added =
+            if picture.usual_limits != Some((reading.policy.shown, reading.policy.usual_bytes)) {
+                picture.compare_usual(reading.policy)
+            } else {
+                Vec::new()
+            };
+        publish(hub, picture, reading).await?;
+        for key in added {
+            picture.docs.remove(&key);
+        }
+        Ok(())
+    }
+
     async fn load(&self, hub: &dyn Hub) -> Result<()> {
         let mut slot = self.0.slot.lock().await;
         let reading = self.limits(hub, true).await;
         let reading = &reading;
         let mut picture = restore(hub, None, None, reading).await?;
-        let added = picture.compare_usual(reading.policy);
-        publish(hub, &mut picture, reading).await?;
-        for key in added {
-            picture.docs.remove(&key);
-        }
+        Self::publish_picture(hub, &mut picture, reading).await?;
         picture.resave |= picture.through > picture.saved_through;
         self.save(hub, &mut picture, reading).await;
         *slot = Some(picture);
@@ -2182,6 +2198,9 @@ impl Projector {
         let mut slot = self.0.slot.lock().await;
         let reading = self.limits(hub, msg.env.kind == "evt.rules.changed").await;
         let reading = &reading;
+        if let Some(picture) = slot.as_mut() {
+            picture.trim_points(reading.policy.points);
+        }
         if has_note_evidence(msg) {
             let e = Event::new(msg, String::new());
             let mut prefix = Picture::default();
@@ -2266,7 +2285,6 @@ impl Projector {
                     "NOTE evidence changed after validation"
                 );
                 p.entries += 1;
-                p.publish_summaries(reading.policy)?;
                 Some(p)
             }
             Some(p) if appends(&p) && msg.place.seq > p.through && disposition(msg).is_none() => {
@@ -2278,16 +2296,7 @@ impl Projector {
             Some(p) => p,
             None => restore(hub, Some(msg.place.seq), Some(msg), reading).await?,
         };
-        let added =
-            if picture.usual_limits != Some((reading.policy.shown, reading.policy.usual_bytes)) {
-                picture.compare_usual(reading.policy)
-            } else {
-                Vec::new()
-            };
-        publish(hub, &mut picture, reading).await?;
-        for key in added {
-            picture.docs.remove(&key);
-        }
+        Self::publish_picture(hub, &mut picture, reading).await?;
         let retry = picture.retry_after.take();
         // It changes what earlier events mean, in each fold.
         let unfit = retry.is_some() || disposition(msg).is_some();
@@ -2316,7 +2325,7 @@ impl Projector {
             if unfit {
                 rebuild::begin_epoch(hub, &reading.fold, &mut picture).await?;
             }
-            publish(hub, &mut picture, reading).await?;
+            Self::publish_picture(hub, &mut picture, reading).await?;
             check_writer(hub, picture.writer).await?;
         }
         self.save(hub, &mut picture, reading).await;

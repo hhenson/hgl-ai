@@ -18,7 +18,6 @@ const PARTS: &str = "doc.state.picture.";
 /// beside it once that is done. So the writer sees whether to list again.
 const MARK: &str = "doc.state.picture.mark";
 // As a string in JSON a part can take twice its size, below the hub's limit.
-#[cfg(test)]
 const PART_BYTES: usize = 500 * 1024;
 /// The issues whose tasks are saved together. Work is mostly on issues with
 /// near numbers, so the parts of old ones stay as they are.
@@ -234,6 +233,7 @@ pub(super) async fn follow(
     defer_tail: bool,
     reading: &Reading,
 ) -> Result<Result<Picture, String>> {
+    picture.trim_points(reading.policy.points);
     let covered = later.partition_point(|&seq| seq <= picture.through);
     let tail = &later[covered..];
     let mut entries = read_entries(hub, tail, "later events read", reading).await?;
@@ -318,6 +318,7 @@ async fn load(hub: &dyn Hub, head: &Head, reading: &Reading) -> Result<Option<Pi
         .ok()
         .filter(|p| p.through == head.through && p.entries == head.entries);
     if let Some(picture) = &mut picture {
+        picture.trim_points(reading.policy.points);
         // The documents in it can be of another `usual_durations`.
         picture.show_usual_again(reading.policy);
         for point in &mut picture.points {
@@ -471,14 +472,11 @@ async fn put_parts(
     let mut used = BTreeSet::new();
     let mut sections = Vec::new();
     let texts = split(picture)?;
-    let total: usize = texts
-        .iter()
-        .map(|(_, text)| pieces(text, reading.policy.part_bytes).len())
-        .sum();
+    let total: usize = texts.iter().map(|(_, text)| pieces(text).len()).sum();
     let mut n = 0;
     for (name, text) in texts {
         let mut parts = Vec::new();
-        for piece in pieces(&text, reading.policy.part_bytes) {
+        for piece in pieces(&text) {
             reading.step("parts of the picture saved", n, total).await;
             n += 1;
             let part = digest(piece);
@@ -621,10 +619,10 @@ pub(super) fn mark(doc: &Value) -> String {
     mark
 }
 
-fn pieces(mut text: &str, part_bytes: usize) -> Vec<&str> {
+fn pieces(mut text: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    while text.len() > part_bytes {
-        let mut end = part_bytes;
+    while text.len() > PART_BYTES {
+        let mut end = PART_BYTES;
         while !text.is_char_boundary(end) {
             end -= 1;
         }
@@ -903,11 +901,11 @@ mod tests {
     fn a_long_text_is_cut_between_characters_and_joins_again() {
         // The first cut would fall inside a character.
         let text = format!("x{}", "\u{e9}".repeat(PART_BYTES));
-        let parts = pieces(&text, PART_BYTES);
+        let parts = pieces(&text);
         assert_eq!(parts.len(), 3);
         assert!(parts.iter().all(|p| p.len() <= PART_BYTES));
         assert!(parts.concat() == text);
-        assert_eq!(pieces("", PART_BYTES), [""]);
+        assert_eq!(pieces(""), [""]);
     }
 
     #[test]

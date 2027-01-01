@@ -431,12 +431,13 @@ Each operation uses one snapshot. Missing keys restore the defaults in
 A rejected section leaves the last valid values in effect, or the defaults at
 startup. Service health reports the rejection.
 
-Day limits apply when a day document is rendered. `event_keep_days` can only
+Changing day limits refreshes the days inside the event history window. `event_keep_days` can only
 shorten the 14-day history window and does not change hub retention.
 `text_chars` applies after redaction. The rules grant no hub rights and cannot
 change credentials, document ownership or rebuild authorization. Thread and
 timeline partitioning stays fixed so saved prefixes and full replays keep the
-same part boundaries.
+same part boundaries. Saved picture parts stay fixed because very small parts
+can make the saved head exceed the hub document limit.
 
 ### Beside a running state
 

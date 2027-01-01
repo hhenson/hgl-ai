@@ -62,6 +62,8 @@ struct Day {
 pub struct Days {
     days: BTreeMap<String, Day>,
     changed: BTreeSet<String>,
+    #[serde(skip)]
+    limits: Option<(i64, usize, usize, usize)>,
 }
 
 impl Days {
@@ -89,6 +91,24 @@ impl Days {
         }
         day.folded = e.folded.clone();
         self.changed.insert(date);
+    }
+
+    pub fn refresh(&mut self, policy: Policy, now: hgl_ai_kit::Time) {
+        let limits = (
+            policy.event_keep_days,
+            policy.day_lines,
+            policy.day_bytes,
+            policy.text_chars,
+        );
+        if self.limits != Some(limits) {
+            self.limits = Some(limits);
+            self.changed.extend(
+                self.days
+                    .keys()
+                    .filter(|date| !past(&format!("{PREFIX}{date}"), now, policy.event_keep_days))
+                    .cloned(),
+            );
+        }
     }
 
     /// The documents that changed since the last call. A replay asks once.
