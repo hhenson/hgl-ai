@@ -11,6 +11,29 @@ use serde_json::Value;
 /// How many `$ref`s a check follows from one into the next, as in `testing::schema`.
 pub const MAX_DEPTH: usize = 64;
 
+/// The keywords that hold a schema, and those that hold several by name or index. All else
+/// in a schema is data, such as what a `const` or an `enum` gives.
+const HOLDS_ONE: [&str; 8] = [
+    "items",
+    "additionalProperties",
+    "not",
+    "if",
+    "then",
+    "else",
+    "contains",
+    "propertyNames",
+];
+const HOLDS_SEVERAL: [&str; 8] = [
+    "properties",
+    "$defs",
+    "definitions",
+    "patternProperties",
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "prefixItems",
+];
+
 /// The schemas that a program was built with, by contract ID, and their patterns. A unit
 /// keeps one in a `LazyLock`.
 pub struct ContractCheck {
@@ -23,7 +46,9 @@ impl ContractCheck {
     /// error is that of a pattern that does not compile.
     pub fn new(files: Value) -> Result<Self, regex::Error> {
         let mut patterns = HashMap::new();
-        collect(&files, &mut patterns)?;
+        for schema in files.as_object().into_iter().flat_map(|m| m.values()) {
+            collect(schema, &mut patterns)?;
+        }
         Ok(Self { files, patterns })
     }
 
@@ -135,20 +160,30 @@ impl ContractCheck {
     }
 }
 
-/// Every `pattern` in `v`, compiled once.
-fn collect(v: &Value, out: &mut HashMap<String, Regex>) -> Result<(), regex::Error> {
-    match v {
-        Value::Object(m) => {
-            if let Some(p) = v["pattern"].as_str()
-                && !out.contains_key(p)
-            {
-                out.insert(p.into(), Regex::new(p)?);
+/// The `pattern` of the schema `s` and of each schema in it that `schema_at` can name,
+/// compiled once.
+fn collect(s: &Value, out: &mut HashMap<String, Regex>) -> Result<(), regex::Error> {
+    let Some(map) = s.as_object() else {
+        return Ok(());
+    };
+    for (word, held) in map {
+        match (word.as_str(), held) {
+            ("pattern", Value::String(p)) => {
+                if !out.contains_key(p) {
+                    out.insert(p.clone(), Regex::new(p)?);
+                }
             }
-            m.values().try_for_each(|field| collect(field, out))
+            (one, _) if HOLDS_ONE.contains(&one) => collect(held, out)?,
+            (several, Value::Object(all)) if HOLDS_SEVERAL.contains(&several) => {
+                all.values().try_for_each(|sub| collect(sub, out))?;
+            }
+            (several, Value::Array(all)) if HOLDS_SEVERAL.contains(&several) => {
+                all.iter().try_for_each(|sub| collect(sub, out))?;
+            }
+            _ => {}
         }
-        Value::Array(a) => a.iter().try_for_each(|field| collect(field, out)),
-        _ => Ok(()),
     }
+    Ok(())
 }
 
 /// `1.0` is no `integer` here, though `testing::schema` takes it for one.
@@ -171,20 +206,10 @@ fn of_type(t: &Value, v: &Value) -> bool {
 pub(crate) fn schema_at<'a>(whole: &'a Value, pointer: &str) -> Option<&'a Value> {
     let mut steps = pointer.split('/').skip(1);
     while let Some(step) = steps.next() {
-        match step {
-            "items"
-            | "additionalProperties"
-            | "not"
-            | "if"
-            | "then"
-            | "else"
-            | "contains"
-            | "propertyNames" => {}
-            "properties" | "$defs" | "definitions" | "patternProperties" | "anyOf" | "oneOf"
-            | "allOf" | "prefixItems" => {
-                steps.next()?;
-            }
-            _ => return None,
+        if HOLDS_SEVERAL.contains(&step) {
+            steps.next()?;
+        } else if !HOLDS_ONE.contains(&step) {
+            return None;
         }
     }
     whole
@@ -240,7 +265,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::testing::{data, player::Contracts};
+    use crate::testing::data;
+    use crate::testing::player::{Contracts, is_whole};
 
     fn read(path: &Path) -> Value {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
@@ -269,12 +295,7 @@ mod tests {
             for example in ok.iter().chain(&bad) {
                 let whole = &example.value;
                 // Of a whole message the schema is that of its body.
-                let v = match whole.as_object() {
-                    Some(m) if m.len() == 2 && m.contains_key("env") => {
-                        m.get("body").unwrap_or(whole)
-                    }
-                    _ => whole,
-                };
+                let v = is_whole(whole).map_or(whole, |(_, body)| body);
                 let reasons = tree.check_value(id, v);
                 let accepted = ALL.accepts(id, v);
                 let file = example.file.display();
@@ -343,6 +364,47 @@ mod tests {
         // An integer is written as one.
         assert!(check.accepts("b.v1", &json!({ "n": 1 })));
         assert!(!check.accepts("b.v1", &json!({ "n": 1.0 })));
+    }
+
+    /// What a `const` or an `enum` gives is data, also a field of it that is named `pattern`.
+    #[test]
+    fn only_the_pattern_of_a_schema_is_compiled() {
+        let data = json!({ "pattern": "[" });
+        let check = ContractCheck::new(json!({
+            "a.v1": { "const": data },
+            "b.v1": { "enum": [data, { "items": data }] },
+            // A property may have the name of a word.
+            "c.v1": { "properties": { "pattern": { "pattern": "^x$" }, "const": { "const": data } } }
+        }))
+        .unwrap();
+        assert!(check.accepts("a.v1", &data));
+        assert!(!check.accepts("a.v1", &json!({ "pattern": "]" })));
+        assert!(check.accepts("b.v1", &data));
+        assert!(check.accepts("c.v1", &json!({ "pattern": "x", "const": data })));
+        assert!(!check.accepts("c.v1", &json!({ "pattern": "y" })));
+    }
+
+    /// Wherever a `$ref` can lead, the pattern there is known.
+    #[test]
+    fn a_pattern_is_compiled_at_each_place_that_a_reference_can_name() {
+        let word = json!({ "pattern": "^x$" });
+        let bad = json!({ "pattern": "[" });
+        let one = HOLDS_ONE.iter().map(|key| (*key, None));
+        let several = HOLDS_SEVERAL.iter().map(|key| (*key, Some("0")));
+        for (key, under) in one.chain(several) {
+            let list = matches!(key, "anyOf" | "oneOf" | "allOf" | "prefixItems");
+            let held = |schema: &Value| match under {
+                None => schema.clone(),
+                Some(_) if list => json!([schema]),
+                Some(at) => json!({ (at): schema }),
+            };
+            let place = under.map_or(format!("#/{key}"), |at| format!("#/{key}/{at}"));
+            let check = ContractCheck::new(json!({ "a.v1": { (key): held(&word) } })).unwrap();
+            assert!(check.accepts_at("a.v1", &place, &json!("x")), "{place}");
+            assert!(!check.accepts_at("a.v1", &place, &json!("y")), "{place}");
+            let refused = ContractCheck::new(json!({ "a.v1": { (key): held(&bad) } }));
+            assert!(refused.is_err(), "{place}");
+        }
     }
 
     #[test]
