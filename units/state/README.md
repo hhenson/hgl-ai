@@ -310,6 +310,9 @@ refused. v2 and v4 have none and stay readable for replay.
 An `evt.coordinator.decision.v2` that is a `park` with `for` is refused where it
 names a seat in `to`, or has a `worker`, `binding`, `tier` or `override`.
 
+One with the action `alert` and the rule `main-failure` names a repository and a
+head, and no task. State takes it and changes no document of a task or a pull request.
+
 ## Start
 
 State saves its picture after each 1,000 events, and after a full read
