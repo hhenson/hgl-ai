@@ -12,6 +12,10 @@ path = "src/root.rs"
 
 [workspace]
 
+# Smaller packed tests still name the file and line of a panic.
+[profile.test]
+strip = "symbols"
+
 [features]
 integration = []
 
