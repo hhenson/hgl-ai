@@ -92,9 +92,9 @@ The debugger's `roles run-build` keeps its usual host slot with or without
 `--tests`. It needs no TEST slot. No iterate build can supply a gate.
 
 A build gets its checkout and its place on the host together, so a waiting build holds
-neither. Among builds that can start, gates go before ordinary builds. Each free place
-goes to the gate whose repository has the fewest gates running on this host.
-Ties and ordinary builds follow arrival order.
+neither. [Order](../../../design/v3/hosts.md#order) says which build that can start goes
+first, and [Until it is built](../../../design/v3/hosts.md#until-it-is-built) has the
+defaults and settings of today.
 A gate whose checkout is in use changes the order of no other build.
 Within a step pool gates also pass ordinary requests, even after their
 backfill window expires.
