@@ -423,19 +423,32 @@ impl Kin {
             kept?;
         } else {
             let once = self.known.lock().unwrap().once.is_some();
-            let mark = if once { mark_of(bus, of).await? } else { None };
+            let mark = mark_of(bus, of).await?;
+            self.change(of, |index| {
+                let same_bucket = mark.is_some()
+                    && index.mark.map(|(created, _)| created) == mark.map(|(created, _)| created);
+                if !same_bucket {
+                    index.names.clear();
+                    index.kin.clear();
+                    index.mark = None;
+                }
+            });
             let read = self.list(bus, of).await;
             self.change(of, |index| {
                 index.mark = mark;
-                index.listed = match &read {
-                    Ok(()) => Some(Ok(())),
-                    // The next look asks again, and is told that the hub is away.
-                    Err(error) if outage::away(error) => None,
-                    Err(error) => {
-                        let unread = error.downcast_ref::<Unreadable>();
-                        Some(Err(unread
-                            .cloned()
-                            .unwrap_or_else(|| Unreadable(of.into()))))
+                index.listed = if !once {
+                    None
+                } else {
+                    match &read {
+                        Ok(()) => Some(Ok(())),
+                        // The next look asks again, and is told that the hub is away.
+                        Err(error) if outage::away(error) => None,
+                        Err(error) => {
+                            let unread = error.downcast_ref::<Unreadable>();
+                            Some(Err(unread
+                                .cloned()
+                                .unwrap_or_else(|| Unreadable(of.into()))))
+                        }
                     }
                 };
             });
@@ -447,17 +460,30 @@ impl Kin {
 
     /// Within a [`snapshot`], after a look read the records `names` of `kin`: whether these
     /// are all. Another attempt can come with no write to those that are known, so where
-    /// the bucket has had any write since the list, the names are listed again.
+    /// the bucket has had any write since the list, the names are listed again. Where the
+    /// bucket was made again, a reused key can hold another ask's record, so the old index
+    /// is dropped.
     async fn settled(&self, bus: &Bus, of: &str, kin: &str, names: &[String]) -> Result<bool> {
         let now = mark_of(bus, of).await?;
-        let same = self.change(of, |index| {
+        let (same, rebuilt) = self.change(of, |index| {
             let same = now.is_some() && index.mark == now;
+            let rebuilt = now.is_none()
+                || index.mark.map(|(created, _)| created) != now.map(|(created, _)| created);
             if !same {
                 index.listed = None;
             }
-            same
+            if rebuilt {
+                index.names.clear();
+                index.kin.clear();
+                index.mark = None;
+            }
+            (same, rebuilt)
         });
-        Ok(same || self.listed(bus, of, kin).await? == names)
+        if same {
+            return Ok(true);
+        }
+        let next = self.listed(bus, of, kin).await?;
+        Ok(!rebuilt && next == names)
     }
 
     /// How many records are read at once.
@@ -1026,6 +1052,17 @@ fn one_head(ask: &Value, msg: &Message) -> bool {
     }
 }
 
+/// Why [`one_head`] refuses a `note.test` v1 reply.
+fn head_mismatch(ask: &Value, msg: &Message) -> Option<&'static str> {
+    if one_head(ask, msg) {
+        return None;
+    }
+    match msg.env.about.as_ref().and_then(|a| a.head.as_deref()) {
+        None => Some("the note states no head in its envelope"),
+        Some(_) => Some("the note's envelope head differs from its body"),
+    }
+}
+
 fn helper(ask: &Value, msg: &Message) -> bool {
     let env = &msg.env;
     let host = from_bridge(&env.sender);
@@ -1079,7 +1116,7 @@ pub(super) fn candidate(by: &Senders, value: &Value, ask: &Value, msg: &Message)
             by.host("tester", &env.sender).is_some() && not_run(value, ask, msg)
         }
         ("build" | "test", "note.test") => {
-            by.host("tester", &env.sender).is_some() && tested(ask, &msg.body) && one_head(ask, msg)
+            by.host("tester", &env.sender).is_some() && tested(ask, &msg.body)
         }
         _ => false,
     }
@@ -1307,7 +1344,11 @@ async fn record(bus: &Bus, of: &str, id: &str) -> Result<Option<Value>> {
     if !kit::hub::is_id(id) || id.contains('.') {
         return Ok(None);
     }
-    let Some(doc) = get(bus, &format!("{of}{id}")).await? else {
+    let key = format!("{of}{id}");
+    let Some(doc) = get(bus, &key).await? else {
+        let _ = READS.try_with(|reads| {
+            reads.borrow_mut().docs.entry(key).or_insert(None);
+        });
         return Ok(None);
     };
     remember(&doc);
@@ -1768,19 +1809,24 @@ async fn tested_counts(bus: &Bus, tested: &Value, head: &str) -> Result<()> {
         "test run {run_id} no longer counts alone: another attempt at it has a result of its \
          own, or is to have one"
     );
-    // As [`succeeds`] has it, the build that the request names needs no look at the others.
-    ensure!(
-        request["id"] == build["id"]
-            || sole_among(
-                bus,
-                BUILDS,
-                &build,
-                &kindred_so_far(bus, BUILDS, &build).await?
-            )
-            .await?,
-        "build {build_id} no longer counts alone: another attempt at it has a result of its \
-         own, or is to have one"
-    );
+    // As [`origin`] and [`succeeds`] have it, a retry or replacement needs the first
+    // attempt's record to prove it took over, and to stand alone among its kind.
+    if request["id"] != build["id"] {
+        let first_id = request["id"]
+            .as_str()
+            .context("build request names no id")?;
+        let first = read(BUILDS, first_id).await?;
+        let tries = kindred_so_far(bus, BUILDS, &build).await?;
+        ensure!(
+            follows_among(bus, BUILDS, &first, &build, Some(&tries)).await?,
+            "build {build_id} no longer counts: it does not answer for {first_id}"
+        );
+        ensure!(
+            sole_among(bus, BUILDS, &build, &tries).await?,
+            "build {build_id} no longer counts alone: another attempt at it has a result of its \
+             own, or is to have one"
+        );
+    }
     Ok(())
 }
 
@@ -2404,6 +2450,12 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
     // What the note names, for the reasons.
     let (run_named, build_named) = (json!(named), json!(build_id));
     let (runs, builds) = (("run", &run_named), ("build", &build_named));
+    if test
+        && !unrun
+        && let Some(why) = head_mismatch(ask, msg)
+    {
+        return no(why, &[asks, runs]);
+    }
     let run = if test {
         let Some(run) = record(bus, RUNS, named).await? else {
             return no("the run has no valid record", &[runs]);
@@ -2737,6 +2789,12 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
         if let Some(run) = &run {
             row["result"]["test"] = result_fields(run);
         }
+    }
+    if test
+        && !unrun
+        && let Some(why) = head_mismatch(&row, msg)
+    {
+        return no(why, &[asks, runs]);
     }
     if !candidate(&bus.senders, value, &row, msg) {
         let ids = [asks, ("work", &row["ref"])];
@@ -6493,5 +6551,42 @@ pub(super) mod tests {
             assert!(line.ends_with(&why), "{line}");
         }
         assert!(!log.contains("private text"), "{log}");
+    }
+
+    /// A Ready release pass whose envelope omits or mismatches the head is refused with a
+    /// reason rather than treated as unrelated.
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_pass_with_bad_envelope_head_has_a_reason() {
+        let rig = Rig::new();
+        rig.put(BUILDS, &ready_build()).await;
+        let run = release(LATER);
+        rig.put(RUNS, &run).await;
+        let ask = json!({"id":"ask-a","kind":"build","ref":FIRST,"purpose":"ready",
+            "expected":"release","head":H1});
+        let value = changed(&desk(), |d| d["asks"] = json!([ask]));
+        let other_head = "2222222222222222222222222222222222222222";
+        for (about, why) in [
+            (
+                about(),
+                format!("the note states no head in its envelope (ask ask-a, run {LATER})"),
+            ),
+            (
+                changed(&about(), |a| a["head"] = json!(other_head)),
+                format!("the note's envelope head differs from its body (ask ask-a, run {LATER})"),
+            ),
+        ] {
+            let reply = told(&run, about);
+            let Weighed::Refused(found) = weigh(&rig.bus, &value, &ask, &reply).await.unwrap()
+            else {
+                panic!("not refused: {why}");
+            };
+            assert_eq!(found.to_string(), why);
+            let admitted = admit(&rig.bus, (OF, &value), None, &reply).await.unwrap();
+            assert!(admitted.is_none(), "{why}");
+            assert_eq!(
+                rig.bus.bound.refusals.of("n-1"),
+                Some(format!("not proven to answer ask-a: {why}"))
+            );
+        }
     }
 }

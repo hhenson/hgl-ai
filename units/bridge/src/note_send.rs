@@ -2351,6 +2351,63 @@ mod relay_tests {
         }
     }
 
+    /// Build A stopped, retry B passed, and the release run tested B. If A's record
+    /// disappears or ceases to justify B before Ready goes out, the Ready is refused.
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_whose_first_build_record_disappeared_is_refused() {
+        const RETRY: &str = "20261217-030000-dddddd";
+        for followed in [false, true] {
+            for (delete, why) in [
+                (true, format!("{BUILDS}{FIRST}, which has no valid record")),
+                (
+                    false,
+                    format!("build {RETRY} no longer counts: it does not answer for {FIRST}"),
+                ),
+            ] {
+                let (p, handler, mut ready) = tested_relay().await;
+                let attempt = |id: &str, status: &str| {
+                    changed(&ready_build(), |b| {
+                        b["id"] = json!(id);
+                        b["status"] = json!(status);
+                    })
+                };
+                put_work(&p, BUILDS, &attempt(FIRST, "stopped")).await;
+                put_work(&p, BUILDS, &attempt(RETRY, "pass")).await;
+                let run = changed(&release(LATER), |r| {
+                    r["build"] = json!(RETRY);
+                    r["asked"]["event"]["build"] = json!(RETRY);
+                });
+                put_work(&p, RUNS, &run).await;
+                ready.body["tested"] = json!({"run":LATER,"build":RETRY});
+                let _index = followed.then(|| replies::follow(&handler.bus));
+                let key = seat::document(&handler.cfg.name);
+                let reserved = p.hub.gate(&format!("wrote:{key}"));
+                let send = handler.publish(ready, None);
+                tokio::pin!(send);
+                tokio::select! {
+                    result = &mut send => panic!("missed the reservation: {result:?}"),
+                    () = reserved.reached() => {}
+                }
+                let builder = p.connect(&p.identity("builder"));
+                let first_key = format!("{BUILDS}{FIRST}");
+                let rev = builder.doc_get(&first_key).await.unwrap().unwrap().revision;
+                if delete {
+                    builder.doc_delete(&first_key, rev).await.unwrap();
+                } else {
+                    builder
+                        .doc_update(&first_key, attempt(FIRST, "running"), rev)
+                        .await
+                        .unwrap();
+                }
+                reserved.open();
+                let case = format!("followed {followed}, delete {delete}");
+                let error = send.await.expect_err(&case).to_string();
+                assert!(error.contains(&why), "{case}: {error}");
+                assert!(p.hub.stored().is_empty(), "{case}");
+            }
+        }
+    }
+
     /// The refusal of a Ready, whatever its type, is in the record of its turn.
     #[tokio::test(start_paused = true)]
     async fn the_end_of_a_turn_says_why_its_ready_was_refused() {

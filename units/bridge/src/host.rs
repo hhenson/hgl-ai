@@ -83,8 +83,21 @@ struct State {
 }
 
 /// For health.
-#[derive(Clone, Default)]
-struct Shown(Arc<Mutex<State>>);
+#[derive(Clone)]
+struct Shown {
+    state: Arc<Mutex<State>>,
+    changed: watch::Sender<u64>,
+}
+
+impl Default for Shown {
+    fn default() -> Self {
+        let (changed, _) = watch::channel(0);
+        Self {
+            state: Default::default(),
+            changed,
+        }
+    }
+}
 
 impl Shown {
     fn wrong(&self, why: impl Into<String>) {
@@ -93,7 +106,7 @@ impl Shown {
 
     /// `published` has the time of an event and that of its sizes.
     fn set(&self, published: Option<(String, String)>, wrong: Option<String>) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if let Some(why) = wrong
             .as_ref()
             .filter(|why| state.wrong.as_ref() != Some(why))
@@ -105,10 +118,12 @@ impl Shown {
             state.sizes = Some(sizes);
         }
         state.wrong = wrong;
+        drop(state);
+        self.changed.send_modify(|n| *n += 1);
     }
 
     fn users(&self, wrong: Option<String>) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if let Some(why) = wrong
             .as_ref()
             .filter(|why| state.users.as_ref() != Some(why))
@@ -116,10 +131,12 @@ impl Shown {
             tracing::warn!("who has the trees of this host: {why}");
         }
         state.users = wrong;
+        drop(state);
+        self.changed.send_modify(|n| *n += 1);
     }
 
     fn check(&self) -> Check {
-        let state = self.0.lock().unwrap();
+        let state = self.state.lock().unwrap();
         let mut published = state.published.clone().unwrap_or("nothing yet".into());
         if let Some(sizes) = &state.sizes {
             published += &format!(", with the sizes of {sizes}");
@@ -192,6 +209,11 @@ impl Room {
 
     pub fn check(&self) -> Check {
         self.shown.check()
+    }
+
+    #[cfg(test)]
+    fn changes(&self) -> watch::Receiver<u64> {
+        self.shown.changed.subscribe()
     }
 }
 

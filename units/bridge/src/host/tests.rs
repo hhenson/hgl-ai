@@ -123,7 +123,6 @@ impl T {
     async fn answer_quick(&mut self, exit: i32, result: Value) {
         let answer = self.quick.recv().await.unwrap();
         let _ = answer.send(Ok(Said { exit, result }));
-        settle().await;
     }
 
     /// The task has gone as far as it can, and asks for no listing.
@@ -150,6 +149,32 @@ impl T {
         let stored = self.p.hub.stored().into_iter();
         let of = stored.filter(|s| s.subject == "evt.bridge.host");
         of.map(|s| s.decode().unwrap()).collect()
+    }
+
+    async fn wait_events(&self, count: usize) -> Vec<Message> {
+        self.p
+            .hub
+            .until(|hub| {
+                hub.stored()
+                    .iter()
+                    .filter(|s| s.subject == "evt.bridge.host")
+                    .count()
+                    >= count
+            })
+            .await;
+        self.events()
+    }
+
+    async fn wait_shows(&self, level: &str, what: &str) {
+        let mut changes = self.room.changes();
+        loop {
+            changes.borrow_and_update();
+            let line = self.room.check().line();
+            if line.starts_with(level) && line.contains(what) {
+                return;
+            }
+            changes.changed().await.unwrap();
+        }
     }
 
     fn shows(&self, level: &str, what: &str) {
@@ -390,9 +415,18 @@ async fn the_first_listing_that_is_good_is_handed_on_with_its_users() {
     for writer in [None, Some(turn("impl"))] {
         let mut t = T::of(true);
         t.answer_quick(2, Value::Null).await;
-        t.shows("warn", "tree list failed with exit 2");
+        t.wait_shows(
+            "warn",
+            "who has the trees is not known: tree list failed with exit 2",
+        )
+        .await;
         t.answer(2, Value::Null).await;
-        settle().await;
+        t.wait_shows(
+            "warn",
+            "who has the trees is not known: tree list failed with exit 2; tree list failed with \
+             exit 2",
+        )
+        .await;
         assert!(t.first.try_recv().is_err());
         t.asks_after(30).await;
         let mut rows = listing();
@@ -405,15 +439,14 @@ async fn the_first_listing_that_is_good_is_handed_on_with_its_users() {
             rows[1]["user"] = writer.clone();
         }
         t.answer(0, rows).await;
-        settle().await;
         let row = |key: &str, user| json!({"key":format!("{PLAYED_HOST}={key}"),"user":user});
         let task = writer.iter().cloned();
         let task = task.chain([turn("review"), turn("review-final")]);
         let mut expected: Vec<_> = task.map(|user| row("demo=12", user)).collect();
         expected.push(row("demo=12=gate", build.clone()));
-        assert_eq!(t.first.try_recv().unwrap(), expected);
+        assert_eq!((&mut t.first).await.unwrap(), expected);
         // The event has neither the readers nor their paths.
-        let event = t.events()[0].body.clone();
+        let event = t.wait_events(1).await[0].body.clone();
         assert_eq!(event["trees"][1].get("user"), writer.as_ref());
         assert!(event["trees"][1].get("reads").is_none());
         assert!(!event.to_string().contains("/work/"), "{event}");
@@ -427,7 +460,7 @@ async fn a_listing_without_readers_hands_on_the_users_of_its_rows() {
     t.answer_quick(0, unsized_listing()).await;
     let gate = &listing()[2];
     let expected = vec![json!({"key":gate["key"],"user":gate["user"]})];
-    assert_eq!(t.first.try_recv().unwrap(), expected);
+    assert_eq!(t.first.await.unwrap(), expected);
 }
 
 #[tokio::test(start_paused = true)]
@@ -438,8 +471,7 @@ async fn a_volume_that_does_not_answer_keeps_no_listing_back() {
         .stuck
         .store(true, std::sync::atomic::Ordering::Relaxed);
     t.answer(0, listing()).await;
-    settle().await;
-    assert_eq!(t.first.try_recv().unwrap().len(), 1, "the gate's user");
+    assert_eq!((&mut t.first).await.unwrap().len(), 1, "the gate's user");
     assert!(t.events().is_empty());
 }
 
@@ -452,16 +484,16 @@ async fn the_users_of_the_trees_do_not_wait_for_the_sizes() {
     // Where it fails the sizes are measured, and it is asked again beside them.
     t.answer_quick(1, json!({"code":"tree","error":"gone"}))
         .await;
-    t.shows("warn", "tree list failed: tree");
-    let sizes = t.asked.try_recv().expect("the listing with the sizes");
+    t.wait_shows("warn", "tree list failed: tree").await;
+    let sizes = t.asked.recv().await.expect("the listing with the sizes");
     t.advance(29);
-    settle().await;
+    t.quiet().await;
     assert!(t.quick.is_empty(), "asked again before the next beat");
     t.advance(1);
     t.answer_quick(0, unsized_listing()).await;
-    assert_eq!(t.first.try_recv().unwrap().len(), 1, "the gate's user");
+    assert_eq!((&mut t.first).await.unwrap().len(), 1, "the gate's user");
+    t.wait_shows("ok", "nothing yet").await;
     assert!(t.events().is_empty());
-    t.shows("ok", "nothing yet");
 
     // It has told all that it is for. The event has the sizes.
     t.advance(60);
@@ -469,8 +501,8 @@ async fn the_users_of_the_trees_do_not_wait_for_the_sizes() {
     assert!(t.quick.is_empty(), "asked again after a good answer");
     let result = listing();
     let _ = sizes.send(Ok(Said { exit: 0, result }));
-    settle().await;
-    assert_eq!(t.events()[0].body["trees"][1]["size_bytes"], 912);
+    let events = t.wait_events(1).await;
+    assert_eq!(events[0].body["trees"][1]["size_bytes"], 912);
 }
 
 #[tokio::test(start_paused = true)]
@@ -479,11 +511,11 @@ async fn health_names_a_listing_without_sizes_that_does_not_end() {
     let since = utc_stamp(t.p.clock.now());
     t.quiet().await;
     t.advance(600);
-    t.quiet().await;
-    t.shows("warn", &format!("tree list runs since {since}"));
+    t.wait_shows("warn", &format!("tree list runs since {since}"))
+        .await;
     t.answer_quick(0, unsized_listing()).await;
-    t.shows("ok", "nothing yet");
-    assert!(!t.asked.is_empty(), "no listing with the sizes");
+    t.wait_shows("ok", "nothing yet").await;
+    let _sizes = t.asked.recv().await.expect("no listing with the sizes");
 }
 
 /// Each listing has a fault of its own, and the way to look at it.
@@ -492,24 +524,31 @@ async fn a_good_answer_on_the_users_hides_no_listing_of_the_sizes_that_does_not_
     let mut t = T::of(true);
     t.answer_quick(2, Value::Null).await;
     let since = utc_stamp(t.p.clock.now());
-    let sizes = t.asked.try_recv().expect("the listing with the sizes");
+    let sizes = t.asked.recv().await.expect("the listing with the sizes");
     // The second try, which takes longer than the first listing with the sizes may.
     t.advance(30);
-    settle().await;
+    let quick = t.quick.recv().await.unwrap();
     t.advance(570);
-    settle().await;
+    t.wait_shows(
+        "warn",
+        &format!("; tree list runs since {since}; last published: nothing yet"),
+    )
+    .await;
     let both = [
         "who has the trees is not known: tree list failed with exit 2".to_owned(),
         format!("; tree list runs since {since}; last published: nothing yet"),
         "`hgl-ai tree list --local --no-size --json` and `hgl-ai tree list --local --json`".into(),
     ];
     both.iter().for_each(|what| t.shows("warn", what));
-    t.answer_quick(0, unsized_listing()).await;
+    let _ = quick.send(Ok(Said {
+        exit: 0,
+        result: unsized_listing(),
+    }));
+    t.wait_shows("warn", "run `hgl-ai tree list --local --json` as")
+        .await;
     t.shows("warn", &format!("tree list runs since {since}"));
-    t.shows("warn", "run `hgl-ai tree list --local --json` as");
     assert!(!t.room.check().line().contains("who has the trees"));
     let result = listing();
     let _ = sizes.send(Ok(Said { exit: 0, result }));
-    settle().await;
-    t.shows("ok", "last published");
+    t.wait_shows("ok", "last published").await;
 }
