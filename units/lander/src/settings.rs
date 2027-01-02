@@ -627,6 +627,10 @@ pub struct Settings {
     /// A pull request with one of these labels does not land. In whatever case.
     #[serde(default = "hold_labels")]
     pub hold_labels: Vec<String>,
+    /// One with any of these starts no gate, and lands all the same once it is tested. A
+    /// label that `hold_labels` has too is a hold.
+    #[serde(default)]
+    pub wait_labels: Vec<String>,
     #[serde(default)]
     pub wide: Wide,
     #[serde(default)]
@@ -684,6 +688,10 @@ impl Settings {
             (settings.write_v5 || !settings.hold_labels.is_empty())
                 && settings.hold_labels.iter().all(|l| !l.trim().is_empty()),
             "hold_labels is empty or has an empty label"
+        );
+        ensure!(
+            settings.wait_labels.iter().all(|l| !l.trim().is_empty()),
+            "wait_labels has an empty label"
         );
         Ok(settings)
     }
@@ -845,6 +853,11 @@ impl Live {
             settings.recipe_wait,
             settings.compile_ahead
         );
+        let line = if settings.wait_labels.is_empty() {
+            line
+        } else {
+            format!("{line}, wait_labels [{}]", settings.wait_labels.join(", "))
+        };
         let line = if settings.write_v5 {
             format!("{line}, write_v5 true")
         } else {
@@ -1341,6 +1354,23 @@ mod tests {
             assert_eq!(live.current().hold_labels, ["wait"], "{bad}");
             assert!(live.shown().1.is_some(), "{bad}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_wait_labels_are_live_and_none_by_default() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let write = |labels: &str| std::fs::write(file.path(), format!("{FILE}{labels}"));
+        write("")?;
+        let live = Live::open(file.path())?;
+        assert!(live.current().wait_labels.is_empty());
+        write("wait_labels=['later']\n")?;
+        assert_eq!(live.for_repo("demo").wait_labels, ["later"]);
+        assert_eq!(live.current().hold_labels, hold_labels());
+        assert!(live.shown().0.ends_with("wait_labels [later]"));
+        write("wait_labels=[' ']\n")?;
+        assert_eq!(live.current().wait_labels, ["later"]);
+        assert!(live.shown().1.unwrap().contains("wait_labels"));
         Ok(())
     }
 
