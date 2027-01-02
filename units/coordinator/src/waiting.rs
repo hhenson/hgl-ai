@@ -12,7 +12,7 @@ use hgl_ai_kit::{
 use crate::{
     For,
     again::{Retry, RetryKind},
-    dispatch::{Reading, Row},
+    dispatch::{DeadEnd, Reading, Row},
     redact::single_line,
     waits_for::{self, Entry, Waiting},
 };
@@ -25,6 +25,8 @@ const MAX_SAYS: usize = 400;
 pub(crate) struct Lists {
     pub retry: Option<Retry>,
     pub declared: Option<Waiting>,
+    /// An implementor is bound, so the change is its own whoever wrote it.
+    pub implementor: bool,
 }
 
 fn unit(name: &str, host: Option<String>) -> Debtor {
@@ -50,15 +52,22 @@ fn bounded(text: &str, fallback: &str) -> String {
 /// 2. an open land step (owed by `lander`, `Then::Retry`);
 /// 3. `awaits` or `awaits_timeline` (`state`, `Then::Retry`);
 /// 4. an open question (`Owner`, `Then::Alarm`);
-/// 5. the `parked` word (`room`, `allowance`, `family` are `Then::Retry`; the rest `Then::Alarm`);
-/// 6. an order sent and not answered (that seat, `Then::Alarm`);
-/// 7. a parked review/sendback order (`room`, `allowance`, `Then::Retry`);
-/// 8. a refused land step waiting for `main` to move (`lander`, `Then::Retry`);
-/// 9. a `doc.coordinator.waiting` document (`on: "declared"`, `Then::Alarm`);
-/// 10. else `on: "unnamed"` (`Then::Alarm`).
+/// 5. a merged PR that the lander has no record of (`landing-record`, `lander`, `Then::Alarm`);
+/// 6. a repository that the settings only follow (`followed`, `Owner`, `Then::Alarm`);
+/// 7. the `parked` word (`room`, `allowance`, `family` are `Then::Retry`; the rest `Then::Alarm`);
+/// 8. an order sent and not answered (that seat, `Then::Alarm`);
+/// 9. an escalation with no one controller to take it (`controller-seat`, `Operator`, `Then::Alarm`);
+/// 10. a land step that only a new head or a person moves on (`new-head`, the author, `Then::Alarm`);
+/// 11. an escalation (`escalate`, the controller, `Then::Alarm`);
+/// 12. a parked review/sendback order (`room`, `allowance`, `Then::Retry`);
+/// 13. a refused land step waiting for `main` to move (`lander`, `Then::Retry`);
+/// 14. a `doc.coordinator.waiting` document (`on: "declared"`, `Then::Alarm`);
+/// 15. else `on: "unnamed"` (`Then::Alarm`).
 ///
 /// `Then::Retry` waits outside retry lists set `until = now + look`.
-/// `Then::Alarm` waits set `until = limits.until(on, now)`.
+/// `Then::Alarm` waits set `until = limits.until(on, now)`, but for `controller-seat`,
+/// which is due after `limits.grace`.
+/// `way` is the command of the README's "Ways out", where that has one.
 pub(crate) fn of(
     row: &Row,
     lists: &Lists,
@@ -199,6 +208,40 @@ pub(crate) fn of(
         ));
     }
 
+    let step = |word: &str| {
+        let task = &row.task;
+        format!(
+            "hgl-ai coordinator override step {}#{} {word} --reason TEXT",
+            task.repo, task.issue
+        )
+    };
+
+    if let Some(pr) = row.unrecorded_merge() {
+        return Some(Wait {
+            way: Some(step("closed")),
+            ..alarm(
+                "landing-record",
+                format!(
+                    "PR #{pr} merged and the lander has no record of it. \
+                     If none comes, close the issue and then the task."
+                ),
+                unit("lander", None),
+            )
+        });
+    }
+
+    if row.followed() {
+        return Some(alarm(
+            "followed",
+            format!(
+                "The landing settings only follow {}: nothing starts or lands there \
+                 until they serve it.",
+                row.task.repo
+            ),
+            Debtor::Owner,
+        ));
+    }
+
     if let Some(word) = row.parked {
         let (on, owed_by, says, retries) = match word {
             For::Room => (
@@ -253,16 +296,68 @@ pub(crate) fn of(
         return Some(alarm(on, says, Debtor::Seat(seat)));
     }
 
+    let escalated = row.escalated();
+    if escalated.is_none() && row.unheard_escalation() {
+        return Some(Wait {
+            until: now + limits.grace.max(Duration::seconds(1)),
+            way: Some("hgl-ai rules set seat JSON --reason TEXT".into()),
+            ..alarm(
+                "controller-seat",
+                "An escalation reaches nobody: the rules do not name exactly one controller seat."
+                    .into(),
+                Debtor::Operator,
+            )
+        });
+    }
+
+    // The controller was told once. What gets past it is the command or a new head.
+    if let Some((pr, head, end)) = row.land_dead_end() {
+        let (says, way) = match end {
+            DeadEnd::Dropped => (
+                format!("The operator dropped this head of PR #{pr}: it waits for a new one."),
+                format!(
+                    "hgl-ai land override merge {}#{pr} {head} --reason TEXT",
+                    row.task.repo
+                ),
+            ),
+            DeadEnd::NotRun => (
+                format!(
+                    "The gate of PR #{pr} was not run and no try is left: it waits for a new head."
+                ),
+                step("land"),
+            ),
+        };
+        return Some(Wait {
+            way: Some(way),
+            ..alarm(
+                "new-head",
+                says,
+                Debtor::Seat(if lists.implementor {
+                    row.task.worker("impl").seat()
+                } else {
+                    row.author(&head)
+                }),
+            )
+        });
+    }
+
+    if let Some((says, seat)) = escalated {
+        return Some(alarm("escalate", says, Debtor::Seat(seat)));
+    }
+
     if let Some((on, says)) = row.parked_order() {
         return Some(retry_look(on, says, unit(UNIT, None)));
     }
 
-    if let Some(pr) = row.main_wait() {
-        return Some(retry_look(
-            "main",
-            format!("Waiting for main to move before retrying PR #{pr}."),
-            unit("lander", None),
-        ));
+    if let Some((pr, renewable)) = row.main_wait() {
+        return Some(Wait {
+            way: renewable.then(|| step("land")),
+            ..retry_look(
+                "main",
+                format!("Waiting for main to move before retrying PR #{pr}."),
+                unit("lander", None),
+            )
+        });
     }
 
     if let Some(declared) = &lists.declared {
@@ -308,7 +403,7 @@ pub(crate) async fn sync(hub: &dyn Hub, reading: &Reading, row: &Row) -> Result<
     let look = Duration::seconds(reading.wait_look_seconds() as i64);
     let mut lists = Lists {
         retry,
-        declared: None,
+        ..Lists::default()
     };
     let mut wait = of(row, &lists, &limits, look, now);
     // `declared` is right before `unnamed`, so only read
@@ -321,6 +416,11 @@ pub(crate) async fn sync(hub: &dyn Hub, reading: &Reading, row: &Row) -> Result<
         if lists.declared.is_some() {
             wait = of(row, &lists, &limits, look, now);
         }
+    }
+    // Only the debtor of `new-head` rests on who is bound now.
+    if wait.as_ref().is_some_and(|w| w.on == "new-head") && row.implementor_bound(hub).await? {
+        lists.implementor = true;
+        wait = of(row, &lists, &limits, look, now);
     }
     match wait {
         Some(wait) => put_retry(hub, &wait).await,
@@ -423,6 +523,7 @@ mod tests {
         let mut lists = Lists {
             retry: None,
             declared: Some(declared),
+            ..Lists::default()
         };
         let w = of(&row, &lists, &limits, l, t).unwrap();
         assert_eq!(w.on, "declared");
@@ -509,7 +610,7 @@ mod tests {
                 unanswered: true,
                 failing: false,
             }),
-            declared: None,
+            ..Lists::default()
         };
         let w = of(&row, &lists, &limits, look(), t).unwrap();
         assert_eq!(w.on, "hold");
@@ -545,6 +646,7 @@ mod tests {
                     waits_for: entries,
                     said: json!({"sender": "worker"}),
                 }),
+                ..Lists::default()
             };
             let w = of(&row, &lists, &limits, look(), t).unwrap();
             assert_eq!(w.on, "declared");
@@ -633,6 +735,135 @@ mod tests {
         );
         let value = serde_json::to_value(&w).unwrap();
         hgl_ai_kit::contract::read::<Wait>(&value).unwrap();
+    }
+
+    /// Each dead end, as the row has it, with the debtor and the way past it.
+    #[test]
+    fn each_dead_end_names_its_debtor_and_its_way() {
+        let t = now();
+        let limits = Limits::default();
+        let head = "a".repeat(40);
+        let pull = json!({
+            "number": 40, "closed": false, "seen": [],
+            "timeline": {"1": {"head": head, "issue": 12,
+                "change": {"Open": {"compared": true, "push": null}}}},
+            "files": {}, "risk_high": false
+        });
+        let land = |state: serde_json::Value, unrun: serde_json::Value| {
+            json!({
+                "id": "land-1", "trigger": 1, "visit": 1, "pr": 40, "head": head,
+                "revision": 1, "reason": "ok", "supersedes": null, "request": "req-1",
+                "entry": null, "prior": null, "denied_at": 0, "wrote": [],
+                "status": [0, null], "state": state, "unrun": unrun
+            })
+        };
+        let refused = |failure: &str, kind: &str| {
+            json!({"Refused": {
+                "repo": "demo", "pr": 40, "issue": 12, "head": head, "seq": 5,
+                "request": "req-1", "failure": failure, "kind": kind, "retry": false,
+                "main": "b".repeat(40), "line": "no", "ids": []
+            }})
+        };
+        let escalation = |recipient: serde_json::Value| {
+            json!({
+                "id": "ord-1", "trigger": 1, "visit": 1, "revision": 1, "supersedes": null,
+                "bind": false, "sent": true,
+                "intent": {
+                    "pr": 40, "head": head, "action": "escalate", "rule": null,
+                    "recipient": recipient, "reason": "no reviewer", "waits": null,
+                    "reviewer": null, "stamp": null, "answered": null
+                }
+            })
+        };
+        let lander = || unit("lander", None);
+        let author = || {
+            Debtor::Seat(Seat::Worker {
+                role: "impl".into(),
+                repo: "demo".into(),
+                issue: 12,
+            })
+        };
+        let control = json!({"kind": "control", "name": "controller"});
+        let step =
+            |word: &str| format!("hgl-ai coordinator override step demo#12 {word} --reason TEXT");
+        let merge = format!("hgl-ai land override merge demo#40 {head} --reason TEXT");
+        let day = |on: &str| limits.until(on, t);
+        let none = json!({});
+        let stood = json!({"done": 3, "told": true});
+        let known = json!({"done": 3, "known": true});
+        let again = json!({"done": 3, "known": true, "due": t + Duration::seconds(60)});
+
+        // What the row has, then `on`, the debtor, `until`, `then` and the way.
+        #[rustfmt::skip]
+        let cases = [
+            ("nobody hears", json!({"routing": {"review": escalation(json!(null))}}),
+                "controller-seat", Debtor::Operator, t + limits.grace, Then::Alarm,
+                Some("hgl-ai rules set seat JSON --reason TEXT".to_owned())),
+            ("the controller hears", json!({"routing": {"review": escalation(control.clone())}}),
+                "escalate", Debtor::Seat(Seat::Control { name: "controller".into() }),
+                day("escalate"), Then::Alarm, None),
+            ("an alert to nobody", json!({"routing": {"alert": escalation(json!(null))}}),
+                "controller-seat", Debtor::Operator, t + limits.grace, Then::Alarm,
+                Some("hgl-ai rules set seat JSON --reason TEXT".to_owned())),
+            ("dropped", json!({"routing": {"land": land(json!("Dropped"), none.clone())}}),
+                "new-head", author(), day("new-head"), Then::Alarm, Some(merge)),
+            ("told by this step",
+                json!({"routing": {"land": land(refused("build_not_run", "WAIT"), stood.clone()),
+                    "alert": escalation(control.clone())}}),
+                "new-head", author(), day("new-head"), Then::Alarm, Some(step("land"))),
+            ("told to nobody",
+                json!({"routing": {"land": land(refused("build_not_run", "BLOCKED"), stood),
+                    "alert": escalation(json!(null))}}),
+                "controller-seat", Debtor::Operator, t + limits.grace, Then::Alarm,
+                Some("hgl-ai rules set seat JSON --reason TEXT".to_owned())),
+            ("told once", json!({"routing": {"land": land(refused("build_not_run", "BLOCKED"), known)}}),
+                "new-head", author(), day("new-head"), Then::Alarm, Some(step("land"))),
+            ("one more try is due",
+                json!({"routing": {"land": land(refused("build_not_run", "BLOCKED"), again)}}),
+                "unnamed", unit(UNIT, None), day("unnamed"), Then::Alarm, None),
+            ("stacked", json!({"routing": {"land": land(refused("stacked", "BLOCKED"), none.clone())}}),
+                "main", lander(), t + look(), Then::Retry, Some(step("land"))),
+            ("WAIT", json!({"routing": {"land": land(refused("blocked", "WAIT"), none.clone())}}),
+                "main", lander(), t + look(), Then::Retry, Some(step("land"))),
+            ("BEHIND", json!({"routing": {"land": land(refused("blocked", "BEHIND"), none)}}),
+                "main", lander(), t + look(), Then::Retry, Some(step("land"))),
+            ("merged", json!({"review": {"pull": {"closed": true, "merged": head}}}),
+                "landing-record", lander(), day("landing-record"), Then::Alarm,
+                Some(step("closed"))),
+            ("followed", json!({"followed": true, "parked": "room"}),
+                "followed", Debtor::Owner, day("followed"), Then::Alarm, None),
+        ];
+        for (case, has, on, owed_by, until, then, way) in cases {
+            let mut raw = serde_json::to_value(Row::new(&task())).unwrap();
+            raw["review"]["step"] = json!({
+                "task": {"repo": "demo", "issue": 12}, "trigger": 1, "head": head,
+                "pr": 40, "choice": {"Err": "waiting"}
+            });
+            raw["review"]["pull"] = pull.clone();
+            over(&mut raw, has);
+            let row: Row = serde_json::from_value(raw).unwrap();
+            let w = of(&row, &Lists::default(), &limits, look(), t).unwrap();
+            assert_eq!(
+                (w.on.as_str(), &w.owed_by, w.until, w.then, &w.way),
+                (on, &owed_by, until, then, &way),
+                "{case}"
+            );
+            assert!(w.until > t, "{case}");
+            let value = serde_json::to_value(&w).unwrap();
+            hgl_ai_kit::contract::read::<Wait>(&value).unwrap();
+        }
+    }
+
+    /// Put `part` over `whole`, field by field.
+    fn over(whole: &mut serde_json::Value, part: serde_json::Value) {
+        match (whole, part) {
+            (serde_json::Value::Object(whole), serde_json::Value::Object(part)) => {
+                for (key, value) in part {
+                    over(whole.entry(key).or_insert(serde_json::Value::Null), value);
+                }
+            }
+            (whole, part) => *whole = part,
+        }
     }
 
     #[test]
@@ -773,7 +1004,7 @@ mod tests {
                     unanswered: false,
                     failing: false,
                 }),
-                declared: None,
+                ..Lists::default()
             };
             let w = of(&row, &lists, &limits, look(), t).unwrap();
             assert_eq!(w.on, "fault");

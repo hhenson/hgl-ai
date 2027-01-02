@@ -73,6 +73,7 @@ mod waiting;
 use closing::Lands;
 use ends::Look;
 pub(crate) use held::Questions;
+pub(crate) use landing::DeadEnd;
 pub use reading::{Judged, Kept};
 pub(crate) use reading::{Reading, RulesAt, Text};
 pub use refill::Refiller;
@@ -851,6 +852,23 @@ impl Dispatch {
             .unwrap_or_else(|| self.landing.clone())
     }
 
+    /// An escalation goes to the one controller that the rules name. With none, or
+    /// with two, it reaches nobody.
+    fn check_controller(rules: Option<&Rules>) -> Check {
+        const NAME: &str = "controller-seat";
+        let Some(rules) = rules else {
+            return Check::warn(NAME, "no readable rules", "check doc.rules.rules");
+        };
+        match control(rules, "controller") {
+            Some(seat) => Check::ok(NAME, seat.written()),
+            None => Check::fail(
+                NAME,
+                "the rules do not name exactly one controller seat, so an escalation reaches nobody",
+                "give exactly one seat of the rules the role controller",
+            ),
+        }
+    }
+
     fn check_followed(&self) -> Check {
         self.tuning.refresh();
         let shown = self.landing_now().shown();
@@ -1264,6 +1282,7 @@ impl Unit for Dispatch {
             check,
             Check::ok("writer-family", writers),
             Check::ok("start-labels", starts),
+            Self::check_controller(rules.as_ref().ok()),
             self.check_followed(),
             self.tuning.check(),
             self.tuning.check_rules(self.bind_seconds),
