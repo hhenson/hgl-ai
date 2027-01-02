@@ -47,7 +47,8 @@ A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply
 
 Contracts older than this rule may break 1, 2 and 4. The next version of such an id meets 2
 when it is published, and replaces all the older ones. The units meet 1 and 4 at the end of
-its change-over, when each reader has dropped all of those.
+its change-over, when each reader has dropped all of those. Where more than two versions would
+be named on the way there, that id first needs a ruling of its own, stated here.
 
 One exception, by the operator's ruling on hgl-ai#8414 (q-0b1599e3):
 `evt.watcher.stall`, and no other id, may stand in four versions, v2, v4, v6 and v9, until
