@@ -1,6 +1,10 @@
 //! The names of the host's caps: abstract Unix sockets on Linux and `flock` lock files
 //! in a directory (used on macOS when `[cap] shares_dir` is set), both dropped by the
 //! kernel with their process.
+//!
+//! New (v2) shares use a new prefix on Linux (`hgl-ai-cap2/`) and a new extension on macOS
+//! (`.share`) so older caps running during a roll ignore them instead of failing closed.
+//! New caps read both new and legacy names (`hgl-ai-cap/` on Linux, `.lock` on macOS).
 
 use std::any::Any;
 use std::fs::{File, OpenOptions, Permissions, TryLockError};
@@ -14,6 +18,7 @@ use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use super::entry::is_v2_name;
 #[cfg(target_os = "linux")]
 use super::entry::next;
 
@@ -28,26 +33,42 @@ pub(super) trait Names {
     fn list(&self) -> io::Result<Vec<String>>;
 }
 
-/// Starts the names of this host's caps, v2's too.
-#[cfg(target_os = "linux")]
-pub(super) const PREFIX: &str = "hgl-ai-cap/";
+/// Legacy prefix for v1 share names on Linux, read alongside [`PREFIX`] during a roll.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const OLD_PREFIX: &str = "hgl-ai-cap/";
+/// Prefix for v2 share names on Linux.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const PREFIX: &str = "hgl-ai-cap2/";
 
-/// Suffix of lock files in a shares directory.
+/// Suffix of legacy lock files and `gate.lock` in a shares directory.
 const LOCK_EXT: &str = ".lock";
+/// Suffix of v2 share lock files in a shares directory (ignored by older caps).
+const SHARE_EXT: &str = ".share";
 /// Persistent lock serializing stale-file cleanup without ever taking `LOCK_EX` on share files.
 const GC_LOCK: &str = ".gc.lock";
 
-/// Abstract Unix sockets starting with `prefix` (Linux).
+/// Abstract Unix sockets starting with `prefix` (Linux), optionally also reading a legacy
+/// prefix for older caps still running during a roll.
 #[cfg(target_os = "linux")]
 pub(super) struct Sockets {
     prefix: String,
+    legacy: Option<String>,
 }
 
 #[cfg(target_os = "linux")]
 impl Sockets {
+    #[cfg(any(test, feature = "integration"))]
     pub(super) fn new(prefix: impl Into<String>) -> Self {
         Self {
             prefix: prefix.into(),
+            legacy: None,
+        }
+    }
+
+    pub(super) fn native() -> Self {
+        Self {
+            prefix: PREFIX.into(),
+            legacy: Some(OLD_PREFIX.into()),
         }
     }
 }
@@ -61,7 +82,10 @@ impl Names for Sockets {
 
     fn list(&self) -> io::Result<Vec<String>> {
         let table = std::fs::read("/proc/net/unix")?;
-        Ok(parse_sockets(&table, &self.prefix))
+        Ok(match &self.legacy {
+            Some(legacy) => parse_sockets_with_legacy(&table, &self.prefix, legacy),
+            None => parse_sockets(&table, &self.prefix),
+        })
     }
 }
 
@@ -80,6 +104,19 @@ pub(super) fn parse_sockets(table: &[u8], prefix: &str) -> Vec<String> {
             Some(String::from_utf8_lossy(ours).into_owned())
         })
         .collect()
+}
+
+/// Parse both new (`prefix`) and legacy (`legacy`) abstract socket names, omitting legacy
+/// `gate` so only share entries from the legacy prefix enter.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn parse_sockets_with_legacy(table: &[u8], prefix: &str, legacy: &str) -> Vec<String> {
+    let mut out = parse_sockets(table, prefix);
+    out.extend(
+        parse_sockets(table, legacy)
+            .into_iter()
+            .filter(|name| name != "gate"),
+    );
+    out
 }
 
 /// Lock files in one directory, held with `flock`.
@@ -169,9 +206,12 @@ impl Files {
             let entry = entry?;
             let file_name = entry.file_name();
             let bytes = file_name.as_bytes();
-            if bytes.starts_with(b".") || !bytes.ends_with(LOCK_EXT.as_bytes()) {
+            if bytes.starts_with(b".") {
                 continue;
             }
+            let Some(stem_bytes) = strip_share_ext(bytes) else {
+                continue;
+            };
             let path = entry.path();
             let file = match open_readonly_nofollow(&path) {
                 Ok(f) => f,
@@ -184,12 +224,12 @@ impl Files {
                     file_name.to_string_lossy()
                 )));
             }
-            let stem = String::from_utf8_lossy(&bytes[..bytes.len() - LOCK_EXT.len()]);
+            let stem = String::from_utf8_lossy(stem_bytes);
             // Never take LOCK_EX on a share file here: holding LOCK_SH excludes LOCK_EX
             // while still letting concurrent readers see the file as unlocked (stale),
             // and `.gc.lock` ensures at most one cleaner unlinks stale files at a time.
             if try_lock_sh(&file)? {
-                if clean_stale && stem != "gate" {
+                if clean_stale && !(bytes.ends_with(LOCK_EXT.as_bytes()) && stem == "gate") {
                     if gc.is_none() {
                         gc = self
                             .lock_persistent(&self.dir.join(GC_LOCK), "share gc lock")
@@ -207,6 +247,12 @@ impl Files {
         }
         Ok(live)
     }
+}
+
+fn strip_share_ext(bytes: &[u8]) -> Option<&[u8]> {
+    bytes
+        .strip_suffix(SHARE_EXT.as_bytes())
+        .or_else(|| bytes.strip_suffix(LOCK_EXT.as_bytes()))
 }
 
 impl Names for Files {
@@ -353,7 +399,8 @@ fn try_lock_sh(file: &File) -> io::Result<bool> {
     }
 }
 
-/// Encode a logical cap name into a single flat `.lock` filename.
+/// Encode a logical cap name into a single flat filename (`.share` for v2 shares so older
+/// caps ignore them; `.lock` for `gate` and legacy names).
 pub(super) fn encode_file(name: &str) -> io::Result<String> {
     if name.is_empty() || name.contains('\0') {
         return Err(io::Error::new(
@@ -361,7 +408,12 @@ pub(super) fn encode_file(name: &str) -> io::Result<String> {
             "invalid cap share name",
         ));
     }
-    let mut out = String::with_capacity(name.len() + LOCK_EXT.len());
+    let ext = if is_v2_name(name) {
+        SHARE_EXT
+    } else {
+        LOCK_EXT
+    };
+    let mut out = String::with_capacity(name.len() + ext.len());
     for (i, ch) in name.char_indices() {
         match ch {
             '%' => out.push_str("%25"),
@@ -370,11 +422,11 @@ pub(super) fn encode_file(name: &str) -> io::Result<String> {
             _ => out.push(ch),
         }
     }
-    out.push_str(LOCK_EXT);
+    out.push_str(ext);
     Ok(out)
 }
 
-/// Decode a `.lock` filename stem back to a logical cap name.
+/// Decode a `.lock` or `.share` filename stem back to a logical cap name.
 /// Malformed percent-escapes keep the stem unchanged so `Entry::parse` fails closed.
 pub(super) fn decode_stem(stem: &str) -> String {
     let bytes = stem.as_bytes();

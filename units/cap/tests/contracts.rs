@@ -7,7 +7,7 @@ mod inputs;
 fn cap_contract() {
     let inputs = inputs::Inputs::new();
     let unit = UnitToml::load(&inputs.unit_toml()).unwrap();
-    assert_eq!(unit.provides, ["cmd.cap.run.v2"]);
+    assert_eq!(unit.provides, ["cmd.cap.run.v2", "cmd.cap.run.v3"]);
     assert_eq!(unit.commands, ["cap"]);
     assert!(unit.consumes.is_empty());
     let mut contracts = Contracts::open(&[inputs.contracts()]).unwrap();
@@ -255,4 +255,60 @@ fn cap_health_reports_match_health_v1_schema() {
         .unwrap();
     assert_eq!(mp["level"], "fail");
     assert!(mp["fix"].is_string());
+}
+
+#[test]
+fn v3_lines_match_cmd_cap_run_v3_schema() {
+    use hgl_ai_cap::host::{WaitNotice, WaitWhy};
+    use hgl_ai_cap::{CapSpec, Method, not_admitted_line, waiting_line};
+    use serde_json::json;
+
+    let inputs = inputs::Inputs::new();
+    let mut contracts = Contracts::open(&[inputs.contracts()]).unwrap();
+
+    let waiting = waiting_line(&WaitNotice {
+        why: WaitWhy::Total,
+        ask: 4 << 30,
+        counted: 68 << 30,
+        total: 70 << 30,
+        available: 0,
+        ahead: 0,
+        waited_ms: 0,
+        text: "waiting for memory for 0s: this cap needs 4G".into(),
+    });
+    let refused = not_admitted_line(8 << 30, 60_000, "a cap of 8G never fits this host");
+
+    let refused_run = json!({
+        "args": ["8G", "--expect", "4G", "--rank", "20", "--", "true"],
+        "exit": 125,
+        "lines": [waiting],
+        "result": refused,
+    });
+    let errors = contracts.check("cmd.cap.run.v3", &refused_run);
+    assert!(errors.is_empty(), "{errors:?}: {refused_run}");
+
+    let spec = CapSpec::new(8 << 30);
+    let passed_result = json!({
+        "cap": "result",
+        "status": 0,
+        "command_status": 0,
+        "admitted": true,
+        "waited_ms": 500,
+        "method": Method::Scope,
+        "memory_limit": false,
+        "time_limit": false,
+        "stopped": false,
+        "peak_bytes": 2u64 << 30,
+        "held_peak_bytes": 1u64 << 30,
+        "mem_bytes": spec.mem_bytes,
+        "started": true,
+    });
+    let passed_run = json!({
+        "args": ["8G", "--expect", "4G", "--", "true"],
+        "exit": 0,
+        "lines": [waiting],
+        "result": passed_result,
+    });
+    let errors = contracts.check("cmd.cap.run.v3", &passed_run);
+    assert!(errors.is_empty(), "{errors:?}: {passed_run}");
 }

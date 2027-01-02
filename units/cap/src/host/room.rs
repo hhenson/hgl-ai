@@ -5,6 +5,11 @@ use std::time::Duration;
 use super::entry::Entry;
 use crate::format_size;
 
+/// Default movement threshold (`held_step_mib`) before a share updates what it holds.
+pub const DEFAULT_HELD_STEP_MIB: u32 = 64;
+/// Default [`Settings::held_step`] in bytes.
+pub const DEFAULT_HELD_STEP: u64 = (DEFAULT_HELD_STEP_MIB as u64) << 20;
+
 /// The host's settings for caps: `[cap]` of its configuration, by the same names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -25,6 +30,8 @@ pub struct Settings {
     /// How long the last processes of an ended cap may take to exit before its slice is
     /// left to them.
     pub slice_wait: Duration,
+    /// Bytes held memory must move before a running share updates its name (`held_step_mib`).
+    pub held_step: u64,
 }
 
 impl Settings {
@@ -82,10 +89,15 @@ pub(super) enum Wait {
     Busy,
     /// The running caps, these, leave too little of [`Settings::total`].
     Sum(Vec<Entry>),
-    /// Too little memory is available: this much.
-    Memory(u64),
+    /// Too little memory is available: this much, alongside what running caps count.
+    Memory { available: u64, counted: u64 },
     /// The oldest waiting cap and the number that go before this one.
-    Behind { first: Entry, ahead: u32 },
+    Behind {
+        first: Entry,
+        ahead: u32,
+        available: u64,
+        counted: u64,
+    },
 }
 
 impl Wait {
@@ -94,26 +106,27 @@ impl Wait {
     pub(super) fn pause(&self, recheck: Duration) -> Duration {
         match self {
             Self::Busy => crate::POLL,
-            Self::Sum(_) | Self::Memory(_) => recheck,
+            Self::Sum(_) | Self::Memory { .. } => recheck,
             Self::Behind { ahead, .. } => crate::POLL.saturating_mul(*ahead).min(recheck),
         }
     }
 }
 
 pub(super) fn sum(running: &[Entry]) -> u64 {
-    let sizes = running.iter().map(|e| e.bytes);
+    let sizes = running.iter().map(|e| e.limit);
     sizes.fold(0, u64::saturating_add)
 }
 
 /// The first part of the rule: whether `me` and the running of `all` the host's caps stay
 /// within [`Settings::total`]. It needs no figure of the host's memory, so none is read for
 /// a cap that fails here.
-pub(super) fn within_total(me: &Entry, all: &[Entry], settings: &Settings) -> Result<(), Wait> {
+pub(super) fn within_total(me: &Entry, all: &[Entry], settings: &Settings) -> Result<u64, Wait> {
     let running: Vec<_> = all.iter().copied().filter(|e| e.running).collect();
-    if settings.counted(sum(&running).saturating_add(me.bytes)) > settings.total {
+    let total = sum(&running);
+    if settings.counted(total.saturating_add(me.limit)) > settings.total {
         return Err(Wait::Sum(running));
     }
-    Ok(())
+    Ok(settings.counted(total))
 }
 
 /// The rest of the rule, for a cap that is [`within_total`]: whether `available` bytes are
@@ -122,11 +135,12 @@ pub(super) fn room(
     me: &Entry,
     all: &[Entry],
     available: u64,
+    counted: u64,
     now: u64,
     settings: &Settings,
 ) -> Result<(), Wait> {
-    if available < settings.needs(me.bytes) {
-        return Err(Wait::Memory(available));
+    if available < settings.needs(me.limit) {
+        return Err(Wait::Memory { available, counted });
     }
     let blockers = all
         .iter()
@@ -136,6 +150,8 @@ pub(super) fn room(
         return Err(Wait::Behind {
             first: *first,
             ahead,
+            available,
+            counted,
         });
     }
     Ok(())
