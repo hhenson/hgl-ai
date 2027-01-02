@@ -21,6 +21,7 @@ use hgl_ai_kit::{EventStep, Hub, HubError, Message, Place, Revision, Time, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -506,9 +507,18 @@ pub(crate) async fn task_now(
 }
 
 /// The task as of a confirmed push. Later edits can name a different task.
-pub(crate) fn task_through(pulls: &[Message], repo: &str, pr: u64, through: u64) -> Pull {
+pub(crate) fn task_through<M: Borrow<Message>>(
+    pulls: &[M],
+    repo: &str,
+    pr: u64,
+    through: u64,
+) -> Pull {
     let mut pull = Pull::default();
-    for m in pulls.iter().filter(|m| m.place.seq <= through) {
+    for m in pulls
+        .iter()
+        .map(Borrow::borrow)
+        .filter(|m| m.place.seq <= through)
+    {
         if let Some((name, new)) = Pull::of(m)
             && name == (repo.to_owned(), pr)
         {
@@ -656,12 +666,18 @@ fn digest(m: &Message) -> Digest256 {
 
 impl Stored {
     /// Give these facts the times that are known. The others are returned.
-    fn fill<'a>(&self, facts: impl Iterator<Item = &'a mut Message>) -> Vec<&'a mut Message> {
+    fn fill<'a>(
+        &self,
+        facts: impl Iterator<Item = &'a mut Arc<Message>>,
+    ) -> Vec<&'a mut Arc<Message>> {
         let known = self.known.lock().expect("storage times");
         let mut unknown = Vec::new();
         for m in facts {
             match known.get(&m.place.seq).filter(|(of, _)| *of == digest(m)) {
-                Some((_, Some(at))) => m.place = m.place.clone().with_accepted_at(*at),
+                Some((_, Some(at))) => {
+                    let m = Arc::make_mut(m);
+                    m.place = m.place.clone().with_accepted_at(*at);
+                }
                 Some((_, None)) => {}
                 None => unknown.push(m),
             }
@@ -1059,9 +1075,9 @@ impl History {
                     appendable = false;
                     continue;
                 }
-                let m = fact(row)?;
-                if let Some((_, old)) = recent.insert(seq, (id.clone(), Arc::new(m.clone()))) {
-                    ensure!(*old == m, "conflicting evidence at EVT {seq}");
+                let m = Arc::new(fact(row)?);
+                if let Some((_, old)) = recent.insert(seq, (id.clone(), m.clone())) {
+                    ensure!(old == m, "conflicting evidence at EVT {seq}");
                 }
             }
             // Another writer can publish these extra rows without changing
@@ -1315,7 +1331,7 @@ impl Snapshot {
         (Selection { root, subjects }, failed)
     }
 
-    async fn find(&mut self, wanted: &BTreeSet<String>) -> Result<BTreeMap<u64, Message>> {
+    async fn find(&mut self, wanted: &BTreeSet<String>) -> Result<BTreeMap<u64, Arc<Message>>> {
         self.find_selected(wanted, None).await
     }
 
@@ -1323,7 +1339,7 @@ impl Snapshot {
         &mut self,
         wanted: &BTreeSet<String>,
         selected: Option<&Selection>,
-    ) -> Result<BTreeMap<u64, Message>> {
+    ) -> Result<BTreeMap<u64, Arc<Message>>> {
         let local;
         let selected = match selected {
             Some(s)
@@ -1340,7 +1356,7 @@ impl Snapshot {
         let mut found = BTreeMap::new();
         for key in wanted {
             for m in &selected.subjects[key] {
-                found.entry(m.place.seq).or_insert_with(|| (**m).clone());
+                found.entry(m.place.seq).or_insert_with(|| m.clone());
             }
         }
         for subject in wanted {
@@ -1348,7 +1364,7 @@ impl Snapshot {
                 for seq in places {
                     found
                         .entry(*seq)
-                        .or_insert_with(|| self.recent[seq].1.as_ref().clone());
+                        .or_insert_with(|| self.recent[seq].1.clone());
                 }
             }
         }
@@ -1418,7 +1434,12 @@ impl Snapshot {
     /// The facts that name this pull request, in the order of their places.
     pub async fn of_pull(&mut self, repo: &str, pr: u64) -> Result<Vec<Message>> {
         let wanted = BTreeSet::from([subject(Some(repo), Some(pr))]);
-        Ok(self.find(&wanted).await?.into_values().collect())
+        Ok(self
+            .find(&wanted)
+            .await?
+            .into_values()
+            .map(Arc::unwrap_or_clone)
+            .collect())
     }
 
     pub fn missing(&self) -> &[(u64, u64)] {
@@ -1842,7 +1863,7 @@ pub struct View {
     issue: u64,
     pr: u64,
     pub issues: Issues,
-    pub events: Vec<Message>,
+    pub events: Vec<Arc<Message>>,
     pub passed: Vec<RangeInclusive<u64>>,
     pub through: u64,
     /// Why something that is lost can be about the change: nothing lands then.
@@ -1856,7 +1877,7 @@ impl View {
     /// Each place is asked for once, whatever the answer: the views of one copy share it.
     pub(crate) async fn restore_visit_times(&mut self, hub: &dyn Hub, made: Time) -> Result<()> {
         let missing =
-            |m: &&mut Message| m.accepted_at().is_none() && crate::evidence::visit_evidence(m);
+            |m: &&mut Arc<Message>| m.accepted_at().is_none() && crate::evidence::visit_evidence(m);
         let stored = self.stored.clone();
         let unread = stored.fill(self.events.iter_mut().filter(missing));
         let mut unread = unread.into_iter().peekable();
@@ -1876,11 +1897,11 @@ impl View {
             for m in part {
                 match hub.read_at(&m.place).await {
                     Ok(live) => {
-                        let live = live.filter(|live| *live == *m);
+                        let live = live.filter(|live| *live == **m);
                         let at = live.as_ref().and_then(Message::accepted_at);
                         answers.push((m.place.seq, (digest(m), at)));
-                        if let Some(live) = live {
-                            m.place = live.place;
+                        if let Some(live) = live.filter(|live| live.accepted_at().is_some()) {
+                            Arc::make_mut(m).place = live.place;
                         }
                     }
                     Err(e) => {
@@ -1934,17 +1955,17 @@ impl View {
                 .read_at(&Place::new(hub::EVENTS, seq))
                 .await?
                 .with_context(|| format!("unreadable EVT {seq}"))?;
-            news |= self.add(&m);
+            news |= self.add(Arc::new(m));
         }
         Ok(news)
     }
 
     /// Take the event of the next place. `true`: it is about this change.
-    fn add(&mut self, m: &Message) -> bool {
+    fn add(&mut self, m: Arc<Message>) -> bool {
         let seq = m.place.seq;
-        let news = self.concerns(m);
+        let news = self.concerns(&m);
         if news {
-            self.events.push(m.clone());
+            self.events.push(m);
         } else {
             self.passed.push(seq..=seq);
         }
@@ -1954,14 +1975,14 @@ impl View {
 
     /// This view with what `tail` has past it, where any of that is about the change. `tail`
     /// leaves out no place from the end of this view on.
-    pub(crate) fn with_news(&self, tail: &[Message]) -> Option<Self> {
+    pub(crate) fn with_news(&self, tail: &[Arc<Message>]) -> Option<Self> {
         let later = || tail.iter().filter(|m| m.place.seq > self.through);
         if !later().any(|m| self.concerns(m)) {
             return None;
         }
         let mut view = self.clone();
         for m in later() {
-            view.add(m);
+            view.add(m.clone());
         }
         Some(view)
     }

@@ -577,3 +577,47 @@ async fn a_later_write_of_any_bound_document_refuses_the_racing_attempt() {
         assert_eq!(passed(result), (after, after + 1), "{subject}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_compile_train_has_the_same_last_check() {
+    let mark = example!("lander/landing-attempt.v8.examples/ok/build-only");
+    let mut tasks =
+        crate::receiver::train::Mark::read(&format!("lander mark\n\n{mark}"), |_, _| {})
+            .unwrap()
+            .tasks
+            .unwrap();
+    tasks.related = related(&risks());
+    let bounds: Vec<Bound> =
+        serde_json::from_value(mark["land"]["evidence"]["hub"].clone()).unwrap();
+    let compiled = example!("builder/evt.builder.compiled.v1.examples/ok/build-only");
+    let mut other = compiled.clone();
+    rename(&mut other, "Demo", 99);
+    other["env"]["id"] = json!("compiled-train-99");
+    other["env"]["about"]["head"] = json!("9".repeat(40));
+    other["body"]["job"]["head"] = json!("9".repeat(40));
+    other["body"]["job"]["tree"] = json!("8".repeat(40));
+    other["body"]["job"]["id"] = json!("20261231-120000-ab9999");
+    // Without verified compile event IDs from proof verification, nothing passes.
+    assert_eq!(passed(read(&tasks, &bounds, &other)), (4100, 4200));
+    tasks.compile_events = BTreeSet::from(["compiled-train-14".into()]);
+    read(&tasks, &bounds, &other).unwrap();
+    let busy = Busy::new(&bounds, Some(other.clone())).await;
+    scan(&busy, &bounds, &tasks).await.unwrap();
+    // Same event ID, members, tip, tree or bound compile job ID all refuse.
+    for (path, value) in [
+        ("/env/id", json!("compiled-train-14")),
+        ("/env/about/issue", json!(7)),
+        ("/env/about/pr", json!(12)),
+        ("/body/job/head", json!("e".repeat(40))),
+        ("/body/job/tree", json!("f".repeat(40))),
+        ("/body/job/id", json!("20261231-120000-ab7606")),
+    ] {
+        let mut ours = other.clone();
+        *ours.pointer_mut(path).unwrap() = value;
+        assert_eq!(passed(read(&tasks, &bounds, &ours)), (4100, 4200), "{path}");
+    }
+    let mut busy = Busy::new(&bounds, None).await;
+    busy.written = Some("$KV.doc_builder.compile.20261231-120000-ab7606");
+    let result = scan(&busy, &bounds, &tasks).await;
+    assert_eq!(passed(result), (870, 871));
+}

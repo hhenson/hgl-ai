@@ -21,6 +21,8 @@ pub struct Unit {
     consumes: Vec<String>,
     #[serde(default)]
     commands: BTreeSet<String>,
+    #[serde(default)]
+    settings: Vec<String>,
     // Only some installations record a version.
     version: Option<toml::Value>,
 }
@@ -33,6 +35,8 @@ impl Unit {
         static ID: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)*\.v[1-9][0-9]*$").unwrap()
         });
+        static SETTING: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new("^[a-z][a-z0-9_]*$").unwrap());
 
         let unit: Self = toml::from_str(text).map_err(|e| e.message().to_owned())?;
         if unit.name.len() > 32
@@ -45,6 +49,7 @@ impl Unit {
                 .iter()
                 .chain(&unit.consumes)
                 .all(|s| ID.is_match(s))
+            || !unit.settings.iter().all(|s| SETTING.is_match(s))
         {
             return Err("invalid file.unit.v1".into());
         }
@@ -172,4 +177,46 @@ pub(crate) fn built_in(group: &str) -> bool {
 
 pub(crate) fn names(owners: &[Rc<Unit>]) -> Vec<&str> {
     owners.iter().map(|unit| unit.name.as_str()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Unit;
+
+    const BASE: &str = "\
+name = \"seat-demo\"
+job = \"Runs a demo CLI for a seat.\"
+platforms = [\"linux-x86_64\"]
+";
+
+    #[test]
+    fn settings_accepts_absent_empty_and_valid_keys() {
+        for extra in [
+            "",
+            "settings = []\n",
+            "settings = [\"account\", \"usage_2\", \"a\"]\n",
+        ] {
+            let manifest = format!("{BASE}{extra}");
+            assert!(Unit::parse(&manifest).is_ok(), "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn settings_refuses_non_list_and_malformed_keys() {
+        for extra in [
+            "settings = \"account\"\n",
+            "settings = 1\n",
+            "settings = [1]\n",
+            "settings = [\"account name\"]\n",
+            "settings = [\"\"]\n",
+            "settings = [\"Account\"]\n",
+            "settings = [\"1account\"]\n",
+            "settings = [\"_account\"]\n",
+            "settings = [\"account-name\"]\n",
+            "settings = [\"account\\n\"]\n",
+        ] {
+            let manifest = format!("{BASE}{extra}");
+            assert!(Unit::parse(&manifest).is_err(), "{extra:?}");
+        }
+    }
 }

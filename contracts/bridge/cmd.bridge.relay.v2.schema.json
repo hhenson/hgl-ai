@@ -198,7 +198,7 @@
             "tree": {
               "type": "string",
               "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test|debug)$",
-              "description": "Added (card): the tree the message is from, where it is not the task's: a debugger's debug tree or a test writer's test tree, which roles sets by the worker's role (tree card). The bridge refuses a `tree` that is not the tree of the sending worker's role and task. Absent: the task's tree."
+              "description": "Added (card): the tree the message is from, where it is not the task's: a debugger's debug tree or a test writer's test tree, which roles sets by the worker's role (tree card). An implementor's `req.builder.run` with purpose `iterate` may name its task's test tree, for a build of an earlier commit. The bridge refuses any other `tree` that is not the tree of the sending worker's role and task. Absent: the task's tree."
             }
           },
           "required": [
@@ -830,7 +830,7 @@
           }
         }
       },
-      "description": "send of req.builder.run: the builder's reply.v1, accepted with the build id or refused. A debugger's or a test writer's build is of its own tree: the body's `tree` names it and equals `send.tree` (reader check); the bridge never fills one in. The tree's key is `<host>=<repo>=<issue>=<suffix>` (cmd.tree.copy); req.builder.run takes that form when hgl-ai#2448 changes build and test to the worker model."
+      "description": "send of req.builder.run: the builder's reply.v1, accepted with the build id or refused. A debugger's or a test writer's build is of its own tree: the body's `tree` names it and equals `send.tree` (reader check); the bridge never fills one in. An implementor's build of an earlier commit (purpose `iterate`) may name its task's test tree in the same way; without `tree` it is of the task's tree. The tree's key is `<host>=<repo>=<issue>=<suffix>` (cmd.tree.copy); req.builder.run takes that form when hgl-ai#2448 changes build and test to the worker model."
     },
     {
       "properties": {
