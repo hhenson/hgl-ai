@@ -295,16 +295,18 @@ async fn a_rule_about_places_looks_at_the_tasks_that_wait_for_one() {
     let reviews = |rows: &BTreeSet<u64>| rows.range(FIRST..QUEUED).copied().collect::<Vec<_>>();
     assert!(reviews(&rows).iter().all(|n| *n == waits), "{rows:?}");
     // After that, a rule that frees none of them loads none.
-    for (seq, key) in [(1001, "dispatch_hold.2"), (1002, "fleet.open_prs.other")] {
-        let (_, rows) = open.handled(&rule(seq, key)).await;
-        // Of the queue one pick stands for all, since they are alike.
-        assert_eq!(open.judged(), [1, 1, 1, 0], "{key}");
-        // The pool held one more, which is saved beside it.
-        assert!(
-            rows.iter().filter(|n| **n != waits).count() <= 1,
-            "{key}: {rows:?}"
-        );
-    }
+    let (_, rows) = open.handled(&rule(1001, "dispatch_hold.2")).await;
+    // Of the queue one pick stands for all, since they are alike.
+    assert_eq!(open.judged(), [1, 1, 1, 0], "dispatch_hold.2");
+    // The pool held one more, which is saved beside it.
+    assert!(
+        rows.iter().filter(|n| **n != waits).count() <= 1,
+        "dispatch_hold.2: {rows:?}"
+    );
+    // Another repository's cap touches no open task of `demo`.
+    let (_, rows) = open.handled(&rule(1002, "fleet.open_prs.other")).await;
+    assert_eq!(open.judged(), [0, 0, 0, 0], "fleet.open_prs.other");
+    assert!(rows.is_empty(), "fleet.open_prs.other: {rows:?}");
     // The hold ends. Each says once that it waits for room again, and then none does.
     revise(&open.p, "rules", "doc.rules.rules", |r| {
         r["dispatch_hold"]["holds"] = json!([]);
@@ -320,6 +322,27 @@ async fn a_rule_about_places_looks_at_the_tasks_that_wait_for_one() {
     // The pool held one of them, which is saved beside it.
     assert!(rows.range(QUEUED..).count() <= 1, "{rows:?}");
     assert_eq!(open.judged(), [21, 21, 1, 0]);
+}
+
+/// Changing another unit's section (such as `builder.test_slots`) routes no task and loads no row.
+#[tokio::test]
+async fn a_rule_for_another_unit_routes_nothing() {
+    let open = Open::new(20, 30).await;
+    let rule = |seq: u64, key: &str| {
+        let mut m = changed(seq);
+        m.body["keys"] = json!([key]);
+        m
+    };
+    for (seq, key) in [
+        (1000, "builder.test_slots"),
+        (1001, "tester.run_slots"),
+        (1002, "lander.batch.demo"),
+    ] {
+        let (_, rows) = open.handled(&rule(seq, key)).await;
+        assert_eq!(open.judged(), [0, 0, 0, 0], "{key}");
+        assert!(rows.is_empty(), "{key}: {rows:?}");
+    }
+    assert_eq!(open.d.kept.touch_check().detail, "none");
 }
 
 /// The last end is delivered twice. Its copy has a later place, and is no end to come.

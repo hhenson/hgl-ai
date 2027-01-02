@@ -1,7 +1,7 @@
 name = "watcher"
 job = "Looks for what is stuck and says so."
 platforms = ["linux-x86_64", "linux-arm64"]
-provides = ["evt.watcher.stall.v2", "evt.watcher.stall.v4", "evt.watcher.stall.v6", "evt.watcher.stall.v9"]
+provides = ["evt.watcher.stall.v10", "evt.watcher.cleared.v1"]
 consumes = [
   "evt.bridge.turn.v2", "evt.bridge.turn.v3",
   "evt.scheduler.tick.v1", "doc.scheduler.heartbeat.v1", "doc.rules.v2",
